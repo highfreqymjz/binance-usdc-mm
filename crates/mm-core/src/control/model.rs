@@ -1649,10 +1649,15 @@ impl ExecutionLaw {
 
     /// The laws that change only with own orders: the command laws (their
     /// shares are in `ConfirmationLatencyLaw::basis`), fill-price residual,
-    /// and booked-fee correction.
+    /// and booked-fee correction. The public queue removal law is not one of
+    /// them: its rate and evidence move with every ticker. Its rate is
+    /// compared in `same_execution_parameters`, and the learner keeps a model
+    /// whose removal law moved only there with its private ahead odds equal.
+    /// Comparing the whole law here rebuilt and switched the model at every
+    /// cut (Tokyo 2026-12-13: 580 switches in 3 minutes, each differing only
+    /// in `queue_removal` evidence and the build cut).
     pub fn same_command_parameters(&self, other: &Self) -> bool {
-        self.queue_removal == other.queue_removal
-            && self.service == other.service
+        self.service == other.service
             && self.disposal_depth == other.disposal_depth
             && self.touch_depth == other.touch_depth
             && self.report_delay == other.report_delay
