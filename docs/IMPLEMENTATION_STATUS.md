@@ -88,6 +88,9 @@ A0 部分失败计时已实现，完整普查、cgroup v1/v2、可续接调度�
 ### 强平边界一致性修复（2026-12-13）
 ProductionLaw::committed_boundary 删除仅依赖逐仓/关闭 auto-add/触发清算而收紧现金下界的旧分支；保留原完整条件包络、迟到成交、费用、Funding 和资金需求。Binance 保险基金补偿有条件，不能据此无条件认证正财富。现有完整包络本身仍须在声明的模型价格/Mark、清算与费用支持上复核；没有充分支持则 Unknown。后续局部有证包络可收紧，不新增固定资金比例或强平概率门。本次源码最小修复尚未运行测试、未部署；#410/#408 保持开放。
 
+### 二次源码审计（7254727d，未实测）
+P0 数学：当前 shifts 未限制 BBO 上方跳转，committed_boundary 用订单 max_price 计算市场/终端/Mark 全域现金证书，尚无相容证明；#410 核验跨 cap、强平、资金前缀、SCC 与严格 log。完整包络并非已验证。P0 前进性：后台曝光 legal=恒 Ok，全部候选预播种；Switch 同 cursor 全量普通行，逐 H 重建处置；ordinary_moment_piece 全域财富 hull 与全局斜率网格可使实际富足候选 unavailable 或资源耗尽。candidate_coverage 为结构覆盖而非完整经济读数。#407 修复。#409 cgroup v1 缺失、活跃峰值、全 funded lattice 失效、Mark without_basis 与 Missing 回传；区分数据、预算、财富与实际负优势。已确认 Book 持久结构及 SHA OnceLock，不重复优化。未运行测试/部署，实盘资格保持 NotVerified。
+
 ## 每轮交接记录
 
 在现有 issue/PR 记录 base→result SHA、实际部署身份、失败事实/时间窗/来源、首个阻塞与因果假设、相关公式/单位/生产消费者、最小改动、实际反例/测试结果、性能/资源/可估覆盖、真实预测及经济证据、删除项、PASS/FAIL/NotVerified、保留/回退/继续取证。历史由 Git 保留；本页仅维护最新状态。无实际证据不关闭未完成 issue；不要求所有 P1 研究完成才验证首单。
