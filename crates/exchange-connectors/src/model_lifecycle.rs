@@ -719,10 +719,6 @@ impl Lifecycle {
             self.status.refusal = Some("published model belongs to another contract".into());
             return Ok(());
         }
-        if model.expires_ns <= now_ns {
-            self.status.refusal = Some("published model is past its economic domain".into());
-            return Ok(());
-        }
         self.status.publication_lag_records = engine.committed_watermark().0
             .checked_sub(model.built_through.sequence);
         let installed = engine.state().market.as_ref().map(|market| market.model_sha256.clone());

@@ -3697,9 +3697,6 @@ impl State {
         &self, model: &Model, continuation: Arc<crate::control::snapshot::LocalContinuation>,
         evidence_through: crate::control::model::Watermark,
     ) -> Result<ControlSnapshot> {
-        if continuation.operating_end_ns > model.expires_ns {
-            return Err("Unknown: continuation exceeds model validity".into());
-        }
         // A value release is published at the cut it was solved at
         // (`ControlSnapshot::validate`). The exact settled flat policy has
         // no release and its continuation may be reused from an earlier
@@ -3711,7 +3708,7 @@ impl State {
         } else {
             self.clock_ns.max(continuation.valid_from_ns)
         };
-        let valid_until_ns = continuation.valid_until_ns.min(model.expires_ns);
+        let valid_until_ns = continuation.valid_until_ns;
         let snapshot = ControlSnapshot {
             sha256_cache: Default::default(),
             schema_version: crate::control::snapshot::SNAPSHOT_SCHEMA_VERSION,
@@ -4497,7 +4494,7 @@ impl State {
             (decision, working_cut)
         };
         decision.retain_execution_evidence();
-        let review_ns = decision.review_ns.min(model.expires_ns);
+        let review_ns = decision.review_ns;
         let mut plan = Plan::default();
         let mut certificate = None;
         if let Choice::Candidate(index) = decision.choice {
@@ -4596,8 +4593,8 @@ impl State {
     }
 
     fn economic_review_deadline(control: &ControlSnapshot, model: &Model, funding_limit_ns: u64) -> u64 {
-        control.active_valid_until_ns().min(model.expires_ns)
-            .min(funding_limit_ns.saturating_sub(1))
+        let _ = model;
+        control.active_valid_until_ns().min(funding_limit_ns.saturating_sub(1))
     }
 
     /// Ordinary quoting is ready when the installed model is current, so its
@@ -4684,7 +4681,7 @@ impl State {
         let market = self.market.as_deref().filter(|market| market.degraded.is_none())
             .ok_or("Unknown: installed continuation lacks covered market memory")?;
         let control = self.current_publication(now_ns)?;
-        if model.expires_ns <= now_ns || control.active_model_sha256() != market.model_sha256.as_str() {
+        if control.active_model_sha256() != market.model_sha256.as_str() || model.sha256()? != control.active_model_sha256() {
             return Err("installed continuation does not cover the current model".into());
         }
         Ok(control)
@@ -4898,6 +4895,32 @@ impl State {
             }
             unreachable!("the Funding calendar ends at the first settlement without evidence")
         };
+        // The model's own domain does not end the valuation
+        // (`Model::economic_valid_until`): the Funding evidence does. When it
+        // ended the calendar, T sits a measured disposal before T_g so the
+        // disposal propagates over [T, T_g] inside priced evidence, and never
+        // inside a settlement whose order against T is unresolved. The
+        // settlements are then split again at that T.
+        let mut first_excluded = first_excluded;
+        if cutoff_ns.saturating_sub(operating_end_ns) < disposal_ns {
+            operating_end_ns = cutoff_ns.saturating_sub(disposal_ns);
+            while let Some(straddling) = settlements.iter().chain(disposal.iter())
+                .find(|settlement| settlement.earliest_ns <= operating_end_ns && settlement.latest_ns > operating_end_ns)
+            {
+                operating_end_ns = straddling.earliest_ns.saturating_sub(1);
+            }
+            let mut all: Vec<_> = settlements.drain(..).chain(disposal.drain(..)).collect();
+            // Latest first, as built.
+            all.sort_by(|a, b| b.latest_ns.cmp(&a.latest_ns));
+            for settlement in all {
+                if settlement.latest_ns <= operating_end_ns {
+                    settlements.push(settlement);
+                } else {
+                    disposal.push(settlement);
+                }
+            }
+            first_excluded = disposal.iter().map(|settlement| settlement.earliest_ns).min();
+        }
         if operating_end_ns <= now_ns || cutoff_ns < operating_end_ns {
             return Err("Unknown: Funding evidence does not reach the valuation end".into());
         }
@@ -5174,7 +5197,7 @@ impl State {
             Some("model")
         } else if record.review_ns <= now_ns {
             Some("review elapsed")
-        } else if record.review_ns != record.decision.review_ns.min(model.expires_ns) {
+        } else if record.review_ns != record.decision.review_ns {
             Some("review")
         } else if record.reevaluate_ns > record.review_ns || record.reevaluate_ns <= evaluated_ns {
             Some("reevaluation")
@@ -6233,12 +6256,13 @@ impl State {
             _ => false,
         }
     }
-    /// Exclusive send deadline for new risk: the end of the installed
-    /// model's economic domain (the send's applicability, not an operating
-    /// end). Protection requests retain their own authorization and deadlines.
+    /// Exclusive send deadline for new risk from the installed model: none
+    /// beyond its economic domain (`Model::economic_valid_until`); each send
+    /// is bounded by its decision's review and the release it was certified
+    /// on. Protection requests retain their own authorization and deadlines.
     pub fn risk_send_deadline_ns(&self) -> Result<u64> {
         let model = self.model.as_ref().ok_or("no installed model for new risk")?;
-        Ok(model.expires_ns)
+        model.economic_valid_until(self.clock_ns).ok_or_else(|| "installed model has no economic domain".into())
     }
     fn terminal_report_unsettled(&self, id: u64, report: &TerminalReport) -> bool {
         self.orders.get(&id).is_none_or(|managed| {

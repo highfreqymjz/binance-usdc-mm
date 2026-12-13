@@ -1793,10 +1793,17 @@ impl PartialEq for Model {
     }
 }
 impl Model {
-    /// Outer lifetime of the structural economic model. Consumers check the
-    /// lifetime of any private evidence they actually use.
-    pub fn economic_valid_until(&self, now_ns: u64) -> Option<u64> {
-        (now_ns < self.expires_ns).then_some(self.expires_ns)
+    /// The structural model's own economic domain. Its review time
+    /// `expires_ns` says when the Learner must re-read the evidence (an
+    /// amount-of-evidence proxy), not that the forecast fails then, so it
+    /// bounds nothing here. What does bound a use is real evidence: a
+    /// valuation ends before the first Funding settlement without cash
+    /// evidence (`State::funding_horizon_from_facts`), a release applies for
+    /// its own H, market memory covers the public stream, and protection
+    /// keeps its own authority. Consumers check the lifetime of any private
+    /// evidence they actually use.
+    pub fn economic_valid_until(&self, _now_ns: u64) -> Option<u64> {
+        Some(u64::MAX)
     }
 
     /// A validated model bounds its component evidence by its publication cut.

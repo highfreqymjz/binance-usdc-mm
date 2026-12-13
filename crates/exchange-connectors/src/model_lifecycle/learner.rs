@@ -4296,18 +4296,14 @@ impl ControlSolver {
             }
         }
         let replay_state = current.position.as_ref().map(|(_, _, state)| state.as_ref());
-        if let Some(state) = replay_state
-            && last_publication.as_ref().is_some_and(|release| release.model.expires_ns <= state.clock_ns)
-        {
-            last_publication = None;
-            self.release_solve = None;
-        }
+        // Reaching a model's review time asks for a re-read of its evidence
+        // (`needs_model` below); it does not withdraw the release in force,
+        // which applies for its own H.
         let replacement = replay_state.and_then(|state| state.replacement_market.as_ref());
         let matches_replacement = |market: &MarketLaw| {
             replacement.is_none_or(|expected| expected.covers(market).unwrap_or(false))
         };
-        if model.as_ref().is_some_and(|(model, _)| !matches_replacement(&model.market)
-            || replay_state.is_some_and(|state| state.clock_ns >= model.expires_ns)) {
+        if model.as_ref().is_some_and(|(model, _)| !matches_replacement(&model.market)) {
             model = None;
             pending_memory_cut = None;
             execution_evaluated_cut = None;
@@ -4965,14 +4961,8 @@ impl ControlSolver {
             }
         }
         self.last_solve_ns = u64::try_from(solve_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        if let Some((_, _, state)) = current.position.as_ref() {
-            let age = u64::try_from(solve_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            if last_publication.as_ref().is_some_and(|p| state.clock_ns.saturating_add(age) >= p.model.expires_ns) {
-                last_publication = None;
-                self.release_solve = None;
-                current.last_refusal.get_or_insert_with(|| "Unknown: model expired while queued or solving".into());
-            }
-        }
+        // A release the solve outlived is not withdrawn by its model's review
+        // time: its own H decides, at installation.
         let correction_budget_bytes = current.position.as_ref().map_or(0, |(_, _, state)| {
             state.calibration_index_budget_bytes() as usize
         });

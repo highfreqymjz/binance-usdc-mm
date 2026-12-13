@@ -490,8 +490,6 @@ impl ControlSnapshot {
             || !is_sha256(&self.authorization_sha256)
             || !is_sha256(&self.valuation_cut_sha256)
             || self.valid_until_ns <= self.published_at_ns
-            || self.continuation.operating_end_ns > self.expires_ns
-            || self.valid_until_ns > self.expires_ns
         {
             return Err("invalid control snapshot identity or validity".into());
         }
