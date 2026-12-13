@@ -67,6 +67,7 @@ pub struct HorizonFundingEvidence {
 /// Components produced independently of the release solve. The core
 /// rechecks the Funding schedule and solves the release on them.
 pub struct ContinuationInputs {
+    pub publication_reserve_ns: u64,
     pub official_mark: Result<OfficialMarkRiskEvidence>,
     pub funding: Result<HorizonFundingEvidence>,
     pub solver: ContinuationSolverSettings,

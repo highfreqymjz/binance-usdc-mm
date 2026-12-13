@@ -482,6 +482,7 @@ pub(crate) fn solve_quoting_release(
     };
     let funding = state.funding_horizon_from_facts(model, &through, &[]);
     let inputs = mm_core::control::snapshot::ContinuationInputs {
+        publication_reserve_ns: 0,
         official_mark: Ok(mark_evidence),
         funding,
         solver: mm_core::control::snapshot::ContinuationSolverSettings::for_review()?,
@@ -692,6 +693,7 @@ mod tests {
         let through = mm_core::control::model::Watermark { sequence, chain_sha256 };
         let state = rig.engine.state();
         let inputs = mm_core::control::snapshot::ContinuationInputs {
+            publication_reserve_ns: 0,
             official_mark: Err("flat: not read".into()),
             funding: Err("flat: not read".into()),
             solver: mm_core::control::snapshot::ContinuationSolverSettings::for_review()?,

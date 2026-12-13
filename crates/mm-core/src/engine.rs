@@ -212,6 +212,17 @@ pub struct ReleaseMetrics {
     pub table_bytes: u64,
     pub currently_covered_states: usize,
     pub level_law_atoms: usize,
+    /// Coverage over the joint support of the plans the release serves:
+    /// whether the baseline is valued, and how many of the legal
+    /// candidates (`candidates_total`) are valued on their whole staged
+    /// support. Whether a valued candidate then shows a positive
+    /// advantage, an unresolved sign or none is the decision's
+    /// (`Selection::numerical_unresolved`, `no_positive_edge`).
+    pub baseline_valued: bool,
+    pub candidates_valued: usize,
+    pub candidates_total: usize,
+    /// False when the exposure enumeration ended before every legal plan.
+    pub exposure_complete: bool,
 }
 
 #[derive(Clone)]
@@ -227,6 +238,10 @@ pub struct ReleaseSolve {
     pub(crate) representation_bytes: u64,
     pub(crate) table_bytes: u64,
     pub(crate) currently_covered_states: usize,
+    pub(crate) baseline_valued: bool,
+    pub(crate) candidates_valued: usize,
+    pub(crate) candidates_total: usize,
+    pub(crate) exposure_complete: bool,
 }
 
 impl ReleaseSolve {
@@ -238,6 +253,10 @@ impl ReleaseSolve {
             representation_bytes: self.representation_bytes,
             table_bytes: self.table_bytes,
             currently_covered_states: self.currently_covered_states,
+            baseline_valued: self.baseline_valued,
+            candidates_valued: self.candidates_valued,
+            candidates_total: self.candidates_total,
+            exposure_complete: self.exposure_complete,
             level_law_atoms: self.level_law_atoms,
         }
     }
@@ -2999,7 +3018,8 @@ impl State {
                 return Err("Unknown: continuation order or Funding evidence has expired".into());
             }
             // Installation checks the achieved H against the live clock.
-            let mut work = crate::control::inventory::ResourceLimitedWork::new(solver.maximum_solver_work, check_solver_resources, started, crate::control::inventory::ResourceLimitedWork::budget(now_ns, valid_until_ns))?;
+            let solve_until_ns = valid_until_ns.saturating_sub(inputs.publication_reserve_ns);
+            let mut work = crate::control::inventory::ResourceLimitedWork::new(solver.maximum_solver_work, check_solver_resources, started, crate::control::inventory::ResourceLimitedWork::budget(now_ns, solve_until_ns))?;
             let funding = if end < earliest_ns {
                 let expected = Self::no_settlement_schedule_sha(through, forecast, clock, (earliest_ns, latest_ns), end)?;
                 if !funding_scope.settlements.is_empty() || funding_scope.first_excluded_earliest_ns != earliest_ns
@@ -3076,7 +3096,7 @@ impl State {
             // The release bridges to the cancel-and-reduce continuation at
             // the end of its own validity: past it a new release replaces it.
             let (released, fee_schedule_until_ns, solve, refresh) = self.release_from_facts(
-                model, &mark, &funding_scope, &lattice, now_ns, end, valid_until_ns, incumbent, &mut work,
+                model, &mark, &funding_scope, &lattice, now_ns, end, valid_until_ns, inputs.publication_reserve_ns, incumbent, &mut work,
             )?;
             // The release's rows are priced on the official fee schedule
             // usable at this cut: it is not reused past that schedule's end
@@ -3160,6 +3180,7 @@ impl State {
         &self, model: &Model, mark: &crate::control::mark_risk::OfficialMarkRiskEvidence,
         funding: &crate::control::snapshot::HorizonFundingEvidence,
         lattice: &std::ops::RangeInclusive<i64>, now_ns: u64, operating_end_ns: u64, valid_until_ns: u64,
+        publication_reserve_ns: u64,
         incumbent: Option<IncumbentRelease<'_>>,
         work: &mut dyn crate::control::inventory::SolverWork,
     ) -> Result<(crate::control::publication::ReleasedTable, Option<u64>, ReleaseSolve, Option<RefreshOutcome>)> {
@@ -3244,11 +3265,17 @@ impl State {
         let inputs = publication::ReleaseInputs {
             law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
             baseline: &exposure.baseline,
+            candidates: &exposure.candidates,
+            publication_reserve_ns,
+            first_release: incumbent.is_none(),
             exposure: &exposure.points, wealth: exposure.wealth.ok_or("Unknown: the release exposure has no reconciled wealth")?, exposure_ended: exposure.ended.as_deref(), now_ns, operating_end_ns, bridge_ns, cutoff_ns: funding.disposal_cutoff_ns,
             funding: &settlements, budget: resolution,
             reference: self.previous_reference(model, tick, partition)?,
         };
         let published = publication::build(&inputs, work)?;
+        let (baseline_valued, candidates_valued) = publication::candidate_coverage(&published, &inputs);
+        let candidates_total = exposure.candidates.len();
+        let exposure_complete = exposure.ended.is_none();
         let table = published.table(tick, partition, law.phases.clone())?;
         let refresh = incumbent.map(|_| RefreshOutcome::Unbounded);
         let level_law_atoms = law.level_law_atoms.load(std::sync::atomic::Ordering::Relaxed);
@@ -3264,6 +3291,7 @@ impl State {
         Ok((table, fee_schedule_until_ns, ReleaseSolve {
             level_law_atoms, canonical_states, physical_states, generator_nonzeros,
             representation_bytes, table_bytes, currently_covered_states,
+            baseline_valued, candidates_valued, candidates_total, exposure_complete,
         }, refresh))
     }
 
@@ -4778,14 +4806,12 @@ impl State {
             .ok_or("complete Funding settlement history")?;
         let (forecast, clock, (earliest_ns, latest_ns)) = self.current_inventory_funding(now_ns)
             .map_err(|reason| reason.strip_prefix("Unknown: ").unwrap_or(&reason).to_owned())?;
-        // Size a finite disposal interval from the exposed inventory and
-        // outstanding obligations. The measured sweep law sizes the work;
+        // Size a finite disposal interval for the funded continuation,
+        // including inventory created by fills of candidate orders.
+        // The measured sweep law sizes the work;
         // residual inventory still needs the terminal cash certificate.
-        let account = self.control_account_cut(now_ns)?;
-        let lot = self.config.contract.units().lot;
-        if lot <= 0 { return Err("invalid disposal lot".into()); }
-        let lots = account.reachable.0.unsigned_abs().max(account.reachable.1.unsigned_abs())
-            .div_ceil(lot as u64).max(1);
+        let (lattice, _) = self.funded_continuation_domain(now_ns)?;
+        let lots = lattice.start().unsigned_abs().max(lattice.end().unsigned_abs()).max(1);
         let rounds = model.execution.disposal_depth.as_ref().into_iter()
             .flat_map(|depth| depth.sides.iter().flatten())
             .map(|side| side.probability.iter().enumerate()

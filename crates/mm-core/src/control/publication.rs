@@ -92,6 +92,9 @@ pub(crate) struct ReleaseInputs<'a> {
     /// this release serves, with their weights.
     pub exposure: &'a [(ModelState, f64)],
     pub baseline: &'a [ModelState],
+    pub candidates: &'a [Vec<ModelState>],
+    pub publication_reserve_ns: u64,
+    pub first_release: bool,
     /// The hull of the exposure's reconciled wealth (`decide::Exposure::wealth`).
     pub wealth: Interval,
     /// The resource that ended the exposure's enumeration before every
@@ -1277,7 +1280,7 @@ fn moment_disposal(
             }
         }
         let rows = super::kernel::generator::build_reward_rows(
-            &mut physical, inputs.law, segment_policy, economics, at_ns - piece_start,
+            &mut physical, inputs.law, segment_policy, economics, at_ns - piece_start, None, &[],
             &mut boundary_width(inputs, disposal_duration(piece_start, inputs.cutoff_ns)?), work,
         )?;
         // Per row: a row reaching a Missing row or an unbuilt row without
@@ -1320,7 +1323,7 @@ fn moment_disposal(
         physical = next;
     }
     let rows = super::kernel::generator::build_reward_rows(
-        &mut physical, inputs.law, &policy, inputs.disposal_economics, inputs.cutoff_ns - piece_start,
+        &mut physical, inputs.law, &policy, inputs.disposal_economics, inputs.cutoff_ns - piece_start, None, &[],
         &mut boundary_width(inputs, disposal_duration(piece_start, inputs.cutoff_ns)?), work,
     )?;
     let boundary = boundary_certificates(inputs, &rows, &physical, piece_start, work)?;
@@ -1484,6 +1487,7 @@ fn band_rows(
         let mut rows = policies.iter()
             .map(|policy| super::kernel::generator::build_reward_rows(
                 representatives, inputs.law, *policy, inputs.economics, inputs.bridge_ns - inputs.now_ns,
+                Some(inputs.cutoff_ns - inputs.now_ns), inputs.baseline,
                 &mut boundary_width(inputs, disposal_duration(inputs.now_ns, inputs.cutoff_ns)?), work,
             ))
             .collect::<Result<Vec<_>>>()?;
@@ -2012,7 +2016,8 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
     let limit = inputs.bridge_ns - inputs.now_ns;
     // Keep the time already spent on the cut inside H. A shorter
     // horizon would expire before the shared rows even reach the solver.
-    let spent_ns = u64::try_from(work.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let delivery_ns = u128::from(inputs.publication_reserve_ns);
+    let spent_ns = u64::try_from(work.elapsed().as_nanos().saturating_add(delivery_ns)).unwrap_or(u64::MAX);
     if spent_ns >= limit { return Err("Unknown: applicability elapsed building ordinary rows".into()); }
     let mut horizon = spent_ns + (limit - spent_ns).div_ceil(2);
     let mut best = None;
@@ -2024,8 +2029,16 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         let refused = work.refusals();
         match shared.finish(inputs, inputs.now_ns + horizon, budget, work) {
             Ok(candidate) => {
-                let (mass, error, complete) = exposure_resolution(&candidate, inputs.baseline);
-                if mass > 0.0 && error.is_finite() &&
+                let (mass, error, complete) = exposure_resolution(&candidate, inputs);
+                let serves_candidate = mass > 1.0;
+                if inputs.first_release && (serves_candidate || complete)
+                    && mass > 0.0 && error.is_finite()
+                    && work.elapsed().as_nanos().saturating_add(delivery_ns) < u128::from(horizon)
+                {
+                    return Ok(candidate);
+                }
+                if work.elapsed().as_nanos().saturating_add(delivery_ns) < u128::from(horizon)
+                    && mass > 0.0 && error.is_finite() &&
                     (mass > score.0 || (mass == score.0 && (error < score.1 ||
                         (error == score.1 && horizon > score.2))))
                 {
@@ -2040,7 +2053,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
             }
             Err(reason) => return Err(reason),
         }
-        let elapsed = work.elapsed().as_nanos();
+        let elapsed = work.elapsed().as_nanos().saturating_add(delivery_ns);
         if u128::from(horizon) <= elapsed + 1 { break; }
         horizon = elapsed as u64 + (horizon - elapsed as u64) / 2;
         let spent = before.saturating_sub(work.remaining());
@@ -2052,34 +2065,40 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
                 })
         }) || best.is_some() && work.remaining() <= spent { break; }
     }
-    if best.is_some() && work.elapsed().as_nanos() >= u128::from(score.2) {
+    if best.is_some() && work.elapsed().as_nanos().saturating_add(delivery_ns) >= u128::from(score.2) {
         return Err("Unknown: selected release expired during propagation".into());
     }
     best.ok_or_else(|| refusal.unwrap_or_else(||
         "Unknown: release lacks a certified baseline at its start".into()))
 }
 
-fn exposure_resolution(value: &PublishedValue, baseline: &[ModelState]) -> (f64, f64, bool) {
+/// What a published value covers at its start, over the exposure it was
+/// built for: whether every baseline state is valued, and how many of the
+/// legal candidates have their whole staged support valued (a candidate
+/// is estimable only on its joint support, never on state mass alone).
+pub(crate) fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>) -> (bool, usize) {
+    let Some(piece) = value.pieces.last() else { return (false, 0) };
+    let Some(node) = piece.values.nodes.last() else { return (false, 0) };
+    let available = |row| piece.values.available.get(row) == Some(&true)
+        && node.values.get(row).is_some_and(|v: &f64| v.is_finite());
+    let covered = |states: &[ModelState]| !states.is_empty() && states.iter().all(|state|
+        value.representatives.index(state).is_some_and(available));
+    (covered(inputs.baseline), inputs.candidates.iter().filter(|states| covered(states)).count())
+}
+
+fn exposure_resolution(value: &PublishedValue, inputs: &ReleaseInputs<'_>) -> (f64, f64, bool) {
     let Some(piece) = value.pieces.last() else { return (0.0, f64::INFINITY, false) };
     let Some(node) = piece.values.nodes.last() else { return (0.0, f64::INFINITY, false) };
     let available = |row| piece.values.available.get(row) == Some(&true)
         && node.values.get(row).is_some_and(|v: &f64| v.is_finite());
-    if baseline.is_empty() || !baseline.iter().all(|state|
-        value.representatives.index(state).is_some_and(available))
-    {
+    let covered = |states: &[ModelState]| !states.is_empty() && states.iter().all(|state|
+        value.representatives.index(state).is_some_and(available));
+    if !covered(inputs.baseline) {
         return (0.0, f64::INFINITY, false);
     }
-    let mut covered = 0.0;
-    let mut complete = true;
-    for (row, representative) in value.representatives.nodes.iter().enumerate() {
-        if representative.exposure <= 0.0 { continue; }
-        if available(row) {
-            covered += representative.exposure;
-        } else {
-            complete = false;
-        }
-    }
-    (covered, node.span_error + piece.enclosure, complete)
+    let candidates = inputs.candidates.iter().filter(|states| covered(states)).count();
+    let complete = inputs.exposure_ended.is_none() && candidates == inputs.candidates.len();
+    (1.0 + candidates as f64, node.span_error + piece.enclosure, complete)
 }
 
 /// The ordinary generator shared by every candidate H: the representation

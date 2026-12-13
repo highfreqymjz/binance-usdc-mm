@@ -127,6 +127,13 @@ if [[ -e $core ]]; then
 fi
 
 report=$dir/report.json
+invocation=${INVOCATION_ID:-}
+if [[ -n $invocation && ! $invocation =~ ^[0-9a-f]{32}$ ]]; then
+  echo "mm-real-run: invalid systemd invocation ID" >&2
+  exit 78
+fi
+receipt=$dir/report.invocation
+rm -f -- "$receipt"
 set +e
 "$bin" --venue "$VENUE" --environment "$ENVIRONMENT" --symbol "$SYMBOL" \
   real --config "$config" --approved-config-sha256 "$approved_config_sha" ${args[@]+"${args[@]}"} >"$report.new"
@@ -135,6 +142,10 @@ set -e
 if [[ -s $report.new ]]; then
   cat "$report.new"
   mv -f -- "$report.new" "$report"
+  if [[ $rc == 0 && -n $invocation && ! -e $dir/compliance_halt.json ]]; then
+    printf '%s\n' "$invocation" >"$receipt.new"
+    mv -f -- "$receipt.new" "$receipt"
+  fi
 else
   rm -f -- "$report.new"
 fi

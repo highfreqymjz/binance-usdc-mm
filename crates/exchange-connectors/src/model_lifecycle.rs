@@ -707,6 +707,7 @@ impl Lifecycle {
             snapshot: published_control,
             snapshot_sha256,
             adapter_binding,
+            ..
         } = publication;
         let model = &**published_model;
         let snapshot = published_control.as_ref().map(mm_core::engine::Encoded::value);
@@ -865,6 +866,9 @@ impl Lifecycle {
                             self.status.installs += 1;
                             self.status.control_installs += u64::from(control.is_some());
                             if let Some((encoded, _)) = &control {
+                                if let Some(host) = &self.learning {
+                                    host.note_publication_delivery(publication.encoding_ns.saturating_add(elapsed_ns(publication.encoded_at)));
+                                }
                                 self.note_control_bytes(encoded);
                                 self.status.last_control_cut_to_install_ns = now_ns.checked_sub(encoded.value().active_published_at_ns());
                             }
@@ -879,9 +883,14 @@ impl Lifecycle {
                                     control.is_some(),
                                 ),
                                 model_sha256: Some(model_sha256.clone()),
-                                values: control_install_values(
-                                    switch_ns, &commit, control.as_ref().map(|(encoded, _)| encoded), now_ns,
-                                ),
+                                values: {
+                                    let mut values = control_install_values(
+                                        switch_ns, &commit, control.as_ref().map(|(encoded, _)| encoded), now_ns,
+                                    );
+                                    values.push(("publication_encoding_ns", i128::from(publication.encoding_ns)));
+                                    values.push(("publication_delivery_ns", i128::from(u64::try_from(switch_started.saturating_duration_since(publication.encoded_at).as_nanos()).unwrap_or(u64::MAX))));
+                                    values
+                                },
                             });
                         }
                         Err(reason) => self.note_refusal(format!("compatible model switch refused: {reason}"), notes),
@@ -979,6 +988,9 @@ impl Lifecycle {
             match engine.install_control(encoded, now_ns) {
                 Ok(commit) => {
                     let install_ns = elapsed_ns(install_started);
+                    if let Some(host) = &self.learning {
+                        host.note_publication_delivery(publication.encoding_ns.saturating_add(elapsed_ns(publication.encoded_at)));
+                    }
                     self.note_control_bytes(encoded);
                     self.control_encoding = Some(ControlEncoding::Ready(encoded.clone()));
                     self.status.control_installs += 1;
@@ -989,7 +1001,12 @@ impl Lifecycle {
                         phase: self.phase(engine.state()),
                         detail: "control snapshot installed".into(),
                         model_sha256: Some(model_sha256.clone()),
-                        values: control_install_values(install_ns, &commit, Some(encoded), now_ns),
+                        values: {
+                            let mut values = control_install_values(install_ns, &commit, Some(encoded), now_ns);
+                            values.push(("publication_encoding_ns", i128::from(publication.encoding_ns)));
+                            values.push(("publication_delivery_ns", i128::from(u64::try_from(install_started.saturating_duration_since(publication.encoded_at).as_nanos()).unwrap_or(u64::MAX))));
+                            values
+                        },
                     });
                 }
                 Err(reason) => self.note_refusal(format!("control snapshot refused: {reason}"), notes),

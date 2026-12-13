@@ -775,6 +775,7 @@ pub(crate) struct Exposure {
     /// weight one.
     pub points: Vec<(ModelState, f64)>,
     pub baseline: Vec<ModelState>,
+    pub candidates: Vec<Vec<ModelState>>,
     /// The hull of the visited branches' reconciled wealth: the wealth the
     /// release states its own row values at (None without any).
     pub wealth: Option<Interval>,
@@ -801,11 +802,19 @@ pub(crate) fn exposure(
 ) -> Result<Exposure> {
     let mut points = std::collections::BTreeMap::<ModelState, f64>::new();
     let mut baseline = Vec::new();
+    let mut candidates = Vec::new();
     let mut wealth: Option<Interval> = None;
+    let mut unstaged = None;
     let (ended, _) = visit_staged(std::slice::from_ref(cut), law, None, previous, legal, false, work, &false.into(), &[false; 2].into(), &mut |plan, _, work| {
-        let StagedPlan::Staged(candidate, staged) = plan else {
-            return Ok(false);
+        let (candidate, staged) = match plan {
+            StagedPlan::Staged(candidate, staged) => (candidate, staged),
+            StagedPlan::Unvalued(_, reason) => {
+                unstaged.get_or_insert(reason);
+                return Ok(false);
+            }
+            _ => return Ok(false),
         };
+        let mut support = Vec::new();
         for stage in &staged {
             let total: f64 = stage.states.iter().map(|branch| branch.mass).sum();
             if !(total.is_finite() && total > 0.0)
@@ -821,6 +830,9 @@ pub(crate) fn exposure(
                     if candidate.plan.commands.is_empty() {
                         super::inventory::reserve_solver_items::<ModelState>(work, 1)?;
                         baseline.push(state);
+                    } else {
+                        super::inventory::reserve_solver_items::<ModelState>(work, 1)?;
+                        support.push(state);
                     }
                     if !points.contains_key(&state) {
                         super::inventory::reserve_solver_items::<(ModelState, f64)>(work, 1)?;
@@ -829,12 +841,17 @@ pub(crate) fn exposure(
                 }
             }
         }
+        if !support.is_empty() {
+            super::inventory::reserve_solver_items::<Vec<ModelState>>(work, 1)?;
+            candidates.push(support);
+        }
         Ok(true)
     })?;
+    let ended = ended.or(unstaged);
     if points.is_empty() {
         return Err(ended.unwrap_or_else(|| "Unknown: no legal plan at the cut has a staged law".into()));
     }
-    Ok(Exposure { points: points.into_iter().collect(), baseline, wealth, ended })
+    Ok(Exposure { points: points.into_iter().collect(), baseline, candidates, wealth, ended })
 }
 
 /// The least advantage interval over the inventories of an unbooked
