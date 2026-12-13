@@ -639,6 +639,10 @@ pub(super) struct CommandCalibration {
     /// against `ShareSource::StructuralNoCancelRefusal`.
     cancel_refusals: u64,
     cancel_abandoned: u64,
+    /// Posts the venue refused for a reason other than crossing: the
+    /// evidence against `ShareSource::StructuralNoPostRefusal`.
+    #[serde(default)]
+    post_refusals: u64,
     hazard_forward: [HazardForward; 3],
     /// η of the answer clocks of the three operations (the hazard ratios
     /// and the operations' own clocks): one effect/ACK clock block.
@@ -683,6 +687,19 @@ const CANCEL_STRUCTURAL_HYPOTHESIS: &str = concat!(
     "(outcome::BINANCE_REQUEST_REFUSED); -2011/-2013 are terminal; every other code leaves the command unknown, ",
     "and no decision is made until a query settles it; ends with the first refused Cancel observed",
 );
+const POST_STRUCTURAL_HYPOTHESIS: &str = concat!(
+    "before the first residual Post refusal, on a healthy channel with the request admitted, the venue refuses a ",
+    "post-only Post only by crossing (-5022), and the generator resolves crossing at the order's arrival against the ",
+    "economic BBO, so the residual rejection share is zero: -1003/-1015 are excluded by the request budget's admission, ",
+    "-1021/-1102/-1111/-1116/-1117 are defects of the request, the price/quantity/notional filters and the price band ",
+    "are checked before Send, -2018/-2019 by the funded margin lattice, -2025 by at most one own order a side; ",
+    "-2010/-4400 and any other refusal end the hypothesis, as does a Post given up after Send",
+);
+/// Whether a rejected Post's receipt is a crossing refusal: the venue's
+/// post-only rule, which the generator resolves at arrival, not a share.
+pub(super) fn crossing_refusal(rule: Option<&str>) -> bool {
+    rule == Some("binance:-5022")
+}
 /// What the window labels a step ended by an own command rest on (final
 /// design §1 the learner cancel censoring).
 const OWN_ACTION_CENSORING: &str = concat!(
@@ -867,8 +884,11 @@ impl CommandCalibration {
         }
     }
 
-    /// The venue answered a sent Post (accepted or rejected).
+    /// The venue answered a sent Post (accepted, or refused for a reason
+    /// other than crossing: `rejected`; a crossing refusal is the applied
+    /// branch meeting a moved book, which the generator resolves itself).
     pub(super) fn post_answered(&mut self, now_ns: u64, rejected: bool) {
+        self.post_refusals = self.post_refusals.saturating_add(u64::from(rejected));
         bernoulli(&mut self.post_rejection, &mut self.outcome_forgetting, 0, now_ns, rejected);
         self.consumed.posts = self.consumed.posts.saturating_add(1);
         self.consumed.post_rejections = self.consumed.post_rejections.saturating_add(u64::from(rejected));
@@ -1014,7 +1034,9 @@ impl CommandCalibration {
             share.estimate((0.0, 0.0), &self.outcome_forgetting, key).map(|value| value.clamp(0.0, 1.0))
         };
         let (rejection, termination) = match operation {
-            0 => (known(&self.post_rejection, 0).filter(|_| self.posts_unanswered_after_attempt == 0), Some(0.0)),
+            0 => (known(&self.post_rejection, 0)
+                .or(self.structural_no_post_refusal().then_some(0.0))
+                .filter(|_| self.posts_unanswered_after_attempt == 0), Some(0.0)),
             1 => (known(&self.cancel_rejection, 1).or(self.structural_no_cancel_refusal().then_some(0.0)), Some(0.0)),
             _ => match self.amend_outcomes.shares(&self.outcome_forgetting, 2) {
                 Some([termination, rejection]) => (Some(rejection), Some(termination)),
@@ -1034,9 +1056,18 @@ impl CommandCalibration {
         self.cancel_refusals == 0 && self.cancel_rejection.estimate((0.0, 0.0), &self.outcome_forgetting, 1).is_none()
     }
 
+    /// Whether the Post's residual rejection share is the structural zero
+    /// (`ShareSource::StructuralNoPostRefusal`): no answered Post yet, none
+    /// refused for a reason other than crossing, none given up after Send.
+    fn structural_no_post_refusal(&self) -> bool {
+        self.post_refusals == 0 && self.posts_unanswered_after_attempt == 0
+            && self.post_rejection.estimate((0.0, 0.0), &self.outcome_forgetting, 0).is_none()
+    }
+
     fn rejection_source(&self, operation: usize, rejection: Option<f64>) -> ShareSource {
         match rejection {
             None => ShareSource::Unknown,
+            Some(_) if operation == 0 && self.structural_no_post_refusal() => ShareSource::StructuralNoPostRefusal,
             Some(_) if operation == 1 && self.structural_no_cancel_refusal() => ShareSource::StructuralNoCancelRefusal,
             Some(_) => ShareSource::OwnAnswers,
         }
@@ -1278,6 +1309,9 @@ impl CommandCalibration {
             cancel_abandoned: self.cancel_abandoned,
             cancel_rejection_source: self.rejection_source(1, self.shares(1).0),
             cancel_structural_hypothesis: CANCEL_STRUCTURAL_HYPOTHESIS,
+            post_refusals: self.post_refusals,
+            post_rejection_source: self.rejection_source(0, self.shares(0).0),
+            post_structural_hypothesis: POST_STRUCTURAL_HYPOTHESIS,
             timed: std::array::from_fn(|operation| self.timed(operation)),
             delay_law: std::array::from_fn(|operation| CommandDelayLawStatus {
                 source: self.source(operation),
@@ -1319,6 +1353,11 @@ pub(super) struct CommandCalibrationStatus {
     cancel_abandoned: u64,
     cancel_rejection_source: ShareSource,
     cancel_structural_hypothesis: &'static str,
+    /// Posts refused for a reason other than crossing: the first ends the
+    /// Post's structural hypothesis.
+    post_refusals: u64,
+    post_rejection_source: ShareSource,
+    post_structural_hypothesis: &'static str,
     timed: [u64; 3],
     /// Per operation: where its delay law comes from, the structural
     /// hypotheses of its base law, and that base law's forward error on the

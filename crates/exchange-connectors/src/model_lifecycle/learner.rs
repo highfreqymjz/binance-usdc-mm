@@ -1978,7 +1978,10 @@ impl CommandOutcomes {
             match operation {
                 0 => {
                     outcomes.posts += 1;
-                    outcomes.post_rejections += u64::from(!answered);
+                    // A crossing refusal is the applied branch meeting a
+                    // moved book (`private_calibration::crossing_refusal`).
+                    outcomes.post_rejections += u64::from(!answered && !private_calibration::crossing_refusal(
+                        intent.receipt.as_ref().and_then(|receipt| receipt.rejection_rule.as_deref())));
                 }
                 2 => {
                     outcomes.amends += 1;
@@ -2085,6 +2088,8 @@ impl ExecutionStatistics {
                     let rejected = status == "Rejected";
                     let outcomes = &mut self.outcomes;
                     if action.get("Post").is_some() {
+                        let rejected = rejected && !private_calibration::crossing_refusal(
+                            record["receipt"]["rejection_rule"].as_str());
                         outcomes.posts = outcomes.posts.saturating_add(1);
                         outcomes.post_rejections = outcomes.post_rejections.saturating_add(u64::from(rejected));
                         self.commands.post_answered(clock_ns, rejected);

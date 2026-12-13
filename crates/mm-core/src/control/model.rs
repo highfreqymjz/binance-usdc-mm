@@ -634,6 +634,8 @@ pub struct ExecutionEvidence {
     pub fills: u64,
     pub partial_fills: u64,
     pub cancels: u64,
+    /// Posts refused for a reason other than crossing (a crossing refusal
+    /// is the applied branch meeting a moved book).
     pub rejections: u64,
     /// Resting exposure of own Maker orders, seconds.
     pub exposure_seconds: f64,
@@ -1312,6 +1314,18 @@ pub enum ShareSource {
     /// venue's published error codes. It ends with the first refused Cancel
     /// observed.
     StructuralNoCancelRefusal,
+    /// A post-only Post of a healthy channel with its request admitted,
+    /// before its first residual refusal: the structural hypothesis that the
+    /// venue refuses it only by crossing (-5022), with residual share zero.
+    /// Crossing is not part of this share: the generator resolves it at the
+    /// order's arrival against the economic BBO (`market_events`), so a
+    /// crossing refusal is the applied branch meeting a moved book. Every
+    /// other refusal code is excluded before Send by this system's own
+    /// checks (contract filters and price band, the request budget's
+    /// admission, the funded margin lattice, at most one own order a side)
+    /// or is a defect of the request; the first residual refusal observed
+    /// ends the hypothesis and the share is then estimated from the answers.
+    StructuralNoPostRefusal,
 }
 
 /// The time from a decision cut to a command's settlement, for Post,
