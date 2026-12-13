@@ -106,6 +106,9 @@ pub(super) fn publish_state<T: Serialize>(
     binding: &str,
     progress: &T,
 ) -> Result<()> {
+    // A non-finite number would be written as `null` and the checkpoint
+    // could not be read back: the previous checkpoint is kept instead.
+    mm_core::finite::check(progress)?;
     let tmp = directory.join(format!("{name}.partial"));
     let file = OpenOptions::new()
         .create(true)

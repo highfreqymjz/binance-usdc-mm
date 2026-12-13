@@ -485,25 +485,38 @@ pub const PUBLIC_WAL_RESERVE: &str = "core_wal_reserve_reached";
 /// live measured headroom on Linux
 /// (`resource_pressure::measured_memory_headroom`: solver reservations are
 /// not deducted, the foreground does not yield to solving; the queues' own
-/// bytes are already outside it and are added back). An expired or
-/// unavailable measurement grants no new bytes. A record over its share is refused (an
+/// bytes are already outside it and are added back). Real memory pressure
+/// grants no new bytes; a stale reading keeps the last measured entitlement, and before any measurement there is none. A record over its share is refused (an
 /// identified gap: public resubscribes, private stops), never blocks a
 /// stream. Backlog bytes are the measure of arrival rate against service
 /// capacity: a consumer keeping up holds few.
 pub struct IngressBytes {
     used: [std::sync::atomic::AtomicU64; 2],
+    /// The queues' total entitlement at the last current measurement
+    /// (headroom plus the queue bytes then held). While the observer's
+    /// reading is only stale (the observer did not run, e.g. under CPU
+    /// contention), this measured entitlement stands: a stale reading is no
+    /// shortage, and granting nothing refused every private record and
+    /// stopped the service. Real memory pressure still grants nothing.
+    last_total: std::sync::atomic::AtomicU64,
 }
 impl IngressBytes {
     pub fn new() -> Result<Self> {
         crate::model_lifecycle::resource_pressure::start_observer();
-        Ok(Self { used: Default::default() })
+        Ok(Self { used: Default::default(), last_total: Default::default() })
     }
     fn share(&self) -> u64 {
         use std::sync::atomic::Ordering::Relaxed;
-        match crate::model_lifecycle::resource_pressure::measured_memory_headroom() {
-            Some(headroom) => headroom
-                .saturating_add(self.used[0].load(Relaxed))
-                .saturating_add(self.used[1].load(Relaxed)) / 2,
+        use crate::model_lifecycle::resource_pressure::{measured_memory_headroom, memory_pressured};
+        match measured_memory_headroom() {
+            Some(headroom) => {
+                let total = headroom
+                    .saturating_add(self.used[0].load(Relaxed))
+                    .saturating_add(self.used[1].load(Relaxed));
+                self.last_total.store(total, Relaxed);
+                total / 2
+            }
+            None if !memory_pressured() => self.last_total.load(Relaxed) / 2,
             None => 0,
         }
     }

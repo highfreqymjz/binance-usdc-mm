@@ -4208,6 +4208,18 @@ pub(super) struct ControlSolver {
     /// A censored attempt proves only that this much cover did not
     /// suffice. It never becomes the measured renewal cost.
     insufficient_cover_ns: u64,
+    /// The last attempt its own cover censored: (cover T − t, measured cost
+    /// c(T) = its solve plus delivery, when it ended). Before any control
+    /// the budget is unbounded, so c(T) is the full cost, not a bound.
+    cover_failure: Option<(u64, u64, std::time::Instant)>,
+    /// Two censored attempts whose cost grew at least as fast as their
+    /// cover (c₂ − c₁ ≥ T₂ − T₁): under that measured growth no larger
+    /// cover can be delivered in time (a release needs c(T) + d < T), so
+    /// doubling the cover only repeats full failed passes. The refusal says
+    /// so; an attempt then waits as long as the last one cost (at most half
+    /// of the time goes to them, no fixed period), since contention may have
+    /// inflated that measurement. Cleared by any delivered release.
+    pace_infeasible: Option<String>,
     /// What the last solve's refusal waits for, if no later cut can change it.
     awaits: Option<Awaits>,
     /// The candidate model with its journal encoding and identity: it is
@@ -4855,6 +4867,11 @@ impl ControlSolver {
                     solver: mm_core::control::snapshot::ContinuationSolverSettings::for_review()?,
                     publication_reserve_ns,
                 };
+                if let (Some(reason), Some((_, cost, ended))) = (&self.pace_infeasible, self.cover_failure)
+                    && ended.elapsed() < std::time::Duration::from_nanos(cost)
+                {
+                    return Err(reason.clone());
+                }
                 let result = state.local_continuation_from_facts(
                     m, state.clock_ns, &through, inputs, solve_started, super::resource_pressure::check_solver_memory,
                     incumbent,
@@ -4867,6 +4884,18 @@ impl ControlSolver {
                     // The proposal itself bound this attempt, not an
                     // earlier settlement. Never shrink on a failure.
                     self.insufficient_cover_ns = self.insufficient_cover_ns.max(span);
+                    let cost = elapsed_ns().saturating_add(publication_reserve_ns);
+                    if let Some((previous_span, previous_cost, _)) = self.cover_failure
+                        && span > previous_span
+                        && cost.saturating_sub(previous_cost) >= span - previous_span
+                    {
+                        self.pace_infeasible = Some(format!(
+                            "Unknown: value propagation cannot keep pace: cover {} ms cost {} ms after cover {} ms cost {} ms \
+                             (cost grows at least as fast as the cover; a release needs cost + delivery below its cover)",
+                            span / 1_000_000, cost / 1_000_000, previous_span / 1_000_000, previous_cost / 1_000_000,
+                        ));
+                    }
+                    self.cover_failure = Some((span, cost, std::time::Instant::now()));
                 }
                 let (continuation, solve, refresh) = result?;
 
@@ -4955,7 +4984,11 @@ impl ControlSolver {
                             // Keep the solve of the release just built for
                             // the next pass's refresh.
                             priced = fresh_solve.is_some();
-                            if priced { self.insufficient_cover_ns = 0; }
+                            if priced {
+                                self.insufficient_cover_ns = 0;
+                                self.cover_failure = None;
+                                self.pace_infeasible = None;
+                            }
                             self.release_solve = match (snapshot.as_ref(), fresh_solve) {
                                 (Some(fresh), Some(solve)) => Some((fresh.sha256()?, solve)),
                                 _ => None,

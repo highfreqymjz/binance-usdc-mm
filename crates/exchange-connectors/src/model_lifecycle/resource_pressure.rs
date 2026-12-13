@@ -370,6 +370,20 @@ pub(crate) fn measured_memory_headroom() -> Option<u64> {
     }
 }
 
+/// Whether the last host reading showed real memory pressure (cgroup
+/// boundary or `memory.events` growth), as opposed to a reading that is
+/// only stale: a stale reading is no evidence of a shortage.
+pub(crate) fn memory_pressured() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        host().memory_pressured
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 /// The one-event time share of the queue filter: the 5 ms SLO less the
 /// measured P99 of the rest of an event's application; the SLO itself, the
 /// design's bound, while that P99 is not measured yet. None when the rest

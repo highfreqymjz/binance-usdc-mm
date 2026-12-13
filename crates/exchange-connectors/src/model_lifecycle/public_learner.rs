@@ -619,11 +619,17 @@ pub(super) struct PublicState {
     /// After a refused fit: the `collected` count before which no refit
     /// starts, the refused fit's start plus the records its window held.
     /// Each refit then reads at least twice the records the refused one
-    /// read, so the full fits a window takes before one is adopted cost at
-    /// most twice the last one (a geometric series) and their share of a
-    /// core falls as the window grows, instead of a refit over one more
-    /// record starting as soon as a refusal returns. No record is dropped:
-    /// the window keeps collecting meanwhile. 0: none.
+    /// read. With c(n) the cost of a fit over n records, the refused fits
+    /// before one is adopted cost Σ_k c(n/2^k) ≤ 2·c(n) whenever c(n)/n does
+    /// not fall as n grows (each likelihood evaluation reads every record
+    /// and the iterations do not decrease with more data); for a cost that
+    /// is sublinear in n the bound is c(n)·⌈log₂ n⌉ instead. Either way a
+    /// refit no longer starts over one more record as soon as a refusal
+    /// returns. This schedules the warmup only: once a law is adopted the
+    /// recursive online filter learns every record and no full fit runs
+    /// unless its prospective trial rejects it or the depth level count
+    /// changes. No record is dropped: the window keeps collecting
+    /// meanwhile. 0: none.
     #[serde(default)]
     refit_at: u64,
     /// The records the window held when the running fit started.
