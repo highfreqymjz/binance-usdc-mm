@@ -537,6 +537,20 @@ impl Unit {
         }
     }
 
+    /// Run another unit's work inside this one without charging it here:
+    /// this unit's wall and CPU clocks move forward by what `nested` took,
+    /// so each kind's measured cost is its own.
+    pub(crate) fn exclude<T>(&mut self, nested: impl FnOnce() -> T) -> T {
+        let wall = Instant::now();
+        let cpu = thread_cpu_ns();
+        let result = nested();
+        self.started += wall.elapsed();
+        if let (Some(started), Some(from), Some(to)) = (self.cpu_started_ns.as_mut(), cpu, thread_cpu_ns()) {
+            *started = started.saturating_add(to.saturating_sub(from));
+        }
+        result
+    }
+
 
 
     fn record(&mut self) -> Measured {

@@ -201,6 +201,11 @@ pub(crate) struct ProductionLaw<'a> {
     /// reactions' branching, for the run log (`OwnedProductionLaw::
     /// level_law_atoms`). None: not recorded.
     pub level_law_atoms: Option<&'a std::sync::atomic::AtomicUsize>,
+    /// Where resolved trade transitions are kept for this law; None:
+    /// resolved at every prediction.
+    pub resolutions: Option<&'a TradeResolutions>,
+    /// Retained predictions of this law across passes; None: none kept.
+    pub predictions: Option<&'a PredictionMemo>,
 }
 
 /// The condition chain of one frozen market law and its exposure evidence
@@ -210,6 +215,31 @@ pub(crate) struct ProductionLaw<'a> {
 #[derive(Debug, Default)]
 pub(crate) struct ConditionCache {
     built: std::sync::Mutex<Option<CachedCondition>>,
+    /// The event predictions of the one law releases are currently solved
+    /// under, kept across passes (`PredictionMemo`).
+    predictions: std::sync::Mutex<Option<(String, std::sync::Arc<PredictionMemo>)>>,
+}
+
+/// The events `ProductionLaw::predict` gave each physical state under one
+/// law: a pure function of the law and the state. A release pass that ends
+/// at its compute deadline or a memory refusal leaves every state it
+/// expanded here, and the next pass under the same law reads them instead
+/// of predicting again: the work of a stopped pass carries over (A0:
+/// resumable solve). Not journaled; replaced when the law changes and
+/// dropped when a pass is refused memory, so retained predictions never
+/// hold the memory a new pass needs.
+#[derive(Debug, Default)]
+pub(crate) struct PredictionMemo {
+    states: std::sync::Mutex<std::collections::BTreeMap<ModelState, std::result::Result<std::sync::Arc<Vec<PredictedEvent>>, String>>>,
+    /// The most atoms an installation's level law took under this law.
+    level_law_atoms: std::sync::atomic::AtomicUsize,
+}
+
+impl PredictionMemo {
+    /// Predictions retained.
+    pub(crate) fn len(&self) -> usize {
+        self.states.lock().map_or(0, |states| states.len())
+    }
 }
 
 #[derive(Debug)]
@@ -221,6 +251,27 @@ struct CachedCondition {
 }
 
 impl ConditionCache {
+    /// The prediction memo of the law identified by `key`: the retained
+    /// one when the key is the same, otherwise a new one replacing it.
+    pub(crate) fn predictions(&self, key: String) -> Result<std::sync::Arc<PredictionMemo>> {
+        let mut held = self.predictions.lock().map_err(|_| "prediction cache poisoned")?;
+        if let Some((current, memo)) = held.as_ref()
+            && *current == key
+        {
+            return Ok(memo.clone());
+        }
+        let memo = std::sync::Arc::new(PredictionMemo::default());
+        *held = Some((key, memo.clone()));
+        Ok(memo)
+    }
+
+    /// Release the retained predictions (a pass was refused memory).
+    pub(crate) fn release_predictions(&self) {
+        if let Ok(mut held) = self.predictions.lock() {
+            *held = None;
+        }
+    }
+
     /// The chain of `parameters` at `exposure` on `partition`: the cached
     /// one when all three are equal to those it was built from, otherwise
     /// built and cached.
@@ -245,6 +296,26 @@ impl ConditionCache {
     }
 }
 
+/// The state-independent part of one trade transition (row, index) of a
+/// condition chain: each covered quantity's aligned marks and mark mass,
+/// the unbounded range's unobserved mass beyond its largest print, and the
+/// covered mass. A pure function of the transition, the price response and
+/// the mark law, so it is resolved once per law instead of once per state
+/// the transition is predicted from; the FIFO-saturated tail successor
+/// depends on the state and is formed where it is read.
+#[derive(Debug)]
+pub(crate) struct ResolvedTransition {
+    entries: Vec<(i64, crate::joint::response::AlignedTradeShares, f64)>,
+    unobserved: Option<(i64, f64)>,
+    covered: f64,
+}
+
+/// Resolved trade transitions of one law, by (condition leaf, transition).
+#[derive(Debug, Default)]
+pub(crate) struct TradeResolutions {
+    resolved: std::sync::Mutex<std::collections::HashMap<(usize, usize), std::result::Result<std::sync::Arc<ResolvedTransition>, String>>>,
+}
+
 pub(crate) struct OwnedProductionLaw<'a> {
     pub chain: std::sync::Arc<(crate::control::condition::ConditionLeaves, Vec<ConditionRow>)>,
     pub response: &'a PriceResponse,
@@ -264,9 +335,19 @@ pub(crate) struct OwnedProductionLaw<'a> {
     /// The most atoms an installation's level law took under every law
     /// this one lent (`ProductionLaw::level_law_atoms`).
     pub level_law_atoms: std::sync::atomic::AtomicUsize,
+    /// Every lent law's resolved trade transitions (`ProductionLaw::trades`).
+    pub resolutions: TradeResolutions,
+    /// The prediction memo this law reads and fills (`attach_predictions`).
+    pub predictions: Option<std::sync::Arc<PredictionMemo>>,
 }
 
 impl OwnedProductionLaw<'_> {
+    /// Read and fill `memo`: the law's identity (`law_identity`) chose it.
+    pub(crate) fn attach_predictions(&mut self, memo: std::sync::Arc<PredictionMemo>) {
+        self.level_law_atoms.fetch_max(memo.level_law_atoms.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
+        self.predictions = Some(memo);
+    }
+
     pub(crate) fn as_law(&self) -> ProductionLaw<'_> {
         ProductionLaw {
             condition: &self.chain.1,
@@ -285,6 +366,8 @@ impl OwnedProductionLaw<'_> {
             report: self.report,
             fill_tilt: self.fill_tilt,
             level_law_atoms: Some(&self.level_law_atoms),
+            resolutions: Some(&self.resolutions),
+            predictions: self.predictions.as_deref(),
         }
     }
 }
@@ -362,8 +445,25 @@ impl<'a> ProductionLaw<'a> {
             report: model.execution.report_delay.as_ref(),
             fill_tilt: if model.execution.price_residual.identified { model.execution.price_residual.tilt } else { [0.0; 2] },
             level_law_atoms: std::sync::atomic::AtomicUsize::new(0),
+            resolutions: TradeResolutions::default(),
+            predictions: None,
         })
     }
+}
+
+/// Everything `ProductionLaw::from_model` reads, as one identity: the
+/// model (its SHA-256 covers market, execution and support laws), the
+/// Official Mark evidence's price response and update statistics, the tick
+/// and the condition partition. Equal identities give equal predictions.
+pub(crate) fn law_identity(
+    model: &crate::control::model::Model,
+    mark: &crate::control::mark_risk::OfficialMarkRiskEvidence,
+    tick_atoms: i64,
+    partition: &crate::control::condition::ConditionPartition,
+) -> Result<String> {
+    crate::joint::controller::fingerprint(&(
+        model.sha256()?, &mark.price_response, &mark.price_response_unavailable, &mark.mark_updates, tick_atoms, partition,
+    ))
 }
 
 impl ProductionLaw<'_> {
@@ -667,98 +767,131 @@ fn unknown(reason: &str) -> String {
 }
 
 impl ProductionLaw<'_> {
+    /// The state-independent part of trade transition `index` of leaf
+    /// `leaf` (`ResolvedTransition`), resolved once per law.
+    fn resolve(
+        &self, leaf: usize, index: usize, transition: &crate::control::condition::TradeTransition, work: &mut dyn SolverWork,
+    ) -> Result<std::sync::Arc<ResolvedTransition>> {
+        let Some(resolutions) = self.resolutions else {
+            return self.resolve_transition(transition, work).map(std::sync::Arc::new);
+        };
+        if let Some(found) = resolutions.resolved.lock().map_err(|_| "trade resolutions poisoned")?.get(&(leaf, index)) {
+            return found.clone();
+        }
+        let refused = work.refusals();
+        let resolved = self.resolve_transition(transition, work).map(std::sync::Arc::new);
+        // A refusal for want of solver resources is the pass's, not the
+        // transition's: it is not kept.
+        if resolved.is_ok() || !work.refused_since(refused) {
+            resolutions.resolved.lock().map_err(|_| "trade resolutions poisoned")?
+                .insert((leaf, index), resolved.clone());
+        }
+        resolved
+    }
+
+    fn resolve_transition(
+        &self, transition: &crate::control::condition::TradeTransition, work: &mut dyn SolverWork,
+    ) -> Result<ResolvedTransition> {
+        let (lower, upper) = transition.quantity;
+        let marks_law = &self.market.channels.get(transition.channel).ok_or("unknown trade channel")?.marks;
+        // A quantity without an aligned mark cannot be assigned a joint
+        // successor. The observed support is checked against the entire
+        // transition mass below, including an unbounded geometric tail.
+        let quantities: Vec<i64> = match upper {
+            Some(upper) => {
+                let count = upper.checked_sub(lower).and_then(|width| width.checked_add(1))
+                    .and_then(|count| usize::try_from(count).ok()).ok_or("trade range overflow")?;
+                work.charge(count)?;
+                crate::control::inventory::reserve_solver_items::<i64>(work, count)?;
+                let mut quantities = Vec::new();
+                quantities.try_reserve_exact(count).map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: trade quantities"))?;
+                quantities.extend(lower..=upper);
+                quantities
+            }
+            None => self.response.aligned_totals(transition.channel, lower, work)?,
+        };
+        // Each quantity's same-event marks, and its mass under the
+        // channel's mark law. A print whose millisecond has no
+        // identifiable owner (prints of both aggressors, or one without
+        // its quantities) and a quantity with no aligned print take the
+        // joint mark law of the identified prints of the same channel
+        // and range (declared approximation: identification independent
+        // of the mark); the unidentified share is not a mark.
+        crate::control::inventory::reserve_solver_items::<(i64, crate::joint::response::AlignedTradeShares, f64)>(work, quantities.len())?;
+        let mut resolved = Vec::new();
+        resolved.try_reserve_exact(quantities.len()).map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: resolved trades"))?;
+        let mut resolved_mass = 0.0;
+        for lots in quantities {
+            let shares = self.response.aligned_trade_shares(transition.channel, lots, |_| true, work)?;
+            if shares.marks.is_empty() {
+                continue;
+            }
+            let mass = marks_law.quantity_interval_mass(transition.offset, lots, Some(lots))?;
+            if mass > 0.0 {
+                resolved_mass += mass;
+                resolved.push((lots, shares, mass));
+            }
+        }
+        if resolved.is_empty() || !(resolved_mass > 0.0) {
+            return Err("Unknown: no identified print of this trade range carries a mark".into());
+        }
+        let total_mass = marks_law.quantity_interval_mass(transition.offset, lower, upper)?;
+        // An unbounded range beyond its largest observed print: the
+        // fitted law's own mass of the quantities above it (never the
+        // observed mass renormalized), carried by the FIFO-saturated
+        // successor (`saturated_tail`).
+        let unobserved = match (upper, resolved.last()) {
+            (None, Some(&(largest, _, _))) => {
+                let from = largest.checked_add(1).ok_or("trade range overflow")?;
+                let mass = marks_law.quantity_interval_mass(transition.offset, from, None)?;
+                (mass > 0.0).then_some((from, mass))
+            }
+            _ => None,
+        };
+        let covered = resolved_mass + unobserved.map_or(0.0, |(_, mass)| mass);
+        // Permit only accumulated floating-point rounding, not missing
+        // physical mass: a quantity within the observed range without an
+        // identified print stays uncovered.
+        let rounding = 64.0 * f64::EPSILON * total_mass.max(covered)
+            * (resolved.len() as f64 + 2.0);
+        if !total_mass.is_finite() || total_mass <= 0.0
+            || (total_mass - covered).abs() > rounding
+        {
+            return Err("Unknown: trade quantity range has uncovered joint mark mass".into());
+        }
+        Ok(ResolvedTransition { entries: resolved, unobserved, covered })
+    }
+
     fn trades(&self, state: &ModelState, row: &ConditionRow, out: &mut Vec<PredictedEvent>, work: &mut dyn SolverWork) -> Result<()> {
         let ConditionRow::Built { trades, .. } = row else { unreachable!() };
         let bbo = bbo_ticks(state, self.tick_atoms, "a trade's marks")?;
-        for transition in trades.iter().filter(|transition| transition.rate > 0.0) {
-            let (lower, upper) = transition.quantity;
+        for (index, transition) in trades.iter().enumerate().filter(|(_, transition)| transition.rate > 0.0) {
             let resting = match self.aggressor.get(transition.channel) {
                 Some(1) => 1,
                 Some(-1) => 0,
                 _ => return Err("trade channel has no aggressor side".into()),
             };
             let marks_law = &self.market.channels.get(transition.channel).ok_or("unknown trade channel")?.marks;
-            // A quantity without an aligned mark cannot be assigned a joint
-            // successor. The observed support is checked against the entire
-            // transition mass below, including an unbounded geometric tail.
-            let quantities: Vec<i64> = match upper {
-                Some(upper) => {
-                    let count = upper.checked_sub(lower).and_then(|width| width.checked_add(1))
-                        .and_then(|count| usize::try_from(count).ok()).ok_or("trade range overflow")?;
-                    work.charge(count)?;
-                    crate::control::inventory::reserve_solver_items::<i64>(work, count)?;
-                    let mut quantities = Vec::new();
-                    quantities.try_reserve_exact(count).map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: trade quantities"))?;
-                    quantities.extend(lower..=upper);
-                    quantities
+            let cached = self.resolve(state.core.market, index, transition, work)?;
+            let tail = match cached.unobserved {
+                Some((from, mass)) => {
+                    let tail = saturated_tail(state, resting, &cached.entries)
+                        .ok_or("Unknown: no observed print of this range saturates the FIFO successor to carry its unbounded tail")?;
+                    Some((from, tail, mass))
                 }
-                None => self.response.aligned_totals(transition.channel, lower, work)?,
+                None => None,
             };
-            // Each quantity's same-event marks, and its mass under the
-            // channel's mark law. A print whose millisecond has no
-            // identifiable owner (prints of both aggressors, or one without
-            // its quantities) and a quantity with no aligned print take the
-            // joint mark law of the identified prints of the same channel
-            // and range (declared approximation: identification independent
-            // of the mark); the unidentified share is not a mark.
-            crate::control::inventory::reserve_solver_items::<(i64, crate::joint::response::AlignedTradeShares, f64)>(work, quantities.len())?;
-            let mut resolved = Vec::new();
-            resolved.try_reserve_exact(quantities.len()).map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: resolved trades"))?;
-            let mut resolved_mass = 0.0;
-            for lots in quantities {
-                let shares = self.response.aligned_trade_shares(transition.channel, lots, |_| true, work)?;
-                if shares.marks.is_empty() {
-                    continue;
-                }
-                let mass = marks_law.quantity_interval_mass(transition.offset, lots, Some(lots))?;
-                if mass > 0.0 {
-                    resolved_mass += mass;
-                    resolved.push((lots, shares, mass));
-                }
-            }
-            if resolved.is_empty() || !(resolved_mass > 0.0) {
-                return Err("Unknown: no identified print of this trade range carries a mark".into());
-            }
-            let total_mass = marks_law.quantity_interval_mass(transition.offset, lower, upper)?;
-            // An unbounded range beyond its largest observed print: the
-            // fitted law's own mass of the quantities above it (never the
-            // observed mass renormalized), carried by the FIFO-saturated
-            // successor (`saturated_tail`).
-            let unobserved = match (upper, resolved.last()) {
-                (None, Some(&(largest, _, _))) => {
-                    let from = largest.checked_add(1).ok_or("trade range overflow")?;
-                    let mass = marks_law.quantity_interval_mass(transition.offset, from, None)?;
-                    (mass > 0.0).then_some((from, mass))
-                }
-                _ => None,
-            };
-            let covered = resolved_mass + unobserved.map_or(0.0, |(_, mass)| mass);
-            // Permit only accumulated floating-point rounding, not missing
-            // physical mass: a quantity within the observed range without an
-            // identified print stays uncovered.
-            let rounding = 64.0 * f64::EPSILON * total_mass.max(covered)
-                * (resolved.len() as f64 + 2.0);
-            if !total_mass.is_finite() || total_mass <= 0.0
-                || (total_mass - covered).abs() > rounding
-            {
-                return Err("Unknown: trade quantity range has uncovered joint mark mass".into());
-            }
-            if let Some((from, mass)) = unobserved {
-                let tail = saturated_tail(state, resting, &resolved)
-                    .ok_or("Unknown: no observed print of this range saturates the FIFO successor to carry its unbounded tail")?;
-                crate::control::inventory::reserve_solver_items::<(i64, crate::joint::response::AlignedTradeShares, f64)>(work, resolved.len().saturating_add(1))?;
-                resolved.try_reserve(1).map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: resolved trades"))?;
-                resolved.push((from, tail, mass));
-            }
-            let resolved_mass = covered;
-            let tail_entry = unobserved.map(|(from, mass)| (resolved.len() - 1, from, mass));
+            let resolved_mass = cached.covered;
+            let tail_entry = tail.as_ref().map(|(from, _, mass)| (cached.entries.len(), *from, *mass));
+            let resolved = cached.entries.iter().map(|(lots, shares, mass)| (*lots, shares, *mass))
+                .chain(tail.iter().map(|(from, shares, mass)| (*from, shares, *mass)));
             // One event per transition: the quantities are marks of it,
             // each weighted by its share of the transition's mass, so marks
             // of different quantities with the same physical successor (a
             // print through the whole own order and level, the tail of the
             // range) merge in `predict` instead of being enumerated apart.
             let mut event_marks: Vec<JointMark> = Vec::new();
-            for (entry, (_lots, shares, mass)) in resolved.into_iter().enumerate() {
+            for (entry, (_lots, shares, mass)) in resolved.enumerate() {
                 let share = mass / resolved_mass;
                 let tail = tail_entry.filter(|(index, ..)| *index == entry).map(|(_, from, mass)| (from, mass));
                 let mut marks = Vec::new();
@@ -1787,6 +1920,38 @@ impl EventLaw for ProductionLaw<'_> {
     }
 
     fn predict(&self, state: &ModelState, out: &mut Vec<PredictedEvent>, work: &mut dyn SolverWork) -> Result<()> {
+        let Some(memo) = self.predictions else {
+            return self.predict_state(state, out, work);
+        };
+        let found = memo.states.lock().map_err(|_| "prediction memo poisoned")?.get(state).cloned();
+        if let Some(found) = found {
+            let events = found?;
+            crate::control::inventory::reserve_solver_items::<PredictedEvent>(work, events.len())?;
+            out.extend(events.iter().cloned());
+            return Ok(());
+        }
+        let first = out.len();
+        let refused = work.refusals();
+        let predicted = self.predict_state(state, out, work);
+        let kept = match &predicted {
+            Ok(()) => Some(Ok(std::sync::Arc::new(out[first..].to_vec()))),
+            // A state's own Unknown is the law's answer; a stop for want of
+            // solver resources is the pass's and is not kept.
+            Err(reason) if reason.starts_with("Unknown") && !work.refused_since(refused) => Some(Err(reason.clone())),
+            Err(_) => None,
+        };
+        if let Some(kept) = kept {
+            memo.states.lock().map_err(|_| "prediction memo poisoned")?.insert(*state, kept);
+            if let Some(atoms) = self.level_law_atoms {
+                memo.level_law_atoms.fetch_max(atoms.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        predicted
+    }
+}
+
+impl ProductionLaw<'_> {
+    fn predict_state(&self, state: &ModelState, out: &mut Vec<PredictedEvent>, work: &mut dyn SolverWork) -> Result<()> {
         let row = self.condition.get(state.core.market).ok_or("unknown public condition leaf")?;
         let ConditionRow::Built { decay, .. } = row else {
             return Err("Unknown: no observed exposure in this public condition".into());

@@ -476,9 +476,20 @@ pub const PUBLIC_OVERLOAD_HALT: &str = "public_ingress_overload";
 /// Book invalidation (and evidence fault) once the core WAL can no longer
 /// record public observations: public observation stops for this run.
 pub const PUBLIC_WAL_RESERVE: &str = "core_wal_reserve_reached";
-/// Public and private queues each have half of one measured budget.
-/// Freeze the budget once per observation. Adding the current backlog
-/// back at every admission would repeatedly grant the same free bytes.
+/// The two stream queues' bytes against one measured budget, frozen once
+/// per observation (adding the current backlog back at every admission
+/// would grant the same free bytes again).
+///
+/// Private evidence cannot be shed (its overload stops the service);
+/// public evidence can (its overload declares a gap). So the private queue
+/// may take all of the budget the queues do not hold, and the public queue
+/// only what is left after keeping the private queue's measured peak
+/// backlog free for it. No fixed split: the reserve is the private
+/// stream's own observed demand in this process. Under a measured memory
+/// shortage the queues are granted nothing new, except that the private
+/// queue keeps its own measured peak: memory it has already held without
+/// harm, whose refusal would stop the service (Tokyo 12-13 05:37, a
+/// pressure reading zeroed the budget and refused a private record).
 pub struct IngressBytes {
     budget: std::sync::Mutex<IngressBudget>,
 }
@@ -488,7 +499,11 @@ struct IngressBudget {
     used: [u64; 2],
     generation: u64,
     total: u64,
+    /// The most bytes the private queue has held at once.
+    private_peak: u64,
 }
+
+const PRIVATE: usize = 1;
 
 impl IngressBytes {
     pub fn new() -> Result<Self> {
@@ -497,8 +512,7 @@ impl IngressBytes {
     }
 
     /// A stale reading leaves the last entitlement unchanged. A measured
-    /// shortage grants no bytes. Also enforce the combined cap when a
-    /// queue still holds more than its newly reduced share.
+    /// shortage grants no bytes.
     pub fn admit(&self, side: usize, bytes: u64) -> bool {
         let mut budget = self.budget.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let held = budget.used[0].saturating_add(budget.used[1]);
@@ -508,13 +522,29 @@ impl IngressBytes {
             budget.generation = generation;
             budget.total = if room == 0 { 0 } else { held.saturating_add(room) };
         }
-        if bytes > budget.total.saturating_sub(held)
-            || bytes > (budget.total / 2).saturating_sub(budget.used[side])
-        {
+        let free = budget.total.saturating_sub(held);
+        let room = if side == PRIVATE {
+            free.max(budget.private_peak.saturating_sub(budget.used[PRIVATE]))
+        } else {
+            free.saturating_sub(budget.private_peak.saturating_sub(budget.used[PRIVATE]))
+        };
+        if bytes > room {
             return false;
         }
         budget.used[side] += bytes;
+        if side == PRIVATE {
+            budget.private_peak = budget.private_peak.max(budget.used[PRIVATE]);
+        }
         true
+    }
+
+    /// The budget as the last refusal saw it, for the overload fault.
+    pub fn describe(&self) -> String {
+        let budget = self.budget.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        format!(
+            "ingress budget {} bytes at observation {}, public queue {} bytes, private queue {} bytes, private peak {} bytes",
+            budget.total, budget.generation, budget.used[0], budget.used[PRIVATE], budget.private_peak,
+        )
     }
 
     pub fn release(&self, side: usize, bytes: u64) {
@@ -1785,7 +1815,8 @@ pub(crate) fn run_stoppable(
                     driver.reset_recovery(&mut engine)?;
                 }
                 report_input_fault(&runlog, engine.state(), false, format!(
-                    "public ingress overload: connection {connection} not observed after its last queued record"
+                    "public ingress overload: connection {connection} not observed after its last queued record ({})",
+                    ingress_bytes.describe(),
                 ));
                 runlog.emit(
                     Log::new(Category::Connection, Reason::ReconnectIngressOverload)
@@ -2140,7 +2171,8 @@ pub(crate) fn run_stoppable(
                         Log::new(Category::Connection, Reason::PrivateIngressOverload).stream(true),
                     );
                     session.disconnect(&mut engine, true)?;
-                    report_input_fault(&runlog, engine.state(), true, "private ingress overload: evidence lost".into());
+                    report_input_fault(&runlog, engine.state(), true,
+                        format!("private ingress overload: evidence lost ({})", ingress_bytes.describe()));
                     failures += 1;
                     engine.commit_pending()?;
                     stop_exit(&mut engine, &mut session, &mut driver, &mut injected_exit);

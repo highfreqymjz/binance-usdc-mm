@@ -389,63 +389,77 @@ fn decayed(law: &Parameters, memory: &[Vec<f64>], seconds: f64) -> Vec<Vec<f64>>
     memory.iter().map(|row| row.iter().zip(&law.beta).map(|(h, beta)| h * (-beta * seconds).exp()).collect()).collect()
 }
 
-/// The quantity intervals of a channel's mark law at one point, each with
-/// one successor leaf: (offset, lower, upper, successor).
-fn trade_pieces(
+/// The maximal quantity runs of one successor leaf in [lower, upper]
+/// (upper None: unbounded) after a trade on `channel` at one point, as
+/// (start, leaf): each run ends where the next starts, the last at `upper`
+/// (or never).
+///
+/// Exact, not a sampling: the excited memory is h + β g(q) along one
+/// direction, the intensities are affine in the memory, so the intensity
+/// vector is affine in g; g(q) = q/(q + scale) is strictly increasing in q;
+/// the leaves are disjoint convex boxes. Each leaf's preimage on the
+/// quantity axis is therefore one interval, found by doubling then
+/// bisection, and the leaf holding the g → 1 limit holds every larger q.
+fn successor_runs(
     leaves: &ConditionLeaves,
     law: &Parameters,
     point: &ConditionPoint,
     channel: usize,
+    lower: i64,
+    upper: Option<i64>,
     work: &mut dyn SolverWork,
-) -> Result<Vec<(i64, i64, Option<i64>, usize)>> {
+) -> Result<Vec<(i64, usize)>> {
     let channel_law = &law.channels[channel];
-    let marks = &channel_law.marks;
     let successor = |lots: i64| -> Result<usize> {
         let gain = channel_law.excitation_strength(lots)?;
         leaves.project(&intensities(law, &excited(law, &point.memory, channel, gain), &point.features)?)
     };
-    let mut pieces = Vec::new();
-    for bin in marks.bins.iter().filter(|bin| bin.probability > 0.0) {
-        work.charge(usize::try_from(bin.upper - bin.lower + 1).map_err(|_| "mark bin width overflow")?)?;
-        for lots in bin.lower..=bin.upper {
-            pieces.push((bin.offset, lots, Some(lots), successor(lots)?));
-        }
-    }
-    if marks.tail_probability > 0.0 {
-        // Successive maximal intervals of q with one successor leaf.
-        let limit = leaves.project(&intensities(law, &excited(law, &point.memory, channel, 1.0), &point.features)?)?;
-        let mut start = marks.tail_start;
-        loop {
-            work.charge(1)?;
-            let leaf = successor(start)?;
-            if leaf == limit {
-                // A convex box holding the limit holds every larger q.
-                pieces.push((marks.tail_offset, start, None, leaf));
-                break;
-            }
-            // Find the last q in this leaf: double then bisect.
-            let mut low = start;
-            let mut step: i64 = 1;
-            let high = loop {
+    let limit = match upper {
+        Some(_) => None,
+        None => Some(leaves.project(&intensities(law, &excited(law, &point.memory, channel, 1.0), &point.features)?)?),
+    };
+    let mut runs = Vec::new();
+    let mut start = lower;
+    loop {
+        work.charge(1)?;
+        crate::control::inventory::reserve_solver_items::<(i64, usize)>(work, runs.len().saturating_add(1))?;
+        let leaf = successor(start)?;
+        runs.push((start, leaf));
+        match upper {
+            None if Some(leaf) == limit => break,
+            Some(last) => {
                 work.charge(1)?;
-                let probe = low.checked_add(step).ok_or("tail quantity search overflow")?;
-                if successor(probe)? != leaf {
-                    break probe;
+                if last == start || successor(last)? == leaf {
+                    break;
                 }
-                low = probe;
-                step = step.checked_mul(2).ok_or("tail quantity search overflow")?;
-            };
-            let (mut inside, mut outside) = (low, high);
-            while outside - inside > 1 {
-                work.charge(1)?;
-                let middle = inside + (outside - inside) / 2;
-                if successor(middle)? == leaf { inside = middle } else { outside = middle }
             }
-            pieces.push((marks.tail_offset, start, Some(inside), leaf));
-            start = outside;
+            None => {}
         }
+        // The first quantity past this run: double (capped at a bounded
+        // range's end, which lies outside the run), then bisect.
+        let mut low = start;
+        let mut step: i64 = 1;
+        let high = loop {
+            work.charge(1)?;
+            let mut probe = low.checked_add(step).ok_or("trade quantity search overflow")?;
+            if let Some(last) = upper {
+                probe = probe.min(last);
+            }
+            if successor(probe)? != leaf {
+                break probe;
+            }
+            low = probe;
+            step = step.checked_mul(2).ok_or("trade quantity search overflow")?;
+        };
+        let (mut inside, mut outside) = (low, high);
+        while outside - inside > 1 {
+            work.charge(1)?;
+            let middle = inside + (outside - inside) / 2;
+            if successor(middle)? == leaf { inside = middle } else { outside = middle }
+        }
+        start = outside;
     }
-    Ok(pieces)
+    Ok(runs)
 }
 
 /// The decay exit of one point from its leaf: (exit time, successor).
@@ -545,13 +559,11 @@ pub(crate) fn condition_rows(leaves: &ConditionLeaves, law: &Parameters, work: &
             continue;
         }
         let mut channel_rates = vec![0.0; channels];
-        let mut trades: Vec<TradeTransition> = Vec::new();
-        // Exact keyed aggregation: each key's flux is summed in the same
-        // point order as a linear scan would, and the vector keeps first
-        // insertion order, so the rows (after the same stable sort) are
-        // bitwise those of the scan without its O(M^2) search.
-        let mut slot = std::collections::HashMap::<(usize, i64, i64, Option<i64>, usize), usize>::new();
         let mut decay = std::collections::BTreeMap::<usize, f64>::new();
+        // Per channel, the points' trade weights share·c B(z)/ω_z (zero
+        // rates carry no trade).
+        crate::control::inventory::reserve_solver_items::<f64>(work, leaf.points.len().saturating_mul(channels))?;
+        let mut weights = vec![Vec::with_capacity(leaf.points.len()); channels];
         for point in &leaf.points {
             let share = point.weight / total;
             let rates = intensities(law, &point.memory, &point.features)?;
@@ -562,29 +574,104 @@ pub(crate) fn condition_rows(leaves: &ConditionLeaves, law: &Parameters, work: &
                 // The segment's mean calibrated intensity c B(z)/ω_z.
                 let rate = multipliers[index][channel] * point.exposure[channel] / point.weight;
                 channel_rates[channel] += share * rate;
-                if rate == 0.0 {
-                    continue;
-                }
-                for (offset, lower, upper, successor) in trade_pieces(leaves, law, point, channel, work)? {
-                    let mass = law.channels[channel].marks.quantity_interval_mass(offset, lower, upper)?;
-                    let flux = share * rate * mass;
-                    match slot.entry((channel, offset, lower, upper, successor)) {
-                        std::collections::hash_map::Entry::Occupied(at) => trades[*at.get()].rate += flux,
-                        std::collections::hash_map::Entry::Vacant(at) => {
-                            at.insert(trades.len());
-                            trades.push(TradeTransition { channel, offset, quantity: (lower, upper), rate: flux, successor });
-                        }
-                    }
-                }
+                weights[channel].push(share * rate);
             }
             if let Some((seconds, successor)) = decay_exit(leaves, law, index, &point.memory, &point.features)? {
                 *decay.entry(successor).or_insert(0.0) += share / seconds;
             }
         }
+        let mut trades: Vec<TradeTransition> = Vec::new();
+        for (channel, weights) in weights.iter().enumerate() {
+            trade_transitions(leaves, law, &leaf.points, weights, channel, &mut trades, work)?;
+        }
         trades.sort_by(|a, b| (a.channel, a.offset, a.quantity.0, a.successor).cmp(&(b.channel, b.offset, b.quantity.0, b.successor)));
         rows.push(ConditionRow::Built { channel_rates, trades, decay: decay.into_iter().collect() });
     }
     Ok(rows)
+}
+
+/// The trade transitions of one leaf on one channel: the flux into each
+/// successor of each quantity interval of the mark law's support (its
+/// positive-probability bins and tail), Σ_z w_z · P(q ∈ interval) over the
+/// points whose trade on that interval lands in the successor.
+///
+/// Every point's successor runs (`successor_runs`) cut the support; the
+/// common refinement of all cuts and the bin boundaries gives elementary
+/// intervals on each of which every point has one successor. The flux of
+/// (interval, successor) is the mark mass of the interval times the
+/// summed weights of those points, in point order: per quantity, the same
+/// law as one transition per lot, with each interval charged once instead
+/// of once per lot.
+fn trade_transitions(
+    leaves: &ConditionLeaves,
+    law: &Parameters,
+    points: &[ConditionPoint],
+    weights: &[f64],
+    channel: usize,
+    trades: &mut Vec<TradeTransition>,
+    work: &mut dyn SolverWork,
+) -> Result<()> {
+    let marks = &law.channels[channel].marks;
+    let mut segments: Vec<(i64, i64, Option<i64>)> = marks.bins.iter()
+        .filter(|bin| bin.probability > 0.0)
+        .map(|bin| (bin.offset, bin.lower, Some(bin.upper)))
+        .collect();
+    if marks.tail_probability > 0.0 {
+        segments.push((marks.tail_offset, marks.tail_start, None));
+    }
+    let active: Vec<usize> = (0..points.len()).filter(|&z| weights[z] != 0.0).collect();
+    if active.is_empty() {
+        return Ok(());
+    }
+    for (offset, lower, upper) in segments {
+        // Each active point's runs on this segment.
+        let mut runs = Vec::new();
+        crate::control::inventory::reserve_solver_items::<Vec<(i64, usize)>>(work, active.len())?;
+        for &z in &active {
+            runs.push(successor_runs(leaves, law, &points[z], channel, lower, upper, work)?);
+        }
+        let mut starts: Vec<i64> = runs.iter().flatten().map(|&(start, _)| start).collect();
+        starts.sort_unstable();
+        starts.dedup();
+        // Elementary interval e is [starts[e], starts[e + 1] − 1], the last
+        // one ending at `upper`.
+        let elementary = starts.len();
+        crate::control::inventory::reserve_solver_items::<Vec<(usize, f64)>>(work, elementary)?;
+        let mut flux: Vec<Vec<(usize, f64)>> = vec![Vec::new(); elementary];
+        for (point_runs, &z) in runs.iter().zip(&active) {
+            let weight = weights[z];
+            for (r, &(start, leaf)) in point_runs.iter().enumerate() {
+                let first = starts.binary_search(&start).map_err(|_| "trade run start outside the refinement")?;
+                let end = match point_runs.get(r + 1) {
+                    Some(&(next, _)) => starts.binary_search(&next).map_err(|_| "trade run start outside the refinement")?,
+                    None => elementary,
+                };
+                work.charge(end - first)?;
+                for entry in &mut flux[first..end] {
+                    match entry.iter_mut().find(|(successor, _)| *successor == leaf) {
+                        Some((_, sum)) => *sum += weight,
+                        None => {
+                            crate::control::inventory::reserve_solver_items::<(usize, f64)>(work, entry.len().saturating_add(1))?;
+                            entry.push((leaf, weight));
+                        }
+                    }
+                }
+            }
+        }
+        for (e, successors) in flux.into_iter().enumerate() {
+            let from = starts[e];
+            let to = match starts.get(e + 1) {
+                Some(next) => Some(next - 1),
+                None => upper,
+            };
+            let mass = marks.quantity_interval_mass(offset, from, to)?;
+            crate::control::inventory::reserve_solver_items::<TradeTransition>(work, trades.len().saturating_add(successors.len()))?;
+            for (successor, sum) in successors {
+                trades.push(TradeTransition { channel, offset, quantity: (from, to), rate: sum * mass, successor });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Build the learner→the generator condition inputs from the model's parameter-bound
@@ -681,10 +768,11 @@ pub(crate) mod tests {
         assert!((total - mean).abs() < 1e-12, "{total}");
         // From h = 0.6, gain g(q) = q/(q+4), Δλ = 0.5·2·g = g: λ' = 0.8 + g.
         for t in trades {
-            let lots = t.quantity.0;
-            let g = lots as f64 / (lots as f64 + 4.0);
-            let expected = leaves.project(&[0.8 + g]).unwrap();
-            assert_eq!(t.successor, expected, "{t:?}");
+            for lots in [Some(t.quantity.0), t.quantity.1].into_iter().flatten() {
+                let g = lots as f64 / (lots as f64 + 4.0);
+                let expected = leaves.project(&[0.8 + g]).unwrap();
+                assert_eq!(t.successor, expected, "{t:?}");
+            }
         }
         // λ' = 0.8 + g crosses 1 at g = 0.2 (q > 1) and never reaches 2:
         // q = 1 stays in leaf 0, every q ≥ 2 goes to leaf 1, the tail in one piece.
@@ -694,6 +782,50 @@ pub(crate) mod tests {
         assert_eq!(tail[0].successor, leaves.project(&[1.5]).unwrap());
     }
 
+
+    /// Wide bins: the interval transitions carry, for every quantity, the
+    /// same flux into the same successor as one transition per lot.
+    #[test]
+    fn interval_transitions_equal_the_per_lot_law() {
+        let mut law = law(0.5);
+        law.channels[0].mark_scale = 400.0;
+        law.channels[0].marks.bins = vec![
+            MarkBin { lower: 1, upper: 300, offset: 0, probability: 0.3 },
+            MarkBin { lower: 301, upper: 2000, offset: 0, probability: 0.5 },
+        ];
+        law.channels[0].marks.tail_start = 2001;
+        law.channels[0].marks.tail_probability = 0.2;
+        // Several points in the lowest leaf (λ < 1), each crossing λ = 1
+        // and λ = 2 at its own quantity.
+        let stays = [0.2, 0.5, 0.9, 1.0, 0.7].iter().map(|&h| point(h, 1e-3)).collect();
+        let leaves = leaves(&law, stays);
+        let rows = condition_rows(&leaves, &law, &mut usize::MAX.clone()).unwrap();
+        let ConditionRow::Built { trades, .. } = &rows[0] else { panic!() };
+        let leaf = &leaves.leaves[0];
+        let total: f64 = leaf.points.iter().map(|point| point.weight).sum();
+        let marks = &law.channels[0].marks;
+        for lots in 1..=2600 {
+            let mut expected = std::collections::BTreeMap::<usize, f64>::new();
+            for point in &leaf.points {
+                let rate = point.exposure[0] / point.weight;
+                let gain = law.channels[0].excitation_strength(lots).unwrap();
+                let successor = leaves.project(&intensities(&law, &excited(&law, &point.memory, 0, gain), &point.features).unwrap()).unwrap();
+                *expected.entry(successor).or_default() += point.weight / total * rate * marks.quantity_interval_mass(0, lots, Some(lots)).unwrap();
+            }
+            let mut got = std::collections::BTreeMap::<usize, f64>::new();
+            for t in trades.iter().filter(|t| t.quantity.0 <= lots && t.quantity.1.is_none_or(|hi| lots <= hi)) {
+                let share = marks.quantity_interval_mass(t.offset, lots, Some(lots)).unwrap()
+                    / marks.quantity_interval_mass(t.offset, t.quantity.0, t.quantity.1).unwrap();
+                *got.entry(t.successor).or_default() += t.rate * share;
+            }
+            assert_eq!(expected.keys().collect::<Vec<_>>(), got.keys().collect::<Vec<_>>(), "lots {lots}");
+            for (successor, flux) in &expected {
+                assert!((flux - got[successor]).abs() <= 1e-12 * flux.abs().max(1e-300), "lots {lots}: {flux} {}", got[successor]);
+            }
+        }
+        // Bounded intervals never straddle a bin boundary.
+        assert!(trades.iter().all(|t| t.quantity.1.is_none_or(|hi| (t.quantity.0 <= 300) == (hi <= 300) && (t.quantity.0 <= 2000) == (hi <= 2000))));
+    }
 
     /// Decay exit time against λ(t) = μ + a h e^{−βt}: τ = ln(a h/(lower − μ))/β.
     #[test]

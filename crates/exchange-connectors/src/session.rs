@@ -208,7 +208,7 @@ impl<'a> LearningReceipt<'a> {
     /// keep their own gap identities (`PublicCursor`); read as a
     /// "metadata" exclusion, each ended the public conditioning run and
     /// discarded the open trade nodes (Tokyo 12-13: Official-Mark
-    /// `uncovered_updates` 252 of 562 at 1 s marks).
+    /// uncovered Mark updates 252 of 562 at 1 s marks).
     pub(crate) fn observes_history_frame(frame: &Frame) -> bool {
         use mm_core::input::Fact;
         if frame.source.starts_with("private/")
