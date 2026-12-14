@@ -732,10 +732,6 @@ pub enum EconomicQualification {
     /// side is valued again from an identifiable entry afterwards (final
     /// design §7: model missing is not no advantage). Risk-reducing only.
     QueueLawMissing,
-    /// Keep reaches certified ruin (value −∞, `economic_value::RUIN`): the
-    /// chosen plan is the certified finite one of the largest lower bound;
-    /// its advantage over −∞ is +∞, so no finite advantage bound is stated.
-    BaselineCertifiedRuin,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -881,10 +877,6 @@ impl Decision {
 
     pub(crate) fn economic_admission_matches(&self, chosen: &Evaluated) -> bool {
         let score = chosen.score;
-        if self.economic_qualification == EconomicQualification::BaselineCertifiedRuin {
-            return score.validate().is_ok() && score.lower.is_finite() && self.advantage.is_none()
-                && self.live_status.is_some_and(|status| status.positive_economic_advantage);
-        }
         // The signed lower endpoint of the full action-difference interval.
         score.validate().is_ok()
             && self.advantage.is_some_and(|bound| {
@@ -1243,9 +1235,6 @@ pub(crate) fn optimize_live_quotes(
         }
         let numerical_unresolved = selection.numerical_unresolved;
         let numerical_unresolved_posts = selection.numerical_unresolved_posts;
-        if selection.baseline_ruin && selection.choice.is_none() {
-            return Err("Unknown: Keep reaches certified ruin and no plan has a certified finite value".into());
-        }
         let positive = selection.choice.is_some();
         // Plans the quote gate, quota or reachable lattice refuse are
         // outside the legal domain: not a gap of the search.
@@ -1265,16 +1254,11 @@ pub(crate) fn optimize_live_quotes(
             let valued = &selection.valued[position];
             decision.choice = Choice::Candidate(position);
             decision.desired_state = Some(working.propose(inputs, &valued.candidate)?);
-            if selection.baseline_ruin {
-                decision.economic_qualification = EconomicQualification::BaselineCertifiedRuin;
-                decision.advantage = None;
-            } else {
-                decision.economic_qualification = EconomicQualification::PositiveEstimatedAdvantage;
-                decision.advantage = Some(AdvantageBound {
-                    lower_bound: valued.advantage - valued.error,
-                    upper_bound: valued.advantage + valued.error,
-                });
-            }
+            decision.economic_qualification = EconomicQualification::PositiveEstimatedAdvantage;
+            decision.advantage = Some(AdvantageBound {
+                lower_bound: valued.advantage - valued.error,
+                upper_bound: valued.advantage + valued.error,
+            });
         }
         decision.evaluated.clear();
         for valued in selection.valued {
@@ -1647,21 +1631,20 @@ mod tests {
         let values: Vec<f64> = rows.iter().map(value).collect();
         let n = rows.len();
         use crate::control::interval::Interval;
-        use crate::control::value::reward_moments::{RewardMoments, CashSupport};
-        let cash: Vec<_> = values.into_iter().map(|v| Interval::point(TEST_WEALTH * v.exp_m1())).collect();
-        let support: Vec<_> = cash.iter().map(|&c| Some(CashSupport::two_sided(c).unwrap())).collect();
+        use crate::control::value::reward_moments::RewardMoments;
+        // The cash whose utility u(C/W) is the value: u⁻¹(v) = eᵛ − 1 for
+        // v ≥ 0 and 1 − √(1 − 2v) for v < 0.
+        let inverse = |v: f64| if v >= 0.0 { v.exp_m1() } else { 1.0 - (1.0 - 2.0 * v).sqrt() };
+        let cash: Vec<_> = values.into_iter().map(|v| Interval::point(TEST_WEALTH * inverse(v))).collect();
         let zero = Interval::point(0.0);
         let node = |seconds: f64| MomentNode {
             seconds, at: Interval::point(seconds), poisson: Default::default(),
             moments: cash.iter().map(|&c| Some(RewardMoments::deterministic(c).unwrap())).collect(),
         };
-        let moments = ReleasedMoments {
-            rows: (0..n).map(Some).collect(),
-            support_hull: support.iter().flatten().copied().reduce(CashSupport::hull).unwrap(),
-            support, required_wealth: vec![Some(0.0); n],
-            timing_path_cash: zero, timing_mean_cash: zero, moment_slopes: [0.0; 2],
-            nodes: vec![node(0.0), node(END_NS as f64 / 1e9)], unresolved: vec![Some(zero); n],
-        };
+        let moments = ReleasedMoments::new(
+            (0..n).map(Some).collect(), zero, zero, [0.0; 2],
+            vec![node(0.0), node(END_NS as f64 / 1e9)], vec![Some(zero); n],
+        ).unwrap();
         let pending_upper = moments.pending_bounds(&rows);
         let table = ReleasedTable {
             tick_atoms: 1,
@@ -1795,7 +1778,7 @@ mod tests {
     }
 
     /// §8 positive opportunity, flat with no order: the continuation of a
-    /// bid alone .0019, an ask alone .00105, both .00395 in E[log W] units
+    /// bid alone .0019, an ask alone .00105, both .00395 in E u(C/W) units
     /// (a request has no monetary cost: Q − Q(Wait) is the continuation
     /// itself). Production chooses both sides; ties among equal-valued
     /// prices go to the first legal one.
@@ -2015,7 +1998,7 @@ mod tests {
     }
 
     /// A negative opportunity waits: every quote's continuation is below
-    /// Wait's in E[log W] (the quotes' expected log growth is negative).
+    /// Wait's in E u(C/W) (the quotes' expected utility is negative).
     #[test]
     fn negative_opportunity_waits() {
         let venue = venue(100, 103, &[(100, 4), (103, 4)]);

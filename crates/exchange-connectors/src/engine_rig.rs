@@ -643,8 +643,8 @@ mod tests {
 
     /// The flat account holding `deposit` USDC of reconciled wealth. A
     /// cashless account (`flat_release_rig`) has no funded inventory beyond
-    /// 0 (the exact settled flat policy) and log wealth −∞: its decisions
-    /// are certified ruin. A decision read past that classification needs
+    /// 0 (the exact settled flat policy) and no positive wealth to scale
+    /// the utility u(C/W): its decisions are Unknown. A decision read needs
     /// positive wealth, and then a funded lattice whose release needs the
     /// Official Mark and Funding evidence (`quoting_rig`).
     fn account_rig_with(name: &str, deposit: i128, adjust: impl FnOnce(&mut Config)) -> RigResult<(Rig, u64)> {
@@ -794,7 +794,7 @@ mod tests {
     /// never a decision that ignores them.
     #[test]
     fn unreadable_request_windows_make_the_decision_unknown() -> RigResult {
-        // A funded account (a cashless one is certified ruin before any
+        // A funded account (a cashless one has no wealth to scale the utility before any
         // window is read) with the quoting chain's release installed.
         let (rig, _, _) = quoting_rig_configured("windows", |_| {}, |config| {
             config.requests.command_costs.insert("place".into(), [("requests".to_string(), 1u64)].into());

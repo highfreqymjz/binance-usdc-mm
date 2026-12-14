@@ -15,18 +15,19 @@
 //! |---|---|---|
 //! | `CoreCut → (MarketCondition, QueueBelief, Obligations, LegalDomain)` | `select::ControlInputs` (the committed cut) → `pipeline::StageCut` (`obligations`: `kernel::joint_fill::State` from `pipeline::core_cut_state`, whose `market` is the condition leaf of `condition::ConditionLeaves` via `pipeline::cut_condition`; `belief`: the weighted joint support, over `Order::ahead` and `ModelState::phase`, of the Core's FIFO `execution::QueueBelief` of each working order and the answer-phase posterior of each command in flight given no answer by its age (`kernel::phases::PhaseLaw::unanswered_posterior`), shared by every plan) and `reference::Domain` (legal domain: quote sides, gross inventory, covered depth) | the integration / the learner / the select |
 //! | `predict(condition, event) → rate + joint_mark_law + successor_rule` | `kernel::generator::EventLaw::predict` → `PredictedEvent { rate, marks }`; production law `kernel::market_events::ProductionLaw::from_model` | the generator (primitives) |
-//! | `stage(cut, legal_plan) → (post_decision_belief, immediate_model_reward)` | `pipeline::StageCut::stage` → `pipeline::Staged { states, immediate, error }` | the integration |
+//! | `stage(cut, legal_plan) → post_decision_belief_with_cash` | `pipeline::StageCut::stage` → `pipeline::Staged { states, error }` | the integration |
 //! | `project(post_decision_belief, release) → sparse weights + applicability` | `kernel::generator::Representatives::project` → `Projection`; read by `publication::ReleasedReader::read` | the generator / the publication |
 //! | `build_rows(exposure_weighted_leaves, policy, model) → sparse L, reward b` | `kernel::generator::build_rows` → `JointRows` (CSR) | the generator |
-//! | `evaluate(L, rewards, calendar, terminal) → cumulative cash moments + log read + time-strip` | `value::reward_moments::uniformize_grid` (coupled first/second cash moments, Fox–Glynn uniformization) → `publication::ReleasedMoments`, read at each decision's wealth by `RewardMoments::log_growth`; calendar `RewardMoments::shifted`; publication `publication::build` → `ReleasedTable` | the publication / the reward/terminal |
+//! | `evaluate(L, rewards, calendar, terminal) → cumulative cash moments + utility read + time-strip` | `value::reward_moments::uniformize_grid` (coupled first/second cash moments, Fox–Glynn uniformization) → `publication::ReleasedMoments`, read at each decision's wealth by `RewardMoments::utility`; calendar `RewardMoments::shifted`; publication `publication::build` → `ReleasedTable` | the publication / the reward/terminal |
 //! | `enumerate(legal_domain, coverage) → joint plans` | `reference::for_each_candidate`; every legal lots valued (canonical rows: no leaf-box quantity proof) | the select |
-//! | `score(plan, cut, release) → advantage + numerical error + coverage` | `decide::decide` → `Selection` of `Valued { advantage, error }` (B = A − ε_num); funded rewards evaluated in log wealth units | the select / the reward/terminal |
+//! | `score(plan, cut, release) → advantage + numerical error + coverage` | `decide::decide` → `Selection` of `Valued { advantage, error }` (B = A − ε_num); values in units of the finite utility u(C/W) | the select / the reward/terminal |
 //! | `freeze_prediction(exposure, release) → labels; mature(real_facts) → update` | `forecast::step_forecast` (through `engine::State::decision_fill_forecasts`); labels opened and matured by the Learner's `DecisionLabels::decision` (`exchange-connectors` `model_lifecycle/learner/private_calibration.rs`, fed each committed `DecisionRecord` with its decision cut) | the learner |
 //!
 //! # Units
 //!
 //! - Money: USDC in model cash changes and integer atoms in the ledger.
-//!   Funded rewards and value differences use dimensionless log wealth.
+//!   Values and value differences use the dimensionless finite utility
+//!   u(C/W) (log(1+x) for x ≥ 0, x − x²/2 below; FINAL_SYSTEM_DESIGN §2).
 //!   Inventory-risk and resource counts remain diagnostics.
 //! - Quantity: signed lots (`u` base asset per lot, `Contract::units`).
 //! - Price: order prices in ticks; BBO and Official Mark in native price
@@ -60,7 +61,6 @@
 //! Model+Value release (`engine::State::compatible_release`) of one
 //! immutable state, once.
 pub mod condition;
-pub mod economic_value;
 pub(crate) mod decide;
 pub(crate) mod forecast;
 pub mod execution;

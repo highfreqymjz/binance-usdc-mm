@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 224;
+pub const STATE_VERSION: u32 = 225;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -3235,8 +3235,8 @@ impl State {
         let cut = self.control_inputs_for_model(model, market, now_ns, &account)?;
         let wealth = cut.economic_wealth
             .ok_or("Unknown: the release requires reconciled operating wealth")?;
-        let resolution = Interval::point(cut.money_per_lot_tick)
-            .div_positive(wealth)?.ln_1p()?.lower;
+        let resolution = crate::control::value::reward_moments::finite_utility(
+            Interval::point(cut.money_per_lot_tick).div_positive(wealth)?)?.lower;
         if !(resolution.is_finite() && resolution > 0.0) {
             return Err("Unknown: the wealth valuation resolution is not positive".into());
         }

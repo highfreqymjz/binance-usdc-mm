@@ -327,6 +327,125 @@ pub(crate) fn lot_removal_split(ahead: u64, behind: u64, odds: f64) -> Result<(f
     Ok((from_ahead, 1.0 - from_ahead))
 }
 
+/// A whole-tick translation of every absolute price coordinate (A1.1: the
+/// relative price structure and its absolute anchor). `ticks` moves order
+/// prices; BBO atoms move by ticks·tick_atoms and the Official Mark by the
+/// same price in its native exact atoms. Every other coordinate (queues,
+/// lots, phases, times, inventory, cash basis) is not a price and is kept.
+/// A protective reduction's price 0 is the market sweep, not a price, and
+/// is kept.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PriceShift {
+    pub ticks: i64,
+    pub tick_atoms: i64,
+}
+
+impl PriceShift {
+    fn price(self, ticks: i64) -> Result<i64> {
+        ticks.checked_add(self.ticks).ok_or_else(|| "price translation overflow".into())
+    }
+
+    fn atoms(self, atoms: i64) -> Result<i64> {
+        self.ticks.checked_mul(self.tick_atoms).and_then(|shift| atoms.checked_add(shift))
+            .ok_or_else(|| "price translation overflow".into())
+    }
+
+    fn mark(self, exact: i128) -> Result<i128> {
+        let scale = 10_i128.pow(u32::from(crate::facts::MARK_EXACT_SCALE));
+        i128::from(self.ticks).checked_mul(i128::from(self.tick_atoms)).and_then(|shift| shift.checked_mul(scale))
+            .and_then(|shift| exact.checked_add(shift)).ok_or_else(|| "Mark translation overflow".into())
+    }
+
+    fn order(self, order: Order) -> Result<Order> {
+        Ok(Order { price_ticks: self.price(order.price_ticks)?, ..order })
+    }
+
+    fn command(self, command: PendingCommand) -> Result<PendingCommand> {
+        let replacement = match command.replacement {
+            Some(order) if command.kind == CommandKind::Reduce && order.price_ticks == 0 => Some(order),
+            Some(order) => Some(RequestedOrder { price_ticks: self.price(order.price_ticks)?, ..order }),
+            None => None,
+        };
+        Ok(PendingCommand { replacement, ..command })
+    }
+
+    fn level(self, level: OwnLevel) -> Result<OwnLevel> {
+        Ok(OwnLevel { price_ticks: self.price(level.price_ticks)?, ..level })
+    }
+
+    /// The state with every price translated. Every field is named, so a
+    /// new coordinate must state whether it is a price.
+    pub(crate) fn state(self, core: State) -> Result<State> {
+        let State {
+            market, economic_bbo_atoms, touch_lots, own_level, official_mark_exact_atoms, rounded_mark,
+            isolated_basis, time, orders, pending, deferred, awaiting_receipt, sent_ns, unreported,
+            ahead_bound, seen_remaining, reduce, fills, inventory,
+        } = core;
+        let both = |pair: [Option<Order>; 2]| -> Result<[Option<Order>; 2]> {
+            Ok([pair[0].map(|o| self.order(o)).transpose()?, pair[1].map(|o| self.order(o)).transpose()?])
+        };
+        let commands = |pair: [Option<PendingCommand>; 2]| -> Result<[Option<PendingCommand>; 2]> {
+            Ok([pair[0].map(|c| self.command(c)).transpose()?, pair[1].map(|c| self.command(c)).transpose()?])
+        };
+        Ok(State {
+            market,
+            economic_bbo_atoms: economic_bbo_atoms.map(|[bid, ask]| Ok::<_, String>([self.atoms(bid)?, self.atoms(ask)?])).transpose()?,
+            touch_lots,
+            own_level: [own_level[0].map(|l| self.level(l)).transpose()?, own_level[1].map(|l| self.level(l)).transpose()?],
+            official_mark_exact_atoms: official_mark_exact_atoms.map(|mark| self.mark(mark)).transpose()?,
+            rounded_mark,
+            isolated_basis,
+            time,
+            orders: both(orders)?,
+            pending: commands(pending)?,
+            deferred: {
+                let held = commands(deferred.map(|d| d.map(|d| d.command)))?;
+                [held[0].map(|command| DeferredCommand { command }), held[1].map(|command| DeferredCommand { command })]
+            },
+            awaiting_receipt,
+            sent_ns,
+            unreported: [
+                unreported[0].map(|u| Ok::<_, String>(Unreported { view: self.order(u.view)?, ..u })).transpose()?,
+                unreported[1].map(|u| Ok::<_, String>(Unreported { view: self.order(u.view)?, ..u })).transpose()?,
+            ],
+            ahead_bound,
+            seen_remaining,
+            reduce: reduce.map(|r| Ok::<_, String>(InFlightReduce { command: self.command(r.command)?, ..r })).transpose()?,
+            fills,
+            inventory,
+        })
+    }
+
+    /// One mark change with every price translated; every variant is
+    /// named. A reduction's cost is relative to the mid and is kept.
+    pub(crate) fn change(self, change: Change) -> Result<Change> {
+        Ok(match change {
+            Change::Send { side, command } => Change::Send { side, command: self.command(command)? },
+            Change::Abandon { side, command } => Change::Abandon { side, command },
+            Change::EconomicBbo(bbo) => Change::EconomicBbo(
+                bbo.map(|[bid, ask]| Ok::<_, String>([self.atoms(bid)?, self.atoms(ask)?])).transpose()?),
+            Change::OfficialMark { exact_atoms } => Change::OfficialMark { exact_atoms: self.mark(exact_atoms)? },
+            Change::LevelSet { side, lots } => Change::LevelSet { side, lots },
+            Change::Report { side } => Change::Report { side },
+            Change::LevelAdd { side, lots } => Change::LevelAdd { side, lots },
+            Change::LevelRemove { side, lots } => Change::LevelRemove { side, lots },
+            Change::OwnLevelSet { side, level } => Change::OwnLevelSet { side, level: level.map(|l| self.level(l)).transpose()? },
+            Change::OwnLevelAdd { side, lots } => Change::OwnLevelAdd { side, lots },
+            Change::OwnLevelRemove { side, lots } => Change::OwnLevelRemove { side, lots },
+            Change::RemoveAhead { side, price_ticks, lots } => Change::RemoveAhead { side, price_ticks: self.price(price_ticks)?, lots },
+            Change::Serve { side, price_ticks, lots } => Change::Serve { side, price_ticks: self.price(price_ticks)?, lots },
+            Change::Receipt { side, command } => Change::Receipt { side, command },
+            Change::Resolve { side, command, effect } => Change::Resolve { side, command, effect: match effect {
+                Effect::Reject => Effect::Reject,
+                Effect::Cancel => Effect::Cancel,
+                Effect::Replace(order) => Effect::Replace(self.order(order)?),
+            } },
+            Change::Reduction { side, command, filled_lots, cost_ticks } => Change::Reduction { side, command, filled_lots, cost_ticks },
+            Change::ReducePhase { phase } => Change::ReducePhase { phase },
+        })
+    }
+}
+
 impl State {
     /// Apply one change outside a propagation, for successor producers
     /// that need the private coordinates a change leaves.

@@ -11,8 +11,8 @@
 //!   L_ij = Σ_{e,m} λ_e(z_i) p(m|z_i,e) 1{z'_π = z_j},  i ≠ j,
 //!   L_ii = −Σ_{j≠i} L_ij,   b_i = Σ λ p g + running,
 //!
-//! Funded rows use g = ln(1 + ΔW/W) for the complete self-financing
-//! event. Risk, request counts and capital time remain ledger diagnostics.
+//! Each mark carries self-financing cash. Utility is evaluated once on
+//! cumulative cash at the cut's wealth. Requests are not cash charges.
 //! Statistical counting rows carry cash and fill functionals.
 //! A real self-loop (a successor equal to
 //! its state) keeps its reward and price increment; the generator has no
@@ -866,15 +866,13 @@ pub(crate) enum RowStatus {
 /// separate.
 #[derive(Clone, Debug)]
 pub(crate) struct JointRows {
-    cash_graph: std::sync::OnceLock<crate::control::value::reward_moments::CashGraph>,
     /// Monetary marks aggregated by physical successor.
     reward_rows: Option<Vec<crate::control::value::reward_moments::RewardRow>>,
     pub row_start: Vec<usize>,
     pub column: Vec<usize>,
     pub rate: Vec<f64>,
     pub diagonal: Vec<f64>,
-    /// Reward rate b_i with its enclosure. Funded value rows use log wealth
-    /// per second.
+    /// Reward rate b_i with its enclosure: cash per second.
     pub reward: Vec<Interval>,
     /// Unscored components of b_i: profit, running risk, resources.
     pub components: Vec<ValueVector>,
@@ -945,18 +943,44 @@ struct PhysicalSuccessor {
     pure_repricing: bool,
     reward: ValueVector,
     x_increment: f64,
-    reaction_capital: Option<Result<ReactionCapital>>,
 }
 
-#[derive(Clone, Copy)]
-struct ReactionCapital {
-    basis: Interval,
-    required: Interval,
+/// The frozen reference has no observation of future free wallet cash.
+/// For an opening amendment use only the reservation already held by
+/// the same generation. Declining an increase means Keep, before Send:
+/// the old queue, fills, liabilities and any pending receipts survive.
+/// This is not the live candidate filter or a simulated venue receipt.
+fn reuses_opening_reserve(view: &Observable, change: Change, economics: &RowEconomics<'_>) -> Result<bool> {
+    use joint_fill::CommandKind;
+    let Change::Send { side, command } = change else { return Ok(true) };
+    if matches!(command.kind, CommandKind::Cancel | CommandKind::Reduce) { return Ok(true); }
+    let order = command.replacement.ok_or("Unknown: missing reference order")?;
+    let direction = match side {
+        0 => 1,
+        1 => -1,
+        _ => return Err("Unknown: invalid reference side".into()),
+    };
+    // Inventory absorption consumes a closing commitment. Execution fees
+    // remain in the actual fill cash, including after a late report.
+    if !view.reducing && i128::from(view.inventory) * i128::from(direction) + i128::from(order.lots) <= 0 {
+        return Ok(true);
+    }
+    let CommandKind::Amend { previous_generation } = command.kind else { return Ok(false) };
+    let held = view.orders[side].filter(|old| old.key.id == command.key.id && old.key.generation == previous_generation)
+        .ok_or("Unknown: reference amendment has no matching reservation")?;
+    let seen = view.own_remaining[side].unwrap_or(held.remaining).min(held.remaining);
+    let position = economics.pricing.quantity_atoms(view.inventory)?;
+    let reserve = |ticks: i64, lots: u64| {
+        crate::control::reward::economic_opening_order_reserve_atoms(
+            economics.pricing.contract, position, direction, economics.pricing.quantity_atoms(lots)?,
+            ticks.checked_mul(economics.tick_atoms).ok_or("Unknown: reference price overflow")?,
+            economics.segment_ns,
+        )
+    };
+    Ok(reserve(order.price_ticks, order.lots)? <= reserve(held.price_ticks, seen)?)
 }
 
 /// Apply the wealth-independent part of the mark and the frozen reaction.
-/// The reaction's capital requirement is certified against closing wealth
-/// before this successor can be used by a value row.
 fn physical_successor(
     from: &ModelState,
     mark: &JointMark,
@@ -1031,7 +1055,6 @@ fn physical_successor(
     }
     let phase = mark.phase.unwrap_or(from.phase);
     next.market = mark.condition;
-    let mut opens_order = false;
     if mark.observed && !next.liquidation(economics.pricing.contract)? {
         Observable::observe(&from.core, &mut next, economics.tick_atoms);
         let view = Observable::of(&ModelState::normalized(next, phase, None));
@@ -1039,8 +1062,9 @@ fn physical_successor(
             if !matches!(change, Change::Send { .. } | Change::Abandon { .. }) {
                 return Err("reference policy may only send or abandon command intents".into());
             }
-            opens_order |= matches!(change, Change::Send { command, .. }
-                if matches!(command.kind, joint_fill::CommandKind::Post | joint_fill::CommandKind::Amend { .. }));
+            if policy.finite_commitment() && !reuses_opening_reserve(&view, change, economics)? {
+                continue;
+            }
             apply(&mut next, change, &mut reward, &mut counted)?;
         }
     }
@@ -1088,10 +1112,8 @@ fn physical_successor(
     };
     let next = canonical_generations(next, &identity_anchors(counting));
     let state = PhysicalState::of(&ModelState::normalized_counts(next, phase, counts));
-    let reaction_capital = opens_order
-        .then(|| reaction_capital(&state.core, economics));
     let pure_repricing = cash == Interval::point(0.0) && from.core.inventory == next.inventory;
-    Ok(PhysicalSuccessor { state, reward, x_increment, reaction_capital, pure_repricing })
+    Ok(PhysicalSuccessor { state, reward, x_increment, pure_repricing })
 }
 
 #[cfg(test)]
@@ -1108,25 +1130,10 @@ fn apply_mark(
 
 fn value_successor(
     from: &ModelState,
-    // The reaction's capital is certified against the decision's own
-    // wealth by the published whole-path floor (`required_start_wealth`).
     PhysicalSuccessor { state: physical, reward, x_increment, .. }: PhysicalSuccessor,
 ) -> Result<Successor> {
     let state = ModelState { core: physical.core, phase: physical.phase, funding_cursor: from.funding_cursor };
     Ok(Successor { state, reward, x_increment })
-}
-
-/// Compute the wealth-independent terms of the closing capital constraint.
-fn reaction_capital(state: &State, economics: &RowEconomics<'_>) -> Result<ReactionCapital> {
-    let contract = economics.pricing.contract;
-    let mark_atoms = margin_mark_atoms(state)?.ok_or("Unknown: a funded reaction lacks an Official Mark")?;
-    let mark = state.official_mark_exact_atoms.map(crate::control::reward::AccountingMark::from_exact_atoms).transpose()?;
-    let position = economics.pricing.quantity_atoms(state.inventory)?;
-    let basis = crate::control::reward::inventory_basis(contract, position, price(state)?, mark)?;
-    let required_atoms = economics.pricing.capital_atoms(state, mark_atoms, economics.segment_ns)?;
-    let scale = 10_i128.checked_pow(u32::from(contract.money_decimals)).ok_or("settlement money scale overflow")?;
-    let required = Interval::from_integer(required_atoms).div_positive(Interval::from_integer(scale))?;
-    Ok(ReactionCapital { basis, required })
 }
 
 /// The successor of one mark under a reaction policy and its reward, as
@@ -1299,12 +1306,6 @@ fn node_row(
                 break 'event_pass;
             }
             let physical = physical_successor(state, mark, policy, economics, counting)?;
-            let required_wealth_after = if retain_rewards {
-                physical.reaction_capital.clone().transpose()?
-                    .map(|capital| capital.required.add(capital.basis)).transpose()?
-            } else {
-                None
-            };
             let pure_repricing = physical.pure_repricing;
             let mut successor = value_successor(state, physical)?;
             successor.reward.validate()?;
@@ -1361,7 +1362,7 @@ fn node_row(
                         )).transpose()?
                     };
                 }
-                edge.absorb(flux, successor.reward.profit, required_wealth_after)?;
+                edge.absorb(flux, successor.reward.profit)?;
             }
             row.reward = row.reward.add(scored.scale(flux)?)?;
             row.components = row.components.add(&successor.reward.scale(Interval::point(flux))?)?;
@@ -1412,8 +1413,8 @@ pub(crate) fn build_rows(
 }
 
 /// Build cash moments from the same marked production law on physical rows.
-/// Consumers must certify each opening reaction's retained equity
-/// requirement before using these rows to value a funded reference.
+/// The cut funds the initial plan. A frozen reaction may retire inventory
+/// or reuse a working reservation, never assume a new wallet deposit.
 pub(crate) fn build_reward_rows(
     representatives: &mut Representatives,
     law: &dyn EventLaw,
@@ -1739,7 +1740,6 @@ impl RowAssembly {
             reserve_solver_items::<crate::control::value::reward_moments::RewardRow>(work, boundary_rows)?;
         }
         let mut rows = JointRows {
-            cash_graph: Default::default(),
             reward_rows: retain_rewards.then(|| Vec::with_capacity(boundary_rows)),
             row_start: vec![0],
             column: Vec::new(),
@@ -1859,17 +1859,6 @@ impl RowAssembly {
 }
 
 impl JointRows {
-    /// Only graph structure is reusable. Terminal bounds and time
-    /// horizons remain local to each backward pass. A budget refusal
-    /// leaves the cell empty for a later attempt.
-    pub(crate) fn cash_graph(&self, work: &mut dyn SolverWork) -> Result<&crate::control::value::reward_moments::CashGraph> {
-        if let Some(graph) = self.cash_graph.get() {
-            return Ok(graph);
-        }
-        let graph = crate::control::value::reward_moments::CashGraph::build(self.reward_rows()?, work)?;
-        Ok(self.cash_graph.get_or_init(|| graph))
-    }
-
     /// The marked monetary rows of every row. A row that is not Built has
     /// no marks: consumers give it its ETFSP boundary terminal or None
     /// (`certified`), never a zero continuation.
@@ -1951,7 +1940,6 @@ impl JointRows {
         reserve_solver_items::<(usize, f64)>(work, entries)?;
         reserve_solver_items::<(f64, Interval, ValueVector, RowStatus, Option<Interval>)>(work, keep.len())?;
         let mut out = JointRows {
-            cash_graph: Default::default(),
             reward_rows: None,
             row_start: Vec::with_capacity(keep.len() + 1),
             column: Vec::with_capacity(entries),
@@ -2014,9 +2002,6 @@ impl JointRows {
             .saturating_add(vec_heap(&self.components)).saturating_add(vec_heap(&self.status))
             .saturating_add(vec_heap(&self.boundary_value))
             .saturating_add(vec_heap(&self.stopped));
-        if let Some(graph) = self.cash_graph.get() {
-            bytes = bytes.saturating_add(graph.heap_bytes());
-        }
         if let Some(rewards) = &self.reward_rows {
             bytes = bytes.saturating_add(vec_heap(rewards));
             for row in rewards {
@@ -2054,7 +2039,6 @@ impl JointRows {
         }
         let diagonal = (0..n).map(|i| -rate[row_start[i]..row_start[i + 1]].iter().sum::<f64>()).collect();
         let rows = Self {
-            cash_graph: Default::default(),
             reward_rows: None,
             row_start, column, rate, diagonal, reward,
             components: vec![ValueVector::zero(); n],
@@ -2072,7 +2056,6 @@ impl JointRows {
     /// and support recursions).
     #[cfg(test)]
     pub(crate) fn with_reward_rows(mut self, rewards: Vec<crate::control::value::reward_moments::RewardRow>) -> Self {
-        self.cash_graph.take();
         self.reward_rows = Some(rewards);
         self
     }
@@ -2182,7 +2165,7 @@ pub(crate) mod tests {
         let mut rows = JointRows::from_csr(vec![0, 1, 1], vec![1], vec![1.0], vec![Interval::point(0.0); 2]).unwrap();
         let before = rows.heap_bytes();
         let mut edge = RewardEdge::new(1);
-        edge.absorb(1.0, Interval::point(2.0), None).unwrap();
+        edge.absorb(1.0, Interval::point(2.0)).unwrap();
         let marks = vec![edge; 8];
         let edges = crate::control::inventory::vec_heap(&marks);
         rows.reward_rows = Some(vec![RewardRow { flow: Interval::point(0.0), marks }, RewardRow { flow: Interval::point(0.0), marks: Vec::new() }]);
@@ -2301,8 +2284,9 @@ pub(crate) mod tests {
     fn finite_commitment_preserves_a_profitable_round_trip() {
         let growth = full_cut_growth(3, 1.0, 0);
         let p = 1.0 - (-1.0_f64).exp();
-        let worst = p*p * (1.79_f64 / 10_000.0).ln_1p()
-            + 2.0*p*(1.0-p) * (-0.22_f64 / 10_000.0).ln_1p();
+        // u(x) = log(1+x) for x ≥ 0, x − x²/2 for x < 0.
+        let u = |x: f64| if x >= 0.0 { x.ln_1p() } else { x - x * x / 2.0 };
+        let worst = p*p * u(1.79_f64 / 10_000.0) + 2.0*p*(1.0-p) * u(-0.22_f64 / 10_000.0);
         assert!(worst > 0.0 && growth.lower > 0.0 && growth.upper >= worst);
     }
 
@@ -2330,7 +2314,7 @@ pub(crate) mod tests {
     }
 
     fn full_cut_growth(mask: u8, seconds: f64, inventory: i64) -> Interval {
-        use crate::control::value::reward_moments::{RewardMoments, uniformize, cash_support, CashSupport};
+        use crate::control::value::reward_moments::{RewardMoments, uniformize};
         let contract = joint_fill::tests::test_contract();
         let mut economics = economics(&contract);
         economics.pricing.taker_fee = Some(crate::control::reward::MakerFee::taker(&contract, 1_000_000).unwrap());
@@ -2349,7 +2333,6 @@ pub(crate) mod tests {
         let start = states.add_exposure(point, 1.0, &mut work).unwrap();
         let rows = build_reward_rows(&mut states, &law, &policy, &economics, (seconds * 1e9) as u64, None, &[], &mut |_: &ModelState, _: &mut dyn SolverWork| Ok(f64::INFINITY), &mut work).unwrap();
         let mut terminal = Vec::new();
-        let mut support = Vec::new();
         for node in &states.nodes {
             let q = node.state.core.inventory;
             let exit = if q == 0 { Interval::point(0.0) } else {
@@ -2357,16 +2340,11 @@ pub(crate) mod tests {
                     usize::from(q > 0), q.unsigned_abs(), Interval::point(1.0)).unwrap().0
             };
             terminal.push(Some(RewardMoments::deterministic(exit).unwrap()));
-            support.push(Some(CashSupport::two_sided(exit).unwrap()));
         }
         let tolerance = RewardMoments { mean: Interval::point(1e-10), second: Interval::point(1e-10) };
         let (moments, _) = uniformize(&rows, &terminal, Interval::point(seconds), tolerance,
             Default::default(), &mut work).unwrap();
-        let cash = cash_support(&rows, &support, seconds, &mut work).unwrap()[start].unwrap();
-        let wealth = Interval::point(10_000.0);
-        let range = cash.interval().unwrap().div_positive(wealth).unwrap();
-        let (growth, _) = moments[start].unwrap().log_growth(wealth, range.lower, Some(range.upper)).unwrap();
-        growth
+        moments[start].unwrap().utility(Interval::point(10_000.0)).unwrap()
     }
 
     pub(crate) fn successor_mass(rows: &JointRows, from: usize, to: usize) -> f64 {

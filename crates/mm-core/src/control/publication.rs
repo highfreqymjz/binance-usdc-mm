@@ -10,7 +10,7 @@
 //!   2. switch at T: every ordinary row's canonical state takes the
 //!      disposal reaction (`moment_disposal`), whose states are the
 //!      disposal rows' exposure; disposal rows under `DisposalPolicy`;
-//!   3. G at T_g: log-wealth closeout certificates (`terminal::covered_closeout`);
+//!   3. G at T_g: closeout cash certificates (`terminal::covered_closeout`);
 //!   4. disposal from T_g back to T with the Funding settlements in
 //!      (T, T_g] as calendar jumps;
 //!   5. the switch jump at T, then the ordinary rows from T back to the
@@ -32,33 +32,7 @@ use super::reference::DecisionKey;
 use super::reference::ReferencePolicy;
 use super::release::DisposalPolicy;
 use super::pipeline::{Branch, Staged};
-use super::value::reward_moments::CashSupport;
 
-/// Decide a read only after every positive-mass successor is classified:
-/// all finite → Ok (propagate); certified ruin with every other branch
-/// finite (bounded above) → RUIN (−∞); ruin beside an unbounded branch →
-/// Unknown (−∞ + ∞ is undefined); any Unknown without ruin → Unknown.
-fn classify_successors(ruined: bool, unknown: Option<String>, ruin: &str) -> Result<()> {
-    match (ruined, unknown) {
-        (true, Some(reason)) => Err(format!(
-            "Unknown: a branch reaches certified ruin while another is not bounded above ({reason})"
-        )),
-        (false, Some(reason)) => Err(reason),
-        (true, None) => Err(format!("{}{ruin}", super::economic_value::RUIN)),
-        (false, None) => Ok(()),
-    }
-}
-
-/// Cash range over wealth: the floor ratio (always certified) and the
-/// ceiling ratio when the upper side is, both rounded outwards.
-fn normalized(support: CashSupport, wealth: Interval) -> Result<(f64, Option<f64>)> {
-    let floor = Interval::point(support.lower).div_positive(wealth)?.lower;
-    let ceiling = support
-        .upper
-        .map(|upper| Interval::point(upper).div_positive(wealth).map(|ratio| ratio.upper))
-        .transpose()?;
-    Ok((floor, ceiling))
-}
 use crate::Result;
 
 
@@ -282,7 +256,7 @@ impl PublishedValue {
 /// One released row at a time (`ReleasedTable::row_values`): its
 /// responsibility class (market condition leaf, inventory in lots, a
 /// working order and a command in flight per side), its centered value
-/// (dimensionless log-wealth growth) and the span error of the read.
+/// (dimensionless finite utility u(C/W)) and the span error of the read.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ReleasedRowValue {
     pub row: usize,
@@ -354,24 +328,22 @@ pub(crate) struct ReleasedPiece {
 
 /// Physical cumulative cash moments of one published piece (§ reward
 /// moments): the state space carries no wealth coordinate; a read at
-/// wealth w converts them to log utility with the certified remainder
-/// (`RewardMoments::log_growth`), the whole-path cash support and the
-/// funded-reaction floor, and interpolates in time with the slope bound
-/// at that wealth.
+/// wealth W converts them to the finite utility E u(C/W)
+/// (`RewardMoments::utility`) and interpolates in time with the slope
+/// bound of the moments.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReleasedMoments {
     /// The moment row of each released row (None: not certified).
     pub rows: Vec<Option<usize>>,
-    /// Whole-path cumulative cash support per moment row (None: not
-    /// certified; the row is not published).
-    pub support: Vec<Option<CashSupport>>,
-    /// The hull of the published rows' `support` (the span bound of any read).
-    pub support_hull: CashSupport,
-    /// A start wealth funding every reaction on every path (None: not
-    /// certified).
-    pub required_wealth: Vec<Option<f64>>,
-    /// Funding settlement-clock coupling: path prefix and mean cash.
+    /// Per moment row, an upper bound of E C at every remaining time of
+    /// the piece up to its last node (None: not certified).
+    pub mean_ceiling: Vec<Option<f64>>,
+    /// The hull of every published row's moments over the same times: the
+    /// span bound of any read.
+    pub hull: super::value::reward_moments::RewardMoments,
+    /// Funding settlement-clock coupling: path prefix and mean cash
+    /// (`RewardMoments::perturbed`).
     pub timing_path_cash: Interval,
     pub timing_mean_cash: Interval,
     /// Absolute time derivatives of the first and second cash moments.
@@ -395,22 +367,87 @@ pub(crate) struct MomentNode {
     pub poisson: super::value::reward_moments::PoissonMomentError,
 }
 
-/// One state's moment read: a certified log interval, certified ruin
-/// (every path ends at nonpositive wealth), or Unknown.
+/// One state's moment read: a certified utility interval or Unknown.
 enum MomentRead {
     Value(Interval),
-    Ruin,
     Unknown(String),
 }
 
 impl ReleasedMoments {
+    /// Assemble a piece's moments with the row ceilings and the hull its
+    /// reads bound spans by: each node's value widened by the moment
+    /// slopes over the largest gap between consecutive node times (a read
+    /// between nodes is within that distance of one); a read past the last
+    /// node is widened at the read (`beyond`).
+    pub(crate) fn new(rows: Vec<Option<usize>>, timing_path_cash: Interval, timing_mean_cash: Interval,
+        moment_slopes: [f64; 2], nodes: Vec<MomentNode>, unresolved: Vec<Option<Interval>>,
+    ) -> Result<Self> {
+        let (mean_ceiling, hull) = Self::bounds(&rows, moment_slopes, &nodes)?;
+        let released = Self {
+            rows, mean_ceiling, hull,
+            timing_path_cash, timing_mean_cash, moment_slopes, nodes, unresolved,
+        };
+        released.validate(released.rows.len())?;
+        Ok(released)
+    }
+
+    fn bounds(rows: &[Option<usize>], moment_slopes: [f64; 2], nodes: &[MomentNode])
+        -> Result<(Vec<Option<f64>>, super::value::reward_moments::RewardMoments)>
+    {
+        use super::value::reward_moments::RewardMoments;
+        let count = nodes.first().map_or(0, |node| node.moments.len());
+        let mut gap = 0.0_f64;
+        let mut previous = 0.0;
+        for node in nodes {
+            if node.moments.len() != count { return Err("inconsistent moment dimensions".into()); }
+            // Partitioning uses seconds, but propagation used the exact
+            // time in at. Enclose the distance to the right-hand node.
+            let distance = node.at.sub(Interval::new(previous, node.seconds)?)?;
+            gap = gap.max(distance.upper).max(-distance.lower);
+            previous = node.seconds;
+        }
+        let reach = |k: usize| Interval::point(gap.next_up()).scale(moment_slopes[k]).map(|reach| reach.upper);
+        let (reach_mean, reach_second) = (reach(0)?, reach(1)?);
+        let mut mean_ceiling = vec![None; count];
+        let mut hull: Option<RewardMoments> = None;
+        for &row in rows.iter().flatten() {
+            if row >= count { return Err("invalid released moments".into()); }
+            if mean_ceiling[row].is_some() { continue; }
+            let mut ceiling = f64::NEG_INFINITY;
+            for node in nodes {
+                let moments = node.moments[row].ok_or("published row without moments")?;
+                moments.validate()?;
+                let widened = RewardMoments {
+                    mean: moments.mean.add(Interval::new(-reach_mean, reach_mean)?)?,
+                    second: moments.second.add(Interval::new(-reach_second, reach_second)?)?.max(Interval::point(0.0)),
+                };
+                ceiling = ceiling.max(widened.mean.upper);
+                hull = Some(hull.map_or(widened, |held| RewardMoments {
+                    mean: held.mean.hull(widened.mean), second: held.second.hull(widened.second),
+                }));
+            }
+            mean_ceiling[row] = Some(ceiling);
+        }
+        let zero = Interval::point(0.0);
+        Ok((mean_ceiling, hull.unwrap_or(RewardMoments { mean: zero, second: zero })))
+    }
+
+    /// The slope reach of a read at `remaining` past the last node.
+    fn beyond(&self, remaining: f64, k: usize) -> Result<f64> {
+        let last = self.nodes.last().map_or(0.0, |node| node.at.lower);
+        let past = Interval::point(remaining).sub(Interval::point(last))?.upper.max(0.0);
+        Ok(Interval::point(past).scale(self.moment_slopes[k])?.upper)
+    }
+
+    /// Per side, an upper bound of E C over the rows with a command in
+    /// flight on that side (`ReleasedReader::score_upper`).
     pub(crate) fn pending_bounds(&self, states: &[ModelState]) -> [Option<f64>; 2] {
         std::array::from_fn(|side| {
             let mut upper: Option<f64> = None;
             for (state, row) in states.iter().zip(&self.rows) {
                 if state.core.pending[side].is_none() { continue; }
                 let Some(index) = *row else { continue };
-                let gain = self.support[index]?.upper?;
+                let gain = self.mean_ceiling[index]?;
                 upper = Some(upper.map_or(gain, |old| old.max(gain)));
             }
             upper
@@ -418,12 +455,12 @@ impl ReleasedMoments {
     }
 
     /// A read on physical cash moments: each positive-mass state is read
-    /// at its own wealth (`ReleasedMoments::read`) and classified before
-    /// the read decides (ruined, finite, Unknown, as `read_wealth`). The
-    /// interval is independent per read: its half-width is returned as the
-    /// read's enclosure (charged to the plan's own rounding), with no span
-    /// error shared across plans; `span` bounds every row at the least
-    /// wealth read, for the staged law's unresolved mass.
+    /// at the decision's wealth (`ReleasedMoments::read_shifted`); any
+    /// Unknown branch leaves the read Unknown. The interval is independent
+    /// per read: its half-width is returned as the read's enclosure
+    /// (charged to the plan's own rounding), with no span error shared
+    /// across plans; `span` bounds every row at the wealths read, for the
+    /// staged law's unresolved mass.
     fn read_law(&self, states: &[Branch], needs_span: bool, remaining: f64,
         project: impl Fn(&ModelState) -> Option<usize>) -> Result<(ValueRead, f64)> {
         let mut total = Interval::point(0.0);
@@ -431,23 +468,18 @@ impl ReleasedMoments {
             return Err("invalid staged probability".into());
         }
         let mut value = Interval::point(0.0);
-        let mut ruined = false;
-        let mut unknown: Option<String> = None;
-        let mut least: Option<Interval> = None;
+        let mut wealths: Option<Interval> = None;
         let mut cash_range = Interval::point(0.0);
         for Branch { state, wealth, cash, mass } in states.iter().filter(|branch| branch.mass > 0.0) {
             let Some(wealth) = *wealth else {
-                unknown.get_or_insert_with(|| "Unknown: a decision state has no reconciled wealth".into());
-                continue;
+                return Err("Unknown: a decision state has no reconciled wealth".into());
             };
-            least = Some(least.map_or(wealth, |held| if wealth.lower < held.lower { wealth } else { held }));
+            wealths = Some(wealths.map_or(wealth, |held| held.hull(wealth)));
             let Some(row) = project(state) else {
-                unknown.get_or_insert_with(|| "Unknown: a decision state lies outside the released rows".into());
-                continue;
+                return Err("Unknown: a decision state lies outside the released rows".into());
             };
             let Some(moment_row) = self.rows[row] else {
-                unknown.get_or_insert_with(|| format!("Unknown: value of row {row} is unavailable"));
-                continue;
+                return Err(format!("Unknown: value of row {row} is unavailable"));
             };
             cash_range = cash_range.hull(*cash);
             match self.read_shifted(moment_row, wealth, remaining, *cash)? {
@@ -455,11 +487,9 @@ impl ReleasedMoments {
                     total = total.add(Interval::point(*mass))?;
                     value = value.add(read.scale(*mass)?)?;
                 }
-                MomentRead::Ruin => ruined = true,
-                MomentRead::Unknown(reason) => { unknown.get_or_insert(reason); }
+                MomentRead::Unknown(reason) => return Err(reason),
             }
         }
-        classify_successors(ruined, unknown, "positive probability of nonpositive settled wealth")?;
         // Divide once, with the normalization error enclosed. Moment
         // errors are independent, so there is no shared row error to
         // cancel and no need to construct a second projection histogram.
@@ -471,7 +501,7 @@ impl ReleasedMoments {
         // An exact staged law depends on its own support alone. Keep an
         // uncomputed bound infinite so it cannot justify any later truncation.
         let span = if needs_span {
-            self.shifted_span(least.ok_or("value read needs a state")?, cash_range)?
+            self.shifted_span(wealths.ok_or("value read needs a state")?, cash_range, remaining)?
         } else {
             f64::INFINITY
         };
@@ -479,76 +509,43 @@ impl ReleasedMoments {
     }
 
     fn validate(&self, rows: usize) -> Result<()> {
-        let n = self.support.len();
-        if self.rows.len() != rows || self.required_wealth.len() != n || self.unresolved.len() != n
+        let n = self.mean_ceiling.len();
+        if self.rows.len() != rows || self.unresolved.len() != n
             || self.rows.iter().flatten().any(|&row| row >= n)
             || self.nodes.is_empty()
             || self.nodes.iter().any(|node| node.moments.len() != n || !node.seconds.is_finite()
                 || node.at.validate().is_err() || node.at.lower < 0.0
-                || node.moments.iter().flatten().any(|m| m.mean.validate().is_err()
-                    || m.second.validate().is_err() || m.second.upper < 0.0))
+                || node.moments.iter().flatten().any(|m| m.mean.validate().is_err() || m.second.validate().is_err()))
             || self.nodes.windows(2).any(|pair| pair[0].seconds >= pair[1].seconds)
             || self.moment_slopes.iter().any(|x| !x.is_finite() || *x < 0.0)
-            || self.required_wealth.iter().flatten().any(|floor| !floor.is_finite())
+            || self.mean_ceiling.iter().flatten().any(|ceiling| !ceiling.is_finite())
             || self.rows.iter().flatten().any(|&row| {
-                self.support[row].is_none() || self.required_wealth[row].is_none()
-                    || self.nodes.iter().any(|node| node.moments[row].is_none())
+                self.mean_ceiling[row].is_none() || self.nodes.iter().any(|node| node.moments[row].is_none())
             })
         {
             return Err("invalid released moments".into());
         }
-        self.support_hull.validate()?;
-        if self.rows.iter().flatten().filter_map(|&row| self.support[row]).reduce(CashSupport::hull)
-            != Some(self.support_hull) { return Err("invalid released support hull".into()); }
-        for support in self.support.iter().flatten() {
-            support.validate()?;
-        }
+        self.hull.validate()?;
         self.timing_path_cash.validate()?;
         self.timing_mean_cash.validate()
     }
 
     fn heap_bytes(&self) -> u64 {
         self.nodes.iter().fold(
-            vec_heap(&self.rows).saturating_add(vec_heap(&self.unresolved)).saturating_add(vec_heap(&self.support))
-                .saturating_add(vec_heap(&self.required_wealth)).saturating_add(vec_heap(&self.nodes)),
+            vec_heap(&self.rows).saturating_add(vec_heap(&self.unresolved))
+                .saturating_add(vec_heap(&self.mean_ceiling)).saturating_add(vec_heap(&self.nodes)),
             |bytes, node| bytes.saturating_add(vec_heap(&node.moments)),
         )
     }
 
-    /// The whole-path cash interval of `row` with the settlement-clock
-    /// prefix, its terminal wealth floor at `wealth`, and the classification.
-    fn path(&self, row: usize, wealth: Interval) -> Result<std::result::Result<(CashSupport, f64), MomentRead>> {
-        let prefix = self.timing_path_cash.upper;
-        let (Some(support), Some(required)) = (self.support[row], self.required_wealth[row]) else {
-            return Ok(Err(MomentRead::Unknown("Unknown: the row has no certified cash floor".into())));
-        };
-        let path = support.add(Interval::new(-prefix, prefix)?)?;
-        let terminal = path.add(wealth)?;
-        // Ruin needs a certified upper side: every path at or below zero.
-        if terminal.upper.is_some_and(|upper| upper <= 0.0) {
-            return Ok(Err(MomentRead::Ruin));
-        }
-        if terminal.lower <= 0.0 {
-            return Ok(Err(MomentRead::Unknown("Unknown: the whole-path cash support reaches zero wealth".into())));
-        }
-        if wealth.sub(self.timing_path_cash)?.lower < required {
-            return Ok(Err(MomentRead::Unknown("Unknown: reactions are not funded on every path at this wealth".into())));
-        }
-        Ok(Ok((path, terminal.lower)))
-    }
-
-    /// Intersect the time cones in cash coordinates before evaluating log.
-    /// No deterministic bound on gains is needed for either step.
+    /// Intersect the time cones in cash coordinates before evaluating the
+    /// utility. No deterministic cash bound is needed for either step.
     #[cfg(test)]
     fn read(&self, row: usize, wealth: Interval, remaining: f64) -> Result<MomentRead> {
         self.read_shifted(row, wealth, remaining, Interval::point(0.0))
     }
 
     fn read_shifted(&self, row: usize, wealth: Interval, remaining: f64, cash: Interval) -> Result<MomentRead> {
-        let path = self.path(row, wealth.add(cash)?)?;
-        let Some(support) = self.support[row] else {
-            return Ok(MomentRead::Unknown("Unknown: missing cash support".into()));
-        };
         let upper = self.nodes.partition_point(|node| node.seconds < remaining);
         let mut bounds: Option<[Interval; 2]> = None;
         for index in [upper.checked_sub(1), Some(upper)].into_iter().flatten() {
@@ -572,76 +569,46 @@ impl ReleasedMoments {
         let Some([mean, second]) = bounds else {
             return Ok(MomentRead::Unknown("Unknown: no moment node at this time".into()));
         };
-        // Shift before mixing: retain 2 * cash * conditional mean.
-        let support = support.add(cash)?;
-        let moments = super::value::reward_moments::RewardMoments { mean, second }.shifted(cash)?;
-        let (mean, second) = (moments.mean, moments.second);
-        // E[Y] <= 0 implies P(Y <= 0) > 0. With Y <= U, nonnegative
-        // Y would also have E[Y²] <= U E[Y]. Either contradiction is
-        // a ruin witness. Finite moments bound the positive log part.
-        // Preserve the Funding timing envelope in both tests.
-        let total_mean = mean.add(wealth)?.add(Interval::new(
-            -self.timing_mean_cash.upper, self.timing_mean_cash.upper,
-        )?)?;
-        if total_mean.upper <= 0.0 {
-            return Ok(MomentRead::Ruin);
-        }
-        if self.timing_path_cash.upper == 0.0 && let Some(cap) = support.upper {
-            let upper = wealth.add(Interval::point(cap))?.upper;
-            let total_second = second.add(mean.mul(wealth)?.scale(2.0)?)?.add(wealth.square()?)?;
-            if upper <= 0.0 || total_second.lower > total_mean.scale(upper)?.upper {
-                return Ok(MomentRead::Ruin);
-            }
-        }
-        let (_, floor) = match path {
-            Ok(path) => path,
-            Err(read) => return Ok(read),
-        };
-        let (lower, upper) = normalized(support, wealth)?;
-        let (log, _) = match moments.log_growth(wealth, lower, upper) {
-            Ok(value) => value,
-            Err(reason) if reason.starts_with("Unknown") => return Ok(MomentRead::Unknown(reason)),
+        // Shift before mixing: retain 2 * cash * conditional mean; then the
+        // Funding settlement-clock coupling.
+        let moments = super::value::reward_moments::RewardMoments { mean, second }.shifted(cash)?
+            .perturbed(self.timing_path_cash.upper, self.timing_mean_cash.upper)?;
+        Ok(match moments.utility(wealth) {
+            Ok(value) => MomentRead::Value(value),
+            Err(reason) if reason.starts_with("Unknown") => MomentRead::Unknown(reason),
             Err(reason) => return Err(reason),
-        };
-        let timing = self.timing_mean_cash.div_positive(Interval::point(floor))?.upper;
-        Ok(MomentRead::Value(log.add(Interval::new(-timing, timing)?)?))
+        })
     }
 
-    /// Bound expected log across rows. Jensen only needs a mean ceiling.
+    /// Bound the utility of every published row at once: the hull of the
+    /// rows' moments, shifted by the immediate cash range, perturbed by the
+    /// settlement-clock coupling and read at the hull of the wealths read;
+    /// the width of that interval bounds the difference
+    /// of any two row values.
     #[cfg(test)]
-    fn span(&self, wealth: Interval) -> Result<f64> {
-        self.shifted_span(wealth, Interval::point(0.0))
+    fn span(&self, wealth: Interval, remaining: f64) -> Result<f64> {
+        self.shifted_span(wealth, Interval::point(0.0), remaining)
     }
 
-    fn shifted_span(&self, wealth: Interval, cash: Interval) -> Result<f64> {
-        let prefix = self.timing_path_cash.upper;
-        let path = self.support_hull.add(cash)?.add(Interval::new(-prefix, prefix)?)?;
-        let ceiling = match path.upper {
-            Some(cap) => cap,
-            None => {
-                let first = self.nodes.first().ok_or("missing initial moment node")?;
-                let last = self.nodes.last().ok_or("missing final moment node")?;
-                let duration = last.at.sub(first.at)?.upper.max(0.0);
-                let mean = first.moments.iter().flatten()
-                    .map(|m| m.mean.upper).fold(0.0, f64::max);
-                Interval::point(duration).scale(self.moment_slopes[0])?
-                    .add(Interval::point(mean))?.add(cash)?.add(Interval::point(prefix))?.upper
-            }
+    fn shifted_span(&self, wealth: Interval, cash: Interval, remaining: f64) -> Result<f64> {
+        use super::value::reward_moments::RewardMoments;
+        let (mean_reach, second_reach) = (self.beyond(remaining, 0)?, self.beyond(remaining, 1)?);
+        let hull = RewardMoments {
+            mean: self.hull.mean.add(Interval::new(-mean_reach, mean_reach)?)?,
+            second: self.hull.second.add(Interval::new(-second_reach, second_reach)?)?.max(Interval::point(0.0)),
         };
-        let path = Interval::new(path.lower.min(0.0), ceiling.max(0.0))?;
-        if wealth.add(path)?.lower <= 0.0 {
-            return Ok(f64::INFINITY);
-        }
-        let log = path.div_positive(wealth)?.ln_1p()?;
-        let timing = self.timing_mean_cash.div_positive(Interval::point(wealth.add(path)?.lower))?.upper;
-        Interval::point(log.lower.abs().max(log.upper.abs())).add(Interval::point(timing))?.scale(2.0).map(|span| span.upper)
+        // The cross term 2·cash·E C is taken over the whole hull.
+        let range = hull.shifted(cash)?
+            .perturbed(self.timing_path_cash.upper, self.timing_mean_cash.upper)?
+            .utility(wealth)?;
+        Ok(Interval::point(range.upper).sub(Interval::point(range.lower))?.upper)
     }
 }
 
 /// The solve readings of one release, summed over its ordinary pieces:
 /// how many pieces, the sparse work the pieces' cash moment propagation
 /// actually took, the largest value error of a released time node and the
-/// largest interpolation error between neighbouring nodes (USDC log units).
+/// largest interpolation error between neighbouring nodes (utility units).
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SolveSummary {
@@ -739,7 +706,11 @@ impl ReleasedTable {
         }
         for piece in &self.pieces {
             let nodes = &piece.moments.nodes;
-            if piece.start_ns >= piece.end_ns || nodes.len() < 2
+            // These serialized values can prune a complete joint region.
+            // Check them against the actual moment nodes before use.
+            let (ceilings, hull) = ReleasedMoments::bounds(&piece.moments.rows, piece.moments.moment_slopes, nodes)?;
+            if ceilings != piece.moments.mean_ceiling || hull != piece.moments.hull
+                || piece.start_ns >= piece.end_ns || nodes.len() < 2
                 || piece.moments.validate(n).is_err()
                 || piece.reference_wealth.validate().is_err() || piece.reference_wealth.lower <= 0.0
                 || piece.pending_upper != piece.moments.pending_bounds(&self.rows)
@@ -812,7 +783,7 @@ impl ReleasedTable {
         let mut result = Vec::new();
         for (row, index) in piece.moments.rows.iter().enumerate() {
             let Some(index) = *index else { continue };
-            let MomentRead::Value(log) = piece.moments.read_shifted(
+            let MomentRead::Value(utility) = piece.moments.read_shifted(
                 index, piece.reference_wealth, reader.remaining, Interval::point(0.0),
             )? else { continue };
             let class = super::kernel::generator::ClassKey::of(&self.rows[row]);
@@ -820,7 +791,7 @@ impl ReleasedTable {
                 row, condition: class.condition, inventory: class.inventory,
                 working: [class.duties[0].working, class.duties[1].working],
                 in_flight: [class.duties[0].in_flight.is_some(), class.duties[1].in_flight.is_some()],
-                value: log.midpoint(), span_error: log.width(),
+                value: utility.midpoint(), span_error: utility.width(),
             });
         }
         Ok(result)
@@ -842,13 +813,21 @@ pub(crate) struct ReleasedReader<'a> {
 }
 
 impl ReleasedReader<'_> {
+    /// An upper bound of any continuation read of this piece (of the rows
+    /// with a command in flight on `side`, or of every row): Jensen,
+    /// E u(C/W) ≤ u(E C / W), at the largest mean, its settlement-clock
+    /// coupling and the slope reach past the last node.
     pub(crate) fn score_upper(&self, side: Option<usize>, wealth: Interval) -> Option<f64> {
+        let moments = &self.piece.moments;
         let gain = match side {
             Some(side) => self.piece.pending_upper[side]?,
-            None => self.piece.moments.support_hull.upper?,
+            None => moments.hull.mean.upper,
         };
-        let cap = Interval::point(gain.max(0.0)).add(self.piece.moments.timing_path_cash).ok()?;
-        Some(cap.div_positive(wealth).ok()?.ln_1p().ok()?.upper)
+        let reach = moments.beyond(self.remaining, 0).ok()?;
+        let mean = Interval::point(gain).add(Interval::point(reach)).ok()?
+            .add(Interval::point(moments.timing_mean_cash.upper)).ok()?;
+        let ratio = Interval::point(mean.upper).div_positive(wealth).ok()?;
+        Some(super::value::reward_moments::finite_utility(ratio).ok()?.upper)
     }
 
     #[cfg(test)]
@@ -877,25 +856,27 @@ pub struct EnclosureTerm {
     pub contribution: f64,
 }
 
-/// Separate upper bounds, in log-utility span units. They are not
-/// additive with the full enclosure, which already contains these terms.
+/// Separate upper bounds, in utility span units. They are not additive
+/// with the full enclosure, which already contains these terms: the
+/// Poisson truncation, the two-moment utility gap u(m₁/W) − (m₁/W −
+/// m₂/(2W²)) (`RewardMoments::utility`) and the settlement-clock coupling.
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MomentErrorTerms {
     pub poisson: f64,
-    pub logarithm: f64,
+    pub utility: f64,
     pub funding_clock: f64,
 }
 
 impl MomentErrorTerms {
     fn valid(self) -> bool {
-        [self.poisson, self.logarithm, self.funding_clock]
+        [self.poisson, self.utility, self.funding_clock]
             .into_iter().all(|span| span.is_finite() && span >= 0.0)
     }
 
     fn merge(&mut self, other: Self) {
         self.poisson = self.poisson.max(other.poisson);
-        self.logarithm = self.logarithm.max(other.logarithm);
+        self.utility = self.utility.max(other.utility);
         self.funding_clock = self.funding_clock.max(other.funding_clock);
     }
 }
@@ -969,10 +950,8 @@ fn absorbs(inputs: &ReleaseInputs<'_>) -> bool {
 #[derive(Clone)]
 struct DisposalMomentCut {
     /// Per physical row; None: not certified (the row reaches a Missing
-    /// row, an uncertified boundary or a divergent cash cycle).
-    support: Vec<Option<CashSupport>>,
+    /// row or an uncertified boundary).
     moments: Vec<Option<super::value::reward_moments::RewardMoments>>,
-    required_wealth: Vec<Option<f64>>,
     poisson: super::value::reward_moments::PoissonMomentError,
     timing_path_cash: Interval,
     timing_mean_cash: Interval,
@@ -980,29 +959,24 @@ struct DisposalMomentCut {
 
 impl DisposalMomentCut {
     fn value(&self, row: usize, wealth: Interval) -> Result<Option<(Interval, MomentErrorTerms)>> {
-        let (Some(support), Some(moments), Some(required)) =
-            (self.support[row], self.moments[row], self.required_wealth[row])
-        else {
-            return Ok(None);
-        };
-        let (floor_ratio, ceiling_ratio) = normalized(support, wealth)?;
-        // Both the reference and all coupled settlement timings must have
-        // strictly positive wealth and preserve the funded reactions: only
-        // the lower side is needed.
-        let wealth_floor = Interval::point(support.lower).add(wealth)?.sub(self.timing_path_cash)?.lower;
-        if floor_ratio <= -1.0 || wealth_floor <= 0.0
-            || wealth.sub(self.timing_path_cash)?.lower < required
-        {
-            return Ok(None);
-        }
-        let timing = self.timing_mean_cash.div_positive(Interval::point(wealth_floor))?.upper;
-        let (value, logarithm) = moments.log_growth(wealth, floor_ratio, ceiling_ratio)?;
-        Ok(Some((value.add(Interval::new(-timing, timing)?)?, MomentErrorTerms {
-            poisson: self.poisson.utility_span(wealth)?,
-            logarithm,
-            funding_clock: Interval::point(timing).scale(2.0)?.upper,
-        })))
+        let Some(moments) = self.moments[row] else { return Ok(None) };
+        moment_value(moments, wealth, self.poisson, self.timing_path_cash, self.timing_mean_cash).map(Some)
     }
+}
+
+/// The utility of a row's moments at `wealth` with its settlement-clock
+/// coupling, and the diagnostic error terms of the read.
+fn moment_value(
+    moments: super::value::reward_moments::RewardMoments, wealth: Interval,
+    poisson: super::value::reward_moments::PoissonMomentError, path: Interval, mean: Interval,
+) -> Result<(Interval, MomentErrorTerms)> {
+    let plain = moments.utility(wealth)?;
+    let value = moments.perturbed(path.upper, mean.upper)?.utility(wealth)?;
+    Ok((value, MomentErrorTerms {
+        poisson: poisson.utility_span(wealth)?,
+        utility: plain.width(),
+        funding_clock: Interval::point(value.width()).sub(Interval::point(plain.width()))?.upper.max(0.0),
+    }))
 }
 
 struct DisposalRewardSegment {
@@ -1092,25 +1066,19 @@ fn certified_departure(
 fn apply_boundary(
     boundary: &[Option<super::value::reward_moments::BoundaryCertificate>],
     certified: &[bool],
-    support: &mut [Option<CashSupport>],
     moments: &mut [Option<super::value::reward_moments::RewardMoments>],
-    required_wealth: &mut [Option<f64>],
     work: &mut dyn SolverWork,
 ) -> Result<()> {
     let n = boundary.len();
-    if certified.len() != n || support.len() != n || moments.len() != n || required_wealth.len() != n {
+    if certified.len() != n || moments.len() != n {
         return Err("boundary terminals do not match the rows".into());
     }
     work.charge(n)?;
     for index in 0..n {
         if !certified[index] {
-            support[index] = None;
             moments[index] = None;
-            required_wealth[index] = None;
         } else if let Some(certificate) = boundary[index] {
-            support[index] = certificate.support.map(CashSupport::with_zero);
             moments[index] = Some(certificate.moments);
-            required_wealth[index] = certificate.required_wealth;
         }
     }
     Ok(())
@@ -1144,7 +1112,7 @@ fn moment_disposal(
     inputs: &ReleaseInputs<'_>, ordinary: &Representatives, ordinary_rows: &JointRows, budget: f64,
     work: &mut dyn SolverWork, stages: &mut ReleaseStages,
 ) -> Result<Option<Disposal>> {
-    use super::value::reward_moments::{RewardMoments, cash_support, required_start_wealth, uniformize};
+    use super::value::reward_moments::{RewardMoments, uniformize};
     let boundaries = || inputs.funding.iter().enumerate().filter(|(_, event)| {
         event.at_ns > inputs.bridge_ns && event.at_ns <= inputs.cutoff_ns
     });
@@ -1266,10 +1234,8 @@ fn moment_disposal(
     )?;
     let boundary = boundary_certificates(inputs, &rows, &physical, piece_start, work)?;
     let certified = certified_rows(&rows, &boundary, work)?;
-    reserve_solver_items::<(Option<CashSupport>, Option<RewardMoments>, Option<f64>)>(work, physical.len())?;
-    let mut support = Vec::with_capacity(physical.len());
+    reserve_solver_items::<Option<RewardMoments>>(work, physical.len())?;
     let mut moments = Vec::with_capacity(physical.len());
-    let mut required_wealth = Vec::with_capacity(physical.len());
     let zero = Interval::point(0.0);
     for (index, node) in physical.nodes.iter().enumerate() {
         work.charge(1)?;
@@ -1284,9 +1250,6 @@ fn moment_disposal(
             None
         };
         moments.push(cash.map(RewardMoments::deterministic).transpose()?);
-        // Include the prefix before closeout in the positivity proof.
-        support.push(cash.map(|cash| CashSupport::two_sided(cash.hull(zero))).transpose()?);
-        required_wealth.push(cash.map(|_| 0.0));
     }
     segments.push(DisposalRewardSegment {
         rows, duration: disposal_duration(piece_start, inputs.cutoff_ns)?, funding: Vec::new(),
@@ -1308,35 +1271,21 @@ fn moment_disposal(
     let mut poisson = super::value::reward_moments::PoissonMomentError::default();
     for segment in segments.into_iter().rev() {
         if !segment.funding.is_empty() {
-            reserve_solver_items::<(Option<CashSupport>, Option<RewardMoments>, Option<f64>)>(work, segment.funding.len())?;
-            let mut jumped_support = Vec::with_capacity(segment.funding.len());
+            reserve_solver_items::<Option<RewardMoments>>(work, segment.funding.len())?;
             let mut jumped_moments = Vec::with_capacity(segment.funding.len());
-            let mut jumped_wealth = Vec::with_capacity(segment.funding.len());
             let mut cash_hull = zero;
             for (target, cash) in segment.funding {
                 work.charge(1)?;
-                jumped_support.push(support[target].map(|after: CashSupport| Ok::<_, String>(after.add(cash)?.with_zero())).transpose()?);
                 jumped_moments.push(moments[target].map(|after: RewardMoments| after.shifted(cash)).transpose()?);
                 cash_hull = cash_hull.hull(cash);
-                jumped_wealth.push(required_wealth[target].map(|after: f64| {
-                    Ok::<_, String>(Interval::point(after).sub(cash)?.upper.max(0.0))
-                }).transpose()?);
             }
-            support = jumped_support;
             moments = jumped_moments;
-            required_wealth = jumped_wealth;
             poisson = poisson.shifted(cash_hull)?;
         }
-        apply_boundary(&segment.boundary, &segment.certified, &mut support, &mut moments, &mut required_wealth, work)?;
-        support = cash_support(&segment.rows, &support, segment.duration.upper, work)?;
-        required_wealth = required_start_wealth(
-            &segment.rows, &required_wealth, segment.duration.upper, work,
-        )?;
+        apply_boundary(&segment.boundary, &segment.certified, &mut moments, work)?;
         (moments, poisson) = uniformize(&segment.rows, &moments, segment.duration, tolerance, poisson, work)?;
     }
-    let physical = DisposalMomentCut {
-        support, moments, required_wealth, poisson, timing_path_cash, timing_mean_cash,
-    };
+    let physical = DisposalMomentCut { moments, poisson, timing_path_cash, timing_mean_cash };
     let mut largest = Interval::point(0.0);
     let mut enclosure = 0.0_f64;
     let mut errors = MomentErrorTerms::default();
@@ -1344,9 +1293,14 @@ fn moment_disposal(
     // A switch destination without a certified value stays Unknown on its
     // own; the ordinary rows reading it stay Unknown with it.
     for row in 0..seeds {
-        let Some((log, diagnostics)) = physical.value(row, reference)? else { continue };
-        let midpoint = log.midpoint();
-        let error = log.sub(Interval::point(midpoint))?;
+        let (utility, diagnostics) = match physical.value(row, reference) {
+            Ok(Some(read)) => read,
+            Ok(None) => continue,
+            Err(reason) if reason.starts_with("Unknown") => continue,
+            Err(reason) => return Err(reason),
+        };
+        let midpoint = utility.midpoint();
+        let error = utility.sub(Interval::point(midpoint))?;
         let span = Interval::point(error.upper.max(-error.lower)).scale(2.0)?.upper;
         // Every certified row, of any width, crosses the switch and is
         // part of this diagnostic: the budget sets accuracy, not existence.
@@ -1355,7 +1309,7 @@ fn moment_disposal(
         errors.merge(diagnostics);
         if span > enclosure {
             enclosure = span;
-            largest = log;
+            largest = utility;
         }
     }
     // Reference-wealth diagnostics do not decide physical solvency.
@@ -1391,8 +1345,8 @@ fn boundary_width<'a>(inputs: &'a ReleaseInputs<'a>, horizon: Interval)
             Err(reason) if reason.starts_with("Unknown:") && !work.refused_since(refused) => f64::INFINITY,
             Err(reason) => return Err(reason),
             Ok(None) => f64::INFINITY,
-            Ok(Some(certificate)) => certificate.support.and_then(|support| support.interval())
-                .map_or(f64::INFINITY, |range| range.width()),
+            // The certified range of the expected remaining cash.
+            Ok(Some(certificate)) => certificate.moments.mean.width(),
         })
     }
 }
@@ -1452,14 +1406,16 @@ struct Projection {
 }
 
 /// Carry cash moments through consecutive ordinary policies. Convert to
-/// log only for the published time grid at the reference wealth; the
-/// moments themselves are published for reads at any wealth.
+/// the utility only for the published time grid's diagnostics at the
+/// reference wealth; the moments themselves are published for reads at
+/// any wealth, and a row is published whenever its moments are certified
+/// (no wealth or cash-support condition gates a row).
 fn ordinary_moment_piece(
     inputs: &ReleaseInputs<'_>, funded: &Representatives, band_rows: &JointRows, projection: &mut Option<Projection>,
     start_ns: u64, end_ns: u64, disposal: &Disposal, later: Option<&OrdinaryMomentCut>, tail_budget: f64,
     work: &mut dyn SolverWork,
 ) -> Result<Option<(PublishedPiece, Option<OrdinaryMomentCut>)>> {
-    use super::value::reward_moments::{RewardMoments, cash_support, required_start_wealth};
+    use super::value::reward_moments::RewardMoments;
     if start_ns >= end_ns {
         return Ok(None);
     }
@@ -1516,10 +1472,8 @@ fn ordinary_moment_piece(
     reserve_solver_items::<Option<super::value::reward_moments::BoundaryCertificate>>(work, kept.len())?;
     let boundary: Vec<_> = kept.iter().map(|&row| band_boundary[row]).collect();
     let marked = rows.reward_rows()?;
-    reserve_solver_items::<(Option<CashSupport>, Option<RewardMoments>, Option<f64>)>(work, physical.len())?;
-    let mut terminal_support = Vec::with_capacity(physical.len());
+    reserve_solver_items::<Option<RewardMoments>>(work, physical.len())?;
     let mut terminal_moments = Vec::with_capacity(physical.len());
-    let mut terminal_capital = Vec::with_capacity(physical.len());
     reserve_solver_items::<Option<Interval>>(work, settlements.len())?;
     let mut settlement_ranges = vec![None::<Interval>; settlements.len()];
     let mut terminal_cash_hull = Interval::point(0.0);
@@ -1527,14 +1481,11 @@ fn ordinary_moment_piece(
         work.charge(1)?;
         if boundary[index].is_some() {
             // Set from the certificate (`apply_boundary`).
-            terminal_support.push(None);
             terminal_moments.push(None);
-            terminal_capital.push(None);
             continue;
         }
         let mut state = start_state;
         let mut funding_cash = Interval::point(0.0);
-        let mut funding_support = funding_cash;
         for (offset, event) in settlements.iter().enumerate() {
             let (next, cash) = super::release::physical_funding_successor(
                 state, inputs.contract, event.rate, cursor + offset,
@@ -1543,7 +1494,6 @@ fn ordinary_moment_piece(
             let range = &mut settlement_ranges[offset];
             *range = Some(range.map_or(cash, |prior| prior.hull(cash)));
             funding_cash = funding_cash.add(cash)?;
-            funding_support = funding_support.hull(funding_cash);
         }
         let target = if let Some(later) = later {
             later.rows.get(&state.canonical())
@@ -1555,32 +1505,22 @@ fn ordinary_moment_piece(
         // A continuation that is not represented or not certified leaves
         // this row (and every row reaching it) Unknown, no other.
         let Some(&target) = target else {
-            terminal_support.push(None);
             terminal_moments.push(None);
-            terminal_capital.push(None);
             continue;
         };
-        terminal_support.push(after.support[target].map(|cash: CashSupport| {
-            Ok::<_, String>(cash.add(funding_cash)?.hull(CashSupport::two_sided(funding_support)?))
-        }).transpose()?);
         terminal_moments.push(after.moments[target].map(|moments: RewardMoments| moments.shifted(funding_cash)).transpose()?);
-        terminal_capital.push(after.required_wealth[target].map(|floor: f64| {
-            Ok::<_, String>(Interval::point(floor).sub(funding_cash)?.upper.max(0.0))
-        }).transpose()?);
     }
     reserve_solver_items::<bool>(work, physical.len())?;
     let all_certified = vec![true; physical.len()];
-    apply_boundary(&boundary, &all_certified, &mut terminal_support, &mut terminal_moments, &mut terminal_capital, work)?;
+    apply_boundary(&boundary, &all_certified, &mut terminal_moments, work)?;
     let duration = disposal_duration(start_ns, end_ns)?;
-    let support = cash_support(rows, &terminal_support, duration.upper, work)?;
-    let capital = required_start_wealth(rows, &terminal_capital, duration.upper, work)?;
-    // Published rows: Built rows with a certified support and funding
-    // floor. A boundary row is never read as a start: its own event rate
+    // Published rows: Built rows with certified moments (`uncertified`
+    // below). A boundary row is never read as a start: its own event rate
     // (the time-interpolation coupling) is not read inside the projection.
     reserve_solver_items::<Option<(usize, Interval)>>(work, funded.len())?;
     let mut starts = vec![None; funded.len()];
     for (restricted, &row) in kept.iter().enumerate() {
-        if boundary[restricted].is_none() && support[restricted].is_some() && capital[restricted].is_some() {
+        if boundary[restricted].is_none() {
             starts[row] = Some((restricted, reference_wealth));
         }
     }
@@ -1636,34 +1576,24 @@ fn ordinary_moment_piece(
     if starts.iter().all(Option::is_none) {
         return Ok(None);
     }
-    // Retain the mapping for ruin proofs even when the reference cut
-    // cannot publish a finite logarithm for this row.
     reserve_solver_items::<Option<usize>>(work, starts.len())?;
-    let moment_rows: Vec<_> = starts.iter().map(|entry| entry.map(|(row, _)| row)).collect();
+
+    let mut moment_rows: Vec<_> = starts.iter().map(|entry| entry.map(|(row, _)| row)).collect();
+    // The time slope of a row's utility enclosure at the reference wealth:
+    // the lower end m₁/W − m₂/(2W²) moves at most s₁/W + s₂/(2W²); the
+    // upper end u(m₁/W) at most u′(m₁/W)·s₁/W with u′(x) = 1/(1+x) ≤ 1 for
+    // x ≥ 0 and 1 − x for x < 0, at the least mean over the piece
+    // (terminal mean less s₁ times its duration).
     let mut slope = 0.0_f64;
-    for entry in starts.iter_mut() {
+    for entry in &starts {
         let Some((row, wealth)) = *entry else { continue };
-        let (Some(row_support), Some(row_capital)) = (support[row], capital[row]) else {
-            return Err("published row lost its certified support".into());
-        };
-        let path = row_support.add(Interval::new(-timing_path_cash.upper, timing_path_cash.upper)?)?;
-        let floor = path.add(wealth)?.lower;
-        // Solvency needs only the lower side.
-        if floor <= 0.0 || wealth.sub(timing_path_cash)?.lower < row_capital {
-            // Omit only the reference-wealth diagnostic. The physical row
-            // remains readable with its own prefix and capital certificate.
-            *entry = None;
-            continue;
-        }
-        // Propagate the moment widening through the Taylor enclosure.
-        // The lower remainder coefficient is loss/(3(1-loss)); the
-        // quadratic and upper remainder together cost at most one.
-        let (lo, _) = normalized(row_support, wealth)?;
-        let loss = Interval::point((-lo).max(0.0));
-        let penalty = loss.div_positive(Interval::point(1.0).sub(loss)?.scale(3.0)?)?;
-        let width = Interval::point(moment_slopes[0]).div_positive(wealth)?
-            .add(Interval::point(moment_slopes[1]).div_positive(wealth)?.div_positive(wealth)?
-                .mul(Interval::point(1.0).add(penalty)?)?)?;
+        let Some(terminal) = terminal_moments[row] else { continue };
+        let least = terminal.mean.sub(Interval::point(moment_slopes[0]).mul(duration)?)?.div_positive(wealth)?.lower;
+        let steepest = Interval::point(1.0).add(Interval::point((-least).max(0.0)))?;
+        let first = Interval::point(moment_slopes[0]).div_positive(wealth)?;
+        let width = first.mul(steepest)?
+            .add(first)?
+            .add(Interval::point(moment_slopes[1]).div_positive(wealth)?.div_positive(wealth)?.scale(0.5)?)?;
         slope = slope.max(width.upper);
     }
     let seconds = (end_ns - start_ns) as f64 / 1e9;
@@ -1680,11 +1610,11 @@ fn ordinary_moment_piece(
     let node_count = count + 1;
     work.charge(node_count.saturating_mul(physical.len()))?;
     let scale = Interval::point(minimum);
-    // Moment tolerances for a log-utility target: log_growth reads
-    // m1/W − ½m2/W² plus a remainder whose m2 coefficient is at most ½
-    // (`RewardMoments::log_growth`), so errors e1 ≤ δW and e2 ≤ δW² move
-    // the bound by at most δ + (½ + ½)δ = 2δ: δ = target/2. A precision
-    // target only; the published enclosure is the actual one.
+    // Moment tolerances for the utility target: the lower end m₁/W −
+    // m₂/(2W²) moves by at most δ + δ/2 under errors e₁ ≤ δW, e₂ ≤ δW²
+    // and the upper end u(m₁/W) by u′·δ (`RewardMoments::utility`); with
+    // δ = target/2 the lower end moves by less than the target. A
+    // precision target only; the published enclosure is the actual one.
     let delta = Interval::point(tail_budget).scale(0.5)?;
     let tolerance = RewardMoments {
         mean: Interval::point(delta.mul(scale)?.lower),
@@ -1724,20 +1654,18 @@ fn ordinary_moment_piece(
         for (funded_row, entry) in starts.iter_mut().enumerate() {
             if funded.nodes[funded_row].exposure == 0.0 { continue; }
             let Some((row, wealth)) = *entry else { continue };
-            let (Some(row_support), Some(row_moments)) = (support[row], moments[row]) else {
+            let Some(row_moments) = moments[row] else {
                 return Err("published row lost its certified moments".into());
             };
-            let (floor_ratio, ceiling_ratio) = normalized(row_support, wealth)?;
-            let floor = Interval::point(row_support.lower).add(wealth)?.sub(timing_path_cash)?.lower;
-            let timing = timing_mean_cash.div_positive(Interval::point(floor))?.upper;
-            let (log, logarithm) = row_moments.log_growth(wealth, floor_ratio, ceiling_ratio)?;
-            let log = log.add(Interval::new(-timing, timing)?)?;
-            errors.merge(MomentErrorTerms {
-                poisson: poisson.utility_span(wealth)?,
-                logarithm,
-                funding_clock: Interval::point(timing).scale(2.0)?.upper,
-            });
-            let offset = log.sub(Interval::point(log.midpoint()))?;
+            let (utility, terms) = match moment_value(row_moments, wealth, poisson, timing_path_cash, timing_mean_cash) {
+                Ok(read) => read,
+                // A moment pair outside E C² ≥ (E C)² beyond its rounding
+                // gives no diagnostic; every read of it is Unknown on its own.
+                Err(reason) if reason.starts_with("Unknown") => { *entry = None; continue; }
+                Err(reason) => return Err(reason),
+            };
+            errors.merge(terms);
+            let offset = utility.sub(Interval::point(utility.midpoint()))?;
             let width = Interval::point(offset.upper.max(-offset.lower)).scale(2.0)?.upper;
             // The computation budget sets the propagation's accuracy and
             // work, never whether a value exists: a valid interval of any
@@ -1777,22 +1705,27 @@ fn ordinary_moment_piece(
     if !interpolation_error.is_finite() {
         return Ok(None);
     }
-    let support_hull = moment_rows.iter().flatten().filter_map(|&row| support[row])
-        .reduce(CashSupport::hull).ok_or("missing ordinary cash support")?;
     let start = if start_ns > inputs.now_ns {
-        reserve_solver_items::<(ModelState, usize, Option<CashSupport>, Option<f64>)>(work, physical.len())?;
+        reserve_solver_items::<(ModelState, usize)>(work, physical.len())?;
         Some(OrdinaryMomentCut {
             rows: physical.iter().enumerate().map(|(row, state)| (state.canonical(), row)).collect(),
             physical: DisposalMomentCut {
-                support: support.clone(), moments: start_moments, required_wealth: capital.clone(),
-                poisson: start_poisson, timing_path_cash, timing_mean_cash,
+                moments: start_moments, poisson: start_poisson, timing_path_cash, timing_mean_cash,
             },
         })
     } else { None };
-    let released = ReleasedMoments {
-        rows: moment_rows, support, support_hull, required_wealth: capital,
-        timing_path_cash, timing_mean_cash, moment_slopes, nodes: moment_nodes, unresolved,
-    };
+    // A diagnostic at the reference wealth cannot remove a physical
+    // row. Only invalid moments themselves make that row unavailable.
+    for row in &mut moment_rows {
+        if let Some(index) = *row
+            && moment_nodes.iter().any(|node| node.moments[index].is_none_or(|m| m.validate().is_err()))
+        {
+            *row = None;
+        }
+    }
+    let released = ReleasedMoments::new(
+        moment_rows, timing_path_cash, timing_mean_cash, moment_slopes, moment_nodes, unresolved,
+    )?;
     Ok(Some((PublishedPiece {
         start_ns, end_ns, moments: released, reference_wealth,
         interpolation_error, enclosure,
@@ -1861,7 +1794,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         return Err("invalid release inputs".into());
     }
     // Cumulative reward moments: the rows are physical states; wealth
-    // enters only when a read converts the published cash moments to log
+    // enters only when a read converts the published cash moments to finite
     // utility at its own wealth.
     reference_wealth(inputs)?;
     let rows_started = std::time::Instant::now();
@@ -1978,12 +1911,10 @@ fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>, work: 
     metrics.positive_candidates = 0;
     metrics.unresolved_candidates = 0;
     metrics.best_lower_bound = None;
-    // A certified ruined baseline is distinct from missing evidence.
     let mut baseline = Vec::with_capacity(inputs.baseline.len());
     for stage in inputs.baseline {
         match score(stage) {
-            Ok(keep) => baseline.push(Some(keep)),
-            Err(reason) if reason.starts_with(super::economic_value::RUIN) => baseline.push(None),
+            Ok(keep) => baseline.push(keep),
             Err(_) => return (false, 0),
         }
     }
@@ -1999,17 +1930,13 @@ fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>, work: 
         bounds.clear();
         let finite = stages.iter().zip(&baseline).all(|(stage, keep)| {
             let Ok(plan) = score(stage) else { return false };
-            if let Some(keep) = keep {
-                let Ok(bound) = advantage(&plan, keep) else { return false };
-                bounds.push(bound);
-            }
+            let Ok(bound) = advantage(&plan, keep) else { return false };
+            bounds.push(bound);
             true
         });
         if !finite { continue; }
         priced += 1;
-        if bounds.is_empty() {
-            metrics.positive_candidates += 1;
-        } else if let Ok((a, e)) = least(&bounds) {
+        if let Ok((a, e)) = least(&bounds) {
             let lower = a - e;
             if lower.is_finite() {
                 metrics.best_lower_bound = Some(metrics.best_lower_bound.map_or(lower, |b| b.max(lower)));
@@ -2121,83 +2048,65 @@ impl SharedOrdinary {
 mod tests {
     use super::*;
 
-    fn one_row_moments(support: Interval, required: f64) -> ReleasedMoments {
+    fn one_row_moments(path: f64) -> ReleasedMoments {
         use super::super::value::reward_moments::{PoissonMomentError, RewardMoments};
         let moments = RewardMoments { mean: Interval::point(1.0), second: Interval::point(4.0) };
-        ReleasedMoments {
-            rows: vec![Some(0)], support: vec![Some(CashSupport::two_sided(support).unwrap())], support_hull: CashSupport::two_sided(support).unwrap(), required_wealth: vec![Some(required)],
-            timing_path_cash: Interval::point(0.0), timing_mean_cash: Interval::point(0.0),
-            moment_slopes: [1.0, 2.0],
-            unresolved: vec![Some(Interval::point(0.0))],
-            nodes: vec![
+        ReleasedMoments::new(
+            vec![Some(0)], Interval::point(path), Interval::point(path), [1.0, 2.0],
+            vec![
                 MomentNode { seconds: 0.0, at: Interval::point(0.0), moments: vec![Some(moments)], poisson: PoissonMomentError::default() },
                 MomentNode { seconds: 1.0, at: Interval::point(1.0), moments: vec![Some(moments)], poisson: PoissonMomentError::default() },
             ],
-        }
+            vec![Some(Interval::point(0.0))],
+        ).unwrap()
     }
 
     #[test]
     fn small_domain_immediate_cash_uses_common_cut_wealth() {
-        let moments = one_row_moments(Interval::new(-2.0, 4.0).unwrap(), 0.0);
+        let moments = one_row_moments(0.0);
         let MomentRead::Value(value) = moments.read_shifted(
             0, Interval::point(100.0), 1.0, Interval::point(-1.0),
         ).unwrap() else { panic!() };
-        // E[C-1]=0, E[(C-1)^2]=4-2+1=3. Omitting the cross term gives 5.
+        // E[C-1]=0, E[(C-1)^2]=4-2+1=3: lower −3/(2·100²) = −0.00015, upper
+        // u(0) = 0. Omitting the cross term would give −0.00025.
         assert!(value.contains(-0.00015) && !value.contains(-0.00025));
     }
 
-    /// A moment read classifies by the whole-path support at its own
-    /// wealth: finite log interval, certified ruin when every path ends at
-    /// nonpositive wealth, Unknown when the support reaches zero or the
-    /// funded-reaction floor is not met.
+    /// A moment read at any positive wealth is a finite utility interval:
+    /// no cash support, wealth floor or funded-reaction floor gates it.
+    /// Between nodes the slope bound widens it; past a node the reach is
+    /// carried into the span; nonpositive wealth is Unknown.
     #[test]
-    fn moment_reads_classify_at_their_own_wealth() {
-        let moments = one_row_moments(Interval::new(-5.0, 6.0).unwrap(), 20.0);
-        moments.validate(1).unwrap();
-        // At a node: E log(1 + C/100) with E C = 1, E C² = 4 is near
-        // 0.0098, enclosed tightly by the Taylor remainder.
+    fn moment_reads_are_finite_at_every_positive_wealth() {
+        let moments = one_row_moments(0.0);
+        let u = |x: f64| if x >= 0.0 { x.ln_1p() } else { x - x * x / 2.0 };
+        // At a node: E u(C/100) with E C = 1, E C² = 4 lies in
+        // [0.01 − 0.0002, u(0.01)].
         let MomentRead::Value(at_node) = moments.read(0, Interval::point(100.0), 1.0).unwrap() else { panic!() };
-        assert!(at_node.contains(0.0098) && at_node.width() < 0.001, "{at_node:?}");
-        // Between nodes the slope bound at this wealth widens it, and the
-        // read still contains the node value.
+        assert!(at_node.contains(0.0098) && at_node.upper <= u(0.01) + 1e-15, "{at_node:?}");
         let MomentRead::Value(between) = moments.read(0, Interval::point(100.0), 0.5).unwrap() else { panic!() };
         assert!(between.contains(0.0098) && between.width() > at_node.width());
-        let mut one_sided = moments.clone();
-        one_sided.support[0].as_mut().unwrap().upper = None;
-        one_sided.support_hull.upper = None;
-        assert!(one_sided.span(Interval::point(100.0)).unwrap().is_finite());
-        assert!(matches!(one_sided.read(0, Interval::point(100.0), 0.5).unwrap(),
-            MomentRead::Value(value) if value.contains(0.0098)));
-        assert!(matches!(moments.read(0, Interval::point(4.0), 0.5).unwrap(), MomentRead::Unknown(_)));
-        assert!(matches!(moments.read(0, Interval::point(-7.0), 0.5).unwrap(), MomentRead::Ruin));
-        let unfunded = one_row_moments(Interval::new(-5.0, 6.0).unwrap(), 200.0);
-        assert!(matches!(unfunded.read(0, Interval::point(100.0), 0.5).unwrap(), MomentRead::Unknown(_)));
+        // Wealth 0.5 below the loss a path could take: still finite.
+        assert!(matches!(moments.read(0, Interval::point(0.5), 0.5).unwrap(), MomentRead::Value(_)));
+        assert!(matches!(moments.read(0, Interval::point(-7.0), 0.5).unwrap(), MomentRead::Unknown(_)));
+        assert!(moments.span(Interval::point(100.0), 1.0).unwrap().is_finite());
+        assert!(moments.span(Interval::point(100.0), 3.0).unwrap() > moments.span(Interval::point(100.0), 1.0).unwrap());
         assert!(moments.heap_bytes() > 0);
     }
 
-    /// Ruin and positivity use the whole-path support widened by the
-    /// Funding settlement-clock prefix, so a settlement inside the window
-    /// can neither hide a ruined path nor certify a finite value whose
-    /// prefix reaches zero wealth; the classification is the same at every
-    /// remaining time of the piece (the support bounds all of them).
+    /// The Funding settlement-clock coupling widens the moments
+    /// (`RewardMoments::perturbed`) and so the read, never removes it.
     #[test]
-    fn funding_clock_prefix_enters_the_ruin_and_positivity_classification() {
-        let mut moments = one_row_moments(Interval::new(-5.0, 6.0).unwrap(), 0.0);
-        // Without a prefix, wealth 8 is finite at every remaining time.
+    fn funding_clock_prefix_widens_the_read() {
+        let plain = one_row_moments(0.0);
+        let coupled = one_row_moments(3.0);
         for remaining in [0.0, 0.25, 0.5, 1.0] {
-            assert!(matches!(moments.read(0, Interval::point(8.0), remaining).unwrap(), MomentRead::Value(_)));
+            let (MomentRead::Value(a), MomentRead::Value(b)) = (
+                plain.read(0, Interval::point(8.0), remaining).unwrap(),
+                coupled.read(0, Interval::point(8.0), remaining).unwrap(),
+            ) else { panic!() };
+            assert!(b.lower <= a.lower && a.upper <= b.upper && b.width() > a.width());
         }
-        moments.timing_path_cash = Interval::point(3.0);
-        for remaining in [0.0, 0.25, 0.5, 1.0] {
-            // 8 + (−5 − 3) reaches zero: Unknown, not finite.
-            assert!(matches!(moments.read(0, Interval::point(8.0), remaining).unwrap(), MomentRead::Unknown(_)));
-            // −10 + (6 + 3) < 0 on every path: certified ruin.
-            assert!(matches!(moments.read(0, Interval::point(-10.0), remaining).unwrap(), MomentRead::Ruin));
-            // Even with some positive outcomes allowed by the support,
-            // the negative mean proves positive probability of ruin.
-            assert!(matches!(moments.read(0, Interval::point(-8.0), remaining).unwrap(), MomentRead::Ruin));
-        }
-        assert_eq!(moments.span(Interval::point(8.0)).unwrap(), f64::INFINITY);
     }
 
     /// Policy memory: two hidden queues ahead of the same shown order with
@@ -2221,19 +2130,4 @@ mod tests {
         // Different bound: different keys.
         assert_ne!(decision(&state(4, 5)), decision(&state(4, 2)));
     }
-
-
-
-    /// The read decides only on the whole successor set (the four cases).
-    #[test]
-    fn successor_classification_reads_every_branch_first() {
-        let ruin = super::super::economic_value::RUIN;
-        assert!(classify_successors(false, None, "x").is_ok());
-        let err = classify_successors(true, None, "x").unwrap_err();
-        assert!(err.starts_with(ruin), "{err}");
-        let err = classify_successors(true, Some("Unknown: open".into()), "x").unwrap_err();
-        assert!(err.starts_with("Unknown") && !err.starts_with(ruin), "{err}");
-        assert_eq!(classify_successors(false, Some("Unknown: open".into()), "x").unwrap_err(), "Unknown: open");
-    }
-
 }

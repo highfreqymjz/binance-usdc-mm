@@ -1,8 +1,10 @@
 //! Economic ledger quantities for one event step (final design §2, §8).
 //!
 //! `ValueVector` carries self-financing cash/profit, risk diagnostics and
-//! resource usage. Funded economic rows score the complete wealth transition
-//! with log utility. Risk and resource coordinates remain available for
+//! resource usage. Economic rows carry the cash of the complete wealth
+//! transition; values read it through the finite utility u(C/W) at the
+//! current real wealth (FINAL_SYSTEM_DESIGN §2). Risk and resource
+//! coordinates remain available for
 //! diagnostics and legal-domain accounting, never as additive economic
 //! penalties.
 //!
@@ -189,18 +191,18 @@ pub(crate) fn wealth_change(
     closing_inventory.sub(opening_inventory)?.add(net_trading_cash)
 }
 
-/// A wholly nonpositive enclosure proves ruin. A straddling enclosure
-/// admits arbitrarily small positive wealth and has no finite log lower bound.
+/// A wealth enclosure that is not strictly positive: no scale for the
+/// utility u(C/W) and no realized log growth.
 pub(crate) fn nonpositive_wealth_reason(wealth: Interval) -> &'static str {
     if wealth.upper <= 0.0 {
-        "Unknown: certified ruin, successor log wealth is negative infinity"
+        "Unknown: nonpositive economic wealth"
     } else {
-        "Unknown: wealth enclosure reaches zero, no finite lower log bound"
+        "Unknown: wealth enclosure reaches zero"
     }
 }
 
 /// A reconciled wealth enclosure a decision reads its values at: valid and
-/// strictly positive (a nonpositive one is ruin or has no log bound).
+/// strictly positive (the scale W of the utility u(C/W)).
 pub(crate) fn positive_wealth(wealth: Interval) -> crate::Result<Interval> {
     wealth.validate()?;
     if wealth.lower <= 0.0 {
@@ -209,14 +211,16 @@ pub(crate) fn positive_wealth(wealth: Interval) -> crate::Result<Interval> {
     Ok(wealth)
 }
 
-/// Apply one capital-neutral change to net wealth, carrying both the
-/// successor and the utility enclosure in the same wealth units. Actual
-/// capital transfers belong to a separate accounting boundary.
+/// The realized log growth log(W'/W) of one capital-neutral change of
+/// booked wealth, with the successor: the operating report's observed,
+/// chain-linked performance on settled periods (`operating_report`). A
+/// reporting statistic of realized wealth, not the economic objective
+/// (the decision values are the finite utility u(C/W), §2).
 pub fn log_wealth_transition(wealth: Interval, change: Interval) -> Result<(Interval, Interval)> {
     wealth.validate()?;
     change.validate()?;
     if wealth.lower <= 0.0 {
-        return Err("Unknown: nonpositive starting wealth in log utility".into());
+        return Err("Unknown: nonpositive starting wealth has no log growth".into());
     }
     let successor = wealth.add(change)?;
     if successor.lower <= 0.0 {

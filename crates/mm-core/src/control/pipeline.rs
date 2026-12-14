@@ -16,7 +16,7 @@
 //!
 //! `stage(cut, plan)` is the model's post-submission state law S_a: the
 //! Core's commitments at the cut, then the plan's commands as model Send
-//! events (each request counted once, in j_a) or waiting intents, with the
+//! events or waiting intents, with the
 //! Core's normalized FIFO beliefs (the two sides' filtered beliefs taken as
 //! their product: each side's belief is filtered by the Core on its own
 //! level) and, for every command already in flight, the posterior of its
@@ -28,7 +28,6 @@ use super::interval::Interval;
 use super::kernel::generator::ModelState;
 use super::kernel::joint_fill;
 use super::kernel::phases::PhaseLaw;
-use super::reward::ValueVector;
 use super::select::ControlInputs;
 use crate::Result;
 
@@ -507,17 +506,15 @@ pub(crate) struct Branch {
     pub mass: f64,
 }
 
-/// S_a: the normalized post-submission state law and j_a.
+/// S_a: the normalized post-submission state law with cash recorded per branch.
 #[derive(Clone, Debug)]
 pub(crate) struct Staged {
     pub states: Vec<Branch>,
-    /// The reward booked by the decision itself: the requests sent now.
-    pub immediate: ValueVector,
     /// Probability error of `states` as a total-variation distance (½ L1;
     /// probability units). A value read over the law moves by at most this
-    /// times the span of the values read (USDC), the economic error the
+    /// times the span of the values read (utility units), the economic error the
     /// decision carries into ε_num (`decide`: `error · span(V)`). Kept apart
-    /// from the value table's own span error (USDC).
+    /// from the value table's own span error (utility units).
     pub error: f64,
 }
 
@@ -648,7 +645,7 @@ fn side_law(
 }
 
 impl StageCut {
-    /// A flat cut has zero log reward from submitting ordinary orders.
+    /// A flat cut has zero immediate cash from submitting ordinary orders.
     /// Immediate answers can install or remove orders and move the BBO,
     /// but they cannot fill. At most four branches are made per side.
     pub(crate) fn zero_reward_support(&self) -> Option<(Interval, f64)> {
@@ -745,17 +742,12 @@ impl StageCut {
         phases: &CommandPhases<'_>, work: &mut dyn super::inventory::SolverWork,
     ) -> Result<Staged> {
         // The plan: waiting intents, then model Send events, each request once.
-        let mut immediate = ValueVector::zero();
         let mut sends = Vec::new();
         if let Some(plan) = plan {
             for intent in plan_intents(cut, plan)? {
                 let PlanIntent::Send { side, command } = intent;
                 sends.push((side, command));
             }
-        }
-        for _ in &sends {
-            immediate.resources[super::reward::REQUESTS] =
-                immediate.resources[super::reward::REQUESTS].add(Interval::point(1.0))?;
         }
         let send_ns = [cut.now_ns; 2];
         // The plan's sends on a cut state whose hidden fills are applied:
@@ -853,7 +845,7 @@ impl StageCut {
         for ((state, _), (cash, mass)) in merged {
             states.push(Branch { state, wealth: cut.economic_wealth, cash, mass: mass / total });
         }
-        Ok(Staged { states, immediate, error: self.probability_tv })
+        Ok(Staged { states, error: self.probability_tv })
     }
 }
 
