@@ -129,7 +129,12 @@ struct LedgerWire {
     cash_product_atoms: i128,
     notional_multiplier: i128,
     trades: OrdMap<u64, Trade>,
+    /// `Ledger` omits an empty archive when it writes (`Index::is_empty`),
+    /// so absence is the current format's encoding of "no archived record",
+    /// not a legacy default. A present but corrupt index is still refused.
+    #[serde(default)]
     archived_trades: Index<u64, Trade>,
+    #[serde(default)]
     archived_cash: Index<String, (i128, i128, bool)>,
     cash_events: OrdMap<String, i128>,
     cash_residuals: OrdMap<String, i128>,
@@ -771,6 +776,23 @@ mod tests {
         ledger.cash_flow("withdrawal".into(), -200, 0, true)?;
         assert_eq!(ledger.trading_wealth(90, 0)?, before);
         assert_eq!(before, 990);
+        Ok(())
+    }
+
+    /// An empty archive is omitted on write; the reader must take absence as
+    /// empty (zero-position, zero-trade ledger survives a checkpoint), while a
+    /// field the format does not define is still refused.
+    #[test]
+    fn empty_archives_round_trip_and_unknown_fields_are_refused() -> Result<()> {
+        let ledger = Ledger::new("TEST".into(), 1_000);
+        let text = serde_json::to_string(&ledger).map_err(|e| e.to_string())?;
+        assert!(!text.contains("archived_trades") && !text.contains("archived_cash"));
+        let restored: Ledger = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        assert_eq!(restored, ledger);
+        assert_eq!((restored.trade_count(), restored.cash_event_count()), (0, 0));
+        let mut value: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        value.as_object_mut().ok_or("ledger is not an object")?.insert("unexpected".into(), 1.into());
+        assert!(serde_json::from_value::<Ledger>(value).is_err());
         Ok(())
     }
 
