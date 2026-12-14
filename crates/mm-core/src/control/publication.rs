@@ -1173,7 +1173,7 @@ fn boundary_certificates(
         work.charge(1)?;
         let refused = work.refusals();
         let certificate = match (status, physical.nodes.get(index)) {
-            (RowStatus::Unbuilt, Some(node)) => match inputs.law.boundary_certificate(&node.state(), horizon, inputs, work) {
+            (RowStatus::Unbuilt, Some(node)) => match inputs.law.boundary_certificate(&node.state(), horizon, inputs, None, work) {
                 Err(reason) if reason.starts_with("Unknown:") && !work.refused_since(refused) => None,
                 other => other?,
             },
@@ -1389,11 +1389,12 @@ fn inventory_end(
     let mut destinations = vec![None; n];
     let mut moments = Vec::with_capacity(n);
     let left = boundary_window(inputs, inputs.operating_end_ns)?;
+    let marked = rows.reward_rows()?;
     for (i, node) in ordinary.nodes.iter().enumerate() {
         if rows.status[i] != RowStatus::Built { continue; }
         work.charge(1)?;
         let before = work.refusals();
-        let cert = match inputs.law.boundary_certificate(&node.state(), left, inputs, work) {
+        let cert = match inputs.law.boundary_certificate(&node.state(), left, inputs, Some(&marked[i]), work) {
             Err(reason) if reason.starts_with("Unknown:") && !work.refused_since(before) => continue,
             other => other?,
         };
@@ -1494,7 +1495,7 @@ fn moment_disposal(
             && (!absorbs(inputs) || !inputs.funding.is_empty() || inputs.law.beyond_depth_support(&next))))
             && !switch.wealth_is_final(&next.core) {
             let refused = work.refusals();
-            match inputs.law.boundary_certificate(&next, remaining, inputs, work) {
+            match inputs.law.boundary_certificate(&next, remaining, inputs, None, work) {
                 Ok(Some(cert)) => {
                     cert.validate()?;
                     if deferred.len() == deferred.capacity() {
@@ -1622,7 +1623,7 @@ fn moment_disposal(
                 // Price them once, after applying the disposal reaction.
                 let left = boundary_window(inputs, at_ns)?;
                 let before = work.refusals();
-                match inputs.law.boundary_certificate(&successor, left, inputs, work) {
+                match inputs.law.boundary_certificate(&successor, left, inputs, None, work) {
                     Ok(Some(cert)) => {
                         cert.validate()?;
                         if outstanding.is_empty() {
@@ -1810,7 +1811,7 @@ fn boundary_width<'a>(inputs: &'a ReleaseInputs<'a>, horizon: BoundaryWindow)
     move |state, work| {
         let unknown = [f64::INFINITY, 0.0, 0.0];
         let refused = work.refusals();
-        Ok(match inputs.law.boundary_certificate(state, horizon, inputs, work) {
+        Ok(match inputs.law.boundary_certificate(state, horizon, inputs, None, work) {
             Err(reason) if reason.starts_with("Unknown:") && !work.refused_since(refused) => unknown,
             Err(reason) => return Err(reason),
             Ok(None) => unknown,

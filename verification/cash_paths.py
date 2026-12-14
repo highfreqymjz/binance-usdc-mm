@@ -22,6 +22,9 @@ def check_pair(a, b):
 
 def report(log):
     results = parse(log)
+    for key, run in results.items():
+        if run["commands"] and not any(lo > 0 for lo, _ in run["bounds"]):
+            raise ValueError(f"command without a strictly positive candidate at {key}")
     cuts = [json.loads(line.removeprefix("cash_path=")) for line in log.splitlines()
             if line.startswith("cash_path=")]
     names = ("Keep", "Bid", "Ask", "Both")
@@ -61,8 +64,15 @@ def report(log):
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("binary", type=Path)
+    cli.add_argument("--exit-costs", action="store_true",
+                     help="audit the nonzero protective Taker fee fixture")
     args = cli.parse_args()
-    run = subprocess.run([args.binary.resolve(), "--exact", "engine_rig::archived_touch_coverage",
+    case = "archived_exit_costs" if args.exit_costs else "archived_touch_coverage"
+    run = subprocess.run([args.binary.resolve(), "--exact", "engine_rig::" + case,
                           "--nocapture"], env={**os.environ, "VTS_CASH_PATH_AUDIT": "1"},
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=True)
+    rates = [int(line.split("archive taker millibp=")[1]) for line in run.stdout.splitlines()
+             if "archive taker millibp=" in line]
+    if len(rates) != len(IDS) or any((r > 0) != args.exit_costs or r < 0 for r in rates):
+        raise ValueError("missing or mismatched protective fee fixture")
     print(json.dumps(report(run.stdout), indent=2, allow_nan=False))

@@ -330,9 +330,62 @@ pub(crate) struct CashGrowth {
     fifo: Option<FifoGate>,
     static_print: Option<(f64, i128, bool)>,
     no_shift: Option<Interval>,
+    // A guaranteed mass settled before cutoff and its known cash. Set
+    // only after the growth lookup, using this cut's actual physical row.
+    settled: Option<(f64, Interval)>,
     answer_slope: f64,
     answer_rate: f64,
     reduction_rate: f64,
+}
+
+/// First resolution before a fixed cut, while a Cancel progresses
+/// through its actual phases. The other clock either kills the path
+/// (possible print against flat inventory) or includes a marked success
+/// (Maker exit of a carried lot). Rejects never count as cancellations.
+#[derive(Clone, Copy)]
+enum SettlementRace {
+    Cancel { print_cap: f64 },
+    Maker { total: f64, fill: f64 },
+}
+
+impl SettlementRace {
+    fn lower(self, cancel: &PhaseLaw, time: Interval) -> Result<f64> {
+        if time.lower <= 0.0 || cancel.immediate != [0.0; 3] || cancel.phases.is_empty() {
+            return Ok(0.0);
+        }
+        let other = match self {
+            Self::Cancel { print_cap } => print_cap,
+            Self::Maker { total, fill } if fill > 0.0 && fill <= total => total,
+            Self::Maker { .. } => return Ok(0.0),
+        };
+        let p = Interval::point;
+        let mut eventual = p(0.);
+        let mut maximum = 0.0_f64;
+        let mut slowest = f64::INFINITY;
+        let mut direct = 0.0;
+        for (i, phase) in cancel.phases.iter().enumerate().rev() {
+            let applied = p(phase.answer[0]).add(p(phase.answer[1]))?;
+            let success = match self {
+                Self::Maker { fill, .. } => p(fill),
+                Self::Cancel { .. } => applied,
+            };
+            let exit = applied.add(p(phase.answer[2]))?.add(p(other))?;
+            let total = exit.add(p(phase.advance))?;
+            if total.lower <= 0.0 { return Ok(0.0); }
+            // D_i = (success_i + advance_i D_{i+1}) / total_i.
+            // Remaining success after t is at most max D times survival.
+            eventual = success.add(eventual.scale(phase.advance)?)?.div_positive(total)?.probability()?;
+            maximum = maximum.max(eventual.upper);
+            slowest = slowest.min(exit.lower);
+            if i == 0 && success.lower > 0.0 {
+                let survival = p(time.lower).scale(-total.upper)?.exp()?;
+                direct = p(1.).sub(survival)?.mul(success)?.div_positive(total)?.probability()?.lower;
+            }
+        }
+        if cancel.phases.len() == 1 || slowest <= 0.0 { return Ok(direct); }
+        let residual = p(time.lower).scale(-slowest)?.exp()?.scale(maximum)?;
+        Ok(direct.max(eventual.sub(residual)?.lower))
+    }
 }
 
 impl CashGrowth {
@@ -421,12 +474,20 @@ impl CashGrowth {
                 let bound = Interval::point(self.lower.abs().max(self.upper.abs()))
                     .add(answer.mul(Interval::from_integer(lots + self.reduction_limit))?)?;
                 let extra = bound.mul(rare)?.add(shift_cash)?.upper;
-                let tighter = quiet.mul(active)?.add(Interval::new(-extra, extra)?)?;
+                // Take exactly the certified submass, not an independent
+                // draw. All other quiet paths retain the original interval,
+                // including zero and the entire possible protection fee.
+                // The exceptional shift allowance is never thinned.
+                let (p, cash) = self.settled.unwrap_or((0.0, Interval::point(0.0)));
+                let other = Interval::point(1.0).sub(Interval::point(p))?.probability()?;
+                let remainder = active.min(Interval::point(other.upper));
+                let tighter = quiet.mul(remainder)?.add(cash.scale(p)?)?
+                    .add(Interval::new(-extra, extra)?)?;
                 mean = Interval::new(mean.lower.max(tighter.lower), mean.upper.min(tighter.upper))?;
                 let rare_square = bound.square()?.mul(rare)?
                     .add(bound.mul(shift_cash)?.scale(2.0)?)?
                     .add(jump.square()?.mul(shifts.square()?.add(shifts)?)?)?;
-                second = second.min(quiet.square()?.mul(active)?.add(rare_square)?.upper);
+                second = second.min(quiet.square()?.mul(remainder)?.add(cash.square()?.scale(p)?)?.add(rare_square)?.upper);
             }
         }
         Ok(BoundaryCertificate { moments: RewardMoments {
@@ -2707,12 +2768,73 @@ impl ProductionLaw<'_> {
             Some(path.sub(fee)?)
         } else { None };
         let result = CashGrowth {
-            lower, upper, fifo, no_shift, flat: q == 0, slope, rate: growth.rate,
+            lower, upper, fifo, no_shift, settled: None, flat: q == 0, slope, rate: growth.rate,
             answer_slope, answer_rate: growth.answer_rate, reduction_rate: growth.reduction_rate,
             reduction_limit, answer_limit, static_print: growth.static_print.then_some((growth.shift_rate, fills, passive_only && window.single_switch)),
         };
         if let Some(memo) = self.boundaries { memo.keep(key, result, work)?; }
         Ok(Some(result))
+    }
+}
+
+impl ProductionLaw<'_> {
+    /// At T all displayed resting orders without in-flight commands
+    /// receive Cancel. They keep their price and priority until the
+    /// answer. No new ordinary order is sent. This calculation applies
+    /// only to the one-pair, solvent, static-print certificate.
+    fn switch_settlement(
+        &self, state: &ModelState, row: &crate::control::value::reward_moments::RewardRow,
+        contract: &crate::contracts::Contract, time: Interval, work: &mut dyn SolverWork,
+    ) -> Result<Option<(f64, Interval)>> {
+        let core = &state.core;
+        if core.pending.iter().any(Option::is_some) || core.awaiting_receipt.iter().any(Option::is_some)
+            || core.orders.iter().all(Option::is_none) || row.flow != Interval::point(0.0)
+        { return Ok(None); }
+        let Some(growth) = self.growth else { return Ok(None) };
+        let Ok(law) = &self.phases[1] else { return Ok(None) };
+        let zero = Interval::point(0.0);
+        if core.inventory == 0 {
+            // Cancel before even the first potentially serving print.
+            // The competing side-specific dominating clock also covers
+            // changing Hawkes states. With two orders use a union bound
+            // on failures. Only applied answers receive credit.
+            let mut failed = zero;
+            for (side, order) in core.orders.iter().enumerate() {
+                if order.is_none() { continue; }
+                work.charge(law.phases.len())?;
+                let p = SettlementRace::Cancel { print_cap: growth.side_rate[side] }.lower(law, time)?;
+                failed = failed.add(Interval::point(1.).sub(Interval::point(p))?)?;
+            }
+            let p = Interval::point(1.).sub(failed)?.lower;
+            return Ok((p > 0.).then_some((p, zero)));
+        }
+        // The only live Maker can retire the entire one-lot position.
+        // Its first-print rate equals its marked notional flow divided
+        // by its exact notional. Until the first event, Cancel adds only
+        // its answer and ageing clocks to the existing physical row.
+        let side = usize::from(core.inventory > 0);
+        let Some(order) = core.orders[side] else { return Ok(None) };
+        if core.inventory.unsigned_abs() != 1 || order.remaining != 1 || core.orders[1-side].is_some() {
+            return Ok(None);
+        }
+        let Some([bid, ask]) = core.economic_bbo_atoms else { return Ok(None) };
+        let lot = contract.units().lot;
+        let money = Interval::from_integer(10_i128.pow(contract.money_decimals.into()));
+        let amount = Interval::from_integer(contract.notional([bid, ask][side], lot)?).div_positive(money)?;
+        work.charge(row.marks.len())?;
+        let mut total = zero;
+        let mut served = zero;
+        for edge in &row.marks {
+            total = total.add(Interval::point(edge.rate))?;
+            served = served.add(edge.maker)?;
+        }
+        if served.lower <= 0.0 || amount.lower <= 0.0 { return Ok(None); }
+        work.charge(law.phases.len())?;
+        let p = SettlementRace::Maker {
+            fill: served.div_positive(amount)?.lower, total: total.upper,
+        }.lower(law, time)?;
+        let earned = Interval::from_integer(contract.notional(ask - bid, lot)?).div_positive(money)?.scale(0.5)?;
+        Ok((p > 0.).then_some((p, earned)))
     }
 }
 
@@ -2732,7 +2854,8 @@ impl EventLaw for ProductionLaw<'_> {
 
     fn boundary_certificate(
         &self, state: &ModelState, window: crate::control::publication::BoundaryWindow,
-        release: &crate::control::publication::ReleaseInputs<'_>, work: &mut dyn SolverWork,
+        release: &crate::control::publication::ReleaseInputs<'_>,
+        at_switch: Option<&crate::control::value::reward_moments::RewardRow>, work: &mut dyn SolverWork,
     ) -> Result<Option<crate::control::value::reward_moments::BoundaryCertificate>> {
         use crate::control::value::reward_moments::{BoundaryCertificate, RewardMoments};
         work.charge(1)?;
@@ -2742,7 +2865,10 @@ impl EventLaw for ProductionLaw<'_> {
         if crate::control::terminal::wealth_is_final(&state.core) && state.core.unreported.iter().all(Option::is_none) {
             return Ok(Some(BoundaryCertificate { moments: RewardMoments::deterministic(Interval::point(0.0))? }));
         }
-        let Some(growth) = self.committed_boundary(state, window, release, work)? else { return Ok(None) };
+        let Some(mut growth) = self.committed_boundary(state, window, release, work)? else { return Ok(None) };
+        if window.disposal && growth.no_shift.is_some() && let Some(row) = at_switch {
+            growth.settled = self.switch_settlement(state, row, release.economics.pricing.contract, horizon, work)?;
+        }
         let Some(build) = self.boundaries else { return growth.certificate(horizon).map(Some) };
         let (proof, reused) = build.proofs.0.lock().map_err(|_| "exit proof cache poisoned")?
             .evaluate(growth, horizon, work)?;
@@ -2858,6 +2984,57 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
+    fn cancellation_race_counts_applied_answers_only_and_keeps_the_deadline() {
+        use super::super::phases::Phase;
+        let p = Interval::point;
+        let mut law = PhaseLaw { phases: vec![Phase { answer: [3., 1., 2.], advance: 0. }],
+            breakpoints: vec![], immediate: [0.; 3] };
+        let close = SettlementRace::Maker { total: 4., fill: 1. };
+        let cancel = SettlementRace::Cancel { print_cap: 4. };
+        for t in [0., 0.001, 0.2, 1.] {
+            let finish = -(-10.0_f64 * t).exp_m1();
+            for (race, truth) in [(close, 0.1 * finish), (cancel, 0.4 * finish)] {
+                let actual = race.lower(&law, p(t)).unwrap();
+                assert!(actual <= truth && truth - actual < 1e-12, "{actual} > {truth}");
+            }
+        }
+        // Phase advance precedes an applied answer. Against an
+        // independent competing clock, success by t is the integrated
+        // Erlang(2) density discounted by exp(-4t).
+        law.phases = vec![Phase { answer: [0.; 3], advance: 3. }, Phase { answer: [3., 0., 0.], advance: 0. }];
+        for t in [0.001, 0.2, 1., 10.] {
+            let exact = 9. / 49. * (1. - (1. + 7. * t) * (-7.0_f64 * t).exp());
+            let bound = cancel.lower(&law, p(t)).unwrap();
+            assert!(bound >= 0. && bound <= exact + f64::EPSILON);
+            if t >= 1. { assert!(bound > 0.); }
+        }
+        assert_eq!(close.lower(&law, Interval::new(0., 1.).unwrap()).unwrap(), 0.);
+        law.immediate[2] = 1.;
+        assert_eq!(close.lower(&law, p(1.)).unwrap(), 0.);
+    }
+
+    #[test]
+    fn known_settlement_is_not_charged_an_exit_fee_or_reused_as_an_earlier_exit() {
+        let mut g = CashGrowth { lower: -12., upper: 4., flat: false, fifo: None,
+            no_shift: Some(Interval::new(-10., 2.).unwrap()), settled: None, static_print: Some((0., 1, true)),
+            rate: 2., slope: 2., answer_limit: Some(1), reduction_limit: 1,
+            reduction_rate: 1., answer_rate: 5., answer_slope: 1. };
+        let t = Interval::point(1.);
+        let mut cache = CertificateCache::default();
+        let mut work = usize::MAX;
+        let before = cache.evaluate(g, t, &mut work).unwrap().0.moments;
+        g.settled = Some((0.25, Interval::point(2.)));
+        let (after, reused) = cache.evaluate(g, t, &mut work).unwrap();
+        assert!(!reused);
+        // 1/4 settles passively at +2. The rest can still lose 10 each.
+        assert!(before.mean.contains(-10.) && after.moments.mean.contains(-7.));
+        assert!(after.moments.mean.lower > -7.000001 && after.moments.mean.contains(2.));
+        assert!(after.moments.second.contains(76.) && after.moments.second.upper < 76.000001);
+        g.settled = None;
+        assert_eq!(cache.evaluate(g, t, &mut work).unwrap().0.moments, before);
+    }
+
+    #[test]
     fn fifo_gate_encloses_poisson_tail_and_size_biased_moments() {
         let gate = FifoGate { events: 5, service: 0.3, removal: 0.0, addition: 0.0, shift: 0.0 };
         let nu = 0.3_f64;
@@ -2898,7 +3075,7 @@ pub(crate) mod tests {
     #[test]
     fn a_single_vacate_is_paid_once_even_when_cancel_and_fill_race() {
         let growth = CashGrowth { lower: -2.0, upper: 1.0, flat: false, fifo: None,
-            no_shift: None, static_print: Some((0.0, 1, true)), rate: 5.0, slope: 2.0, answer_limit: Some(1),
+            no_shift: None, settled: None, static_print: Some((0.0, 1, true)), rate: 5.0, slope: 2.0, answer_limit: Some(1),
             reduction_limit: 0, reduction_rate: 0.0, answer_rate: 5.0, answer_slope: 1.0 };
         let m = growth.certificate(Interval::point(1.0)).unwrap().moments;
         assert!(m.mean.contains(-3.0) && m.mean.contains(2.0) && m.mean.width() < 5.000001);
@@ -2908,7 +3085,7 @@ pub(crate) mod tests {
     #[test]
     fn quiet_touch_tightens_inventory_without_losing_rare_shift_costs() {
         let mut growth = CashGrowth { lower: -4.0, upper: 4.0, flat: false, fifo: None,
-            no_shift: Some(Interval::new(-1.0, 2.0).unwrap()), static_print: Some((0.0, 1, true)),
+            no_shift: Some(Interval::new(-1.0, 2.0).unwrap()), settled: None, static_print: Some((0.0, 1, true)),
             rate: 5.0, slope: 2.0, answer_limit: Some(1), reduction_limit: 1,
             reduction_rate: 1.0, answer_rate: 5.0, answer_slope: 1.0 };
         let t = Interval::point(1.0);
@@ -2925,7 +3102,7 @@ pub(crate) mod tests {
 
     #[test]
     fn absence_of_prints_only_annuls_flat_responsibility() {
-        let growth = CashGrowth { lower: -2.0, upper: 2.0, flat: true, fifo: None, no_shift: None, static_print: None,
+        let growth = CashGrowth { lower: -2.0, upper: 2.0, flat: true, fifo: None, no_shift: None, settled: None, static_print: None,
             rate: 0.0, slope: 3.0, answer_limit: None, reduction_limit: 0, reduction_rate: 0.0, answer_rate: 2.0, answer_slope: 1.0 };
         let t = Interval::point(1.0);
         let mut cache = CertificateCache::default();
