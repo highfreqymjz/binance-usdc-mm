@@ -1577,6 +1577,7 @@ pub(crate) struct RowAssembly {
     final_slot: bool,
     interrupted: bool,
     pub(crate) local_floor: Option<usize>,
+    pub(crate) priced_floor: usize,
     pub(crate) resolution: Option<f64>,
 }
 
@@ -1694,7 +1695,7 @@ impl RowAssembly {
             // every remaining branch has a finite certificate estimate.
             // The publication pass must independently recertify each exit.
             if retain_rewards && next >= added_seeds
-                && local_floor.is_some_and(|minimum| next >= minimum)
+                && local_floor.is_some_and(|minimum| next >= minimum.max(self.priced_floor))
                 && priority.last().is_some_and(|&(tier, key, _)| tier < 2
                     && self.resolution.is_none_or(|budget| tier == 0
                         && f64::from_bits(key) <= budget / local_floor.unwrap_or(1).max(1) as f64))

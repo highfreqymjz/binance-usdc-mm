@@ -1690,6 +1690,13 @@ fn ordinary_rows(
 ) -> Result<JointRows> {
     let mut rows = super::kernel::generator::RowAssembly::default();
     rows.local_floor = local_floor(inputs);
+    // Booking can change the event rates. Revisit at least the old
+    // *priced* support, never promote its certified exits to seed rows.
+    // This is a work floor only, not a new error or admission tolerance.
+    if rows.local_floor.is_some() && !inputs.same_bookings && let Some(old) = inputs.incumbent {
+        rows.priced_floor = old.pieces.iter()
+            .map(|p| p.moments.rows.iter().flatten().count()).max().unwrap_or(0);
+    }
     // Share one tick of utility over the initial frontier. This orders
     // work only. Admission always uses actual conditional bounds.
     rows.resolution = inputs.rolling.then_some(inputs.budget);

@@ -459,11 +459,22 @@ fn reward_partition(
     rows: &[RewardRow], ends: &[RewardMoments], indicator: Option<&[f64]>,
     work: &mut dyn crate::control::inventory::SolverWork,
 ) -> Result<Option<(Vec<usize>, Vec<usize>)>> {
+    refine_rewards(rows, ends, indicator, work, true)
+}
+
+fn refine_rewards(
+    rows: &[RewardRow], ends: &[RewardMoments], indicator: Option<&[f64]>,
+    work: &mut dyn crate::control::inventory::SolverWork, incremental: bool,
+) -> Result<Option<(Vec<usize>, Vec<usize>)>> {
     use crate::control::inventory::reserve_solver_items;
     use std::hash::{Hash, Hasher};
     let n = rows.len();
     if n < 2 { return Ok(None); }
     reserve_solver_items::<([usize; 4], [(u64, usize); 2])>(work, n)?;
+    reserve_solver_items::<(usize, bool, bool)>(work, n)?;
+    let mut child = vec![usize::MAX; n];
+    let mut split = vec![false; n];
+    let mut dirty = vec![true; n];
     let mut labels = vec![0; n];
     let mut next = vec![0; n];
     let mut representatives = Vec::with_capacity(n);
@@ -474,6 +485,8 @@ fn reward_partition(
     loop {
         heads.clear();
         representatives.clear();
+        child.fill(usize::MAX);
+        split.fill(false);
         // Zero-cash moves within a block cancel against its diagonal.
         // A paid internal event keeps D and S, including its cross term.
         let signature = |i: usize| {
@@ -494,17 +507,39 @@ fn reward_partition(
             }
             let key = |j: usize| (labels[j], rows[j].price, bits(rows[j].flow),
                 bits(ends[j].mean), bits(ends[j].second), indicator.map(|g| g[j].to_bits()));
+            let parent = labels[i];
+            if !dirty[parent] {
+                if child[parent] == usize::MAX {
+                    child[parent] = representatives.len();
+                    representatives.push(i);
+                }
+                next[i] = child[parent];
+                continue;
+            }
             let mut hash = std::collections::hash_map::DefaultHasher::new();
-            key(i).hash(&mut hash);
-            if classes != 0 { for edge in signature(i) { edge.hash(&mut hash); } }
+            // Parent equality already implies equality of all static fields.
+            // Only successor labels and internal-edge cancellation can change.
+            if classes == 0 {
+                key(i).hash(&mut hash);
+            } else {
+                parent.hash(&mut hash);
+                for edge in signature(i) { edge.0.hash(&mut hash); }
+            }
             let head = heads.entry(hash.finish()).or_insert(usize::MAX);
             let mut j = *head;
             while j != usize::MAX {
-                if key(i) == key(j) && (classes == 0 || signature(i).eq(signature(j))) { break; }
+                let equivalent = if classes == 0 {
+                    key(i) == key(j)
+                } else {
+                    parent == labels[j] && signature(i).eq(signature(j))
+                };
+                if equivalent { break; }
                 j = links[j];
             }
             if j == usize::MAX {
                 next[i] = representatives.len();
+                if child[parent] != usize::MAX { split[parent] = true; }
+                child[parent] = next[i];
                 representatives.push(i);
                 links[i] = *head;
                 *head = i;
@@ -514,6 +549,17 @@ fn reward_partition(
         }
         if representatives.len() == n { return Ok(None); }
         if representatives.len() == classes { return Ok(Some((next, representatives))); }
+        if incremental && classes != 0 {
+            // An unsplit class with no edges into a split class sees only
+            // an injective renaming of its old signature. Include internal
+            // zero-cash edges here: a split can make them observable.
+            dirty.fill(false);
+            for (i, row) in rows.iter().enumerate() {
+                if split[labels[i]] || row.marks.iter().any(|e| split[labels[e.target]]) {
+                    dirty[next[i]] = true;
+                }
+            }
+        }
         classes = representatives.len();
         std::mem::swap(&mut labels, &mut next);
     }
@@ -1000,6 +1046,33 @@ mod tests {
 
 
 
+
+    #[test]
+    fn incremental_partitions_match_full_refinement() {
+        let point = Interval::point;
+        for seed in 0..32 {
+            let mut graph = Vec::new();
+            let mut end = Vec::new();
+            let mut indicator = Vec::new();
+            for i in 0..48 {
+                let j = i % 24;
+                graph.push((i, (i / 24) * 24 + (j + 1) % 24, 1., point(0.)));
+                if (j + seed) % 7 == 0 {
+                    graph.push((i, (i / 24) * 24 + (j + seed) % 24, 2., point((seed % 3) as f64)));
+                }
+                end.push(RewardMoments::deterministic(point(f64::from(j == seed % 24))).unwrap());
+                indicator.push(f64::from(j == 4));
+            }
+            let generator = marked(48, &graph);
+            for g in [None, Some(indicator.as_slice())] {
+                let solve = |incremental| refine_rewards(generator.reward_rows().unwrap(), &end,
+                    g, &mut work(), incremental).unwrap();
+                let full = solve(false);
+                assert!(full.is_some());
+                assert_eq!(solve(true), full);
+            }
+        }
+    }
 
     #[test]
     fn cyclic_publication_matches_independent_forward_measure() {
