@@ -88,7 +88,6 @@ pub(crate) struct ReleaseInputs<'a> {
     pub contract: &'a crate::contracts::Contract,
     /// The decision exposure: the post-submission states of the decisions
     /// this release serves, with their weights.
-    pub exposure: &'a [(ModelState, f64)],
     pub baseline: &'a [Staged],
     pub candidates: &'a [Vec<Staged>],
     pub publication_reserve_ns: u64,
@@ -1856,7 +1855,7 @@ fn ordinary_moment_band(
 pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Result<PublishedValue> {
     if !(inputs.now_ns < inputs.bridge_ns && inputs.bridge_ns <= inputs.operating_end_ns
         && inputs.operating_end_ns <= inputs.cutoff_ns)
-        || !(inputs.budget.is_finite() && inputs.budget > 0.0) || inputs.exposure.is_empty()
+        || !(inputs.budget.is_finite() && inputs.budget > 0.0) || (inputs.baseline.is_empty() && inputs.candidates.is_empty())
         || inputs.funding.windows(2).any(|pair| pair[0].at_ns > pair[1].at_ns)
     {
         return Err("invalid release inputs".into());
@@ -1869,9 +1868,9 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
     // A refusal while the shared rows are built names its stage and cost
     // too: a failed solve keeps what it spent, not only a successful one.
     let mut shared = SharedOrdinary::build(inputs, work).map_err(|reason| format!(
-        "{reason} (stage ordinary rows after {} ns of a {} ns applicability, {} exposure points, {} candidates, \
+        "{reason} (stage ordinary rows after {} ns of a {} ns applicability, {} candidates, \
          delivery reserve {} ns)",
-        elapsed_ns(rows_started), inputs.bridge_ns - inputs.now_ns, inputs.exposure.len(), inputs.candidates.len(),
+        elapsed_ns(rows_started), inputs.bridge_ns - inputs.now_ns, inputs.candidates.len(),
         inputs.publication_reserve_ns,
     ))?;
     let mut stages = ReleaseStages {
@@ -2062,8 +2061,9 @@ impl SharedOrdinary {
                 support_ends.push(representatives.len());
             }
         }
-        for (state, weight) in inputs.exposure {
-            representatives.add_exposure(*state, *weight, work)?;
+        for (state, weight) in super::decide::Exposure::weighted(inputs.baseline, inputs.candidates) {
+            work.charge(1)?;
+            representatives.add_exposure(state, weight, work)?;
         }
         let mut reference = inputs.reference.clone();
         reference.tick_atoms = inputs.economics.tick_atoms;

@@ -1641,7 +1641,7 @@ mod tests {
         for law in exposed {
             let mut work = usize::MAX;
             let exposure = decide::exposure(cut, law, None, &|_, _| Ok(()), &mut work).unwrap();
-            states.extend(exposure.points.iter().map(|(state, _)| state.canonical()));
+            states.extend(exposure.points().iter().map(|(state, _)| state.canonical()));
         }
         let rows: Vec<ModelState> = states.into_iter().collect();
         let values: Vec<f64> = rows.iter().map(value).collect();
@@ -1815,8 +1815,8 @@ mod tests {
         let table = release(&cut, &law, &laws, flat, f64::MAX, &|_, _| 0.0);
         let mut work = usize::MAX;
         let exposure = decide::exposure(&cut, &law, None, &|_, _| Ok(()), &mut work).unwrap();
-        assert!(!exposure.points.is_empty());
-        let branches: Vec<_> = exposure.points.iter().map(|&(state, mass)| crate::control::pipeline::Branch {
+        assert!(!exposure.points().is_empty());
+        let branches: Vec<_> = exposure.points().iter().map(|&(state, mass)| crate::control::pipeline::Branch {
             state, wealth: exposure.wealth, cash: crate::control::interval::Interval::point(0.0), mass,
         }).collect();
         let reader = table.reader(0).unwrap();
@@ -2195,7 +2195,7 @@ mod tests {
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None },
         };
         let mut work = usize::MAX;
-        let states = decide::exposure(&cut, &law, None, &|_, _| Ok(()), &mut work).unwrap().points;
+        let states = decide::exposure(&cut, &law, None, &|_, _| Ok(()), &mut work).unwrap().points();
         assert!(states.iter().any(|(state, _)| state.core.orders.iter().all(Option::is_some)));
         // Unreadable windows: the live decision is Unknown.
         cut.request_windows = Err("no server-counter baseline".into());

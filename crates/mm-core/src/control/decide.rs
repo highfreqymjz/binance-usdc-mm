@@ -624,7 +624,9 @@ fn visit_staged(
             .saturating_sub(domain.sides[1].count())).unwrap_or(u64::MAX),
         ..Coverage::default()
     };
-    let mut tally = LevelTally::new(&domain, work)?;
+    // Per-price coverage is reported by a decision (`LiveScanCoverage`);
+    // a release's exposure enumeration reports none, so it keeps no tally.
+    let mut tally = (!building_release).then(|| LevelTally::new(&domain, work)).transpose()?;
     // a0: Keep with an obligation at the cut, Wait without one.
     let baseline_style = if cut.orders.iter().any(|order| order.remaining_lots > 0) || !cut.pending.is_empty() {
         CandidateLabelStyle::Keep
@@ -672,7 +674,7 @@ fn visit_staged(
             }
         }
         coverage.visited = coverage.visited.saturating_add(1);
-        if let Some(level) = tally.level(&domain, plan) {
+        if let Some(level) = tally.as_mut().and_then(|tally| tally.level(&domain, plan)) {
             level.reached += 1;
         }
         super::inventory::reserve_solver_items::<Change>(work, plan.len())?;
@@ -708,7 +710,7 @@ fn visit_staged(
         };
         if omitted.is_some() {
             coverage.refused = coverage.refused.saturating_add(1);
-            if let Some(level) = tally.level(&domain, plan) {
+            if let Some(level) = tally.as_mut().and_then(|tally| tally.level(&domain, plan)) {
                 level.refused += 1;
             }
         }
@@ -756,13 +758,15 @@ fn visit_staged(
             if plan.len() == 2 {
                 coverage.pairs_valued = coverage.pairs_valued.saturating_add(1);
             }
-            if let Some(level) = tally.level(&domain, plan) {
+            if let Some(level) = tally.as_mut().and_then(|tally| tally.level(&domain, plan)) {
                 level.valued += 1;
             }
         }
         Ok(())
     });
-    tally.coverage(&domain, &mut coverage);
+    if let Some(tally) = &tally {
+        tally.coverage(&domain, &mut coverage);
+    }
     coverage.bounded = bounded_plans.get();
     if result.is_ok() && region_dominated.get() {
         coverage.bounded = coverage.bounded.saturating_add(
@@ -786,9 +790,9 @@ fn visit_staged(
 /// enumeration covered the whole domain.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Exposure {
-    /// The visited plans' staged physical states, each plan/cut law with
-    /// weight one.
-    pub points: Vec<(ModelState, f64)>,
+    /// The visited plans' staged laws: each plan/cut law enters the
+    /// release's exposure with weight one (`Exposure::weighted`); the
+    /// states are not copied a second time.
     pub baseline: Vec<Staged>,
     pub candidates: Vec<Vec<Staged>>,
     /// The hull of the visited branches' reconciled wealth: the wealth the
@@ -799,6 +803,30 @@ pub(crate) struct Exposure {
     /// one of their states finds it outside the released rows and omits
     /// the plan as Unknown (never valued by a guess).
     pub ended: Option<String>,
+}
+
+impl Exposure {
+    /// Each positive-mass branch of every staged law, baseline first, with
+    /// its law's weight one normalized over that law's mass.
+    pub(crate) fn weighted<'a>(baseline: &'a [Staged], candidates: &'a [Vec<Staged>])
+        -> impl Iterator<Item = (ModelState, f64)> + 'a
+    {
+        baseline.iter().chain(candidates.iter().flatten()).flat_map(|stage| {
+            let total: f64 = stage.states.iter().map(|branch| branch.mass).sum();
+            stage.states.iter().filter(|branch| branch.mass > 0.0)
+                .map(move |branch| (branch.state, branch.mass / total))
+        })
+    }
+
+    /// The exposure as one aggregated point law, per state.
+    #[cfg(test)]
+    pub(crate) fn points(&self) -> Vec<(ModelState, f64)> {
+        let mut points = std::collections::BTreeMap::<ModelState, f64>::new();
+        for (state, weight) in Self::weighted(&self.baseline, &self.candidates) {
+            *points.entry(state).or_insert(0.0) += weight;
+        }
+        points.into_iter().collect()
+    }
 }
 
 /// The decision exposure a release serves: the post-submission states of
@@ -815,7 +843,7 @@ pub(crate) fn exposure(
     cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, previous: Option<&Candidate>,
     legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>, work: &mut dyn SolverWork,
 ) -> Result<Exposure> {
-    let mut points = std::collections::BTreeMap::<ModelState, f64>::new();
+    let mut exposed = 0usize;
     let mut baseline = Vec::new();
     let mut candidates = Vec::new();
     let mut wealth: Option<Interval> = None;
@@ -840,11 +868,6 @@ pub(crate) fn exposure(
         if !keep {
             super::inventory::reserve_solver_items::<Vec<Staged>>(work, 1)?;
         }
-        for branch in staged.iter().flat_map(|stage| &stage.states) {
-            if branch.mass > 0.0 && !points.contains_key(&branch.state) {
-                super::inventory::reserve_solver_items::<(ModelState, f64)>(work, 1)?;
-            }
-        }
         for stage in &staged {
             let total: f64 = stage.states.iter().map(|branch| branch.mass).sum();
             if !(total.is_finite() && total > 0.0)
@@ -853,12 +876,12 @@ pub(crate) fn exposure(
                 return Err("release exposure needs a nonnegative state law".into());
             }
             for &branch in &stage.states {
-                let super::pipeline::Branch { state, wealth: held, mass, .. } = branch;
+                let super::pipeline::Branch { wealth: held, mass, .. } = branch;
                 if mass > 0.0 {
                     if let Some(held) = held {
                         wealth = Some(wealth.map_or(held, |hull| hull.hull(held)));
                     }
-                    *points.entry(state).or_insert(0.0) += mass / total;
+                    exposed += 1;
                 }
             }
         }
@@ -870,10 +893,10 @@ pub(crate) fn exposure(
         Ok(true)
     })?;
     let ended = ended.or(unstaged);
-    if points.is_empty() {
+    if exposed == 0 {
         return Err(ended.unwrap_or_else(|| "Unknown: no legal plan at the cut has a staged law".into()));
     }
-    Ok(Exposure { points: points.into_iter().collect(), baseline, candidates, wealth, ended })
+    Ok(Exposure { baseline, candidates, wealth, ended })
 }
 
 /// The least advantage interval over the inventories of an unbooked
