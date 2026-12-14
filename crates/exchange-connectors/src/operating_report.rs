@@ -670,6 +670,18 @@ mod tests {
         assert_eq!(volume["rolling_out_by_target"]["raw_atoms"], 198);
         assert_eq!(volume["volume_progress"]["gross_execution_atoms"], 396);
         assert_eq!(volume["volume_progress"]["retained_atom_usd_nanos"], 198_000_000_000_u64);
+        let receipt = json!({"trade_id": 1, "native_trade_id": 1, "source": "statement",
+            "quote_qty": "198.000000000000000001", "commission": "-1", "commission_asset": "USDC"});
+        evidence["receipts"] = json!([receipt]);
+        let compared = report(&evidence)?;
+        assert_eq!(compared["receipt_checks"][0]["quote_minus_booked_18"], 1);
+        assert_eq!(compared["receipt_checks"][0]["commission_minus_booked_18"], 0);
+        assert_eq!(compared["rolling"], volume["rolling"]);
+        evidence["receipts"][0]["native_trade_id"] = json!(2);
+        assert!(report(&evidence).is_err());
+        evidence["receipts"] = json!([receipt, receipt]);
+        assert!(report(&evidence).is_err());
+        evidence["receipts"] = json!([]);
         evidence["history_from_ns"] = json!(start + 1);
         assert!(report(&evidence)?["volume_progress"].is_null());
         evidence["history_from_ns"] = json!(start);

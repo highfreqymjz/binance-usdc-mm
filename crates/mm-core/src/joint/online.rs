@@ -641,12 +641,9 @@ impl ProjectedNaturalGradient {
     }
     /// Apply to a staged estimator. Publish the parameters only after validation.
     ///
-    /// Each step is O(Σ_target n³) in the per-target parameter count n plus
-    /// one incremental stability certificate per tried step fraction
-    /// (`StabilityWorkspace::certify_incremental`), in the workspace's
-    /// storage. `parameters` is replaced only by a candidate that
-    /// `validate_incremental` accepted in this call: a law without a
-    /// certificate of its own integrated kernel is never left in it.
+    /// Each proposal must improve or preserve the frozen packet score
+    /// and contract in the fixed norm. False discards the staged update
+    /// without invalidating an already certified predictor.
     #[allow(clippy::too_many_arguments)]
     fn step(
         &mut self,
@@ -658,7 +655,7 @@ impl ProjectedNaturalGradient {
         mark_counts: &[Vec<u64>],
         tail_excess: &[u64],
         workspace: &mut StepWorkspace,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if !dt.is_finite() || dt <= 0.0 || !self.valid_for(parameters) {
             return Err("online estimator: invalid interval or information factor".into());
         }
@@ -1007,7 +1004,12 @@ impl ProjectedNaturalGradient {
                     break;
                 }
                 if !stepped {
-                    return Err("online estimator: cannot certify a stable update".into());
+                    // At zero intensity step the proposed marks still
+                    // changed. Forgetting can make that proposal worse.
+                    // A genuinely invalid incumbent must still fail.
+                    parameters.validate_online(&self.stability_weights, stability)?;
+                    self.forgetting = forgetting;
+                    return Ok(false);
                 }
                 fraction *= 0.5;
             }
@@ -1084,7 +1086,7 @@ impl ProjectedNaturalGradient {
         self.updates = self.updates.saturating_add(1);
         // The accepted candidate becomes the law; its storage is reused.
         std::mem::swap(parameters, candidate);
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -1129,8 +1131,6 @@ fn copy_memory(target: &mut Memory, source: &Memory) {
     target.basis.channels.clone_from(channels);
 }
 
-/// Storage an estimator step reuses: the candidate and proposed laws, the
-/// per-target vectors and the stability certificate of the last accepted law.
 /// The conditional class law of the aggregate trades of one channel given
 /// the visible state (final design §5: one event-conditional law p(m|i,X)),
 /// over the classes of the response (`joint::response::ClassKey`):
@@ -1354,8 +1354,7 @@ pub struct OnlineStats {
     /// Events with no positive finite intensity or no supported mark mass:
     /// counted, not scored.
     pub unsupported_events: u64,
-    /// Observations whose time preceded the previous one's: taken at the
-    /// previous time, with no exposure.
+    /// Clock regressions that interrupted the covered segment.
     pub reordered: u64,
     /// Live Hawkes state required to continue the covered interval after restart.
     #[serde(deserialize_with = "Option::deserialize")]
@@ -1380,6 +1379,9 @@ pub struct OnlineStats {
     pub packet_log_normalizer: f64,
     #[serde(default)]
     pub extra_packet_marks: u64,
+    /// Completed intervals scored but left out of the recursive fit.
+    #[serde(default)]
+    pub declined_updates: u64,
     #[serde(default)]
     pub current_packet_size: u64,
     /// Endpoint and per-channel mark multiplicities for the open batch.
@@ -1520,6 +1522,7 @@ impl OnlineFilter {
                 packet_log_factorial: 0.,
                 packet_log_normalizer: 0.,
                 extra_packet_marks: 0,
+                declined_updates: 0,
                 current_packet_size: 0,
                 batch_time: None,
                 batch_marks: Vec::new(),
@@ -1552,7 +1555,9 @@ impl OnlineFilter {
             || !stats.packet_log_factorial.is_finite() || stats.packet_log_factorial < 0.
             || stats.batch_marks.iter().flatten().try_fold(0u64, |n, (_,c)| n.checked_add(*c)) != Some(stats.current_packet_size)
             || stats.extra_packet_marks > stats.channels.iter().fold(0u64, |n,c| n.saturating_add(c.events))
-            || stats.batch_time.is_some_and(|time| !time.is_finite())
+            || stats.batch_time.is_some_and(|time| !time.is_finite() || Some(time) != stats.time)
+            || stats.batch_time.is_some() != (stats.current_packet_size > 0)
+            || stats.extra_packet_marks < stats.current_packet_size.saturating_sub(1)
             || stats.batch_marks.len() > stats.channels.len()
             || (stats.batch_time.is_none() && stats.batch_marks.iter().any(|v| !v.is_empty()))
             || (stats.batch_time.is_some() && stats.batch_marks.len() != stats.channels.len())
@@ -1582,8 +1587,10 @@ impl OnlineFilter {
                 || group.counts.len() != law.channels.len()
                 || group.mark_counts.len() != law.channels.len()
                 || group.tail_excess.len() != law.channels.len()
-                || group.mark_counts.iter().zip(&law.channels).any(|(counts, channel)| {
+                || group.mark_counts.iter().zip(&law.channels).enumerate().any(|(i, (counts, channel))| {
                     counts.len() != channel.marks.bins.len() + 1
+                        || counts.iter().try_fold(0u64, |n, &c| n.checked_add(c)) != Some(group.counts[i])
+                        || (counts.last() == Some(&0) && group.tail_excess[i] != 0)
                 })
                 || group.features.first() != Some(&1.0)
             {
@@ -1635,8 +1642,8 @@ impl OnlineFilter {
     }
     /// Apply the completed interval to the estimator and `parameters`. The
     /// step runs on a staged copy of the estimator in reused storage; a
-    /// refused step leaves the estimator, the interval and `parameters` as
-    /// they were.
+    /// declined proposal consumes its scored interval once. Invalid inputs
+    /// leave the interval pending and return an error.
     pub fn finish_learning_interval(&mut self, parameters: &mut Parameters) -> Result<()> {
         if let Some(group) = &self.pending_learning {
             let estimator = self.stats.estimator.as_ref().ok_or("missing online estimator")?;
@@ -1658,11 +1665,17 @@ impl OnlineFilter {
                 &group.tail_excess,
                 &mut self.workspace.step,
             );
-            if let Err(reason) = stepped {
-                self.workspace.staged = Some(staged);
-                return Err(reason);
+            match stepped {
+                Ok(true) => self.workspace.staged = self.stats.estimator.replace(staged),
+                Ok(false) => {
+                    self.workspace.staged = Some(staged);
+                    self.stats.declined_updates = self.stats.declined_updates.saturating_add(1);
+                }
+                Err(reason) => {
+                    self.workspace.staged = Some(staged);
+                    return Err(reason);
+                }
             }
-            self.workspace.staged = self.stats.estimator.replace(staged);
             self.workspace.interval = self.pending_learning.take();
         }
         Ok(())
@@ -1760,6 +1773,12 @@ impl OnlineFilter {
     /// Ends the covered interval: what follows a stream interruption is not
     /// silence, and the excitation before it is not known to still hold.
     pub fn interrupt(&mut self) {
+        // Normal stream breaks finish the preceding interval first.
+        // An externally interrupted, unfinished packet cannot cross a gap.
+        if let Some(group) = self.pending_learning.take() {
+            self.workspace.interval = Some(group);
+            self.stats.declined_updates = self.stats.declined_updates.saturating_add(1);
+        }
         self.stats.memory = None;
         self.stats.at_initial_boundary = false;
         self.stats.features.clear();
