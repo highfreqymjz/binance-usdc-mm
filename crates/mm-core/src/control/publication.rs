@@ -68,6 +68,7 @@ pub(crate) struct ReleaseInputs<'a> {
     pub publication_reserve_ns: u64,
     pub refine_ranking: bool,
     pub incumbent: Option<&'a ReleasedTable>,
+    pub same_bookings: bool,
     /// The hull of the exposure's reconciled wealth (`decide::Exposure::wealth`).
     pub wealth: Interval,
     /// The resource that ended the exposure's enumeration before every
@@ -152,6 +153,8 @@ pub(crate) struct PublishedValue {
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ReleaseStages {
     pub residual_rows: usize,
+    #[serde(default)]
+    pub reused_exit_proofs: usize,
     pub event_law_ns: u64,
     /// The condition chain the event law read: exposure stays, their
     /// segments in the leaves, leaves, and trade and decay transitions.
@@ -1674,7 +1677,7 @@ fn boundary_width<'a>(inputs: &'a ReleaseInputs<'a>, horizon: Interval)
 // attempts at least the previous graph before stopping at a new frontier.
 // Calendar jumps still require explicit closure across cursor changes.
 fn local_floor(inputs: &ReleaseInputs<'_>) -> Option<usize> {
-    (inputs.rolling && inputs.funding.is_empty()).then(|| inputs.incumbent.map_or(0, |t| {
+    (inputs.rolling && inputs.funding.is_empty()).then(|| inputs.incumbent.filter(|_| inputs.same_bookings).map_or(0, |t| {
         // Delivered rows exclude first exits. Use the operator dimension
         // so a renewal can actually advance past the previous frontier.
         t.pieces.iter().map(|p| p.moments.unresolved.len()).max().unwrap_or(t.rows.len())

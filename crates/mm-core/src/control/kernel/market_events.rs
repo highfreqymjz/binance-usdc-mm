@@ -537,6 +537,8 @@ struct GrowthKey {
 /// deriving it again.
 #[derive(Default)]
 pub(crate) struct BoundaryMemo {
+    pub(crate) proofs: std::sync::Arc<ExitProofs>,
+    pub(crate) reused_proofs: std::sync::atomic::AtomicUsize,
     derived: std::sync::Mutex<std::collections::BTreeMap<GrowthKey, CashGrowth>>,
     /// Per Funding cursor, the outward-rounded sum of the largest absolute
     /// signed rate of every settlement from it through the disposal cutoff
@@ -660,6 +662,52 @@ pub(crate) struct PredictionMemo {
     states: std::sync::Mutex<std::collections::BTreeMap<ModelState, CachedResult<Vec<PredictedEvent>>>>,
     /// The most atoms an installation's level law took under this law.
     level_law_atoms: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Default)]
+pub(crate) struct ExitProofs(std::sync::Mutex<CertificateCache>);
+
+type ExitProof = crate::control::value::reward_moments::BoundaryCertificate;
+
+// Only memoize the pure numerical map (growth, remaining time) -> moments.
+// Never cache eligibility, a price, a decision, or a validity deadline.
+// Re-derive growth under the new account, fee and calendar cut before lookup.
+// Equality includes FIFO, static print constraints and all rate/size bounds.
+#[derive(Debug, Default)]
+struct CertificateCache {
+    entries: Vec<(CashGrowth, Interval, ExitProof)>,
+    cursor: usize,
+}
+
+impl CertificateCache {
+    fn evaluate(&mut self, growth: CashGrowth, horizon: Interval, work: &mut dyn SolverWork)
+        -> Result<(ExitProof, bool)>
+    {
+        if let Some((_, _, proof)) = self.entries.iter().rev()
+            .find(|(g, h, _)| *h == horizon && *g == growth)
+        {
+            return Ok((*proof, true));
+        }
+        let proof = growth.certificate(horizon)?;
+        // Bound retained storage independently of trading activity. Eviction
+        // can only cause recomputation. Never retain a failed evaluation.
+        const SLOTS: usize = 64;
+        if self.entries.is_empty() {
+            let bytes = SLOTS * std::mem::size_of::<(CashGrowth, Interval, ExitProof)>();
+            if work.memory_left().is_some_and(|n| n < bytes as u64) {
+                return Ok((proof, false));
+            }
+            work.reserve(bytes)?;
+            self.entries.try_reserve_exact(SLOTS).map_err(|_| "exit proof allocation failed")?;
+        }
+        if self.entries.len() < SLOTS {
+            self.entries.push((growth, horizon, proof));
+        } else {
+            self.entries[self.cursor] = (growth, horizon, proof);
+            self.cursor = (self.cursor + 1) % SLOTS;
+        }
+        Ok((proof, false))
+    }
 }
 
 impl PredictionMemo {
@@ -2488,7 +2536,14 @@ impl EventLaw for ProductionLaw<'_> {
         if crate::control::terminal::wealth_is_final(&state.core) && state.core.unreported.iter().all(Option::is_none) {
             return Ok(Some(BoundaryCertificate { moments: RewardMoments::deterministic(Interval::point(0.0))? }));
         }
-        self.committed_boundary(state, release, work)?.map(|growth| growth.certificate(horizon)).transpose()
+        let Some(growth) = self.committed_boundary(state, release, work)? else { return Ok(None) };
+        let Some(build) = self.boundaries else { return growth.certificate(horizon).map(Some) };
+        let (proof, reused) = build.proofs.0.lock().map_err(|_| "exit proof cache poisoned")?
+            .evaluate(growth, horizon, work)?;
+        if reused {
+            build.reused_proofs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(Some(proof))
     }
 
     fn disposal_depth(&self) -> Option<&crate::control::model::DisposalDepthLaw> {
@@ -2622,6 +2677,17 @@ pub(crate) mod tests {
         let growth = CashGrowth { lower: -2.0, upper: 2.0, flat: true, fifo: None, static_print: None,
             rate: 0.0, slope: 3.0, answer_limit: None, reduction_limit: 0, reduction_rate: 0.0, answer_rate: 2.0, answer_slope: 1.0 };
         let t = Interval::point(1.0);
+        let mut cache = CertificateCache::default();
+        let mut work = usize::MAX;
+        for (input, time, reused) in [
+            (growth, t, false), (growth, t, true),
+            (growth, Interval::point(1.0_f64.next_up()), false),
+            (CashGrowth { flat: false, ..growth }, t, false),
+            (CashGrowth { upper: 2.0_f64.next_up(), ..growth }, t, false),
+        ] {
+            let result = cache.evaluate(input, time, &mut work).unwrap();
+            assert_eq!(result, (input.certificate(time).unwrap(), reused));
+        }
         let flat = growth.certificate(t).unwrap().moments;
         assert_eq!(flat.second.upper, 0.0);
         let held = CashGrowth { flat: false, ..growth }.certificate(t).unwrap().moments;

@@ -27,12 +27,14 @@ impl Interval {
             Self { lower: rounded.next_down(), upper: rounded.next_up() }
         }
     }
+    #[inline]
     pub fn validate(self) -> Result<()> {
         if !self.lower.is_finite() || !self.upper.is_finite() || self.lower > self.upper {
             return Err("invalid cell interval".into());
         }
         Ok(())
     }
+    #[inline]
     fn rounded(lower: f64, upper: f64) -> Result<Self> {
         let result = Self {
             lower: lower.next_down(),
@@ -41,6 +43,7 @@ impl Interval {
         result.validate()?;
         Ok(result)
     }
+    #[inline]
     pub fn add(self, other: Self) -> Result<Self> {
         self.validate()?;
         other.validate()?;
@@ -84,6 +87,7 @@ impl Interval {
         }
         self.add(other.neg())
     }
+    #[inline]
     pub fn mul(self, other: Self) -> Result<Self> {
         self.validate()?;
         other.validate()?;
@@ -96,10 +100,13 @@ impl Interval {
         if other == Self::point(1.0) {
             return Ok(self);
         }
-        // Nonnegative operands: the extreme products are the endpoint
-        // products, the same values the four-product scan selects.
-        if self.lower >= 0.0 && other.lower >= 0.0 {
-            let (lower, upper) = (self.lower * other.lower, self.upper * other.upper);
+        // Uniformization weights are nonnegative even when the cash
+        // interval straddles zero. Select the same extreme products as
+        // the four-corner scan, preserving directed rounding and errors.
+        if self.lower >= 0.0 || other.lower >= 0.0 {
+            let (p, x) = if self.lower >= 0.0 { (self, other) } else { (other, self) };
+            let lower = x.lower * if x.lower < 0.0 { p.upper } else { p.lower };
+            let upper = x.upper * if x.upper < 0.0 { p.lower } else { p.upper };
             if !lower.is_finite() || !upper.is_finite() {
                 return Err("cell interval multiplication overflow".into());
             }
@@ -247,6 +254,7 @@ impl Interval {
         self.lower <= value && value <= self.upper
     }
     /// Multiplication by an exact scalar.
+    #[inline]
     pub fn scale(self, factor: f64) -> Result<Self> {
         if !factor.is_finite() {
             return Err("non-finite interval scale".into());
@@ -422,3 +430,25 @@ pub(crate) fn log_ratio_series(z: Interval) -> Result<Interval> {
         .map(|hazard| hazard.max(Interval::point(0.0)))
 }
 
+
+#[cfg(test)]
+mod weight_tests {
+    use super::Interval as I;
+
+    #[test]
+    fn signed_cash_times_probability_matches_all_four_corners() {
+        for p in [I::new(0., 0.7).unwrap(), I::point(0.3), I::new(0.1, 1.).unwrap()] {
+            for x in [(-9., -4.), (-3., 0.), (-4., 9.), (0., 3.), (1e-310, 2e-310)] {
+                let cash = I::new(x.0, x.1).unwrap();
+                let corners = [p.lower * x.0, p.lower * x.1, p.upper * x.0, p.upper * x.1];
+                let oracle = I::rounded(
+                    corners.into_iter().fold(f64::INFINITY, f64::min),
+                    corners.into_iter().fold(f64::NEG_INFINITY, f64::max),
+                ).unwrap();
+                assert_eq!(p.mul(cash).unwrap(), oracle);
+                assert_eq!(cash.mul(p).unwrap(), oracle);
+            }
+        }
+        assert!(I::point(f64::MAX).mul(I::new(-3., 1.).unwrap()).is_err());
+    }
+}
