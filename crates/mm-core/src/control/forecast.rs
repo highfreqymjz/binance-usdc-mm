@@ -374,7 +374,7 @@ fn solve(
     // generator the release solves, its identity anchored on the counted
     // generations): the queue's progress towards a fill, the counts and the
     // stopping state are exact coordinates, never aggregated.
-    let mut representatives = Representatives::counting(counting);
+    let mut representatives = Representatives::priced(economics, Some(counting))?;
     let mut start: BTreeMap<usize, f64> = BTreeMap::new();
     for &(state, mass) in staged {
         if !(mass.is_finite() && mass > 0.0) {

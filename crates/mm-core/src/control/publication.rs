@@ -167,6 +167,7 @@ pub struct ReleaseStages {
     pub exposure_ns: u64,
     pub ordinary_rows_ns: u64,
     pub ordinary_states: usize,
+    pub relative_structures: usize,
     pub ordinary_edges: usize,
     pub maximum_exit_per_second: f64,
     /// Totals over all admitted propagations, before/after lumping.
@@ -237,9 +238,29 @@ impl PublishedValue {
     ) -> Result<ReleasedTable> {
         let reference_count = self.bands.first().map_or(0, |band| band.policy.decisions.len());
         reserve_solver_items::<(super::reference::DecisionKey, Vec<super::reference::RelativeCommand>)>(work, reference_count)?;
-        reserve_solver_items::<(ModelState, usize)>(work, self.representatives.len())?;
+        // Do not re-materialize every absolute frontier key at delivery.
+        // Keep the union of readable rows across all calendar pieces.
+        let n = self.representatives.len();
+        reserve_solver_items::<bool>(work, n)?;
+        let mut readable = vec![false; n];
+        for piece in &self.pieces {
+            work.charge(n)?;
+            if piece.moments.rows.len() != n { return Err("inconsistent release projection".into()); }
+            for (live, row) in readable.iter_mut().zip(&piece.moments.rows) {
+                *live |= row.is_some();
+            }
+        }
+        let count = readable.iter().filter(|&&live| live).count();
+        reserve_solver_items::<(ModelState, usize)>(work, count)?;
         reserve_solver_items::<ReleasedPiece>(work, self.pieces.len())?;
-        let rows: Vec<ModelState> = self.representatives.nodes.iter().map(|node| node.state).collect();
+        let mut rows = Vec::with_capacity(count);
+        for (node, &live) in self.representatives.nodes.iter().zip(&readable) {
+            if live { rows.push(node.state()); }
+        }
+        for piece in &mut self.pieces {
+            let mut mask = readable.iter();
+            piece.moments.rows.retain(|_| mask.next().copied().unwrap_or(false));
+        }
         let mut rows_by_state: Vec<usize> = (0..rows.len()).collect();
         rows_by_state.sort_unstable_by_key(|&row| rows[row]);
         let table = ReleasedTable {
@@ -953,7 +974,7 @@ fn admit_funding_successors(
 ) -> Result<usize> {
     let present = representatives.len();
     for row in first..present {
-        let point = representatives.nodes[row].state;
+        let point = representatives.nodes[row].state();
         let ordinal = point.funding_cursor;
         let Some(event) = funding.get(ordinal) else { continue };
         if event.at_ns <= start_ns || event.at_ns > end_ns {
@@ -1045,7 +1066,7 @@ fn boundary_certificates(
         work.charge(1)?;
         let refused = work.refusals();
         let certificate = match (status, physical.nodes.get(index)) {
-            (RowStatus::Unbuilt, Some(node)) => match inputs.law.boundary_certificate(&node.state, horizon, inputs, work) {
+            (RowStatus::Unbuilt, Some(node)) => match inputs.law.boundary_certificate(&node.state(), horizon, inputs, work) {
                 Err(reason) if reason.starts_with("Unknown:") && !work.refused_since(refused) => None,
                 other => other?,
             },
@@ -1168,7 +1189,7 @@ fn switch_support(
     let mut mass = vec![None; ordinary.len()];
     let mut queue = Vec::with_capacity(ordinary.len());
     for (i, node) in ordinary.nodes.iter().enumerate() {
-        if node.exposure > 0.0 && node.state.funding_cursor == 0 {
+        if node.exposure > 0.0 && node.funding_cursor == 0 {
             mass[i] = Some(node.exposure);
             queue.push((i, node.exposure));
         }
@@ -1179,7 +1200,7 @@ fn switch_support(
         let i = queue[head].0;
         let weight = mass[i].ok_or("missing switch entry")?;
         head += 1;
-        let state = ordinary.nodes[i].state;
+        let state = ordinary.nodes[i].state();
         let k = state.funding_cursor;
         let start = if k == 0 { inputs.now_ns } else { inputs.funding[k - 1].at_ns };
         let end = if k == cursor { inputs.bridge_ns } else { inputs.funding[k].at_ns };
@@ -1212,7 +1233,7 @@ fn switch_support(
     }
     queue.retain_mut(|(i, h)| {
         *h = mass[*i].unwrap_or(*h);
-        ordinary.nodes[*i].state.funding_cursor == cursor &&
+        ordinary.nodes[*i].funding_cursor == cursor &&
             (rows.status[*i] == RowStatus::Built ||
                 (cursor > 0 && inputs.funding[cursor - 1].at_ns == inputs.bridge_ns))
     });
@@ -1250,7 +1271,7 @@ fn moment_disposal(
     *strip = None;
     let support = switch_support(inputs, ordinary, ordinary_rows, cursor, work)?;
     let switch = switch_policy(inputs);
-    let mut physical = Representatives::default();
+    let mut physical = Representatives::priced(inputs.economics, None)?;
     reserve_solver_items::<Option<usize>>(work, ordinary.len())?;
     let mut destinations = vec![None; ordinary.len()];
     let mut deferred = Vec::new();
@@ -1261,7 +1282,7 @@ fn moment_disposal(
     let start_bytes = work.admitted();
     for (i, priority) in support {
         work.charge(1)?;
-        let mut state = ordinary.nodes[i].state;
+        let mut state = ordinary.nodes[i].state();
         // A settlement at H can itself trigger liquidation. No new
         // ordinary or disposal request precedes that first exit.
         let switched = (|| -> Result<()> {
@@ -1368,7 +1389,7 @@ fn moment_disposal(
         // a boundary certificate stays Unknown; no other row is rejected.
         let boundary = boundary_certificates(inputs, &rows, &physical, piece_start, work)?;
         let certified = certified_rows(&rows, &boundary, work)?;
-        let mut next = Representatives::default();
+        let mut next = Representatives::priced(inputs.economics, None)?;
         reserve_solver_items::<Option<(usize, Interval)>>(work, physical.len())?;
         let mut funding = Vec::with_capacity(physical.len());
         let mut timing_range: Option<Interval> = None;
@@ -1377,7 +1398,7 @@ fn moment_disposal(
             if moving_cash && certified[index] && let Some((_, event)) = settlement {
                 // An earlier settlement can precede the first exit. Keep
                 // its cash in the timing range even on a killed row.
-                let cash = super::release::funding_cash(&node.state, inputs.contract, event.rate)?;
+                let cash = super::release::funding_cash(&node.state(), inputs.contract, event.rate)?;
                 timing_range = Some(timing_range.map_or(cash, |v| v.hull(cash)));
             }
             // Never reseed a killed path. Its boundary already includes
@@ -1388,9 +1409,9 @@ fn moment_disposal(
             }
             let (mut successor, cash) = match settlement {
                 Some((ordinal, event)) => super::release::physical_funding_successor(
-                    node.state, inputs.contract, event.rate, ordinal,
+                    node.state(), inputs.contract, event.rate, ordinal,
                 )?,
-                None => (node.state, Interval::point(0.0)),
+                None => (node.state(), Interval::point(0.0)),
             };
             let can_react = if switches {
                 match successor.core.liquidation(inputs.contract) {
@@ -1443,7 +1464,7 @@ fn moment_disposal(
             let built = rows.status[index] == super::kernel::generator::RowStatus::Built;
             let cash = if built && certified[index] {
                 super::terminal::covered_closeout_cash(
-                    &node.state, inputs.contract, inputs.disposal_economics, inputs.cutoff_ns,
+                    &node.state(), inputs.contract, inputs.disposal_economics, inputs.cutoff_ns,
                     inputs.law.disposal_depth(), work,
                 )?
             } else {
@@ -1622,7 +1643,8 @@ fn band_rows(
 }
 
 struct OrdinaryMomentCut {
-    rows: std::collections::BTreeMap<ModelState, usize>,
+    // Sorted global row numbers in the same frozen representation.
+    rows: Vec<usize>,
     physical: DisposalMomentCut,
 }
 
@@ -1683,7 +1705,7 @@ fn ordinary_moment_piece(
     // The band's one physical event structure, restricted to the class of
     // this piece's Funding cursor (ordinary events keep the cursor): no
     // second prediction or build.
-    reserve_solver_items::<(usize, ModelState)>(work, funded.len())?;
+    reserve_solver_items::<usize>(work, funded.len())?;
     // ETFSP: keep the rows whose every reachable row is Built or a
     // certified boundary (the set kept is closed under the events); a row
     // reaching a Missing row or an uncertified boundary stays Unknown
@@ -1691,12 +1713,12 @@ fn ordinary_moment_piece(
     let band_boundary = boundary_certificates(inputs, band_rows, funded, start_ns, work)?;
     let certified = certified_rows(band_rows, &band_boundary, work)?;
     let kept: Vec<usize> = (0..funded.len())
-        .filter(|&row| funded.nodes[row].state.funding_cursor == cursor && certified[row])
+        .filter(|&row| funded.nodes[row].funding_cursor == cursor && certified[row])
         .collect();
     if kept.is_empty() {
         return Ok(None);
     }
-    let physical: Vec<ModelState> = kept.iter().map(|&row| funded.nodes[row].state).collect();
+    let physical = |i: usize| funded.nodes[kept[i]].state();
     let rows = if kept.len() == band_rows.len()
         && band_rows.status.iter().all(|status| *status == super::kernel::generator::RowStatus::Built)
     {
@@ -1712,19 +1734,19 @@ fn ordinary_moment_piece(
     reserve_solver_items::<Option<super::value::reward_moments::BoundaryCertificate>>(work, kept.len())?;
     let boundary: Vec<_> = kept.iter().map(|&row| band_boundary[row]).collect();
     let marked = rows.reward_rows()?;
-    reserve_solver_items::<Option<RewardMoments>>(work, physical.len())?;
-    let mut terminal_moments = Vec::with_capacity(physical.len());
+    reserve_solver_items::<Option<RewardMoments>>(work, kept.len())?;
+    let mut terminal_moments = Vec::with_capacity(kept.len());
     reserve_solver_items::<Option<Interval>>(work, settlements.len())?;
     let mut settlement_ranges = vec![None::<Interval>; settlements.len()];
     let mut terminal_cash_hull = Interval::point(0.0);
-    for (index, &start_state) in physical.iter().enumerate() {
+    for index in 0..kept.len() {
         work.charge(1)?;
         if boundary[index].is_some() {
             // Set from the certificate (`apply_boundary`).
             terminal_moments.push(None);
             continue;
         }
-        let mut state = start_state;
+        let mut state = physical(index);
         let mut funding_cash = Interval::point(0.0);
         for (offset, event) in settlements.iter().enumerate() {
             let (next, cash) = super::release::physical_funding_successor(
@@ -1736,22 +1758,22 @@ fn ordinary_moment_piece(
             funding_cash = funding_cash.add(cash)?;
         }
         let target = if let Some(later) = later {
-            later.rows.get(&state.canonical())
+            funded.index(&state).and_then(|row| later.rows.binary_search(&row).ok())
         } else {
             let ordinary = if settlements.is_empty() { Some(kept[index]) } else { funded.index(&state) };
-            ordinary.and_then(|row| disposal.destinations[row].as_ref())
+            ordinary.and_then(|row| disposal.destinations[row])
         };
         terminal_cash_hull = terminal_cash_hull.hull(funding_cash);
         // A continuation that is not represented or not certified leaves
         // this row (and every row reaching it) Unknown, no other.
-        let Some(&target) = target else {
+        let Some(target) = target else {
             terminal_moments.push(None);
             continue;
         };
         terminal_moments.push(after.moments[target].map(|moments: RewardMoments| moments.shifted(funding_cash)).transpose()?);
     }
-    reserve_solver_items::<bool>(work, physical.len())?;
-    let all_certified = vec![true; physical.len()];
+    reserve_solver_items::<bool>(work, kept.len())?;
+    let all_certified = vec![true; kept.len()];
     apply_boundary(&boundary, &all_certified, &mut terminal_moments, work)?;
     let duration = disposal_duration(start_ns, end_ns)?;
     // Published rows: Built rows with certified moments (`uncertified`
@@ -1848,7 +1870,7 @@ fn ordinary_moment_piece(
         && (delivery - start_ns).min(end_ns - delivery) as f64 / 1e9 * span_slope > inputs.budget;
     let count = 1 + usize::from(refine);
     let node_count = count + 1;
-    work.charge(node_count.saturating_mul(physical.len()))?;
+    work.charge(node_count.saturating_mul(kept.len()))?;
     let scale = Interval::point(minimum);
     // Moment tolerances for the utility target: the lower end m₁/W −
     // m₂/(2W²) moves by at most δ + δ/2 under errors e₁ ≤ δW, e₂ ≤ δW²
@@ -1880,9 +1902,9 @@ fn ordinary_moment_piece(
         || state.core.unreported[side].is_some());
     reserve_solver_items::<f64>(work, terminal_moments.len())?;
     let indicator: Vec<f64> = (0..terminal_moments.len())
-        .map(|row| if physical.get(row).is_some_and(open) { 1.0 } else { 0.0 }).collect();
+        .map(|row| if open(&physical(row)) { 1.0 } else { 0.0 }).collect();
     let (grid, unresolved) = residual::propagate(
-        inputs.incumbent, &physical, rows, &terminal_moments, &times, tolerance, inherited, &indicator, stages, work,
+        inputs.incumbent, physical, rows, &terminal_moments, &times, tolerance, inherited, &indicator, stages, work,
     )?;
     let unresolved = unresolved.ok_or("missing unresolved column")?;
     reserve_solver_items::<MomentNode>(work, node_count)?;
@@ -1927,7 +1949,7 @@ fn ordinary_moment_piece(
         let offset = Interval::point(elapsed).sub(at)?;
         time_error = time_error.max(offset.upper.abs().max(offset.lower.abs()));
         if index == count && start_ns > inputs.now_ns {
-            reserve_solver_items::<Option<RewardMoments>>(work, physical.len())?;
+            reserve_solver_items::<Option<RewardMoments>>(work, kept.len())?;
             start_moments = moments.clone();
             start_poisson = poisson;
         }
@@ -1946,9 +1968,8 @@ fn ordinary_moment_piece(
         return Ok(None);
     }
     let start = if start_ns > inputs.now_ns {
-        reserve_solver_items::<(ModelState, usize)>(work, physical.len())?;
         Some(OrdinaryMomentCut {
-            rows: physical.iter().enumerate().map(|(row, state)| (state.canonical(), row)).collect(),
+            rows: kept,
             physical: DisposalMomentCut {
                 moments: start_moments, poisson: start_poisson, timing_path_cash, timing_mean_cash,
             },
@@ -2050,6 +2071,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
     let mut stages = ReleaseStages {
         ordinary_rows_ns: elapsed_ns(rows_started),
         ordinary_states: shared.rows.status.len(),
+        relative_structures: shared.representatives.relative_states(),
         ordinary_edges: shared.rows.column.len(),
         maximum_exit_per_second: -shared.rows.diagonal.iter().copied().fold(0.0, f64::min),
         ..ReleaseStages::default()
@@ -2211,7 +2233,7 @@ struct SharedOrdinary {
 
 impl SharedOrdinary {
     fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Result<Self> {
-        let mut representatives = Representatives::default();
+        let mut representatives = Representatives::priced(inputs.economics, None)?;
         // Assign physical rows by *complete* support in decision order,
         // before adding the aggregate exposure weights. Shared rows keep
         // their first index and each additional plan pays only its new rows.

@@ -376,6 +376,14 @@ impl PriceShift {
     /// The state with every price translated. Every field is named, so a
     /// new coordinate must state whether it is a price.
     pub(crate) fn state(self, core: State, contract: &Contract) -> Result<State> {
+        let unit = if core.isolated_basis.is_some() {
+            i128::from(contract.units().lot).checked_mul(contract.notional_multiplier()?)
+                .ok_or("isolated lot scale overflow")?
+        } else { 0 };
+        self.state_in_units(core, unit)
+    }
+
+    pub(crate) fn state_in_units(self, core: State, lot_unit: i128) -> Result<State> {
         let State {
             market, economic_bbo_atoms, touch_lots, own_level, official_mark_exact_atoms, rounded_mark,
             isolated_basis, time, orders, pending, deferred, awaiting_receipt, sent_ns, unreported,
@@ -387,8 +395,7 @@ impl PriceShift {
         let isolated_basis = if let Some([low, high]) = isolated_basis {
             let delta = i128::from(self.ticks).checked_mul(i128::from(self.tick_atoms))
                 .and_then(|v| v.checked_mul(i128::from(inventory)))
-                .and_then(|v| v.checked_mul(i128::from(contract.units().lot)))
-                .and_then(|v| v.checked_mul(contract.notional_multiplier().ok()?))
+                .and_then(|v| v.checked_mul(lot_unit))
                 .ok_or("isolated price translation overflow")?;
             Some([low.checked_sub(delta).ok_or("isolated lower basis overflow")?,
                   high.checked_sub(delta).ok_or("isolated upper basis overflow")?])

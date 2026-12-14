@@ -57,7 +57,7 @@ fn defect(i: usize, row: &RewardRow, start: &[Triple], delta: &[Triple], t: Inte
 /// Partition by current dependencies, including cash-only marks. Re-solve
 /// only rejected components. No row number survives a change of cut.
 pub(super) fn propagate(
-    old: Option<&ReleasedTable>, physical: &[ModelState], rows: &JointRows,
+    old: Option<&ReleasedTable>, physical: impl Fn(usize) -> ModelState, rows: &JointRows,
     terminal: &[Option<RewardMoments>], times: &[Interval], tolerance: RewardMoments,
     inherited: PoissonMomentError, indicator: &[f64], stages: &mut ReleaseStages,
     work: &mut dyn SolverWork,
@@ -109,7 +109,7 @@ pub(super) fn propagate(
         let Some(m) = terminal[i] else { bounds[parent[i]][0] = f64::INFINITY; continue };
         start[i] = [m.mean, m.second, Interval::point(indicator[i])];
         if fixed(i) { continue; }
-        let Some(j) = table.project(&physical[i]).and_then(|j| prior.rows[j]) else { continue };
+        let Some(j) = table.project(&physical(i)).and_then(|j| prior.rows[j]) else { continue };
         let (Some(end), Some(g)) = (last.moments[j], prior.unresolved[j]) else { continue };
         let target = [end.mean, end.second, g];
         delta[i] = std::array::from_fn(|k| Interval::point(target[k].midpoint() - start[i][k].midpoint()));

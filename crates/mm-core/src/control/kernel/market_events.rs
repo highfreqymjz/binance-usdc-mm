@@ -418,6 +418,15 @@ pub(crate) struct ProductionLaw<'a> {
     pub boundaries: Option<&'a BoundaryMemo>,
 }
 
+/// Exact inputs remaining after condition closure, price support and
+/// commitments have been evaluated. FIFO identifiers, queue sizes and
+/// command clocks cannot change the calculation below this point.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct GrowthKey {
+    bid: i64, ask: i64, cap: i64, max_mark: i64,
+    purchases: i64, sales: i64, q: i64, cursor: usize,
+}
+
 /// The first-exit cash growth of each state under one release build
 /// (`ProductionLaw::committed_boundary`): a function of the state and of
 /// release inputs that do not change within the build (contract, Funding
@@ -428,7 +437,7 @@ pub(crate) struct ProductionLaw<'a> {
 /// deriving it again.
 #[derive(Default)]
 pub(crate) struct BoundaryMemo {
-    derived: std::sync::Mutex<std::collections::BTreeMap<ModelState, Option<CashGrowth>>>,
+    derived: std::sync::Mutex<std::collections::BTreeMap<GrowthKey, CashGrowth>>,
     /// Per Funding cursor, the outward-rounded sum of the largest absolute
     /// signed rate of every settlement from it through the disposal cutoff
     /// (`funding_rate_tail`).
@@ -488,14 +497,20 @@ fn closed_conditions(rows: &[ConditionRow], work: &mut dyn SolverWork) -> Result
 }
 
 impl BoundaryMemo {
-    fn read(&self, state: &ModelState) -> Option<Option<CashGrowth>> {
-        let derived = self.derived.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        derived.get(state).copied()
+    fn read(&self, key: &GrowthKey) -> Option<CashGrowth> {
+        self.derived.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(key).copied()
     }
 
-    fn keep(&self, state: &ModelState, growth: Option<CashGrowth>) {
-        let mut derived = self.derived.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        derived.insert(*state, growth);
+    fn keep(&self, key: GrowthKey, growth: CashGrowth, work: &mut dyn SolverWork) -> Result<()> {
+        // Optional memoization must not make a proved boundary Unknown.
+        let refused = work.refusals();
+        let bytes = 3 * std::mem::size_of::<(GrowthKey, CashGrowth)>();
+        if let Err(reason) = work.reserve_memory(bytes) {
+            if work.refused_since(refused) { work.recovered(); return Ok(()); }
+            return Err(reason);
+        }
+        self.derived.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, growth);
+        Ok(())
     }
 }
 
@@ -2179,7 +2194,6 @@ impl ProductionLaw<'_> {
             let Some(price) = ticks.checked_mul(self.tick_atoms) else { return Ok(None) };
             top = top.max(price);
         }
-        work.charge(contract.maintenance.len().saturating_add(1))?;
         let scale = 10_i128.pow(crate::facts::MARK_EXACT_SCALE.into());
         let basis = growth.basis;
         let Some(current) = core.official_mark_exact_atoms else { return Ok(None) };
@@ -2197,6 +2211,9 @@ impl ProductionLaw<'_> {
         let purchases = atoms(buy)?;
         let sales = atoms(sell)?;
         let q = release.economics.pricing.quantity_atoms(core.inventory)?;
+        let key = GrowthKey { bid, ask, cap, max_mark, purchases, sales, q, cursor: state.funding_cursor };
+        if let Some(cached) = self.boundaries.and_then(|memo| memo.read(&key)) { return Ok(Some(cached)); }
+        work.charge(contract.maintenance.len().saturating_add(1))?;
         // A forced close may retire all of q before any delayed fills.
         // Only same-direction inventory can enlarge the peak. Never net
         // opposite inventory against commitments across a liquidation.
@@ -2261,7 +2278,9 @@ impl ProductionLaw<'_> {
         if !(lower.is_finite() && upper.is_finite() && slope.is_finite() && slope >= 0.0) {
             return Ok(None);
         }
-        Ok(Some(CashGrowth { lower, upper, slope, rate: growth.rate }))
+        let result = CashGrowth { lower, upper, slope, rate: growth.rate };
+        if let Some(memo) = self.boundaries { memo.keep(key, result, work)?; }
+        Ok(Some(result))
     }
 }
 
@@ -2277,15 +2296,7 @@ impl EventLaw for ProductionLaw<'_> {
         if crate::control::terminal::wealth_is_final(&state.core) && state.core.unreported.iter().all(Option::is_none) {
             return Ok(Some(BoundaryCertificate { moments: RewardMoments::deterministic(Interval::point(0.0))? }));
         }
-        let growth = match self.boundaries.and_then(|memo| memo.read(state)) {
-            Some(growth) => growth,
-            None => {
-                let growth = self.committed_boundary(state, release, work)?;
-                if let Some(memo) = self.boundaries { memo.keep(state, growth); }
-                growth
-            }
-        };
-        growth.map(|growth| growth.certificate(horizon)).transpose()
+        self.committed_boundary(state, release, work)?.map(|growth| growth.certificate(horizon)).transpose()
     }
 
     fn disposal_depth(&self) -> Option<&crate::control::model::DisposalDepthLaw> {
