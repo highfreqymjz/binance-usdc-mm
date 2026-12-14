@@ -4793,7 +4793,11 @@ impl ControlSolver {
             // of its inputs changed, so nothing is rebuilt or re-evaluated:
             // no continuation, no reference rows (K5: the reference is
             // updated on its actual dependencies, not at every cut).
-            let serving = authorization.is_some()
+            // An intentional prefix requests background expansion before
+            // expiry. It never shortens the installed table's validity.
+            let expanding = last_snapshot.and_then(|s| s.continuation.released.as_ref())
+                .is_some_and(|table| table.needs_expansion());
+            let still_applicable = authorization.is_some()
                 && last_snapshot.zip(solve_cut.as_ref()).is_some_and(|(reference, (_, _, state))| {
                     let now_ns = state.clock_ns;
                     // Reuse depends on the release's own applicability, not
@@ -4813,6 +4817,7 @@ impl ControlSolver {
                                 && reference.continuation.inventory_boundary.require_lattice_coverage(lattice).is_ok()
                         })
                 });
+            let serving = still_applicable && !expanding;
             if serving { current.last_refusal = None; }
             // The release in force, offered for reuse (§6.2): its table, the
             // solve this Learner kept for it, and the model it was solved for.
@@ -4931,10 +4936,17 @@ impl ControlSolver {
                     // incumbent stays only while it still applies (a
                     // partial, defaulted or no longer applicable table is
                     // never published).
-                    let renewal_due = last_snapshot.is_some_and(|previous| previous.renewal_due(now_ns, renewal_lead_ns));
+                    // A speculative extension with only Keep cannot displace
+                    // a still applicable release covering a full alternative.
+                    let lost_support = expanding && still_applicable && incumbent_usable
+                        && incumbent.is_some_and(|old| old.solve.metrics().candidates_valued > 0)
+                        && fresh_solve.as_ref().is_some_and(|s| s.metrics().candidates_valued == 0);
+                    let renewal_due = expanding || last_snapshot.is_some_and(|previous| previous.renewal_due(now_ns, renewal_lead_ns));
                     let (next, refusal) = mm_core::control::snapshot::next_publication(
                         snapshot.take(), incumbent_usable, renewal_due,
-                        || if m.evidence_covered_by(&evidence_through) {
+                        || if lost_support {
+                            Err("Unknown: background expansion lost all valued alternatives".into())
+                        } else if m.evidence_covered_by(&evidence_through) {
                             state.control_snapshot(m, Arc::clone(continuation), evidence_through.clone())
                         } else {
                             Err("Unknown: the local operating evidence cut does not cover the model evidence".into())

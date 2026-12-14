@@ -1,40 +1,13 @@
-//! The live decision on the one published value (final design §2, §6.1;
-//! #407 the select): every legal joint plan at the cut — Keep, and per side Post,
-//! Cancel or Amend at every passive price with a law (inside the spread, at
-//! the best, behind it within the covered depth) with every legal size
-//! (`reference::CandidateDomain`, streamed direct enumeration) — is staged
-//! (`pipeline::StageCut::stage`: the post-submission state law S_a with
-//! branch cash included before utility) and valued on the release table:
+//! Stream complete legal joint plans in stable order, Keep first.
+//! Each inventory compares a candidate to its own baseline. The live
+//! search may return the first strictly positive certified lower bound,
+//! leaving the remaining ranking explicitly open. A full enumeration
+//! retains the largest positive lower bound among valued plans.
 //!
-//!   Q(a) = Σ_j w_a(j) V_j(now),   A(a) = Q(a) − Q(a0),
-//!   ε(a) = ‖w_a − w_0‖₁ E_V / 2 + (e_a·span_a + e_0·span_0) + r_a + r_0 + 4u(|Q(a)| + |Q(a0)|),
-//!   B(a) = A(a) − ε(a),
-//!
-//! E_V the span error of the values read (tails, interpolation), e the
-//! total-variation bound of the staged law's probability compression (the
-//! phase posteriors' truncation: a probability, e·span = L1·span/2 in
-//! utility units), r the half width of the
-//! independent value enclosure, u the unit roundoff. Among every valued
-//! plan the one of largest positive B is chosen, ties to the first in the
-//! enumeration's stable legal order; with none, a0 (Keep/Wait). ε is
-//! numerical only: the reward enclosures of the model are not an
-//! approximation of it (`publication::ReleasedPiece::enclosure`).
-//!
-//! S_a is the weighted joint support `StageCut` builds from the cut's
-//! FIFO and command-phase beliefs, shared by every plan; the reader merges
-//! equal value rows into one projection weight, so Q integrates the
-//! Trader's conditional belief before B is maximized over plans.
-//!
-//! Quantities: every legal lots of every side is valued (the direct
-//! enumeration, §6.1). The released rows are canonical states, so two
-//! lots of one plan stage onto different states (the installed order's
-//! size is a coordinate of the state) and read different rows: equal
-//! classes or feature boxes do not make their values equal, and no lots
-//! is passed over without a proof that B is constant, affine or bounded
-//! on its interval. No such proof exists for the canonical rows.
-//!
-//! `score`, `advantage` and `choose` are pure: the reference policy of the
-//! release scores its proposals with the same functions.
+//! Staged cash shifts both moments before utility. Each plan carries
+//! its own interval and TV error. Only equal conditional payoffs from
+//! one reader may cancel common uncertainty in the paired difference.
+//! Quota, mandate and current legality are checked independently.
 
 use super::interval::Interval;
 use super::inventory::SolverWork;
@@ -63,6 +36,7 @@ pub(crate) struct DecisionLaw<'a> {
 /// its numerical error.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PlanValue {
+    common: Option<super::publication::CommonRead>,
     pub q: f64,
     /// The projection weights of S_a on the table's rows.
     pub weights: Vec<(usize, f64)>,
@@ -87,7 +61,7 @@ pub(crate) fn score(staged: &Staged, read: ValueRead) -> Result<PlanValue> {
     if !(q.is_finite() && truncation.is_finite() && truncation >= 0.0) {
         return Err("Unknown: numerically unresolved: the plan's value is not finite".into());
     }
-    Ok(PlanValue { q, weights: read.weights, span_error: read.span_error, truncation, rounding: 0.0 })
+    Ok(PlanValue { common: read.common, q, weights: read.weights, span_error: read.span_error, truncation, rounding: 0.0 })
 }
 
 fn score_published(staged: &Staged, reader: &super::publication::ReleasedReader<'_>) -> Result<PlanValue> {
@@ -105,8 +79,24 @@ pub(crate) fn score_read(staged: &Staged, result: Result<(ValueRead, f64)>) -> R
 /// plus every other arithmetic bound of both reads), pure.
 pub(crate) fn advantage(plan: &PlanValue, baseline: &PlanValue) -> Result<(f64, f64)> {
     let span_error = plan.span_error.max(baseline.span_error);
+    // For the same payoff Z in [l,h], replacing independent copies by
+    // (p-q)Z removes min(p,q)(h-l) from each side of the difference.
+    // Pair duplicates once. Unmatched mass and TV errors stay independent.
+    let mut shared = Interval::point(0.0);
+    if let (Some(a), Some(b)) = (&plan.common, &baseline.common)
+        && std::sync::Arc::ptr_eq(&a.scope, &b.scope)
+    {
+        let (mut i, mut j) = (0, 0);
+        while let (Some((x, p)), Some((y, q))) = (a.widths.get(i), b.widths.get(j)) {
+            if x == y { shared = shared.add(Interval::point(p.min(*q)))?; }
+            if x <= y { i += 1; }
+            if x >= y { j += 1; }
+        }
+    }
+    let independent = Interval::point(plan.rounding).add(Interval::point(baseline.rounding))?
+        .sub(Interval::point(shared.lower.max(0.0)))?.upper.max(0.0);
     let other = Interval::point(plan.truncation).add(Interval::point(baseline.truncation))?
-        .add(Interval::point(plan.rounding))?.add(Interval::point(baseline.rounding))?
+        .add(Interval::point(independent))?
         .add(Interval::point(plan.q.abs()).add(Interval::point(baseline.q.abs()))?.scale(4.0 * EPS)?)?.upper;
     let error = action_difference_error(&plan.weights, &baseline.weights, span_error, other)?;
     Ok((plan.q - baseline.q, error))
@@ -565,6 +555,7 @@ fn visit_staged(
     cuts: &[ControlInputs<'_>], law: &DecisionLaw<'_>, known: Option<&ReleasedTable>, previous: Option<&Candidate>,
     legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>,
     send_now: bool, work: &mut dyn SolverWork,
+    stop: &std::cell::Cell<Option<&'static str>>,
     region_dominated: &std::cell::Cell<bool>,
     pending_dominated: &std::cell::Cell<[bool; 2]>,
     visit: &mut dyn FnMut(StagedPlan, &[StageCut], &mut dyn SolverWork) -> Result<bool>,
@@ -629,7 +620,7 @@ fn visit_staged(
         law.phases.waits_for_answer(kind)
     };
     let result = domain.for_each_from_until(
-        &prior, work, &|| region_dominated.get(), &fixed_leg_dominated,
+        &prior, work, &|| stop.get().is_some() || region_dominated.get(), &fixed_leg_dominated,
         &|count| bounded_plans.set(bounded_plans.get().saturating_add(u64::try_from(count).unwrap_or(u64::MAX))),
         &mut |plan, work| {
         // Only release construction has no table. Reserve a measured
@@ -724,6 +715,12 @@ fn visit_staged(
         };
         if let StagedPlan::Staged(_, stages) = &staged {
             for stage in stages {
+                // One scratch slot per possible common branch. Background
+                // ranking and coverage reads are sequential and reuse this
+                // admission. The live reader retains only Keep across plans.
+                super::inventory::reserve_solver_items::<super::publication::BranchWidth>(
+                    work, stage.states.len(),
+                )?;
                 exposed_branches = exposed_branches.saturating_add(stage.states.len());
             }
         }
@@ -750,7 +747,7 @@ fn visit_staged(
         );
     }
     match result {
-        Ok(()) => Ok((None, coverage)),
+        Ok(()) => Ok((stop.get().map(String::from), coverage)),
         Err(reason) if keep_visited && (ended.is_some() || exhausted(work)
             || work.refused_since(search_refused)) => {
             // The search ends on its resources: the plans valued stand.
@@ -781,7 +778,52 @@ pub(crate) struct Exposure {
     pub ended: Option<String>,
 }
 
+pub(crate) const PREFIX_END: &str = "Anytime: complete support prefix staged, remaining plans unvisited";
+pub(crate) const POSITIVE_END: &str = "Anytime: positive lower bound, global ranking incomplete";
+
 impl Exposure {
+    /// Previous bounds schedule work only. Keep the leading complete
+    /// candidate and promote a challenger whose sign or ranking is open.
+    /// Every candidate is revalued under the current law after expansion.
+    pub(crate) fn prioritize(&mut self, table: &ReleasedTable, now: u64, work: &mut dyn SolverWork) -> Result<bool> {
+        let Ok(reader) = table.reader(now) else { return Ok(false) };
+        if self.candidates.is_empty() || self.baseline.is_empty() { return Ok(false); }
+        let cost = self.baseline.iter().chain(self.candidates.iter().flatten())
+            .fold(0usize, |n,s| n.saturating_add(s.states.len()));
+        if cost >= work.remaining() { return Ok(false); }
+        work.charge(cost)?;
+        let Ok(keep) = self.baseline.iter().map(|s| score_published(s, &reader)).collect::<Result<Vec<_>>>()
+            else { return Ok(false) };
+        let mut best = 0.0_f64;
+        let mut challenger = None;
+        let mut upper = 0.0_f64;
+        let mut missing = None;
+        let mut bounds = Vec::with_capacity(keep.len());
+        for (i, candidate) in self.candidates.iter().enumerate() {
+            bounds.clear();
+            for (s,k) in candidate.iter().zip(&keep) {
+                let Ok(pair) = score_published(s, &reader).and_then(|p| advantage(&p,k)) else { break };
+                bounds.push(pair);
+            }
+            if bounds.len() != keep.len() || candidate.len() != keep.len() {
+                missing.get_or_insert(i);
+                continue;
+            }
+            if let Ok((a,e)) = least(&bounds) {
+                best = best.max(a-e);
+                if a+e > upper && a-e <= 0.0 {
+                    upper = a+e;
+                    challenger = Some(i);
+                }
+            }
+        }
+        let refine = upper > best;
+        if let Some(i) = challenger.filter(|_| refine).or(missing) && i > 1 {
+            self.candidates[1..=i].rotate_right(1);
+        }
+        Ok(refine)
+    }
+
     /// Each positive-mass branch of every staged law, baseline first, with
     /// its law's weight one normalized over that law's mass.
     pub(crate) fn weighted<'a>(baseline: &'a [Staged], candidates: &'a [Vec<Staged>])
@@ -816,6 +858,7 @@ impl Exposure {
 /// representative order, so the rows a decision needs most are published
 /// before the work runs out.
 pub(crate) fn exposure(
+    prefix: usize,
     cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, previous: Option<&Candidate>,
     legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>, work: &mut dyn SolverWork,
 ) -> Result<Exposure> {
@@ -828,7 +871,8 @@ pub(crate) fn exposure(
     // to scheduling, never a probability of that inventory. Live reads
     // compare each to Keep at that same cut and take the least bound.
     let (_, cuts) = super::select::inventory_cuts(cut, work)?;
-    let (ended, _) = visit_staged(&cuts, law, None, previous, legal, false, work, &false.into(), &[false; 2].into(), &mut |plan, _, work| {
+    let stop = std::cell::Cell::new(None);
+    let (ended, _) = visit_staged(&cuts, law, None, previous, legal, false, work, &stop, &false.into(), &[false; 2].into(), &mut |plan, _, work| {
         let (candidate, staged) = match plan {
             StagedPlan::Staged(candidate, staged) => (candidate, staged),
             StagedPlan::Unvalued(_, reason) => {
@@ -865,6 +909,9 @@ pub(crate) fn exposure(
             baseline = staged;
         } else if !staged.is_empty() {
             candidates.push(staged);
+            if !baseline.is_empty() && candidates.len() >= prefix {
+                stop.set(Some(PREFIX_END));
+            }
         }
         Ok(true)
     })?;
@@ -1141,7 +1188,8 @@ pub(crate) fn decide_over_support(
     let mut selector = Selector::with_retention(send_now);
     let region_dominated = std::cell::Cell::new(false);
     let pending_dominated = std::cell::Cell::new([false; 2]);
-    let (ended, coverage) = visit_staged(cuts, law, Some(table), previous, legal, send_now, work, &region_dominated, &pending_dominated, &mut |plan, stage_cuts, work| {
+    let stop = std::cell::Cell::new(None);
+    let (ended, coverage) = visit_staged(cuts, law, Some(table), previous, legal, send_now, work, &stop, &region_dominated, &pending_dominated, &mut |plan, stage_cuts, work| {
         match plan.omitted() {
             Ok((candidate, reason)) => {
                 selector.omit(candidate, reason, work)?;
@@ -1162,7 +1210,9 @@ pub(crate) fn decide_over_support(
                         selector.selection.best_states = first;
                     }
                 }
-                if send_now && valued && (baseline || selector.replaced) {
+                if send_now && valued && selector.replaced {
+                    stop.set(Some(POSITIVE_END));
+                } else if send_now && valued && baseline {
                     region_dominated.set(selector.region_dominated(None, stage_cuts, &reader));
                     pending_dominated.set([0, 1].map(|side| selector.region_dominated(Some(side), stage_cuts, &reader)));
                 }
@@ -1223,7 +1273,7 @@ mod tests {
             states: vec![crate::control::pipeline::Branch { state: base(), cash: Interval::point(0.0), wealth: Some(Interval::point(1.0)), mass: 1.0 }],
             error: 0.0,
         };
-        (staged, ValueRead { value, weights: vec![(row, 1.0)], span_error, span: 0.01 })
+        (staged, ValueRead { common: None, value, weights: vec![(row, 1.0)], span_error, span: 0.01 })
     }
 
     fn select(plans: Vec<(Candidate, Result<(f64, f64)>)>) -> Result<Selection> {

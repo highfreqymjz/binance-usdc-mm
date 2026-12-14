@@ -19,6 +19,7 @@
 //!
 //! One fixed reference per release. Optimize live actions only at the cut.
 
+mod residual;
 use std::sync::Arc;
 use super::interval::Interval;
 use super::inventory::{SolverWork, reserve_solver_items};
@@ -65,7 +66,8 @@ pub(crate) struct ReleaseInputs<'a> {
     pub baseline: &'a [Staged],
     pub candidates: &'a [Vec<Staged>],
     pub publication_reserve_ns: u64,
-    pub first_release: bool,
+    pub refine_ranking: bool,
+    pub incumbent: Option<&'a ReleasedTable>,
     /// The hull of the exposure's reconciled wealth (`decide::Exposure::wealth`).
     pub wealth: Interval,
     /// The resource that ended the exposure's enumeration before every
@@ -151,6 +153,7 @@ pub(crate) struct PublishedValue {
 /// measured by the caller.
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ReleaseStages {
+    pub residual_rows: usize,
     pub event_law_ns: u64,
     /// The condition chain the event law read: exposure stays, their
     /// segments in the leaves, leaves, and trade and decay transitions.
@@ -195,10 +198,21 @@ fn elapsed_ns(started: std::time::Instant) -> u64 {
 
 use super::inventory::{string_heap, vec_heap};
 
+pub(super) type BranchWidth = ((usize, u64, u64), f64);
+
+/// A reader is scoped to one model, calendar piece and evaluation time.
+/// Only identical point shifts of one physical row share a payoff.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CommonRead {
+    pub scope: Arc<()>,
+    pub widths: Vec<BranchWidth>,
+}
+
 /// One value read: Σ_j w_j V_j and the weights (for the action
 /// difference error), with the span bound of the values read.
 #[derive(Clone, Debug)]
 pub(crate) struct ValueRead {
+    pub common: Option<CommonRead>,
     pub value: f64,
     pub weights: Vec<(usize, f64)>,
     pub span_error: f64,
@@ -466,10 +480,9 @@ impl ReleasedMoments {
     /// at the decision's wealth (`ReleasedMoments::read_shifted`); any
     /// Unknown branch leaves the read Unknown. The interval is independent
     /// per read: its half-width is returned as the read's enclosure
-    /// (charged to the plan's own rounding), with no span error shared
-    /// across plans; `span` bounds every row at the wealths read, for the
+    /// (charged to the plan before pairing identical branches); `span` bounds every row at the wealths read, for the
     /// staged law's unresolved mass.
-    fn read_law(&self, states: &[Branch], needs_span: bool, remaining: f64,
+    fn read_law(&self, scope: &Arc<()>, states: &[Branch], needs_span: bool, remaining: f64,
         project: impl Fn(&ModelState) -> Option<usize>) -> Result<(ValueRead, f64)> {
         let mut total = Interval::point(0.0);
         if states.iter().any(|branch| !branch.mass.is_finite() || branch.mass < 0.0) {
@@ -478,6 +491,7 @@ impl ReleasedMoments {
         let mut value = Interval::point(0.0);
         let mut wealths: Option<Interval> = None;
         let mut cash_range = Interval::point(0.0);
+        let mut widths = Vec::with_capacity(states.len());
         for Branch { state, wealth, cash, mass } in states.iter().filter(|branch| branch.mass > 0.0) {
             let Some(wealth) = *wealth else {
                 return Err("Unknown: a decision state has no reconciled wealth".into());
@@ -494,14 +508,23 @@ impl ReleasedMoments {
                 MomentRead::Value(read) => {
                     total = total.add(Interval::point(*mass))?;
                     value = value.add(read.scale(*mass)?)?;
+                    if wealth.lower == wealth.upper && cash.lower == cash.upper {
+                        let width = Interval::point(read.upper).sub(Interval::point(read.lower))?;
+                        let weighted = width.scale(*mass)?.lower;
+                        if weighted > 0.0 {
+                            widths.push(((moment_row, wealth.lower.to_bits(), cash.lower.to_bits()), weighted));
+                        }
+                    }
                 }
                 MomentRead::Unknown(reason) => return Err(reason),
             }
         }
-        // Divide once, with the normalization error enclosed. Moment
-        // errors are independent, so there is no shared row error to
-        // cancel and no need to construct a second projection histogram.
         let value = value.div_positive(total)?;
+        widths.sort_unstable_by_key(|entry| entry.0);
+        for (_, width) in &mut widths {
+            *width = Interval::point(*width).div_positive(total)?.lower.max(0.0);
+        }
+        let common = (!widths.is_empty()).then(|| CommonRead { scope: scope.clone(), widths });
         let midpoint = value.midpoint();
         let offset = value.sub(Interval::point(midpoint))?;
         let half = offset.upper.max(-offset.lower);
@@ -513,7 +536,7 @@ impl ReleasedMoments {
         } else {
             f64::INFINITY
         };
-        Ok((ValueRead { value: midpoint, weights: Vec::new(), span_error: 0.0, span }, half))
+        Ok((ValueRead { common, value: midpoint, weights: Vec::new(), span_error: 0.0, span }, half))
     }
 
     fn validate(&self, rows: usize) -> Result<()> {
@@ -654,6 +677,10 @@ impl ReleasedTable {
     /// release's cut, when it did not (for the run log and status).
     pub fn exposure_ended(&self) -> Option<&str> {
         self.exposure_ended.as_deref()
+    }
+
+    pub fn needs_expansion(&self) -> bool {
+        self.exposure_ended() == Some(super::decide::PREFIX_END)
     }
 
     /// The release's solve readings (`SolveSummary`): for the run log and
@@ -810,11 +837,12 @@ impl ReleasedTable {
         let index = self.pieces.partition_point(|piece| piece.start_ns > at_ns);
         let piece = self.pieces.get(index).filter(|piece| at_ns < piece.end_ns)
             .ok_or("Unknown: the release does not cover this time")?;
-        Ok(ReleasedReader { table: self, piece, remaining: (piece.end_ns - at_ns) as f64 / 1e9 })
+        Ok(ReleasedReader { scope: Arc::new(()), table: self, piece, remaining: (piece.end_ns - at_ns) as f64 / 1e9 })
     }
 }
 
 pub(crate) struct ReleasedReader<'a> {
+    scope: Arc<()>,
     table: &'a ReleasedTable,
     piece: &'a ReleasedPiece,
     remaining: f64,
@@ -844,7 +872,7 @@ impl ReleasedReader<'_> {
     }
 
     pub(crate) fn read_with_wealth(&self, states: &[Branch], needs_span: bool) -> Result<(ValueRead, f64)> {
-        self.piece.moments.read_law(states, needs_span, self.remaining, |state| self.table.project(state))
+        self.piece.moments.read_law(&self.scope, states, needs_span, self.remaining, |state| self.table.project(state))
     }
 }
 
@@ -1541,16 +1569,23 @@ pub(crate) struct Band {
 /// boundary certificate over `horizon`, the ΔV of the expansion priority
 /// (infinite where none is certified: such a state is expanded first).
 fn boundary_width<'a>(inputs: &'a ReleaseInputs<'a>, horizon: Interval)
-    -> impl FnMut(&ModelState, &mut dyn SolverWork) -> Result<f64> + 'a
+    -> impl FnMut(&ModelState, &mut dyn SolverWork) -> Result<[f64;3]> + 'a
 {
     move |state, work| {
+        let unknown = [f64::INFINITY, 0.0, 0.0];
         let refused = work.refusals();
         Ok(match inputs.law.boundary_certificate(state, horizon, inputs, work) {
-            Err(reason) if reason.starts_with("Unknown:") && !work.refused_since(refused) => f64::INFINITY,
+            Err(reason) if reason.starts_with("Unknown:") && !work.refused_since(refused) => unknown,
             Err(reason) => return Err(reason),
-            Ok(None) => f64::INFINITY,
-            // The certified range of the expected remaining cash.
-            Ok(Some(certificate)) => certificate.moments.mean.width(),
+            Ok(None) => unknown,
+            Ok(Some(certificate)) => {
+                let moments = certificate.moments;
+                let w = inputs.wealth.lower;
+                match moments.utility(inputs.wealth) {
+                    Ok(u) if w > 0.0 => [u.width(), moments.mean.width() / w / w, 0.5 / w / w],
+                    _ => unknown,
+                }
+            }
         })
     }
 }
@@ -1808,7 +1843,7 @@ fn ordinary_moment_piece(
     // This scheduling estimate never changes the economic end or the law.
     let delivery = inputs.now_ns.saturating_add(inputs.publication_reserve_ns)
         .saturating_add(u64::try_from(work.elapsed().as_nanos()).unwrap_or(u64::MAX));
-    let refine = !inputs.first_release && start_ns < delivery && delivery < end_ns
+    let refine = inputs.refine_ranking && !inputs.rolling && start_ns < delivery && delivery < end_ns
         && (end_ns - delivery) as f64 / 1e9 < seconds
         && (delivery - start_ns).min(end_ns - delivery) as f64 / 1e9 * span_slope > inputs.budget;
     let count = 1 + usize::from(refine);
@@ -1846,8 +1881,8 @@ fn ordinary_moment_piece(
     reserve_solver_items::<f64>(work, terminal_moments.len())?;
     let indicator: Vec<f64> = (0..terminal_moments.len())
         .map(|row| if physical.get(row).is_some_and(open) { 1.0 } else { 0.0 }).collect();
-    let (grid, unresolved) = super::value::reward_moments::uniformize_grid_with(
-        rows, &terminal_moments, &times, tolerance, inherited, Some(&indicator), stages, work,
+    let (grid, unresolved) = residual::propagate(
+        inputs.incumbent, &physical, rows, &terminal_moments, &times, tolerance, inherited, &indicator, stages, work,
     )?;
     let unresolved = unresolved.ok_or("missing unresolved column")?;
     reserve_solver_items::<MomentNode>(work, node_count)?;
@@ -2045,6 +2080,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         let remaining = work.time_left();
         let refused = work.refusals();
         stages.horizons = stages.horizons.saturating_add(1);
+        stages.residual_rows = 0;
         match shared.finish(inputs, inputs.now_ns + horizon, work, &mut stages) {
             Ok(mut candidate) => {
                 let started = std::time::Instant::now();
@@ -2111,7 +2147,8 @@ fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>, work: 
     let Some(piece) = value.pieces.last() else { return (false, 0) };
     let moments = &piece.moments;
     let remaining = (piece.end_ns - piece.start_ns) as f64 / 1e9;
-    let score = |stage: &Staged| score_read(stage, moments.read_law(&stage.states, stage.error != 0.0,
+    let scope = Arc::new(());
+    let score = |stage: &Staged| score_read(stage, moments.read_law(&scope, &stage.states, stage.error != 0.0,
         remaining, |state| value.representatives.index(state)));
     metrics.structural_candidates = 0;
     metrics.positive_candidates = 0;
@@ -2146,7 +2183,7 @@ fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>, work: 
             let lower = a - e;
             if lower.is_finite() {
                 metrics.best_lower_bound = Some(metrics.best_lower_bound.map_or(lower, |b| b.max(lower)));
-                if lower > 0.0 { metrics.positive_candidates += 1; }
+                if lower > 0.0 { metrics.positive_candidates += 1; break; }
                 else if a + e > 0.0 { metrics.unresolved_candidates += 1; }
             }
         }

@@ -1416,10 +1416,25 @@ pub(crate) fn build_reward_rows(
     rows.finish(representatives, policy, work)
 }
 
-/// The remaining cash width ΔV of an unbuilt state's own first-exit
-/// boundary certificate (final plan §5.2), infinite where none is
-/// certified: the economic uncertainty that leaving it unbuilt costs.
-pub(crate) type BoundaryWidth<'a> = &'a mut dyn FnMut(&ModelState, &mut dyn SolverWork) -> Result<f64>;
+/// Utility width and sensitivities to the two incoming cash moments.
+/// Used only for work ordering, never as a truncation certificate.
+pub(crate) type BoundaryWidth<'a> = &'a mut dyn FnMut(&ModelState, &mut dyn SolverWork) -> Result<[f64;3]>;
+
+#[derive(Clone, Copy)]
+struct Frontier {
+    // Unnormalized forward mass and cash moments at first discovery.
+    p: f64, first: f64, second: f64,
+    width: [f64;3], cost: f64,
+}
+
+impl Frontier {
+    fn key(self, index: usize) -> (u64, std::cmp::Reverse<usize>) {
+        let score = (self.p * self.width[0] + self.first.abs() * self.width[1]
+            + self.second.abs() * self.width[2]) / self.cost;
+        let priority = if score.is_finite() { score.max(0.0) } else { f64::INFINITY };
+        (priority.to_bits(), std::cmp::Reverse(index))
+    }
+}
 
 /// One frozen policy on an append-only representation. Canonical row
 /// numbers never change, so new Funding cursors and other policies only
@@ -1533,10 +1548,10 @@ impl RowAssembly {
         let mut priority = std::collections::BTreeSet::new();
         // Per state: reach mass, own boundary width ΔV (negative: not yet
         // certified), and the estimated cost ĉ of building its row.
-        let mut reach: Vec<(f64, f64, f64)> = Vec::new();
+        let mut reach = Vec::<Frontier>::new();
         if retain_rewards {
-            reserve_solver_items::<(f64, f64, f64)>(work, added_seeds)?;
-            reach.extend(representatives.nodes[first..].iter().map(|node| (node.exposure, 0.0, 1.0)));
+            reserve_solver_items::<Frontier>(work, added_seeds)?;
+            reach.extend(representatives.nodes[first..].iter().map(|node| Frontier { p: node.exposure, first: 0.0, second: 0.0, width: [0.0;3], cost: 1.0 }));
         }
         while first + next < representatives.nodes.len() {
             if retain_rewards && next > 0 {
@@ -1606,12 +1621,12 @@ impl RowAssembly {
             if retain_rewards {
                 let added = representatives.nodes.len() - first - reach.len();
                 if added > 0 {
-                    reserve_solver_items::<((f64, f64, f64), (u64, usize), std::result::Result<NodeRow, RowStatus>)>(work, added)?;
-                    reach.resize(representatives.nodes.len() - first, (0.0, -1.0, 1.0));
+                    reserve_solver_items::<(Frontier, (u64, usize), std::result::Result<NodeRow, RowStatus>)>(work, added)?;
+                    reach.resize(representatives.nodes.len() - first, Frontier { p: 0.0, first: 0.0, second: 0.0, width: [-1.0;3], cost: 1.0 });
                     built.resize_with(representatives.nodes.len(), || Err(RowStatus::Unbuilt));
                 }
-                let mass = reach[index - first].0;
-                reach[index - first].0 = -1.0;
+                let incoming = reach[index - first];
+                reach[index - first].p = -1.0;
                 if let Ok(source) = &row {
                     edges = edges.saturating_add(source.reward_marks.len());
                     // Only physical departures enter L. Reward-only events
@@ -1625,34 +1640,50 @@ impl RowAssembly {
                     // state's own boundary certificate width, ĉ the nonzeros
                     // of the row that discovered it plus one.
                     let cost = (source.entries.len() + 1) as f64;
-                    let key = |target: usize, (mass, width, cost): (f64, f64, f64)| {
-                        let score = if mass > 0.0 && width > 0.0 { mass * width / cost } else { 0.0 };
-                        (score.to_bits(), std::cmp::Reverse(target))
-                    };
+                    // Conditional holding time before a departure in the
+                    // scheduling window, including reward-only self marks.
+                    let hold = if total > 0.0 && arrival > 0.0 {
+                        (1.0 / total - horizon * (1.0 - arrival) / arrival).clamp(0.0, horizon)
+                    } else { 0.0 };
+                    let own = source.reward_marks.get(&index);
+                    let drift = hold * (source.cash_flow.midpoint() + own.map_or(0.0, |m| m.first.midpoint()));
+                    let variance = hold * own.map_or(0.0, |m| m.second.midpoint());
+                    let p = incoming.p;
+                    let u = incoming.first + p * drift;
+                    let v = incoming.second + 2.0 * incoming.first * drift + p * (drift * drift + variance);
                     for (&target, &(rate, _)) in &source.entries {
-                        if target < seeds || reach[target - first].0 < 0.0 || !(total > 0.0) { continue; }
-                        if reach[target - first].1 < 0.0 {
+                        if target < seeds || reach[target - first].p < 0.0 || !(total > 0.0) { continue; }
+                        if reach[target - first].width[0] < 0.0 {
                             // A settled successor already has its exact terminal
                             // row. Preserve the incoming cash and arrival time,
                             // without asking for a frontier bound or scheduling it.
                             if counting.is_none() && policy.wealth_is_final(&representatives.nodes[target].state.core) {
-                                reach[target - first].0 = -1.0;
+                                reach[target - first].p = -1.0;
                                 built[target] = Ok(NodeRow::empty());
                                 continue;
                             }
                             let width = match boundary_width.as_mut() {
                                 Some(width) => width(&representatives.nodes[target].state, work)?,
-                                None => f64::INFINITY,
+                                None => [f64::INFINITY, 0.0, 0.0],
                             };
-                            if !(width >= 0.0) { return Err("boundary width is not a width".into()); }
-                            reach[target - first].1 = width;
-                            reach[target - first].2 = cost;
+                            if width.iter().any(|w| !(*w >= 0.0)) { return Err("boundary width is not a width".into()); }
+                            reach[target - first].width = width;
+                            reach[target - first].cost = cost;
                         } else {
-                            priority.remove(&key(target, reach[target - first]));
+                            priority.remove(&reach[target - first].key(target));
                         }
-                        reach[target - first].0 += mass * arrival * (rate / total);
-                        reach[target - first].2 = reach[target - first].2.min(cost);
-                        priority.insert(key(target, reach[target - first]));
+                        // Adjoint of the marked backward operator. The
+                        // first/second rates already include mark intensity.
+                        let edge = source.reward_marks.get(&target);
+                        let d = edge.map_or(0.0, |m| m.first.midpoint());
+                        let s = edge.map_or(0.0, |m| m.second.midpoint());
+                        let factor = arrival / total;
+                        let next_reach = &mut reach[target - first];
+                        next_reach.p += factor * p * rate;
+                        next_reach.first += factor * (u * rate + p * d);
+                        next_reach.second += factor * (v * rate + 2.0 * u * d + p * s);
+                        reach[target - first].cost = reach[target - first].cost.min(cost);
+                        priority.insert(reach[target - first].key(target));
                     }
                 }
             }
@@ -2318,7 +2349,7 @@ pub(crate) mod tests {
         let mut work = usize::MAX;
         let mut states = Representatives::default();
         let start = states.add_exposure(point, 1.0, &mut work).unwrap();
-        let rows = build_reward_rows(&mut states, &law, &policy, &economics, (seconds * 1e9) as u64, None, &[], &mut |_: &ModelState, _: &mut dyn SolverWork| Ok(f64::INFINITY), &mut work).unwrap();
+        let rows = build_reward_rows(&mut states, &law, &policy, &economics, (seconds * 1e9) as u64, None, &[], &mut |_: &ModelState, _: &mut dyn SolverWork| Ok([f64::INFINITY, 0.0, 0.0]), &mut work).unwrap();
         let mut terminal = Vec::new();
         for node in &states.nodes {
             let q = node.state.core.inventory;

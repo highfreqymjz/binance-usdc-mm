@@ -266,11 +266,10 @@ impl ReleaseSolve {
     }
 }
 
-/// How the release in force was refreshed (§6.2), for the run log. The
-/// release is always solved anew: no proof that a new law leaves every
-/// decision unchanged exists in this version, so reuse is never claimed.
+/// How ordinary moment columns were refreshed under the current law.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RefreshOutcome {
+    ResidualCertified,
     /// The change is not bounded on the published rows or candidates:
     /// solved anew.
     Unbounded,
@@ -3342,7 +3341,10 @@ impl State {
         let unavailable = std::cell::RefCell::new(None::<String>);
         // Only root plans are filtered. Future reactions remain under the
         // model's domain and are never gated on this cut's account or book.
-        let mut exposure = decide::exposure(&cut, &decision_law, previous_winner, &|candidate, work| {
+        // Grow the complete-plan prefix on renewal, including when
+        // the last prefix yielded only Keep. Never split an inventory cut.
+        let prefix = incumbent.map_or(1, |old| old.solve.candidates_total.max(1).saturating_mul(2));
+        let mut exposure = decide::exposure(prefix, &cut, &decision_law, previous_winner, &|candidate, work| {
             let mut scratch = buffers.borrow_mut();
             let (overlay, certain) = &mut *scratch;
             let result = self.check_live_plan(
@@ -3358,13 +3360,18 @@ impl State {
             .map_err(|reason| format!("{reason} (stage decision exposure after {} ns; event law {law_ns} ns)",
                 exposure_started.elapsed().as_nanos()))?;
         exposure.ended = exposure.ended.or(unavailable.into_inner());
+        let refine_ranking = match incumbent {
+            Some(old) => exposure.prioritize(old.table, now_ns, work)?,
+            None => false,
+        };
         let exposure_ns = u64::try_from(exposure_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let inputs = publication::ReleaseInputs {
             law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
             baseline: &exposure.baseline,
             candidates: &exposure.candidates,
             publication_reserve_ns,
-            first_release: incumbent.is_none(),
+            refine_ranking,
+            incumbent: incumbent.map(|old| old.table),
             wealth: exposure.wealth.ok_or("Unknown: the release exposure has no reconciled wealth")?, exposure_ended: exposure.ended.as_deref(), now_ns, operating_end_ns, bridge_ns, cutoff_ns: funding.disposal_cutoff_ns,
             funding: &settlements, budget: resolution, rolling,
             reference: self.previous_reference(model, tick, partition)?,
@@ -3387,7 +3394,9 @@ impl State {
             table_ns: u64::try_from(table_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
             ..published.stages
         });
-        let refresh = incumbent.map(|_| RefreshOutcome::Unbounded);
+        let refresh = incumbent.map(|_| if stages.residual_rows > 0 {
+            RefreshOutcome::ResidualCertified
+        } else { RefreshOutcome::Unbounded });
         let level_law_atoms = law.level_law_atoms.load(std::sync::atomic::Ordering::Relaxed);
         let canonical_states = published.representatives.nodes.len();
         let physical_states = published.representatives.physical_states();

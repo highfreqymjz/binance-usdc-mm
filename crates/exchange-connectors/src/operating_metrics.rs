@@ -1718,7 +1718,7 @@ impl OperatingMetrics {
                             match omission.code {
                                 OmissionCode::UnvaluedModel => model = bit(Gap::ConditionMissing),
                                 OmissionCode::CandidateRejected => mask |= bit(Gap::CandidateRefused),
-                                OmissionCode::SearchBudgetEnded => {}
+                                OmissionCode::SearchBudgetEnded | OmissionCode::PositiveBoundReached => {}
                             }
                         }
                     }
