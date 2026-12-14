@@ -157,6 +157,20 @@ pub struct Volume {
     evidence: Option<Evidence>,
 }
 
+fn conversion(fx: &[Fx], ns: u64) -> Option<(usize, i128)> {
+    let index = fx.partition_point(|r| r.until_ns <= ns);
+    let r = fx.get(index)?;
+    (r.from_ns <= ns).then_some((index, r.usd_nanos_per_unit))
+}
+
+impl Volume {
+    pub(super) fn fx_index(&self, execution_ms: Option<u64>) -> Option<usize> {
+        let ns = execution_ms.filter(|ms| *ms != 0)?.checked_mul(1_000_000)?;
+        if ns >= self.as_of_ns { return None; }
+        Some(conversion(&self.evidence.as_ref()?.fx, ns)?.0)
+    }
+}
+
 // Gregorian civil month YYYYMM from Unix days, using March-based 400-year eras.
 fn month(day: u64) -> i64 {
     let z = day as i64 + 719468;
@@ -256,10 +270,7 @@ pub(super) fn build(
         if ns >= end {
             return later.record(trade, amount, None, fee_scale);
         }
-        let rate = fx
-            .get(fx.partition_point(|r| r.until_ns <= ns))
-            .filter(|r| r.from_ns <= ns)
-            .map(|r| r.usd_nanos_per_unit);
+        let rate = conversion(fx, ns).map(|(_, rate)| rate);
         let record = |b: &mut Bucket| b.record(trade, amount, rate, fee_scale);
         record(days.entry(ns / DAY * DAY).or_default())?;
         record(months.entry(month(ns / DAY)).or_default())?;
@@ -310,6 +321,8 @@ pub(super) fn build(
         .find(|r| r.from_ns <= end && end < r.until_ns)
         .filter(|_| {
             complete
+                && state.ledger.position == 0
+                && gap.is_some_and(|g| g > 0.)
                 && later.fills == 0
                 && retained.unconverted_atoms == 0
                 && end < target

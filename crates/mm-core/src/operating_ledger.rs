@@ -544,7 +544,7 @@ mod tests {
 
 /// Optional frozen scheduling evidence from an account-scoped operating report.
 /// Uses the fixed checkpoint deadline, never establishes economic eligibility.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VolumeProgress {
     pub venue: String,
@@ -563,14 +563,26 @@ pub struct VolumeProgress {
 
 pub const VOLUME_TARGET_USD: i128 = 100_000_000; // HFT_VOLUME §1, reporting only.
 impl VolumeProgress {
+    /// A report can enter the decision chain only at its reconciled closing
+    /// cut. On a subsequent restart within the same run, only the already
+    /// journaled value survives the loss of that closing boundary.
+    pub fn matches_close(&self, state: &crate::engine::State) -> bool {
+        let Some(close) = state.operating_ledger.closing.as_ref() else { return false };
+        close.completed_ns == self.as_of_ns
+            && close.position == 0
+            && close.wal_anchor.as_ref().is_some_and(|a| a.chain_sha256 == self.closing_chain_sha256)
+            && state.ledger.gross_execution_atoms() == Some(self.gross_execution_atoms)
+            && self.required_rate(state, self.as_of_ns).is_some()
+    }
+
     /// Settlement units per calendar second. Deduct all subsequent bookings
     /// even if late: an overestimate of progress can only reduce urgency.
     pub(crate) fn required_rate(&self, state: &crate::engine::State, now: u64) -> Option<f64> {
         let contract = &state.config.contract;
         let id = &contract.identity;
         if let Some(close) = state.operating_ledger.closing.as_ref()
-            && close.completed_ns == self.as_of_ns
-            && close.wal_anchor.as_ref().is_none_or(|a| a.chain_sha256 != self.closing_chain_sha256)
+            && (close.completed_ns != self.as_of_ns
+                || close.wal_anchor.as_ref().is_none_or(|a| a.chain_sha256 != self.closing_chain_sha256))
         { return None; }
         if self.venue != id.venue || self.account != id.account || self.instrument != id.instrument
             || self.currency != id.settlement_currency || self.money_decimals != contract.money_decimals

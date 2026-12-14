@@ -605,6 +605,7 @@ pub(crate) struct StageCut {
     /// stands for; probability units, no money): phase truncation,
     /// rounding and dependence unidentified by the observed marginals.
     probability_tv: f64,
+    retained_mismatch: f64,
     /// The posterior of the answer phase of the Core's reduction in flight
     /// and unanswered at the cut, (phase, mass); the single atom (0, 1)
     /// otherwise. Included in the same coupling bound as ordinary commands.
@@ -667,6 +668,21 @@ fn side_law(
     Ok(law)
 }
 
+fn mismatch<T>(law: &[T], mass: impl Fn(&T) -> f64,
+    work: &mut dyn super::inventory::SolverWork,
+) -> Result<f64> {
+    if law.len() <= 1 { return Ok(0.); }
+    work.charge(law.len())?;
+    let mut total = Interval::point(0.);
+    let mut same = Interval::point(0.);
+    for atom in law {
+        let p = Interval::point(mass(atom));
+        total = total.add(p)?;
+        same = same.add(p.square()?)?;
+    }
+    Ok(Interval::point(1.).sub(same.div_positive(total.square()?)?)?.upper.clamp(0., 1.))
+}
+
 /// Couple any joint law with these marginals to the product reference.
 /// Keep one coordinate and redraw all others independently. Each redraw
 /// differs with probability 1 - sum(p²). A union bound holds even for
@@ -674,21 +690,7 @@ fn side_law(
 /// This bound requires staging all supported combinations before scoring.
 fn dependence_tv(sides: &[SideLaw; 2], reduction: &[(u8, f64)],
     work: &mut dyn super::inventory::SolverWork,
-) -> Result<f64> {
-    fn mismatch<T>(law: &[T], mass: impl Fn(&T) -> f64,
-        work: &mut dyn super::inventory::SolverWork,
-    ) -> Result<f64> {
-        if law.len() <= 1 { return Ok(0.); }
-        work.charge(law.len())?;
-        let mut total = Interval::point(0.);
-        let mut same = Interval::point(0.);
-        for atom in law {
-            let p = Interval::point(mass(atom));
-            total = total.add(p)?;
-            same = same.add(p.square()?)?;
-        }
-        Ok(Interval::point(1.).sub(same.div_positive(total.square()?)?)?.upper.clamp(0., 1.))
-    }
+) -> Result<(f64, f64)> {
     let mut errors = [0.; 5];
     for (i, side) in sides.iter().enumerate() {
         if let Some(q) = &side.queue { errors[2*i] = mismatch(q, |a| a.2, work)?; }
@@ -700,7 +702,7 @@ fn dependence_tv(sides: &[SideLaw; 2], reduction: &[(u8, f64)],
     for &e in &errors[..4] {
         if e > 0. { bound = bound.add(Interval::point(e))?; }
     }
-    Ok(bound.upper.min(1.))
+    Ok((bound.upper.min(1.), errors[4]))
 }
 
 impl StageCut {
@@ -793,11 +795,11 @@ impl StageCut {
         let (bid_queue, ask_queue) = (queue(0)?, queue(1)?);
         let sides = [side_law(bid_queue, bid_phases, work)?, side_law(ask_queue, ask_phases, work)?];
         probability_l1 += queue_l1[0] + queue_l1[1];
-        let dependence = dependence_tv(&sides, &reduce_phase, work)?;
+        let (dependence, retained_mismatch) = dependence_tv(&sides, &reduce_phase, work)?;
         let probability_tv = if dependence == 0. { probability_l1 / 2. } else {
             Interval::point(dependence).add(Interval::point(probability_l1 / 2.))?.upper
         }.min(1.);
-        Ok(Self { wealth: cut.economic_wealth, obligations, sides, probability_tv, reduce_phase })
+        Ok(Self { wealth: cut.economic_wealth, obligations, sides, probability_tv, retained_mismatch, reduce_phase })
     }
 
     pub(crate) fn stage(
@@ -829,8 +831,23 @@ impl StageCut {
         // A command sent now starts its answer law at age 0: its age-0 atom is
         // answered on sending.
         let mut sent_now: [Option<joint_fill::PendingCommand>; 2] = [None; 2];
+        // Add the newly sent requests to the same coupling as outstanding
+        // requests. A simultaneous response and a delayed one may share a
+        // connection. Keep the most diffuse coordinate across all factors.
+        let mut retained = self.retained_mismatch;
+        let mut error = self.probability_tv;
         for &(side, command) in &sends {
             sent_now[side] = Some(command);
+            let [accept, cancel, reject] = phases.of(command.kind)?.immediate;
+            let delayed = (1. - (accept + cancel + reject)).max(0.);
+            let masses = [accept, cancel, reject, delayed];
+            if masses.iter().filter(|&&p| p > 0.).count() > 1 {
+                let next = mismatch(&masses, |&p| p, work)?;
+                if retained > 0. {
+                    error = Interval::point(error).add(Interval::point(retained.min(next)))?.upper.min(1.);
+                }
+                retained = retained.max(next);
+            }
         }
         // The hidden fills' pricing: the Maker law of the ordinary rows.
         let pricing = phases.fill_fee.map(|maker_fee| joint_fill::EventPricing { contract: cut.contract, maker_fee, taker_fee: None });
@@ -928,7 +945,7 @@ impl StageCut {
             if mass == 0.0 { return Err("Unknown: normalized probability underflows".into()); }
             states.push(Branch { state, wealth: cut.economic_wealth, cash, mass });
         }
-        Ok(Staged { states, error: self.probability_tv })
+        Ok(Staged { states, error })
     }
 }
 

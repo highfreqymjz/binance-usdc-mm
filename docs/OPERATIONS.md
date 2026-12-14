@@ -220,7 +220,7 @@ exchange-connectors --venue binance --environment live --symbol "$SYMBOL" \
 |`all`、`excluding_btc_eth`|可选。各含本周 `eligible_maker_usd` 和 `venue_maker_usd`，缺少官方分母时省略该组|
 |`application_ns`、`approval_ns`、`grace_start_ns`、`grace_end_ns`、`fee_effective_ns`、`fee_generation`、`first_receipt`|可选。分别记录申请、批准、宽限起止、费率生效及版本和首笔回执标识。生效时刻的成交归新段|
 
-历史完整性由证据提供者确认。缺少折算或历史覆盖时，已折算部分仍展示，不能据此宣称达标。只有满足覆盖条件时才输出可供 `core.volume_progress` 使用的进度快照，报告不会自动安装。调度采用日历秒速率。汇率失效、目标过期或没有剩余缺口时停用量排序。当前安装的费率表单独列在 `closing_fee_schedule`，申请和批准记录不改变实际计费。
+历史完整性由证据提供者确认。缺少折算或历史覆盖时，已折算部分仍展示，不能据此宣称达标。只有满足覆盖条件时才输出可供 `core.volume_progress` 使用的进度快照，报告不会自动安装。将快照放入经批准的配置后，普通恢复仅在平仓核账时间、WAL 链哈希、累计成交额和合约账户一致时写入 VolumeProgress 事件。全新 WAL 不采纳旧进度。期内重启只能保留已入日志的相同进度，撤下配置或不匹配会清除调度依据。旧读取器可能不识别新事件。调度采用日历秒速率。汇率失效、目标过期或没有剩余缺口时停用量排序。当前安装的费率表单独列在 `closing_fee_schedule`，申请和批准记录不改变实际计费。
 
 ### 交接验收与问题定位
 当前 #903 修复正常 handback 路径租约等待，#902 允许有已验证 checkpoint 的 retention；不是所有恢复分支已验收。中断/失败重试时应急 WAL 可能增长，必须重新核实 head 与 checkpoint 的连接；所有分支检查旧 writer lease 和唯一发送者。Core/快照格式不兼容时不得归档尚未安全结清的接管责任。无人工删除应急 WAL。具体剩余任务见 #408。

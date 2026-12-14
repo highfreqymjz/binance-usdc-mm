@@ -972,6 +972,9 @@ pub enum EventOf<C, M, D, R, F> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request: Option<String>,
     },
+    /// Optional scheduling evidence. This cannot change the contract,
+    /// mandate, request counters or execution permissions.
+    VolumeProgress(Option<crate::operating_ledger::VolumeProgress>),
     ProtectRequests {
         costs: crate::request_budget::Costs,
     },
@@ -2084,7 +2087,9 @@ impl State {
         }
         Ok(())
     }
-    pub fn new(config: Config) -> Result<Self> {
+    pub fn new(mut config: Config) -> Result<Self> {
+        // Genesis has no reconciled closing WAL anchor.
+        config.volume_progress = None;
         config.contract.validate()?;
         config.mandate.validate()?;
         // The strategy ledger records self-financing gains and losses only.
@@ -7791,8 +7796,6 @@ impl State {
                 // quantity is never taken for them.
                 {
                     let units = *self.config.contract.units();
-                    let removal_odds = self.model.as_ref().and_then(|model| model.execution.queue_removal.as_ref())
-                        .map_or(1.0, |law| law.ahead_odds);
                     if trade.price % units.tick == 0 {
                         // The allocation law in force at the print and the
                         // resting side's best then (`ExecutionBelief::observe_trade`).
@@ -7805,7 +7808,7 @@ impl State {
                         }.filter(|price| price % units.tick == 0).map(|price| price / units.tick);
                         self.execution.observe_trade(
                             trade.side, trade.price / units.tick,
-                            trade.normal_quantity.map(|quantity| quantity / units.lot), removal_odds,
+                            trade.normal_quantity.map(|quantity| quantity / units.lot), trade.trade_ids,
                             service, resting_best,
                             self.model.as_ref().and_then(|model| model.queue_filter_budget),
                         )?;
@@ -8311,6 +8314,12 @@ impl State {
             }
             Event::RequestObserved { time, used, request } => {
                 self.requests.budget.observe(*time, used, request.as_deref())?
+            }
+            Event::VolumeProgress(progress) => {
+                if progress.as_ref().is_some_and(|p| !p.matches_close(self)) {
+                    return Err("volume progress does not match the reconciled closing cut".into());
+                }
+                Arc::make_mut(&mut self.config).volume_progress = progress.clone();
             }
             Event::ProtectRequests { costs } => self.requests.budget.protect(costs.clone())?,
             Event::RequestCooldown { until_server_ms } => {
@@ -8871,7 +8880,7 @@ impl State {
                 let booked_delta = self.ledger.trade(booked)?;
                 if let Some(generation) = generation {
                     if booked_delta != 0 || owed {
-                        self.execution.reached_generations.insert(OrderKey { id: *order_id, generation: *generation });
+                        self.execution.reached(OrderKey { id: *order_id, generation: *generation }, trade);
                     }
                 }
                 let current_generation = *generation == Some(order.generation);

@@ -16,7 +16,7 @@ import sys
 import time
 
 CASE = "engine_rig::tests::first_rolling_release_prices_both_legs_and_the_pair_at_the_live_cut"
-LIMIT = 1_998_577_664
+LIMIT = 1_899_999_232
 
 
 def isolated_group():
@@ -33,7 +33,7 @@ def isolated_group():
     if (len(os.sched_getaffinity(0)) != 2 or quota == "max" or int(quota) != 2 * int(period)
             or (group / "memory.max").read_text().strip() != str(LIMIT)
             or (group / "memory.swap.max").read_text().strip() != "0"):
-        raise SystemExit("Expected two CPUs, 200% quota, 1998577664 bytes, no swap")
+        raise SystemExit("Expected two CPUs, 200% quota, 1899999232 bytes, no swap")
     return group
 
 
@@ -51,7 +51,8 @@ def measure(binary, closed_loop, wall_clock):
         raise SystemExit(run.stdout)
     if closed_loop:
         metrics = {"process_wall_ns": wall_ns}
-        for key in ("elapsed_ns", "admitted_bytes", "positive_candidates", "unresolved_candidates"):
+        for key in ("elapsed_ns", "admitted_bytes", "positive_candidates", "unresolved_candidates",
+                    "encode_ns", "install_commit_ns", "decision_compute_ns", "decision_commit_ns", "attempts_ns"):
             values = re.findall(r"\b" + key + r"(?:=|: )(\d+)", run.stdout)
             if len(values) != 2:
                 raise SystemExit(f"expected two releases for {key}: {values}")

@@ -1,7 +1,7 @@
 name: Isolated release replay
 on:
   push:
-    branches: [codex/incremental-partition]
+    branches: [codex/design-integration]
   workflow_dispatch:
 permissions:
   contents: read
@@ -28,7 +28,7 @@ jobs:
           replay() {
             sudo systemd-run --pipe --wait --collect --uid="$(id -u)" --gid="$(id -g)" \
               -p PrivateNetwork=yes -p NoNewPrivileges=yes -p "AllowedCPUs=$cpus" \
-              -p CPUQuota=200% -p MemoryMax=1998577664 -p MemorySwapMax=0 \
+              -p CPUQuota=200% -p MemoryMax=1899999232 -p MemorySwapMax=0 \
               /usr/bin/python3 "$PWD/verification/first_release.py" "$BINARY" --samples 100 "$@"
           }
           replay
