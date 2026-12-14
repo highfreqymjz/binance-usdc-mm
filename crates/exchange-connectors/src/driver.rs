@@ -265,9 +265,9 @@ impl Driver {
             .filter(|decision| *decision > 0)
             .ok_or("execution.maximum_admission_ms leaves no decision share after the \
                     network timeout and the durable/hand-off share")?;
-        mm_core::control::select::EVENT_THREAD_COMPUTE_BUDGET_NS.with(|budget| budget.set(
-            decision_ms.min(config.lease_ms / 3).saturating_mul(1_000_000),
-        ));
+        let ceiling = decision_ms.min(config.lease_ms / 3).saturating_mul(1_000_000);
+        mm_core::control::select::EVENT_THREAD_COMPUTE_BUDGET_NS.with(|budget| budget.set(ceiling));
+        crate::model_lifecycle::resource_pressure::set_application_ceiling(ceiling);
         let Link {
             client,
             credentials,

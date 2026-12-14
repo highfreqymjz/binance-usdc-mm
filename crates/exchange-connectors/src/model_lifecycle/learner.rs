@@ -4126,7 +4126,7 @@ fn queue_filter_budget_at(
     use super::resource_pressure;
     let other_apply_p99_ns = crate::runlog::apply_besides_queue_filter_p99_ns();
     // Both probes are bounded alike: by the live entries the memory admits
-    // and by one event's share of the 5 ms SLO (the SLO itself before that
+    // and by one event's share of the observed interval (admission ceiling before that
     // share is measured). The Core reads `stop` each time the entries formed
     // double, so the clock's own cost stays out of the cost per entry.
     let states = resource_pressure::unreserved_memory_headroom().and_then(|memory| {
@@ -4683,7 +4683,7 @@ impl ControlSolver {
                     // The Core's queue filter budget (#819), from what this
                     // host measures now: the probe's CPU time per entry
                     // at this cut, the memory headroom and the rest of an
-                    // event's application within the 5 ms SLO.
+                    // event's application within its time share.
                     let queue_filter_budget = queue_filter_budget_at(
                         state, previous_model.and_then(|previous| previous.queue_filter_budget),
                     );

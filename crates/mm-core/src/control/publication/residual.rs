@@ -121,7 +121,15 @@ pub(super) fn propagate(
         let b = &mut bounds[parent[i]];
         if !matched[parent[i]] || !b[0].is_finite() { continue; }
         match defect(i, row, &start, &delta, t) {
-            Ok(r) => for k in 0..5 { b[k] = b[k].max(r[k]); },
+            Ok(r) => {
+                for k in 0..5 { b[k] = b[k].max(r[k]); }
+                // Maxima can only rise. The final second-moment coupling
+                // adds a nonnegative term. Recompute this component, but
+                // keep testing the disconnected components for reuse.
+                if b[0] > tolerance.mean.lower || b[1] > tolerance.second.lower {
+                    matched[parent[i]] = false;
+                }
+            }
             Err(_) => b[0] = f64::INFINITY,
         }
     }

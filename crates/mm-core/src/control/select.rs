@@ -1640,6 +1640,7 @@ mod tests {
         ).unwrap();
         let pending_upper = moments.pending_bounds(&rows);
         let table = ReleasedTable {
+            pending_posts: Default::default(),
             search_start: None,
             tick_atoms: 1,
             operating_end_ns: END_NS,

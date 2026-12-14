@@ -55,6 +55,7 @@ pub(crate) struct FundingSettlement {
 }
 
 pub(crate) struct ReleaseInputs<'a> {
+    pub market_clock_ns: Option<u64>,
     pub track_volume: bool,
     pub law: &'a dyn EventLaw,
     pub economics: &'a RowEconomics<'a>,
@@ -159,6 +160,8 @@ pub struct ReleaseStages {
     /// Original position of a challenger moved up by incremental Maker volume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_promotion: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_clock_ns: Option<u64>,
     pub residual_rows: usize,
     #[serde(default)]
     pub reused_exit_proofs: usize,
@@ -199,6 +202,10 @@ pub struct ReleaseStages {
     pub time_nodes: usize,
     pub structural_candidates: usize,
     pub positive_candidates: usize,
+    /// Certified nonnegative incremental utility with lower endpoint zero.
+    /// Does not certify an improvement over Keep or any realized cash.
+    #[serde(default)]
+    pub zero_lower_candidates: usize,
     pub unresolved_candidates: usize,
     pub best_lower_bound: Option<f64>,
     /// First scored alternatives in enumeration order (prior plans may
@@ -290,6 +297,7 @@ impl PublishedValue {
         let mut rows_by_state: Vec<usize> = (0..rows.len()).collect();
         rows_by_state.sort_unstable_by_key(|&row| rows[row]);
         let table = ReleasedTable {
+            pending_posts: Default::default(),
             search_start: None,
             tick_atoms,
             operating_end_ns: self.operating_end_ns,
@@ -344,6 +352,9 @@ pub struct ReleasedRowValue {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReleasedTable {
+    // Runtime index, reconstructed from validated rows on replay.
+    #[serde(skip)]
+    pub(crate) pending_posts: PendingPosts,
     /// Start the reader at the same proposal window that this table priced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) search_start: Option<[u64; 4]>,
@@ -708,7 +719,38 @@ pub struct SolveSummary {
     pub interpolation_error_max: f64,
 }
 
+type PostRanges = [(i64, i64, u64, u64); 2];
+
+#[derive(Clone, Default, Debug)]
+pub(crate) struct PendingPosts(std::sync::OnceLock<PostRanges>);
+
+// Derived cache state must not affect publication identity or WAL equality.
+impl PartialEq for PendingPosts {
+    fn eq(&self, _: &Self) -> bool { true }
+}
+
 impl ReleasedTable {
+    /// A necessary condition for delayed post support, never proof of
+    /// coverage. Prices and lots still have to project together in read_law.
+    pub(crate) fn post_ranges(&self) -> PostRanges {
+        *self.pending_posts.0.get_or_init(|| {
+            let mut ranges = [(i64::MAX, i64::MIN, u64::MAX, 0u64); 2];
+            for row in &self.rows {
+                for (range, pending) in ranges.iter_mut().zip(row.core.pending) {
+                    if let Some(command) = pending && command.kind == super::kernel::joint_fill::CommandKind::Post
+                        && let Some(order) = command.replacement
+                    {
+                        range.0 = range.0.min(order.price_ticks);
+                        range.1 = range.1.max(order.price_ticks);
+                        range.2 = range.2.min(order.lots);
+                        range.3 = range.3.max(order.lots);
+                    }
+                }
+            }
+            ranges
+        })
+    }
+
     /// How the release's reference proposals were weighed (§5.3): for the
     /// run log and status. None when they were never computed.
     /// The reward terms of the release's enclosures, for the run log and
@@ -796,6 +838,7 @@ impl ReleasedTable {
         {
             return Err("invalid released row index".into());
         }
+        if self.rolling { self.post_ranges(); }
         for piece in &self.pieces {
             let nodes = &piece.moments.nodes;
             // These serialized values can prune a complete joint region.
@@ -2217,6 +2260,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         first_ordinary_edge_ns: shared.rows.first_edge_ns,
         ordinary_rows_ns: elapsed_ns(rows_started),
         ordinary_states: shared.rows.status.len(),
+        market_clock_ns: inputs.market_clock_ns,
         relative_structures: shared.representatives.relative_states(),
         ordinary_edges: shared.rows.column.len(),
         maximum_exit_per_second: -shared.rows.diagonal.iter().copied().fold(0.0, f64::min),
@@ -2239,7 +2283,11 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         return Err(format!("Unknown: applicability elapsed building ordinary rows (ordinary rows {} ns, delivery reserve {} ns, applicability {} ns)",
             stages.ordinary_rows_ns, inputs.publication_reserve_ns, limit));
     }
-    let mut horizon = spent_ns + (limit - spent_ns).div_ceil(2);
+    // H is economic time from the cut. Do not add computation time
+    // to it. Bisect only if the proposed boundary is unavailable or
+    // already past, or would remove the absorbing continuation.
+    let mut horizon = inputs.market_clock_ns.filter(|&h| spent_ns < h && h < limit)
+        .unwrap_or_else(|| spent_ns + (limit - spent_ns).div_ceil(2));
     let mut best = None;
     let mut score = (0.0, f64::INFINITY, 0);
     let mut refusal = None;
@@ -2321,6 +2369,7 @@ fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>, work: 
     metrics.structural_candidates = 0;
     metrics.positive_candidates = 0;
     metrics.unresolved_candidates = 0;
+    metrics.zero_lower_candidates = 0;
     metrics.best_lower_bound = None;
     metrics.first_advantages = [None; 3];
     let mut baseline = Vec::with_capacity(inputs.baseline.len());
@@ -2362,6 +2411,7 @@ fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>, work: 
                 }
                 metrics.best_lower_bound = Some(metrics.best_lower_bound.map_or(lower, |b| b.max(lower)));
                 if lower > 0.0 { metrics.positive_candidates += 1; break; }
+                else if lower == 0.0 { metrics.zero_lower_candidates += 1; }
                 else if a + e > 0.0 { metrics.unresolved_candidates += 1; }
             }
         }

@@ -123,7 +123,7 @@ pub struct Status {
     pub queue_filter_ns_per_entry: Option<f64>,
     /// The P99 of the rest of an event's application (the last window of
     /// `Stage::ApplyBesidesQueueFilter`), and the one-event time share the
-    /// filter gets from it: 5 ms less that P99, the whole 5 ms before it is
+    /// filter gets from it: observed interval capped by admission less P99, admission alone before it is
     /// measured, None when nothing is left.
     pub queue_filter_other_apply_p99_ns: Option<u64>,
     pub queue_filter_share_ns: Option<u64>,

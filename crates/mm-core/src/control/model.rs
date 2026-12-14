@@ -661,6 +661,14 @@ pub struct ExecutionEvidence {
     pub through: Watermark,
 }
 
+impl ExecutionEvidence {
+    /// Mean lifetime of closed resting tracks only. Unmatched fill packets
+    /// and the current open cohort have no matching duration here.
+    pub(crate) fn closed_residence(&self) -> Option<f64> {
+        (self.tracked_orders > 0).then(|| self.exposure_seconds / self.tracked_orders as f64)
+    }
+}
+
 /// The law of the external queue ahead of an own resting order leaving
 /// without a trade (final design §6, §12): a public base law and its
 /// private calibration.
@@ -1706,7 +1714,8 @@ impl ExecutionLaw {
         // stay on the frozen law for recovery checks (missing_from), and
         // advance independently in the learner's evidence checkpoint.
         let delay = |law: &ReportDelayLaw| (law.immediate_share(), law.rate());
-        self.service.public == other.service.public
+        self.evidence.closed_residence() == other.evidence.closed_residence()
+            && self.service.public == other.service.public
             && self.service.rows.len() == other.service.rows.len()
             && self.service.rows.iter().zip(&other.service.rows).all(|(a, b)|
                 a.condition == b.condition && a.allocation_probability == b.allocation_probability)

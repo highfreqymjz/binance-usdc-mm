@@ -1276,7 +1276,7 @@ pub enum Stage {
     /// publication intake, status), every tick.
     LifecycleTick,
     /// Applying one record less its queue filter expansion (the rest of the
-    /// event that shares the 5 ms SLO with it; #819 QueueFilterBudget).
+    /// event that shares the application budget with it; #819 QueueFilterBudget).
     ApplyBesidesQueueFilter,
     /// Send to answer of a REST write (protection, disposal).
     SendToAckRest,
@@ -1416,9 +1416,17 @@ const STAGES: [(Stage, Reason, Option<Segment>); 41] = [
     (Stage::DecisionCutToDiff, Reason::LatencyDecisionCutToDiff, segment!("decision_cut_to_diff")),
 ];
 
+/// Mean wall time available per applied record in the last active
+/// window. Count all applied records, even before FIFO CPU calibration.
+static APPLICATION_INTERVAL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn application_interval_ns() -> Option<u64> {
+    APPLICATION_INTERVAL_NS.load(std::sync::atomic::Ordering::Acquire).checked_sub(1)
+}
+
 /// The P99 (ns) of `Stage::ApplyBesidesQueueFilter` in the last closed
 /// window that recorded it, plus one; 0 while none did. Read by the Learner
-/// for the queue filter budget's share of the 5 ms SLO.
+/// for the queue filter budget's share of the application budget.
 static APPLY_BESIDES_QUEUE_FILTER_P99: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// `APPLY_BESIDES_QUEUE_FILTER_P99`: None until a window measured it.
@@ -1607,6 +1615,12 @@ impl Latency {
     /// measurements, #408) completed with the window's segments and counts.
     pub fn flush(&mut self, log: &RunLog, operating: Option<Event>) {
         let mut operating = operating;
+        let applied = self.stages[Stage::SessionApply.index()].count;
+        if applied != 0 {
+            let interval = self.started.elapsed().as_nanos() / u128::from(applied);
+            APPLICATION_INTERVAL_NS.store(u64::try_from(interval).unwrap_or(u64::MAX).saturating_add(1),
+                std::sync::atomic::Ordering::Release);
+        }
         for (i, (_, reason, segment)) in STAGES.iter().enumerate() {
             let h = std::mem::take(&mut self.stages[i]);
             if h.count == 0 {

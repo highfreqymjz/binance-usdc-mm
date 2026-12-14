@@ -647,16 +647,12 @@ pub fn validate_execution_freshness(execution: &crate::driver::Config) -> Result
 ///   Binance USD-M request-weight pool the same reserve (`binance_request_load::check`):
 ///   the configured budget charges every read the same `query` cost, the
 ///   venue does not.
-/// The admission bound split by responsibility (review P0 on #882):
-/// `admission = network + decision + durable/handoff`. The decision share is
-/// the decision SLO (`resource_pressure::DECISION_SLO_NS`, final design §7),
-/// the durable record and worker hand-off share is
-/// `rest::DELIVERY_SCHEDULING_MARGIN_MS`, and the network timeout is what
-/// remains. An admission bound leaving no positive network share is refused;
-/// the event thread's decision budget is exactly the decision share
-/// (`driver::Driver::with_claim`).
+/// Retain the deployed admission split for the network timeout and
+/// durable hand-off. Changing it also changes the minimum protection lease.
+/// This protocol reserve is neither a performance target nor a quote clock.
 pub fn network_timeout_ms(admission_ms: u64) -> Result<u64> {
-    let decision = crate::model_lifecycle::resource_pressure::DECISION_SLO_NS.div_ceil(1_000_000);
+    const ADMISSION_COMPUTE_RESERVE_MS: u64 = 5;
+    let decision = ADMISSION_COMPUTE_RESERVE_MS;
     admission_ms.checked_sub(decision)
         .and_then(|rest| rest.checked_sub(crate::rest::DELIVERY_SCHEDULING_MARGIN_MS))
         .filter(|network| *network > 0)

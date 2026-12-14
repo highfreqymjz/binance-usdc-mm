@@ -3265,7 +3265,19 @@ impl State {
         let mut reference = self.previous_reference(model, tick, partition)?;
         reference.tick_atoms = economics.tick_atoms;
         reference.absorption = Some(crate::control::reference::AbsorptionLegality::of(contract));
+        // A single frozen competing-event clock for Keep and all legs.
+        // Decay transitions move the conditional state, not the public book.
+        let market_clock_ns = (|| {
+            let crate::control::condition::ConditionRow::Built { channel_rates, .. } = rows.get(condition)?
+                else { return None };
+            let rate = channel_rates.iter().sum::<f64>();
+            let post = model.execution.confirmation_latency.as_ref()?.answered[0].last()?.seconds;
+            let residence = resting_window(&model.execution.evidence);
+            let after_post = if residence > 0.0 { censored_event_seconds(residence, rate)? } else { 0.0 };
+            Some(((post + after_post) * 1e9).ceil() as u64)
+        })();
         let inputs = publication::ReleaseInputs {
+            market_clock_ns,
             track_volume: cut.volume_rate.is_some(),
             reference: &reference,
             law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
@@ -4833,7 +4845,10 @@ impl State {
         if let Some(law) = model.execution.confirmation_latency.as_ref()
             && let (Some(post), Some(cancel)) = (law.answered[0].last(), law.answered[1].last())
         {
-            let cycle_ns = ((post.seconds + cancel.seconds) * 1e9).ceil();
+            // Only completed resting tracks contribute to both numerator
+            // and denominator. Never divide all fill packets by closed exposure.
+            let residence = resting_window(&model.execution.evidence);
+            let cycle_ns = ((post.seconds + residence + cancel.seconds) * 1e9).ceil();
             if cycle_ns.is_finite() && cycle_ns > 0.0 {
                 operating_end_ns = operating_end_ns.min(now_ns.saturating_add(cycle_ns as u64));
             }
@@ -12540,3 +12555,53 @@ impl FundedExposureBase {
 
 
 
+
+/// Closed-track mean restricted by the first independently marked
+/// non-trade touch move. No own observations: retain the command cycle.
+fn resting_window(evidence: &crate::control::model::ExecutionEvidence) -> f64 {
+    let Some(mean) = evidence.closed_residence() else { return 0.0 };
+    if evidence.touch_shift_unresolved != 0 || evidence.touch_exposure_seconds <= 0.0 { return mean; }
+    let moves = evidence.touch_shift_marks.iter().map(|(_, n)| *n as f64).sum::<f64>();
+    censored_event_seconds(mean, moves / evidence.touch_exposure_seconds).unwrap_or(mean)
+}
+
+/// Expected min(first arrival, cap) under a frozen intensity, in seconds.
+/// This schedules the first solve only. The generator still evolves the law.
+fn censored_event_seconds(cap: f64, rate: f64) -> Option<f64> {
+    if !(cap.is_finite() && cap > 0.0 && rate.is_finite() && rate >= 0.0) { return None; }
+    let mass = rate * cap;
+    Some(if mass == 0.0 { cap } else { (-(-mass).exp_m1() / rate).min(cap) })
+}
+
+#[test]
+fn competing_clock_preserves_units_and_zero_rate_limit() {
+    assert_eq!(censored_event_seconds(0.2, 0.0), Some(0.2));
+    assert_eq!(censored_event_seconds(0.2, -1.0), None);
+    assert_eq!(censored_event_seconds(0.2, f64::NAN), None);
+    let ordinary = censored_event_seconds(0.2, 5.0).unwrap();
+    assert!((ordinary - (1.0 - (-1.0_f64).exp()) / 5.0).abs() < f64::EPSILON);
+    assert!(censored_event_seconds(0.2, 50.0).unwrap() < ordinary);
+    assert_eq!(censored_event_seconds(0.4, 2.5).unwrap(), ordinary * 2.0);
+}
+
+#[test]
+fn closed_residence_is_a_model_input_and_open_fills_do_not_move_it() {
+    let through = crate::control::model::Watermark { sequence: 1, chain_sha256: "a".repeat(64) };
+    let mut law = Model::test_minimal("b".repeat(64), "pair", 1, 2, through).unwrap().execution;
+    let cold = law.clone();
+    law.evidence.fills = 4;
+    assert!(law.same_command_parameters(&cold));
+    assert_eq!(resting_window(&law.evidence), 0.0);
+    law.evidence.exposure_seconds = 2.0;
+    law.evidence.tracked_orders = 4;
+    assert!(!law.same_command_parameters(&cold));
+    assert_eq!(resting_window(&law.evidence), 0.5);
+    let prior = law.clone();
+    law.evidence.exposure_seconds = 4.0;
+    law.evidence.tracked_orders = 8;
+    assert!(law.same_command_parameters(&prior));
+    law.evidence.touch_exposure_seconds = 1.0;
+    law.evidence.touch_shift_marks = vec![([1, 0], 2)];
+    let moved = resting_window(&law.evidence);
+    assert!(0.0 < moved && moved < 0.5);
+}

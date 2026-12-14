@@ -633,24 +633,7 @@ fn visit_staged(
     // phase products. Absence is Unknown, never a dominance proof.
     let post_ranges = known.filter(|t| send_now && t.rolling
         && law.phases.waits_for_answer(CommandKind::Post)
-        && (t.rows.len() as u128) < domain.count()
-        && t.rows.len() < work.remaining()).map(|table| {
-        work.charge(table.rows.len())?;
-        let mut ranges = [(i64::MAX, i64::MIN, u64::MAX, 0u64); 2];
-        for row in &table.rows {
-            for (range, pending) in ranges.iter_mut().zip(row.core.pending) {
-                if let Some(command) = pending && command.kind == CommandKind::Post
-                    && let Some(order) = command.replacement
-                {
-                    range.0 = range.0.min(order.price_ticks);
-                    range.1 = range.1.max(order.price_ticks);
-                    range.2 = range.2.min(order.lots);
-                    range.3 = range.3.max(order.lots);
-                }
-            }
-        }
-        Ok::<_, String>(ranges)
-    }).transpose()?;
+        && (t.rows.len() as u128) < domain.count()).map(|table| table.post_ranges());
     let known = match known {
         Some(table) => match super::reference::DecisionKey::of(&observed, tick) {
             Ok(key) => table.reference.binary_search_by(|(entry, _)| entry.cmp(&key)).ok()

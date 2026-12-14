@@ -250,22 +250,13 @@ impl AbsorptionLegality {
         let lot = self.lot_atoms;
         if lot <= 0 { return Err("invalid lot size".into()); }
         let maximum = u64::try_from(self.limits.max_quantity / lot).unwrap_or(0);
-        let mut lots = wanted.min(maximum);
-        while lots > 0 {
-            let quantity = i64::try_from(lots).ok().and_then(|lots| lots.checked_mul(lot))
-                .ok_or("absorption quantity overflow")?;
-            if self.limits.check(price, quantity, false).is_ok() {
-                return Ok(Some(lots));
-            }
-            // Below the minimum quantity or notional no smaller lots pass.
-            if quantity < self.limits.min_quantity
-                || i128::from(price) * i128::from(quantity) < self.limits.min_notional_product_atoms
-            {
-                return Ok(None);
-            }
-            lots -= 1;
-        }
-        Ok(None)
+        // At fixed price, whole lots capped by max_quantity satisfy both
+        // upper filters. All remaining quantity constraints are lower bounds.
+        let lots = wanted.min(maximum);
+        if lots == 0 { return Ok(None); }
+        let quantity = i64::try_from(lots).ok().and_then(|lots| lots.checked_mul(lot))
+            .ok_or("absorption quantity overflow")?;
+        Ok(self.limits.check(price, quantity, false).is_ok().then_some(lots))
     }
 }
 

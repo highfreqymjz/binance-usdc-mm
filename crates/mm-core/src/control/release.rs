@@ -323,11 +323,33 @@ pub(crate) fn physical_funding_successor(
 mod tests {
     use super::*;
 
-
-
-
-
-
+    #[test]
+    fn absorption_keeps_priority_and_respects_quantity_and_notional() {
+        use crate::control::kernel::joint_fill::Order;
+        let mut contract = crate::control::kernel::joint_fill::tests::test_contract();
+        contract.limits.min_notional_product_atoms = 200;
+        let policy = AbsorbingContinuation { contract: &contract, tick_atoms: 1 };
+        let mut cut = Observable {
+            condition: 0, inventory: 1, economic_bbo_atoms: Some([100, 101]), touch_lots: [None; 2],
+            own_level: [None; 2], official_mark_exact_atoms: None, rounded_mark: false,
+            orders: [None; 2], in_flight: [None; 2], waiting: [None; 2], ahead_bound: [None; 2],
+            reducing: false, own_remaining: [None; 2],
+        };
+        assert!(policy.react(&cut).unwrap().is_empty());
+        for (inventory, side, lots) in [(2, 1, 2), (-3, 0, 3), (11, 1, 10)] {
+            cut.inventory = inventory;
+            let changes = policy.react(&cut).unwrap();
+            assert!(matches!(changes.as_slice(), [Change::Send { side: s, command }]
+                if *s == side && command.kind == CommandKind::Post
+                    && command.replacement.is_some_and(|order| order.lots == lots)));
+        }
+        let order = Order { key: OrderKey { id: 4, generation: 2 }, price_ticks: 101, ahead: 0, remaining: 3 };
+        cut.orders[1] = Some(order);
+        assert!(policy.react(&cut).unwrap().is_empty());
+        cut.inventory = 2;
+        assert!(matches!(policy.react(&cut).unwrap().as_slice(), [Change::Send { side: 1, command }]
+            if command.kind == CommandKind::Cancel && command.key == order.key));
+    }
 
     /// The disposal cancels each seen order first, then reduces exactly as
     /// Core's one rule (`terminal::disposal_action`) does at the observed

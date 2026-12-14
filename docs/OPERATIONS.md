@@ -89,11 +89,11 @@ Ed25519：`command_key=ed25519` 时命令连接每条连接先 `session.logon`�
 
 普通服务必须使用最新已批准版本的累计现金矩价值发布；源码/数学与现场验收分别记录。运行期间每个相关事件触发当前经济重估，已有订单与空侧补单优先，不等待后台价值发布求解或扩覆盖；部分成交重估余单而非自动撤销。参数/参考快照只在实际依赖适用时复用，不能靠延长 freshness 掩盖失效。前台权威事实、租约、保护和发送持久屏障不让位于学习/求解。
 
-值班按 [数学及高频验收](HFT_VOLUME.md) 记录真实事件与决策频率、计算分段、发送生效界、双侧确认在簿时间、全部空档原因、fill-to-refill、单位净收益及周转。普通决策 P99≤5ms 是待验收工程 SLO。长期正机会却无法补单属于性能失败。实际账户费用、Funding 和未结责任均入账。
+值班按 [数学及高频验收](HFT_VOLUME.md) 记录真实事件与决策频率、计算分段、发送生效界、双侧确认在簿时间、全部空档原因、fill-to-refill、单位净收益及周转。同工作量与可估覆盖下持续降低端到端延迟。长期正机会却无法补单属于性能失败。实际账户费用、Funding 和未结责任均入账。
 
 运行窗口中的 `valuations_per_second_milli` 为已应用决策中完成估值的非 Keep 候选数乘 1000 后除以窗口秒数。一对报价按一项候选计。窗口时长为零时无速率。
 
-`latency_decision_cut_to_diff` 从提交快照计至工作线程生成决策记录，包含排队，截止于日志编码之前。只统计已应用的 Keep 和选中候选。用 `cut_to_diff_within_slo` 除以 `cut_to_diff_samples` 得到 5 ms 内完成的比例，`cut_to_diff_slo_ppm` 按百万分比向下取整。零值字段省略，样本数为零时比例无定义。缺时钟的有效决策单列于 `cut_to_diff_missing`。另查拒绝、被取代和 Unknown 计数，达标率不代表全部请求成功率。编码完成、发出和回报另计。
+`latency_decision_cut_to_diff` 从提交快照计至工作线程生成决策记录，包含排队，截止于日志编码之前。只统计已应用的 Keep 和选中候选。按 cut_to_diff_samples 和窗口分位数比较，零样本不报告耗时。缺时钟的有效决策单列于 `cut_to_diff_missing`。另查拒绝、被取代和 Unknown 计数，有效决策的延迟分布不代表全部请求成功率。编码完成、发出和回报另计。
 
 读数位置（只读，不是策略门）：运行日志 `operating_window` 与状态快照 `window/run`。有结构化来源的空档按最终规范 §6.3 汇总为 `{ask,bid}_r4_{no_positive_b,illegal,condition_missing,value_not_applicable,numerically_unresolved,compute_budget,pending_obligation,protection}_ns`；原因只有自由文本或随遗漏截断丢失的（`decision_unknown`、`candidate_refused`、`no_candidate`、`no_review_due` 及无原因时段）计入 `_r4_unattributed_ns`，不猜测归类；各类之和等于 `{side}_empty_ns`。该侧保留的遗漏中有 `UnvaluedModel`（缺适用律或价值）时记 `{side}_gap_condition_missing_ns` 并计入条件缺失；同侧另有已估值但无正 B 的价位时以无正 B 为主原因、条件缺失为并发原因；决策最多保留 4 条遗漏，故此项为下界。「数值未分辨」按侧计时：select 在决策只保留选中计划之前，按侧记下是否有该侧 Post 的计划符号未分辨（Â+ε>0≥Â−ε，`LiveStatus::numerical_unresolved_posts`，[卖, 买]）；该侧保持基准时它先于「无正 B」成为主原因（`{side}_gap_numerically_unresolved_ns`，归入 `_r4_numerically_unresolved_ns`）；同一侧同时有条件缺失（`UnvaluedModel` 遗漏）和未分辨的 Post 时，主原因也记为「数值未分辨」，条件缺失作为并发原因计入 `{side}_with_condition_missing_ns`。「模型未识别」仍是整个决策的标签，只按决策计数；它按侧的部分是上面的条件缺失（`UnvaluedModel` 遗漏）。有正 B 的覆盖按时间计，两组读数：`positive_b_ns`÷`authorized_ns`（及 `positive_b_observable_ns`÷`observable_authorized_ns`，分母为行情与账户事实均可用的授权时间）只计「上一次决策选中正 B 命令」到下一次决策之间的时间，挂单在簿而决策选 Keep 时不计，稳态下接近 0；`valued_quote_ns`÷`authorized_ns`（及 `valued_quote_observable_ns`）计「至少一侧订单在簿，且上一次已估值决策选了正 B 或保持现任」的时间，这才是模型选择并保持报价的覆盖。门控关闭（停机、deadman、断流等）期间两者都不计。决策计数：`decisions_positive_b`、`decisions_positive_b_proven`、`decisions_ranking_unproven`、`decisions_search_incomplete`、`decisions_model_unidentified`、`decisions_numerically_unresolved`、`decisions_no_positive_edge`、`decisions_without_live_status`。延迟分段（含排队）见 `segments` 的 `latency_*`：`latency_decision_cut_to_proposal`、`latency_ingress_to_applied_decision`、`latency_attempt_to_durable`、`latency_attempt_to_send`、`latency_send_to_ack_ws`（普通命令经 ws-fapi 的往返）、`latency_send_to_ack_rest`（保护撤单与处置单经 REST 的往返）、`latency_refill_to_send` 等。后台发布在 Trader 线程上的耗时见 `model_lifecycle.json` 的 `timings`（读报告、安装/切换含 WAL 记账、市场记忆重建，最近值与最大值）；求解本身的墙钟/CPU 见 `learning.background.kinds.control_solve`。
 
@@ -237,7 +237,7 @@ exchange-connectors --venue binance --environment live --symbol "$SYMBOL" \
 日常诊断先核实实际运行 SHA，查看现有 status、model_lifecycle.json、control-learner.json、public-learner.json、runlog、journal；按 request_waits→各 feed/clock→账户/保护→public scorer exposure→release stages/last_refusal→control installs→baseline/candidate coverage→decisions→Desired/Attempt/Effect→Fill/refill/labels 追查首个失败。系统活着或模型不断安装不能证明可发单；无正 B 与 Unknown、未覆盖、非法分开。过载先查处理吞吐、积压时间和真实 stage 成本，不只重启或扩大队列。所有性能/经营研究、冷升级和反馈记录按 [实施状态](IMPLEMENTATION_STATUS.md) 与 [RSI §6.4](FINAL_SYSTEM_DESIGN.md)。
 
 ### 计算阻塞（最终规范 §4.4）
-使用现有 last_refusal、ReleaseMetrics.stages 记录失败阶段、状态/边/标记、退出率来源、CPU/steal/RSS/cgroup v1/v2、积压年龄、完整候选及 Fit/CatchUp/Solve 前进性。#924 台架 OOM 与 #925 东京 CPU deadline 分开；数据覆盖/价格响应/NaN 与算法并行修。不得盲目扩大预算/经济视界/TTL、放宽财富证书或强制报价；适用旧发布可服务，其余明确 Unknown/合法 Keep/Wait/必要保护。验收有用覆盖下 P99≤5ms、首份/连续发布、补单与真实学习，未测不宣告通过。
+使用现有 last_refusal、ReleaseMetrics.stages 记录失败阶段、状态/边/标记、退出率来源、CPU/steal/RSS/cgroup v1/v2、积压年龄、完整候选及 Fit/CatchUp/Solve 前进性。#924 台架 OOM 与 #925 东京 CPU deadline 分开；数据覆盖/价格响应/NaN 与算法并行修。不得盲目扩大预算/经济视界/TTL、放宽财富证书或强制报价；适用旧发布可服务，其余明确 Unknown/合法 Keep/Wait/必要保护。验收同等有效覆盖下的尾延迟改善、首份/连续发布、补单与真实学习，未测不宣告通过。
 
 ### 最小充分交易准入排障（FINAL_SYSTEM_DESIGN §6.1.1）
 有价值无单时先区分实际合法域、真实读数、B 下界、当前切面/权威依赖、Attempt。使用现有拒绝记录核每一门的实际消费者；局部不确定性只影响依赖该输入的候选，真实共享账务/权限/保护故障仍阻断。禁止追加统计成熟/全域覆盖/排名完成门，禁止关掉真实安全以追求报价率。已证正 B 的合法候选不等无关后台诊断；验证仍适用旧域、单侧不对称深度、独立保护及真正缺失的反例。
