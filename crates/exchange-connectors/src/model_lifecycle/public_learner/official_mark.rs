@@ -680,7 +680,7 @@ impl UncoveredUpdates {
 ///   ask changed in its millisecond. That change is a transition of the
 ///   node, not a touch shift: the execution statistics leave those
 ///   milliseconds out of their touch-shift counts, and the kernel takes it
-///   from these frequencies (`QuantityImpact::touch_change`).
+///   from these frequencies.
 /// Clocks (final design §2: event time and receipt time are not
 /// interchangeable). The exchange time only decides which quote change
 /// belongs to which node: the receipt order of two connections decides
@@ -2077,7 +2077,7 @@ impl Learning {
             let model = state.model.as_ref().ok_or("no installed model")?;
             let market = state.market.as_ref().filter(|market| market.degraded.is_none())
                 .ok_or("market coordinates unavailable")?;
-            let response = state.control.as_ref().and_then(|control| control.active_continuation().scored_price_response())
+            let response = state.control.as_ref().and_then(|control| control.continuation.scored_price_response())
                 .filter(|response| response.market_parameters_sha256 == model.market.parameters_sha256)
                 .ok_or("no installed conditional price response")?;
             let mut memory = market.memory.clone();

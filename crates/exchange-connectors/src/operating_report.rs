@@ -165,6 +165,15 @@ pub struct CommandTotals {
     pub unresolved_commands: usize,
 }
 
+/// Offline command reconciliation needs one entry per ID, including
+/// late fee-only updates. Only initial bookings contribute notional.
+#[derive(Default)]
+struct TradeBooking {
+    gross_cash_18: i128,
+    fee_18: i128,
+    initial: Option<(i128, Option<bool>)>,
+}
+
 fn log_growth_between(opening: i128, closing: i128) -> Result<mm_core::control::interval::Interval> {
     use mm_core::control::reward::{booked_money, log_wealth_transition};
     let change = closing.checked_sub(opening).ok_or("log wealth change overflow")?;
@@ -231,10 +240,7 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
         cut.venue.ledger_cash_18.checked_add(cut.marked_position_18)
     };
     let mut growth = equity_at(opening).map(|equity| (equity, mm_core::control::interval::Interval::point(0.0)));
-    // Liquidity metadata can arrive after the first booking.
-    let mut booked_trade_metadata = BTreeMap::<u64, (i128, Option<bool>)>::new();
-    // Per trade, its booked execution cash and fees, for the command rows.
-    let mut booked_trade_cash = BTreeMap::<u64, (i128, i128)>::new();
+    let mut bookings = BTreeMap::<u64, TradeBooking>::new();
     projection.visit_bookings(|sequence, batch| {
         if sequence <= opening_sequence || sequence > closing_sequence {
             return Err("operating booking is outside the closing reconciliation range".into());
@@ -243,22 +249,22 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
             fees_18 = fees_18
                 .checked_add(trade.fee_delta_18)
                 .ok_or("period fee overflow")?;
-            let cash = booked_trade_cash.entry(trade.trade_id).or_default();
-            cash.1 = cash.1.checked_add(trade.fee_delta_18).ok_or("trade fee overflow")?;
+            let cash = bookings.entry(trade.trade_id).or_default();
+            cash.fee_18 = cash.fee_18.checked_add(trade.fee_delta_18).ok_or("trade fee overflow")?;
             if !trade.newly_booked {
-                if let Some((_, maker)) = booked_trade_metadata.get_mut(&trade.trade_id) {
+                if let Some((_, maker)) = cash.initial.as_mut() {
                     *maker = (*maker).or(trade.maker);
                 }
                 continue;
             }
             booked_fills += 1;
-            cash.0 = trade.gross_cash_18;
+            cash.gross_cash_18 = trade.gross_cash_18;
             gross_18 = gross_18
                 .checked_add(trade.gross_cash_18)
                 .ok_or("period gross cash overflow")?;
             booked_notional = booked_notional.checked_add(trade.notional_atoms)
                 .ok_or("period notional overflow")?;
-            if booked_trade_metadata.insert(trade.trade_id, (trade.notional_atoms, trade.maker)).is_some() {
+            if cash.initial.replace((trade.notional_atoms, trade.maker)).is_some() {
                 return Err("operating ledger contains a duplicate initial trade booking".into());
             }
         }
@@ -291,7 +297,7 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
         }
         Ok(())
     })?;
-    for (notional, maker) in booked_trade_metadata.into_values() {
+    for (notional, maker) in bookings.values().filter_map(|booking| booking.initial) {
         match maker {
             Some(true) => {
                 maker_fills += 1;
@@ -336,7 +342,7 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
         closing_state,
         opened_ns,
         closed_ns,
-        &booked_trade_cash,
+        &bookings,
         gross_18.checked_sub(fees_18).ok_or("period net fill cash overflow")?,
         (funding_18, other_18, exact),
     )?;
@@ -418,7 +424,7 @@ fn command_rows(
     state: &mm_core::engine::State,
     opened_ns: u64,
     closed_ns: u64,
-    booked_trade_cash: &BTreeMap<u64, (i128, i128)>,
+    bookings: &BTreeMap<u64, TradeBooking>,
     booked_net_fill_cash_18: i128,
     (funding_18, other_18, exact_18): (i128, i128, i128),
 ) -> Result<(Vec<CommandRow>, CommandTotals)> {
@@ -453,7 +459,7 @@ fn command_rows(
         if creates && let Some(order) = order {
             for (trade_id, _) in order.order.trades_in(0, u64::MAX) {
                 let trade = state.ledger.lookup_trade(trade_id)?.ok_or("order execution missing from the ledger")?;
-                let &(gross_cash_18, fee_18) = booked_trade_cash
+                let &TradeBooking { gross_cash_18, fee_18, .. } = bookings
                     .get(&trade_id)
                     .ok_or("order execution not booked in the operating period")?;
                 gross = gross.checked_add(gross_cash_18).ok_or("command execution cash overflow")?;
@@ -564,7 +570,7 @@ mod tests {
             },
             "mandate": {
                 "provenance": "report test",
-                "expires_ns": null, "quote_sides": null, "exit_policy": null
+                "operating": null, "quote_sides": null, "exit_policy": null
             },
             "requests": requests,
             "safety_policy": {

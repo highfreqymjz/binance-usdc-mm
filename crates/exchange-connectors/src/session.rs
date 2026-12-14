@@ -633,7 +633,7 @@ impl Session {
         self.economic_blocker.borrow_mut().take();
         let id = state.next_command_id()?;
         let due = matches!(engine.next_work(now_ns, id), Ok(Work::Decide { .. }));
-        if !due || now_ns >= engine.state().risk_send_deadline_ns()? {
+        if !due {
             return Ok(());
         }
         crate::stage_marks::stamp(crate::stage_marks::Mark::Observe);
@@ -804,7 +804,7 @@ impl Session {
         // current cut at once instead of waiting for the next event.
         let id = engine.state().next_command_id()?;
         if matches!(engine.next_work(now_ns, id), Ok(Work::Decide { .. }))
-            && now_ns < engine.state().risk_send_deadline_ns()?
+            && engine.state().model.is_some()
             && let Some(worker) = self.decision_worker.0.borrow_mut().as_mut()
             && !worker.busy
         {

@@ -1940,13 +1940,13 @@ impl OperatingMetrics {
             // The installed release's reduction readings (§5.0): its
             // refusals by name, rows, nonzeros, structural bound and work.
             "release_solve": state.control.as_ref()
-                .and_then(|control| control.active_continuation().released.as_ref())
+                .and_then(|control| control.continuation.released.as_ref())
                 .map(|table| table.solve_summary()),
             // How that release weighed its reference proposals (#752).
             // Its largest enclosure reward term over the pieces, and the
             // disposal's (diagnostic; the full list is in the status).
             "release_enclosure": state.control.as_ref()
-                .and_then(|control| control.active_continuation().released.as_ref())
+                .and_then(|control| control.continuation.released.as_ref())
                 .map(|table| {
                     let sources = table.enclosure_sources();
                     let piece = sources.iter().filter(|source| !source.disposal)

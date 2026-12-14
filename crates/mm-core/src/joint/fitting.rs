@@ -233,6 +233,7 @@ fn exact_events(events: &[(f64, usize, i64)]) -> Vec<ExactEvent> {
         })
         .collect()
 }
+#[cfg(test)]
 /// Exponential Hawkes with one decay rate shared by all channels, a
 /// constant baseline per channel (`cap · sigmoid(w)`, feature vector `[1]`),
 /// nonnegative excitation and a fitted mark scale per channel. Marks are
@@ -247,7 +248,7 @@ fn exact_events(events: &[(f64, usize, i64)]) -> Vec<ExactEvent> {
 /// * Every covered observation enters the likelihood: the law's quality is
 ///   scored on what follows its cut, predicted before it is observed.
 pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
-    fit_hawkes_observations(request, None, || {}, &mut || None)
+    fit_hawkes_observations(request, Observations::Exact, || {}, &mut || None)
 }
 
 /// Fit on explicitly covered intervals. Endpoints are parallel to windows
@@ -282,12 +283,18 @@ pub fn fit_hawkes_batches(
             return Err("invalid covered batch endpoints or covariate boundary".into());
         }
     }
-    fit_hawkes_observations(request, Some(endpoints), between_evaluations, stop)
+    fit_hawkes_observations(request, Observations::Batches(endpoints), between_evaluations, stop)
+}
+
+enum Observations<'a> {
+    Batches(&'a [Vec<f64>]),
+    #[cfg(test)]
+    Exact,
 }
 
 fn fit_hawkes_observations(
     request: &HawkesRequest,
-    batch_endpoints: Option<&[Vec<f64>]>,
+    observations: Observations<'_>,
     between_evaluations: fn(),
     stop: &mut dyn FnMut() -> Option<super::numeric::Termination>,
 ) -> Result<HawkesFit> {
@@ -338,50 +345,62 @@ fn fit_hawkes_observations(
         poisson_rates: Vec::new(),
         note: note.into(),
     };
-    if batch_endpoints.is_none() && request.windows.iter().any(|window| {
+    #[cfg(test)]
+    if matches!(observations, Observations::Exact) && request.windows.iter().any(|window| {
         window.events.windows(2).any(|events| {
             events[0].0 > window.start && events[0].0 == events[1].0
         })
     }) {
         return Ok(empty("same-time observations require a batch likelihood"));
     }
+    enum Prepared {
+        Batches(Vec<super::hawkes::batch::PreparedBatch>),
+        #[cfg(test)]
+        Exact(Vec<(f64, Vec<f64>)>),
+    }
     struct Part<'a> {
         window: &'a EventWindow,
         warmup: Vec<ExactEvent>,
         events: Vec<ExactEvent>,
         initial_features: Vec<f64>,
-        changes: Vec<(f64, Vec<f64>)>,
-        batches: Option<Vec<super::hawkes::batch::PreparedBatch>>,
-        origin_event_count: usize,
+        prepared: Prepared,
+        terms: usize,
     }
     let parts: Vec<_> = request.windows.iter().enumerate().map(|(index, window)| {
-        let events = exact_events(&window.events);
+        let mut events = exact_events(&window.events);
         let changes = window.changes(window.start, window.end);
-        let (changes, batches) = match batch_endpoints {
-            Some(rows) => (Vec::new(), Some(super::hawkes::batch::prepare(
-                window.start, &events, &rows[index], changes,
-            )?)),
-            None => (changes, None),
+        let (prepared, boundaries) = match observations {
+            Observations::Batches(rows) => {
+                let batches = super::hawkes::batch::prepare(window.start, &events, &rows[index], changes)?;
+                // Prepared batches own the scored observations. Only the origin seeds memory.
+                let origin = events.partition_point(|event| event.time == window.start);
+                events.truncate(origin);
+                events.shrink_to_fit();
+                (Prepared::Batches(batches), rows[index].len())
+            }
+            #[cfg(test)]
+            Observations::Exact => {
+                let count = changes.len();
+                (Prepared::Exact(changes), count)
+            }
         };
-        let origin_event_count = events.partition_point(|event| event.time == window.start);
         Ok(Part {
             window,
             warmup: exact_events(&window.warmup),
             events,
             initial_features: window.features_at(window.start),
-            changes,
-            batches,
-            origin_event_count,
+            prepared,
+            terms: window.events.len() + window.warmup.len() + boundaries,
         })
     }).collect::<Result<_>>()?;
     let exposure: f64 = parts.iter().map(|part| part.window.end - part.window.start).sum();
     let mut counts = vec![0usize; n];
     let mut quantities = vec![Vec::new(); n];
     for part in &parts {
-        for event in &part.events {
-            if event.time > part.window.start {
-                counts[event.channel] += 1;
-                quantities[event.channel].push(event.mark.quantity);
+        for &(time, channel, quantity) in &part.window.events {
+            if time > part.window.start {
+                counts[channel] += 1;
+                quantities[channel].push(quantity);
             }
         }
     }
@@ -456,16 +475,15 @@ fn fit_hawkes_observations(
     };
     let nll = |p: &Parameters| -> Result<f64> {
         parts.iter().try_fold(0.0, |acc, part| {
-            let nll = if let Some(batches) = &part.batches {
-                super::hawkes::batch::nll(
-                    p, part.window.start, &part.initial_features,
-                    &part.warmup, &part.events[..part.origin_event_count], batches,
-                )?
-            } else {
-                super::hawkes::exact_nll_covariates(
+            let nll = match &part.prepared {
+                Prepared::Batches(batches) => super::hawkes::batch::nll(
+                    p, part.window.start, &part.initial_features, &part.warmup, &part.events, batches,
+                )?,
+                #[cfg(test)]
+                Prepared::Exact(changes) => super::hawkes::exact_nll_covariates(
                     p, &part.initial_features, part.window.start, part.window.end,
-                    &part.warmup, &part.events, &part.changes,
-                )?
+                    &part.warmup, &part.events, changes,
+                )?,
             };
             Ok(acc + nll)
         })
@@ -482,8 +500,7 @@ fn fit_hawkes_observations(
     // The objective sums a term per event, per batch endpoint and per
     // covariate change: its rounding is at most that many unit roundoffs
     // of its magnitude (`minimize`).
-    let terms: usize = parts.iter().map(|part| part.events.len() + part.warmup.len() + part.changes.len()).sum::<usize>()
-        + batch_endpoints.map_or(0, |rows| rows.iter().map(Vec::len).sum::<usize>());
+    let terms: usize = parts.iter().map(|part| part.terms).sum();
     let fit = minimize(&start, f64::EPSILON * terms.max(1) as f64, stop, |x| {
         between_evaluations();
         nll(&decode(x)?)
@@ -494,10 +511,10 @@ fn fit_hawkes_observations(
         fit: Some(fit),
         train_events: counts.iter().sum(),
         poisson_rates: rates,
-        note: if batch_endpoints.is_some() {
-            "common-left marked Poisson batch likelihood on explicit covered boundaries"
-        } else {
-            "one shared decay capped by observation resolution and execution latency"
+        note: match observations {
+            Observations::Batches(_) => "common-left marked Poisson batch likelihood on explicit covered boundaries",
+            #[cfg(test)]
+            Observations::Exact => "one shared decay capped by observation resolution and execution latency",
         }.into(),
         parameters: Some(parameters),
     })

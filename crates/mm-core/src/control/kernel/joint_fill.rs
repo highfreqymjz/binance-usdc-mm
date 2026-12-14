@@ -575,6 +575,23 @@ impl State {
                     .and_then(|v| v.checked_add(margin)).ok_or("isolated opening basis overflow")?;
             }
         }
+        // Only the protective reduction (price sentinel 0) uses the
+        // uncalibrated taker schedule. If its quantum is a whole number
+        // of money atoms, intersect the outward fee enclosure with that
+        // lattice before charging collateral. Maker residuals and finer
+        // schedules must retain the continuous envelope.
+        if price == 0 && retained == new.unsigned_abs()
+            && contract.fee_schedule.as_ref().is_some_and(|s| s.rounding_scale <= contract.money_decimals)
+        {
+            let atoms = fee.mul(Interval::from_integer(10_i128.pow(contract.money_decimals.into())))?;
+            if atoms.lower.ceil() > atoms.upper.floor() || atoms.lower.ceil() < 0.0
+                || atoms.upper >= i128::MAX as f64 {
+                return Err("Unknown: invalid protective fee lattice".into());
+            }
+            basis[0] = basis[0].checked_sub(atoms.upper.floor() as i128).ok_or("isolated debit overflow")?;
+            self.isolated_basis = Some(basis);
+            return Ok(());
+        }
         self.isolated_basis = Some(basis);
         self.collateral_cash(contract, Interval::point(0.0).sub(fee)?)
     }
@@ -674,7 +691,7 @@ impl State {
 
     /// The changes of the reduction slot: its send, ageing, answer, report
     /// and rejection. None when the change is not the slot's.
-    fn apply_reduce(&mut self, time_support: [u64; 2], change: Change) -> Result<Option<()>> {
+    fn apply_reduce(&mut self, change: Change) -> Result<Option<()>> {
         let slot = self.reduce;
         let ours = |side: usize, command: u64| slot.is_some_and(|reduce| reduce.side == side && reduce.command.id == command);
         match change {
@@ -682,7 +699,6 @@ impl State {
                 if side > 1 || slot.is_some() || !command.has_valid_intent() {
                     return Err("invalid joint reduction send".into());
                 }
-                let _ = time_support;
                 self.reduce = Some(InFlightReduce { side, command, phase: 0, executed: None });
             }
             Change::ReducePhase { phase } => {
@@ -735,7 +751,7 @@ impl State {
     }
 
     fn apply_inner(&mut self, time_support: [u64; 2], change: Change) -> Result<Option<Fill>> {
-        if self.apply_reduce(time_support, change)?.is_some() {
+        if self.apply_reduce(change)?.is_some() {
             return Ok(None);
         }
         let side = match change {

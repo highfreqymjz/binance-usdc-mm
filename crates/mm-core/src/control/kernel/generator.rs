@@ -438,12 +438,24 @@ pub(crate) struct PredictedEvent {
     pub marks: Vec<JointMark>,
 }
 
+/// Immutable canonical events. Translate only the changes consumed by
+/// the physical successor or the conditional fill response.
+pub(crate) struct Prediction {
+    pub events: std::sync::Arc<Vec<PredictedEvent>>,
+    pub shift: Option<super::joint_fill::PriceShift>,
+}
+
 /// The prediction interface (final design §1 `predict`): every event
 /// channel at a representative state with its rate, joint mark law and
 /// successor rule. An Err that starts with "Unknown" marks the row as
 /// unavailable; it does not stop the other rows.
 pub(crate) trait EventLaw {
-    fn predict(&self, state: &ModelState, contract: &crate::contracts::Contract, out: &mut Vec<PredictedEvent>, work: &mut dyn SolverWork) -> Result<()>;
+    /// A successor outside the estimable depth domain. Only eligible
+    /// for first exit when a separate, queue-independent cash envelope
+    /// exists. Direct decision seeds always need their own event law.
+    fn beyond_depth_support(&self, _state: &ModelState) -> bool { false }
+
+    fn predict(&self, state: &ModelState, contract: &crate::contracts::Contract, work: &mut dyn SolverWork) -> Result<Prediction>;
     fn disposal_depth(&self) -> Option<&super::super::model::DisposalDepthLaw> {
         None
     }
@@ -1026,6 +1038,7 @@ fn physical_successor(
     policy: &dyn ReactivePolicy,
     economics: &RowEconomics<'_>,
     counting: Option<Counting>,
+    shift: Option<super::joint_fill::PriceShift>,
 ) -> Result<PhysicalSuccessor> {
     let mut next = from.core;
     let mut reward = ValueVector::zero();
@@ -1098,6 +1111,7 @@ fn physical_successor(
         Ok(())
     };
     for &change in &mark.changes {
+        let change = match shift { Some(back) => back.change(change)?, None => change };
         apply(&mut next, change, &mut reward, &mut counted)?;
     }
     let phase = mark.phase.unwrap_or(from.phase);
@@ -1170,7 +1184,7 @@ fn apply_mark(
     economics: &RowEconomics<'_>,
     counting: Option<Counting>,
 ) -> Result<Successor> {
-    let physical = physical_successor(from, mark, policy, economics, counting)?;
+    let physical = physical_successor(from, mark, policy, economics, counting, None)?;
     value_successor(from, physical)
 }
 
@@ -1304,8 +1318,7 @@ fn node_row(
     economics: &RowEconomics<'_>,
     counting: Option<Counting>,
     work: &mut dyn SolverWork,
-    events: &mut Vec<PredictedEvent>,
-    predicted_at: &mut Option<PhysicalState>,
+    prediction: &mut Option<(PhysicalState, Prediction)>,
     scratch: &mut crate::control::forecast::TiltScratch,
     final_slot: &mut bool,
     retain_rewards: bool,
@@ -1327,12 +1340,13 @@ fn node_row(
     // The law reads the physical state alone (the Funding cursor moves
     // only at calendar boundaries): one prediction serves every cursor.
     let physical = PhysicalState::of(state);
-    if *predicted_at != Some(physical) {
-        *predicted_at = None;
-        events.clear();
-        law.predict(&physical.prediction_state(), economics.pricing.contract, events, work)?;
-        *predicted_at = Some(physical);
+    if prediction.as_ref().is_none_or(|(key, _)| *key != physical) {
+        *prediction = None;
+        let row = law.predict(&physical.prediction_state(), economics.pricing.contract, work)?;
+        *prediction = Some((physical, row));
     }
+    let (_, predicted) = prediction.as_ref().ok_or("missing physical prediction")?;
+    let events = &predicted.events;
     {
         // The running capital time of the state's actual orders and its
         // continuous cash flow.
@@ -1368,6 +1382,12 @@ fn node_row(
         0
     };
     'event_pass: for event in events.iter() {
+        let refused = work.refusals();
+        if let Err(error) = work.charge(event.marks.len().saturating_add(1)) {
+            if !work.refused_since(refused) { return Err(error); }
+            row.truncated = true;
+            break 'event_pass;
+        }
         if !(event.rate.is_finite() && event.rate >= 0.0) {
             return Err("invalid predicted event rate".into());
         }
@@ -1380,7 +1400,7 @@ fn node_row(
         if respond {
             // ∂p_θ(m)/∂θ_s of the event's (already tilted) marks: the same
             // grouping and statistic the tilt applies.
-            crate::control::forecast::tilt_slopes(state, &event.marks, economics.tick_atoms, scratch).map_err(response_error)?;
+            crate::control::forecast::tilt_slopes(state, &event.marks, economics.tick_atoms, predicted.shift, scratch).map_err(response_error)?;
         }
         for (position, mark) in event.marks.iter().enumerate() {
             if event.rate == 0.0 || mark.probability == 0.0 {
@@ -1391,12 +1411,12 @@ fn node_row(
                 return Err("Unknown: positive joint mark intensity underflows".into());
             }
             let refused = work.refusals();
-            if let Err(error) = work.charge(1) {
+            if let Err(error) = work.charge(mark.changes.len().saturating_add(1)) {
                 if !work.refused_since(refused) { return Err(error); }
                 row.truncated = true;
                 break 'event_pass;
             }
-            let physical = physical_successor(state, mark, policy, economics, counting)?;
+            let physical = physical_successor(state, mark, policy, economics, counting, predicted.shift)?;
             let mut successor = value_successor(state, physical)?;
             successor.reward.validate()?;
             let scored = successor.reward.profit;
@@ -1525,14 +1545,19 @@ struct Frontier {
     // Unnormalized forward mass and cash moments at first discovery.
     p: f64, first: f64, second: f64,
     width: [f64;3], cost: f64,
+    seed_successor: bool,
 }
 
 impl Frontier {
-    fn key(self, index: usize) -> (u64, std::cmp::Reverse<usize>) {
+    fn key(self, index: usize) -> (u8, u64, std::cmp::Reverse<usize>) {
         let score = (self.p * self.width[0] + self.first.abs() * self.width[1]
             + self.second.abs() * self.width[2]) / self.cost;
         let priority = if score.is_finite() { score.max(0.0) } else { f64::INFINITY };
-        (priority.to_bits(), std::cmp::Reverse(index))
+        // Uncertified exits come first. In a rolling graph use the
+        // first-layer reservation for actual seed successors before
+        // expanding grandchildren, then rank by marginal error / cost.
+        let tier = if priority.is_infinite() { 2 } else { u8::from(self.seed_successor) };
+        (tier, priority.to_bits(), std::cmp::Reverse(index))
     }
 }
 
@@ -1552,6 +1577,7 @@ pub(crate) struct RowAssembly {
     final_slot: bool,
     interrupted: bool,
     pub(crate) local_floor: Option<usize>,
+    pub(crate) resolution: Option<f64>,
 }
 
 impl RowAssembly {
@@ -1628,8 +1654,7 @@ impl RowAssembly {
         let mut group = 0;
         let built = &mut self.built;
         built.resize_with(seeds, || Err(RowStatus::Unbuilt));
-        let mut events = Vec::new();
-        let mut predicted_at = None;
+        let mut prediction = None;
         let mut scratch = crate::control::forecast::TiltScratch::default();
         let mut final_slot = self.final_slot;
         if first == 0 && counting.is_none() && retain_rewards {
@@ -1649,13 +1674,13 @@ impl RowAssembly {
         let mut fastest = self.fastest;
         let mut edges = self.edges;
         let mut next = 0;
-        let mut priority = std::collections::BTreeSet::<(u64, std::cmp::Reverse<usize>)>::new();
+        let mut priority = std::collections::BTreeSet::<(u8, u64, std::cmp::Reverse<usize>)>::new();
         // Per state: reach mass, own boundary width ΔV (negative: not yet
         // certified), and the estimated cost ĉ of building its row.
         let mut reach = Vec::<Frontier>::new();
         if retain_rewards {
             reserve_solver_items::<Frontier>(work, added_seeds)?;
-            reach.extend(representatives.nodes[first..].iter().map(|node| Frontier { p: node.exposure, first: 0.0, second: 0.0, width: [0.0;3], cost: 1.0 }));
+            reach.extend(representatives.nodes[first..].iter().map(|node| Frontier { seed_successor: false, p: node.exposure, first: 0.0, second: 0.0, width: [0.0;3], cost: 1.0 }));
         }
         let mut local_floor = self.local_floor;
         while first + next < representatives.nodes.len() {
@@ -1670,7 +1695,9 @@ impl RowAssembly {
             // The publication pass must independently recertify each exit.
             if retain_rewards && next >= added_seeds
                 && local_floor.is_some_and(|minimum| next >= minimum)
-                && priority.last().is_some_and(|&(key, _)| f64::from_bits(key).is_finite())
+                && priority.last().is_some_and(|&(tier, key, _)| tier < 2
+                    && self.resolution.is_none_or(|budget| tier == 0
+                        && f64::from_bits(key) <= budget / local_floor.unwrap_or(1).max(1) as f64))
             {
                 break;
             }
@@ -1722,7 +1749,7 @@ impl RowAssembly {
             let index = if let Some(&seed) = order.get(next) {
                 seed
             } else if retain_rewards {
-                let Some((_, std::cmp::Reverse(index))) = priority.pop_last() else { break };
+                let Some((_, _, std::cmp::Reverse(index))) = priority.pop_last() else { break };
                 index
             } else { next };
             let refused = work.refusals();
@@ -1731,7 +1758,7 @@ impl RowAssembly {
                 return Err(reason);
             }
             let state = representatives.nodes[index].state();
-            let row = match node_row(representatives, index, &state, law, policy, economics, counting, work, &mut events, &mut predicted_at, &mut scratch, &mut final_slot, retain_rewards) {
+            let row = match node_row(representatives, index, &state, law, policy, economics, counting, work, &mut prediction, &mut scratch, &mut final_slot, retain_rewards) {
                 Ok(row) => Ok(row),
                 Err(_) if work.refused_since(refused) => {
                     work.recovered();
@@ -1745,8 +1772,8 @@ impl RowAssembly {
             if retain_rewards {
                 let added = representatives.nodes.len() - first - reach.len();
                 if added > 0 {
-                    reserve_solver_items::<(Frontier, (u64, usize), BuiltRow)>(work, added)?;
-                    reach.resize(representatives.nodes.len() - first, Frontier { p: 0.0, first: 0.0, second: 0.0, width: [-1.0;3], cost: 1.0 });
+                    reserve_solver_items::<(Frontier, (u8, u64, usize), BuiltRow)>(work, added)?;
+                    reach.resize(representatives.nodes.len() - first, Frontier { seed_successor: false, p: 0.0, first: 0.0, second: 0.0, width: [-1.0;3], cost: 1.0 });
                     built.resize_with(representatives.nodes.len(), || Err(RowStatus::Unbuilt));
                 }
                 let incoming = reach[index - first];
@@ -1791,6 +1818,18 @@ impl RowAssembly {
                                 None => [f64::INFINITY, 0.0, 0.0],
                             };
                             if width.iter().any(|w| !(*w >= 0.0)) { return Err("boundary width is not a width".into()); }
+                            // Stop at the first move outside observed
+                            // queue depth. Leave this row Unbuilt, with
+                            // all its incoming transitions intact. Each
+                            // calendar piece must recertify the suffix.
+                            if local_floor.is_some() && width[0].is_finite()
+                                && law.beyond_depth_support(&representatives.nodes[target].state())
+                            {
+                                reach[target - first].p = -1.0;
+                                continue;
+                            }
+                            reach[target - first].seed_successor = next < added_seeds
+                                && local_floor.is_some() && disposal_horizon.is_some();
                             reach[target - first].width = width;
                             reach[target - first].cost = cost;
                         } else {
@@ -2412,9 +2451,8 @@ pub(crate) mod tests {
 
     pub(crate) struct Law(pub(crate) Box<dyn Fn(&ModelState) -> Result<Vec<PredictedEvent>>>);
     impl EventLaw for Law {
-        fn predict(&self, state: &ModelState, _contract: &crate::contracts::Contract, out: &mut Vec<PredictedEvent>, _: &mut dyn SolverWork) -> Result<()> {
-            out.extend((self.0)(state)?);
-            Ok(())
+        fn predict(&self, state: &ModelState, _contract: &crate::contracts::Contract, _: &mut dyn SolverWork) -> Result<Prediction> {
+            Ok(Prediction { events: std::sync::Arc::new((self.0)(state)?), shift: None })
         }
     }
 

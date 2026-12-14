@@ -10,7 +10,7 @@ v1.0 发布源码、数学及权威不变量、#408 第一阶段资格及维护�
 
 ## 发布反馈
 
-当前发布入口完成构建、上传和安装。决策结果、模型身份、资格与拒绝原因通过 Live 实例的只读状态 socket、Runlog 和 Trader 进程内学习状态查看。部署前后的实际验证须按[数学验收](../docs/IMPLEMENTATION_STATUS.md#第一阶段生产资格不要求已证明盈利)及[实现状态](../docs/IMPLEMENTATION_STATUS.md)登记，并绑定源码、二进制、配置、模型和 WAL 水位。此工作树没有可执行的东京观察入口，源码或文档记录不能替代现场证据。
+当前发布入口完成构建、上传和安装。决策结果、模型身份、资格与拒绝原因通过 Live 实例的只读状态 socket、Runlog 和 Trader 进程内学习状态查看。部署前后的实际验证须按[数学验收](../docs/IMPLEMENTATION_STATUS.md#生产流水线与证据分级)及[实现状态](../docs/IMPLEMENTATION_STATUS.md)登记，并绑定源码、二进制、配置、模型和 WAL 水位。此工作树没有可执行的东京观察入口，源码或文档记录不能替代现场证据。
 
 学习在 Trader 进程内运行（事件线程增量观察、一个低优先级后台求解线程），没有单独的 Learner 服务。实际资源占用在目标机核对 `mm-real@` 的 cgroup `memory.current`、`memory.peak`、`memory.events`，以及 `model_lifecycle.json` 中的学习开销。资源预算须依据目标机观测确定。
 
@@ -120,7 +120,7 @@ bash deploy/bin/mm-deploy.sh update  "$TARGET_HOST" "$BUILD_OUTPUT" --toolchain 
 
 ## 东京主机新合同验收
 
-使用[分阶段放行](../docs/IMPLEMENTATION_STATUS.md#第一阶段生产资格不要求已证明盈利)记录实测负载、事件率、延迟分位、积压与资源占用。阶段回执绑定构建、模式、配置、模型和 WAL 水位。文档中的 CPU 时间估算仅用于制定测量预算。
+使用[分阶段放行](../docs/IMPLEMENTATION_STATUS.md#生产流水线与证据分级)记录实测负载、事件率、延迟分位、积压与资源占用。阶段回执绑定构建、模式、配置、模型和 WAL 水位。文档中的 CPU 时间估算仅用于制定测量预算。
 
 目标机核对持续及突发输入、CPU 和内存压力、峰值积压、最老未消费事实、WAL 提交、保护发送与续租尾延迟，以及长期 RSS 与磁盘占用。背压时有界后台让位，账务及未决命令持续处理。
 

@@ -51,13 +51,18 @@ struct MemoryWindow {
     /// learning thread hit the global OOM killer).
     solver_headroom: Option<u64>,
     pressured: bool,
+    /// Debits against the current reading only.
     solver_bytes: u64,
+    /// The first admission fixes an independent ceiling for overlapping
+    /// scopes. Sampling cannot refund untouched pages to another solver.
+    live_bytes: u64,
+    live_ceiling: u64,
     expires_ms: u64,
 }
 
 #[cfg(target_os = "linux")]
 static MEMORY: std::sync::Mutex<MemoryWindow> = std::sync::Mutex::new(MemoryWindow {
-    generation: 0, headroom: None, solver_headroom: None, pressured: false, solver_bytes: 0, expires_ms: 0,
+    generation: 0, headroom: None, solver_headroom: None, pressured: false, solver_bytes: 0, live_bytes: 0, live_ceiling: 0, expires_ms: 0,
 });
 
 #[cfg(target_os = "linux")]
@@ -116,7 +121,8 @@ static SAMPLES: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(target_os = "linux")]
 thread_local! {
-    static SOLVER_RESERVED: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
+    // Last sample, admissions in that sample, total held by this scope.
+    static SOLVER_RESERVED: Cell<Option<(u64, u64, u64)>> = const { Cell::new(None) };
 }
 
 /// The decision SLO (final design §7): committed cut → Diff P99 ≤ 5 ms,
@@ -333,6 +339,18 @@ pub(crate) fn apply_besides_queue_filter_ns(apply_ns: u64, units: u64) -> Option
     Some(apply_ns.saturating_sub(filter_ns.min(u64::MAX as f64) as u64))
 }
 
+#[cfg(target_os = "linux")]
+impl MemoryWindow {
+    fn solver_room(&self) -> Option<u64> {
+        // Resident buffers already reduce measured availability. Bound
+        // both views independently instead of subtracting them twice.
+        let fresh = self.solver_headroom?.saturating_sub(self.solver_bytes);
+        Some(if self.live_bytes == 0 { fresh } else {
+            fresh.min(self.live_ceiling.saturating_sub(self.live_bytes))
+        })
+    }
+}
+
 /// Measured host/cgroup headroom less active solver reservations.
 /// Unavailable when the sample has expired or reports memory pressure.
 pub(crate) fn unreserved_memory_headroom() -> Option<u64> {
@@ -340,7 +358,7 @@ pub(crate) fn unreserved_memory_headroom() -> Option<u64> {
     {
         let window = memory_window();
         (elapsed_ms() < window.expires_ms && !window.pressured)
-            .then_some(window.solver_headroom?.saturating_sub(window.solver_bytes))
+            .then_some(window.solver_room()?)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -556,17 +574,17 @@ pub(crate) fn start_observer() {
     });
 }
 
-/// Each active solver contributes the sum of the buffer estimates it was
-/// admitted since the latest observation, which then measures them. Nested
-/// calls share a scope.
+/// Each outer solver retains its admissions until scope exit, including
+/// across observations. Nested calls share the same reservation.
 pub(crate) fn with_solver_memory<T>(compute: impl FnOnce() -> T) -> T {
     #[cfg(target_os = "linux")]
     {
         struct Reservation;
         impl Drop for Reservation {
             fn drop(&mut self) {
-                if let Some((generation, bytes)) = SOLVER_RESERVED.with(|slot| slot.take()) {
+                if let Some((generation, bytes, total)) = SOLVER_RESERVED.with(|slot| slot.take()) {
                     let mut window = memory_window();
+                    window.live_bytes -= total;
                     if generation == window.generation {
                         window.solver_bytes -= bytes;
                     }
@@ -577,7 +595,7 @@ pub(crate) fn with_solver_memory<T>(compute: impl FnOnce() -> T) -> T {
             if reserved.get().is_some() {
                 None
             } else {
-                reserved.set(Some((0, 0)));
+                reserved.set(Some((0, 0, 0)));
                 Some(Reservation)
             }
         });
@@ -585,6 +603,26 @@ pub(crate) fn with_solver_memory<T>(compute: impl FnOnce() -> T) -> T {
     }
     #[cfg(not(target_os = "linux"))]
     compute()
+}
+
+/// Return only the caller's last contiguous reservations. A sample may
+/// split the scratch across generations. Only the newest part can still
+/// be charged against the current reading, but all of it was live.
+pub(crate) fn release_solver_scratch(bytes: u64) {
+    #[cfg(target_os = "linux")]
+    SOLVER_RESERVED.with(|reserved| {
+        let Some((generation, recent, total)) = reserved.get() else { return };
+        let Some(left) = total.checked_sub(bytes) else { return };
+        let mut window = memory_window();
+        let newest = recent.min(bytes);
+        window.live_bytes -= bytes;
+        if generation == window.generation {
+            window.solver_bytes -= newest;
+        }
+        reserved.set(Some((generation, recent - newest, left)));
+    });
+    #[cfg(not(target_os = "linux"))]
+    let _ = bytes;
 }
 
 /// Check the estimated buffer against concurrent solver demand without host I/O.
@@ -597,7 +635,7 @@ pub(crate) fn check_solver_memory(additional_bytes: usize) -> mm_core::Result<()
         let requested = u64::try_from(additional_bytes)
             .map_err(|_| "inventory allocation size exceeds host address space")?;
         return SOLVER_RESERVED.with(|reserved| {
-            let (generation, peak) = reserved.get().ok_or("Unknown: missing solver reservation")?;
+            let (generation, peak, total) = reserved.get().ok_or("Unknown: missing solver reservation")?;
             let mut window = memory_window();
             if let Some(cause) = limit_shortage(&window) {
                 drop(window);
@@ -618,13 +656,18 @@ pub(crate) fn check_solver_memory(additional_bytes: usize) -> mm_core::Result<()
             // live, freed temporaries included, and starts a new sum.
             let prior = if generation == window.generation { peak } else { 0 };
             let next = prior.checked_add(requested).ok_or("solver reservation size overflow")?;
-            if requested >= window.solver_headroom.unwrap_or(0).saturating_sub(window.solver_bytes) {
+            if requested >= window.solver_room().unwrap_or(0) {
                 drop(window);
                 super::background::note_stopped(Shortage::Memory);
                 return Err("Unknown: solver buffer exceeds current memory headroom".into());
             }
+            if window.live_bytes == 0 {
+                window.live_ceiling = window.solver_headroom.unwrap_or(0);
+            }
+            // Admission bounds both totals by live_ceiling.
+            window.live_bytes += requested;
             window.solver_bytes += requested;
-            reserved.set(Some((window.generation, next)));
+            reserved.set(Some((window.generation, next, total + requested)));
             Ok(())
         });
     }
@@ -660,7 +703,7 @@ fn limit_shortage(window: &MemoryWindow) -> Option<Shortage> {
         Some(Shortage::Unobserved)
     } else if CPU_THROTTLED.load(SeqCst) {
         Some(Shortage::CpuQuota)
-    } else if window.solver_headroom.unwrap_or(0) <= window.solver_bytes {
+    } else if window.solver_room().unwrap_or(0) == 0 {
         Some(Shortage::Memory)
     } else {
         None
@@ -1069,6 +1112,8 @@ fn observe_resources(counters: &mut Counters) {
             solver_headroom: if pressured { Some(0) } else { solver_headroom },
             pressured,
             solver_bytes: 0,
+            live_bytes: window.live_bytes,
+            live_ceiling: window.live_ceiling,
             expires_ms,
         };
     }

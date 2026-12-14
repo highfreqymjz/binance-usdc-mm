@@ -407,16 +407,11 @@ pub(crate) fn uniformize_grid_with(
     }
     let unknown = uncertified(rows, terminal, work)?;
     use crate::control::inventory::reserve_solver_items;
+    reserve_solver_items::<Option<RewardMoments>>(work, rows.len().saturating_mul(times.len()))?;
     if !unknown.iter().any(|missing| *missing) {
         reserve_solver_items::<RewardMoments>(work, terminal.len())?;
         let ends = terminal.iter().copied().flatten().collect::<Vec<_>>();
-        let (grid, probability) = uniformize_certified(rows, &ends, times, tolerance, inherited, indicator, stages, work)?;
-        // The compact solver admits dense RewardMoments. Conversion to
-        // the published optional layout allocates different buffers even
-        // when every row is certified. Admit them as on the sparse path.
-        reserve_solver_items::<Option<RewardMoments>>(work, rows.len().saturating_mul(times.len()))?;
-        let grid = grid.into_iter().map(|(values, error)| (values.into_iter().map(Some).collect(), error)).collect();
-        return Ok((grid, probability.map(|r| r.into_iter().map(Some).collect())));
+        return uniformize_certified(rows, ends, None, times, tolerance, inherited, indicator, stages, work);
     }
     // The complement of reverse reachability is successor closed. Exclude
     // unknown rows before computing even the uniformization rate.
@@ -429,7 +424,6 @@ pub(crate) fn uniformize_grid_with(
             count += 1;
         }
     }
-    reserve_solver_items::<Option<RewardMoments>>(work, rows.len().saturating_mul(times.len()))?;
     if count == 0 {
         return Ok((times.iter().map(|_| (vec![None; rows.len()], inherited)).collect(),
             indicator.map(|_| vec![None; rows.len()])));
@@ -449,15 +443,12 @@ pub(crate) fn uniformize_grid_with(
         compact.push(kept);
         ends.push(terminal[i].ok_or("missing certified terminal")?);
     }
+    if indicator.is_some() { reserve_solver_items::<f64>(work, count)?; }
     let compact_indicator = indicator.map(|g| (0..rows.len()).filter(|&i| !unknown[i]).map(|i| g[i]).collect::<Vec<_>>());
-    let (grid, probability) = uniformize_certified(
-        &compact, &ends, times, tolerance, inherited, compact_indicator.as_deref(), stages, work,
-    )?;
-    let grid = grid.into_iter().map(|(values, error)| {
-        (map.iter().map(|&i| values.get(i).copied()).collect(), error)
-    }).collect();
-    let probability = probability.map(|r| map.iter().map(|&i| r.get(i).copied()).collect());
-    Ok((grid, probability))
+    drop(unknown);
+    uniformize_certified(
+        &compact, ends, Some(map), times, tolerance, inherited, compact_indicator.as_deref(), stages, work,
+    )
 }
 
 /// Strong lumpability of the *fixed-policy reward operator*, after
@@ -528,47 +519,59 @@ fn reward_partition(
     }
 }
 
+/// Compose the physical → certified and certified → quotient indices
+/// before expanding any time column. usize::MAX stays outside the graph.
 fn uniformize_certified(
-    rows: &[RewardRow], terminal: &[RewardMoments], times: &[Interval],
+    rows: &[RewardRow], terminal: Vec<RewardMoments>, mut physical: Option<Vec<usize>>, times: &[Interval],
     tolerance: RewardMoments, inherited: PoissonMomentError, indicator: Option<&[f64]>,
     stages: &mut crate::control::publication::ReleaseStages,
     work: &mut dyn crate::control::inventory::SolverWork,
-) -> Result<(Vec<(Vec<RewardMoments>, PoissonMomentError)>, Option<Vec<SideColumns>>)> {
+) -> Result<(Vec<(Vec<Option<RewardMoments>>, PoissonMomentError)>, Option<Vec<Option<SideColumns>>>)> {
     use crate::control::inventory::reserve_solver_items;
     stages.certified_rows = stages.certified_rows.saturating_add(rows.len());
-    let Some((map, sources)) = reward_partition(rows, terminal, indicator, work)? else {
-        return propagate(rows, terminal, times, tolerance, inherited, indicator, stages, work);
+    let (grid, probability) = if let Some((map, sources)) = reward_partition(rows, &terminal, indicator, work)? {
+        work.charge(map.len().saturating_mul(times.len()))?;
+        if let Some(index) = &mut physical {
+            for row in index {
+                if *row != usize::MAX { *row = map[*row]; }
+            }
+        }
+        reserve_solver_items::<(RewardRow, RewardMoments, f64)>(work, sources.len())?;
+        let mut compact = Vec::with_capacity(sources.len());
+        for &source in &sources {
+            let original = &rows[source];
+            reserve_solver_items::<RewardEdge>(work, original.marks.len())?;
+            work.charge(original.marks.len().saturating_add(1))?;
+            let mut row = original.clone();
+            row.marks.retain_mut(|edge| {
+                edge.target = map[edge.target];
+                edge.target != map[source] || edge.first != Interval::point(0.0) || edge.second != Interval::point(0.0)
+                    || (indicator.is_some() && edge.maker != Interval::point(0.0))
+            });
+            compact.push(row);
+        }
+        let ends = sources.iter().map(|&i| terminal[i]).collect::<Vec<_>>();
+        drop(terminal);
+        let g = indicator.map(|v| sources.iter().map(|&i| v[i]).collect::<Vec<_>>());
+        drop(sources);
+        if physical.is_none() { physical = Some(map); } else { drop(map); }
+        propagate(&compact, ends, times, tolerance, inherited, g.as_deref(), stages, work)?
+    } else {
+        propagate(rows, terminal, times, tolerance, inherited, indicator, stages, work)?
     };
-    reserve_solver_items::<(RewardRow, RewardMoments, f64)>(work, sources.len())?;
-    let mut compact = Vec::with_capacity(sources.len());
-    for &source in &sources {
-        let original = &rows[source];
-        reserve_solver_items::<RewardEdge>(work, original.marks.len())?;
-        work.charge(original.marks.len().saturating_add(1))?;
-        let mut row = original.clone();
-        row.marks.retain_mut(|edge| {
-            edge.target = map[edge.target];
-            edge.target != map[source] || edge.first != Interval::point(0.0) || edge.second != Interval::point(0.0)
-                || (indicator.is_some() && edge.maker != Interval::point(0.0))
-        });
-        compact.push(row);
+    fn expand<T: Copy>(values: Vec<T>, physical: Option<&[usize]>) -> Vec<Option<T>> {
+        match physical {
+            None => values.into_iter().map(Some).collect(),
+            Some(index) => index.iter().map(|&row| values.get(row).copied()).collect(),
+        }
     }
-    let ends = sources.iter().map(|&i| terminal[i]).collect::<Vec<_>>();
-    let g = indicator.map(|v| sources.iter().map(|&i| v[i]).collect::<Vec<_>>());
-    let (grid, probability) = propagate(&compact, &ends, times, tolerance, inherited, g.as_deref(), stages, work)?;
-    let size = map.len().saturating_mul(times.len());
-    work.charge(size)?;
-    reserve_solver_items::<RewardMoments>(work, size)?;
-    if probability.is_some() { reserve_solver_items::<SideColumns>(work, map.len())?; }
-    let grid = grid.into_iter().map(|(values, error)| {
-        (map.iter().map(|&i| values[i]).collect(), error)
-    }).collect();
-    Ok((grid, probability.map(|v| map.iter().map(|&i| v[i]).collect())))
+    let grid = grid.into_iter().map(|(values, error)| (expand(values, physical.as_deref()), error)).collect();
+    Ok((grid, probability.map(|values| expand(values, physical.as_deref()))))
 }
 
 fn propagate(
     rows: &[RewardRow],
-    terminal: &[RewardMoments],
+    terminal: Vec<RewardMoments>,
     times: &[Interval],
     tolerance: RewardMoments,
     inherited: PoissonMomentError,
@@ -594,7 +597,7 @@ fn propagate(
     let count = rows.len();
     let workspace = times
         .len()
-        .checked_add(3)
+        .checked_add(2)
         .and_then(|n| n.checked_mul(count))
         .ok_or("reward moment workspace overflow")?;
     reserve_solver_items::<RewardMoments>(work, workspace)?;
@@ -604,7 +607,7 @@ fn propagate(
     let mut coupling = 0.0_f64;
     let mut variance = 0.0_f64;
     let mut cost = count;
-    for (index, (row, end)) in rows.iter().zip(terminal).enumerate() {
+    for (index, (row, end)) in rows.iter().zip(&terminal).enumerate() {
         end.mean.validate()?;
         end.second.validate()?;
         if end.second.upper < 0.0 {
@@ -635,7 +638,7 @@ fn propagate(
                 work.charge(count)?;
                 let moments = rates
                     .iter()
-                    .zip(terminal)
+                    .zip(&terminal)
                     .map(|(row, end)| row.stationary(*end, seconds))
                     .collect::<Result<_>>()?;
                 let flow = Interval::point(coupling).mul(seconds)?;
@@ -663,7 +666,7 @@ fn propagate(
             }
             let mut values = Vec::with_capacity(count);
             for (i,row) in rows.iter().enumerate() {
-                let (cash, side) = crate::control::local::one_exit(i,row,terminal,indicator,t)?;
+                let (cash, side) = crate::control::local::one_exit(i,row,&terminal,indicator,t)?;
                 values.push(cash);
                 if let Some(out) = &mut columns { out.push(side); }
             }
@@ -674,7 +677,7 @@ fn propagate(
 
     // Keep the absolute graph norm for Poisson tails. The quotient only
     // removes repeated sparse products; cash support is never projected.
-    let mut lifts = super::price_quotient::PriceQuotient::build(rows, terminal, indicator, work)?;
+    let mut lifts = super::price_quotient::PriceQuotient::build(rows, &terminal, indicator, work)?;
     for (i, row) in rows.iter().enumerate() {
         if lifts.source(i) != i {
             cost -= row.marks.len();
@@ -736,7 +739,8 @@ fn propagate(
             error,
         });
     }
-    let mut current = terminal.to_vec();
+    // Reuse the admitted terminal column for the first Poisson step.
+    let mut current = terminal;
     let mut next = vec![zero; count];
     // The unresolved column r: accumulated at the last time node only.
     let last = grid.len() - 1;
@@ -820,7 +824,14 @@ fn propagate(
                             .max(Interval::point(0.0)).min(Interval::point(1.0));
                     }
                 }
-                for sum in accumulated.iter_mut() {
+                for (i, sum) in accumulated.iter_mut().enumerate() {
+                    // Every Poisson term of a cash-absorbing row is
+                    // identical. Keep its full conditional interval once,
+                    // without importing a remote row's truncation tail.
+                    if rows[i].marks.is_empty() && rows[i].flow == Interval::point(0.0) {
+                        *sum = current[i];
+                        continue;
+                    }
                     sum.mean = sum.mean.add(Interval::new(-mean_tail, mean_tail)?)?;
                     sum.second = sum
                         .second
@@ -960,14 +971,14 @@ mod tests {
         rows[1].mark(0, 3.0, p(-2.0), p(98.0), &mut budget).unwrap();
         let end = [RewardMoments::deterministic(p(-0.5)).unwrap(), RewardMoments::deterministic(p(1.0)).unwrap()];
         let tol = RewardMoments { mean: p(1e-10), second: p(1e-10) };
-        let (grid, side) = uniformize_certified(&rows, &end, &[p(0.0),p(1.0)], tol,
+        let (grid, side) = uniformize_certified(&rows, end.to_vec(), None, &[p(0.0),p(1.0)], tol,
             PoissonMomentError::default(), Some(&[1.0,0.0]), &mut Default::default(), &mut budget).unwrap();
-        assert_eq!(grid[0].0, end);
-        let aux = side.unwrap();
+        assert_eq!(grid[0].0, end.map(Some));
+        let aux = side.unwrap().into_iter().map(Option::unwrap).collect::<Vec<_>>();
         for i in 0..2 {
             let f = price(&rows, [(i,1.,p(0.))], 1., &end,
                 Precision { cash: 1e-10, square: 1e-10, notional: 1e-10 }, &mut budget).unwrap();
-            let c = grid[1].0[i];
+            let c = grid[1].0[i].unwrap();
             for (a,b) in [(c.mean,f.cash.mean),(c.second,f.cash.second),(aux[i][1],f.maker)] {
                 assert!(a.lower <= b.upper && b.lower <= a.upper && a.width() < 1e-7);
             }
@@ -988,13 +999,13 @@ mod tests {
         }
         let end = [RewardMoments::deterministic(p(-0.5)).unwrap(); 3];
         let tol = RewardMoments { mean: p(1e-10), second: p(1e-10) };
-        let (grid, side) = uniformize_certified(&rows, &end, &[p(1.0)], tol,
+        let (grid, side) = uniformize_certified(&rows, end.to_vec(), None, &[p(1.0)], tol,
             PoissonMomentError::default(), Some(&[1.0,1.0,0.0]), &mut Default::default(), &mut budget).unwrap();
-        let aux = side.unwrap();
+        let aux = side.unwrap().into_iter().map(Option::unwrap).collect::<Vec<_>>();
         for i in 0..2 {
             let f = price(&rows, [(i, 1.0, p(0.0))], 1.0, &end,
                 Precision { cash: 1e-10, square: 1e-10, notional: 1e-10 }, &mut budget).unwrap();
-            let c = grid[0].0[i];
+            let c = grid[0].0[i].unwrap();
             for (a,b) in [(c.mean,f.cash.mean),(c.second,f.cash.second),(aux[i][1],f.maker)] {
                 assert!(a.lower <= b.upper && b.lower <= a.upper && a.width() < 1e-7);
             }

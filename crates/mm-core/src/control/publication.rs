@@ -97,8 +97,7 @@ pub(crate) struct ReleaseInputs<'a> {
     /// (`ReleasedTable::rolling`). Computation time is then not part of
     /// H: the solve propagates over remaining economic time only.
     pub rolling: bool,
-    /// The reference to start from (the previous release's, or Keep).
-    pub reference: ReferencePolicy,
+    pub reference: &'a ReferencePolicy,
 }
 
 /// One ordinary piece between calendar boundaries: [start, end), its
@@ -121,13 +120,12 @@ pub(crate) struct PublishedPiece {
     pub solve_work: usize,
 }
 
-/// The published release: the ordinary representation, its rows and
-/// reference, and the values every decision reads.
-#[derive(Clone, Debug)]
+/// Selected moments and the physical coordinates required for delivery.
+/// Generator storage belongs to the solve, not to the delivered value.
+#[derive(Debug)]
 pub(crate) struct PublishedValue {
     pub representatives: Arc<Representatives>,
-    /// Policy bands ascending in time, each with its rows.
-    pub bands: Vec<Band>,
+    pub generator_bytes: u64,
     /// Descending in time: the first piece ends at the bridge.
     pub pieces: Vec<PublishedPiece>,
     pub operating_end_ns: u64,
@@ -186,6 +184,10 @@ pub struct ReleaseStages {
     pub positive_candidates: usize,
     pub unresolved_candidates: usize,
     pub best_lower_bound: Option<f64>,
+    /// First scored alternatives in enumeration order (prior plans may
+    /// precede the first bid, ask and pair). Diagnostics only.
+    #[serde(default)]
+    pub first_advantages: [Option<[f64; 2]>; 3],
     pub coverage_ns: u64,
     pub disposal_ns: u64,
     pub propagation_ns: u64,
@@ -199,15 +201,22 @@ fn elapsed_ns(started: std::time::Instant) -> u64 {
 
 use super::inventory::{string_heap, vec_heap};
 
-pub(super) type BranchWidth = ((usize, u64, u64), f64);
+/// A normalized conditional payoff. Physical keys are scoped to one
+/// reader (same policy, time, and model). Equal moments are not a key.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Payoff {
+    pub row: usize,
+    pub wealth: Interval,
+    pub cash: Interval,
+    pub second: Interval,
+    pub mass: Interval,
+    pub utility: Interval,
+}
 
-/// A reader is scoped to one model, calendar piece and evaluation time.
-/// Only identical point shifts of one physical row share a payoff.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CommonRead {
     pub scope: Arc<()>,
-    pub widths: Vec<BranchWidth>,
-    pub single: Option<(usize, Interval, Interval, super::local::Cash)>,
+    pub atoms: Vec<Payoff>,
 }
 
 /// One value read: Σ_j w_j V_j and the weights (for the action
@@ -229,15 +238,14 @@ pub(crate) struct ValueRead {
 
 impl PublishedValue {
     /// Transfer the selected solution to the table the WAL and live
-    /// decisions consume. The caller reads coverage first. The physical
-    /// graph and stage measurements stay available for accounting.
+    /// decisions consume. The caller transfers the frozen policy once.
     pub(crate) fn take_table(
-        &mut self, tick_atoms: i64,
+        &mut self, tick_atoms: i64, reference: ReferencePolicy,
         condition_partition: &super::condition::ConditionPartition,
         command_phases: [Result<super::kernel::phases::PhaseLaw>; 3],
         work: &mut dyn SolverWork,
     ) -> Result<ReleasedTable> {
-        let reference_count = self.bands.first().map_or(0, |band| band.policy.decisions.len());
+        let reference_count = reference.decisions.len();
         reserve_solver_items::<(super::reference::DecisionKey, Vec<super::reference::RelativeCommand>)>(work, reference_count)?;
         // Do not re-materialize every absolute frontier key at delivery.
         // Keep the union of readable rows across all calendar pieces.
@@ -272,9 +280,7 @@ impl PublishedValue {
             disposal_reward: self.disposal_reward,
             condition_partition: condition_partition.clone(),
             command_phases,
-            reference: self.bands.first_mut()
-                .map(|band| std::mem::take(&mut band.policy.decisions).into_iter().collect())
-                .unwrap_or_default(),
+            reference: reference.decisions.into_iter().collect(),
             rows_by_state,
             exposure_ended: self.exposure_ended.take(),
             pieces: std::mem::take(&mut self.pieces).into_iter().map(|piece| {
@@ -297,6 +303,7 @@ impl PublishedValue {
     }
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
 /// One released row at a time (`ReleasedTable::row_values`): its
 /// responsibility class (market condition leaf, inventory in lots, a
 /// working order and a command in flight per side), its centered value
@@ -411,7 +418,7 @@ pub(crate) struct MomentNode {
     /// The exact remaining time the moments were computed at.
     pub at: Interval,
     /// Per moment row (None: the row reaches an uncertified row).
-    pub moments: Vec<Option<super::value::reward_moments::RewardMoments>>,
+    pub moments: Arc<Vec<Option<super::value::reward_moments::RewardMoments>>>,
     pub poisson: super::value::reward_moments::PoissonMomentError,
 }
 
@@ -517,8 +524,7 @@ impl ReleasedMoments {
         let mut value = Interval::point(0.0);
         let mut wealths: Option<Interval> = None;
         let mut cash_range = Interval::point(0.0);
-        let mut single = None;
-        let mut widths = Vec::with_capacity(states.len());
+        let mut atoms = Vec::with_capacity(states.len());
         for Branch { state, wealth, cash, mass } in states.iter().filter(|branch| branch.mass > 0.0) {
             let Some(wealth) = *wealth else {
                 return Err("Unknown: a decision state has no reconciled wealth".into());
@@ -533,28 +539,20 @@ impl ReleasedMoments {
             cash_range = cash_range.hull(*cash);
             match self.read_shifted(moment_row, wealth, remaining, *cash)? {
                 MomentRead::Value(read, moments) => {
-                    if states.len() == 1 && !needs_span && wealth.lower == wealth.upper {
-                        single = Some((row, wealth, *cash, moments));
-                    }
                     total = total.add(Interval::point(*mass))?;
                     value = value.add(read.scale(*mass)?)?;
-                    if wealth.lower == wealth.upper && cash.lower == cash.upper {
-                        let width = Interval::point(read.upper).sub(Interval::point(read.lower))?;
-                        let weighted = width.scale(*mass)?.lower;
-                        if weighted > 0.0 {
-                            widths.push(((moment_row, wealth.lower.to_bits(), cash.lower.to_bits()), weighted));
-                        }
-                    }
+                    atoms.push(Payoff { row, wealth, cash: *cash, second: moments.second,
+                        mass: Interval::point(*mass), utility: read });
                 }
                 MomentRead::Unknown(reason) => return Err(reason),
             }
         }
         let value = value.div_positive(total)?;
-        widths.sort_unstable_by_key(|entry| entry.0);
-        for (_, width) in &mut widths {
-            *width = Interval::point(*width).div_positive(total)?.lower.max(0.0);
-        }
-        let common = (single.is_some() || !widths.is_empty()).then(|| CommonRead { scope: scope.clone(), widths, single });
+        atoms.sort_unstable_by(|a,b| a.row.cmp(&b.row)
+            .then(a.wealth.lower.total_cmp(&b.wealth.lower))
+            .then(a.cash.lower.total_cmp(&b.cash.lower)));
+        for atom in &mut atoms { atom.mass = atom.mass.div_positive(total)?.probability()?; }
+        let common = Some(CommonRead { scope: scope.clone(), atoms });
         let midpoint = value.midpoint();
         let offset = value.sub(Interval::point(midpoint))?;
         let half = offset.upper.max(-offset.lower);
@@ -842,6 +840,7 @@ impl ReleasedTable {
             .map_or(0, |piece| piece.moments.rows.iter().flatten().count())
     }
 
+    #[cfg(any(test, feature = "test-fixtures"))]
     /// Diagnostics use the same cash law as the live reader. Reference
     /// wealth is a reporting coordinate, never an action eligibility gate.
     pub fn row_values(&self, at_ns: u64) -> Result<Vec<ReleasedRowValue>> {
@@ -1039,7 +1038,7 @@ fn absorbs(inputs: &ReleaseInputs<'_>) -> bool {
 struct DisposalMomentCut {
     /// Per physical row; None: not certified (the row reaches a Missing
     /// row or an uncertified boundary).
-    moments: Vec<Option<super::value::reward_moments::RewardMoments>>,
+    moments: Arc<Vec<Option<super::value::reward_moments::RewardMoments>>>,
     poisson: super::value::reward_moments::PoissonMomentError,
     timing_path_cash: Interval,
     timing_mean_cash: Interval,
@@ -1068,6 +1067,9 @@ fn moment_value(
 }
 
 struct DisposalRewardSegment {
+    // Post-switch suffix at T for unresolved orders. Indexed by the
+    // pre-switch row, not by the next segment's representatives.
+    outstanding: Vec<(usize, super::value::reward_moments::RewardMoments)>,
     rows: JointRows,
     duration: Interval,
     /// Jump after the segment, indexed by its physical row.
@@ -1295,7 +1297,7 @@ fn moment_disposal(
         let (moments, poisson) = uniformize(&saved.rows, &saved.end.moments,
             disposal_duration(inputs.bridge_ns, saved.end_ns)?, saved.tolerance, saved.end.poisson, stages, work)?;
         let physical = DisposalMomentCut {
-            moments, poisson, timing_path_cash: saved.end.timing_path_cash, timing_mean_cash: saved.end.timing_mean_cash,
+            moments: Arc::new(moments), poisson, timing_path_cash: saved.end.timing_path_cash, timing_mean_cash: saved.end.timing_mean_cash,
         };
         return disposal_read(physical, Arc::clone(&saved.destinations), saved.seeds, reference, work);
     }
@@ -1342,12 +1344,12 @@ fn moment_disposal(
         let pressure = work.remaining() <= size.saturating_mul(per_row_work)
             || work.time_left().is_some_and(|left| left.as_nanos() <= per_row_ns.saturating_mul(size as u128))
             || work.memory_left().is_some_and(|left| left <= work.admitted().saturating_sub(start_bytes));
-        // At a rolling switch an order still awaiting a reply has no
-        // deterministic liquidation at the finite cutoff. Enclose the
-        // whole supported suffix once, from the actual switch state.
+        // Condition on the actual absorbing-policy events between H and T.
+        // Without that segment, or outside observed depth, certify at H.
         let outstanding = next.core.pending.iter().any(Option::is_some)
             || next.core.orders.iter().any(Option::is_some);
-        if ((pressure && !physical.nodes.is_empty()) || (inputs.rolling && outstanding))
+        if ((pressure && !physical.nodes.is_empty()) || (inputs.rolling && outstanding
+            && (!absorbs(inputs) || !inputs.funding.is_empty() || inputs.law.beyond_depth_support(&next))))
             && !switch.wealth_is_final(&next.core) {
             let refused = work.refusals();
             match inputs.law.boundary_certificate(&next, remaining, inputs, work) {
@@ -1430,6 +1432,7 @@ fn moment_disposal(
         let mut next = Representatives::priced(inputs.economics, None)?;
         reserve_solver_items::<Option<(usize, Interval)>>(work, physical.len())?;
         let mut funding = Vec::with_capacity(physical.len());
+        let mut outstanding = Vec::new();
         let mut timing_range: Option<Interval> = None;
         for (index, node) in physical.nodes.iter().enumerate() {
             work.charge(1)?;
@@ -1468,6 +1471,31 @@ fn moment_disposal(
                 }
                 successor = policy.continuation_state(successor.without_transient());
             }
+            if switches && inputs.rolling && inputs.funding.is_empty()
+                && (successor.core.pending.iter().any(Option::is_some)
+                    || successor.core.orders.iter().any(Option::is_some)
+                    || successor.core.reduce.is_some())
+            {
+                // Delayed effects and unfilled inventory are not zero at T.
+                // Price them once, after applying the disposal reaction.
+                let left = disposal_duration(at_ns, inputs.cutoff_ns)?;
+                let before = work.refusals();
+                match inputs.law.boundary_certificate(&successor, left, inputs, work) {
+                    Ok(Some(cert)) => {
+                        cert.validate()?;
+                        if outstanding.is_empty() {
+                            reserve_solver_items::<(usize, RewardMoments)>(work, physical.len())?;
+                            outstanding.try_reserve_exact(physical.len()).map_err(|_| "suffix allocation failed")?;
+                        }
+                        outstanding.push((index, cert.moments));
+                        funding.push(None);
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(reason) if reason.starts_with("Unknown:") && !work.refused_since(before) => {}
+                    Err(reason) => return Err(reason),
+                }
+            }
             let row = next.add_exposure(successor, 1.0, work)?;
             funding.push(Some((row, cash)));
         }
@@ -1479,7 +1507,7 @@ fn moment_disposal(
             timing_mean_cash = timing_mean_cash.add(mean)?;
         }
         segments.push(DisposalRewardSegment {
-            rows, duration: disposal_duration(piece_start, at_ns)?, funding, boundary, certified,
+            rows, duration: disposal_duration(piece_start, at_ns)?, funding, outstanding, boundary, certified,
         });
         piece_start = at_ns;
         physical = next;
@@ -1511,7 +1539,7 @@ fn moment_disposal(
             moments.push(cash.map(RewardMoments::deterministic).transpose()?);
         }
         segments.push(DisposalRewardSegment {
-            rows, duration: disposal_duration(piece_start, inputs.cutoff_ns)?, funding: Vec::new(),
+            rows, duration: disposal_duration(piece_start, inputs.cutoff_ns)?, funding: Vec::new(), outstanding: Vec::new(),
             boundary, certified,
         });
     }
@@ -1543,6 +1571,8 @@ fn moment_disposal(
                 jumped_moments.push(moments[target].map(|after: RewardMoments| after.shifted(cash)).transpose()?);
                 cash_hull = cash_hull.hull(cash);
             }
+            stages.certified_switch_boundaries += segment.outstanding.len();
+            for (row, suffix) in segment.outstanding { jumped_moments[row] = Some(suffix); }
             moments = jumped_moments;
             poisson = poisson.shifted(cash_hull)?;
         }
@@ -1554,7 +1584,7 @@ fn moment_disposal(
             *strip = Some(ContinuationStrip {
                 cursor, absorbing: absorbs(inputs), end_ns: first_end, seeds,
                 destinations: Arc::clone(&destinations), rows: segment.rows, tolerance,
-                end: DisposalMomentCut { moments, poisson, timing_path_cash, timing_mean_cash },
+                end: DisposalMomentCut { moments: Arc::new(moments), poisson, timing_path_cash, timing_mean_cash },
             });
         }
         (moments, poisson) = propagated;
@@ -1570,7 +1600,7 @@ fn moment_disposal(
             moments.push(Some(value));
         }
     }
-    let physical = DisposalMomentCut { moments, poisson, timing_path_cash, timing_mean_cash };
+    let physical = DisposalMomentCut { moments: Arc::new(moments), poisson, timing_path_cash, timing_mean_cash };
     disposal_read(physical, destinations, seeds, reference, work)
 }
 
@@ -1615,16 +1645,6 @@ fn disposal_read(physical: DisposalMomentCut, destinations: Arc<Vec<Option<usize
     }))
 }
 
-/// One policy band of the ordinary horizon: [start, end) under one
-/// frozen reference, with its rows (§5.3: a frozen policy segment).
-#[derive(Clone, Debug)]
-pub(crate) struct Band {
-    pub start_ns: u64,
-    pub end_ns: u64,
-    pub policy: ReferencePolicy,
-    pub rows: Arc<JointRows>,
-}
-
 /// Final plan §5.2: the width of an unbuilt state's own first-exit
 /// boundary certificate over `horizon`, the ΔV of the expansion priority
 /// (infinite where none is certified: such a state is expanded first).
@@ -1661,41 +1681,36 @@ fn local_floor(inputs: &ReleaseInputs<'_>) -> Option<usize> {
     }))
 }
 
-fn band_rows(
-    inputs: &ReleaseInputs<'_>, representatives: &mut Representatives, policies: &[&ReferencePolicy],
+fn ordinary_rows(
+    inputs: &ReleaseInputs<'_>, representatives: &mut Representatives, policy: &ReferencePolicy,
     support_ends: &[usize], work: &mut dyn SolverWork,
-) -> Result<Vec<JointRows>> {
-    use super::kernel::generator::RowAssembly;
-    let mut bands: Vec<_> = policies.iter().map(|_| RowAssembly::default()).collect();
+) -> Result<JointRows> {
+    let mut rows = super::kernel::generator::RowAssembly::default();
+    rows.local_floor = local_floor(inputs);
+    // Share one tick of utility over the initial frontier. This orders
+    // work only. Admission always uses actual conditional bounds.
+    rows.resolution = inputs.rolling.then_some(inputs.budget);
     let mut width = boundary_width(inputs, disposal_duration(inputs.now_ns, inputs.cutoff_ns)?);
     let mut funding_from = 0;
     loop {
-        for (band, &policy) in bands.iter_mut().zip(policies) {
-            band.local_floor = local_floor(inputs);
-            band.expand_reward(
-                representatives, inputs.law, policy, inputs.economics, inputs.bridge_ns - inputs.now_ns,
-                Some(inputs.cutoff_ns - inputs.now_ns), support_ends, &mut width, work,
-            )?;
-        }
+        rows.expand_reward(
+            representatives, inputs.law, policy, inputs.economics, inputs.bridge_ns - inputs.now_ns,
+            Some(inputs.cutoff_ns - inputs.now_ns), support_ends, &mut width, work,
+        )?;
         // Each calendar pass visits the prefix added since the last one.
         // Newly funded states first receive their ordinary policy rows.
         funding_from = admit_funding_successors(
             representatives, inputs.funding, inputs.now_ns, inputs.bridge_ns, inputs.contract, funding_from, work,
         )?;
-        if bands.iter().any(RowAssembly::interrupted)
-            || bands.iter().all(|band| band.covers(representatives.len()))
-        {
-            break;
+        if rows.interrupted() || rows.covers(representatives.len()) {
+            return rows.finish(representatives, policy, work);
         }
     }
-    bands.into_iter().zip(policies)
-        .map(|(band, &policy)| band.finish(representatives, policy, work))
-        .collect()
 }
 
 struct OrdinaryMomentCut {
     // Sorted global row numbers in the same frozen representation.
-    rows: Vec<usize>,
+    rows: Arc<Vec<usize>>,
     physical: DisposalMomentCut,
 }
 
@@ -1713,11 +1728,11 @@ fn reference_wealth(inputs: &ReleaseInputs<'_>) -> Result<Interval> {
 /// at the new horizon. Cash, capital, terminal data and time never carry
 /// over. A single slot bounds retention when the Funding cursor changes.
 struct Projection {
-    kept: Vec<usize>,
+    kept: Arc<Vec<usize>>,
     rows: JointRows,
 }
 
-/// Carry cash moments through consecutive ordinary policies. Convert to
+/// Carry cash moments through consecutive calendar pieces. Convert to
 /// the utility only for the published time grid's diagnostics at the
 /// reference wealth; the moments themselves are published for reads at
 /// any wealth, and a row is published whenever its moments are certified
@@ -1756,34 +1771,47 @@ fn ordinary_moment_piece(
     // The band's one physical event structure, restricted to the class of
     // this piece's Funding cursor (ordinary events keep the cursor): no
     // second prediction or build.
-    reserve_solver_items::<usize>(work, funded.len())?;
     // ETFSP: keep the rows whose every reachable row is Built or a
     // certified boundary (the set kept is closed under the events); a row
     // reaching a Missing row or an uncertified boundary stays Unknown
     // without rejecting the others.
     let band_boundary = boundary_certificates(inputs, band_rows, funded, start_ns, work)?;
     let certified = certified_rows(band_rows, &band_boundary, work)?;
-    let kept: Vec<usize> = (0..funded.len())
-        .filter(|&row| funded.nodes[row].funding_cursor == cursor && certified[row])
-        .collect();
-    if kept.is_empty() {
-        return Ok(None);
-    }
+    let selected = (0..funded.len())
+        .filter(|&row| funded.nodes[row].funding_cursor == cursor && certified[row]);
+    // Recheck every row, but do not allocate a second index just to
+    // compare it to the previous projection.
+    let kept = match projection.as_ref() {
+        Some(prior) if selected.clone().eq(prior.kept.iter().copied()) => Arc::clone(&prior.kept),
+        _ => {
+            *projection = None;
+            let count = selected.clone().count();
+            if count == 0 { return Ok(None); }
+            reserve_solver_items::<usize>(work, count)?;
+            let mut index = Vec::with_capacity(count);
+            index.extend(selected);
+            Arc::new(index)
+        }
+    };
+    drop(certified);
     let physical = |i: usize| funded.nodes[kept[i]].state();
-    let rows = if kept.len() == band_rows.len()
-        && band_rows.status.iter().all(|status| *status == super::kernel::generator::RowStatus::Built)
-    {
+    let full = kept.len() == band_rows.len();
+    let rows = if full && band_rows.status.iter().all(|status| *status == super::kernel::generator::RowStatus::Built) {
         band_rows
     } else {
-        if projection.as_ref().is_none_or(|prior| prior.kept != kept) {
-            *projection = None;
-            reserve_solver_items::<usize>(work, kept.len())?;
-            *projection = Some(Projection { kept: kept.clone(), rows: band_rows.restrict(&kept, work)? });
+        if projection.is_none() {
+            *projection = Some(Projection { kept: Arc::clone(&kept), rows: band_rows.restrict(&kept, work)? });
         }
         &projection.as_ref().ok_or("missing ordinary projection")?.rows
     };
-    reserve_solver_items::<Option<super::value::reward_moments::BoundaryCertificate>>(work, kept.len())?;
-    let boundary: Vec<_> = kept.iter().map(|&row| band_boundary[row]).collect();
+    let boundary = if full {
+        band_boundary
+    } else {
+        reserve_solver_items::<Option<super::value::reward_moments::BoundaryCertificate>>(work, kept.len())?;
+        let subset = kept.iter().map(|&row| band_boundary[row]).collect();
+        drop(band_boundary);
+        subset
+    };
     let marked = rows.reward_rows()?;
     reserve_solver_items::<Option<RewardMoments>>(work, kept.len())?;
     let mut terminal_moments = Vec::with_capacity(kept.len());
@@ -1939,9 +1967,7 @@ fn ordinary_moment_piece(
     };
     let mut enclosure = 0.0_f64;
     let mut time_error = 0.0_f64;
-    let mut start_moments = Vec::new();
     let inherited = after.poisson.shifted(terminal_cash_hull)?;
-    let mut start_poisson = inherited;
     let mut errors = MomentErrorTerms::default();
     reserve_solver_items::<Interval>(work, node_count)?;
     let mut times = Vec::with_capacity(node_count);
@@ -2011,12 +2037,7 @@ fn ordinary_moment_piece(
         }
         let offset = Interval::point(elapsed).sub(at)?;
         time_error = time_error.max(offset.upper.abs().max(offset.lower.abs()));
-        if index == count && start_ns > inputs.now_ns {
-            reserve_solver_items::<Option<RewardMoments>>(work, kept.len())?;
-            start_moments = moments.clone();
-            start_poisson = poisson;
-        }
-        moment_nodes.push(MomentNode { seconds: elapsed, at, moments, poisson });
+        moment_nodes.push(MomentNode { seconds: elapsed, at, moments: Arc::new(moments), poisson });
     }
     if moment_nodes.windows(2).any(|pair| pair[1].seconds <= pair[0].seconds) {
         return Ok(None);
@@ -2031,10 +2052,11 @@ fn ordinary_moment_piece(
         return Ok(None);
     }
     let start = if start_ns > inputs.now_ns {
+        let boundary = moment_nodes.last().ok_or("missing calendar boundary")?;
         Some(OrdinaryMomentCut {
             rows: kept,
             physical: DisposalMomentCut {
-                moments: start_moments, poisson: start_poisson, timing_path_cash, timing_mean_cash,
+                moments: Arc::clone(&boundary.moments), poisson: boundary.poisson, timing_path_cash, timing_mean_cash,
             },
         })
     } else { None };
@@ -2062,36 +2084,33 @@ fn ordinary_moment_piece(
 
 /// One all-or-nothing moment attempt for the band's calendar pieces.
 fn ordinary_moment_band(
-    inputs: &ReleaseInputs<'_>, funded: &Representatives, band: &Band, projection: &mut Option<Projection>,
+    inputs: &ReleaseInputs<'_>, funded: &Representatives, rows: &JointRows, projection: &mut Option<Projection>,
     disposal: &Disposal, tail_budget: f64,
     stages: &mut ReleaseStages,
     work: &mut dyn SolverWork,
 ) -> Result<Option<Vec<PublishedPiece>>> {
-    if band.end_ns != inputs.bridge_ns {
-        return Ok(None);
-    }
-    let cursor = inputs.funding.partition_point(|event| event.at_ns <= band.start_ns);
-    let end_cursor = inputs.funding.partition_point(|event| event.at_ns < band.end_ns);
+    let cursor = inputs.funding.partition_point(|event| event.at_ns <= inputs.now_ns);
+    let end_cursor = inputs.funding.partition_point(|event| event.at_ns < inputs.bridge_ns);
     let count = end_cursor.saturating_sub(cursor).saturating_add(1);
     reserve_solver_items::<PublishedPiece>(work, count)?;
     let mut pieces = Vec::with_capacity(count);
-    let mut end_ns = band.end_ns;
+    let mut end_ns = inputs.bridge_ns;
     let mut next = None;
     let start_times = inputs.funding[cursor.min(end_cursor)..end_cursor].iter().rev()
-        .map(|event| event.at_ns).chain(std::iter::once(band.start_ns));
+        .map(|event| event.at_ns).chain(std::iter::once(inputs.now_ns));
     for start_ns in start_times {
         if start_ns == end_ns {
             continue;
         }
         let Some((piece, cut)) = ordinary_moment_piece(
-            inputs, funded, &band.rows, projection, start_ns, end_ns, disposal,
+            inputs, funded, rows, projection, start_ns, end_ns, disposal,
             next.as_ref(), tail_budget, stages, work,
         )? else { return Ok(None) };
         end_ns = start_ns;
         pieces.push(piece);
         next = cut;
     }
-    Ok((end_ns == band.start_ns).then_some(pieces))
+    Ok((end_ns == inputs.now_ns).then_some(pieces))
 }
 
 /// The ordinary band's end H (final design "参考策略、局部生命周期与库存续值").
@@ -2240,6 +2259,7 @@ fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>, work: 
     metrics.positive_candidates = 0;
     metrics.unresolved_candidates = 0;
     metrics.best_lower_bound = None;
+    metrics.first_advantages = [None; 3];
     let mut baseline = Vec::with_capacity(inputs.baseline.len());
     for stage in inputs.baseline {
         match score(stage) {
@@ -2268,6 +2288,9 @@ fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>, work: 
         if let Ok((a, e)) = least(&bounds) {
             let lower = a - e;
             if lower.is_finite() {
+                if let Some(slot) = metrics.first_advantages.get_mut(priced - 1) {
+                    *slot = Some([lower, a + e]);
+                }
                 metrics.best_lower_bound = Some(metrics.best_lower_bound.map_or(lower, |b| b.max(lower)));
                 if lower > 0.0 { metrics.positive_candidates += 1; break; }
                 else if a + e > 0.0 { metrics.unresolved_candidates += 1; }
@@ -2291,8 +2314,8 @@ struct SharedOrdinary {
     strip: Option<ContinuationStrip>,
     projection: Option<Projection>,
     representatives: Arc<Representatives>,
-    reference: ReferencePolicy,
-    rows: Arc<JointRows>,
+    rows: JointRows,
+    generator_bytes: u64,
 }
 
 impl SharedOrdinary {
@@ -2315,12 +2338,9 @@ impl SharedOrdinary {
                 support_ends.push(representatives.len());
             }
         }
-        let mut reference = inputs.reference.clone();
-        reference.tick_atoms = inputs.economics.tick_atoms;
-        reference.absorption = Some(super::reference::AbsorptionLegality::of(inputs.contract));
-        let mut rows = band_rows(inputs, &mut representatives, &[&reference], &support_ends, work)?;
-        let rows = rows.pop().ok_or("missing ordinary generator")?;
-        Ok(Self { strip: None, projection: None, representatives: Arc::new(representatives), reference, rows: Arc::new(rows) })
+        let rows = ordinary_rows(inputs, &mut representatives, inputs.reference, &support_ends, work)?;
+        let generator_bytes = rows.heap_bytes();
+        Ok(Self { strip: None, projection: None, representatives: Arc::new(representatives), rows, generator_bytes })
     }
 
     /// The release with the ordinary band ending at `bridge_ns`, sharing
@@ -2333,22 +2353,27 @@ impl SharedOrdinary {
         if !(inputs.now_ns < bridge_ns && bridge_ns <= inputs.bridge_ns) {
             return Err("candidate H outside the release's applicability".into());
         }
-        let candidate = ReleaseInputs { bridge_ns, reference: self.reference.clone(), ..*inputs };
+        let candidate = ReleaseInputs { bridge_ns, ..*inputs };
         // H changes the switch and calendar, never the already admitted
         // graph. Retaining an earlier solution must not duplicate that graph.
         work.charge(1)?;
         let representatives = Arc::clone(&self.representatives);
-        let band = Band {
-            start_ns: candidate.now_ns, end_ns: bridge_ns, policy: self.reference.clone(), rows: Arc::clone(&self.rows),
-        };
+        // One tick of utility is a quote scale, not a tolerable
+        // integration error when a fill is rare. Resolve its quadratic
+        // term where representable, limiting additional refinement to
+        // half the binary64 mantissa. Keep tighter pre-existing targets.
+        // This changes only Poisson work, never the acceptance threshold.
+        let tail_budget = if inputs.rolling {
+            inputs.budget.min((inputs.budget * inputs.budget).max(f64::EPSILON.sqrt()))
+        } else { inputs.budget };
         let disposal_started = std::time::Instant::now();
-        let disposal = moment_disposal(&candidate, &representatives, &self.rows, inputs.budget, &mut self.strip, work, stages);
+        let disposal = moment_disposal(&candidate, &representatives, &self.rows, tail_budget, &mut self.strip, work, stages);
         stages.disposal_ns = stages.disposal_ns.saturating_add(elapsed_ns(disposal_started));
         let disposal = disposal.map_err(|reason| format!("{reason} (disposal)"))?
             .ok_or("Unknown: the disposal's reward moments are not certified")?;
         let propagation_started = std::time::Instant::now();
-        let evaluated = ordinary_moment_band(&candidate, &representatives, &band, &mut self.projection,
-            &disposal, inputs.budget, stages, work);
+        let evaluated = ordinary_moment_band(&candidate, &representatives, &self.rows, &mut self.projection,
+            &disposal, tail_budget, stages, work);
         stages.propagation_ns = stages.propagation_ns.saturating_add(elapsed_ns(propagation_started));
         let pieces = evaluated.map_err(|reason| format!("{reason} (ordinary propagation)"))?
             .ok_or("Unknown: ordinary reward moments not certified")?;
@@ -2356,7 +2381,7 @@ impl SharedOrdinary {
             stages.time_nodes = stages.time_nodes.saturating_add(piece.moments.nodes.len());
         }
         Ok(PublishedValue {
-            representatives, bands: vec![band], pieces,
+            representatives, generator_bytes: self.generator_bytes, pieces,
             operating_end_ns: candidate.operating_end_ns,
             bridge_ns,
             rolling: candidate.rolling,
@@ -2377,8 +2402,8 @@ mod tests {
         ReleasedMoments::new(
             vec![Some(0)], Interval::point(path), Interval::point(path), [1.0, 2.0],
             vec![
-                MomentNode { seconds: 0.0, at: Interval::point(0.0), moments: vec![Some(moments)], poisson: PoissonMomentError::default() },
-                MomentNode { seconds: 1.0, at: Interval::point(1.0), moments: vec![Some(moments)], poisson: PoissonMomentError::default() },
+                MomentNode { seconds: 0.0, at: Interval::point(0.0), moments: Arc::new(vec![Some(moments)]), poisson: PoissonMomentError::default() },
+                MomentNode { seconds: 1.0, at: Interval::point(1.0), moments: Arc::new(vec![Some(moments)]), poisson: PoissonMomentError::default() },
             ],
             vec![Some(Interval::point(0.0))],
         ).unwrap()

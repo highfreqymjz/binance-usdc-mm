@@ -511,10 +511,16 @@ mod capital_rig_tests {
 
     #[test]
     fn live_equity_and_free_margin_bound_the_funded_domain() -> RigResult {
-        let entire = funded_lots(&funded("equity", mandate(), 1_000, 1_000)?)?;
-        let lower = funded_lots(&funded("lower-equity", mandate(), 505, 505)?)?;
-        let free = funded_lots(&funded("free", mandate(), 1_000, 303)?)?;
+        let denied = funded("unmandated", mandate(), 1_000, 1_000)?;
+        assert!(funded_lots(&denied).unwrap_err().to_string().contains("risk mandate incomplete"));
+        let authorized = || RiskMandate {
+            operating: Some(mm_core::risk::OperatingAuthorization {}), ..mandate()
+        };
+        let entire = funded_lots(&funded("equity", authorized(), 1_000, 1_000)?)?;
+        let lower = funded_lots(&funded("lower-equity", authorized(), 505, 505)?)?;
+        let free = funded_lots(&funded("free", authorized(), 1_000, 303)?)?;
         // Exit depth and fees can consume part of the posted funds.
+        assert_eq!(funded_lots(&funded("insufficient", authorized(), 2, 2)?)?, 0);
         assert_eq!(entire, 9);
         assert!(entire > lower && lower > free && free > 0);
         Ok(())
@@ -540,7 +546,7 @@ mod capital_rig_tests {
     /// gate admits.
     #[test]
     fn a_fill_awaiting_its_fee_refuses_new_risk() -> RigResult {
-        let (mut rig, _, now) = crate::engine_rig::quoting_rig("late-fee")?;
+        let (mut rig, _, now) = crate::engine_rig::active_quoting_rig("late-fee")?;
         assert!(rig.engine.state().check_risk(now).is_ok(), "the quoting cut admits risk");
         let (_, posts) = crate::engine_rig::decide_and_attempt(&mut rig, now)?;
         let ms = MARKET_MS + 60;
@@ -559,10 +565,11 @@ mod capital_rig_tests {
         assert!(rig.engine.state().check_risk(now + 3_500_000).is_err());
         // Control: the fee of the same trade booked, nothing else changed.
         let status = if lots > 1 { "PARTIALLY_FILLED" } else { "FILLED" };
-        rig.order_update(ms + 2, order_id, 9_101, side, &price, &total, "1", "TRADE", status,
+        rig.order_update(ms + 1, order_id, 9_101, side, &price, &total, "1", "TRADE", status,
             Some((91, "1", &price, Some("0"))), now + 4_000_000)?;
         assert_eq!(rig.engine.state().ledger.missing_fees(), 0);
         rig.account_health(now + 5_000_000, 60_000_000_000, 101, 10_000, 10_000, None)?;
+        rig.session.refresh_health(&mut rig.engine, now + 5_500_000)?;
         rig.engine.state().check_risk(now + 5_500_000)?;
         Ok(())
     }
@@ -581,7 +588,7 @@ mod capital_rig_tests {
 #[cfg(test)]
 mod protocol_counterexamples {
     use crate::command_link::{UNKNOWN_PREFIX, ws_receipt, ws_request};
-    use crate::engine_rig::{MARKET_MS, RigResult, decide_and_attempt, quoting_rig};
+    use crate::engine_rig::{MARKET_MS, RigResult, decide_and_attempt, active_quoting_rig};
     use crate::execution::{command_parameters, receipt_of};
     use crate::network::command::{CommandEvent, UnknownCause, WsMethod};
     use mm_core::engine::{Event, Receipt, State};
@@ -629,7 +636,7 @@ mod protocol_counterexamples {
     /// The same Post on both transports, and its answers.
     #[test]
     fn a_gtx_post_is_the_same_order_and_the_same_receipts_on_both_transports() -> RigResult {
-        let (mut rig, _, now) = quoting_rig("protocol-post")?;
+        let (mut rig, _, now) = active_quoting_rig("protocol-post")?;
         let (_, posts) = decide_and_attempt(&mut rig, now)?;
         let &(id, order_id, _, price, lots) = posts.iter().find(|post| post.2 == "BUY").ok_or("no buy Post")?;
         let state: &State = rig.engine.state();
@@ -705,12 +712,14 @@ mod protocol_counterexamples {
     /// (`amend_loses_priority`, a contract capability, not a transport one).
     #[test]
     fn an_amendment_is_the_same_on_both_transports() -> RigResult {
-        let (mut rig, _, now) = quoting_rig("protocol-amend")?;
+        let (mut rig, _, now) = active_quoting_rig("protocol-amend")?;
         let (_, posts) = decide_and_attempt(&mut rig, now)?;
         let &(post_id, _, _, price, lots) = posts.iter().find(|post| post.2 == "BUY").ok_or("no buy Post")?;
-        let binding = rig.binding().clone();
-        assert!(binding.contract.capabilities.amend_loses_priority);
+        let mut binding = rig.binding().clone();
+        // Transport-only fixture for an amend-capable contract.
+        binding.contract.capabilities.amend_loses_priority = true;
         let mut state: State = rig.engine.state().clone();
+        std::sync::Arc::make_mut(&mut state.config).contract = binding.contract.clone();
         let post = state.commands.get(&post_id).ok_or("Post not durable")?.clone();
         let Action::Post { key, .. } = post.command.action else { return Err("not a Post".into()) };
         // A durable amendment of the Post's order, one tick lower.
@@ -753,7 +762,7 @@ mod protocol_counterexamples {
     /// order. The receipts of both Posts are booked from ws-fapi answers.
     #[test]
     fn the_late_fee_gate_is_the_same_after_a_ws_acknowledgement() -> RigResult {
-        let (mut rig, _, now) = quoting_rig("protocol-fee")?;
+        let (mut rig, _, now) = active_quoting_rig("protocol-fee")?;
         let (_, posts) = decide_and_attempt(&mut rig, now)?;
         let ms = MARKET_MS + 60;
         for (index, &(id, order_id, ..)) in posts.iter().enumerate() {
@@ -772,10 +781,11 @@ mod protocol_counterexamples {
         assert_eq!(rig.engine.state().ledger.missing_fees(), 1);
         assert!(rig.engine.state().check_risk(now + 3_500_000).is_err());
         let status = if lots > 1 { "PARTIALLY_FILLED" } else { "FILLED" };
-        rig.order_update(ms + 2, order_id, 9_101, side, &price, &total, "1", "TRADE", status,
+        rig.order_update(ms + 1, order_id, 9_101, side, &price, &total, "1", "TRADE", status,
             Some((91, "1", &price, Some("0"))), now + 4_000_000)?;
         assert_eq!(rig.engine.state().ledger.missing_fees(), 0);
         rig.account_health(now + 5_000_000, 60_000_000_000, 101, 10_000, 10_000, None)?;
+        rig.session.refresh_health(&mut rig.engine, now + 5_500_000)?;
         rig.engine.state().check_risk(now + 5_500_000)?;
         Ok(())
     }
@@ -791,7 +801,7 @@ mod protocol_counterexamples {
     #[test]
     fn economic_cancels_go_by_ws_and_protection_by_rest() -> RigResult {
         use crate::execution::{Wire, prepare};
-        let (mut rig, _, now) = quoting_rig("protocol-route")?;
+        let (mut rig, _, now) = active_quoting_rig("protocol-route")?;
         let (_, posts) = decide_and_attempt(&mut rig, now)?;
         let &(post_id, _, _, _, lots) = posts.iter().find(|post| post.2 == "BUY").ok_or("no buy Post")?;
         let binding = rig.binding().clone();
@@ -907,7 +917,7 @@ mod protocol_counterexamples {
     fn identity_checks_book_matches_only_and_once() -> RigResult {
         use crate::command_link::identity_receipt;
         use mm_core::engine::CommandStatus;
-        let (mut rig, _, now) = quoting_rig("protocol-identity")?;
+        let (mut rig, _, now) = active_quoting_rig("protocol-identity")?;
         let (_, posts) = decide_and_attempt(&mut rig, now)?;
         let &(post_id, order_id, _, price, lots) = posts.iter().find(|post| post.2 == "BUY").ok_or("no buy Post")?;
         let binding = rig.binding().clone();

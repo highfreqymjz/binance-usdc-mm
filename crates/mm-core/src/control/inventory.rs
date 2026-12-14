@@ -65,6 +65,9 @@ pub trait SolverWork {
     fn memory_left(&self) -> Option<u64> { None }
     /// Bytes admitted through this budget so far.
     fn admitted(&self) -> u64 { 0 }
+    /// Return a contiguous suffix of temporary admissions after its
+    /// final owner drops. Cumulative admission statistics do not rewind.
+    fn release_scratch(&mut self, _bytes: u64) {}
     fn elapsed(&self) -> std::time::Duration { std::time::Duration::ZERO }
     /// The refusals this budget has given.
     fn refusals(&self) -> Refusals;
@@ -177,9 +180,8 @@ pub struct ResourceLimitedWork {
     next_read: u64,
     /// The last read: when, and the work charged by then.
     last_read: Option<(std::time::Instant, u64)>,
-    /// Bytes admitted so far (`reserve_memory`) and the largest single
-    /// admission. Buffers are rebuildable and not handed back, so the sum
-    /// bounds the solve's peak live solver memory from above.
+    release: Option<fn(u64)>,
+    /// Cumulative admissions, including scratch already returned to the host.
     admitted_bytes: u64,
     largest_admission: u64,
     /// The refusals given (`SolverWork::refusals`).
@@ -199,8 +201,14 @@ impl ResourceLimitedWork {
         let deadline = started.checked_add(duration).ok_or("solver time budget overflow")?;
         Ok(Self {
             remaining: maximum, deadline, check, started, charged: 0, next_read: 0, last_read: None,
-            admitted_bytes: 0, largest_admission: 0, refused: Refusals::default(), headroom: None,
+            release: None, admitted_bytes: 0, largest_admission: 0, refused: Refusals::default(), headroom: None,
         })
+    }
+
+    /// Pair this solver's admission callback with its scratch release.
+    pub fn with_scratch_release(mut self, release: fn(u64)) -> Self {
+        self.release = Some(release);
+        self
     }
 
     /// Read the host's unreserved solver headroom (`SolverWork::memory_left`).
@@ -279,6 +287,9 @@ impl SolverWork for ResourceLimitedWork {
     fn elapsed(&self) -> std::time::Duration { self.started.elapsed() }
     fn memory_left(&self) -> Option<u64> { self.headroom.and_then(|headroom| headroom()) }
     fn admitted(&self) -> u64 { self.admitted_bytes }
+    fn release_scratch(&mut self, bytes: u64) {
+        if bytes != 0 && let Some(release) = self.release { release(bytes); }
+    }
     fn time_left(&self) -> Option<std::time::Duration> {
         Some(self.deadline.saturating_duration_since(std::time::Instant::now()))
     }
@@ -390,7 +401,7 @@ pub struct InventoryFunding {
     pub earliest_remaining_seconds: f64,
     pub settlement_ns: u64,
     pub remaining_seconds: f64,
-    pub cash: crate::facts::SettlementCash,
+    pub cash: std::sync::Arc<crate::facts::SettlementCash>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -25,7 +25,7 @@ pub struct LocalFundingPrediction {
     pub point_rate: f64,
     /// Estimated settlement cash in money per long lot. Conditional entries
     /// use matched observations of position, settlement Mark and rate.
-    pub cash: SettlementCash,
+    pub cash: std::sync::Arc<SettlementCash>,
     /// Weight of the matched settlements in `point_rate`; 0 is the venue's
     /// forecast alone (the prior).
     pub point_data_weight: f64,

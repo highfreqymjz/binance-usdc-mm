@@ -72,7 +72,7 @@ pub mod mark_risk;
 pub(crate) mod pipeline;
 pub(crate) mod publication;
 /// The release readings the run log and status read.
-pub use publication::{EnclosureSource, EnclosureTerm, SolveSummary, ReleasedRowValue};
+pub use publication::{EnclosureSource, EnclosureTerm, SolveSummary};
 pub(crate) mod reference;
 pub(crate) mod release;
 pub mod market;

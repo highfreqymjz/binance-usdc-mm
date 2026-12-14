@@ -401,6 +401,9 @@ fn parse_state(header: &Header, mut state: State, body: impl BufRead) -> std::re
             && parse_hex(&anchor.chain_sha256).is_some()
             && (anchor.sequence != header.sequence || anchor.chain_sha256 == header.chain_hash)
     };
+    if state.operating_ledger.closing.as_ref().is_some_and(|closing| closing.position != 0) {
+        return Err(invalid("checkpoint operating close is not flat"));
+    }
     for cut in state.operating_opening.iter()
         .chain(state.operating_ledger.closing.iter())
     {
@@ -425,9 +428,6 @@ fn parse_state(header: &Header, mut state: State, body: impl BufRead) -> std::re
         }))
     {
         return Err(invalid("checkpoint operating close disagrees with its opening or WAL anchor"));
-    }
-    if projection.closing.as_ref().is_some_and(|closing| closing.position != 0) {
-        return Err(invalid("checkpoint operating close is not flat"));
     }
     let in_operating_range = |sequence| {
         in_operating_range(sequence)

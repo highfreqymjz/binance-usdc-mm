@@ -13,6 +13,7 @@ import re
 import resource
 import subprocess
 import sys
+import time
 
 CASE = "engine_rig::tests::first_rolling_release_prices_both_legs_and_the_pair_at_the_live_cut"
 LIMIT = 1_998_577_664
@@ -36,17 +37,34 @@ def isolated_group():
     return group
 
 
-def measure(binary):
-    run = subprocess.run([binary, "--exact", CASE, "--nocapture", "--test-threads=1"],
+def measure(binary, closed_loop):
+    case = "engine_rig::tests::busy_flow_reconciles_and_requotes" if closed_loop else CASE
+    started = time.monotonic_ns()
+    run = subprocess.run([binary, "--exact", case, "--nocapture", "--test-threads=1"],
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    wall_ns = time.monotonic_ns() - started
     if run.returncode or "1 passed; 0 failed" not in run.stdout:
         raise SystemExit(run.stdout)
+    if closed_loop:
+        metrics = {"process_wall_ns": wall_ns}
+        for key in ("elapsed_ns", "admitted_bytes", "positive_candidates", "unresolved_candidates"):
+            values = re.findall(r"\b" + key + r"(?:=|: )(\d+)", run.stdout)
+            if len(values) != 2:
+                raise SystemExit(f"expected two releases for {key}: {values}")
+            metrics.update(zip(("first_" + key, "refill_" + key), map(int, values)))
+        if min(metrics["first_positive_candidates"], metrics["refill_positive_candidates"]) < 1:
+            raise SystemExit("missing positive release")
+        return metrics
+
     def read(key):
         return int(re.search(r"\b" + key + r"(?:=|: )(\d+)", run.stdout)[1])
-    return {k: read(k) for k in ("elapsed_ns", "fixture_install_ns", "decision_scan_ns",
+    metrics = {k: read(k) for k in ("elapsed_ns", "fixture_install_ns", "decision_scan_ns",
                                  "admitted_bytes", "table_bytes", "canonical_states",
                                  "domain", "valued", "pairs", "positive_candidates",
                                  "unresolved_candidates")}
+    if metrics["positive_candidates"] or metrics["unresolved_candidates"] != 3:
+        raise SystemExit("cold control changed; inspect advantage bounds")
+    return {**metrics, "process_wall_ns": wall_ns}
 
 
 def main():
@@ -54,12 +72,13 @@ def main():
     parser.add_argument("binary", type=Path)
     parser.add_argument("--samples", type=int, default=100)
     parser.add_argument("--diagnostic", action="store_true")
+    parser.add_argument("--closed-loop", action="store_true", help="synthetic high-flow two-release accounting scenario")
     args = parser.parse_args()
     if args.samples < 1:
         parser.error("samples must be positive")
     group = None if args.diagnostic else isolated_group()
-    samples = [measure(args.binary.resolve()) for _ in range(args.samples)]
-    summary = {"mode": "unisolated diagnostic" if group is None else "isolated fixture",
+    samples = [measure(args.binary.resolve(), args.closed_loop) for _ in range(args.samples)]
+    summary = {"case": "synthetic loop" if args.closed_loop else "cold", "mode": "unisolated diagnostic" if group is None else "isolated fixture",
                "samples": len(samples), "peak_child_rss_bytes": resource.getrusage(
                    resource.RUSAGE_CHILDREN).ru_maxrss * (1 if sys.platform == "darwin" else 1024)}
     for key in samples[0]:

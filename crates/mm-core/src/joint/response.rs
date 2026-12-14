@@ -135,7 +135,7 @@ impl EventImpact {
 ///
 /// The probability of a class given the visible state is the conditional
 /// class law: its weight tilted by exp(`tilt`ᵀ z), normalized over the
-/// classes of the channel (`PriceResponse::class_probabilities`). The
+/// classes of the channel. The
 /// marks of a class are conditioned on the class only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -178,12 +178,6 @@ impl QuantityImpact {
     /// The class has an attributed price mark and touch outcome.
     pub fn marked(&self) -> bool {
         self.jump_weight > 0.0 && self.touch_weight > 0.0
-    }
-
-    /// P(the touch changes with the trade | channel, S in the class); None
-    /// without an observed outcome.
-    pub fn touch_change(&self) -> Option<f64> {
-        (self.touch_weight > 0.0).then(|| self.touch_changed_weight / self.touch_weight)
     }
 
     pub fn jump_standard_error(&self) -> Option<f64> {
@@ -395,8 +389,7 @@ impl ResponseScore {
 /// trade matched only against RPI liquidity serves no ordinary queue), then
 /// the offset-0 quantity bins of the channel's mark law in order, then its
 /// geometric tail. The learner keys its sums with `quantity_lots` and
-/// `category` and publishes classes from `categories`. Consumers resolve
-/// the same class through `PriceResponse::class_of`.
+/// `category` and publishes classes from `categories`.
 pub struct ClassKey;
 
 impl ClassKey {
@@ -639,31 +632,6 @@ impl PriceResponse {
             return fail("prospective score");
         }
         Ok(())
-    }
-
-    /// P(class | channel, z) of each class of `channel`, in `classes` order:
-    /// the conditional class law at the baseline covariates `features`.
-    /// None without the channel, or when `features` does not match the
-    /// classes' tilts.
-    pub fn class_probabilities(&self, channel: usize, features: &[f64]) -> Option<Vec<f64>> {
-        let classes = self.classes.get(channel)?;
-        if classes.iter().any(|class| class.tilt.len() != features.len()) {
-            return None;
-        }
-        let weights: Vec<f64> = classes.iter().map(|class| class.weight).collect();
-        let linear: Vec<f64> = classes.iter()
-            .map(|class| class.tilt.iter().zip(features).map(|(a, b)| a * b).sum())
-            .collect();
-        let mut probabilities = Vec::with_capacity(classes.len());
-        super::online::tilted_probabilities(&weights, &linear, &mut probabilities)?;
-        Some(probabilities)
-    }
-
-    /// The class of `channel` whose category starts at the keyed quantity
-    /// `lower_lots` (`ClassKey::categories`); None when that category has no
-    /// observed event.
-    pub fn class_of(&self, channel: usize, lower_lots: i64) -> Option<&QuantityImpact> {
-        self.classes.get(channel)?.iter().find(|class| class.lower_lots == lower_lots)
     }
 
     /// The distinct total quantities (lots) of the same-event aligned marks

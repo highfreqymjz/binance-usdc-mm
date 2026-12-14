@@ -982,7 +982,7 @@ fn decision_fill_targets(inputs: &ControlInputs<'_>, decision: &Decision) -> Res
 }
 
 /// Freeze identifiable exposure independently of the diagnostic solver.
-pub(crate) fn fill_exposures_of_decision(inputs: &ControlInputs<'_>, decision: &Decision, endpoint_ns: u64) -> Result<Vec<OrderFillForecast>> {
+pub(crate) fn fill_exposures_of_decision(inputs: &ControlInputs<'_>, decision: &Decision) -> Result<Vec<OrderFillForecast>> {
     let (bbo, targets) = decision_fill_targets(inputs, decision)?;
     let Some([bid, ask]) = bbo else { return Ok(Vec::new()) };
     let reference_ticks = (bid as f64 + ask as f64) / (2.0 * inputs.tick_atoms as f64);
@@ -990,7 +990,7 @@ pub(crate) fn fill_exposures_of_decision(inputs: &ControlInputs<'_>, decision: &
         .map(|(key, price_ticks, lots)| Ok(OrderFillForecast {
             side: if side == 0 { 1 } else { -1 }, order_id: key.id, generation: key.generation, price_ticks,
             lots: i64::try_from(lots).map_err(|_| "fill exposure quantity overflow")?,
-            reference_ticks, endpoint_ns, corrected: None, base: None,
+            reference_ticks, endpoint_ns: decision.review_ns, corrected: None, base: None,
         }))).collect()
 }
 
@@ -1000,7 +1000,6 @@ pub(crate) fn fill_forecasts_of_decision(
     control: &super::snapshot::ControlSnapshot,
     condition_cache: &super::kernel::market_events::ConditionCache,
     decision: &Decision,
-    endpoint_ns: u64,
     work: &mut dyn super::inventory::SolverWork,
 ) -> Result<FillForecastOutcome> {
     // A robust minimum over authoritative inventories is not a
@@ -1011,28 +1010,20 @@ pub(crate) fn fill_forecasts_of_decision(
     if support[0] != support[1] {
         return Err("Unknown: no point law for protective inventory alternatives".into());
     }
-    let continuation = control.active_continuation();
+    let (bbo, targets) = decision_fill_targets(inputs, decision)?;
+    let Some(bbo) = bbo.filter(|_| targets.iter().flatten().any(|(_, _, lots)| *lots > 0)) else {
+        return Ok(FillForecastOutcome {
+            orders: Vec::new(), joint: None, corrected_error: None, base_error: None,
+            corrected_refusal: None, base_refusal: None, response_refusal: None, queue_states: 0,
+        });
+    };
+    let continuation = control.continuation.as_ref();
     let table = continuation.released.as_ref().ok_or("Unknown: the decision read no released value table")?;
     let mark = continuation.official_mark_risk.as_ref()
         .ok_or("Unknown: the release lacks its Official Mark risk evidence")?;
     let law = super::kernel::market_events::ProductionLaw::from_model(
         model, mark, inputs.tick_atoms, &table.condition_partition, Some(condition_cache), work,
     )?;
-    let phases = super::pipeline::CommandPhases {
-        laws: [&law.phases[0], &law.phases[1], &law.phases[2]],
-        fill_fee: super::reward::MakerFee::new(inputs.contract, inputs.now_ns)
-            .and_then(|fee| fee.with_fee_residual_law(&model.execution.fee_residual)).ok(),
-    };
-    let condition = super::pipeline::cut_condition(inputs, &law.chain.0, &model.market.parameters)?;
-    let (bbo, targets) = decision_fill_targets(inputs, decision)?;
-    let Some(bbo) = bbo else {
-        return Ok(FillForecastOutcome {
-            orders: Vec::new(), joint: None, corrected_error: None, base_error: None,
-            corrected_refusal: None, base_refusal: None, response_refusal: None, queue_states: 0,
-        });
-    };
-    let chosen = match decision.choice { Choice::Candidate(index) => index, _ => decision.baseline };
-    let plan = &decision.evaluated.get(chosen).ok_or("decision choice outside its plans")?.candidate.plan;
     // The law the decision valued (`Decision::chosen_states`); staged
     // here only for a decision that did not keep it.
     let staged_states = match &decision.chosen_states {
@@ -1040,21 +1031,25 @@ pub(crate) fn fill_forecasts_of_decision(
         None => {
             // A restored decision has no runtime-only staged states.
             // Reconstruct the same singleton cut, including a known fill.
+            let phases = super::pipeline::CommandPhases {
+                laws: [&law.frozen.phases[0], &law.frozen.phases[1], &law.frozen.phases[2]],
+                fill_fee: super::reward::MakerFee::new(inputs.contract, inputs.now_ns)
+                    .and_then(|fee| fee.with_fee_residual_law(&model.execution.fee_residual)).ok(),
+            };
+            let condition = super::pipeline::cut_condition(inputs, &law.chain.0, &model.market.parameters)?;
+            let chosen = match decision.choice { Choice::Candidate(index) => index, _ => decision.baseline };
+            let plan = &decision.evaluated.get(chosen).ok_or("decision choice outside its plans")?.candidate.plan;
             let (_, cuts) = inventory_cuts(inputs, work)?;
             Cow::Owned(super::pipeline::stage(
                 &cuts[0], condition, (!plan.commands.is_empty()).then_some(plan), &phases, work,
             )?.states)
         }
     };
-    let states: Vec<_> = staged_states.iter()
-        .map(|branch| (super::kernel::generator::ModelState::normalized(branch.state.core, branch.state.phase, None), branch.mass))
-        .collect();
     let corrected = law.as_law();
     let base_queue = law.queue.map(|queue| crate::control::model::QueueRemovalLaw { ahead_odds: 1.0, ..queue.clone() });
     let mut base = law.as_law();
     base.queue = base_queue.as_ref();
-    // The label's frozen endpoint, chosen by the Core for every label of
-    // the decision (`State::label_endpoint_ns`), not the review time.
+    let endpoint_ns = decision.review_ns;
     let seconds = endpoint_ns.checked_sub(inputs.now_ns).filter(|span| *span > 0)
         .ok_or("the label endpoint does not follow the decision")? as f64 / 1e9;
     // The forecast's rows are priced by the release's one constructor
@@ -1063,7 +1058,7 @@ pub(crate) fn fill_forecasts_of_decision(
     let (economics, _fee_schedule_until_ns) = super::kernel::generator::RowEconomics::ordinary(
         inputs.contract, model, inputs.tick_atoms, continuation.valid_from_ns,
     )?;
-    order_fill_forecasts(&states, targets, bbo, &corrected, &base, &economics, seconds, endpoint_ns, work)
+    order_fill_forecasts(&staged_states, targets, bbo, &corrected, &base, &economics, seconds, endpoint_ns, work)
 }
 
 /// Optimize one executable command against Wait or Keep using one live review.
@@ -1098,7 +1093,7 @@ pub(crate) fn optimize_live_quotes(
     }
     let mut work = super::inventory::ResourceLimitedWork::new(
         control
-            .active_continuation()
+            .continuation
             .inventory_boundary
             .maximum_solver_work,
         check_solver_resources,
@@ -1153,7 +1148,7 @@ pub(crate) fn optimize_live_quotes(
         if review_ns >= inputs.funding_review_limit_ns {
             return Err("reference review reaches the Funding or clock validity limit".into());
         }
-        let continuation = control.active_continuation();
+        let continuation = control.continuation.as_ref();
         let check_reachable = |state: &DesiredState| {
             continuation.check_portfolio(inputs.inventory_lots, state.reachable_inventory_lots)
         };
@@ -1403,7 +1398,7 @@ pub struct OutcomeSupport {
 /// step under the production law. Each unavailable prediction is omitted
 /// while the order exposure and any successful prediction remain available.
 fn order_fill_forecasts(
-    states: &[(super::kernel::generator::ModelState, f64)],
+    states: &[super::pipeline::Branch],
     targets: [Option<(crate::joint::control::OrderKey, i64, u64)>; 2],
     [bid, ask]: [i64; 2],
     corrected: &dyn super::kernel::generator::EventLaw, base: &dyn super::kernel::generator::EventLaw,
@@ -1419,17 +1414,12 @@ fn order_fill_forecasts(
     let working: Vec<_> = targets.into_iter().enumerate().filter_map(|(side, order)| {
         order.filter(|&(_, _, lots)| lots > 0).map(|(key, price, lots)| (side, key, price, lots))
     }).collect();
-    if working.is_empty() {
-        return Ok(FillForecastOutcome {
-            orders: Vec::new(), joint: None, corrected_error: None, base_error: None,
-            corrected_refusal: None, base_refusal: None, response_refusal: None, queue_states: 0,
-        });
-    }
     let orders: Vec<_> = working.iter().map(|&(side, key, _, lots)| (side, key, lots)).collect();
     // The corrected (production) law's forecast carries the tilt response
     // the private price tilt is fitted against; the base law's does not.
     let solve = |law: &dyn super::kernel::generator::EventLaw, response: bool, work: &mut dyn super::inventory::SolverWork| {
-        super::forecast::fill_forecast(law, states, &orders, seconds, economics, response, work)
+        let staged = states.iter().map(|branch| (branch.state, branch.mass));
+        super::forecast::fill_forecast(law, staged, &orders, seconds, economics, response, work)
     };
     let (corrected, corrected_failure) = match solve(corrected, true, work) {
         Ok(forecast) => (Some(forecast), None),
@@ -1439,30 +1429,24 @@ fn order_fill_forecasts(
         Ok(forecast) => (Some(forecast), None),
         Err(failure) => (None, Some(failure)),
     };
-    let moments = |forecast: &super::forecast::JointStepForecast, k: usize| {
-        let f = &forecast.orders[k];
-        FillForecastMoments {
-            probability: f.probability, lots: f.lots, lots_squared: f.lots_squared, lot_mark_ticks: f.lot_mark_ticks,
-            lot_mark_sensitivity: f.lot_mark_sensitivity, applied_tilt: forecast.applied_tilt,
-            error: f.error, trace: f.trace.clone(),
-        }
-    };
+    let response_refusal = corrected.as_ref().and_then(|forecast| forecast.response_refusal);
+    let joint = corrected.as_ref().and_then(|forecast| {
+        let error = forecast.orders.iter().map(|order| order.error).fold(0.0, f64::max);
+        forecast.joint.map(|(probability, lots)| JointFillForecast { probability, lots, error })
+    });
+    let mut corrected = corrected.into_iter().flat_map(|forecast| forecast.orders);
+    let mut base = base.into_iter().flat_map(|forecast| forecast.orders);
     let mut forecasts = Vec::with_capacity(working.len());
-    for (k, &(side, key, price_ticks, lots)) in working.iter().enumerate() {
+    for (side, key, price_ticks, lots) in working {
         forecasts.push(OrderFillForecast {
             side: if side == 0 { 1 } else { -1 },
             order_id: key.id, generation: key.generation, price_ticks,
             lots: i64::try_from(lots).map_err(|_| "forecast lots overflow")?,
             reference_ticks, endpoint_ns,
-            corrected: corrected.as_ref().map(|forecast| moments(forecast, k)),
-            base: base.as_ref().map(|forecast| moments(forecast, k)),
+            corrected: corrected.next(),
+            base: base.next(),
         });
     }
-    let response_refusal = corrected.as_ref().and_then(|forecast| forecast.response_refusal);
-    let joint = corrected.and_then(|forecast| {
-        let error = forecast.orders.iter().map(|order| order.error).fold(0.0, f64::max);
-        forecast.joint.map(|(probability, lots)| JointFillForecast { probability, lots, error })
-    });
     Ok(FillForecastOutcome {
         orders: forecasts, joint,
         corrected_refusal: corrected_failure.as_ref().map(|failure| failure.refusal),
@@ -1643,7 +1627,7 @@ mod tests {
         let zero = Interval::point(0.0);
         let node = |seconds: f64| MomentNode {
             seconds, at: Interval::point(seconds), poisson: Default::default(),
-            moments: cash.iter().map(|&c| Some(RewardMoments::deterministic(c).unwrap())).collect(),
+            moments: std::sync::Arc::new(cash.iter().map(|&c| Some(RewardMoments::deterministic(c).unwrap())).collect()),
         };
         let moments = ReleasedMoments::new(
             (0..n).map(Some).collect(), zero, zero, [0.0; 2],
@@ -1715,7 +1699,7 @@ mod tests {
     /// that reads the plans one by one decides this way.
     fn decide_every_lots_sending(cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, table: &ReleasedTable, send_now: bool) -> Selection {
         let mut work = usize::MAX;
-        let selection = decide::decide(cut, law, table, None, &|_, _| Ok(()), send_now, &mut work).unwrap();
+        let selection = decide::search(std::slice::from_ref(cut), law, table, None, &|_, _| Ok(()), send_now, false, &mut work).unwrap();
         assert!(selection.search_ended.is_none());
         assert_eq!(selection.coverage.visited, selection.coverage.plans);
         assert_eq!(selection.coverage.valued + selection.coverage.refused, selection.coverage.plans);
@@ -1761,7 +1745,7 @@ mod tests {
         };
         let table = release(cut, &law, &laws, measure, threshold, value);
         let mut work = usize::MAX;
-        let selection = decide::decide(cut, &law, &table, None, &|_, _| Ok(()), send_now, &mut work).unwrap();
+        let selection = decide::search(std::slice::from_ref(cut), &law, &table, None, &|_, _| Ok(()), send_now, false, &mut work).unwrap();
         assert!(selection.search_ended.is_none());
         assert_eq!(selection.coverage.visited, selection.coverage.plans);
         if let Some(index) = selection.choice {
@@ -1811,6 +1795,72 @@ mod tests {
         let mut far = branches[0];
         far.state.core.inventory = 5;
         assert!(reader.read(&[far]).unwrap_err().starts_with("Unknown"));
+    }
+
+    // Independent deterministic tape: both queues are swept once, then
+    // replenished at the original BBO. Any residual is crossed at touch.
+    // Price every legal plan from its actual FIFO fills and venue fees.
+    #[test]
+    fn live_selection_books_both_services_and_requotes_after_reports() {
+        use crate::control::kernel::joint_fill::{Change, EventPricing};
+        use crate::control::reward::{EconomicPrice, MakerFee};
+        let venue = venue(100, 104, &[(100, 4), (104, 4)]);
+        let mut cut = cut(&venue, 0, Vec::new());
+        let laws = answered();
+        let phases = CommandPhases { laws: laws.each_ref(), fill_fee: None };
+        let law = DecisionLaw { phases: &phases, condition: 0,
+            domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None } };
+        let pricing = EventPricing {
+            contract: &venue.contract,
+            maker_fee: MakerFee::new(&venue.contract, 1_000_000).unwrap(),
+            taker_fee: Some(MakerFee::taker(&venue.contract, 1_000_000).unwrap()),
+        };
+        let x = Some(EconomicPrice::from_bbo_atoms(100, 104).unwrap());
+        let tape = |mut state: ModelState| {
+            let core = &mut state.core;
+            let mut cash = Interval::point(0.0);
+            for side in 0..2 {
+                let Some(order) = core.orders[side] else { continue };
+                let serve = Change::Serve { side, price_ticks: order.price_ticks, lots: 5 };
+                let Some(fill) = core.apply_change([core.time; 2], serve).unwrap() else { continue };
+                let (_, proceeds) = pricing.maker_execution(x, fill).unwrap();
+                cash = cash.add(proceeds).unwrap();
+                core.apply_change([core.time; 2], Change::Report { side }).unwrap();
+            }
+            if core.inventory != 0 {
+                let side = usize::from(core.inventory > 0);
+                let lots = core.inventory.unsigned_abs();
+                let (_, close) = pricing.taker_reduction(x, side, lots, Interval::point(2.0 * lots as f64)).unwrap();
+                cash = cash.add(close).unwrap();
+            }
+            (cash, state)
+        };
+        let mut ids = std::collections::BTreeSet::new();
+        for _ in 0..2 {
+            let table = release_rows(&cut, &[&law], &laws, &|state| {
+                let cash = tape(*state).0.lower;
+                let gain = cash / TEST_WEALTH;
+                if gain >= 0.0 { gain.ln_1p() } else { gain - 0.5 * gain * gain }
+            });
+            let mut work = usize::MAX;
+            let result = decide::decide(&cut, &law, &table, None, &|_, _| Ok(()), true, &mut work).unwrap();
+            let winner = &result.valued[result.choice.unwrap()];
+            assert!(winner.bound() > 0.0);
+            assert_eq!(winner.candidate.plan.commands.len(), 2);
+            for command in &winner.candidate.plan.commands { assert!(ids.insert(command.id)); }
+            let states = result.best_states.unwrap();
+            assert_eq!(states.len(), 1);
+            let (cash, after) = tape(states[0].state);
+            assert!(cash.lower > 0.0);
+            assert_eq!(after.core.inventory, 0);
+            assert!(after.core.orders.iter().all(Option::is_none));
+            assert!(after.core.unreported.iter().all(Option::is_none));
+            cut.economic_wealth = Some(cut.economic_wealth.unwrap().add(cash).unwrap());
+            cut.inventory_lots = after.core.inventory;
+            cut.now_ns += 1;
+            cut.next_command_id += 2;
+            cut.next_order_id += 2;
+        }
     }
 
     #[test]
@@ -2065,7 +2115,9 @@ mod tests {
         // revaluation of the long lot at the new economic BBO.
         let winner = &selection.valued[selection.choice.unwrap()];
         assert!(legs.iter().any(|leg| matches!(leg, JointLeg::Post { side: 1, price_ticks: 102, lots: 1 })), "{legs:?} {}", winner.advantage);
-        let revaluation = (1.0 / TEST_WEALTH).ln_1p();
+        // The one-USDC mark gain is added to cash before applying log
+        // utility. Its marginal value depends on the continuation cash.
+        let revaluation = (1.0 / (TEST_WEALTH * 0.005_f64.exp())).ln_1p();
         assert!((winner.advantage - (0.0040 + revaluation)).abs() < 1e-12, "{}", winner.advantage);
     }
 
@@ -2211,7 +2263,11 @@ mod tests {
             phases: &phases, condition: 0,
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None },
         };
-        let table = release(&cut, &law, &laws, flat, f64::MAX, &|_, _| 0.0);
+        // Allow a pair to beat Keep so global dominance does not
+        // correctly finish this scan before checking the first leg.
+        let table = release(&cut, &law, &laws, flat, f64::MAX, &|class, _| {
+            if working(class) == [true, true] { 1.0 / TEST_WEALTH } else { 0.0 }
+        });
         // The third check exhausts the resources: it spends the whole
         // budget and its next charge is refused (the decision reads the
         // exhaustion from the budget, not from the message).
@@ -2228,10 +2284,10 @@ mod tests {
         };
         let mut work = usize::MAX;
         let selection = decide::decide(&cut, &law, &table, None, &legal, true, &mut work).unwrap();
+        assert_eq!(checks.get(), 3);
         assert!(selection.search_ended.as_deref().is_some_and(|reason| reason.contains("send-boundary")));
         assert_eq!(selection.coverage.refused, 0);
-        // The live decision streams: `valued` keeps the baseline and the
-        // best, `valued_count` every plan valued before the exhaustion.
+        // Count the baseline and both completed checks.
         assert_eq!(selection.valued_count, 3);
     }
 

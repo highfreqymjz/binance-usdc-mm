@@ -2,6 +2,8 @@
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
+pub(crate) const FINGERPRINT_BUFFER_BYTES: usize = 1 << 16;
+
 pub fn fingerprint(value: &impl Serialize) -> Result<String> {
     use sha2::{Digest, Sha256};
     // The digest of the same serialized bytes, streamed: a release-sized
@@ -18,7 +20,7 @@ pub fn fingerprint(value: &impl Serialize) -> Result<String> {
     }
     let mut hashing = Hashing(Sha256::new());
     use std::io::Write;
-    let mut writer = std::io::BufWriter::with_capacity(1 << 16, &mut hashing);
+    let mut writer = std::io::BufWriter::with_capacity(FINGERPRINT_BUFFER_BYTES, &mut hashing);
     serde_json::to_writer(&mut writer, value).map_err(|e| e.to_string())?;
     writer.flush().map_err(|e| e.to_string())?;
     drop(writer);

@@ -1,10 +1,7 @@
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
-pub fn positive_mass(xs: &[f64]) -> Result<f64> {
-    positive_mass_of(xs.iter().copied())
-}
-/// `positive_mass` of the values in iteration order, without collecting them.
+/// Sum positive mass in iteration order, without collecting them.
 pub(crate) fn positive_mass_of(xs: impl Iterator<Item = f64>) -> Result<f64> {
     let (mut z, mut empty, mut valid) = (0.0, true, true);
     for x in xs {

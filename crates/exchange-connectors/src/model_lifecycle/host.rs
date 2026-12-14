@@ -1397,7 +1397,7 @@ impl Driver {
             reported.state = Some(reference.name().to_owned());
         }
         let control = state.control.as_deref()
-            .map(|control| (control.active_published_at_ns(), control.active_valid_until_ns()));
+            .map(|control| (control.published_at_ns, control.valid_until_ns));
         if let Some(current) = control
             && *watched_control != Some(current)
         {
@@ -1807,7 +1807,7 @@ impl Driver {
                     *self.status.reference.passes_started.entry(trigger.to_owned()).or_default() += 1;
                     self.renewing = trigger == "renewal";
                     if self.renewing && let Ok(control) = &installed {
-                        let lead_ns = control.active_valid_until_ns().saturating_sub(now_ns);
+                        let lead_ns = control.valid_until_ns.saturating_sub(now_ns);
                         let reported = &mut self.status.reference;
                         reported.renewals_started += 1;
                         reported.last_renewal_lead_ns = Some(lead_ns);

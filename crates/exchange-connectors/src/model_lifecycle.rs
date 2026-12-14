@@ -196,8 +196,8 @@ fn control_install_values(
     if let Some(encoded) = control {
         let snapshot = encoded.value();
         values.push(("control_encoded_bytes", encoded.json().len() as i128));
-        values.push(("control_cut_age_ns", i128::from(now_ns.saturating_sub(snapshot.active_published_at_ns()))));
-        values.push(("control_cover_left_ns", i128::from(snapshot.active_valid_until_ns().saturating_sub(now_ns))));
+        values.push(("control_cut_age_ns", i128::from(now_ns.saturating_sub(snapshot.published_at_ns))));
+        values.push(("control_cover_left_ns", i128::from(snapshot.valid_until_ns.saturating_sub(now_ns))));
     }
     values
 }
@@ -791,7 +791,7 @@ impl Lifecycle {
                 if same_basis {
                     let installed_control = engine.state().applicable_installed_control(now_ns).ok();
                     let published_snapshot = snapshot.as_ref().filter(|snapshot| {
-                        snapshot.active_model_sha256() == model_sha256.as_str()
+                        snapshot.model_sha256.as_str() == model_sha256.as_str()
                             && engine.state().check_control_publication_order(snapshot, now_ns).is_ok()
                     });
                     // A release that restates the installed economic law at a
@@ -814,7 +814,7 @@ impl Lifecycle {
                     // again when the facts return; until its validity ends
                     // the Learner renews it or releases the next bundle.
                     let installed_within_validity = engine.state().control.as_deref().is_some_and(|control| {
-                        control.active_model_sha256() == current.as_str()
+                        control.model_sha256.as_str() == current.as_str()
                             && control.covers(now_ns)
                     });
                     if published_snapshot.is_none()
@@ -865,7 +865,7 @@ impl Lifecycle {
                                     host.note_publication_delivery(publication);
                                 }
                                 self.note_control_bytes(encoded);
-                                self.status.last_control_cut_to_install_ns = now_ns.checked_sub(encoded.value().active_published_at_ns());
+                                self.status.last_control_cut_to_install_ns = now_ns.checked_sub(encoded.value().published_at_ns);
                             }
                             self.control_encoding = control.as_ref().map(|(encoded, _)| ControlEncoding::Ready(encoded.clone()));
                             self.status.model_sha256 = Some(model_sha256.clone());
@@ -968,7 +968,7 @@ impl Lifecycle {
         // The control snapshot of the installed model.
         if let Some(snapshot) = snapshot {
             let sha = snapshot_sha256.as_ref().ok_or("published snapshot lacks an identity")?;
-            if snapshot.active_model_sha256() != model_sha256.as_str()
+            if snapshot.model_sha256.as_str() != model_sha256.as_str()
                 || (engine.state().control_cuts_verified() && self.status.control_sha256.as_ref() == Some(sha))
             {
                 return Ok(());
@@ -991,7 +991,7 @@ impl Lifecycle {
                     self.note_control_bytes(encoded);
                     self.control_encoding = Some(ControlEncoding::Ready(encoded.clone()));
                     self.status.control_installs += 1;
-                    self.status.last_control_cut_to_install_ns = now_ns.checked_sub(snapshot.active_published_at_ns());
+                    self.status.last_control_cut_to_install_ns = now_ns.checked_sub(snapshot.published_at_ns);
                     self.status.control_sha256 = Some(sha.clone());
                     self.status.refusal = None;
                     notes.push(Note {
@@ -1100,16 +1100,16 @@ impl Lifecycle {
         // pieces, and its identity is cached on the snapshot.
         let installed = state.control.as_ref().and_then(|control| control.sha256().ok());
         if installed != self.reduction_of {
-            let table = state.control.as_ref().and_then(|control| control.active_continuation().released.as_ref());
+            let table = state.control.as_ref().and_then(|control| control.continuation.released.as_ref());
             self.status.release_solve = table.map(|table| table.solve_summary());
             self.status.release_enclosure = table.map(|table| table.enclosure_sources()).unwrap_or_default();
             self.reduction_of = installed;
         }
         if let Some(control) = &state.control {
-            self.status.control_published_ns = Some(control.active_published_at_ns());
-            self.status.control_valid_until_ns = Some(control.active_valid_until_ns());
+            self.status.control_published_ns = Some(control.published_at_ns);
+            self.status.control_valid_until_ns = Some(control.valid_until_ns);
             self.status.continuation_evidence_sha256 = control.covers(state.clock_ns)
-                .then(|| control.active_continuation().evidence_sha256.clone());
+                .then(|| control.continuation.evidence_sha256.clone());
         } else {
             self.status.control_published_ns = None;
             self.status.control_valid_until_ns = None;

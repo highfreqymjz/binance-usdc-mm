@@ -75,38 +75,68 @@ pub(crate) fn score_read(staged: &Staged, result: Result<(ValueRead, f64)>) -> R
     Ok(value)
 }
 
+fn coupled_difference(left: &[super::publication::Payoff], right: &[super::publication::Payoff])
+    -> Result<Option<Interval>>
+{
+    // Monotone transport within physical keys. Match only guaranteed
+    // mass, then charge the entire remaining interval independently.
+    // Each subtraction exhausts at least one lower endpoint.
+    let zero = Interval::point(0.0);
+    let mut out = zero;
+    let mut matched = false;
+    let (mut a, mut b) = (left.iter().copied(), right.iter().copied());
+    let (mut x, mut y) = (a.next(), b.next());
+    while let (Some(l), Some(r)) = (&mut x, &mut y) {
+        let order = l.row.cmp(&r.row);
+        if order.is_eq() {
+            let mass = l.mass.lower.min(r.mass.lower);
+            if mass > 0.0 {
+                let delta = if l.cash == r.cash && l.cash.lower == l.cash.upper
+                    && l.wealth == r.wealth && l.wealth.lower == l.wealth.upper {
+                    zero
+                } else {
+                    super::local::paired_seconds(l.second, r.second, l.cash.sub(r.cash)?, l.wealth, r.wealth)?
+                };
+                out = out.add(delta.scale(mass)?)?;
+                matched = true;
+                l.mass = l.mass.sub(Interval::point(mass))?.max(zero);
+                r.mass = r.mass.sub(Interval::point(mass))?.max(zero);
+            }
+        }
+        let advance_left = order.is_lt() || (order.is_eq() && l.mass.lower == 0.0);
+        let advance_right = order.is_gt() || (order.is_eq() && r.mass.lower == 0.0);
+        if advance_left {
+            out = out.add(l.utility.mul(l.mass)?)?;
+            x = a.next();
+        }
+        if advance_right {
+            out = out.sub(r.utility.mul(r.mass)?)?;
+            y = b.next();
+        }
+    }
+    if !matched { return Ok(None); }
+    for l in x.into_iter().chain(a) { out = out.add(l.utility.mul(l.mass)?)?; }
+    for r in y.into_iter().chain(b) { out = out.sub(r.utility.mul(r.mass)?)?; }
+    Ok(Some(out))
+}
+
 /// A(a) = Q(a) − Q(a0) and ε_num(a, a0) (§2, §5.1: ‖w_a − w_0‖₁ E_V / 2
 /// plus every other arithmetic bound of both reads), pure.
 pub(crate) fn advantage(plan: &PlanValue, baseline: &PlanValue) -> Result<(f64, f64)> {
     let span_error = plan.span_error.max(baseline.span_error);
-    // For the same payoff Z in [l,h], replacing independent copies by
-    // (p-q)Z removes min(p,q)(h-l) from each side of the difference.
-    // Pair duplicates once. Unmatched mass and TV errors stay independent.
-    let mut shared = Interval::point(0.0);
-    if let (Some(a), Some(b)) = (&plan.common, &baseline.common)
-        && std::sync::Arc::ptr_eq(&a.scope, &b.scope)
-    {
-        let (mut i, mut j) = (0, 0);
-        while let (Some((x, p)), Some((y, q))) = (a.widths.get(i), b.widths.get(j)) {
-            if x == y { shared = shared.add(Interval::point(p.min(*q)))?; }
-            if x <= y { i += 1; }
-            if x >= y { j += 1; }
-        }
-    }
-    let independent = Interval::point(plan.rounding).add(Interval::point(baseline.rounding))?
-        .sub(Interval::point(shared.lower.max(0.0)))?.upper.max(0.0);
+    let independent = Interval::point(plan.rounding).add(Interval::point(baseline.rounding))?.upper;
     let other = Interval::point(plan.truncation).add(Interval::point(baseline.truncation))?
         .add(Interval::point(independent))?
         .add(Interval::point(plan.q.abs()).add(Interval::point(baseline.q.abs()))?.scale(4.0 * EPS)?)?.upper;
     let error = action_difference_error(&plan.weights, &baseline.weights, span_error, other)?;
     let center = plan.q - baseline.q;
-    if span_error == 0.0 && plan.truncation == 0.0 && baseline.truncation == 0.0
+    if span_error == 0.0
         && let (Some(a), Some(b)) = (&plan.common, &baseline.common)
         && std::sync::Arc::ptr_eq(&a.scope, &b.scope)
-        && let (Some((i, w, x, left)), Some((j, v, y, right))) = (a.single, b.single)
-        && i == j && w == v && x != y
+        && let Some(bound) = coupled_difference(&a.atoms, &b.atoms)?
     {
-        let paired = super::local::paired(left, right, x.sub(y)?, w)?;
+        let tv = Interval::point(plan.truncation).add(Interval::point(baseline.truncation))?.upper;
+        let paired = bound.add(Interval::new(-tv, tv)?)?;
         let ordinary = Interval::point(center).add(Interval::new(-error, error)?)?;
         let both = Interval::new(ordinary.lower.max(paired.lower), ordinary.upper.min(paired.upper))?;
         let mid = both.midpoint();
@@ -761,7 +791,7 @@ fn visit_staged(
                 // One scratch slot per possible common branch. Background
                 // ranking and coverage reads are sequential and reuse this
                 // admission. The live reader retains only Keep across plans.
-                super::inventory::reserve_solver_items::<super::publication::BranchWidth>(
+                super::inventory::reserve_solver_items::<super::publication::Payoff>(
                     work, stage.states.len(),
                 )?;
                 exposed_branches = exposed_branches.saturating_add(stage.states.len());
@@ -1222,6 +1252,21 @@ pub(crate) fn decide_over_support(
     send_now: bool,
     work: &mut dyn SolverWork,
 ) -> Result<Selection> {
+    search(cuts, law, table, previous, legal, send_now, send_now, work)
+}
+
+// Exhaustive comparisons still check live quota when send_now is true.
+// Only the production live scan uses anytime termination and retention.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn search(
+    cuts: &[ControlInputs<'_>],
+    law: &DecisionLaw<'_>,
+    table: &ReleasedTable,
+    previous: Option<&Candidate>,
+    legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>,
+    send_now: bool, anytime: bool,
+    work: &mut dyn SolverWork,
+) -> Result<Selection> {
     let cut = cuts.first().ok_or("a decision needs a cut")?;
     if cuts.iter().any(|other| other.tick_atoms != table.tick_atoms) {
         return Err("Unknown: the released value table uses another tick".into());
@@ -1233,7 +1278,7 @@ pub(crate) fn decide_over_support(
     // The live decision streams (it sends one plan and records the
     // baseline, the choice and counts); a release's own-cut decision keeps
     // every plan for its plan-by-plan comparison.
-    let mut selector = Selector::with_retention(send_now);
+    let mut selector = Selector::with_retention(anytime);
     let region_dominated = std::cell::Cell::new(false);
     let pending_dominated = std::cell::Cell::new([false; 2]);
     let stop = std::cell::Cell::new(None);
@@ -1258,9 +1303,9 @@ pub(crate) fn decide_over_support(
                         selector.selection.best_states = first;
                     }
                 }
-                if send_now && valued && selector.replaced {
+                if anytime && valued && selector.replaced {
                     stop.set(Some(POSITIVE_END));
-                } else if send_now && valued && baseline {
+                } else if anytime && valued && baseline {
                     region_dominated.set(selector.region_dominated(None, stage_cuts, &reader));
                     pending_dominated.set([0, 1].map(|side| selector.region_dominated(Some(side), stage_cuts, &reader)));
                 }
@@ -1293,7 +1338,9 @@ mod tests {
             let w = Interval::point(1000.0);
             let c = Cash { mean: Interval::point(0.0), second: Interval::point(100.0) }.shifted(x).unwrap();
             let value = c.utility(w).unwrap();
-            let common = CommonRead { scope, widths: Vec::new(), single: Some((row, w, x, c)) };
+            let common = CommonRead { scope, atoms: vec![super::super::publication::Payoff {
+                row, wealth: w, cash: x, second: c.second, mass: Interval::point(1.0), utility: value,
+            }] };
             PlanValue { q: value.midpoint(), rounding: value.width() / 2.0, common: Some(common),
                 weights: Vec::new(), span_error: 0.0, truncation: 0.0 }
         };
@@ -1304,6 +1351,29 @@ mod tests {
             let (v, e) = advantage(&other, &keep).unwrap();
             assert!(v - e < 0.0);
         }
+    }
+
+    #[test]
+    fn transport_splits_rows_and_charges_unmatched_mass() {
+        use super::super::{local::Cash, publication::Payoff};
+        let atom = |row, mass, shift| {
+            let wealth = Interval::point(1000.0);
+            let cash = Interval::point(shift);
+            let c = Cash { mean: Interval::point(0.0), second: Interval::point(100.0) }.shifted(cash).unwrap();
+            Payoff { row, wealth, cash, mass: Interval::point(mass), second: c.second,
+                utility: c.utility(wealth).unwrap() }
+        };
+        let left = [atom(1, 0.25, 0.001), atom(1, 0.25, 0.003), atom(2, 0.5, 0.002)];
+        let mut right = [atom(1, 0.5, 0.0), atom(2, 0.5, 0.0)];
+        let bound = coupled_difference(&left, &right).unwrap().unwrap();
+        assert!(bound.lower > 0.0 && bound.lower <= 2e-6 && bound.upper >= 2e-6);
+        right[1].wealth = Interval::new(999.999, 1000.001).unwrap();
+        let uncertain = coupled_difference(&left, &right).unwrap().unwrap();
+        assert!(uncertain.lower > 0.0 && uncertain.lower < bound.lower && uncertain.upper > bound.upper);
+        right[1].wealth = Interval::point(1000.0);
+        right[1].row = 3;
+        let partial = coupled_difference(&left, &right).unwrap().unwrap();
+        assert!(partial.lower < 0.0 && partial.upper > bound.upper);
     }
 
     fn joint(legs: Vec<JointLeg>) -> Candidate {

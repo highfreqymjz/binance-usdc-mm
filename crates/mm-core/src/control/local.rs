@@ -574,18 +574,21 @@ pub fn continuation(
     }
 }
 
-// Same physical suffix, same wealth. Since |u'(x)-1| <= |x|,
-// integrating along the segment gives this secant error bound.
-pub(crate) fn paired(a: Cash, b: Cash, delta: I, w: I) -> Result<I> {
-    let d = delta.div_positive(w)?;
-    let scale = a
-        .second
-        .max(z())
-        .sqrt()?
-        .add(b.second.max(z()).sqrt()?)?
-        .div_positive(w)?;
-    let radius = scale.scale(mag(d))?.scale(0.5)?.upper;
+// Same physical suffix. For x=(C+a)/wa, y=(C+b)/wb,
+// x-y=(a-b)/wa + (C+b)(1/wa-1/wb). The L2 norm of the
+// second term also bounds its absolute mean. Integrate |u'-1| <= |x|
+// along the secant and apply Cauchy-Schwarz. No independence assumed.
+pub(crate) fn paired_seconds(a: I, b: I, delta: I, wa: I, wb: I) -> Result<I> {
+    let d = delta.div_positive(wa)?;
+    let left = a.max(z()).sqrt()?;
+    let right = b.max(z()).sqrt()?;
+    let scale = left.div_positive(wa)?.add(right.div_positive(wb)?)?;
+    let mismatch = wa.sub(wb)?.div_positive(wa)?.div_positive(wb)?;
+    let drift = right.scale(mag(mismatch))?.upper;
+    let norm = I::point(mag(d)).add(I::point(drift))?;
+    let radius = scale.mul(norm)?.scale(0.5)?.add(I::point(drift))?.upper;
     let bound = d.add(band(radius)?)?;
+    if drift > 0.0 { return Ok(bound); }
     Ok(if d.lower >= 0.0 {
         bound.max(z())
     } else if d.upper <= 0.0 {
@@ -798,7 +801,7 @@ mod tests {
                 .lower
                 < 0.
         );
-        let pair = paired(a, b, d, w).unwrap();
+        let pair = paired_seconds(a.second, b.second, d, w, w).unwrap();
         let u = |x: f64| if x > 0. { x.ln_1p() } else { x - x * x / 2. };
         assert!(
             pair.lower > 0.

@@ -27,7 +27,7 @@ pub struct HorizonFundingSettlement {
     /// (`LocalFundingPrediction::point_rate`); inside `rate`. Consumed by
     /// the rate-support check. Settlement cash has its own joint prediction.
     pub point_rate: f64,
-    pub cash: crate::facts::SettlementCash,
+    pub cash: std::sync::Arc<crate::facts::SettlementCash>,
     /// Weight of the matched settlements in `point_rate` (0: the venue's
     /// forecast alone, the prior; up to 1: the settlements' mean error).
     pub point_data_weight: f64,
@@ -295,8 +295,10 @@ impl LocalContinuation {
             }
             for (settlement, cash) in funding.settlements.iter().zip(&self.inventory_boundary.funding) {
                 settlement.rate.validate()?;
-                settlement.cash.validate()?;
-                if settlement.settlement_ms != cash.settlement_ms || cash.cash != settlement.cash
+                // InventoryBoundary already validated its cash. Restored
+                // evidence may own a distinct value and must match in full.
+                if settlement.settlement_ms != cash.settlement_ms
+                    || (!std::sync::Arc::ptr_eq(&cash.cash, &settlement.cash) && cash.cash != settlement.cash)
                     || !settlement.point_data_weight.is_finite() || settlement.point_data_weight < 0.0
                     || !settlement.rate.contains(settlement.point_rate)
                     || !is_sha256(&settlement.rate_evidence_sha256)
@@ -341,10 +343,8 @@ impl LocalContinuation {
         Ok(())
     }
 
-    pub fn applies(&self, market_parameters_sha256: &str, operating_end_ns: u64, now_ns: u64) -> bool {
-        self.market_parameters_sha256 == market_parameters_sha256
-            && self.operating_end_ns == operating_end_ns
-            && (self.valid_from_ns..self.valid_until_ns).contains(&now_ns)
+    pub(crate) fn covers_time(&self, now_ns: u64) -> bool {
+        (self.valid_from_ns..self.valid_until_ns).contains(&now_ns)
             && self.operating_end_ns.checked_sub(self.table_ns(now_ns)).is_some_and(|left| left as f64 / 1e9 <= self.maximum_remaining_seconds)
     }
 
@@ -496,7 +496,9 @@ pub struct ControlSnapshot {
     pub valuation_cut_sha256: String,
     pub published_at_ns: u64,
     pub valid_until_ns: u64,
-    pub expires_ns: u64,
+    /// Bound to the model for replay, independent of release validity.
+    #[serde(rename = "expires_ns")]
+    pub review_at_ns: u64,
     pub evidence_through: Watermark,
     /// Shared immutable payloads keep publication and event clones bounded by
     /// metadata size. Serde writes their contents into the publication.
@@ -513,26 +515,6 @@ impl ControlSnapshot {
         model.market_scope_sha256(|| crate::joint::controller::fingerprint(&(
             "control-market-scope-v2", model.market_basis_sha256()?, &model.support,
         )))
-    }
-
-    pub fn active_model_sha256(&self) -> &str {
-        &self.model_sha256
-    }
-
-    pub fn active_evidence_through(&self) -> &Watermark {
-        &self.evidence_through
-    }
-
-    pub fn active_published_at_ns(&self) -> u64 {
-        self.published_at_ns
-    }
-
-    pub fn active_valid_until_ns(&self) -> u64 {
-        self.valid_until_ns.min(self.active_continuation().valid_until_ns)
-    }
-
-    pub fn active_continuation(&self) -> &LocalContinuation {
-        &self.continuation
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -558,9 +540,7 @@ impl ControlSnapshot {
         }) {
             return Err("Unknown: Funding evidence belongs to another model, authorization or evidence cut".into());
         }
-        if !self.continuation.applies(
-            &self.continuation.market_parameters_sha256, self.continuation.operating_end_ns, self.published_at_ns,
-        ) || self.valid_until_ns > self.continuation.valid_until_ns
+        if !self.continuation.covers_time(self.published_at_ns) || self.valid_until_ns > self.continuation.valid_until_ns
         {
             return Err("control snapshot exceeds its local continuation evidence".into());
         }
@@ -586,12 +566,11 @@ impl ControlSnapshot {
     }
 
     /// Whether a successor must start now to be installed before this
-    /// reference's cover ends at `active_valid_until_ns` (validity and the
-    /// continuation's validity): H − t ≤ Ĉ_solve + Ĉ_delivery, with
+    /// release expires at `valid_until_ns`: H − t ≤ Ĉ_solve + Ĉ_delivery, with
     /// `lead_ns` the measured solve and delivery cost (no fixed fraction of
     /// H). This is a scheduling trigger. Installation must still check H.
     pub fn renewal_due(&self, now_ns: u64, lead_ns: u64) -> bool {
-        self.active_valid_until_ns().saturating_sub(now_ns) <= lead_ns
+        self.valid_until_ns.saturating_sub(now_ns) <= lead_ns
     }
 }
 
