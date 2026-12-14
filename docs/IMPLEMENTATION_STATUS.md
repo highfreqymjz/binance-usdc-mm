@@ -2,6 +2,13 @@
 
 唯一数学：[FINAL_SYSTEM_DESIGN](FINAL_SYSTEM_DESIGN.md)（§6.4 RSI）。权威不变量：[SYSTEM_INVARIANTS](SYSTEM_INVARIANTS.md)。运维：[OPERATIONS](OPERATIONS.md)、[部署](../deploy/README.md)。本页是实际证据及剩余任务，不是第二份设计或部署授权。
 
+## P0-5 决策计算清理（基线 d8911518，未部署）
+
+- 同条件后台续算延后上界不正方案的专属状态，累计权重只来自保留的完整方案。未决、未覆盖和已证负分开处理。旧表只用于调度。重建当前候选、配对 Keep、复验账户与发送条件的路径不变。
+- 发布覆盖评估取消逐分支预扫描。现金矩时间锥按读者计算一次，相邻相同矩行复用未平移的交集。现金、财富、质量及成交后责任仍逐分支处理。首边、首次比较、首双边比较的诊断及专用标记移除，前三个区间仅留在测试构建。
+- 后台在已有矩上比较前缀。试过首个正值就终止后台比较，会使双边机会只发送一侧，破坏补单和核账回归。实时端保留首个严格正值早停。
+- 只接收当前模型和发布格式，见[切换边界](OPERATIONS.md)。此前诊断字段和旧版模型记录仅供历史取证。共享图仍服务活跃方案的完整支持，实测读取耗时不能替代候选专属传播成本。未验证真实收益或长期运行。
+
 ## 2026-12-14 库存续值与增量求解，snapshot 133
 
 基线 [a60ab11d](https://github.com/highfreqymjz/binance-usdc-mm/commit/a60ab11db697fa0725c81235e7868a4aa3004318)。部署未变。开发链路为 engine::release_from_facts → RowAssembly → publication::inventory_end → ordinary_moment_piece → candidate_coverage → decide::search。实际发送权限与严格改善判据不变。

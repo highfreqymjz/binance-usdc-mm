@@ -160,10 +160,6 @@ pub struct ReleaseStages {
     pub retained_predictions: usize,
     pub exposure_ns: u64,
     pub ordinary_rows_ns: u64,
-    /// Solver-clock offsets, not durations of the surrounding stages.
-    pub first_ordinary_edge_ns: Option<u64>,
-    pub first_keep_comparison_ns: Option<u64>,
-    pub first_two_sided_comparison_ns: Option<u64>,
     pub reused_generator_rows: usize,
     pub ordinary_states: usize,
     pub relative_structures: usize,
@@ -183,15 +179,13 @@ pub struct ReleaseStages {
     pub disposal_states: usize,
     pub disposal_edges: usize,
     pub time_nodes: usize,
-    pub structural_candidates: usize,
     pub positive_candidates: usize,
-    /// Certified nonnegative incremental utility with lower endpoint zero.
-    /// Does not certify an improvement over Keep or any realized cash.
-    pub zero_lower_candidates: usize,
     pub unresolved_candidates: usize,
     pub best_lower_bound: Option<f64>,
     /// First scored alternatives in enumeration order (prior plans may
     /// precede the first bid, ask and pair). Diagnostics only.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    #[serde(skip)]
     pub first_advantages: [Option<[f64; 2]>; 3],
     pub coverage_ns: u64,
     pub disposal_ns: u64,
@@ -335,8 +329,9 @@ pub struct ReleasedTable {
     #[serde(skip)]
     pub(crate) pending_posts: PendingPosts,
     /// Start the reader at the same proposal window that this table priced.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) search_start: Option<[u64; 4]>,
-    /// The best already compared positive proposal. Never a policy or an order.
+    /// The strongest positive proposal in the priced prefix. Never a policy or an order.
     pub(crate) proposal: Vec<super::reference::RelativeCommand>,
     pub(crate) tick_atoms: i64,
     pub(crate) operating_end_ns: u64,
@@ -350,6 +345,7 @@ pub struct ReleasedTable {
     /// is the continuation's applicability (`LocalContinuation`), never H.
     pub(crate) rolling: bool,
     /// The disposal's reward term of the enclosure carried from T_g.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) disposal_reward: Option<EnclosureTerm>,
     /// The market condition leaves the release valued on (§4 residual
     /// refinement): state keys name these leaves, and
@@ -364,6 +360,7 @@ pub struct ReleasedTable {
     /// The resource that ended the decision exposure's enumeration before
     /// every legal plan was visited: those plans' states have no row, and a
     /// decision reading one omits the plan as Unknown.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) exposure_ended: Option<String>,
     /// Descending in time: the first piece ends at the bridge.
     pub(crate) pieces: Vec<ReleasedPiece>,
@@ -436,6 +433,15 @@ pub(crate) struct MomentNode {
 enum MomentRead {
     Value(Interval, super::local::Cash),
     Unknown(String),
+}
+
+// All rows read at a cut share the same two neighbouring time nodes
+// and outward-rounded radii. Reuse only the last unshifted moment pair
+// in this reader. Branch cash, wealth and mass remain independent.
+struct TimeWindow {
+    remaining: f64,
+    cones: [Option<(usize, [Interval; 2])>; 2],
+    last: std::cell::Cell<Option<(usize, [Interval; 2])>>,
 }
 
 impl ReleasedMoments {
@@ -525,17 +531,16 @@ impl ReleasedMoments {
     /// per read: its half-width is returned as the read's enclosure
     /// (charged to the plan before pairing identical branches); `span` bounds every row at the wealths read, for the
     /// staged law's unresolved mass.
-    fn read_law(&self, scope: &Arc<()>, states: &[Branch], needs_span: bool, remaining: f64,
+    fn read_law(&self, scope: &Arc<()>, states: &[Branch], needs_span: bool, window: &TimeWindow,
         project: impl Fn(&ModelState) -> Option<usize>) -> Result<(ValueRead, f64)> {
         let mut total = Interval::point(0.0);
-        if states.iter().any(|branch| !branch.mass.is_finite() || branch.mass < 0.0) {
-            return Err("invalid staged probability".into());
-        }
         let mut value = Interval::point(0.0);
         let mut wealths: Option<Interval> = None;
         let mut cash_range = Interval::point(0.0);
         let mut atoms = Vec::with_capacity(states.len());
-        for Branch { state, wealth, cash, mass } in states.iter().filter(|branch| branch.mass > 0.0) {
+        for Branch { state, wealth, cash, mass } in states {
+            if !mass.is_finite() || *mass < 0. { return Err("invalid staged probability".into()); }
+            if *mass == 0. { continue; }
             let Some(wealth) = *wealth else {
                 return Err("Unknown: a decision state has no reconciled wealth".into());
             };
@@ -547,7 +552,7 @@ impl ReleasedMoments {
                 return Err(format!("Unknown: value of row {row} is unavailable"));
             };
             cash_range = cash_range.hull(*cash);
-            match self.read_shifted(moment_row, wealth, remaining, *cash)? {
+            match self.read_window(moment_row, wealth, window, *cash)? {
                 MomentRead::Value(read, moments) => {
                     total = total.add(Interval::point(*mass))?;
                     value = value.add(read.scale(*mass)?)?;
@@ -570,7 +575,7 @@ impl ReleasedMoments {
         // An exact staged law depends on its own support alone. Keep an
         // uncomputed bound infinite so it cannot justify any later truncation.
         let span = if needs_span {
-            self.shifted_span(wealths.ok_or("value read needs a state")?, cash_range, remaining)?
+            self.shifted_span(wealths.ok_or("value read needs a state")?, cash_range, window.remaining)?
         } else {
             f64::INFINITY
         };
@@ -618,29 +623,51 @@ impl ReleasedMoments {
         self.read_shifted(row, wealth, remaining, Interval::point(0.0))
     }
 
+    #[cfg(test)]
     fn read_shifted(&self, row: usize, wealth: Interval, remaining: f64, cash: Interval) -> Result<MomentRead> {
+        self.read_window(row, wealth, &self.window(remaining)?, cash)
+    }
+
+    fn window(&self, remaining: f64) -> Result<TimeWindow> {
         let upper = self.nodes.partition_point(|node| node.seconds < remaining);
-        let mut bounds: Option<[Interval; 2]> = None;
-        for index in [upper.checked_sub(1), Some(upper)].into_iter().flatten() {
-            let Some(node) = self.nodes.get(index) else { continue };
-            let Some(moment) = node.moments[row] else {
-                return Ok(MomentRead::Unknown("Unknown: missing cash moments".into()));
+        let mut cones = [None; 2];
+        for (slot, index) in cones.iter_mut().zip([upper.checked_sub(1), Some(upper)]) {
+            let Some(i) = index.filter(|&i| i < self.nodes.len()) else { continue };
+            let distance = Interval::point(remaining).sub(self.nodes[i].at)?;
+            let far = Interval::point(distance.upper.abs().max(distance.lower.abs()));
+            let radius = |k: usize| -> Result<Interval> {
+                let reach = far.scale(self.moment_slopes[k])?.upper;
+                Interval::new(-reach, reach)
             };
-            let distance = Interval::point(remaining).sub(node.at)?;
-            let far = distance.upper.abs().max(distance.lower.abs());
-            let mut next = [moment.mean, moment.second];
-            for (k, value) in next.iter_mut().enumerate() {
-                let reach = Interval::point(far).scale(self.moment_slopes[k])?.upper;
-                *value = value.add(Interval::new(-reach, reach)?)?;
-                if let Some(prior) = bounds {
-                    *value = Interval::new(value.lower.max(prior[k].lower), value.upper.min(prior[k].upper))
-                        .map_err(|_| "Unknown: disjoint time bounds on cash moments".to_string())?;
-                }
-            }
-            bounds = Some(next);
+            *slot = Some((i, [radius(0)?, radius(1)?]));
         }
-        let Some([mean, second]) = bounds else {
-            return Ok(MomentRead::Unknown("Unknown: no moment node at this time".into()));
+        Ok(TimeWindow { remaining, cones, last: std::cell::Cell::new(None) })
+    }
+
+    fn read_window(&self, row: usize, wealth: Interval, window: &TimeWindow, cash: Interval) -> Result<MomentRead> {
+        let [mean, second] = if let Some((previous, pair)) = window.last.get() && previous == row {
+            pair
+        } else {
+            let mut bounds: Option<[Interval; 2]> = None;
+            for (index, reach) in window.cones.iter().flatten() {
+                let Some(moment) = self.nodes[*index].moments[row] else {
+                    return Ok(MomentRead::Unknown("Unknown: missing cash moments".into()));
+                };
+                let mut next = [moment.mean, moment.second];
+                for (k, value) in next.iter_mut().enumerate() {
+                    *value = value.add(reach[k])?;
+                    if let Some(prior) = bounds {
+                        *value = Interval::new(value.lower.max(prior[k].lower), value.upper.min(prior[k].upper))
+                            .map_err(|_| "Unknown: disjoint time bounds on cash moments".to_string())?;
+                    }
+                }
+                bounds = Some(next);
+            }
+            let Some([mean, second]) = bounds else {
+                return Ok(MomentRead::Unknown("Unknown: no moment node at this time".into()));
+            };
+            window.last.set(Some((row, [mean, second])));
+            [mean, second]
         };
         // Shift before mixing: retain 2 * cash * conditional mean; then the
         // Funding settlement-clock coupling.
@@ -885,8 +912,8 @@ impl ReleasedTable {
         let mut result = Vec::new();
         for (row, index) in piece.moments.rows.iter().enumerate() {
             let Some(index) = *index else { continue };
-            let MomentRead::Value(utility, _) = piece.moments.read_shifted(
-                index, piece.reference_wealth, reader.remaining, Interval::point(0.0),
+            let MomentRead::Value(utility, _) = piece.moments.read_window(
+                index, piece.reference_wealth, &reader.window, Interval::point(0.0),
             )? else { continue };
             let class = super::kernel::generator::ClassKey::of(&self.rows[row]);
             result.push(ReleasedRowValue {
@@ -904,7 +931,7 @@ impl ReleasedTable {
         let index = self.pieces.partition_point(|piece| piece.start_ns > at_ns);
         let piece = self.pieces.get(index).filter(|piece| at_ns < piece.end_ns)
             .ok_or("Unknown: the release does not cover this time")?;
-        Ok(ReleasedReader { scope: Arc::new(()), table: self, piece, remaining: (piece.end_ns - at_ns) as f64 / 1e9 })
+        Ok(ReleasedReader { scope: Arc::new(()), table: self, piece, window: piece.moments.window((piece.end_ns - at_ns) as f64 / 1e9)? })
     }
 }
 
@@ -912,7 +939,7 @@ pub(crate) struct ReleasedReader<'a> {
     scope: Arc<()>,
     table: &'a ReleasedTable,
     piece: &'a ReleasedPiece,
-    remaining: f64,
+    window: TimeWindow,
 }
 
 impl ReleasedReader<'_> {
@@ -926,7 +953,7 @@ impl ReleasedReader<'_> {
             Some(side) => self.piece.pending_upper[side]?,
             None => moments.hull.mean.upper,
         };
-        let reach = moments.beyond(self.remaining, 0).ok()?;
+        let reach = moments.beyond(self.window.remaining, 0).ok()?;
         let mean = Interval::point(gain).add(Interval::point(reach)).ok()?
             .add(Interval::point(moments.timing_mean_cash.upper)).ok()?;
         let ratio = Interval::point(mean.upper).div_positive(wealth).ok()?;
@@ -955,10 +982,10 @@ impl ReleasedReader<'_> {
         volume.div_positive(total).ok()
     }
 
-    pub(crate) fn volume_target(&self, rate: f64) -> f64 { rate * self.remaining }
+    pub(crate) fn volume_target(&self, rate: f64) -> f64 { rate * self.window.remaining }
 
     pub(crate) fn read_with_wealth(&self, states: &[Branch], needs_span: bool) -> Result<(ValueRead, f64)> {
-        self.piece.moments.read_law(&self.scope, states, needs_span, self.remaining, |state| self.table.project(state))
+        self.piece.moments.read_law(&self.scope, states, needs_span, &self.window, |state| self.table.project(state))
     }
 }
 
@@ -2306,7 +2333,6 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         inputs.publication_reserve_ns,
     ))?;
     let mut stages = ReleaseStages {
-        first_ordinary_edge_ns: shared.rows.first_edge_ns,
         ordinary_rows_ns: elapsed_ns(rows_started),
         reused_generator_rows: shared.reused_rows,
         ordinary_states: shared.rows.status.len(),
@@ -2414,15 +2440,15 @@ fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>, work: 
     let moments = &piece.moments;
     let remaining = (piece.end_ns - piece.start_ns) as f64 / 1e9;
     let scope = Arc::new(());
+    let Ok(window) = moments.window(remaining) else { return (false, 0) };
     let score = |stage: &Staged| score_read(stage, moments.read_law(&scope, &stage.states, stage.error != 0.0 && !stage.support_only,
-        remaining, |state| value.representatives.index(state)));
-    metrics.structural_candidates = 0;
+        &window, |state| value.representatives.index(state)));
     metrics.positive_candidates = 0;
     metrics.unresolved_candidates = 0;
-    metrics.zero_lower_candidates = 0;
     metrics.best_lower_bound = None;
     metrics.leading_candidate = None;
-    metrics.first_advantages = [None; 3];
+    #[cfg(any(test, feature = "test-fixtures"))]
+    { metrics.first_advantages = [None; 3]; }
     let mut baseline = Vec::with_capacity(inputs.baseline.len());
     for stage in inputs.baseline {
         match score(stage) {
@@ -2435,10 +2461,9 @@ fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>, work: 
     let mut bounds = Vec::with_capacity(baseline.len());
     for (position, stages) in inputs.candidates.iter().enumerate() {
         if work.time_left().is_some_and(|left| left.is_zero()) { break; }
-        if stages.len() != baseline.len() || !stages.iter().flat_map(|stage| &stage.states)
-            .filter(|branch| branch.mass > 0.0).all(|branch| value.representatives.index(&branch.state)
-                .is_some_and(|row| moments.rows[row].is_some())) { continue; }
-        metrics.structural_candidates += 1;
+        // read_law checks the physical index and its moment row on the
+        // same pass as the valuation. A missing row still refuses the plan.
+        if stages.len() != baseline.len() { continue; }
         bounds.clear();
         let finite = stages.iter().zip(&baseline).all(|(stage, keep)| {
             let Ok(plan) = score(stage) else { return false };
@@ -2451,23 +2476,18 @@ fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>, work: 
             let lower = a - e;
             if lower.is_finite() && (a + e).is_finite() {
                 priced += 1;
-                let both = stages.first().is_some_and(|stage| stage.two_sided);
-                if metrics.first_keep_comparison_ns.is_none() || (both && metrics.first_two_sided_comparison_ns.is_none()) {
-                    let at = u64::try_from(work.elapsed().as_nanos()).ok().filter(|&ns| ns != 0);
-                    metrics.first_keep_comparison_ns = metrics.first_keep_comparison_ns.or(at);
-                    if both { metrics.first_two_sided_comparison_ns = at; }
-                }
+                #[cfg(any(test, feature = "test-fixtures"))]
                 if let Some(slot) = metrics.first_advantages.get_mut(priced - 1) {
                     *slot = Some([lower, a + e]);
                 }
-                // Compare the already staged prefix. No additional row
-                // construction, no search for a global optimum.
-                if lower > 0.0 && metrics.best_lower_bound.is_none_or(|best| lower > best) {
+                // Rank only the moments already built in this background
+                // pass. Never expand the graph to finish ranking. A live
+                // read still ends at its first certified positive action.
+                if lower > 0. && metrics.best_lower_bound.is_none_or(|best| lower > best) {
                     metrics.leading_candidate = Some(position);
                 }
                 metrics.best_lower_bound = Some(metrics.best_lower_bound.map_or(lower, |b| b.max(lower)));
-                if lower > 0.0 { metrics.positive_candidates += 1; }
-                else if lower == 0.0 { metrics.zero_lower_candidates += 1; }
+                if lower > 0. { metrics.positive_candidates += 1; }
                 else if a + e > 0.0 { metrics.unresolved_candidates += 1; }
             }
         }
@@ -2583,6 +2603,20 @@ mod tests {
             ],
             vec![Some(Interval::point(0.0))],
         ).unwrap()
+    }
+
+    #[test]
+    fn common_moment_row_keeps_branch_cash_wealth_and_time_separate() {
+        let moments = one_row_moments(0.);
+        let window = moments.window(1.).unwrap();
+        for (wealth, cash) in [(100., 0.), (100., -1.), (80., 2.)] {
+            let w = Interval::point(wealth);
+            let c = Interval::point(cash);
+            let MomentRead::Value(shared, a) = moments.read_window(0, w, &window, c).unwrap() else { panic!() };
+            let MomentRead::Value(cold, b) = moments.read_shifted(0, w, 1., c).unwrap() else { panic!() };
+            assert_eq!((shared, a), (cold, b));
+        }
+        assert!(moments.window(0.5).unwrap().last.get().is_none());
     }
 
     #[test]

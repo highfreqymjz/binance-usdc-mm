@@ -1510,25 +1510,6 @@ impl PublicState {
         if let Some(gate) = &mut current.gate {
             gate.restore_public_gate()?;
         }
-        // A candidate of any other version is not this build's candidate:
-        // the public candidates are dropped and refitted from the retained
-        // window; the window, gate and other statistics have their own
-        // schemas.
-        let unreadable = current.checkpoint_candidates().find_map(|(candidate, _)| {
-            (candidate.version != CANDIDATE_VERSION
-                || candidate.parameters.channels.iter().any(|channel| channel.weights.len() != 3))
-                .then_some(candidate.version)
-        });
-        if let Some(version) = unreadable {
-            current.incumbent = None;
-            current.trainer = None;
-            current.qualified = false;
-            current.refit_at = 0;
-            current.last_refusal = Some(format!(
-                "public candidate version {version} is not read by version {CANDIDATE_VERSION}: \
-                 the candidates are refitted from the retained window"
-            ));
-        }
         if current.qualified {
             current.runs = Default::default();
         }

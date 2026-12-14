@@ -1192,6 +1192,11 @@ mod tests {
             serde_json::from_value::<T>(data).is_err()
         }
         let mut encoded = serde_json::to_value(&table)?;
+        for key in ["search_start", "disposal_reward", "exposure_ended"] {
+            let mut incomplete = encoded.clone();
+            incomplete.as_object_mut().unwrap().remove(key).unwrap();
+            assert!(rejects(&table, incomplete));
+        }
         let proposal = encoded.as_object_mut().unwrap().remove("proposal").unwrap();
         assert!(rejects(&table, encoded.clone()));
         encoded["proposal"] = proposal;

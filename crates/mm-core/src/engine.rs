@@ -3274,7 +3274,9 @@ impl State {
         drop(buffers);
         exposure.ended = exposure.ended.or(unavailable.into_inner());
         let (refine_ranking, volume_promotion) = match incumbent {
-            Some(old) => exposure.prioritize(old.table, now_ns, cut.volume_rate, old.solve.candidates_total, work)?,
+            Some(old) => exposure.prioritize(old.table, now_ns, cut.volume_rate, old.solve.candidates_total,
+                same_bookings && rolling && settlements.is_empty()
+                    && old.solve.ordinary_cache.as_ref().is_some_and(|cache| cache.identity == row_identity), work)?,
             None => (false, None),
         };
         let exposure_ns = u64::try_from(exposure_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
