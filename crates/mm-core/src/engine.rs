@@ -2818,6 +2818,7 @@ impl State {
         inputs: crate::control::snapshot::ContinuationInputs,
         started: std::time::Instant,
         check_solver_resources: fn(usize) -> Result<()>,
+        release_solver_scratch: fn(u64),
         incumbent: Option<IncumbentRelease<'_>>,
     ) -> Result<(crate::control::snapshot::LocalContinuation, Option<ReleaseSolve>, Option<RefreshOutcome>)> {
         use crate::control::{
@@ -2914,7 +2915,8 @@ impl State {
             // the look-ahead. Memory admission and the work budget bound
             // the solve's resources independently.
             let solve_until_ns = valid_until_ns.saturating_sub(inputs.publication_reserve_ns);
-            let mut work = crate::control::inventory::ResourceLimitedWork::new(solver.maximum_solver_work, check_solver_resources, started, crate::control::inventory::ResourceLimitedWork::budget(now_ns, solve_until_ns))?;
+            let mut work = crate::control::inventory::ResourceLimitedWork::new(solver.maximum_solver_work, check_solver_resources, started, crate::control::inventory::ResourceLimitedWork::budget(now_ns, solve_until_ns))?
+                .with_scratch_release(release_solver_scratch);
             if let Some(headroom) = inputs.memory_headroom {
                 work = work.with_headroom(headroom);
             }
@@ -3216,8 +3218,8 @@ impl State {
         let unavailable = std::cell::RefCell::new(None::<String>);
         // Only root plans are filtered. Future reactions remain under the
         // model's domain and are never gated on this cut's account or book.
-        // Grow the complete-plan prefix on renewal, including when
-        // the last prefix yielded only Keep. Never split an inventory cut.
+        // Never split an inventory cut. The cursor rotates even when
+        // the previous solve could only price Keep.
         // A cold start should include the first single legs and their
         // joint plan, even if neither single leg has positive advantage.
         // Renewal still expands the prefix, with no permanent plan cap.
@@ -3225,11 +3227,16 @@ impl State {
         let shell = (1usize << sides).saturating_sub(1).max(1);
         // After a booking the inventory/wealth root changed, even on
         // a round trip back to flat. Reprice the previous breadth before
-        // doubling it. The next same-root refinement can grow as usual.
+        // growing it. Expand only by fully valued alternatives, and
+        // never infer spare capacity from an early positive stop.
         let booked_trades = self.ledger.trade_count();
         let same_bookings = incumbent.is_some_and(|old| old.solve.booked_trades == booked_trades);
         let prefix = incumbent.map_or(shell, |old| {
-            old.solve.candidates_total.saturating_mul(if same_bookings { 2 } else { 1 }).max(shell)
+            let solve = old.solve;
+            let progress = if same_bookings && solve.baseline_valued && solve.stages.positive_candidates == 0 {
+                solve.candidates_valued.min(solve.candidates_total)
+            } else { 0 };
+            solve.candidates_total.saturating_add(progress).max(shell)
         });
         let search_start = incumbent.filter(|_| same_bookings).and_then(|old| old.solve.stages.next_search);
         let mut cursor = search_start.unwrap_or_default();

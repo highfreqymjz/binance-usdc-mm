@@ -937,9 +937,9 @@ fn candidate_label(kind: &CandidateKind) -> String {
 }
 
 thread_local! {
-    /// Compute time a live decision may spend on the calling thread. The host
-    /// sets it on its event thread; a decision worker thread leaves it unset
-    /// and is bounded only by the review deadline.
+    /// Installed once on the dedicated worker that owns the host reservation.
+    pub static DECISION_SCRATCH_RELEASE: std::cell::Cell<Option<fn(u64)>> = const { std::cell::Cell::new(None) };
+    /// Host budget on the calling thread, including the worker's freshness limit.
     pub static EVENT_THREAD_COMPUTE_BUDGET_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
 }
 
@@ -1101,6 +1101,9 @@ pub(crate) fn optimize_live_quotes(
         started,
         std::time::Duration::from_nanos(room_ns.min(budget_ns)),
     )?;
+    if let Some(release) = DECISION_SCRATCH_RELEASE.get() {
+        work = work.with_scratch_release(release);
+    }
     let only_wait = inputs.only_wait_is_admissible()?;
     let duration_ns = room_ns;
     let review_ns = inputs.now_ns + duration_ns;

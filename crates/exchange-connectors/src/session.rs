@@ -2079,6 +2079,9 @@ impl DecisionWorker {
                 #[cfg(target_os = "linux")]
                 crate::model_lifecycle::lower_priority();
                 use crate::model_lifecycle::resource_pressure::{check_solver_memory, with_solver_memory};
+                mm_core::control::select::DECISION_SCRATCH_RELEASE.set(Some(
+                    crate::model_lifecycle::resource_pressure::release_solver_scratch,
+                ));
                 while let Ok(DecisionJob { state, core_cut, cut_ns, ingress_receive_ns, cut_available_at }) = inbox.recv() {
                     // Yield time for durable application before the cut
                     // expires. Queueing already spent counts against it.

@@ -6,6 +6,53 @@ use mm_core::joint::{
 };
 use std::io::{self, BufRead};
 
+// Independent two-channel, one-exponential oracle for this tape. It
+// receives the pre-event law but never reads the filter's memory or score.
+#[derive(Default, Clone)]
+struct Reference {
+    t: f64,
+    h: [f64; 2],
+    log: f64,
+    marks: f64,
+}
+
+impl Reference {
+    fn advance(&mut self, law: &Parameters, t: f64, events: &[(usize, i64)]) {
+        let dt = t - self.t;
+        let beta = law.beta[0];
+        let decay = (-beta * dt).exp();
+        let mut rates = [0.; 2];
+        for (i, rate) in rates.iter_mut().enumerate() {
+            let c = &law.channels[i];
+            let base = c.cap / (1. + (-c.weights[0]).exp());
+            let x = law.excitation[i][0][0]*self.h[0] + law.excitation[i][1][0]*self.h[1];
+            *rate = base + x*decay;
+            self.log -= base*dt + x*(1.-decay)/beta;
+        }
+        self.h.iter_mut().for_each(|x| *x *= decay);
+        let mut multiplicity = std::collections::BTreeMap::new();
+        for (index, &(i, q)) in events.iter().enumerate() {
+            let channel = &law.channels[i];
+            if t > 0. {
+                let count = multiplicity.entry((i, q)).or_insert(0usize);
+                *count += 1;
+                self.log += rates[i].ln() + ((index+1) as f64 / *count as f64).ln();
+                if index > 0 { self.log -= (rates[0] + rates[1]).ln(); }
+                let p = channel.marks.tail_success;
+                self.marks += p.ln() + (q-1) as f64 * (-p).ln_1p();
+            }
+            self.h[i] += beta * q as f64 / (q as f64 + channel.mark_scale);
+        }
+        self.t = t;
+    }
+
+    fn check(&self, filter: &OnlineFilter) {
+        let expected = self.log + self.marks;
+        assert!((expected-filter.stats.log_likelihood()).abs() < 1e-6,
+            "independent marked likelihood differs at {}", self.t);
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut tape = Vec::new();
     let mut last = None;
@@ -99,6 +146,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut training_factorial = 0.;
         let mut training_unordered = 0.;
         let mut poisson = 0.;
+        let mut reference = Reference::default();
+        let mut frozen_reference = Reference::default();
         let mut frozen: Option<(OnlineFilter, Parameters)> = None;
         for end in [43200_u64, 86400] {
             let mut counts = [0usize; 2];
@@ -112,15 +161,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let events: Vec<_> = tape[start..i].iter().map(|e| (e.1, e.2)).collect();
                 filter.collect_learning_events(&mut law, time, &events)?;
                 watermark += 1;
+                reference.advance(&law, time, &events);
                 filter.observe(&law, time, &events, Some(&[]), watermark)?;
+                reference.check(&filter);
                 if let Some((fixed, params)) = frozen.as_mut() {
+                    frozen_reference.advance(params, time, &events);
                     fixed.observe(params, time, &events, Some(&[]), watermark)?;
+                    frozen_reference.check(fixed);
                 }
             }
             filter.collect_learning_events(&mut law, end as f64, &[])?;
             watermark += 1;
             filter.observe(&law, end as f64, &[], Some(&[]), watermark)?;
+            reference.advance(&law, end as f64, &[]);
+            reference.check(&filter);
             if end == 43200 {
+                frozen_reference = reference.clone();
                 before = score(&filter);
                 training_factorial = filter.stats.packet_log_factorial;
                 training_unordered = filter.stats.unordered_batch_log_factorial;
@@ -128,6 +184,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 let (fixed, params) = frozen.as_mut().ok_or("missing training cut")?;
                 fixed.observe(params, end as f64, &[], Some(&[]), watermark)?;
+                frozen_reference.advance(params, end as f64, &[]);
+                frozen_reference.check(fixed);
+                println!("beta={beta} marked_delta={} independent_arrival_delta={}",
+                    filter.stats.log_likelihood() - fixed.stats.log_likelihood(),
+                    reference.log - frozen_reference.log);
                 if fixed.stats.unsupported_events != 0 || fixed.stats.reordered != 0 {
                     return Err("unscored frozen observations".into());
                 }
