@@ -3174,13 +3174,13 @@ impl State {
         let mut law = kernel::market_events::ProductionLaw::from_model(model, mark, tick, partition, Some(&self.condition_cache), work)
             .map_err(|reason| format!("{reason} (stage event law after {} ns, {} exposure stays, {} leaves)",
                 law_started.elapsed().as_nanos(), model.market.conditional_exposure.points.len(), partition.boxes.len()))?;
-        // The predictions earlier passes under this same law made carry
-        // over: this pass resumes where a stopped one ended.
+        // Monetary rows still require full identity. Only the physical
+        // marks can cross a change of Hawkes intensities.
         let identity = law.identity.take().ok_or("event law built without its identity")?;
         // A newly validated fee schedule is mandatory even on a hit.
         // segment_ns only selects the active schedule for fees and reserves.
         let row_identity = crate::joint::controller::fingerprint(&(&identity, contract, &economics.pricing.maker_fee))?;
-        let memo = self.condition_cache.predictions(identity)?;
+        let memo = self.condition_cache.predictions(law.frozen.template_identity.clone())?;
         let retained_predictions = memo.len();
         if let Some(old) = incumbent {
             law.boundaries.proofs = Arc::clone(&old.solve.exit_proofs);
@@ -3358,6 +3358,7 @@ impl State {
         let level_law_atoms = law.level_law_atoms.load(std::sync::atomic::Ordering::Relaxed);
         let mut stages = with_condition(published.stages);
         stages.reused_exit_proofs = law.boundaries.reused_proofs.load(std::sync::atomic::Ordering::Relaxed);
+        stages.template_hits = law.template_hits.load(std::sync::atomic::Ordering::Relaxed);
         stages.exposure_ns = exposure_ns;
         stages.volume_promotion = volume_promotion;
         stages.next_search = (cursor != [0; 4]).then_some(cursor);

@@ -26,6 +26,7 @@
 //! fill, and the forward law of the Official Mark for a state whose
 //! capital reads it.
 
+use std::sync::Arc;
 use super::generator::{EventLaw, JointMark, ModelState, PredictedEvent};
 use super::joint_fill::{Change, CommandKind, Effect};
 use super::phases::PhaseLaw;
@@ -37,7 +38,7 @@ use crate::joint::response::PriceResponse;
 
 /// The empirical touch-shift law: frames per second and the joint marks
 /// in ticks with their shares.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub(crate) struct ShiftLaw {
     pub rate: f64,
     pub marks: Vec<([i64; 2], f64)>,
@@ -80,7 +81,7 @@ impl ShiftLaw {
 /// 2M − (bid + ask) has its weighted share. While pairs without a closing
 /// BBO weigh more than the rounding of the weighted sum, the law is Unknown,
 /// never a basis imputed from another receipt.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub(crate) struct MarkUpdateLaw {
     pub rate: f64,
     /// Doubled basis in units of 10^-MARK_EXACT_SCALE price atoms, with
@@ -617,6 +618,8 @@ pub(crate) struct ProductionLaw<'a> {
     pub resolutions: Option<&'a TradeResolutions>,
     /// Retained predictions of this law across passes; None: none kept.
     pub predictions: Option<&'a PredictionMemo>,
+    rates: &'a [Arc<[f64]>],
+    template_hits: &'a std::sync::atomic::AtomicUsize,
     /// The first-exit certificates of this release build
     /// (`committed_boundary`); None: computed at every read.
     pub boundaries: Option<&'a BoundaryMemo>,
@@ -787,6 +790,8 @@ pub(crate) struct ConditionCache {
 /// laws, the BBO shift and Mark update laws and their price growth. A
 /// pure function of `law_identity`; derived once per identity.
 pub(crate) struct FrozenLaws {
+    pub(crate) template_identity: String,
+    rates: Vec<Arc<[f64]>>,
     aggressor: Vec<i8>,
     pub(crate) phases: [std::result::Result<PhaseLaw, String>; 3],
     shift: std::result::Result<ShiftLaw, String>,
@@ -799,17 +804,12 @@ pub(crate) struct FrozenLaws {
 // after releasing the map lock.
 type CachedResult<T> = std::result::Result<std::sync::Arc<T>, std::sync::Arc<str>>;
 
-/// The events `ProductionLaw::predict` gave each physical state under one
-/// law: a pure function of the law and the state. A release pass that ends
-/// at its compute deadline or a memory refusal leaves every state it
-/// expanded here, and the next pass under the same law reads them instead
-/// of predicting again: the work of a stopped pass carries over (A0:
-/// resumable solve). Not journaled; replaced when the law changes and
-/// dropped when a pass is refused memory, so retained predictions never
-/// hold the memory a new pass needs.
+/// Immutable physical marks and the first trade event offset. Discard
+/// on changes to support or mark laws and on memory pressure. The full
+/// law's current rates are rebound even when a prior pass was interrupted.
 #[derive(Debug, Default)]
 pub(crate) struct PredictionMemo {
-    states: std::sync::Mutex<std::collections::BTreeMap<ModelState, CachedResult<Vec<PredictedEvent>>>>,
+    states: std::sync::Mutex<std::collections::BTreeMap<ModelState, (usize, CachedResult<Vec<PredictedEvent>>)>>,
     /// The most atoms an installation's level law took under this law.
     level_law_atoms: std::sync::atomic::AtomicUsize,
 }
@@ -914,7 +914,7 @@ impl ConditionCache {
         Ok(laws)
     }
 
-    /// The prediction memo of the law identified by `key`: the retained
+    /// The prediction memo of the mark support identified by `key`: the retained
     /// one when the key is the same, otherwise a new one replacing it.
     pub(crate) fn predictions(&self, key: String) -> Result<std::sync::Arc<PredictionMemo>> {
         let mut held = self.predictions.lock().map_err(|_| "prediction cache poisoned")?;
@@ -1027,6 +1027,7 @@ pub(crate) struct OwnedProductionLaw<'a> {
     pub resolutions: TradeResolutions,
     /// The prediction memo this law reads and fills (`attach_predictions`).
     pub predictions: Option<std::sync::Arc<PredictionMemo>>,
+    pub template_hits: std::sync::atomic::AtomicUsize,
     /// The first-exit certificates of this build (`BoundaryMemo`).
     pub boundaries: BoundaryMemo,
     /// `law_identity` of this law, when it was built through a cache.
@@ -1034,7 +1035,7 @@ pub(crate) struct OwnedProductionLaw<'a> {
 }
 
 impl OwnedProductionLaw<'_> {
-    /// Read and fill `memo`: the law's identity (`law_identity`) chose it.
+    /// The frozen template identity selects event marks, never rates.
     pub(crate) fn attach_predictions(&mut self, memo: std::sync::Arc<PredictionMemo>) {
         self.level_law_atoms.fetch_max(memo.level_law_atoms.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
         self.predictions = Some(memo);
@@ -1061,6 +1062,8 @@ impl OwnedProductionLaw<'_> {
             level_law_atoms: Some(&self.level_law_atoms),
             resolutions: Some(&self.resolutions),
             predictions: self.predictions.as_deref(),
+            rates: &self.frozen.rates,
+            template_hits: &self.template_hits,
             boundaries: Some(&self.boundaries),
         }
     }
@@ -1138,7 +1141,21 @@ impl<'a> ProductionLaw<'a> {
                 (Ok(shifts), Ok(marks)) => Translation::of(shifts, marks, response),
                 _ => None,
             };
-            Ok(FrozenLaws { aggressor, phases, shift, mark, growth, translation })
+            // Only release solves attach a memo. Keep full law identity
+            // for the generator, coefficients, exit proofs and publication.
+            let (template_identity, rates) = if cache.is_some() {
+                let channels = model.market.parameters.channels.iter()
+                    .map(|c| (c.kind, &c.marks)).collect::<Vec<_>>();
+                let (support, rates) = template_support(&chain.1, work)?;
+                let key = crate::joint::controller::fingerprint(&(
+                    tick_atoms, channels, &response.joint_classes, &mark, &shift, &phases,
+                    queue, &model.execution.service, &model.execution.disposal_depth,
+                    &model.execution.touch_depth, &model.execution.report_delay,
+                    &model.execution.price_residual, support,
+                ))?;
+                (key, rates)
+            } else { (String::new(), Vec::new()) };
+            Ok(FrozenLaws { aggressor, phases, shift, mark, growth, translation, template_identity, rates })
         };
         let identity = cache.map(|_| law_identity(model, mark, tick_atoms, partition)).transpose()?;
         let frozen = match (cache, &identity) {
@@ -1160,10 +1177,44 @@ impl<'a> ProductionLaw<'a> {
             level_law_atoms: std::sync::atomic::AtomicUsize::new(0),
             resolutions: TradeResolutions::default(),
             predictions: None,
+            template_hits: std::sync::atomic::AtomicUsize::new(0),
             boundaries: BoundaryMemo::default(),
             identity,
         })
     }
+}
+
+// Match exactly the event order in trades() and predict_state(). Only
+// positive trade rates emit an event. A zero crossing changes support.
+// Include destinations and quantities even if the event count is unchanged.
+fn template_support(rows: &[ConditionRow], work: &mut dyn SolverWork) -> Result<(String, Vec<Arc<[f64]>>)> {
+    type Trade = (usize, i64, (i64, Option<i64>), usize);
+    type Shape = Option<(Vec<Trade>, Vec<usize>)>;
+    use crate::control::inventory::reserve_solver_items;
+    reserve_solver_items::<(Shape, Arc<[f64]>)>(work, rows.len())?;
+    let mut shapes: Vec<Shape> = Vec::with_capacity(rows.len());
+    let mut rates = Vec::with_capacity(rows.len());
+    for row in rows {
+        let ConditionRow::Built { trades, decay, .. } = row else {
+            shapes.push(None);
+            rates.push(Arc::<[f64]>::from([]));
+            continue;
+        };
+        work.charge(trades.len().saturating_add(decay.len()).saturating_add(1))?;
+        reserve_solver_items::<Trade>(work, trades.len())?;
+        reserve_solver_items::<usize>(work, decay.len())?;
+        reserve_solver_items::<f64>(work, trades.len().saturating_add(decay.len()).saturating_mul(2))?;
+        let mut keys = Vec::with_capacity(trades.len());
+        let mut current = Vec::with_capacity(trades.len() + decay.len());
+        for t in trades.iter().filter(|t| t.rate > 0.) {
+            keys.push((t.channel, t.offset, t.quantity, t.successor));
+            current.push(t.rate);
+        }
+        shapes.push(Some((keys, decay.iter().map(|x| x.0).collect())));
+        current.extend(decay.iter().map(|x| x.1));
+        rates.push(current.into());
+    }
+    Ok((crate::joint::controller::fingerprint(&shapes)?, rates))
 }
 
 /// Everything `ProductionLaw::from_model` reads, as one identity: the
@@ -2891,22 +2942,28 @@ impl EventLaw for ProductionLaw<'_> {
         let Some(memo) = self.predictions else {
             let mut events = Vec::new();
             self.predict_state(state, &mut events, work)?;
-            return Ok(Prediction { events: std::sync::Arc::new(events), shift: None });
+            return Ok(Prediction { hawkes: None, events: std::sync::Arc::new(events), shift: None });
         };
         // The canonical anchor of the state's relative price structure
         // (`Translation`): one template per relative structure.
         let (key, back) = self.translation.and_then(|t| t.anchor(state, self.tick_atoms, contract))
             .map_or((*state, None), |(key, back)| (key, Some(back)));
         let found = memo.states.lock().map_err(|_| "prediction memo poisoned")?.get(&key).cloned();
-        if let Some(found) = found {
-            return Ok(Prediction { events: found.map_err(|reason| reason.to_string())?, shift: back });
+        if let Some((first, found)) = found {
+            let events = found.map_err(|reason| reason.to_string())?;
+            let rates = self.rates.get(key.core.market).ok_or("missing prediction leaf rates")?;
+            if first > events.len() || rates.len() > events.len() - first {
+                return Err("prediction support mismatch".into());
+            }
+            self.template_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(Prediction { hawkes: Some((first, rates.clone())), events, shift: back });
         }
         let mut predicted_events = Vec::new();
         let refused = work.refusals();
         let predicted = self.predict_state(&key, &mut predicted_events, work);
         let predicted_events = std::sync::Arc::new(predicted_events);
         let kept = match &predicted {
-            Ok(()) => Some(Ok(std::sync::Arc::clone(&predicted_events))),
+            Ok(_) => Some(Ok(std::sync::Arc::clone(&predicted_events))),
             // A state's own Unknown is the law's answer; a stop for want of
             // solver resources is the pass's and is not kept.
             Err(reason) if reason.starts_with("Unknown") && !work.refused_since(refused) => Some(Err(std::sync::Arc::from(reason.as_str()))),
@@ -2915,7 +2972,7 @@ impl EventLaw for ProductionLaw<'_> {
         if let Some(kept) = kept {
             let mut states = memo.states.lock().map_err(|_| "prediction memo poisoned")?;
             if let std::collections::btree_map::Entry::Vacant(slot) = states.entry(key) {
-                slot.insert(kept);
+                slot.insert((predicted.as_ref().copied().unwrap_or(0), kept));
             }
             drop(states);
             if let Some(atoms) = self.level_law_atoms {
@@ -2923,12 +2980,12 @@ impl EventLaw for ProductionLaw<'_> {
             }
         }
         predicted?;
-        Ok(Prediction { events: predicted_events, shift: back })
+        Ok(Prediction { hawkes: None, events: predicted_events, shift: back })
     }
 }
 
 impl ProductionLaw<'_> {
-    fn predict_state(&self, state: &ModelState, out: &mut Vec<PredictedEvent>, work: &mut dyn SolverWork) -> Result<()> {
+    fn predict_state(&self, state: &ModelState, out: &mut Vec<PredictedEvent>, work: &mut dyn SolverWork) -> Result<usize> {
         let row = self.condition.get(state.core.market).ok_or("unknown public condition leaf")?;
         let ConditionRow::Built { decay, .. } = row else {
             return Err("Unknown: no observed exposure in this public condition".into());
@@ -2943,6 +3000,7 @@ impl ProductionLaw<'_> {
         if state.core.official_mark_exact_atoms.is_none() && (state.core.inventory != 0 || !state.core.settled()) {
             return Err("Unknown: no Official Mark for a state whose capital reads it".into());
         }
+        let first_trade = out.len();
         self.trades(state, row, out, work)?;
         for &(successor, rate) in decay {
             out.push(PredictedEvent { rate, marks: vec![JointMark {
@@ -2975,13 +3033,37 @@ impl ProductionLaw<'_> {
             normalize(&mut event.marks)?;
             crate::control::forecast::tilt_fill_marks(state, &mut event.marks, self.fill_tilt, self.tick_atoms)?;
         }
-        Ok(())
+        Ok(first_trade)
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn template_rates_follow_trade_then_decay_and_changes_of_support_invalidate() {
+        use crate::control::condition::TradeTransition;
+        let support = |trade, decay, successor, offset| {
+            let row = ConditionRow::Built {
+                channel_rates: vec![trade],
+                trades: vec![TradeTransition {
+                    channel: 0, offset, quantity: (1, None), rate: trade, successor,
+                }],
+                decay: vec![(0, decay)],
+            };
+            template_support(&[row, ConditionRow::NoExposure], &mut usize::MAX.clone()).unwrap()
+        };
+        let (original, before) = support(2., 3., 1, 0);
+        let (same, after) = support(7., 5., 1, 0);
+        assert_eq!(original, same);
+        assert_eq!(&*before[0], &[2., 3.]);
+        assert_eq!(&*after[0], &[7., 5.]);
+        assert!(after[1].is_empty());
+        assert_ne!(original, support(0., 3., 1, 0).0);
+        assert_ne!(original, support(2., 3., 0, 0).0);
+        assert_ne!(original, support(2., 3., 1, -1).0);
+    }
 
     #[test]
     fn cancellation_race_counts_applied_answers_only_and_keeps_the_deadline() {

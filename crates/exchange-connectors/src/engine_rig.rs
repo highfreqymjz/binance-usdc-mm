@@ -1271,11 +1271,31 @@ mod tests {
         let digest = mm_core::joint::controller::fingerprint(&shifted.market.parameters)?;
         shifted.market.parameters_sha256 = digest.clone();
         shifted.market.conditional_exposure.parameters_sha256 = digest;
-        let (_, repriced, _, _) = solve_quoting_release(&rig, &shifted, Some(incumbent()))?;
+        let (updated, repriced, _, _) = solve_quoting_release(&rig, &shifted, Some(incumbent()))?;
         let moved = repriced.ok_or("missing repriced release")?.metrics();
         eprintln!("Hawkes changed={} steps={}", moved.stages.changed_rows, moved.stages.poisson_steps);
         assert_eq!(moved.stages.reused_generator_rows, 0);
         assert!(moved.stages.changed_rows > 0);
+        eprintln!("Hawkes retained={} hits={}", moved.stages.retained_predictions, moved.stages.template_hits);
+        assert!(moved.stages.retained_predictions > 0 && moved.stages.template_hits > 0);
+        // Force an actual support change on the same committed ledger.
+        // The next solve must rebuild the original marks from scratch.
+        let mut different = shifted.clone();
+        for channel in &mut different.market.parameters.channels {
+            channel.marks.bins[0].lower = 2;
+            channel.marks.bins[0].upper = 2;
+            channel.marks.tail_start = 3;
+        }
+        let hash = mm_core::joint::controller::fingerprint(&different.market.parameters)?;
+        different.market.parameters_sha256 = hash.clone();
+        different.market.conditional_exposure.parameters_sha256 = hash;
+        let (_, alt, _, _) = solve_quoting_release(&rig, &different, None)?;
+        assert_eq!(alt.ok_or("no different release")?.metrics().stages.retained_predictions, 0);
+        let (rebuilt, fresh, _, _) = solve_quoting_release(&rig, &shifted, Some(incumbent()))?;
+        assert_eq!(fresh.ok_or("no rebuilt release")?.metrics().stages.retained_predictions, 0);
+        assert!(updated.released.is_some());
+        assert!(serde_json::to_vec(&updated.released)? == serde_json::to_vec(&rebuilt.released)?,
+            "rebound Hawkes rates changed the release relative to a cold mark rebuild");
         rig.account_health(now + 1_000_000, 60_000_000_000, 101, 10_000, 10_000, None)?;
         let (again, fresh, refresh, _) = solve_quoting_release(&rig, &model, Some(incumbent()))?;
         assert_eq!(fresh.ok_or("no fresh release")?.metrics().stages.reused_generator_rows, 0);

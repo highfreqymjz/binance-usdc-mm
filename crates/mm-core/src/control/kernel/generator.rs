@@ -441,6 +441,9 @@ pub(crate) struct PredictedEvent {
 /// Immutable canonical events. Translate only the changes consumed by
 /// the physical successor or the conditional fill response.
 pub(crate) struct Prediction {
+    // On a template hit, the contiguous trade and decay events consume
+    // the current leaf's rates. The shared marks are never mutated.
+    pub hawkes: Option<(usize, Arc<[f64]>)>,
     pub events: std::sync::Arc<Vec<PredictedEvent>>,
     pub shift: Option<super::joint_fill::PriceShift>,
 }
@@ -1384,14 +1387,16 @@ fn node_row(
     } else {
         0
     };
-    'event_pass: for event in events.iter() {
+    'event_pass: for (position, event) in events.iter().enumerate() {
+        let rate = predicted.hawkes.as_ref().and_then(|(first, rates)|
+            rates.get(position.checked_sub(*first)?)).copied().unwrap_or(event.rate);
         let refused = work.refusals();
         if let Err(error) = work.charge(event.marks.len().saturating_add(1)) {
             if !work.refused_since(refused) { return Err(error); }
             row.truncated = true;
             break 'event_pass;
         }
-        if !(event.rate.is_finite() && event.rate >= 0.0) {
+        if !(rate.is_finite() && rate >= 0.0) {
             return Err("invalid predicted event rate".into());
         }
         let mass: f64 = event.marks.iter().map(|mark| mark.probability).sum();
@@ -1406,10 +1411,10 @@ fn node_row(
             crate::control::forecast::tilt_slopes(state, &event.marks, economics.tick_atoms, predicted.shift, scratch).map_err(response_error)?;
         }
         for (position, mark) in event.marks.iter().enumerate() {
-            if event.rate == 0.0 || mark.probability == 0.0 {
+            if rate == 0.0 || mark.probability == 0.0 {
                 continue;
             }
-            let flux = event.rate * mark.probability;
+            let flux = rate * mark.probability;
             if flux == 0.0 {
                 return Err("Unknown: positive joint mark intensity underflows".into());
             }
@@ -1481,7 +1486,7 @@ fn node_row(
             if let Some(tilt) = row.tilt.as_deref_mut() {
                 let slope = scratch.slopes[position];
                 for side in 0..2 {
-                    let response = event.rate * slope[side];
+                    let response = rate * slope[side];
                     if target == index {
                         tilt.self_increment[side] += response * successor.x_increment;
                     } else {
@@ -2535,7 +2540,7 @@ pub(crate) mod tests {
     pub(crate) struct Law(pub(crate) Box<dyn Fn(&ModelState) -> Result<Vec<PredictedEvent>>>);
     impl EventLaw for Law {
         fn predict(&self, state: &ModelState, _contract: &crate::contracts::Contract, _: &mut dyn SolverWork) -> Result<Prediction> {
-            Ok(Prediction { events: std::sync::Arc::new((self.0)(state)?), shift: None })
+            Ok(Prediction { hawkes: None, events: std::sync::Arc::new((self.0)(state)?), shift: None })
         }
     }
 

@@ -168,7 +168,9 @@ pub struct ReleaseStages {
     pub condition_leaves: usize,
     pub condition_trade_transitions: usize,
     pub condition_decay_transitions: usize,
-    /// Predictions earlier passes under the same law left (`PredictionMemo`).
+    /// Previously built event templates with identical support and marks.
+    #[serde(skip)]
+    pub template_hits: usize,
     pub retained_predictions: usize,
     pub exposure_ns: u64,
     pub ordinary_rows_ns: u64,
