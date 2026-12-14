@@ -76,6 +76,8 @@ pub struct Config {
     /// Concurrent unresolved intents, not lifetime turnover.
     pub requests: crate::request_budget::ManagedRequests,
     pub safety_policy: crate::safety::Policy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_progress: Option<crate::operating_ledger::VolumeProgress>,
 }
 /// Exchange observations in settlement-money atoms at the reconciled cut.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -3224,15 +3226,16 @@ impl State {
                 exposure_started.elapsed().as_nanos()))?;
         drop(buffers);
         exposure.ended = exposure.ended.or(unavailable.into_inner());
-        let refine_ranking = match incumbent {
-            Some(old) => exposure.prioritize(old.table, now_ns, work)?,
-            None => false,
+        let (refine_ranking, volume_promotion) = match incumbent {
+            Some(old) => exposure.prioritize(old.table, now_ns, cut.volume_rate, old.solve.candidates_total, work)?,
+            None => (false, None),
         };
         let exposure_ns = u64::try_from(exposure_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let mut reference = self.previous_reference(model, tick, partition)?;
         reference.tick_atoms = economics.tick_atoms;
         reference.absorption = Some(crate::control::reference::AbsorptionLegality::of(contract));
         let inputs = publication::ReleaseInputs {
+            track_volume: cut.volume_rate.is_some(),
             reference: &reference,
             law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
             baseline: &exposure.baseline,
@@ -3263,6 +3266,7 @@ impl State {
         let mut stages = with_condition(published.stages);
         stages.reused_exit_proofs = law.boundaries.reused_proofs.load(std::sync::atomic::Ordering::Relaxed);
         stages.exposure_ns = exposure_ns;
+        stages.volume_promotion = volume_promotion;
         let table_started = std::time::Instant::now();
         let command_phases = law.frozen.phases.clone();
         drop(law);
@@ -3314,17 +3318,18 @@ impl State {
         let mut worst_price = health.mark_price;
         for (id, display) in obligations.iter() {
             let quantity = i64::try_from(display.size).map_err(|_| "obligation quantity overflow")?;
+            let reducing = self.orders.get(&id).is_some_and(|order| order.reduce_only);
             let mut fee = 0;
             for open_price in display.prices.iter() {
                 worst_price = worst_price.max(open_price);
-                fee = fee.max(contract.execution_fee_reserve(open_price, quantity, false, now)?);
+                if !reducing { fee = fee.max(contract.execution_fee_reserve(open_price, quantity, false, now)?); }
             }
             // A reduce-only fill only retires inventory the reachable exit
             // liability already prices with its taker fee (`ExitDepth::
             // liability`, charged once in `check_obligations`); reserving
             // its fee again, at the PRICE_FILTER maximum, charged the same
             // trade twice. Its price still bounds the margin price.
-            if !self.orders.get(&id).is_some_and(|order| order.reduce_only) {
+            if !reducing {
                 margin.reserve_fee(fee)?;
             }
         }
@@ -4188,6 +4193,7 @@ impl State {
                 .and_then(crate::control::reward::positive_wealth)
         }).transpose()?;
         Ok(ControlInputs {
+            volume_rate: self.config.volume_progress.as_ref().and_then(|v| v.required_rate(self, now_ns)),
             now_ns,
             economic_wealth,
             isolated_basis: account.funded_account.as_ref()
@@ -12353,13 +12359,13 @@ impl ExitDepth {
     ) -> Result<ExitLiability> {
         if position == 0 { return Ok(ExitLiability::default()); }
         let quantity = position.checked_abs().ok_or("exit quantity overflow")?;
-        let slippage = self.slippage(state, position, reference)?;
-        let fee = state.config.contract.execution_fee_reserve(fee_price, quantity, true, now_ns)?;
+        let (slippage, ceiling) = self.exit_cost(state, position, reference)?;
+        let fee = state.config.contract.execution_fee_reserve(fee_price.max(ceiling), quantity, true, now_ns)?;
         Ok(ExitLiability { slippage, fee })
     }
 
-    fn slippage(&self, state: &State, position: i64, reference: i64) -> Result<i128> {
-        if position == 0 { return Ok(0); }
+    fn exit_cost(&self, state: &State, position: i64, reference: i64) -> Result<(i128, i64)> {
+        if position == 0 { return Ok((0, reference)); }
         let side = if position > 0 { -1 } else { 1 };
         let quantity = position.checked_abs().ok_or("exit quantity overflow")?;
         let build = |limit: i64| state.book.sweep_prefix(side, limit, None, state.own_displayed_bounds()?)
@@ -12371,8 +12377,8 @@ impl ExitDepth {
             None => state.exit_prefix_cache[slot].get_or_init(|| build(i64::MAX)),
             Some(limit) => self.sides[slot].get_or_init(|| build(limit)),
         }.as_ref().map_err(|reason| reason.to_string())?;
-        prefix.adverse_product(side, reference, quantity)?
-            .checked_mul(state.config.contract.notional_multiplier()?).ok_or_else(|| "exit slippage overflow".into())
+        let (adverse, ceiling) = prefix.adverse_product(side, reference, quantity)?;
+        Ok((adverse.checked_mul(state.config.contract.notional_multiplier()?).ok_or("exit slippage overflow")?, ceiling))
     }
 }
 
@@ -12437,10 +12443,15 @@ impl FundedExposureBase {
         // observed book against the Mark (`State::exit_liability`; the
         // obligations' fill cost is in `fill_loss`, the reduce-only fee of
         // the largest reachable inventory in `disposal_fee`).
-        let slippage = |position: i64| cut.depth.slippage(state, position, mark);
-        let exit = slippage(low.min(0))?.max(slippage(high.max(0))?);
-        let held_exit = slippage(self.position)?;
-        let disposal_fee = contract.execution_fee_reserve(upper_mark, maximum_inventory, true, now)?;
+        let short = cut.depth.exit_cost(state, low.min(0), mark)?;
+        let long = cut.depth.exit_cost(state, high.max(0), mark)?;
+        let exit = short.0.max(long.0);
+        let held_exit = if self.position == low.min(0) { short.0 }
+            else if self.position == high.max(0) { long.0 }
+            else { cut.depth.exit_cost(state, self.position, mark)?.0 };
+        // Do not price the long endpoint at the short cover's ask.
+        let disposal_fee = contract.execution_fee_reserve(upper_mark.max(short.1), -low.min(0), true, now)?
+            .max(contract.execution_fee_reserve(upper_mark.max(long.1), high.max(0), true, now)?);
         let disposal = exit.checked_add(disposal_fee).ok_or("stress disposal overflow")?;
         let loss = self.fill_loss.checked_add(disposal).ok_or("contingent loss overflow")?;
         let stressed_wealth = wealth.checked_sub(loss).ok_or("contingent wealth overflow")?;

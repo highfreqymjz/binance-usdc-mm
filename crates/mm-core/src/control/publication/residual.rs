@@ -1,4 +1,4 @@
-//! A10. Old columns propose a chord, never a value or a qualification.
+//! Old columns propose a chord, never a value or a qualification.
 //! On normalized time z in [0,1] its defect d - T F(x0 + z d) is affine.
 //! The stochastic semigroup contracts the infinity norm. With zero initial
 //! error the first and indicator errors are at most z R1 and z Rg. The
@@ -8,7 +8,7 @@ use crate::control::value::reward_moments::{
     PoissonMomentError, RewardMoments, RewardRow, uniformize_grid_with,
 };
 
-type Triple = [Interval; 3];
+type Columns = [Interval; 4];
 type Grid = Vec<(Vec<Option<RewardMoments>>, PoissonMomentError)>;
 
 fn root(parent: &mut [usize], mut i: usize) -> usize {
@@ -19,37 +19,38 @@ fn root(parent: &mut [usize], mut i: usize) -> usize {
     i
 }
 
-fn defect(i: usize, row: &RewardRow, start: &[Triple], delta: &[Triple], t: Interval)
-    -> Result<[f64; 4]>
+fn defect(i: usize, row: &RewardRow, start: &[Columns], delta: &[Columns], t: Interval)
+    -> Result<[f64; 5]>
 {
     let mag = |x: Interval| x.lower.abs().max(x.upper.abs());
-    let mut bounds = [0.0_f64; 4];
+    let mut bounds = [0.0_f64; 5];
     for end in [false, true] {
-        let at = |j: usize| -> Result<Triple> {
+        let at = |j: usize| -> Result<Columns> {
             let mut x = start[j];
             if end {
-                for k in 0..3 { x[k] = x[k].add(delta[j][k])?; }
+                for k in 0..4 { x[k] = x[k].add(delta[j][k])?; }
             }
             Ok(x)
         };
         let x = at(i)?;
-        let mut f = [row.flow, row.flow.mul(x[0])?.scale(2.0)?, Interval::point(0.0)];
+        let mut f = [row.flow, row.flow.mul(x[0])?.scale(2.0)?, Interval::point(0.0), Interval::point(0.0)];
         let mut coupling = Interval::point(mag(row.flow));
         for edge in &row.marks {
             let y = at(edge.target)?;
             if edge.target != i {
-                for k in 0..3 {
+                for k in 0..4 {
                     f[k] = f[k].add(y[k].sub(x[k])?.scale(edge.rate)?)?;
                 }
             }
             f[0] = f[0].add(edge.first)?;
             f[1] = f[1].add(edge.first.mul(y[0])?.scale(2.0)?)?.add(edge.second)?;
+            f[3] = f[3].add(edge.maker)?;
             coupling = coupling.add(Interval::point(mag(edge.first)))?;
         }
-        for k in 0..3 {
+        for k in 0..4 {
             bounds[k] = bounds[k].max(mag(delta[i][k].sub(t.mul(f[k])?)?));
         }
-        bounds[3] = t.mul(coupling)?.upper;
+        bounds[4] = t.mul(coupling)?.upper;
     }
     Ok(bounds)
 }
@@ -76,7 +77,7 @@ pub(super) fn propagate(
     let n = marked.len();
     let edges = marked.iter().fold(0usize, |v,r| v.saturating_add(r.marks.len()));
     let cost = n.saturating_add(edges).saturating_mul(3);
-    let bytes = n.saturating_mul(std::mem::size_of::<(usize, Triple, Triple, [f64;4], bool)>());
+    let bytes = n.saturating_mul(std::mem::size_of::<(usize, Columns, Columns, [f64;5], bool)>());
     if cost >= work.remaining() || work.memory_left().is_some_and(|m| m <= bytes as u64) {
         return full(stages, work);
     }
@@ -101,17 +102,18 @@ pub(super) fn propagate(
         parent[i] = id;
     }
     let zero = Interval::point(0.0);
-    let mut start = vec![[zero;3]; n];
-    let mut delta = vec![[zero;3]; n];
+    let mut start = vec![[zero;4]; n];
+    let mut delta = vec![[zero;4]; n];
     let mut matched = vec![false; n];
-    let mut bounds = vec![[0.0_f64;4]; n];
+    let mut bounds = vec![[0.0_f64;5]; n];
     for i in 0..n {
         let Some(m) = terminal[i] else { bounds[parent[i]][0] = f64::INFINITY; continue };
-        start[i] = [m.mean, m.second, Interval::point(indicator[i])];
+        start[i] = [m.mean, m.second, Interval::point(indicator[i]), zero];
         if fixed(i) { continue; }
         let Some(j) = table.project(&physical(i)).and_then(|j| prior.rows[j]) else { continue };
         let (Some(end), Some(g)) = (last.moments[j], prior.unresolved[j]) else { continue };
-        let target = [end.mean, end.second, g];
+        let maker = prior.maker_floor.get(j).copied().unwrap_or(0.);
+        let target = [end.mean, end.second, g, Interval::point(maker)];
         delta[i] = std::array::from_fn(|k| Interval::point(target[k].midpoint() - start[i][k].midpoint()));
         matched[parent[i]] = true;
     }
@@ -119,7 +121,7 @@ pub(super) fn propagate(
         let b = &mut bounds[parent[i]];
         if !matched[parent[i]] || !b[0].is_finite() { continue; }
         match defect(i, row, &start, &delta, t) {
-            Ok(r) => for k in 0..4 { b[k] = b[k].max(r[k]); },
+            Ok(r) => for k in 0..5 { b[k] = b[k].max(r[k]); },
             Err(_) => b[0] = f64::INFINITY,
         }
     }
@@ -127,7 +129,7 @@ pub(super) fn propagate(
         if parent[i] != i { continue; }
         let b = &mut bounds[i];
         if !matched[i] || !b[0].is_finite() { matched[i] = false; continue; }
-        b[1] = Interval::point(b[0]).scale(b[3]).and_then(|x| x.add(Interval::point(b[1])))
+        b[1] = Interval::point(b[0]).scale(b[4]).and_then(|x| x.add(Interval::point(b[1])))
             .map_or(f64::INFINITY, |x| x.upper);
         matched[i] = b[0] <= tolerance.mean.lower && b[1] <= tolerance.second.lower;
     }
@@ -150,9 +152,8 @@ pub(super) fn propagate(
             let m = RewardMoments { mean: read(0)?, second: read(1)?.max(zero) };
             if m.validate().is_err() { return full(stages, work); }
             column[i] = Some(m);
-            // No volume residual proof. Zero is only a lower bound on
-            // executed notional, never an assertion of no executions.
-            unresolved[i] = Some([read(2)?.clamp(0.0, 1.0)?, zero]);
+            // The volume column has its own defect; its width never gates cash.
+            unresolved[i] = Some([read(2)?.clamp(0.0, 1.0)?, read(3)?.max(zero)]);
         }
         grid.push((column, inherited));
     }

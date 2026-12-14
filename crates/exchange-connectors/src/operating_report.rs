@@ -6,6 +6,7 @@
 //! change of position value; each cut's ledger against the venue account
 //! read at that cut; venue-flagged Maker notional, the realized rates per
 //! elapsed second, and what cannot be attributed.
+mod volume;
 use crate::Result;
 use mm_core::joint::controller::Identity;
 use serde::Serialize;
@@ -14,6 +15,7 @@ use std::path::Path;
 
 #[derive(Serialize)]
 pub struct Report {
+    pub execution_volume: volume::Volume,
     pub identity: Identity,
     pub environment: crate::Environment,
     pub deployment: String,
@@ -182,6 +184,10 @@ fn log_growth_between(opening: i128, closing: i128) -> Result<mm_core::control::
 
 /// Read the fixed operating period from a verified Core checkpoint.
 pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Report> {
+    run_with_evidence(checkpoint, binding, None)
+}
+
+pub fn run_with_evidence(checkpoint: &Path, binding: &crate::execution::Binding, evidence: Option<&[u8]>) -> Result<Report> {
     let checkpoint = mm_core::checkpoint::load(checkpoint)?;
     let closing_state = &checkpoint.state;
     let contract = &closing_state.config.contract;
@@ -347,6 +353,7 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
         (funding_18, other_18, exact),
     )?;
     Ok(Report {
+        execution_volume: volume::build(closing_state, opened_ns, closed_ns, &closing_anchor.chain_sha256, evidence)?,
         identity: closing_state.config.contract.identity.clone(),
         environment: binding.environment,
         deployment: binding.deployment.clone(),

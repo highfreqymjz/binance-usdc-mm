@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 /// committed facts. Prices in ticks, quantities in lots.
 #[derive(Clone)]
 pub struct ControlInputs<'a> {
+    pub(crate) volume_rate: Option<f64>,
     pub now_ns: u64,
     /// The reconciled economic wealth enclosure (positive) of the cut.
     pub(crate) economic_wealth: Option<super::interval::Interval>,
@@ -1534,6 +1535,7 @@ mod tests {
     fn cut(venue: &Venue, inventory_lots: i64, orders: Vec<OrderBelief>) -> ControlInputs<'_> {
         let (bid, ask) = (venue.ticker.bid, venue.ticker.ask);
         ControlInputs {
+            volume_rate: None,
             now_ns: 1_000,
             // 10 000 USDC of reconciled wealth against lots of ~100 USDC.
             economic_wealth: Some(super::super::interval::Interval::point(TEST_WEALTH)),

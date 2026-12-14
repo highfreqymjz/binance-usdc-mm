@@ -448,6 +448,24 @@ pub fn continuation(
     precision: Precision,
     work: &mut dyn SolverWork,
 ) -> Result<Vec<Cash>> {
+    solve_tail(rows, settled, precision, None, work)
+}
+
+// For a finite terminal cut, the stationary solution is only a proposal.
+// With P the transient event kernel and v=sum_{j<k} P^j 1, 1<=v<=k,
+// Qv <= -min(rate)*(1-||P^k||)/k v. Hence the killed semigroup has
+// infinity norm <= k exp(-min(rate)*t/gain). Duhamel's formula bounds
+// the second-moment correction by survival*(d2 + 2*t*||B||*d1).
+// This retains the actual closeout at the cut, including its cross term.
+struct FiniteCut<'a> {
+    time: I,
+    end: &'a [Option<Cash>],
+}
+
+fn solve_tail(
+    rows: &[Row], settled: &[bool], precision: Precision, cut: Option<FiniteCut<'_>>,
+    work: &mut dyn SolverWork,
+) -> Result<Vec<Cash>> {
     precision.check()?;
     let n = rows.len();
     if n == 0 || n != settled.len() {
@@ -459,6 +477,8 @@ pub fn continuation(
     let mut current = buffer(n, empty_cash(), work)?;
     let mut next = buffer(n, empty_cash(), work)?;
     let mut beta = 0f64;
+    let mut coupling = 0f64;
+    let mut slowest = f64::INFINITY;
     for (i, row) in rows.iter().enumerate() {
         let rate = row.rate(n, work)?;
         if settled[i] {
@@ -477,8 +497,10 @@ pub fn continuation(
             cost = cost.add(I::point(mag(e.first)))?;
         }
         beta = beta.max(cost.div_positive(rate)?.upper);
+        coupling = coupling.max(cost.upper);
+        slowest = slowest.min(rate.lower);
     }
-    if rows
+    if cut.is_none() && rows
         .iter()
         .enumerate()
         .all(|(i, r)| r.marks.iter().all(|e| e.target == i || settled[e.target]))
@@ -516,12 +538,37 @@ pub fn continuation(
             alpha = alpha.max(survival[i].upper);
         }
         if alpha < 1.0 {
-            gain = Some(I::point(k as f64).div_positive(one().sub(I::point(alpha))?)?);
+            gain = Some((k, I::from_integer(k as i128).div_positive(one().sub(I::point(alpha))?)?));
             break;
         }
         std::mem::swap(&mut live, &mut survival);
     }
-    let g = gain.ok_or("Unknown: absorption unproved")?;
+    let (k, g) = gain.ok_or("Unknown: absorption unproved")?;
+    let correction = if let Some(cut) = cut {
+        let survival = cut.time.scale(-slowest)?.div_positive(g)?.exp()?.mul(I::from_integer(k as i128))?;
+        // ||m|| <= g beta. Bound the square with its own forcing term.
+        let mean = g.scale(beta)?;
+        let mut square = 0f64;
+        let mut terminal = [0f64; 2];
+        for (i, row) in rows.iter().enumerate() {
+            if settled[i] { continue; }
+            work.charge(1 + row.marks.len())?;
+            let end = cut.end[i].ok_or("Unknown: missing terminal")?;
+            terminal[0] = terminal[0].max(mag(end.mean));
+            terminal[1] = terminal[1].max(mag(end.second));
+            let mut force = z();
+            for edge in &row.marks { force = force.add(I::point(mag(edge.second)))?; }
+            square = square.max(force.div_positive(rates[i])?.upper);
+        }
+        let d1 = mean.add(I::point(terminal[0]))?;
+        let d2 = g.mul(I::point(square).add(mean.scale(beta)?.scale(2.)?)?)?.add(I::point(terminal[1]))?;
+        let first = survival.mul(d1)?.upper;
+        let second = survival.mul(d2.add(cut.time.scale(coupling)?.mul(d1)?.scale(2.)?)?)?.upper;
+        if first >= precision.cash || second >= precision.square {
+            return Err("Unknown: terminal correction requires calendar propagation".into());
+        }
+        [first, second]
+    } else { [0., 0.] };
     loop {
         work.charge(n)?;
         let (mut r1, mut r2, mut changed) = (0f64, 0f64, false);
@@ -554,8 +601,9 @@ pub fn continuation(
             changed |=
                 m.midpoint() != current[i].mean.lower || s.midpoint() != current[i].second.lower;
         }
-        let e1 = g.scale(r1)?;
-        let e2 = g.mul(I::point(r2).add(e1.scale(beta)?.scale(2.0)?)?)?;
+        let residual = g.scale(r1)?;
+        let e1 = residual.add(I::point(correction[0]))?;
+        let e2 = g.mul(I::point(r2).add(residual.scale(beta)?.scale(2.0)?)?)?.add(I::point(correction[1]))?;
         if e1.upper <= precision.cash && e2.upper <= precision.square {
             for (c, closed) in current.iter_mut().zip(settled) {
                 if *closed {
@@ -572,6 +620,43 @@ pub fn continuation(
         }
         std::mem::swap(&mut current, &mut next);
     }
+}
+
+/// Only a closed final disposal segment can use the stationary shortcut.
+/// The caller proves settlement from physical obligations, never from a zero rate.
+pub(super) fn finite_tail(
+    rows: &[Row], settled: &[bool], time: I, end: &[Option<Cash>], tolerance: Cash,
+    work: &mut dyn SolverWork,
+) -> Result<Option<Vec<Option<Cash>>>> {
+    if rows.len() != end.len() || settled.len() != end.len() || !settled.contains(&true)
+        || !settled.contains(&false) || end.iter().zip(settled).any(|(m, done)|
+            m.is_none() || (*done && *m != Some(empty_cash())))
+    { return Ok(None); }
+    let precision = Precision { cash: tolerance.mean.lower, square: tolerance.second.lower, notional: f64::MAX };
+    // For a short segment the transient expansion already has a small
+    // clock. Avoid paying for an absorption proof on that path.
+    for (row, &done) in rows.iter().zip(settled) {
+        if done { continue; }
+        work.charge(row.marks.len().saturating_add(1))?;
+        if time.upper * row.marks.iter().map(|e| e.rate).sum::<f64>() <= 1. { return Ok(None); }
+    }
+    let output_base = work.admitted();
+    let mut output = buffer(rows.len(), None, work)?;
+    let before = work.refusals();
+    let base = work.admitted();
+    let result = solve_tail(rows, settled, precision, Some(FiniteCut { time, end }), work);
+    let current = match result {
+        Ok(current) => current,
+        Err(error) => {
+            drop(output);
+            work.release_scratch(work.admitted().saturating_sub(output_base));
+            if work.refused_since(before) { return Err(error); }
+            return Ok(None);
+        }
+    };
+    for (slot, cash) in output.iter_mut().zip(current) { *slot = Some(cash); }
+    work.release_scratch(work.admitted().saturating_sub(base));
+    Ok(Some(output))
 }
 
 // Same physical suffix. For x=(C+a)/wa, y=(C+b)/wb,

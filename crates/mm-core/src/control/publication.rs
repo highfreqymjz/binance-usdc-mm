@@ -55,6 +55,7 @@ pub(crate) struct FundingSettlement {
 }
 
 pub(crate) struct ReleaseInputs<'a> {
+    pub track_volume: bool,
     pub law: &'a dyn EventLaw,
     pub economics: &'a RowEconomics<'a>,
     /// The disposal's economics: the same, with the taker schedule its
@@ -152,6 +153,9 @@ pub(crate) struct PublishedValue {
 /// measured by the caller.
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ReleaseStages {
+    /// Original position of a challenger moved up by incremental Maker volume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_promotion: Option<usize>,
     pub residual_rows: usize,
     #[serde(default)]
     pub reused_exit_proofs: usize,
@@ -412,6 +416,10 @@ pub(crate) struct ReleasedMoments {
     /// Scheduling only. Old tables have no evidence and retain their order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub maker_floor: Vec<f64>,
+    /// None for a path that can leave the ordinary projection. A floor
+    /// alone must never win a comparison against a complete plan.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub maker_ceiling: Vec<Option<f64>>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -442,7 +450,7 @@ impl ReleasedMoments {
     ) -> Result<Self> {
         let (mean_ceiling, hull) = Self::bounds(&rows, moment_slopes, &nodes)?;
         let released = Self {
-            rows, mean_ceiling, hull, maker_floor: Vec::new(),
+            rows, mean_ceiling, hull, maker_floor: Vec::new(), maker_ceiling: Vec::new(),
             timing_path_cash, timing_mean_cash, moment_slopes, nodes, unresolved,
         };
         released.validate(released.rows.len())?;
@@ -574,6 +582,8 @@ impl ReleasedMoments {
         let n = self.mean_ceiling.len();
         if self.rows.len() != rows || self.unresolved.len() != n
             || (!self.maker_floor.is_empty() && self.maker_floor.len() != n)
+            || (!self.maker_ceiling.is_empty() && (self.maker_ceiling.len() != self.maker_floor.len()
+                || self.maker_ceiling.iter().zip(&self.maker_floor).any(|(u,l)| u.is_some_and(|u| !u.is_finite() || u < *l))))
             || self.maker_floor.iter().any(|v| !v.is_finite() || *v < 0.0)
             || self.rows.iter().flatten().any(|&row| row >= n)
             || self.nodes.is_empty()
@@ -596,7 +606,7 @@ impl ReleasedMoments {
 
     fn heap_bytes(&self) -> u64 {
         self.nodes.iter().fold(
-            vec_heap(&self.rows).saturating_add(vec_heap(&self.unresolved)).saturating_add(vec_heap(&self.maker_floor))
+            vec_heap(&self.rows).saturating_add(vec_heap(&self.unresolved)).saturating_add(vec_heap(&self.maker_floor)).saturating_add(vec_heap(&self.maker_ceiling))
                 .saturating_add(vec_heap(&self.mean_ceiling)).saturating_add(vec_heap(&self.nodes)),
             |bytes, node| bytes.saturating_add(vec_heap(&node.moments)),
         )
@@ -905,25 +915,24 @@ impl ReleasedReader<'_> {
         self.read_with_wealth(states, true).map(|(read, _)| read)
     }
 
-    /// Frozen-window lower bound for scheduling only, over the least
-    /// favourable inventory cut. Unknown volume cannot promote a plan.
-    pub(crate) fn maker_priority(&self, stages: &[Staged]) -> Option<f64> {
+    /// Same full observation window for every plan and inventory cut.
+    /// Only closed paths supply an upper bound, never a censored first exit.
+    pub(crate) fn maker(&self, stage: &Staged) -> Option<Interval> {
         let m = &self.piece.moments;
-        if !self.table.rolling || m.maker_floor.is_empty() { return None; }
-        let mut floor = f64::INFINITY;
-        for stage in stages {
-            if stage.error != 0.0 { return None; }
-            let mut total = Interval::point(0.0);
-            let mut volume = Interval::point(0.0);
-            for b in &stage.states {
-                let row = m.rows[self.table.project(&b.state)?]?;
-                volume = volume.add(Interval::point(m.maker_floor[row]).scale(b.mass).ok()?).ok()?;
-                total = total.add(Interval::point(b.mass)).ok()?;
-            }
-            floor = floor.min(volume.div_positive(total).ok()?.lower);
+        if !self.table.rolling || stage.error != 0.0 || m.maker_ceiling.is_empty() { return None; }
+        let mut total = Interval::point(0.);
+        let mut volume = total;
+        for b in &stage.states {
+            if b.mass == 0. { continue; }
+            let row = m.rows[self.table.project(&b.state)?]?;
+            let range = Interval::new(m.maker_floor[row], m.maker_ceiling[row]?).ok()?;
+            volume = volume.add(range.scale(b.mass).ok()?).ok()?;
+            total = total.add(Interval::point(b.mass)).ok()?;
         }
-        floor.is_finite().then_some(floor.max(0.0))
+        volume.div_positive(total).ok()
     }
+
+    pub(crate) fn volume_target(&self, rate: f64) -> f64 { rate * self.remaining }
 
     pub(crate) fn read_with_wealth(&self, states: &[Branch], needs_span: bool) -> Result<(ValueRead, f64)> {
         self.piece.moments.read_law(&self.scope, states, needs_span, self.remaining, |state| self.table.project(state))
@@ -1518,6 +1527,7 @@ fn moment_disposal(
     }
     let zero = Interval::point(0.0);
     let mut moments = Vec::new();
+    let mut final_settlement = None;
     if !physical.nodes.is_empty() {
         let rows = super::kernel::generator::build_reward_rows(
             &mut physical, inputs.law, &policy, inputs.disposal_economics, inputs.cutoff_ns - piece_start, None, &[],
@@ -1540,6 +1550,13 @@ fn moment_disposal(
                 None
             };
             moments.push(cash.map(RewardMoments::deterministic).transpose()?);
+        }
+        if rows.status.iter().all(|s| *s == super::kernel::generator::RowStatus::Built)
+            && moments.iter().all(Option::is_some) && physical.len() > 1
+        {
+            reserve_solver_items::<bool>(work, physical.len())?;
+            final_settlement = Some(physical.nodes.iter()
+                .map(|node| super::terminal::wealth_is_final(&node.state().core)).collect::<Vec<_>>());
         }
         segments.push(DisposalRewardSegment {
             rows, duration: disposal_duration(piece_start, inputs.cutoff_ns)?, funding: Vec::new(), outstanding: Vec::new(),
@@ -1580,7 +1597,13 @@ fn moment_disposal(
             poisson = poisson.shifted(cash_hull)?;
         }
         apply_boundary(&segment.boundary, &segment.certified, &mut moments, work)?;
-        let propagated = uniformize(&segment.rows, &moments, segment.duration, tolerance, poisson, stages, work)?;
+        let accelerated = if let Some(settled) = final_settlement.take() {
+            super::local::finite_tail(segment.rows.reward_rows()?, &settled, segment.duration, &moments, tolerance, work)?
+        } else { None };
+        let propagated = match accelerated {
+            Some(values) => (values, poisson),
+            None => uniformize(&segment.rows, &moments, segment.duration, tolerance, poisson, stages, work)?,
+        };
         if index == 0 && reusable && segment.rows.status.iter().all(|status|
             *status == super::kernel::generator::RowStatus::Built)
         {
@@ -2001,10 +2024,24 @@ fn ordinary_moment_piece(
     reserve_solver_items::<Option<Interval>>(work, columns.len())?;
     let unresolved = columns.iter().map(|entry| entry.map(|x| x[0])).collect();
     // Only rolling releases are read with the whole observation window.
-    let maker_floor = if inputs.rolling && columns.iter().flatten().any(|x| x[1].lower > 0.0) {
+    let maker_floor = if inputs.track_volume && inputs.rolling && columns.iter().flatten().any(|x| x[1].lower > 0.0) {
         reserve_solver_items::<f64>(work, columns.len())?;
         columns.iter().map(|entry| entry.map_or(0.0, |x| x[1].lower.max(0.0))).collect()
     } else { Vec::new() };
+    let maker_ceiling = if maker_floor.is_empty() { Vec::new() } else {
+        reserve_solver_items::<Option<f64>>(work, columns.len())?;
+        // A certified cash boundary carries no proof of subsequent volume.
+        // Reuse the reachability pass to exclude just its predecessors.
+        let incomplete = if boundary.iter().any(Option::is_some) {
+            reserve_solver_items::<Option<RewardMoments>>(work, columns.len())?;
+            let ends: Vec<_> = terminal_moments.iter().zip(&boundary)
+                .map(|(&m, b)| if b.is_some() { None } else { m }).collect();
+            Some(super::value::reward_moments::uncertified(marked, &ends, work)?)
+        } else { None };
+        columns.iter().enumerate().map(|(i, entry)| {
+            if incomplete.as_ref().is_some_and(|v| v[i]) { None } else { entry.map(|x| x[1].upper) }
+        }).collect()
+    };
     drop(columns);
     reserve_solver_items::<MomentNode>(work, node_count)?;
     // Move each grid column into the release. Only the interface at the
@@ -2083,6 +2120,7 @@ fn ordinary_moment_piece(
         moment_rows, timing_path_cash, timing_mean_cash, moment_slopes, moment_nodes, unresolved,
     )?;
     released.maker_floor = maker_floor;
+    released.maker_ceiling = maker_ceiling;
     Ok(Some((PublishedPiece {
         start_ns, end_ns, moments: released, reference_wealth,
         interpolation_error, enclosure,

@@ -17,9 +17,8 @@
 //! `stage(cut, plan)` is the model's post-submission state law S_a: the
 //! Core's commitments at the cut, then the plan's commands as model Send
 //! events or waiting intents, with the
-//! Core's normalized FIFO beliefs (the two sides' filtered beliefs taken as
-//! their product: each side's belief is filtered by the Core on its own
-//! level) and, for every command already in flight, the posterior of its
+//! Core's normalized FIFO beliefs (a product reference with a coupling
+//! error bound for dependence absent from the marginals) and, for every command already in flight, the posterior of its
 //! hidden answer phase given no answer by its age (§3:
 //! p ← p exp(aD₀)/(p exp(aD₀)1)). A working order without a FIFO belief is
 //! Unknown: no uniform or depth-bound default.
@@ -573,29 +572,17 @@ pub(crate) fn stage(
 ///   order on it, and a phase coordinate only while a command of the cut is
 ///   unanswered on it; a coordinate the side's responsibilities do not have
 ///   is not expanded.
-/// - Within a side, the queue belief and the phase posterior are both
-///   conditioned on the same observed history (order seen resting, no
-///   answer by the command's age). Given that history the venue's request
-///   clock does not act on the external lots ahead at the level, so the
-///   side's joint law is their product (declared conditional
-///   independence). Hidden effects are not in the support: an effect the
-///   Trader has seen is a Core fact (`awaiting_receipt`), an unseen one is
-///   the phase's own answer event.
-/// - Across sides the Core filters each queue on its own level's public
-///   events and each command's answer clock on its own request; it keeps
-///   no cross-side joint belief, so the two sides' laws are combined as a
-///   product (declared approximation: a common connection delay of two
-///   requests sent together is not modelled).
+/// - Only the command ages and queue marginals are observed. The product
+///   is a quadrature reference. Shared delays and queue/phase dependence
+///   are covered by the coupling bound in `dependence_tv`.
 /// - Own fills matched but not yet reported are one coordinate of the
-///   side's queue law (`QueueBelief::joint`): (A, U) with U the service
+///   side's queue law (`QueueBelief::joint_atoms`): (A, U) with U the service
 ///   past the front since the last private report, U > 0 only at A = 0
 ///   (FIFO). The side's hidden fill is f = min(Q, U), Q the remaining lots
 ///   the Trader sees; each atom with f > 0 is staged as that service
 ///   applied before the plan's sends (`Change::Serve` at A = 0: inventory,
 ///   booked cash at the Maker fee, the unreported record and the netting
-///   of an Amend in flight). Within the side (A, U) and the command phase
-///   are combined as a product: the phase posterior is conditioned on the
-///   command's age only (declared conditional independence, as above).
+///   of an Amend in flight). The entire (A, U) law is one factor.
 pub(crate) struct StageCut {
     wealth: Option<Interval>,
     /// Obligations: the Core's orders, commands in flight, deferred intents,
@@ -604,7 +591,7 @@ pub(crate) struct StageCut {
     /// (`cut_condition`). The latent coordinates are filled from `belief`.
     obligations: joint_fill::State,
     /// The joint belief over the latent coordinates, held as its two side
-    /// factors (the declared cross-side product, see above): per side atom,
+    /// factors (the product reference, see above): per side atom,
     /// the lots ahead of the side's working order (None: no working order),
     /// the own lots matched and unreported (0 without them), the hidden
     /// answer phase of its command in flight (0 without one), and its
@@ -615,13 +602,12 @@ pub(crate) struct StageCut {
     sides: [SideLaw; 2],
     /// Probability error of the belief, as a total-variation distance (½ of
     /// the L1 distance between the support and the conditional law it
-    /// stands for; probability units, no money): the phase posteriors'
-    /// truncation and rounding.
+    /// stands for; probability units, no money): phase truncation,
+    /// rounding and dependence unidentified by the observed marginals.
     probability_tv: f64,
     /// The posterior of the answer phase of the Core's reduction in flight
     /// and unanswered at the cut, (phase, mass); the single atom (0, 1)
-    /// otherwise. Combined with `belief` as a product (declared: a
-    /// reduction's answer clock is its own request's).
+    /// otherwise. Included in the same coupling bound as ordinary commands.
     reduce_phase: Vec<(u8, f64)>,
 }
 
@@ -679,6 +665,42 @@ fn side_law(
         return Err("staged belief has no mass".into());
     }
     Ok(law)
+}
+
+/// Couple any joint law with these marginals to the product reference.
+/// Keep one coordinate and redraw all others independently. Each redraw
+/// differs with probability 1 - sum(p²). A union bound holds even for
+/// perfectly shared delays. Keeping the most diffuse factor costs least.
+/// This bound requires staging all supported combinations before scoring.
+fn dependence_tv(sides: &[SideLaw; 2], reduction: &[(u8, f64)],
+    work: &mut dyn super::inventory::SolverWork,
+) -> Result<f64> {
+    fn mismatch<T>(law: &[T], mass: impl Fn(&T) -> f64,
+        work: &mut dyn super::inventory::SolverWork,
+    ) -> Result<f64> {
+        if law.len() <= 1 { return Ok(0.); }
+        work.charge(law.len())?;
+        let mut total = Interval::point(0.);
+        let mut same = Interval::point(0.);
+        for atom in law {
+            let p = Interval::point(mass(atom));
+            total = total.add(p)?;
+            same = same.add(p.square()?)?;
+        }
+        Ok(Interval::point(1.).sub(same.div_positive(total.square()?)?)?.upper.clamp(0., 1.))
+    }
+    let mut errors = [0.; 5];
+    for (i, side) in sides.iter().enumerate() {
+        if let Some(q) = &side.queue { errors[2*i] = mismatch(q, |a| a.2, work)?; }
+        if let Some(p) = &side.phases { errors[2*i+1] = mismatch(p, |a| a.1, work)?; }
+    }
+    errors[4] = mismatch(reduction, |a| a.1, work)?;
+    errors.sort_unstable_by(f64::total_cmp);
+    let mut bound = Interval::point(0.);
+    for &e in &errors[..4] {
+        if e > 0. { bound = bound.add(Interval::point(e))?; }
+    }
+    Ok(bound.upper.min(1.))
 }
 
 impl StageCut {
@@ -771,7 +793,11 @@ impl StageCut {
         let (bid_queue, ask_queue) = (queue(0)?, queue(1)?);
         let sides = [side_law(bid_queue, bid_phases, work)?, side_law(ask_queue, ask_phases, work)?];
         probability_l1 += queue_l1[0] + queue_l1[1];
-        Ok(Self { wealth: cut.economic_wealth, obligations, sides, probability_tv: (probability_l1 / 2.0).min(1.0), reduce_phase })
+        let dependence = dependence_tv(&sides, &reduce_phase, work)?;
+        let probability_tv = if dependence == 0. { probability_l1 / 2. } else {
+            Interval::point(dependence).add(Interval::point(probability_l1 / 2.))?.upper
+        }.min(1.);
+        Ok(Self { wealth: cut.economic_wealth, obligations, sides, probability_tv, reduce_phase })
     }
 
     pub(crate) fn stage(

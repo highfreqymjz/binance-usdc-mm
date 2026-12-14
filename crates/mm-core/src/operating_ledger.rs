@@ -541,3 +541,50 @@ mod tests {
         Ok(())
     }
 }
+
+/// Optional frozen scheduling evidence from an account-scoped operating report.
+/// Uses the fixed checkpoint deadline, never establishes economic eligibility.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VolumeProgress {
+    pub venue: String,
+    pub account: String,
+    pub instrument: String,
+    pub currency: String,
+    pub closing_chain_sha256: String,
+    pub as_of_ns: u64,
+    pub target_ns: u64,
+    pub fx_until_ns: u64,
+    pub usd_nanos_per_unit: i128,
+    pub gross_execution_atoms: i128,
+    pub retained_atom_usd_nanos: i128,
+    pub money_decimals: u8,
+}
+
+pub const VOLUME_TARGET_USD: i128 = 100_000_000; // HFT_VOLUME §1, reporting only.
+impl VolumeProgress {
+    /// Settlement units per calendar second. Deduct all subsequent bookings
+    /// even if late: an overestimate of progress can only reduce urgency.
+    pub(crate) fn required_rate(&self, state: &crate::engine::State, now: u64) -> Option<f64> {
+        let contract = &state.config.contract;
+        let id = &contract.identity;
+        if let Some(close) = state.operating_ledger.closing.as_ref()
+            && close.completed_ns == self.as_of_ns
+            && close.wal_anchor.as_ref().is_none_or(|a| a.chain_sha256 != self.closing_chain_sha256)
+        { return None; }
+        if self.venue != id.venue || self.account != id.account || self.instrument != id.instrument
+            || self.currency != id.settlement_currency || self.money_decimals != contract.money_decimals
+            || crate::journal::parse_hex(&self.closing_chain_sha256).is_none() || self.usd_nanos_per_unit <= 0
+            || self.gross_execution_atoms < 0 || self.retained_atom_usd_nanos < 0
+            || now < self.as_of_ns || now >= self.fx_until_ns || now >= self.target_ns
+            || self.target_ns.checked_sub(self.as_of_ns)? > 30 * 86_400_000_000_000 { return None; }
+        let added = state.ledger.gross_execution_atoms()?.checked_sub(self.gross_execution_atoms)?;
+        if added < 0 { return None; }
+        let scale = 10_i128.checked_pow(self.money_decimals.into())?;
+        let target = VOLUME_TARGET_USD.checked_mul(1_000_000_000)?.checked_mul(scale)?;
+        let gap = target.checked_sub(self.retained_atom_usd_nanos)?
+            .checked_sub(added.checked_mul(self.usd_nanos_per_unit)?)?;
+        (gap > 0).then(|| gap as f64 / scale as f64 / self.usd_nanos_per_unit as f64
+            * 1e9 / (self.target_ns - now) as f64)
+    }
+}

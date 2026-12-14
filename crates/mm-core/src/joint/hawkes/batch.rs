@@ -1,4 +1,4 @@
-//! A marked count law on explicitly covered receive intervals.
+//! A marked packet law on explicitly covered receive intervals.
 use super::{EventKind, ExactEvent, Mark, MarkContext, Memory, Parameters, warmed_memory};
 use crate::Result;
 use std::collections::BTreeMap;
@@ -13,34 +13,37 @@ fn mark_counts<'a>(marks: impl IntoIterator<Item = (usize, &'a Mark)>) -> MarkCo
     counts
 }
 
-/// The law uses the integrated intensity of the common pre-batch memory.
-/// Each channel's marked count measure is Poisson on the shared left-limit
-/// support. The next memory receives all excitations at the covered endpoint.
-#[derive(Debug, Clone)]
+/// One arrival at the visible endpoint. Conditional on packet size K,
+/// the unordered marks have multinomial probabilities λ_i / Σλ times
+/// the channel mark mass. The size distribution is not inferred here.
 struct Forecast<'a> {
-    means: &'a [f64],
+    rates: &'a [f64],
+    compensator: f64,
     support_masses: &'a [f64],
 }
 
 impl Forecast<'_> {
-    fn log_empty_probability(&self) -> f64 {
-        -self.means.iter().sum::<f64>()
-    }
-
     fn log_probability(
         &self,
         law: &Parameters,
         context: &MarkContext,
         counts: &MarkCounts,
     ) -> Result<f64> {
-        let mut ll = self.log_empty_probability();
+        let mut ll = -self.compensator;
+        let total = self.rates.iter().sum::<f64>();
+        let size = counts.values().sum::<usize>();
+        if size > 0 {
+            if !total.is_finite() || total <= 0. { return Err("invalid packet rate".into()); }
+            ll -= (size - 1) as f64 * total.ln();
+            for n in 2..=size { ll += (n as f64).ln(); }
+        }
         for (&(channel, quantity, offset), &count) in counts {
-            let mean = *self.means.get(channel).ok_or("unknown batch channel")?;
-            if quantity <= 0 || mean <= 0.0 {
+            let rate = *self.rates.get(channel).ok_or("unknown batch channel")?;
+            if quantity <= 0 || rate <= 0.0 {
                 return Err("observed batch mark has zero probability".into());
             }
             let mark = Mark { quantity, offset };
-            let log_rate = mean.ln()
+            let log_rate = rate.ln()
                 + context.supported_log_probability(law, channel, &mark, self.support_masses)?;
             if !log_rate.is_finite() {
                 return Err("observed batch mark lies outside its left-limit support".into());
@@ -59,11 +62,11 @@ impl Forecast<'_> {
     }
 }
 
-/// Storage one likelihood reuses for all its batches: the count means and
+/// Storage one likelihood reuses for all its batches: the endpoint rates and
 /// the per-basis decay and integrated decay of the interval.
 #[derive(Default)]
 struct Scratch {
-    means: Vec<f64>,
+    rates: Vec<f64>,
     decay: Vec<f64>,
     integral: Vec<f64>,
 }
@@ -99,7 +102,7 @@ impl Memory {
             return Err("batch requires a positive covered interval".into());
         }
         // Score using the common pre-batch features and support.
-        let Scratch { means, decay, integral } = scratch;
+        let Scratch { rates, decay, integral } = scratch;
         let dt = end - self.time;
         decay.clear();
         integral.clear();
@@ -108,26 +111,18 @@ impl Memory {
             decay.push(exponent.exp());
             integral.push(Self::integrated_decay(*beta, dt));
         }
-        means.clear();
-        means.extend_from_slice(baseline);
-        for (value, row) in means.iter_mut().zip(&law.excitation) {
-            *value = self.integrate_excitation(row, |basis| integral[basis], *value * dt);
-            if !value.is_finite() {
-                return Err("integrated intensity overflow".into());
-            }
+        rates.clear();
+        let mut compensator = 0.;
+        for ((&b, row), &mass) in baseline.iter().zip(&law.excitation).zip(support_masses) {
+            if mass == 0. { rates.push(0.); continue; }
+            compensator += self.integrate_excitation(row, |j| integral[j], b * dt);
+            rates.push(self.integrate_excitation(row, |j| decay[j], b));
+        }
+        if !compensator.is_finite() || compensator < 0. {
+            return Err("invalid integrated packet intensity".into());
         }
         self.apply_decay(end, decay.iter().copied());
-        for (mean, mass) in means.iter_mut().zip(support_masses) {
-            if *mass == 0.0 {
-                *mean = 0.0;
-            }
-        }
-        if means.iter().any(|mean| !mean.is_finite() || *mean < 0.0)
-            || !means.iter().sum::<f64>().is_finite()
-        {
-            return Err("invalid batch count means".into());
-        }
-        let forecast = Forecast { means, support_masses };
+        let forecast = Forecast { rates, compensator, support_masses };
         let likelihood = forecast.log_probability(law, context, counts)?;
         for (&(channel, quantity, _), &count) in counts {
             let gain = law.channels[channel].excitation_strength(quantity)? * count as f64;

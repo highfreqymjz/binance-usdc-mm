@@ -291,40 +291,16 @@ impl PendingCommand {
 }
 
 
-/// One service episode of exactly `served` lots against a latent queue of
-/// `ahead` lots and an order of `remaining` lots, by the one FIFO primitive
-/// of the Trader's filter (`execution::QueueBelief::serve_outcomes` on the
-/// point belief): the own fill and the queue ahead after it.
+/// Point reads share the filter primitives without constructing a posterior.
 pub(crate) fn served_point(ahead: u64, served: u64, remaining: u64) -> Result<(u64, u64)> {
-    let lots = |value: u64| i64::try_from(value).map_err(|_| "queue lots overflow");
-    let outcomes = crate::control::execution::QueueBelief::point(lots(ahead)?)
-        .serve_outcomes(&[(lots(served)?, 1.0)], lots(remaining)?)?;
-    let [(fill, _, after)] = outcomes.as_slice() else {
-        return Err("a point service has one outcome".into());
-    };
-    let [(after, _)] = after.atoms() else {
-        return Err("a point service leaves a point queue".into());
-    };
-    Ok((u64::try_from(*fill).map_err(|_| "negative fill")?, u64::try_from(*after).map_err(|_| "negative queue")?))
+    let lots = |n| i64::try_from(n).map_err(|_| "queue lots overflow");
+    let (left, past) = crate::control::execution::QueueBelief::displace(lots(ahead)?, lots(served)?);
+    Ok((past.min(lots(remaining)?) as u64, left as u64))
 }
 
-/// The removal of one displayed lot of a level with `ahead` latent lots
-/// ahead of the own order and `behind` behind it, by the one FIFO removal
-/// primitive (`execution::QueueBelief::remove` of one lot among the
-/// population L = ahead + behind, odds ω, B_a = L − a): the probabilities
-/// that the lot came from ahead and from behind.
 pub(crate) fn lot_removal_split(ahead: u64, behind: u64, odds: f64) -> Result<(f64, f64)> {
-    let lots = |value: u64| i64::try_from(value).map_err(|_| "queue lots overflow");
-    let population = lots(ahead.checked_add(behind).ok_or("queue level overflow")?)?;
-    if population == 0 {
-        return Err("a removal from an empty level".into());
-    }
-    let mut belief = crate::control::execution::QueueBelief::point(lots(ahead)?);
-    let (from_ahead, _) = belief.remove(1, population, odds)?;
-    if !(0.0..=1.0).contains(&from_ahead) {
-        return Err("queue removal split is not a probability".into());
-    }
-    Ok((from_ahead, 1.0 - from_ahead))
+    i64::try_from(ahead.checked_add(behind).ok_or("queue level overflow")?).map_err(|_| "queue lots overflow")?;
+    crate::control::execution::QueueBelief::removal_probability(ahead as i64, behind as i64, odds)
 }
 
 /// A whole-tick translation of every absolute price coordinate (A1.1: the

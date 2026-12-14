@@ -153,6 +153,9 @@ enum Mode {
     },
     /// Reconcile the closed operating period recorded in a Core checkpoint.
     OperatingReport {
+        /// Optional account statement, conversion intervals and capacity evidence.
+        #[arg(long)]
+        volume_evidence: Option<PathBuf>,
         #[arg(long)]
         config: PathBuf,
         #[arg(long)]
@@ -635,7 +638,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 "pending_commands": state.pending_commands().count(),
             }))
         }
-        Mode::OperatingReport { config, checkpoint } => {
+        Mode::OperatingReport { config, checkpoint, volume_evidence } => {
             let config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
             if config.binding.venue != cli.venue
                 || config.binding.environment != cli.environment
@@ -643,7 +646,18 @@ fn run_cli(cli: Cli) -> Result<()> {
             {
                 return Err("operating report CLI/config identity mismatch".into());
             }
-            let report = exchange_connectors::operating_report::run(checkpoint, &config.binding)?;
+            let evidence = volume_evidence.as_ref().map(|path| -> Result<Vec<u8>> {
+                use std::io::Read;
+                let mut bytes = Vec::new();
+                std::fs::File::open(path).map_err(|e| e.to_string())?
+                    .take((cli.maximum_bytes as u64).saturating_add(1))
+                    .read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+                if bytes.len() > cli.maximum_bytes { return Err("volume evidence exceeds input limit".into()); }
+                Ok(bytes)
+            }).transpose()?;
+            let report = exchange_connectors::operating_report::run_with_evidence(
+                checkpoint, &config.binding, evidence.as_deref(),
+            )?;
             write_json(&mut std::io::stdout().lock(), &report)
         }
         Mode::ValidateExecution { config } => {

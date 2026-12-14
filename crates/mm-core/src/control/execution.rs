@@ -1290,15 +1290,15 @@ impl PrintService<'_> {
                     // The joint (A, U) support: a service of others past
                     // the lots ahead reached lots behind the order, so the
                     // order was wholly served (U saturates at REACHED_PAST).
-                    let joint = after.joint();
+                    let support = after.joint_atoms().count();
                     // Admit the memory of these successors before forming them.
-                    let Some(additional) = joint.len().checked_mul(draws.len()) else { return Ok(None) };
+                    let Some(additional) = support.checked_mul(draws.len()) else { return Ok(None) };
                     if work.admit(additional).is_none() || next.try_reserve(additional).is_err() {
                         return Ok(None);
                     }
                     for &(served, weight) in &draws {
                         let key = (remaining - count, service_left - served, population - count - served);
-                        next.extend(joint.iter().map(|&(ahead, u, w)| {
+                        next.extend(after.joint_atoms().map(|(ahead, u, w)| {
                             let u = if served > ahead { REACHED_PAST } else { u };
                             (key, (ahead - served).max(0), u, branch * weight * w)
                         }));
@@ -1318,14 +1318,14 @@ impl PrintService<'_> {
             }
             previous = ms;
         }
-        if work.admit(states.values().map(|(_, belief)| belief.atoms.len()).sum()).is_none() {
+        if work.admit(states.values().map(|(_, belief)| belief.joint_atoms().count()).sum()).is_none() {
             return Ok(None);
         }
-        let joint: Vec<(i64, i64, f64)> = states.into_iter()
+        let mut joint = states.iter()
             .filter(|((remaining, service_left, _), _)| *remaining == 0 && *service_left == 0)
-            .flat_map(|(_, (mass, belief))| belief.joint().into_iter().map(move |(ahead, u, w)| (ahead, u, mass * w)))
-            .collect();
-        if joint.is_empty() {
+            .flat_map(|(_, (mass, belief))| belief.joint_atoms().map(move |(ahead, u, w)| (ahead, u, mass * w)))
+            .peekable();
+        if joint.peek().is_none() {
             return Err("queue window lost its conditional mass".into());
         }
         Ok(Some((QueueBelief::from_joint(joint)?, exposure)))
@@ -1337,8 +1337,8 @@ fn merge_state(states: &mut BTreeMap<(i64, i64, i64), (f64, QueueBelief)>, key: 
     match states.get_mut(&key) {
         Some((held, existing)) => {
             let total = *held + mass;
-            let mut joint: Vec<(i64, i64, f64)> = existing.joint().into_iter().map(|(a, u, w)| (a, u, w * *held / total)).collect();
-            joint.extend(belief.joint().into_iter().map(|(a, u, w)| (a, u, w * mass / total)));
+            let joint = existing.joint_atoms().map(|(a, u, w)| (a, u, w * *held / total))
+                .chain(belief.joint_atoms().map(|(a, u, w)| (a, u, w * mass / total)));
             if let Ok(mixed) = QueueBelief::from_joint(joint) {
                 *existing = mixed;
             }
@@ -1435,17 +1435,6 @@ pub const REACHED_PAST: i64 = i64::MAX / 4;
 impl QueueBelief {
     pub fn point(lots: i64) -> Self {
         Self { atoms: vec![(lots.max(0), 1.0)], beyond: Vec::new() }
-    }
-
-    /// The conditional law of the lots served past the front given A = 0
-    /// (`beyond`), with the point 0 written out.
-    pub fn beyond(&self) -> Vec<(i64, f64)> {
-        if self.beyond.is_empty() { vec![(0, 1.0)] } else { self.beyond.clone() }
-    }
-
-    /// The joint (A, U, mass) support: U only at A = 0.
-    pub fn joint(&self) -> Vec<(i64, i64, f64)> {
-        self.joint_atoms().collect()
     }
 
     /// Visit the conditional FIFO law without copying the hidden-service
@@ -1587,19 +1576,35 @@ impl QueueBelief {
     /// Merge equal lots, drop zero masses and normalize.
     fn settle(&mut self) {
         self.atoms.sort_by_key(|atom| atom.0);
-        let mut merged: Vec<(i64, f64)> = Vec::with_capacity(self.atoms.len());
-        for &(lots, mass) in &self.atoms {
-            match merged.last_mut() {
-                Some(last) if last.0 == lots => last.1 += mass,
-                _ => merged.push((lots, mass)),
-            }
-        }
+        self.atoms.dedup_by(|next, prior| {
+            if next.0 != prior.0 { return false; }
+            prior.1 += next.1;
+            true
+        });
+        let merged = &mut self.atoms;
         merged.retain(|atom| atom.1 > 0.0);
         let total: f64 = merged.iter().map(|atom| atom.1).sum();
-        for atom in &mut merged {
+        for atom in merged {
             atom.1 /= total;
         }
-        self.atoms = merged;
+    }
+
+    /// Exact FIFO displacement and service beyond the front.
+    pub(crate) fn displace(ahead: i64, served: i64) -> (i64, i64) {
+        ((ahead - served).max(0), (served - ahead).max(0))
+    }
+
+    /// One removal is a Bernoulli draw from the tilted population.
+    pub(crate) fn removal_probability(ahead: i64, behind: i64, odds: f64) -> Result<(f64, f64)> {
+        if ahead < 0 || behind < 0 || (ahead == 0 && behind == 0) || !odds.is_finite() || odds <= 0. {
+            return Err("invalid queue removal".into());
+        }
+        if ahead == 0 { return Ok((0., 1.)); }
+        if behind == 0 { return Ok((1., 0.)); }
+        // Divide by the larger weight to avoid overflow and retain small tails.
+        let (a,b) = if odds >= 1. { (ahead as f64, behind as f64 / odds) }
+            else { (ahead as f64 * odds, behind as f64) };
+        Ok((a / (a+b), b / (a+b)))
     }
 
     /// A print of `lots` ordinary lots at the price with allocation
@@ -1616,21 +1621,16 @@ impl QueueBelief {
         // reaching the queue moves (a, u) to (a − S, u) while S ≤ a, else
         // to (0, u + S − a): the service past the front is the own order's
         // (unreported until its private report).
-        let joint = self.joint();
-        let branches = joint.len().checked_mul(law.len())?;
+        let branches = self.joint_atoms().count().checked_mul(law.len())?;
         work.admit(branches)?;
-        let mut next = Vec::new();
-        next.try_reserve_exact(branches).ok()?;
-        for &(ahead, u, mass) in &joint {
-            for &(served, probability) in &law {
-                next.push(if served <= ahead {
-                    (ahead - served, u, mass * probability)
-                } else {
-                    (0, u.saturating_add(served - ahead).min(REACHED_PAST), mass * probability)
-                });
-            }
-        }
-        *self = Self::from_joint(next).ok()?;
+        let next = self.joint_atoms().flat_map(|(ahead, u, mass)| {
+            law.iter().map(move |&(served, probability)| {
+                let (left, past) = Self::displace(ahead, served);
+                (left, u.saturating_add(past).min(REACHED_PAST), mass * probability)
+            })
+        });
+        let updated = Self::from_joint(next).ok()?;
+        *self = updated;
         Some(())
     }
 
@@ -1668,12 +1668,30 @@ impl QueueBelief {
         let removed = removed.min(population);
         let highest = self.atoms.last().map_or(0, |atom| atom.0.min(population));
         let lowest = (self.atoms.first().map_or(0, |atom| atom.0.min(population)) - removed).max(0);
-        let width = usize::try_from(highest - lowest + 1).map_err(|_| "queue belief support overflow")?;
-        let mut mass = vec![0.0_f64; width];
+        // A pair of distant queue atoms need not allocate the gap between
+        // them. Use a dense accumulator only when its storage fits within
+        // the size of the input (lots, mass) pairs.
+        let width = usize::try_from(highest - lowest).ok().and_then(|v| v.checked_add(1));
+        let dense = width.filter(|&w| w <= self.atoms.len().saturating_mul(2));
+        let mut mass = vec![0.0_f64; dense.unwrap_or(0)];
+        let mut sparse = BTreeMap::<i64, f64>::new();
+        let mut accumulate = |lots: i64, weight: f64| {
+            if dense.is_some() { mass[(lots - lowest) as usize] += weight; }
+            else { *sparse.entry(lots).or_default() += weight; }
+        };
+        let mut weights = Vec::<(i64, f64)>::new();
         let (mut expected, mut variance) = (0.0, 0.0);
         for &(lots, weight) in &self.atoms {
             let ahead = lots.min(population);
             let behind = population - ahead;
+            if removed == 1 {
+                let (p, q) = Self::removal_probability(ahead, behind, odds)?;
+                expected += weight * p;
+                variance += weight * p * q;
+                if p > 0. { accumulate(ahead - 1, weight * p); }
+                if q > 0. { accumulate(ahead, weight * q); }
+                continue;
+            }
             let least = (removed - behind).max(0);
             let most = ahead.min(removed);
             // w(k + 1) / w(k), decreasing in k.
@@ -1686,7 +1704,8 @@ impl QueueBelief {
                 if ratio(middle) < 1.0 { high = middle; } else { low = middle + 1; }
             }
             let mode = low;
-            let mut weights: Vec<(i64, f64)> = vec![(mode, 1.0)];
+            weights.clear();
+            weights.push((mode, 1.0));
             let mut value = 1.0;
             let mut k = mode;
             while k < most {
@@ -1708,13 +1727,18 @@ impl QueueBelief {
             let spread = weights.iter().map(|&(k, value)| (k as f64 - mean).powi(2) * value).sum::<f64>() / total;
             expected += weight * mean;
             variance += weight * spread;
-            for (k, value) in weights {
-                mass[(ahead - k - lowest) as usize] += weight * value / total;
+            for &(k, value) in &weights {
+                accumulate(ahead - k, weight * value / total);
             }
         }
         let zero_before = self.zero_mass();
-        self.atoms = mass.into_iter().enumerate().filter(|entry| entry.1 > 0.0)
-            .map(|(offset, mass)| (lowest + offset as i64, mass)).collect();
+        self.atoms.clear();
+        if dense.is_some() {
+            self.atoms.extend(mass.into_iter().enumerate().filter(|entry| entry.1 > 0.0)
+                .map(|(offset, mass)| (lowest + offset as i64, mass)));
+        } else {
+            self.atoms.extend(sparse);
+        }
         self.settle();
         self.rebalance_beyond(zero_before);
         Ok((expected, variance))
@@ -1739,6 +1763,7 @@ impl QueueBelief {
         Ok(total)
     }
 
+    #[cfg(any(test, feature = "test-fixtures"))]
     /// A service law over whole lots must already be normalized: a
     /// truncated law is refused, never renormalized over its kept support.
     fn checked_service(service: &[(i64, f64)]) -> Result<()> {
@@ -1752,6 +1777,7 @@ impl QueueBelief {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "test-fixtures"))]
     /// The joint law of the own fill f = min(Q, max(V − A, 0)) and the
     /// queue A' = max(A − V, 0) after one service episode of law `service`
     /// against an order with `remaining` lots: (f, P(f), belief of A' given
@@ -1765,11 +1791,12 @@ impl QueueBelief {
         let mut unfilled = Vec::new();
         for &(ahead, pa) in &self.atoms {
             for &(served, pv) in service {
-                let fill = (served - ahead).max(0).min(remaining.max(0));
+                let (left, past) = Self::displace(ahead, served);
+                let fill = past.min(remaining.max(0));
                 if fill > 0 {
                     *filled.entry(fill).or_insert(0.0) += pa * pv;
                 } else if pa * pv > 0.0 {
-                    unfilled.push(((ahead - served).max(0), pa * pv));
+                    unfilled.push((left, pa * pv));
                 }
             }
         }

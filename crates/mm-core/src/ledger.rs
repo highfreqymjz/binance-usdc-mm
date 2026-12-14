@@ -75,6 +75,10 @@ pub struct Ledger {
     pub(crate) archived_trades: Index<u64, Trade>,
     #[serde(skip)]
     complete_trades: imbl::OrdSet<u64>,
+    /// All booked executions, irrespective of direction. Optional scheduling
+    /// evidence only. Overflow disables it without invalidating cash.
+    #[serde(skip)]
+    gross_execution_atoms: Option<i128>,
     #[serde(default, skip_serializing_if = "Index::is_empty")]
     pub(crate) archived_cash: Index<String, (i128, i128, bool)>,
     #[serde(skip)]
@@ -152,7 +156,8 @@ impl TryFrom<LedgerWire> for Ledger {
         if w.notional_multiplier <= 0 {
             return Err("invalid ledger notional multiplier".into());
         }
-        let validate_trade = |id: &u64, trade: &Trade| -> Result<()> {
+        let mut gross_execution_atoms = Some(0i128);
+        let mut validate_trade = |id: &u64, trade: &Trade| -> Result<()> {
             if *id != trade.id
                 || trade.symbol != w.symbol
                 || ![-1, 1].contains(&trade.side)
@@ -163,6 +168,9 @@ impl TryFrom<LedgerWire> for Ledger {
             {
                 return Err("invalid recovered ledger trade identity or amount".into());
             }
+            gross_execution_atoms = gross_execution_atoms.and_then(|v|
+                i128::from(trade.quantity).checked_mul(trade.price.into())?
+                    .checked_mul(w.notional_multiplier)?.checked_add(v));
             Ok(())
         };
         let mut fees = WideTotal::default();
@@ -227,6 +235,7 @@ impl TryFrom<LedgerWire> for Ledger {
             trades: w.trades,
             archived_trades: w.archived_trades,
             complete_trades,
+            gross_execution_atoms,
             archived_cash: w.archived_cash,
             archived_capital_count,
             cash_events: w.cash_events,
@@ -241,9 +250,21 @@ impl TryFrom<LedgerWire> for Ledger {
     }
 }
 impl Ledger {
+    /// Stream the disjoint live and archived execution sets of a verified checkpoint.
+    /// Order is by storage, never by execution time.
+    pub fn visit_executions(&self, mut visit: impl FnMut(&Trade) -> Result<()>) -> Result<()> {
+        for trade in self.trades.values() {
+            visit(trade)?;
+        }
+        self.archived_trades.visit(|_, trade| visit(trade))
+    }
+
     /// Number of own trades the ledger has booked (each own fill is one).
     pub fn trade_count(&self) -> usize {
         self.trades.len() + self.archived_trades.len()
+    }
+    pub fn gross_execution_atoms(&self) -> Option<i128> {
+        self.gross_execution_atoms
     }
     pub fn cash_event_count(&self) -> usize {
         self.cash_events.len() + self.archived_cash.len()
@@ -260,6 +281,7 @@ impl Ledger {
             trades: OrdMap::new(),
             archived_trades: Index::default(),
             complete_trades: imbl::OrdSet::new(),
+            gross_execution_atoms: Some(0),
             archived_cash: Index::default(),
             archived_capital_count: 0,
             cash_events: OrdMap::new(),
@@ -392,6 +414,7 @@ impl Ledger {
         self.cash_product_atoms = cash;
         self.missing_fee_count = missing;
         self.fee_residual_total = residual;
+        self.gross_execution_atoms = self.gross_execution_atoms.and_then(|v| v.checked_add(flow.checked_abs()?));
         self.store_trade(t);
         Ok(signed)
     }
