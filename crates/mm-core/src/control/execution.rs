@@ -1363,16 +1363,20 @@ impl QueueBelief {
 
     /// The joint (A, U, mass) support: U only at A = 0.
     pub fn joint(&self) -> Vec<(i64, i64, f64)> {
-        let beyond = self.beyond();
-        let mut joint = Vec::with_capacity(self.atoms.len() + beyond.len());
-        for &(ahead, mass) in &self.atoms {
-            if ahead == 0 {
-                joint.extend(beyond.iter().map(|&(u, m)| (0, u, mass * m)));
+        self.joint_atoms().collect()
+    }
+
+    /// Visit the conditional FIFO law without copying the hidden-service
+    /// distribution or allocating its expansion before solver admission.
+    pub(crate) fn joint_atoms(&self) -> impl Iterator<Item = (i64, i64, f64)> + '_ {
+        self.atoms.iter().flat_map(|&(ahead, mass)| {
+            let past = if ahead == 0 && !self.beyond.is_empty() {
+                self.beyond.as_slice()
             } else {
-                joint.push((ahead, 0, mass));
-            }
-        }
-        joint
+                &[(0, 1.0)]
+            };
+            past.iter().map(move |&(u, m)| (ahead, u, mass * m))
+        })
     }
 
     /// The belief of a joint (A, U, mass) support, normalized; U at A > 0

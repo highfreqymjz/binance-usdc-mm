@@ -1,0 +1,77 @@
+"""Measure the offline production-path fixture. Never starts a trading daemon.
+
+Linux mode requires a fresh cgroup v2 with two allowed CPUs and no swap.
+An explicit --diagnostic run can measure other machines. Neither mode
+proves WAL recovery, watchdog deadlines or real market performance.
+"""
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import re
+import resource
+import subprocess
+import sys
+
+CASE = "engine_rig::tests::first_rolling_release_prices_both_legs_and_the_pair_at_the_live_cut"
+LIMIT = 1_998_577_664
+
+
+def isolated_group():
+    if sys.platform != "linux":
+        raise SystemExit("Requires Linux cgroup v2. Use --diagnostic for unisolated measurements.")
+    root = Path("/sys/fs/cgroup")
+    line = next(x for x in Path("/proc/self/cgroup").read_text().splitlines() if x.startswith("0::"))
+    group = root / line[3:].lstrip("/")
+    if not (group / "cgroup.procs").exists():
+        group = root
+    if str(os.getpid()) not in (group / "cgroup.procs").read_text().splitlines():
+        raise SystemExit("Cannot establish cgroup membership")
+    quota, period = (group / "cpu.max").read_text().split()
+    if (len(os.sched_getaffinity(0)) != 2 or quota == "max" or int(quota) != 2 * int(period)
+            or (group / "memory.max").read_text().strip() != str(LIMIT)
+            or (group / "memory.swap.max").read_text().strip() != "0"):
+        raise SystemExit("Expected two CPUs, 200% quota, 1998577664 bytes, no swap")
+    return group
+
+
+def measure(binary):
+    run = subprocess.run([binary, "--exact", CASE, "--nocapture", "--test-threads=1"],
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if run.returncode or "1 passed; 0 failed" not in run.stdout:
+        raise SystemExit(run.stdout)
+    def read(key):
+        return int(re.search(r"\b" + key + r"(?:=|: )(\d+)", run.stdout)[1])
+    return {k: read(k) for k in ("elapsed_ns", "fixture_install_ns", "decision_scan_ns",
+                                 "admitted_bytes", "table_bytes", "canonical_states",
+                                 "domain", "valued", "pairs", "positive_candidates",
+                                 "unresolved_candidates")}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--samples", type=int, default=100)
+    parser.add_argument("--diagnostic", action="store_true")
+    args = parser.parse_args()
+    if args.samples < 1:
+        parser.error("samples must be positive")
+    group = None if args.diagnostic else isolated_group()
+    samples = [measure(args.binary.resolve()) for _ in range(args.samples)]
+    summary = {"mode": "unisolated diagnostic" if group is None else "isolated fixture",
+               "samples": len(samples), "peak_child_rss_bytes": resource.getrusage(
+                   resource.RUSAGE_CHILDREN).ru_maxrss * (1 if sys.platform == "darwin" else 1024)}
+    for key in samples[0]:
+        xs = sorted(s[key] for s in samples)
+        summary[key] = {f"p{p}": xs[math.ceil(len(xs)*p/100)-1] for p in (50, 99, 100)}
+    if group:
+        summary["memory_peak_bytes"] = int((group / "memory.peak").read_text())
+        events = dict(line.split() for line in (group / "memory.events").read_text().splitlines())
+        if int(events["oom"]) or int(events["oom_kill"]):
+            raise SystemExit(f"OOM observed: {events}")
+    print(json.dumps(summary, indent=2))
+
+
+if __name__ == "__main__":
+    main()

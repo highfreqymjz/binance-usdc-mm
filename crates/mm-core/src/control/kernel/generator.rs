@@ -972,6 +972,7 @@ fn margin_mark_atoms(state: &State) -> Result<Option<i64>> {
 struct Successor {
     state: ModelState,
     reward: ValueVector,
+    maker: Interval,
     x_increment: f64,
 }
 
@@ -979,6 +980,7 @@ struct Successor {
 struct PhysicalSuccessor {
     state: PhysicalState,
     reward: ValueVector,
+    maker: Interval,
     x_increment: f64,
 }
 
@@ -1027,6 +1029,7 @@ fn physical_successor(
 ) -> Result<PhysicalSuccessor> {
     let mut next = from.core;
     let mut reward = ValueVector::zero();
+    let mut maker = Interval::point(0.0);
     let mut cash = Interval::point(0.0);
     let (start_counts, frozen) = from.counts();
     let mut counted = counting.map(|_| start_counts);
@@ -1067,6 +1070,13 @@ fn physical_successor(
                 let prior = next.inventory;
                 if let Some(fill) = next.apply_change([0; 2], change)? {
                     let (_, net_cash) = economics.pricing.maker_execution(price(next)?, fill)?;
+                    let contract = economics.pricing.contract;
+                    let price_atoms = fill.price_ticks.checked_mul(contract.units().tick)
+                        .ok_or("Maker execution price overflow")?;
+                    let quantity = economics.pricing.quantity_atoms(fill.lots)?;
+                    let amount = contract.notional(price_atoms, quantity)?;
+                    let scale = 10_i128.checked_pow(contract.money_decimals.into()).ok_or("money scale overflow")?;
+                    maker = maker.add(Interval::from_integer(amount).div_positive(Interval::from_integer(scale))?)?;
                     if next.isolated_basis.is_some() {
                         let contract = economics.pricing.contract;
                         let limit = fill.price_ticks.checked_mul(contract.units().tick).ok_or("fill price overflow")?;
@@ -1149,7 +1159,7 @@ fn physical_successor(
     };
     let next = canonical_generations(next, &identity_anchors(counting));
     let state = PhysicalState::of(&ModelState::normalized_counts(next, phase, counts));
-    Ok(PhysicalSuccessor { state, reward, x_increment })
+    Ok(PhysicalSuccessor { state, reward, maker, x_increment })
 }
 
 #[cfg(test)]
@@ -1166,10 +1176,10 @@ fn apply_mark(
 
 fn value_successor(
     from: &ModelState,
-    PhysicalSuccessor { state: physical, reward, x_increment, .. }: PhysicalSuccessor,
+    PhysicalSuccessor { state: physical, reward, maker, x_increment }: PhysicalSuccessor,
 ) -> Result<Successor> {
     let state = ModelState { core: physical.core, phase: physical.phase, funding_cursor: from.funding_cursor };
-    Ok(Successor { state, reward, x_increment })
+    Ok(Successor { state, reward, maker, x_increment })
 }
 
 /// The successor of one mark under a reaction policy and its reward, as
@@ -1233,7 +1243,7 @@ impl NodeRow {
                 let target = states.translated_target(mark.target, offset)?;
                 let actual = self.reward_marks.get(&target)?;
                 if actual.rate != mark.rate || actual.first != mark.first
-                    || actual.second != mark.second || actual.common_cash != mark.common_cash {
+                    || actual.second != mark.second || actual.maker != mark.maker || actual.common_cash != mark.common_cash {
                     return None;
                 }
             }
@@ -1434,6 +1444,7 @@ fn node_row(
                 }
                 let edge = row.reward_marks.entry(target).or_insert_with(|| RewardEdge::new(target));
                 edge.absorb(flux, successor.reward.profit)?;
+                edge.maker = edge.maker.add(successor.maker.scale(flux)?)?;
             }
             row.reward = row.reward.add(scored.scale(flux)?)?;
             row.components = row.components.add(&successor.reward.scale(Interval::point(flux))?)?;
@@ -1494,10 +1505,12 @@ pub(crate) fn build_reward_rows(
     horizon_ns: u64,
     disposal_horizon_ns: Option<u64>,
     support_ends: &[usize],
+    local_floor: Option<usize>,
     boundary_width: BoundaryWidth<'_>,
     work: &mut dyn SolverWork,
 ) -> Result<JointRows> {
     let mut rows = RowAssembly::default();
+    rows.local_floor = local_floor;
     rows.expand_reward(representatives, law, policy, economics, horizon_ns, disposal_horizon_ns,
         support_ends, boundary_width, work)?;
     rows.finish(representatives, policy, work)
@@ -1538,6 +1551,7 @@ pub(crate) struct RowAssembly {
     edges: usize,
     final_slot: bool,
     interrupted: bool,
+    pub(crate) local_floor: Option<usize>,
 }
 
 impl RowAssembly {
@@ -1635,7 +1649,7 @@ impl RowAssembly {
         let mut fastest = self.fastest;
         let mut edges = self.edges;
         let mut next = 0;
-        let mut priority = std::collections::BTreeSet::new();
+        let mut priority = std::collections::BTreeSet::<(u64, std::cmp::Reverse<usize>)>::new();
         // Per state: reach mass, own boundary width ΔV (negative: not yet
         // certified), and the estimated cost ĉ of building its row.
         let mut reach = Vec::<Frontier>::new();
@@ -1643,7 +1657,23 @@ impl RowAssembly {
             reserve_solver_items::<Frontier>(work, added_seeds)?;
             reach.extend(representatives.nodes[first..].iter().map(|node| Frontier { p: node.exposure, first: 0.0, second: 0.0, width: [0.0;3], cost: 1.0 }));
         }
+        let mut local_floor = self.local_floor;
         while first + next < representatives.nodes.len() {
+            // Pay for one successor per first-layer slot before stopping.
+            // With a delayed post the seed is a pending command, and its
+            // accepted successor is the first row that can actually fill.
+            if next == added_seeds && disposal_horizon.is_some() {
+                local_floor = local_floor.map(|min| min.max(representatives.nodes.len() - first));
+            }
+            // Expand every seed, then stop at the first frontier for which
+            // every remaining branch has a finite certificate estimate.
+            // The publication pass must independently recertify each exit.
+            if retain_rewards && next >= added_seeds
+                && local_floor.is_some_and(|minimum| next >= minimum)
+                && priority.last().is_some_and(|&(key, _)| f64::from_bits(key).is_finite())
+            {
+                break;
+            }
             if retain_rewards && next > 0 {
                 let size = representatives.nodes.len();
                 let sparse = size.saturating_add(edges);
@@ -2463,7 +2493,7 @@ pub(crate) mod tests {
         let mut work = usize::MAX;
         let mut states = Representatives::default();
         let start = states.add_exposure(point, 1.0, &mut work).unwrap();
-        let rows = build_reward_rows(&mut states, &law, &policy, &economics, (seconds * 1e9) as u64, None, &[], &mut |_: &ModelState, _: &mut dyn SolverWork| Ok([f64::INFINITY, 0.0, 0.0]), &mut work).unwrap();
+        let rows = build_reward_rows(&mut states, &law, &policy, &economics, (seconds * 1e9) as u64, None, &[], None, &mut |_: &ModelState, _: &mut dyn SolverWork| Ok([f64::INFINITY, 0.0, 0.0]), &mut work).unwrap();
         let mut terminal = Vec::new();
         for node in &states.nodes {
             let q = node.state().core.inventory;
@@ -2689,6 +2719,18 @@ pub(crate) mod tests {
         let mut representatives = Representatives::default();
         representatives.add_exposure(start, 1.0, &mut usize::MAX.clone()).unwrap();
         let rows = build_rows(&mut representatives, &law, &Wait, &economics, None, &mut usize::MAX.clone()).unwrap();
+        // One own lot at 100, regardless of the two-lot original size.
+        let mut work = 1_000_000usize;
+        let marked = build_reward_rows(&mut representatives, &law, &Wait, &economics,
+            1_000_000_000, None, &[], None, &mut |_, _| Ok([f64::INFINITY, 0.0, 0.0]), &mut work).unwrap();
+        let graph = marked.reward_rows().unwrap();
+        let zero = Interval::point(0.0);
+        use crate::control::local::{Cash, Precision, price as price_segment};
+        let end = vec![Cash::deterministic(zero).unwrap(); graph.len()];
+        let out = price_segment(graph, [(0, 1.0, zero)], 1.0, &end,
+            Precision { cash: 1e-9, square: 1e-9, notional: 1e-9 }, &mut work).unwrap();
+        assert!(out.maker.contains(100.0 * (1.0 - (-3.0_f64).exp())));
+        assert!(out.maker.upper - out.maker.lower < 1e-7);
         let after = representatives.nodes.iter().position(|node| node.state().core.inventory == 1).unwrap();
         let successor = representatives.nodes[after].state();
         assert_eq!(successor.core.orders[0].map(|working| working.remaining), Some(1));

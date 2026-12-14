@@ -207,6 +207,7 @@ pub(super) type BranchWidth = ((usize, u64, u64), f64);
 pub(crate) struct CommonRead {
     pub scope: Arc<()>,
     pub widths: Vec<BranchWidth>,
+    pub single: Option<(usize, Interval, Interval, super::local::Cash)>,
 }
 
 /// One value read: Σ_j w_j V_j and the weights (for the action
@@ -397,6 +398,10 @@ pub(crate) struct ReleasedMoments {
     /// responsibility is still unresolved at the piece's end (final plan
     /// §4.4), None where the row is not certified.
     pub unresolved: Vec<Option<Interval>>,
+    /// Minimum maker notional through this piece, stopping at first exit.
+    /// Scheduling only. Old tables have no evidence and retain their order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub maker_floor: Vec<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -412,7 +417,7 @@ pub(crate) struct MomentNode {
 
 /// One state's moment read: a certified utility interval or Unknown.
 enum MomentRead {
-    Value(Interval),
+    Value(Interval, super::local::Cash),
     Unknown(String),
 }
 
@@ -427,7 +432,7 @@ impl ReleasedMoments {
     ) -> Result<Self> {
         let (mean_ceiling, hull) = Self::bounds(&rows, moment_slopes, &nodes)?;
         let released = Self {
-            rows, mean_ceiling, hull,
+            rows, mean_ceiling, hull, maker_floor: Vec::new(),
             timing_path_cash, timing_mean_cash, moment_slopes, nodes, unresolved,
         };
         released.validate(released.rows.len())?;
@@ -512,6 +517,7 @@ impl ReleasedMoments {
         let mut value = Interval::point(0.0);
         let mut wealths: Option<Interval> = None;
         let mut cash_range = Interval::point(0.0);
+        let mut single = None;
         let mut widths = Vec::with_capacity(states.len());
         for Branch { state, wealth, cash, mass } in states.iter().filter(|branch| branch.mass > 0.0) {
             let Some(wealth) = *wealth else {
@@ -526,7 +532,10 @@ impl ReleasedMoments {
             };
             cash_range = cash_range.hull(*cash);
             match self.read_shifted(moment_row, wealth, remaining, *cash)? {
-                MomentRead::Value(read) => {
+                MomentRead::Value(read, moments) => {
+                    if states.len() == 1 && !needs_span && wealth.lower == wealth.upper {
+                        single = Some((row, wealth, *cash, moments));
+                    }
                     total = total.add(Interval::point(*mass))?;
                     value = value.add(read.scale(*mass)?)?;
                     if wealth.lower == wealth.upper && cash.lower == cash.upper {
@@ -545,7 +554,7 @@ impl ReleasedMoments {
         for (_, width) in &mut widths {
             *width = Interval::point(*width).div_positive(total)?.lower.max(0.0);
         }
-        let common = (!widths.is_empty()).then(|| CommonRead { scope: scope.clone(), widths });
+        let common = (single.is_some() || !widths.is_empty()).then(|| CommonRead { scope: scope.clone(), widths, single });
         let midpoint = value.midpoint();
         let offset = value.sub(Interval::point(midpoint))?;
         let half = offset.upper.max(-offset.lower);
@@ -563,6 +572,8 @@ impl ReleasedMoments {
     fn validate(&self, rows: usize) -> Result<()> {
         let n = self.mean_ceiling.len();
         if self.rows.len() != rows || self.unresolved.len() != n
+            || (!self.maker_floor.is_empty() && self.maker_floor.len() != n)
+            || self.maker_floor.iter().any(|v| !v.is_finite() || *v < 0.0)
             || self.rows.iter().flatten().any(|&row| row >= n)
             || self.nodes.is_empty()
             || self.nodes.iter().any(|node| node.moments.len() != n || !node.seconds.is_finite()
@@ -584,7 +595,7 @@ impl ReleasedMoments {
 
     fn heap_bytes(&self) -> u64 {
         self.nodes.iter().fold(
-            vec_heap(&self.rows).saturating_add(vec_heap(&self.unresolved))
+            vec_heap(&self.rows).saturating_add(vec_heap(&self.unresolved)).saturating_add(vec_heap(&self.maker_floor))
                 .saturating_add(vec_heap(&self.mean_ceiling)).saturating_add(vec_heap(&self.nodes)),
             |bytes, node| bytes.saturating_add(vec_heap(&node.moments)),
         )
@@ -626,7 +637,7 @@ impl ReleasedMoments {
         let moments = super::value::reward_moments::RewardMoments { mean, second }.shifted(cash)?
             .perturbed(self.timing_path_cash.upper, self.timing_mean_cash.upper)?;
         Ok(match moments.utility(wealth) {
-            Ok(value) => MomentRead::Value(value),
+            Ok(value) => MomentRead::Value(value, moments),
             Err(reason) if reason.starts_with("Unknown") => MomentRead::Unknown(reason),
             Err(reason) => return Err(reason),
         })
@@ -839,7 +850,7 @@ impl ReleasedTable {
         let mut result = Vec::new();
         for (row, index) in piece.moments.rows.iter().enumerate() {
             let Some(index) = *index else { continue };
-            let MomentRead::Value(utility) = piece.moments.read_shifted(
+            let MomentRead::Value(utility, _) = piece.moments.read_shifted(
                 index, piece.reference_wealth, reader.remaining, Interval::point(0.0),
             )? else { continue };
             let class = super::kernel::generator::ClassKey::of(&self.rows[row]);
@@ -890,6 +901,26 @@ impl ReleasedReader<'_> {
     #[cfg(test)]
     pub(crate) fn read(&self, states: &[Branch]) -> Result<ValueRead> {
         self.read_with_wealth(states, true).map(|(read, _)| read)
+    }
+
+    /// Frozen-window lower bound for scheduling only, over the least
+    /// favourable inventory cut. Unknown volume cannot promote a plan.
+    pub(crate) fn maker_priority(&self, stages: &[Staged]) -> Option<f64> {
+        let m = &self.piece.moments;
+        if !self.table.rolling || m.maker_floor.is_empty() { return None; }
+        let mut floor = f64::INFINITY;
+        for stage in stages {
+            if stage.error != 0.0 { return None; }
+            let mut total = Interval::point(0.0);
+            let mut volume = Interval::point(0.0);
+            for b in &stage.states {
+                let row = m.rows[self.table.project(&b.state)?]?;
+                volume = volume.add(Interval::point(m.maker_floor[row]).scale(b.mass).ok()?).ok()?;
+                total = total.add(Interval::point(b.mass)).ok()?;
+            }
+            floor = floor.min(volume.div_positive(total).ok()?.lower);
+        }
+        floor.is_finite().then_some(floor.max(0.0))
     }
 
     pub(crate) fn read_with_wealth(&self, states: &[Branch], needs_span: bool) -> Result<(ValueRead, f64)> {
@@ -1311,7 +1342,13 @@ fn moment_disposal(
         let pressure = work.remaining() <= size.saturating_mul(per_row_work)
             || work.time_left().is_some_and(|left| left.as_nanos() <= per_row_ns.saturating_mul(size as u128))
             || work.memory_left().is_some_and(|left| left <= work.admitted().saturating_sub(start_bytes));
-        if pressure && !physical.nodes.is_empty() && !switch.wealth_is_final(&next.core) {
+        // At a rolling switch an order still awaiting a reply has no
+        // deterministic liquidation at the finite cutoff. Enclose the
+        // whole supported suffix once, from the actual switch state.
+        let outstanding = next.core.pending.iter().any(Option::is_some)
+            || next.core.orders.iter().any(Option::is_some);
+        if ((pressure && !physical.nodes.is_empty()) || (inputs.rolling && outstanding))
+            && !switch.wealth_is_final(&next.core) {
             let refused = work.refusals();
             match inputs.law.boundary_certificate(&next, remaining, inputs, work) {
                 Ok(Some(cert)) => {
@@ -1333,8 +1370,8 @@ fn moment_disposal(
         physical.nodes[row].exposure = priority;
         destinations[i] = Some(row);
     }
-    let seeds = physical.len();
-    if seeds == 0 { return Ok(None); }
+    let mut seeds = physical.len();
+    if seeds == 0 && deferred.is_empty() { return Ok(None); }
     stages.disposal_seeds = stages.disposal_seeds.max(seeds);
     let mut destinations = Arc::new(destinations);
     let minimum_wealth = reference.lower;
@@ -1364,6 +1401,7 @@ fn moment_disposal(
     let mut timing_path_cash = Interval::point(0.0);
     let mut timing_mean_cash = Interval::point(0.0);
     for (at_ns, settlement, switches) in cuts {
+        if physical.nodes.is_empty() { break; }
         let absorbing_segment = switch_at.is_some_and(|switch| at_ns <= switch);
         let (segment_policy, economics): (&dyn super::kernel::generator::ReactivePolicy, _) = if absorbing_segment {
             (&absorbing, inputs.economics)
@@ -1383,7 +1421,7 @@ fn moment_disposal(
         }
         let rows = super::kernel::generator::build_reward_rows(
             &mut physical, inputs.law, segment_policy, economics, at_ns - piece_start, None, &[],
-            &mut boundary_width(inputs, disposal_duration(piece_start, inputs.cutoff_ns)?), work,
+            local_floor(inputs), &mut boundary_width(inputs, disposal_duration(piece_start, inputs.cutoff_ns)?), work,
         )?;
         // Per row: a row reaching a Missing row or an unbuilt row without
         // a boundary certificate stays Unknown; no other row is rejected.
@@ -1452,7 +1490,7 @@ fn moment_disposal(
     if !physical.nodes.is_empty() {
         let rows = super::kernel::generator::build_reward_rows(
             &mut physical, inputs.law, &policy, inputs.disposal_economics, inputs.cutoff_ns - piece_start, None, &[],
-            &mut boundary_width(inputs, disposal_duration(piece_start, inputs.cutoff_ns)?), work,
+            local_floor(inputs), &mut boundary_width(inputs, disposal_duration(piece_start, inputs.cutoff_ns)?), work,
         )?;
         let boundary = boundary_certificates(inputs, &rows, &physical, piece_start, work)?;
         let certified = certified_rows(&rows, &boundary, work)?;
@@ -1523,6 +1561,7 @@ fn moment_disposal(
     }
     if !deferred.is_empty() {
         stages.certified_switch_boundaries = stages.certified_switch_boundaries.saturating_add(deferred.len());
+        if seeds == 0 { seeds = deferred.len(); }
         let map = Arc::get_mut(&mut destinations).ok_or("shared deferred switch destinations")?;
         reserve_solver_items::<Option<RewardMoments>>(work, deferred.len())?;
         moments.try_reserve_exact(deferred.len()).map_err(|_| "switch moment allocation failed")?;
@@ -1611,6 +1650,17 @@ fn boundary_width<'a>(inputs: &'a ReleaseInputs<'a>, horizon: Interval)
     }
 }
 
+// First solve pays for the complete initial support. Each renewal
+// attempts at least the previous graph before stopping at a new frontier.
+// Calendar jumps still require explicit closure across cursor changes.
+fn local_floor(inputs: &ReleaseInputs<'_>) -> Option<usize> {
+    (inputs.rolling && inputs.funding.is_empty()).then(|| inputs.incumbent.map_or(0, |t| {
+        // Delivered rows exclude first exits. Use the operator dimension
+        // so a renewal can actually advance past the previous frontier.
+        t.pieces.iter().map(|p| p.moments.unresolved.len()).max().unwrap_or(t.rows.len())
+    }))
+}
+
 fn band_rows(
     inputs: &ReleaseInputs<'_>, representatives: &mut Representatives, policies: &[&ReferencePolicy],
     support_ends: &[usize], work: &mut dyn SolverWork,
@@ -1621,6 +1671,7 @@ fn band_rows(
     let mut funding_from = 0;
     loop {
         for (band, &policy) in bands.iter_mut().zip(policies) {
+            band.local_floor = local_floor(inputs);
             band.expand_reward(
                 representatives, inputs.law, policy, inputs.economics, inputs.bridge_ns - inputs.now_ns,
                 Some(inputs.cutoff_ns - inputs.now_ns), support_ends, &mut width, work,
@@ -1852,9 +1903,13 @@ fn ordinary_moment_piece(
         let Some(terminal) = terminal_moments[row] else { continue };
         let least = terminal.mean.sub(Interval::point(moment_slopes[0]).mul(duration)?)?.div_positive(wealth)?.lower;
         let steepest = Interval::point(1.0).add(Interval::point((-least).max(0.0)))?;
+        // For positive means the variance-corrected lower endpoint
+        // has derivative 1/(1+x)+x <= 1+max(x,0) in x = mean/W.
+        let greatest = terminal.mean.add(Interval::point(moment_slopes[0]).mul(duration)?)?.div_positive(wealth)?.upper;
+        let lower_slope = Interval::point(1.0).add(Interval::point(greatest.max(0.0)))?;
         let first = Interval::point(moment_slopes[0]).div_positive(wealth)?;
         let width = first.mul(steepest)?
-            .add(first)?
+            .add(first.mul(lower_slope)?)?
             .add(Interval::point(moment_slopes[1]).div_positive(wealth)?.div_positive(wealth)?.scale(0.5)?)?;
         slope = slope.max(width.upper);
     }
@@ -1906,7 +1961,15 @@ fn ordinary_moment_piece(
     let (grid, unresolved) = residual::propagate(
         inputs.incumbent, physical, rows, &terminal_moments, &times, tolerance, inherited, &indicator, stages, work,
     )?;
-    let unresolved = unresolved.ok_or("missing unresolved column")?;
+    let columns = unresolved.ok_or("missing unresolved column")?;
+    reserve_solver_items::<Option<Interval>>(work, columns.len())?;
+    let unresolved = columns.iter().map(|entry| entry.map(|x| x[0])).collect();
+    // Only rolling releases are read with the whole observation window.
+    let maker_floor = if inputs.rolling && columns.iter().flatten().any(|x| x[1].lower > 0.0) {
+        reserve_solver_items::<f64>(work, columns.len())?;
+        columns.iter().map(|entry| entry.map_or(0.0, |x| x[1].lower.max(0.0))).collect()
+    } else { Vec::new() };
+    drop(columns);
     reserve_solver_items::<MomentNode>(work, node_count)?;
     // Move each grid column into the release. Only the interface at the
     // start of the band is also required by the preceding calendar piece.
@@ -1984,9 +2047,10 @@ fn ordinary_moment_piece(
             *row = None;
         }
     }
-    let released = ReleasedMoments::new(
+    let mut released = ReleasedMoments::new(
         moment_rows, timing_path_cash, timing_mean_cash, moment_slopes, moment_nodes, unresolved,
     )?;
+    released.maker_floor = maker_floor;
     Ok(Some((PublishedPiece {
         start_ns, end_ns, moments: released, reference_wealth,
         interpolation_error, enclosure,
@@ -2242,21 +2306,14 @@ impl SharedOrdinary {
         reserve_solver_items::<usize>(work, capacity)?;
         let mut support_ends = Vec::with_capacity(capacity);
         for support in std::iter::once(inputs.baseline).chain(inputs.candidates.iter().map(Vec::as_slice)) {
-            work.charge(support.len())?;
             let before = representatives.len();
-            for stage in support {
-                work.charge(stage.states.len())?;
-                for branch in stage.states.iter().filter(|branch| branch.mass > 0.0) {
-                    representatives.admit(&branch.state, work)?;
-                }
+            for (state, weight) in super::decide::Exposure::weighted(support, &[]) {
+                work.charge(1)?;
+                representatives.add_exposure(state, weight, work)?;
             }
             if representatives.len() > before {
                 support_ends.push(representatives.len());
             }
-        }
-        for (state, weight) in super::decide::Exposure::weighted(inputs.baseline, inputs.candidates) {
-            work.charge(1)?;
-            representatives.add_exposure(state, weight, work)?;
         }
         let mut reference = inputs.reference.clone();
         reference.tick_atoms = inputs.economics.tick_atoms;
@@ -2330,7 +2387,7 @@ mod tests {
     #[test]
     fn small_domain_immediate_cash_uses_common_cut_wealth() {
         let moments = one_row_moments(0.0);
-        let MomentRead::Value(value) = moments.read_shifted(
+        let MomentRead::Value(value, _) = moments.read_shifted(
             0, Interval::point(100.0), 1.0, Interval::point(-1.0),
         ).unwrap() else { panic!() };
         // E[C-1]=0, E[(C-1)^2]=4-2+1=3: lower −3/(2·100²) = −0.00015, upper
@@ -2347,13 +2404,16 @@ mod tests {
         let moments = one_row_moments(0.0);
         let u = |x: f64| if x >= 0.0 { x.ln_1p() } else { x - x * x / 2.0 };
         // At a node: E u(C/100) with E C = 1, E C² = 4 lies in
-        // [0.01 − 0.0002, u(0.01)].
-        let MomentRead::Value(at_node) = moments.read(0, Interval::point(100.0), 1.0).unwrap() else { panic!() };
-        assert!(at_node.contains(0.0098) && at_node.upper <= u(0.01) + 1e-15, "{at_node:?}");
-        let MomentRead::Value(between) = moments.read(0, Interval::point(100.0), 0.5).unwrap() else { panic!() };
-        assert!(between.contains(0.0098) && between.width() > at_node.width());
+        // [u(0.01) − Var(C)/(2W²), u(0.01)].
+        let MomentRead::Value(at_node, _) = moments.read(0, Interval::point(100.0), 1.0).unwrap() else { panic!() };
+        let lower = u(0.01) - 0.00015;
+        // C = 4 with probability 1/4 and zero otherwise.
+        assert!(at_node.contains(0.25 * u(0.04)));
+        assert!((at_node.lower - lower).abs() < 1e-15 && at_node.upper <= u(0.01) + 1e-15, "{at_node:?}");
+        let MomentRead::Value(between, _) = moments.read(0, Interval::point(100.0), 0.5).unwrap() else { panic!() };
+        assert!(between.contains(lower) && between.width() > at_node.width());
         // Wealth 0.5 below the loss a path could take: still finite.
-        assert!(matches!(moments.read(0, Interval::point(0.5), 0.5).unwrap(), MomentRead::Value(_)));
+        assert!(matches!(moments.read(0, Interval::point(0.5), 0.5).unwrap(), MomentRead::Value(_, _)));
         assert!(matches!(moments.read(0, Interval::point(-7.0), 0.5).unwrap(), MomentRead::Unknown(_)));
         assert!(moments.span(Interval::point(100.0), 1.0).unwrap().is_finite());
         assert!(moments.span(Interval::point(100.0), 3.0).unwrap() > moments.span(Interval::point(100.0), 1.0).unwrap());
@@ -2367,7 +2427,7 @@ mod tests {
         let plain = one_row_moments(0.0);
         let coupled = one_row_moments(3.0);
         for remaining in [0.0, 0.25, 0.5, 1.0] {
-            let (MomentRead::Value(a), MomentRead::Value(b)) = (
+            let (MomentRead::Value(a, _), MomentRead::Value(b, _)) = (
                 plain.read(0, Interval::point(8.0), remaining).unwrap(),
                 coupled.read(0, Interval::point(8.0), remaining).unwrap(),
             ) else { panic!() };
