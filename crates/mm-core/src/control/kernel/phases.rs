@@ -87,17 +87,22 @@ impl PhaseLaw {
             return Err("Unknown: the command has no resolution clock".into());
         }
         let tail = law.answered_tail_seconds[operation_index];
-        let chosen: Vec<f64> = match breakpoints {
+        let all_times: Vec<f64>;
+        let chosen = match breakpoints {
             Some(times) => {
+                let mut retained = points.iter();
                 if times.windows(2).any(|pair| pair[0] >= pair[1])
-                    || times.iter().any(|time| !points.iter().any(|point| point.seconds == *time))
+                    || times.iter().any(|time| !retained.any(|point| point.seconds == *time))
                     || times.last() != points.last().map(|point| &point.seconds)
                 {
                     return Err("phase breakpoints must be increasing retained times ending at the last".into());
                 }
-                times.to_vec()
+                times
             }
-            None => points.iter().map(|point| point.seconds).collect(),
+            None => {
+                all_times = points.iter().map(|point| point.seconds).collect();
+                &all_times[..]
+            }
         };
         let mut immediate = [0.0; 3];
         let mut phases = Vec::new();
@@ -105,7 +110,7 @@ impl PhaseLaw {
         let mut start: f64 = 0.0;
         let mut resolved = 0.0;
         let mut cursor = 0;
-        for &end in &chosen {
+        for &end in chosen {
             // Merge every retained point in (start, end] (or the atom at 0).
             let mut offset_mass = 0.0;
             while cursor < points.len() && points[cursor].seconds <= end {
@@ -201,13 +206,26 @@ impl PhaseLaw {
         if !(start > 0.0) {
             return Err("command phase belief has no mass".into());
         }
-        let mut current: Vec<f64> = from.iter().map(|p| p / start).collect();
+        let current: Vec<f64> = from.iter().map(|p| p / start).collect();
         let totals: Vec<f64> = self.phases.iter().map(|phase| phase.answer.iter().sum::<f64>() + phase.advance).collect();
         let rate = totals.iter().fold(0.0_f64, |most, total| most.max(*total));
         if seconds == 0.0 || rate == 0.0 {
             return Ok(Posterior { phases: current, survival: 1.0, error: 0.0 });
         }
         let mean = rate * seconds;
+        // Only the Poisson table uses the host reservation in this
+        // sweep. Its final owner drops on either success or refusal.
+        let before = work.admitted();
+        let result = self.sweep(current, &totals, rate, mean, work);
+        work.release_scratch(work.admitted().saturating_sub(before));
+        result
+    }
+
+    fn sweep(
+        &self, mut current: Vec<f64>, totals: &[f64], rate: f64, mean: f64,
+        work: &mut dyn crate::control::inventory::SolverWork,
+    ) -> Result<Posterior> {
+        let k = current.len();
         let mut tails = crate::control::value::PoissonTails::admitted(mean, work)?;
         let mut accumulated = vec![0.0; k];
         let mut next = vec![0.0; k];
@@ -226,9 +244,9 @@ impl PhaseLaw {
                     return Err("command answer law does not support an unanswered command at this age".into());
                 }
                 let rounding = 8.0 * f64::EPSILON * (n as f64 + 1.0);
-                let posterior: Vec<f64> = accumulated.iter().map(|value| value / mass).collect();
+                for value in &mut accumulated { *value /= mass; }
                 return Ok(Posterior {
-                    phases: posterior,
+                    phases: accumulated,
                     survival: mass,
                     // Total variation. With q the kept terms (mass m) and u
                     // the omitted ones (u ≥ 0, mass U ≤ `omitted`), the true
@@ -307,12 +325,12 @@ impl PhaseLaw {
     /// immediate).
     fn formation_score(&self, atoms: &[(f64, f64)], work: &mut dyn crate::control::inventory::SolverWork) -> Result<f64> {
         let mut score = 0.0;
+        let rates: Vec<f64> = self.phases.iter().map(|phase| phase.answer.iter().sum()).collect();
         for &(time, mass) in atoms {
             let value = if time == 0.0 {
                 self.immediate.iter().sum::<f64>()
             } else {
                 let mut posterior = self.unanswered_posterior(time, work)?;
-                let rates: Vec<f64> = self.phases.iter().map(|phase| phase.answer.iter().sum()).collect();
                 posterior.survival * posterior.condition(&rates)?
             };
             if !(value > 0.0) {
@@ -323,15 +341,26 @@ impl PhaseLaw {
         Ok(score)
     }
 
-    /// The breakpoints of `operation` for every phase count the data allow,
-    /// nested and decided by the law's own formation data: from every
-    /// retained point, the adjacent intervals whose merge loses the least
-    /// formation score (`formation_score`) merge first, one at a time, down
-    /// to one breakpoint (the last, which every law keeps). Element k − 1
-    /// holds k breakpoints. No phase count or spacing is chosen in advance.
+    /// Keep each coarser set only when comparing the whole family.
     pub(crate) fn nested_breakpoints(
         law: &ConfirmationLatencyLaw, operation: CommandOperation, work: &mut dyn crate::control::inventory::SolverWork,
     ) -> Result<Vec<Vec<f64>>> {
+        let mut family = Vec::new();
+        let last = Self::merge_until(law, operation, 1, work, |points| {
+            family.push(points.to_vec());
+        })?;
+        family.push(last);
+        family.reverse();
+        Ok(family)
+    }
+
+    /// Merge adjacent intervals by the best formation score. Stop once
+    /// the requested count is reached. A single-count reader need not
+    /// store the finer sets or evaluate any coarser set.
+    pub(crate) fn merge_until(
+        law: &ConfirmationLatencyLaw, operation: CommandOperation, target: usize,
+        work: &mut dyn crate::control::inventory::SolverWork, mut finer: impl FnMut(&[f64]),
+    ) -> Result<Vec<f64>> {
         let points = &law.answered[index(operation)];
         let mut held = 0.0;
         let atoms: Vec<(f64, f64)> = points.iter().filter_map(|point| {
@@ -343,12 +372,13 @@ impl PhaseLaw {
         if current.is_empty() {
             return Err("Unknown: the command has no resolution clock".into());
         }
-        let mut family = vec![current.clone()];
-        while current.len() > 1 {
-            let mut best: Option<(f64, Vec<f64>)> = None;
+        let mut candidate = Vec::with_capacity(current.len() - 1);
+        while current.len() > target.max(1) {
+            let mut best: Option<(f64, usize)> = None;
             for removed in 0..current.len() - 1 {
-                let mut candidate = current.clone();
-                candidate.remove(removed);
+                candidate.clear();
+                candidate.extend_from_slice(&current[..removed]);
+                candidate.extend_from_slice(&current[removed + 1..]);
                 let Ok(phases) = Self::of(law, operation, Some(&candidate)) else { continue };
                 // A merge that leaves an atom of its own data without
                 // density is no candidate, as one `of` refuses is not.
@@ -359,45 +389,42 @@ impl PhaseLaw {
                     Err(_) => continue,
                 };
                 if best.as_ref().is_none_or(|(top, _)| score > *top) {
-                    best = Some((score, candidate));
+                    best = Some((score, removed));
                 }
             }
-            let Some((_, merged)) = best else { break };
-            current = merged;
-            family.push(current.clone());
+            let Some((_, removed)) = best else { break };
+            finer(&current);
+            current.remove(removed);
         }
-        family.reverse();
-        Ok(family)
+        Ok(current)
     }
 
     /// The log score differences, sample by sample, of each candidate
-    /// (`candidates`, each a valid argument of `PhaseLaw::of`) against the
+    /// in the nested family (coarsest first) against the
     /// `incumbent` candidate on `samples` — commands matured after the law
     /// was formed, each scored once under it. Candidates are scored from
     /// the fewest phases up; one the work budget cannot score ends the
     /// scoring with those done. Returns (candidate index, differences).
     pub(crate) fn score_differences(
-        law: &ConfirmationLatencyLaw, operation: CommandOperation, candidates: &[Option<Vec<f64>>],
+        law: &ConfirmationLatencyLaw, operation: CommandOperation, candidates: &[Vec<f64>],
         incumbent: usize, samples: &[(f64, Option<usize>)], work: &mut dyn crate::control::inventory::SolverWork,
     ) -> Result<Vec<(usize, Vec<f64>)>> {
-        let base = Self::of(law, operation, candidates.get(incumbent).ok_or("no incumbent phase candidate")?.as_deref())?
-            .sample_scores(samples, work)?;
-        let mut order: Vec<(usize, Self)> = Vec::new();
-        for (index, candidate) in candidates.iter().enumerate() {
-            if index != incumbent {
-                order.push((index, Self::of(law, operation, candidate.as_deref())?));
-            }
-        }
-        order.sort_by_key(|(_, phases)| phases.phases.len());
+        let installed = candidates.get(incumbent).ok_or("no incumbent phase candidate")?;
+        let base = Self::of(law, operation, Some(installed))?.sample_scores(samples, work)?;
         let mut differences = Vec::new();
-        for (index, phases) in order {
+        // Refinement splits a residence interval or isolates the atom at zero.
+        // Keep only the current law and stop constructing laws on refusal.
+        for (index, candidate) in candidates.iter().enumerate() {
+            if index == incumbent { continue; }
+            let phases = Self::of(law, operation, Some(candidate))?;
             let refused = work.refusals();
-            let scores = match phases.sample_scores(samples, work) {
+            let mut scores = match phases.sample_scores(samples, work) {
                 Ok(scores) => scores,
                 Err(_) if work.refused_since(refused) => { work.recovered(); break },
                 Err(reason) => return Err(reason),
             };
-            differences.push((index, scores.iter().zip(&base).map(|(new, old)| new - old).collect()));
+            for (score, old) in scores.iter_mut().zip(&base) { *score -= *old; }
+            differences.push((index, scores));
         }
         Ok(differences)
     }
@@ -501,7 +528,7 @@ mod tests {
     #[test]
     fn the_phase_family_is_nested_down_to_one_breakpoint() {
         let times = [0.01, 0.02, 0.03, 0.04, 0.05];
-        let points = times.iter().enumerate().map(|(i, &t)| point(t, 0.2 * (i + 1) as f64, 0.8 * t)).collect();
+        let points = times.iter().enumerate().map(|(i, &t)| point(t, 0.2 * (i + 1) as f64, t - 0.005)).collect();
         let law = law(points, Some(0.06), 0.0);
         let family = law.phase_family(CommandOperation::Post, &mut usize::MAX.clone()).unwrap();
         assert_eq!(family.len(), times.len());
@@ -598,7 +625,7 @@ mod tests {
         let points = vec![point(0.01, 0.5, 0.009), point(0.02, 0.6, 0.015), point(0.05, 1.0, 0.03)];
         let law = law(points, None, 0.0);
         let samples: Vec<(f64, Option<usize>)> = (0..20).map(|i| (0.008 + 0.0001 * i as f64, Some(0))).collect();
-        let candidates = [Some(vec![0.05]), None];
+        let candidates = [vec![0.05], vec![0.01, 0.02, 0.05]];
         let differences = PhaseLaw::score_differences(&law, CommandOperation::Post, &candidates, 1, &samples, &mut usize::MAX.clone()).unwrap();
         assert_eq!(differences.len(), 1);
         assert_eq!(differences[0].0, 0);

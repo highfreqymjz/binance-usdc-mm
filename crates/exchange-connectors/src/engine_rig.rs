@@ -372,25 +372,55 @@ pub(crate) fn quoting_rig(name: &str) -> RigResult<(Rig, std::sync::Arc<mm_core:
     quoting_rig_with(name, |_| {})
 }
 
+/// Positive-flow counterexample for transport tests requiring real
+/// Attempt records. No plan is supplied. The live reader can still Wait.
+pub(crate) fn active_quoting_rig(name: &str) -> RigResult<(Rig, std::sync::Arc<mm_core::control::model::Model>, u64)> {
+    market_rig(name, |_| {}, true, true)
+}
+
 /// `quoting_rig` under an adjusted authorization (`edit` runs on the
 /// quoting rig's mandate before the rig is built: an operating stress, a
 /// capital basis, …).
 pub(crate) fn quoting_rig_with(
     name: &str, edit: impl FnOnce(&mut mm_core::risk::RiskMandate),
 ) -> RigResult<(Rig, std::sync::Arc<mm_core::control::model::Model>, u64)> {
-    quoting_rig_configured(name, edit, |_| {})
+    quoting_rig_configured(name, edit, true)
 }
 
-/// `quoting_rig_with` under an adjusted Core configuration as well (its
-/// request costs, …), applied after the mandate.
+/// Same official costs with or without a counter baseline.
 pub(crate) fn quoting_rig_configured(
-    name: &str, edit: impl FnOnce(&mut mm_core::risk::RiskMandate), configure: impl FnOnce(&mut Config),
+    name: &str, edit: impl FnOnce(&mut mm_core::risk::RiskMandate), observe_counters: bool,
+) -> RigResult<(Rig, std::sync::Arc<mm_core::control::model::Model>, u64)> {
+    market_rig(name, edit, observe_counters, false)
+}
+
+// Independent synthetic stress case, never fitted to the real tape.
+// Both regimes use the same account, book, costs, control and risk checks.
+fn market_rig(
+    name: &str, edit: impl FnOnce(&mut mm_core::risk::RiskMandate), observe_counters: bool, busy: bool,
 ) -> RigResult<(Rig, std::sync::Arc<mm_core::control::model::Model>, u64)> {
     let mut mandate = mandate();
     mandate.operating = Some(mm_core::risk::OperatingAuthorization {});
     edit(&mut mandate);
     let mut config = config_with(mandate)?;
-    configure(&mut config);
+    // Use the same dimensions as the exchangeInfo reply and the WS pool.
+    use mm_core::request_budget::{Limit, ManagedRequests};
+    let mut limits = crate::binance_request_load::parse_limits(&Rig::exchange_info())?;
+    let ws = "ws-fapi-used-weight-1m";
+    limits.insert(ws.into(), Limit { window_ms: 60_000, capacity: 2400 });
+    let rest = "x-mbx-used-weight-1m";
+    let mut costs = std::collections::BTreeMap::new();
+    for kind in ["place", "amend", "reduce"] {
+        costs.insert(kind.into(), limits.keys().filter(|k| k.starts_with("x-mbx-order-count-"))
+            .map(|k| (k.clone(), 1)).collect());
+    }
+    for (kind, pool, cost) in [("deadman", rest, 10), ("public_read", rest, 20), ("listen_key", rest, 1),
+        ("ws_connect", rest, 1), ("ws_message", rest, 1), ("query", rest, 1), ("ws_cancel", ws, 1), ("ws_command_handshake", ws, 5), ("ws_command_logon", ws, 2),
+        ("ws_order_status", ws, 1), ("ws_account_read", ws, 5)] {
+        costs.insert(kind.into(), [(pool.into(), cost)].into());
+    }
+    costs.insert("cancel".into(), [(rest.into(), 1), (ws.into(), 1)].into());
+    config.requests = ManagedRequests::new(1, limits, costs)?;
     let mut rig = Rig::with_config(name, config)?;
     let now = rig.standard_market()?;
     // Where this chain can turn Unknown, by the code (not run):
@@ -415,16 +445,57 @@ pub(crate) fn quoting_rig_configured(
     ], now + 3_500_000)?;
     let at = now + 4_000_000;
     rig.account_health(at, 60_000_000_000, 101, 10_000, 10_000, None)?;
+    let state = rig.engine.state();
+    let costs = crate::binance_request_load::standing_reserve(&state.config, &state.requests, 2)?;
+    let time = accounting_at(at);
+    let counters = state.requests.budget.limits.iter().map(|(key, limit)| mm_core::request_budget::CounterSnapshot {
+        dimension: key.clone(), window_start_ms: time.lower_ms / limit.window_ms * limit.window_ms, used: 0,
+    }).collect();
+    rig.engine.apply(mm_core::engine::Event::ProtectRequests { costs })?;
+    if observe_counters { rig.engine.apply(mm_core::engine::Event::RequestCounters { time, counters })?; }
+    rig.session.refresh_health(&mut rig.engine, at)?;
+    if observe_counters {
+        // Simulate the venue renewal through the production request ledger
+        // and generation checks. No exchange connection in an offline rig.
+        let countdown_ms = rig.engine.state().config.safety_policy.countdown_ms;
+        let id = rig.engine.state().last_service_id + 1;
+        rig.engine.apply(mm_core::engine::Event::ServiceAttempt(mm_core::service::Attempt {
+            id, kind: mm_core::service::Kind::Deadman, now_ns: at, accounting_time: time,
+            request_hash: mm_core::joint::controller::fingerprint(&(SYMBOL, countdown_ms, id))?,
+        }))?;
+        rig.engine.apply(mm_core::engine::Event::ServiceRenewed {
+            id, now_ns: at, countdown_ms,
+            evidence_hash: mm_core::joint::controller::fingerprint(&(id, countdown_ms))?,
+        })?;
+    }
     let (sequence, chain_sha256) = rig.engine.committed_watermark();
     let through = mm_core::control::model::Watermark { sequence, chain_sha256 };
     let state = rig.engine.state();
     let contract_sha256 = mm_core::joint::controller::fingerprint(&state.config.contract)?;
     let expires_ns = RIG_MODEL_END_NS;
     let units = *state.config.contract.units();
-    let model = std::sync::Arc::new(mm_core::control::model::Model::test_quoting(
+    let mut model = mm_core::control::model::Model::test_quoting(
         contract_sha256, &state.config.contract.identity.instrument, 1, expires_ns, through.clone(), units.tick, units.lot,
+    )?;
+    if busy {
+        for channel in &mut model.market.parameters.channels {
+            channel.cap = 300.0;
+            channel.mark_scale = 10.0;
+            channel.marks.bins[0].lower = 10;
+            channel.marks.bins[0].upper = 10;
+            channel.marks.tail_start = 11;
+        }
+        let hash = mm_core::joint::controller::fingerprint(&model.market.parameters)?;
+        model.market.parameters_sha256 = hash.clone();
+        model.market.conditional_exposure.parameters_sha256 = hash;
+    }
+    model.market.prehistory_cut = Some(crate::model_lifecycle::learner::prehistory_cut(
+        &model.market, &through, at,
     )?);
-    rig.engine.install_model(&mm_core::engine::Encoded::of(std::sync::Arc::clone(&model))?, at, None)?;
+    let model = std::sync::Arc::new(model);
+    let hash = mm_core::journal::parse_hex(&through.chain_sha256).ok_or("invalid rig watermark")?;
+    let memory_cut = rig.engine.state_sequence_at(through.sequence, &hash).ok_or("missing durable memory cut")?;
+    rig.engine.install_model(&mm_core::engine::Encoded::of(std::sync::Arc::clone(&model))?, at, Some(memory_cut))?;
     let (continuation, _, _, through) = solve_quoting_release(&rig, &model, None)?;
     let continuation = std::sync::Arc::new(continuation);
     let state = rig.engine.state();
@@ -452,7 +523,8 @@ pub(crate) fn solve_quoting_release(
     let through = mm_core::control::model::Watermark { sequence, chain_sha256 };
     let state = rig.engine.state();
     let units = *state.config.contract.units();
-    let expires_ns = RIG_MODEL_END_NS;
+    let funding = state.funding_horizon_from_facts(model, &through, &[]);
+    let expires_ns = funding.as_ref().map_err(Clone::clone)?.operating_end_ns;
     let mark = state.official_mark.as_ref().ok_or("no Official Mark")?;
     let exact = mark.exact_atoms()?;
     let mark_evidence = mm_core::control::mark_risk::OfficialMarkRiskEvidence {
@@ -475,22 +547,44 @@ pub(crate) fn solve_quoting_release(
                 without_basis: 0.0, forgetting_per_second: 0.0, through_sequence: through.sequence,
             })
         },
-        price_response: Some(mm_core::joint::response::PriceResponse::test_quoting(
-            model.market.parameters_sha256.clone(), expires_ns.saturating_sub(state.clock_ns) as f64 / 1e9,
-        )?),
+        price_response: Some({
+            let mut law = mm_core::joint::response::PriceResponse::test_quoting(
+                model.market.parameters_sha256.clone(), expires_ns.saturating_sub(state.clock_ns) as f64 / 1e9,
+            )?;
+            let lots = model.market.parameters.channels[0].marks.bins[0].upper;
+            for class in law.classes.iter_mut().flatten() { class.mean_lots = lots as f64; }
+            for class in law.joint_classes.iter_mut().flatten() {
+                class.total_upper_lots = Some(lots);
+                class.ordinary_upper_lots = Some(lots);
+                class.aligned_marks[0].0.total_lots = lots;
+                class.aligned_marks[0].0.ordinary_lots = Some(lots);
+            }
+            law
+        }),
         price_response_unavailable: None,
     };
-    let funding = state.funding_horizon_from_facts(model, &through, &[]);
+
+    // The Tokyo host ceiling is a bound on cumulative solver admissions
+    // in this fixture. This is not process RSS or host isolation.
+    const SOLVER_BYTES: u64 = 1_998_577_664;
+    thread_local! { static AVAILABLE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
     let inputs = mm_core::control::snapshot::ContinuationInputs {
         publication_reserve_ns: 0,
-        memory_headroom: None,
+        memory_headroom: Some(|| Some(AVAILABLE.get())),
         official_mark: Ok(mark_evidence),
         funding,
         solver: mm_core::control::snapshot::ContinuationSolverSettings::for_review()?,
     };
+    AVAILABLE.set(SOLVER_BYTES);
+    let started = std::time::Instant::now();
     let (continuation, solve, refresh) = state.local_continuation_from_facts(
-        model, state.clock_ns, &through, inputs, std::time::Instant::now(), |_| Ok(()), incumbent,
+        model, state.clock_ns, &through, inputs, std::time::Instant::now(), |n| {
+            AVAILABLE.set(AVAILABLE.get().checked_sub(n as u64).ok_or("rig solver memory exhausted")?);
+            Ok(())
+        }, incumbent,
     )?;
+    eprintln!("release elapsed_ns={} admitted_bytes={} {:?}", started.elapsed().as_nanos(),
+        SOLVER_BYTES - AVAILABLE.get(), solve.as_ref().map(|s| s.metrics()));
     Ok((continuation, solve, refresh, through))
 }
 
@@ -724,7 +818,7 @@ mod tests {
         let state = rig.engine.state();
         let installed = state.applicable_installed_control(state.clock_ns)?;
         assert_eq!(installed.sha256()?, encoded.value().sha256()?);
-        assert_eq!(installed.active_model_sha256(), model.sha256()?.as_str());
+        assert_eq!(installed.model_sha256.as_str(), model.sha256()?.as_str());
         Ok(())
     }
 
@@ -743,7 +837,7 @@ mod tests {
             &model, std::sync::Arc::new(other), mm_core::control::model::Watermark { sequence, chain_sha256 },
         );
         let reason = refused.err().ok_or("a release with another operating end was published")?;
-        assert_eq!(reason.to_string(), "Unknown: the continuation values another authorized end than its model");
+        assert_eq!(reason.to_string(), "invalid local continuation evidence");
         Ok(())
     }
 
@@ -789,22 +883,93 @@ mod tests {
         Ok(())
     }
 
-    /// Request windows Core cannot read (a priced dimension without a
-    /// server-counter baseline) make the decision Unknown before its search,
-    /// never a decision that ignores them.
+    /// A missing observation gives every charged dimension zero
+    /// spendable capacity. Keep remains readable without a command.
     #[test]
-    fn unreadable_request_windows_make_the_decision_unknown() -> RigResult {
-        // A funded account (a cashless one has no wealth to scale the utility before any
-        // window is read) with the quoting chain's release installed.
-        let (rig, _, _) = quoting_rig_configured("windows", |_| {}, |config| {
-            config.requests.command_costs.insert("place".into(), [("requests".to_string(), 1u64)].into());
-        })?;
+    fn missing_counters_never_authorize_an_economic_command() -> RigResult {
+        let (rig, _, now) = quoting_rig_configured("windows", |_| {}, false)?;
         let (state, cut) = rig.engine.shared_cut()?;
-        // The search's first memory admission fails: were the window check
-        // after the search, this decision would end there instead.
-        let refused = state.decide(state.clock_ns, cut, |_| Err("the search ran before the window check".into()))
-            .err().ok_or("a decision ignored its request windows")?;
-        assert!(refused.to_string().starts_with("Unknown: request windows unavailable"), "{refused}");
+        let windows = state.requests.budget.window_states(|_| true)?;
+        assert!(!windows.is_empty() && windows.iter().all(|w| w.remaining == 0));
+        let record = state.decide(now, cut, |_| Ok(()))?;
+        assert!(record.plan.commands.is_empty() && record.certificate.is_none());
+        assert!(record.decision.live_scan.is_some_and(|scan| scan.plans_quota_refused > 0));
+        Ok(())
+    }
+
+    #[test]
+    fn busy_flow_reconciles_and_requotes() -> RigResult {
+        let (mut rig, model, now) = active_quoting_rig("busy")?;
+        let opening = rig.engine.state().ledger.cash_product_atoms;
+        let account = rig.engine.state().health.as_ref().ok_or("missing opening account")?;
+        let (equity, free) = (account.equity, account.free_margin);
+        let (record, posts) = decide_and_attempt(&mut rig, now)?;
+        assert!(record.decision.advantage.is_some_and(|bound| bound.lower_bound > 0.0));
+        assert_eq!(posts.len(), 2);
+        for &(command_id, ..) in &posts {
+            rig.engine.state().attempt_still_admissible(command_id, now)?;
+            rig.engine.apply(mm_core::engine::Event::Sent { command_id, sent_ns: now })?;
+        }
+        let mut expected = opening;
+        for (i, &(_, order, side, price, lots)) in posts.iter().enumerate() {
+            let id = 9001 + i as u64;
+            let trade = 77 + i as u64;
+            let ms = MARKET_MS + 60 + 3 * i as u64;
+            let t = now + 3_000_000 * i as u64;
+            let (p, q) = (price.to_string(), lots.to_string());
+            rig.order_update(ms, order, id, side, &p, &q, "0", "NEW", "NEW", None, t+1_000_000)?;
+            rig.trade_lite(ms+1, order, id, side, &q, &p, trade, t+2_000_000)?;
+            assert!(rig.engine.state().ledger.missing_fees() > 0);
+            expected += i128::from(price)*i128::from(lots)*if side=="BUY" { -1 } else { 1 };
+            rig.order_update(ms+1, order, id, side, &p, &q, &q, "TRADE", "FILLED",
+                Some((trade, &q, &p, Some("0"))), t+3_000_000)?;
+            assert_eq!(rig.engine.state().ledger.missing_fees(), 0);
+            assert_eq!(rig.engine.state().ledger.cash_product_atoms, expected);
+        }
+        assert_eq!(rig.engine.state().ledger.position, 0);
+        assert!(expected > opening);
+        let report = rig.reconcile_private(now+7_000_000, now+8_000_000, 0, expected)?;
+        assert!(report.issues.is_empty(), "{:?}",report.issues);
+        rig.stream("testusdc@depth@0ms", json!({
+            "e":"depthUpdate","E":MARKET_MS+67,"T":MARKET_MS+67,"s":SYMBOL,
+            "U":102,"u":102,"pu":101,"b":[["100","6"]],"a":[["102","5"]]
+        }), now + 8_500_000)?;
+        let at = now + 9_000_000;
+        // Flat to flat, no transfers or open-order reserves. The ledger
+        // change is P&L, distinct from the venue's starting collateral.
+        let pnl = expected - opening;
+        rig.account_health(at, 60_000_000_000, 101, equity + pnl, free + pnl, None)?;
+        rig.session.refresh_health(&mut rig.engine, at)?;
+        rig.engine.state().check_risk(at)?;
+        let (next, _, _, through) = solve_quoting_release(&rig, &model, None)?;
+        let snapshot = rig.engine.state().control_snapshot(&model, std::sync::Arc::new(next), through)?;
+        rig.engine.install_control(&mm_core::engine::Encoded::of(std::sync::Arc::new(snapshot))?, at)?;
+        let (again, refill) = decide_and_attempt(&mut rig, at)?;
+        assert!(again.decision.advantage.is_some_and(|bound| bound.lower_bound > 0.0), "{:?}", again.decision);
+        assert_eq!(refill.len(), 2);
+        for &(command_id, ..) in &refill {
+            rig.engine.state().attempt_still_admissible(command_id, at)?;
+            rig.engine.apply(mm_core::engine::Event::Sent { command_id, sent_ns: at })?;
+        }
+        assert!(refill.iter().all(|new| posts.iter().all(|old| old.0 != new.0 && old.1 != new.1)));
+        Ok(())
+    }
+
+    #[test]
+    fn first_rolling_release_prices_both_legs_and_the_pair_at_the_live_cut() -> RigResult {
+        let started = std::time::Instant::now();
+        let (rig, _, now) = quoting_rig("local-first-release")?;
+        let installed = started.elapsed();
+        let (state, cut) = rig.engine.shared_cut()?;
+        let record = state.decide(now, cut, |_| Ok(()))?;
+        let scan = record.decision.live_scan.ok_or("missing decision coverage")?;
+        eprintln!("fixture_install_ns={} decision_scan_ns={} domain={} valued={} pairs={} positive={}",
+            installed.as_nanos(), scan.elapsed_ns, scan.plans_domain, scan.quantities_valued,
+            scan.pair_quantities_valued, record.decision.advantage.is_some());
+        assert!(scan.quantities_valued >= 3 && scan.pair_quantities_valued > 0, "{scan:?}");
+        assert!(record.decision.advantage.is_none());
+        assert!(record.plan.commands.is_empty());
+        assert!(record.certificate.is_none());
         Ok(())
     }
 
@@ -813,7 +978,7 @@ mod tests {
     /// Core takes both commands to its durable send boundary.
     #[test]
     fn a_positive_two_sided_opportunity_is_decided_and_attempted() -> RigResult {
-        let (mut rig, _, now) = quoting_rig("two-sided")?;
+        let (mut rig, _, now) = active_quoting_rig("two-sided")?;
         let (record, posts) = decide_and_attempt(&mut rig, now)?;
         // The published release consumed (publication level): a
         // certified positive B (advantage less its error, the bound's lower
@@ -823,6 +988,15 @@ mod tests {
         assert!(record.certificate.is_some());
         assert_eq!(posts.len(), 2, "{:?}", record.plan.commands);
         assert_ne!(posts[0].2, posts[1].2);
+        // A sibling attempt alone is harmless. Its venue acknowledgement
+        // changes the working cut and must invalidate the unsent leg.
+        let (first, order, side, price, lots) = posts[0];
+        rig.engine.state().attempt_still_admissible(posts[1].0, now)?;
+        rig.engine.apply(mm_core::engine::Event::Sent { command_id: first, sent_ns: now })?;
+        rig.order_update(MARKET_MS + 60, order, 9100, side, &price.to_string(),
+            &lots.to_string(), "0", "NEW", "NEW", None, now + 1_000_000)?;
+        let reason = rig.engine.state().attempt_still_admissible(posts[1].0, now + 1_000_000).unwrap_err();
+        assert!(reason.contains("working orders or economic facts changed"), "{reason}");
         Ok(())
     }
 
@@ -832,7 +1006,7 @@ mod tests {
     /// id): the position moves once and the fee is booked once.
     #[test]
     fn a_partial_fill_is_booked_once_and_its_fee_later() -> RigResult {
-        let (mut rig, _, now) = quoting_rig("partial")?;
+        let (mut rig, _, now) = active_quoting_rig("partial")?;
         let (_, posts) = decide_and_attempt(&mut rig, now)?;
         let &(_, order_id, side, price, lots) = posts.first().ok_or("no Post was decided")?;
         assert!(lots >= 1);
@@ -844,7 +1018,7 @@ mod tests {
         assert_eq!(position.abs(), 1);
         assert!(rig.engine.state().ledger.missing_fees() > 0);
         let status = if lots > 1 { "PARTIALLY_FILLED" } else { "FILLED" };
-        rig.order_update(ms + 2, order_id, 9_001, side, &price, &total, "1", "TRADE", status,
+        rig.order_update(ms + 1, order_id, 9_001, side, &price, &total, "1", "TRADE", status,
             Some((77, "1", &price, Some("0"))), now + 3_000_000)?;
         let state = rig.engine.state();
         assert_eq!(state.ledger.position, position);
@@ -858,7 +1032,7 @@ mod tests {
     /// and the Core's one-command-per-side rule), so it Keeps.
     #[test]
     fn a_decision_with_both_posts_in_flight_keeps() -> RigResult {
-        let (mut rig, _, now) = quoting_rig("in-flight")?;
+        let (mut rig, _, now) = active_quoting_rig("in-flight")?;
         let (_, posts) = decide_and_attempt(&mut rig, now)?;
         assert_eq!(posts.len(), 2);
         // No new account read: Core refuses one while an Attempt is
@@ -882,7 +1056,7 @@ mod tests {
     /// and no piece is unreduced for a failure.
     #[test]
     fn the_release_values_responsibility_classes_apart() -> RigResult {
-        let (rig, _, now) = quoting_rig("classes")?;
+        let (rig, _, now) = active_quoting_rig("classes")?;
         let state = rig.engine.state();
         let table = state.control.as_ref().ok_or("no control installed")?
             .continuation.released.as_ref().ok_or("the quoting release was not published")?;

@@ -37,15 +37,32 @@ static OBSERVER_START: Once = Once::new();
 #[cfg(target_os = "linux")]
 struct MemoryWindow {
     generation: u64,
+    /// Measured host/cgroup headroom: what the ingress queues are admitted
+    /// against (their own growth is accounted by `IngressBytes`).
     headroom: Option<u64>,
+    /// What solver buffers may take of `headroom`: less the page cache that
+    /// is not reclaimable without I/O (`Dirty` + `Writeback`) and less the
+    /// largest growth of the process the solver admission did not account
+    /// (`UNADMITTED_GROWTH_PEAK`): learning fits, checkpoint encoding,
+    /// queues and other threads allocate beside the solver and must still
+    /// find that much room when the solver has taken its share (Tokyo
+    /// 2026-12-14 03:02: solver admissions held the host at ~150 MB
+    /// MemAvailable for ten minutes until an ordinary allocation of the
+    /// learning thread hit the global OOM killer).
+    solver_headroom: Option<u64>,
     pressured: bool,
+    /// Debits against the current reading only.
     solver_bytes: u64,
+    /// The first admission fixes an independent ceiling for overlapping
+    /// scopes. Sampling cannot refund untouched pages to another solver.
+    live_bytes: u64,
+    live_ceiling: u64,
     expires_ms: u64,
 }
 
 #[cfg(target_os = "linux")]
 static MEMORY: std::sync::Mutex<MemoryWindow> = std::sync::Mutex::new(MemoryWindow {
-    generation: 0, headroom: None, pressured: false, solver_bytes: 0, expires_ms: 0,
+    generation: 0, headroom: None, solver_headroom: None, pressured: false, solver_bytes: 0, live_bytes: 0, live_ceiling: 0, expires_ms: 0,
 });
 
 #[cfg(target_os = "linux")]
@@ -72,6 +89,16 @@ static CUMULATIVE: std::sync::Mutex<Option<crate::runlog::ResourceSample>> = std
 /// The largest resident size observed since the run log last took it.
 #[cfg(target_os = "linux")]
 static RSS_WINDOW_PEAK: AtomicU64 = AtomicU64::new(0);
+/// Resident size at the previous observation (0 before the first).
+#[cfg(target_os = "linux")]
+static LAST_RSS: AtomicU64 = AtomicU64::new(0);
+/// The largest growth of the resident size over one observation interval
+/// beyond the solver bytes admitted in that interval, over the run: the
+/// measured concurrent demand outside solver admission. A solver buffer
+/// touched later than admitted, or larger than reserved, also lands here,
+/// which can only lower the solver's share (the safe direction).
+#[cfg(target_os = "linux")]
+static UNADMITTED_GROWTH_PEAK: AtomicU64 = AtomicU64::new(0);
 /// CPU readings of the last observation interval; `CPUS` is 0 until two
 /// samples of `/proc/stat` and `/proc/self/stat` exist.
 #[cfg(target_os = "linux")]
@@ -94,7 +121,8 @@ static SAMPLES: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(target_os = "linux")]
 thread_local! {
-    static SOLVER_RESERVED: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
+    // Last sample, admissions in that sample, total held by this scope.
+    static SOLVER_RESERVED: Cell<Option<(u64, u64, u64)>> = const { Cell::new(None) };
 }
 
 /// The decision SLO (final design §7): committed cut → Diff P99 ≤ 5 ms,
@@ -311,6 +339,18 @@ pub(crate) fn apply_besides_queue_filter_ns(apply_ns: u64, units: u64) -> Option
     Some(apply_ns.saturating_sub(filter_ns.min(u64::MAX as f64) as u64))
 }
 
+#[cfg(target_os = "linux")]
+impl MemoryWindow {
+    fn solver_room(&self) -> Option<u64> {
+        // Resident buffers already reduce measured availability. Bound
+        // both views independently instead of subtracting them twice.
+        let fresh = self.solver_headroom?.saturating_sub(self.solver_bytes);
+        Some(if self.live_bytes == 0 { fresh } else {
+            fresh.min(self.live_ceiling.saturating_sub(self.live_bytes))
+        })
+    }
+}
+
 /// Measured host/cgroup headroom less active solver reservations.
 /// Unavailable when the sample has expired or reports memory pressure.
 pub(crate) fn unreserved_memory_headroom() -> Option<u64> {
@@ -318,7 +358,7 @@ pub(crate) fn unreserved_memory_headroom() -> Option<u64> {
     {
         let window = memory_window();
         (elapsed_ms() < window.expires_ms && !window.pressured)
-            .then_some(window.headroom?.saturating_sub(window.solver_bytes))
+            .then_some(window.solver_room()?)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -534,17 +574,17 @@ pub(crate) fn start_observer() {
     });
 }
 
-/// Each active solver contributes the sum of the buffer estimates it was
-/// admitted since the latest observation, which then measures them. Nested
-/// calls share a scope.
+/// Each outer solver retains its admissions until scope exit, including
+/// across observations. Nested calls share the same reservation.
 pub(crate) fn with_solver_memory<T>(compute: impl FnOnce() -> T) -> T {
     #[cfg(target_os = "linux")]
     {
         struct Reservation;
         impl Drop for Reservation {
             fn drop(&mut self) {
-                if let Some((generation, bytes)) = SOLVER_RESERVED.with(|slot| slot.take()) {
+                if let Some((generation, bytes, total)) = SOLVER_RESERVED.with(|slot| slot.take()) {
                     let mut window = memory_window();
+                    window.live_bytes -= total;
                     if generation == window.generation {
                         window.solver_bytes -= bytes;
                     }
@@ -555,7 +595,7 @@ pub(crate) fn with_solver_memory<T>(compute: impl FnOnce() -> T) -> T {
             if reserved.get().is_some() {
                 None
             } else {
-                reserved.set(Some((0, 0)));
+                reserved.set(Some((0, 0, 0)));
                 Some(Reservation)
             }
         });
@@ -563,6 +603,26 @@ pub(crate) fn with_solver_memory<T>(compute: impl FnOnce() -> T) -> T {
     }
     #[cfg(not(target_os = "linux"))]
     compute()
+}
+
+/// Return only the caller's last contiguous reservations. A sample may
+/// split the scratch across generations. Only the newest part can still
+/// be charged against the current reading, but all of it was live.
+pub(crate) fn release_solver_scratch(bytes: u64) {
+    #[cfg(target_os = "linux")]
+    SOLVER_RESERVED.with(|reserved| {
+        let Some((generation, recent, total)) = reserved.get() else { return };
+        let Some(left) = total.checked_sub(bytes) else { return };
+        let mut window = memory_window();
+        let newest = recent.min(bytes);
+        window.live_bytes -= bytes;
+        if generation == window.generation {
+            window.solver_bytes -= newest;
+        }
+        reserved.set(Some((generation, recent - newest, left)));
+    });
+    #[cfg(not(target_os = "linux"))]
+    let _ = bytes;
 }
 
 /// Check the estimated buffer against concurrent solver demand without host I/O.
@@ -575,7 +635,7 @@ pub(crate) fn check_solver_memory(additional_bytes: usize) -> mm_core::Result<()
         let requested = u64::try_from(additional_bytes)
             .map_err(|_| "inventory allocation size exceeds host address space")?;
         return SOLVER_RESERVED.with(|reserved| {
-            let (generation, peak) = reserved.get().ok_or("Unknown: missing solver reservation")?;
+            let (generation, peak, total) = reserved.get().ok_or("Unknown: missing solver reservation")?;
             let mut window = memory_window();
             if let Some(cause) = limit_shortage(&window) {
                 drop(window);
@@ -596,13 +656,18 @@ pub(crate) fn check_solver_memory(additional_bytes: usize) -> mm_core::Result<()
             // live, freed temporaries included, and starts a new sum.
             let prior = if generation == window.generation { peak } else { 0 };
             let next = prior.checked_add(requested).ok_or("solver reservation size overflow")?;
-            if requested >= window.headroom.unwrap_or(0).saturating_sub(window.solver_bytes) {
+            if requested >= window.solver_room().unwrap_or(0) {
                 drop(window);
                 super::background::note_stopped(Shortage::Memory);
                 return Err("Unknown: solver buffer exceeds current memory headroom".into());
             }
+            if window.live_bytes == 0 {
+                window.live_ceiling = window.solver_headroom.unwrap_or(0);
+            }
+            // Admission bounds both totals by live_ceiling.
+            window.live_bytes += requested;
             window.solver_bytes += requested;
-            reserved.set(Some((window.generation, next)));
+            reserved.set(Some((window.generation, next, total + requested)));
             Ok(())
         });
     }
@@ -634,11 +699,11 @@ pub(super) fn host_shortage() -> Option<Shortage> {
 /// Which reading refuses any solver buffer now.
 #[cfg(target_os = "linux")]
 fn limit_shortage(window: &MemoryWindow) -> Option<Shortage> {
-    if elapsed_ms() >= window.expires_ms || window.headroom.is_none() {
+    if elapsed_ms() >= window.expires_ms || window.solver_headroom.is_none() {
         Some(Shortage::Unobserved)
     } else if CPU_THROTTLED.load(SeqCst) {
         Some(Shortage::CpuQuota)
-    } else if window.headroom.unwrap_or(0) <= window.solver_bytes {
+    } else if window.solver_room().unwrap_or(0) == 0 {
         Some(Shortage::Memory)
     } else {
         None
@@ -998,28 +1063,41 @@ fn observe_resources(counters: &mut Counters) {
         && let Ok(page) = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
     {
         let rss = pages.saturating_mul(page);
+        let previous = LAST_RSS.swap(rss, SeqCst);
+        if previous != 0 {
+            let admitted = memory_window().solver_bytes;
+            UNADMITTED_GROWTH_PEAK.fetch_max(rss.saturating_sub(previous).saturating_sub(admitted), SeqCst);
+        }
         cumulative.rss_bytes = rss;
+        cumulative.unadmitted_growth_peak_bytes = UNADMITTED_GROWTH_PEAK.load(SeqCst);
         RSS_WINDOW_PEAK.fetch_max(rss, SeqCst);
         cumulative.sources |= ResourceSample::RSS;
     }
-    let host = std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|text| {
-            text.lines().find_map(|line| {
-                let tail = line.strip_prefix("MemAvailable:")?;
-                tail.split_whitespace()
-                    .next()?
-                    .parse::<u64>()
-                    .ok()?
-                    .checked_mul(1024)
-            })
-        });
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok();
+    let field = |name: &str| meminfo.as_deref().and_then(|text| {
+        text.lines().find_map(|line| {
+            let tail = line.strip_prefix(name)?.strip_prefix(':')?;
+            tail.split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()?
+                .checked_mul(1024)
+        })
+    });
+    let host = field("MemAvailable");
+    // Page cache MemAvailable counts but that cannot be reclaimed before
+    // its I/O completes. Unread: the solver's share is not established.
+    let unreclaimable_cache = field("Dirty").zip(field("Writeback")).map(|(dirty, writeback)| dirty.saturating_add(writeback));
     if let Some(available) = host {
         cumulative.memory_available_bytes = available;
+        cumulative.unreclaimable_cache_bytes = unreclaimable_cache.unwrap_or(0);
         cumulative.sources |= ResourceSample::MEMORY_AVAILABLE;
     }
     let headroom = host.filter(|_| memory_visible)
         .map(|available| cgroup.map_or(available, |room| available.min(room)));
+    let solver_headroom = headroom.zip(unreclaimable_cache).map(|(room, cache)| {
+        room.saturating_sub(cache).saturating_sub(UNADMITTED_GROWTH_PEAK.load(SeqCst))
+    });
     let expires_ms = observed_ms.saturating_add(
         u64::try_from((OBSERVATION_INTERVAL * MAXIMUM_MISSED_OBSERVATIONS).as_millis()).unwrap_or(u64::MAX),
     );
@@ -1031,8 +1109,11 @@ fn observe_resources(counters: &mut Counters) {
         *window = MemoryWindow {
             generation: cumulative.samples,
             headroom: if pressured { Some(0) } else { headroom },
+            solver_headroom: if pressured { Some(0) } else { solver_headroom },
             pressured,
             solver_bytes: 0,
+            live_bytes: window.live_bytes,
+            live_ceiling: window.live_ceiling,
             expires_ms,
         };
     }

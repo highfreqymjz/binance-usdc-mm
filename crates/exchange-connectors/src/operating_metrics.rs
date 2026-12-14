@@ -765,6 +765,10 @@ impl Resources {
         }
         if now.has(ResourceSample::MEMORY_AVAILABLE) {
             out.push(("memory_available_bytes", i128::from(now.memory_available_bytes)));
+            out.push(("unreclaimable_cache_bytes", i128::from(now.unreclaimable_cache_bytes)));
+        }
+        if now.has(ResourceSample::RSS) {
+            out.push(("unadmitted_growth_peak_bytes", i128::from(now.unadmitted_growth_peak_bytes)));
         }
     }
 }
@@ -1936,13 +1940,13 @@ impl OperatingMetrics {
             // The installed release's reduction readings (§5.0): its
             // refusals by name, rows, nonzeros, structural bound and work.
             "release_solve": state.control.as_ref()
-                .and_then(|control| control.active_continuation().released.as_ref())
+                .and_then(|control| control.continuation.released.as_ref())
                 .map(|table| table.solve_summary()),
             // How that release weighed its reference proposals (#752).
             // Its largest enclosure reward term over the pieces, and the
             // disposal's (diagnostic; the full list is in the status).
             "release_enclosure": state.control.as_ref()
-                .and_then(|control| control.active_continuation().released.as_ref())
+                .and_then(|control| control.continuation.released.as_ref())
                 .map(|table| {
                     let sources = table.enclosure_sources();
                     let piece = sources.iter().filter(|source| !source.disposal)

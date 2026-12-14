@@ -300,6 +300,18 @@ impl Driver {
             Authority::create(&config.authority, config.clock_epoch.clone(), maximum_bytes)?
         };
         let (term, lease_until_ns) = if let Some(term) = claimed {
+            // The claimant (a watchdog takeover) replayed its ledger after
+            // taking the term, without renewing: a long replay let the lease
+            // lapse and every restart failed the same check (Tokyo
+            // 2026-12-14 03:02–03:15, 286 MB emergency WAL, 6 s lease).
+            // Resume the same term if nobody else took the authority
+            // (`Authority::reclaim`), then require the full write window.
+            authority.reclaim(
+                &config.owner,
+                term,
+                &clock.fencing_sample()?,
+                config.lease_ms.checked_mul(1_000_000).ok_or("lease overflow")?,
+            )?;
             let guard = authority.guard(
                 &config.owner,
                 term,

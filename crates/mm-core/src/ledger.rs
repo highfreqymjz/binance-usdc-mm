@@ -40,18 +40,6 @@ pub struct Trade {
     pub fee_residual: i128,
 }
 impl Trade {
-    /// Signed booked fee in the ledger's full settlement-currency precision.
-    pub fn booked_fee_18(&self, money_decimals: u8) -> Result<Option<i128>> {
-        let scale = crate::RESIDUAL_DECIMALS.checked_sub(money_decimals)
-            .ok_or("execution fee precision exceeds ledger precision")?;
-        let factor = 10_i128.pow(u32::from(scale));
-        self.fee.map(|fee| {
-            fee.checked_mul(factor)
-                .and_then(|atoms| atoms.checked_add(self.fee_residual))
-                .ok_or_else(|| "booked execution fee overflow".into())
-        }).transpose()
-    }
-
     fn complete(&self) -> bool {
         self.native_trade_id.is_some() && self.managed_order_id.is_some() && self.maker.is_some()
             && self.execution_ms.is_some() && self.fee.is_some()
@@ -129,7 +117,12 @@ struct LedgerWire {
     cash_product_atoms: i128,
     notional_multiplier: i128,
     trades: OrdMap<u64, Trade>,
+    /// `Ledger` omits an empty archive when it writes (`Index::is_empty`),
+    /// so absence is the current format's encoding of "no archived record",
+    /// not a legacy default. A present but corrupt index is still refused.
+    #[serde(default)]
     archived_trades: Index<u64, Trade>,
+    #[serde(default)]
     archived_cash: Index<String, (i128, i128, bool)>,
     cash_events: OrdMap<String, i128>,
     cash_residuals: OrdMap<String, i128>,
@@ -402,6 +395,7 @@ impl Ledger {
         self.store_trade(t);
         Ok(signed)
     }
+    #[cfg(test)]
     /// Books one physical trading cash settlement once per `id` as trading
     /// income or cost. Funding rows use their exchange transaction identity,
     /// so a public forecast never books cash and a repeated private row is an
@@ -550,13 +544,6 @@ impl Ledger {
         self.missing_fee_count
     }
 
-    /// Ledger executions with a fee still due. Only complete trades move to
-    /// the cold index, so this reads the full outstanding fee set.
-    pub fn trades_awaiting_fee(&self) -> impl Iterator<Item = &Trade> {
-        let expect_pending = self.missing_fee_count != 0;
-        self.trades.values().filter(move |trade| expect_pending && trade.fee.is_none())
-    }
-
     /// Authoritative identity used by downstream evidence; repeated private
     /// and REST reports must not create another fill or restart its clock.
     pub fn recorded_trade(&self, id: u64) -> Option<std::borrow::Cow<'_, Trade>> {
@@ -652,14 +639,6 @@ impl Ledger {
         self.lookup_cash(id).ok().flatten()
     }
 
-    /// Capital-neutral cash for one booked transaction in 10^-18 money units.
-    pub fn booked_trading_cash_18(&self, id: &str, money_decimals: u8) -> Result<Option<i128>> {
-        let Some((delta, residual, false)) = self.lookup_cash(id)? else { return Ok(None) };
-        let scale = crate::RESIDUAL_DECIMALS.checked_sub(money_decimals)
-            .ok_or("cash precision exceeds ledger precision")?;
-        delta.checked_mul(10_i128.pow(u32::from(scale))).and_then(|cash| cash.checked_add(residual))
-            .map(Some).ok_or_else(|| "booked trading cash overflow".into())
-    }
     /// Accumulated rounding residual, in `10^-18` money units: the exact
     /// cash is `cash_product_atoms` (in money atoms) minus this. It is the
     /// sum of `Trade::fee_residual` (a fee is a cost) less the cash events'
@@ -771,6 +750,23 @@ mod tests {
         ledger.cash_flow("withdrawal".into(), -200, 0, true)?;
         assert_eq!(ledger.trading_wealth(90, 0)?, before);
         assert_eq!(before, 990);
+        Ok(())
+    }
+
+    /// An empty archive is omitted on write; the reader must take absence as
+    /// empty (zero-position, zero-trade ledger survives a checkpoint), while a
+    /// field the format does not define is still refused.
+    #[test]
+    fn empty_archives_round_trip_and_unknown_fields_are_refused() -> Result<()> {
+        let ledger = Ledger::new("TEST".into(), 1_000);
+        let text = serde_json::to_string(&ledger).map_err(|e| e.to_string())?;
+        assert!(!text.contains("archived_trades") && !text.contains("archived_cash"));
+        let restored: Ledger = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        assert_eq!(restored, ledger);
+        assert_eq!((restored.trade_count(), restored.cash_event_count()), (0, 0));
+        let mut value: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        value.as_object_mut().ok_or("ledger is not an object")?.insert("unexpected".into(), 1.into());
+        assert!(serde_json::from_value::<Ledger>(value).is_err());
         Ok(())
     }
 

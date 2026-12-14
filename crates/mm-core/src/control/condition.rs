@@ -36,15 +36,7 @@ use super::inventory::SolverWork;
 use crate::Result;
 use crate::joint::hawkes::Parameters;
 
-/// One observed stay: memory at its start, covariates, length, and the
-/// events per channel that ended it (empty when not recorded).
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ConditionStay {
-    pub memory: Vec<Vec<f64>>,
-    pub features: Vec<f64>,
-    pub seconds: f64,
-    pub events: Vec<u64>,
-}
+use super::model::ConditionExposurePoint as ConditionStay;
 
 /// One segment of a stay inside one leaf (module doc).
 #[derive(Clone, Debug, PartialEq)]
@@ -96,7 +88,7 @@ pub(crate) enum ConditionRow {
 pub(crate) struct ConditionLeaves {
     pub leaves: Vec<ConditionLeaf>,
     /// The stays the leaves' segments are cut from.
-    pub stays: Vec<ConditionStay>,
+    pub stays: std::sync::Arc<Vec<ConditionStay>>,
 }
 
 /// The leaf boxes of a condition chain over the channel intensities, as a
@@ -189,22 +181,17 @@ impl ConditionLeaves {
             return Err("Unknown: conditional Hawkes exposure is absent or resource-truncated".into());
         }
         partition.validate(law.channels.len())?;
-        crate::control::inventory::reserve_solver_items::<ConditionStay>(work, evidence.points.len())?;
         let mut leaves = Self {
             leaves: partition.boxes.iter().map(|leaf| ConditionLeaf {
                 lower: leaf.lower.iter().map(|bound| bound.unwrap_or(f64::NEG_INFINITY)).collect(),
                 upper: leaf.upper.iter().map(|bound| bound.unwrap_or(f64::INFINITY)).collect(),
                 points: Vec::new(),
             }).collect(),
-            stays: evidence.points.iter().map(|point| ConditionStay {
-                memory: point.memory.clone(), features: point.features.clone(), seconds: point.seconds,
-                events: point.events.clone(),
-            }).collect(),
+            stays: evidence.points.clone(),
         };
         leaves.segment(law, work)?;
-        if leaves.leaves.iter().any(|leaf| leaf.points.is_empty()) {
-            return Err("condition partition has a leaf without exposure".into());
-        }
+        // Keep indices stable. condition_rows marks holes as NoExposure;
+        // predict_state and closed_conditions reject dependent paths.
         Ok(leaves)
     }
 
@@ -216,14 +203,14 @@ impl ConditionLeaves {
         for leaf in &mut self.leaves {
             leaf.points.clear();
         }
-        for stay in &self.stays {
+        for stay in self.stays.iter() {
             if !(stay.seconds.is_finite() && stay.seconds > 0.0) {
                 return Err("condition stay length must be positive".into());
             }
             if !stay.events.is_empty() && stay.events.len() != channels {
                 return Err("condition stay events have the wrong channel count".into());
             }
-            let mut memory = stay.memory.clone();
+            let mut previous: Option<&ConditionPoint> = None;
             let mut left = stay.seconds;
             loop {
                 // One projection, the exit search (a doubling and a
@@ -232,13 +219,18 @@ impl ConditionLeaves {
                 work.charge(self.leaves.len().saturating_add(2 * (f64::MANTISSA_DIGITS as usize + 11)).saturating_mul(channels.max(1)))?;
                 crate::control::inventory::reserve_solver_buffers(work, &[
                     (1, std::mem::size_of::<ConditionPoint>()),
+                    (stay.memory.len(), std::mem::size_of::<Vec<f64>>()),
                     (stay.memory.iter().map(Vec::len).sum::<usize>() + stay.features.len() + 2 * channels, std::mem::size_of::<f64>()),
                 ])?;
-                let leaf = self.project(&intensities(law, &memory, &stay.features)?)?;
-                let exit = decay_exit(self, law, leaf, &memory, &stay.features)?.map(|(seconds, _)| seconds);
+                let current = match previous {
+                    Some(point) => decayed(law, &point.memory, point.weight),
+                    None => stay.memory.clone(),
+                };
+                let leaf = self.project(&intensities(law, &current, &stay.features)?)?;
+                let exit = decay_exit(self, law, leaf, &current, &stay.features)?.map(|(seconds, _)| seconds);
                 let last = exit.is_none_or(|seconds| seconds >= left);
                 let length = if last { left } else { exit.expect("not last") };
-                let exposure = crate::joint::calibration::exposure_integral(law, &memory, &stay.features, length)?;
+                let exposure = crate::joint::calibration::exposure_integral(law, &current, &stay.features, length)?;
                 if exposure.len() != channels {
                     return Err("base compensator has the wrong channel count".into());
                 }
@@ -250,12 +242,10 @@ impl ConditionLeaves {
                     vec![0; channels]
                 };
                 self.leaves[leaf].points.push(ConditionPoint {
-                    memory: memory.clone(), features: stay.features.clone(), weight: length, events, exposure,
+                    memory: current, features: stay.features.clone(), weight: length, events, exposure,
                 });
-                if last {
-                    break;
-                }
-                memory = decayed(law, &memory, length);
+                if last { break; }
+                previous = self.leaves[leaf].points.last();
                 left -= length;
             }
         }
@@ -360,7 +350,7 @@ impl ConditionLeaves {
         let channels = law.channels.len();
         let mut leaves = Self {
             leaves: vec![ConditionLeaf { lower: vec![f64::NEG_INFINITY; channels], upper: vec![f64::INFINITY; channels], points: Vec::new() }],
-            stays,
+            stays: stays.into(),
         };
         leaves.segment(law, &mut usize::MAX.clone())?;
         Ok(leaves)
@@ -795,9 +785,15 @@ pub(crate) mod tests {
         ];
         law.channels[0].marks.tail_start = 2001;
         law.channels[0].marks.tail_probability = 0.2;
-        // Several points in the lowest leaf (λ < 1), each crossing λ = 1
-        // and λ = 2 at its own quantity.
-        let stays = [0.2, 0.5, 0.9, 1.0, 0.7].iter().map(|&h| point(h, 1e-3)).collect();
+        // Keep the low-leaf comparison and provide real exposure for
+        // both other leaves required by the split fixture.
+        // A stay starting exactly at h=1 decays from the split
+        // boundary. It can put a cut in the unrepresentable far tail;
+        // keep that refusal separate from the finite-mass comparison.
+        let boundary = leaves(&law, vec![point(1.0, 1e-3), point(2.4, 1e-3), point(4.0, 1e-3)]);
+        assert!(matches!(condition_rows(&boundary, &law, &mut usize::MAX.clone()),
+            Err(reason) if reason.contains("positive geometric mark mass underflows")));
+        let stays = [0.2, 0.5, 0.9, 0.8, 0.7, 2.4, 4.0].iter().map(|&h| point(h, 1e-3)).collect();
         let leaves = leaves(&law, stays);
         let rows = condition_rows(&leaves, &law, &mut usize::MAX.clone()).unwrap();
         let ConditionRow::Built { trades, .. } = &rows[0] else { panic!() };
@@ -846,7 +842,7 @@ pub(crate) mod tests {
     }
 
     /// A published partition places each exposure point in the box of its
-    /// intensities, round-trips through its boxes, and refuses a box
+    /// intensities, round-trips through its boxes, and isolates a box
     /// without exposure; the observed-quantile split is the
     /// exposure-weighted median, and a split leaf yields the refined boxes.
     #[test]
@@ -856,7 +852,7 @@ pub(crate) mod tests {
         let mut evidence = ConditionalExposureEvidence::empty("cd".repeat(32), Watermark { sequence: 1, chain_sha256: "ab".repeat(32) });
         // λ = 0.5 + 0.5 h: 0.8 (3 s), 1.7 (1 s), 2.5 (1 s).
         for (h, seconds) in [(0.6, 3.0), (2.4, 1.0), (4.0, 1.0)] {
-            evidence.points.push(ConditionExposurePoint { memory: vec![vec![h]], features: crate::control::model::MarketFeature::test_values(), seconds, events: Vec::new() });
+            std::sync::Arc::make_mut(&mut evidence.points).push(ConditionExposurePoint { memory: vec![vec![h]], features: crate::control::model::MarketFeature::test_values(), seconds, events: Vec::new() });
         }
         evidence.covered_seconds = 5.0;
         let coarse = ConditionPartition::coarse(1);
@@ -882,11 +878,14 @@ pub(crate) mod tests {
         assert!((total - 5.0).abs() < 1e-12);
         let serialized: ConditionPartition = serde_json::from_str(&serde_json::to_string(&refined).unwrap()).unwrap();
         assert_eq!(serialized, refined);
-        // A box no point lies in is refused.
+        // An unvisited box has no invented intensity.
         let mut empty = refined.clone();
         empty.boxes[1].lower[0] = Some(3.0);
         empty.boxes.push(ConditionBox { lower: vec![Some(1.7)], upper: vec![Some(3.0)] });
-        assert!(ConditionLeaves::from_evidence(&law, &evidence, &empty, &mut usize::MAX.clone()).is_err());
+        let (_, rows) = build_evidence_rows(&law, &evidence, &empty, &mut usize::MAX.clone()).unwrap();
+        assert!(matches!(rows.as_slice(), [ConditionRow::Built { .. }, ConditionRow::NoExposure, ConditionRow::Built { .. }]));
+        evidence.complete = false;
+        assert!(build_evidence_rows(&law, &evidence, &empty, &mut usize::MAX.clone()).is_err());
     }
 
     /// Stays are cut at their decay exits (§4.2 stay in the leaf): the

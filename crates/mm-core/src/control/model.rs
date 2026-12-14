@@ -239,7 +239,8 @@ pub struct ConditionalExposureEvidence {
     /// False when the learner's resource budget truncated this exposure.
     /// the generator must leave the affected conditional law unavailable.
     pub complete: bool,
-    pub points: Vec<ConditionExposurePoint>,
+    /// Shared by model snapshots and their segmented condition chains.
+    pub points: std::sync::Arc<Vec<ConditionExposurePoint>>,
 }
 
 impl ConditionalExposureEvidence {
@@ -258,7 +259,7 @@ impl ConditionalExposureEvidence {
         self
     }
     pub fn empty(parameters_sha256: String, through: Watermark) -> Self {
-        Self { partition: None, parameters_sha256, through, covered_seconds: 0.0, complete: true, points: Vec::new() }
+        Self { partition: None, parameters_sha256, through, covered_seconds: 0.0, complete: true, points: Default::default() }
     }
 
     /// On model publication only, compare each channel's low/high rate
@@ -272,14 +273,14 @@ impl ConditionalExposureEvidence {
             && self.points.iter().all(|p| p.events.len() == n)
         {
             let mut mean = vec![0.0; n];
-            for p in &self.points {
+            for p in self.points.iter() {
                 let rates = intensities(law, &p.memory, &p.features)?;
                 for (m, r) in mean.iter_mut().zip(rates) {
                     *m += r * (p.seconds / self.covered_seconds);
                 }
             }
             let mut bins = vec![[(0.0_f64, 0.0_f64); 2]; n];
-            for p in &self.points {
+            for p in self.points.iter() {
                 for (axis, r) in intensities(law, &p.memory, &p.features)?.into_iter().enumerate() {
                     let bin = &mut bins[axis][usize::from(r >= mean[axis])];
                     bin.0 += p.seconds;
@@ -322,7 +323,7 @@ impl ConditionalExposureEvidence {
             return Err("conditional exposure identity or watermark differs from its market law".into());
         }
         let mut total = 0.0;
-        for point in &self.points {
+        for point in self.points.iter() {
             if point.memory.len() != law.parameters.channels.len()
                 || point.memory.iter().any(|channel| channel.len() != law.parameters.beta.len()
                     || channel.iter().any(|value| !value.is_finite() || *value < 0.0))
@@ -1521,8 +1522,8 @@ impl ConfirmationLatencyLaw {
 
     /// The breakpoints of `operation` for every phase count, nested and
     /// decided by the law's own formation data
-    /// (`kernel::phases::PhaseLaw::nested_breakpoints`): element k − 1 holds
-    /// k breakpoints.
+    /// (`kernel::phases::PhaseLaw::nested_breakpoints`), shortest first.
+    /// A failed merge can leave the smallest set larger than one.
     pub fn phase_family(
         &self, operation: CommandOperation, work: &mut dyn crate::control::inventory::SolverWork,
     ) -> Result<Vec<Vec<f64>>> {
@@ -1538,7 +1539,11 @@ impl ConfirmationLatencyLaw {
         if phases == 0 || phases >= retained {
             return Ok(None);
         }
-        Ok(self.phase_family(operation, work)?.get(phases - 1).cloned())
+        let points = crate::control::kernel::phases::PhaseLaw::merge_until(self, operation, phases, work, |_| {})?;
+        if points.len() != phases {
+            return Err("Unknown: no supported merge reaches the requested command phase count".into());
+        }
+        Ok(Some(points))
     }
 
     /// The breakpoint count this law publishes for `operation`.
@@ -1558,10 +1563,15 @@ impl ConfirmationLatencyLaw {
         work: &mut dyn crate::control::inventory::SolverWork,
     ) -> Result<Vec<(usize, Vec<f64>)>> {
         let family = self.phase_family(operation, work)?;
-        let candidates: Vec<Option<Vec<f64>>> = family.into_iter().map(Some).collect();
-        let incumbent = self.phase_count(operation).clamp(1, candidates.len()) - 1;
-        let differences = crate::control::kernel::phases::PhaseLaw::score_differences(self, operation, &candidates, incumbent, samples, work)?;
-        Ok(differences.into_iter().map(|(index, differences)| (index + 1, differences)).collect())
+        let incumbent = family.iter().position(|points| points.len() == self.phase_count(operation))
+            .ok_or("Unknown: installed phase count is outside the supported family")?;
+        let mut differences = crate::control::kernel::phases::PhaseLaw::score_differences(
+            self, operation, &family, incumbent, samples, work,
+        )?;
+        for (index, _) in &mut differences {
+            *index = family[*index].len();
+        }
+        Ok(differences)
     }
 
     /// sup |published − full-sample law| of Post, Cancel, Amend and the
@@ -1790,8 +1800,9 @@ pub struct Model {
     pub market: MarketLaw,
     pub execution: ExecutionLaw,
     pub support: MarketSupport,
-    /// The authorization end T the model was built under (ns).
-    pub expires_ns: u64,
+    /// Background evidence review time. Preserve the signed WAL field name.
+    #[serde(rename = "expires_ns")]
+    pub review_at_ns: u64,
     pub built_through: Watermark,
     /// The Core's admission of its FIFO filter expansions, measured when the
     /// model was published (`QueueFilterBudget`); None before a measurement:
@@ -1842,25 +1853,12 @@ impl PartialEq for Model {
             && self.market == other.market
             && self.execution == other.execution
             && self.support == other.support
-            && self.expires_ns == other.expires_ns
+            && self.review_at_ns == other.review_at_ns
             && self.built_through == other.built_through
             && self.queue_filter_budget == other.queue_filter_budget
     }
 }
 impl Model {
-    /// The structural model's own economic domain. Its review time
-    /// `expires_ns` says when the Learner must re-read the evidence (an
-    /// amount-of-evidence proxy), not that the forecast fails then, so it
-    /// bounds nothing here. What does bound a use is real evidence: a
-    /// valuation ends before the first Funding settlement without cash
-    /// evidence (`State::funding_horizon_from_facts`), a release applies for
-    /// its own H, market memory covers the public stream, and protection
-    /// keeps its own authority. Consumers check the lifetime of any private
-    /// evidence they actually use.
-    pub fn economic_valid_until(&self, _now_ns: u64) -> Option<u64> {
-        Some(u64::MAX)
-    }
-
     /// A validated model bounds its component evidence by its publication cut.
     pub fn evidence_covered_by(&self, cut: &Watermark) -> bool {
         cut.covers(&self.built_through)
@@ -1875,7 +1873,7 @@ impl Model {
 
     /// Whether the two models state the same economic law: the same market
     /// parameters on the same memory basis, the same execution parameters,
-    /// support, contract and authorization end. They may differ in their
+    /// support and contract. They may differ in their
     /// evidence cuts (built, trained, scored through), their market memory
     /// initialization and their execution evidence counts, none of which a
     /// decision on an installed memory reads.
@@ -1898,7 +1896,7 @@ impl Model {
         market: MarketLaw,
         execution: ExecutionLaw,
         support: MarketSupport,
-        expires_ns: u64,
+        review_at_ns: u64,
         built_through: Watermark,
     ) -> Self {
         Self {
@@ -1910,7 +1908,7 @@ impl Model {
             market,
             execution,
             support,
-            expires_ns,
+            review_at_ns,
             built_through,
             queue_filter_budget: None,
         }
@@ -1950,8 +1948,8 @@ impl Model {
         }) {
             return Err("model memory initialization follows its publication cut".into());
         }
-        if self.expires_ns <= self.market.time_origin_ns {
-            return Err("model authorization end precedes its clock origin".into());
+        if self.review_at_ns <= self.market.time_origin_ns {
+            return Err("model evidence review must follow its clock origin".into());
         }
         Ok(())
     }
@@ -2002,7 +2000,7 @@ impl Model {
 /// public fields they test. Kept in step with `Model` by its owner.
 #[cfg(any(test, feature = "test-fixtures"))]
 impl Model {
-    pub fn test_minimal(contract_sha256: String, instrument: &str, time_origin_ns: u64, expires_ns: u64, through: Watermark) -> Result<Self> {
+    pub fn test_minimal(contract_sha256: String, instrument: &str, time_origin_ns: u64, review_at_ns: u64, through: Watermark) -> Result<Self> {
         use crate::joint::hawkes::{Channel, EventKind, MarkLaw};
         let features = MarketFeature::law(1).to_vec();
         let channel = |kind| Channel {
@@ -2047,7 +2045,7 @@ impl Model {
             minimum_mark_ticks: 1,
             maximum_mark_ticks: i64::MAX / 2,
         };
-        let model = Self::new(contract_sha256, market, execution, support, expires_ns, through);
+        let model = Self::new(contract_sha256, market, execution, support, review_at_ns, through);
         model.validate()?;
         Ok(model)
     }
@@ -2116,13 +2114,13 @@ impl Model {
 #[cfg(any(test, feature = "test-fixtures"))]
 impl Model {
     pub fn test_quoting(
-        contract_sha256: String, instrument: &str, time_origin_ns: u64, expires_ns: u64, through: Watermark, tick_atoms: i64, lot_atoms: i64,
+        contract_sha256: String, instrument: &str, time_origin_ns: u64, review_at_ns: u64, through: Watermark, tick_atoms: i64, lot_atoms: i64,
     ) -> Result<Self> {
         use crate::joint::hawkes::{Channel, EventKind, MarkBin, MarkLaw};
         if tick_atoms <= 0 || lot_atoms <= 0 {
             return Err("fixture units must be positive".into());
         }
-        let mut model = Self::test_minimal(contract_sha256, instrument, time_origin_ns, expires_ns, through.clone())?;
+        let mut model = Self::test_minimal(contract_sha256, instrument, time_origin_ns, review_at_ns, through.clone())?;
         // One-lot prints, no tail; baseline cap 2/s gives λ = 2·σ(0) = 1/s.
         let channel = |kind| Channel {
             kind, cap: 2.0, weights: MarketFeature::test_weights(), mark_scale: 1.0,
@@ -2142,7 +2140,7 @@ impl Model {
             complete: true,
             points: vec![ConditionExposurePoint {
                 memory: vec![vec![0.0]; 2], features: MarketFeature::test_values(), seconds: 1000.0, events: Vec::new(),
-            }],
+            }].into(),
         };
         // Every command answered: half by 10 ms, all by 50 ms; no refusal.
         let points = vec![

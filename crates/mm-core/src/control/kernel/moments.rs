@@ -782,13 +782,12 @@ mod tests {
             Some(super::super::generator::FillTilt { theta: self.theta, tick_atoms: 1 })
         }
 
-        fn predict(&self, state: &ModelState, contract: &crate::contracts::Contract, out: &mut Vec<PredictedEvent>, work: &mut dyn SolverWork) -> Result<()> {
-            let first = out.len();
-            self.law.predict(state, contract, out, work)?;
-            for event in &mut out[first..] {
+        fn predict(&self, state: &ModelState, contract: &crate::contracts::Contract, work: &mut dyn SolverWork) -> Result<super::super::generator::Prediction> {
+            let mut out = self.law.predict(state, contract, work)?;
+            for event in std::sync::Arc::make_mut(&mut out.events) {
                 crate::control::forecast::tilt_fill_marks(state, &mut event.marks, self.theta, 1)?;
             }
-            Ok(())
+            Ok(out)
         }
     }
 

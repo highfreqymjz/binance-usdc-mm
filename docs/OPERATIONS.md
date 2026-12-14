@@ -2,7 +2,7 @@
 
 系统清理和迁移边界见[迁移清单](SYSTEM_INVARIANTS.md#5-迁移与交接)。本文件只规定运行、保护和恢复操作。
 
-值班以[最终设计](FINAL_SYSTEM_DESIGN.md)、[同版验收](IMPLEMENTATION_STATUS.md#第一阶段生产资格不要求已证明盈利)和已安装发布为准。恢复及历史账务依赖的 WAL 按实际水位保存。
+值班以[最终设计](FINAL_SYSTEM_DESIGN.md)、[同版验收](IMPLEMENTATION_STATUS.md#生产流水线与证据分级)和已安装发布为准。恢复及历史账务依赖的 WAL 按实际水位保存。
 
 **价值发布切换。** 方案 C 使用 snapshot schema 132。旧价值区间和动作排名不可用于新决策。保留真实 WAL、未结责任和相容学习状态，按新合同重新生成价值发布。核对基准及同一切面的候选是否可读，分别记录未覆盖、Unknown、实际资金拒绝和无正优势。经营报告的已实现对数增长只用于核账分析。
 
@@ -16,7 +16,7 @@ Trader 消费 Core 已提交的唯一事件增量。后台使用不可变切面�
 
 **持续经营与停止。** 系统持续运行，没有经营或处置截止日期；H、T、T_g 是每个价值发布内部的滚动视界，到期只触发重建。模型超出自身证据覆盖时暂停新增风险（WAITING），新模型安装后恢复。主动停止（`mm-deploy.sh stop`）时撤除全部普通订单，用 reduce-only 将库存减至零，核账后退出；无法清仓时进程按单元超时结束，Watchdog 继续保护。保护触发与不可恢复故障同样停止新增风险，并保留未结责任。
 
-[部署与运维入口](../deploy/README.md) · [首次连接](#首次连接) · [验收](IMPLEMENTATION_STATUS.md#第一阶段生产资格不要求已证明盈利)
+[部署与运维入口](../deploy/README.md) · [首次连接](#首次连接) · [验收](IMPLEMENTATION_STATUS.md#生产流水线与证据分级)
 
 **主动减仓。** 记录触发原因、被动基准、预估深度成本、费用、价格边界和可能库存。生效前后均核对在途命令。部分成交或拒单后按真实余仓重新评价，未确认时继续占用减仓额度。模型不可用或保证金危险时立即冻结增险、撤单并核账；紧急主动处置仍须符合已授权的范围、可核验盘口和单向减仓条件。
 
@@ -89,7 +89,7 @@ Ed25519：`command_key=ed25519` 时命令连接每条连接先 `session.logon`�
 
 普通服务必须使用最新已批准版本的累计现金矩价值发布；源码/数学与现场验收分别记录。运行期间每个相关事件触发当前经济重估，已有订单与空侧补单优先，不等待后台价值发布求解或扩覆盖；部分成交重估余单而非自动撤销。参数/参考快照只在实际依赖适用时复用，不能靠延长 freshness 掩盖失效。前台权威事实、租约、保护和发送持久屏障不让位于学习/求解。
 
-值班按 [数学及高频验收](IMPLEMENTATION_STATUS.md#第二阶段授权内真实经营研究) 记录真实事件与决策频率、计算分段、发送生效界、双侧确认在簿时间、全部空档原因、fill-to-refill、单位净收益及周转。普通决策 P99≤5ms 是待验收工程 SLO。长期正机会却无法补单属于性能失败。实际账户费用、Funding 和未结责任均入账。
+值班按 [数学及高频验收](HFT_VOLUME.md) 记录真实事件与决策频率、计算分段、发送生效界、双侧确认在簿时间、全部空档原因、fill-to-refill、单位净收益及周转。普通决策 P99≤5ms 是待验收工程 SLO。长期正机会却无法补单属于性能失败。实际账户费用、Funding 和未结责任均入账。
 
 读数位置（只读，不是策略门）：运行日志 `operating_window` 与状态快照 `window/run`。有结构化来源的空档按最终规范 §6.3 汇总为 `{ask,bid}_r4_{no_positive_b,illegal,condition_missing,value_not_applicable,numerically_unresolved,compute_budget,pending_obligation,protection}_ns`；原因只有自由文本或随遗漏截断丢失的（`decision_unknown`、`candidate_refused`、`no_candidate`、`no_review_due` 及无原因时段）计入 `_r4_unattributed_ns`，不猜测归类；各类之和等于 `{side}_empty_ns`。该侧保留的遗漏中有 `UnvaluedModel`（缺适用律或价值）时记 `{side}_gap_condition_missing_ns` 并计入条件缺失；同侧另有已估值但无正 B 的价位时以无正 B 为主原因、条件缺失为并发原因；决策最多保留 4 条遗漏，故此项为下界。「数值未分辨」按侧计时：select 在决策只保留选中计划之前，按侧记下是否有该侧 Post 的计划符号未分辨（Â+ε>0≥Â−ε，`LiveStatus::numerical_unresolved_posts`，[卖, 买]）；该侧保持基准时它先于「无正 B」成为主原因（`{side}_gap_numerically_unresolved_ns`，归入 `_r4_numerically_unresolved_ns`）；同一侧同时有条件缺失（`UnvaluedModel` 遗漏）和未分辨的 Post 时，主原因也记为「数值未分辨」，条件缺失作为并发原因计入 `{side}_with_condition_missing_ns`。「模型未识别」仍是整个决策的标签，只按决策计数；它按侧的部分是上面的条件缺失（`UnvaluedModel` 遗漏）。有正 B 的覆盖按时间计，两组读数：`positive_b_ns`÷`authorized_ns`（及 `positive_b_observable_ns`÷`observable_authorized_ns`，分母为行情与账户事实均可用的授权时间）只计「上一次决策选中正 B 命令」到下一次决策之间的时间，挂单在簿而决策选 Keep 时不计，稳态下接近 0；`valued_quote_ns`÷`authorized_ns`（及 `valued_quote_observable_ns`）计「至少一侧订单在簿，且上一次已估值决策选了正 B 或保持现任」的时间，这才是模型选择并保持报价的覆盖。门控关闭（停机、deadman、断流等）期间两者都不计。决策计数：`decisions_positive_b`、`decisions_positive_b_proven`、`decisions_ranking_unproven`、`decisions_search_incomplete`、`decisions_model_unidentified`、`decisions_numerically_unresolved`、`decisions_no_positive_edge`、`decisions_without_live_status`。延迟分段（含排队）见 `segments` 的 `latency_*`：`latency_decision_cut_to_proposal`、`latency_ingress_to_applied_decision`、`latency_attempt_to_durable`、`latency_attempt_to_send`、`latency_send_to_ack_ws`（普通命令经 ws-fapi 的往返）、`latency_send_to_ack_rest`（保护撤单与处置单经 REST 的往返）、`latency_refill_to_send` 等。后台发布在 Trader 线程上的耗时见 `model_lifecycle.json` 的 `timings`（读报告、安装/切换含 WAL 记账、市场记忆重建，最近值与最大值）；求解本身的墙钟/CPU 见 `learning.background.kinds.control_solve`。
 
@@ -141,7 +141,7 @@ $BIN --venue binance --environment live --symbol "$SYMBOL" query mark --state-di
 - [ ] 私有流能按当前 Binance 实际协议订阅、续期、接收、恢复；缺口触发新风险关闭和受控对账。
 - [ ] 权限、请求预算/IP/账户订单计数/量化规则从真实范围确定；普通请求不得侵占撤单、查询和 dead-man 的保护余量。
 - [ ] 无账户写权限时不得探测 `countdownCancelAll`、真实下单、撤单、改单或减仓。只读检查不证明这些写操作可用。
-- [ ] 未来经用户批准 Real 时，委托需声明**绝对截止 T、终端处置 g、方向及明确授权的限制、已存在和在途订单共同可达敞口、经营授权**；正常新风险必须合法 Post-only Maker，只读阶段记录实际账户模式和可见规则。终点后仅在处置授权范围内选择主动或被动减仓，保留残仓义务。
+- [ ] 经营无人工到期日。核对授权方向、已有与在途敞口、实际规则、停止时处置与独立保护。新风险仅合法 Post-only Maker。真实停止后只按授权撤销与减仓，残仓仍是责任。
 - [ ] 公共 Hawkes 的前瞻评分不能替代自身订单服务比例、激活延迟、成交与终态的实际识别。触价与真实 Fill 分开记录。
 
 - [ ] 实时预热启动和持续在线校准可观察；已持久化的参数、统计、水位及待成熟标签重启后恢复，缺口重新在线识别。记录前瞻评分、公共/自身覆盖、模型与快照身份；不以固定预热时长代替就绪。
@@ -177,7 +177,7 @@ watchdog 预检、状态检查和 WAL 分叉使用同一检查点书签读取逻
 
 命令结果按 Core 保留的权威身份核对。恢复或重新成形后的首次对账记录已回答 Post、拒单、已回答 Amend、交易所终止及未知/未回答，后续按新事实增量更新。未知/未回答不作为成功或拒绝标签，只有可归属的时间进入时钟与删失估计。`learning.commands` 与 `control-learner.json` 的 `command_reconciliation` 记录切面、计数、状态分布、可用确认时刻样本及队列代际。
 
-冷启动按最终数学规范 §3–6：从有依据的公开条件律、真实命令时钟和队列信念建立联合生成元；后台发布同一反应式价值表，前台以合法计划的提交后状态评分。无固定私有样本门，无旧 H/仿射求解器、假基准或默认估值；实际模型缺口仅影响相关动作，权威责任和独立保护继续。
+冷启动按最终规范 §3–6。先以真实账户和行情建立同一切面的基准和完整候选，局部估值供 Diff 读取。不得要求全域表、预热时间、私有样本数或达量。保护与恢复独立，真实责任缺失不得发单。
 
 
 运行中观察失败不再清空统计：后台线程重读学习检查点，在该检查点是本写者保留的 Core 检查点切面或近期链切面时，从它接到当前账本头，失败记录所在的区间记入 `unobserved`；无法认证时才空起步并写 `history_lost`。
@@ -214,3 +214,7 @@ exchange-connectors --venue binance --environment live --symbol "$SYMBOL" \
 
 ### 最小充分交易准入排障（FINAL_SYSTEM_DESIGN §6.1.1）
 有价值无单时先区分实际合法域、真实读数、B 下界、当前切面/权威依赖、Attempt。使用现有拒绝记录核每一门的实际消费者；局部不确定性只影响依赖该输入的候选，真实共享账务/权限/保护故障仍阻断。禁止追加统计成熟/全域覆盖/排名完成门，禁止关掉真实安全以追求报价率。已证正 B 的合法候选不等无关后台诊断；验证仍适用旧域、单侧不对称深度、独立保护及真正缺失的反例。
+
+## 高频运行验收与交班
+
+按 [高频经营合同](HFT_VOLUME.md) §§2、6 核对 UTC 日界、周界、滚动量、权益、费率代次和资格报告。记录归档覆盖、重复/缺失交易、未知流动性标志及未结在途。报告延迟、量落后或未获返佣不得触发追单。目标机同时记录 Trader 与 Watchdog 常驻、峰值、积压、租约空档和跨版本有效估值。恢复后核对账务、订单、学习水位、未成熟标签和滚出量。先用确定性输入检验，另获授权后才进行真实经营验证。

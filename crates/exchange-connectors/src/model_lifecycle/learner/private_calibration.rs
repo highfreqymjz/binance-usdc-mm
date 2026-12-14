@@ -458,18 +458,13 @@ impl ClockSketch {
         let limit = Self::band(self.effective()) * self.total / 2.0;
         // One merge pass: each neighbour pair whose mass stays within the
         // resolution becomes one atom.
-        let mut merged: Vec<(f64, f64)> = Vec::with_capacity(self.atoms.len());
-        for &(value, weight) in &self.atoms {
-            match merged.last_mut() {
-                Some(last) if last.1 + weight <= limit => {
-                    let sum = last.1 + weight;
-                    last.0 = (last.0 * last.1 + value * weight) / sum;
-                    last.1 = sum;
-                }
-                _ => merged.push((value, weight)),
-            }
-        }
-        self.atoms = merged;
+        self.atoms.dedup_by(|next, last| {
+            let sum = last.1 + next.1;
+            if sum > limit { return false; }
+            last.0 = (last.0 * last.1 + next.0 * next.1) / sum;
+            last.1 = sum;
+            true
+        });
     }
 
     fn is_empty(&self) -> bool {
@@ -800,20 +795,17 @@ impl Atom {
 /// their variances plus the variance of their means, each at its mass.
 /// The sums are taken about the first piece's mean, so the variance does
 /// not cancel against the square of a large time.
-fn thin(mut atoms: Vec<Atom>, step: f64) -> (Vec<ConfirmationLatencyPoint>, f64) {
-    atoms.sort_by(|left, right| left.seconds.total_cmp(&right.seconds));
+fn thin(atoms: impl Iterator<Item = Atom>, step: f64) -> (Vec<ConfirmationLatencyPoint>, f64) {
+    let mut atoms = atoms.peekable();
     let mut points: Vec<ConfirmationLatencyPoint> = Vec::new();
     let (mut cumulative, mut held, mut thinning) = (0.0_f64, 0.0_f64, 0.0_f64);
     // Of the pieces since the last kept point, about `origin`: their mass,
     // Σ m (c − origin) and Σ m (s² + (c − origin)²).
     let (mut origin, mut mass, mut first, mut second) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
-    let mut index = 0;
-    while index < atoms.len() {
-        let seconds = atoms[index].seconds;
+    while let Some(seconds) = atoms.peek().map(|atom| atom.seconds) {
         // The law just before this time, then at it.
         let left = cumulative;
-        while index < atoms.len() && atoms[index].seconds == seconds {
-            let atom = &atoms[index];
+        while let Some(atom) = atoms.next_if(|atom| atom.seconds == seconds) {
             if atom.mass > 0.0 {
                 if mass == 0.0 {
                     origin = atom.mean;
@@ -824,10 +816,9 @@ fn thin(mut atoms: Vec<Atom>, step: f64) -> (Vec<ConfirmationLatencyPoint>, f64)
                 second += atom.mass * (atom.variance + apart * apart);
             }
             cumulative += atom.mass;
-            index += 1;
         }
         let value = cumulative.min(1.0);
-        if value - held >= step || index == atoms.len() {
+        if value - held >= step || atoms.peek().is_none() {
             thinning = thinning.max(left.min(1.0) - held);
             let (mean_seconds, variance) = if mass > 0.0 {
                 let apart = first / mass;
@@ -1081,11 +1072,8 @@ impl CommandCalibration {
     /// limit at the next kept point less the held value), plus, carried by
     /// the base law's weight 1/(1 + N), the local delay sketch's gap ε_l/2
     /// and, for R, the base law's query rounds not unrolled (their mass is
-    /// below one grid step). Empty without a base law. Every atom buffer
-    /// (local delay × channel round trip, per pass, and the own answers) is
-    /// charged to the solver's memory before it is built
-    /// (`resource_pressure::check_solver_memory`): a law the host cannot
-    /// hold is not formed, and the model in force stays.
+    /// below one grid step). Empty without a base law. Merge one ordered
+    /// channel stream per local delay and round with the own clock.
     fn clock(&self, operation: usize) -> Result<AnswerClock> {
         let empty = || AnswerClock {
             resolved: Vec::new(), tail_seconds: None, discretization: (0.0, 0.0),
@@ -1105,50 +1093,42 @@ impl CommandCalibration {
         let base_weight = 1.0 / (1.0 + own.matured[copy].value);
         let levels = (self.channel.count.saturating_add(own.count) as f64).sqrt().ceil().max(1.0);
         let step = 1.0 / levels;
-        let local: Vec<(f64, f64)> = if self.local.is_empty() {
-            vec![(0.0, 1.0)]
-        } else {
-            self.local.atoms.iter().map(|atom| (atom.0, atom.1 / self.local.total)).collect()
-        };
-        // The channel's round trips within the timeout (a longer one would
-        // have timed out) and the predictive mass left at the timeout.
-        // Each (seconds, weight) atom of the channel sketch; `survival(w, r)`
-        // is the predictive survival after the first atoms of weight w.
-        let channel: Vec<(f64, f64)> = self.channel.atoms.iter().copied().filter(|atom| atom.0 <= timeout).collect();
+        use crate::model_lifecycle::resource_pressure::check_solver_memory;
+        use std::{cmp::Reverse, collections::BinaryHeap};
+        let local = if self.local.is_empty() { &[(0.0, 1.0)][..] } else { &self.local.atoms[..] };
+        let local_total = if self.local.is_empty() { 1.0 } else { self.local.total };
+        let own_atoms = &own_resolved.atoms;
+        for sketch in [local, &self.channel.atoms, own_atoms] {
+            if sketch.iter().any(|&(time, _)| !time.is_finite() || time < 0.0)
+                || sketch.windows(2).any(|pair| pair[0].0 > pair[1].0)
+            {
+                return Err("invalid command clock ordering".into());
+            }
+        }
+        let channel = &self.channel.atoms[..self.channel.atoms.partition_point(|atom| atom.0 <= timeout)];
         let total = channel.iter().map(|atom| atom.1).sum::<f64>() + 1.0;
         let survival = |weight: f64, ratio: f64| ((total - weight).max(1.0) / total).powf(ratio);
-        // One pass of local delays × channel round trips.
-        let pass = local.len().saturating_mul(channel.len()).saturating_mul(std::mem::size_of::<Atom>());
-        crate::model_lifecycle::resource_pressure::check_solver_memory(pass)?;
-        let mut resolved: Vec<Atom> = Vec::new();
-        for (delay, share) in &local {
-            let mut before = 0.0;
-            for (seconds, weight) in &channel {
-                let mass = (survival(before, ratio) - survival(before + weight, ratio)) * base_weight * share;
-                before += weight;
-                resolved.push(Atom::sample(delay + seconds, mass));
-            }
-        }
         let within = total - 1.0;
-        // Not answered by the timeout: the order is queried at the timeout
-        // by its identity, the query answered on the channel clock (ratio
-        // one: a read on the same client), and queried again at each
-        // further timeout.
         let mut remaining = survival(within, ratio);
-        let mut round = 1.0;
-        while remaining * base_weight > step && channel.len() > 0 {
-            crate::model_lifecycle::resource_pressure::check_solver_memory(pass)?;
-            for (delay, share) in &local {
-                let mut before = 0.0;
-                for (seconds, weight) in &channel {
-                    let mass = remaining * (survival(before, 1.0) - survival(before + weight, 1.0)) * base_weight * share;
-                    before += weight;
-                    resolved.push(Atom::sample(delay + round * timeout + seconds, mass));
-                }
-            }
-            remaining *= survival(within, 1.0);
-            round += 1.0;
+        let query_tail = survival(within, 1.0);
+        // Precompute each channel increment once. Repeated reads use
+        // the channel hazard, the first request uses the own hazard.
+        check_solver_memory(channel.len().saturating_mul(std::mem::size_of::<[f64; 2]>()))?;
+        let mut before = 0.0;
+        let increments: Vec<_> = channel.iter().map(|&(_, weight)| {
+            let mass = [ratio, 1.0].map(|r| survival(before, r) - survival(before + weight, r));
+            before += weight;
+            mass
+        }).collect();
+        let mut rounds = vec![1.0];
+        while remaining * base_weight > step && !channel.is_empty() {
+            let next = remaining * query_tail;
+            if next >= remaining { return Err("Unknown: command timeout mass does not decrease".into()); }
+            check_solver_memory(std::mem::size_of::<f64>())?;
+            rounds.push(remaining);
+            remaining = next;
         }
+        let round = rounds.len() as f64;
         // Past the unrolled rounds the remainder is answered in round j ≥ K
         // with P(j = K + m) = (1 − q)·q^m, q the channel's predictive mass
         // past the timeout: E[j] = K + q/(1 − q), each within one timeout
@@ -1161,10 +1141,40 @@ impl CommandCalibration {
         if channel.is_empty() {
             remaining = 1.0;
         }
-        crate::model_lifecycle::resource_pressure::check_solver_memory(
-            own_resolved.atoms.len().saturating_mul(std::mem::size_of::<Atom>()),
-        )?;
-        resolved.extend(own_resolved.atoms.iter().map(|(seconds, weight)| Atom::sample(*seconds, weight * base_weight)));
+        // Nonnegative finite seconds sort by their bits. Row order
+        // reproduces the stable sort's ties (round, delay, then own).
+        type Head = Reverse<(u64, usize, usize)>;
+        let rows = if channel.is_empty() { 0 } else {
+            rounds.len().checked_mul(local.len()).ok_or("command clock stream count overflow")?
+        };
+        let capacity = rows.checked_add(usize::from(!own_atoms.is_empty())).ok_or("command clock heap overflow")?;
+        check_solver_memory(capacity.saturating_mul(std::mem::size_of::<Head>()))?;
+        let mut heap = BinaryHeap::with_capacity(capacity);
+        let head = |row: usize, index: usize| -> Option<Head> {
+            let seconds = if row == rows {
+                own_atoms.get(index)?.0
+            } else {
+                let delay = local[row % local.len()].0;
+                let offset = (row / local.len()) as f64 * timeout;
+                delay + offset + channel.get(index)?.0
+            };
+            Some(Reverse((seconds.abs().to_bits(), row, index)))
+        };
+        for row in 0..capacity {
+            if let Some(first) = head(row, 0) { heap.push(first); }
+        }
+        let resolved = std::iter::from_fn(|| {
+            let Reverse((time, row, index)) = heap.pop()?;
+            if let Some(next) = head(row, index + 1) { heap.push(next); }
+            let mass = if row == rows {
+                own_atoms[index].1 * base_weight
+            } else {
+                let pass = row / local.len();
+                let share = local[row % local.len()].1 / local_total;
+                rounds[pass] * increments[index][usize::from(pass != 0)] * base_weight * share
+            };
+            Some(Atom::sample(f64::from_bits(time), mass))
+        });
         // The sketches' gaps: the local delays and the channel's round trips
         // within the base law's weight, the own clocks within their own.
         let base_gap = base_weight * (self.local.gap() + self.channel.gap());
@@ -1391,62 +1401,24 @@ struct CommandDelayLawStatus {
 
 // ---------------------------------------------------------------- decision labels
 
-/// The point moments of one frozen fill forecast.
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Forecast {
-    probability: f64,
-    lots: f64,
-    lots_squared: f64,
-    /// E[Σ_k ΔM̃·1{lot k filled}], ticks × lots.
-    lot_mark_ticks: f64,
-    /// ∂E[F·ΔM]/∂θ_s per side at the tilt the forecast's law applied, and
-    /// that applied tilt θ⁰ (the law's `fill_tilt`, the model's identified
-    /// tilt): the window response the price tilt is fitted against
-    /// (`price_tilt`, whose pseudo-label adds back response·θ⁰ so the fit
-    /// does not feed on its own tilt). None when the forecast carries none
-    /// (the base law's): such a label is scored but enters no tilt fit.
-    lot_mark_sensitivity: Option<[f64; 2]>,
-    applied_tilt: Option<[f64; 2]>,
-    /// The solve's error bound of the probability, lots and lots²
-    /// (`FillForecastMoments::error`).
-    error: f64,
-    /// P(F > 0) at every horizon up to the endpoint
-    /// (`FillForecastMoments::trace`): the survival of a step an own
-    /// command ends before it.
-    #[serde(deserialize_with = "Option::deserialize")]
-    trace: Option<mm_core::control::select::FillTrace>,
-}
+use mm_core::control::select::FillForecastMoments as Forecast;
 
-impl Forecast {
-    fn frozen(moments: &mm_core::control::select::FillForecastMoments) -> Self {
-        Self {
-            probability: moments.probability, lots: moments.lots,
-            lots_squared: moments.lots_squared, lot_mark_ticks: moments.lot_mark_ticks,
-            lot_mark_sensitivity: moments.lot_mark_sensitivity,
-            applied_tilt: moments.applied_tilt,
-            error: moments.error,
-            trace: moments.trace.clone(),
-        }
-    }
-
-    /// Inside the realizable domain of F ∈ {0, …, q}: P ≤ E[F] ≤ qP,
-    /// E[F]² ≤ E[F²] ≤ qE[F], to the forecast's rounding and the error
-    /// bound e its solve reports per moment (`error`): each side of an
-    /// inequality moves by at most e(1 + q), and E[F]² by 2qe + e², so
-    /// e(2 + 2q + e) covers every one.
-    fn realizable(&self, lots: i64) -> bool {
-        let q = lots as f64;
-        let error = self.error.max(0.0);
-        let slack = 64.0 * f64::EPSILON * (1.0 + q * q) + error * (2.0 + 2.0 * q + error);
-        self.lot_mark_ticks.is_finite()
-            && self.lot_mark_sensitivity.is_none_or(|response| response.iter().all(|value| value.is_finite()))
-            && (-slack..=1.0 + slack).contains(&self.probability)
-            && self.lots + slack >= self.probability
-            && self.lots <= q * self.probability + slack
-            && self.lots * self.lots <= self.lots_squared + slack
-            && self.lots_squared <= q * self.lots + slack
-    }
+/// Inside the realizable domain of F ∈ {0, …, q}: P ≤ E[F] ≤ qP,
+/// E[F]² ≤ E[F²] ≤ qE[F], to the forecast's rounding and the error
+/// bound e its solve reports per moment (`error`): each side of an
+/// inequality moves by at most e(1 + q), and E[F]² by 2qe + e², so
+/// e(2 + 2q + e) covers every one.
+fn realizable(moments: &Forecast, lots: i64) -> bool {
+    let q = lots as f64;
+    let error = moments.error.max(0.0);
+    let slack = 64.0 * f64::EPSILON * (1.0 + q * q) + error * (2.0 + 2.0 * q + error);
+    moments.lot_mark_ticks.is_finite()
+        && moments.lot_mark_sensitivity.is_none_or(|response| response.iter().all(|value| value.is_finite()))
+        && (-slack..=1.0 + slack).contains(&moments.probability)
+        && moments.lots + slack >= moments.probability
+        && moments.lots <= q * moments.probability + slack
+        && moments.lots * moments.lots <= moments.lots_squared + slack
+        && moments.lots_squared <= q * moments.lots + slack
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1874,6 +1846,9 @@ fn competing_write(label: &DecisionLabel, before: &State, after: &State, event: 
     use mm_core::{engine::CommandStatus, learning::command_result_receive_ns};
 
     let frozen = label.closed.as_ref().and_then(|closed| closed.competing_commands.as_deref());
+    if frozen.is_some_and(<[u64]>::is_empty) {
+        return CompetingWrite::Clear;
+    }
     if frozen.is_none() && label.closed.as_ref().is_some_and(|closed| closed.clock_interrupted) {
         return if label.closed.as_ref().is_some_and(|closed| closed.effect_pending) {
             CompetingWrite::Unordered
@@ -1887,7 +1862,7 @@ fn competing_write(label: &DecisionLabel, before: &State, after: &State, event: 
         });
     let mut pending = Vec::new();
     let mut unordered = false;
-    for id in frozen.into_iter().flatten().copied().chain(live.filter(|_| frozen.is_none())) {
+    for id in frozen.into_iter().flatten().copied().chain(frozen.is_none().then_some(live).into_iter().flatten()) {
         if label.command_id == Some(id) || pending.contains(&id) {
             continue;
         }
@@ -2209,11 +2184,81 @@ impl CensoredScores {
     }
 }
 
+enum CensoredOutcome {
+    Pending,
+    Unattributed,
+    Observed(bool),
+}
+
+/// Once another command has ended a step, only two trace reads can
+/// ever be scored: no fill at the lower bound, or a fill at the upper.
+/// Keep the original generation identities and clock for late executions.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CensoredStep {
+    decided_ns: u64,
+    effect_ns: [u64; 2],
+    execution_clock: Option<ExecutionClock>,
+    order_id: u64,
+    generation: Option<u64>,
+    amend_generation: Option<u64>,
+    other: Option<(u64, Option<u64>)>,
+    filled: bool,
+    base: [Option<(f64, f64)>; 2],
+    corrected: [Option<(f64, f64)>; 2],
+}
+
+impl CensoredStep {
+    fn freeze(label: DecisionLabel, effect_ns: [u64; 2]) -> Self {
+        let reads = |forecast: Option<Forecast>| {
+            let trace = forecast.and_then(|f| f.trace);
+            effect_ns.map(|at| trace.as_ref()?.probability_within(
+                at.saturating_sub(label.decided_ns) as f64 / 1e9,
+            ))
+        };
+        Self {
+            decided_ns: label.decided_ns, effect_ns, execution_clock: label.execution_clock,
+            order_id: label.order_id, generation: label.generation, amend_generation: label.amend_generation,
+            other: label.other.map(|other| (other.order_id, other.generation)),
+            filled: label.filled_lots > 0,
+            base: reads(label.base), corrected: reads(label.corrected),
+        }
+    }
+}
+
+/// Decode the original (label, effect) tuple one record at a time. The
+/// clock contains an i128, so read it directly through the JSON decoder.
+#[derive(Clone, Serialize)]
+#[serde(transparent)]
+struct PendingCensor(CensoredStep);
+
+impl<'de> Deserialize<'de> for PendingCensor {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
+        struct StepVisitor;
+        impl<'de> serde::de::Visitor<'de> for StepVisitor {
+            type Value = PendingCensor;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a censored step or its original label and effect")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> std::result::Result<Self::Value, M::Error> {
+                CensoredStep::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(PendingCensor)
+            }
+            fn visit_seq<S: serde::de::SeqAccess<'de>>(self, seq: S) -> std::result::Result<Self::Value, S::Error> {
+                let (label, effect) = <(DecisionLabel, [u64; 2])>::deserialize(
+                    serde::de::value::SeqAccessDeserializer::new(seq),
+                )?;
+                Ok(PendingCensor(CensoredStep::freeze(label, effect)))
+            }
+        }
+        decoder.deserialize_any(StepVisitor)
+    }
+}
+
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DecisionLabels {
     /// Immature labels in decision order.
-    labels: Vec<DecisionLabel>,
+    labels: std::collections::VecDeque<DecisionLabel>,
     /// The versions those labels were frozen under.
     versions: BTreeMap<u64, LabelVersion>,
     unplaced_fills: Vec<UnplacedFill>,
@@ -2223,7 +2268,7 @@ pub(super) struct DecisionLabels {
     classes: [ClassScores; 3],
     /// Steps an own command ended, with the lower bound of its effect,
     /// awaiting the settlement of their generations (`truncate`).
-    truncated: Vec<(DecisionLabel, [u64; 2])>,
+    truncated: Vec<PendingCensor>,
     /// Those of them scored as right-censored (`OwnActionCensored`).
     own_action_censored: OwnActionCensored,
     fees: FeeScores,
@@ -2264,7 +2309,13 @@ impl DecisionLabels {
     }
 
     fn drop_label(&mut self, index: usize) -> DecisionLabel {
-        self.labels.remove(index)
+        let label = self.labels.remove(index).expect("existing decision label");
+        // Only this version can have lost its final reader. A censored
+        // step already owns the endpoint probabilities it needs.
+        if !self.labels.iter().any(|held| held.version == label.version) {
+            self.versions.remove(&label.version);
+        }
+        label
     }
 
     fn fill_history_covers(
@@ -2458,7 +2509,7 @@ impl DecisionLabels {
             && let Some(control) = state.control.as_ref()
         {
             self.service.observe(condition, filled, ahead, closed.observed_ns, queue_forgetting,
-                control.active_continuation().inventory_boundary.maximum_solver_work,
+                control.continuation.inventory_boundary.maximum_solver_work,
                 state.calibration_index_budget_bytes() as usize);
         }
         if !label.endpoint_interrupted
@@ -2472,7 +2523,7 @@ impl DecisionLabels {
             && let Some(control) = state.control.as_ref()
         {
             self.service.observe(condition, filled, ahead, closed.observed_ns, queue_forgetting,
-                control.active_continuation().inventory_boundary.maximum_solver_work,
+                control.continuation.inventory_boundary.maximum_solver_work,
                 state.calibration_index_budget_bytes() as usize);
         }
         let filled = label.filled_lots.min(label.lots).max(0);
@@ -2563,81 +2614,94 @@ impl DecisionLabels {
         Ok(())
     }
 
-    /// A step an own command ended, not before `effect_from_ns`: it is not
-    /// scored as a whole step. It waits for its generations to settle: a
-    /// step whose generations never filled saw no fill up to the effect,
-    /// the right-censored observation `resolve_truncated` scores.
+    /// Freeze both ends of the competing write's effect interval. Settlement
+    /// can still change fill attribution, but no later event needs the curve.
     fn truncate(&mut self, index: usize, effect_ns: [u64; 2], state: &State) -> mm_core::Result<()> {
         self.settle_label_fees(index, state)?;
         let label = self.drop_label(index);
-        // A generation the label does not name never settles for it: such a
-        // step stays excluded, as before.
         if label.generation.is_some() && label.other.as_ref().is_none_or(|other| other.generation.is_some()) {
-            self.truncated.push((label, effect_ns));
+            self.truncated.push(PendingCensor(CensoredStep::freeze(label, effect_ns)));
         }
         Ok(())
     }
 
-    /// Whether the step of `label`, ended by an own command taking effect
-    /// by `effect_to_ns`, filled before it: Some(true) for a fill attributed
-    /// to the step, or a fill of a label generation whose transaction time
-    /// lies inside (decision, effect_to_ns]; Some(false) when every fill of
-    /// the settled generations lies outside it (before the decision, or
-    /// after the effect on a generation still resting, the other side of a
-    /// two-sided label); None when a fill cannot be placed (no transaction
-    /// time or clock, or an interval across a boundary).
-    fn truncated_step_filled(label: &DecisionLabel, effect_to_ns: u64, state: &State) -> Option<bool> {
-        if label.filled_lots > 0 {
-            return Some(true);
+    /// A competing write can precede the public endpoint, in which case
+    /// there is no Closed record. Require a settled native order, then
+    /// attribute executions by their own generation and frozen clock.
+    /// Never take an absent order or incomplete trade history as zero.
+    fn censored_outcome(step: &CensoredStep, state: &State) -> mm_core::Result<CensoredOutcome> {
+        use CensoredOutcome::*;
+        let [lower, upper] = step.effect_ns;
+        if lower > upper || upper < step.decided_ns { return Ok(Unattributed); }
+        let orders = std::iter::once((step.order_id, step.generation, step.amend_generation))
+            .chain(step.other.map(|(id, generation)| (id, generation, None)));
+        // Do not reopen archived trades for a settled leg while its peer
+        // is still working. A later generation cannot certify zero fills
+        // for the generation the forecast named.
+        for (id, generation, amendment) in orders.clone() {
+            let Some(generation) = generation else { return Ok(Unattributed) };
+            let Some(order) = state.orders.get(&id) else { return Ok(Pending) };
+            if !order.order.terminal { return Ok(Pending); }
+            let Some(terminal) = Self::settled_generation(state, id, Some(order.generation))?
+                else { return Ok(Pending) };
+            if order.generation != generation && Some(order.generation) != amendment
+                || terminal.filled != order.order.filled {
+                return Ok(Unattributed);
+            }
         }
-        let clock = label.execution_clock?;
-        let generations = std::iter::once((label.order_id, label.generation))
-            .chain(label.other.as_ref().map(|other| (other.order_id, other.generation)));
+        if step.filled { return Ok(Observed(true)); }
         let mut uncertain = false;
-        for (order_id, generation) in generations {
-            let Some(order) = state.orders.get(&order_id) else { continue };
-            for (trade_id, _) in order.order.trades_in(0, u64::MAX) {
-                let trade = state.ledger.recorded_trade(trade_id)?;
-                if trade.managed_order_generation.is_some_and(|held| Some(held) != generation) {
-                    continue;
-                }
-                let Some([first_ns, last_ns]) = trade.execution_ms.and_then(|ms| clock.transaction_range_ns(ms)) else {
+        for (id, generation, amendment) in orders {
+            let order = &state.orders[&id].order;
+            if order.filled == 0 { continue; }
+            let Some(clock) = step.execution_clock.filter(|c| c.history_window_ms(step.decided_ns, upper).is_some())
+                else { uncertain = true; continue };
+            let mut quantity = 0i64;
+            for (trade_id, lots) in order.trades_in(0, u64::MAX) {
+                let Some(trade) = state.ledger.lookup_trade(trade_id)? else {
                     uncertain = true;
                     continue;
                 };
-                if trade.managed_order_generation.is_none() {
-                    // A fill not yet tied to a generation of the order.
-                    uncertain |= last_ns > label.decided_ns && first_ns <= effect_to_ns;
+                if trade.quantity != lots || trade.managed_order_id.is_some_and(|order_id| order_id != id) {
+                    uncertain = true;
                     continue;
                 }
-                if first_ns > label.decided_ns && last_ns <= effect_to_ns {
-                    return Some(true);
+                quantity = quantity.checked_add(lots).ok_or("censored trade quantity overflow")?;
+                if trade.managed_order_generation.is_some_and(|g| Some(g) != generation && Some(g) != amendment) {
+                    continue;
                 }
-                if last_ns > label.decided_ns && first_ns <= effect_to_ns {
+                let Some([first, last]) = trade.execution_ms.and_then(|ms| clock.transaction_range_ns(ms)) else {
                     uncertain = true;
+                    continue;
+                };
+                if last <= step.decided_ns || first > upper { continue; }
+                if trade.managed_order_generation.is_some() && first > step.decided_ns && last <= upper {
+                    return Ok(Observed(true));
                 }
+                uncertain = true;
             }
+            uncertain |= quantity != order.filled;
         }
-        (!uncertain).then_some(false)
+        Ok(if uncertain { Unattributed } else { Observed(false) })
     }
 
     /// The truncated steps whose generations have settled, scored on what
-    /// they showed up to the effect (`truncated_step_filled`): a fill by the
+    /// they showed up to the effect (`censored_outcome`): a fill by the
     /// effect's upper bound scores F_t > 0 there; none scores F_t = 0 at its
     /// lower bound (no fill by the upper bound means none by the lower);
     /// a fill that cannot be placed is not scored (unattributed).
     fn resolve_truncated(&mut self, state: &State) -> mm_core::Result<()> {
-        let mut index = 0;
-        while index < self.truncated.len() {
-            let (label, [effect_from_ns, effect_to_ns]) = &self.truncated[index];
-            if !Self::label_generations_settled(label, state)? {
-                index += 1;
-                continue;
-            }
-            match Self::truncated_step_filled(label, *effect_to_ns, state) {
-                Some(filled) => {
-                    let at_ns = if filled { *effect_to_ns } else { *effect_from_ns };
-                    let seconds = at_ns.saturating_sub(label.decided_ns) as f64 / 1e9;
+        let mut failure = None;
+        self.truncated.retain(|PendingCensor(step)| {
+            if failure.is_some() { return true; }
+            let [effect_from_ns, effect_to_ns] = step.effect_ns;
+            match Self::censored_outcome(step, state) {
+                Err(error) => {
+                    failure = Some(error);
+                    return true;
+                }
+                Ok(CensoredOutcome::Pending) => return true,
+                Ok(CensoredOutcome::Observed(filled)) => {
                     let censored = &mut self.own_action_censored;
                     censored.labels = censored.labels.saturating_add(1);
                     if filled {
@@ -2645,22 +2709,22 @@ impl DecisionLabels {
                     } else {
                         censored.unfilled = censored.unfilled.saturating_add(1);
                     }
-                    let width = effect_to_ns.saturating_sub(*effect_from_ns);
+                    let width = effect_to_ns.saturating_sub(effect_from_ns);
                     censored.largest_effect_width_ns = censored.largest_effect_width_ns.max(width);
                     *censored.effect_width_log2.entry(u64::BITS - width.saturating_sub(1).leading_zeros()).or_default() += 1;
-                    for (forecast, scores) in [(&label.base, &mut censored.base), (&label.corrected, &mut censored.corrected)] {
-                        if let Some((probability, error)) = forecast.as_ref()
-                            .and_then(|forecast| forecast.trace.as_ref()?.probability_within(seconds))
-                        {
+                    for (reads, scores) in [(&step.base, &mut censored.base), (&step.corrected, &mut censored.corrected)] {
+                        if let Some((probability, error)) = reads[usize::from(filled)] {
                             scores.observe(probability, filled, error);
                         }
                     }
                 }
-                None => self.own_action_censored.unattributed = self.own_action_censored.unattributed.saturating_add(1),
+                Ok(CensoredOutcome::Unattributed) => {
+                    self.own_action_censored.unattributed = self.own_action_censored.unattributed.saturating_add(1);
+                }
             }
-            self.truncated.remove(index);
-        }
-        Ok(())
+            false
+        });
+        failure.map_or(Ok(()), Err)
     }
 
     /// The realized prediction price at the common endpoint `at_ns`, ticks:
@@ -2678,6 +2742,8 @@ impl DecisionLabels {
         &mut self, state: &State, entry: &super::queue_entry::EntryFeedback, queue_forgetting: &mut Forgetting,
     ) -> mm_core::Result<()> {
         self.settle_fees(state, &Event::Restart, state)?;
+        // Reconcile a restored version table once, then retire on removal.
+        self.versions.retain(|version, _| self.labels.iter().any(|label| label.version == *version));
         self.interrupt(state, true)?;
         let mut index = 0;
         while index < self.labels.len() {
@@ -2783,7 +2849,16 @@ impl DecisionLabels {
         self.resolve_truncated(state)?;
         let mut index = 0;
         while index < self.labels.len() {
-            let label = &self.labels[index];
+            let label = &mut self.labels[index];
+            // A frozen empty list is final. None on older records still
+            // requires command reconstruction, even when effect_pending is false.
+            if label.closed.as_ref().is_some_and(|closed|
+                !closed.effect_pending && closed.competing_commands.as_ref().is_some_and(Vec::is_empty))
+            {
+                for forecast in [&mut label.corrected, &mut label.base].into_iter().flatten() {
+                    forecast.trace = None;
+                }
+            }
             let Some(closed) = label.closed.as_ref().filter(|closed| {
                 !closed.effect_pending && label.command_sent_by_end(state, closed.observed_ns)
                     && label.command_resolved(state)
@@ -2865,7 +2940,6 @@ impl DecisionLabels {
         self.unplaced_fills.retain(|fill| self.labels.iter().any(|label| label.covers_order(fill.order_id)));
         self.counts.fills_outside_labels = self.counts.fills_outside_labels
             .saturating_add((before - self.unplaced_fills.len()) as u64);
-        self.versions.retain(|version, _| self.labels.iter().any(|label| label.version == *version));
     }
 
     /// Consume placed identities once. Keep incomplete evidence until the
@@ -3000,6 +3074,15 @@ impl DecisionLabels {
         if decision.evaluated.get(chosen).is_none() {
             return;
         }
+        // The preceding state supplies resting generations only for its own cut.
+        if record.sequence != before.sequence {
+            self.counts.without_point_forecast = self.counts.without_point_forecast.saturating_add(1);
+            return;
+        }
+        let Ok(maker_fee) = mm_core::control::reward::MakerFee::new(&before.config.contract, decision.now_ns) else {
+            self.counts.without_point_forecast = self.counts.without_point_forecast.saturating_add(1);
+            return;
+        };
         let (mut forecasts, mut joint_fill_forecast) = match crate::model_lifecycle::resource_pressure::with_solver_memory(|| {
             before.decision_fill_forecasts(decision, crate::model_lifecycle::resource_pressure::check_solver_memory)
         }) {
@@ -3037,7 +3120,7 @@ impl DecisionLabels {
         }
         for forecast in &mut forecasts {
             for prediction in [&mut forecast.base, &mut forecast.corrected] {
-                if prediction.as_ref().is_some_and(|moments| !Forecast::frozen(moments).realizable(forecast.lots)) {
+                if prediction.as_ref().is_some_and(|moments| !realizable(moments, forecast.lots)) {
                     *prediction = None;
                     self.counts.unrealizable_forecasts = self.counts.unrealizable_forecasts.saturating_add(1);
                 }
@@ -3068,15 +3151,6 @@ impl DecisionLabels {
         if forecasts.iter().any(|forecast| forecast.base.is_none() || forecast.corrected.is_none()) {
             self.counts.without_point_forecast = self.counts.without_point_forecast.saturating_add(1);
         }
-        // The preceding state supplies resting generations only for its own cut.
-        if record.sequence != before.sequence {
-            self.counts.without_point_forecast = self.counts.without_point_forecast.saturating_add(1);
-            return;
-        }
-        let Ok(maker_fee) = mm_core::control::reward::MakerFee::new(&before.config.contract, decision.now_ns) else {
-            self.counts.without_point_forecast = self.counts.without_point_forecast.saturating_add(1);
-            return;
-        };
         let execution_through = before.model.as_ref().map_or(0, |model| model.execution.evidence.through.sequence);
         let authorization = before.control.as_ref().map(|snapshot| snapshot.authorization_sha256.as_str());
         let command_of = |order_id: u64| record.plan.commands.iter().find(|command| match &command.action {
@@ -3086,7 +3160,6 @@ impl DecisionLabels {
         // Two orders share one step: one two-sided label when the jointly
         // frozen forecast exists and the other order is kept (a label
         // follows only its main order's command), the commanded order main.
-        let forecasts = &forecasts;
         let groups: Vec<(usize, Option<usize>)> = match (forecasts.len(), joint_fill_forecast) {
             (2, Some(_)) if command_of(forecasts[0].order_id).is_none() => vec![(1, Some(0))],
             (2, Some(_)) if command_of(forecasts[1].order_id).is_none() => vec![(0, Some(1))],
@@ -3102,19 +3175,6 @@ impl DecisionLabels {
                 self.counts.overlapping_decisions = self.counts.overlapping_decisions.saturating_add(1);
                 continue;
             }
-            let (mut corrected, mut base) = (frozen.corrected.as_ref().map(Forecast::frozen), frozen.base.as_ref().map(Forecast::frozen));
-            // The traces stay with the label until it matures: admitted only
-            // while the host's memory admits growth.
-            if matches!(
-                crate::model_lifecycle::resource_pressure::host_shortage(),
-                Some(crate::model_lifecycle::background::Shortage::Memory | crate::model_lifecycle::background::Shortage::Unobserved)
-            ) {
-                for forecast in [&mut corrected, &mut base].into_iter().flatten() {
-                    if forecast.trace.take().is_some() {
-                        self.counts.traces_refused = self.counts.traces_refused.saturating_add(1);
-                    }
-                }
-            }
             let other = other_index.zip(joint_fill_forecast).and_then(|(index, joint)| {
                 let theirs = &forecasts[index];
                 let their_probability = theirs.corrected.as_ref()?.probability;
@@ -3127,8 +3187,8 @@ impl DecisionLabels {
                     probability: their_probability, joint_probability: joint.probability, joint_lots: joint.lots,
                     base_lots: theirs.base.as_ref().map(|forecast| forecast.lots), corrected_lots: theirs.corrected.as_ref().map(|forecast| forecast.lots),
                     lot_mark_ticks: theirs.corrected.as_ref().map(|forecast| forecast.lot_mark_ticks),
-                    lot_mark_sensitivity: theirs.corrected.as_ref().and_then(|forecast| Forecast::frozen(forecast).lot_mark_sensitivity),
-                    applied_tilt: theirs.corrected.as_ref().and_then(|forecast| Forecast::frozen(forecast).applied_tilt),
+                    lot_mark_sensitivity: theirs.corrected.as_ref().and_then(|forecast| forecast.lot_mark_sensitivity),
+                    applied_tilt: theirs.corrected.as_ref().and_then(|forecast| forecast.applied_tilt),
                     base_lot_mark_ticks: theirs.base.as_ref().map(|forecast| forecast.lot_mark_ticks),
                     filled_lots: 0, fills: Vec::new(),
                 })
@@ -3141,6 +3201,21 @@ impl DecisionLabels {
                 Some(Action::Reduce { .. }) => continue,
                 None => (LabelAction::Keep, frozen.generation, None),
             };
+            // Each main order occurs once. Move its survival traces only
+            // after overlap, action and joint-side checks have succeeded.
+            let frozen = &mut forecasts[main];
+            let (mut corrected, mut base) = (frozen.corrected.take(), frozen.base.take());
+            // Only a competing write can consume the survival curves.
+            if matches!(
+                crate::model_lifecycle::resource_pressure::host_shortage(),
+                Some(crate::model_lifecycle::background::Shortage::Memory | crate::model_lifecycle::background::Shortage::Unobserved)
+            ) {
+                for forecast in [&mut corrected, &mut base].into_iter().flatten() {
+                    if forecast.trace.take().is_some() {
+                        self.counts.traces_refused = self.counts.traces_refused.saturating_add(1);
+                    }
+                }
+            }
             self.counts.opened = self.counts.opened.saturating_add(1);
             let version = match self.versions.iter().next_back().filter(|(_, held)| {
                 held.model_sha256 == decision.model_sha256 && held.basis_sha256 == decision.basis_sha256
@@ -3148,7 +3223,6 @@ impl DecisionLabels {
             }) {
                 Some((version, _)) => *version,
                 None => {
-                    self.versions.retain(|version, _| self.labels.iter().any(|label| label.version == *version));
                     self.versions.insert(sequence, LabelVersion {
                         model_sha256: decision.model_sha256.clone(),
                         basis_sha256: decision.basis_sha256.clone(),
@@ -3158,11 +3232,9 @@ impl DecisionLabels {
                     sequence
                 }
             };
-            // The Core froze the label's endpoint with the forecast
-            // (`State::label_endpoint_ns`: the review node or the
-            // authorization's end): one definition, not repeated here.
+            // The Core froze the decision review endpoint with the forecast.
             let endpoint_ns = frozen.endpoint_ns;
-            self.labels.push(DecisionLabel {
+            self.labels.push_back(DecisionLabel {
                 decision_sequence: sequence,
                 core_cut_sequence: Some(before.sequence),
                 core_cut_clock_ns: Some(before.clock_ns),
@@ -3228,6 +3300,9 @@ impl DecisionLabels {
             }
         }
         if self.labels.is_empty() {
+            // A competing command can consume the final full label before
+            // its native settlement arrives. No new decision is required.
+            self.resolve_truncated(after)?;
             self.prune_pending();
             self.finish_blocks(decision_floor_ns(after));
             return Ok(());
@@ -3308,9 +3383,8 @@ impl DecisionLabels {
                 let endpoint_reference_ticks = Self::reference_at(before, after, self.labels[index].endpoint_ns, units.tick);
                 self.labels[index].endpoint_reference_ticks = endpoint_reference_ticks;
             }
-            let closed = self.labels[index].closed.clone();
-            if let Some(closed) = closed {
-                if self.refresh_closed_commands(index, before, event, after, closed.observed_ns)? {
+            if let Some(observed_ns) = self.labels[index].closed.as_ref().map(|closed| closed.observed_ns) {
+                if self.refresh_closed_commands(index, before, event, after, observed_ns)? {
                     index += 1;
                 }
                 continue;
@@ -3335,10 +3409,7 @@ impl DecisionLabels {
                 }
             }
             let public_event_ns = frame.filter(|_| printed || touch_shift).map(|frame| frame.receive_ns);
-            let observed_ns = self.labels[index].closed.as_ref().map_or_else(
-                || public_event_ns.unwrap_or(after.clock_ns).min(self.labels[index].endpoint_ns),
-                |closed| closed.observed_ns,
-            );
+            let observed_ns = public_event_ns.unwrap_or(after.clock_ns).min(self.labels[index].endpoint_ns);
             let competing_commands = match competing_write(&self.labels[index], before, after, event, observed_ns) {
                 CompetingWrite::Clear => Vec::new(),
                 CompetingWrite::Pending(ids) => ids,
@@ -3354,7 +3425,7 @@ impl DecisionLabels {
                 }
             };
             let sent_by_end = self.labels[index].command_sent_by(after, observed_ns);
-            if self.labels[index].closed.is_none() && self.labels[index].decision_sequence < sequence {
+            if self.labels[index].decision_sequence < sequence {
                 let end = if public_event_ns.is_some_and(|ns| ns < self.labels[index].decided_ns) {
                     self.counts.unordered_public_end = self.counts.unordered_public_end.saturating_add(1);
                     self.censor(index, after)?;
@@ -3543,7 +3614,7 @@ impl DecisionLabels {
                 .filter(|label| label.closed.as_ref().is_some_and(|closed| closed.effect_pending)).count(),
             awaiting_endpoint: self.labels.iter()
                 .filter(|label| label.closed.as_ref().is_some_and(|closed| closed.fills_final && !closed.effect_pending)).count(),
-            oldest_immature: self.labels.first().map(|label| DecisionLabelVersion {
+            oldest_immature: self.labels.front().map(|label| DecisionLabelVersion {
                 decision_sequence: label.decision_sequence,
                 decided_ns: label.decided_ns,
                 endpoint_ns: label.endpoint_ns,
@@ -3555,7 +3626,7 @@ impl DecisionLabels {
             own_action_censored: &self.own_action_censored,
             truncated_awaiting_settlement: self.truncated.len(),
             trace_entries: {
-                let forecasts = self.labels.iter().chain(self.truncated.iter().map(|(label, _)| label))
+                let forecasts = self.labels.iter()
                     .flat_map(|label| [label.base.as_ref(), label.corrected.as_ref()]).flatten();
                 forecasts.filter_map(|forecast| forecast.trace.as_ref()).map(|trace| trace.levels.len()).sum()
             },
@@ -3737,7 +3808,9 @@ mod moment_thinning_tests {
     #[test]
     fn a_thinned_law_keeps_each_mass_mean_and_variance() {
         let full = samples();
-        let (points, thinning) = thin(full.clone(), 1.0 / 25.0);
+        let mut ordered = full.clone();
+        ordered.sort_by(|left, right| left.seconds.total_cmp(&right.seconds));
+        let (points, thinning) = thin(ordered.into_iter(), 1.0 / 25.0);
         assert!(points.len() > 10 && points.len() < 40 && thinning > 0.0);
         let mut from = f64::NEG_INFINITY;
         for (point, piece) in points.iter().zip(atoms_of(&points)) {

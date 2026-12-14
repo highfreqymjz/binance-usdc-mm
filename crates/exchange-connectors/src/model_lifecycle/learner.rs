@@ -315,7 +315,7 @@ impl ConditionExposureStatistics {
             // their exact sum (`ConditionalExposureEvidence::validate`).
             covered_seconds: self.points.iter().map(|point| point.seconds).sum(),
             complete: self.complete,
-            points: self.points.iter().cloned().collect(),
+            points: std::sync::Arc::new(self.points.iter().cloned().collect()),
         }
     }
 }
@@ -3468,7 +3468,7 @@ impl FundingForecastCalibration {
             evidence_sha256: fingerprint(&("settled-mark-rate-position-step-v2", &cash,
                 through, history, forecast, point.step, point.lead_band, point.samples, point.data_weight,
                 point.within, point.between, &point.evidence, rate, point.rate)).ok()?,
-            cash,
+            cash: cash.into(),
         })
     }
 
@@ -3951,7 +3951,7 @@ fn market_law(
 /// prehistory starts there at the law's stationary conditional mean
 /// (`PrehistoryInitialization`), added when the epoch first observes its
 /// covariates. No bound on the realized prehistory is claimed.
-fn prehistory_cut(
+pub(crate) fn prehistory_cut(
     law: &MarketLaw,
     through: &Watermark,
     formed_ns: u64,
@@ -4269,7 +4269,7 @@ impl ControlSolver {
         config: &ConfigFile,
         current: &mut LearnerState,
         incumbent: Option<&super::public_learner::MarketCandidate>,
-        expires_ns: Option<u64>,
+        review_at_ns: Option<u64>,
         official_mark: &super::public_learner::official_mark::Learning,
         public_service: mm_core::control::model::PublicServiceLaw,
         memory_continuity_interrupted: bool,
@@ -4407,7 +4407,7 @@ impl ControlSolver {
         };
         // Separate clocks (final design §6.2): the forgetting rate and the
         // discounted exposure are statistics of the evidence; the review end
-        // `expires_ns` is when that evidence must be re-read, not a proof the
+        // `review_at_ns` is when that evidence must be re-read, not a proof the
         // forecast holds until then; each release's H is its own
         // applicability; the solve budget is the measured time to deliver a
         // release. A model is renewed when its successor would otherwise
@@ -4435,9 +4435,9 @@ impl ControlSolver {
                     // Reaching the review time re-reads the evidence, except
                     // while the first release is still being solved: that
                     // solve is carried through (the review bounds no use).
-                    || replay_state.is_some_and(|state| !first_release_pending && (state.clock_ns >= m.expires_ns
-                        || (expires_ns.is_some_and(|end| end > m.expires_ns)
-                            && (m.expires_ns.saturating_sub(state.clock_ns) <= renewal_lead_ns
+                    || replay_state.is_some_and(|state| !first_release_pending && (state.clock_ns >= m.review_at_ns
+                        || (review_at_ns.is_some_and(|end| end > m.review_at_ns)
+                            && (m.review_at_ns.saturating_sub(state.clock_ns) <= renewal_lead_ns
                                 || state.control.as_ref().is_some_and(|control| control.renewal_due(state.clock_ns, renewal_lead_ns))))))
                     || (!first_release_pending && m.market.qualification.is_some() != candidate.prospective.is_some())
                     || current.position.as_ref().is_some_and(|(sequence, _, state)| {
@@ -4456,7 +4456,7 @@ impl ControlSolver {
             });
             if needs_model {
                 let built = (|| -> Result<MarketLaw> {
-                    expires_ns.ok_or("public estimator lacks current scored coverage")?;
+                    review_at_ns.ok_or("public estimator lacks current scored coverage")?;
                     let (seq, hash, state) = current.position.as_ref()
                         .ok_or("market candidate lacks a verified Core cut")?;
                     let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
@@ -4551,7 +4551,7 @@ impl ControlSolver {
             let prior = &held.market.conditional_exposure;
             let due = state.control.as_ref().is_some_and(|control|
                 control.renewal_due(state.clock_ns, renewal_lead_ns)
-                    && control.active_model_sha256() == held_sha.as_str());
+                    && control.model_sha256.as_str() == held_sha.as_str());
             if stats.complete && !stats.points.is_empty()
                 && stats.parameters_sha256.as_ref() == Some(&held.market.parameters_sha256)
                 && (prior.points.is_empty() || !prior.complete || due
@@ -4583,10 +4583,10 @@ impl ControlSolver {
             Some((installed.clone(), current.execution.missing_from(installed, true)?))
         });
         if let Some(market) = market
-            && let Some(expires_ns) = if refreshed_public_fit {
-                expires_ns
+            && let Some(review_at_ns) = if refreshed_public_fit {
+                review_at_ns
             } else {
-                previous_model.map(|model| model.expires_ns)
+                previous_model.map(|model| model.review_at_ns)
             }
             && let Some((seq, hash, state)) = &current.position
             && (revised_market.is_some() || execution_evaluated_cut != Some((*seq, *hash)))
@@ -4625,7 +4625,7 @@ impl ControlSolver {
                         mm_core::control::inventory::ResourceLimitedWork::budget(
                             state.clock_ns,
                             match state.control.as_ref() {
-                                Some(control) => control.active_valid_until_ns().saturating_sub(publication_reserve_ns),
+                                Some(control) => control.valid_until_ns.saturating_sub(publication_reserve_ns),
                                 None if renewal_lead_ns > 0 => state.clock_ns.saturating_add(renewal_lead_ns),
                                 // No time rule: a span no clock reaches and an
                                 // Instant can still add (u64::MAX would overflow
@@ -4633,8 +4633,12 @@ impl ControlSolver {
                                 None => state.clock_ns.saturating_add(u64::MAX >> 2),
                             },
                         ),
-                    )?;
-                    let unscored = current.execution.select_command_phases(&mut law, installed_law, &mut work);
+                    )?.with_scratch_release(super::resource_pressure::release_solver_scratch);
+                    // Clock formation has already returned its scratch. The
+                    // posterior sweeps below admit their own Poisson buffers.
+                    let unscored = super::resource_pressure::with_solver_memory(|| {
+                        current.execution.select_command_phases(&mut law, installed_law, &mut work)
+                    });
                     if !unscored.is_empty() {
                         current.last_refusal = Some(unscored.join("; "));
                     }
@@ -4703,7 +4707,7 @@ impl ControlSolver {
                     if unchanged {
                         execution_evaluated_cut = Some((*seq, *hash));
                     } else {
-                        let mut rebuilt = Model::new(contract_sha256.clone(), market.clone(), execution, mm_core::control::model::MarketSupport::of_limits(&config.core.contract.limits)?, expires_ns, through);
+                        let mut rebuilt = Model::new(contract_sha256.clone(), market.clone(), execution, mm_core::control::model::MarketSupport::of_limits(&config.core.contract.limits)?, review_at_ns, through);
                         rebuilt.queue_filter_budget = queue_filter_budget;
                         match rebuilt.validate() {
                             Ok(()) => {
@@ -4755,7 +4759,7 @@ impl ControlSolver {
                     (Some(publication), Some(published)) if std::ptr::eq(published, control) => &*publication.model,
                     _ => state.model.as_deref()?,
                 };
-                let sha = control.active_model_sha256();
+                let sha = control.model_sha256.as_str();
                 (sha != candidate_sha.as_str()
                     && model.sha256().is_ok_and(|model_sha| model_sha == sha)
                     && model.market.shares_memory_basis(&candidate.market))
@@ -4806,7 +4810,7 @@ impl ControlSolver {
                     // a release that still applies, and a rebuild could not
                     // value that cut either. Each decision rechecks the
                     // reconciled wealth before anything is sent.
-                    reference.active_model_sha256() == sha.as_str()
+                    reference.model_sha256.as_str() == sha.as_str()
                         && reference.authorization_sha256 == authorization_sha256
                         && !reference.renewal_due(now_ns, renewal_lead_ns)
                         && reference.covers(now_ns)
@@ -4824,7 +4828,7 @@ impl ControlSolver {
             let incumbent_model = last_snapshot.and_then(|control| match (previous, published_snapshot) {
                 (Some(publication), Some(published)) if std::ptr::eq(published, control) => Some(&*publication.model),
                 _ => current.position.as_ref().and_then(|(_, _, state)| state.model.as_deref()),
-            }.filter(|model| model.sha256().is_ok_and(|model_sha| model_sha == control.active_model_sha256())));
+            }.filter(|model| model.sha256().is_ok_and(|model_sha| model_sha == control.model_sha256.as_str())));
             let incumbent = last_snapshot.zip(incumbent_model).and_then(|(control, model)| {
                 let table = control.continuation.released.as_ref()?;
                 let (key, solve) = self.release_solve.as_ref()?;
@@ -4920,11 +4924,11 @@ impl ControlSolver {
                         continuation.valid_until_ns.min(continuation.operating_end_ns)
                     };
                     let incumbent_usable = last_snapshot.is_some_and(|previous| {
-                        previous.active_model_sha256() == sha.as_str()
+                        previous.model_sha256.as_str() == sha.as_str()
                             && previous.authorization_sha256 == authorization_sha256
-                            && previous.active_continuation().matches_solve_inputs(continuation)
+                            && previous.continuation.matches_solve_inputs(continuation)
                             && previous.covers(now_ns)
-                            && previous.active_valid_until_ns() <= evidence_until_ns
+                            && previous.valid_until_ns <= evidence_until_ns
                             && state.check_inventory_funding(previous, now_ns).is_ok()
                     });
                     // A new Value release of this model at this cut when the one in force no longer applies or its
@@ -5263,9 +5267,9 @@ mod operating_window_tests {
     /// moves up two ticks on both sides.
     #[test]
     fn a_window_holding_inventory_across_a_jump_marks_its_wealth_and_risk() -> crate::engine_rig::RigResult {
-        use crate::engine_rig::{MARKET_MS, SYMBOL, decide_and_attempt, quoting_rig};
+        use crate::engine_rig::{MARKET_MS, SYMBOL, decide_and_attempt, active_quoting_rig};
         use mm_core::control::reward::{EconomicPrice, economic_quote_change};
-        let (mut rig, _, now) = quoting_rig("window-jump")?;
+        let (mut rig, _, now) = active_quoting_rig("window-jump")?;
         let (_, posts) = decide_and_attempt(&mut rig, now)?;
         let &(_, buy, _, buy_price, buy_lots) = posts.iter().find(|post| post.2 == "BUY").ok_or("no buy Post")?;
         let &(_, sell, _, sell_price, sell_lots) = posts.iter().find(|post| post.2 == "SELL").ok_or("no sell Post")?;
@@ -5296,6 +5300,9 @@ mod operating_window_tests {
         let event = tick(opening.clock_ns);
         let mut windows = OperatingWindows::default();
         windows.observe(&opening, &opening, &event, 1.0).unwrap();
+        // Reserve the one observed jump explicitly. The offline rig
+        // has no Linux pressure sampler to authorize dynamic growth.
+        windows.exposure.as_mut().ok_or("no exposure")?.quotes.try_reserve_exact(1)?;
         windows.observe(&opening, &jumped, &event, 1.0).unwrap();
         assert_eq!(windows.completed_count, 0);
         windows.observe(&jumped, &installed, &event, 1.0).unwrap();
@@ -5403,15 +5410,21 @@ mod own_book_censoring_tests {
     /// is unchanged (the in-flight effect is the phase law's).
     #[test]
     fn a_level_with_a_post_in_flight_enters_no_public_statistic() -> crate::engine_rig::RigResult {
-        use crate::engine_rig::{MARKET_MS, SYMBOL, decide_and_attempt, quoting_rig};
-        let (mut rig, _, now) = quoting_rig("in-flight-level")?;
+        use crate::engine_rig::{MARKET_MS, SYMBOL, decide_and_attempt, active_quoting_rig};
+        let (mut rig, _, now) = active_quoting_rig("in-flight-level")?;
         let (_, posts) = decide_and_attempt(&mut rig, now)?;
         let &(_, _, _, price, lots) = posts.iter().find(|post| post.2 == "BUY").ok_or("no buy Post")?;
+        // External depth at the order price vanishes while the Post
+        // is pending. Its reappearance is an ambiguous best-price move.
+        rig.stream("testusdc@depth@0ms", serde_json::json!({
+            "e":"depthUpdate","E":MARKET_MS+59,"T":MARKET_MS+59,"s":SYMBOL,
+            "U":102,"u":102,"pu":101,"b":[[price.to_string(),"0"]],"a":[]
+        }), now + 500_000)?;
         let before = rig.engine.state().clone();
         assert!(before.own_display_ambiguous(1, price)?, "a Post in flight may or may not show");
         let ms = MARKET_MS + 60;
         rig.stream("testusdc@depth@0ms", serde_json::json!({
-            "e": "depthUpdate", "E": ms, "T": ms, "s": SYMBOL, "U": 102, "u": 102, "pu": 101,
+            "e": "depthUpdate", "E": ms, "T": ms, "s": SYMBOL, "U": 103, "u": 103, "pu": 102,
             "b": [[price.to_string(), lots.to_string()]], "a": []
         }), now + 1_000_000)?;
         let after = rig.engine.state().clone();

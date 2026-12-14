@@ -233,7 +233,7 @@ pub fn model(state: &crate::engine::State, ttl_ns: u64, now_ns: u64) -> crate::R
     if let Some(reason) = state.market.as_ref().and_then(|market| market.degraded.as_ref()) {
         return Ok(FeedHealth::invalid(reason.clone()));
     }
-    // The review time `expires_ns` only asks the learner to re-read the
+    // The review time `review_at_ns` only asks the learner to re-read the
     // evidence (final design §6.2); it does not end an installed model.
     received(
         state.market.as_ref().and_then(|market| market.last_trade_receive_ns.or(state.model_since_ns)),

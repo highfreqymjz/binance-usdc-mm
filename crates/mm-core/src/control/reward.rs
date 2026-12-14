@@ -27,7 +27,6 @@ use serde::{Deserialize, Serialize};
 /// `capital_money_seconds`: position margin, working opening-order margin,
 /// and the remaining positive fee liability reserved for those orders,
 /// integrated over the modeled inventory and order path.
-pub const RESOURCE_DIMENSIONS: &[&str] = &["venue_requests", "capital_money_seconds"];
 pub const RESOURCE_COUNT: usize = 2;
 pub const REQUESTS: usize = 0;
 pub const CAPITAL_SECONDS: usize = 1;
@@ -355,8 +354,8 @@ pub(crate) fn execution_cash(
     position_value(contract, quantity_atoms, -execution.0, 2)?.sub(fee)
 }
 
-/// Enclosures for economic profit (money) and the resources of
-/// [`RESOURCE_DIMENSIONS`] in their own units. Risk is not a separate
+/// Enclosures for economic profit (money) and request count and capital-time
+/// in their own units. Risk is not a separate
 /// component: the value is a utility of terminal wealth, so the variation of
 /// wealth is already priced there (no running-risk penalty or coefficient).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

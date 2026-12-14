@@ -1466,6 +1466,11 @@ pub struct ResourceSample {
     pub process_cpu_ns: u64,
     pub rss_bytes: u64,
     pub memory_available_bytes: u64,
+    /// `Dirty` + `Writeback` of `/proc/meminfo`: counted available, not
+    /// reclaimable before its I/O (read with MEMORY_AVAILABLE).
+    pub unreclaimable_cache_bytes: u64,
+    /// Largest per-interval resident growth outside solver admission so far.
+    pub unadmitted_growth_peak_bytes: u64,
     /// Pressure stall totals of `/proc/pressure/*` (microseconds).
     pub psi_cpu_some_us: u64,
     pub psi_memory_some_us: u64,

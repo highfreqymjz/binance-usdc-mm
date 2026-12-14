@@ -1983,6 +1983,7 @@ impl Journal {
         Ok(reader)
     }
 
+    #[cfg(test)]
     /// Authenticate a durable consumer bookmark before using it for reclamation.
     pub fn verify_read_position(
         path: &Path,

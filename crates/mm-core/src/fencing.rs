@@ -235,6 +235,44 @@ impl Authority {
         Self::write(&mut file, &next, self.maximum_bytes)?;
         Ok(next)
     }
+    /// Extend this writer's own term after it lapsed during work that could
+    /// not renew (a takeover's WAL replay). Under the exclusive lock the
+    /// record must still be exactly `owner`/`term`: `acquire` is the only way
+    /// another party takes the authority, and it always rewrites both, so an
+    /// unchanged record proves nobody else held a term since this writer's
+    /// last renewal. A lapsed writer performs no fenced write (`guard`
+    /// refuses it), so resuming the same term after such an interval cannot
+    /// interleave two writers. A record that another party rewrote is
+    /// refused, exactly as `renew` refuses it.
+    pub fn reclaim(
+        &self,
+        owner: &str,
+        term: u64,
+        clock: &ClockSample,
+        duration_ns: u64,
+    ) -> Result<Lease> {
+        if owner.is_empty() || duration_ns == 0 {
+            return Err("invalid fencing owner/duration".into());
+        }
+        let (mut file, old) = self.read_with(Lock::Exclusive, LOCK_WAIT)?;
+        Self::clock(&old, clock)?;
+        if old.owner != owner || old.term != term {
+            return Err("writer no longer owns its term".into());
+        }
+        let next = Lease {
+            valid_until_ns: clock
+                .lower_ns
+                .checked_add(duration_ns)
+                .ok_or("lease reclaim overflow")?,
+            last_lower_ns: clock.lower_ns,
+            ..old
+        };
+        if next.valid_until_ns <= clock.upper_ns {
+            return Err("lease extension cannot cover clock uncertainty".into());
+        }
+        Self::write(&mut file, &next, self.maximum_bytes)?;
+        Ok(next)
+    }
     pub fn guard(
         &self,
         owner: &str,
@@ -252,5 +290,39 @@ impl Authority {
             return Err("stale writer or insufficient fenced write window".into());
         }
         Ok(Guard { file, lease })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(lower_ns: u64) -> ClockSample {
+        ClockSample { epoch: "e".into(), lower_ns, upper_ns: lower_ns + 10 }
+    }
+
+    /// A lapsed but unchallenged term is resumed; once another writer has
+    /// acquired, the old term can neither be reclaimed nor write.
+    #[test]
+    fn lapsed_term_is_reclaimed_only_while_unchallenged() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("fencing-reclaim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join("authority.json");
+        let _ = std::fs::remove_file(&path);
+        let authority = Authority::create(&path, "e".into(), 4096)?;
+        let first = authority.acquire("watchdog", &sample(100), 1_000)?;
+        // Lapsed: renew refuses, guard refuses, reclaim resumes the same term.
+        assert!(authority.renew("watchdog", first.term, &sample(5_000), 1_000).is_err());
+        assert!(authority.guard("watchdog", first.term, &sample(5_000), 10).is_err());
+        let resumed = authority.reclaim("watchdog", first.term, &sample(5_000), 1_000)?;
+        assert_eq!(resumed.term, first.term);
+        authority.guard("watchdog", first.term, &sample(5_100), 10)?.finish();
+        // Another writer acquires after the lapse: the old term is dead.
+        let other = authority.acquire("primary", &sample(9_000), 1_000)?;
+        assert!(other.term > first.term);
+        assert!(authority.reclaim("watchdog", first.term, &sample(9_100), 1_000).is_err());
+        assert!(authority.guard("watchdog", first.term, &sample(9_100), 10).is_err());
+        let _ = std::fs::remove_file(&path);
+        Ok(())
     }
 }

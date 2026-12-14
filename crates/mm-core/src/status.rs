@@ -309,10 +309,10 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
         market_degraded: state.market.as_ref().and_then(|market| market.degraded.clone()),
         market_trades: state.market.as_ref().map(|market| market.trades),
         control_sha256: state.control.as_ref().map(|control| control.sha256()).transpose()?,
-        control_valid_until_ns: state.control.as_ref().map(|control| control.active_valid_until_ns()),
+        control_valid_until_ns: state.control.as_ref().map(|control| control.valid_until_ns),
         control_continuation_evidence_sha256: state.control.as_ref()
             .filter(|control| control.covers(now_ns))
-            .map(|control| control.active_continuation().evidence_sha256.clone()),
+            .map(|control| control.continuation.evidence_sha256.clone()),
         authority_faults: state.authority_faults.clone(),
         authority_sources: state.authority_sources.clone(),
         missing_public_sources: [
