@@ -1,7 +1,7 @@
 name: Isolated release replay
 on:
   push:
-    branches: [codex/certified-reuse]
+    branches: [codex/incremental-partition]
   workflow_dispatch:
 permissions:
   contents: read
@@ -33,3 +33,4 @@ jobs:
           }
           replay
           replay --closed-loop
+          replay --closed-loop --wall-clock
