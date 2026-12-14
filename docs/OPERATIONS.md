@@ -204,6 +204,29 @@ exchange-connectors --venue binance --environment live --symbol "$SYMBOL" \
 ```
 
 
+### 经营成交量证据
+
+上述命令输出的 `execution_volume` 按撮合 UTC 时间汇总。时间窗左闭右开，日键是 UTC 零点纳秒，月键是 YYYYMM。金额字段 `*_atoms` 的小数位见 `money_decimals`，费用 `*_18` 用 10⁻¹⁸ 结算币表示，正值为支出。无撮合时间和关账时刻起的执行单列。费用和成交量已经来自账本，不再加到经营损益。
+
+同一命令可附加 `--volume-evidence FILE.json`。先从报告读取关账锚和账户范围，输入 JSON 对象使用以下字段。
+
+|字段|口径|
+|---|---|
+|`closing_chain_sha256`、`account`、`instrument`、`currency`、`source`|关账链、账户、合约、结算币、证据来源。必须对应同一切口|
+|`as_of_ns`、`week_start_ns`|关账时间、所在周周一 UTC 零点，均为 Unix 纳秒|
+|`fx`|按起点排序且不重叠的数组，每段含 `from_ns`、`until_ns`、正整数 `usd_nanos_per_unit` 和 `source`。每单位结算币对应的美元纳元。无证据传空数组|
+|`receipts`|可选。按账本 `trade_id` 唯一的数组，每项含 `source`，可附 `native_trade_id`、字符串 `quote_qty`、字符串 `commission` 和 `commission_asset`。佣金和币种成对出现|
+|`history_from_ns`、`target_ns`、`remaining_effective_seconds`|可选。外部核对确认完整的历史起点、目标时刻、目标窗口剩余可交易秒数。默认目标为开账加 30 日|
+|`official_30d_usd`、`solusdc_market_30d_usd`|可选。同期官方资格金额和市场成交额，单位美元|
+|`all`、`excluding_btc_eth`|可选。各含本周 `eligible_maker_usd` 和 `venue_maker_usd`，缺少官方分母时省略该组|
+|`application_ns`、`approval_ns`、`grace_start_ns`、`grace_end_ns`、`fee_effective_ns`、`fee_generation`、`first_receipt`|可选。分别记录申请、批准、宽限起止、费率生效及版本和首笔回执标识。生效时刻的成交归新段|
+
+`execution_changes` 按 WAL 序号列出当期首次入账和后续补报。补报的成交额增量为零，手续费只列本次变化。`fx_index` 指向按最终撮合时间匹配的汇率段。交易所两端保证金余额之差扣除外部净流得到 `venue_net_equity_change_18`，与账本经营损益的差额单列。缺一端时留空。
+
+`receipt_checks` 保留票据减账本的差额。异币手续费只保留原值，不作同币比较。目标窗口内的票据成交额有差异时，暂停该窗口的进度推算。缺历史或部分折算时，`maximum_gap_on_known_usd` 只表示按已知金额算出的缺口上界，`missing_evidence` 列明原因。
+
+历史完整性由证据提供者确认。缺少折算或历史覆盖时，已折算部分仍展示，不能据此宣称达标。只有满足覆盖条件时才输出可供 `core.volume_progress` 使用的进度快照，报告不会自动安装。将快照放入经批准的配置后，普通恢复仅在平仓核账时间、WAL 链哈希、累计成交额和合约账户一致时写入 VolumeProgress 事件。全新 WAL 不采纳旧进度。期内重启只能保留已入日志的相同进度，撤下配置或不匹配会清除调度依据。旧读取器可能不识别新事件。调度采用日历秒速率。汇率失效、目标过期或没有剩余缺口时停用量排序。当前安装的费率表单独列在 `closing_fee_schedule`，申请和批准记录不改变实际计费。
+
 ### 交接验收与问题定位
 当前 #903 修复正常 handback 路径租约等待，#902 允许有已验证 checkpoint 的 retention；不是所有恢复分支已验收。中断/失败重试时应急 WAL 可能增长，必须重新核实 head 与 checkpoint 的连接；所有分支检查旧 writer lease 和唯一发送者。Core/快照格式不兼容时不得归档尚未安全结清的接管责任。无人工删除应急 WAL。具体剩余任务见 #408。
 

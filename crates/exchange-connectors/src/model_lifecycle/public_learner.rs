@@ -39,7 +39,7 @@ const WINDOW_FORMAT: &str = "public-runs-v5";
 const BATCH_OBSERVATION: &str = "covered-marked-counts-v5";
 pub(super) const STATUS: &str = "public-learner.json";
 pub(super) const STATUS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
-const CANDIDATE_VERSION: u32 = 32;
+const CANDIDATE_VERSION: u32 = 33;
 const ONLINE_CLOCK: &str = "local-monotonic-receive-time";
 
 
@@ -130,7 +130,9 @@ pub struct WarmupEvidence {
     plan_sha256: String,
     time_resolution: f64,
     train_events: usize,
-    /// Per channel, the fitted window's event rate: the Poisson law the fit
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    train_packets: Option<usize>,
+    /// Packet intensity times channel share: the reference law the fit
     /// is tested against on what follows its cut.
     poisson_rates: Vec<f64>,
     note: String,
@@ -428,7 +430,8 @@ fn poisson_log_likelihood(stats: &mm_core::joint::online::OnlineStats, rates: &[
     }
     let value = stats.channels.iter().zip(rates).map(|(channel, rate)| {
         channel.events as f64 * rate.ln() - rate * stats.exposure_seconds + channel.log_mark_probability
-    }).sum::<f64>() - stats.unordered_batch_log_factorial;
+    }).sum::<f64>() + stats.packet_log_factorial - stats.unordered_batch_log_factorial
+        - stats.extra_packet_marks as f64 * rates.iter().sum::<f64>().ln();
     value.is_finite().then_some(value)
 }
 
@@ -1348,19 +1351,22 @@ impl PublicState {
                 let CandidateEvidence::Warmup(warmup) = &seed.candidate.evidence else {
                     return Err("public trial lacks warmup evidence".into());
                 };
-                // Two-sample Poisson homogeneity score per channel.
-                // N0=r*E0, E0 = total fitted events / sum of fitted rates.
-                // Under the common-rate null the variance of N1-E1*N0/E0
-                // is r*E1*(1+E1/E0); estimate r from the pooled counts.
-                // The sum is compared to its degrees of freedom as a
-                // dispersion heuristic, not a sequential significance test.
-                let training = warmup.train_events as f64 / warmup.poisson_rates.iter().sum::<f64>();
+                // One clock-rate contrast and C-1 conditional channel-share
+                // contrasts. Tied marks do not create extra arrival exposure.
+                let rate = warmup.poisson_rates.iter().sum::<f64>();
+                let training = warmup.train_packets.ok_or("refit required for packet scoring")? as f64 / rate;
                 let exposure = stats.exposure_seconds;
-                let mut score = 0.0;
-                for (channel, rate) in stats.channels.iter().zip(&warmup.poisson_rates) {
-                    let observed = channel.events as f64;
-                    let expected = rate * exposure;
-                    score += (observed - expected).powi(2) / (expected + observed * (exposure / training));
+                let marks = stats.channels.iter().map(|c| c.events as f64).sum::<f64>();
+                let packets = marks - stats.extra_packet_marks as f64;
+                let expected = rate * exposure;
+                let mut score = (packets - expected).powi(2) / (expected + packets * (exposure / training));
+                let prior = warmup.train_events as f64;
+                if marks > 0. {
+                    for (channel, intensity) in stats.channels.iter().zip(&warmup.poisson_rates) {
+                        let observed = channel.events as f64;
+                        let expected = intensity / rate * marks;
+                        score += (observed - expected).powi(2) / (expected + observed * (marks / prior));
+                    }
                 }
                 if !(training.is_finite() && training > 0.0 && score.is_finite()) {
                     return Err("invalid reduced public rate comparison".into());
@@ -1602,6 +1608,7 @@ impl PublicState {
                     plan_sha256,
                     time_resolution,
                     train_events,
+                    train_packets,
                     poisson_rates,
                     ..
                 }) = &candidate.evidence
@@ -1611,6 +1618,7 @@ impl PublicState {
                         || !time_resolution.is_finite()
                         || *time_resolution <= 0.0
                         || *train_events == 0
+                        || train_packets.is_none_or(|n| n == 0 || n > *train_events)
                         || poisson_rates.len() != candidate.parameters.channels.len()
                         || poisson_rates.iter().any(|rate| !rate.is_finite() || *rate <= 0.0))
                 {
@@ -2023,6 +2031,7 @@ fn fit(
             plan_sha256: fitted.plan_sha256,
             time_resolution: fitted.time_resolution,
             train_events: fit.train_events,
+            train_packets: Some(fit.train_packets),
             poisson_rates: fit.poisson_rates,
             note: fit.note,
             mark_bins,

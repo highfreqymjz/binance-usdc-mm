@@ -6,6 +6,7 @@
 //! change of position value; each cut's ledger against the venue account
 //! read at that cut; venue-flagged Maker notional, the realized rates per
 //! elapsed second, and what cannot be attributed.
+mod volume;
 use crate::Result;
 use mm_core::joint::controller::Identity;
 use serde::Serialize;
@@ -14,6 +15,12 @@ use std::path::Path;
 
 #[derive(Serialize)]
 pub struct Report {
+    pub execution_volume: volume::Volume,
+    /// WAL deltas in recording order, including late changes to pre-period fills.
+    pub execution_changes: Vec<ExecutionChange>,
+    pub venue_net_equity_change_18: Option<i128>,
+    pub venue_minus_ledger_pnl_18: Option<i128>,
+    pub booked_notional_rate: f64,
     pub identity: Identity,
     pub environment: crate::Environment,
     pub deployment: String,
@@ -165,6 +172,29 @@ pub struct CommandTotals {
     pub unresolved_commands: usize,
 }
 
+#[derive(Serialize)]
+pub struct ExecutionChange {
+    pub sequence: u64,
+    pub receive_ns: u64,
+    pub trade_id: u64,
+    pub native_trade_id: Option<u64>,
+    pub order_id: Option<u64>,
+    pub generation: Option<u64>,
+    pub side: i64,
+    pub price: i64,
+    pub quantity: i64,
+    pub newly_booked: bool,
+    pub notional_delta_atoms: i128,
+    pub execution_ms_at_booking: Option<u64>,
+    pub maker_at_booking: Option<bool>,
+    pub fee_delta_18: i128,
+    pub fee_known_at_close: bool,
+    pub execution_ms_at_close: Option<u64>,
+    pub maker_at_close: Option<bool>,
+    /// Index in execution_volume.evidence.fx, using the corrected execution time.
+    pub fx_index: Option<usize>,
+}
+
 /// Offline command reconciliation needs one entry per ID, including
 /// late fee-only updates. Only initial bookings contribute notional.
 #[derive(Default)]
@@ -182,6 +212,10 @@ fn log_growth_between(opening: i128, closing: i128) -> Result<mm_core::control::
 
 /// Read the fixed operating period from a verified Core checkpoint.
 pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Report> {
+    run_with_evidence(checkpoint, binding, None)
+}
+
+pub fn run_with_evidence(checkpoint: &Path, binding: &crate::execution::Binding, evidence: Option<&[u8]>) -> Result<Report> {
     let checkpoint = mm_core::checkpoint::load(checkpoint)?;
     let closing_state = &checkpoint.state;
     let contract = &closing_state.config.contract;
@@ -240,12 +274,31 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
         cut.venue.ledger_cash_18.checked_add(cut.marked_position_18)
     };
     let mut growth = equity_at(opening).map(|equity| (equity, mm_core::control::interval::Interval::point(0.0)));
+    let execution_volume = volume::build(closing_state, opening.completed_ns, closing.completed_ns,
+        &closing_anchor.chain_sha256, evidence)?;
+    let mut execution_changes = Vec::new();
     let mut bookings = BTreeMap::<u64, TradeBooking>::new();
     projection.visit_bookings(|sequence, batch| {
         if sequence <= opening_sequence || sequence > closing_sequence {
             return Err("operating booking is outside the closing reconciliation range".into());
         }
         for trade in &batch.trades {
+            let fill = closing_state.ledger.lookup_trade(trade.trade_id)?
+                .ok_or("period booking is missing its execution")?;
+            if trade.notional_atoms != contract.notional(fill.price, fill.quantity)? {
+                return Err("execution amount disagrees with period booking".into());
+            }
+            execution_changes.push(ExecutionChange {
+                sequence, receive_ns: batch.receive_ns, trade_id: trade.trade_id,
+                native_trade_id: fill.native_trade_id, order_id: fill.managed_order_id.or(trade.order_id),
+                generation: fill.managed_order_generation, side: fill.side, price: fill.price, quantity: fill.quantity,
+                newly_booked: trade.newly_booked,
+                notional_delta_atoms: if trade.newly_booked { trade.notional_atoms } else { 0 },
+                execution_ms_at_booking: trade.execution_ms, maker_at_booking: trade.maker,
+                fee_delta_18: trade.fee_delta_18, fee_known_at_close: fill.fee.is_some(),
+                execution_ms_at_close: fill.execution_ms, maker_at_close: fill.maker,
+                fx_index: execution_volume.fx_index(fill.execution_ms),
+            });
             fees_18 = fees_18
                 .checked_add(trade.fee_delta_18)
                 .ok_or("period fee overflow")?;
@@ -326,11 +379,17 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
     let atoms_scale = 10_f64.powi(i32::from(decimals));
     let maker_money = maker_notional as f64 / atoms_scale;
     let profit_money = period.trading_wealth_change_18 as f64 / money_scale;
-    let capital_mean_money = if elapsed > 0.0 {
-        projection.capital_atom_ns as f64 / (atoms_scale * 1e9 * elapsed)
-    } else {
-        0.0
-    };
+    let capital_mean_money = projection.capital_atom_ns as f64 / (atoms_scale * 1e9 * elapsed);
+    let venue_net_equity_change_18 = opening.venue.equity.as_ref().zip(closing.venue.equity.as_ref())
+        .map(|(a,b)| b.margin_balance_18.checked_sub(a.margin_balance_18)
+            .and_then(|change| change.checked_sub(external_capital_18))
+            .ok_or("venue equity change overflow")).transpose()?;
+    let venue_minus_ledger_pnl_18 = venue_net_equity_change_18
+        .map(|net| net.checked_sub(period.trading_wealth_change_18)
+            .ok_or("venue reconciliation residual overflow")).transpose()?;
+    if venue_net_equity_change_18.is_none() {
+        unresolved.push("missing venue equity at an operating boundary");
+    }
     let settled_log_wealth_growth = if closing.position == 0 {
         growth.zip(equity_at(closing)).and_then(|((base, accumulated), final_equity)| {
             accumulated.add(log_growth_between(base, final_equity).ok()?).ok()
@@ -347,6 +406,8 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
         (funding_18, other_18, exact),
     )?;
     Ok(Report {
+        execution_volume, execution_changes, venue_net_equity_change_18, venue_minus_ledger_pnl_18,
+        booked_notional_rate: booked_notional as f64 / atoms_scale / elapsed,
         identity: closing_state.config.contract.identity.clone(),
         environment: binding.environment,
         deployment: binding.deployment.clone(),
@@ -370,7 +431,7 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
         booked_notional_atoms: booked_notional,
         maker_notional_atoms: maker_notional,
         capital_mean_money,
-        capital_return_rate: (capital_mean_money > 0.0 && elapsed > 0.0)
+        capital_return_rate: (capital_mean_money > 0.0)
             .then(|| profit_money / capital_mean_money / elapsed),
         exact_trading_cash_change_18: exact,
         recomputed_trading_cash_change_18: recomputed,
@@ -395,16 +456,8 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Rep
         booked_other_trading_cash_18: other_18,
         booked_capital_receipts: capital_receipts,
         booked_external_capital_18: external_capital_18,
-        maker_notional_rate: if elapsed > 0.0 {
-            maker_money / elapsed
-        } else {
-            0.0
-        },
-        net_profit_rate: if elapsed > 0.0 {
-            profit_money / elapsed
-        } else {
-            0.0
-        },
+        maker_notional_rate: maker_money / elapsed,
+        net_profit_rate: profit_money / elapsed,
         net_profit_per_booked_notional: (booked_notional > 0)
             .then(|| profit_money / (booked_notional as f64 / atoms_scale)),
         net_edge_per_notional: (maker_money > 0.0).then(|| profit_money / maker_money),
@@ -581,6 +634,67 @@ mod tests {
     }
 
     #[test]
+    fn rolling_progress_counts_each_execution_once_and_expires_old_flow() -> TestResult {
+        const DAY: u64 = 86_400_000_000_000;
+        let mut state = State::new(test_config()?)?;
+        let end = 40 * DAY;
+        let start = end - 30 * DAY;
+        let chain = "11".repeat(32);
+        let mut evidence = json!({
+            "closing_chain_sha256": chain, "account": "report-test", "instrument": "TESTUSDC",
+            "currency": "USDC", "source": "fixture", "as_of_ns": end, "history_from_ns": start,
+            "target_ns": end + DAY, "week_start_ns": 39 * DAY,
+            "fx": [{"from_ns": start, "until_ns": end + DAY,
+                    "usd_nanos_per_unit": 1_000_000_000, "source": "fixture"}]
+        });
+        for (id, side, quantity, price, time) in [
+            (1, 1, 2, 99, start), (2, -1, 1, 100, end - 3_000_000), (3, -1, 1, 98, end - 2_000_000),
+        ] {
+            let mut trade = mm_core::ledger::Trade {
+                symbol: "TESTUSDC".into(), id, native_trade_id: Some(id), managed_order_id: Some(id),
+                managed_order_generation: Some(1), forced_close_reason: None, side, quantity, price,
+                maker: Some(id != 3), execution_ms: Some(time / 1_000_000), fee: None, fee_residual: 0,
+            };
+            state.ledger.trade(trade.clone())?;
+            trade.fee = Some(if id == 3 { 1 } else { -1 });
+            assert_eq!(state.ledger.trade(trade)?, 0);
+        }
+        let report = |e: &serde_json::Value| -> std::result::Result<_, Box<dyn std::error::Error>> {
+            let raw = serde_json::to_vec(e)?;
+            Ok(serde_json::to_value(super::volume::build(&state, start, end, &chain, Some(&raw))?)?)
+        };
+        let volume = report(&evidence)?;
+        assert_eq!(volume["rolling"]["fills"], 3);
+        assert_eq!(volume["rolling"]["maker_atoms"], 298);
+        assert_eq!(volume["rolling"]["taker_atoms"], 98);
+        assert_eq!(volume["rolling_out_by_target"]["raw_atoms"], 198);
+        assert_eq!(volume["volume_progress"]["gross_execution_atoms"], 396);
+        assert_eq!(volume["volume_progress"]["retained_atom_usd_nanos"], 198_000_000_000_u64);
+        let receipt = json!({"trade_id": 1, "native_trade_id": 1, "source": "statement",
+            "quote_qty": "198.000000000000000001", "commission": "-1", "commission_asset": "USDC"});
+        evidence["receipts"] = json!([receipt]);
+        let compared = report(&evidence)?;
+        assert_eq!(compared["receipt_checks"][0]["quote_minus_booked_18"], 1);
+        assert_eq!(compared["receipt_checks"][0]["commission_minus_booked_18"], 0);
+        assert_eq!(compared["rolling"], volume["rolling"]);
+        evidence["receipts"][0]["native_trade_id"] = json!(2);
+        assert!(report(&evidence).is_err());
+        evidence["receipts"] = json!([receipt, receipt]);
+        assert!(report(&evidence).is_err());
+        evidence["receipts"] = json!([{"trade_id": 2, "source": "statement", "quote_qty": "100.01"}]);
+        let disputed = report(&evidence)?;
+        assert!(disputed["volume_progress"].is_null());
+        assert!(disputed["gap_usd"].is_null());
+        evidence["receipts"] = json!([]);
+        evidence["history_from_ns"] = json!(start + 1);
+        assert!(report(&evidence)?["volume_progress"].is_null());
+        evidence["history_from_ns"] = json!(start);
+        evidence["fx"] = json!([]);
+        assert!(report(&evidence)?["volume_progress"].is_null());
+        Ok(())
+    }
+
+    #[test]
     fn closed_checkpoint_reports_without_wal_and_rejects_incomplete_bookings() -> TestResult {
         let mut state = State::new(test_config()?)?;
         state.sequence = 6;
@@ -608,6 +722,25 @@ mod tests {
         };
         state.operating_opening = Some(cut(2, 1_000_000_000, 100, 2));
         state.operating_ledger.closing = Some(cut(6, 2_000_000_000, 112, 6));
+        let progress = mm_core::operating_ledger::VolumeProgress {
+            venue: "binance".into(), account: "report-test".into(), instrument: "TESTUSDC".into(),
+            currency: "USDC".into(), closing_chain_sha256: "06".repeat(32),
+            as_of_ns: 2_000_000_000, target_ns: 5_000_000_000, fx_until_ns: 4_000_000_000,
+            usd_nanos_per_unit: 1_000_000_000, gross_execution_atoms: 0,
+            retained_atom_usd_nanos: 0, money_decimals: 0,
+        };
+        assert!(progress.matches_close(&state));
+        for invalid in [
+            mm_core::operating_ledger::VolumeProgress { account: "other".into(), ..progress.clone() },
+            mm_core::operating_ledger::VolumeProgress { closing_chain_sha256: "05".repeat(32), ..progress.clone() },
+            mm_core::operating_ledger::VolumeProgress { gross_execution_atoms: 1, ..progress.clone() },
+            mm_core::operating_ledger::VolumeProgress { fx_until_ns: progress.as_of_ns, ..progress.clone() },
+        ] {
+            assert!(!invalid.matches_close(&state));
+        }
+        let mut fresh = test_config()?;
+        fresh.volume_progress = Some(progress);
+        assert!(State::new(fresh)?.config.volume_progress.is_none());
         state.operating_ledger.bookings.insert(3, BookingBatch {
             receive_ns: 1_500_000_000,
             capital_boundary: None,

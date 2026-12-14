@@ -112,12 +112,35 @@ pub struct OrderBelief {
     pub reduce_only: bool,
 }
 
+/// Maximum private execution endpoints per active generation. A native
+/// range straddling the endpoint cannot be split into individual quantities.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct ReportCut {
+    key: OrderKey,
+    native: Option<u64>,
+    ms: Option<u64>,
+}
+
+impl ReportCut {
+    fn subsequent(&self, ids: Option<(u64, u64)>, ms: Option<u64>) -> Option<bool> {
+        if let (Some(id), Some((first, last))) = (self.native, ids) {
+            if first > last { return None; }
+            if last <= id { return Some(false); }
+            return (first > id).then_some(true);
+        }
+        let (print, report) = ms.zip(self.ms)?;
+        (print != report).then_some(print > report)
+    }
+}
+
 /// The execution belief over all own active orders.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionBelief {
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
-    pub(crate) reached_generations: std::collections::BTreeSet<OrderKey>,
+    reached_generations: std::collections::BTreeSet<OrderKey>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    report_cuts: Vec<ReportCut>,
     #[serde(with = "order_beliefs")]
     pub orders: Arc<BTreeMap<OrderKey, OrderBelief>>,
     /// Exchange transaction time (ms) of the latest committed depth update;
@@ -204,6 +227,19 @@ pub struct OrderFact {
 }
 
 impl ExecutionBelief {
+    pub(crate) fn reached(&mut self, key: OrderKey, fill: &crate::ledger::Trade) {
+        self.reached_generations.insert(key);
+        let ms = fill.execution_ms.filter(|&t| t != 0);
+        if let Some(cut) = self.report_cuts.iter_mut().find(|c| c.key == key) {
+            // If any report lacks an endpoint, that coordinate alone cannot
+            // establish order for the whole generation.
+            cut.native = cut.native.zip(fill.native_trade_id).map(|(a,b)| a.max(b));
+            cut.ms = cut.ms.zip(ms).map(|(a,b)| a.max(b));
+        } else {
+            self.report_cuts.push(ReportCut { key, native: fill.native_trade_id, ms });
+        }
+    }
+
     pub(crate) fn invalidate_public_queues(&mut self) {
         for order in Arc::make_mut(&mut self.orders).values_mut() {
             order.queue_entry = None;
@@ -211,6 +247,7 @@ impl ExecutionBelief {
             order.queue_entering = false;
             if let Some(track) = order.queue_track.as_mut().filter(|track| track.reached) {
                 track.entry_belief = None;
+                order.queue_ahead = None;
             } else {
                 order.queue_ahead = None;
                 order.queue_track = None;
@@ -322,7 +359,7 @@ impl ExecutionBelief {
                         && *generation == fact.generation && *price == price_ticks)
                     .map(|(_, _, entry)| entry.clone()))
                     .or_else(|| QueueEntry::begin(self.depth_ms, self.continuous_prints, self.depth_rebased, level,
-                        own_resting_lots(fact.side, fact.price_atoms), removal_ahead_odds)),
+                        own_resting_lots(fact.side, fact.price_atoms), removal_ahead_odds, &work)),
             };
             {
                 let had_history = queue_entry.is_some();
@@ -345,7 +382,7 @@ impl ExecutionBelief {
                     .filter(|(held, price, _)| *held == generation && *price == amend_ticks)
                 {
                     Some((_, _, entry)) => Some(entry.clone()),
-                    None => return QueueEntry::begin(self.depth_ms, self.continuous_prints, self.depth_rebased, amend_level, own_before, removal_ahead_odds)
+                    None => return QueueEntry::begin(self.depth_ms, self.continuous_prints, self.depth_rebased, amend_level, own_before, removal_ahead_odds, &work)
                         .map(|entry| (generation, amend_ticks, entry)),
                 };
                 QueueEntry::follow(&mut entry, self.depth_ms, self.depth_rebased, amend_level, own_before, removal_ahead_odds, &work);
@@ -363,7 +400,11 @@ impl ExecutionBelief {
                 // matched and unreported.
                 let reported = filled_lots - prior.map_or(0, |prior| prior.filled_lots);
                 let held = QueueBelief::reached_after_report(prior.and_then(|prior| prior.queue_ahead.as_ref()), reported);
-                queue_ahead = Some(held.clone());
+                // A confirmed front is not evidence of zero hidden fills
+                // after an ambiguous print or a gap in the public stream.
+                let lost = prior.is_some_and(|p| p.queue_ahead.is_none()
+                    && p.queue_track.as_ref().is_some_and(|t| t.reached));
+                queue_ahead = (!lost).then(|| held.clone());
                 queue_entry = None;
                 let track = queue_track.get_or_insert_with(|| QueueTrack::reached(self.depth_ms));
                 track.reached = true;
@@ -454,7 +495,7 @@ impl ExecutionBelief {
             } else if let (Some(entry), Some(effective_ms)) = (queue_entry.as_ref(), fact.effective_ms) {
                 // Resting, its effect time known: place it once a depth
                 // update at or after that time has closed its entry window.
-                match entry.rest(effective_ms, remaining_lots, removal_ahead_odds, self.continuous_prints, &mut work)? {
+                match entry.rest(effective_ms, remaining_lots, self.continuous_prints, &mut work)? {
                     QueueRest::Placed(track) => {
                         queue_ahead = track.view(track.others_level_lots, &mut work);
                         queue_track = Some(*track);
@@ -514,6 +555,7 @@ impl ExecutionBelief {
         }
         self.reached_generations.retain(|key| seen.contains(key) || facts.iter().any(|fact|
             fact.order_id == key.id && fact.generation <= key.generation));
+        self.report_cuts.retain(|cut| self.reached_generations.contains(&cut.key));
         self.depth_rebased = false;
         self.units_total.0 = self.units_total.0.saturating_add(work.charged);
         Ok(())
@@ -551,7 +593,7 @@ impl ExecutionBelief {
     /// served is dropped. The order's own fill arrives on the private stream
     /// and sets A = 0 there; a print never fills an order here.
     pub fn observe_trade(
-        &mut self, aggressor: i8, price_ticks: i64, ordinary_lots: Option<i64>, removal_ahead_odds: f64,
+        &mut self, aggressor: i8, price_ticks: i64, ordinary_lots: Option<i64>, native_ids: Option<(u64, u64)>,
         service: &super::model::ConditionalServiceLaw, resting_best_ticks: Option<i64>,
         budget: Option<super::model::QueueFilterBudget>,
     ) -> Result<()> {
@@ -568,7 +610,7 @@ impl ExecutionBelief {
             }))
         };
         let touched = |order: &OrderBelief| order.resting && order.side == -aggressor
-            && order.price_ticks == price_ticks && order.queue_track.as_ref().is_some_and(|track| !track.reached);
+            && order.price_ticks == price_ticks && order.queue_track.is_some();
         let entering = |order: &OrderBelief| order.side == -aggressor
             && ((order.price_ticks == price_ticks && order.queue_entry.is_some())
                 || order.amend_entry.as_ref().is_some_and(|(_, price, _)| *price == price_ticks));
@@ -579,9 +621,9 @@ impl ExecutionBelief {
             for order in Arc::make_mut(&mut self.orders).values_mut().filter(|order| entering(order)) {
                 let print = ordinary_lots.zip(print_ms)
                     .and_then(|(lots, ms)| allocation(order, lots).map(|p| (lots, ms, p)));
-                if order.price_ticks == price_ticks {
+                if order.price_ticks == price_ticks && order.queue_entry.is_some() {
                     match (order.queue_entry.as_mut(), print) {
-                        (Some(entry), Some((lots, ms, p))) if entry.has_room(&work) => entry.prints.push_back((ms, lots, p)),
+                        (Some(entry), Some((lots, ms, p))) if entry.has_room(&work, false) => entry.prints.push_back((ms, lots, p)),
                         _ => {
                             order.queue_entry = None;
                             if !order.queue_track.as_ref().is_some_and(|track| track.reached) {
@@ -593,7 +635,7 @@ impl ExecutionBelief {
                 }
                 if order.amend_entry.as_ref().is_some_and(|(_, price, _)| *price == price_ticks) {
                     match (order.amend_entry.as_mut(), print) {
-                        (Some((_, _, entry)), Some((lots, ms, p))) if entry.has_room(&work) => entry.prints.push_back((ms, lots, p)),
+                        (Some((_, _, entry)), Some((lots, ms, p))) if entry.has_room(&work, false) => entry.prints.push_back((ms, lots, p)),
                         _ => order.amend_entry = None,
                     }
                 }
@@ -606,6 +648,26 @@ impl ExecutionBelief {
         for order in Arc::make_mut(&mut self.orders).values_mut().filter(|order| touched(order)) {
             let refusals_before = work.refusals;
             'order: {
+                if order.queue_track.as_ref().is_some_and(|track| track.reached) {
+                    // Reached orders remain at risk up to the remaining size.
+                    // Already reported executions must not serve them twice.
+                    if ordinary_lots == Some(0) { break 'order; }
+                    let key = OrderKey { id: order.order_id, generation: order.generation };
+                    let subsequent = self.report_cuts.iter().find(|cut| cut.key == key)
+                        .and_then(|cut| cut.subsequent(native_ids, print_ms));
+                    if subsequent == Some(false) { break 'order; }
+                    let service = ordinary_lots.filter(|_| subsequent == Some(true))
+                        .and_then(|lots| allocation(order, lots).map(|p| (lots,p)));
+                    order.queue_ahead = order.queue_ahead.take().zip(service).and_then(|(mut belief,(lots,p))| {
+                        belief.serve(lots, p, &mut work)?;
+                        belief.cap_unreported(order.remaining_lots);
+                        Some(belief)
+                    });
+                    if let (Some(track), Some(held)) = (&mut order.queue_track, &order.queue_ahead) {
+                        track.settled.clone_from(held);
+                    }
+                    break 'order;
+                }
                 let p = ordinary_lots.and_then(|lots| allocation(order, lots));
                 let (Some(lots), Some(ms), Some(p), Some(track)) = (ordinary_lots, print_ms, p, order.queue_track.as_mut()) else {
                     order.queue_ahead = None;
@@ -623,7 +685,7 @@ impl ExecutionBelief {
                 }
                 if ms <= depth_ms && track.open_windows.front().or(track.last_window.as_ref()).is_none_or(|window| ms <= window.from_ms)
                     && let (Some(entry), Some(effect)) = (&order.queue_entry, track.effective_ms) {
-                    match entry.rest(effect, order.remaining_lots, removal_ahead_odds, self.continuous_prints, &mut work)? {
+                    match entry.rest(effect, order.remaining_lots, self.continuous_prints, &mut work)? {
                         QueueRest::Placed(replayed) => {
                             *track = *replayed;
                             order.queue_ahead = track.view(track.others_level_lots, &mut work);
@@ -643,7 +705,7 @@ impl ExecutionBelief {
                     // After the last depth update: served now, settled with the next.
                     track.pending_prints.push((ms, lots, p));
                     track.printed_lots = track.printed_lots.saturating_add(lots);
-                } else if track.replay_print((ms, lots, p), removal_ahead_odds, &mut work)? {
+                } else if track.replay_print((ms, lots, p), &mut work)? {
                     track.printed_lots = track.printed_lots.saturating_add(lots);
                 } else {
                     // Missing history or a refused expansion invalidates only this posterior.
@@ -747,10 +809,9 @@ impl ExecutionBelief {
             if track.view(track.others_level_lots, &mut work).is_none() {
                 return Ok((work.charged, false));
             }
-            if let Some(window) = &track.last_window
-                && window.settle(window.frozen_odds.unwrap_or(1.0), &mut work)?.is_none()
-            {
-                return Ok((work.charged, false));
+            if let Some(window) = &track.last_window {
+                let Some(odds) = window.frozen_odds else { return Ok((work.charged, false)) };
+                if window.settle(odds, &mut work)?.is_none() { return Ok((work.charged, false)); }
             }
         }
         Ok((work.charged, work.refusals == 0))
@@ -831,7 +892,7 @@ impl QueueTrack {
     }
 
     /// Recompute only the affected suffix, keeping each cut's original odds.
-    fn replay_print(&mut self, print: Print, odds: f64, work: &mut FilterWork) -> Result<bool> {
+    fn replay_print(&mut self, print: Print, work: &mut FilterWork) -> Result<bool> {
         let Some(last) = self.last_window.as_mut() else { return Ok(false) };
         // Locate the affected suffix before mutably accessing persistent
         // windows. A print in the latest cut need not detach older ones.
@@ -863,7 +924,8 @@ impl QueueTrack {
             } else {
                 return Ok(false);
             }
-            let Some((belief, added)) = window.settle(window.frozen_odds.unwrap_or(odds), work)?
+            let Some(odds) = window.frozen_odds else { return Ok(false) };
+            let Some((belief, added)) = window.settle(odds, work)?
                 else { return Ok(false) };
             carry = Some((window.to_ms, belief, window.removals_before.plus(added)));
         }
@@ -931,11 +993,14 @@ enum QueueRest {
 
 impl QueueEntry {
     /// The record holds at most the published budget's live entries.
-    fn has_room(&self, work: &FilterWork) -> bool {
-        work.has_room(self.updates.len() + self.prints.len())
+    fn has_room(&self, work: &FilterWork, additional_odds: bool) -> bool {
+        let records = self.updates.len().saturating_add(self.prints.len())
+            .saturating_add(self.odds_by_cut.len());
+        work.has_room(records.saturating_add(usize::from(additional_odds)))
     }
 
-    fn begin(depth_ms: Option<u64>, prints: Option<(u64, u64)>, rebased: bool, level: Option<i64>, own_before: i64, odds: f64) -> Option<Self> {
+    fn begin(depth_ms: Option<u64>, prints: Option<(u64, u64)>, rebased: bool, level: Option<i64>, own_before: i64, odds: f64, work: &FilterWork) -> Option<Self> {
+        if !work.has_room(1) { return None; }
         let (ms, level) = depth_ms.filter(|_| !rebased).zip(level)?;
         Some(Self {
             collecting_since: prints.map(|(_, last)| last),
@@ -951,11 +1016,12 @@ impl QueueEntry {
         let Some(held) = entry.as_mut() else { return };
         match (depth_ms.filter(|_| !rebased), level, held.updates.back().map(|update| update.0)) {
             (Some(ms), Some(level), Some(last)) if ms > last => {
-                if !held.has_room(work) {
+                let changed = held.odds_by_cut.get_max().is_none_or(|(_, old)| *old != odds);
+                if !held.has_room(work, changed) {
                     *entry = None;
                     return;
                 }
-                if held.odds_by_cut.get_max().is_none_or(|(_, old)| *old != odds) {
+                if changed {
                     held.odds_by_cut.insert(ms, odds);
                 }
                 held.updates.push_back((ms, level, own_before));
@@ -1065,7 +1131,7 @@ impl QueueEntry {
     ///   A_E = L₀ − V_b − C_b   (removals)   or   L₀ − V_b + J_b   (joins).
     /// Everyone displayed at E is ahead, so the rest of the window is
     /// settled on a population of A_E; later updates are whole windows.
-    fn rest(&self, effective_ms: u64, own_lots: i64, odds: f64, span: Option<(u64, u64)>, work: &mut FilterWork) -> Result<QueueRest> {
+    fn rest(&self, effective_ms: u64, own_lots: i64, span: Option<(u64, u64)>, work: &mut FilterWork) -> Result<QueueRest> {
         let others = |&(ms, level, own_before): &(u64, i64, i64)| (level - if ms >= effective_ms { own_lots } else { own_before }).max(0);
         let Some(index) = self.updates.iter().position(|update| update.0 >= effective_ms) else { return Ok(QueueRest::Waiting) };
         if index == 0 {
@@ -1081,7 +1147,11 @@ impl QueueEntry {
         let (before_level, after_level) = (others(&self.updates[index - 1]), others(&self.updates[index]));
         let mut prints: Vec<Print> = self.prints.iter().copied().collect();
         prints.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
-        let odds_at = |cut| self.odds_by_cut.range(..=cut).next_back().map_or(odds, |(_, value)| *value);
+        // No current model parameter can stand in for a missing historical cut.
+        let Some((_, &entry_odds)) = self.odds_by_cut.range(..=to).next_back() else {
+            return Ok(QueueRest::Unknown);
+        };
+        let odds_at = |cut| self.odds_by_cut.range(to..=cut).next_back().map_or(entry_odds, |(_, v)| *v);
         let lots_in = |low: u64, high: u64| {
             let begin = prints.partition_point(|p| p.0 <= low);
             let end = prints.partition_point(|p| p.0 <= high);
@@ -1290,15 +1360,15 @@ impl PrintService<'_> {
                     // The joint (A, U) support: a service of others past
                     // the lots ahead reached lots behind the order, so the
                     // order was wholly served (U saturates at REACHED_PAST).
-                    let joint = after.joint();
+                    let support = after.joint_atoms().count();
                     // Admit the memory of these successors before forming them.
-                    let Some(additional) = joint.len().checked_mul(draws.len()) else { return Ok(None) };
+                    let Some(additional) = support.checked_mul(draws.len()) else { return Ok(None) };
                     if work.admit(additional).is_none() || next.try_reserve(additional).is_err() {
                         return Ok(None);
                     }
                     for &(served, weight) in &draws {
                         let key = (remaining - count, service_left - served, population - count - served);
-                        next.extend(joint.iter().map(|&(ahead, u, w)| {
+                        next.extend(after.joint_atoms().map(|(ahead, u, w)| {
                             let u = if served > ahead { REACHED_PAST } else { u };
                             (key, (ahead - served).max(0), u, branch * weight * w)
                         }));
@@ -1318,14 +1388,14 @@ impl PrintService<'_> {
             }
             previous = ms;
         }
-        if work.admit(states.values().map(|(_, belief)| belief.atoms.len()).sum()).is_none() {
+        if work.admit(states.values().map(|(_, belief)| belief.joint_atoms().count()).sum()).is_none() {
             return Ok(None);
         }
-        let joint: Vec<(i64, i64, f64)> = states.into_iter()
+        let mut joint = states.iter()
             .filter(|((remaining, service_left, _), _)| *remaining == 0 && *service_left == 0)
-            .flat_map(|(_, (mass, belief))| belief.joint().into_iter().map(move |(ahead, u, w)| (ahead, u, mass * w)))
-            .collect();
-        if joint.is_empty() {
+            .flat_map(|(_, (mass, belief))| belief.joint_atoms().map(move |(ahead, u, w)| (ahead, u, mass * w)))
+            .peekable();
+        if joint.peek().is_none() {
             return Err("queue window lost its conditional mass".into());
         }
         Ok(Some((QueueBelief::from_joint(joint)?, exposure)))
@@ -1337,8 +1407,8 @@ fn merge_state(states: &mut BTreeMap<(i64, i64, i64), (f64, QueueBelief)>, key: 
     match states.get_mut(&key) {
         Some((held, existing)) => {
             let total = *held + mass;
-            let mut joint: Vec<(i64, i64, f64)> = existing.joint().into_iter().map(|(a, u, w)| (a, u, w * *held / total)).collect();
-            joint.extend(belief.joint().into_iter().map(|(a, u, w)| (a, u, w * mass / total)));
+            let joint = existing.joint_atoms().map(|(a, u, w)| (a, u, w * *held / total))
+                .chain(belief.joint_atoms().map(|(a, u, w)| (a, u, w * mass / total)));
             if let Ok(mixed) = QueueBelief::from_joint(joint) {
                 *existing = mixed;
             }
@@ -1435,17 +1505,6 @@ pub const REACHED_PAST: i64 = i64::MAX / 4;
 impl QueueBelief {
     pub fn point(lots: i64) -> Self {
         Self { atoms: vec![(lots.max(0), 1.0)], beyond: Vec::new() }
-    }
-
-    /// The conditional law of the lots served past the front given A = 0
-    /// (`beyond`), with the point 0 written out.
-    pub fn beyond(&self) -> Vec<(i64, f64)> {
-        if self.beyond.is_empty() { vec![(0, 1.0)] } else { self.beyond.clone() }
-    }
-
-    /// The joint (A, U, mass) support: U only at A = 0.
-    pub fn joint(&self) -> Vec<(i64, i64, f64)> {
-        self.joint_atoms().collect()
     }
 
     /// Visit the conditional FIFO law without copying the hidden-service
@@ -1546,11 +1605,19 @@ impl QueueBelief {
         if reported <= 0 || self.beyond.is_empty() {
             return;
         }
-        let kept: Vec<(i64, f64)> = self.beyond.iter()
-            .filter(|atom| atom.0 >= reported)
-            .map(|&(lots, mass)| (lots - reported, mass))
-            .collect();
-        self.beyond = kept;
+        let first = self.beyond.partition_point(|a| a.0 < reported);
+        self.beyond.drain(..first);
+        for atom in &mut self.beyond { atom.0 -= reported; }
+        self.normalize_beyond();
+    }
+
+    // Service past the remaining order cannot increase own fills.
+    fn cap_unreported(&mut self, remaining: i64) {
+        let first = self.beyond.partition_point(|a| a.0 < remaining);
+        if first == self.beyond.len() { return; }
+        let tail = self.beyond[first..].iter().map(|a| a.1).sum();
+        self.beyond.truncate(first);
+        self.beyond.push((remaining, tail));
         self.normalize_beyond();
     }
 
@@ -1587,19 +1654,35 @@ impl QueueBelief {
     /// Merge equal lots, drop zero masses and normalize.
     fn settle(&mut self) {
         self.atoms.sort_by_key(|atom| atom.0);
-        let mut merged: Vec<(i64, f64)> = Vec::with_capacity(self.atoms.len());
-        for &(lots, mass) in &self.atoms {
-            match merged.last_mut() {
-                Some(last) if last.0 == lots => last.1 += mass,
-                _ => merged.push((lots, mass)),
-            }
-        }
+        self.atoms.dedup_by(|next, prior| {
+            if next.0 != prior.0 { return false; }
+            prior.1 += next.1;
+            true
+        });
+        let merged = &mut self.atoms;
         merged.retain(|atom| atom.1 > 0.0);
         let total: f64 = merged.iter().map(|atom| atom.1).sum();
-        for atom in &mut merged {
+        for atom in merged {
             atom.1 /= total;
         }
-        self.atoms = merged;
+    }
+
+    /// Exact FIFO displacement and service beyond the front.
+    pub(crate) fn displace(ahead: i64, served: i64) -> (i64, i64) {
+        ((ahead - served).max(0), (served - ahead).max(0))
+    }
+
+    /// One removal is a Bernoulli draw from the tilted population.
+    pub(crate) fn removal_probability(ahead: i64, behind: i64, odds: f64) -> Result<(f64, f64)> {
+        if ahead < 0 || behind < 0 || (ahead == 0 && behind == 0) || !odds.is_finite() || odds <= 0. {
+            return Err("invalid queue removal".into());
+        }
+        if ahead == 0 { return Ok((0., 1.)); }
+        if behind == 0 { return Ok((1., 0.)); }
+        // Divide by the larger weight to avoid overflow and retain small tails.
+        let (a,b) = if odds >= 1. { (ahead as f64, behind as f64 / odds) }
+            else { (ahead as f64 * odds, behind as f64) };
+        Ok((a / (a+b), b / (a+b)))
     }
 
     /// A print of `lots` ordinary lots at the price with allocation
@@ -1616,21 +1699,16 @@ impl QueueBelief {
         // reaching the queue moves (a, u) to (a − S, u) while S ≤ a, else
         // to (0, u + S − a): the service past the front is the own order's
         // (unreported until its private report).
-        let joint = self.joint();
-        let branches = joint.len().checked_mul(law.len())?;
+        let branches = self.joint_atoms().count().checked_mul(law.len())?;
         work.admit(branches)?;
-        let mut next = Vec::new();
-        next.try_reserve_exact(branches).ok()?;
-        for &(ahead, u, mass) in &joint {
-            for &(served, probability) in &law {
-                next.push(if served <= ahead {
-                    (ahead - served, u, mass * probability)
-                } else {
-                    (0, u.saturating_add(served - ahead).min(REACHED_PAST), mass * probability)
-                });
-            }
-        }
-        *self = Self::from_joint(next).ok()?;
+        let next = self.joint_atoms().flat_map(|(ahead, u, mass)| {
+            law.iter().map(move |&(served, probability)| {
+                let (left, past) = Self::displace(ahead, served);
+                (left, u.saturating_add(past).min(REACHED_PAST), mass * probability)
+            })
+        });
+        let updated = Self::from_joint(next).ok()?;
+        *self = updated;
         Some(())
     }
 
@@ -1668,12 +1746,30 @@ impl QueueBelief {
         let removed = removed.min(population);
         let highest = self.atoms.last().map_or(0, |atom| atom.0.min(population));
         let lowest = (self.atoms.first().map_or(0, |atom| atom.0.min(population)) - removed).max(0);
-        let width = usize::try_from(highest - lowest + 1).map_err(|_| "queue belief support overflow")?;
-        let mut mass = vec![0.0_f64; width];
+        // A pair of distant queue atoms need not allocate the gap between
+        // them. Use a dense accumulator only when its storage fits within
+        // the size of the input (lots, mass) pairs.
+        let width = usize::try_from(highest - lowest).ok().and_then(|v| v.checked_add(1));
+        let dense = width.filter(|&w| w <= self.atoms.len().saturating_mul(2));
+        let mut mass = vec![0.0_f64; dense.unwrap_or(0)];
+        let mut sparse = BTreeMap::<i64, f64>::new();
+        let mut accumulate = |lots: i64, weight: f64| {
+            if dense.is_some() { mass[(lots - lowest) as usize] += weight; }
+            else { *sparse.entry(lots).or_default() += weight; }
+        };
+        let mut weights = Vec::<(i64, f64)>::new();
         let (mut expected, mut variance) = (0.0, 0.0);
         for &(lots, weight) in &self.atoms {
             let ahead = lots.min(population);
             let behind = population - ahead;
+            if removed == 1 {
+                let (p, q) = Self::removal_probability(ahead, behind, odds)?;
+                expected += weight * p;
+                variance += weight * p * q;
+                if p > 0. { accumulate(ahead - 1, weight * p); }
+                if q > 0. { accumulate(ahead, weight * q); }
+                continue;
+            }
             let least = (removed - behind).max(0);
             let most = ahead.min(removed);
             // w(k + 1) / w(k), decreasing in k.
@@ -1686,7 +1782,8 @@ impl QueueBelief {
                 if ratio(middle) < 1.0 { high = middle; } else { low = middle + 1; }
             }
             let mode = low;
-            let mut weights: Vec<(i64, f64)> = vec![(mode, 1.0)];
+            weights.clear();
+            weights.push((mode, 1.0));
             let mut value = 1.0;
             let mut k = mode;
             while k < most {
@@ -1708,13 +1805,18 @@ impl QueueBelief {
             let spread = weights.iter().map(|&(k, value)| (k as f64 - mean).powi(2) * value).sum::<f64>() / total;
             expected += weight * mean;
             variance += weight * spread;
-            for (k, value) in weights {
-                mass[(ahead - k - lowest) as usize] += weight * value / total;
+            for &(k, value) in &weights {
+                accumulate(ahead - k, weight * value / total);
             }
         }
         let zero_before = self.zero_mass();
-        self.atoms = mass.into_iter().enumerate().filter(|entry| entry.1 > 0.0)
-            .map(|(offset, mass)| (lowest + offset as i64, mass)).collect();
+        self.atoms.clear();
+        if dense.is_some() {
+            self.atoms.extend(mass.into_iter().enumerate().filter(|entry| entry.1 > 0.0)
+                .map(|(offset, mass)| (lowest + offset as i64, mass)));
+        } else {
+            self.atoms.extend(sparse);
+        }
         self.settle();
         self.rebalance_beyond(zero_before);
         Ok((expected, variance))
@@ -1739,6 +1841,7 @@ impl QueueBelief {
         Ok(total)
     }
 
+    #[cfg(any(test, feature = "test-fixtures"))]
     /// A service law over whole lots must already be normalized: a
     /// truncated law is refused, never renormalized over its kept support.
     fn checked_service(service: &[(i64, f64)]) -> Result<()> {
@@ -1752,6 +1855,7 @@ impl QueueBelief {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "test-fixtures"))]
     /// The joint law of the own fill f = min(Q, max(V − A, 0)) and the
     /// queue A' = max(A − V, 0) after one service episode of law `service`
     /// against an order with `remaining` lots: (f, P(f), belief of A' given
@@ -1765,11 +1869,12 @@ impl QueueBelief {
         let mut unfilled = Vec::new();
         for &(ahead, pa) in &self.atoms {
             for &(served, pv) in service {
-                let fill = (served - ahead).max(0).min(remaining.max(0));
+                let (left, past) = Self::displace(ahead, served);
+                let fill = past.min(remaining.max(0));
                 if fill > 0 {
                     *filled.entry(fill).or_insert(0.0) += pa * pv;
                 } else if pa * pv > 0.0 {
-                    unfilled.push(((ahead - served).max(0), pa * pv));
+                    unfilled.push((left, pa * pv));
                 }
             }
         }

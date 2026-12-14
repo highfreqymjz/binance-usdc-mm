@@ -1420,6 +1420,19 @@ pub(crate) fn run_stoppable(
             .clone()
             .ok_or("the service runs only a configuration loaded by its approved SHA-256")?,
     })?;
+    // Resume reconstructs Config from the WAL. Admit a newly supplied
+    // report before the first reconciliation opens the next period.
+    // Missing or mismatched optional evidence disables only volume ranking.
+    if resume && !execution.emergency_only {
+        let state = engine.state();
+        let current = state.config.volume_progress.as_ref();
+        let proposed = config.core.volume_progress.as_ref().filter(|p| {
+            p.matches_close(state) || (state.operating_ledger.closing.is_none() && current == Some(*p))
+        });
+        if proposed != current {
+            engine.apply(Event::VolumeProgress(proposed.cloned()))?;
+        }
+    }
     engine.set_group_commit(Some(GroupCommit::default()))?;
     // Learning observes every record from here on; the statistics are first
     // formed through the head just committed.

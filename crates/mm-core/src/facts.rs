@@ -551,20 +551,13 @@ pub struct Book {
     pub coverage: Option<Coverage>,
     pub invalid: Option<String>,
 }
-pub(crate) struct Sweep {
-    pub filled: i64,
-    pub gross_product_atoms: i128,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone)]
 pub(crate) struct SweepPrefix {
     maximum_quantity: i64,
     levels: Vec<SweepLevel>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone)]
 struct SweepLevel {
     price: i64,
     cumulative_quantity: i64,
@@ -572,47 +565,26 @@ struct SweepLevel {
 }
 
 impl SweepPrefix {
-    /// Prices are monotone in sweep order. Remove the favourable prefix
-    /// before subtracting products so a better level cannot offset a worse one.
-    pub(crate) fn adverse_product(&self, side: i8, reference: i64, quantity: i64) -> Result<i128> {
-        if reference <= 0 || ![-1, 1].contains(&side) {
-            return Err("invalid sweep reference".into());
+    /// Remove favourable levels from loss, but include every level in
+    /// the fee price ceiling. A short exit can buy above the current Mark.
+    pub(crate) fn adverse_product(&self, side: i8, reference: i64, quantity: i64) -> Result<(i128, i64)> {
+        if reference <= 0 || ![-1, 1].contains(&side) || quantity <= 0 || quantity > self.maximum_quantity {
+            return Err("invalid sweep reference or quantity".into());
         }
-        let quote = self.quote(quantity)?;
-        if quote.filled != quantity {
-            return Err("Unknown: the covered book does not absorb the whole sweep".into());
-        }
-        let favourable = self.levels.partition_point(|level| {
+        let index = self.levels.partition_point(|level| level.cumulative_quantity < quantity);
+        let last = self.levels.get(index).ok_or("Unknown: the covered book does not absorb the whole sweep")?;
+        let ceiling = self.levels[0].price.max(last.price);
+        let favourable = self.levels[..=index].partition_point(|level| {
             if side < 0 { level.price >= reference } else { level.price <= reference }
         });
+        if favourable > index { return Ok((0, ceiling)); }
         let (before, product) = favourable.checked_sub(1).map_or((0, 0), |i| {
             (self.levels[i].cumulative_quantity, self.levels[i].cumulative_product)
         });
-        if before >= quantity { return Ok(0); }
         let at_reference = i128::from(reference) * i128::from(quantity - before);
-        let actual = quote.gross_product_atoms - product;
-        Ok(if side < 0 { at_reference - actual } else { actual - at_reference })
-    }
-
-    pub(crate) fn quote(&self, quantity: i64) -> Result<Sweep> {
-        if quantity <= 0 || quantity > self.maximum_quantity {
-            return Err("sweep quantity outside the covered prefix".into());
-        }
-        let index = self.levels.partition_point(|level| level.cumulative_quantity < quantity);
-        let prior = index.checked_sub(1).map(|index| &self.levels[index]);
-        let prior_quantity = prior.map_or(0, |level| level.cumulative_quantity);
-        let prior_product = prior.map_or(0, |level| level.cumulative_product);
-        let Some(level) = self.levels.get(index) else {
-            return Ok(Sweep {
-                filled: prior_quantity,
-                gross_product_atoms: prior_product,
-            });
-        };
-        let last_product = i128::from(level.price) * i128::from(quantity - prior_quantity);
-        Ok(Sweep {
-            filled: quantity,
-            gross_product_atoms: prior_product.checked_add(last_product).ok_or("sweep overflow")?,
-        })
+        let unused = i128::from(last.price) * i128::from(last.cumulative_quantity - quantity);
+        let actual = last.cumulative_product - unused - product;
+        Ok((if side < 0 { at_reference - actual } else { actual - at_reference }, ceiling))
     }
 }
 

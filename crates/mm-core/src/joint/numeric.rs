@@ -183,25 +183,10 @@ pub(crate) fn nonnegative_product_upper(a: f64, b: f64) -> Result<f64> {
 /// in real arithmetic for the supplied matrix, even next to criticality. The
 /// witness search itself need not be exact: any positive witness suffices.
 ///
-/// Both searches draw their witnesses from the Neumann partial sums
-/// S(a) = sum_{k<a} B^k 1 with at most `terms` terms:
-///
-/// - `certify` tests S(1), S(2), ... in order (S(a+1) = 1 + B S(a)), then the
-///   partial sums of `certify_incremental`. It is the acceptance rule of every
-///   published, installed or restored law.
-/// - `certify_incremental` tests only the partial sums along the binary
-///   expansion of `terms` (S(2a) = S(a) + B^a S(a), then S(a+1) when the next
-///   bit is set), ending at the same S(terms): O(n^3 log terms) whether it
-///   accepts or refuses. What it accepts `certify` accepts, because `certify`
-///   runs this same search on the same matrix.
-///
-/// A certificate belongs to one matrix under one (margin, terms). The
-/// incremental search keeps the last matrix it certified and answers again
-/// without work only while a queried matrix equals that matrix entry by
-/// entry; any other matrix is searched anew. `certify_as_reference` does the
-/// same for `certify` and the reference matrix (the law in force). Nothing
-/// else carries a certificate over, so every answer is a function of the
-/// queried matrix and the reference alone, whatever was asked before.
+/// For two channels, try the explicit positive witness first. Otherwise
+/// certify with sequential and binary Neumann sums under the term limit.
+/// Online proposals reuse the initial witness and must prove contraction
+/// against it on every new integrated matrix, including after recovery.
 #[derive(Debug, Clone, Default)]
 pub struct StabilityWorkspace {
     order: usize,
@@ -214,14 +199,6 @@ pub struct StabilityWorkspace {
     power: Vec<f64>,
     scratch: Vec<f64>,
     shifted: Vec<f64>,
-    certified: Vec<f64>,
-    /// (margin bits, terms, bound) of the certificate of `certified`.
-    certified_for: Option<(u64, usize, f64)>,
-    /// The matrix of the law in force, for `certify_as_reference`, and the
-    /// last matrix `certify` accepted there with its (margin bits, terms).
-    reference: Vec<f64>,
-    certified_reference: Vec<f64>,
-    certified_reference_for: Option<(u64, usize)>,
 }
 
 impl StabilityWorkspace {
@@ -231,13 +208,6 @@ impl StabilityWorkspace {
         self.matrix.clear();
         self.matrix.resize(order * order, 0.0);
         &mut self.matrix
-    }
-
-    /// The row-major n×n matrix of the law in force, zeroed, to fill.
-    pub fn reference_mut(&mut self, order: usize) -> &mut [f64] {
-        self.reference.clear();
-        self.reference.resize(order * order, 0.0);
-        &mut self.reference
     }
 
     fn threshold(&self, margin: f64, terms: usize) -> Result<f64> {
@@ -384,43 +354,15 @@ impl StabilityWorkspace {
         }
     }
 
-    /// Certify the stored matrix in O(n^3 log terms), or recognise it as the
-    /// matrix this workspace certified last under the same margin and terms.
-    pub fn certify_incremental(&mut self, margin: f64, terms: usize) -> Result<f64> {
-        let threshold = self.threshold(margin, terms)?;
-        if let Some((certified_margin, certified_terms, bound)) = self.certified_for
-            && certified_margin == margin.to_bits()
-            && certified_terms == terms
-            && self.certified == self.matrix
-        {
-            return Ok(bound);
+    /// Every accepted update of a live basis contracts in the same norm.
+    pub(super) fn check_witness(&mut self, weights: &[f64]) -> Result<()> {
+        if weights.len() != self.order || weights.iter().any(|w| !w.is_finite() || *w <= 0.) {
+            return Err("invalid common stability weights".into());
         }
-        let bound = self.binary(threshold, terms)?;
-        self.certified.clone_from(&self.matrix);
-        self.certified_for = Some((margin.to_bits(), terms, bound));
-        Ok(bound)
-    }
-}
-
-impl StabilityWorkspace {
-    /// Whether the stored matrix equals the reference matrix entry by entry
-    /// and `certify` accepts it. A law in force was accepted by `certify`
-    /// (on publication, installation or restoration, or as an accepted
-    /// step), so a candidate with its matrix is decided by that same rule;
-    /// the sequential search runs once per such matrix.
-    pub fn certify_as_reference(&mut self, margin: f64, terms: usize) -> Result<bool> {
-        if self.reference != self.matrix {
-            return Ok(false);
-        }
-        if self.certified_reference_for == Some((margin.to_bits(), terms))
-            && self.certified_reference == self.matrix
-        {
-            return Ok(true);
-        }
-        self.certify(margin, terms)?;
-        self.certified_reference.clone_from(&self.matrix);
-        self.certified_reference_for = Some((margin.to_bits(), terms));
-        Ok(true)
+        self.witness.clear();
+        self.witness.extend_from_slice(weights);
+        if self.enclose()? >= 1. { return Err("common stability witness refused update".into()); }
+        Ok(())
     }
 }
 

@@ -506,11 +506,14 @@ fn market_rig(
     let state = rig.engine.state();
     let snapshot = state.control_snapshot(&model, continuation, through)?;
     let clock = state.clock_ns;
+    let encode_start = std::time::Instant::now();
     let encoded = mm_core::engine::Encoded::of(std::sync::Arc::new(snapshot))?;
     let install = if std::env::var_os("MM_TEST_WALL_CLOCK").is_some() && name == "busy" {
         clock + release_start.elapsed().as_nanos() as u64
     } else { clock };
+    let install_start = std::time::Instant::now();
     rig.engine.install_control(&encoded, install)?;
+    eprintln!("encode_ns={} install_commit_ns={}", (install_start - encode_start).as_nanos(), install_start.elapsed().as_nanos());
     Ok((rig, model, clock))
 }
 
@@ -617,10 +620,13 @@ pub(crate) fn decide_and_attempt(rig: &mut Rig, now: u64) -> RigResult<(std::syn
 
 #[allow(clippy::type_complexity)]
 fn decide_with_clock(rig: &mut Rig, clock: impl Fn() -> u64) -> RigResult<(std::sync::Arc<mm_core::engine::DecisionRecord>, Vec<(u64, u64, &'static str, i64, i64)>)> {
+    let started = std::time::Instant::now();
     let (state, cut) = rig.engine.shared_cut()?;
     let record = std::sync::Arc::new(state.decide(clock(), cut, |_| Ok(()))?);
+    let decided = std::time::Instant::now();
     let encoded = mm_core::engine::Encoded::of(std::sync::Arc::clone(&record))?;
     rig.engine.commit_decision(&encoded, clock())?;
+    let committed = std::time::Instant::now();
     let mut posts = Vec::new();
     for command in &record.plan.commands {
         let now = clock();
@@ -629,6 +635,8 @@ fn decide_with_clock(rig: &mut Rig, clock: impl Fn() -> u64) -> RigResult<(std::
             posts.push((command.id, key.id, if side > 0 { "BUY" } else { "SELL" }, price, lots));
         }
     }
+    eprintln!("decision_compute_ns={} decision_commit_ns={} attempts_ns={}",
+        (decided - started).as_nanos(), (committed - decided).as_nanos(), committed.elapsed().as_nanos());
     Ok((record, posts))
 }
 
@@ -979,8 +987,11 @@ mod tests {
         let stages = solve.ok_or("no refill solve")?.metrics().stages;
         assert!(stages.reused_exit_proofs > 0, "{stages:?}");
         let snapshot = rig.engine.state().control_snapshot(&model, std::sync::Arc::new(next), through)?;
+        let encode_start = std::time::Instant::now();
         let encoded = mm_core::engine::Encoded::of(std::sync::Arc::new(snapshot))?;
+        let install_start = std::time::Instant::now();
         rig.engine.install_control(&encoded, refill_clock())?;
+        eprintln!("encode_ns={} install_commit_ns={}", (install_start - encode_start).as_nanos(), install_start.elapsed().as_nanos());
         let (again, refill) = decide_with_clock(&mut rig, refill_clock)?;
         assert!(again.decision.advantage.is_some_and(|bound| bound.lower_bound > 0.0), "{:?}", again.decision);
         assert_eq!(refill.len(), 2);

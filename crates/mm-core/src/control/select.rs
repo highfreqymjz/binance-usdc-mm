@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 /// committed facts. Prices in ticks, quantities in lots.
 #[derive(Clone)]
 pub struct ControlInputs<'a> {
+    pub(crate) volume_rate: Option<f64>,
     pub now_ns: u64,
     /// The reconciled economic wealth enclosure (positive) of the cut.
     pub(crate) economic_wealth: Option<super::interval::Interval>,
@@ -1202,7 +1203,7 @@ pub(crate) fn optimize_live_quotes(
         let (support, cuts) = inventory_cuts(inputs, &mut work)?;
         let selection = super::decide::decide_over_support(&cuts, &decision_law, table, previous_winner, &legal, true, &mut work)?;
         decision.live_scan = Some(LiveScanCoverage::of(
-            &selection.coverage, selection.search_ended.is_some(),
+            &selection.coverage, selection.search_ended.as_deref().is_some_and(|reason| reason != super::decide::POSITIVE_END),
             u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
         ));
         if support != [0, 0] {
@@ -1534,6 +1535,7 @@ mod tests {
     fn cut(venue: &Venue, inventory_lots: i64, orders: Vec<OrderBelief>) -> ControlInputs<'_> {
         let (bid, ask) = (venue.ticker.bid, venue.ticker.ask);
         ControlInputs {
+            volume_rate: None,
             now_ns: 1_000,
             // 10 000 USDC of reconciled wealth against lots of ~100 USDC.
             economic_wealth: Some(super::super::interval::Interval::point(TEST_WEALTH)),
@@ -1612,7 +1614,7 @@ mod tests {
         let mut states = std::collections::BTreeSet::<ModelState>::new();
         for law in exposed {
             let mut work = usize::MAX;
-            let exposure = decide::exposure(usize::MAX, cut, law, None, &|_, _| Ok(()), &mut work).unwrap();
+            let exposure = decide::exposure(usize::MAX, &mut [0; 4], cut, law, None, &|_, _| Ok(()), &mut work).unwrap();
             states.extend(exposure.points().iter().map(|(state, _)| state.canonical()));
         }
         let rows: Vec<ModelState> = states.into_iter().collect();
@@ -1635,6 +1637,7 @@ mod tests {
         ).unwrap();
         let pending_upper = moments.pending_bounds(&rows);
         let table = ReleasedTable {
+            search_start: None,
             tick_atoms: 1,
             operating_end_ns: END_NS,
             rolling: false,
@@ -1785,7 +1788,7 @@ mod tests {
         };
         let table = release(&cut, &law, &laws, flat, f64::MAX, &|_, _| 0.0);
         let mut work = usize::MAX;
-        let exposure = decide::exposure(usize::MAX, &cut, &law, None, &|_, _| Ok(()), &mut work).unwrap();
+        let exposure = decide::exposure(usize::MAX, &mut [0; 4], &cut, &law, None, &|_, _| Ok(()), &mut work).unwrap();
         assert!(!exposure.points().is_empty());
         let branches: Vec<_> = exposure.points().iter().map(|&(state, mass)| crate::control::pipeline::Branch {
             state, wealth: exposure.wealth, cash: crate::control::interval::Interval::point(0.0), mass,
@@ -2234,7 +2237,7 @@ mod tests {
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None },
         };
         let mut work = usize::MAX;
-        let states = decide::exposure(usize::MAX, &cut, &law, None, &|_, _| Ok(()), &mut work).unwrap().points();
+        let states = decide::exposure(usize::MAX, &mut [0; 4], &cut, &law, None, &|_, _| Ok(()), &mut work).unwrap().points();
         assert!(states.iter().any(|(state, _)| state.core.orders.iter().all(Option::is_some)));
         // Unreadable windows: the live decision is Unknown.
         cut.request_windows = Err("no server-counter baseline".into());

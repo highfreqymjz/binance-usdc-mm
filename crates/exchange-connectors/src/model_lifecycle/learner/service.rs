@@ -11,8 +11,7 @@
 //! conditional belief π_A at that print (`ExecutionBelief`, the belief the
 //! decision acted on, not a hidden true queue). The observation is the
 //! likelihood vector ℓ(s) = P(F | S = s, π_A) over s ∈ [0, V], computed by
-//! `QueueBelief::serve_outcomes` with the service point S = s (no second
-//! copy of the FIFO rule here). F = Q is right-censored potential service
+//! inverting F = min(Q, max(0, S − A)) on sorted queue atoms. F = Q is right-censored potential service
 //! and F < Q a complete exposure, both through that rule; zero entries are
 //! dropped. A known front (π = δ₀) gives the indicator of the interval the
 //! front-only calibration used; any resting order with a covered belief
@@ -468,44 +467,42 @@ impl ServiceCalibration {
     ) {
         let n = condition.ordinary_lots;
         let q = condition.order_lots;
-        let (Ok(q_lots), Ok(f_lots)) = (i64::try_from(q), i64::try_from(filled)) else {
-            self.inconsistent = self.inconsistent.saturating_add(1);
-            return;
-        };
-        if n == 0 || n > (1u64 << 53) || q == 0 || filled > n || filled > q || ahead.validate().is_err() {
+        if q > i64::MAX as u64 || n == 0 || n > (1u64 << 53) || q == 0 || filled > n || filled > q || ahead.validate().is_err() {
             self.inconsistent = self.inconsistent.saturating_add(1);
             return;
         }
-        // Building ℓ: one FIFO service per s.
-        let build = usize::try_from(n).ok().and_then(|n| n.checked_add(1))
-            .and_then(|size| size.checked_mul(ahead.atoms().len()));
-        if build.is_none_or(|cost| cost > work_limit) {
-            self.resource_omissions = self.resource_omissions.saturating_add(1);
-            return;
-        }
+        // Each queue atom contributes at most one nonzero run.
+        let atoms = ahead.atoms();
+        let build = Some(atoms.len());
         let mut likelihood: Vec<(u64, u64, f64)> = Vec::new();
-        // ℓ changes only where an atom's interval starts or ends: at most two
-        // breakpoints per atom, so 2·atoms + 1 runs, never O(V).
-        let runs = ahead.atoms().len().checked_mul(2).and_then(|runs| runs.checked_add(1));
-        if runs.is_none_or(|runs| likelihood.try_reserve_exact(runs).is_err()) {
+        if atoms.len() > work_limit || atoms.len() > byte_limit / std::mem::size_of::<(u64, u64, f64)>()
+            || likelihood.try_reserve_exact(atoms.len()).is_err()
+        {
             self.resource_omissions = self.resource_omissions.saturating_add(1);
             return;
         }
-        for s in 0..=n {
-            let Ok(served) = i64::try_from(s) else { break };
-            match ahead.serve_outcomes(&[(served, 1.0)], q_lots) {
-                Ok(outcomes) => {
-                    let mass: f64 = outcomes.iter().filter(|(fill, ..)| *fill == f_lots).map(|(_, mass, _)| mass).sum();
-                    if mass > 0.0 {
-                        match likelihood.last_mut() {
-                            Some(run) if run.1 + 1 == s && run.2 == mass => run.1 = s,
-                            _ => likelihood.push((s, s, mass)),
-                        }
-                    }
-                }
-                Err(_) => {
-                    self.inconsistent = self.inconsistent.saturating_add(1);
-                    return;
+        if filled == 0 {
+            // P(A >= s), accumulated from the tail to avoid subtraction.
+            let mut suffix = 0.;
+            for (i, &(ahead, weight)) in atoms.iter().enumerate().rev() {
+                suffix += weight;
+                let lo = if i == 0 { 0 } else { atoms[i - 1].0 as u64 + 1 };
+                let hi = n.min(ahead as u64);
+                if lo <= hi { likelihood.push((lo, hi, suffix)); }
+            }
+            likelihood.reverse();
+        } else {
+            let mut prefix = 0.;
+            for (i, &(ahead, weight)) in atoms.iter().enumerate() {
+                let lo = ahead as u64 + filled;
+                if lo > n { break; }
+                if filled == q {
+                    // Right censoring gives P(A <= s - q).
+                    prefix += weight;
+                    let hi = atoms.get(i + 1).map_or(n, |next| n.min(next.0 as u64 + q - 1));
+                    likelihood.push((lo, hi, prefix));
+                } else {
+                    likelihood.push((lo, lo, weight));
                 }
             }
         }

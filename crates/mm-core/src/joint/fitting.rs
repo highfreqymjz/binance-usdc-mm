@@ -90,7 +90,8 @@ pub struct HawkesFit {
     pub parameters: Option<Parameters>,
     pub fit: Option<Fit>,
     pub train_events: usize,
-    /// Each channel's event rate over the covered exposure: the homogeneous
+    pub train_packets: usize,
+    /// Packet rate times each channel's conditional mark share: the homogeneous
     /// Poisson law the fitted law is tested against prospectively.
     pub poisson_rates: Vec<f64>,
     pub note: String,
@@ -342,6 +343,7 @@ fn fit_hawkes_observations(
         parameters: None,
         fit: None,
         train_events: 0,
+        train_packets: 0,
         poisson_rates: Vec::new(),
         note: note.into(),
     };
@@ -407,7 +409,18 @@ fn fit_hawkes_observations(
     if counts.iter().any(|c| *c < 2) || exposure <= 0.0 {
         return Ok(empty("a channel has fewer than two events"));
     }
-    let rates: Vec<f64> = counts.iter().map(|c| *c as f64 / exposure).collect();
+    // One clock arrival per visible packet. Conditional on packet sizes
+    // the constant-law channel shares are the observed mark proportions.
+    let packets = parts.iter().map(|part| {
+        let mut last = part.window.start;
+        part.window.events.iter().filter(|&&(time, _, _)| {
+            let arrived = time > last;
+            last = time;
+            arrived
+        }).count()
+    }).sum::<usize>();
+    let marks = counts.iter().sum::<usize>();
+    let rates: Vec<f64> = counts.iter().map(|c| (*c as f64 * (packets as f64 / marks as f64)) / exposure).collect();
     let laws = quantities
         .iter()
         .map(|q| mark_law(q, &request.mark_edges))
@@ -509,10 +522,11 @@ fn fit_hawkes_observations(
     Ok(HawkesFit {
         status: FITTED.into(),
         fit: Some(fit),
-        train_events: counts.iter().sum(),
+        train_events: marks,
+        train_packets: packets,
         poisson_rates: rates,
         note: match observations {
-            Observations::Batches(_) => "common-left marked Poisson batch likelihood on explicit covered boundaries",
+            Observations::Batches(_) => "visible packet likelihood conditional on multiplicity with integrated exposure",
             #[cfg(test)]
             Observations::Exact => "one shared decay capped by observation resolution and execution latency",
         }.into(),

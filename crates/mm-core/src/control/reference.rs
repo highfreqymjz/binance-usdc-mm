@@ -774,11 +774,11 @@ impl CandidateDomain {
         &self, prior: &[&[RelativeCommand]], work: &mut dyn SolverWork,
         visit: &mut dyn FnMut(&[RelativeCommand], &mut dyn SolverWork) -> Result<()>,
     ) -> Result<()> {
-        self.for_each_from_until(prior, work, &|| false, &|_| false, &|_| {}, visit)
+        self.for_each_from_until(prior, &mut [0; 4], work, &|| false, &|_| false, &|_| {}, visit)
     }
 
     pub(crate) fn for_each_from_until(
-        &self, prior: &[&[RelativeCommand]], work: &mut dyn SolverWork,
+        &self, prior: &[&[RelativeCommand]], cursor: &mut [u64; 4], work: &mut dyn SolverWork,
         dominated: &dyn Fn() -> bool,
         fixed_leg_dominated: &dyn Fn(RelativeCommand) -> bool,
         bounded: &dyn Fn(u128),
@@ -812,22 +812,41 @@ impl CandidateDomain {
         let orders = [self.sides[0].priority(work)?, self.sides[1].priority(work)?];
         let counts = [orders[0].count(), orders[1].count()];
         let option = |side: usize, index: u128| self.sides[side].option(side, &orders[side], index);
-        for shell in 0..counts[0].max(counts[1]) {
-            for side in 0..2 {
+        // The cursor is a proposal order only. Rebuild priorities and
+        // legality at this cut, visit the suffix, then wrap exactly once.
+        // Keep and compatible incumbent proposals above always run first.
+        let shells = counts[0].max(counts[1]);
+        let [mut start, singles, asks, bids] = cursor.map(u128::from);
+        if start >= shells { start = 0; *cursor = [0; 4]; }
+        let saved = if *cursor == [0; 4] { [0; 3] } else { [singles, asks, bids] };
+        let save = |shell: u128, side: u128, ask: u128, bid: u128| {
+            [shell, side, ask, bid].map(|n| u64::try_from(n).unwrap_or(u64::MAX))
+        };
+        let suffix = (start..shells).map(|k| (k, false));
+        let wrap = (0..(start + u128::from(saved != [0; 3]))).map(|k| (k, true));
+        for (shell, wrapping) in suffix.chain(wrap) {
+            let split = shell == start;
+            let [begin, ask_begin, bid_begin] = if split && !wrapping { saved } else { [0; 3] };
+            let [end, ask_end, bid_end] = if split && wrapping { saved } else { [2, u128::MAX, u128::MAX] };
+            for side in begin.min(2)..end.min(2) {
+                let side = side as usize;
                 if shell < counts[side] {
+                    *cursor = save(shell, side as u128, 0, 0);
                     step(&[option(side, shell).0], work)?;
+                    *cursor = save(shell, side as u128 + 1, 0, 0);
                     if dominated() { return Ok(()); }
                 }
             }
-            // The pairs whose later leg is the shell's: (bid k, ask t) for
-            // t ≤ k and (bid t, ask k) for t < k, alternating.
-            let bid_led = if shell < counts[0] { (shell + 1).min(counts[1]) } else { 0 };
-            let ask_led = if shell < counts[1] { shell.min(counts[0]) } else { 0 };
+            // Each led run has its own offset since crossing runs can skip
+            // different numbers of partners on the two sides.
+            let bid_led = if shell < counts[0] { (shell + 1).min(counts[1]).min(ask_end) } else { 0 };
+            let ask_led = if shell < counts[1] { shell.min(counts[0]).min(bid_end) } else { 0 };
             let bid = (bid_led > 0).then(|| option(0, shell));
             let ask = (ask_led > 0).then(|| option(1, shell));
-            let mut next_ask = 0;
-            let mut next_bid = 0;
+            let mut next_ask = ask_begin.min(bid_led);
+            let mut next_bid = bid_begin.min(ask_led);
             while next_ask < bid_led || next_bid < ask_led {
+                *cursor = save(shell, 2, next_ask, next_bid);
                 let other = if next_ask >= bid_led { next_bid }
                     else if next_bid >= ask_led { next_ask }
                     else { next_ask.min(next_bid) };
@@ -844,11 +863,13 @@ impl CandidateDomain {
                         next_ask = end;
                     } else {
                         step(&[bid, ask], work)?;
-                        if dominated() { return Ok(()); }
                         next_ask += 1;
+                        *cursor = save(shell, 2, next_ask, next_bid);
+                        if dominated() { return Ok(()); }
                     }
                 }
                 if next_bid < ask_led && next_bid == other {
+                    *cursor = save(shell, 2, next_ask, next_bid);
                     let (ask, ask_price) = ask.expect("ask-led shell has an ask");
                     let (bid, bid_price) = option(0, other);
                     if matches!((bid_price, ask_price), (Some(bid), Some(ask)) if bid >= ask) {
@@ -861,12 +882,14 @@ impl CandidateDomain {
                         next_bid = end;
                     } else {
                         step(&[bid, ask], work)?;
-                        if dominated() { return Ok(()); }
                         next_bid += 1;
+                        *cursor = save(shell, 2, next_ask, next_bid);
+                        if dominated() { return Ok(()); }
                     }
                 }
             }
         }
+        *cursor = [0; 4];
         Ok(())
     }
 }
@@ -923,6 +946,30 @@ mod tests {
             Ok(())
         }).unwrap();
         assert!(visited_deep);
+        // Stop after each feasible non-Keep plan, including midway through
+        // a two-sided shell. Resumption must cover the same domain once.
+        let mut baseline = Vec::new();
+        candidates.for_each(work, &mut |plan, _| {
+            if !plan.is_empty() { baseline.push(plan.to_vec()); }
+            Ok(())
+        }).unwrap();
+        for stop in 1..baseline.len() {
+            let count = std::cell::Cell::new(0);
+            let mut cursor = [0; 4];
+            candidates.for_each_from_until(&[], &mut cursor, work, &|| count.get() == stop,
+                &|_| false, &|_| {}, &mut |plan, _| {
+                    if !plan.is_empty() { count.set(count.get() + 1); }
+                    Ok(())
+                }).unwrap();
+            let mut resumed = Vec::new();
+            candidates.for_each_from_until(&[], &mut cursor, work, &|| false,
+                &|_| false, &|_| {}, &mut |plan, _| {
+                    if !plan.is_empty() { resumed.push(plan.to_vec()); }
+                    Ok(())
+                }).unwrap();
+            assert_eq!(cursor, [0; 4]);
+            assert_eq!(resumed, [&baseline[stop..], &baseline[..stop]].concat(), "stop {stop}");
+        }
         // Lots that join 1 tick behind and never leave: the depth law
         // evolves a followed level there (a cut's domain holds it), but the
         // level has no invariant law, so a model reaction's domain does not

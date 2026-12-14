@@ -387,6 +387,7 @@ fn decode_reader<R: Read + Seek>(mut source: R, length: u64) -> std::result::Res
 /// verified: parsed, given the readiness the header carries, and required
 /// to re-encode to the very bytes it was parsed from.
 fn parse_state(header: &Header, mut state: State, body: impl BufRead) -> std::result::Result<State, Refusal> {
+    state.ledger.validate_recovered_contract(&state.config.contract).map_err(state_refusal)?;
     state.validate_settled_reports().map_err(state_refusal)?;
     let invalid = |reason: &str| Refusal::Invalid(reason.into());
     [

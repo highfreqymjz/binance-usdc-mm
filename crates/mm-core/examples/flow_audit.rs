@@ -37,10 +37,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("one UTC day required".into());
     }
     let split = tape.partition_point(|e| e.0 < day + 43200000);
+    let training = &tape[tape.partition_point(|e| e.0 == day)..split];
+    let packets = training.chunk_by(|a, b| a.0 == b.0).count();
     let mut channels = Vec::new();
     let mut rate = [0.; 2];
     for side in 0..2 {
-        let mut quantities: Vec<_> = tape[..split]
+        let mut quantities: Vec<_> = training
             .iter()
             .filter(|e| e.1 == side)
             .map(|e| e.2)
@@ -50,7 +52,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if n == 0. {
             return Err("missing training side".into());
         }
-        rate[side] = n / 43200.;
+        rate[side] = (packets as f64 / 43200.) * (n / training.len() as f64);
         let mean = quantities.iter().map(|&x| x as f64).sum::<f64>() / n;
         channels.push(Channel {
             kind: if side == 0 {
@@ -89,10 +91,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .channels
                 .iter()
                 .map(|c| c.log_intensity - c.compensator)
-                .sum::<f64>()
+                .sum::<f64>() - filter.stats.packet_log_normalizer
+                + filter.stats.packet_log_factorial - filter.stats.unordered_batch_log_factorial
         };
         let mut i = 0;
         let mut before = 0.;
+        let mut training_factorial = 0.;
+        let mut training_unordered = 0.;
         let mut poisson = 0.;
         let mut frozen: Option<(OnlineFilter, Parameters)> = None;
         for end in [43200_u64, 86400] {
@@ -117,6 +122,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             filter.observe(&law, end as f64, &[], Some(&[]), watermark)?;
             if end == 43200 {
                 before = score(&filter);
+                training_factorial = filter.stats.packet_log_factorial;
+                training_unordered = filter.stats.unordered_batch_log_factorial;
                 frozen = Some((filter.clone(), law.clone()));
             } else {
                 let (fixed, params) = frozen.as_mut().ok_or("missing training cut")?;
@@ -129,6 +136,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     score(fixed) - before,
                     score(&filter) - score(fixed)
                 );
+                let test_packets = tape[split..].chunk_by(|a, b| a.0 == b.0).count();
+                poisson += fixed.stats.packet_log_factorial - training_factorial
+                    - (fixed.stats.unordered_batch_log_factorial - training_unordered)
+                    - (tape.len() - split - test_packets) as f64 * rate.iter().sum::<f64>().ln();
                 for s in 0..2 {
                     poisson += counts[s] as f64 * rate[s].ln() - 43200. * rate[s];
                 }

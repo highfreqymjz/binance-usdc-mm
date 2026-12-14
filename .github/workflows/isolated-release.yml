@@ -1,7 +1,7 @@
 name: Isolated release replay
 on:
   push:
-    branches: [codex/incremental-partition]
+    branches: [codex/design-integration]
   workflow_dispatch:
 permissions:
   contents: read
@@ -28,9 +28,19 @@ jobs:
           replay() {
             sudo systemd-run --pipe --wait --collect --uid="$(id -u)" --gid="$(id -g)" \
               -p PrivateNetwork=yes -p NoNewPrivileges=yes -p "AllowedCPUs=$cpus" \
-              -p CPUQuota=200% -p MemoryMax=1998577664 -p MemorySwapMax=0 \
+              -p CPUQuota=200% -p MemoryMax=1899999232 -p MemorySwapMax=0 \
               /usr/bin/python3 "$PWD/verification/first_release.py" "$BINARY" --samples 100 "$@"
           }
           replay
           replay --closed-loop
           replay --closed-loop --wall-clock
+  workspace:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable check --locked --workspace --all-targets
+      - run: cargo +stable test --locked --workspace --no-fail-fast -- --test-threads=2
