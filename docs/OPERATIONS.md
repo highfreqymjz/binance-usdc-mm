@@ -91,6 +91,10 @@ Ed25519：`command_key=ed25519` 时命令连接每条连接先 `session.logon`�
 
 值班按 [数学及高频验收](HFT_VOLUME.md) 记录真实事件与决策频率、计算分段、发送生效界、双侧确认在簿时间、全部空档原因、fill-to-refill、单位净收益及周转。普通决策 P99≤5ms 是待验收工程 SLO。长期正机会却无法补单属于性能失败。实际账户费用、Funding 和未结责任均入账。
 
+运行窗口中的 `valuations_per_second_milli` 为已应用决策中完成估值的非 Keep 候选数乘 1000 后除以窗口秒数。一对报价按一项候选计。窗口时长为零时无速率。
+
+`latency_decision_cut_to_diff` 从提交快照计至工作线程生成决策记录，包含排队，截止于日志编码之前。只统计已应用的 Keep 和选中候选。用 `cut_to_diff_within_slo` 除以 `cut_to_diff_samples` 得到 5 ms 内完成的比例，`cut_to_diff_slo_ppm` 按百万分比向下取整。零值字段省略，样本数为零时比例无定义。缺时钟的有效决策单列于 `cut_to_diff_missing`。另查拒绝、被取代和 Unknown 计数，达标率不代表全部请求成功率。编码完成、发出和回报另计。
+
 读数位置（只读，不是策略门）：运行日志 `operating_window` 与状态快照 `window/run`。有结构化来源的空档按最终规范 §6.3 汇总为 `{ask,bid}_r4_{no_positive_b,illegal,condition_missing,value_not_applicable,numerically_unresolved,compute_budget,pending_obligation,protection}_ns`；原因只有自由文本或随遗漏截断丢失的（`decision_unknown`、`candidate_refused`、`no_candidate`、`no_review_due` 及无原因时段）计入 `_r4_unattributed_ns`，不猜测归类；各类之和等于 `{side}_empty_ns`。该侧保留的遗漏中有 `UnvaluedModel`（缺适用律或价值）时记 `{side}_gap_condition_missing_ns` 并计入条件缺失；同侧另有已估值但无正 B 的价位时以无正 B 为主原因、条件缺失为并发原因；决策最多保留 4 条遗漏，故此项为下界。「数值未分辨」按侧计时：select 在决策只保留选中计划之前，按侧记下是否有该侧 Post 的计划符号未分辨（Â+ε>0≥Â−ε，`LiveStatus::numerical_unresolved_posts`，[卖, 买]）；该侧保持基准时它先于「无正 B」成为主原因（`{side}_gap_numerically_unresolved_ns`，归入 `_r4_numerically_unresolved_ns`）；同一侧同时有条件缺失（`UnvaluedModel` 遗漏）和未分辨的 Post 时，主原因也记为「数值未分辨」，条件缺失作为并发原因计入 `{side}_with_condition_missing_ns`。「模型未识别」仍是整个决策的标签，只按决策计数；它按侧的部分是上面的条件缺失（`UnvaluedModel` 遗漏）。有正 B 的覆盖按时间计，两组读数：`positive_b_ns`÷`authorized_ns`（及 `positive_b_observable_ns`÷`observable_authorized_ns`，分母为行情与账户事实均可用的授权时间）只计「上一次决策选中正 B 命令」到下一次决策之间的时间，挂单在簿而决策选 Keep 时不计，稳态下接近 0；`valued_quote_ns`÷`authorized_ns`（及 `valued_quote_observable_ns`）计「至少一侧订单在簿，且上一次已估值决策选了正 B 或保持现任」的时间，这才是模型选择并保持报价的覆盖。门控关闭（停机、deadman、断流等）期间两者都不计。决策计数：`decisions_positive_b`、`decisions_positive_b_proven`、`decisions_ranking_unproven`、`decisions_search_incomplete`、`decisions_model_unidentified`、`decisions_numerically_unresolved`、`decisions_no_positive_edge`、`decisions_without_live_status`。延迟分段（含排队）见 `segments` 的 `latency_*`：`latency_decision_cut_to_proposal`、`latency_ingress_to_applied_decision`、`latency_attempt_to_durable`、`latency_attempt_to_send`、`latency_send_to_ack_ws`（普通命令经 ws-fapi 的往返）、`latency_send_to_ack_rest`（保护撤单与处置单经 REST 的往返）、`latency_refill_to_send` 等。后台发布在 Trader 线程上的耗时见 `model_lifecycle.json` 的 `timings`（读报告、安装/切换含 WAL 记账、市场记忆重建，最近值与最大值）；求解本身的墙钟/CPU 见 `learning.background.kinds.control_solve`。
 
 **线程放置（`learning.background.placement`）。** 调度由操作系统完成，不另设调度器。Trader 启动时只读一次目标机：允许的 CPU（`sched_getaffinity`，已含 cpuset/taskset）、`/sys/devices/system/cpu/cpuN/topology` 的物理核与 SMT 兄弟、`/proc/interrupts` 的逐 CPU 中断数。允许集中有至少两个完整物理核时，事件线程绑到中断最少的物理核（同数取 CPU 号最小者）的第一个硬件线程，其 SMT 兄弟空置，其余线程（网络、命令、写者、学习）在剩余 CPU 上运行，后台仍为 nice 19 或 idle 类；不足两个完整物理核或拓扑不可读时不绑核。源码不指定任何 CPU 号；`reason` 为 `EventCoreReserved`/`TooFewPhysicalCores`/`TopologyUnreadable`/`PinRefused`/`Unsupported`。如需改变放置，由运维用 cpuset/taskset 改变允许集，而不是改源码。
@@ -215,10 +219,15 @@ exchange-connectors --venue binance --environment live --symbol "$SYMBOL" \
 |`closing_chain_sha256`、`account`、`instrument`、`currency`、`source`|关账链、账户、合约、结算币、证据来源。必须对应同一切口|
 |`as_of_ns`、`week_start_ns`|关账时间、所在周周一 UTC 零点，均为 Unix 纳秒|
 |`fx`|按起点排序且不重叠的数组，每段含 `from_ns`、`until_ns`、正整数 `usd_nanos_per_unit` 和 `source`。每单位结算币对应的美元纳元。无证据传空数组|
+|`receipts`|可选。按账本 `trade_id` 唯一的数组，每项含 `source`，可附 `native_trade_id`、字符串 `quote_qty`、字符串 `commission` 和 `commission_asset`。佣金和币种成对出现|
 |`history_from_ns`、`target_ns`、`remaining_effective_seconds`|可选。外部核对确认完整的历史起点、目标时刻、目标窗口剩余可交易秒数。默认目标为开账加 30 日|
 |`official_30d_usd`、`solusdc_market_30d_usd`|可选。同期官方资格金额和市场成交额，单位美元|
 |`all`、`excluding_btc_eth`|可选。各含本周 `eligible_maker_usd` 和 `venue_maker_usd`，缺少官方分母时省略该组|
 |`application_ns`、`approval_ns`、`grace_start_ns`、`grace_end_ns`、`fee_effective_ns`、`fee_generation`、`first_receipt`|可选。分别记录申请、批准、宽限起止、费率生效及版本和首笔回执标识。生效时刻的成交归新段|
+
+`execution_changes` 按 WAL 序号列出当期首次入账和后续补报。补报的成交额增量为零，手续费只列本次变化。`fx_index` 指向按最终撮合时间匹配的汇率段。交易所两端保证金余额之差扣除外部净流得到 `venue_net_equity_change_18`，与账本经营损益的差额单列。缺一端时留空。
+
+`receipt_checks` 保留票据减账本的差额。异币手续费只保留原值，不作同币比较。目标窗口内的票据成交额有差异时，暂停该窗口的进度推算。缺历史或部分折算时，`maximum_gap_on_known_usd` 只表示按已知金额算出的缺口上界，`missing_evidence` 列明原因。
 
 历史完整性由证据提供者确认。缺少折算或历史覆盖时，已折算部分仍展示，不能据此宣称达标。只有满足覆盖条件时才输出可供 `core.volume_progress` 使用的进度快照，报告不会自动安装。将快照放入经批准的配置后，普通恢复仅在平仓核账时间、WAL 链哈希、累计成交额和合约账户一致时写入 VolumeProgress 事件。全新 WAL 不采纳旧进度。期内重启只能保留已入日志的相同进度，撤下配置或不匹配会清除调度依据。旧读取器可能不识别新事件。调度采用日历秒速率。汇率失效、目标过期或没有剩余缺口时停用量排序。当前安装的费率表单独列在 `closing_fee_schedule`，申请和批准记录不改变实际计费。
 

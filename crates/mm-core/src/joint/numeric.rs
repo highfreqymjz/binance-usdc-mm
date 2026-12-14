@@ -183,25 +183,10 @@ pub(crate) fn nonnegative_product_upper(a: f64, b: f64) -> Result<f64> {
 /// in real arithmetic for the supplied matrix, even next to criticality. The
 /// witness search itself need not be exact: any positive witness suffices.
 ///
-/// Both searches draw their witnesses from the Neumann partial sums
-/// S(a) = sum_{k<a} B^k 1 with at most `terms` terms:
-///
-/// - `certify` tests S(1), S(2), ... in order (S(a+1) = 1 + B S(a)), then the
-///   partial sums of `certify_incremental`. It is the acceptance rule of every
-///   published, installed or restored law.
-/// - `certify_incremental` tests only the partial sums along the binary
-///   expansion of `terms` (S(2a) = S(a) + B^a S(a), then S(a+1) when the next
-///   bit is set), ending at the same S(terms): O(n^3 log terms) whether it
-///   accepts or refuses. What it accepts `certify` accepts, because `certify`
-///   runs this same search on the same matrix.
-///
-/// A certificate belongs to one matrix under one (margin, terms). The
-/// incremental search keeps the last matrix it certified and answers again
-/// without work only while a queried matrix equals that matrix entry by
-/// entry; any other matrix is searched anew. `certify_as_reference` does the
-/// same for `certify` and the reference matrix (the law in force). Nothing
-/// else carries a certificate over, so every answer is a function of the
-/// queried matrix and the reference alone, whatever was asked before.
+/// For two channels, try the explicit positive witness first. Otherwise
+/// certify with sequential and binary Neumann sums under the term limit.
+/// Online proposals reuse the initial witness and must prove contraction
+/// against it on every new integrated matrix, including after recovery.
 #[derive(Debug, Clone, Default)]
 pub struct StabilityWorkspace {
     order: usize,

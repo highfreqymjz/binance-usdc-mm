@@ -305,6 +305,7 @@ pub enum Reason {
     /// operating window's `server_clock_offset_*_ms`).
     LatencyPrivateEventToReceiveLower,
     LatencyPrivateEventToReceiveUpper,
+    LatencyDecisionCutToDiff,
     /// Socket handoff of a post → its order's first fill seen, its full
     /// fill, or its end without a full fill (cancelled or expired).
     LatencySendToFirstFill,
@@ -1285,6 +1286,7 @@ pub enum Stage {
     /// Exchange event time of a private record → its local receipt (bounds).
     PrivateEventToReceiveLower,
     PrivateEventToReceiveUpper,
+    DecisionCutToDiff,
 }
 impl Stage {
     // Exhaustive at compile time: new stages cannot be silently recorded as
@@ -1331,6 +1333,7 @@ impl Stage {
             Self::SendToEffectUpper => 37,
             Self::PrivateEventToReceiveLower => 38,
             Self::PrivateEventToReceiveUpper => 39,
+            Self::DecisionCutToDiff => 40,
         }
     }
     /// The latency window of a full-chain mark.
@@ -1369,7 +1372,7 @@ macro_rules! segment {
     };
 }
 /// Every stage, its per-stage record and its operating-window segment.
-const STAGES: [(Stage, Reason, Option<Segment>); 40] = [
+const STAGES: [(Stage, Reason, Option<Segment>); 41] = [
     (Stage::IngressLag, Reason::LatencyIngressLag, segment!("receive_to_apply")),
     (Stage::SessionApply, Reason::LatencySessionApply, segment!("apply")),
     (Stage::DriverTick, Reason::LatencyDriverTick, segment!("driver_tick")),
@@ -1410,6 +1413,7 @@ const STAGES: [(Stage, Reason, Option<Segment>); 40] = [
     (Stage::SendToEffectUpper, Reason::LatencySendToEffectUpper, segment!("send_to_effect_upper")),
     (Stage::PrivateEventToReceiveLower, Reason::LatencyPrivateEventToReceiveLower, segment!("private_event_to_receive_lower")),
     (Stage::PrivateEventToReceiveUpper, Reason::LatencyPrivateEventToReceiveUpper, segment!("private_event_to_receive_upper")),
+    (Stage::DecisionCutToDiff, Reason::LatencyDecisionCutToDiff, segment!("decision_cut_to_diff")),
 ];
 
 /// The P99 (ns) of `Stage::ApplyBesidesQueueFilter` in the last closed

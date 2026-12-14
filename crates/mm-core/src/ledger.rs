@@ -40,6 +40,33 @@ pub struct Trade {
     pub fee_residual: i128,
 }
 impl Trade {
+    fn validate_booking(&self, symbol: &str) -> Result<()> {
+        if self.symbol != symbol || ![-1, 1].contains(&self.side) || self.quantity <= 0 || self.price <= 0
+        {
+            return Err("invalid trade".into());
+        }
+        if self.fee.is_none() && self.fee_residual != 0 {
+            return Err("fee residual without a fee".into());
+        }
+        if self.forced_close_reason.as_deref().is_some_and(|reason| {
+            self.managed_order_id.is_some()
+                || !matches!(reason, "liquidation_execution" | "adl_execution" | "settlement_execution")
+        }) {
+            return Err("invalid forced trade attribution".into());
+        }
+        if self.managed_order_generation.is_some() && self.managed_order_id.is_none() {
+            return Err("trade generation lacks its managed order identity".into());
+        }
+        Ok(())
+    }
+
+    fn signed_notional(&self, multiplier: i128) -> Result<i128> {
+        (i128::from(self.quantity) * i128::from(self.side))
+            .checked_mul(i128::from(self.price))
+            .and_then(|x| x.checked_mul(multiplier))
+            .ok_or_else(|| "notional overflow".into())
+    }
+
     fn complete(&self) -> bool {
         self.native_trade_id.is_some() && self.managed_order_id.is_some() && self.maker.is_some()
             && self.execution_ms.is_some() && self.fee.is_some()
@@ -73,6 +100,8 @@ pub struct Ledger {
     trades: OrdMap<u64, Trade>,
     #[serde(default, skip_serializing_if = "Index::is_empty")]
     pub(crate) archived_trades: Index<u64, Trade>,
+    #[serde(skip)]
+    opening_cash: i128,
     #[serde(skip)]
     complete_trades: imbl::OrdSet<u64>,
     /// All booked executions, irrespective of direction. Optional scheduling
@@ -144,6 +173,12 @@ impl WideTotal {
         self.high += i128::from(carry) - i128::from(value < 0);
     }
 
+    fn subtract(&mut self, value: i128) {
+        // Two's complement also handles i128::MIN.
+        self.add(!value);
+        self.add(1);
+    }
+
     fn finish(self, reason: &str) -> Result<i128> {
         let value = self.low as i128;
         if self.high == (value >> 127) { Ok(value) } else { Err(reason.into()) }
@@ -157,20 +192,20 @@ impl TryFrom<LedgerWire> for Ledger {
             return Err("invalid ledger notional multiplier".into());
         }
         let mut gross_execution_atoms = Some(0i128);
+        let mut position = 0i128;
+        let mut opening_cash = WideTotal::default();
+        opening_cash.add(w.cash_product_atoms);
         let mut validate_trade = |id: &u64, trade: &Trade| -> Result<()> {
-            if *id != trade.id
-                || trade.symbol != w.symbol
-                || ![-1, 1].contains(&trade.side)
-                || trade.quantity <= 0
-                || trade.price <= 0
-                || (trade.managed_order_generation.is_some() && trade.managed_order_id.is_none())
-                || (trade.fee.is_none() && trade.fee_residual != 0)
-            {
-                return Err("invalid recovered ledger trade identity or amount".into());
+            if *id != trade.id {
+                return Err("invalid recovered ledger trade identity".into());
             }
-            gross_execution_atoms = gross_execution_atoms.and_then(|v|
-                i128::from(trade.quantity).checked_mul(trade.price.into())?
-                    .checked_mul(w.notional_multiplier)?.checked_add(v));
+            trade.validate_booking(&w.symbol)?;
+            let flow = trade.signed_notional(w.notional_multiplier)?;
+            position = position.checked_add(i128::from(trade.side) * i128::from(trade.quantity))
+                .ok_or("recovered ledger position overflow")?;
+            opening_cash.add(flow);
+            opening_cash.add(trade.fee.unwrap_or(0));
+            gross_execution_atoms = gross_execution_atoms.and_then(|v| v.checked_add(flow.checked_abs()?));
             Ok(())
         };
         let mut fees = WideTotal::default();
@@ -188,6 +223,9 @@ impl TryFrom<LedgerWire> for Ledger {
             fees.add(trade.fee_residual);
             Ok(())
         })?;
+        if position != i128::from(w.position) {
+            return Err("recovered position disagrees with executions".into());
+        }
         if w.cash_events.keys().any(String::is_empty)
             || w.cash_residuals
                 .keys()
@@ -208,6 +246,7 @@ impl TryFrom<LedgerWire> for Ledger {
             if id.is_empty() || w.cash_events.contains_key(id) {
                 return Err("empty or duplicated archived cash identity".into());
             }
+            opening_cash.subtract(delta);
             cash_residual.add(residual);
             if capital {
                 archived_capital_count += 1;
@@ -216,6 +255,7 @@ impl TryFrom<LedgerWire> for Ledger {
             }
             Ok(())
         })?;
+        for &delta in w.cash_events.values() { opening_cash.subtract(delta); }
         for residual in w.cash_residuals.values() { cash_residual.add(*residual); }
         for id in &w.capital_events {
             capital_cash.add(w.cash_events[id]);
@@ -228,6 +268,7 @@ impl TryFrom<LedgerWire> for Ledger {
             .checked_sub(cash_residual_total)
             .ok_or("recovered ledger net residual overflow")?;
         Ok(Self {
+            opening_cash: opening_cash.finish("recovered opening cash overflow")?,
             symbol: w.symbol,
             position: w.position,
             cash_product_atoms: w.cash_product_atoms,
@@ -250,6 +291,17 @@ impl TryFrom<LedgerWire> for Ledger {
     }
 }
 impl Ledger {
+    // Engine ledgers start flat with zero cash. Standalone ledgers allow seed cash.
+    pub(crate) fn validate_recovered_contract(&self, contract: &crate::contracts::Contract) -> Result<()> {
+        if self.opening_cash != 0 || self.symbol != contract.identity.instrument
+            || self.notional_multiplier != contract.notional_multiplier()?
+        {
+            return Err("recovered ledger disagrees with engine opening cash or contract".into());
+        }
+        Ok(())
+    }
+
+
     /// Stream the disjoint live and archived execution sets of a verified checkpoint.
     /// Order is by storage, never by execution time.
     pub fn visit_executions(&self, mut visit: impl FnMut(&Trade) -> Result<()>) -> Result<()> {
@@ -275,6 +327,7 @@ impl Ledger {
     pub fn new(symbol: String, cash: i128) -> Self {
         Self {
             symbol,
+            opening_cash: cash,
             position: 0,
             cash_product_atoms: cash,
             notional_multiplier: 1,
@@ -303,22 +356,7 @@ impl Ledger {
     }
     /// Reports can complete missing metadata and fees without rebooking position.
     pub fn trade(&mut self, t: Trade) -> Result<i64> {
-        if t.symbol != self.symbol || ![-1, 1].contains(&t.side) || t.quantity <= 0 || t.price <= 0
-        {
-            return Err("invalid trade".into());
-        }
-        if t.fee.is_none() && t.fee_residual != 0 {
-            return Err("fee residual without a fee".into());
-        }
-        if t.forced_close_reason.as_deref().is_some_and(|reason| {
-            t.managed_order_id.is_some()
-                || !matches!(reason, "liquidation_execution" | "adl_execution" | "settlement_execution")
-        }) {
-            return Err("invalid forced trade attribution".into());
-        }
-        if t.managed_order_generation.is_some() && t.managed_order_id.is_none() {
-            return Err("trade generation lacks its managed order identity".into());
-        }
+        t.validate_booking(&self.symbol)?;
         if let Some(old) = self.lookup_trade(t.id)? {
             if old.forced_close_reason != t.forced_close_reason {
                 return Err("conflicting forced trade attribution".into());
@@ -394,10 +432,7 @@ impl Ledger {
             .position
             .checked_add(signed)
             .ok_or("position overflow")?;
-        let flow = i128::from(signed)
-            .checked_mul(i128::from(t.price))
-            .and_then(|x| x.checked_mul(self.notional_multiplier))
-            .ok_or("notional overflow")?;
+        let flow = t.signed_notional(self.notional_multiplier)?;
         let cash = self
             .cash_product_atoms
             .checked_sub(flow)

@@ -52,7 +52,9 @@ def measure(binary, closed_loop, wall_clock):
     if closed_loop:
         metrics = {"process_wall_ns": wall_ns}
         for key in ("elapsed_ns", "admitted_bytes", "positive_candidates", "unresolved_candidates",
-                    "encode_ns", "install_commit_ns", "decision_compute_ns", "decision_commit_ns", "attempts_ns"):
+                    "encode_ns", "install_commit_ns", "decision_compute_ns", "decision_commit_ns", "attempts_ns",
+                    "attempt_stage_ns", "attempt_wait_ns", "attempt_write_sync_ns", "attempt_sync_count",
+                    "exposure_ns", "ordinary_rows_ns", "propagation_ns", "disposal_ns", "coverage_ns"):
             values = re.findall(r"\b" + key + r"(?:=|: )(\d+)", run.stdout)
             if len(values) != 2:
                 raise SystemExit(f"expected two releases for {key}: {values}")
@@ -85,14 +87,20 @@ def main():
     parser.add_argument("--diagnostic", action="store_true")
     parser.add_argument("--closed-loop", action="store_true", help="synthetic high-flow two-release accounting scenario")
     parser.add_argument("--wall-clock", action="store_true", help="advance the simulated cut during solve, commit and send")
+    parser.add_argument("--async-attempt", action="store_true", help="stage both attempts and verify the durable prefix")
     args = parser.parse_args()
+    os.environ.pop("MM_TEST_ASYNC_ATTEMPT", None)
+    if args.async_attempt:
+        if not args.closed_loop:
+            parser.error("--async-attempt requires --closed-loop")
+        os.environ["MM_TEST_ASYNC_ATTEMPT"] = "1"
     if args.wall_clock and not args.closed_loop:
         parser.error("--wall-clock requires --closed-loop")
     if args.samples < 1:
         parser.error("samples must be positive")
     group = None if args.diagnostic else isolated_group()
     samples = [measure(args.binary.resolve(), args.closed_loop, args.wall_clock) for _ in range(args.samples)]
-    summary = {"wall_clock": args.wall_clock, "case": "synthetic loop" if args.closed_loop else "cold", "mode": "unisolated diagnostic" if group is None else "isolated fixture",
+    summary = {"async_attempt": "MM_TEST_ASYNC_ATTEMPT" in os.environ, "wall_clock": args.wall_clock, "case": "synthetic loop" if args.closed_loop else "cold", "mode": "unisolated diagnostic" if group is None else "isolated fixture",
                "samples": len(samples), "peak_child_rss_bytes": resource.getrusage(
                    resource.RUSAGE_CHILDREN).ru_maxrss * (1 if sys.platform == "darwin" else 1024)}
     for key in samples[0]:

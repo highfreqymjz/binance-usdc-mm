@@ -25,6 +25,25 @@ struct Group {
     venue_maker_usd: f64,
 }
 
+/// Optional original statement values. They never change the Core ledger.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Receipt {
+    trade_id: u64,
+    native_trade_id: Option<u64>,
+    source: String,
+    quote_qty: Option<String>,
+    commission: Option<String>,
+    commission_asset: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ReceiptCheck {
+    trade_id: u64,
+    quote_minus_booked_18: Option<i128>,
+    commission_minus_booked_18: Option<i128>,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Evidence {
@@ -50,6 +69,8 @@ struct Evidence {
     fee_effective_ns: Option<u64>,
     fee_generation: Option<String>,
     first_receipt: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    receipts: Vec<Receipt>,
 }
 
 #[derive(Serialize, Default)]
@@ -136,6 +157,9 @@ pub struct Volume {
     target_ns: u64,
     target_usd: f64,
     history_complete: bool,
+    missing_evidence: Vec<&'static str>,
+    receipt_checks: Vec<ReceiptCheck>,
+    maximum_gap_on_known_usd: Option<f64>,
     undated: Bucket,
     at_or_after_cut: Bucket,
     by_utc_day: BTreeMap<u64, Bucket>,
@@ -166,7 +190,9 @@ fn conversion(fx: &[Fx], ns: u64) -> Option<(usize, i128)> {
 impl Volume {
     pub(super) fn fx_index(&self, execution_ms: Option<u64>) -> Option<usize> {
         let ns = execution_ms.filter(|ms| *ms != 0)?.checked_mul(1_000_000)?;
-        if ns >= self.as_of_ns { return None; }
+        if ns >= self.as_of_ns {
+            return None;
+        }
         Some(conversion(&self.evidence.as_ref()?.fx, ns)?.0)
     }
 }
@@ -243,6 +269,78 @@ pub(super) fn build(
         .checked_pow(contract.money_decimals.into())
         .ok_or("volume scale overflow")?;
     let fee_scale = 10_i128.pow(mm_core::RESIDUAL_DECIMALS.into()) / scale;
+    let mut receipt_checks = Vec::new();
+    let mut retained_dispute = false;
+    let mut ids = std::collections::BTreeSet::new();
+    for receipt in ev.into_iter().flat_map(|e| &e.receipts) {
+        if !ids.insert(receipt.trade_id)
+            || receipt.source.trim().is_empty()
+            || receipt.commission.is_some() != receipt.commission_asset.is_some()
+            || receipt
+                .commission_asset
+                .as_ref()
+                .is_some_and(|s| s.trim().is_empty())
+        {
+            return Err("duplicate or incomplete execution receipt".into());
+        }
+        let trade = state
+            .ledger
+            .lookup_trade(receipt.trade_id)?
+            .ok_or("receipt outside ledger")?;
+        if receipt.native_trade_id.is_some() && trade.native_trade_id != receipt.native_trade_id {
+            return Err("receipt native trade identity mismatch".into());
+        }
+        let exact = |raw: &str| -> Result<i128> {
+            let (atoms, residual) = mm_core::rounded_atoms(raw, contract.money_decimals)?;
+            atoms
+                .checked_mul(fee_scale)
+                .and_then(|x| x.checked_add(residual))
+                .ok_or_else(|| "receipt precision overflow".into())
+        };
+        let quote_minus_booked_18 = receipt
+            .quote_qty
+            .as_deref()
+            .map(|raw| -> Result<i128> {
+                let quoted = exact(raw)?;
+                if quoted < 0 {
+                    return Err("negative execution quote quantity".into());
+                }
+                let amount = contract.notional(trade.price, trade.quantity)?;
+                amount
+                    .checked_mul(fee_scale)
+                    .and_then(|v| quoted.checked_sub(v))
+                    .ok_or_else(|| "receipt notional overflow".into())
+            })
+            .transpose()?;
+        let commission = receipt.commission.as_deref().map(exact).transpose()?;
+        let commission_minus_booked_18 = match (commission, trade.fee) {
+            (Some(received), Some(fee))
+                if receipt.commission_asset.as_ref() == Some(&id.settlement_currency) =>
+            {
+                Some(
+                    fee.checked_mul(fee_scale)
+                        .and_then(|v| v.checked_add(trade.fee_residual))
+                        .and_then(|v| received.checked_sub(v))
+                        .ok_or("receipt fee overflow")?,
+                )
+            }
+            _ => None,
+        };
+        if quote_minus_booked_18.is_some_and(|delta| delta != 0)
+            && trade
+                .execution_ms
+                .and_then(|ms| ms.checked_mul(1_000_000))
+                .is_some_and(|ns| (retain..end.min(target)).contains(&ns))
+        {
+            retained_dispute = true;
+        }
+        receipt_checks.push(ReceiptCheck {
+            trade_id: receipt.trade_id,
+            quote_minus_booked_18,
+            commission_minus_booked_18,
+        });
+    }
+    drop(ids);
     let (mut rolling, mut weekly, mut retained, mut outgoing) = (
         Bucket::default(),
         Bucket::default(),
@@ -303,9 +401,54 @@ pub(super) fn build(
         .checked_mul(scale)
         .and_then(|v| v.checked_mul(1_000_000_000))
         .ok_or("volume target overflow")?;
-    let gap = (complete && retained.unconverted_atoms == 0 && target >= end).then(|| {
+    let mut missing_evidence = Vec::new();
+    if !complete {
+        missing_evidence.push("incomplete_30d_history");
+    }
+    if undated.fills != 0 {
+        missing_evidence.push("missing_execution_time");
+    }
+    if rolling.unconverted_atoms > 0 {
+        missing_evidence.push("missing_execution_fx");
+    }
+    if rolling.unknown_atoms > 0 {
+        missing_evidence.push("unknown_liquidity_role");
+    }
+    if rolling.missing_fee_fills > 0 {
+        missing_evidence.push("missing_booked_fee");
+    }
+    if ev.and_then(|e| e.official_30d_usd).is_none() {
+        missing_evidence.push("missing_official_volume");
+    }
+    if ev.and_then(|e| e.all.as_ref()).is_none() {
+        missing_evidence.push("missing_weekly_all");
+    }
+    if ev.and_then(|e| e.excluding_btc_eth.as_ref()).is_none() {
+        missing_evidence.push("missing_weekly_excluding_btc_eth");
+    }
+    let disputed = receipt_checks
+        .iter()
+        .any(|r| r.quote_minus_booked_18.is_some_and(|delta| delta != 0));
+    if disputed {
+        missing_evidence.push("quote_quantity_discrepancy");
+    }
+    if receipt_checks
+        .iter()
+        .any(|r| r.commission_minus_booked_18.is_some_and(|delta| delta != 0))
+    {
+        missing_evidence.push("commission_discrepancy");
+    }
+    if ev.into_iter().flat_map(|e| &e.receipts).any(|r| {
+        r.commission_asset
+            .as_ref()
+            .is_some_and(|asset| asset != &id.settlement_currency)
+    }) {
+        missing_evidence.push("commission_in_other_asset");
+    }
+    let maximum_gap_on_known_usd = (target >= end && !retained_dispute).then(|| {
         (target_units - retained.converted_atom_usd_nanos).max(0) as f64 / scale as f64 / BILLION
     });
+    let gap = maximum_gap_on_known_usd.filter(|_| complete && retained.unconverted_atoms == 0);
     let required = |seconds: f64| {
         let gap = gap?;
         if gap == 0. {
@@ -359,6 +502,9 @@ pub(super) fn build(
         target_ns: target,
         target_usd: TARGET_USD,
         history_complete: complete,
+        missing_evidence,
+        receipt_checks,
+        maximum_gap_on_known_usd,
         undated,
         at_or_after_cut: later,
         by_utc_day: days,

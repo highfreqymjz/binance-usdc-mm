@@ -1,7 +1,7 @@
 name: Isolated release replay
 on:
   push:
-    branches: [codex/design-integration]
+    branches: [codex/packet-likelihood]
   workflow_dispatch:
 permissions:
   contents: read
@@ -34,6 +34,7 @@ jobs:
           replay
           replay --closed-loop
           replay --closed-loop --wall-clock
+          replay --closed-loop --wall-clock --async-attempt
   workspace:
     runs-on: ubuntu-24.04
     timeout-minutes: 45

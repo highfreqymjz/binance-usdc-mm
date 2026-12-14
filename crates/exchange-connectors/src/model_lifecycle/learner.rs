@@ -4860,7 +4860,7 @@ impl ControlSolver {
                 };
                 let result = state.local_continuation_from_facts(
                     m, state.clock_ns, &through, inputs, solve_started, super::resource_pressure::check_solver_memory,
-                    incumbent,
+                    super::resource_pressure::release_solver_scratch, incumbent,
                 );
                 let result = result.map_err(|reason| match cover {
                     Some(span) => format!("{reason} [economic horizon {} ms, attempt {} ms]",

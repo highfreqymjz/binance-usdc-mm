@@ -94,6 +94,8 @@ pub struct DecisionNote {
     /// Monotonic time from submitting that cut to the encoded proposal being
     /// ready. This includes worker scheduling and record encoding.
     pub cut_to_proposal_ns: Option<u64>,
+    /// Same submission clock, stopping before journal encoding.
+    pub cut_to_diff_ns: Option<u64>,
     /// Receive time of the latest real ingress frame associated with this cut.
     pub ingress_receive_ns: Option<u64>,
     pub applied_at_ns: Option<u64>,
@@ -549,6 +551,7 @@ impl Session {
             superseded: false,
             cut_ns: now_ns,
             cut_to_proposal_ns: None,
+            cut_to_diff_ns: None,
             ingress_receive_ns: None,
             applied_at_ns: None,
             due_ns: now_ns,
@@ -668,6 +671,7 @@ impl Session {
                         superseded: true,
                         cut_ns: finished.cut_ns,
                         cut_to_proposal_ns: finished.cut_to_proposal_ns,
+                        cut_to_diff_ns: finished.cut_to_diff_ns,
                         ingress_receive_ns: finished.ingress_receive_ns,
                         applied_at_ns: None,
                         due_ns: due_ns.min(finished.cut_ns),
@@ -687,6 +691,7 @@ impl Session {
         };
         let Some(FinishedDecision { cut_ns: evaluated_ns, evaluated, elapsed_ns,
             cut_to_proposal_ns: finished_cut_to_proposal_ns,
+            cut_to_diff_ns,
             ingress_receive_ns: evaluated_receive_ns }) = finished else { return Ok(()) };
         let deferred = evaluated_ns < now_ns;
         // The record's journal form was encoded by the worker: the event
@@ -712,21 +717,6 @@ impl Session {
             }
             other => other,
         };
-        {
-            static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            if now_ns.saturating_sub(LAST.load(std::sync::atomic::Ordering::Relaxed)) >= 10_000_000_000 {
-                LAST.store(now_ns, std::sync::atomic::Ordering::Relaxed);
-                eprintln!("decide took {} ms: {}", elapsed_ns / 1_000_000, match &result {
-                    Ok(record) => format!("evaluated {:?} candidates {} omissions {:?} choice {:?}",
-                        record.decision.evaluated_count, record.decision.candidate_count(),
-                        record.decision.omissions.iter().take(2)
-                            .map(|omission| (omission.label(), omission.reason()))
-                            .collect::<Vec<_>>(),
-                        record.decision.choice).chars().take(600).collect::<String>(),
-                    Err(reason) => reason.chars().take(200).collect::<String>(),
-                });
-            }
-        }
         let mut note = DecisionNote {
             sequence,
             wal_sequence: engine.wal_sequence(),
@@ -738,6 +728,7 @@ impl Session {
             superseded,
             cut_ns: evaluated_ns,
             cut_to_proposal_ns: finished_cut_to_proposal_ns,
+            cut_to_diff_ns,
             ingress_receive_ns: evaluated_receive_ns,
             applied_at_ns,
             due_ns: due_ns.min(evaluated_ns),
@@ -835,6 +826,7 @@ impl Session {
                     superseded: false,
                     cut_ns: now_ns,
                     cut_to_proposal_ns: None,
+                    cut_to_diff_ns: None,
                     ingress_receive_ns,
                     applied_at_ns: None,
                     due_ns,
@@ -2064,6 +2056,7 @@ struct FinishedDecision {
     evaluated: Result<Evaluated>,
     elapsed_ns: u64,
     cut_to_proposal_ns: Option<u64>,
+    cut_to_diff_ns: Option<u64>,
 }
 
 /// The economic search off the event thread.
@@ -2086,6 +2079,9 @@ impl DecisionWorker {
                 #[cfg(target_os = "linux")]
                 crate::model_lifecycle::lower_priority();
                 use crate::model_lifecycle::resource_pressure::{check_solver_memory, with_solver_memory};
+                mm_core::control::select::DECISION_SCRATCH_RELEASE.set(Some(
+                    crate::model_lifecycle::resource_pressure::release_solver_scratch,
+                ));
                 while let Ok(DecisionJob { state, core_cut, cut_ns, ingress_receive_ns, cut_available_at }) = inbox.recv() {
                     // Yield time for durable application before the cut
                     // expires. Queueing already spent counts against it.
@@ -2101,6 +2097,9 @@ impl DecisionWorker {
                         with_solver_memory(|| state.decide(cut_ns, core_cut, check_solver_memory))
                     })).unwrap_or_else(|_| Err("decision worker panicked".into()));
                     let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    let cut_to_diff_ns = cut_available_at
+                        .and_then(|at| std::time::Instant::now().checked_duration_since(at))
+                        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
                     // The journal JSON of the record is encoded here, not
                     // on the event thread that commits it.
                     let result = result.and_then(|record| mm_core::engine::Encoded::of(std::sync::Arc::new(record)));
@@ -2115,6 +2114,7 @@ impl DecisionWorker {
                     if outbox.send(FinishedDecision {
                         cut_ns, ingress_receive_ns, evaluated: result, elapsed_ns: elapsed,
                         cut_to_proposal_ns,
+                        cut_to_diff_ns,
                     }).is_err() {
                         return;
                     }

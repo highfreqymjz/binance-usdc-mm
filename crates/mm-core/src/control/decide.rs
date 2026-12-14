@@ -801,12 +801,13 @@ fn visit_staged(
         };
         if let StagedPlan::Staged(_, stages) = &staged {
             for stage in stages {
-                // One scratch slot per possible common branch. Background
-                // ranking and coverage reads are sequential and reuse this
-                // admission. The live reader retains only Keep across plans.
-                super::inventory::reserve_solver_items::<super::publication::Payoff>(
-                    work, stage.states.len(),
-                )?;
+                // Release construction retains the exposure. The live reader
+                // retains Keep and admits other reads only while comparing.
+                if building_release || keep {
+                    super::inventory::reserve_solver_items::<super::publication::Payoff>(
+                        work, stage.states.len(),
+                    )?;
+                }
                 exposed_branches = exposed_branches.saturating_add(stage.states.len());
             }
         }
@@ -1166,7 +1167,12 @@ impl Selector {
     /// finite on every path, `RewardMoments::utility`); the plan's B is the
     /// least over the cuts of its advantage over Keep at the same cut
     /// (`least`). Returns whether the plan was valued.
+    #[cfg(test)]
     fn push(&mut self, candidate: Candidate, values: Vec<Result<PlanValue>>, work: &mut dyn SolverWork) -> Result<bool> {
+        self.push_admitted(candidate, values, work, 0)
+    }
+
+    fn push_admitted(&mut self, candidate: Candidate, values: Vec<Result<PlanValue>>, work: &mut dyn SolverWork, scratch: u64) -> Result<bool> {
         let baseline = candidate.plan.commands.is_empty();
         let mut cuts: Vec<PlanValue> = Vec::with_capacity(values.len());
         let mut unknown = None;
@@ -1201,30 +1207,26 @@ impl Selector {
         if !self.baseline_seen {
             return Err("the first candidate is not the baseline".into());
         }
-        if let Some(reason) = unknown {
-            // An Unknown plan (its staging or read refused or Unknown) is
-            // omitted and the search goes on.
+        // No intervening admissions since the candidate read. Drop the
+        // common atoms before reserving either omission or winner storage.
+        let comparison = if let Some(reason) = unknown {
             work.recovered();
-            self.omit(candidate, reason, work)?;
-            return Ok(false);
-        }
-        if cuts.len() != self.baseline.len() {
+            Err(reason)
+        } else if cuts.len() != self.baseline.len() {
             return Err("a plan is not valued at every inventory of the support".into());
-        }
-        let mut bounds = Vec::with_capacity(cuts.len());
-        for (plan, keep) in cuts.iter().zip(&self.baseline) {
-            match advantage(plan, keep) {
-                Ok(bound) => bounds.push(bound),
-                Err(reason) => {
-                    self.omit(candidate, format!("Unknown: numerically unresolved: {reason}"), work)?;
-                    return Ok(false);
-                }
-            }
-        }
-        let (advantage, error) = match least(&bounds) {
+        } else {
+            cuts.iter().zip(&self.baseline)
+                .map(|(plan, keep)| advantage(plan, keep))
+                .collect::<Result<Vec<_>>>()
+                .and_then(|bounds| least(&bounds))
+                .map_err(|reason| format!("Unknown: numerically unresolved: {reason}"))
+        };
+        drop(cuts);
+        work.release_scratch(scratch);
+        let (advantage, error) = match comparison {
             Ok(bounds) => bounds,
             Err(reason) => {
-                self.omit(candidate, format!("Unknown: numerically unresolved: {reason}"), work)?;
+                self.omit(candidate, reason, work)?;
                 return Ok(false);
             }
         };
@@ -1329,12 +1331,19 @@ pub(super) fn search(
                 Ok(false)
             }
             Err((candidate, staged)) => {
+                let before = work.admitted();
+                if !candidate.plan.commands.is_empty() {
+                    let slots = staged.iter().try_fold(0usize, |sum, stage| sum.checked_add(stage.states.len()))
+                        .ok_or("candidate payoff count overflow")?;
+                    super::inventory::reserve_solver_items::<super::publication::Payoff>(work, slots)?;
+                }
+                let scratch = work.admitted().saturating_sub(before);
                 let values = staged.iter()
                     .map(|staged| score_published(staged, &reader))
                     .collect::<Vec<_>>();
                 let baseline = candidate.plan.commands.is_empty();
                 selector.replaced = false;
-                let valued = selector.push(candidate, values, work)?;
+                let valued = selector.push_admitted(candidate, values, work, scratch)?;
                 if let Some(target) = target && valued {
                     let index = selector.selection.valued.len() - 1;
                     let bound = selector.selection.valued[index].bound();
