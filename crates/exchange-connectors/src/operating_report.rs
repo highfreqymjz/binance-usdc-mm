@@ -681,6 +681,10 @@ mod tests {
         assert!(report(&evidence).is_err());
         evidence["receipts"] = json!([receipt, receipt]);
         assert!(report(&evidence).is_err());
+        evidence["receipts"] = json!([{"trade_id": 2, "source": "statement", "quote_qty": "100.01"}]);
+        let disputed = report(&evidence)?;
+        assert!(disputed["volume_progress"].is_null());
+        assert!(disputed["gap_usd"].is_null());
         evidence["receipts"] = json!([]);
         evidence["history_from_ns"] = json!(start + 1);
         assert!(report(&evidence)?["volume_progress"].is_null());

@@ -270,6 +270,7 @@ pub(super) fn build(
         .ok_or("volume scale overflow")?;
     let fee_scale = 10_i128.pow(mm_core::RESIDUAL_DECIMALS.into()) / scale;
     let mut receipt_checks = Vec::new();
+    let mut retained_dispute = false;
     let mut ids = std::collections::BTreeSet::new();
     for receipt in ev.into_iter().flat_map(|e| &e.receipts) {
         if !ids.insert(receipt.trade_id)
@@ -325,6 +326,14 @@ pub(super) fn build(
             }
             _ => None,
         };
+        if quote_minus_booked_18.is_some_and(|delta| delta != 0)
+            && trade
+                .execution_ms
+                .and_then(|ms| ms.checked_mul(1_000_000))
+                .is_some_and(|ns| (retain..end.min(target)).contains(&ns))
+        {
+            retained_dispute = true;
+        }
         receipt_checks.push(ReceiptCheck {
             trade_id: receipt.trade_id,
             quote_minus_booked_18,
@@ -423,7 +432,20 @@ pub(super) fn build(
     if disputed {
         missing_evidence.push("quote_quantity_discrepancy");
     }
-    let maximum_gap_on_known_usd = (target >= end).then(|| {
+    if receipt_checks
+        .iter()
+        .any(|r| r.commission_minus_booked_18.is_some_and(|delta| delta != 0))
+    {
+        missing_evidence.push("commission_discrepancy");
+    }
+    if ev.into_iter().flat_map(|e| &e.receipts).any(|r| {
+        r.commission_asset
+            .as_ref()
+            .is_some_and(|asset| asset != &id.settlement_currency)
+    }) {
+        missing_evidence.push("commission_in_other_asset");
+    }
+    let maximum_gap_on_known_usd = (target >= end && !retained_dispute).then(|| {
         (target_units - retained.converted_atom_usd_nanos).max(0) as f64 / scale as f64 / BILLION
     });
     let gap = maximum_gap_on_known_usd.filter(|_| complete && retained.unconverted_atoms == 0);
@@ -443,7 +465,6 @@ pub(super) fn build(
         .filter(|_| {
             complete
                 && state.ledger.position == 0
-                && !disputed
                 && gap.is_some_and(|g| g > 0.)
                 && later.fills == 0
                 && retained.unconverted_atoms == 0
