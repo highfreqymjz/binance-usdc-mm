@@ -184,6 +184,18 @@ pub fn price(
     precision: Precision,
     work: &mut dyn SolverWork,
 ) -> Result<Price> {
+    price_observed(rows, roots, seconds, end, precision, work, |_, _, _| {})
+}
+
+pub(super) fn price_observed(
+    rows: &[Row],
+    roots: impl IntoIterator<Item = (usize, f64, I)>,
+    seconds: f64,
+    end: &[Cash],
+    precision: Precision,
+    work: &mut dyn SolverWork,
+    mut observe: impl FnMut(usize, &Mass, f64),
+) -> Result<Price> {
     precision.check()?;
     let n = rows.len();
     if n == 0 || n != end.len() || !seconds.is_finite() || seconds < 0.0 {
@@ -241,6 +253,7 @@ pub fn price(
     let mut result = Mass::zero();
     if max_rate == 0.0 || seconds == 0.0 {
         for (i, src) in current.into_iter().enumerate() {
+            observe(i, &src, 1.0);
             let c = end[i].shifted(rows[i].flow.scale(seconds)?)?;
             result.add(src, one(), c.mean, c.second, z())?;
         }
@@ -271,6 +284,7 @@ pub fn price(
         let weight = poisson_weight(&tails, k)?;
         for &i in &active {
             let (src, c) = (&current[i], &end[i]);
+            observe(i, src, weight.midpoint());
             // The cash cross term is conditional on this exact endpoint.
             result.add(
                 *src,
@@ -696,32 +710,37 @@ pub(crate) struct DualRow {
     pub diagonal: I,
     pub square: I,
     pub maker: I,
+    pub fixed_indicator: I,
 }
 
 impl DualRow {
+    // An absorbing target retains its terminal cash and indicator for
+    // every Poisson step. Include its cross term before scaling by 1/Lambda.
+    pub fn fold(&mut self, edge: &RewardEdge, p: I, value: Cash, indicator: I) -> Result<()> {
+        self.drift = self.drift.add(p.mul(value.mean)?)?;
+        self.square = self.square.add(value.second.scale(edge.rate)?)?
+            .add(edge.first.mul(value.mean)?.scale(2.0)?)?;
+        self.fixed_indicator = self.fixed_indicator.add(p.mul(indicator)?)?;
+        Ok(())
+    }
+
     pub fn step(
         self,
         i: usize,
-        row: &Row,
         current: &[Cash],
         inverse: I,
         mut side: Option<(&[SideColumns], &mut SideColumns)>,
-        probabilities: &[I],
+        dynamic: &[(&RewardEdge, I)],
     ) -> Result<Cash> {
         let here = current[i];
         let mut m = here.mean.mul(self.idle)?.add(self.drift)?;
         let mut s = here.second.mul(self.idle)?;
         let mut cross = self.diagonal.mul(here.mean)?;
         if let Some((x, y)) = &mut side {
-            y[0] = x[i][0].mul(self.idle)?;
+            y[0] = x[i][0].mul(self.idle)?.add(self.fixed_indicator)?;
             y[1] = x[i][1].mul(self.idle)?.add(self.maker)?;
         }
-        debug_assert_eq!(row.marks.len(), probabilities.len());
-        for (e, &p) in row.marks.iter().zip(probabilities) {
-            if e.target == i {
-                continue;
-            }
-
+        for &(e, p) in dynamic {
             let c = current[e.target];
             m = m.add(p.mul(c.mean)?)?;
             s = s.add(p.mul(c.second)?)?;

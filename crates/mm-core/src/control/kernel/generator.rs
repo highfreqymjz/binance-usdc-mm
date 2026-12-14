@@ -470,7 +470,7 @@ pub(crate) trait EventLaw {
     /// (`reward_moments::BoundaryCertificate`). None: the state has no
     /// certified continuation, and every row reaching it stays Unknown.
     fn boundary_certificate(
-        &self, _state: &ModelState, _horizon: Interval,
+        &self, _state: &ModelState, _window: crate::control::publication::BoundaryWindow,
         _release: &crate::control::publication::ReleaseInputs<'_>, _work: &mut dyn SolverWork,
     ) -> Result<Option<crate::control::value::reward_moments::BoundaryCertificate>> {
         Ok(None)

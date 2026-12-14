@@ -152,7 +152,8 @@ struct PriceGrowth {
     sweep_atoms: i64,
     step_atoms: i64,
     answer_step: i64,
-    single_touch: bool,
+    max_service: Option<u64>,
+    side_rate: [f64; 2],
     static_print: bool,
     shift_rate: f64,
     answer_rate: f64,
@@ -162,7 +163,7 @@ struct PriceGrowth {
 
 impl PriceGrowth {
     #[allow(clippy::too_many_arguments)]
-    fn of(shift: &ShiftLaw, mark: &MarkUpdateLaw, response: &PriceResponse, condition: &[ConditionRow],
+    fn of(shift: &ShiftLaw, mark: &MarkUpdateLaw, response: &PriceResponse, condition: &[ConditionRow], aggressor: &[i8],
         phases: &[std::result::Result<PhaseLaw, String>; 3],
         depth: Option<&crate::control::model::DisposalDepthLaw>, tick: i64,
         work: &mut dyn SolverWork,
@@ -175,7 +176,7 @@ impl PriceGrowth {
         for (delta, p) in &shift.marks {
             if *p > 0.0 { shift_up = shift_up.max(extension(delta[0], delta[1])?); }
         }
-        let mut single_touch = true;
+        let mut max_service = Some(1_u64);
         let mut static_print = true;
         let mut trade_up = 0_i64;
         for class in response.joint_classes.iter().flatten() {
@@ -185,9 +186,9 @@ impl PriceGrowth {
                     trade_up = trade_up.max(extension(m.bid_change_ticks, m.ask_change_ticks)?);
                     static_print &= m.bid_change_ticks == 0 && m.ask_change_ticks == 0
                         && m.price_offset_ticks == 0 && m.touch_quantities.is_none();
-                    single_touch &= m.total_lots == 1 && m.ordinary_lots == Some(1)
-                        && m.price_offset_ticks == 0 && m.bid_change_ticks == 0
-                        && m.ask_change_ticks == 0 && m.touch_quantities.is_none();
+                    max_service = max_service.and_then(|previous| {
+                        Some(previous.max(u64::try_from(m.ordinary_lots?).ok()?))
+                    });
                 }
             }
         }
@@ -217,13 +218,21 @@ impl PriceGrowth {
         let valid_rate = |rate: f64| rate.is_finite() && rate >= 0.0;
         if !valid_rate(shift.rate) || tick <= 0 { return Ok(None); }
         let mut trades = 0.0_f64;
+        let mut side_rate = [0.0_f64; 2];
         for row in condition {
             if let ConditionRow::Built { trades: transitions, .. } = row {
                 work.charge(transitions.len())?;
                 if transitions.iter().any(|t| !valid_rate(t.rate)) { return Ok(None); }
+                let mut rates = [Interval::point(0.0); 2];
                 let total = transitions.iter().try_fold(Interval::point(0.0), |sum, transition| {
+                    let side = match aggressor.get(transition.channel) {
+                        Some(-1) => 0, Some(1) => 1,
+                        _ => return Err("Unknown: missing trade side".into()),
+                    };
+                    rates[side] = rates[side].add(Interval::point(transition.rate))?;
                     sum.add(Interval::point(transition.rate))
                 })?;
+                for side in 0..2 { side_rate[side] = side_rate[side].max(rates[side].upper); }
                 trades = trades.max(total.upper);
             }
         }
@@ -255,32 +264,36 @@ impl PriceGrowth {
         let answer_rate = Interval::point(command).scale(2.0)?.upper;
         let reduction_rate = fastest(post)?;
         if !rate.is_finite() || !answer_rate.is_finite() { return Ok(None); }
-        Ok(Some(Self { basis, sweep_atoms, step_atoms, rate, answer_step, answer_rate, reduction_rate, single_touch, static_print, shift_rate }))
+        Ok(Some(Self { basis, sweep_atoms, step_atoms, rate, answer_step, answer_rate, reduction_rate, max_service, side_rate, static_print, shift_rate }))
     }
 }
 
 /// Before a shift, a flat touch order needs at least k queue/print
-/// events (blockers plus the executing print). Count joins too: before
+/// events (each print serves at most B lots). Count joins too: before
 /// the kth event the displayed level cannot exceed its initial size
 /// plus k-1. This bounds removal rates without treating a join as a fill.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct FifoGate {
     events: u64,
+    service: f64,
     removal: f64,
     addition: f64,
     shift: f64,
 }
 
 impl FifoGate {
-    // Markov on falling factorials of a Poisson count (up to fourth
-    // order for bounded work). The minimum of valid bounds is valid.
+    // The survival is increasing in the mean. At its upper endpoint,
+    // p(k+n+1)/p(k+n) <= mu/(k+1). Use the same certified point mass
+    // as uniformization. No fixed truncation order or work per queue lot.
     fn tail(mean: Interval, k: u64) -> Result<Interval> {
-        let mut bound = Interval::point(1.0);
-        for index in 0..k.min(4) {
-            let divisor = Interval::from_integer(i128::from(k - index));
-            if mean.upper >= divisor.lower { break; }
-            bound = bound.mul(mean)?.div_positive(divisor)?;
-        }
+        use crate::control::value::{poisson_pmf, reward_moments::pmf_interval};
+        let one = Interval::point(1.0);
+        if k == 0 { return Ok(one); }
+        if mean.upper == 0.0 { return Ok(Interval::point(0.0)); }
+        let ratio = Interval::point(mean.upper).div_positive(Interval::from_integer(i128::from(k) + 1))?;
+        if ratio.upper >= 1.0 { return Ok(one); }
+        let mass = pmf_interval(poisson_pmf(k, mean.upper))?;
+        let bound = mass.div_positive(one.sub(ratio)?)?;
         Ok(Interval::point(bound.upper.min(1.0)))
     }
 
@@ -289,7 +302,7 @@ impl FifoGate {
     // possibility by union bound, without dividing by a small rate.
     fn restricted(self, t: Interval, nu: Interval) -> Result<[Interval; 3]> {
         let shift = t.scale(self.shift)?;
-        let count = nu.add(t.scale(self.removal)?)?.add(t.scale(self.addition)?)?;
+        let count = t.scale(self.service)?.add(t.scale(self.removal)?)?.add(t.scale(self.addition)?)?;
         let gate = |j| -> Result<Interval> {
             // A shift cannot execute the first maker fill. With no
             // inserted point, both a shift and an independent trade
@@ -315,7 +328,7 @@ pub(crate) struct CashGrowth {
     reduction_limit: i128,
     flat: bool,
     fifo: Option<FifoGate>,
-    static_print: Option<(f64, i128)>,
+    static_print: Option<(f64, i128, bool)>,
     answer_slope: f64,
     answer_rate: f64,
     reduction_rate: f64,
@@ -351,11 +364,14 @@ impl CashGrowth {
                     Interval::point(answers.upper.min(ceiling.square()?.upper)))
             }
         };
-        let count = answer_mean.add(Interval::point(reductions.upper.min(limit.upper)))?;
-        let variance = answer_variance.add(Interval::point(reductions.upper.min(limit.square()?.upper)))?;
+        let reduction_mean = Interval::point(reductions.upper.min(limit.upper));
+        let reduction_variance = Interval::point(reductions.upper.min(limit.square()?.upper));
+        let count = answer_mean.add(reduction_mean)?;
+        let variance = answer_variance.add(reduction_variance)?;
         let jump = Interval::point(self.slope);
         let answer = Interval::point(self.answer_slope);
-        let fixed = Interval::point(self.lower.abs().max(self.upper.abs())).add(answer.mul(count)?)?;
+        let commands = answer.mul(count)?;
+        let fixed = Interval::point(self.lower.abs().max(self.upper.abs())).add(commands)?;
         // No market event from flat implies no execution and no cash.
         // Condition only on independent dominating clocks, never on an
         // assumption of independence between a fill and the price path.
@@ -364,8 +380,13 @@ impl CashGrowth {
             _ => [Interval::point(if self.flat { nu.upper.min(1.0) } else { 1.0 }), nu, nu.square()?],
         };
         let market = jump.mul(first)?;
-        let magnitude = fixed.mul(active)?.add(market)?.upper;
-        let mut mean = Interval::new(-magnitude, magnitude)?;
+        // Keep the two endpoints distinct for inventory carried into
+        // this state. The raw second moment still uses absolute growth.
+        let directional = |variable: Interval| -> Result<Interval> {
+            Interval::new(self.lower.min(0.0), self.upper.max(0.0))?.mul(active)?
+                .add(Interval::new(-variable.upper, variable.upper)?)
+        };
+        let mut mean = directional(commands.mul(active)?.add(market)?)?;
         let mut second = fixed.square()?.add(answer.square()?.mul(variance)?)?.mul(active)?
             .add(fixed.mul(market)?.scale(2.0)?)?
             .add(jump.square()?.mul(second_factorial.add(first)?)?)?.upper;
@@ -374,14 +395,20 @@ impl CashGrowth {
         // its last external lot. Charge at most one vacate per maker
         // fill, independently of the number of public prints. Shifts
         // still pay the full primary + completion cost.
-        if let Some((rate, lots)) = self.static_print {
+        if let Some((rate, lots, shared)) = self.static_print {
             let shifts = duration.scale(rate)?;
-            let retire = answer.mul(Interval::from_integer(lots))?;
-            let base = fixed.add(retire)?;
+            // With no cancellation before T, a vacate by fill and one
+            // by cancellation spend distinct lots of the same potential.
+            // Only protective reductions have a separate clock.
+            let (mean_count, var) = if shared {
+                (reduction_mean, reduction_variance)
+            } else { (count, variance) };
+            let retire = answer.mul(Interval::from_integer(lots).add(mean_count)?)?;
+            let base = Interval::point(self.lower.abs().max(self.upper.abs())).add(retire)?;
             let shift_cash = jump.mul(shifts)?;
-            let cap = base.mul(active)?.add(shift_cash)?.upper;
-            mean = Interval::new(mean.lower.max(-cap), mean.upper.min(cap))?;
-            second = second.min(base.square()?.add(answer.square()?.mul(variance)?)?.mul(active)?
+            let cap = directional(retire.mul(active)?.add(shift_cash)?)?;
+            mean = Interval::new(mean.lower.max(cap.lower), mean.upper.min(cap.upper))?;
+            second = second.min(base.square()?.add(answer.square()?.mul(var)?)?.mul(active)?
                 .add(base.mul(shift_cash)?.scale(2.0)?)?
                 .add(jump.square()?.mul(shifts.square()?.add(shifts)?)?)?.upper);
         }
@@ -521,8 +548,9 @@ pub(crate) struct ProductionLaw<'a> {
 /// commitments and the optional FIFO stopping barrier have been evaluated.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct GrowthKey {
-    fifo: Option<[u64; 3]>,
+    fifo: Option<[u64; 4]>,
     passive_only: bool,
+    single_switch: bool,
     bid: i64, ask: i64, cap: i64, floor: i64, max_mark: i64,
     purchases: i64, sales: i64, q: i64, cursor: usize,
     basis_low: Option<i128>,
@@ -1011,15 +1039,19 @@ impl<'a> ProductionLaw<'a> {
             let shift = ShiftLaw::of(&model.execution.evidence, tick_atoms).map_err(|reason| unknown(&reason));
             let mark = MarkUpdateLaw::of(mark.mark_updates.as_ref()).map_err(|reason| unknown(&reason));
             let mut growth = match (&shift, &mark) {
-                (Ok(shifts), Ok(marks)) => PriceGrowth::of(shifts, marks, response, &chain.1, &phases,
+                (Ok(shifts), Ok(marks)) => PriceGrowth::of(shifts, marks, response, &chain.1, &aggressor, &phases,
                     model.execution.disposal_depth.as_ref(), tick_atoms, work)?,
                 _ => None,
             };
             if let Some(envelope) = &mut growth {
                 for channel in &model.market.parameters.channels {
                     work.charge(channel.marks.bins.len().saturating_add(1))?;
-                    envelope.single_touch &= channel.marks.tail_probability == 0.0
-                        && channel.marks.bins.iter().all(|bin| bin.upper <= 1);
+                    if channel.marks.tail_probability != 0.0 {
+                        envelope.max_service = None;
+                    }
+                    for bin in &channel.marks.bins {
+                        envelope.max_service = envelope.max_service.and_then(|m| Some(m.max(u64::try_from(bin.upper).ok()?)));
+                    }
                 }
             }
             let translation = match (&shift, &mark) {
@@ -2373,7 +2405,8 @@ impl ProductionLaw<'_> {
     /// for friction. Fees rounded up per atom are subadditive, so each
     /// range extension can be charged independently.
     fn committed_boundary(
-        &self, state: &ModelState, release: &crate::control::publication::ReleaseInputs<'_>,
+        &self, state: &ModelState, window: crate::control::publication::BoundaryWindow,
+        release: &crate::control::publication::ReleaseInputs<'_>,
         work: &mut dyn SolverWork,
     ) -> Result<Option<CashGrowth>> {
         let contract = release.contract;
@@ -2424,44 +2457,68 @@ impl ProductionLaw<'_> {
         // potential (final plan §3.2): P_b, P_a bound the cumulative Maker
         // buys and sells, the declared inventory absorption included.
         // Liquidation is accounted separately.
-        let [buy, sell] = core.commitment_potential()?;
+        // Disposal never sends a fresh Maker order. The synthetic
+        // opposite leg of the ordinary absorption policy ends at T.
+        let [buy, sell] = if window.disposal { core.committed_lots()? } else { core.commitment_potential()? };
         let atoms = |lots: u64| release.economics.pricing.quantity_atoms(lots);
         let purchases = atoms(buy)?;
         let sales = atoms(sell)?;
         let q = release.economics.pricing.quantity_atoms(core.inventory)?;
         let fifo = (|| -> Option<FifoGate> {
-            if q != 0 || !growth.single_touch
+            let batch = growth.max_service?;
+            if q != 0 || !growth.static_print
                 || core.reduce.is_some() || core.deferred.iter().any(Option::is_some)
                 || core.unreported.iter().any(Option::is_some) || core.own_level.iter().any(Option::is_some)
             { return None; }
-            let blockers = core.touch_lots[0]?.min(core.touch_lots[1]?)
-                .min(core.orders.iter().flatten().map(|order| order.ahead).min().unwrap_or(u64::MAX));
-            let mut removal = Interval::point(0.0);
-            let mut addition = Interval::point(0.0);
+            // While flat the reference can only retire inherited generations.
+            // A pending Post joins behind the surviving external level. Until
+            // a shift or a first execution, the opposite unowned touch cannot
+            // serve this queue. Ignore it even if it has no lots ahead.
+            let mut active = [false; 2];
+            let mut blockers = u64::MAX;
             for side in 0..2 {
-                let level = core.touch_lots[side]?;
                 let best = [bid, ask][side];
                 if let Some(order) = core.orders[side] {
-                    if order.price_ticks.checked_mul(self.tick_atoms)? != best { return None; }
+                    if order.price_ticks.checked_mul(self.tick_atoms)? != best
+                        || order.ahead > core.touch_lots[side]? { return None; }
+                    active[side] = true;
+                    blockers = blockers.min(order.ahead);
                 }
-                if let Some(cmd) = core.pending[side]
-                    && let Some(order) = cmd.replacement
-                    && order.price_ticks.checked_mul(self.tick_atoms)? != best { return None; }
+                if let Some(cmd) = core.pending[side] {
+                    if cmd.kind != CommandKind::Post || cmd.replacement?.price_ticks.checked_mul(self.tick_atoms)? != best
+                        || active[side] { return None; }
+                    active[side] = true;
+                    blockers = blockers.min(core.touch_lots[side]?);
+                }
+            }
+            let service = match active {
+                [true, false] => growth.side_rate[0],
+                [false, true] => growth.side_rate[1],
+                [true, true] => growth.rate,
+                _ => return None,
+            };
+            // Reaching our first lot consumes strictly more than the
+            // initial blockers. A one-lot cancellation also costs a point.
+            let events = (blockers / batch).checked_add(1)?;
+            if events == 1 { return None; }
+            let mut removal = Interval::point(0.0);
+            let mut addition = Interval::point(0.0);
+            for (side, held) in active.into_iter().enumerate() {
+                if !held { continue; }
+                let level = core.touch_lots[side]?.checked_add(events - 1)?;
                 let (join, leave) = self.level_rates(side).ok()?;
-                removal = removal.add(Interval::point(leave * level.checked_add(blockers)? as f64)).ok()?;
+                removal = removal.add(Interval::point(leave * level as f64)).ok()?;
                 addition = addition.add(Interval::point(join)).ok()?;
             }
-            (blockers > 0).then_some(FifoGate {
-                events: blockers.checked_add(1)?, removal: removal.upper, addition: addition.upper, shift: growth.shift_rate,
-            })
+            Some(FifoGate { events, service, removal: removal.upper, addition: addition.upper, shift: growth.shift_rate })
         })();
-        let fifo_key = fifo.map(|g| [g.events, g.removal.to_bits(), g.addition.to_bits()]);
+        let fifo_key = fifo.map(|g| [g.events, g.service.to_bits(), g.removal.to_bits(), g.addition.to_bits()]);
         let passive_only = self.report.is_some_and(|law| law.reports == law.immediate && law.reports > 0)
             && core.unreported.iter().all(Option::is_none) && core.reduce.is_none()
             && core.deferred.iter().all(Option::is_none)
             && core.pending.iter().flatten().all(|p| p.kind == CommandKind::Post);
         let basis_low = core.isolated_basis.map(|b| b[0]);
-        let key = GrowthKey { basis_low, passive_only, fifo: fifo_key, bid, ask, cap, floor, max_mark, purchases, sales, q, cursor: state.funding_cursor };
+        let key = GrowthKey { basis_low, passive_only, single_switch: window.single_switch, fifo: fifo_key, bid, ask, cap, floor, max_mark, purchases, sales, q, cursor: state.funding_cursor };
         if let Some(cached) = self.boundaries.and_then(|memo| memo.read(&key)) { return Ok(Some(cached)); }
         work.charge(contract.maintenance.len().saturating_add(1))?;
         // A forced close may retire all of q before any delayed fills.
@@ -2498,6 +2555,14 @@ impl ProductionLaw<'_> {
         {
             basis_low.and_then(|low| solvent_radius(contract, low, q, peak, floor, cap))
         } else { None };
+        // Without forced closure the first protective reduction reserves
+        // every same-side remainder and refuses any opposite commitment.
+        // Thereafter no new Maker can post and inventory cannot reverse.
+        // Pair count is max(q+ + buys, q- + sells). Above the solvent
+        // radius restore the full reversal bound, including base spread.
+        let pairs = if passive_only && radius.is_some() { i128::from(peak) } else { reduced };
+        let extra_spread = Interval::from_integer(contract.notional(cap - floor, 1)?).div_positive(money)?
+            .mul(Interval::from_integer(reduced - pairs))?;
         let clearance_unit = |price| -> Result<Interval> {
             Interval::from_integer(contract.notional(price, 1)?).div_positive(money)?
                 .mul(Interval::from_integer(clearance))?
@@ -2522,10 +2587,33 @@ impl ProductionLaw<'_> {
             let marked = Interval::from_integer(contract.notional(mark, peak)?).div_positive(money)?;
             let friction = fees.add(marked.scale(rate)?)?.upper;
             let spread = Interval::from_integer(contract.notional(range, 1)?).div_positive(money)?;
-            Ok(spread.mul(Interval::from_integer(reduced))?.add(Interval::point(friction))?.upper)
+            let mut value = spread.mul(Interval::from_integer(if base { pairs } else { reduced }))?;
+            if !base && pairs < reduced && let Some(r) = radius {
+                value = value.add(extra_spread.mul(Interval::from_integer(price.into()))?
+                    .div_positive(Interval::from_integer(i128::from(r) + 1))?)?;
+            }
+            Ok(value.add(Interval::point(friction))?.upper)
         };
-        let upper = terms(cap, max_mark, cap - floor, true)?;
-        let lower = -upper;
+        let symmetric = terms(cap, max_mark, cap - floor, true)?;
+        // The |q| initial legs are paired at the known economic mid X,
+        // never at an adversarial endpoint. Each long therefore earns
+        // [floor-X, cap-X] before expansion; reverse this for a short.
+        // All new pairs, forced closures, fees and jumps retain their
+        // full bounds. Evaluate distances in doubled atoms (odd spreads).
+        let (lower, upper) = if q == 0 {
+            (-symmetric, symmetric)
+        } else {
+            let twice_mid = i128::from(bid) + i128::from(ask);
+            let saved = |distance: i128| -> Result<f64> {
+                let cash = Interval::from_integer(distance).scale(0.5)?
+                    .mul(Interval::from_integer(contract.notional(1, q.checked_abs().ok_or("inventory overflow")?)?))?
+                    .div_positive(money)?;
+                Ok(Interval::point(symmetric).sub(cash)?.upper)
+            };
+            let up = saved(twice_mid - 2 * i128::from(floor))?;
+            let down = saved(2 * i128::from(cap) - twice_mid)?;
+            if q > 0 { (-down, up) } else { (-up, down) }
+        };
         let jump = |step| if step == 0 || reduced == 0 { Ok(0.0) } else { terms(step, step, step, false) };
         let slope = jump(growth.step_atoms)?;
         let answer_slope = jump(growth.answer_step)?;
@@ -2536,22 +2624,23 @@ impl ProductionLaw<'_> {
         if !(lower.is_finite() && upper.is_finite() && slope.is_finite() && slope >= 0.0) {
             return Ok(None);
         }
-        // Under the default reference there is no repricing before H.
-        // At each of H and T, at most two inherited working/in-flight
-        // generations can be retired. Between them a fresh passive Post
-        // can only be cancelled if inventory changed after it was sized:
-        // it was the only reducing order, reports are immediate and the
-        // absorbing policy keeps any compatible remainder. Charge both
-        // sides at each switch. Between switches only one reducing
-        // side can post at a time, so one extra cancellation per change
-        // covers every otherwise incompatible fresh generation.
         let fills = i128::from(buy) + i128::from(sell);
         let reduction_limit = i128::from(core.inventory).abs() + fills;
-        let answer_limit = passive_only.then_some(4 + fills + reduction_limit);
+        // Only a cancellation that retires a resting generation can
+        // vacate a level. ReferencePolicy only posts. At the final switch
+        // at most one generation per committed side survives. A distinct
+        // calendar absorption phase may cancel at both switches and on
+        // each intervening inventory change.
+        let sides = i128::from(buy > 0) + i128::from(sell > 0);
+        let answer_limit = passive_only.then_some(if window.single_switch {
+            sides
+        } else {
+            2 * sides + fills + reduction_limit
+        });
         let result = CashGrowth {
             lower, upper, fifo, flat: q == 0, slope, rate: growth.rate,
             answer_slope, answer_rate: growth.answer_rate, reduction_rate: growth.reduction_rate,
-            reduction_limit, answer_limit, static_print: growth.static_print.then_some((growth.shift_rate, fills)),
+            reduction_limit, answer_limit, static_print: growth.static_print.then_some((growth.shift_rate, fills, passive_only && window.single_switch)),
         };
         if let Some(memo) = self.boundaries { memo.keep(key, result, work)?; }
         Ok(Some(result))
@@ -2573,17 +2662,18 @@ impl EventLaw for ProductionLaw<'_> {
 
 
     fn boundary_certificate(
-        &self, state: &ModelState, horizon: Interval,
+        &self, state: &ModelState, window: crate::control::publication::BoundaryWindow,
         release: &crate::control::publication::ReleaseInputs<'_>, work: &mut dyn SolverWork,
     ) -> Result<Option<crate::control::value::reward_moments::BoundaryCertificate>> {
         use crate::control::value::reward_moments::{BoundaryCertificate, RewardMoments};
         work.charge(1)?;
+        let horizon = window.duration;
         horizon.validate()?;
         if horizon.lower < 0.0 { return Err("negative first exit horizon".into()); }
         if crate::control::terminal::wealth_is_final(&state.core) && state.core.unreported.iter().all(Option::is_none) {
             return Ok(Some(BoundaryCertificate { moments: RewardMoments::deterministic(Interval::point(0.0))? }));
         }
-        let Some(growth) = self.committed_boundary(state, release, work)? else { return Ok(None) };
+        let Some(growth) = self.committed_boundary(state, window, release, work)? else { return Ok(None) };
         let Some(build) = self.boundaries else { return growth.certificate(horizon).map(Some) };
         let (proof, reused) = build.proofs.0.lock().map_err(|_| "exit proof cache poisoned")?
             .evaluate(growth, horizon, work)?;
@@ -2700,7 +2790,7 @@ pub(crate) mod tests {
 
     #[test]
     fn fifo_gate_encloses_poisson_tail_and_size_biased_moments() {
-        let gate = FifoGate { events: 5, removal: 0.0, addition: 0.0, shift: 0.0 };
+        let gate = FifoGate { events: 5, service: 0.3, removal: 0.0, addition: 0.0, shift: 0.0 };
         let nu = 0.3_f64;
         let bounds = gate.restricted(Interval::point(1.0), Interval::point(nu)).unwrap();
         let mut p = (-nu).exp();
@@ -2717,6 +2807,33 @@ pub(crate) mod tests {
         for (bound, exact) in bounds.iter().zip(actual) {
             assert!(bound.upper >= exact && bound.upper < 0.001);
         }
+    }
+
+    #[test]
+    fn fifo_tail_encloses_exact_mass_near_mode_and_far_from_it() {
+        for mu in [0.0_f64, 0.3, 1.0, 7.5, 30.0] {
+            let mut p = (-mu).exp();
+            let mut masses = Vec::new();
+            for k in 0..180 {
+                masses.push(p);
+                p *= mu / (k + 1) as f64;
+            }
+            for k in [0, 1, 2, 5, 10, 29, 30, 31, 40, 75] {
+                let bound = FifoGate::tail(Interval::point(mu), k).unwrap().upper;
+                let exact = masses[k as usize..].iter().sum::<f64>();
+                assert!(bound <= 1.0 && bound >= exact.min(1.0), "{mu}, {k}, {bound}, {exact}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_single_vacate_is_paid_once_even_when_cancel_and_fill_race() {
+        let growth = CashGrowth { lower: -2.0, upper: 1.0, flat: false, fifo: None,
+            static_print: Some((0.0, 1, true)), rate: 5.0, slope: 2.0, answer_limit: Some(1),
+            reduction_limit: 0, reduction_rate: 0.0, answer_rate: 5.0, answer_slope: 1.0 };
+        let m = growth.certificate(Interval::point(1.0)).unwrap().moments;
+        assert!(m.mean.contains(-3.0) && m.mean.contains(2.0) && m.mean.width() < 5.000001);
+        assert!(m.second.contains(9.0) && m.second.upper < 9.000001);
     }
 
     #[test]

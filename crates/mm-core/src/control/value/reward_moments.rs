@@ -249,12 +249,16 @@ impl RewardRates {
             diagonal: self.diagonal,
             square: self.second,
             maker: self.maker.mul(inverse)?,
+            fixed_indicator: Interval::point(0.0),
         })
     }
 }
 
 pub(crate) fn poisson_weight(tails: &super::PoissonTails, step: u64) -> Result<Interval> {
-    let (weight, error) = tails.pmf(step);
+    pmf_interval(tails.pmf(step))
+}
+
+pub(crate) fn pmf_interval((weight, error): (f64, f64)) -> Result<Interval> {
     if !error.is_finite() || error >= 1.0 {
         return Interval::new(0.0, 1.0);
     }
@@ -262,7 +266,10 @@ pub(crate) fn poisson_weight(tails: &super::PoissonTails, step: u64) -> Result<I
     let one = Interval::point(1.0);
     let estimate = Interval::point(weight);
     let lower = estimate.div_positive(one.add(error)?)?.lower.next_down();
-    let upper = estimate.div_positive(one.sub(error)?)?.upper.next_up();
+    // A subnormal (including zero) needs one absolute rounding unit
+    // before correcting the relative error of the exponential.
+    let numerator = if weight < f64::MIN_POSITIVE { Interval::point(weight.next_up()) } else { estimate };
+    let upper = numerator.div_positive(one.sub(error)?)?.upper.next_up();
     Interval::new(lower.max(0.0), upper.min(1.0))
 }
 
@@ -740,7 +747,7 @@ fn propagate(
     let inverse = Interval::point(1.0).div_positive(uniform)?;
     // Precompute row coefficients once, outside the Poisson loop.
     reserve_solver_items::<DualRow>(work, count)?;
-    let dual = rates.into_iter().map(|r| r.dual(inverse)).collect::<Result<Vec<_>>>()?;
+    let mut dual = rates.into_iter().map(|r| r.dual(inverse)).collect::<Result<Vec<_>>>()?;
     let maker_step = dual.iter().map(|r| r.maker.upper).fold(0.0, f64::max);
     // P is stochastic. Each step grows ||u|| by at most ||B||/Λ
     // and ||v|| by (||S1|| + 2||B||·||u||)/Λ. No assumption that
@@ -823,20 +830,41 @@ fn propagate(
             fixed[i] = false;
         }
     }
-    // Q and Lambda are constant throughout this certified Poisson series.
-    // Round each off-diagonal probability once, in original edge order.
-    let edges = rows.iter().try_fold(0usize, |n,r| n.checked_add(r.marks.len()))
+    // Only dynamic off-diagonal edges require a product per step.
+    // The full generator above still controls the tail norm and work
+    // for constructing the coefficients. Never fold a price alias.
+    let active = |i: usize| !fixed[i] && lifts.source(i) == i;
+    let edges = rows.iter().enumerate().filter(|(i, _)| active(*i))
+        .try_fold(0usize, |n, (i, r)| n.checked_add(r.marks.iter()
+            .filter(|e| e.target != i && !fixed[e.target]).count()))
         .ok_or("transition coefficient overflow")?;
-    reserve_solver_items::<Interval>(work, edges)?;
-    reserve_solver_items::<usize>(work, count)?;
-    let mut probabilities = Vec::with_capacity(edges);
-    let mut offsets = Vec::with_capacity(count);
+    reserve_solver_items::<(&RewardEdge, Interval)>(work, edges)?;
+    let sources = (0..count).filter(|&i| active(i)).count();
+    let copies = (0..count).filter(|&i| lifts.source(i) != i).count();
+    reserve_solver_items::<(usize, usize)>(work, sources + copies)?;
+    let mut dynamic = Vec::with_capacity(edges);
+    let mut live = Vec::with_capacity(sources);
+    let mut aliases = Vec::with_capacity(copies);
+    work.charge(cost)?;
     for (i, row) in rows.iter().enumerate() {
-        offsets.push(probabilities.len());
-        for edge in &row.marks {
-            probabilities.push(if edge.target == i { Interval::point(0.0) } else { inverse.scale(edge.rate)? });
+        if fixed[i] { continue; }
+        if lifts.source(i) != i {
+            aliases.push((i, lifts.source(i)));
+            continue;
         }
+        for edge in &row.marks {
+            if edge.target == i { continue; }
+            let p = inverse.scale(edge.rate)?;
+            if fixed[edge.target] {
+                let g = probability_current.as_ref().map_or(Interval::point(0.0), |x| x[edge.target][0]);
+                dual[i].fold(edge, p, current[edge.target], g)?;
+            } else {
+                dynamic.push((edge, p));
+            }
+        }
+        live.push((i, dynamic.len()));
     }
+    cost = (live.len() + aliases.len()).checked_add(dynamic.len()).ok_or("transition work overflow")?;
     for i in 0..count {
         if fixed[i] {
             next[i] = current[i];
@@ -849,7 +877,7 @@ fn propagate(
     while pending > 0 {
         let steps = Interval::from_integer(i128::from(k));
         for (position, point) in grid.iter_mut().enumerate().filter(|(_, point)| point.error.is_none()) {
-            work.charge(count)?;
+            work.charge(live.len())?;
             let GridPoint {
                 seconds,
                 time,
@@ -865,15 +893,13 @@ fn propagate(
                 weight = weight.hull(poisson_weight(&mode, k)?);
             }
             lifts.accumulate(slopes, weight)?;
-            for (index, (sum, term)) in accumulated.iter_mut().zip(&current).enumerate() {
-                if fixed[index] || lifts.source(index) != index { continue; }
-                sum.mean = sum.mean.add(weight.mul(term.mean)?)?;
-                sum.second = sum.second.add(weight.mul(term.second)?)?;
-            }
-            if position == last && let (Some(sums), Some(terms)) = (probability_sum.as_mut(), probability_current.as_ref()) {
-                for (index, (sum, term)) in sums.iter_mut().zip(terms).enumerate() {
-                    if fixed[index] || lifts.source(index) != index { continue; }
-                    for j in 0..2 { sum[j] = sum[j].add(weight.mul(term[j])?)?; }
+            let mut sides = probability_sum.as_mut().zip(probability_current.as_ref()).filter(|_| position == last);
+            for &(i, _) in &live {
+                let sum = &mut accumulated[i];
+                sum.mean = sum.mean.add(weight.mul(current[i].mean)?)?;
+                sum.second = sum.second.add(weight.mul(current[i].second)?)?;
+                if let Some((sums, terms)) = &mut sides {
+                    for j in 0..2 { sums[i][j] = sums[i][j].add(weight.mul(terms[i][j])?)?; }
                 }
             }
 
@@ -903,7 +929,7 @@ fn propagate(
             if mean_tail <= tolerance.mean.lower && second_tail <= tolerance.second.lower {
                 lifts.restore(rows, slopes, accumulated)?;
                 if position == last && let Some(sums) = probability_sum.as_mut() {
-                    for i in 0..count { sums[i] = sums[lifts.source(i)]; }
+                    for &(i, src) in &aliases { sums[i] = sums[src]; }
                     // 0 ≤ Pⁿg ≤ 1: the omitted Poisson mass bounds the tail.
                     for (i, sum) in sums.iter_mut().enumerate() {
                         if fixed[i] {
@@ -950,16 +976,15 @@ fn propagate(
         }
         work.charge(cost)?;
 
-        for (index, (row, &summary)) in rows.iter().zip(&dual).enumerate() {
-            if fixed[index] { continue; }
-            let source = lifts.source(index);
-            if source != index {
-                if let Some(to) = &mut probability_next { to[index] = to[source]; }
-                continue;
-            }
+        let mut begin = 0;
+        for &(index, end) in &live {
             let indicator = probability_current.as_deref().zip(probability_next.as_mut())
                 .map(|(from, to)| (from, &mut to[index]));
-            next[index] = summary.step(index, row, &current, inverse, indicator, &probabilities[offsets[index]..][..row.marks.len()])?;
+            next[index] = dual[index].step(index, &current, inverse, indicator, &dynamic[begin..end])?;
+            begin = end;
+        }
+        if let Some(to) = &mut probability_next {
+            for &(i, src) in &aliases { to[i] = to[src]; }
         }
         lifts.advance(rows, &current, &mut next, uniform, work)?;
         if let (Some(from), Some(to)) = (probability_current.as_mut(), probability_next.as_mut()) {
@@ -986,6 +1011,30 @@ fn propagate(
 mod tests {
     use super::*;
 
+    #[test]
+    fn folded_exit_preserves_signed_cross_term_and_side_columns() {
+        let p = Interval::point;
+        let mut exit = RewardEdge::new(1);
+        exit.absorb(2.0, p(-3.0)).unwrap();
+        let mut live = RewardEdge::new(2);
+        live.absorb(1.0, p(2.0)).unwrap();
+        let row = RewardRow { price: None, flow: p(-1.0), marks: vec![exit, live] };
+        let inverse = p(0.25);
+        let mut dual = RewardRates::collect(0, &row, 3).unwrap().0.dual(inverse).unwrap();
+        let cash = [1.0, -2.0, 4.0].map(|v| RewardMoments::deterministic(p(v)).unwrap());
+        let cols = [[p(0.0), p(2.0)], [p(1.0), p(0.0)], [p(0.0), p(6.0)]];
+        let mut a = [p(0.0); 2];
+        let mut b = a;
+        let edges = [(&row.marks[0], p(0.5)), (&row.marks[1], p(0.25))];
+        let direct = dual.step(0, &cash, inverse, Some((&cols, &mut a)), &edges).unwrap();
+        dual.fold(edges[0].0, edges[0].1, cash[1], cols[1][0]).unwrap();
+        let folded = dual.step(0, &cash, inverse, Some((&cols, &mut b)), &edges[1..]).unwrap();
+        for (x, y) in [(direct.mean, folded.mean), (direct.second, folded.second), (a[0], b[0]), (a[1], b[1])] {
+            assert!(x.lower <= y.upper && y.lower <= x.upper);
+            assert!(x.width() < 1e-10 && y.width() < 1e-10);
+        }
+    }
+
     /// The per-successor aggregate gives the same moment step as the marks
     /// one by one: Σ p_e (c + d_e) and Σ p_e (s + d_e² + 2 d_e c).
     #[test]
@@ -1000,7 +1049,7 @@ mod tests {
         let uniform = Interval::point(4.0);
         let (rates, _) = RewardRates::collect(0, &row, 1).unwrap();
         let inverse = Interval::point(1.0).div_positive(uniform).unwrap();
-        let step = rates.dual(inverse).unwrap().step(0, &row, &[successor], inverse, None, &row.marks.iter().map(|e| inverse.scale(e.rate).unwrap()).collect::<Vec<_>>()).unwrap();
+        let step = rates.dual(inverse).unwrap().step(0, &[successor], inverse, None, &[]).unwrap();
         let idle = 1.0 - 2.0 / 4.0;
         let (mut mean, mut second) = (idle * 1.5, idle * 4.0);
         for &(rate, change) in &marks {
