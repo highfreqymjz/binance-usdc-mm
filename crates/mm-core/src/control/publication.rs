@@ -1257,15 +1257,23 @@ pub(crate) struct BoundaryWindow {
     pub duration: Interval,
     pub disposal: bool,
     pub single_switch: bool,
+    /// An ordinary first exit has an unknown time to T but still
+    /// precedes the entire fixed [T,T_g] disposal segment.
+    pub ordinary_exit: Option<(Interval, Interval)>,
 }
 
 fn boundary_window(inputs: &ReleaseInputs<'_>, start: u64) -> Result<BoundaryWindow> {
     let disposal = start >= inputs.operating_end_ns;
+    let ordinary_exit = if !disposal && inputs.rolling && inputs.funding.is_empty()
+        && inputs.operating_end_ns < inputs.cutoff_ns {
+        Some((disposal_duration(start, inputs.operating_end_ns)?,
+            disposal_duration(inputs.operating_end_ns, inputs.cutoff_ns)?))
+    } else { None };
     Ok(BoundaryWindow {
+        ordinary_exit,
         duration: disposal_duration(start, inputs.cutoff_ns)?,
         disposal,
-        single_switch: disposal || (inputs.rolling && inputs.funding.is_empty()
-            && inputs.operating_end_ns < inputs.cutoff_ns),
+        single_switch: disposal || ordinary_exit.is_some(),
     })
 }
 

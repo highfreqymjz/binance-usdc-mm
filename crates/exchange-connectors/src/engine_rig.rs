@@ -1339,6 +1339,17 @@ fn audit_touches(taker_millibp: i64) -> RigResult<()> {
             metrics.candidates_valued, metrics.candidates_total, metrics.stages.best_lower_bound,
             metrics.stages.unresolved_candidates, metrics.stages.positive_candidates, record.plan.commands.len());
         assert!(metrics.baseline_valued && metrics.candidates_valued > 0);
+        let [bid, ask, both] = metrics.stages.first_advantages.map(|interval| interval.expect("covered archive"));
+        if taker_millibp > 0 {
+            // Under this fixture the shallow side and Both pay the
+            // protective exit cost too often to beat Keep. Do not
+            // silently revert to treating all plans as unresolved.
+            let (shallow, deep) = if touch[1] < touch[3] { (bid, ask) } else { (ask, bid) };
+            assert!(shallow[1] < 0. && both[1] < 0.);
+            assert!(deep[0] < 0. && deep[1] > 0.);
+            assert_eq!(metrics.stages.unresolved_candidates, 1);
+        }
+        assert!(record.plan.commands.is_empty());
         assert!(metrics.stages.shared_inventory_rows > 0);
         assert_eq!(metrics.stages.disposal_states, 0);
     }
