@@ -25,13 +25,18 @@ jobs:
           lscpu
           rustup toolchain install stable --profile minimal
           rustc +stable -Vv
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/build"
           for variant in before after; do
-            (cd "$variant"; git rev-parse HEAD
+            (cd "$variant"; git rev-parse HEAD; export CARGO_TARGET_DIR="$RUNNER_TEMP/build-$variant"
               cargo +stable test --locked --release -p exchange-connectors --lib --no-run --message-format=json > "$RUNNER_TEMP/build.json")
             binary=$(jq -r 'select(.reason=="compiler-artifact" and .target.name=="exchange_connectors" and .profile.test and .executable != null) | .executable' "$RUNNER_TEMP/build.json")
             cp "$binary" "$RUNNER_TEMP/$variant"
           done
+          for variant in before after; do
+            "$RUNNER_TEMP/$variant" --exact engine_rig::archived_touch_coverage --nocapture > "$RUNNER_TEMP/$variant.log" 2>&1
+            grep -oE 'canonical_states: [0-9]+|poisson_steps: [0-9]+' "$RUNNER_TEMP/$variant.log"
+          done
+          grep -q 'canonical_states: 3495,' "$RUNNER_TEMP/before.log"
+          grep -q 'canonical_states: 1574,' "$RUNNER_TEMP/after.log"
           sha256sum "$RUNNER_TEMP/before" "$RUNNER_TEMP/after"
           ! cmp -s "$RUNNER_TEMP/before" "$RUNNER_TEMP/after"
       - name: ABBA matched samples
