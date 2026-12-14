@@ -77,6 +77,7 @@ pub(crate) struct Rig {
     pub(crate) session: Session,
     scope: crate::protocol::market::Scope,
     connection: u32,
+    initial_solve: Option<mm_core::engine::ReleaseSolve>,
 }
 
 impl Rig {
@@ -104,7 +105,7 @@ impl Rig {
         };
         let session = Session::new(binding, &engine)?;
         let scope = crate::protocol::market::Scope::new(&contract.identity, *contract.units());
-        Ok(Self { directory, engine, session, scope, connection: 1 })
+        Ok(Self { directory, engine, session, scope, connection: 1, initial_solve: None })
     }
 
     /// The REST depth snapshot `GET /fapi/v1/depth`, as the stream worker
@@ -496,7 +497,8 @@ fn market_rig(
     let hash = mm_core::journal::parse_hex(&through.chain_sha256).ok_or("invalid rig watermark")?;
     let memory_cut = rig.engine.state_sequence_at(through.sequence, &hash).ok_or("missing durable memory cut")?;
     rig.engine.install_model(&mm_core::engine::Encoded::of(std::sync::Arc::clone(&model))?, at, Some(memory_cut))?;
-    let (continuation, _, _, through) = solve_quoting_release(&rig, &model, None)?;
+    let (continuation, solve, _, through) = solve_quoting_release(&rig, &model, None)?;
+    rig.initial_solve = solve;
     let continuation = std::sync::Arc::new(continuation);
     let state = rig.engine.state();
     let snapshot = state.control_snapshot(&model, continuation, through)?;
@@ -900,6 +902,7 @@ mod tests {
     #[test]
     fn busy_flow_reconciles_and_requotes() -> RigResult {
         let (mut rig, model, now) = active_quoting_rig("busy")?;
+        let first = rig.engine.state().control.as_ref().ok_or("no first control")?.clone();
         let opening = rig.engine.state().ledger.cash_product_atoms;
         let account = rig.engine.state().health.as_ref().ok_or("missing opening account")?;
         let (equity, free) = (account.equity, account.free_margin);
@@ -941,7 +944,14 @@ mod tests {
         rig.account_health(at, 60_000_000_000, 101, equity + pnl, free + pnl, None)?;
         rig.session.refresh_health(&mut rig.engine, at)?;
         rig.engine.state().check_risk(at)?;
-        let (next, _, _, through) = solve_quoting_release(&rig, &model, None)?;
+        let incumbent = mm_core::engine::IncumbentRelease {
+            model: &model,
+            solve: rig.initial_solve.as_ref().ok_or("missing initial solve")?,
+            table: first.continuation.released.as_ref().ok_or("missing initial table")?,
+        };
+        let (next, solve, _, through) = solve_quoting_release(&rig, &model, Some(incumbent))?;
+        let stages = solve.ok_or("no refill solve")?.metrics().stages;
+        assert!(stages.reused_exit_proofs > 0, "{stages:?}");
         let snapshot = rig.engine.state().control_snapshot(&model, std::sync::Arc::new(next), through)?;
         rig.engine.install_control(&mm_core::engine::Encoded::of(std::sync::Arc::new(snapshot))?, at)?;
         let (again, refill) = decide_and_attempt(&mut rig, at)?;

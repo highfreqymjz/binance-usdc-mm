@@ -621,6 +621,7 @@ impl DualRow {
         current: &[Cash],
         inverse: I,
         mut side: Option<(&[SideColumns], &mut SideColumns)>,
+        probabilities: &[I],
     ) -> Result<Cash> {
         let here = current[i];
         let mut m = here.mean.mul(self.idle)?.add(self.drift)?;
@@ -630,11 +631,12 @@ impl DualRow {
             y[0] = x[i][0].mul(self.idle)?;
             y[1] = x[i][1].mul(self.idle)?.add(self.maker)?;
         }
-        for e in &row.marks {
+        debug_assert_eq!(row.marks.len(), probabilities.len());
+        for (e, &p) in row.marks.iter().zip(probabilities) {
             if e.target == i {
                 continue;
             }
-            let p = inverse.scale(e.rate)?;
+
             let c = current[e.target];
             m = m.add(p.mul(c.mean)?)?;
             s = s.add(p.mul(c.second)?)?;

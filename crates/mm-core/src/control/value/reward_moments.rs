@@ -757,6 +757,42 @@ fn propagate(
         // A zero-length last node: r = g.
         probability_sum = probability_current.clone();
     }
+    // With no marks and zero flow P acts as the identity on all four
+    // columns. Set both buffers once. Every Poisson mixture has mass one,
+    // so these rows need neither sparse products nor tail corrections.
+    reserve_solver_items::<bool>(work, count)?;
+    let mut fixed: Vec<_> = rows.iter().map(|r| r.marks.is_empty() && r.flow == Interval::point(0.0)).collect();
+    // An affine family reads the accumulated source before exact terminal
+    // restoration. Keep the full recurrence for all members of a family.
+    for i in 0..count {
+        let source = lifts.source(i);
+        if source != i {
+            fixed[source] = false;
+            fixed[i] = false;
+        }
+    }
+    // Q and Lambda are constant throughout this certified Poisson series.
+    // Round each off-diagonal probability once, in original edge order.
+    let edges = rows.iter().try_fold(0usize, |n,r| n.checked_add(r.marks.len()))
+        .ok_or("transition coefficient overflow")?;
+    reserve_solver_items::<Interval>(work, edges)?;
+    reserve_solver_items::<usize>(work, count)?;
+    let mut probabilities = Vec::with_capacity(edges);
+    let mut offsets = Vec::with_capacity(count);
+    for (i, row) in rows.iter().enumerate() {
+        offsets.push(probabilities.len());
+        for edge in &row.marks {
+            probabilities.push(if edge.target == i { Interval::point(0.0) } else { inverse.scale(edge.rate)? });
+        }
+    }
+    for i in 0..count {
+        if fixed[i] {
+            next[i] = current[i];
+            if let (Some(from), Some(to)) = (&probability_current, &mut probability_next) {
+                to[i] = from[i];
+            }
+        }
+    }
     let mut k = 0_u64;
     while pending > 0 {
         let steps = Interval::from_integer(i128::from(k));
@@ -778,13 +814,13 @@ fn propagate(
             }
             lifts.accumulate(slopes, weight)?;
             for (index, (sum, term)) in accumulated.iter_mut().zip(&current).enumerate() {
-                if lifts.source(index) != index { continue; }
+                if fixed[index] || lifts.source(index) != index { continue; }
                 sum.mean = sum.mean.add(weight.mul(term.mean)?)?;
                 sum.second = sum.second.add(weight.mul(term.second)?)?;
             }
             if position == last && let (Some(sums), Some(terms)) = (probability_sum.as_mut(), probability_current.as_ref()) {
                 for (index, (sum, term)) in sums.iter_mut().zip(terms).enumerate() {
-                    if lifts.source(index) != index { continue; }
+                    if fixed[index] || lifts.source(index) != index { continue; }
                     for j in 0..2 { sum[j] = sum[j].add(weight.mul(term[j])?)?; }
                 }
             }
@@ -817,7 +853,11 @@ fn propagate(
                 if position == last && let Some(sums) = probability_sum.as_mut() {
                     for i in 0..count { sums[i] = sums[lifts.source(i)]; }
                     // 0 ≤ Pⁿg ≤ 1: the omitted Poisson mass bounds the tail.
-                    for sum in sums.iter_mut() {
+                    for (i, sum) in sums.iter_mut().enumerate() {
+                        if fixed[i] {
+                            *sum = [Interval::point(indicator.ok_or("missing side column")?[i]), Interval::point(0.0)];
+                            continue;
+                        }
                         // V_k <= k * max_i sum_j maker_ij / Lambda.
                         sum[1] = sum[1].add(Interval::new(0.0, first.scale(maker_step)?.upper)?)?.max(Interval::point(0.0));
                         sum[0] = sum[0].add(Interval::new(0.0, survival.upper)?)?
@@ -859,6 +899,7 @@ fn propagate(
         work.charge(cost)?;
 
         for (index, (row, &summary)) in rows.iter().zip(&dual).enumerate() {
+            if fixed[index] { continue; }
             let source = lifts.source(index);
             if source != index {
                 if let Some(to) = &mut probability_next { to[index] = to[source]; }
@@ -866,7 +907,7 @@ fn propagate(
             }
             let indicator = probability_current.as_deref().zip(probability_next.as_mut())
                 .map(|(from, to)| (from, &mut to[index]));
-            next[index] = summary.step(index, row, &current, inverse, indicator)?;
+            next[index] = summary.step(index, row, &current, inverse, indicator, &probabilities[offsets[index]..][..row.marks.len()])?;
         }
         lifts.advance(rows, &current, &mut next, uniform, work)?;
         if let (Some(from), Some(to)) = (probability_current.as_mut(), probability_next.as_mut()) {
@@ -907,7 +948,7 @@ mod tests {
         let uniform = Interval::point(4.0);
         let (rates, _) = RewardRates::collect(0, &row, 1).unwrap();
         let inverse = Interval::point(1.0).div_positive(uniform).unwrap();
-        let step = rates.dual(inverse).unwrap().step(0, &row, &[successor], inverse, None).unwrap();
+        let step = rates.dual(inverse).unwrap().step(0, &row, &[successor], inverse, None, &row.marks.iter().map(|e| inverse.scale(e.rate).unwrap()).collect::<Vec<_>>()).unwrap();
         let idle = 1.0 - 2.0 / 4.0;
         let (mut mean, mut second) = (idle * 1.5, idle * 4.0);
         for &(rate, change) in &marks {

@@ -229,6 +229,9 @@ pub struct ReleaseMetrics {
 
 #[derive(Clone)]
 pub struct ReleaseSolve {
+    // Scheduling evidence only. Never authorizes use of a prior value.
+    booked_trades: usize,
+    exit_proofs: Arc<crate::control::kernel::market_events::ExitProofs>,
     /// The most atoms a deep installation's level law took in the solve's
     /// passes (`market_events::untracked_level`; 1 for followed levels, 0
     /// without an installation): the branching scale of deep reactions.
@@ -3145,6 +3148,10 @@ impl State {
         let identity = law.identity.take().ok_or("event law built without its identity")?;
         let memo = self.condition_cache.predictions(identity)?;
         let retained_predictions = memo.len();
+        if let Some(old) = incumbent {
+            law.boundaries.proofs = Arc::clone(&old.solve.exit_proofs);
+        }
+        let exit_proofs = Arc::clone(&law.boundaries.proofs);
         law.attach_predictions(memo.clone());
         let law_ns = u64::try_from(law_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let (leaves, rows) = &*law.chain;
@@ -3192,7 +3199,14 @@ impl State {
         // Renewal still expands the prefix, with no permanent plan cap.
         let sides = decision_law.domain.quote_sides.iter().filter(|&&enabled| enabled).count();
         let shell = (1usize << sides).saturating_sub(1).max(1);
-        let prefix = incumbent.map_or(shell, |old| old.solve.candidates_total.saturating_mul(2).max(shell));
+        // After a booking the inventory/wealth root changed, even on
+        // a round trip back to flat. Reprice the previous breadth before
+        // doubling it. The next same-root refinement can grow as usual.
+        let booked_trades = self.ledger.trade_count();
+        let same_bookings = incumbent.is_some_and(|old| old.solve.booked_trades == booked_trades);
+        let prefix = incumbent.map_or(shell, |old| {
+            old.solve.candidates_total.saturating_mul(if same_bookings { 2 } else { 1 }).max(shell)
+        });
         let mut exposure = decide::exposure(prefix, &cut, &decision_law, previous_winner, &|candidate, work| {
             let mut scratch = buffers.borrow_mut();
             let (overlay, certain) = &mut *scratch;
@@ -3226,6 +3240,7 @@ impl State {
             publication_reserve_ns,
             refine_ranking,
             incumbent: incumbent.map(|old| old.table),
+            same_bookings,
             wealth: exposure.wealth.ok_or("Unknown: the release exposure has no reconciled wealth")?, exposure_ended: exposure.ended.as_deref(), now_ns, operating_end_ns, bridge_ns, cutoff_ns: funding.disposal_cutoff_ns,
             funding: &settlements, budget: resolution, rolling,
         };
@@ -3246,6 +3261,7 @@ impl State {
         drop(exposure);
         let level_law_atoms = law.level_law_atoms.load(std::sync::atomic::Ordering::Relaxed);
         let mut stages = with_condition(published.stages);
+        stages.reused_exit_proofs = law.boundaries.reused_proofs.load(std::sync::atomic::Ordering::Relaxed);
         stages.exposure_ns = exposure_ns;
         let table_started = std::time::Instant::now();
         let command_phases = law.frozen.phases.clone();
@@ -3263,6 +3279,7 @@ impl State {
         let table_bytes = table.heap_bytes();
         let currently_covered_states = table.covered_rows_at(now_ns);
         Ok((table, fee_schedule_until_ns, ReleaseSolve {
+            booked_trades, exit_proofs,
             level_law_atoms, canonical_states, physical_states, generator_nonzeros,
             representation_bytes, table_bytes, currently_covered_states,
             baseline_valued, candidates_valued, candidates_total, exposure_complete, stages,
