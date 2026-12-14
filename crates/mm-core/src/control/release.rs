@@ -2,7 +2,7 @@
 //! §5.2; #407 the publication): the authorized disposal after T and its value
 //! G_X at T, the switch at T, and Regular Funding calendar jumps. All of
 //! them use the same rows (`generator::build_rows`), projection and value
-//! propagation (`value::reward_moments::uniformize_grid`, `RewardMoments::shifted`) as the ordinary
+//! propagation (`value::reward_moments::uniformize_grid_with`, `RewardMoments::shifted`) as the ordinary
 //! segment: there is no second solver.
 //!
 //! Disposal (§5.2). At T ordinary new Post/Amend operation stops: every
@@ -87,13 +87,30 @@ impl DisposalPolicy<'_> {
     }
 }
 
+/// Once the ordinary policy is gone neither remaining policy reads the
+/// Trader's queue-ahead bound. Actual FIFO ahead, the observed remaining
+/// lots under a pending command, reports and live positions still matter.
+/// Apply at entry and after every event, including calendar transitions.
+fn after_ordinary(mut state: ModelState) -> ModelState {
+    state.core.ahead_bound = [None; 2];
+    for side in 0..2 {
+        if state.core.pending[side].is_none() {
+            state.phase[side] = 0;
+            if state.core.orders[side].is_none() && state.core.unreported[side].is_none() {
+                state.core.seen_remaining[side] = None;
+            }
+        }
+    }
+    state.canonical()
+}
+
 impl ReactivePolicy for DisposalPolicy<'_> {
     fn wealth_is_final(&self, state: &super::kernel::joint_fill::State) -> bool {
         super::terminal::wealth_is_final(state)
     }
 
     fn continuation_state(&self, state: ModelState) -> ModelState {
-        super::terminal::disposal_continuation(state)
+        after_ordinary(super::terminal::disposal_continuation(state))
     }
 
     fn react(&self, observed: &Observable) -> Result<Vec<Change>> {
@@ -193,7 +210,7 @@ impl ReactivePolicy for AbsorbingContinuation<'_> {
         // The fill reward was booked on entry. Until reports settle the
         // observable policy can still react to a different inventory.
         if self.wealth_is_final(&state.core) { super::terminal::disposal_continuation(state) }
-        else { state }
+        else { after_ordinary(state) }
     }
 
     fn react(&self, observed: &Observable) -> Result<Vec<Change>> {

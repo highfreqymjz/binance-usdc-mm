@@ -331,7 +331,7 @@ pub(crate) fn lot_removal_split(ahead: u64, behind: u64, odds: f64) -> Result<(f
 /// relative price structure and its absolute anchor). `ticks` moves order
 /// prices; BBO atoms move by ticks·tick_atoms and the Official Mark by the
 /// same price in its native exact atoms. Every other coordinate (queues,
-/// lots, phases, times, inventory, cash basis) is not a price and is kept.
+/// lots, phases, times, inventory) is not a price and is kept.
 /// A protective reduction's price 0 is the market sweep, not a price, and
 /// is kept.
 #[derive(Clone, Copy, Debug)]
@@ -375,12 +375,24 @@ impl PriceShift {
 
     /// The state with every price translated. Every field is named, so a
     /// new coordinate must state whether it is a price.
-    pub(crate) fn state(self, core: State) -> Result<State> {
+    pub(crate) fn state(self, core: State, contract: &Contract) -> Result<State> {
         let State {
             market, economic_bbo_atoms, touch_lots, own_level, official_mark_exact_atoms, rounded_mark,
             isolated_basis, time, orders, pending, deferred, awaiting_receipt, sent_ns, unreported,
             ahead_bound, seen_remaining, reduce, fills, inventory,
         } = core;
+        // K = E_iso − q M. Under M → M + d use K → K − q d.
+        // All terms are exact settlement atoms. The inverse shift restores
+        // both endpoints, including for short inventory and fractional Mark.
+        let isolated_basis = if let Some([low, high]) = isolated_basis {
+            let delta = i128::from(self.ticks).checked_mul(i128::from(self.tick_atoms))
+                .and_then(|v| v.checked_mul(i128::from(inventory)))
+                .and_then(|v| v.checked_mul(i128::from(contract.units().lot)))
+                .and_then(|v| v.checked_mul(contract.notional_multiplier().ok()?))
+                .ok_or("isolated price translation overflow")?;
+            Some([low.checked_sub(delta).ok_or("isolated lower basis overflow")?,
+                  high.checked_sub(delta).ok_or("isolated upper basis overflow")?])
+        } else { None };
         let both = |pair: [Option<Order>; 2]| -> Result<[Option<Order>; 2]> {
             Ok([pair[0].map(|o| self.order(o)).transpose()?, pair[1].map(|o| self.order(o)).transpose()?])
         };

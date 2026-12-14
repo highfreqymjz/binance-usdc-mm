@@ -341,7 +341,7 @@ impl Translation {
 
     /// The canonical state of `state` and the translation back to it, or
     /// None where the state is predicted at its own prices.
-    fn anchor(self, state: &ModelState, tick_atoms: i64) -> Option<(ModelState, super::joint_fill::PriceShift)> {
+    fn anchor(self, state: &ModelState, tick_atoms: i64, contract: &crate::contracts::Contract) -> Option<(ModelState, super::joint_fill::PriceShift)> {
         use super::joint_fill::{CommandKind, PriceShift};
         let core = &state.core;
         let Some([bid, _]) = core.economic_bbo_atoms else { return None };
@@ -367,7 +367,7 @@ impl Translation {
         if offset <= 0 { return None; }
         // The current Mark need not follow the next update's basis law.
         // If translation leaves its domain, use the original event key.
-        let canonical = PriceShift { ticks: -offset, tick_atoms }.state(state.core).ok()?;
+        let canonical = PriceShift { ticks: -offset, tick_atoms }.state(state.core, contract).ok()?;
         if canonical.official_mark_exact_atoms.is_some_and(|mark| mark <= 0) { return None; }
         Some((ModelState { core: canonical, ..*state }, PriceShift { ticks: offset, tick_atoms }))
     }
@@ -2296,13 +2296,13 @@ impl EventLaw for ProductionLaw<'_> {
         Some(crate::control::kernel::generator::FillTilt { theta: self.fill_tilt, tick_atoms: self.tick_atoms })
     }
 
-    fn predict(&self, state: &ModelState, out: &mut Vec<PredictedEvent>, work: &mut dyn SolverWork) -> Result<()> {
+    fn predict(&self, state: &ModelState, contract: &crate::contracts::Contract, out: &mut Vec<PredictedEvent>, work: &mut dyn SolverWork) -> Result<()> {
         let Some(memo) = self.predictions else {
             return self.predict_state(state, out, work);
         };
         // The canonical anchor of the state's relative price structure
         // (`Translation`): one template per relative structure.
-        let (key, back) = self.translation.and_then(|t| t.anchor(state, self.tick_atoms))
+        let (key, back) = self.translation.and_then(|t| t.anchor(state, self.tick_atoms, contract))
             .map_or((*state, None), |(key, back)| (key, Some(back)));
         let emit = |events: &[PredictedEvent], out: &mut Vec<PredictedEvent>, work: &mut dyn SolverWork| -> Result<()> {
             use crate::control::inventory::reserve_solver_buffers;

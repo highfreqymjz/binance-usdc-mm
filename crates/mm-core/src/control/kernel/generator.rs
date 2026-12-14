@@ -442,7 +442,7 @@ pub(crate) struct PredictedEvent {
 /// successor rule. An Err that starts with "Unknown" marks the row as
 /// unavailable; it does not stop the other rows.
 pub(crate) trait EventLaw {
-    fn predict(&self, state: &ModelState, out: &mut Vec<PredictedEvent>, work: &mut dyn SolverWork) -> Result<()>;
+    fn predict(&self, state: &ModelState, contract: &crate::contracts::Contract, out: &mut Vec<PredictedEvent>, work: &mut dyn SolverWork) -> Result<()>;
     fn disposal_depth(&self) -> Option<&super::super::model::DisposalDepthLaw> {
         None
     }
@@ -940,7 +940,6 @@ struct Successor {
 #[derive(Clone)]
 struct PhysicalSuccessor {
     state: PhysicalState,
-    pure_repricing: bool,
     reward: ValueVector,
     x_increment: f64,
 }
@@ -1112,8 +1111,7 @@ fn physical_successor(
     };
     let next = canonical_generations(next, &identity_anchors(counting));
     let state = PhysicalState::of(&ModelState::normalized_counts(next, phase, counts));
-    let pure_repricing = cash == Interval::point(0.0) && from.core.inventory == next.inventory;
-    Ok(PhysicalSuccessor { state, reward, x_increment, pure_repricing })
+    Ok(PhysicalSuccessor { state, reward, x_increment })
 }
 
 #[cfg(test)]
@@ -1239,7 +1237,7 @@ fn node_row(
     if *predicted_at != Some(physical) {
         *predicted_at = None;
         events.clear();
-        law.predict(&physical.prediction_state(), events, work)?;
+        law.predict(&physical.prediction_state(), economics.pricing.contract, events, work)?;
         *predicted_at = Some(physical);
     }
     {
@@ -1306,7 +1304,6 @@ fn node_row(
                 break 'event_pass;
             }
             let physical = physical_successor(state, mark, policy, economics, counting)?;
-            let pure_repricing = physical.pure_repricing;
             let mut successor = value_successor(state, physical)?;
             successor.reward.validate()?;
             let scored = successor.reward.profit;
@@ -1349,19 +1346,6 @@ fn node_row(
                     work.reserve_memory(std::mem::size_of::<(usize, RewardEdge)>().saturating_mul(2))?;
                 }
                 let edge = row.reward_marks.entry(target).or_insert_with(|| RewardEdge::new(target));
-                if !pure_repricing || actual_target.core.inventory != successor.state.core.inventory
-                    || actual_target.core.economic_bbo_atoms != successor.state.core.economic_bbo_atoms
-                {
-                    edge.inventory_potential = None;
-                } else if edge.rate == 0.0 {
-                    edge.inventory_potential = if state.core.inventory == 0 {
-                        Some(Interval::point(0.0))
-                    } else {
-                        price(&state.core)?.map(|x| x.inventory_value(
-                            economics.pricing.contract, economics.pricing.quantity_atoms(state.core.inventory)?,
-                        )).transpose()?
-                    };
-                }
                 edge.absorb(flux, successor.reward.profit)?;
             }
             row.reward = row.reward.add(scored.scale(flux)?)?;
@@ -1816,6 +1800,8 @@ impl RowAssembly {
             }
             if let Some(rewards) = &mut rows.reward_rows {
                 rewards.push(crate::control::value::reward_moments::RewardRow {
+                    price: representatives.nodes.get(rewards.len()).map(|node|
+                        (node.state.core.economic_bbo_atoms, node.state.core.inventory)),
                     flow: row.cash_flow,
                     marks: row.reward_marks.into_values().collect(),
                 });
@@ -1847,6 +1833,7 @@ impl RowAssembly {
             for (reward, status) in rewards.iter_mut().zip(&rows.status) {
                 if *status != RowStatus::Built {
                     *reward = crate::control::value::reward_moments::RewardRow {
+                        price: reward.price,
                         flow: Interval::point(0.0),
                         marks: Vec::new(),
                     };
@@ -1984,7 +1971,7 @@ impl JointRows {
                     mark.target = position[mark.target].ok_or("generator restriction drops a marked successor")?;
                     marks.push(mark);
                 }
-                restricted.push(crate::control::value::reward_moments::RewardRow { flow: source.flow, marks });
+                restricted.push(crate::control::value::reward_moments::RewardRow { price: source.price, flow: source.flow, marks });
             }
             out.reward_rows = Some(restricted);
         }
@@ -2168,7 +2155,7 @@ pub(crate) mod tests {
         edge.absorb(1.0, Interval::point(2.0)).unwrap();
         let marks = vec![edge; 8];
         let edges = crate::control::inventory::vec_heap(&marks);
-        rows.reward_rows = Some(vec![RewardRow { flow: Interval::point(0.0), marks }, RewardRow { flow: Interval::point(0.0), marks: Vec::new() }]);
+        rows.reward_rows = Some(vec![RewardRow { price: None, flow: Interval::point(0.0), marks }, RewardRow { price: None, flow: Interval::point(0.0), marks: Vec::new() }]);
         let table = crate::control::inventory::vec_heap(rows.reward_rows.as_ref().unwrap());
         assert_eq!(rows.heap_bytes(), before + table + edges);
     }
@@ -2250,7 +2237,7 @@ pub(crate) mod tests {
 
     pub(crate) struct Law(pub(crate) Box<dyn Fn(&ModelState) -> Result<Vec<PredictedEvent>>>);
     impl EventLaw for Law {
-        fn predict(&self, state: &ModelState, out: &mut Vec<PredictedEvent>, _: &mut dyn SolverWork) -> Result<()> {
+        fn predict(&self, state: &ModelState, _contract: &crate::contracts::Contract, out: &mut Vec<PredictedEvent>, _: &mut dyn SolverWork) -> Result<()> {
             out.extend((self.0)(state)?);
             Ok(())
         }
@@ -2343,7 +2330,7 @@ pub(crate) mod tests {
         }
         let tolerance = RewardMoments { mean: Interval::point(1e-10), second: Interval::point(1e-10) };
         let (moments, _) = uniformize(&rows, &terminal, Interval::point(seconds), tolerance,
-            Default::default(), &mut work).unwrap();
+            Default::default(), &mut Default::default(), &mut work).unwrap();
         moments[start].unwrap().utility(Interval::point(10_000.0)).unwrap()
     }
 
