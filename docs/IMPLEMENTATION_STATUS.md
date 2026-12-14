@@ -9,6 +9,8 @@
 - 后台在已有矩上比较前缀。试过首个正值就终止后台比较，会使双边机会只发送一侧，破坏补单和核账回归。实时端保留首个严格正值早停。
 - 只接收当前模型和发布格式，见[切换边界](OPERATIONS.md)。此前诊断字段和旧版模型记录仅供历史取证。共享图仍服务活跃方案的完整支持，实测读取耗时不能替代候选专属传播成本。未验证真实收益或长期运行。
 
+[f104171e 同步墙钟样本](https://github.com/highfreqymjz/binance-usdc-mm/actions/runs/49400984026)在补单时触发 stale or already attempted intent，测试耗时 5.14 秒。该次补单求解 59.03 ms，未记录失败前的命令状态，不能断言根因或以另一台机器的成功覆盖此次失败。夹具已补充失败时的期限、规则、提交与写盘计时。边界测试单独验证第二条命令恰好到期时拒绝入账，第一条也无法通过发送复验。
+
 ## 2026-12-14 库存续值与增量求解，snapshot 133
 
 基线 [a60ab11d](https://github.com/highfreqymjz/binance-usdc-mm/commit/a60ab11db697fa0725c81235e7868a4aa3004318)。部署未变。开发链路为 engine::release_from_facts → RowAssembly → publication::inventory_end → ordinary_moment_piece → candidate_coverage → decide::search。实际发送权限与严格改善判据不变。

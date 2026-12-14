@@ -660,11 +660,21 @@ fn decide_with_clock(rig: &mut Rig, clock: impl Fn() -> u64) -> RigResult<(std::
     let mut posts = Vec::new();
     for command in &record.plan.commands {
         let now = clock();
-        if asynchronous {
-            last_sequence = Some(rig.engine.stage_command_attempt(command.id, now, accounting_at(now))?);
+        let attempt = if asynchronous {
+            rig.engine.stage_command_attempt(command.id, now, accounting_at(now)).map(Some)
         } else {
-            rig.engine.take_command(command.id, now, accounting_at(now))?;
-        }
+            rig.engine.take_command(command.id, now, accounting_at(now)).map(|_| None)
+        };
+        last_sequence = attempt.map_err(|error| {
+            let state = rig.engine.state();
+            let intent = state.commands.get(&command.id).map(|i| {
+                (i.status, i.expires_ns, i.rule_version)
+            });
+            let rules = state.config.contract.identity.rules_version;
+            let syncs = rig.engine.take_journal_fsync_ns();
+            format!("{error}, id={} async={asynchronous} now={now} (status, expiry, rule)={intent:?} rules={rules} decision_commit_ns={} attempts_ns={} completed_write_sync_ns={syncs:?}",
+                command.id, (committed-decided).as_nanos(), committed.elapsed().as_nanos())
+        })?;
         if let mm_core::joint::control::Action::Post { key, side, price, lots } = command.action {
             posts.push((command.id, key.id, if side > 0 { "BUY" } else { "SELL" }, price, lots));
         }
@@ -963,6 +973,26 @@ mod tests {
         let record = state.decide(now, cut, |_| Ok(()))?;
         assert!(record.plan.commands.is_empty() && record.certificate.is_none());
         assert!(record.decision.live_scan.is_some_and(|scan| scan.plans_quota_refused > 0));
+        Ok(())
+    }
+
+    #[test]
+    fn expired_second_attempt_cannot_follow_a_slow_first_write() -> RigResult {
+        let (mut rig, _, now) = active_quoting_rig("attempt-expiry")?;
+        let (state, cut) = rig.engine.shared_cut()?;
+        let decision = std::sync::Arc::new(state.decide(now, cut, |_| Ok(()))?);
+        assert_eq!(decision.plan.commands.len(), 2);
+        let first = decision.plan.commands[0].id;
+        let second = decision.plan.commands[1].id;
+        rig.engine.commit_decision(&mm_core::engine::Encoded::of(decision)?, now)?;
+        rig.engine.take_command(first, now, accounting_at(now))?;
+        let expiry = rig.engine.state().commands[&second].expires_ns;
+        let before = rig.engine.wal_sequence();
+        let result = rig.engine.take_command(second, expiry, accounting_at(expiry));
+        assert_eq!(result.unwrap_err(), "stale or already attempted intent");
+        assert_eq!(rig.engine.wal_sequence(), before);
+        assert_eq!(rig.engine.state().commands[&second].status, mm_core::engine::CommandStatus::Prepared);
+        assert!(rig.engine.state().attempt_still_admissible(first, expiry).is_err());
         Ok(())
     }
 
