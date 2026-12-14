@@ -603,13 +603,16 @@ pub(crate) struct StageCut {
     /// the MarketCondition, the condition leaf of the cut
     /// (`cut_condition`). The latent coordinates are filled from `belief`.
     obligations: joint_fill::State,
-    /// The joint belief over the latent coordinates: per atom, the lots
-    /// ahead of each side's working order (None: no working order), the
-    /// own lots matched and unreported on each side (0 without them), the
-    /// hidden answer phase of each side's command in flight (0 without
-    /// one), and its probability. Atoms are distinct and their masses sum
-    /// to one up to rounding.
-    belief: Vec<([Option<u64>; 2], [u64; 2], [u8; 2], f64)>,
+    /// The joint belief over the latent coordinates, held as its two side
+    /// factors (the declared cross-side product, see above): per side atom,
+    /// the lots ahead of the side's working order (None: no working order),
+    /// the own lots matched and unreported (0 without them), the hidden
+    /// answer phase of its command in flight (0 without one), and its
+    /// probability. The product is never materialized: `stage` enumerates
+    /// it lazily into its merged law (LOCAL_KERNEL §2.1, §8), so the cut
+    /// holds n_b + n_a atoms, not n_b·n_a. Each side's atoms are distinct
+    /// with positive mass summing to one up to rounding.
+    sides: [Vec<(Option<u64>, u64, u8, f64)>; 2],
     /// Probability error of the belief, as a total-variation distance (½ of
     /// the L1 distance between the support and the conditional law it
     /// stands for; probability units, no money): the phase posteriors'
@@ -649,7 +652,7 @@ impl StageCut {
     /// Immediate answers can install or remove orders and move the BBO,
     /// but they cannot fill. At most four branches are made per side.
     pub(crate) fn zero_reward_support(&self) -> Option<(Interval, f64)> {
-        (self.obligations.inventory == 0 && self.belief.iter().all(|atom| atom.1 == [0, 0]))
+        (self.obligations.inventory == 0 && self.sides.iter().flatten().all(|atom| atom.1 == 0))
             .then_some((self.wealth?, self.probability_tv))
     }
 
@@ -719,22 +722,10 @@ impl StageCut {
         let (bid_queue, ask_queue) = (queue(0)?, queue(1)?);
         let sides = [side_law(bid_queue, bid_phases, work)?, side_law(ask_queue, ask_phases, work)?];
         probability_l1 += queue_l1[0] + queue_l1[1];
-        let count = sides[0].len().checked_mul(sides[1].len()).ok_or("staged belief count overflow")?;
-        work.charge(count)?;
-        super::inventory::reserve_solver_items::<([Option<u64>; 2], [u64; 2], [u8; 2], f64)>(work, count)?;
-        let mut belief = Vec::with_capacity(count);
-        for &(bid_ahead, bid_fill, bid_phase, bid_mass) in &sides[0] {
-            for &(ask_ahead, ask_fill, ask_phase, ask_mass) in &sides[1] {
-                let mass = bid_mass * ask_mass;
-                if mass > 0.0 {
-                    belief.push(([bid_ahead, ask_ahead], [bid_fill, ask_fill], [bid_phase, ask_phase], mass));
-                }
-            }
-        }
-        if belief.is_empty() {
+        if sides.iter().any(Vec::is_empty) {
             return Err("staged belief has no mass".into());
         }
-        Ok(Self { wealth: cut.economic_wealth, obligations, belief, probability_tv: (probability_l1 / 2.0).min(1.0), reduce_phase })
+        Ok(Self { wealth: cut.economic_wealth, obligations, sides, probability_tv: (probability_l1 / 2.0).min(1.0), reduce_phase })
     }
 
     pub(crate) fn stage(
@@ -771,14 +762,27 @@ impl StageCut {
         }
         // The hidden fills' pricing: the Maker law of the ordinary rows.
         let pricing = phases.fill_fee.map(|maker_fee| joint_fill::EventPricing { contract: cut.contract, maker_fee, taker_fee: None });
-        // The shared belief on this plan's state.
-        let count = self.belief.len().checked_mul(self.reduce_phase.len()).ok_or("staged state count overflow")?;
-        work.charge(count.saturating_mul(sends.len().saturating_add(1)))?;
-        super::inventory::reserve_solver_items::<(ModelState, f64)>(work, count)?;
-        let mut states = Vec::with_capacity(count);
+        // The shared belief on this plan's state, enumerated lazily: each
+        // product atom is built, answered (`immediate_answers_into`) and
+        // merged at once. Identical physical successors with the same booked
+        // cash (e.g. every queue atom of an order an immediate answer
+        // removed) are one branch of the law; the cash is keyed by its exact
+        // bounds. Only the merged law is held; its growth is admitted entry
+        // by entry at its real type (`btree_entry_bytes`).
+        type Key = (ModelState, [u64; 2]);
+        let entry_bytes = btree_entry_bytes::<Key, (Interval, f64)>();
+        super::inventory::reserve_solver_buffers(work, &[(1, btree_node_bytes::<Key, (Interval, f64)>())])?;
+        let mut merged: std::collections::BTreeMap<Key, (Interval, f64)> = std::collections::BTreeMap::new();
+        let per_atom = sends.len().saturating_add(1);
         for &(reduce_phase, reduce_mass) in &self.reduce_phase {
-        for &(ahead, fill, phase, mass) in &self.belief {
-            let mass = mass * reduce_mass;
+        for &(bid_ahead, bid_fill, bid_phase, bid_mass) in &self.sides[0] {
+        for &(ask_ahead, ask_fill, ask_phase, ask_mass) in &self.sides[1] {
+            let mass = bid_mass * ask_mass * reduce_mass;
+            if !(mass > 0.0) {
+                continue;
+            }
+            work.charge(per_atom)?;
+            let (ahead, fill, phase) = ([bid_ahead, ask_ahead], [bid_fill, ask_fill], [bid_phase, ask_phase]);
             let mut cash = Interval::point(0.0);
             let mut core = if fill == [0, 0] {
                 base
@@ -826,21 +830,25 @@ impl StageCut {
             if let Some(reduce) = &mut core.reduce {
                 reduce.phase = reduce_phase;
             }
-            states.push((ModelState { core, phase, funding_cursor: 0 }, cash, mass));
+            let state = ModelState { core, phase, funding_cursor: 0 };
+            immediate_answers_into(0, state, cash, mass, sent_now, phases, cut.contract, send_ns, work, &mut |state, cash, mass, work| {
+                match merged.entry((state, [cash.lower.to_bits(), cash.upper.to_bits()])) {
+                    std::collections::btree_map::Entry::Occupied(mut entry) => entry.get_mut().1 += mass,
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        super::inventory::reserve_solver_buffers(work, &[(1, entry_bytes)])?;
+                        entry.insert((cash, mass));
+                    }
+                }
+                Ok(())
+            })?;
         }
         }
-        let states = immediate_answers(states, sent_now, phases, cut.contract, send_ns, work)?;
-        // Identical physical successors with the same booked cash (e.g.
-        // every queue atom of an order an immediate answer removed) are one
-        // branch of the law; the cash is keyed by its exact bounds.
-        let mut merged: std::collections::BTreeMap<(ModelState, [u64; 2]), (Interval, f64)> = std::collections::BTreeMap::new();
-        for (state, cash, mass) in states {
-            merged.entry((state, [cash.lower.to_bits(), cash.upper.to_bits()])).or_insert((cash, 0.0)).1 += mass;
         }
         let total: f64 = merged.values().map(|(_, mass)| mass).sum();
         if !(total > 0.0) {
             return Err("staged state law has no mass".into());
         }
+        super::inventory::reserve_solver_items::<Branch>(work, merged.len())?;
         let mut states = Vec::with_capacity(merged.len());
         for ((state, _), (cash, mass)) in merged {
             states.push(Branch { state, wealth: cut.economic_wealth, cash, mass: mass / total });
@@ -849,85 +857,102 @@ impl StageCut {
     }
 }
 
-/// The age-0 answer atoms of the commands sent now (§2 stage): a command
-/// sent at the decision starts its answer law at age 0, so its immediate
-/// atoms are answered on sending: rejection, removal, or the installation
-/// of its generation in the visible queue (`market_events::installation`).
-pub(crate) fn immediate_answers(
-    mut states: Vec<(ModelState, Interval, f64)>, sent_now: [Option<joint_fill::PendingCommand>; 2],
+/// Bytes of one standard B-tree node holding `K`/`V` (the bound
+/// `inventory::btree_heap` uses): 11 keys, 11 values, 12 child pointers and
+/// its header.
+fn btree_node_bytes<K, V>() -> usize {
+    11 * (std::mem::size_of::<K>() + std::mem::size_of::<V>())
+        + 12 * std::mem::size_of::<usize>() + std::mem::size_of::<usize>() + 2 * std::mem::size_of::<u16>()
+}
+
+/// An upper bound on the node bytes one more entry adds: every node but
+/// the root holds at least five entries, so ⌊len/5⌋ + 1 nodes bound the
+/// map (`inventory::btree_heap`), one root admitted first and a fifth of a
+/// node, rounded up, per entry after it.
+fn btree_entry_bytes<K, V>() -> usize {
+    btree_node_bytes::<K, V>().div_ceil(5)
+}
+
+/// The age-0 answer atoms of the commands sent now (§2 stage), for one
+/// staged atom: a command sent at the decision starts its answer law at
+/// age 0, so its immediate atoms are answered on sending: rejection,
+/// removal, or the installation of its generation in the visible queue
+/// (`market_events::installation`). Sides from `side` on are answered in
+/// order and every resulting (state, cash, mass) goes to `sink`, so the
+/// staged law never holds the expanded product as a list.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn immediate_answers_into(
+    side: usize, state: ModelState, cash: Interval, mass: f64, sent_now: [Option<joint_fill::PendingCommand>; 2],
     phases: &CommandPhases<'_>, contract: &crate::contracts::Contract, send_ns: [u64; 2],
     work: &mut dyn super::inventory::SolverWork,
-) -> Result<Vec<(ModelState, Interval, f64)>> {
-    for side in 0..2 {
-        let Some(command) = sent_now[side] else { continue };
-        let law = phases.of(command.kind)?;
-        let answered: f64 = law.immediate.iter().sum();
-        if answered == 0.0 {
+    sink: &mut dyn FnMut(ModelState, Interval, f64, &mut dyn super::inventory::SolverWork) -> Result<()>,
+) -> Result<()> {
+    let Some(side) = (side..2).find(|&side| sent_now[side].is_some()) else {
+        return sink(state, cash, mass, work);
+    };
+    let command = sent_now[side].ok_or("staged command vanished")?;
+    let law = phases.of(command.kind)?;
+    let answered: f64 = law.immediate.iter().sum();
+    if answered == 0.0 {
+        return immediate_answers_into(side + 1, state, cash, mass, sent_now, phases, contract, send_ns, work, sink);
+    }
+    let branches = usize::from(answered < 1.0) + law.immediate.iter().filter(|&&mass| mass > 0.0).count();
+    work.charge(branches)?;
+    if answered < 1.0 {
+        immediate_answers_into(side + 1, state, cash, mass * (1.0 - answered), sent_now, phases, contract, send_ns, work, sink)?;
+    }
+    for (outcome, &probability) in law.immediate.iter().enumerate() {
+        if probability == 0.0 {
             continue;
         }
-        let branches = usize::from(answered < 1.0) + law.immediate.iter().filter(|&&mass| mass > 0.0).count();
-        let count = states.len().checked_mul(branches).ok_or("immediate answer state count overflow")?;
-        work.charge(count)?;
-        super::inventory::reserve_solver_items::<(ModelState, Interval, f64)>(work, count)?;
-        let mut next = Vec::with_capacity(count);
-        for (state, cash, mass) in states {
-            if answered < 1.0 {
-                next.push((state, cash, mass * (1.0 - answered)));
+        let effect = match (outcome, command.kind) {
+            (2, _) => joint_fill::Effect::Reject,
+            // Ordinary decisions never stage a reduction: the
+            // disposal's reductions are rows of the terminal segment.
+            (_, joint_fill::CommandKind::Reduce) => {
+                return Err("Unknown: an immediate reduction answer is priced only in the terminal segment".into());
             }
-            for (outcome, &probability) in law.immediate.iter().enumerate() {
-                if probability == 0.0 {
-                    continue;
-                }
-                let effect = match (outcome, command.kind) {
-                    (2, _) => joint_fill::Effect::Reject,
-                    // Ordinary decisions never stage a reduction: the
-                    // disposal's reductions are rows of the terminal segment.
-                    (_, joint_fill::CommandKind::Reduce) => {
-                        return Err("Unknown: an immediate reduction answer is priced only in the terminal segment".into());
-                    }
-                    (_, joint_fill::CommandKind::Cancel) | (1, _) => joint_fill::Effect::Cancel,
-                    (0, joint_fill::CommandKind::Post | joint_fill::CommandKind::Amend { .. }) => {
-                        // The generation joins the visible queue at its price:
-                        // behind the best, the level the cut's covered book
-                        // shows there (`track_own_levels`), never a model law.
-                        let pending = state.core.pending[side].ok_or("staged command is not in flight")?;
-                        let law = super::kernel::market_events::installation(&state.core, side, pending, contract.units().tick, None, work)?;
-                        let [(changes, certain)] = <[_; 1]>::try_from(law)
-                            .map_err(|_| "a staged installation is not one certain change list")?;
-                        let mut answered_state = state;
-                        let mut answered_cash = cash;
-                        for change in changes {
-                            if let joint_fill::Change::EconomicBbo(bbo) = change {
-                                if answered_state.core.inventory != 0 {
-                                    use super::reward::{EconomicPrice, economic_quote_change};
-                                    let price = |book: Option<[i64; 2]>| {
-                                        book.map(|[bid, ask]| EconomicPrice::from_bbo_atoms(bid, ask)).transpose()
-                                    };
-                                    let position = answered_state.core.inventory.checked_mul(contract.units().lot)
-                                        .ok_or("immediate answer inventory overflow")?;
-                                    let (change, _) = economic_quote_change(
-                                        contract, position, price(answered_state.core.economic_bbo_atoms)?, price(bbo)?,
-                                    )?;
-                                    answered_cash = answered_cash.add(change)?;
-                                }
-                                answered_state.core.economic_bbo_atoms = bbo;
-                            } else {
-                                answered_state.core.apply_change(send_ns, change)?;
-                            }
-                        }
-                        next.push((answered_state, answered_cash, mass * probability * certain));
-                        continue;
-                    }
-                    _ => unreachable!(),
-                };
+            (_, joint_fill::CommandKind::Cancel) | (1, _) => joint_fill::Effect::Cancel,
+            (0, joint_fill::CommandKind::Post | joint_fill::CommandKind::Amend { .. }) => {
+                // The generation joins the visible queue at its price:
+                // behind the best, the level the cut's covered book
+                // shows there (`track_own_levels`), never a model law.
+                let pending = state.core.pending[side].ok_or("staged command is not in flight")?;
+                let law = super::kernel::market_events::installation(&state.core, side, pending, contract.units().tick, None, work)?;
+                let [(changes, certain)] = <[_; 1]>::try_from(law)
+                    .map_err(|_| "a staged installation is not one certain change list")?;
                 let mut answered_state = state;
-                answered_state.core.apply_change(send_ns, joint_fill::Change::Resolve { side, command: command.id, effect })?;
-                next.push((answered_state, cash, mass * probability));
+                let mut answered_cash = cash;
+                for change in changes {
+                    if let joint_fill::Change::EconomicBbo(bbo) = change {
+                        if answered_state.core.inventory != 0 {
+                            use super::reward::{EconomicPrice, economic_quote_change};
+                            let price = |book: Option<[i64; 2]>| {
+                                book.map(|[bid, ask]| EconomicPrice::from_bbo_atoms(bid, ask)).transpose()
+                            };
+                            let position = answered_state.core.inventory.checked_mul(contract.units().lot)
+                                .ok_or("immediate answer inventory overflow")?;
+                            let (change, _) = economic_quote_change(
+                                contract, position, price(answered_state.core.economic_bbo_atoms)?, price(bbo)?,
+                            )?;
+                            answered_cash = answered_cash.add(change)?;
+                        }
+                        answered_state.core.economic_bbo_atoms = bbo;
+                    } else {
+                        answered_state.core.apply_change(send_ns, change)?;
+                    }
+                }
+                immediate_answers_into(side + 1, answered_state, answered_cash, mass * probability * certain,
+                    sent_now, phases, contract, send_ns, work, sink)?;
+                continue;
             }
-        }
-        states = next;
+            _ => unreachable!(),
+        };
+        let mut answered_state = state;
+        answered_state.core.apply_change(send_ns, joint_fill::Change::Resolve { side, command: command.id, effect })?;
+        immediate_answers_into(side + 1, answered_state, cash, mass * probability, sent_now, phases, contract, send_ns, work, sink)?;
     }
-    Ok(states)
+    Ok(())
 }
 
 #[cfg(test)]
