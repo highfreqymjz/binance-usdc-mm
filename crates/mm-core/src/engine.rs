@@ -232,6 +232,7 @@ pub struct ReleaseMetrics {
 #[derive(Clone)]
 pub struct ReleaseSolve {
     ordinary_cache: Option<Arc<crate::control::kernel::generator::PriorRows>>,
+    widened: bool,
     // Scheduling evidence only. Never authorizes use of a prior value.
     booked_trades: usize,
     exit_proofs: Arc<crate::control::kernel::market_events::ExitProofs>,
@@ -3235,9 +3236,14 @@ impl State {
         // never infer spare capacity from an early positive stop.
         let booked_trades = self.ledger.trade_count();
         let same_bookings = incumbent.is_some_and(|old| old.solve.booked_trades == booked_trades);
+        // After a successful breadth pass, spend the next compatible
+        // renewal on its unresolved frontier before widening again.
+        let refine_frontier = incumbent.is_some_and(|old| same_bookings && old.solve.widened
+            && old.solve.stages.unresolved_candidates > 0
+            && old.solve.ordinary_cache.as_ref().is_some_and(|c| c.identity == row_identity));
         let prefix = incumbent.map_or(shell, |old| {
             let solve = old.solve;
-            let progress = if same_bookings && solve.baseline_valued && solve.stages.positive_candidates == 0 {
+            let progress = if !refine_frontier && same_bookings && solve.baseline_valued && solve.stages.positive_candidates == 0 {
                 solve.candidates_valued.min(solve.candidates_total)
             } else { 0 };
             solve.candidates_total.saturating_add(progress).max(shell)
@@ -3247,9 +3253,9 @@ impl State {
         // throw away precisely the rows whose uncertainty needed work.
         // If breadth stalls, rotate so a partial prefix cannot starve others.
         let search_start = incumbent.filter(|_| same_bookings).and_then(|old| {
-            if prefix > old.solve.candidates_total && old.solve.stages.unresolved_candidates > 0
+            if (refine_frontier || prefix > old.solve.candidates_total) && old.solve.stages.unresolved_candidates > 0
                 && old.solve.ordinary_cache.as_ref().is_some_and(|c| c.identity == row_identity)
-                && !old.solve.exposure_complete
+                && (refine_frontier || !old.solve.exposure_complete)
                 && old.solve.candidates_total >= shell
             {
                 old.table.search_start
@@ -3299,8 +3305,11 @@ impl State {
             .then_some(row_identity);
         let prior_rows = incumbent.and_then(|old| old.solve.ordinary_cache.as_ref())
             .filter(|cache| Some(&cache.identity) == graph_identity.as_ref());
+        let widened = same_bookings && prior_rows.is_some_and(|cache| cache.carry.is_some())
+            && incumbent.is_some_and(|old| exposure.candidates.len() > old.solve.candidates_total
+                && old.table.search_start == search_start && old.solve.stages.unresolved_candidates > 0);
         let inputs = publication::ReleaseInputs {
-            prior_rows,
+            prior_rows, widened,
             market_clock_ns,
             track_volume: cut.volume_rate.is_some(),
             reference: &reference,
@@ -3343,6 +3352,7 @@ impl State {
         let command_phases = law.frozen.phases.clone();
         drop(law);
         drop(memo);
+        let carry = published.pieces.first_mut().and_then(|p| p.carry.take());
         let mut table = published.take_table(tick, partition, command_phases, work)?;
         table.search_start = search_start;
         table.proposal = proposal;
@@ -3353,17 +3363,18 @@ impl State {
         let canonical_states = published.representatives.nodes.len();
         let physical_states = published.representatives.physical_states();
         let generator_nonzeros = published.stages.ordinary_edges;
-        let representation_bytes = published.representatives.heap_bytes().saturating_add(published.generator_bytes);
+        let representation_bytes = published.representatives.heap_bytes().saturating_add(published.generator_bytes)
+            .saturating_add(carry.as_ref().map_or(0, |c| c.heap_bytes()));
         let table_bytes = table.heap_bytes();
         let currently_covered_states = table.covered_rows_at(now_ns);
         let ordinary_cache = graph_identity
             .filter(|_| work.memory_left().is_none_or(|bytes| bytes >= representation_bytes))
             .map(|identity| Arc::new(kernel::generator::PriorRows {
-                identity, representatives: Arc::clone(&published.representatives),
+                carry, identity, representatives: Arc::clone(&published.representatives),
                 rows: Arc::clone(&published.generator),
             }));
         Ok((table, fee_schedule_until_ns, ReleaseSolve {
-            ordinary_cache,
+            ordinary_cache, widened,
             booked_trades, exit_proofs,
             level_law_atoms, canonical_states, physical_states, generator_nonzeros,
             representation_bytes, table_bytes, currently_covered_states,

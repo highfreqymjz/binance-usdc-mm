@@ -282,6 +282,14 @@ pub(crate) struct PoissonMomentError {
 }
 
 impl PoissonMomentError {
+    pub(crate) fn within(self, tolerance: RewardMoments) -> bool {
+        self.mean <= tolerance.mean.lower && self.second <= tolerance.second.lower
+    }
+
+    pub(crate) fn hull(self, other: Self) -> Self {
+        Self { mean: self.mean.max(other.mean), second: self.second.max(other.second) }
+    }
+
     pub(crate) fn shifted(self, cash: Interval) -> Result<Self> {
         let cross = Interval::point(self.mean)
             .scale(magnitude(cash))?
@@ -975,6 +983,12 @@ fn propagate(
             break;
         }
         work.charge(cost)?;
+        if grid[last].error.is_some() {
+            // The observation horizon may be shorter than cash settlement.
+            // No later Poisson power is read by either side column.
+            probability_current = None;
+            probability_next = None;
+        }
 
         let mut begin = 0;
         for &(index, end) in &live {

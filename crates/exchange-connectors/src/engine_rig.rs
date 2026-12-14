@@ -1232,10 +1232,20 @@ mod tests {
         encoded["proposal"] = proposal;
         encoded["reference"] = json!([]);
         assert!(rejects(&table, encoded));
-        let (_, warm, _, _) = solve_quoting_release(&rig, &model, Some(incumbent()))?;
-        let warm = warm.ok_or("no warm release")?.metrics();
-        assert!(warm.stages.reused_generator_rows > 0, "{warm:?}");
-        eprintln!("incremental reused={} rows={}", warm.stages.reused_generator_rows, warm.canonical_states);
+        let (next, warm, _, _) = solve_quoting_release(&rig, &model, Some(incumbent()))?;
+        let renewal = warm.ok_or("no warm release")?;
+        let warm = renewal.metrics();
+        assert!(warm.stages.reused_generator_rows > 0 && warm.stages.residual_rows > 0, "{warm:?}");
+        assert!(warm.candidates_total > solve.metrics().candidates_total);
+        let prior = mm_core::engine::IncumbentRelease { model: &model, solve: &renewal,
+            table: next.released.as_ref().ok_or("missing wider table")? };
+        let (_, deeper, _, _) = solve_quoting_release(&rig, &model, Some(prior))?;
+        let deep = deeper.ok_or("no frontier renewal")?.metrics();
+        eprintln!("incremental reused={} values={} rows={} deeper={} priced={} -> {}",
+            warm.stages.reused_generator_rows, warm.stages.residual_rows, warm.canonical_states,
+            deep.canonical_states, warm.currently_covered_states, deep.currently_covered_states);
+        assert_eq!(deep.candidates_total, warm.candidates_total);
+        assert!(deep.stages.reused_generator_rows > 0 && deep.currently_covered_states > warm.currently_covered_states, "{deep:?}");
         rig.account_health(now + 1_000_000, 60_000_000_000, 101, 10_000, 10_000, None)?;
         let (again, fresh, refresh, _) = solve_quoting_release(&rig, &model, Some(incumbent()))?;
         assert_eq!(fresh.ok_or("no fresh release")?.metrics().stages.reused_generator_rows, 0);

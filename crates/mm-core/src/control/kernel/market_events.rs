@@ -329,6 +329,7 @@ pub(crate) struct CashGrowth {
     flat: bool,
     fifo: Option<FifoGate>,
     static_print: Option<(f64, i128, bool)>,
+    no_shift: Option<Interval>,
     answer_slope: f64,
     answer_rate: f64,
     reduction_rate: f64,
@@ -411,6 +412,22 @@ impl CashGrowth {
             second = second.min(base.square()?.add(answer.square()?.mul(var)?)?.mul(active)?
                 .add(base.mul(shift_cash)?.scale(2.0)?)?
                 .add(jump.square()?.mul(shifts.square()?.add(shifts)?)?)?.upper);
+            if let Some(quiet) = self.no_shift {
+                // E[1{J>0}] <= min(E[J],1). The adverse path has
+                // |C| <= bound + jump*J, even after forced reversal.
+                // Never multiply a conditional cash cost by an unrelated
+                // execution probability on this path.
+                let rare = Interval::point(shifts.upper.min(1.0));
+                let bound = Interval::point(self.lower.abs().max(self.upper.abs()))
+                    .add(answer.mul(Interval::from_integer(lots + self.reduction_limit))?)?;
+                let extra = bound.mul(rare)?.add(shift_cash)?.upper;
+                let tighter = quiet.mul(active)?.add(Interval::new(-extra, extra)?)?;
+                mean = Interval::new(mean.lower.max(tighter.lower), mean.upper.min(tighter.upper))?;
+                let rare_square = bound.square()?.mul(rare)?
+                    .add(bound.mul(shift_cash)?.scale(2.0)?)?
+                    .add(jump.square()?.mul(shifts.square()?.add(shifts)?)?)?;
+                second = second.min(quiet.square()?.mul(active)?.add(rare_square)?.upper);
+            }
         }
         Ok(BoundaryCertificate { moments: RewardMoments {
             mean,
@@ -551,6 +568,8 @@ struct GrowthKey {
     fifo: Option<[u64; 4]>,
     passive_only: bool,
     single_switch: bool,
+    touch: bool,
+    mark: i128,
     bid: i64, ask: i64, cap: i64, floor: i64, max_mark: i64,
     purchases: i64, sales: i64, q: i64, cursor: usize,
     basis_low: Option<i128>,
@@ -2518,7 +2537,13 @@ impl ProductionLaw<'_> {
             && core.deferred.iter().all(Option::is_none)
             && core.pending.iter().flatten().all(|p| p.kind == CommandKind::Post);
         let basis_low = core.isolated_basis.map(|b| b[0]);
-        let key = GrowthKey { basis_low, passive_only, single_switch: window.single_switch, fifo: fifo_key, bid, ask, cap, floor, max_mark, purchases, sales, q, cursor: state.funding_cursor };
+        let touch = (0..2).all(|side| {
+            let at_best = |ticks: i64| ticks.checked_mul(self.tick_atoms) == Some([bid, ask][side]);
+            core.orders[side].is_none_or(|o| at_best(o.price_ticks))
+                && core.pending[side].is_none_or(|cmd| cmd.replacement.is_some_and(|o| at_best(o.price_ticks)))
+                && core.own_level[side].is_none()
+        });
+        let key = GrowthKey { touch, mark: current, basis_low, passive_only, single_switch: window.single_switch, fifo: fifo_key, bid, ask, cap, floor, max_mark, purchases, sales, q, cursor: state.funding_cursor };
         if let Some(cached) = self.boundaries.and_then(|memo| memo.read(&key)) { return Ok(Some(cached)); }
         work.charge(contract.maintenance.len().saturating_add(1))?;
         // A forced close may retire all of q before any delayed fills.
@@ -2637,8 +2662,38 @@ impl ProductionLaw<'_> {
         } else {
             2 * sides + fills + reduction_limit
         });
+        // Separate an isolated one-pair path from the independent
+        // exogenous shift clock. Until final retirement the only possible
+        // price change on a side is removal of its last own lot. A T cancel
+        // and a fill cannot consume the same lot. A protective execution
+        // retires the remaining unit, so its subsequent vacate cannot
+        // reprice any inventory. Retain the full bound after any shift.
+        let no_shift = if window.single_switch && passive_only && touch
+            && growth.static_print && peak == contract.units().lot
+            && radius.is_some_and(|r| i128::from(r) >= (fills + reduction_limit) * i128::from(growth.answer_step))
+        {
+            let scale = Interval::from_integer(scale);
+            let price = |x: i64| Interval::from_integer(x.into());
+            let mid = price(bid).add(price(ask))?.scale(0.5)?;
+            let away = price(growth.answer_step);
+            let low = if buy > 0 { price(bid).sub(away)? } else { price(bid) };
+            let high = if sell > 0 { price(ask).add(away)? } else { price(ask) };
+            let min_mid = low.add(price(ask))?.scale(0.5)?;
+            let max_mid = high.add(price(bid))?.scale(0.5)?;
+            let offset = Interval::from_integer(basis).div_positive(scale)?.scale(0.5)?
+                .max(price(growth.sweep_atoms));
+            let mark = Interval::from_integer(current).div_positive(scale)?;
+            let band = low.hull(high).hull(mark).hull(min_mid.sub(offset)?).hull(max_mid.add(offset)?);
+            // From flat the first trade is at its own touch. A cancellation
+            // on the other side can only move that other touch.
+            let distance = if q > 0 { band.sub(mid)? }
+                else if q < 0 { mid.sub(band)? }
+                else { band.sub(price(bid))?.hull(price(ask).sub(band)?) };
+            let unit = Interval::from_integer(contract.notional(1, peak)?).div_positive(money)?;
+            Some(distance.mul(unit)?.hull(Interval::point(0.0)))
+        } else { None };
         let result = CashGrowth {
-            lower, upper, fifo, flat: q == 0, slope, rate: growth.rate,
+            lower, upper, fifo, no_shift, flat: q == 0, slope, rate: growth.rate,
             answer_slope, answer_rate: growth.answer_rate, reduction_rate: growth.reduction_rate,
             reduction_limit, answer_limit, static_print: growth.static_print.then_some((growth.shift_rate, fills, passive_only && window.single_switch)),
         };
@@ -2829,7 +2884,7 @@ pub(crate) mod tests {
     #[test]
     fn a_single_vacate_is_paid_once_even_when_cancel_and_fill_race() {
         let growth = CashGrowth { lower: -2.0, upper: 1.0, flat: false, fifo: None,
-            static_print: Some((0.0, 1, true)), rate: 5.0, slope: 2.0, answer_limit: Some(1),
+            no_shift: None, static_print: Some((0.0, 1, true)), rate: 5.0, slope: 2.0, answer_limit: Some(1),
             reduction_limit: 0, reduction_rate: 0.0, answer_rate: 5.0, answer_slope: 1.0 };
         let m = growth.certificate(Interval::point(1.0)).unwrap().moments;
         assert!(m.mean.contains(-3.0) && m.mean.contains(2.0) && m.mean.width() < 5.000001);
@@ -2837,8 +2892,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn quiet_touch_tightens_inventory_without_losing_rare_shift_costs() {
+        let mut growth = CashGrowth { lower: -4.0, upper: 4.0, flat: false, fifo: None,
+            no_shift: Some(Interval::new(-1.0, 2.0).unwrap()), static_print: Some((0.0, 1, true)),
+            rate: 5.0, slope: 2.0, answer_limit: Some(1), reduction_limit: 1,
+            reduction_rate: 1.0, answer_rate: 5.0, answer_slope: 1.0 };
+        let t = Interval::point(1.0);
+        let quiet = growth.certificate(t).unwrap().moments;
+        assert!(quiet.mean.contains(-1.0) && quiet.mean.contains(2.0) && quiet.mean.width() < 3.000001);
+        assert!(quiet.second.contains(4.0) && quiet.second.upper < 4.000001);
+        growth.static_print = Some((0.125, 1, true));
+        let mixed = growth.certificate(t).unwrap().moments;
+        // C = 2 on J=0, C = 6+2J otherwise, J ~ Poisson(1/8).
+        let p = (-0.125_f64).exp();
+        assert!(mixed.mean.contains(6.0 - 4.0 * p + 0.25));
+        assert!(mixed.second.contains(36.0 - 32.0 * p + 3.0 + 4.0 * (0.125 + 0.125_f64.powi(2))));
+    }
+
+    #[test]
     fn absence_of_prints_only_annuls_flat_responsibility() {
-        let growth = CashGrowth { lower: -2.0, upper: 2.0, flat: true, fifo: None, static_print: None,
+        let growth = CashGrowth { lower: -2.0, upper: 2.0, flat: true, fifo: None, no_shift: None, static_print: None,
             rate: 0.0, slope: 3.0, answer_limit: None, reduction_limit: 0, reduction_rate: 0.0, answer_rate: 2.0, answer_slope: 1.0 };
         let t = Interval::point(1.0);
         let mut cache = CertificateCache::default();

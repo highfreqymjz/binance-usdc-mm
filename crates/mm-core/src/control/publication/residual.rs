@@ -11,7 +11,7 @@ use crate::control::value::reward_moments::{
 type Columns = [Interval; 4];
 type Grid = Vec<(Vec<Option<RewardMoments>>, PoissonMomentError)>;
 
-fn root(parent: &mut [usize], mut i: usize) -> usize {
+pub(super) fn root(parent: &mut [usize], mut i: usize) -> usize {
     while parent[i] != i {
         parent[i] = parent[parent[i]];
         i = parent[i];

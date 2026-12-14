@@ -1567,6 +1567,7 @@ type BuiltRow = std::result::Result<Box<NodeRow>, RowStatus>;
 /// The immediate predecessor only. No dependency on old row numbers,
 /// reach mass, value, wealth, terminal cut or permission to send.
 pub(crate) struct PriorRows {
+    pub carry: Option<crate::control::publication::Carry>,
     pub identity: String,
     pub representatives: Arc<Representatives>,
     pub rows: Arc<JointRows>,
@@ -1620,6 +1621,8 @@ pub(crate) struct RowAssembly {
     interrupted: bool,
     pub(crate) local_floor: Option<usize>,
     pub(crate) priced_floor: usize,
+    pub(crate) shared_horizon_ns: Option<u64>,
+    pub(crate) widened: bool,
     pub(crate) resolution: Option<f64>,
 }
 
@@ -1726,21 +1729,26 @@ impl RowAssembly {
             reach.extend(representatives.nodes[first..].iter().map(|node| Frontier { seed_successor: false, p: node.exposure, first: 0.0, second: 0.0, width: [0.0;3], cost: 1.0 }));
         }
         let mut local_floor = self.local_floor;
+        let mut frontier_size = added_seeds.max(1);
         while first + next < representatives.nodes.len() {
             // Pay for one successor per first-layer slot before stopping.
             // With a delayed post the seed is a pending command, and its
             // accepted successor is the first row that can actually fill.
             if next == added_seeds && disposal_horizon.is_some() {
-                local_floor = local_floor.map(|min| min.max(representatives.nodes.len() - first));
+                frontier_size = (representatives.nodes.len() - first).max(1);
+                local_floor = local_floor.map(|min| min.max(frontier_size));
             }
             // Expand every seed, then stop at the first frontier for which
             // every remaining branch has a finite certificate estimate.
             // The publication pass must independently recertify each exit.
             if retain_rewards && next >= added_seeds
                 && local_floor.is_some_and(|minimum| next >= minimum.max(self.priced_floor))
-                && priority.last().is_some_and(|&(tier, key, _)| tier < 2
+                && priority.last().is_some_and(|&(tier, key, std::cmp::Reverse(index))| tier < 2
                     && self.resolution.is_none_or(|budget| tier == 0
-                        && f64::from_bits(key) <= budget / local_floor.unwrap_or(1).max(1) as f64))
+                        // Work cost orders the frontier. It does not
+                        // divide the cash uncertainty of stopping here.
+                        && f64::from_bits(key) * reach[index - first].cost
+                            <= budget / frontier_size as f64))
             {
                 break;
             }
@@ -1751,18 +1759,21 @@ impl RowAssembly {
                 // One sparse advance and at least one dense accumulation
                 // per Poisson step. The actual tail proof and memory
                 // reservations remain mandatory after this cost estimate.
-                let steps = (fastest * horizon).ceil() as usize;
+                let propagation_time = self.shared_horizon_ns.map_or(horizon, |ns| ns as f64 / 1e9);
+                let steps = (fastest * propagation_time).ceil() as usize;
                 let propagation = sparse.saturating_add(size).saturating_mul(steps.max(1));
                 let publication = size.saturating_mul(2);
                 let finish = certification.saturating_add(propagation).saturating_add(publication);
                 let spent = initial_work.saturating_sub(work.remaining());
                 let next_row = spent.div_ceil(next).max(1);
-                let disposal = disposal_horizon.map_or(0, |duration| {
+                // A rolling terminal reads one certificate per built row.
+                // It never constructs a second disposal generator.
+                let disposal = if self.shared_horizon_ns.is_some() { next } else { disposal_horizon.map_or(0, |duration| {
                     let steps = ((fastest * duration).ceil() as usize).max(1);
                     next_row.saturating_mul(size)
                         .saturating_add(certification)
                         .saturating_add(sparse.saturating_add(size).saturating_mul(steps))
-                });
+                }) };
                 // Project the outstanding rows of the *whole* next support,
                 // not just its most likely branch. The estimate only orders
                 // work. Each row still faces real resource admission and any
@@ -1881,8 +1892,22 @@ impl RowAssembly {
                                 reach[target - first].p = -1.0;
                                 continue;
                             }
-                            reach[target - first].seed_successor = next < added_seeds
-                                && local_floor.is_some() && disposal_horizon.is_some();
+                            // On breadth growth retain the preceding
+                            // certified stopping set. Current action seeds
+                            // are always expanded, even at an old exit.
+                            let old = if self.widened {
+                                self.prior_rows.as_ref().and_then(|prior| {
+                                    let state = representatives.nodes[target].state();
+                                    let i = prior.representatives.index(&state)?;
+                                    (prior.representatives.nodes[i].state() == state).then_some(&prior.rows.status[i])
+                                })
+                            } else { None };
+                            if matches!(old, Some(RowStatus::Unbuilt)) && width[0].is_finite() {
+                                reach[target - first].p = -1.0;
+                                continue;
+                            }
+                            reach[target - first].seed_successor = matches!(old, Some(RowStatus::Built))
+                                || (next < added_seeds && local_floor.is_some() && disposal_horizon.is_some());
                             reach[target - first].width = width;
                             reach[target - first].cost = cost;
                         } else {
@@ -2550,6 +2575,7 @@ pub(crate) mod tests {
         let rows = build_reward_rows(&mut old, &law, &Wait, &pricing, 1_000_000_000,
             None, &[], None, &mut |_, _| Ok([f64::INFINITY, 0., 0.]), &mut work).unwrap();
         let mut cache = PriorRows {
+            carry: None,
             identity: String::new(), representatives: Arc::new(old), rows: Arc::new(rows),
         };
         let mut current = Representatives::default();
