@@ -2252,6 +2252,7 @@ impl JointRows {
         }
         let diagonal = (0..n).map(|i| -rate[row_start[i]..row_start[i + 1]].iter().sum::<f64>()).collect();
         let rows = Self {
+            first_edge_ns: None,
             reward_rows: None,
             row_start, column, rate, diagonal, reward,
             components: vec![ValueVector::zero(); n],
