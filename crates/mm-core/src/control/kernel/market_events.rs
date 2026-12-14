@@ -525,12 +525,54 @@ struct GrowthKey {
     passive_only: bool,
     bid: i64, ask: i64, cap: i64, floor: i64, max_mark: i64,
     purchases: i64, sales: i64, q: i64, cursor: usize,
+    basis_low: Option<i128>,
+}
+
+/// Largest integer expansion of the price envelope certified free of
+/// liquidation, or None if even the starting band cannot be certified.
+/// The caller excludes any future collateral debit from fees or funding.
+/// The bound is per LOT, in integer settlement atoms, as in collateral_fill.
+/// A partial reduction preserves an integer per-lot lower bound even after
+/// flooring. A reversal resets the basis before the new opening.
+fn solvent_radius(
+    contract: &crate::contracts::Contract, basis_low: i128, q: i64, peak: i64, floor: i64, cap: i64,
+) -> Option<i64> {
+    let lot = contract.units().lot;
+    let leverage = i128::from(contract.account_policy.leverage);
+    if lot <= 0 || leverage <= 0 || peak <= 0 || floor <= 0 || floor > cap { return None; }
+    let held = i128::from(q).abs().checked_div(i128::from(lot))?;
+    let prior = if held > 0 { basis_low.div_euclid(held) } else { i128::MAX };
+    let first = contract.maintenance.first()?;
+    if first.floor != 0 || first.cumulative != 0 { return None; }
+    let safe = |dx: i64| -> Option<bool> {
+        // Include one atom on both ends for the rounded official Mark.
+        let lo = floor.checked_sub(dx)?.checked_sub(1)?;
+        let hi = cap.checked_add(dx)?.checked_add(1)?;
+        if lo <= 0 || contract.notional(hi, peak).ok()? >= first.cap { return Some(false); }
+        let low = contract.notional(lo, lot).ok()?;
+        let high = contract.notional(hi, lot).ok()?;
+        let requirement = crate::risk::maintenance(high, &contract.maintenance).ok()?;
+        // At most n * ceil(rate * high) maintenance for n lots.
+        let margin = low / leverage;
+        let mut long = margin.checked_sub(high)?;
+        let mut short = margin.checked_add(low)?;
+        if q > 0 { long = long.min(prior); }
+        if q < 0 { short = short.min(prior); }
+        Some(long.checked_add(low)? > requirement && short.checked_sub(high)? > requirement)
+    };
+    if !safe(0)? { return None; }
+    let (mut good, mut bad) = (0, floor);
+    while bad - good > 1 {
+        let mid = good + (bad - good) / 2;
+        if safe(mid).unwrap_or(false) { good = mid; } else { bad = mid; }
+    }
+    Some(good)
 }
 
 /// The first-exit cash growth of each state under one release build
 /// (`ProductionLaw::committed_boundary`): a function of the state and of
 /// release inputs that do not change within the build (contract, Funding
-/// schedule, disposal cutoff, fee schedules, reference decisions), not of
+/// schedule, disposal cutoff, fee schedules, contract), not of
 /// H or of the piece; each horizon reads its moments from it
 /// (`CashGrowth::certificate`). The expansion priority (`boundary_width`),
 /// every candidate H and every piece read the one growth instead of
@@ -2353,24 +2395,10 @@ impl ProductionLaw<'_> {
         if bid <= 0 || ask <= bid
             || !contract.fee_schedule.as_ref().is_some_and(|s| s.usable_at(release.cutoff_ns / 1_000_000))
         { return Ok(None); }
-        // An existing or pending limit can be above today's ask. New
-        // absorption quotes are relative to the touch: a reference sell
-        // behind the ask is at most its own offset above the moving ask.
-        // PRICE_FILTER only constrains submission and never supplies a
-        // future market maximum.
-        use crate::control::reference::RelativeCommand;
-        let mut behind = 0_i64;
-        for command in release.reference.decisions.values().flatten() {
-            if let RelativeCommand::Post { improve_ticks, .. }
-                | RelativeCommand::Amend { improve_ticks, .. } = command
-            {
-                let Some(distance) = improve_ticks.checked_neg() else { return Ok(None) };
-                behind = behind.max(distance);
-            }
-        }
-        let Some(offset) = behind.checked_mul(self.tick_atoms) else { return Ok(None) };
-        let Some(mut top) = ask.checked_add(offset) else { return Ok(None) };
-        let mut bottom = bid.saturating_sub(offset).max(0);
+        // Inherited limits may be outside the touch. All new inventory
+        // absorption orders are posted at the contemporaneous touch.
+        let mut top = ask;
+        let mut bottom = bid;
         let commands = core.pending.iter().flatten()
             .chain(core.deferred.iter().flatten().map(|intent| &intent.command))
             .chain(core.reduce.iter().map(|reduce| &reduce.command));
@@ -2402,7 +2430,7 @@ impl ProductionLaw<'_> {
         let sales = atoms(sell)?;
         let q = release.economics.pricing.quantity_atoms(core.inventory)?;
         let fifo = (|| -> Option<FifoGate> {
-            if q != 0 || !growth.single_touch || !release.reference.decisions.is_empty()
+            if q != 0 || !growth.single_touch
                 || core.reduce.is_some() || core.deferred.iter().any(Option::is_some)
                 || core.unreported.iter().any(Option::is_some) || core.own_level.iter().any(Option::is_some)
             { return None; }
@@ -2428,12 +2456,12 @@ impl ProductionLaw<'_> {
             })
         })();
         let fifo_key = fifo.map(|g| [g.events, g.removal.to_bits(), g.addition.to_bits()]);
-        let passive_only = release.reference.decisions.is_empty()
-            && self.report.is_some_and(|law| law.reports == law.immediate && law.reports > 0)
+        let passive_only = self.report.is_some_and(|law| law.reports == law.immediate && law.reports > 0)
             && core.unreported.iter().all(Option::is_none) && core.reduce.is_none()
             && core.deferred.iter().all(Option::is_none)
             && core.pending.iter().flatten().all(|p| p.kind == CommandKind::Post);
-        let key = GrowthKey { passive_only, fifo: fifo_key, bid, ask, cap, floor, max_mark, purchases, sales, q, cursor: state.funding_cursor };
+        let basis_low = core.isolated_basis.map(|b| b[0]);
+        let key = GrowthKey { basis_low, passive_only, fifo: fifo_key, bid, ask, cap, floor, max_mark, purchases, sales, q, cursor: state.funding_cursor };
         if let Some(cached) = self.boundaries.and_then(|memo| memo.read(&key)) { return Ok(Some(cached)); }
         work.charge(contract.maintenance.len().saturating_add(1))?;
         // A forced close may retire all of q before any delayed fills.
@@ -2461,15 +2489,34 @@ impl ProductionLaw<'_> {
         // two counts equal, at most |q| + purchases + sales even across
         // forced closes. Each pair costs at most the running range, while
         // fees and Funding still use absolute price and peak inventory.
+        // Charge the full clearance only on paths that can reach it.
+        // For expansion X (integer atoms), 1{X > R} <= X/(R+1).
+        // Keep the price-dependent part of the fee on every jump. No
+        // assumption of independence between fills, marks and liquidation.
+        let radius = if rate == 0.0 && release.economics.pricing.maker_fee.exact_zero()
+            && taker.exact_zero() && clearance > 0
+        {
+            basis_low.and_then(|low| solvent_radius(contract, low, q, peak, floor, cap))
+        } else { None };
+        let clearance_unit = |price| -> Result<Interval> {
+            Interval::from_integer(contract.notional(price, 1)?).div_positive(money)?
+                .mul(Interval::from_integer(clearance))?
+                .div_positive(Interval::from_integer(10_i128.pow(18)))
+        };
+        let intercept = clearance_unit(cap)?.add(Interval::point(1.0).div_positive(money)?)?;
         let terms = |price: i64, mark: i64, range: i64, base: bool| -> Result<f64> {
             let unit = Interval::from_integer(contract.notional(price, 1)?).div_positive(money)?;
             let maker = release.economics.pricing.maker_fee.absolute_fee_per_atom(price, unit)?;
             let taker = taker.absolute_fee_per_atom(price, unit)?;
             // Round the total clearance charge once per retired atom,
             // not again for each intervening BBO move.
-            let liquidation = unit.mul(Interval::from_integer(clearance))?
-                .div_positive(Interval::from_integer(10_i128.pow(18)))?
-                .add(Interval::point(if base { 1.0 } else { 0.0 }).div_positive(money)?)?;
+            let liquidation = match (base, radius) {
+                (true, None) => intercept,
+                (true, Some(_)) => Interval::point(0.0),
+                (false, None) => clearance_unit(price)?,
+                (false, Some(r)) => clearance_unit(price)?.add(intercept.mul(Interval::from_integer(price.into()))?
+                    .div_positive(Interval::from_integer(i128::from(r) + 1))?)?,
+            };
             let fees = maker.mul(Interval::from_integer(opening))?
                 .add(taker.add(liquidation)?.mul(Interval::from_integer(reduced))?)?;
             let marked = Interval::from_integer(contract.notional(mark, peak)?).div_positive(money)?;
@@ -3239,4 +3286,20 @@ pub(crate) mod tests {
         let error = installation(&state.core, 0, post(99), 1, Some(&stuck), work).unwrap_err();
         assert!(error.starts_with("Unknown"), "{error}");
     }
+}
+
+#[test]
+fn clearance_requires_a_strict_solvency_proof_over_the_whole_price_band() {
+    let mut c = super::joint_fill::tests::test_contract();
+    let radius = solvent_radius(&c, 0, 0, 1, 100, 101).unwrap();
+    // With leverage one and zero maintenance, one new short must
+    // satisfy 2*low > high even after rounding both Mark endpoints.
+    assert!(2 * (99 - radius) > 102 + radius);
+    assert!(2 * (98 - radius) <= 103 + radius);
+    assert_eq!(solvent_radius(&c, -9900, 1, 1, 100, 101), None);
+    assert_eq!(solvent_radius(&c, 10200, -1, 1, 100, 101), None);
+    c.account_policy.leverage = 2;
+    assert!(solvent_radius(&c, 0, 0, 1, 100, 101).unwrap() < radius);
+    c.maintenance[0].cap = 20400;
+    assert_eq!(solvent_radius(&c, 0, 0, 2, 100, 101), None);
 }

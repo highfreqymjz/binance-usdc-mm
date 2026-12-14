@@ -324,6 +324,12 @@ pub(crate) fn uncertified(
 ) -> Result<Vec<bool>> {
     use crate::control::inventory::reserve_solver_items;
     let n = rows.len();
+    if terminal.len() != n { return Err("invalid terminal coverage".into()); }
+    if terminal.iter().all(Option::is_some) {
+        work.charge(n)?;
+        reserve_solver_items::<bool>(work, n)?;
+        return Ok(vec![false; n]);
+    }
     let edges = rows
         .iter()
         .try_fold(0usize, |total, row| total.checked_add(row.marks.len()))

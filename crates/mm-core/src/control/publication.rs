@@ -1,23 +1,8 @@
-//! The one value release (final design §5): the reference π, its
-//! ordinary rows from the cut to T, the switch to the authorized disposal
-//! at T, the disposal's own value G until settled, and Regular Funding
-//! calendar jumps, propagated by the one coupled cash moment uniformization
-//! (`value::reward_moments::uniformize_grid_with`) into one published table that every decision reads.
-//!
-//! Chain, built backward in time:
-//!
-//!   1. ordinary rows under π from the decision exposure (`build_rows`);
-//!   2. switch at T: every ordinary row's canonical state takes the
-//!      disposal reaction (`moment_disposal`), whose states are the
-//!      disposal rows' exposure; disposal rows under `DisposalPolicy`;
-//!   3. G at T_g: closeout cash certificates (`terminal::covered_closeout`);
-//!   4. disposal from T_g back to T with the Funding settlements in
-//!      (T, T_g] as calendar jumps;
-//!   5. the switch jump at T, then the ordinary rows from T back to the
-//!      cut with the settlements in (now, T], on a node grid whose spacing
-//!      keeps the interpolation error within its share of the budget.
-//!
-//! One fixed reference per release. Optimize live actions only at the cut.
+//! One value release. A rolling cut propagates inventory and cash on the
+//! ordinary operator up to T, with explicit first-exit and T_g envelopes.
+//! Only the ordinary observation segment up to H carries turnover.
+//! Calendar settlement jumps and the authorized disposal have separate
+//! operators. Live rankings and permissions are recomputed at each cut.
 
 mod residual;
 use std::sync::Arc;
@@ -28,8 +13,6 @@ use super::kernel::generator::{
     RowEconomics,
 };
 
-#[cfg(test)]
-use super::reference::DecisionKey;
 use super::reference::ReferencePolicy;
 use super::release::DisposalPolicy;
 use super::pipeline::{Branch, Staged};
@@ -55,6 +38,7 @@ pub(crate) struct FundingSettlement {
 }
 
 pub(crate) struct ReleaseInputs<'a> {
+    pub prior_rows: Option<&'a Arc<super::kernel::generator::PriorRows>>,
     pub market_clock_ns: Option<u64>,
     pub track_volume: bool,
     pub law: &'a dyn EventLaw,
@@ -127,6 +111,7 @@ pub(crate) struct PublishedPiece {
 /// Generator storage belongs to the solve, not to the delivered value.
 #[derive(Debug)]
 pub(crate) struct PublishedValue {
+    pub generator: Arc<JointRows>,
     pub representatives: Arc<Representatives>,
     pub generator_bytes: u64,
     /// Descending in time: the first piece ends at the bridge.
@@ -153,17 +138,15 @@ pub(crate) struct PublishedValue {
 /// The event law, its condition chain, exposure and table encoding are
 /// measured by the caller.
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReleaseStages {
+    pub leading_candidate: Option<usize>,
     /// Shell, next single, next ask partner, next bid partner.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_search: Option<[u64; 4]>,
     /// Original position of a challenger moved up by incremental Maker volume.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_promotion: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub market_clock_ns: Option<u64>,
     pub residual_rows: usize,
-    #[serde(default)]
     pub reused_exit_proofs: usize,
     pub event_law_ns: u64,
     /// The condition chain the event law read: exposure stays, their
@@ -178,12 +161,10 @@ pub struct ReleaseStages {
     pub exposure_ns: u64,
     pub ordinary_rows_ns: u64,
     /// Solver-clock offsets, not durations of the surrounding stages.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_ordinary_edge_ns: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_keep_comparison_ns: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_two_sided_comparison_ns: Option<u64>,
+    pub reused_generator_rows: usize,
     pub ordinary_states: usize,
     pub relative_structures: usize,
     pub ordinary_edges: usize,
@@ -197,6 +178,8 @@ pub struct ReleaseStages {
     pub reused_continuations: usize,
     pub certified_switch_boundaries: usize,
     pub disposal_seeds: usize,
+    /// Ordinary operator reused for the inventory segment after H.
+    pub shared_inventory_rows: usize,
     pub disposal_states: usize,
     pub disposal_edges: usize,
     pub time_nodes: usize,
@@ -204,13 +187,11 @@ pub struct ReleaseStages {
     pub positive_candidates: usize,
     /// Certified nonnegative incremental utility with lower endpoint zero.
     /// Does not certify an improvement over Keep or any realized cash.
-    #[serde(default)]
     pub zero_lower_candidates: usize,
     pub unresolved_candidates: usize,
     pub best_lower_bound: Option<f64>,
     /// First scored alternatives in enumeration order (prior plans may
     /// precede the first bid, ask and pair). Diagnostics only.
-    #[serde(default)]
     pub first_advantages: [Option<[f64; 2]>; 3],
     pub coverage_ns: u64,
     pub disposal_ns: u64,
@@ -262,15 +243,13 @@ pub(crate) struct ValueRead {
 
 impl PublishedValue {
     /// Transfer the selected solution to the table the WAL and live
-    /// decisions consume. The caller transfers the frozen policy once.
+    /// decisions consume.
     pub(crate) fn take_table(
-        &mut self, tick_atoms: i64, reference: ReferencePolicy,
+        &mut self, tick_atoms: i64,
         condition_partition: &super::condition::ConditionPartition,
         command_phases: [Result<super::kernel::phases::PhaseLaw>; 3],
         work: &mut dyn SolverWork,
     ) -> Result<ReleasedTable> {
-        let reference_count = reference.decisions.len();
-        reserve_solver_items::<(super::reference::DecisionKey, Vec<super::reference::RelativeCommand>)>(work, reference_count)?;
         // Do not re-materialize every absolute frontier key at delivery.
         // Keep the union of readable rows across all calendar pieces.
         let n = self.representatives.len();
@@ -298,6 +277,7 @@ impl PublishedValue {
         rows_by_state.sort_unstable_by_key(|&row| rows[row]);
         let table = ReleasedTable {
             pending_posts: Default::default(),
+            proposal: Vec::new(),
             search_start: None,
             tick_atoms,
             operating_end_ns: self.operating_end_ns,
@@ -306,7 +286,6 @@ impl PublishedValue {
             disposal_reward: self.disposal_reward,
             condition_partition: condition_partition.clone(),
             command_phases,
-            reference: reference.decisions.into_iter().collect(),
             rows_by_state,
             exposure_ended: self.exposure_ended.take(),
             pieces: std::mem::take(&mut self.pieces).into_iter().map(|piece| {
@@ -356,11 +335,12 @@ pub struct ReleasedTable {
     #[serde(skip)]
     pub(crate) pending_posts: PendingPosts,
     /// Start the reader at the same proposal window that this table priced.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) search_start: Option<[u64; 4]>,
+    /// The best already compared positive proposal. Never a policy or an order.
+    pub(crate) proposal: Vec<super::reference::RelativeCommand>,
     pub(crate) tick_atoms: i64,
     pub(crate) operating_end_ns: u64,
-    /// The bridge to the cancel-and-reduce continuation (≤ T): the first
+    /// The end of the ordinary observation window (≤ T). The first
     /// piece ends here (`ReleaseInputs::bridge_ns`).
     pub(crate) bridge_ns: u64,
     /// Time-homogeneous release (`ReleaseInputs::rolling`): its absolute
@@ -371,12 +351,8 @@ pub struct ReleasedTable {
     pub(crate) rolling: bool,
     /// The disposal's reward term of the enclosure carried from T_g.
     pub(crate) disposal_reward: Option<EnclosureTerm>,
-    /// The proved reference policy in force from the release's start (its
-    /// first band): where the next release of the same model starts
-    /// (`ReleaseInputs::reference`). Decision keys in relative ticks.
-    pub(crate) reference: Vec<(super::reference::DecisionKey, Vec<super::reference::RelativeCommand>)>,
     /// The market condition leaves the release valued on (§4 residual
-    /// refinement): decision keys and class keys name these leaves, and
+    /// refinement): state keys name these leaves, and
     /// every decision reading the table projects onto them.
     pub(crate) condition_partition: super::condition::ConditionPartition,
     pub(crate) command_phases: [Result<super::kernel::phases::PhaseLaw>; 3],
@@ -438,12 +414,10 @@ pub(crate) struct ReleasedMoments {
     /// §4.4), None where the row is not certified.
     pub unresolved: Vec<Option<Interval>>,
     /// Minimum maker notional through this piece, stopping at first exit.
-    /// Scheduling only. Old tables have no evidence and retain their order.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Scheduling only.
     pub maker_floor: Vec<f64>,
     /// None for a path that can leave the ordinary projection. A floor
     /// alone must never win a comparison against a complete plan.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub maker_ceiling: Vec<Option<f64>>,
 }
 
@@ -794,16 +768,11 @@ impl ReleasedTable {
         out
     }
 
-    /// The reference the next release of the same model starts from.
-    pub(crate) fn reference_policy(&self) -> super::reference::ReferencePolicy {
-        super::reference::ReferencePolicy {
-            tick_atoms: self.tick_atoms,
-            decisions: self.reference.iter().cloned().collect(),
-            absorption: None,
-        }
-    }
-
     pub fn validate(&self) -> Result<()> {
+        if self.proposal.len() > 2 || self.proposal.iter().any(|c| c.side() >= 2)
+            || self.proposal.windows(2).any(|pair| pair[0].side() >= pair[1].side()) {
+            return Err("invalid joint proposal".into());
+        }
         for law in self.command_phases.iter().flatten() {
             if law.immediate.iter().any(|&mass| !(0.0..=1.0).contains(&mass))
                 || law.immediate.iter().sum::<f64>() > 1.0 + 16.0 * f64::EPSILON
@@ -873,12 +842,9 @@ impl ReleasedTable {
     /// nested heaps included (the table holds no B-tree). The struct itself
     /// is not heap and not counted.
     pub fn heap_bytes(&self) -> u64 {
-        let mut bytes = vec_heap(&self.reference)
+        let mut bytes = vec_heap(&self.proposal)
             .saturating_add(vec_heap(&self.condition_partition.boxes)).saturating_add(vec_heap(&self.rows))
             .saturating_add(vec_heap(&self.rows_by_state)).saturating_add(vec_heap(&self.pieces));
-        for (_, plan) in &self.reference {
-            bytes = bytes.saturating_add(vec_heap(plan));
-        }
         for condition in &self.condition_partition.boxes {
             bytes = bytes.saturating_add(vec_heap(&condition.lower)).saturating_add(vec_heap(&condition.upper));
         }
@@ -1343,6 +1309,52 @@ fn switch_support(
     Ok(queue)
 }
 
+/// For the default rolling reference H is an observation boundary,
+/// not an instruction to throw away queue priority. The same marked
+/// generator, including passive inventory replenishment, runs up to T.
+/// Calendar jumps still need the explicit switch.
+fn continuous_reference(inputs: &ReleaseInputs<'_>) -> bool {
+    inputs.rolling && inputs.funding.is_empty() && absorbs(inputs)
+}
+
+/// Terminal envelopes at T. Do not turn a still-live order into cash or
+/// assume its cancellation succeeds. A killed row is handled separately
+/// by the earliest-exit certificate of the ordinary projection.
+fn inventory_end(
+    inputs: &ReleaseInputs<'_>, ordinary: &Representatives, rows: &JointRows,
+    work: &mut dyn SolverWork, stages: &mut ReleaseStages,
+) -> Result<Option<Disposal>> {
+    use super::kernel::generator::RowStatus;
+    use super::value::reward_moments::RewardMoments;
+    let n = ordinary.len();
+    reserve_solver_items::<(Option<RewardMoments>, Option<usize>)>(work, n)?;
+    let mut destinations = vec![None; n];
+    let mut moments = Vec::with_capacity(n);
+    let left = disposal_duration(inputs.operating_end_ns, inputs.cutoff_ns)?;
+    for (i, node) in ordinary.nodes.iter().enumerate() {
+        if rows.status[i] != RowStatus::Built { continue; }
+        work.charge(1)?;
+        let before = work.refusals();
+        let cert = match inputs.law.boundary_certificate(&node.state(), left, inputs, work) {
+            Err(reason) if reason.starts_with("Unknown:") && !work.refused_since(before) => continue,
+            other => other?,
+        };
+        if let Some(c) = cert {
+            c.validate()?;
+            destinations[i] = Some(moments.len());
+            moments.push(Some(c.moments));
+        }
+    }
+    let seeds = moments.len();
+    stages.disposal_seeds += seeds;
+    stages.certified_switch_boundaries += seeds;
+    let physical = DisposalMomentCut {
+        moments: Arc::new(moments), poisson: Default::default(),
+        timing_path_cash: Interval::point(0.0), timing_mean_cash: Interval::point(0.0),
+    };
+    disposal_read(physical, Arc::new(destinations), seeds, reference_wealth(inputs)?, work)
+}
+
 /// Use physical reward moments when the fixed disposal policy has
 /// complete terminal coverage and a certified cash domain.
 fn moment_disposal(
@@ -1351,6 +1363,9 @@ fn moment_disposal(
     work: &mut dyn SolverWork, stages: &mut ReleaseStages,
 ) -> Result<Option<Disposal>> {
     use super::value::reward_moments::{RewardMoments, uniformize};
+    if continuous_reference(inputs) {
+        return inventory_end(inputs, ordinary, ordinary_rows, work, stages);
+    }
     let boundaries = || inputs.funding.iter().enumerate().filter(|(_, event)| {
         event.at_ns > inputs.bridge_ns && event.at_ns <= inputs.cutoff_ns
     });
@@ -1767,8 +1782,9 @@ fn local_floor(inputs: &ReleaseInputs<'_>) -> Option<usize> {
 fn ordinary_rows(
     inputs: &ReleaseInputs<'_>, representatives: &mut Representatives, policy: &ReferencePolicy,
     support_ends: &[usize], work: &mut dyn SolverWork,
-) -> Result<JointRows> {
+) -> Result<(JointRows, usize)> {
     let mut rows = super::kernel::generator::RowAssembly::default();
+    rows.prior_rows = inputs.prior_rows.cloned();
     rows.local_floor = local_floor(inputs);
     // Booking can change the event rates. Revisit at least the old
     // *priced* support, never promote its certified exits to seed rows.
@@ -1793,7 +1809,8 @@ fn ordinary_rows(
             representatives, inputs.funding, inputs.now_ns, inputs.bridge_ns, inputs.contract, funding_from, work,
         )?;
         if rows.interrupted() || rows.covers(representatives.len()) {
-            return rows.finish(representatives, policy, work);
+            let reused = rows.reused;
+            return rows.finish(representatives, policy, work).map(|rows| (rows, reused));
         }
     }
 }
@@ -1944,6 +1961,38 @@ fn ordinary_moment_piece(
     reserve_solver_items::<bool>(work, kept.len())?;
     let all_certified = vec![true; kept.len()];
     apply_boundary(&boundary, &all_certified, &mut terminal_moments, work)?;
+    let mut terminal_error = after.poisson;
+    if continuous_reference(inputs) {
+        // All rows of the restricted projection are built or absorbing
+        // certified leaves. Propagate T -> H on this exact operator. Only
+        // the H -> cut pass carries the ordinary turnover column.
+        let time = disposal_duration(inputs.bridge_ns, inputs.operating_end_ns)?;
+        let cash = Interval::point(tail_budget).scale(0.25)?.mul(Interval::point(minimum))?;
+        let tolerance = RewardMoments {
+            mean: Interval::point(cash.lower),
+            second: Interval::point(cash.mul(Interval::point(minimum))?.lower),
+        };
+        stages.shared_inventory_rows += rows.len();
+        // On a complete absorbing operator, use the infinite-horizon
+        // solution only with a certified finite-time remainder. Neither
+        // an unexpanded row nor a zero event rate proves settlement.
+        let tail = if boundary.iter().all(Option::is_none) {
+            reserve_solver_items::<bool>(work, kept.len())?;
+            let settled: Vec<_> = (0..kept.len()).map(|i| {
+                let state = physical(i);
+                super::terminal::wealth_is_final(&state.core)
+                    && state.core.unreported.iter().all(Option::is_none)
+            }).collect();
+            super::local::finite_tail(marked, &settled, time, &terminal_moments, tolerance, work)?
+        } else { None };
+        if let Some(values) = tail {
+            terminal_moments = values;
+        } else {
+            (terminal_moments, terminal_error) = super::value::reward_moments::uniformize(
+                rows, &terminal_moments, time, tolerance, terminal_error, stages, work,
+            )?;
+        }
+    }
     let duration = disposal_duration(start_ns, end_ns)?;
     // Published rows: Built rows with certified moments (`uncertified`
     // below). A boundary row is never read as a start: its own event rate
@@ -2057,7 +2106,7 @@ fn ordinary_moment_piece(
     };
     let mut enclosure = 0.0_f64;
     let mut time_error = 0.0_f64;
-    let inherited = after.poisson.shifted(terminal_cash_hull)?;
+    let inherited = terminal_error.shifted(terminal_cash_hull)?;
     let mut errors = MomentErrorTerms::default();
     reserve_solver_items::<Interval>(work, node_count)?;
     let mut times = Vec::with_capacity(node_count);
@@ -2259,6 +2308,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
     let mut stages = ReleaseStages {
         first_ordinary_edge_ns: shared.rows.first_edge_ns,
         ordinary_rows_ns: elapsed_ns(rows_started),
+        reused_generator_rows: shared.reused_rows,
         ordinary_states: shared.rows.status.len(),
         market_clock_ns: inputs.market_clock_ns,
         relative_structures: shared.representatives.relative_states(),
@@ -2371,6 +2421,7 @@ fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>, work: 
     metrics.unresolved_candidates = 0;
     metrics.zero_lower_candidates = 0;
     metrics.best_lower_bound = None;
+    metrics.leading_candidate = None;
     metrics.first_advantages = [None; 3];
     let mut baseline = Vec::with_capacity(inputs.baseline.len());
     for stage in inputs.baseline {
@@ -2382,7 +2433,7 @@ fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>, work: 
     if baseline.is_empty() { return (false, 0); }
     let mut priced = 0;
     let mut bounds = Vec::with_capacity(baseline.len());
-    for stages in inputs.candidates {
+    for (position, stages) in inputs.candidates.iter().enumerate() {
         if work.time_left().is_some_and(|left| left.is_zero()) { break; }
         if stages.len() != baseline.len() || !stages.iter().flat_map(|stage| &stage.states)
             .filter(|branch| branch.mass > 0.0).all(|branch| value.representatives.index(&branch.state)
@@ -2409,8 +2460,13 @@ fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>, work: 
                 if let Some(slot) = metrics.first_advantages.get_mut(priced - 1) {
                     *slot = Some([lower, a + e]);
                 }
+                // Compare the already staged prefix. No additional row
+                // construction, no search for a global optimum.
+                if lower > 0.0 && metrics.best_lower_bound.is_none_or(|best| lower > best) {
+                    metrics.leading_candidate = Some(position);
+                }
                 metrics.best_lower_bound = Some(metrics.best_lower_bound.map_or(lower, |b| b.max(lower)));
-                if lower > 0.0 { metrics.positive_candidates += 1; break; }
+                if lower > 0.0 { metrics.positive_candidates += 1; }
                 else if lower == 0.0 { metrics.zero_lower_candidates += 1; }
                 else if a + e > 0.0 { metrics.unresolved_candidates += 1; }
             }
@@ -2433,7 +2489,8 @@ struct SharedOrdinary {
     strip: Option<ContinuationStrip>,
     projection: Option<Projection>,
     representatives: Arc<Representatives>,
-    rows: JointRows,
+    rows: Arc<JointRows>,
+    reused_rows: usize,
     generator_bytes: u64,
 }
 
@@ -2457,9 +2514,9 @@ impl SharedOrdinary {
                 support_ends.push(representatives.len());
             }
         }
-        let rows = ordinary_rows(inputs, &mut representatives, inputs.reference, &support_ends, work)?;
+        let (rows, reused_rows) = ordinary_rows(inputs, &mut representatives, inputs.reference, &support_ends, work)?;
         let generator_bytes = rows.heap_bytes();
-        Ok(Self { strip: None, projection: None, representatives: Arc::new(representatives), rows, generator_bytes })
+        Ok(Self { strip: None, projection: None, representatives: Arc::new(representatives), rows: Arc::new(rows), reused_rows, generator_bytes })
     }
 
     /// The release with the ordinary band ending at `bridge_ns`, sharing
@@ -2500,7 +2557,7 @@ impl SharedOrdinary {
             stages.time_nodes = stages.time_nodes.saturating_add(piece.moments.nodes.len());
         }
         Ok(PublishedValue {
-            representatives, generator_bytes: self.generator_bytes, pieces,
+            representatives, generator: Arc::clone(&self.rows), generator_bytes: self.generator_bytes, pieces,
             operating_end_ns: candidate.operating_end_ns,
             bridge_ns,
             rolling: candidate.rolling,
@@ -2580,7 +2637,7 @@ mod tests {
     }
 
     /// Policy memory: two hidden queues ahead of the same shown order with
-    /// the same observable bound give one DecisionKey; another bound is
+    /// the same observable bound give one observation. Another bound is
     /// another key. The latent ahead itself never reaches the key.
     #[test]
     fn ahead_bound_keys_the_decision_and_hidden_ahead_does_not() {
@@ -2594,7 +2651,7 @@ mod tests {
             state.core.ahead_bound[0] = Some((key, bound));
             state
         };
-        let decision = |state: &ModelState| DecisionKey::of(&Observable::of(state), 1).unwrap();
+        let decision = Observable::of;
         // Same bound, different hidden ahead: one key.
         assert_eq!(decision(&state(0, 5)), decision(&state(4, 5)));
         // Different bound: different keys.

@@ -1641,13 +1641,13 @@ mod tests {
         let pending_upper = moments.pending_bounds(&rows);
         let table = ReleasedTable {
             pending_posts: Default::default(),
+            proposal: Vec::new(),
             search_start: None,
             tick_atoms: 1,
             operating_end_ns: END_NS,
             rolling: false,
             bridge_ns: END_NS,
             disposal_reward: None,
-            reference: Vec::new(),
             condition_partition: ConditionPartition::coarse(0),
             command_phases: laws.clone(),
             rows,

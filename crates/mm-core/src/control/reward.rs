@@ -468,6 +468,10 @@ pub struct MakerFee {
 }
 
 impl MakerFee {
+    pub(crate) fn exact_zero(self) -> bool {
+        self.rate_millibp == 0 && self.fee_residual_rate == Interval::point(0.0)
+    }
+
     pub(crate) fn absolute_fee_per_atom(self, maximum_price: i64, notional: Interval) -> Result<Interval> {
         let official = self.official_execution(maximum_price, 1).ok_or("Unknown: uncovered execution fee")?;
         let residual = self.fee_residual_rate;

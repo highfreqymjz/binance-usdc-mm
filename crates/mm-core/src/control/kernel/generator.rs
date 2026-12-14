@@ -1565,11 +1565,53 @@ impl Frontier {
 // Unexpanded frontier slots carry no accumulator, economic vector or trees.
 type BuiltRow = std::result::Result<Box<NodeRow>, RowStatus>;
 
+/// The immediate predecessor only. No dependency on old row numbers,
+/// reach mass, value, wealth, terminal cut or permission to send.
+pub(crate) struct PriorRows {
+    pub identity: String,
+    pub representatives: Arc<Representatives>,
+    pub rows: Arc<JointRows>,
+}
+
+impl PriorRows {
+    fn restore(&self, from: &ModelState, index: usize, current: &mut Representatives,
+        work: &mut dyn SolverWork,
+    ) -> Result<Option<NodeRow>> {
+        use crate::control::value::reward_moments::RewardEdge;
+        let Some(i) = self.representatives.index(from) else { return Ok(None) };
+        if self.rows.status[i] != RowStatus::Built || self.representatives.nodes[i].state() != *from {
+            return Ok(None);
+        }
+        let prior = &self.rows.reward_rows()?[i];
+        if prior.marks.is_empty() { return Ok(None); }
+        work.charge(prior.marks.len().saturating_add(1))?;
+        let mut row = NodeRow::empty();
+        row.components = self.rows.components[i].clone();
+        row.reward = self.rows.reward[i];
+        row.cash_flow = prior.flow;
+        for mut edge in prior.marks.iter().copied() {
+            work.reserve_memory(2 * std::mem::size_of::<(usize, RewardEdge)>()
+                + 2 * std::mem::size_of::<(usize, (f64, f64))>())?;
+            let state = self.representatives.nodes[edge.target].state();
+            let j = current.register(&state, Some((work, true)))?;
+            edge.target = j;
+            // The ordinary operator never consumes the X/tilt blocks.
+            if j != index { row.entries.insert(j, (edge.rate, 0.0)); }
+            if row.reward_marks.insert(j, edge).is_some() {
+                return Err("non-injective monetary successor remap".into());
+            }
+        }
+        Ok(Some(row))
+    }
+}
+
 /// One frozen policy on an append-only representation. Canonical row
 /// numbers never change, so new Funding cursors and other policies only
 /// extend the suffix. Pack CSR once after closure or interruption.
 #[derive(Default)]
 pub(crate) struct RowAssembly {
+    pub(crate) prior_rows: Option<Arc<PriorRows>>,
+    pub(crate) reused: usize,
     first_edge_ns: Option<u64>,
     built: Vec<BuiltRow>,
     counting: Option<Counting>,
@@ -1761,7 +1803,17 @@ impl RowAssembly {
                 return Err(reason);
             }
             let state = representatives.nodes[index].state();
-            let row = match node_row(representatives, index, &state, law, policy, economics, counting, work, &mut prediction, &mut scratch, &mut final_slot, retain_rewards) {
+            let restored = match &self.prior_rows {
+                Some(cache) if retain_rewards && counting.is_none() =>
+                    cache.restore(&state, index, representatives, work),
+                _ => Ok(None),
+            };
+            let result = match restored {
+                Ok(Some(row)) => { self.reused += 1; Ok(row) }
+                Ok(None) => node_row(representatives, index, &state, law, policy, economics, counting, work, &mut prediction, &mut scratch, &mut final_slot, retain_rewards),
+                Err(error) => Err(error),
+            };
+            let row = match result {
                 Ok(row) => Ok(row),
                 Err(_) if work.refused_since(refused) => {
                     work.recovered();
@@ -2487,6 +2539,48 @@ pub(crate) mod tests {
             },
             tick_atoms: 1,
             segment_ns: 1_000_000,
+        }
+    }
+
+    #[test]
+    fn reused_marked_rows_equal_cold_rows_after_a_permutation() {
+        let pricing = economics(&test_contract());
+        let mut from = base();
+        from.core.orders[0] = Some(order(1, 100, 1));
+        let law = Law(Box::new(|state| Ok(if state.core.orders[0].is_some() {
+            vec![PredictedEvent {
+                rate: 2.0,
+                marks: vec![mark(0.5, execution(0, 100, 1).to_vec(), true),
+                    mark(0.5, vec![], false)],
+            }]
+        } else { Vec::new() })));
+        let mut work = usize::MAX;
+        let mut old = Representatives::default();
+        old.add_exposure(from, 1.0, &mut work).unwrap();
+        let rows = build_reward_rows(&mut old, &law, &Wait, &pricing, 1_000_000_000,
+            None, &[], None, &mut |_, _| Ok([f64::INFINITY, 0., 0.]), &mut work).unwrap();
+        let mut cache = PriorRows {
+            identity: String::new(), representatives: Arc::new(old), rows: Arc::new(rows),
+        };
+        let mut current = Representatives::default();
+        let target = cache.representatives.nodes[1].state();
+        current.admit(&target, &mut work).unwrap();
+        let index = current.admit(&from, &mut work).unwrap();
+        assert_ne!(index, 0);
+        let warm = cache.restore(&from, index, &mut current, &mut work).unwrap().unwrap();
+        let cold = node_row(&mut current, index, &from, &law, &Wait, &pricing, None, &mut work,
+            &mut None, &mut Default::default(), &mut false, true).unwrap();
+        assert_eq!((warm.cash_flow, warm.reward), (cold.cash_flow, cold.reward));
+        assert_eq!(warm.reward_marks.len(), cold.reward_marks.len());
+        assert!(warm.reward_marks[&0].maker.lower > 0.0);
+        for (j, a) in warm.reward_marks {
+            let b = cold.reward_marks[&j];
+            assert_eq!((a.target, a.rate, a.first, a.second, a.maker, a.common_cash),
+                (b.target, b.rate, b.first, b.second, b.maker, b.common_cash));
+        }
+        for status in [RowStatus::Unbuilt, RowStatus::Missing("no evidence".into())] {
+            Arc::make_mut(&mut cache.rows).status[0] = status;
+            assert!(cache.restore(&from, index, &mut current, &mut work).unwrap().is_none());
         }
     }
 

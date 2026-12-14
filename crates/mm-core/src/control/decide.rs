@@ -185,7 +185,7 @@ impl Valued {
 /// Ties of the largest B go to the earlier candidate in the search order
 /// (`reference::CandidateDomain::for_each_from`): after the baseline, the
 /// live decision visits the previous winner first where it is still
-/// compatible (`previous_plan`), then the reference plan, so a tie keeps
+/// compatible (`previous_plan`), then the release proposal, so a tie keeps
 /// the previous winner (§2 "并列按稳定合法顺序/保留现任处理"; final design "联合报价搜索"
 /// "仍相容上一赢家与参考计划优先"). The order is a proposal priority,
 /// never an economic threshold.
@@ -615,7 +615,7 @@ fn visit_staged(
     stop: &std::cell::Cell<Option<&'static str>>,
     region_dominated: &std::cell::Cell<bool>,
     pending_dominated: &std::cell::Cell<[bool; 2]>,
-    visit: &mut dyn FnMut(StagedPlan, &[StageCut], &mut dyn SolverWork) -> Result<bool>,
+    visit: &mut dyn FnMut(StagedPlan, &[RelativeCommand], &[StageCut], &mut dyn SolverWork) -> Result<bool>,
 ) -> Result<(Option<String>, Coverage)> {
     let cut = cuts.first().ok_or("a decision needs a cut")?;
     if send_now && let Err(reason) = &cut.request_windows {
@@ -624,7 +624,7 @@ fn visit_staged(
     let tick = cut.tick_atoms;
     let (observed, domain, filled) = cut_domain(cut, law, work)?;
     // The previous winner still compatible here, then the release's
-    // reference plan at this observation: visited right after the
+    // ranked proposal at this observation: visited right after the
     // baseline (final design "联合报价搜索", `CandidateDomain::for_each_from`).
     let previous = previous.and_then(|winner| previous_plan(&observed, filled, winner, tick));
     let building_release = known.is_none();
@@ -634,14 +634,9 @@ fn visit_staged(
     let post_ranges = known.filter(|t| send_now && t.rolling
         && law.phases.waits_for_answer(CommandKind::Post)
         && (t.rows.len() as u128) < domain.count()).map(|table| table.post_ranges());
-    let known = match known {
-        Some(table) => match super::reference::DecisionKey::of(&observed, tick) {
-            Ok(key) => table.reference.binary_search_by(|(entry, _)| entry.cmp(&key)).ok()
-                .map(|index| table.reference[index].1.as_slice()),
-            Err(_) => None,
-        },
-        None => None,
-    }.unwrap_or(&[]);
+    // The pre-ranked proposal is only an ordering hint. Reconstruct it
+    // relative to today's touch, under all inventory and quota checks.
+    let proposal = known.map(|t| t.proposal.as_slice()).unwrap_or(&[]);
     // The other inventories of the support: a plan must be legal at each.
     super::inventory::reserve_solver_items::<CandidateDomain>(work, cuts.len() - 1)?;
     let others = cuts[1..].iter()
@@ -668,7 +663,7 @@ fn visit_staged(
     let mut keep_visited = false;
     let mut ended = None;
     let search_refused = work.refusals();
-    let prior: [&[RelativeCommand]; 2] = [previous.as_deref().unwrap_or(&[]), known];
+    let prior = [previous.as_deref().unwrap_or(&[]), proposal];
     let bounded_plans = std::cell::Cell::new(0_u64);
     let enumeration_started = std::time::Instant::now();
     let enumeration_work = work.remaining();
@@ -794,7 +789,7 @@ fn visit_staged(
                 exposed_branches = exposed_branches.saturating_add(stage.states.len());
             }
         }
-        let was_valued = visit(staged, &stage_cuts, work)?;
+        let was_valued = visit(staged, plan, &stage_cuts, work)?;
         keep_visited |= keep;
         if was_valued {
             coverage.valued = coverage.valued.saturating_add(1);
@@ -833,6 +828,8 @@ fn visit_staged(
 /// enumeration covered the whole domain.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Exposure {
+    // Proposals only. Carry no score or permission into the live scan.
+    pub proposals: Vec<Vec<RelativeCommand>>,
     /// The visited plans' staged laws: each plan/cut law enters the
     /// release's exposure with weight one (`Exposure::weighted`); the
     /// states are not copied a second time.
@@ -913,10 +910,16 @@ impl Exposure {
         let economic = challenger.filter(|_| refine).or(missing);
         let promoted = volume_choice.filter(|&i| i > 1 && Some(i) != economic && best == 0.);
         let first = promoted.or(economic);
-        if let Some(i) = first && i > 1 { self.candidates[1..=i].rotate_right(1); }
+        if let Some(i) = first && i > 1 {
+            self.candidates[1..=i].rotate_right(1);
+            self.proposals[1..=i].rotate_right(1);
+        }
         if let (Some(i), Some(j)) = (promoted, economic) && j > 0 {
             let shifted = if j < i { j + 1 } else { j };
-            if shifted > 2 { self.candidates[2..=shifted].rotate_right(1); }
+            if shifted > 2 {
+                self.candidates[2..=shifted].rotate_right(1);
+                self.proposals[2..=shifted].rotate_right(1);
+            }
         }
         Ok((refine, promoted))
     }
@@ -962,6 +965,7 @@ pub(crate) fn exposure(
     let mut exposed = 0usize;
     let mut baseline = Vec::new();
     let mut candidates = Vec::new();
+    let mut proposals = Vec::new();
     let mut wealth: Option<Interval> = None;
     let mut unstaged = None;
     // Each authoritative cut contributes its complete conditional law
@@ -969,7 +973,7 @@ pub(crate) fn exposure(
     // compare each to Keep at that same cut and take the least bound.
     let (_, cuts) = super::select::inventory_cuts(cut, work)?;
     let stop = std::cell::Cell::new(None);
-    let (ended, _) = visit_staged(cursor, &cuts, law, None, previous, legal, false, work, &stop, &false.into(), &[false; 2].into(), &mut |plan, _, work| {
+    let (ended, _) = visit_staged(cursor, &cuts, law, None, previous, legal, false, work, &stop, &false.into(), &[false; 2].into(), &mut |plan, relative, _, work| {
         let (candidate, staged) = match plan {
             StagedPlan::Staged(candidate, staged) => (candidate, staged),
             StagedPlan::Unvalued(_, reason) => {
@@ -983,7 +987,8 @@ pub(crate) fn exposure(
         // or a wider wealth interval behind for the following solve.
         let keep = candidate.plan.commands.is_empty();
         if !keep {
-            super::inventory::reserve_solver_items::<Vec<Staged>>(work, 1)?;
+            super::inventory::reserve_solver_items::<(Vec<Staged>, Vec<RelativeCommand>)>(work, 1)?;
+            super::inventory::reserve_solver_items::<RelativeCommand>(work, relative.len())?;
         }
         for stage in &staged {
             let total: f64 = stage.states.iter().map(|branch| branch.mass).sum();
@@ -1006,6 +1011,7 @@ pub(crate) fn exposure(
             baseline = staged;
         } else if !staged.is_empty() {
             candidates.push(staged);
+            proposals.push(relative.to_vec());
             if !baseline.is_empty() && candidates.len() >= prefix {
                 stop.set(Some(PREFIX_END));
             }
@@ -1016,7 +1022,7 @@ pub(crate) fn exposure(
     if exposed == 0 {
         return Err(ended.unwrap_or_else(|| "Unknown: no legal plan at the cut has a staged law".into()));
     }
-    Ok(Exposure { baseline, candidates, wealth, ended })
+    Ok(Exposure { proposals, baseline, candidates, wealth, ended })
 }
 
 /// The least advantage interval over the inventories of an unbooked
@@ -1307,7 +1313,7 @@ pub(super) fn search(
     let region_dominated = std::cell::Cell::new(false);
     let pending_dominated = std::cell::Cell::new([false; 2]);
     let stop = std::cell::Cell::new(None);
-    let (ended, coverage) = visit_staged(&mut table.search_start.unwrap_or_default(), cuts, law, Some(table), previous, legal, send_now, work, &stop, &region_dominated, &pending_dominated, &mut |plan, stage_cuts, work| {
+    let (ended, coverage) = visit_staged(&mut table.search_start.unwrap_or_default(), cuts, law, Some(table), previous, legal, send_now, work, &stop, &region_dominated, &pending_dominated, &mut |plan, _, stage_cuts, work| {
         match plan.omitted() {
             Ok((candidate, reason)) => {
                 selector.omit(candidate, reason, work)?;

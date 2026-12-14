@@ -231,6 +231,7 @@ pub struct ReleaseMetrics {
 
 #[derive(Clone)]
 pub struct ReleaseSolve {
+    ordinary_cache: Option<Arc<crate::control::kernel::generator::PriorRows>>,
     // Scheduling evidence only. Never authorizes use of a prior value.
     booked_trades: usize,
     exit_proofs: Arc<crate::control::kernel::market_events::ExitProofs>,
@@ -3172,6 +3173,9 @@ impl State {
         // The predictions earlier passes under this same law made carry
         // over: this pass resumes where a stopped one ended.
         let identity = law.identity.take().ok_or("event law built without its identity")?;
+        // A newly validated fee schedule is mandatory even on a hit.
+        // segment_ns only selects the active schedule for fees and reserves.
+        let row_identity = crate::joint::controller::fingerprint(&(&identity, contract, &economics.pricing.maker_fee))?;
         let memo = self.condition_cache.predictions(identity)?;
         let retained_predictions = memo.len();
         if let Some(old) = incumbent {
@@ -3238,7 +3242,19 @@ impl State {
             } else { 0 };
             solve.candidates_total.saturating_add(progress).max(shell)
         });
-        let search_start = incumbent.filter(|_| same_bookings).and_then(|old| old.solve.stages.next_search);
+        // When widening a compatible unresolved window, keep its old
+        // support in the new problem. Advancing the cursor here used to
+        // throw away precisely the rows whose uncertainty needed work.
+        // If breadth stalls, rotate so a partial prefix cannot starve others.
+        let search_start = incumbent.filter(|_| same_bookings).and_then(|old| {
+            if prefix > old.solve.candidates_total && old.solve.stages.unresolved_candidates > 0
+                && old.solve.ordinary_cache.as_ref().is_some_and(|c| c.identity == row_identity)
+                && !old.solve.exposure_complete
+                && old.solve.candidates_total >= shell
+            {
+                old.table.search_start
+            } else { old.solve.stages.next_search }
+        });
         let mut cursor = search_start.unwrap_or_default();
         let mut exposure = decide::exposure(prefix, &mut cursor, &cut, &decision_law, previous_winner, &|candidate, work| {
             let mut scratch = buffers.borrow_mut();
@@ -3262,9 +3278,10 @@ impl State {
             None => (false, None),
         };
         let exposure_ns = u64::try_from(exposure_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        let mut reference = self.previous_reference(model, tick, partition)?;
-        reference.tick_atoms = economics.tick_atoms;
-        reference.absorption = Some(crate::control::reference::AbsorptionLegality::of(contract));
+        let reference = crate::control::reference::ReferencePolicy {
+            tick_atoms: economics.tick_atoms,
+            absorption: Some(crate::control::reference::AbsorptionLegality::of(contract)),
+        };
         // A single frozen competing-event clock for Keep and all legs.
         // Decay transitions move the conditional state, not the public book.
         let market_clock_ns = (|| {
@@ -3276,7 +3293,12 @@ impl State {
             let after_post = if residence > 0.0 { censored_event_seconds(residence, rate)? } else { 0.0 };
             Some(((post + after_post) * 1e9).ceil() as u64)
         })();
+        let graph_identity = (rolling && settlements.is_empty())
+            .then_some(row_identity);
+        let prior_rows = incumbent.and_then(|old| old.solve.ordinary_cache.as_ref())
+            .filter(|cache| Some(&cache.identity) == graph_identity.as_ref());
         let inputs = publication::ReleaseInputs {
+            prior_rows,
             market_clock_ns,
             track_volume: cut.volume_rate.is_some(),
             reference: &reference,
@@ -3304,6 +3326,10 @@ impl State {
         // Delivery needs only the selected coordinates, moments, and
         // command phases. Release staged branches and per-solve caches
         // before allocating the WAL table and its index.
+        // A proposal is only a search hint. Rebuild the entire
+        // candidate and recheck legality and advantage against live Keep.
+        let proposal = published.stages.leading_candidate
+            .and_then(|i| exposure.proposals.get_mut(i)).map(std::mem::take).unwrap_or_default();
         drop(exposure);
         let level_law_atoms = law.level_law_atoms.load(std::sync::atomic::Ordering::Relaxed);
         let mut stages = with_condition(published.stages);
@@ -3315,8 +3341,9 @@ impl State {
         let command_phases = law.frozen.phases.clone();
         drop(law);
         drop(memo);
-        let mut table = published.take_table(tick, reference, partition, command_phases, work)?;
+        let mut table = published.take_table(tick, partition, command_phases, work)?;
         table.search_start = search_start;
+        table.proposal = proposal;
         stages.table_ns = u64::try_from(table_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let refresh = incumbent.map(|_| if stages.residual_rows > 0 {
             RefreshOutcome::ResidualCertified
@@ -3327,28 +3354,19 @@ impl State {
         let representation_bytes = published.representatives.heap_bytes().saturating_add(published.generator_bytes);
         let table_bytes = table.heap_bytes();
         let currently_covered_states = table.covered_rows_at(now_ns);
+        let ordinary_cache = graph_identity
+            .filter(|_| work.memory_left().is_none_or(|bytes| bytes >= representation_bytes))
+            .map(|identity| Arc::new(kernel::generator::PriorRows {
+                identity, representatives: Arc::clone(&published.representatives),
+                rows: Arc::clone(&published.generator),
+            }));
         Ok((table, fee_schedule_until_ns, ReleaseSolve {
+            ordinary_cache,
             booked_trades, exit_proofs,
             level_law_atoms, canonical_states, physical_states, generator_nonzeros,
             representation_bytes, table_bytes, currently_covered_states,
             baseline_valued, candidates_valued, candidates_total, exposure_complete, stages,
         }, refresh))
-    }
-
-    /// The release's starting reference (§5 "反应式参考策略"): the proved
-    /// policy of the installed release when it values the same model at
-    /// the same tick on the same condition leaves (its decision keys name
-    /// them), otherwise Keep.
-    fn previous_reference(
-        &self, model: &Model, tick_atoms: i64, partition: &crate::control::condition::ConditionPartition,
-    ) -> Result<crate::control::reference::ReferencePolicy> {
-        let model_sha = model.sha256()?;
-        Ok(self.control.as_deref()
-            .filter(|control| control.model_sha256.as_str() == model_sha)
-            .and_then(|control| control.continuation.released.as_ref())
-            .filter(|table| table.tick_atoms == tick_atoms && table.condition_partition == *partition)
-            .map(crate::control::publication::ReleasedTable::reference_policy)
-            .unwrap_or_default())
     }
 
     fn funded_margin_and_price_from(

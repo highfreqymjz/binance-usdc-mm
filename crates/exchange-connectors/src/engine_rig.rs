@@ -1185,9 +1185,25 @@ mod tests {
         let (first, solve, _, _) = solve_quoting_release(&rig, &model, None)?;
         let solve = solve.ok_or("the quoting release is the flat policy")?;
         let table = first.released.clone().ok_or("no released table")?;
-        rig.account_health(now + 1_000_000, 60_000_000_000, 101, 10_000, 10_000, None)?;
         let incumbent = || mm_core::engine::IncumbentRelease { model: &model, solve: &solve, table: &table };
-        let (again, _, refresh, _) = solve_quoting_release(&rig, &model, Some(incumbent()))?;
+        // The current format has no implicit empty proposal or retired
+        // map of reference actions, even if the old payload was well formed.
+        fn rejects<T: serde::de::DeserializeOwned>(_: &T, data: serde_json::Value) -> bool {
+            serde_json::from_value::<T>(data).is_err()
+        }
+        let mut encoded = serde_json::to_value(&table)?;
+        let proposal = encoded.as_object_mut().unwrap().remove("proposal").unwrap();
+        assert!(rejects(&table, encoded.clone()));
+        encoded["proposal"] = proposal;
+        encoded["reference"] = json!([]);
+        assert!(rejects(&table, encoded));
+        let (_, warm, _, _) = solve_quoting_release(&rig, &model, Some(incumbent()))?;
+        let warm = warm.ok_or("no warm release")?.metrics();
+        assert!(warm.stages.reused_generator_rows > 0, "{warm:?}");
+        eprintln!("incremental reused={} rows={}", warm.stages.reused_generator_rows, warm.canonical_states);
+        rig.account_health(now + 1_000_000, 60_000_000_000, 101, 10_000, 10_000, None)?;
+        let (again, fresh, refresh, _) = solve_quoting_release(&rig, &model, Some(incumbent()))?;
+        assert_eq!(fresh.ok_or("no fresh release")?.metrics().stages.reused_generator_rows, 0);
         assert_eq!(refresh, Some(RefreshOutcome::Unbounded));
         assert!(again.released.is_some(), "{refresh:?}");
         Ok(())
@@ -1209,10 +1225,16 @@ fn archived_touch_coverage() -> RigResult<()> {
         let metrics = rig.initial_solve.as_ref().ok_or("missing initial solve")?.metrics();
         let (state, cut) = rig.engine.shared_cut()?;
         let record = state.decide(now, cut, |_| Ok(()))?;
+        let table = state.control.as_ref().and_then(|c| c.continuation.released.as_ref()).ok_or("no archive table")?;
+        let terms = table.enclosure_sources().into_iter().filter(|s| !s.disposal)
+            .filter_map(|s| s.term.moment_errors).collect::<Vec<_>>();
+        eprintln!("archive errors={terms:?}");
         eprintln!("archive id={id} covered={}/{} lower={:?} unresolved={} positive={} commands={}",
             metrics.candidates_valued, metrics.candidates_total, metrics.stages.best_lower_bound,
             metrics.stages.unresolved_candidates, metrics.stages.positive_candidates, record.plan.commands.len());
         assert!(metrics.baseline_valued && metrics.candidates_valued > 0);
+        assert!(metrics.stages.shared_inventory_rows > 0);
+        assert_eq!(metrics.stages.disposal_states, 0);
     }
     Ok(())
 }
