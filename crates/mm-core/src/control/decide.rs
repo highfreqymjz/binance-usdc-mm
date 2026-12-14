@@ -65,11 +65,23 @@ pub(crate) fn score(staged: &Staged, read: ValueRead) -> Result<PlanValue> {
 }
 
 fn score_published(staged: &Staged, reader: &super::publication::ReleasedReader<'_>) -> Result<PlanValue> {
-    score_read(staged, reader.read_with_wealth(&staged.states, staged.error != 0.0))
+    score_read(staged, reader.read_with_wealth(&staged.states, staged.error != 0.0 && !staged.support_only))
 }
 
 pub(crate) fn score_read(staged: &Staged, result: Result<(ValueRead, f64)>) -> Result<PlanValue> {
-    let (read, enclosure) = result?;
+    let (mut read, enclosure) = result?;
+    if staged.support_only && staged.error > 0.0 {
+        // TV bounds changes of expectation by TV * oscillation on the
+        // common support. Every staged branch has strictly positive mass.
+        // Unrelated inventory rows cannot be reached by a recoupling.
+        let atoms = &read.common.as_ref().ok_or("Unknown: missing support reads")?.atoms;
+        if atoms.len() != staged.states.len() {
+            return Err("Unknown: incomplete staged support".into());
+        }
+        let range = atoms.iter().map(|a| a.utility).reduce(Interval::hull)
+            .ok_or("Unknown: empty staged support")?;
+        read.span = Interval::point(range.upper).sub(Interval::point(range.lower))?.upper;
+    }
     let mut value = score(staged, read)?;
     value.rounding = enclosure;
     Ok(value)
@@ -1388,6 +1400,29 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
+    fn recoupling_cannot_reach_unrelated_inventory_rows() {
+        use super::super::publication::{CommonRead, Payoff};
+        let (mut staged, mut read) = staged_read(0.002, 0, 0.0);
+        staged.error = 0.5;
+        staged.states[0].mass = 0.25;
+        staged.states.resize(4, staged.states[0].clone());
+        // Two fair binary factors. Both extremal couplings are feasible.
+        read.common = Some(CommonRead { scope: std::sync::Arc::new(()),
+            atoms: [0.003, 0.001, 0.001, 0.003].into_iter().enumerate().map(|(row, u)| Payoff {
+                row, wealth: Interval::point(1.), cash: Interval::point(0.),
+                second: Interval::point(1.), mass: Interval::point(0.25), utility: Interval::point(u),
+            }).collect() });
+        let full = score_read(&staged, Ok((read.clone(), 0.))).unwrap();
+        assert!(full.q - full.truncation < 0.);
+        staged.support_only = true;
+        let local = score_read(&staged, Ok((read.clone(), 0.))).unwrap();
+        assert!(local.q - local.truncation > 0.);
+        assert!(local.q - local.truncation <= 0.001 && local.q + local.truncation >= 0.003);
+        staged.states.pop();
+        assert!(score_read(&staged, Ok((read, 0.))).is_err());
+    }
+
+    #[test]
     fn paired_shift_requires_same_reader_and_physical_row() {
         use std::sync::Arc;
         use super::super::{local::Cash, publication::CommonRead};
@@ -1470,6 +1505,7 @@ mod tests {
     /// A staged law and its value read on one row.
     fn staged_read(value: f64, row: usize, span_error: f64) -> (Staged, ValueRead) {
         let staged = Staged {
+            support_only: false,
             two_sided: false,
             states: vec![crate::control::pipeline::Branch { state: base(), cash: Interval::point(0.0), wealth: Some(Interval::point(1.0)), mass: 1.0 }],
             error: 0.0,

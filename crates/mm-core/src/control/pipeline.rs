@@ -508,6 +508,9 @@ pub(crate) struct Branch {
 /// S_a: the normalized post-submission state law with cash recorded per branch.
 #[derive(Clone, Debug)]
 pub(crate) struct Staged {
+    /// With exact marginals, dependence can only redistribute mass
+    /// among the enumerated product atoms, including immediate answers.
+    pub support_only: bool,
     pub two_sided: bool,
     pub states: Vec<Branch>,
     /// Probability error of `states` as a total-variation distance (½ L1;
@@ -607,6 +610,7 @@ pub(crate) struct StageCut {
     /// rounding and dependence unidentified by the observed marginals.
     probability_tv: f64,
     retained_mismatch: f64,
+    exact_marginals: bool,
     /// The posterior of the answer phase of the Core's reduction in flight
     /// and unanswered at the cut, (phase, mass); the single atom (0, 1)
     /// otherwise. Included in the same coupling bound as ordinary commands.
@@ -800,7 +804,8 @@ impl StageCut {
         let probability_tv = if dependence == 0. { probability_l1 / 2. } else {
             Interval::point(dependence).add(Interval::point(probability_l1 / 2.))?.upper
         }.min(1.);
-        Ok(Self { wealth: cut.economic_wealth, obligations, sides, probability_tv, retained_mismatch, reduce_phase })
+        Ok(Self { wealth: cut.economic_wealth, obligations, sides, probability_tv, retained_mismatch, reduce_phase,
+            exact_marginals: probability_l1 == 0.0 })
     }
 
     pub(crate) fn stage(
@@ -946,7 +951,7 @@ impl StageCut {
             if mass == 0.0 { return Err("Unknown: normalized probability underflows".into()); }
             states.push(Branch { state, wealth: cut.economic_wealth, cash, mass });
         }
-        Ok(Staged { states, error, two_sided: sent_now.iter().all(Option::is_some) })
+        Ok(Staged { states, error, support_only: self.exact_marginals, two_sided: sent_now.iter().all(Option::is_some) })
     }
 }
 

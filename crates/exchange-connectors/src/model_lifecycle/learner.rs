@@ -431,7 +431,9 @@ impl CandidateExposure {
         };
         // The covariates are the installed market's when it reads the same
         // feature law; otherwise this candidate's stays cannot be read here.
-        let features = after.market.as_deref().zip(after.model.as_deref())
+        // The endpoint update cannot explain exposure that preceded it.
+        // Use the same predictable features as the installed-law recorder.
+        let features = before.market.as_deref().zip(before.model.as_deref())
             .filter(|(_, model)| model.market.features == law.features)
             .map(|(market, _)| market.features.clone())
             .filter(|features| features.iter().all(|value| value.is_finite()));
@@ -5228,6 +5230,27 @@ mod operating_window_tests {
 
     fn tick(receive_ns: u64) -> Event {
         Event::Ticker(mm_core::facts::Ticker { bid: 100, bid_quantity: 1, ask: 101, ask_quantity: 1, receive_ns })
+    }
+
+    #[test]
+    fn candidate_stay_uses_features_known_before_the_endpoint() -> crate::engine_rig::RigResult {
+        let (mut rig, model, _) = crate::engine_rig::quoting_rig("candidate-left-limit")?;
+        rig.engine.apply(Event::CalibrationIndexBudget { bytes_per_index: State::MAX_CALIBRATION_INDEX_BYTES })?;
+        let before = rig.engine.state();
+        let market = before.market.as_deref().ok_or("missing starting market")?;
+        let mut candidate = CandidateExposure {
+            law: Some(model.market.clone()), memory: Some(market.memory.clone()),
+            recording_from: Some(0.0), ..Default::default()
+        };
+        let mut after = before.clone();
+        after.clock_ns += STEP;
+        let changed = std::sync::Arc::make_mut(after.market.as_mut().ok_or("missing ending market")?);
+        changed.features[0] += 1.0;
+        candidate.record(before, &after, &tick(after.clock_ns));
+        let stay = candidate.exposure.points.back().ok_or("missing candidate stay")?;
+        assert_eq!(stay.features, market.features);
+        assert_eq!(stay.seconds, STEP as f64 / 1e9);
+        Ok(())
     }
 
     /// The diagnostic window of #410 ends at the release boundary only (a

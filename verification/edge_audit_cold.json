@@ -1,0 +1,67 @@
+{
+  "wall_clock": false,
+  "case": "cold",
+  "mode": "unisolated diagnostic",
+  "samples": 10,
+  "peak_child_rss_bytes": 11534336,
+  "elapsed_ns": {
+    "p50": 10360209,
+    "p99": 11085542,
+    "p100": 11085542
+  },
+  "fixture_install_ns": {
+    "p50": 100889375,
+    "p99": 112767166,
+    "p100": 112767166
+  },
+  "decision_scan_ns": {
+    "p50": 634375,
+    "p99": 694583,
+    "p100": 694583
+  },
+  "admitted_bytes": {
+    "p50": 1821507,
+    "p99": 1821507,
+    "p100": 1821507
+  },
+  "table_bytes": {
+    "p50": 79432,
+    "p99": 79432,
+    "p100": 79432
+  },
+  "canonical_states": {
+    "p50": 268,
+    "p99": 268,
+    "p100": 268
+  },
+  "domain": {
+    "p50": 341,
+    "p99": 341,
+    "p100": 341
+  },
+  "valued": {
+    "p50": 3,
+    "p99": 3,
+    "p100": 3
+  },
+  "pairs": {
+    "p50": 1,
+    "p99": 1,
+    "p100": 1
+  },
+  "positive_candidates": {
+    "p50": 0,
+    "p99": 0,
+    "p100": 0
+  },
+  "unresolved_candidates": {
+    "p50": 3,
+    "p99": 3,
+    "p100": 3
+  },
+  "process_wall_ns": {
+    "p50": 113500875,
+    "p99": 127769625,
+    "p100": 127769625
+  }
+}

@@ -2316,7 +2316,7 @@ fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>, work: 
     let moments = &piece.moments;
     let remaining = (piece.end_ns - piece.start_ns) as f64 / 1e9;
     let scope = Arc::new(());
-    let score = |stage: &Staged| score_read(stage, moments.read_law(&scope, &stage.states, stage.error != 0.0,
+    let score = |stage: &Staged| score_read(stage, moments.read_law(&scope, &stage.states, stage.error != 0.0 && !stage.support_only,
         remaining, |state| value.representatives.index(state)));
     metrics.structural_candidates = 0;
     metrics.positive_candidates = 0;

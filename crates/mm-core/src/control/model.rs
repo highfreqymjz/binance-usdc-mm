@@ -281,10 +281,14 @@ impl ConditionalExposureEvidence {
             }
             let mut bins = vec![[(0.0_f64, 0.0_f64); 2]; n];
             for p in self.points.iter() {
-                for (axis, r) in intensities(law, &p.memory, &p.features)?.into_iter().enumerate() {
-                    let bin = &mut bins[axis][usize::from(r >= mean[axis])];
-                    bin.0 += p.seconds;
-                    bin.1 += p.events[axis] as f64;
+                // The starting rate proposes a split. Its likelihood uses
+                // actual dwell times and the leaf at the event's left limit,
+                // just like ConditionLeaves::segment in the consumer.
+                for (axis, base) in law.baseline(&p.features)?.into_iter().enumerate() {
+                    let high = super::condition::high_seconds(law, p, axis, base, mean[axis])?;
+                    bins[axis][0].0 += p.seconds - high;
+                    bins[axis][1].0 += high;
+                    bins[axis][usize::from(high == p.seconds)].1 += p.events[axis] as f64;
                 }
             }
             let log_fit = |t: f64, k: f64| if k == 0.0 { 0.0 } else { k * (k / t).ln() };
