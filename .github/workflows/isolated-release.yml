@@ -34,3 +34,13 @@ jobs:
           replay
           replay --closed-loop
           replay --closed-loop --wall-clock
+  workspace:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable check --locked --workspace --all-targets
+      - run: cargo +stable test --locked --workspace --no-fail-fast -- --test-threads=2

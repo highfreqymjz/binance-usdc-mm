@@ -3214,7 +3214,9 @@ impl State {
         let prefix = incumbent.map_or(shell, |old| {
             old.solve.candidates_total.saturating_mul(if same_bookings { 2 } else { 1 }).max(shell)
         });
-        let mut exposure = decide::exposure(prefix, &cut, &decision_law, previous_winner, &|candidate, work| {
+        let search_start = incumbent.filter(|_| same_bookings).and_then(|old| old.solve.stages.next_search);
+        let mut cursor = search_start.unwrap_or_default();
+        let mut exposure = decide::exposure(prefix, &mut cursor, &cut, &decision_law, previous_winner, &|candidate, work| {
             let mut scratch = buffers.borrow_mut();
             let (overlay, certain) = &mut *scratch;
             let result = self.check_live_plan(
@@ -3272,11 +3274,13 @@ impl State {
         stages.reused_exit_proofs = law.boundaries.reused_proofs.load(std::sync::atomic::Ordering::Relaxed);
         stages.exposure_ns = exposure_ns;
         stages.volume_promotion = volume_promotion;
+        stages.next_search = (cursor != [0; 4]).then_some(cursor);
         let table_started = std::time::Instant::now();
         let command_phases = law.frozen.phases.clone();
         drop(law);
         drop(memo);
-        let table = published.take_table(tick, reference, partition, command_phases, work)?;
+        let mut table = published.take_table(tick, reference, partition, command_phases, work)?;
+        table.search_start = search_start;
         stages.table_ns = u64::try_from(table_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let refresh = incumbent.map(|_| if stages.residual_rows > 0 {
             RefreshOutcome::ResidualCertified

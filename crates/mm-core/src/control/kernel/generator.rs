@@ -916,6 +916,7 @@ pub(crate) enum RowStatus {
 /// separate.
 #[derive(Clone, Debug)]
 pub(crate) struct JointRows {
+    pub(crate) first_edge_ns: Option<u64>,
     /// Monetary marks aggregated by physical successor.
     reward_rows: Option<Vec<crate::control::value::reward_moments::RewardRow>>,
     pub row_start: Vec<usize>,
@@ -1569,6 +1570,7 @@ type BuiltRow = std::result::Result<Box<NodeRow>, RowStatus>;
 /// extend the suffix. Pack CSR once after closure or interruption.
 #[derive(Default)]
 pub(crate) struct RowAssembly {
+    first_edge_ns: Option<u64>,
     built: Vec<BuiltRow>,
     counting: Option<Counting>,
     retain_rewards: bool,
@@ -1852,7 +1854,14 @@ impl RowAssembly {
                 }
             }
             let row = row.map(|mut completed| {
-                if retain_rewards { completed.pack(index, representatives, built); }
+                if retain_rewards {
+                    if self.first_edge_ns.is_none() && completed.reward_marks.iter()
+                        .any(|(&target, edge)| target != index && edge.rate > 0.)
+                    {
+                        self.first_edge_ns = u64::try_from(work.elapsed().as_nanos()).ok().filter(|&ns| ns != 0);
+                    }
+                    completed.pack(index, representatives, built);
+                }
                 Box::new(completed)
             });
             if index < built.len() {
@@ -1923,6 +1932,7 @@ impl RowAssembly {
             reserve_solver_items::<crate::control::value::reward_moments::RewardRow>(work, boundary_rows)?;
         }
         let mut rows = JointRows {
+            first_edge_ns: self.first_edge_ns,
             reward_rows: retain_rewards.then(|| Vec::with_capacity(boundary_rows)),
             row_start: vec![0],
             column: Vec::new(),
@@ -2142,6 +2152,7 @@ impl JointRows {
         reserve_solver_items::<(usize, f64)>(work, entries)?;
         reserve_solver_items::<(f64, Interval, ValueVector, RowStatus, Option<Interval>)>(work, keep.len())?;
         let mut out = JointRows {
+            first_edge_ns: self.first_edge_ns,
             reward_rows: None,
             row_start: Vec::with_capacity(keep.len() + 1),
             column: Vec::with_capacity(entries),

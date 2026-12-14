@@ -153,6 +153,9 @@ pub(crate) struct PublishedValue {
 /// measured by the caller.
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ReleaseStages {
+    /// Shell, next single, next ask partner, next bid partner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_search: Option<[u64; 4]>,
     /// Original position of a challenger moved up by incremental Maker volume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_promotion: Option<usize>,
@@ -171,6 +174,13 @@ pub struct ReleaseStages {
     pub retained_predictions: usize,
     pub exposure_ns: u64,
     pub ordinary_rows_ns: u64,
+    /// Solver-clock offsets, not durations of the surrounding stages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_ordinary_edge_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_keep_comparison_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_two_sided_comparison_ns: Option<u64>,
     pub ordinary_states: usize,
     pub relative_structures: usize,
     pub ordinary_edges: usize,
@@ -280,6 +290,7 @@ impl PublishedValue {
         let mut rows_by_state: Vec<usize> = (0..rows.len()).collect();
         rows_by_state.sort_unstable_by_key(|&row| rows[row]);
         let table = ReleasedTable {
+            search_start: None,
             tick_atoms,
             operating_end_ns: self.operating_end_ns,
             bridge_ns: self.bridge_ns,
@@ -333,6 +344,9 @@ pub struct ReleasedRowValue {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReleasedTable {
+    /// Start the reader at the same proposal window that this table priced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) search_start: Option<[u64; 4]>,
     pub(crate) tick_atoms: i64,
     pub(crate) operating_end_ns: u64,
     /// The bridge to the cancel-and-reduce continuation (≤ T): the first
@@ -2200,6 +2214,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         inputs.publication_reserve_ns,
     ))?;
     let mut stages = ReleaseStages {
+        first_ordinary_edge_ns: shared.rows.first_edge_ns,
         ordinary_rows_ns: elapsed_ns(rows_started),
         ordinary_states: shared.rows.status.len(),
         relative_structures: shared.representatives.relative_states(),
@@ -2332,10 +2347,16 @@ fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>, work: 
             true
         });
         if !finite { continue; }
-        priced += 1;
         if let Ok((a, e)) = least(&bounds) {
             let lower = a - e;
-            if lower.is_finite() {
+            if lower.is_finite() && (a + e).is_finite() {
+                priced += 1;
+                let both = stages.first().is_some_and(|stage| stage.two_sided);
+                if metrics.first_keep_comparison_ns.is_none() || (both && metrics.first_two_sided_comparison_ns.is_none()) {
+                    let at = u64::try_from(work.elapsed().as_nanos()).ok().filter(|&ns| ns != 0);
+                    metrics.first_keep_comparison_ns = metrics.first_keep_comparison_ns.or(at);
+                    if both { metrics.first_two_sided_comparison_ns = at; }
+                }
                 if let Some(slot) = metrics.first_advantages.get_mut(priced - 1) {
                     *slot = Some([lower, a + e]);
                 }

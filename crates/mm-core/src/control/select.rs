@@ -1614,7 +1614,7 @@ mod tests {
         let mut states = std::collections::BTreeSet::<ModelState>::new();
         for law in exposed {
             let mut work = usize::MAX;
-            let exposure = decide::exposure(usize::MAX, cut, law, None, &|_, _| Ok(()), &mut work).unwrap();
+            let exposure = decide::exposure(usize::MAX, &mut [0; 4], cut, law, None, &|_, _| Ok(()), &mut work).unwrap();
             states.extend(exposure.points().iter().map(|(state, _)| state.canonical()));
         }
         let rows: Vec<ModelState> = states.into_iter().collect();
@@ -1637,6 +1637,7 @@ mod tests {
         ).unwrap();
         let pending_upper = moments.pending_bounds(&rows);
         let table = ReleasedTable {
+            search_start: None,
             tick_atoms: 1,
             operating_end_ns: END_NS,
             rolling: false,
@@ -1787,7 +1788,7 @@ mod tests {
         };
         let table = release(&cut, &law, &laws, flat, f64::MAX, &|_, _| 0.0);
         let mut work = usize::MAX;
-        let exposure = decide::exposure(usize::MAX, &cut, &law, None, &|_, _| Ok(()), &mut work).unwrap();
+        let exposure = decide::exposure(usize::MAX, &mut [0; 4], &cut, &law, None, &|_, _| Ok(()), &mut work).unwrap();
         assert!(!exposure.points().is_empty());
         let branches: Vec<_> = exposure.points().iter().map(|&(state, mass)| crate::control::pipeline::Branch {
             state, wealth: exposure.wealth, cash: crate::control::interval::Interval::point(0.0), mass,
@@ -2236,7 +2237,7 @@ mod tests {
             domain: Domain { quote_sides: [true, true], maximum_inventory_lots: 1, depth: None },
         };
         let mut work = usize::MAX;
-        let states = decide::exposure(usize::MAX, &cut, &law, None, &|_, _| Ok(()), &mut work).unwrap().points();
+        let states = decide::exposure(usize::MAX, &mut [0; 4], &cut, &law, None, &|_, _| Ok(()), &mut work).unwrap().points();
         assert!(states.iter().any(|(state, _)| state.core.orders.iter().all(Option::is_some)));
         // Unreadable windows: the live decision is Unknown.
         cut.request_windows = Err("no server-counter baseline".into());

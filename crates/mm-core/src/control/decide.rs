@@ -596,6 +596,7 @@ pub(crate) fn previous_plan(
 /// resource state, a coordinate the state does not carry yet, so they are
 /// neither bounded by this instant's quota nor need its windows readable.
 fn visit_staged(
+    cursor: &mut [u64; 4],
     cuts: &[ControlInputs<'_>], law: &DecisionLaw<'_>, known: Option<&ReleasedTable>, previous: Option<&Candidate>,
     legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>,
     send_now: bool, work: &mut dyn SolverWork,
@@ -687,7 +688,7 @@ fn visit_staged(
         law.phases.waits_for_answer(kind)
     };
     let result = domain.for_each_from_until(
-        &prior, work, &|| stop.get().is_some() || region_dominated.get(), &fixed_leg_dominated,
+        &prior, cursor, work, &|| stop.get().is_some() || region_dominated.get(), &fixed_leg_dominated,
         &|count| bounded_plans.set(bounded_plans.get().saturating_add(u64::try_from(count).unwrap_or(u64::MAX))),
         &mut |plan, work| {
         // Only release construction has no table. Reserve a measured
@@ -958,7 +959,7 @@ impl Exposure {
 /// representative order, so the rows a decision needs most are published
 /// before the work runs out.
 pub(crate) fn exposure(
-    prefix: usize,
+    prefix: usize, cursor: &mut [u64; 4],
     cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, previous: Option<&Candidate>,
     legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>, work: &mut dyn SolverWork,
 ) -> Result<Exposure> {
@@ -972,7 +973,7 @@ pub(crate) fn exposure(
     // compare each to Keep at that same cut and take the least bound.
     let (_, cuts) = super::select::inventory_cuts(cut, work)?;
     let stop = std::cell::Cell::new(None);
-    let (ended, _) = visit_staged(&cuts, law, None, previous, legal, false, work, &stop, &false.into(), &[false; 2].into(), &mut |plan, _, work| {
+    let (ended, _) = visit_staged(cursor, &cuts, law, None, previous, legal, false, work, &stop, &false.into(), &[false; 2].into(), &mut |plan, _, work| {
         let (candidate, staged) = match plan {
             StagedPlan::Staged(candidate, staged) => (candidate, staged),
             StagedPlan::Unvalued(_, reason) => {
@@ -1309,7 +1310,7 @@ pub(super) fn search(
     let region_dominated = std::cell::Cell::new(false);
     let pending_dominated = std::cell::Cell::new([false; 2]);
     let stop = std::cell::Cell::new(None);
-    let (ended, coverage) = visit_staged(cuts, law, Some(table), previous, legal, send_now, work, &stop, &region_dominated, &pending_dominated, &mut |plan, stage_cuts, work| {
+    let (ended, coverage) = visit_staged(&mut table.search_start.unwrap_or_default(), cuts, law, Some(table), previous, legal, send_now, work, &stop, &region_dominated, &pending_dominated, &mut |plan, stage_cuts, work| {
         match plan.omitted() {
             Ok((candidate, reason)) => {
                 selector.omit(candidate, reason, work)?;
@@ -1469,6 +1470,7 @@ mod tests {
     /// A staged law and its value read on one row.
     fn staged_read(value: f64, row: usize, span_error: f64) -> (Staged, ValueRead) {
         let staged = Staged {
+            two_sided: false,
             states: vec![crate::control::pipeline::Branch { state: base(), cash: Interval::point(0.0), wealth: Some(Interval::point(1.0)), mass: 1.0 }],
             error: 0.0,
         };

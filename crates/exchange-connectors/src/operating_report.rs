@@ -634,6 +634,51 @@ mod tests {
     }
 
     #[test]
+    fn rolling_progress_counts_each_execution_once_and_expires_old_flow() -> TestResult {
+        const DAY: u64 = 86_400_000_000_000;
+        let mut state = State::new(test_config()?)?;
+        let end = 40 * DAY;
+        let start = end - 30 * DAY;
+        let chain = "11".repeat(32);
+        let mut evidence = json!({
+            "closing_chain_sha256": chain, "account": "report-test", "instrument": "TESTUSDC",
+            "currency": "USDC", "source": "fixture", "as_of_ns": end, "history_from_ns": start,
+            "target_ns": end + DAY, "week_start_ns": 39 * DAY,
+            "fx": [{"from_ns": start, "until_ns": end + DAY,
+                    "usd_nanos_per_unit": 1_000_000_000, "source": "fixture"}]
+        });
+        for (id, side, quantity, price, time) in [
+            (1, 1, 2, 99, start), (2, -1, 1, 100, end - 3_000_000), (3, -1, 1, 98, end - 2_000_000),
+        ] {
+            let mut trade = mm_core::ledger::Trade {
+                symbol: "TESTUSDC".into(), id, native_trade_id: Some(id), managed_order_id: Some(id),
+                managed_order_generation: Some(1), forced_close_reason: None, side, quantity, price,
+                maker: Some(id != 3), execution_ms: Some(time / 1_000_000), fee: None, fee_residual: 0,
+            };
+            state.ledger.trade(trade.clone())?;
+            trade.fee = Some(if id == 3 { 1 } else { -1 });
+            assert_eq!(state.ledger.trade(trade)?, 0);
+        }
+        let report = |e: &serde_json::Value| -> std::result::Result<_, Box<dyn std::error::Error>> {
+            let raw = serde_json::to_vec(e)?;
+            Ok(serde_json::to_value(super::volume::build(&state, start, end, &chain, Some(&raw))?)?)
+        };
+        let volume = report(&evidence)?;
+        assert_eq!(volume["rolling"]["fills"], 3);
+        assert_eq!(volume["rolling"]["maker_atoms"], 298);
+        assert_eq!(volume["rolling"]["taker_atoms"], 98);
+        assert_eq!(volume["rolling_out_by_target"]["raw_atoms"], 198);
+        assert_eq!(volume["volume_progress"]["gross_execution_atoms"], 396);
+        assert_eq!(volume["volume_progress"]["retained_atom_usd_nanos"], 198_000_000_000_u64);
+        evidence["history_from_ns"] = json!(start + 1);
+        assert!(report(&evidence)?["volume_progress"].is_null());
+        evidence["history_from_ns"] = json!(start);
+        evidence["fx"] = json!([]);
+        assert!(report(&evidence)?["volume_progress"].is_null());
+        Ok(())
+    }
+
+    #[test]
     fn closed_checkpoint_reports_without_wal_and_rejects_incomplete_bookings() -> TestResult {
         let mut state = State::new(test_config()?)?;
         state.sequence = 6;

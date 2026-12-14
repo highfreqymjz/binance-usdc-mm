@@ -508,6 +508,7 @@ pub(crate) struct Branch {
 /// S_a: the normalized post-submission state law with cash recorded per branch.
 #[derive(Clone, Debug)]
 pub(crate) struct Staged {
+    pub two_sided: bool,
     pub states: Vec<Branch>,
     /// Probability error of `states` as a total-variation distance (½ L1;
     /// probability units). A value read over the law moves by at most this
@@ -945,7 +946,7 @@ impl StageCut {
             if mass == 0.0 { return Err("Unknown: normalized probability underflows".into()); }
             states.push(Branch { state, wealth: cut.economic_wealth, cash, mass });
         }
-        Ok(Staged { states, error })
+        Ok(Staged { states, error, two_sided: sent_now.iter().all(Option::is_some) })
     }
 }
 
