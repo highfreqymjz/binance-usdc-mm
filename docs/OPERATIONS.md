@@ -196,7 +196,7 @@ watchdog 预检、状态检查和 WAL 分叉使用同一检查点书签读取逻
 | `bash deploy/bin/mm-deploy.sh stop HOST` | 撤单、reduce-only 清仓至零、核账后停机。仅本次 systemd 调用的可信 receipt、干净且平仓且无接管才停 Watchdog，否则保持保护；已停止/失败且 Watchdog 正在接管的实例按现有 switch/handback 规则处理。 |
 | `bash deploy/bin/mm-deploy.sh restart HOST` | stop 后 start。 |
 | `bash deploy/bin/mm-deploy.sh status HOST` | 当前发布、服务、内存与最近停机报告。 |
-| `bash deploy/bin/mm-deploy.sh update HOST OUT_DIR --toolchain VERSION` | 从干净源码构建、上传并校验，先在目标机预装，再比较新旧持久版本。Core 或快照不兼容时在停机前退出，保留原账本并单独迁移。兼容时执行原平仓、核账、交接和切换流程。切换后按新程序声明的文件名清除过期学习缓存和临时文件，模型或统计版本改变时重学。保留 env、WAL 与账务，不自动新建账本。操作结束清理本次已校验的上传目录。 |
+| `bash deploy/bin/mm-deploy.sh update HOST OUT_DIR --toolchain VERSION` | 从干净源码构建、上传并校验，先在目标机预装，再比较新旧持久版本。Core 状态格式不匹配时在停机前退出。模型或快照版本变化时，在原平仓、核账和交还之后由新二进制严格重放最终 WAL。重放失败或无法确认零敞口时不切换、不删缓存，保留原账本并单独迁移。切换后按新程序声明的文件名清除过期学习缓存和临时文件，模型或统计版本改变时重学。保留 env、WAL 与账务，不自动新建账本。操作结束清理本次已校验的上传目录。 |
 
 人工解除停机统一用 `clear-halt`：`compliance --state-dir DIR --sha256 SHA256` 封存复核过的合规文件；`request-cooldown --config CONFIG --blocked-until-ms MS --note NOTE` 在停机且持有 WAL 写锁时解除匹配的冷却；`operator --config CONFIG --halt REASON --confirm-halt REASON --note NOTE` 仅解除 `external_algo_order` 或 `margin_call`，解除后重新核账。
 

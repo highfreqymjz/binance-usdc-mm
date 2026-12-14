@@ -2,6 +2,12 @@
 
 唯一数学：[FINAL_SYSTEM_DESIGN](FINAL_SYSTEM_DESIGN.md)（§6.4 RSI）。权威不变量：[SYSTEM_INVARIANTS](SYSTEM_INVARIANTS.md)。运维：[OPERATIONS](OPERATIONS.md)、[部署](../deploy/README.md)。本页是实际证据及剩余任务，不是第二份设计或部署授权。
 
+## 2026-12-14 目标机只读重放与升级条件
+
+[3d58f510](https://github.com/highfreqymjz/binance-usdc-mm/commit/3d58f5104026025ee6171967d06db9aad26070bd) 的 [Linux 隔离 CI](https://github.com/highfreqymjz/binance-usdc-mm/actions/runs/49413512515) 两项通过。100 次合成异步闭环首轮 p50/p99 为 40.42/41.17 ms，补单 38.88/39.61 ms。构行、传播、在线决策读取 p50 分别 14.58、18.50、0.144 ms。三张历史触价各 10 次，求解中位 28.14、44.89、67.61 ms。零费与 4 bp 测试的最大现金宽度来源分别有 8/9 在首出和 8/9 在 T 时仍挂单。不能用合成正例推出实盘收益。
+
+目标机独立目录、禁网只读、未激活。新程序读取两份存量 WAL 都在旧模型事件因缺 touch_shift_unresolved 拒绝。控制表安装次数为零也可能有模型事件。升级脚本现在区分 Core 状态变更与模型或快照变更。后者须在交接完成后、切换前由候选程序严格重放停写账本并核实空仓、无挂单、无未结指令。无法读取时原版本、缓存、交易历史不变。不得补写缺失的统计证据、清空 WAL 或手工把未确认改成已确认。先由可读原账本的版本完成真实核账、正常结束旧模型代次并验证新检查点，然后在同一链头复验。该恢复路径尚未验收。
+
 ## 2026-12-14 长期现金、变更复证与成交归因
 
 接续 [c79ede32](https://github.com/highfreqymjz/binance-usdc-mm/commit/c79ede32a87d82e5a45f6f62f0a60af379293783)。本次只做离线求解、只读核账及退役文件清理。未上线，生产资格及盈利均 **NotVerified**。下文历史数值按各自基线读取。

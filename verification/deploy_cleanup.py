@@ -29,12 +29,43 @@ class Deploy(unittest.TestCase):
             return invoke("check_versions", ".", json.dumps(old), json.dumps(dict(new, **updates)),
                           "existing" if old else "fresh")
 
-        self.assertEqual(check().stdout.strip(), CURRENT + " 0")
-        self.assertEqual(check({}).stdout.strip(), CURRENT + " 1")
-        self.assertEqual(check(model=64).stdout.strip(), CURRENT + " 1")
-        self.assertNotEqual(check(snapshot=134).returncode, 0)
+        self.assertEqual(check().stdout.strip(), CURRENT + " 0 0")
+        self.assertEqual(check({}).stdout.strip(), CURRENT + " 1 0")
+        self.assertEqual(check(model=64).stdout.strip(), CURRENT + " 1 1")
+        self.assertEqual(check(snapshot=134).stdout.strip(), CURRENT + " 0 1")
         self.assertNotEqual(check(state=226).returncode, 0)
         self.assertNotEqual(check(learning_checkpoint="../core.wal").returncode, 0)
+
+    def test_new_reader_must_confirm_the_stopped_head(self):
+        switch = SERVER.split("\n  switch)\n")[1]
+        self.assertLess(switch.index("handback\n"), switch.index("verify_transition"))
+        self.assertLess(switch.index("verify_transition"), switch.index("--switch"))
+        self.assertLess(switch.index("--switch"), switch.index("cleanup_learning"))
+        reader = SERVER[SERVER.index("handback_exposure()"):SERVER.index("handback_fail()")]
+        with tempfile.TemporaryDirectory() as tmp:
+            wal = Path(tmp) / "core.wal"
+            wal.write_text("fixture")
+            command = """set -euo pipefail
+dir=$1
+staged=/candidate
+bin=/current/bin
+replay=1
+reply=$2
+as_mm() { echo dummy; }
+sudo() {
+  [[ $1 == -n && $2 == -u && $3 == mm ]] || exit 1
+  shift 3
+  [[ $1 == /candidate/bin/exchange-connectors && $8 == wal-exposure && $9 == --wal ]] || exit 1
+  printf '%s' "$reply"
+}
+""" + reader + FUNCTIONS + "verify_transition"
+            flat = dict(position_confirmed=True, position=0, pending_commands=0, live_orders=0)
+            for update in (dict(), dict(position_confirmed=False), dict(position=1), dict(position=False),
+                           dict(live_orders=1), dict(pending_commands=1), None):
+                reply = json.dumps(dict(flat, **update)) if update is not None else "invalid"
+                result = subprocess.run(["bash", "-c", command, "_", tmp, reply], capture_output=True)
+                self.assertEqual(result.returncode == 0, update == {}, result.stderr)
+            self.assertEqual(wal.read_text(), "fixture")
 
     def test_selective_cleanup(self):
         with tempfile.TemporaryDirectory() as tmp:

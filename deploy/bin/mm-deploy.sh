@@ -100,14 +100,16 @@ print(head, report["head_sha256"])'
 }
 
 handback_exposure() {
-  as_mm "$bin/exchange-connectors" --venue "$(as_mm printenv VENUE)" \
+  local reader=$bin/exchange-connectors
+  if (( $# == 2 )); then reader=$2; fi
+  sudo -n -u mm "$reader" --venue "$(as_mm printenv VENUE)" \
       --environment live --symbol "$(as_mm printenv SYMBOL)" \
       wal-exposure --wal "$1" | python3 -I -c '
 import json, sys
 e = json.load(sys.stdin)
 print(e, file=sys.stderr)
-sys.exit(0 if e["position_confirmed"] is True and e["position"] == 0
-         and e["live_orders"] == 0 and e["pending_commands"] == 0 else 1)'
+flat = all(type(e.get(k)) is int and e[k] == 0 for k in ("position", "live_orders", "pending_commands"))
+sys.exit(0 if e.get("position_confirmed") is True and flat else 1)'
 }
 
 handback_fail() {
@@ -372,13 +374,16 @@ old, new = map(json.loads, sys.argv[1:3])
 for v in ([old, new] if sys.argv[3] == "existing" else [new]):
     if not all(type(v.get(k)) is int for k in ("state", "snapshot", "model", "online_stats")):
         sys.exit("persistent versions unavailable")
-if old and any(old[k] != new[k] for k in ("state", "snapshot")):
+if old and old["state"] != new["state"]:
     sys.exit("incompatible ledger format: reconcile and migrate before switching, WAL retained")
 checkpoint = new.get("learning_checkpoint")
 if not isinstance(checkpoint, str) or not re.fullmatch(r"trader-learning-v[0-9]+\.json\.gz", checkpoint):
     sys.exit("invalid learning checkpoint identity")
 reset = any(old.get(k) != new[k] for k in ("model", "online_stats"))
-print(checkpoint, int(reset))
+# Old records may contain a serialized model even without any control
+# installation. A change in these versions requires actual strict replay.
+replay = bool(old) and any(old[k] != new[k] for k in ("model", "snapshot"))
+print(checkpoint, int(reset), int(replay))
 PYVERS
 }
 
@@ -406,6 +411,15 @@ os.close(fd)
 PYCACHE
 }
 
+verify_transition() {
+  [[ $replay == 1 ]] || return 0
+  # Never race the writer. Read the final promoted ledger after both
+  # services stopped, before changing current or deleting any cache.
+  [[ -f $dir/core.wal && ! -L $dir/core.wal ]] &&
+    handback_exposure "$dir/core.wal" "$staged/bin/exchange-connectors" ||
+    { echo "candidate cannot confirm the stopped ledger, retaining current release" >&2; return 3; }
+}
+
 stage_release() {
   local dest=$1 old='{}' state=fresh result new
   bash "$dest/bin/mm-release-install.sh" --release "$dest"
@@ -416,7 +430,7 @@ stage_release() {
   fi
   new=$(versions "$staged/bin/exchange-connectors")
   result=$(check_versions "$old" "$new" "$state")
-  read -r checkpoint reset_learning <<< "$result"
+  read -r checkpoint reset_learning replay <<< "$result"
 }
 
 operation=$1
@@ -435,6 +449,7 @@ case $operation in
       protect_on_exit=1
       handback
     fi
+    verify_transition
     bash "$staged/bin/mm-release-install.sh" --release "$staged" --switch
     cleanup_learning "$checkpoint" "$reset_learning"
     do_start ;;
