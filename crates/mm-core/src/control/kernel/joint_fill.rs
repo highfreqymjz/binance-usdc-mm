@@ -906,13 +906,21 @@ impl EventPricing<'_> {
     pub(crate) fn taker_reduction(
         &self, price: Option<EconomicPrice>, side: usize, lots: u64, cost_ticks: Interval,
     ) -> Result<(Interval, Interval)> {
+        self.taker_reduction_with_fee(price, side, lots, cost_ticks).map(|(profit, cash, _)| (profit, cash))
+    }
+
+    /// `taker_reduction` with the taker fee it charged, at the
+    /// reduction's own execution prices (money, nonnegative).
+    pub(crate) fn taker_reduction_with_fee(
+        &self, price: Option<EconomicPrice>, side: usize, lots: u64, cost_ticks: Interval,
+    ) -> Result<(Interval, Interval, Interval)> {
         let taker = self.taker_fee.as_ref()
             .ok_or("Unknown: a protective reduction outside the terminal segment has no taker schedule")?;
         if side > 1 || cost_ticks.validate().is_err() {
             return Err("invalid protective reduction".into());
         }
         if lots == 0 {
-            return Ok((Interval::point(0.0), Interval::point(0.0)));
+            return Ok((Interval::point(0.0), Interval::point(0.0), Interval::point(0.0)));
         }
         let x = price.ok_or("Unknown: protective reduction lacks its economic BBO")?;
         let quantity = self.quantity_atoms(lots)?;
@@ -943,7 +951,7 @@ impl EventPricing<'_> {
         let at_mid = x.inventory_value(self.contract, signed)?;
         let offset = slippage;
         let cash = Interval::point(0.0).sub(at_mid)?.sub(offset)?.sub(fee)?;
-        Ok((profit, cash))
+        Ok((profit, cash, fee))
     }
 
     pub(crate) fn maker_execution(&self, price: Option<EconomicPrice>, fill: Fill) -> Result<(Interval, Interval)> {
@@ -1211,5 +1219,69 @@ pub(crate) mod tests {
         assert_eq!(lot_removal_split(0, 4, 1.0).unwrap(), (0.0, 1.0));
         let (all, none) = lot_removal_split(2, 0, 0.5).unwrap();
         assert!((all - 1.0).abs() < 1e-15 && none == 0.0);
+    }
+
+    /// The isolated liquidation trigger (#410): isolated equity, the basis
+    /// plus the signed notional at the exact Official Mark, against the
+    /// maintenance of that notional. Long 2 lots at Mark 100: notional
+    /// N = 20000 money atoms, maintenance M = N/10 = 2000. Liquidated at
+    /// equity <= M, not above; a basis interval across M is Unknown.
+    #[test]
+    fn isolated_liquidation_trigger_reads_isolated_equity_against_maintenance() {
+        let mut contract = test_contract();
+        contract.maintenance = vec![crate::risk::Bracket {
+            floor: 0, cap: i128::MAX, rate_numerator: 1, rate_denominator: 10, cumulative: 0,
+        }];
+        let scale = 10_i128.pow(crate::facts::MARK_EXACT_SCALE.into());
+        let notional = contract.notional(100, 2).unwrap();
+        let maintenance = crate::risk::maintenance(notional, &contract.maintenance).unwrap();
+        assert_eq!((notional, maintenance), (20_000, 2_000));
+        let state = |inventory: i64, basis: [i128; 2]| State {
+            inventory, orders: [None; 2], isolated_basis: Some(basis),
+            official_mark_exact_atoms: Some(100 * scale), ..start()
+        };
+        let long = |basis: i128| state(2, [basis; 2]);
+        assert!(!long(-notional + notional / 2).liquidation(&contract).unwrap());
+        assert!(long(-notional).liquidation(&contract).unwrap());
+        assert!(long(-notional + maintenance).liquidation(&contract).unwrap());
+        assert!(!long(-notional + maintenance + 1).liquidation(&contract).unwrap());
+        // A short's equity is its basis less the notional.
+        assert!(!state(-2, [notional + notional / 2; 2]).liquidation(&contract).unwrap());
+        assert!(state(-2, [notional + maintenance; 2]).liquidation(&contract).unwrap());
+        let straddle = state(2, [-notional, -notional + notional / 2]).liquidation(&contract);
+        assert!(straddle.unwrap_err().to_string().starts_with("Unknown"));
+        // Flat never liquidates; a position without a reconciled basis
+        // under a liquidation fee schedule is Unknown, never safe.
+        assert!(!state(0, [0; 2]).liquidation(&contract).unwrap());
+        contract.liquidation_fee_18 = Some(1);
+        let unbased = State { isolated_basis: None, ..long(0) };
+        assert!(unbased.liquidation(&contract).unwrap_err().to_string().starts_with("Unknown"));
+    }
+
+    /// A partial isolated reduction debits the isolated basis by the taker
+    /// fee it charged at its own execution prices, the fee already in its
+    /// net cash, once: selling 2 of 3 lots at 3 ticks of summed cost from
+    /// X = 101 pays [0.18, 0.20] (see the reduction test above). The kept
+    /// lot retains a third of the zero basis, and the fee moves the basis
+    /// by [-20, 0] cents (debits round down, credits up).
+    #[test]
+    fn partial_isolated_reduction_debits_its_own_taker_fee_once() {
+        let contract = test_contract();
+        let pricing = EventPricing {
+            contract: &contract,
+            maker_fee: MakerFee::new(&contract, 1_000_000).unwrap(),
+            taker_fee: Some(MakerFee::taker(&contract, 1_000_000).unwrap()),
+        };
+        let x = Some(EconomicPrice::from_bbo_atoms(100, 102).unwrap());
+        let (profit, cash, fee) = pricing.taker_reduction_with_fee(x, 1, 2, Interval::point(3.0)).unwrap();
+        assert!((fee.lower - 0.18).abs() < 1e-9 && (fee.upper - 0.20).abs() < 1e-9, "{fee:?}");
+        assert_eq!((profit, cash), pricing.taker_reduction(x, 1, 2, Interval::point(3.0)).unwrap());
+        let mut state = State { inventory: 1, orders: [None; 2], isolated_basis: Some([0; 2]), ..start() };
+        state.collateral_fill(&contract, 3, 0, fee).unwrap();
+        assert_eq!(state.isolated_basis, Some([-20, 0]));
+        // Closing to flat releases the whole basis: no fee is carried.
+        let mut flat = State { inventory: 0, orders: [None; 2], isolated_basis: Some([-5, 5]), ..start() };
+        flat.collateral_fill(&contract, 3, 0, fee).unwrap();
+        assert_eq!(flat.isolated_basis, Some([0; 2]));
     }
 }

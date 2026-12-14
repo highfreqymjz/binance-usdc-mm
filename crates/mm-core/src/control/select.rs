@@ -19,8 +19,6 @@ pub struct ControlInputs<'a> {
     pub(crate) economic_wealth: Option<super::interval::Interval>,
     pub(crate) isolated_basis: Option<[i128; 2]>,
     pub(crate) official_mark: &'a crate::facts::OfficialMark,
-    /// Official Mark ticks the valuation prices (`State::valuation_mark_ticks`).
-    pub mark_domain_ticks: Interval,
     pub inventory_lots: i64,
     pub touch: Touch,
     pub(crate) economic_bbo: Option<&'a crate::facts::Ticker>,
@@ -1569,7 +1567,6 @@ mod tests {
             economic_wealth: Some(super::super::interval::Interval::point(TEST_WEALTH)),
             isolated_basis: None,
             official_mark: &venue.mark,
-            mark_domain_ticks: Interval::point(((bid + ask) / 2) as f64),
             inventory_lots,
             touch: Touch {
                 bid_ticks: bid, ask_ticks: ask, depth_lots: [0; 2], next_gap_ticks: [1; 2], next_depth_lots: [0; 2],

@@ -1,4 +1,3 @@
-use super::interval::Interval;
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
@@ -382,7 +381,7 @@ pub fn validate_solver_budget(maximum_work: usize) -> Result<()> {
 }
 
 /// A settlement window with a frozen reference jump at its latest endpoint.
-/// cash_by_state contains signed money amounts in the policy's state order.
+/// `cash` is the signed evidence's settlement cash per inventory.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InventoryFunding {
@@ -391,7 +390,6 @@ pub struct InventoryFunding {
     pub earliest_remaining_seconds: f64,
     pub settlement_ns: u64,
     pub remaining_seconds: f64,
-    pub cash_by_state: Vec<Interval>,
     pub cash: crate::facts::SettlementCash,
 }
 
@@ -437,8 +435,6 @@ impl InventoryBoundary {
         if self.inventory_lattice.is_empty() {
             return Err("empty inventory boundary".into());
         }
-        let inventory_count = i128::from(*self.inventory_lattice.end())
-            - i128::from(*self.inventory_lattice.start()) + 1;
         let mut previous: Option<&InventoryFunding> = None;
         for funding in &self.funding {
             if funding.settlement_ms == 0
@@ -449,17 +445,10 @@ impl InventoryBoundary {
                 || previous.is_some_and(|later| funding.settlement_ns >= later.earliest_ns
                     || funding.remaining_seconds <= later.earliest_remaining_seconds
                     || funding.settlement_ms >= later.settlement_ms)
-                || i128::try_from(funding.cash_by_state.len()).ok() != Some(inventory_count)
             {
                 return Err("invalid inventory Funding schedule".into());
             }
             funding.cash.validate()?;
-            for (cash, lots) in funding.cash_by_state.iter().zip(self.lots()) {
-                cash.validate()?;
-                if !cash.contains(funding.cash.at(lots)) {
-                    return Err("Funding point cash is outside the inventory support".into());
-                }
-            }
             previous = Some(funding);
         }
         Ok(())
