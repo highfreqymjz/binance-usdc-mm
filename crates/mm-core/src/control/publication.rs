@@ -174,9 +174,20 @@ pub(crate) struct PublishedValue {
 /// first release that fails to arrive spent where. `ordinary_rows_ns` is
 /// the shared ordinary generator; `disposal_ns` and `propagation_ns` sum
 /// over every candidate H tried (`horizons`), the selected one included.
-/// Exposure and table encoding are measured by the caller.
+/// The event law, its condition chain, exposure and table encoding are
+/// measured by the caller.
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ReleaseStages {
+    pub event_law_ns: u64,
+    /// The condition chain the event law read: exposure stays, their
+    /// segments in the leaves, leaves, and trade and decay transitions.
+    pub condition_stays: usize,
+    pub condition_segments: usize,
+    pub condition_leaves: usize,
+    pub condition_trade_transitions: usize,
+    pub condition_decay_transitions: usize,
+    /// Predictions earlier passes under the same law left (`PredictionMemo`).
+    pub retained_predictions: usize,
     pub exposure_ns: u64,
     pub ordinary_rows_ns: u64,
     pub ordinary_states: usize,

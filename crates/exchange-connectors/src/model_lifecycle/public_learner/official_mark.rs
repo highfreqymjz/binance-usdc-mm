@@ -613,7 +613,8 @@ pub(in crate::model_lifecycle) struct Learning {
     observed_updates: u64,
     baseline_updates: u64,
     covered_increments: u64,
-    uncovered_updates: u64,
+    /// Updates that closed no covered increment, by cause.
+    uncovered: UncoveredUpdates,
     coverage_breaks: u64,
     observed_seconds: f64,
     realized_ticks_squared: f64,
@@ -632,6 +633,27 @@ pub(in crate::model_lifecycle) struct Learning {
     /// Receipt clock the level sums were last discounted to.
     response_discounted_ns: Option<u64>,
     last_missing: Option<String>,
+}
+
+/// Why an Official Mark update closed no covered increment: each cause a
+/// different fix (the input, the connection, the venue's clock).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UncoveredUpdates {
+    /// The update's own conditioning was not available (its reason is
+    /// `last_missing`).
+    unqualified: u64,
+    /// The previous update came on another connection or epoch.
+    source_changed: u64,
+    /// Same source, but the interval since the previous update reached the
+    /// Mark continuity bound (`facts::MARK_CONTINUITY_NS`).
+    interval_uncovered: u64,
+}
+
+impl UncoveredUpdates {
+    fn total(&self) -> Option<u64> {
+        self.unqualified.checked_add(self.source_changed)?.checked_add(self.interval_uncovered)
+    }
 }
 
 /// Conditional marks of the public aggregate trades, by aggressor, from the
@@ -1808,7 +1830,7 @@ pub(super) struct Status<'a> {
     observed_updates: u64,
     baseline_updates: u64,
     covered_increments: u64,
-    uncovered_updates: u64,
+    uncovered: UncoveredUpdates,
     coverage_breaks: u64,
     observed_seconds: f64,
     realized_ticks_squared: f64,
@@ -1823,7 +1845,6 @@ pub(super) struct Status<'a> {
     completed_laws_sha256: &'a Option<String>,
     conditioning_history_sha256: &'a Option<String>,
     last_missing: &'a Option<String>,
-    qualification: &'static str,
     /// The published Mark update statistics: their whole-atom bases
     /// (`mark_risk::quantized_basis`) and their weight W.
     mark_update_bases: usize,
@@ -1911,7 +1932,7 @@ impl Learning {
             through: &self.through, observed_updates: self.observed_updates,
             last_observation_sequence: self.last_observation_sequence,
             baseline_updates: self.baseline_updates,
-            covered_increments: self.covered_increments, uncovered_updates: self.uncovered_updates,
+            covered_increments: self.covered_increments, uncovered: self.uncovered,
             coverage_breaks: self.coverage_breaks, observed_seconds: self.observed_seconds,
             realized_ticks_squared: self.realized_ticks_squared, training_rows: self.moments.rows,
             training_coordinate_support: &self.coordinate_support,
@@ -1927,7 +1948,6 @@ impl Learning {
             completed_scores: &self.completed_scores, last_missing: &self.last_missing,
             completed_laws_sha256: &self.completed_laws_sha256,
             conditioning_history_sha256: &self.conditioning_history_sha256,
-            qualification: "Unknown: discrete conditional moment estimates require future clock/state coverage and omitted-path second moments",
         }
     }
 
@@ -2221,7 +2241,7 @@ impl Learning {
         let current = match qualified {
             Ok(current) => current,
             Err(reason) => {
-                self.uncovered_updates = self.uncovered_updates.checked_add(1).ok_or("Official-Mark gap count overflow")?;
+                self.uncovered.unqualified = self.uncovered.unqualified.checked_add(1).ok_or("Official-Mark gap count overflow")?;
                 self.interrupt(batch.record_sequence, &reason);
                 return Ok(());
             }
@@ -2280,9 +2300,12 @@ impl Learning {
                     return Err("Official-Mark realized statistics overflow".into());
                 }
                 self.last_missing = None;
+            } else if previous.epoch != current.epoch || previous.connection != current.connection {
+                self.uncovered.source_changed = self.uncovered.source_changed.checked_add(1).ok_or("Official-Mark gap count overflow")?;
+                self.interrupt(batch.record_sequence, "Official-Mark source changed");
             } else {
-                self.uncovered_updates = self.uncovered_updates.checked_add(1).ok_or("Official-Mark gap count overflow")?;
-                self.interrupt(batch.record_sequence, "Official-Mark source changed or update interval is uncovered");
+                self.uncovered.interval_uncovered = self.uncovered.interval_uncovered.checked_add(1).ok_or("Official-Mark gap count overflow")?;
+                self.interrupt(batch.record_sequence, "Official-Mark update interval reached the continuity bound");
             }
         } else {
             self.baseline_updates = self.baseline_updates.checked_add(1)
@@ -2333,7 +2356,7 @@ impl Learning {
             || self.market_basis_sha256.is_some() != self.conditioning_history_sha256.is_some()
             || (self.observed_updates == 0) != self.last_observation_sequence.is_none()
             || self.moments.rows > self.covered_increments
-            || self.covered_increments.checked_add(self.uncovered_updates)
+            || self.uncovered.total().and_then(|uncovered| self.covered_increments.checked_add(uncovered))
                 .and_then(|count| count.checked_add(self.baseline_updates)) != Some(self.observed_updates)
             || self.coordinate_support.is_some() != (self.moments.rows > 0)
             || self.coordinate_support.is_some_and(|support| support.iter().any(|[lower, upper]|

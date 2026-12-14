@@ -1102,12 +1102,26 @@ fn cgroup_pressure(counters: &mut Counters) -> Cgroup {
             }
             if let Some(limit) = tightest {
                 let usage = if unified { "memory.current" } else { "memory.usage_in_bytes" };
-                if let Some(used) = read(usage).ok().and_then(|s| s.trim().parse::<u64>().ok()) {
-                    let available = limit.saturating_sub(used);
-                    headroom = Some(headroom.map_or(available, |old| old.min(available)));
-                    pressured |= used >= limit;
-                } else {
-                    memory_visible = false;
+                // The charged usage includes page cache. Inactive file pages
+                // are what the kernel reclaims first at the boundary (the
+                // working set is usage minus them), so they are room, not
+                // use: counted as used, the WAL's own cache would read as a
+                // shortage and stop solves and refuse ingress.
+                let reclaimable = read("memory.stat").ok().and_then(|text| {
+                    let key = if unified { "inactive_file" } else { "total_inactive_file" };
+                    text.lines().find_map(|line| {
+                        let mut fields = line.split_whitespace();
+                        (fields.next()? == key).then(|| fields.next()?.parse::<u64>().ok()).flatten()
+                    })
+                });
+                match (read(usage).ok().and_then(|s| s.trim().parse::<u64>().ok()), reclaimable) {
+                    (Some(used), Some(reclaimable)) => {
+                        let working = used.saturating_sub(reclaimable);
+                        let available = limit.saturating_sub(working);
+                        headroom = Some(headroom.map_or(available, |old| old.min(available)));
+                        pressured |= working >= limit;
+                    }
+                    _ => memory_visible = false,
                 }
             }
             let path = directory.join(if unified { "memory.events" } else { "memory.failcnt" });

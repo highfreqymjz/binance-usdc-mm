@@ -304,8 +304,8 @@ mod evidence_tests {
         });
         state.position = Some((10, [7; 32]));
         let job = state.start_fit(&policy, "contract", "SOLUSDC").expect("a fit is due");
-        let caught_up = state.catch_up(job.run()).unwrap().expect("the fit identifies a law");
-        state.adopt(caught_up.run()).unwrap();
+        let caught_up = state.catch_up(job.run(&mut || {})).unwrap().expect("the fit identifies a law");
+        state.adopt(caught_up.run(&mut || {})).unwrap();
         let published = state.incumbent().expect("published after one fit").clone();
         assert_eq!(state.parameter_publications, 1);
         assert!(!state.qualified);
@@ -711,11 +711,14 @@ impl FitJob {
         self
     }
 
-    pub(super) fn run(self) -> Result<Scored> {
+    /// `between` runs between objective evaluations: the learning thread
+    /// serves a waiting control solve there, and the search resumes from
+    /// its own state afterwards.
+    pub(super) fn run(self, between: &mut dyn FnMut()) -> Result<Scored> {
         fit(
             &self.policy, &self.contract, &self.instrument, self.runs, self.window_evicted_records,
             self.cut, self.last_run_serial, &self.mark_bins, self.mark_forgetting_per_second, self.imbalance_levels,
-            self.deadline,
+            self.deadline, between,
         )
     }
 }
@@ -729,10 +732,11 @@ pub(super) struct CatchUp {
 }
 
 impl CatchUp {
-    pub(super) fn run(self) -> Result<(Scored, Parameters)> {
+    /// `between` runs between replayed operations, as in `FitJob::run`.
+    pub(super) fn run(self, between: &mut dyn FnMut()) -> Result<(Scored, Parameters)> {
         let Self { mut trainer, mut learned, operations } = self;
         let parameters = trainer.candidate.parameters.clone();
-        replay_deferred(&mut trainer, &parameters, &mut learned, operations)?;
+        replay_deferred(&mut trainer, &parameters, &mut learned, operations, between)?;
         Ok((trainer, learned))
     }
 }
@@ -741,8 +745,10 @@ impl CatchUp {
 /// seen had it existed when each record came.
 fn replay_deferred(
     trainer: &mut Scored, parameters: &Parameters, learned: &mut Parameters, operations: Vec<DeferredScore>,
+    between: &mut dyn FnMut(),
 ) -> Result<()> {
     for operation in operations {
+        between();
         // Real observations: wait only while memory is short or the host is
         // not observed, never for CPU, so the deferred records the
         // observation thread keeps adding for this trainer stay bounded by
@@ -1254,7 +1260,9 @@ impl PublicState {
         let deferred = std::mem::take(&mut self.deferred);
         let (mut trainer, mut learned) = caught_up?;
         let candidate = trainer.candidate.clone();
-        replay_deferred(&mut trainer, &candidate.parameters, &mut learned, deferred)?;
+        // The last deferred operations, on the host thread: nothing waits
+        // on the learning thread here.
+        replay_deferred(&mut trainer, &candidate.parameters, &mut learned, deferred, &mut || {})?;
         self.last_decision = Some(format!(
             "published warmup law {} fitted through record {}; its prospective trial runs",
             candidate.parameters_sha256, candidate.trained_through.sequence
@@ -1817,6 +1825,7 @@ fn fit_public_market(
     trade_lots: &[i64],
     execution_latency_seconds: Option<f64>,
     deadline: Option<std::time::Instant>,
+    between: &mut dyn FnMut(),
 ) -> Result<PublicMarketFit> {
     let plan = aggressor_hawkes_plan(trade_lots, execution_latency_seconds)?;
     let mut windows = Vec::new();
@@ -1895,6 +1904,7 @@ fn fit_public_market(
     // best point.
     let mut stop = || {
         use mm_core::joint::numeric::Termination;
+        between();
         if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
             return Some(Termination::Deadline);
         }
@@ -1961,6 +1971,7 @@ fn fit(
     mark_forgetting_per_second: f64,
     imbalance_levels: usize,
     deadline: Option<std::time::Instant>,
+    between: &mut dyn FnMut(),
 ) -> Result<Scored> {
     let window_records = runs.iter().map(|run| run.events.len() as u64).sum();
     let receipts = || runs.iter().flat_map(|run| run.events.iter().map(|event| event.receive_ns));
@@ -1975,6 +1986,7 @@ fn fit(
         &mark_bins.edges,
         None,
         deadline,
+        between,
     )?;
     let fit_cpu_ns = cpu_started.zip(super::resource_pressure::thread_cpu_ns()).map(|(from, to)| to.saturating_sub(from));
     let mut fit = fitted.fit;

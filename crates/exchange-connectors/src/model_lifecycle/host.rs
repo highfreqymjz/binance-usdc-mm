@@ -58,7 +58,7 @@ use std::{
     time::Instant,
 };
 
-const CHECKPOINT: &str = "trader-learning-v21.json.gz";
+const CHECKPOINT: &str = "trader-learning-v22.json.gz";
 const CHECKPOINT_PREFIX: &str = "trader-learning-v";
 
 /// What learning costs: the observation thread's work on the records, and
@@ -167,7 +167,7 @@ fn identity(config: &ConfigFile) -> Result<String> {
     let policy = config.model_lifecycle.as_ref().ok_or("learning requires the model lifecycle")?;
     let public = config.public_learning.as_ref().ok_or("learning requires the public policy")?;
     mm_core::joint::controller::fingerprint(&(
-        "trader-learning-v21",
+        "trader-learning-v22",
         super::learner::identity(policy, &config.binding)?,
         public_learner::identity(public, &config.binding)?,
     ))
@@ -972,38 +972,100 @@ fn work(
 ) {
     // Lower scheduling priority without requiring an idle host.
     background::enter_learning_thread();
-    let mut solver = ControlSolver::default();
-    let mut solver_generation = 0;
-    let status_path = crate::daemon::state_dir(&config).join(super::learner::STATUS_FILE);
-    while let Ok(job) = jobs.recv() {
-        let outcome = match job {
+    let mut thread = LearningThread {
+        status_path: crate::daemon::state_dir(&config).join(super::learner::STATUS_FILE),
+        config, outcomes, flow, status,
+        solver: ControlSolver::default(),
+        solver_generation: 0,
+        stopped: false,
+    };
+    // Jobs taken off the channel while a fit was running and not served
+    // inside it: they run next, in the order they came.
+    let mut deferred = std::collections::VecDeque::new();
+    while !thread.stopped {
+        let job = match deferred.pop_front() {
+            Some(job) => job,
+            None => match jobs.recv() {
+                Ok(job) => job,
+                Err(_) => return,
+            },
+        };
+        match job {
             Job::Fit(generation, fit) => {
                 let _slot = background::wait_for_slot(Kind::PublicFit, true);
-                let _unit = background::Unit::begin(Kind::PublicFit);
-                Outcome::Fit(generation, fit.run())
+                let mut unit = background::Unit::begin(Kind::PublicFit);
+                // Between objective evaluations a waiting control solve
+                // (and status write) runs at once instead of waiting out
+                // the whole fit: its pass is timed from when it was
+                // requested. The fit's search state stays where it is and
+                // continues after it; its own measured cost excludes it.
+                let fitted = fit.run(&mut || serve_waiting(&jobs, &mut thread, &mut unit, &mut deferred));
+                drop(unit);
+                thread.deliver(Outcome::Fit(generation, fitted));
             }
             Job::CatchUp(generation, job) => {
                 // Real observations deferred for the fitted law: their
                 // replay waits for memory and a current host reading only,
-                // never for the foreground, before and while it runs.
+                // never for the foreground, before and while it runs; a
+                // waiting solve runs between replayed operations.
                 let _slot = background::wait_for_slot(Kind::PublicCatchUp, false);
-                let _unit = background::Unit::begin(Kind::PublicCatchUp);
-                Outcome::CaughtUp(generation, job.run())
+                let mut unit = background::Unit::begin(Kind::PublicCatchUp);
+                let caught = job.run(&mut || serve_waiting(&jobs, &mut thread, &mut unit, &mut deferred));
+                drop(unit);
+                thread.deliver(Outcome::CaughtUp(generation, caught));
             }
+            job => thread.serve(job),
+        }
+    }
+}
+
+/// Serve every control solve and status write waiting on the channel,
+/// outside `unit`'s measured cost; keep any other job for after it.
+fn serve_waiting(
+    jobs: &mpsc::Receiver<Job>, thread: &mut LearningThread, unit: &mut background::Unit,
+    deferred: &mut std::collections::VecDeque<Job>,
+) {
+    while let Ok(job) = jobs.try_recv() {
+        match job {
+            Job::Solve(..) | Job::Status => unit.exclude(|| thread.serve(job)),
+            other => deferred.push_back(other),
+        }
+    }
+}
+
+/// The learning thread's own state: the solver it keeps across passes of
+/// one learning generation and where its results go.
+struct LearningThread {
+    config: Arc<ConfigFile>,
+    outcomes: mpsc::Sender<Control>,
+    flow: Arc<Flow>,
+    status: StatusSlot,
+    status_path: PathBuf,
+    solver: ControlSolver,
+    solver_generation: u64,
+    /// The service side has gone: no outcome can be delivered.
+    stopped: bool,
+}
+
+impl LearningThread {
+    /// Run a control solve or a status write.
+    fn serve(&mut self, job: Job) {
+        match job {
             Job::Solve(generation, job) => {
                 let unit = background::Unit::begin(Kind::ControlSolve);
-                if solver_generation != generation {
-                    solver = ControlSolver::default();
-                    solver_generation = generation;
+                if self.solver_generation != generation {
+                    self.solver = ControlSolver::default();
+                    self.solver_generation = generation;
                 }
+                let solver = &mut self.solver;
                 let SolveJob { started, mut statistics, incumbent, review_until_ns, official_mark, public_service, memory_continuity_interrupted } = *job;
                 let publication = solver.solve(
-                    &config, &mut statistics, incumbent.as_ref(), review_until_ns, &official_mark, public_service,
-                    memory_continuity_interrupted, started, flow.renewal_lead_ns.load(Ordering::Acquire),
-                    flow.publication_reserve_ns.load(Ordering::Relaxed),
+                    &self.config, &mut statistics, incumbent.as_ref(), review_until_ns, &official_mark, public_service,
+                    memory_continuity_interrupted, started, self.flow.renewal_lead_ns.load(Ordering::Acquire),
+                    self.flow.publication_reserve_ns.load(Ordering::Relaxed),
                 );
                 let measured = unit.end();
-                Outcome::Solved {
+                let outcome = Outcome::Solved {
                     generation,
                     awaits: publication.as_ref().ok().and(solver.awaits()),
                     publication,
@@ -1015,25 +1077,31 @@ fn work(
                     exit_depth_required: solver.take_exit_depth_required(),
                     release_refresh: solver.take_release_refresh(),
                     release_metrics: solver.take_release_metrics(),
-                }
+                };
+                self.deliver(outcome);
             }
             Job::Status => {
-                let latest = status.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+                let latest = self.status.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
                 // Operator status only: a failed write leaves the older file.
                 if let Some((path, bytes)) = latest {
                     let _unit = background::Unit::begin(Kind::LearningStatus);
                     let _ = super::learner::publish_bytes(&path, &bytes);
                 }
-                continue;
             }
-        };
-        if outcomes.send(Control::Outcome(outcome)).is_err() {
+            Job::Fit(..) | Job::CatchUp(..) => unreachable!("fits and catch-ups run on the learning loop"),
+        }
+    }
+
+    /// Hand an outcome to the service and write the solver's pending status.
+    fn deliver(&mut self, outcome: Outcome) {
+        if self.outcomes.send(Control::Outcome(outcome)).is_err() {
+            self.stopped = true;
             return;
         }
-        flow.wake();
-        if let Some(bytes) = solver.pending_status.take() {
+        self.flow.wake();
+        if let Some(bytes) = self.solver.pending_status.take() {
             let _unit = background::Unit::begin(Kind::LearningStatus);
-            if let Err(error) = super::learner::publish_bytes(&status_path, &bytes) {
+            if let Err(error) = super::learner::publish_bytes(&self.status_path, &bytes) {
                 eprintln!("learner status write failed: {error}");
             }
         }

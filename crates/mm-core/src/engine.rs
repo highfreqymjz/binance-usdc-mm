@@ -3283,9 +3283,34 @@ impl State {
             }
         };
         let law_started = std::time::Instant::now();
-        let law = kernel::market_events::ProductionLaw::from_model(model, mark, tick, partition, Some(&self.condition_cache), work)
-            .map_err(|reason| format!("{reason} (stage event law after {} ns)", law_started.elapsed().as_nanos()))?;
+        let refused_before = work.refusals();
+        let mut law = kernel::market_events::ProductionLaw::from_model(model, mark, tick, partition, Some(&self.condition_cache), work)
+            .map_err(|reason| format!("{reason} (stage event law after {} ns, {} exposure stays, {} leaves)",
+                law_started.elapsed().as_nanos(), model.market.conditional_exposure.points.len(), partition.boxes.len()))?;
+        // The predictions earlier passes under this same law made carry
+        // over: this pass resumes where a stopped one ended.
+        let memo = self.condition_cache.predictions(kernel::market_events::law_identity(model, mark, tick, partition)?)?;
+        let retained_predictions = memo.len();
+        law.attach_predictions(memo);
         let law_ns = u64::try_from(law_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let chain = law.chain.clone();
+        let (leaves, rows) = &*chain;
+        let with_condition = |stages: publication::ReleaseStages| publication::ReleaseStages {
+            event_law_ns: law_ns,
+            condition_stays: leaves.stays.len(),
+            condition_segments: leaves.leaves.iter().map(|leaf| leaf.points.len()).sum(),
+            condition_leaves: leaves.leaves.len(),
+            condition_trade_transitions: rows.iter().map(|row| match row {
+                crate::control::condition::ConditionRow::Built { trades, .. } => trades.len(),
+                crate::control::condition::ConditionRow::NoExposure => 0,
+            }).sum(),
+            condition_decay_transitions: rows.iter().map(|row| match row {
+                crate::control::condition::ConditionRow::Built { decay, .. } => decay.len(),
+                crate::control::condition::ConditionRow::NoExposure => 0,
+            }).sum(),
+            retained_predictions,
+            ..stages
+        };
         let events = law.as_law();
         let phases = pipeline::CommandPhases {
             laws: [&law.phases[0], &law.phases[1], &law.phases[2]],
@@ -3334,19 +3359,24 @@ impl State {
             funding: &settlements, budget: resolution, rolling,
             reference: self.previous_reference(model, tick, partition)?,
         };
-        let mut published = publication::build(&inputs, work).map_err(|reason| format!(
-            "{reason}; before it: event law {law_ns} ns, decision exposure {exposure_ns} ns over {} points and {} candidates",
-            exposure.points.len(), exposure.candidates.len()))?;
+        let mut published = publication::build(&inputs, work).inspect_err(|_| {
+            // Retained predictions must not hold the memory a pass needs.
+            if work.refused_since(refused_before) {
+                self.condition_cache.release_predictions();
+            }
+        }).map_err(|reason| format!(
+            "{reason}; before it: event law {law_ns} ns ({:?}), decision exposure {exposure_ns} ns over {} points and {} candidates",
+            with_condition(Default::default()), exposure.points.len(), exposure.candidates.len()))?;
         let (baseline_valued, candidates_valued) = published.coverage;
         let candidates_total = exposure.candidates.len();
         let exposure_complete = exposure.ended.is_none();
         let table_started = std::time::Instant::now();
         let table = published.take_table(tick, partition, law.phases.clone(), work)?;
-        let stages = crate::control::publication::ReleaseStages {
+        let stages = with_condition(crate::control::publication::ReleaseStages {
             exposure_ns,
             table_ns: u64::try_from(table_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
             ..published.stages
-        };
+        });
         let refresh = incumbent.map(|_| RefreshOutcome::Unbounded);
         let level_law_atoms = law.level_law_atoms.load(std::sync::atomic::Ordering::Relaxed);
         let canonical_states = published.representatives.nodes.len();
