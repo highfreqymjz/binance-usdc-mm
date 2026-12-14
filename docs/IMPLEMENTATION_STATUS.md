@@ -2,7 +2,20 @@
 
 唯一数学：[FINAL_SYSTEM_DESIGN](FINAL_SYSTEM_DESIGN.md)（§6.4 RSI）。权威不变量：[SYSTEM_INVARIANTS](SYSTEM_INVARIANTS.md)。运维：[OPERATIONS](OPERATIONS.md)、[部署](../deploy/README.md)。本页是实际证据及剩余任务，不是第二份设计或部署授权。
 
-## 审计基线与当前结论
+## 2026-12-14 当前交接
+
+[主规范](FINAL_SYSTEM_DESIGN.md) §8 为唯一交付次序。[局部内核](LOCAL_KERNEL.md) 和 [高频经营](HFT_VOLUME.md) 为待实施合同。以下旧分工、旧门槛及旧代码结论只作历史取证。未修改生产代码。基线 main 69ce040c 与东京旧 bf9c1cb0 同树。旧运行约 830 秒触发全局 OOM，记录峰值 1,653,886,976 B，模型安装 15，Control 安装和决策均 0。262,144 已 stage 不能代替定价。未重新核实当前线上账户或进程。Release 子集 82/101 通过，12 个 select 和 7 个连接器失败，尚未逐项归因。
+
+|现有源码|真实缺口与负责人|
+|---|---|
+|M/control/pipeline.rs、publication.rs、value/reward_moments.rs|#407 取消全域展开，保留可验证矩原语，接入流式基准、联合动作、实际 Diff 和续值误差|
+|M/joint/online.rs、X/model_lifecycle/public_learner.rs、learner/private_calibration.rs、learner/price_tilt.rs|#409 统一可见到达似然、未成交删失、乱序 FIFO、成交条件价格及下一决策归因|
+|X/operating_report.rs 的成交额、费率与权益报告|#410 核对滚动资格、周份额、实际净收益，#407 接入共同窗量排序，#409 连续性。尚无达量证明|
+|M/engine.rs、X/model_lifecycle/resource_pressure.rs、Watchdog 和 LedgerWire|#408 验证恢复和生产路径，#411 只删除证实重复的计算，保留风险责任与独立保护|
+
+M 为 crates/mm-core/src，X 为 crates/exchange-connectors/src。#406 汇总。先记录每个真实阻塞原因及持续有效估值数。禁止通过实盘排查本可离线复现的错误。
+
+## 旧审计基线与历史结论
 
 2026-12-13 UTC，代码审计基线 `b06713d2289418aea03874d4449d94a21369caac`（#903）；交接期间 #904 合并至 `0a3b46979e1d0103334957c57d42124e0c628d2f`。产品 1.0.0；内部 STATE/MODEL/SNAPSHOT/ONLINE_STATS/WAL/配置版本以当前源码及二进制 versions 为准，独立兼容语义，不统一重置。冷升级保留真实账务与未决责任，兼容统计尽量保留，确不兼容的状态按真实格式规则归档。合作者每次先核对 main、部署 SHA 与配置身份，不把本页审计基线当当前运行版本。
 
@@ -99,7 +112,7 @@
 
 ### 2026-12-13 算法收敛状态（04231d35 / #925，仅文档）
 A0 部分失败计时已实现，完整普查、cgroup v1/v2、可续接调度未验收；A7 仍线性查找；A1 绝对价格、已有代际规范化，价格商/五系数未实现；A2 已有奖励矩均匀化，降 Λ 及零速率修正未实现；A3/A5 已有 terminal 结清吸收，其他精确擦除及随机剩余时间块复用未证；A8 已有基准优先、完整支持/边界框架、部分剪枝，增广目标对偶及完整候选渐进细化未证；A10 已有同切面共享/同基模型复用，跨参数增量未实现；A6/A4/A9 按热点，不强制全部完成。#924 云端 13 rig OOM、百万行/RSS>13GB；#925 前一东京 c2de16fb 19 model/0 control、单核97%超过9分钟/RSS258MB，不能混同。#925 cargo check 通过，无测试/部署。无新速度、内存、盈利或实盘资格证明；数据覆盖/价格响应/NaN/吞吐由 #409 并行处理。顺序与证书以 §4.4 为准。
- 
+
 ### 强平边界一致性修复（2026-12-13）
 ProductionLaw::committed_boundary 删除仅依赖逐仓/关闭 auto-add/触发清算而收紧现金下界的旧分支；保留原完整条件包络、迟到成交、费用、Funding 和资金需求。Binance 保险基金补偿有条件，不能据此无条件认证正财富。现有完整包络本身仍须在声明的模型价格/Mark、清算与费用支持上复核；没有充分支持则 Unknown。后续局部有证包络可收紧，不新增固定资金比例或强平概率门。本次源码最小修复尚未运行测试、未部署；#410/#408 保持开放。
 
