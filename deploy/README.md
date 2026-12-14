@@ -36,7 +36,7 @@ bash deploy/bin/mm-deploy.sh update  "$TARGET_HOST" "$BUILD_OUTPUT" --toolchain 
 - `stop`：撤单、reduce-only 清仓至零、核账后退出；仅本次 systemd 调用的可信停止 receipt、干净且平仓且无接管才停止 Watchdog，否则保留保护。
 - `restart`：stop 后 start。
 - `status`：当前发布、两个服务的状态/CPU/内存与最近停机报告。
-- `update`：冷升级。从当前干净源码构建完整发布（从不混用旧二进制与新脚本），上传，停机，安装切换，再启动。用新旧二进制的 `versions` 子命令比较持久格式：相同则恢复状态；模型/统计版本变化则把 `model_lifecycle.json` 移入 `archive/` 并重新学习；Core 状态或快照版本变化则把已平仓停机的实例目录整体归档到 `/var/lib/mm-retired/mm-<时间>`（WAL 与账务保留），新实例以新 WAL 启动。
+- `update` 从干净源码构建、上传并校验，先在目标机预装，再比较新旧持久版本。Core 或快照不兼容时在停机前退出，保留原账本并单独迁移。兼容时执行原平仓、核账、交接和切换流程。切换后按新程序声明的文件名清除过期学习缓存和临时文件，模型或统计版本改变时重学。保留 env、WAL 与账务，不自动新建账本。操作结束清理本次已校验的上传目录。
 
 ### 启动与交还的失败语义
 

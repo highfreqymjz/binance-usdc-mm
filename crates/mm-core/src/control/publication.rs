@@ -43,6 +43,8 @@ pub(crate) struct FundingSettlement {
 
 pub(crate) struct ReleaseInputs<'a> {
     pub widened: bool,
+    pub reprice: bool,
+    pub prior_values: Option<&'a Arc<super::kernel::generator::PriorRows>>,
     pub prior_rows: Option<&'a Arc<super::kernel::generator::PriorRows>>,
     pub market_clock_ns: Option<u64>,
     pub track_volume: bool,
@@ -153,6 +155,10 @@ pub struct ReleaseStages {
     pub volume_promotion: Option<usize>,
     pub market_clock_ns: Option<u64>,
     pub residual_rows: usize,
+    #[serde(skip)]
+    pub changed_rows: usize,
+    #[serde(skip)]
+    pub(crate) reserved_for_change: bool,
     pub reused_exit_proofs: usize,
     pub event_law_ns: u64,
     /// The condition chain the event law read: exposure stays, their
@@ -1841,7 +1847,7 @@ fn ordinary_rows(
     rows.shared_horizon_ns = (inputs.rolling && inputs.funding.is_empty()
         && inputs.operating_end_ns < inputs.cutoff_ns).then_some(inputs.operating_end_ns - inputs.now_ns);
     rows.widened = inputs.widened;
-    rows.local_floor = if inputs.widened { Some(0) } else { local_floor(inputs) };
+    rows.local_floor = if inputs.widened || inputs.reprice { Some(0) } else { local_floor(inputs) };
     // Booking can change the event rates. Revisit at least the old
     // *priced* support, never promote its certified exits to seed rows.
     // This is a work floor only, not a new error or admission tolerance.
@@ -2021,12 +2027,9 @@ fn ordinary_moment_piece(
     let duration = disposal_duration(start_ns, end_ns)?;
     let mut rolling_grid = None;
     let mut snapshot = None;
-    let open = |state: &ModelState| (0..2).any(|side| state.core.orders[side].is_some()
-        || state.core.pending[side].is_some() || state.core.deferred[side].is_some()
-        || state.core.unreported[side].is_some());
     reserve_solver_items::<f64>(work, terminal_moments.len())?;
     let indicator: Vec<f64> = (0..terminal_moments.len())
-        .map(|row| if open(&physical(row)) { 1.0 } else { 0.0 }).collect();
+        .map(|row| rolling::open(&physical(row))).collect();
     #[cfg(feature = "test-fixtures")]
     let audit_end = (continuous_reference(inputs) && std::env::var_os("VTS_CASH_PATH_AUDIT").is_some())
         .then(|| terminal_moments.clone());
@@ -2040,18 +2043,19 @@ fn ordinary_moment_piece(
             second: Interval::point(cash.mul(Interval::point(minimum))?.lower),
         };
         stages.shared_inventory_rows += rows.len();
-        // On a complete absorbing operator, use the infinite-horizon
-        // solution only with a certified finite-time remainder. Neither
-        // an unexpanded row nor a zero event rate proves settlement.
-        let tail = if boundary.iter().all(Option::is_none) {
+        // A certified first exit is a fixed interval, never free
+        // liquidation. Keep the actual T continuation for survivors.
+        let tail = {
             reserve_solver_items::<bool>(work, kept.len())?;
             let settled: Vec<_> = (0..kept.len()).map(|i| {
+                if boundary[i].is_some() { return true; }
+                if !marked[i].marks.is_empty() { return false; }
                 let state = physical(i);
                 super::terminal::wealth_is_final(&state.core)
                     && state.core.unreported.iter().all(Option::is_none)
             }).collect();
             super::local::finite_tail(marked, &settled, time, &terminal_moments, tolerance, work)?
-        } else { None };
+        };
         if let Some(values) = tail {
             terminal_moments = values;
         } else {
@@ -2061,7 +2065,7 @@ fn ordinary_moment_piece(
             let clock = [total, time, duration];
             debug_assert_eq!(terminal_error, Default::default());
             let (mut grid, columns) = rolling::solve(
-                inputs.prior_rows.map(Arc::as_ref), physical, rows, &terminal_moments, clock, tolerance,
+                inputs.prior_values.map(Arc::as_ref), inputs.contract, physical, rows, &terminal_moments, clock, tolerance,
                 &indicator, stages, work,
             )?;
             if full && terminal_moments.iter().all(Option::is_some) {
@@ -2432,6 +2436,8 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         let refused = work.refusals();
         stages.horizons = stages.horizons.saturating_add(1);
         stages.residual_rows = 0;
+        stages.changed_rows = 0;
+        stages.reserved_for_change = false;
         match shared.finish(inputs, inputs.now_ns + horizon, work, &mut stages) {
             Ok(mut candidate) => {
                 let started = std::time::Instant::now();

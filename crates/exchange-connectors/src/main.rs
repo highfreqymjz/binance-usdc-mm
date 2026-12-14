@@ -608,6 +608,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 "snapshot": mm_core::control::snapshot::SNAPSHOT_SCHEMA_VERSION,
                 "model": mm_core::control::model::MODEL_SCHEMA_VERSION,
                 "online_stats": mm_core::joint::online::ONLINE_STATS_VERSION,
+                "learning_checkpoint": exchange_connectors::model_lifecycle::LEARNING_CHECKPOINT,
             }))?;
             Ok(())
         }

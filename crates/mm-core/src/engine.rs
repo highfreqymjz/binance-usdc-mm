@@ -233,6 +233,9 @@ pub struct ReleaseMetrics {
 pub struct ReleaseSolve {
     ordinary_cache: Option<Arc<crate::control::kernel::generator::PriorRows>>,
     widened: bool,
+    repriced: bool,
+    retried: bool,
+    touch: Option<[i64; 4]>,
     // Scheduling evidence only. Never authorizes use of a prior value.
     booked_trades: usize,
     exit_proofs: Arc<crate::control::kernel::market_events::ExitProofs>,
@@ -3236,6 +3239,13 @@ impl State {
         // never infer spare capacity from an early positive stop.
         let booked_trades = self.ledger.trade_count();
         let same_bookings = incumbent.is_some_and(|old| old.solve.booked_trades == booked_trades);
+        // Keep the comparison window for one repricing. Continuous
+        // changes must still allow the next breadth pass or rotation.
+        let touch = self.last_ticker.as_ref().map(|x| [x.bid,x.bid_quantity,x.ask,x.ask_quantity]);
+        let reprice = rolling && settlements.is_empty() && same_bookings
+            && incumbent.is_some_and(|old| (!old.solve.repriced || (old.solve.stages.reserved_for_change && !old.solve.retried))
+                && old.solve.ordinary_cache.as_ref().is_some_and(|c| c.carry.is_some()
+                    && (c.identity != row_identity || touch != old.solve.touch)));
         // After a successful breadth pass, spend the next compatible
         // renewal on its unresolved frontier before widening again.
         let refine_frontier = incumbent.is_some_and(|old| same_bookings && old.solve.widened
@@ -3243,7 +3253,7 @@ impl State {
             && old.solve.ordinary_cache.as_ref().is_some_and(|c| c.identity == row_identity));
         let prefix = incumbent.map_or(shell, |old| {
             let solve = old.solve;
-            let progress = if !refine_frontier && same_bookings && solve.baseline_valued && solve.stages.positive_candidates == 0 {
+            let progress = if !reprice && !refine_frontier && same_bookings && solve.baseline_valued && solve.stages.positive_candidates == 0 {
                 solve.candidates_valued.min(solve.candidates_total)
             } else { 0 };
             solve.candidates_total.saturating_add(progress).max(shell)
@@ -3253,7 +3263,7 @@ impl State {
         // throw away precisely the rows whose uncertainty needed work.
         // If breadth stalls, rotate so a partial prefix cannot starve others.
         let search_start = incumbent.filter(|_| same_bookings).and_then(|old| {
-            if (refine_frontier || prefix > old.solve.candidates_total) && old.solve.stages.unresolved_candidates > 0
+            if reprice || (refine_frontier || prefix > old.solve.candidates_total) && old.solve.stages.unresolved_candidates > 0
                 && old.solve.ordinary_cache.as_ref().is_some_and(|c| c.identity == row_identity)
                 && (refine_frontier || !old.solve.exposure_complete)
                 && old.solve.candidates_total >= shell
@@ -3303,13 +3313,16 @@ impl State {
         })();
         let graph_identity = (rolling && settlements.is_empty())
             .then_some(row_identity);
-        let prior_rows = incumbent.and_then(|old| old.solve.ordinary_cache.as_ref())
-            .filter(|cache| Some(&cache.identity) == graph_identity.as_ref());
+        // A changed law must rebuild the generator. Its predecessor
+        // may still bound the new value after a full operator comparison.
+        let prior_values = incumbent.filter(|_| same_bookings && graph_identity.is_some())
+            .and_then(|old| old.solve.ordinary_cache.as_ref());
+        let prior_rows = prior_values.filter(|cache| Some(&cache.identity) == graph_identity.as_ref());
         let widened = same_bookings && prior_rows.is_some_and(|cache| cache.carry.is_some())
             && incumbent.is_some_and(|old| exposure.candidates.len() > old.solve.candidates_total
                 && old.table.search_start == search_start && old.solve.stages.unresolved_candidates > 0);
         let inputs = publication::ReleaseInputs {
-            prior_rows, widened,
+            prior_values, prior_rows, widened, reprice,
             market_clock_ns,
             track_volume: cut.volume_rate.is_some(),
             reference: &reference,
@@ -3374,7 +3387,8 @@ impl State {
                 rows: Arc::clone(&published.generator),
             }));
         Ok((table, fee_schedule_until_ns, ReleaseSolve {
-            ordinary_cache, widened,
+            ordinary_cache, widened, repriced: reprice, touch,
+            retried: reprice && incumbent.is_some_and(|old| old.solve.repriced),
             booked_trades, exit_proofs,
             level_law_atoms, canonical_states, physical_states, generator_nonzeros,
             representation_bytes, table_bytes, currently_covered_states,

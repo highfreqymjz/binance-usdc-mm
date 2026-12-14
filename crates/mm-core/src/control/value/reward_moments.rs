@@ -282,6 +282,13 @@ pub(crate) struct PoissonMomentError {
 }
 
 impl PoissonMomentError {
+    pub(crate) fn with_change(self, e: [f64;4]) -> Result<Self> {
+        Ok(Self {
+            mean: Interval::point(self.mean).add(Interval::point(e[0]))?.upper,
+            second: Interval::point(self.second).add(Interval::point(e[1]))?.upper,
+        })
+    }
+
     pub(crate) fn within(self, tolerance: RewardMoments) -> bool {
         self.mean <= tolerance.mean.lower && self.second <= tolerance.second.lower
     }
@@ -904,10 +911,10 @@ fn propagate(
             let mut sides = probability_sum.as_mut().zip(probability_current.as_ref()).filter(|_| position == last);
             for &(i, _) in &live {
                 let sum = &mut accumulated[i];
-                sum.mean = sum.mean.add(weight.mul(current[i].mean)?)?;
-                sum.second = sum.second.add(weight.mul(current[i].second)?)?;
+                sum.mean = sum.mean.weighted(weight, current[i].mean)?;
+                sum.second = sum.second.weighted(weight, current[i].second)?;
                 if let Some((sums, terms)) = &mut sides {
-                    for j in 0..2 { sums[i][j] = sums[i][j].add(weight.mul(terms[i][j])?)?; }
+                    for j in 0..2 { sums[i][j] = sums[i][j].weighted(weight, terms[i][j])?; }
                 }
             }
 

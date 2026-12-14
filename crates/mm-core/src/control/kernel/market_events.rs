@@ -577,7 +577,7 @@ struct GrowthKey {
 
 /// Largest integer expansion of the price envelope certified free of
 /// liquidation, or None if even the starting band cannot be certified.
-/// The caller excludes any future collateral debit from fees or funding.
+/// The caller excludes fee or funding debits to surviving collateral.
 /// The bound is per LOT, in integer settlement atoms, as in collateral_fill.
 /// A partial reduction preserves an integer per-lot lower bound even after
 /// flooring. A reversal resets the basis before the new opening.
@@ -2575,8 +2575,12 @@ impl ProductionLaw<'_> {
         // For expansion X (integer atoms), 1{X > R} <= X/(R+1).
         // Keep the price-dependent part of the fee on every jump. No
         // assumption of independence between fills, marks and liquidation.
+        // With one indivisible lot, an immediate protective execution
+        // closes the entire position. collateral_fill resets the basis at
+        // zero. The fee is cash, never a debit to surviving collateral.
+        let single = passive_only && peak == contract.units().lot;
         let radius = if rate == 0.0 && release.economics.pricing.maker_fee.exact_zero()
-            && taker.exact_zero() && clearance > 0
+            && (taker.exact_zero() || single) && clearance > 0
         {
             basis_low.and_then(|low| solvent_radius(contract, low, q, peak, floor, cap))
         } else { None };
@@ -2690,7 +2694,17 @@ impl ProductionLaw<'_> {
                 else if q < 0 { mid.sub(band)? }
                 else { band.sub(price(bid))?.hull(price(ask).sub(band)?) };
             let unit = Interval::from_integer(contract.notional(1, peak)?).div_positive(money)?;
-            Some(distance.mul(unit)?.hull(Interval::point(0.0)))
+            let path = distance.mul(unit)?.hull(Interval::point(0.0));
+            // At most one protective fill. Include the full rounded cost
+            // at the highest possible execution price, even on quiet paths.
+            let fee = if taker.exact_zero() { Interval::point(0.0) } else {
+                let ceiling = i64::try_from(i128::from(cap)
+                    + (fills + reduction_limit) * i128::from(growth.answer_step) + 1)
+                    .map_err(|_| "Unknown: protective fee price overflow")?;
+                taker.execution(ceiling, peak).ok_or("Unknown: protective fee unavailable")?
+                    .hull(Interval::point(0.0))
+            };
+            Some(path.sub(fee)?)
         } else { None };
         let result = CashGrowth {
             lower, upper, fifo, no_shift, flat: q == 0, slope, rate: growth.rate,
