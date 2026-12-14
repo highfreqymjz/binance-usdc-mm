@@ -848,12 +848,31 @@ pub(crate) struct Exposure {
 pub(crate) const PREFIX_END: &str = "Anytime: complete support prefix staged, remaining plans unvisited";
 pub(crate) const POSITIVE_END: &str = "Anytime: positive lower bound, global ranking incomplete";
 
+/// Hints from an installed reader cannot certify the next release. Only
+/// use them to choose what to compute. Missing evidence stays eligible.
+#[derive(Clone, Copy, Default)]
+struct Refinement {
+    interval: Option<(f64, f64)>,
+    read_ns: u64,
+    volume: f64,
+}
+
+impl Refinement {
+    fn priority(self, best: f64) -> f64 {
+        match self.interval {
+            Some((lo, hi)) if lo <= 0. && hi > best =>
+                (hi - best) / self.read_ns.max(1) as f64,
+            _ => 0.,
+        }
+    }
+}
+
 impl Exposure {
     /// Previous bounds schedule work only. Keep the leading complete
     /// candidate and promote a challenger whose sign or ranking is open.
     /// Every candidate is revalued under the current law after expansion.
     pub(crate) fn prioritize(&mut self, table: &ReleasedTable, now: u64, required: Option<f64>,
-        prior_count: usize, work: &mut dyn SolverWork,
+        prior_count: usize, same_rows: bool, work: &mut dyn SolverWork,
     ) -> Result<(bool, Option<usize>)> {
         let Ok(reader) = table.reader(now) else { return Ok((false, None)) };
         if self.candidates.is_empty() || self.baseline.is_empty() { return Ok((false, None)); }
@@ -865,63 +884,94 @@ impl Exposure {
         work.charge(if volume_pass { cost.saturating_mul(2) } else { cost })?;
         let Ok(keep) = self.baseline.iter().map(|s| score_published(s, &reader)).collect::<Result<Vec<_>>>()
             else { return Ok((false, None)) };
-        let mut best = 0.0_f64;
-        let mut challenger = None;
-        // Alternate on each breadth doubling. Economic refinement always
-        // keeps its slot. Volume never changes the sign or the pruning bound.
+        super::inventory::reserve_solver_items::<Refinement>(work, self.candidates.len())?;
+        let mut hints = Vec::with_capacity(self.candidates.len());
         let target = required.filter(|_| volume_pass).map(|r| reader.volume_target(r));
-        let keep_volume = target.and_then(|_| self.baseline.iter().map(|s| reader.maker(s)).collect::<Option<Vec<_>>>());
-        let mut volume_choice = None;
-        let mut volume_gain = 0.;
-        let mut upper = 0.0_f64;
-        let mut missing = None;
         let mut bounds = Vec::with_capacity(keep.len());
-        for (i, candidate) in self.candidates.iter().enumerate() {
+        for candidate in &self.candidates {
+            let start = std::time::Instant::now();
             bounds.clear();
             for (s,k) in candidate.iter().zip(&keep) {
                 let Ok(pair) = score_published(s, &reader).and_then(|p| advantage(&p,k)) else { break };
                 bounds.push(pair);
             }
-            if bounds.len() != keep.len() || candidate.len() != keep.len() {
-                missing.get_or_insert(i);
-                continue;
-            }
-            if let Ok((a,e)) = least(&bounds) {
-                best = best.max(a-e);
-                if let (Some(target),Some(base)) = (target,&keep_volume) && a+e > 0. && a-e <= 0. {
-                    let gain = candidate.iter().zip(base).try_fold(f64::INFINITY, |gain, (s,k)| {
-                        let base = k.upper;
-                        Some(gain.min(reader.maker(s)?.lower.min(target) - base))
-                    });
-                    // Staged branch count is the local projection work estimate.
-                    let units = candidate.iter().map(|s| s.states.len()).sum::<usize>().max(1);
-                    if let Some(gain) = gain.map(|g| g / units as f64).filter(|g| *g > volume_gain) {
-                        volume_choice = Some(i);
-                        volume_gain = gain;
-                    }
-                }
-                if a+e > upper && a-e <= 0.0 {
-                    upper = a+e;
-                    challenger = Some(i);
-                }
+            let interval = (bounds.len() == keep.len() && candidate.len() == keep.len())
+                .then(|| least(&bounds).ok()).flatten()
+                .map(|(a,e)| (a-e, a+e))
+                .filter(|(lo,hi)| lo.is_finite() && hi.is_finite() && lo <= hi);
+            hints.push(Refinement {
+                interval, read_ns: u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX), volume: 0.,
+            });
+        }
+        // Do not read notional at all when a positive proposal exists.
+        if let Some(target) = target
+            && !hints.iter().any(|h| h.interval.is_some_and(|(lo,_)| lo > 0.))
+            && let Some(base) = self.baseline.iter().map(|s| reader.maker(s)).collect::<Option<Vec<_>>>()
+        {
+            for (hint, candidate) in hints.iter_mut().zip(&self.candidates) {
+                if hint.priority(0.) == 0. { continue; }
+                let gain = candidate.iter().zip(&base).try_fold(f64::INFINITY, |gain, (s,k)| {
+                    Some(gain.min(reader.maker(s)?.lower.min(target) - k.upper))
+                });
+                hint.volume = gain.unwrap_or(0.).max(0.) / hint.read_ns.max(1) as f64;
             }
         }
-        let refine = upper > best;
-        let economic = challenger.filter(|_| refine).or(missing);
-        let promoted = volume_choice.filter(|&i| i > 1 && Some(i) != economic && best == 0.);
-        let first = promoted.or(economic);
-        if let Some(i) = first && i > 1 {
-            self.candidates[1..=i].rotate_right(1);
-            self.proposals[1..=i].rotate_right(1);
-        }
-        if let (Some(i), Some(j)) = (promoted, economic) && j > 0 {
-            let shifted = if j < i { j + 1 } else { j };
-            if shifted > 2 {
-                self.candidates[2..=shifted].rotate_right(1);
-                self.proposals[2..=shifted].rotate_right(1);
+        Ok(self.schedule(&hints, same_rows))
+    }
+
+    fn schedule(&mut self, hints: &[Refinement], same_rows: bool) -> (bool, Option<usize>) {
+        debug_assert_eq!(self.candidates.len(), hints.len());
+        debug_assert_eq!(self.proposals.len(), hints.len());
+        let mut best = 0.;
+        let mut leader = None;
+        for (i,h) in hints.iter().enumerate() {
+            if let Some((lo,_)) = h.interval && lo > best {
+                best = lo;
+                leader = Some(i);
             }
         }
-        Ok((refine, promoted))
+        let mut priority = 0.;
+        let mut next = None;
+        let mut missing = None;
+        let mut volume = 0.;
+        let mut promoted = None;
+        let mut n = 0;
+        for (i,&h) in hints.iter().enumerate() {
+            // Defer only from this refinement graph. With no alternatives
+            // keep one fresh comparison; a stale table never proves NoQuote.
+            if same_rows && h.interval.is_some_and(|(_,hi)| hi <= 0.) { continue; }
+            if h.interval.is_none() { missing.get_or_insert(n); }
+            if h.priority(best) > priority {
+                priority = h.priority(best);
+                next = Some(n);
+            }
+            if best == 0. && h.volume > volume {
+                promoted = Some(n);
+                volume = h.volume;
+            }
+            if leader == Some(i) { leader = Some(n); }
+            self.candidates.swap(i, n);
+            self.proposals.swap(i, n);
+            n += 1;
+        }
+        n = n.max(1).min(hints.len());
+        if n < hints.len() {
+            self.candidates.truncate(n);
+            self.proposals.truncate(n);
+            self.ended.get_or_insert_with(|| "Anytime: nonpositive alternatives deferred".into());
+        }
+        let economic = leader.or(next).or(missing);
+        let promoted = promoted.filter(|&i| Some(i) != economic && i > 1);
+        if let Some(i) = economic {
+            self.candidates[..=i].rotate_right(1);
+            self.proposals[..=i].rotate_right(1);
+        }
+        if let Some(i) = promoted {
+            let shifted = i + usize::from(economic.is_some_and(|e| i < e));
+            self.candidates[1..=shifted].rotate_right(1);
+            self.proposals[1..=shifted].rotate_right(1);
+        }
+        (leader.is_none() && priority > 0., promoted)
     }
 
     /// Each positive-mass branch of every staged law, baseline first, with
@@ -1501,10 +1551,48 @@ mod tests {
     }
 
     /// A staged law and its value read on one row.
+    #[test]
+    fn scheduling_defers_only_nonpositive_support_and_keeps_proposals_aligned() {
+        let hints = [
+            (Some((-0.8, -0.2)), 1), (Some((-0.3, 0.4)), 20),
+            (Some((0.1, 0.6)), 10), (Some((-0.5, -0.1)), 1), (None, 1),
+        ].map(|(interval, read_ns)| Refinement { interval, read_ns, volume: 0. });
+        let mut exposure = Exposure::default();
+        for i in 0..hints.len() {
+            exposure.proposals.push(vec![RelativeCommand::Post { side: 0, improve_ticks: i as i64, lots: 1 }]);
+            let mut stage = staged_read(0., i, 0.).0;
+            stage.states[0].cash = Interval::point(i as f64);
+            exposure.candidates.push(vec![stage]);
+        }
+        let original = exposure.clone();
+        let mut changed = exposure.clone();
+        changed.schedule(&hints, false);
+        assert_eq!(changed.candidates.len(), hints.len());
+        assert!(changed.ended.is_none());
+        assert_eq!(exposure.schedule(&hints, true), (false, None));
+        assert!(exposure.ended.is_some());
+        assert_eq!(exposure.candidates.len(), 3);
+        for (index, original) in [2, 1, 4].into_iter().enumerate() {
+            assert_eq!(exposure.candidates[index][0].states[0].cash, Interval::point(original as f64));
+            assert_eq!(exposure.proposals[index], [RelativeCommand::Post { side: 0, improve_ticks: original, lots: 1 }]);
+        }
+        let cheaper = Refinement { interval: Some((-0.1, 0.2)), read_ns: 2, volume: 0. };
+        assert!(cheaper.priority(0.) > hints[1].priority(0.));
+        assert_eq!(cheaper.priority(0.2), 0.);
+        let mut alternate = original;
+        let mut open = hints;
+        open[2] = cheaper;
+        assert_eq!(alternate.schedule(&open, true), (true, None));
+        assert_eq!(alternate.candidates[0][0].states[0].cash, Interval::point(2.));
+        let negative = [hints[0]; 5];
+        assert_eq!(changed.schedule(&negative, true), (false, None));
+        assert_eq!(changed.candidates.len(), 1);
+        assert!(changed.ended.is_some());
+    }
+
     fn staged_read(value: f64, row: usize, span_error: f64) -> (Staged, ValueRead) {
         let staged = Staged {
             support_only: false,
-            two_sided: false,
             states: vec![crate::control::pipeline::Branch { state: base(), cash: Interval::point(0.0), wealth: Some(Interval::point(1.0)), mass: 1.0 }],
             error: 0.0,
         };

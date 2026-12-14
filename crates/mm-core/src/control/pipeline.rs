@@ -511,7 +511,6 @@ pub(crate) struct Staged {
     /// With exact marginals, dependence can only redistribute mass
     /// among the enumerated product atoms, including immediate answers.
     pub support_only: bool,
-    pub two_sided: bool,
     pub states: Vec<Branch>,
     /// Probability error of `states` as a total-variation distance (½ L1;
     /// probability units). A value read over the law moves by at most this
@@ -951,7 +950,7 @@ impl StageCut {
             if mass == 0.0 { return Err("Unknown: normalized probability underflows".into()); }
             states.push(Branch { state, wealth: cut.economic_wealth, cash, mass });
         }
-        Ok(Staged { states, error, support_only: self.exact_marginals, two_sided: sent_now.iter().all(Option::is_some) })
+        Ok(Staged { states, error, support_only: self.exact_marginals })
     }
 }
 
