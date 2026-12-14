@@ -219,9 +219,9 @@ impl Forgetting {
         *mass = if rho == 1.0 { *mass + observed } else { prior + (rho * excess + observed) };
     }
 
-    /// Frozen forward score along κ and log-likelihood of
+    /// Frozen forward score along κ of
     /// categorical counts under Dirichlet-mean probabilities m / Σm.
-    fn categorical_forward(mass: &[f64], sensitivity: &[f64], counts: &[u64]) -> (f64, f64) {
+    fn categorical_forward(mass: &[f64], sensitivity: &[f64], counts: &[u64]) -> f64 {
         let total = mass.iter().sum::<f64>();
         let total_sensitivity = sensitivity.iter().sum::<f64>();
         let observed = mass.iter().zip(counts)
@@ -229,35 +229,31 @@ impl Forgetting {
             .map(|(_, count)| *count as f64)
             .sum::<f64>();
         if total <= 0.0 || observed == 0.0 {
-            return (0.0, 0.0);
+            return 0.0;
         }
-        let (mut score, mut likelihood) = (-observed * total_sensitivity / total, 0.0);
+        let mut score = -observed * total_sensitivity / total;
         for ((m, q), count) in mass.iter().zip(sensitivity).zip(counts) {
             if *m <= 0.0 {
                 continue;
             }
-            let probability = m / total;
             if *count > 0 {
                 score += *count as f64 * q / m;
-                likelihood += *count as f64 * probability.ln();
             }
         }
-        (score, likelihood)
+        score
     }
 
     /// The same for the geometric tail: successes (tail events) and
     /// failures (excess lots) under p = a / (a + b).
-    fn geometric_forward(success: f64, failure: f64, ds: f64, df: f64, events: u64, excess: u64) -> (f64, f64) {
+    fn geometric_forward(success: f64, failure: f64, ds: f64, df: f64, events: u64, excess: u64) -> f64 {
         if events == 0 && excess == 0 {
-            return (0.0, 0.0);
+            return 0.0;
         }
         let total = success + failure;
         let p = success / total;
         let derivative = (ds * failure - success * df) / (total * total);
         let (events, excess) = (events as f64, excess as f64);
-        let score = (events / p - excess / (1.0 - p)) * derivative;
-        let likelihood = events * p.ln() + if excess > 0.0 { excess * (1.0 - p).ln() } else { 0.0 };
-        (score, likelihood)
+        (events / p - excess / (1.0 - p)) * derivative
     }
 }
 
@@ -706,22 +702,21 @@ impl ProjectedNaturalGradient {
         {
             return Err("online estimator: invalid channel counts".into());
         }
-        // Forward score and the forward
-        // log-likelihood, all at the state frozen before this interval.
+        // Differentiate the frozen packet score along κ. The scalar value
+        // is evaluated once below by the same function as the line search.
         let mut score = 0.0;
-        let mut forward = 0.0;
         for (channel_index, channel) in candidate.channels.iter_mut().enumerate() {
             let observed = &mark_counts[channel_index];
             if observed.len() != channel.marks.bins.len() + 1 {
                 return Err("online estimator: invalid mark category counts".into());
             }
-            let (s, l) = Forgetting::categorical_forward(
+            let s = Forgetting::categorical_forward(
                 &self.mark_category_mass[channel_index],
                 &forgetting.mark_category_sensitivity[channel_index],
                 observed,
             );
             let tail_events = observed.last().copied().unwrap_or(0);
-            let (ts, tl) = Forgetting::geometric_forward(
+            let ts = Forgetting::geometric_forward(
                 self.mark_tail_success_mass[channel_index],
                 self.mark_tail_failure_mass[channel_index],
                 forgetting.mark_tail_success_sensitivity[channel_index],
@@ -730,7 +725,6 @@ impl ProjectedNaturalGradient {
                 tail_excess[channel_index],
             );
             score += s + ts;
-            forward += l + tl;
             for ((mass, prior), (sensitivity, count)) in self.mark_category_mass[channel_index]
                 .iter_mut()
                 .zip(&forgetting.mark_prior_category_mass[channel_index])
@@ -813,7 +807,6 @@ impl ProjectedNaturalGradient {
         if !total.is_finite() || (extra > 0. && total <= 0.) { return Err("invalid packet rate".into()); }
         let common = if extra > 0. { extra / total } else { 0. };
         let common_v = if extra > 0. { common * (total_v / total) } else { 0. };
-        if extra > 0. { forward -= extra * total.ln(); }
         // Per target: ∂A/∂κ and which coordinates the projection clamped.
         tangents.resize_with(channels, Vec::new);
         clamped.resize_with(channels, Vec::new);
@@ -821,16 +814,12 @@ impl ProjectedNaturalGradient {
             let channel = &mut candidate.channels[target];
             let fraction = channel.baseline_fraction(features)?;
             let baseline = channel.cap * fraction;
-            let mean = memory.integrate_excitation(
-                &candidate.excitation[target], |basis| integrals[basis], baseline * dt,
-            );
             let weights = channel.weights.len();
             let n = weights + candidate.excitation[target].iter().map(Vec::len).sum::<usize>();
             let v = &forgetting.parameter_sensitivity[target];
             if v.len() != n || features.len() != weights {
                 return Err("online estimator: information dimension mismatch".into());
             }
-            if !mean.is_finite() || mean < 0. { return Err("invalid integrated intensity".into()); }
             let (rate, rate_v) = endpoint[target];
             let own = if observed > 0 { observed as f64 / rate } else { 0. };
             let factor_rate = own - common;
@@ -860,8 +849,6 @@ impl ProjectedNaturalGradient {
                 gradient_tangent[i] = fisher_tangent[i] - tangent * dt;
             }
             score += gradient.iter().zip(v).map(|(a,b)| a*b).sum::<f64>();
-            forward -= mean;
-            if observed > 0 { forward += observed as f64 * rate.ln(); }
             let informative = factor_rate != 0.;
             // D' = ρ D − Δt ρ (I − I₀) + (∂f v) fᵀ + f (∂f v)ᵀ.
             let r = &mut self.information_factors[target];
@@ -950,7 +937,9 @@ impl ProjectedNaturalGradient {
                 let b = channel.cap * channel.baseline_fraction(features)?;
                 let rate = memory.integrate_excitation(&law.excitation[i], |j| decay[j], b);
                 sum += rate;
-                log -= memory.integrate_excitation(&law.excitation[i], |j| integrals[j], b * dt);
+                let mean = memory.integrate_excitation(&law.excitation[i], |j| integrals[j], b * dt);
+                if !mean.is_finite() || mean < 0. { return Err("invalid integrated intensity".into()); }
+                log -= mean;
                 if counts[i] == 0 { continue; }
                 log += counts[i] as f64 * rate.ln();
                 let m = &channel.marks;
@@ -1070,7 +1059,7 @@ impl ProjectedNaturalGradient {
                 forgetting.rate = (kappa + change).max(0.0);
             }
         }
-        forgetting.forward_log_likelihood += forward;
+        forgetting.forward_log_likelihood += initial;
         forgetting.forward_rate_score += score;
         if !forgetting.rate.is_finite()
             || !forgetting.rate_information.is_finite()
@@ -1987,6 +1976,56 @@ mod tests {
         unsupported.channels[0].marks.tail_probability = 1.0;
         let (infinite, _) = estimator.information_distance(&unsupported, &law).unwrap();
         assert!(infinite.is_infinite());
+    }
+
+    #[test]
+    fn packet_score_and_forgetting_tangent_match_independent_event_density() {
+        // LOCAL_KERNEL §7.1. The counting-box derivative is zero at T=1,
+        // whereas the arrival-time derivative is 2/e - 1. Conditional on
+        // K, repeated identical marks still contribute just one arrival.
+        for (a, k) in [(0., 1usize), (0.2, 0), (0.2, 1), (0.2, 2)] {
+            let mut law = Parameters {
+                beta: vec![1.0],
+                excitation: vec![vec![vec![a]]],
+                channels: vec![Channel {
+                    kind: EventKind::ConsumeAsk,
+                    cap: 2.0,
+                    weights: vec![0.0],
+                    mark_scale: 1.0,
+                    marks: MarkLaw {
+                        bins: vec![],
+                        tail_start: 2,
+                        tail_probability: 1.0,
+                        tail_success: 0.5,
+                        tail_offset: 0,
+                        fit_events: 2.0,
+                        fit_tail_events: 1.0,
+                    },
+                }],
+            };
+            let mut f = OnlineFilter::new(&law, "test").unwrap();
+            f.enable_learning(&law);
+            f.observe(&law, 0., &[], Some(&[]), 1).unwrap();
+            f.stats.memory.as_mut().unwrap().h[0][0] = 1.;
+            // Unit perturbation of the excitation coefficient along κ.
+            f.stats.estimator.as_mut().unwrap().forgetting.parameter_sensitivity[0][1] = 1.;
+            let events = vec![(0, 2); k];
+            f.collect_learning_events(&mut law, 1., &events).unwrap();
+            f.observe(&law, 1., &events, None, 2).unwrap();
+            f.finish_learning_interval(&mut law).unwrap();
+            let d = (-1_f64).exp();
+            let density = |x: f64| {
+                let jump = if k == 0 { 0. } else { (1. + x*d).ln() };
+                jump - 1. - x*(1.-d) + k as f64 * 0.5_f64.ln()
+            };
+            let h = 1e-6;
+            let derivative = (density(a+h)-density(a-h))/(2.*h);
+            let fit = &f.stats.estimator.as_ref().unwrap().forgetting;
+            assert!((f.stats.log_likelihood()-density(a)).abs() < 1e-12);
+            assert!((fit.forward_log_likelihood-density(a)).abs() < 1e-12);
+            assert!((fit.forward_rate_score-derivative).abs() < 1e-8);
+            if a == 0. { assert!((derivative - (2.*d-1.)).abs() < 1e-8); }
+        }
     }
 
     #[test]

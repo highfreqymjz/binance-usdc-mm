@@ -593,6 +593,10 @@ pub(crate) fn solve_quoting_release(
         model, state.clock_ns, &through, inputs, std::time::Instant::now(), |n| {
             AVAILABLE.set(AVAILABLE.get().checked_sub(n as u64).ok_or("rig solver memory exhausted")?);
             Ok(())
+        }, |n| {
+            let left = AVAILABLE.get().checked_add(n).expect("scratch return overflow");
+            assert!(left <= SOLVER_BYTES, "double scratch release");
+            AVAILABLE.set(left);
         }, incumbent,
     )?;
     eprintln!("release elapsed_ns={} admitted_bytes={} {:?}", started.elapsed().as_nanos(),
@@ -626,15 +630,34 @@ fn decide_with_clock(rig: &mut Rig, clock: impl Fn() -> u64) -> RigResult<(std::
     let decided = std::time::Instant::now();
     let encoded = mm_core::engine::Encoded::of(std::sync::Arc::clone(&record))?;
     rig.engine.commit_decision(&encoded, clock())?;
+    let _ = rig.engine.take_journal_fsync_ns();
     let committed = std::time::Instant::now();
+    let asynchronous = std::env::var_os("MM_TEST_ASYNC_ATTEMPT").is_some();
+    let mut last_sequence = None;
     let mut posts = Vec::new();
     for command in &record.plan.commands {
         let now = clock();
-        rig.engine.take_command(command.id, now, accounting_at(now))?;
+        if asynchronous {
+            last_sequence = Some(rig.engine.stage_command_attempt(command.id, now, accounting_at(now))?);
+        } else {
+            rig.engine.take_command(command.id, now, accounting_at(now))?;
+        }
         if let mm_core::joint::control::Action::Post { key, side, price, lots } = command.action {
             posts.push((command.id, key.id, if side > 0 { "BUY" } else { "SELL" }, price, lots));
         }
     }
+    let staged = std::time::Instant::now();
+    if let Some(last) = last_sequence {
+        // A contiguous durable prefix covers every earlier attempt. Do
+        // not expose any command before the WAL worker has confirmed it.
+        rig.engine.commit_pending()?;
+        assert!(rig.engine.command_attempt_durable(last)?);
+    }
+    let durable = std::time::Instant::now();
+    let syncs = rig.engine.take_journal_fsync_ns();
+    eprintln!("attempt_stage_ns={} attempt_wait_ns={} attempt_write_sync_ns={} attempt_sync_count={}",
+        (staged - committed).as_nanos(), (durable - staged).as_nanos(),
+        syncs.iter().sum::<u64>(), syncs.len());
     eprintln!("decision_compute_ns={} decision_commit_ns={} attempts_ns={}",
         (decided - started).as_nanos(), (committed - decided).as_nanos(), committed.elapsed().as_nanos());
     Ok((record, posts))
@@ -818,7 +841,7 @@ mod tests {
             solver: mm_core::control::snapshot::ContinuationSolverSettings::for_review()?,
         };
         let continuation = std::sync::Arc::new(state.local_continuation_from_facts(
-            model, state.clock_ns, &through, inputs, std::time::Instant::now(), |_| Ok(()), None,
+            model, state.clock_ns, &through, inputs, std::time::Instant::now(), |_| Ok(()), |_| {}, None,
         )?.0);
         let snapshot = state.control_snapshot(model, std::sync::Arc::clone(&continuation), through)?;
         Ok((continuation, snapshot))
