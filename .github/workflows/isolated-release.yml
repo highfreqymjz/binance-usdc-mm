@@ -1,51 +1,47 @@
-name: Isolated release replay
+name: Matched Linux release comparison
 on:
   push:
-    branches: [codex/packet-likelihood, codex/p0-5-decision-work]
-  workflow_dispatch:
+    branches: [codex/paired-linux]
 permissions:
   contents: read
 jobs:
-  replay:
+  compare:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Compile the production-path tests outside the measurement group
+          ref: 09b376b5e7272a414e9397b7907213d474ec1df9
+          path: before
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: c79ede32a87d82e5a45f6f62f0a60af379293783
+          path: after
+      - name: Compile both immutable revisions on one host
         run: |
           set -euo pipefail
+          lscpu
           rustup toolchain install stable --profile minimal
-          cargo +stable test --locked --release -p exchange-connectors --lib --no-run --message-format=json > "$RUNNER_TEMP/build.json"
-          binary=$(jq -r 'select(.reason=="compiler-artifact" and .target.name=="exchange_connectors" and .profile.test and .executable != null) | .executable' "$RUNNER_TEMP/build.json")
-          test -x "$binary"
-          echo "BINARY=$binary" >> "$GITHUB_ENV"
-      - name: Verify cold and refill scenarios in separate cgroup v2 units
+          rustc +stable -Vv
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/build"
+          for variant in before after; do
+            (cd "$variant"; git rev-parse HEAD
+              cargo +stable test --locked --release -p exchange-connectors --lib --no-run --message-format=json > "$RUNNER_TEMP/build.json")
+            binary=$(jq -r 'select(.reason=="compiler-artifact" and .target.name=="exchange_connectors" and .profile.test and .executable != null) | .executable' "$RUNNER_TEMP/build.json")
+            cp "$binary" "$RUNNER_TEMP/$variant"
+          done
+          sha256sum "$RUNNER_TEMP/before" "$RUNNER_TEMP/after"
+          ! cmp -s "$RUNNER_TEMP/before" "$RUNNER_TEMP/after"
+      - name: ABBA matched samples
         run: |
           set -euo pipefail
           cpus=$(python3 -c 'import os; print(",".join(map(str,sorted(os.sched_getaffinity(0))[:2])))')
-          replay() {
+          for variant in before after after before; do
+            echo "variant=$variant"
             sudo systemd-run --pipe --wait --collect --uid="$(id -u)" --gid="$(id -g)" \
               -p PrivateNetwork=yes -p NoNewPrivileges=yes -p "AllowedCPUs=$cpus" \
               -p CPUQuota=200% -p MemoryMax=1899999232 -p MemorySwapMax=0 \
-              /usr/bin/python3 "$PWD/verification/first_release.py" "$BINARY" --samples 100 "$@"
-          }
-          replay
-          replay --closed-loop
-          replay --closed-loop --wall-clock
-          replay --closed-loop --wall-clock --async-attempt
-          sudo systemd-run --pipe --wait --collect --uid="$(id -u)" --gid="$(id -g)" \
-            -p PrivateNetwork=yes -p NoNewPrivileges=yes -p "AllowedCPUs=$cpus" \
-            -p CPUQuota=200% -p MemoryMax=1899999232 -p MemorySwapMax=0 \
-            /usr/bin/python3 "$PWD/verification/archived_release.py" "$BINARY" --samples 10
-  workspace:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal
-      - run: cargo +stable check --locked --workspace --all-targets
-      - run: cargo +stable test --locked --workspace --no-fail-fast -- --test-threads=2
+              /usr/bin/python3 "$PWD/after/verification/first_release.py" "$RUNNER_TEMP/$variant" --samples 50 --closed-loop --wall-clock --async-attempt
+          done
