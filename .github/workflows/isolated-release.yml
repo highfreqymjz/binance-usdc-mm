@@ -1,0 +1,35 @@
+name: Isolated release replay
+on:
+  push:
+    branches: [codex/certified-reuse]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile the production-path tests outside the measurement group
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal
+          cargo +stable test --locked --release -p exchange-connectors --lib --no-run --message-format=json > "$RUNNER_TEMP/build.json"
+          binary=$(jq -r 'select(.reason=="compiler-artifact" and .target.name=="exchange_connectors" and .profile.test and .executable != null) | .executable' "$RUNNER_TEMP/build.json")
+          test -x "$binary"
+          echo "BINARY=$binary" >> "$GITHUB_ENV"
+      - name: Verify cold and refill scenarios in separate cgroup v2 units
+        run: |
+          set -euo pipefail
+          cpus=$(python3 -c 'import os; print(",".join(map(str,sorted(os.sched_getaffinity(0))[:2])))')
+          replay() {
+            sudo systemd-run --pipe --wait --collect --uid="$(id -u)" --gid="$(id -g)" \
+              -p PrivateNetwork=yes -p NoNewPrivileges=yes -p "AllowedCPUs=$cpus" \
+              -p CPUQuota=200% -p MemoryMax=1998577664 -p MemorySwapMax=0 \
+              /usr/bin/python3 "$PWD/verification/first_release.py" "$BINARY" --samples 100 "$@"
+          }
+          replay
+          replay --closed-loop
