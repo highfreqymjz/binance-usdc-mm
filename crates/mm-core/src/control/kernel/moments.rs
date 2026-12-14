@@ -643,7 +643,7 @@ fn counted_pairs(representatives: &Representatives, rows: &JointRows, work: &mut
     reserve_solver_items::<[u64; 2]>(work, rows.len())?;
     Ok((0..rows.len()).map(|row| {
         if row < nodes {
-            representatives.nodes[row].class.counted.map(|count| count & !super::generator::COUNT_FROZEN)
+            representatives.nodes[row].counts().map(|count| count & !super::generator::COUNT_FROZEN)
         } else {
             rows.stopped[row - nodes]
         }

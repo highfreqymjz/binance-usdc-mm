@@ -34,6 +34,7 @@ use crate::control::interval::Interval;
 use crate::control::reward::{CAPITAL_SECONDS, EconomicPrice, REQUESTS, ValueVector};
 use crate::joint::control::OrderKey;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// The model state of a canonical row: the private and public
 /// coordinates of `joint_fill::State` with absolute time, cumulative fills
@@ -570,104 +571,141 @@ impl ClassKey {
     }
 }
 
-/// One row of the canonical generator: a canonical model state (its order
-/// generations renamed with the representation's anchors,
-/// `Representatives::key`), its class, and its conditional exposure weight
-/// ω (seconds or a declared target distribution; zero for a state only
-/// reached from others). The row is that state's own events, built once
-/// (final design: the canonical sparse Markov reward process); no stay
-/// weight, arrival flux or aggregation enters it.
+/// One lightweight anchor in a relative family. The relative state is
+/// a storage key only. No law, policy or ledger sees a synthetic price.
 #[derive(Clone, Debug)]
 pub(crate) struct Node {
-    pub class: ClassKey,
-    pub state: ModelState,
+    family: usize,
+    shape: Arc<PhysicalState>,
+    back: joint_fill::PriceShift,
+    lot_unit: i128,
+    pub funding_cursor: usize,
     pub exposure: f64,
 }
 
-/// The canonical representation: value coordinates are indexed within
-/// each physical state. Physical states are identified exactly after
-/// generation renaming (`canonical_generations`) with the anchors the
-/// generator compares from outside the state (a counting extension's
-/// target generations, `identity_anchors`), so renamed states with the
-/// same transitions, rewards, observations and counts are one row and a
-/// counted target keeps its identity.
+impl Node {
+    pub(crate) fn state(&self) -> ModelState {
+        let core = if self.back.ticks == 0 { self.shape.core } else {
+            self.back.state_in_units(self.shape.core, self.lot_unit)
+                .expect("immutable price anchor verified before admission")
+        };
+        ModelState { core, phase: self.shape.phase, funding_cursor: self.funding_cursor }
+    }
+
+    pub(crate) fn counts(&self) -> [u64; 2] { self.shape.core.fills }
+}
+
+type Coordinate = (usize, i64, usize); // family, bid ticks, calendar cursor
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Representatives {
     pub nodes: Vec<Node>,
-    by_physical: BTreeMap<PhysicalState, BTreeMap<ValueCoordinate, usize>>,
+    // One allocation per relative structure. The map value is the
+    // first node's index, stable across vector growth and cloning.
+    families: BTreeMap<Arc<PhysicalState>, usize>,
+    coordinates: BTreeMap<Coordinate, usize>,
     anchors: Vec<OrderKey>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct ValueCoordinate {
-    funding_cursor: usize,
+    tick_atoms: i64,
+    lot_unit: i128,
 }
 
 impl Representatives {
-    /// Distinct physical states (each over its Funding cursors).
     pub(crate) fn physical_states(&self) -> usize {
-        self.by_physical.len()
+        let mut prior = None;
+        let mut count = 0;
+        for &(family, ticks, _) in self.coordinates.keys() {
+            if prior != Some((family, ticks)) { count += 1; }
+            prior = Some((family, ticks));
+        }
+        count
     }
 
-    /// The representation of a counting extension's rows: its targets'
-    /// generations are anchors of the canonical identity.
+    pub(crate) fn relative_states(&self) -> usize { self.families.len() }
+
+    fn translated_target(&self, target: usize, offset: i64) -> Option<usize> {
+        if offset == 0 { return Some(target); }
+        let node = self.nodes.get(target)?;
+        let ticks = node.back.ticks.checked_add(offset)?;
+        self.coordinates.get(&(node.family, ticks, node.funding_cursor)).copied()
+    }
+
+    pub(crate) fn priced(economics: &RowEconomics<'_>, counting: Option<Counting>) -> Result<Self> {
+        let contract = economics.pricing.contract;
+        let lot_unit = i128::from(contract.units().lot).checked_mul(contract.notional_multiplier()?)
+            .ok_or("price family settlement scale overflow")?;
+        Ok(Self { tick_atoms: economics.tick_atoms, lot_unit, anchors: identity_anchors(counting),
+            ..Self::default() })
+    }
+
+    #[cfg(test)]
     pub(crate) fn counting(counting: Counting) -> Self {
         Self { anchors: identity_anchors(Some(counting)), ..Self::default() }
     }
 
-    fn coordinates(&self, state: &ModelState) -> (PhysicalState, ValueCoordinate) {
+    /// Factor the canonical successor BEFORE any heap allocation. A
+    /// noninvertible translation (e.g. a limit reduction landing on the
+    /// market sentinel) is represented absolutely. Zero offset always
+    /// denotes the stored core itself, so this fallback is injective.
+    fn factor(&self, state: &ModelState) -> (PhysicalState, i64) {
         let physical = state.physical_state(&self.anchors);
-        let value = ValueCoordinate { funding_cursor: state.funding_cursor };
-        (physical, value)
+        let Some([bid, _]) = physical.core.economic_bbo_atoms else { return (physical, 0) };
+        let tick_atoms = self.tick_atoms;
+        if tick_atoms <= 0 || bid <= 0 || bid % tick_atoms != 0 { return (physical, 0); }
+        let ticks = bid / tick_atoms;
+        let shift = joint_fill::PriceShift { ticks: -ticks, tick_atoms };
+        let Ok(core) = shift.state_in_units(physical.core, self.lot_unit) else { return (physical, 0) };
+        let back = joint_fill::PriceShift { ticks, tick_atoms };
+        if back.state_in_units(core, self.lot_unit).ok() != Some(physical.core) {
+            return (physical, 0);
+        }
+        (PhysicalState { core, phase: physical.phase }, ticks)
     }
 
-    /// The row of `state`, if it is one.
     pub(crate) fn index(&self, state: &ModelState) -> Option<usize> {
-        let (physical, value) = self.coordinates(state);
-        self.by_physical.get(&physical)?.get(&value).copied()
+        let (shape, ticks) = self.factor(state);
+        let family = *self.families.get(&shape)?;
+        self.coordinates.get(&(family, ticks, state.funding_cursor)).copied()
     }
 
-    /// The row of `state`, a new one when it is none yet, admitted against
-    /// the resources first: past them the refusal is the error (the build
-    /// keeps the rows not expanded as unbuilt responsibilities, their
-    /// values Unknown; nothing falls back to another representation).
     pub(crate) fn admit(&mut self, state: &ModelState, work: &mut dyn SolverWork) -> Result<usize> {
         self.register(state, Some((work, false)))
     }
 
-    /// `None` consumes a destination slot already reserved by the caller.
+    fn slot_bytes(new_family: bool) -> usize {
+        use std::mem::size_of;
+        // B-tree occupancy, Arc counters, and geometric node buffer growth.
+        2 * size_of::<Node>() + 3 * size_of::<(Coordinate, usize)>() + size_of::<Option<Interval>>()
+            + if new_family { size_of::<PhysicalState>() + 2 * size_of::<usize>()
+                + 3 * size_of::<(Arc<PhysicalState>, usize)>() } else { 0 }
+    }
+
     fn register(&mut self, state: &ModelState, admission: Option<(&mut dyn SolverWork, bool)>) -> Result<usize> {
-        let (physical, value) = self.coordinates(state);
-        let coordinates = self.by_physical.get(&physical);
-        if let Some(&index) = coordinates.and_then(|coordinates| coordinates.get(&value)) {
-            return Ok(index);
-        }
-        let mut bytes = std::mem::size_of::<Node>() + std::mem::size_of::<(ValueCoordinate, usize)>()
-            + std::mem::size_of::<Option<Interval>>();
-        if coordinates.is_none() {
-            bytes += std::mem::size_of::<(PhysicalState, BTreeMap<ValueCoordinate, usize>)>();
-        }
-        if let Some((work, finishing)) = admission {
-            if finishing {
-                work.reserve_memory(bytes)?;
-            } else {
-                work.reserve(bytes)?;
-            }
-        }
+        let (shape, ticks) = self.factor(state);
         let index = self.nodes.len();
-        if index >= STOPPED {
-            return Err("generator row count overflow".into());
+        let existing = self.families.get(&shape).copied();
+        let family = existing.unwrap_or(index);
+        let key = (family, ticks, state.funding_cursor);
+        if let Some(&row) = self.coordinates.get(&key) { return Ok(row); }
+        if index >= STOPPED { return Err("generator row count overflow".into()); }
+        if let Some((work, finishing)) = admission {
+            let bytes = Self::slot_bytes(existing.is_none());
+            if finishing { work.reserve_memory(bytes)?; } else { work.reserve(bytes)?; }
         }
-        let state = ModelState { core: physical.core, phase: physical.phase, ..*state };
-        self.nodes.push(Node { class: ClassKey::of(&state), state, exposure: 0.0 });
-        self.by_physical.entry(physical).or_default().insert(value, index);
+        let shape = if let Some(first) = existing {
+            Arc::clone(&self.nodes[first].shape)
+        } else {
+            let shared = Arc::new(shape);
+            self.families.insert(Arc::clone(&shared), index);
+            shared
+        };
+        self.nodes.push(Node { family, shape, back: joint_fill::PriceShift { ticks, tick_atoms: self.tick_atoms },
+            lot_unit: self.lot_unit, funding_cursor: state.funding_cursor, exposure: 0.0 });
+        self.coordinates.insert(key, index);
         Ok(index)
     }
 
     fn reserve_final_destination(work: &mut dyn SolverWork) -> Result<()> {
-        work.reserve_memory(std::mem::size_of::<Node>() + std::mem::size_of::<(ValueCoordinate, usize)>()
-            + std::mem::size_of::<Option<Interval>>()
-            + std::mem::size_of::<(PhysicalState, BTreeMap<ValueCoordinate, usize>)>())
+        work.reserve_memory(Self::slot_bytes(true))
     }
 
     /// Add one conditional exposure point with weight ω > 0 to its row
@@ -698,10 +736,10 @@ impl Representatives {
     /// (`inventory::btree_heap`).
     pub(crate) fn heap_bytes(&self) -> u64 {
         use crate::control::inventory::{btree_heap, vec_heap};
-        self.by_physical.values().fold(
-            vec_heap(&self.nodes).saturating_add(btree_heap(&self.by_physical)).saturating_add(vec_heap(&self.anchors)),
-            |bytes, coordinates| bytes.saturating_add(btree_heap(coordinates)),
-        )
+        let payload = std::mem::size_of::<PhysicalState>() + 2 * std::mem::size_of::<usize>();
+        vec_heap(&self.nodes).saturating_add(btree_heap(&self.families))
+            .saturating_add(btree_heap(&self.coordinates)).saturating_add(vec_heap(&self.anchors))
+            .saturating_add((payload as u64).saturating_mul(self.families.len() as u64))
     }
 }
 
@@ -1162,6 +1200,7 @@ fn response_error(error: impl std::fmt::Display) -> String {
 /// the self-loop increment, the tilt response, its reward and components.
 #[derive(Clone, Debug)]
 struct NodeRow {
+    packed: Option<(Arc<Vec<crate::control::value::reward_moments::RewardEdge>>, i64)>,
     truncated: bool,
     /// Marked cash aggregated per successor as generated (`RewardEdge`).
     reward_marks: BTreeMap<usize, crate::control::value::reward_moments::RewardEdge>,
@@ -1177,8 +1216,52 @@ struct NodeRow {
 }
 
 impl NodeRow {
+    /// The scratch trees last for one expansion only. A stencil is
+    /// shared iff translation maps its entire marked support bijectively
+    /// onto this actual row with identical R,D,S and cash evidence. The
+    /// current flow, totals and resource vector remain anchor-specific.
+    fn pack(&mut self, index: usize, states: &Representatives, built: &[BuiltRow]) {
+        let here = &states.nodes[index];
+        let template = (|| {
+            if self.truncated || here.family == index || self.reward_marks.is_empty() { return None; }
+            let base = built.get(here.family)?.as_ref().ok()?;
+            let (marks, shift) = base.packed.as_ref()?;
+            if base.truncated || *shift != 0 || marks.len() != self.reward_marks.len() { return None; }
+            let offset = here.back.ticks.checked_sub(states.nodes[here.family].back.ticks)?;
+            if states.translated_target(here.family, offset)? != index { return None; }
+            for mark in marks.iter() {
+                let target = states.translated_target(mark.target, offset)?;
+                let actual = self.reward_marks.get(&target)?;
+                if actual.rate != mark.rate || actual.first != mark.first
+                    || actual.second != mark.second || actual.common_cash != mark.common_cash {
+                    return None;
+                }
+            }
+            Some((Arc::clone(marks), offset))
+        })();
+        self.entries.clear();
+        let marks = std::mem::take(&mut self.reward_marks);
+        self.packed = Some(template.unwrap_or_else(|| (Arc::new(marks.into_values().collect()), 0)));
+    }
+
+    fn take_marks(&mut self, states: &Representatives)
+        -> Result<Vec<crate::control::value::reward_moments::RewardEdge>>
+    {
+        let Some((shared, offset)) = self.packed.take() else { return Ok(Vec::new()) };
+        let mut marks = Arc::unwrap_or_clone(shared);
+        if offset != 0 {
+            for mark in &mut marks {
+                mark.target = states.translated_target(mark.target, offset)
+                    .ok_or("registered price stencil lost a successor")?;
+            }
+            marks.sort_unstable_by_key(|mark| mark.target);
+        }
+        Ok(marks)
+    }
+
     fn empty() -> Self {
         Self {
+            packed: None,
             truncated: false,
             reward_marks: BTreeMap::new(),
             cash_flow: Interval::point(0.0),
@@ -1322,7 +1405,11 @@ fn node_row(
                 break 'event_pass;
             }
             let stopped = counting.filter(|counting| counting.stop == StopRule::FirstPrintOrShift && counting.stop.stops(mark));
-            let existing = representatives.index(&successor.state);
+            // Only the pre-admitted final slot needs a separate lookup.
+            // Normal successors factor and probe the family just once.
+            let existing = if *final_slot && retain_rewards && policy.wealth_is_final(&actual_target.core) {
+                representatives.index(&successor.state)
+            } else { None };
             let target = match (stopped, existing) {
                 (Some(counting), _) => stopped_index(successor.state.counts().0, &counting)?,
                 (None, Some(index)) => index,
@@ -1436,12 +1523,15 @@ impl Frontier {
     }
 }
 
+// Unexpanded frontier slots carry no accumulator, economic vector or trees.
+type BuiltRow = std::result::Result<Box<NodeRow>, RowStatus>;
+
 /// One frozen policy on an append-only representation. Canonical row
 /// numbers never change, so new Funding cursors and other policies only
 /// extend the suffix. Pack CSR once after closure or interruption.
 #[derive(Default)]
 pub(crate) struct RowAssembly {
-    built: Vec<std::result::Result<NodeRow, RowStatus>>,
+    built: Vec<BuiltRow>,
     counting: Option<Counting>,
     retain_rewards: bool,
     fastest: f64,
@@ -1493,7 +1583,7 @@ impl RowAssembly {
         if first == 0 && representatives.nodes.iter().all(|node| node.exposure == 0.0) {
             return Err("generator build needs conditional exposure points".into());
         }
-        if counting.is_none() && representatives.nodes[first..].iter().any(|node| node.exposure > 0.0 && node.state.core.fills != [0; 2]) {
+        if counting.is_none() && representatives.nodes[first..].iter().any(|node| node.exposure > 0.0 && node.counts() != [0; 2]) {
             return Err("generator exposure carries cumulative fills without a counting extension".into());
         }
         if representatives.anchors != identity_anchors(counting) {
@@ -1502,7 +1592,7 @@ impl RowAssembly {
         self.counting = counting;
         self.retain_rewards = retain_rewards;
         reserve_solver_items::<usize>(work, added_seeds)?;
-        reserve_solver_items::<std::result::Result<NodeRow, RowStatus>>(work, added_seeds)?;
+        reserve_solver_items::<BuiltRow>(work, added_seeds)?;
         let mut order: Vec<_> = (first..seeds).collect();
         // Ordinary exposure rows already form contiguous groups in first
         // use order (Keep, compatible previous plan, then domain order).
@@ -1606,7 +1696,11 @@ impl RowAssembly {
                 index
             } else { next };
             let refused = work.refusals();
-            let state = representatives.nodes[index].state;
+            if let Err(reason) = work.reserve_memory(std::mem::size_of::<NodeRow>()) {
+                if retain_rewards && work.refused_since(refused) { work.recovered(); break; }
+                return Err(reason);
+            }
+            let state = representatives.nodes[index].state();
             let row = match node_row(representatives, index, &state, law, policy, economics, counting, work, &mut events, &mut predicted_at, &mut scratch, &mut final_slot, retain_rewards) {
                 Ok(row) => Ok(row),
                 Err(_) if work.refused_since(refused) => {
@@ -1621,7 +1715,7 @@ impl RowAssembly {
             if retain_rewards {
                 let added = representatives.nodes.len() - first - reach.len();
                 if added > 0 {
-                    reserve_solver_items::<(Frontier, (u64, usize), std::result::Result<NodeRow, RowStatus>)>(work, added)?;
+                    reserve_solver_items::<(Frontier, (u64, usize), BuiltRow)>(work, added)?;
                     reach.resize(representatives.nodes.len() - first, Frontier { p: 0.0, first: 0.0, second: 0.0, width: [-1.0;3], cost: 1.0 });
                     built.resize_with(representatives.nodes.len(), || Err(RowStatus::Unbuilt));
                 }
@@ -1657,13 +1751,13 @@ impl RowAssembly {
                             // A settled successor already has its exact terminal
                             // row. Preserve the incoming cash and arrival time,
                             // without asking for a frontier bound or scheduling it.
-                            if counting.is_none() && policy.wealth_is_final(&representatives.nodes[target].state.core) {
+                            if counting.is_none() && policy.wealth_is_final(&representatives.nodes[target].state().core) {
                                 reach[target - first].p = -1.0;
-                                built[target] = Ok(NodeRow::empty());
+                                // finish recognizes the certified empty terminal.
                                 continue;
                             }
                             let width = match boundary_width.as_mut() {
-                                Some(width) => width(&representatives.nodes[target].state, work)?,
+                                Some(width) => width(&representatives.nodes[target].state(), work)?,
                                 None => [f64::INFINITY, 0.0, 0.0],
                             };
                             if width.iter().any(|w| !(*w >= 0.0)) { return Err("boundary width is not a width".into()); }
@@ -1687,6 +1781,10 @@ impl RowAssembly {
                     }
                 }
             }
+            let row = row.map(|mut completed| {
+                if retain_rewards { completed.pack(index, representatives, built); }
+                Box::new(completed)
+            });
             if index < built.len() {
                 built[index] = row;
             } else {
@@ -1699,7 +1797,7 @@ impl RowAssembly {
         }
         let nodes = representatives.nodes.len();
         if retain_rewards && nodes > built.len() {
-            reserve_solver_items::<std::result::Result<NodeRow, RowStatus>>(work, nodes - built.len())?;
+            reserve_solver_items::<BuiltRow>(work, nodes - built.len())?;
         }
         built.resize_with(nodes, || Err(RowStatus::Unbuilt));
         self.fastest = fastest;
@@ -1713,8 +1811,8 @@ impl RowAssembly {
                     Ok(row) => row.truncated,
                     Err(status) => matches!(status, RowStatus::Unbuilt),
                 };
-                unfinished && !policy.wealth_is_final(&node.state.core)
-                    && !matches!(node.state.core.liquidation(economics.pricing.contract), Ok(true))
+                unfinished && !policy.wealth_is_final(&node.state().core)
+                    && !matches!(node.state().core.liquidation(economics.pricing.contract), Ok(true))
             });
         }
         Ok(())
@@ -1728,7 +1826,7 @@ impl RowAssembly {
         if nodes > built.len() {
             // Another policy or the calendar appended rows just as the work
             // limit stopped expansion. Preserve their ETFSP obligations.
-            reserve_solver_items::<std::result::Result<NodeRow, RowStatus>>(work, nodes - built.len())?;
+            reserve_solver_items::<BuiltRow>(work, nodes - built.len())?;
         }
         built.resize_with(nodes, || Err(RowStatus::Unbuilt));
         // Absorbing stopped rows, by counted value.
@@ -1771,14 +1869,28 @@ impl RowAssembly {
                 TiltCoupling { rate: empty(), increment: empty() }
             })),
         };
-        let absorbing = (0..rows.stopped.len()).map(|_| Ok(NodeRow::empty()));
+        let absorbing = (0..rows.stopped.len()).map(|_| Ok(Box::new(NodeRow::empty())));
         for row in built.into_iter().chain(absorbing) {
-            let (row, status) = match row {
-                Ok(row) if row.truncated => (row, RowStatus::Unbuilt),
-                Ok(row) => (row, RowStatus::Built),
+            let (mut row, status) = match row {
+                Ok(row) if row.truncated => (*row, RowStatus::Unbuilt),
+                Ok(row) => (*row, RowStatus::Built),
                 Err(status) => (NodeRow::empty(), status),
             };
             let mut departure = 0.0;
+            let marks = row.take_marks(representatives)?;
+            // Monetary rows derive the CSR directly from the very same
+            // marked rates. Exclude only true self marks from L.
+            let source = rows.diagonal.len();
+            for edge in &marks {
+                if !(edge.rate.is_finite() && edge.rate > 0.0) {
+                    return Err("invalid monetary transition rate".into());
+                }
+                if edge.target != source {
+                    rows.column.push(edge.target);
+                    rows.rate.push(edge.rate);
+                    departure += edge.rate;
+                }
+            }
             let mut tilt_departure = [0.0_f64; 2];
             // BTreeMap emits increasing targets. Placement preserves that
             // order: ordinary indices are unchanged and stopped codes are
@@ -1831,10 +1943,12 @@ impl RowAssembly {
             }
             if let Some(rewards) = &mut rows.reward_rows {
                 rewards.push(crate::control::value::reward_moments::RewardRow {
-                    price: representatives.nodes.get(rewards.len()).map(|node|
-                        (node.state.core.economic_bbo_atoms, node.state.core.inventory)),
+                    price: representatives.nodes.get(rewards.len()).map(|node| {
+                        let state = node.state();
+                        (state.core.economic_bbo_atoms, state.core.inventory)
+                    }),
                     flow: row.cash_flow,
-                    marks: row.reward_marks.into_values().collect(),
+                    marks,
                 });
             }
             rows.reward.push(row.reward);
@@ -1844,7 +1958,7 @@ impl RowAssembly {
         }
         if counting.is_none() {
             for (index, node) in representatives.nodes.iter().enumerate() {
-                if matches!(rows.status[index], RowStatus::Unbuilt) && policy.wealth_is_final(&node.state.core) {
+                if matches!(rows.status[index], RowStatus::Unbuilt) && policy.wealth_is_final(&node.state().core) {
                     if retain_rewards && rows.row_start[index] == rows.row_start[index + 1]
                         && rows.reward_rows.as_ref().is_some_and(|reward| reward[index].marks.is_empty())
                     {
@@ -2352,9 +2466,9 @@ pub(crate) mod tests {
         let rows = build_reward_rows(&mut states, &law, &policy, &economics, (seconds * 1e9) as u64, None, &[], &mut |_: &ModelState, _: &mut dyn SolverWork| Ok([f64::INFINITY, 0.0, 0.0]), &mut work).unwrap();
         let mut terminal = Vec::new();
         for node in &states.nodes {
-            let q = node.state.core.inventory;
+            let q = node.state().core.inventory;
             let exit = if q == 0 { Interval::point(0.0) } else {
-                economics.pricing.taker_reduction(price(&node.state.core).unwrap(),
+                economics.pricing.taker_reduction(price(&node.state().core).unwrap(),
                     usize::from(q > 0), q.unsigned_abs(), Interval::point(1.0)).unwrap().0
             };
             terminal.push(Some(RewardMoments::deterministic(exit).unwrap()));
@@ -2402,7 +2516,7 @@ pub(crate) mod tests {
             representatives.add_exposure(start, 1.0, &mut usize::MAX.clone()).unwrap();
         let rows = build_rows(&mut representatives, &law, &Wait, &economics, None, &mut usize::MAX.clone()).unwrap();
             // Both sides filled once: the flat successor with no orders.
-            let both = representatives.nodes.iter().position(|node| node.state.core.orders == [None; 2]).unwrap();
+            let both = representatives.nodes.iter().position(|node| node.state().core.orders == [None; 2]).unwrap();
             successor_mass(&rows, 0, both)
         };
         let plus = truncated(1.0);
@@ -2450,11 +2564,11 @@ pub(crate) mod tests {
             let mut representatives = Representatives::default();
             representatives.add_exposure(start, 1.0, &mut usize::MAX.clone()).unwrap();
         let rows = build_rows(&mut representatives, &law, &Refill, &economics, None, &mut usize::MAX.clone()).unwrap();
-            let refilled = representatives.nodes.iter().any(|node| node.state.core.pending[0].is_some());
+            let refilled = representatives.nodes.iter().any(|node| node.state().core.pending[0].is_some());
             assert_eq!(refilled, observed);
             assert_eq!(rows.components[0].resources[REQUESTS].upper, if observed { 2.0 } else { 0.0 });
             if observed {
-                let pending = representatives.nodes.iter().position(|node| node.state.core.pending[0].is_some()).unwrap();
+                let pending = representatives.nodes.iter().position(|node| node.state().core.pending[0].is_some()).unwrap();
                 assert!(matches!(rows.status[pending], RowStatus::Missing(_)));
                 assert_eq!(rows.diagonal[pending], 0.0);
             }
@@ -2502,7 +2616,7 @@ pub(crate) mod tests {
         // Each queue position is its own row; the belief is the equal
         // mixture over the two, read as such.
         assert_eq!(representatives.len(), 3);
-        let filled = representatives.nodes.iter().position(|node| node.state.core.inventory == 1).unwrap();
+        let filled = representatives.nodes.iter().position(|node| node.state().core.inventory == 1).unwrap();
         let rate = 0.5 * successor_mass(&rows, 0, filled) + 0.5 * successor_mass(&rows, 1, filled);
         let exact = 0.5 * poisson_at_least(5.0, 1) + 0.5 * poisson_at_least(5.0, 21);
         assert!((rate - exact).abs() < 1e-15, "{rate} {exact}");
@@ -2575,8 +2689,8 @@ pub(crate) mod tests {
         let mut representatives = Representatives::default();
         representatives.add_exposure(start, 1.0, &mut usize::MAX.clone()).unwrap();
         let rows = build_rows(&mut representatives, &law, &Wait, &economics, None, &mut usize::MAX.clone()).unwrap();
-        let after = representatives.nodes.iter().position(|node| node.state.core.inventory == 1).unwrap();
-        let successor = representatives.nodes[after].state;
+        let after = representatives.nodes.iter().position(|node| node.state().core.inventory == 1).unwrap();
+        let successor = representatives.nodes[after].state();
         assert_eq!(successor.core.orders[0].map(|working| working.remaining), Some(1));
         assert_eq!(successor_mass(&rows, 0, after), 3.0);
         let fill = joint_fill::Fill { side: 0, key: OrderKey { id: 1, generation: 1 }, price_ticks: 100, lots: 1 };
@@ -2718,7 +2832,7 @@ pub(crate) mod tests {
         representatives.add_exposure(effected, 1.0, &mut usize::MAX.clone()).unwrap();
         let rows = build_rows(&mut representatives, &law, &EarlyCancel, &economics, None, &mut usize::MAX.clone()).unwrap();
         assert_eq!(rows.components[0].resources[REQUESTS].upper, 0.0);
-        assert!(representatives.nodes.iter().all(|node| node.state.core.pending[0].is_some_and(|command| command.id == 9)));
+        assert!(representatives.nodes.iter().all(|node| node.state().core.pending[0].is_some_and(|command| command.id == 9)));
     }
 
     /// The one constructor of row economics: the usable schedule's Maker
