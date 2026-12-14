@@ -39,7 +39,7 @@ const WINDOW_FORMAT: &str = "public-runs-v5";
 const BATCH_OBSERVATION: &str = "covered-marked-counts-v5";
 pub(super) const STATUS: &str = "public-learner.json";
 pub(super) const STATUS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
-const CANDIDATE_VERSION: u32 = 33;
+const CANDIDATE_VERSION: u32 = 34;
 const ONLINE_CLOCK: &str = "local-monotonic-receive-time";
 
 
@@ -130,8 +130,7 @@ pub struct WarmupEvidence {
     plan_sha256: String,
     time_resolution: f64,
     train_events: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    train_packets: Option<usize>,
+    train_packets: usize,
     /// Packet intensity times channel share: the reference law the fit
     /// is tested against on what follows its cut.
     poisson_rates: Vec<f64>,
@@ -383,7 +382,7 @@ mod evidence_tests {
 
     #[test]
     fn reads_fractional_fields_from_tagged_checkpoint() -> serde_json::Result<()> {
-        let input = r#"{"method":"Warmup","window_sha256":"window","window_records":42,"window_ns":100,"window_evicted_records":3,"plan_sha256":"plan","time_resolution":1e-9,"train_events":35,"poisson_rates":[0.20497412345678934,0.125],"note":"fixture","mark_bins":{"edges":[2,3,5],"gains":{},"scored_through_ns":null},"fit_evaluations":17,"fit_cpu_ns":null,"fit_termination":"Converged"}"#;
+        let input = r#"{"method":"Warmup","window_sha256":"window","window_records":42,"window_ns":100,"window_evicted_records":3,"plan_sha256":"plan","time_resolution":1e-9,"train_events":35,"train_packets":29,"poisson_rates":[0.20497412345678934,0.125],"note":"fixture","mark_bins":{"edges":[2,3,5],"gains":{},"scored_through_ns":null},"fit_evaluations":17,"fit_cpu_ns":null,"fit_termination":"Converged"}"#;
         let evidence: CandidateEvidence = serde_json::from_reader(input.as_bytes())?;
         let CandidateEvidence::Warmup(payload) = &evidence else {
             panic!("expected warmup evidence");
@@ -393,6 +392,10 @@ mod evidence_tests {
         let encoded = serde_json::to_vec(&evidence)?;
         let wire: serde_json::Value = serde_json::from_slice(&encoded)?;
         assert_eq!(wire["method"], "Warmup");
+        assert_eq!(wire["train_packets"], 29);
+        let mut incomplete = wire;
+        incomplete.as_object_mut().unwrap().remove("train_packets").unwrap();
+        assert!(serde_json::from_value::<CandidateEvidence>(incomplete).is_err());
         let CandidateEvidence::Warmup(restored) = serde_json::from_slice(&encoded)? else {
             panic!("expected round-tripped warmup evidence");
         };
@@ -474,7 +477,7 @@ fn poisson_reduction(fitted: &MarketCandidate) -> Result<MarketCandidate> {
 struct ProspectiveScore {
     filter: OnlineFilter,
     ordinal: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "Option::deserialize")]
     last_sampled_trade_ns: Option<u64>,
     failure: Option<String>,
 }
@@ -604,7 +607,6 @@ pub(super) struct PublicState {
     /// The warmup window, oldest first, until a law is published: every
     /// accepted record while the host's memory allows, the oldest leaving
     /// for each new one while it does not.
-    #[serde(default, skip_serializing_if = "std::collections::VecDeque::is_empty")]
     runs: std::collections::VecDeque<PublicRun>,
     /// Records the memory bound has evicted from the window.
     window_evicted: u64,
@@ -1354,7 +1356,7 @@ impl PublicState {
                 // One clock-rate contrast and C-1 conditional channel-share
                 // contrasts. Tied marks do not create extra arrival exposure.
                 let rate = warmup.poisson_rates.iter().sum::<f64>();
-                let training = warmup.train_packets.ok_or("refit required for packet scoring")? as f64 / rate;
+                let training = warmup.train_packets as f64 / rate;
                 let exposure = stats.exposure_seconds;
                 let marks = stats.channels.iter().map(|c| c.events as f64).sum::<f64>();
                 let packets = marks - stats.extra_packet_marks as f64;
@@ -1510,27 +1512,8 @@ impl PublicState {
         if let Some(gate) = &mut current.gate {
             gate.restore_public_gate()?;
         }
-        // A candidate of any other version is not this build's candidate:
-        // the public candidates are dropped and refitted from the retained
-        // window; the window, gate and other statistics have their own
-        // schemas.
-        let unreadable = current.checkpoint_candidates().find_map(|(candidate, _)| {
-            (candidate.version != CANDIDATE_VERSION
-                || candidate.parameters.channels.iter().any(|channel| channel.weights.len() != 3))
-                .then_some(candidate.version)
-        });
-        if let Some(version) = unreadable {
-            current.incumbent = None;
-            current.trainer = None;
-            current.qualified = false;
-            current.refit_at = 0;
-            current.last_refusal = Some(format!(
-                "public candidate version {version} is not read by version {CANDIDATE_VERSION}: \
-                 the candidates are refitted from the retained window"
-            ));
-        }
-        if current.qualified {
-            current.runs = Default::default();
+        if current.qualified && !current.runs.is_empty() {
+            return Err("qualified public learner retained a warmup window".into());
         }
         for run in &current.runs {
             if !run.start.is_finite()
@@ -1618,7 +1601,7 @@ impl PublicState {
                         || !time_resolution.is_finite()
                         || *time_resolution <= 0.0
                         || *train_events == 0
-                        || train_packets.is_none_or(|n| n == 0 || n > *train_events)
+                        || *train_packets == 0 || train_packets > train_events
                         || poisson_rates.len() != candidate.parameters.channels.len()
                         || poisson_rates.iter().any(|rate| !rate.is_finite() || *rate <= 0.0))
                 {
@@ -2031,7 +2014,7 @@ fn fit(
             plan_sha256: fitted.plan_sha256,
             time_resolution: fitted.time_resolution,
             train_events: fit.train_events,
-            train_packets: Some(fit.train_packets),
+            train_packets: fit.train_packets,
             poisson_rates: fit.poisson_rates,
             note: fit.note,
             mark_bins,

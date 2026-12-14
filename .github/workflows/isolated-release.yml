@@ -1,7 +1,7 @@
 name: Isolated release replay
 on:
   push:
-    branches: [codex/packet-likelihood]
+    branches: [codex/p0-5-decision-work]
   workflow_dispatch:
 permissions:
   contents: read
@@ -35,6 +35,10 @@ jobs:
           replay --closed-loop
           replay --closed-loop --wall-clock
           replay --closed-loop --wall-clock --async-attempt
+          sudo systemd-run --pipe --wait --collect --uid="$(id -u)" --gid="$(id -g)" \
+            -p PrivateNetwork=yes -p NoNewPrivileges=yes -p "AllowedCPUs=$cpus" \
+            -p CPUQuota=200% -p MemoryMax=1899999232 -p MemorySwapMax=0 \
+            /usr/bin/python3 "$PWD/verification/archived_release.py" "$BINARY" --samples 10
   workspace:
     runs-on: ubuntu-24.04
     timeout-minutes: 45

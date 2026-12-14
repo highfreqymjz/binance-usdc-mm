@@ -77,6 +77,7 @@ pub(crate) struct Rig {
     pub(crate) session: Session,
     scope: crate::protocol::market::Scope,
     connection: u32,
+    archive_touch: Option<[i64; 4]>,
     initial_solve: Option<mm_core::engine::ReleaseSolve>,
     release_start: Option<std::time::Instant>,
 }
@@ -106,7 +107,7 @@ impl Rig {
         };
         let session = Session::new(binding, &engine)?;
         let scope = crate::protocol::market::Scope::new(&contract.identity, *contract.units());
-        Ok(Self { directory, engine, session, scope, connection: 1, initial_solve: None, release_start: None })
+        Ok(Self { directory, engine, session, scope, connection: 1, archive_touch: None, initial_solve: None, release_start: None })
     }
 
     /// The REST depth snapshot `GET /fapi/v1/depth`, as the stream worker
@@ -198,27 +199,37 @@ impl Rig {
     /// (#406): later facts are committed after it on the same clock.
     pub(crate) fn standard_market(&mut self) -> RigResult<u64> {
         let ms = MARKET_MS;
+        let [bid, bq, ask, aq] = self.archive_touch.unwrap_or([100, 6, 102, 4]);
+        let mark = ((bid + ask) / 2).to_string();
+        let (bid, bq, ask, aq) = (bid.to_string(), bq.to_string(), ask.to_string(), aq.to_string());
+        let (bids, asks) = if self.archive_touch.is_some() {
+            (json!([[bid, bq]]), json!([[ask, aq]]))
+        } else {
+            (json!([["100", "5"], ["99", "5"]]), json!([["102", "5"], ["103", "5"]]))
+        };
         self.depth_snapshot(json!({
             "lastUpdateId": 100, "E": ms, "T": ms,
-            "bids": [["100", "5"], ["99", "5"]], "asks": [["102", "5"], ["103", "5"]]
+            "bids": bids, "asks": asks
         }), 1_000_000_000)?;
         self.stream("testusdc@depth@0ms", json!({
             "e": "depthUpdate", "E": ms + 10, "T": ms + 10, "s": SYMBOL,
-            "U": 99, "u": 101, "pu": 98, "b": [["100", "6"]], "a": []
+            "U": 99, "u": 101, "pu": 98, "b": [[bid, bq]], "a": []
         }), 1_010_000_000)?;
         self.stream("testusdc@aggTrade", json!({
-            "e": "aggTrade", "E": ms + 20, "a": 1, "s": SYMBOL, "p": "102", "q": "1",
+            "e": "aggTrade", "E": ms + 20, "a": 1, "s": SYMBOL, "p": ask, "q": "1",
             "f": 1, "l": 1, "T": ms + 20, "m": false
         }), 1_020_000_000)?;
         self.stream("testusdc@bookTicker", json!({
-            "e": "bookTicker", "u": 102, "s": SYMBOL, "b": "100", "B": "6", "a": "102", "A": "4",
+            "e": "bookTicker", "u": 102, "s": SYMBOL, "b": bid, "B": bq, "a": ask, "A": aq,
             "T": ms + 30, "E": ms + 30
         }), 1_030_000_000)?;
         self.stream("testusdc@markPrice@1s", json!({
-            "e": "markPriceUpdate", "E": ms + 35, "s": SYMBOL, "p": "101", "i": "101",
+            "e": "markPriceUpdate", "E": ms + 35, "s": SYMBOL, "p": mark, "i": mark,
             "r": "0.0001", "T": ms + 3_600_000
         }), 1_035_000_000)?;
-        self.official_rules(Rig::exchange_info(), 1_040_000_000, Some(100_000_000_000))?;
+        let mut info = Rig::exchange_info();
+        info["symbols"][0]["filters"][0]["maxPrice"] = json!(self.engine.state().config.contract.limits.max_price.to_string());
+        self.official_rules(info, 1_040_000_000, Some(100_000_000_000))?;
         self.server_time(ms + 41, ms + 40, ms + 42, 1_040_000_000, MARKET_READY_NS, 60_000_000_000, 5)?;
         Ok(MARKET_READY_NS)
     }
@@ -401,6 +412,13 @@ pub(crate) fn quoting_rig_configured(
 fn market_rig(
     name: &str, edit: impl FnOnce(&mut mm_core::risk::RiskMandate), observe_counters: bool, busy: bool,
 ) -> RigResult<(Rig, std::sync::Arc<mm_core::control::model::Model>, u64)> {
+    market_rig_at(name, edit, observe_counters, busy, None)
+}
+
+fn market_rig_at(
+    name: &str, edit: impl FnOnce(&mut mm_core::risk::RiskMandate), observe_counters: bool, busy: bool,
+    archive_touch: Option<[i64; 4]>,
+) -> RigResult<(Rig, std::sync::Arc<mm_core::control::model::Model>, u64)> {
     let mut mandate = mandate();
     mandate.operating = Some(mm_core::risk::OperatingAuthorization {});
     edit(&mut mandate);
@@ -423,7 +441,12 @@ fn market_rig(
     }
     costs.insert("cancel".into(), [(rest.into(), 1), (ws.into(), 1)].into());
     config.requests = ManagedRequests::new(1, limits, costs)?;
+    let (mark, equity) = if let Some([bid, _, ask, _]) = archive_touch {
+        config.contract.limits.max_price = 1_000_000;
+        ((bid + ask) / 2, 10_000_000)
+    } else { (101, 10_000) };
     let mut rig = Rig::with_config(name, config)?;
+    rig.archive_touch = archive_touch;
     let now = rig.standard_market()?;
     // Where this chain can turn Unknown, by the code (not run):
     // - `funding_horizon_from_facts` needs the settled Funding history
@@ -437,7 +460,7 @@ fn market_rig(
     // - `release_from_facts`: any law of `Model::test_quoting` a row
     //   needs and finds Unknown leaves that row unavailable;
     // - `decide`: Keep when no plan has a positive certified B.
-    rig.cash(MARKET_MS + 50, "DEPOSIT", "10000", "10000", now + 1_000_000)?;
+    rig.cash(MARKET_MS + 50, "DEPOSIT", &equity.to_string(), &equity.to_string(), now + 1_000_000)?;
     // The deposit moves the ledger's cash (`Ledger::cash_flow`); the
     // venue's equivalent cash is reconciled against it.
     let cash = rig.engine.state().ledger.cash_product_atoms;
@@ -446,7 +469,7 @@ fn market_rig(
         (MARKET_MS - 57_600_000, "0.0001", "100"), (MARKET_MS - 28_800_000, "0.0001", "101"),
     ], now + 3_500_000)?;
     let at = now + 4_000_000;
-    rig.account_health(at, 60_000_000_000, 101, 10_000, 10_000, None)?;
+    rig.account_health(at, 60_000_000_000, mark, equity, equity, None)?;
     let state = rig.engine.state();
     let costs = crate::binance_request_load::standing_reserve(&state.config, &state.requests, 2)?;
     let time = accounting_at(at);
@@ -552,7 +575,7 @@ pub(crate) fn solve_quoting_release(
                 sequences: [1, through.sequence],
                 receive_ns: [mark.receive_ns, state.clock_ns],
                 exact_atoms: [exact, exact],
-                closing_bbo_atoms: Some([100, 102]),
+                closing_bbo_atoms: Some(rig.archive_touch.map_or([100, 102], |[b, _, a, _]| [b, a])),
             };
             Some(mm_core::control::mark_risk::MarkUpdateStatistics {
                 weight: 1.0, seconds: pair.seconds(), bases: vec![(pair.basis()?.ok_or("rig basis")?, 1.0)],
@@ -637,11 +660,21 @@ fn decide_with_clock(rig: &mut Rig, clock: impl Fn() -> u64) -> RigResult<(std::
     let mut posts = Vec::new();
     for command in &record.plan.commands {
         let now = clock();
-        if asynchronous {
-            last_sequence = Some(rig.engine.stage_command_attempt(command.id, now, accounting_at(now))?);
+        let attempt = if asynchronous {
+            rig.engine.stage_command_attempt(command.id, now, accounting_at(now)).map(Some)
         } else {
-            rig.engine.take_command(command.id, now, accounting_at(now))?;
-        }
+            rig.engine.take_command(command.id, now, accounting_at(now)).map(|_| None)
+        };
+        last_sequence = attempt.map_err(|error| {
+            let state = rig.engine.state();
+            let intent = state.commands.get(&command.id).map(|i| {
+                (i.status, i.expires_ns, i.rule_version)
+            });
+            let rules = state.config.contract.identity.rules_version;
+            let syncs = rig.engine.take_journal_fsync_ns();
+            format!("{error}, id={} async={asynchronous} now={now} (status, expiry, rule)={intent:?} rules={rules} decision_commit_ns={} attempts_ns={} completed_write_sync_ns={syncs:?}",
+                command.id, (committed-decided).as_nanos(), committed.elapsed().as_nanos())
+        })?;
         if let mm_core::joint::control::Action::Post { key, side, price, lots } = command.action {
             posts.push((command.id, key.id, if side > 0 { "BUY" } else { "SELL" }, price, lots));
         }
@@ -944,6 +977,26 @@ mod tests {
     }
 
     #[test]
+    fn expired_second_attempt_cannot_follow_a_slow_first_write() -> RigResult {
+        let (mut rig, _, now) = active_quoting_rig("attempt-expiry")?;
+        let (state, cut) = rig.engine.shared_cut()?;
+        let decision = std::sync::Arc::new(state.decide(now, cut, |_| Ok(()))?);
+        assert_eq!(decision.plan.commands.len(), 2);
+        let first = decision.plan.commands[0].id;
+        let second = decision.plan.commands[1].id;
+        rig.engine.commit_decision(&mm_core::engine::Encoded::of(decision)?, now)?;
+        rig.engine.take_command(first, now, accounting_at(now))?;
+        let expiry = rig.engine.state().commands[&second].expires_ns;
+        let before = rig.engine.wal_sequence();
+        let result = rig.engine.take_command(second, expiry, accounting_at(expiry));
+        assert_eq!(result.unwrap_err(), "stale or already attempted intent");
+        assert_eq!(rig.engine.wal_sequence(), before);
+        assert_eq!(rig.engine.state().commands[&second].status, mm_core::engine::CommandStatus::Prepared);
+        assert!(rig.engine.state().attempt_still_admissible(first, expiry).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn busy_flow_reconciles_and_requotes() -> RigResult {
         let (mut rig, model, now) = active_quoting_rig("busy")?;
         // In measured mode neither numerical work nor WAL latency is free.
@@ -1162,12 +1215,61 @@ mod tests {
         let (first, solve, _, _) = solve_quoting_release(&rig, &model, None)?;
         let solve = solve.ok_or("the quoting release is the flat policy")?;
         let table = first.released.clone().ok_or("no released table")?;
-        rig.account_health(now + 1_000_000, 60_000_000_000, 101, 10_000, 10_000, None)?;
         let incumbent = || mm_core::engine::IncumbentRelease { model: &model, solve: &solve, table: &table };
-        let (again, _, refresh, _) = solve_quoting_release(&rig, &model, Some(incumbent()))?;
+        // The current format has no implicit empty proposal or retired
+        // map of reference actions, even if the old payload was well formed.
+        fn rejects<T: serde::de::DeserializeOwned>(_: &T, data: serde_json::Value) -> bool {
+            serde_json::from_value::<T>(data).is_err()
+        }
+        let mut encoded = serde_json::to_value(&table)?;
+        for key in ["search_start", "disposal_reward", "exposure_ended"] {
+            let mut incomplete = encoded.clone();
+            incomplete.as_object_mut().unwrap().remove(key).unwrap();
+            assert!(rejects(&table, incomplete));
+        }
+        let proposal = encoded.as_object_mut().unwrap().remove("proposal").unwrap();
+        assert!(rejects(&table, encoded.clone()));
+        encoded["proposal"] = proposal;
+        encoded["reference"] = json!([]);
+        assert!(rejects(&table, encoded));
+        let (_, warm, _, _) = solve_quoting_release(&rig, &model, Some(incumbent()))?;
+        let warm = warm.ok_or("no warm release")?.metrics();
+        assert!(warm.stages.reused_generator_rows > 0, "{warm:?}");
+        eprintln!("incremental reused={} rows={}", warm.stages.reused_generator_rows, warm.canonical_states);
+        rig.account_health(now + 1_000_000, 60_000_000_000, 101, 10_000, 10_000, None)?;
+        let (again, fresh, refresh, _) = solve_quoting_release(&rig, &model, Some(incumbent()))?;
+        assert_eq!(fresh.ok_or("no fresh release")?.metrics().stages.reused_generator_rows, 0);
         assert_eq!(refresh, Some(RefreshOutcome::Unbounded));
         assert!(again.released.is_some(), "{refresh:?}");
         Ok(())
     }
 
+}
+
+// First occurrence of each narrow spread (1, 2, 3 price ticks) in the
+// checksum-pinned archive of verification/touch_audit.py. Only BBO and
+// displayed sizes are observed. All other inputs use the TESTUSDC rig.
+#[test]
+fn archived_touch_coverage() -> RigResult<()> {
+    for (id, touch) in [
+        (4307086438591_u64, [192297, 5, 192298, 391]),
+        (4307083483062, [192324, 824, 192326, 5]),
+        (4307087092328, [192374, 14, 192377, 312]),
+    ] {
+        let (rig, _, now) = market_rig_at("archive", |_| {}, true, true, Some(touch))?;
+        let metrics = rig.initial_solve.as_ref().ok_or("missing initial solve")?.metrics();
+        let (state, cut) = rig.engine.shared_cut()?;
+        let record = state.decide(now, cut, |_| Ok(()))?;
+        let table = state.control.as_ref().and_then(|c| c.continuation.released.as_ref()).ok_or("no archive table")?;
+        let terms = table.enclosure_sources().into_iter().filter(|s| !s.disposal)
+            .filter_map(|s| s.term.moment_errors).collect::<Vec<_>>();
+        eprintln!("archive errors={terms:?}");
+        eprintln!("archive id={id} covered={}/{} lower={:?} unresolved={} positive={} commands={}",
+            metrics.candidates_valued, metrics.candidates_total, metrics.stages.best_lower_bound,
+            metrics.stages.unresolved_candidates, metrics.stages.positive_candidates, record.plan.commands.len());
+        assert!(metrics.baseline_valued && metrics.candidates_valued > 0);
+        assert!(metrics.stages.shared_inventory_rows > 0);
+        assert_eq!(metrics.stages.disposal_states, 0);
+    }
+    Ok(())
 }

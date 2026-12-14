@@ -872,6 +872,22 @@ mod tests {
         assert!(price(&rows, [(0, 1., z())], 1., &c, EPS, &mut 0usize).is_err());
     }
     #[test]
+    fn inventory_tail_requires_absorption_and_covers_the_finite_horizon() {
+        let mut work = usize::MAX;
+        let mut rows = [Row::new(z()), Row::new(z())];
+        let end = [Some(empty_cash()), Some(empty_cash())];
+        let tolerance = Cash { mean: I::point(EPS.cash), second: I::point(EPS.square) };
+        let time = I::point(100.);
+        assert!(finite_tail(&rows, &[false, true], time, &end, tolerance, &mut work).unwrap().is_none());
+        rows[0].mark(1, 1., one(), z(), &mut work).unwrap();
+        let result = finite_tail(&rows, &[false, true], time, &end, tolerance, &mut work).unwrap().unwrap();
+        let p = -(-time.lower).exp_m1();
+        check(result[0].unwrap().mean, p);
+        check(result[0].unwrap().second, p);
+        assert!(finite_tail(&rows, &[false, true], time, &[None, end[1]], tolerance, &mut work).unwrap().is_none());
+    }
+
+    #[test]
     fn common_suffix_preserves_tiny_advantage() {
         let b = Cash {
             mean: z(),

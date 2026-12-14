@@ -1,24 +1,12 @@
-//! The frozen reactive reference policy π of the value release (final
-//! design §5.3). π reads only what the Trader observes
-//! (`Observable`: no latent queue position, command phase or unreported
-//! fill) and answers with command intents in relative terms: per side,
-//! Keep, Cancel, Amend or Post at the own-side best or a number of ticks
-//! inside the spread, with a size. Observation-equivalent states share one
-//! decision by construction. An observation without an entry keeps (the
-//! legal Wait/Keep baseline, §5.3: the first feasible reference, not the
-//! first operating seed).
-//!
-//! At a real cut, deeper quotes use observed depth inside the covered
-//! book at distances supported by the conditional queue law; a model
-//! reaction quotes every distance the law supports and its order joins
-//! that distance's level law (`Domain::depth_in_model`).
+//! Frozen finite-commitment reaction and the independent live quote domain.
+//! In the generator, observations with the same visible obligations and
+//! inventory have the same passive reaction. Hidden fills never trigger it.
 
 use super::inventory::SolverWork;
-use super::kernel::generator::{CommandShape, Observable, ReactivePolicy};
+use super::kernel::generator::{Observable, ReactivePolicy};
 use super::kernel::joint_fill::{Change, CommandKind, PendingCommand, RequestedOrder};
 use crate::Result;
 use crate::joint::control::OrderKey;
-use std::collections::BTreeMap;
 
 /// Model identities of the reference's commands and new orders: fixed per
 /// side (equal observations give equal states) and above every Core id.
@@ -42,38 +30,6 @@ impl RelativeCommand {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
-pub(crate) struct SideView {
-    /// The order the Trader sees: ticks inside the best (negative: behind
-    /// it) and remaining lots.
-    pub order: Option<(i64, u64)>,
-    pub in_flight: Option<CommandShape>,
-    pub waiting: Option<CommandShape>,
-}
-
-/// What π reads: the observation in relative terms.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
-pub(crate) struct DecisionKey {
-    pub condition: usize,
-    pub inventory: i64,
-    pub spread_ticks: i64,
-    pub touch_lots: [Option<u64>; 2],
-    pub sides: [SideView; 2],
-    /// The minimal observable policy memory: per side, the bound on the
-    /// lots ahead of the order the Trader sees (`Observable::ahead_bound`).
-    /// Observations that differ in it are different decision states.
-    pub ahead_bound: [Option<u64>; 2],
-}
-
-fn shape(kind: CommandKind) -> CommandShape {
-    match kind {
-        CommandKind::Post => CommandShape::Post,
-        CommandKind::Cancel => CommandShape::Cancel,
-        CommandKind::Amend { .. } => CommandShape::Amend,
-        CommandKind::Reduce => CommandShape::Reduce,
-    }
-}
-
 /// The own-side best in ticks.
 pub(crate) fn best_ticks(observed: &Observable, tick_atoms: i64) -> Result<[i64; 2]> {
     let bbo = observed.economic_bbo_atoms.ok_or("Unknown: no identified BBO at a decision")?;
@@ -81,28 +37,6 @@ pub(crate) fn best_ticks(observed: &Observable, tick_atoms: i64) -> Result<[i64;
         return Err("BBO is not on the tick grid".into());
     }
     Ok(bbo.map(|atoms| atoms / tick_atoms))
-}
-
-impl DecisionKey {
-    pub(crate) fn of(observed: &Observable, tick_atoms: i64) -> Result<Self> {
-        let best = best_ticks(observed, tick_atoms)?;
-        let sides = std::array::from_fn(|side| SideView {
-            order: observed.orders[side].map(|order| {
-                let inside = if side == 0 { order.price_ticks - best[0] } else { best[1] - order.price_ticks };
-                (inside, order.remaining)
-            }),
-            in_flight: observed.in_flight[side].map(|command| shape(command.kind)),
-            waiting: observed.waiting[side].map(|waiting| shape(waiting.command.kind)),
-        });
-        Ok(Self {
-            condition: observed.condition,
-            inventory: observed.inventory,
-            spread_ticks: best[1] - best[0],
-            touch_lots: observed.touch_lots,
-            sides,
-            ahead_bound: observed.ahead_bound,
-        })
-    }
 }
 
 /// The price of a relative command on `side`.
@@ -173,38 +107,6 @@ pub(crate) fn absorbing_side(observed: &Observable) -> Option<(usize, u64)> {
     }
 }
 
-/// An ordinary reference reaction retires or reprices an existing
-/// generation and never opens new directional exposure (finite
-/// commitment, final plan §3.2). The one exception is the inventory
-/// absorption budget (§4.2): on the side that reduces the seen inventory,
-/// the reaction may Post or Amend up to |q| lots in all, so its fills only
-/// retire inventory, never reverse it, and every cycle of fills is bounded
-/// by the inventory and the other side's finite commitment. The live
-/// candidate domain is independent of this restriction.
-fn committed_reaction(observed: &Observable, plan: &[RelativeCommand]) -> bool {
-    let mut used = [false; 2];
-    let absorbing = absorbing_side(observed);
-    plan.iter().all(|&command| {
-        let side = command.side();
-        if side >= 2 || std::mem::replace(&mut used[side], true)
-            || observed.in_flight[side].is_some() || observed.waiting[side].is_some()
-        {
-            return false;
-        }
-        let budget = absorbing.filter(|&(reducing, _)| reducing == side).map_or(0, |(_, lots)| lots);
-        match (command, observed.orders[side]) {
-            (RelativeCommand::Post { lots, .. }, None) => lots > 0 && lots <= budget,
-            (RelativeCommand::Post { .. }, Some(_)) => false,
-            (RelativeCommand::Cancel { .. }, order) => order.is_some(),
-            (RelativeCommand::Amend { .. }, None) => false,
-            (RelativeCommand::Amend { lots, .. }, Some(order)) => {
-                let seen = observed.own_remaining[side].unwrap_or(order.remaining).min(order.remaining);
-                lots > 0 && (lots <= seen || lots <= budget)
-            }
-        }
-    })
-}
-
 /// The venue domain an absorbing Maker Post must satisfy (final plan
 /// §3.2): the LIMIT filters (lot, quantity range, price range, minimum
 /// notional — a Maker Post is not reduce-only) and the `PERCENT_PRICE`
@@ -250,22 +152,13 @@ impl AbsorptionLegality {
         let lot = self.lot_atoms;
         if lot <= 0 { return Err("invalid lot size".into()); }
         let maximum = u64::try_from(self.limits.max_quantity / lot).unwrap_or(0);
-        let mut lots = wanted.min(maximum);
-        while lots > 0 {
-            let quantity = i64::try_from(lots).ok().and_then(|lots| lots.checked_mul(lot))
-                .ok_or("absorption quantity overflow")?;
-            if self.limits.check(price, quantity, false).is_ok() {
-                return Ok(Some(lots));
-            }
-            // Below the minimum quantity or notional no smaller lots pass.
-            if quantity < self.limits.min_quantity
-                || i128::from(price) * i128::from(quantity) < self.limits.min_notional_product_atoms
-            {
-                return Ok(None);
-            }
-            lots -= 1;
-        }
-        Ok(None)
+        // At fixed price, whole lots capped by max_quantity satisfy both
+        // upper filters. All remaining quantity constraints are lower bounds.
+        let lots = wanted.min(maximum);
+        if lots == 0 { return Ok(None); }
+        let quantity = i64::try_from(lots).ok().and_then(|lots| lots.checked_mul(lot))
+            .ok_or("absorption quantity overflow")?;
+        Ok(self.limits.check(price, quantity, false).is_ok().then_some(lots))
     }
 }
 
@@ -295,13 +188,10 @@ pub(crate) fn absorbing_reaction(observed: &Observable, tick_atoms: i64, legalit
     Ok(Some(vec![RelativeCommand::Post { side, improve_ticks: 0, lots }]))
 }
 
-/// π: decisions by observation; Keep where none.
+/// The sole ordinary reaction. Live candidate ranking is independent.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ReferencePolicy {
     pub tick_atoms: i64,
-    pub decisions: BTreeMap<DecisionKey, Vec<RelativeCommand>>,
-    /// The venue domain of the declared absorbing reaction; None declares
-    /// no absorbing reaction (Keep where π has no decision).
     pub absorption: Option<AbsorptionLegality>,
 }
 
@@ -323,16 +213,11 @@ impl ReactivePolicy for ReferencePolicy {
         if observed.economic_bbo_atoms.is_none() {
             return Ok(Vec::new());
         }
-        match self.decisions.get(&DecisionKey::of(observed, self.tick_atoms)?) {
-            Some(plan) if !committed_reaction(observed, plan) =>
-                Err("Unknown: reference reaction exceeds current order commitments".into()),
-            Some(plan) => materialize(observed, plan, self.tick_atoms),
-            None => match self.absorption.as_ref()
-                .map(|legality| absorbing_reaction(observed, self.tick_atoms, legality)).transpose()?.flatten()
-            {
-                Some(plan) => materialize(observed, &plan, self.tick_atoms),
-                None => Ok(Vec::new()),
-            },
+        match self.absorption.as_ref()
+            .map(|legality| absorbing_reaction(observed, self.tick_atoms, legality)).transpose()?.flatten()
+        {
+            Some(plan) => materialize(observed, &plan, self.tick_atoms),
+            None => Ok(Vec::new()),
         }
     }
 }
@@ -786,6 +671,7 @@ impl CandidateDomain {
     ) -> Result<()> {
         work.charge(1)?;
         visit(&[], work)?;
+        // Previous decision and pre-ranked proposal.
         let mut first: [&[RelativeCommand]; 2] = [&[]; 2];
         let mut firsts = 0;
         for &plan in prior.iter() {
@@ -899,17 +785,14 @@ mod tests {
     use super::*;
     use crate::control::kernel::generator::tests::base;
 
-    /// Observations equal but for the policy memory are different decision
-    /// states: π may answer them differently.
     #[test]
-    fn decision_key_carries_the_ahead_bound() {
+    fn observed_memory_retains_the_ahead_bound() {
         let mut state = base();
-        state.core.economic_bbo_atoms = Some([100, 104]);
-        let mut observed = Observable::of(&state);
-        let unbounded = DecisionKey::of(&observed, 1).unwrap();
-        assert_eq!(unbounded.ahead_bound, observed.ahead_bound);
-        observed.ahead_bound = [Some(3), None];
-        let bounded = DecisionKey::of(&observed, 1).unwrap();
+        let order = crate::control::kernel::generator::tests::order(1, 100, 1);
+        state.core.orders[0] = Some(order);
+        let unbounded = Observable::of(&state);
+        state.core.ahead_bound[0] = Some((order.key, 3));
+        let bounded = Observable::of(&state);
         assert_eq!(bounded.ahead_bound, [Some(3), None]);
         assert_ne!(bounded, unbounded);
     }

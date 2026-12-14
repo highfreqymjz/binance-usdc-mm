@@ -231,6 +231,7 @@ pub struct ReleaseMetrics {
 
 #[derive(Clone)]
 pub struct ReleaseSolve {
+    ordinary_cache: Option<Arc<crate::control::kernel::generator::PriorRows>>,
     // Scheduling evidence only. Never authorizes use of a prior value.
     booked_trades: usize,
     exit_proofs: Arc<crate::control::kernel::market_events::ExitProofs>,
@@ -3172,6 +3173,9 @@ impl State {
         // The predictions earlier passes under this same law made carry
         // over: this pass resumes where a stopped one ended.
         let identity = law.identity.take().ok_or("event law built without its identity")?;
+        // A newly validated fee schedule is mandatory even on a hit.
+        // segment_ns only selects the active schedule for fees and reserves.
+        let row_identity = crate::joint::controller::fingerprint(&(&identity, contract, &economics.pricing.maker_fee))?;
         let memo = self.condition_cache.predictions(identity)?;
         let retained_predictions = memo.len();
         if let Some(old) = incumbent {
@@ -3238,7 +3242,19 @@ impl State {
             } else { 0 };
             solve.candidates_total.saturating_add(progress).max(shell)
         });
-        let search_start = incumbent.filter(|_| same_bookings).and_then(|old| old.solve.stages.next_search);
+        // When widening a compatible unresolved window, keep its old
+        // support in the new problem. Advancing the cursor here used to
+        // throw away precisely the rows whose uncertainty needed work.
+        // If breadth stalls, rotate so a partial prefix cannot starve others.
+        let search_start = incumbent.filter(|_| same_bookings).and_then(|old| {
+            if prefix > old.solve.candidates_total && old.solve.stages.unresolved_candidates > 0
+                && old.solve.ordinary_cache.as_ref().is_some_and(|c| c.identity == row_identity)
+                && !old.solve.exposure_complete
+                && old.solve.candidates_total >= shell
+            {
+                old.table.search_start
+            } else { old.solve.stages.next_search }
+        });
         let mut cursor = search_start.unwrap_or_default();
         let mut exposure = decide::exposure(prefix, &mut cursor, &cut, &decision_law, previous_winner, &|candidate, work| {
             let mut scratch = buffers.borrow_mut();
@@ -3258,14 +3274,34 @@ impl State {
         drop(buffers);
         exposure.ended = exposure.ended.or(unavailable.into_inner());
         let (refine_ranking, volume_promotion) = match incumbent {
-            Some(old) => exposure.prioritize(old.table, now_ns, cut.volume_rate, old.solve.candidates_total, work)?,
+            Some(old) => exposure.prioritize(old.table, now_ns, cut.volume_rate, old.solve.candidates_total,
+                same_bookings && rolling && settlements.is_empty()
+                    && old.solve.ordinary_cache.as_ref().is_some_and(|cache| cache.identity == row_identity), work)?,
             None => (false, None),
         };
         let exposure_ns = u64::try_from(exposure_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        let mut reference = self.previous_reference(model, tick, partition)?;
-        reference.tick_atoms = economics.tick_atoms;
-        reference.absorption = Some(crate::control::reference::AbsorptionLegality::of(contract));
+        let reference = crate::control::reference::ReferencePolicy {
+            tick_atoms: economics.tick_atoms,
+            absorption: Some(crate::control::reference::AbsorptionLegality::of(contract)),
+        };
+        // A single frozen competing-event clock for Keep and all legs.
+        // Decay transitions move the conditional state, not the public book.
+        let market_clock_ns = (|| {
+            let crate::control::condition::ConditionRow::Built { channel_rates, .. } = rows.get(condition)?
+                else { return None };
+            let rate = channel_rates.iter().sum::<f64>();
+            let post = model.execution.confirmation_latency.as_ref()?.answered[0].last()?.seconds;
+            let residence = resting_window(&model.execution.evidence);
+            let after_post = if residence > 0.0 { censored_event_seconds(residence, rate)? } else { 0.0 };
+            Some(((post + after_post) * 1e9).ceil() as u64)
+        })();
+        let graph_identity = (rolling && settlements.is_empty())
+            .then_some(row_identity);
+        let prior_rows = incumbent.and_then(|old| old.solve.ordinary_cache.as_ref())
+            .filter(|cache| Some(&cache.identity) == graph_identity.as_ref());
         let inputs = publication::ReleaseInputs {
+            prior_rows,
+            market_clock_ns,
             track_volume: cut.volume_rate.is_some(),
             reference: &reference,
             law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
@@ -3292,6 +3328,10 @@ impl State {
         // Delivery needs only the selected coordinates, moments, and
         // command phases. Release staged branches and per-solve caches
         // before allocating the WAL table and its index.
+        // A proposal is only a search hint. Rebuild the entire
+        // candidate and recheck legality and advantage against live Keep.
+        let proposal = published.stages.leading_candidate
+            .and_then(|i| exposure.proposals.get_mut(i)).map(std::mem::take).unwrap_or_default();
         drop(exposure);
         let level_law_atoms = law.level_law_atoms.load(std::sync::atomic::Ordering::Relaxed);
         let mut stages = with_condition(published.stages);
@@ -3303,8 +3343,9 @@ impl State {
         let command_phases = law.frozen.phases.clone();
         drop(law);
         drop(memo);
-        let mut table = published.take_table(tick, reference, partition, command_phases, work)?;
+        let mut table = published.take_table(tick, partition, command_phases, work)?;
         table.search_start = search_start;
+        table.proposal = proposal;
         stages.table_ns = u64::try_from(table_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let refresh = incumbent.map(|_| if stages.residual_rows > 0 {
             RefreshOutcome::ResidualCertified
@@ -3315,28 +3356,19 @@ impl State {
         let representation_bytes = published.representatives.heap_bytes().saturating_add(published.generator_bytes);
         let table_bytes = table.heap_bytes();
         let currently_covered_states = table.covered_rows_at(now_ns);
+        let ordinary_cache = graph_identity
+            .filter(|_| work.memory_left().is_none_or(|bytes| bytes >= representation_bytes))
+            .map(|identity| Arc::new(kernel::generator::PriorRows {
+                identity, representatives: Arc::clone(&published.representatives),
+                rows: Arc::clone(&published.generator),
+            }));
         Ok((table, fee_schedule_until_ns, ReleaseSolve {
+            ordinary_cache,
             booked_trades, exit_proofs,
             level_law_atoms, canonical_states, physical_states, generator_nonzeros,
             representation_bytes, table_bytes, currently_covered_states,
             baseline_valued, candidates_valued, candidates_total, exposure_complete, stages,
         }, refresh))
-    }
-
-    /// The release's starting reference (§5 "反应式参考策略"): the proved
-    /// policy of the installed release when it values the same model at
-    /// the same tick on the same condition leaves (its decision keys name
-    /// them), otherwise Keep.
-    fn previous_reference(
-        &self, model: &Model, tick_atoms: i64, partition: &crate::control::condition::ConditionPartition,
-    ) -> Result<crate::control::reference::ReferencePolicy> {
-        let model_sha = model.sha256()?;
-        Ok(self.control.as_deref()
-            .filter(|control| control.model_sha256.as_str() == model_sha)
-            .and_then(|control| control.continuation.released.as_ref())
-            .filter(|table| table.tick_atoms == tick_atoms && table.condition_partition == *partition)
-            .map(crate::control::publication::ReleasedTable::reference_policy)
-            .unwrap_or_default())
     }
 
     fn funded_margin_and_price_from(
@@ -4833,7 +4865,10 @@ impl State {
         if let Some(law) = model.execution.confirmation_latency.as_ref()
             && let (Some(post), Some(cancel)) = (law.answered[0].last(), law.answered[1].last())
         {
-            let cycle_ns = ((post.seconds + cancel.seconds) * 1e9).ceil();
+            // Only completed resting tracks contribute to both numerator
+            // and denominator. Never divide all fill packets by closed exposure.
+            let residence = resting_window(&model.execution.evidence);
+            let cycle_ns = ((post.seconds + residence + cancel.seconds) * 1e9).ceil();
             if cycle_ns.is_finite() && cycle_ns > 0.0 {
                 operating_end_ns = operating_end_ns.min(now_ns.saturating_add(cycle_ns as u64));
             }
@@ -12540,3 +12575,53 @@ impl FundedExposureBase {
 
 
 
+
+/// Closed-track mean restricted by the first independently marked
+/// non-trade touch move. No own observations: retain the command cycle.
+fn resting_window(evidence: &crate::control::model::ExecutionEvidence) -> f64 {
+    let Some(mean) = evidence.closed_residence() else { return 0.0 };
+    if evidence.touch_shift_unresolved != 0 || evidence.touch_exposure_seconds <= 0.0 { return mean; }
+    let moves = evidence.touch_shift_marks.iter().map(|(_, n)| *n as f64).sum::<f64>();
+    censored_event_seconds(mean, moves / evidence.touch_exposure_seconds).unwrap_or(mean)
+}
+
+/// Expected min(first arrival, cap) under a frozen intensity, in seconds.
+/// This schedules the first solve only. The generator still evolves the law.
+fn censored_event_seconds(cap: f64, rate: f64) -> Option<f64> {
+    if !(cap.is_finite() && cap > 0.0 && rate.is_finite() && rate >= 0.0) { return None; }
+    let mass = rate * cap;
+    Some(if mass == 0.0 { cap } else { (-(-mass).exp_m1() / rate).min(cap) })
+}
+
+#[test]
+fn competing_clock_preserves_units_and_zero_rate_limit() {
+    assert_eq!(censored_event_seconds(0.2, 0.0), Some(0.2));
+    assert_eq!(censored_event_seconds(0.2, -1.0), None);
+    assert_eq!(censored_event_seconds(0.2, f64::NAN), None);
+    let ordinary = censored_event_seconds(0.2, 5.0).unwrap();
+    assert!((ordinary - (1.0 - (-1.0_f64).exp()) / 5.0).abs() < f64::EPSILON);
+    assert!(censored_event_seconds(0.2, 50.0).unwrap() < ordinary);
+    assert_eq!(censored_event_seconds(0.4, 2.5).unwrap(), ordinary * 2.0);
+}
+
+#[test]
+fn closed_residence_is_a_model_input_and_open_fills_do_not_move_it() {
+    let through = crate::control::model::Watermark { sequence: 1, chain_sha256: "a".repeat(64) };
+    let mut law = Model::test_minimal("b".repeat(64), "pair", 1, 2, through).unwrap().execution;
+    let cold = law.clone();
+    law.evidence.fills = 4;
+    assert!(law.same_command_parameters(&cold));
+    assert_eq!(resting_window(&law.evidence), 0.0);
+    law.evidence.exposure_seconds = 2.0;
+    law.evidence.tracked_orders = 4;
+    assert!(!law.same_command_parameters(&cold));
+    assert_eq!(resting_window(&law.evidence), 0.5);
+    let prior = law.clone();
+    law.evidence.exposure_seconds = 4.0;
+    law.evidence.tracked_orders = 8;
+    assert!(law.same_command_parameters(&prior));
+    law.evidence.touch_exposure_seconds = 1.0;
+    law.evidence.touch_shift_marks = vec![([1, 0], 2)];
+    let moved = resting_window(&law.evidence);
+    assert!(0.0 < moved && moved < 0.5);
+}

@@ -10,7 +10,7 @@ pub use service::{ConditionalServiceLaw, PUBLIC_FIFO_ALLOCATION, PublicServiceCe
 pub(crate) use service::service_distribution;
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 63;
+pub const MODEL_SCHEMA_VERSION: u32 = 64;
 
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,7 +207,7 @@ pub struct MarketLaw {
     pub trained_through: Watermark,
     pub qualification: Option<MarketQualification>,
     pub memory_initialization: Option<MarketMemoryInitialization>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub prehistory_cut: Option<PrehistoryCut>,
 }
 
@@ -223,7 +223,6 @@ pub struct ConditionExposurePoint {
     /// Events of each channel that ended this stay (the event counts N of
     /// the condition calibration, §4). Empty: not recorded (evidence from
     /// before counting); a chain with such a point keeps the public law.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<u64>,
 }
 
@@ -231,7 +230,7 @@ pub struct ConditionExposurePoint {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConditionalExposureEvidence {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub partition: Option<super::condition::ConditionPartition>,
     pub parameters_sha256: String,
     pub through: Watermark,
@@ -281,10 +280,14 @@ impl ConditionalExposureEvidence {
             }
             let mut bins = vec![[(0.0_f64, 0.0_f64); 2]; n];
             for p in self.points.iter() {
-                for (axis, r) in intensities(law, &p.memory, &p.features)?.into_iter().enumerate() {
-                    let bin = &mut bins[axis][usize::from(r >= mean[axis])];
-                    bin.0 += p.seconds;
-                    bin.1 += p.events[axis] as f64;
+                // The starting rate proposes a split. Its likelihood uses
+                // actual dwell times and the leaf at the event's left limit,
+                // just like ConditionLeaves::segment in the consumer.
+                for (axis, base) in law.baseline(&p.features)?.into_iter().enumerate() {
+                    let high = super::condition::high_seconds(law, p, axis, base, mean[axis])?;
+                    bins[axis][0].0 += p.seconds - high;
+                    bins[axis][1].0 += high;
+                    bins[axis][usize::from(high == p.seconds)].1 += p.events[axis] as f64;
                 }
             }
             let log_fit = |t: f64, k: f64| if k == 0.0 { 0.0 } else { k * (k / t).ln() };
@@ -622,10 +625,6 @@ mod memory_tests {
     }
 }
 
-fn is_zero_u64(value: &u64) -> bool {
-    *value == 0
-}
-
 /// Own-order lifecycle evidence the execution law rests on.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -647,14 +646,20 @@ pub struct ExecutionEvidence {
     /// The joint law of a touch shift's marks over the same exposure: per
     /// (best bid change, best ask change) in price atoms, the shift frames
     /// with it, sorted; a frame changes at least one side.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub touch_shift_marks: Vec<([i64; 2], u64)>,
     /// Shift frames whose changes were not retained (earlier evidence).
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub touch_shift_unresolved: u64,
     pub touch_exposure_seconds: f64,
     pub tracked_orders: u64,
     pub through: Watermark,
+}
+
+impl ExecutionEvidence {
+    /// Mean lifetime of closed resting tracks only. Unmatched fill packets
+    /// and the current open cohort have no matching duration here.
+    pub(crate) fn closed_residence(&self) -> Option<f64> {
+        (self.tracked_orders > 0).then(|| self.exposure_seconds / self.tracked_orders as f64)
+    }
 }
 
 /// The law of the external queue ahead of an own resting order leaving
@@ -691,17 +696,12 @@ pub struct QueueRemovalLaw {
     pub evidence: QueueRemovalEvidence,
 }
 
-fn entry_cohorts_empty(cohorts: &[EntryCohort]) -> bool {
-    cohorts.is_empty()
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueueRemovalEvidence {
     /// Exact-context prospective cohort, accumulated on actual accepted
     /// generations. Its mixture is the L2 structural prediction; censored
     /// generations and hidden intra-frame turnover keep separate support.
-    #[serde(default, skip_serializing_if = "entry_cohorts_empty")]
     pub entry_cohorts: std::sync::Arc<[EntryCohort]>,
     /// Identifiable removed lots at the best bid and ask, and the displayed
     /// lot-seconds they were counted on.
@@ -717,7 +717,6 @@ pub struct QueueRemovalEvidence {
     /// same external removals, lot-seconds, net additions and followed
     /// seconds as the best level's (`DepthLevelEvidence`). As deep as the
     /// covered book was observed; a distance never followed is Unknown.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depth: Vec<DepthLevelEvidence>,
     /// Own resting generations whose label matured: those a fill reached
     /// and those that ended unreached (left-censored).
@@ -811,7 +810,7 @@ pub struct FeeResidualLaw {
     pub observations: u64,
     /// Official schedule and contract unit mapping under which the mean was
     /// observed. An empty calibration has no schedule identity.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub schedule: Option<super::reward::MakerFeeScheduleIdentity>,
 }
 
@@ -821,14 +820,6 @@ impl FeeResidualLaw {
         observations: 0,
         schedule: None,
     };
-
-    fn no_observations() -> Self {
-        Self::ZERO
-    }
-
-    fn is_zero(&self) -> bool {
-        *self == Self::ZERO
-    }
 
     pub fn validate(&self) -> Result<()> {
         self.observed_mean_rate.validate()?;
@@ -862,14 +853,6 @@ pub struct FillPriceResidualLaw {
 
 impl FillPriceResidualLaw {
     pub const ZERO: Self = Self { tilt: [0.0; 2], labels: [0; 2], identified: false };
-
-    fn no_observations() -> Self {
-        Self::ZERO
-    }
-
-    fn is_zero(&self) -> bool {
-        *self == Self::ZERO
-    }
 
     pub fn validate(&self) -> Result<()> {
         if self.tilt.iter().any(|value| !value.is_finite()) {
@@ -994,11 +977,9 @@ pub struct ExecutionLaw {
     /// The private tilt of the fill-conditional price response; zero
     /// unless identified: the public conditional response alone (the base
     /// law).
-    #[serde(default = "FillPriceResidualLaw::no_observations", skip_serializing_if = "FillPriceResidualLaw::is_zero")]
     pub price_residual: FillPriceResidualLaw,
     /// Matured private fee feedback, applied around the current official
     /// schedule by quote valuation.
-    #[serde(default = "FeeResidualLaw::no_observations", skip_serializing_if = "FeeResidualLaw::is_zero")]
     pub fee_residual: FeeResidualLaw,
     /// The command law (final design §6): for Post, Cancel and Amend, the
     /// time from a decision cut to the venue's answer that proves the
@@ -1008,15 +989,15 @@ pub struct ExecutionLaw {
     pub confirmation_latency: Option<ConfirmationLatencyLaw>,
     /// The displayed depth an authorized reduction sweeps (final design
     /// §5.2 terminal disposal). None (Unknown) before the Learner tracked it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub disposal_depth: Option<DisposalDepthLaw>,
     /// The external lots at a new best level (final design §3–§4). None
     /// (Unknown) before the Learner observed any market move of the best.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub touch_depth: Option<TouchDepthLaw>,
     /// The delay of an own fill's private report after the public print
     /// that filled it. None (Unknown) before any own fill was paired.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub report_delay: Option<ReportDelayLaw>,
     pub evidence: ExecutionEvidence,
 }
@@ -1702,7 +1683,8 @@ impl ExecutionLaw {
         // stay on the frozen law for recovery checks (missing_from), and
         // advance independently in the learner's evidence checkpoint.
         let delay = |law: &ReportDelayLaw| (law.immediate_share(), law.rate());
-        self.service.public == other.service.public
+        self.evidence.closed_residence() == other.evidence.closed_residence()
+            && self.service.public == other.service.public
             && self.service.rows.len() == other.service.rows.len()
             && self.service.rows.iter().zip(&other.service.rows).all(|(a, b)|
                 a.condition == b.condition && a.allocation_probability == b.allocation_probability)
@@ -2212,6 +2194,12 @@ mod fixture_tests {
         let model = Model::test_minimal("a".repeat(64), "TEST", 1_000, 2_000_000_000, through.clone()).unwrap();
         model.validate().unwrap();
         assert!(is_sha256(&model.sha256().unwrap()));
+        let mut wire = serde_json::to_value(&model).unwrap();
+        wire["execution"].as_object_mut().unwrap().remove("fee_residual").unwrap();
+        assert!(serde_json::from_value::<Model>(wire).is_err());
+        let mut old = model.clone();
+        old.schema_version = MODEL_SCHEMA_VERSION - 1;
+        assert!(old.validate().is_err());
         let quoting = Model::test_quoting("a".repeat(64), "TEST", 1_000, 2_000_000_000, through, 10, 1_000).unwrap();
         quoting.validate().unwrap();
         assert!(quoting.execution.confirmation_latency.is_some() && quoting.execution.touch_depth.is_some());

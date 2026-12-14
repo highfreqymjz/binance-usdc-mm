@@ -125,10 +125,12 @@ thread_local! {
     static SOLVER_RESERVED: Cell<Option<(u64, u64, u64)>> = const { Cell::new(None) };
 }
 
-/// The decision SLO (final design §7): committed cut → Diff P99 ≤ 5 ms,
-/// queueing included. The queue filter of one event shares it with the rest
-/// of that event's application.
-pub(crate) const DECISION_SLO_NS: u64 = 5_000_000;
+/// Driver admission/lease ceiling, including during the first window.
+static APPLICATION_CEILING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn set_application_ceiling(ns: u64) {
+    APPLICATION_CEILING.store(ns, std::sync::atomic::Ordering::Release);
+}
 
 /// CPU ns per queue filter entry, as f64 bits (0 while unmeasured): the
 /// mean of the batch the budget in force was formed from, the same rate
@@ -240,7 +242,7 @@ impl Moments {
 /// evaluation): `reference`, the batch the budget in force was formed from,
 /// and `since`, the samples taken after it. `measured_share`: whether that
 /// budget's time share came from a measured P99 of the rest of the
-/// application (else the whole SLO).
+/// application (else the admission ceiling).
 struct QueueFilterSamples {
     reference: (Moments, Moments),
     since: (Moments, Moments),
@@ -416,12 +418,25 @@ fn measured_memory_headroom() -> Option<u64> {
     }
 }
 
-/// The one-event time share of the queue filter: the 5 ms SLO less the
-/// measured P99 of the rest of an event's application; the SLO itself, the
-/// design's bound, while that P99 is not measured yet. None when the rest
-/// leaves nothing. Also the probe's time slice.
+/// Sustained throughput budget under the driver's protection ceiling.
+/// During startup the ceiling alone bounds probes. No positive remainder
+/// means Unknown, never a free or unlimited FIFO expansion.
+fn remaining_share(ceiling: u64, interval: Option<u64>, other: Option<u64>) -> Option<u64> {
+    interval.unwrap_or(ceiling).min(ceiling).checked_sub(other.unwrap_or(0)).filter(|&ns| ns > 0)
+}
+
 pub(crate) fn queue_filter_share_ns(other_apply_p99_ns: Option<u64>) -> Option<u64> {
-    DECISION_SLO_NS.checked_sub(other_apply_p99_ns.unwrap_or(0)).filter(|share| *share > 0)
+    remaining_share(APPLICATION_CEILING.load(std::sync::atomic::Ordering::Acquire),
+        crate::runlog::application_interval_ns(), other_apply_p99_ns)
+}
+
+#[test]
+fn queue_time_tracks_record_pressure_and_respects_admission() {
+    assert_eq!(remaining_share(100, None, None), Some(100));
+    assert_eq!(remaining_share(100, Some(200), Some(30)), Some(70));
+    assert_eq!(remaining_share(100, Some(60), Some(30)), Some(30));
+    assert_eq!(remaining_share(100, Some(30), Some(30)), None);
+    assert_eq!(remaining_share(0, None, None), None);
 }
 
 /// The queue filter budget a model is published with (#819), from measured
@@ -450,7 +465,7 @@ pub(crate) fn queue_filter_share_ns(other_apply_p99_ns: Option<u64>) -> Option<u
 /// error (the moment estimate of a moved mean,
 /// `statistics::departure_identified` with one degree), each standard error
 /// on its effective sample size (`Moments::mean_variance`). It is also formed again when its
-/// time share changes source (measured P99 or the SLO). While the reference
+/// time share changes source (closed window or startup). While the reference
 /// has fewer than three samples of either quantity, the samples since join
 /// it and the budget stays. None when the rest of an event's application
 /// leaves the queue filter no time.
@@ -517,7 +532,7 @@ pub(crate) fn queue_filter_budget(
     // Its time share came from the other source: form it again from all
     // samples so far.
     if samples.measured_share != Some(measured_share) {
-        return adopt(&mut samples, whole).or(Some(published));
+        return adopt(&mut samples, whole);
     }
     let (reference, since) = (samples.reference, samples.since);
     // Formed from the samples since when they hold three of each quantity,
@@ -525,12 +540,16 @@ pub(crate) fn queue_filter_budget(
     let renewal = if since.0.n >= 3 && since.1.n >= 3 { since } else { whole };
     // Memory first: it needs no standard error.
     if since.1.n > 0 && since.1.min < published.work as f64 {
-        return adopt(&mut samples, renewal).or(Some(published));
+        return adopt(&mut samples, renewal);
     }
     // The reference carries no standard error yet: the samples since join
     // it, and the budget stays (rebuilding on every sample of a tiny batch
     // would cost a full solve each).
     if reference.0.n < 3 || reference.1.n < 3 {
+        // A pressure increase cannot wait for the variance estimate.
+        if form(&whole).is_none_or(|budget| budget.work < published.work) {
+            return adopt(&mut samples, whole);
+        }
         samples.reference = whole;
         samples.since = (Moments::EMPTY, Moments::EMPTY);
         return Some(published);
@@ -551,7 +570,9 @@ pub(crate) fn queue_filter_budget(
     if !(unsafe_now || too_tight) {
         return Some(published);
     }
-    adopt(&mut samples, renewal).or(Some(published))
+    // If an unsafe budget can no longer fund one entry, propagate None.
+    // Failed optional expansion alone need not retire a safe old budget.
+    adopt(&mut samples, renewal).or_else(|| (!unsafe_now).then_some(published))
 }
 
 /// Start once during initialization, before the numerical allocation path.

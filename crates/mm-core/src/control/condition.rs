@@ -51,6 +51,8 @@ pub(crate) struct ConditionPoint {
     pub events: Vec<u64>,
     /// B_e(z) = ∫ λ⁰_e ds over the segment, per channel.
     pub exposure: Vec<f64>,
+    /// Exit of the uninterrupted decay path, including beyond this stay.
+    decay: Option<(f64, usize)>,
 }
 
 #[derive(Clone, Debug)]
@@ -227,7 +229,8 @@ impl ConditionLeaves {
                     None => stay.memory.clone(),
                 };
                 let leaf = self.project(&intensities(law, &current, &stay.features)?)?;
-                let exit = decay_exit(self, law, leaf, &current, &stay.features)?.map(|(seconds, _)| seconds);
+                let decay = decay_exit(self, law, leaf, &current, &stay.features)?;
+                let exit = decay.map(|(seconds, _)| seconds);
                 let last = exit.is_none_or(|seconds| seconds >= left);
                 let length = if last { left } else { exit.expect("not last") };
                 let exposure = crate::joint::calibration::exposure_integral(law, &current, &stay.features, length)?;
@@ -242,7 +245,7 @@ impl ConditionLeaves {
                     vec![0; channels]
                 };
                 self.leaves[leaf].points.push(ConditionPoint {
-                    memory: current, features: stay.features.clone(), weight: length, events, exposure,
+                    memory: current, features: stay.features.clone(), weight: length, events, exposure, decay,
                 });
                 if last { break; }
                 previous = self.leaves[leaf].points.last();
@@ -468,6 +471,14 @@ fn decay_exit(
     if outside(0.0)? {
         return Err("condition point lies outside its leaf".into());
     }
+    let high = first_outside(law, outside)?;
+    let successor = leaves.project(&intensities(law, &decayed(law, memory, high), features)?)?;
+    Ok(Some((high, successor)))
+}
+
+/// Nonnegative excitation makes each rate non-increasing within a stay.
+/// Use the same crossing rule for partition fitting and row construction.
+fn first_outside(law: &Parameters, outside: impl Fn(f64) -> Result<bool>) -> Result<f64> {
     let mut high = 1.0 / law.beta.iter().fold(f64::INFINITY, |a, b| a.min(*b));
     while !outside(high)? {
         high *= 2.0;
@@ -484,8 +495,27 @@ fn decay_exit(
         }
         if outside(middle)? { high = middle } else { low = middle }
     }
-    let successor = leaves.project(&intensities(law, &decayed(law, memory, high), features)?)?;
-    Ok(Some((high, successor)))
+    Ok(high)
+}
+
+/// Time spent above or on a proposed threshold. Evaluate just the
+/// candidate axis without allocating a memory matrix at each probe.
+pub(super) fn high_seconds(
+    law: &Parameters, stay: &ConditionStay, axis: usize, baseline: f64, threshold: f64,
+) -> Result<f64> {
+    if baseline >= threshold { return Ok(stay.seconds); }
+    let below = |t: f64| {
+        let mut rate = baseline;
+        for (coefficients, memory) in law.excitation[axis].iter().zip(&stay.memory) {
+            for ((a, h), beta) in coefficients.iter().zip(memory).zip(&law.beta) {
+                rate += a * (h * (-beta * t).exp());
+            }
+        }
+        Ok(rate < threshold)
+    };
+    if below(0.0)? { return Ok(0.0); }
+    if !below(stay.seconds)? { return Ok(stay.seconds); }
+    Ok(first_outside(law, below)?.min(stay.seconds))
 }
 
 /// The leaf multipliers c_ie = (s_e + N_ie)/(s_e + B_ie) of each channel
@@ -566,7 +596,7 @@ pub(crate) fn condition_rows(leaves: &ConditionLeaves, law: &Parameters, work: &
                 channel_rates[channel] += share * rate;
                 weights[channel].push(share * rate);
             }
-            if let Some((seconds, successor)) = decay_exit(leaves, law, index, &point.memory, &point.features)? {
+            if let Some((seconds, successor)) = point.decay {
                 *decay.entry(successor).or_insert(0.0) += share / seconds;
             }
         }
@@ -839,6 +869,28 @@ pub(crate) mod tests {
         let bottom = leaves.project(&[0.8]).unwrap();
         let ConditionRow::Built { decay, .. } = &rows[bottom] else { panic!() };
         assert!(decay.is_empty());
+    }
+
+    #[test]
+    fn fit_counts_only_exposure_before_decay_and_marks_at_the_end() {
+        use super::super::model::{ConditionalExposureEvidence, Watermark};
+        let law = law(0.5);
+        let mut evidence = ConditionalExposureEvidence::empty("cd".repeat(32),
+            Watermark { sequence: 1, chain_sha256: "ab".repeat(32) });
+        // Four starts at 2.5 and four at 0.5 propose a threshold of 1.5.
+        // High stays cross it at ln(2)/2. Assigning their events to the
+        // starting leaf would spuriously accept the split (8 ln 2 > ln 8).
+        for duration in [1.0, 0.1] {
+            evidence.points = std::sync::Arc::new((0..8).map(|i| {
+                let mut p = point(if i < 4 { 4.0 } else { 0.0 }, duration);
+                p.events = vec![u64::from(i < 4)];
+                p
+            }).collect());
+            evidence.covered_seconds = 8.0 * duration;
+            evidence.fit_partition(&law).unwrap();
+            let partition = evidence.partition.as_ref().unwrap();
+            assert_eq!(partition.boxes.len(), if duration == 1.0 { 1 } else { 2 });
+        }
     }
 
     /// A published partition places each exposure point in the box of its
