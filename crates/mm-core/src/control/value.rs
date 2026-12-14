@@ -2,11 +2,12 @@
 //! weights and tails (`PoissonTails`) and the published
 //! per-node values a piece's physical cash moments are read into
 //! (`ReleasedMoments`). The one production value solve is the coupled cash
-//! moment propagation of `reward_moments::uniformize_grid`.
+//! moment propagation of `reward_moments::uniformize_grid_with`.
 
 use super::inventory::SolverWork;
 use crate::Result;
 
+mod price_quotient;
 pub(crate) mod reward_moments;
 const EPS: f64 = f64::EPSILON;
 

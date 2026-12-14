@@ -21,9 +21,9 @@
 4. **处置 [T,T_g]。** 使用 `release::DisposalPolicy`。
 5. **视界 H。** 由 `publication::build` 选定：普通段生成元只在 `bridge_ns` 上限构建一次（`SharedOrdinary`），各候选 H 只重算切换、续值与传播；优先认证全部基准状态，再比较覆盖质量与起点误差，保留其余行的 Unknown。每个普通段同时发布 r_H=e^{HL}g（`ReleasedMoments::unresolved`）。
 6. **矩传播与读取。** 累计现金一、二阶矩均匀化（`value::reward_moments`）。
-   - SCC 精确势函数加跨分量恢复，前驱计数工作队列 O(N+E)；单侧现金下界；矩导数时间插值。
-   - 对数读取取 Taylor、κ(ρ) 二次包络、终端下界与 Jensen 的交集。
-7. **决策。** 在 cut 的共同真实财富上读取对数区间；即时成交现金按 m₂′=m₂+2c m₁+c² 并入；B=Q̂(a)−Q̂(a₀)−ε_a−ε_{a₀}，先要求 B>0，再取最大。
+   - 首次退出使用条件现金矩，价格移动计数受冻结时钟支配。没有实测首份或持续发布证据。
+   - 方案 C 按真实正财富读取二次下界与 Jensen 上界。A1 共享相对事件模板，绝对经济行仍分开。五系数同态、未来可用余额、强平与迟到成交仍须验证。本轮未编译、未测试。
+7. **决策。** 在 cut 的共同真实财富上读取效用区间；即时成交现金按 m₂′=m₂+2c m₁+c² 并入；B=Q̂(a)−Q̂(a₀)−ε_a−ε_{a₀}，先要求 B>0，再取最大。
 
 不存在于生产中的结构：财富坐标、WealthKey、财富插值、Schur、居中求解器、条件分区全量重解与 refine 循环、发布内策略迭代、独立 Learner/Shadow 进程、回测与模拟成交。Trader 进程内的在线学习（`control-learner.json`、`public-learner.json`）仍有生产消费者，予以保留。
 
@@ -65,7 +65,7 @@
 
 1. [#409 工程、吞吐和 RSI](https://github.com/highfreqymjz/binance-usdc-mm/issues/409)：锁定真实运行 SHA，读现有 status、model_lifecycle.json、control-learner.json、public-learner.json、runlog、systemd journal；查第一个实际失败依赖，先解决 ingress overload 和 observer lag。测量到达/处理速率、积压时间、Core apply/Book/FIFO/WAL、哈希/编码、核账、前后台 CPU/steal/RSS；仅删除重复工作、无关门或实行保留真实语义的合批，不丢行情、不扩大缓冲掩盖积压。核对公共 scorer 的实际前瞻暴露和更新、连续事件覆盖、模型恢复后的证据切面。验证 #904 对 `learner.rs` held.expires_ns 限制 stays、`host.rs` model_available 等消费者的修复无回归；排查其他真实误用。保留真正覆盖/保护/合法性。
 2. [#407 数学与首次价值](https://github.com/highfreqymjz/binance-usdc-mm/issues/407)：沿真实 local_continuation_from_facts→release_from_facts→exposure→普通生成元→处置→矩传播→编码/安装。ReleaseMetrics.stages 及现有拒绝原因定位瓶颈；基准及至少一个完整非基准合法候选优先，保留资源完成传播/交付。无实测 lead 时避免以 Funding 日历充当数小时经济视界；同一求解器资源可行提案与有证终端责任；不为挑正 B 改目标/终端。统计 review 不等于 T/H，T_g 估计不保证结清。检查联合候选的 stage/财富/误差而非仅行覆盖。正 B 与 Unknown/合法域/未搜索分别报告。
-3. [#410 经济责任](https://github.com/highfreqymjz/binance-usdc-mm/issues/410)：真实动态权益决定资金合法域，逐交易/费/Funding/外部资本流核对；现金 atoms 必须按配置实际单位转换；不固定金额/比例、不强制用满、无手工 T/T_g 日期。严格 log 正性区分真实破产、保守包络和数值缺口；若全候选 Unknown，检查 price support/committed_boundary/required_start_wealth/terminal 及实际逐仓责任；只收紧有证边界，不造价格范围、不删除真实保护。独立 Watchdog、真实保护权限及账户配置不因学习自动改变。
+3. [#410 经济责任](https://github.com/highfreqymjz/binance-usdc-mm/issues/410)：真实动态权益决定资金合法域，逐交易/费/Funding/外部资本流核对；现金 atoms 必须按配置实际单位转换；不固定金额/比例、不强制用满、无手工 T/T_g 日期。区分实际资金拒绝、未来净损失与条件矩证书缺口。
 4. [#408 真实验收](https://github.com/highfreqymjz/binance-usdc-mm/issues/408)：确定性 production fixture 正机会→Desired→durable Attempt（无实际网络发单），合法负机会/Keep、双侧、撤改单在途、部分成交/补单、隐藏成交、结算和费用。目标机执行完整 workspace check/test/release（维护者此前本机不跑测试，安排获准 CI/其他机器）。获准经营再验证真正 WS Attempt→ACK/Effect→Fill→库存→补单→反馈。保护恢复用本次停机 receipt、最新 verified WAL head/checkpoint、真实写入租约和唯一写者；#904 已实现每次交还重核 head 及成功分支租约等待；实测 handback.pending 失败后 Watchdog 再写、所有完成/恢复分支；不能仅凭旧报告、文件存在或保留 checkpoint 即证明结清。中断/断流/异常退出都须验收，保持账务和责任。
 5. [#411 真实遗留清理](https://github.com/highfreqymjz/binance-usdc-mm/issues/411)：按生产消费者和 profiling 删除确认冗余/无依据硬编码、失效的旧版本语义；不得为清理重做结构。每项注明替代/删除依据、反例、兼容性、测试；现行总协调 [#406](https://github.com/highfreqymjz/binance-usdc-mm/issues/406)，旧 #485 已合并关闭。P0 数据/故障与 A0 并行，必要精确约化及 A8/A10 可在闭环前做，不把长期研究加入上线前置。
 
@@ -91,7 +91,7 @@
 
 ## 计算优化现状（最终规范 §4.4；非全部上线前置）
 
-- 跨参数增量复用尚未实现：现金矩 m₁′=Lm₁+b₁，m₂′=Lm₂+2Dm₁+b₂。兼容情况下旧轨迹残差 R₁=ΔL m₁+Δb₁、R₂=ΔL m₂+2ΔD m₁+Δb₂，承接旧数值缺陷、终端/Funding/财富/动作 stage 与即时现金变化；原方程误差界及对数动作差有证才复用。先廉价界/必要检查点、局部传播，最后同一完整求解器；实测净节约才采用。不可把近似误差当严格界。
+- 跨参数增量复用尚未实现：现金矩 m₁′=Lm₁+b₁，m₂′=Lm₂+2Dm₁+b₂。兼容情况下旧轨迹残差 R₁=ΔL m₁+Δb₁、R₂=ΔL m₂+2ΔD m₁+Δb₂，承接旧数值缺陷、终端/Funding/财富/动作 stage 与即时现金变化；原方程误差界及效用动作差有证才复用。先廉价界/必要检查点、局部传播，最后同一完整求解器；实测净节约才采用。不可把近似误差当严格界。
 - 新记忆基残余历史：同基共享充分统计，真正新基底的预热 -ln ε/β_min 只是衰减因子，不是遗漏历史幅度证书，需有依据的残余界，否则受影响估值 Unknown；不设人为固定预热。
 - 有证低维库存续值、严格首次退出概率、H 增量共享、收紧 Mark 现金支持、真实部分清算规律、联合候选有证区域剪枝：当前仍是完整生成元续值、可达质量排序启发及实际覆盖内直接枚举；只按真实 profiling/经济/预测证据推进，不恢复 Schur/独立求解器或发布内策略迭代。
 - 数值/调度参数来源逐项说明（交易所/账户/所有者明确边界、数学及单位/精度、实测资源、前瞻统计）；真实协议超时/租约/限额、测试常数与策略阈值区别。无依据的数不能入生产，不为每个参数增加自动调参层。
@@ -103,7 +103,7 @@ A0 部分失败计时已实现，完整普查、cgroup v1/v2、可续接调度�
 ProductionLaw::committed_boundary 删除仅依赖逐仓/关闭 auto-add/触发清算而收紧现金下界的旧分支；保留原完整条件包络、迟到成交、费用、Funding 和资金需求。Binance 保险基金补偿有条件，不能据此无条件认证正财富。现有完整包络本身仍须在声明的模型价格/Mark、清算与费用支持上复核；没有充分支持则 Unknown。后续局部有证包络可收紧，不新增固定资金比例或强平概率门。本次源码最小修复尚未运行测试、未部署；#410/#408 保持开放。
 
 ### 二次源码审计（7254727d，未实测）
-P0 数学：当前 shifts 未限制 BBO 上方跳转，committed_boundary 用订单 max_price 计算市场/终端/Mark 全域现金证书，尚无相容证明；#410 核验跨 cap、强平、资金前缀、SCC 与严格 log。完整包络并非已验证。P0 前进性：后台曝光 legal=恒 Ok，全部候选预播种；Switch 同 cursor 全量普通行，逐 H 重建处置；ordinary_moment_piece 全域财富 hull 与全局斜率网格可使实际富足候选 unavailable 或资源耗尽。candidate_coverage 为结构覆盖而非完整经济读数。#407 修复。#409 cgroup v1 缺失、活跃峰值、全 funded lattice 失效、Mark without_basis 与 Missing 回传；区分数据、预算、财富与实际负优势。已确认 Book 持久结构及 SHA OnceLock，不重复优化。未运行测试/部署，实盘资格保持 NotVerified。
+P0 数学。#410 仍需核对条件现金增长界、强平和迟到成交。P0 前进性：后台曝光 legal=恒 Ok，全部候选预播种；Switch 同 cursor 全量普通行，逐 H 重建处置；ordinary_moment_piece 全域财富 hull 与全局斜率网格可使实际富足候选 unavailable 或资源耗尽。candidate_coverage 为结构覆盖而非完整经济读数。#407 修复。#409 cgroup v1 缺失、活跃峰值、全 funded lattice 失效、Mark without_basis 与 Missing 回传；区分数据、预算、财富与实际负优势。已确认 Book 持久结构及 SHA OnceLock，不重复优化。未运行测试/部署，实盘资格保持 NotVerified。
 
 ### 2026-12-13 最小充分准入审计（基线 18293e00）
 已确认 engine::quote_gate_for_model 对任意 authority_faults 全局拒绝、check_model_available 对任一 public gap 全局拒绝、healthy 对 halted 全局拒绝；其必要依赖/恢复语义须逐项验证，不能直接忽略真实故障。funded_inventory_lattice 对双方向共用最坏退出，FundedExposureBase::check 重复读取退出深度/资本项，是否重复计提须按实际资金桶证明。MarketSupport::of_limits 用订单价格过滤约束 Mark，和 #410 价格支持问题统一。现有 optimize_live_quotes 已接受排名未证的正优势，economic_valid_until 无统计 TTL，health::risk_usable 已按 book/private/account，不能重复实现。§6.1.1 冻结清退合同；本轮未改这些生产 gate 或运行测试，#407/#408/#409/#410/#411 仍待完成。

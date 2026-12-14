@@ -3,18 +3,18 @@
 //! Cancel or Amend at every passive price with a law (inside the spread, at
 //! the best, behind it within the covered depth) with every legal size
 //! (`reference::CandidateDomain`, streamed direct enumeration) — is staged
-//! (`pipeline::StageCut::stage`: the post-submission state law S_a and the
-//! reward j_a of its requests) and valued on the release table:
+//! (`pipeline::StageCut::stage`: the post-submission state law S_a with
+//! branch cash included before utility) and valued on the release table:
 //!
-//!   Q(a) = j_a + Σ_j w_a(j) V_j(now),   A(a) = Q(a) − Q(a0),
+//!   Q(a) = Σ_j w_a(j) V_j(now),   A(a) = Q(a) − Q(a0),
 //!   ε(a) = ‖w_a − w_0‖₁ E_V / 2 + (e_a·span_a + e_0·span_0) + r_a + r_0 + 4u(|Q(a)| + |Q(a0)|),
 //!   B(a) = A(a) − ε(a),
 //!
 //! E_V the span error of the values read (tails, interpolation), e the
 //! total-variation bound of the staged law's probability compression (the
 //! phase posteriors' truncation: a probability, e·span = L1·span/2 in
-//! USDC), r the half width of the
-//! immediate reward's enclosure, u the unit roundoff. Among every valued
+//! utility units), r the half width of the
+//! independent value enclosure, u the unit roundoff. Among every valued
 //! plan the one of largest positive B is chosen, ties to the first in the
 //! enumeration's stable legal order; with none, a0 (Keep/Wait). ε is
 //! numerical only: the reward enclosures of the model are not an
@@ -59,7 +59,7 @@ pub(crate) struct DecisionLaw<'a> {
     pub domain: Domain<'a>,
 }
 
-/// score(plan, cut, release) (§1): Q(a) = j_a + Σ w_a V and what bounds
+/// score(plan, cut, release) (§1): Q(a) = Σ w_a V and what bounds
 /// its numerical error.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PlanValue {
@@ -70,39 +70,24 @@ pub(crate) struct PlanValue {
     pub span_error: f64,
     /// The staged law's unresolved mass times the span of the values read.
     pub truncation: f64,
-    /// Independent enclosure error of the immediate reward and any
-    /// enclosing wealth-domain reads.
+    /// Independent enclosure error of the branch utility reads.
     pub rounding: f64,
 }
 
-/// The request reward is physical cash: it needs the staged states, not
-/// their wealth. Whether a state's wealth qualifies the read of its
-/// published moments is the read's own question (`ReleasedMoments::read_law`,
-/// per branch), asked once there.
-fn immediate_value(staged: &Staged) -> Result<Interval> {
+/// Branch cash has already shifted both moments before utility. A request
+/// consumes quota but never adds a cash amount to dimensionless utility.
+pub(crate) fn score(staged: &Staged, read: ValueRead) -> Result<PlanValue> {
     if staged.states.is_empty() {
         return Err("Unknown: economic plan has no staged state".into());
     }
-    staged.immediate.profit.validate()?;
-    Ok(staged.immediate.profit)
-}
-
-/// Q(a) of a staged plan read on the release (pure).
-pub(crate) fn score(staged: &Staged, read: ValueRead) -> Result<PlanValue> {
-    // Invalid weights are the decision's; a request reward that does not
-    // score is this plan's arithmetic.
-    let immediate = immediate_value(staged)
-        .map_err(|reason| format!("Unknown: numerically unresolved: the plan's request reward: {reason}"))?;
-    let sum = immediate.add(Interval::point(read.value))?;
-    let q = sum.midpoint();
-    let residual = sum.sub(Interval::point(q))?;
+    let q = read.value;
     // An exact staged law needs no bound on unrelated rows. In
     // particular 0 * infinity must not turn a finite read into NaN.
     let truncation = if staged.error == 0.0 { 0.0 } else { Interval::point(staged.error).scale(read.span)?.upper };
     if !(q.is_finite() && truncation.is_finite() && truncation >= 0.0) {
         return Err("Unknown: numerically unresolved: the plan's value is not finite".into());
     }
-    Ok(PlanValue { q, weights: read.weights, span_error: read.span_error, truncation, rounding: residual.upper.max(-residual.lower) })
+    Ok(PlanValue { q, weights: read.weights, span_error: read.span_error, truncation, rounding: 0.0 })
 }
 
 fn score_published(staged: &Staged, reader: &super::publication::ReleasedReader<'_>) -> Result<PlanValue> {
@@ -110,16 +95,9 @@ fn score_published(staged: &Staged, reader: &super::publication::ReleasedReader<
 }
 
 pub(crate) fn score_read(staged: &Staged, result: Result<(ValueRead, f64)>) -> Result<PlanValue> {
-    let (read, enclosure) = match result {
-        // −∞ needs every other branch bounded above: mass the staged law
-        // left unresolved has no certified upper bound.
-        Err(reason) if reason.starts_with(super::economic_value::RUIN) && staged.error > 0.0 => {
-            return Err(format!("Unknown: a branch reaches certified ruin beside unresolved mass {}", staged.error));
-        }
-        read => read?,
-    };
+    let (read, enclosure) = result?;
     let mut value = score(staged, read)?;
-    value.rounding = Interval::point(value.rounding).add(Interval::point(enclosure))?.upper;
+    value.rounding = enclosure;
     Ok(value)
 }
 
@@ -248,8 +226,6 @@ pub(crate) struct Selection {
     /// visited: the plans valued before it keep their B.
     pub search_ended: Option<String>,
     pub coverage: Coverage,
-    /// Keep reached certified ruin; `choice` ranks by own lower bounds.
-    pub baseline_ruin: bool,
     /// Aggregates over every plan valued or omitted, retained or not
     /// (a streaming selection keeps only the baseline and the current
     /// best in `valued` and the first omission of each kind in `omitted`).
@@ -929,13 +905,6 @@ struct Selector {
     selection: Selection,
     baseline: Vec<PlanValue>,
     incumbent: f64,
-    /// The baseline reaches certified ruin (−∞, `economic_value::RUIN`):
-    /// every certified finite candidate is strictly better, and the one of
-    /// the largest certified lower bound is chosen (`finish`).
-    baseline_ruin: bool,
-    /// The baseline's value at each cut of the support (None: certified
-    /// ruin there); `baseline` holds them only when every cut is finite.
-    baseline_cuts: Vec<Option<PlanValue>>,
     baseline_seen: bool,
     /// Keep only the baseline, the current best and the aggregates (the
     /// live decision); otherwise every valued and omitted plan (a release's
@@ -954,8 +923,7 @@ impl Selector {
     fn with_retention(streaming: bool) -> Self {
         Self {
             selection: Selection { runner_up_upper: f64::NEG_INFINITY, ..Selection::default() },
-            baseline: Vec::new(), incumbent: 0.0, baseline_ruin: false,
-            baseline_cuts: Vec::new(), baseline_seen: false, streaming, replaced: false,
+            baseline: Vec::new(), incumbent: 0.0, baseline_seen: false, streaming, replaced: false,
         }
     }
 
@@ -980,10 +948,9 @@ impl Selector {
             self.selection.valued.push(valued);
             return Ok(());
         }
-        let eligible = |plan: &Valued, ruin: bool| if ruin { plan.bound().is_finite() } else { plan.bound() > 0.0 };
         let better = match self.selection.valued.get(1) {
-            Some(best) => eligible(&valued, self.baseline_ruin) && valued.bound() > best.bound(),
-            None => eligible(&valued, self.baseline_ruin),
+            Some(best) => valued.bound() > 0.0 && valued.bound() > best.bound(),
+            None => valued.bound() > 0.0,
         };
         let upper = |plan: &Valued| plan.advantage + plan.error;
         self.replaced = better;
@@ -1005,25 +972,17 @@ impl Selector {
         Ok(())
     }
 
-    // On a flat cut with no hidden fills submitting an ordinary order
-    // changes no cash. Its value is bounded by the maximum certified
-    // terminal gain, divided by the cut's own positive wealth.
-    fn entire_region_dominated(&self, cuts: &[StageCut], reader: &super::publication::ReleasedReader<'_>) -> bool {
-        !cuts.is_empty() && self.baseline.len() == cuts.len() && self.baseline.iter().zip(cuts).all(|(baseline, cut)| {
-            let Some((wealth, probability_error)) = cut.zero_reward_support() else { return false };
-            if probability_error != 0.0 { return false; }
-            let Some(continuation) = reader.score_upper(None, wealth) else { return false };
+    // All plans share the same inventory support. Their advantage is
+    // the minimum over cuts, so one certified upper bound suffices.
+    // Bound the full difference, including uncertainty of the baseline.
+    fn region_dominated(&self, side: Option<usize>, cuts: &[StageCut], reader: &super::publication::ReleasedReader<'_>) -> bool {
+        self.baseline.len() == cuts.len() && self.baseline.iter().zip(cuts).any(|(baseline, cut)| {
+            let Some((wealth, error)) = cut.zero_reward_support() else { return false };
+            if error != 0.0 || baseline.span_error != 0.0 { return false; }
+            let Some(continuation) = reader.score_upper(side, wealth) else { return false };
             Interval::point(continuation).sub(Interval::point(baseline.q))
-                .is_ok_and(|bound| bound.upper <= self.incumbent)
-        })
-    }
-
-    fn pending_region_dominated(&self, side: usize, cuts: &[StageCut], reader: &super::publication::ReleasedReader<'_>) -> bool {
-        !cuts.is_empty() && self.baseline.len() == cuts.len() && self.baseline.iter().zip(cuts).all(|(baseline, cut)| {
-            let Some((wealth, probability_error)) = cut.zero_reward_support() else { return false };
-            if probability_error != 0.0 { return false; }
-            let Some(continuation) = reader.score_upper(Some(side), wealth) else { return false };
-            Interval::point(continuation).sub(Interval::point(baseline.q))
+                .and_then(|v| v.add(Interval::point(baseline.rounding)))
+                .and_then(|v| v.add(Interval::point(baseline.truncation)))
                 .is_ok_and(|bound| bound.upper <= self.incumbent)
         })
     }
@@ -1042,31 +1001,19 @@ impl Selector {
         Ok(())
     }
 
-    /// One plan's values or the Unknown that withholds it. Returns whether
-    /// the plan was valued.
     /// One plan's values, one per inventory of the support, or the
-    /// Unknown that withholds it. Every cut is classified before deciding
-    /// (the support has no known distribution, so one cut never stands for
-    /// the whole): at a cut where Keep reaches certified ruin (−∞) and the
-    /// plan is finite, B there is +∞ and does not bind the least B; where
-    /// the plan is ruined and Keep finite, B is −∞ (the plan is excluded);
-    /// where both are ruined, A is undefined (Unknown). The plan's B is the
-    /// least over the binding cuts (`least`); when Keep is ruined at every
-    /// cut the plan ranks by its own certified lower bound (`finish`).
-    /// Returns whether the plan was valued.
+    /// Unknown that withholds it. Every value is finite (the utility is
+    /// finite on every path, `RewardMoments::utility`); the plan's B is the
+    /// least over the cuts of its advantage over Keep at the same cut
+    /// (`least`). Returns whether the plan was valued.
     fn push(&mut self, candidate: Candidate, values: Vec<Result<PlanValue>>, work: &mut dyn SolverWork) -> Result<bool> {
         let baseline = candidate.plan.commands.is_empty();
-        let ruin = super::economic_value::RUIN;
-        let mut cuts: Vec<Option<PlanValue>> = Vec::with_capacity(values.len());
+        let mut cuts: Vec<PlanValue> = Vec::with_capacity(values.len());
         let mut unknown = None;
         for value in values {
             match value {
-                Ok(value) => cuts.push(Some(value)),
-                Err(reason) if reason.starts_with(ruin) => cuts.push(None),
-                Err(reason) if reason.starts_with("Unknown") => {
-                    unknown.get_or_insert(reason);
-                    cuts.push(None);
-                }
+                Ok(value) => cuts.push(value),
+                Err(reason) if reason.starts_with("Unknown") => { unknown.get_or_insert(reason); }
                 Err(reason) => return Err(reason),
             }
         }
@@ -1081,21 +1028,15 @@ impl Selector {
             if cuts.is_empty() {
                 return Err("the first candidate is not the baseline".into());
             }
-            let weights = cuts.iter().flatten().map(|value| value.weights.len()).sum();
+            let weights = cuts.iter().map(|value| value.weights.len()).sum();
             super::inventory::reserve_solver_items::<(usize, f64)>(work, weights)?;
             self.baseline_seen = true;
-            self.baseline_ruin = cuts.iter().all(Option::is_none);
-            if cuts.iter().all(Option::is_some) {
-                self.baseline = cuts.iter().flatten().cloned().collect();
-            }
-            self.baseline_cuts = cuts;
-            // Self-comparison is a zero placeholder. Baseline ruin is typed
-            // separately and excluded from ranking, never a nonfinite score.
-            let error = 0.0;
+            self.baseline = cuts;
+            // Self-comparison is a zero placeholder.
             reserve_selection_entry(&mut self.selection.valued, candidate_heap_bytes(&candidate), work)?;
-            self.selection.valued.push(Valued { candidate, advantage: 0.0, error });
+            self.selection.valued.push(Valued { candidate, advantage: 0.0, error: 0.0 });
             self.selection.valued_count = self.selection.valued_count.saturating_add(1);
-            return Ok(!self.baseline_ruin);
+            return Ok(true);
         }
         if !self.baseline_seen {
             return Err("the first candidate is not the baseline".into());
@@ -1107,76 +1048,34 @@ impl Selector {
             self.omit(candidate, reason, work)?;
             return Ok(false);
         }
-        if cuts.len() != self.baseline_cuts.len() {
+        if cuts.len() != self.baseline.len() {
             return Err("a plan is not valued at every inventory of the support".into());
         }
         let mut bounds = Vec::with_capacity(cuts.len());
-        let mut own = None::<(f64, f64)>;
-        for (plan, keep) in cuts.iter().zip(&self.baseline_cuts) {
-            match (plan, keep) {
-                (Some(plan), Some(keep)) => match advantage(plan, keep) {
-                    Ok(bound) => bounds.push(bound),
-                    Err(reason) => {
-                        self.omit(candidate, format!("Unknown: numerically unresolved: {reason}"), work)?;
-                        return Ok(false);
-                    }
-                },
-                // B = +∞ at this cut: it does not bind; the plan's own
-                // certified lower bound ranks it if no cut binds.
-                (Some(plan), None) => {
-                    let error = plan.span_error + plan.truncation + plan.rounding + 4.0 * EPS * plan.q.abs();
-                    if !(plan.q.is_finite() && error.is_finite()) {
-                        self.omit(candidate, "Unknown: numerically unresolved against a ruined baseline".into(), work)?;
-                        return Ok(false);
-                    }
-                    if own.is_none_or(|(q, e)| plan.q - error < q - e) {
-                        own = Some((plan.q, error));
-                    }
-                }
-                (None, Some(_)) => {
-                    work.recovered();
-                    self.omit(candidate, format!("{ruin}the plan reaches certified ruin where Keep is finite"), work)?;
-                    return Ok(false);
-                }
-                (None, None) => {
-                    work.recovered();
-                    self.omit(candidate, "Unknown: plan and Keep both reach certified ruin; their difference is undefined".into(), work)?;
-                    return Ok(false);
-                }
-            }
-        }
-        let (advantage, error) = if bounds.is_empty() {
-            own.ok_or("a plan has no valuation on the support")?
-        } else {
-            match least(&bounds) {
-                Ok(bounds) => bounds,
+        for (plan, keep) in cuts.iter().zip(&self.baseline) {
+            match advantage(plan, keep) {
+                Ok(bound) => bounds.push(bound),
                 Err(reason) => {
                     self.omit(candidate, format!("Unknown: numerically unresolved: {reason}"), work)?;
                     return Ok(false);
                 }
             }
+        }
+        let (advantage, error) = match least(&bounds) {
+            Ok(bounds) => bounds,
+            Err(reason) => {
+                self.omit(candidate, format!("Unknown: numerically unresolved: {reason}"), work)?;
+                return Ok(false);
+            }
         };
         self.retain_valued(Valued { candidate, advantage, error }, work)?;
         self.selection.valued_count = self.selection.valued_count.saturating_add(1);
-        if !self.baseline_ruin {
-            self.incumbent = self.incumbent.max(advantage - error);
-        }
+        self.incumbent = self.incumbent.max(advantage - error);
         Ok(true)
     }
 
     fn finish(mut self, search_ended: Option<String>, coverage: Coverage) -> Selection {
-        self.selection.choice = if self.baseline_ruin {
-            // B = +∞ for every certified finite plan: the largest lower bound.
-            self.selection.valued.iter().enumerate().skip(1)
-                .filter(|(_, valued)| valued.bound().is_finite())
-                .fold(None::<(usize, f64)>, |best, (index, valued)| match best {
-                    Some((_, bound)) if bound >= valued.bound() => best,
-                    _ => Some((index, valued.bound())),
-                })
-                .map(|(index, _)| index)
-        } else {
-            choose(&self.selection.valued)
-        };
+        self.selection.choice = choose(&self.selection.valued);
         // Retained in full: the runner-up from the plans not chosen.
         if !self.streaming {
             let chosen = self.selection.choice;
@@ -1186,7 +1085,6 @@ impl Selector {
                 .fold(f64::NEG_INFINITY, f64::max);
         }
         self.selection.search_ended = search_ended;
-        self.selection.baseline_ruin = self.baseline_ruin;
         self.selection.coverage = coverage;
         self.selection
     }
@@ -1265,8 +1163,8 @@ pub(crate) fn decide_over_support(
                     }
                 }
                 if send_now && valued && (baseline || selector.replaced) {
-                    region_dominated.set(selector.entire_region_dominated(stage_cuts, &reader));
-                    pending_dominated.set([0, 1].map(|side| selector.pending_region_dominated(side, stage_cuts, &reader)));
+                    region_dominated.set(selector.region_dominated(None, stage_cuts, &reader));
+                    pending_dominated.set([0, 1].map(|side| selector.region_dominated(Some(side), stage_cuts, &reader)));
                 }
                 Ok(valued)
             }
@@ -1285,7 +1183,6 @@ mod tests {
     use super::*;
     use crate::control::kernel::generator::tests::base;
     use crate::control::kernel::joint_fill;
-    use crate::control::reward::{REQUESTS, ValueVector};
     use std::collections::BTreeSet;
 
     fn joint(legs: Vec<JointLeg>) -> Candidate {
@@ -1320,13 +1217,11 @@ mod tests {
         Valued { candidate, advantage, error }
     }
 
-    /// S_a with `requests` sent now and its value read on one row.
-    fn staged_read(requests: f64, value: f64, row: usize, span_error: f64) -> (Staged, ValueRead) {
-        let mut immediate = ValueVector::zero();
-        immediate.resources[REQUESTS] = Interval::point(requests);
+    /// A staged law and its value read on one row.
+    fn staged_read(value: f64, row: usize, span_error: f64) -> (Staged, ValueRead) {
         let staged = Staged {
             states: vec![crate::control::pipeline::Branch { state: base(), cash: Interval::point(0.0), wealth: Some(Interval::point(1.0)), mass: 1.0 }],
-            immediate, error: 0.0,
+            error: 0.0,
         };
         (staged, ValueRead { value, weights: vec![(row, 1.0)], span_error, span: 0.01 })
     }
@@ -1335,9 +1230,8 @@ mod tests {
         let mut selector = Selector::new();
         let mut work = usize::MAX;
         for (row, (candidate, read)) in plans.into_iter().enumerate() {
-            let requests = candidate.plan.commands.len() as f64;
             let value = read.and_then(|(value, span_error)| {
-                let (staged, read) = staged_read(requests, value, row, span_error);
+                let (staged, read) = staged_read(value, row, span_error);
                 score(&staged, read).map(|value| vec![value])
             });
             let value = match value {
@@ -1464,68 +1358,44 @@ mod tests {
         assert!(least(&[]).is_err());
         // Through the selector: the plan valued at both inventories against
         // the baseline at each.
-        let at = |requests: f64, value: f64, row: usize| {
-            let (staged, read) = staged_read(requests, value, row, 0.00001);
+        let at = |value: f64, row: usize| {
+            let (staged, read) = staged_read(value, row, 0.00001);
             score(&staged, read).unwrap()
         };
         let mut selector = Selector::new();
         let mut work = usize::MAX;
-        selector.push(baseline(), vec![Ok(at(0.0, 0.0, 0)), Ok(at(0.0, 0.0010, 1))], &mut work).unwrap();
-        selector.push(joint(vec![bid(9999)]), vec![Ok(at(1.0, 0.0031, 2)), Ok(at(1.0, 0.0021, 3))], &mut work).unwrap();
-        assert!(selector.push(joint(vec![ask(10001)]), vec![Ok(at(1.0, 0.0031, 2))], &mut work).is_err());
+        selector.push(baseline(), vec![Ok(at(0.0, 0)), Ok(at(0.0010, 1))], &mut work).unwrap();
+        selector.push(joint(vec![bid(9999)]), vec![Ok(at(0.0031, 2)), Ok(at(0.0021, 3))], &mut work).unwrap();
+        assert!(selector.push(joint(vec![ask(10001)]), vec![Ok(at(0.0031, 2))], &mut work).is_err());
         let selection = selector.finish(None, Coverage::default());
         // A = .0031 at the first inventory and .0011 at the second.
         assert!((selection.valued[1].bound() - (0.0011 - 0.00001)).abs() < 1e-12);
         assert_eq!(selection.choice, Some(1));
     }
 
-    /// Support classified per inventory: Keep ruined at one inventory and
-    /// finite at the other; a plan finite at both is bounded only by the
-    /// finite inventory; a plan ruined where Keep is finite is excluded;
-    /// a plan ruined where Keep is ruined is Unknown.
+    /// Every cut of the support is valued (the utility is finite on every
+    /// path): B is the least advantage over the cuts; a plan Unknown at any
+    /// cut is omitted, and an Unknown Keep is the decision's Unknown.
     #[test]
-    fn ruin_is_classified_per_inventory_of_the_support() {
-        let at = |requests: f64, value: f64, row: usize| {
-            let (staged, read) = staged_read(requests, value, row, 0.00001);
+    fn every_cut_is_finite_and_an_unknown_cut_withholds_the_plan() {
+        let at = |value: f64, row: usize| {
+            let (staged, read) = staged_read(value, row, 0.00001);
             score(&staged, read).unwrap()
         };
-        let ruin = || Err(format!("{}test", crate::control::economic_value::RUIN));
+        let unknown = || Err("Unknown: test".to_string());
         let mut selector = Selector::new();
         let mut work = usize::MAX;
-        selector.push(baseline(), vec![ruin(), Ok(at(0.0, 0.0010, 1))], &mut work).unwrap();
-        assert!(!selector.baseline_ruin);
-        assert!(selector.push(joint(vec![bid(9999)]), vec![Ok(at(1.0, 0.5, 2)), Ok(at(1.0, 0.0021, 3))], &mut work).unwrap());
-        assert!(!selector.push(joint(vec![ask(10001)]), vec![Ok(at(1.0, 0.5, 2)), ruin()], &mut work).unwrap());
-        assert!(!selector.push(joint(vec![bid(9998)]), vec![ruin(), Ok(at(1.0, 0.9, 3))], &mut work).unwrap());
+        assert!(selector.push(baseline(), vec![Ok(at(-0.4, 0)), Ok(at(0.0010, 1))], &mut work).unwrap());
+        assert!(selector.push(joint(vec![bid(9999)]), vec![Ok(at(0.5, 2)), Ok(at(0.0021, 3))], &mut work).unwrap());
+        assert!(!selector.push(joint(vec![ask(10001)]), vec![Ok(at(0.5, 2)), unknown()], &mut work).unwrap());
         let selection = selector.finish(None, Coverage::default());
         assert_eq!(selection.valued.len(), 2);
-        // B from the finite inventory alone: .0021 − .0010 − errors.
+        // B from the binding inventory: .0021 − .0010.
         assert!((selection.valued[1].advantage - 0.0011).abs() < 1e-12);
         assert_eq!(selection.choice, Some(1));
-        assert!(selection.omitted.iter().any(|(_, reason)| reason.starts_with(crate::control::economic_value::RUIN)));
-        assert!(selection.omitted.iter().any(|(_, reason)| reason.contains("both reach certified ruin")));
-    }
-
-    /// Keep ruined at every inventory: plans rank by their own certified
-    /// lower bound; the baseline itself never wins.
-    #[test]
-    fn a_ruined_keep_everywhere_takes_the_best_certified_finite_plan() {
-        let at = |requests: f64, value: f64, row: usize| {
-            let (staged, read) = staged_read(requests, value, row, 0.00001);
-            score(&staged, read).unwrap()
-        };
-        let ruin = || Err(format!("{}test", crate::control::economic_value::RUIN));
-        let mut selector = Selector::new();
-        let mut work = usize::MAX;
-        assert!(!selector.push(baseline(), vec![ruin()], &mut work).unwrap());
-        selector.push(joint(vec![bid(9999)]), vec![Ok(at(1.0, -0.2, 2))], &mut work).unwrap();
-        selector.push(joint(vec![ask(10001)]), vec![Ok(at(1.0, -0.1, 3))], &mut work).unwrap();
-        let selection = selector.finish(None, Coverage::default());
-        assert!(selection.baseline_ruin);
-        assert_eq!(selection.choice, Some(2));
-        for entry in &selection.valued {
-            advantage_interval(entry).unwrap();
-        }
+        assert!(selection.omitted.iter().any(|(_, reason)| reason.starts_with("Unknown")));
+        let mut refused = Selector::new();
+        assert!(refused.push(baseline(), vec![unknown()], &mut work).unwrap_err().starts_with("Unknown"));
     }
 
     /// A test size rule: the venue minimum grows to 2 lots at prices ≥ 102
