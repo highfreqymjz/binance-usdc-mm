@@ -391,6 +391,9 @@ struct Totals {
     /// quota) refused: a plan-level count of live decisions, not by side.
     scan_plans_quota_refused: u64,
     scan_budget_ended: u64,
+    cut_to_diff_samples: u64,
+    cut_to_diff_missing: u64,
+    cut_to_diff_within_slo: u64,
     scan_positive_ended: u64,
     scan_elapsed_ns: u64,
     omissions: u64,
@@ -621,6 +624,17 @@ impl Totals {
         put("scan_plans_refused", i128::from(self.scan_plans_refused));
         put("scan_plans_quota_refused", i128::from(self.scan_plans_quota_refused));
         put("scan_positive_ended", i128::from(self.scan_positive_ended));
+        put("cut_to_diff_samples", i128::from(self.cut_to_diff_samples));
+        put("cut_to_diff_missing", i128::from(self.cut_to_diff_missing));
+        put("cut_to_diff_within_slo", i128::from(self.cut_to_diff_within_slo));
+        if self.cut_to_diff_samples > 0 {
+            put("cut_to_diff_slo_ppm", i128::from(self.cut_to_diff_within_slo) * 1_000_000
+                / i128::from(self.cut_to_diff_samples));
+        }
+        if self.elapsed_ns > 0 {
+            put("valuations_per_second_milli", i128::from(self.scan_quantities_valued)
+                * 1_000_000_000_000 / i128::from(self.elapsed_ns));
+        }
         put("scan_budget_ended", i128::from(self.scan_budget_ended));
         put("scan_elapsed_ns", i128::from(self.scan_elapsed_ns));
         put("omissions", i128::from(self.omissions));
@@ -1614,6 +1628,18 @@ impl OperatingMetrics {
             self.valuation = Some(Valuation { review_ns: u64::MAX, causes: [bit(Gap::DecisionUnknown); 2] });
             return;
         };
+        if !matches!(record.decision.choice, Choice::Unknown(_)) {
+            if let Some(ns) = note.cut_to_diff_ns {
+                latency.record(Stage::DecisionCutToDiff, ns);
+                self.each(|totals| {
+                    totals.cut_to_diff_samples += 1;
+                    totals.cut_to_diff_within_slo += u64::from(
+                        ns <= crate::model_lifecycle::resource_pressure::DECISION_SLO_NS);
+                });
+            } else {
+                self.each(|totals| totals.cut_to_diff_missing += 1);
+            }
+        }
         // The inputs this record valued. Evaluated at its application, with
         // an economic observation, it valued the state then: the open
         // episode, whose changes all came before, ends revalued. A deferred

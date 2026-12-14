@@ -359,7 +359,7 @@ impl ExecutionBelief {
                         && *generation == fact.generation && *price == price_ticks)
                     .map(|(_, _, entry)| entry.clone()))
                     .or_else(|| QueueEntry::begin(self.depth_ms, self.continuous_prints, self.depth_rebased, level,
-                        own_resting_lots(fact.side, fact.price_atoms), removal_ahead_odds)),
+                        own_resting_lots(fact.side, fact.price_atoms), removal_ahead_odds, &work)),
             };
             {
                 let had_history = queue_entry.is_some();
@@ -382,7 +382,7 @@ impl ExecutionBelief {
                     .filter(|(held, price, _)| *held == generation && *price == amend_ticks)
                 {
                     Some((_, _, entry)) => Some(entry.clone()),
-                    None => return QueueEntry::begin(self.depth_ms, self.continuous_prints, self.depth_rebased, amend_level, own_before, removal_ahead_odds)
+                    None => return QueueEntry::begin(self.depth_ms, self.continuous_prints, self.depth_rebased, amend_level, own_before, removal_ahead_odds, &work)
                         .map(|entry| (generation, amend_ticks, entry)),
                 };
                 QueueEntry::follow(&mut entry, self.depth_ms, self.depth_rebased, amend_level, own_before, removal_ahead_odds, &work);
@@ -621,9 +621,9 @@ impl ExecutionBelief {
             for order in Arc::make_mut(&mut self.orders).values_mut().filter(|order| entering(order)) {
                 let print = ordinary_lots.zip(print_ms)
                     .and_then(|(lots, ms)| allocation(order, lots).map(|p| (lots, ms, p)));
-                if order.price_ticks == price_ticks {
+                if order.price_ticks == price_ticks && order.queue_entry.is_some() {
                     match (order.queue_entry.as_mut(), print) {
-                        (Some(entry), Some((lots, ms, p))) if entry.has_room(&work) => entry.prints.push_back((ms, lots, p)),
+                        (Some(entry), Some((lots, ms, p))) if entry.has_room(&work, false) => entry.prints.push_back((ms, lots, p)),
                         _ => {
                             order.queue_entry = None;
                             if !order.queue_track.as_ref().is_some_and(|track| track.reached) {
@@ -635,7 +635,7 @@ impl ExecutionBelief {
                 }
                 if order.amend_entry.as_ref().is_some_and(|(_, price, _)| *price == price_ticks) {
                     match (order.amend_entry.as_mut(), print) {
-                        (Some((_, _, entry)), Some((lots, ms, p))) if entry.has_room(&work) => entry.prints.push_back((ms, lots, p)),
+                        (Some((_, _, entry)), Some((lots, ms, p))) if entry.has_room(&work, false) => entry.prints.push_back((ms, lots, p)),
                         _ => order.amend_entry = None,
                     }
                 }
@@ -993,11 +993,14 @@ enum QueueRest {
 
 impl QueueEntry {
     /// The record holds at most the published budget's live entries.
-    fn has_room(&self, work: &FilterWork) -> bool {
-        work.has_room(self.updates.len() + self.prints.len())
+    fn has_room(&self, work: &FilterWork, additional_odds: bool) -> bool {
+        let records = self.updates.len().saturating_add(self.prints.len())
+            .saturating_add(self.odds_by_cut.len());
+        work.has_room(records.saturating_add(usize::from(additional_odds)))
     }
 
-    fn begin(depth_ms: Option<u64>, prints: Option<(u64, u64)>, rebased: bool, level: Option<i64>, own_before: i64, odds: f64) -> Option<Self> {
+    fn begin(depth_ms: Option<u64>, prints: Option<(u64, u64)>, rebased: bool, level: Option<i64>, own_before: i64, odds: f64, work: &FilterWork) -> Option<Self> {
+        if !work.has_room(1) { return None; }
         let (ms, level) = depth_ms.filter(|_| !rebased).zip(level)?;
         Some(Self {
             collecting_since: prints.map(|(_, last)| last),
@@ -1013,11 +1016,12 @@ impl QueueEntry {
         let Some(held) = entry.as_mut() else { return };
         match (depth_ms.filter(|_| !rebased), level, held.updates.back().map(|update| update.0)) {
             (Some(ms), Some(level), Some(last)) if ms > last => {
-                if !held.has_room(work) {
+                let changed = held.odds_by_cut.get_max().is_none_or(|(_, old)| *old != odds);
+                if !held.has_room(work, changed) {
                     *entry = None;
                     return;
                 }
-                if held.odds_by_cut.get_max().is_none_or(|(_, old)| *old != odds) {
+                if changed {
                     held.odds_by_cut.insert(ms, odds);
                 }
                 held.updates.push_back((ms, level, own_before));

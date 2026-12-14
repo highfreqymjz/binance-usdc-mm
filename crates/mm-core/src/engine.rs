@@ -1799,6 +1799,23 @@ pub struct OperatingWalAnchor {
 }
 /// A freshly reconciled position still refused the same reduction.
 pub const REDUCE_REFUSED_HALT: &str = "reduce_refused_repeatedly";
+// The scheduling projection converts the gross ledger increment at one
+// evidenced rate. A late or undated new fill cannot use that shortcut.
+// Duplicates and fee/attribution updates leave gross turnover unchanged.
+fn book_execution(ledger: &mut Ledger, config: &mut Arc<Config>, trade: Trade) -> Result<i64> {
+    let execution_ms = trade.execution_ms;
+    let delta = ledger.trade(trade)?;
+    if delta != 0 && let Some(progress) = &config.volume_progress {
+        let end = progress.fx_until_ns.min(progress.target_ns);
+        if execution_ms.filter(|ms| *ms != 0).and_then(|ms| ms.checked_mul(1_000_000))
+            .is_none_or(|ns| !(progress.as_of_ns..end).contains(&ns))
+        {
+            Arc::make_mut(config).volume_progress = None;
+        }
+    }
+    Ok(delta)
+}
+
 impl State {
     /// Recover the settled native boundary for an exact generation from the
     /// durable terminal index, including when its WAL record was compacted.
@@ -7080,7 +7097,7 @@ impl State {
                     {
                         return Err("invalid authoritative forced execution".into());
                     }
-                    let delta = self.ledger.trade(trade.clone())?;
+                    let delta = book_execution(&mut self.ledger, &mut self.config, trade.clone())?;
                     self.halted.insert(reason.clone());
                     self.halted.insert("account_refresh_required".into());
                     self.position_confirmed = false;
@@ -8881,7 +8898,7 @@ impl State {
                 let owed = self.ledger.lookup_trade(trade.id)?
                     .is_some_and(|old| old.managed_order_id == Some(*order_id))
                     && !order.order.has_trade(trade.id);
-                let booked_delta = self.ledger.trade(booked)?;
+                let booked_delta = book_execution(&mut self.ledger, &mut self.config, booked)?;
                 if let Some(generation) = generation {
                     if booked_delta != 0 || owed {
                         self.execution.reached(OrderKey { id: *order_id, generation: *generation }, trade);

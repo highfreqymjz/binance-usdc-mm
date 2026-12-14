@@ -575,8 +575,8 @@ impl VolumeProgress {
             && self.required_rate(state, self.as_of_ns).is_some()
     }
 
-    /// Settlement units per calendar second. Deduct all subsequent bookings
-    /// even if late: an overestimate of progress can only reduce urgency.
+    /// Settlement units per calendar second. New bookings outside the
+    /// projection's conversion window invalidate it in book_execution.
     pub(crate) fn required_rate(&self, state: &crate::engine::State, now: u64) -> Option<f64> {
         let contract = &state.config.contract;
         let id = &contract.identity;
