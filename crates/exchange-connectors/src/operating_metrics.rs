@@ -334,6 +334,10 @@ struct Totals {
     depth_reason_ns: BTreeMap<&'static str, u64>,
     depth_ns: [u64; 5],
     scans: [u64; 32],
+    economic_counts: [u64; 6],
+    market_cpu: [u64; 3],
+    clock_changes: [u64; 3],
+    previous_clocks: Option<[u64; 3]>,
     depth_scans: [u64; 5],
     peak_weight_ppm: u64,
     latest_scan: Option<mm_core::control::select::ScanEvidence>,
@@ -614,6 +618,16 @@ impl Totals {
             .into_iter().zip(self.scans) {
             put(name, value.into());
         }
+        for (name, v) in ["scan_positive_cash", "scan_fifo_blocked", "scan_sampling_blocked",
+            "scan_search_blocked", "scan_fifo_atoms", "scan_fifo_classes"].into_iter().zip(self.economic_counts) {
+            put(name, v.into());
+        }
+        for (name, v) in ["scan_lag_changes", "scan_hold_changes", "scan_release_changes"].into_iter().zip(self.clock_changes) {
+            put(name, v.into());
+        }
+        for (name, v) in ["market_cpu_samples", "market_apply_cpu_ns", "market_max_apply_cpu_ns"].into_iter().zip(self.market_cpu) {
+            put(name, v.into());
+        }
         put("scan_peak_weight_ppm", self.peak_weight_ppm.into());
         put("proposals_ready", self.proposals_ready.into());
         put("decisions_applied", self.decisions_applied.into());
@@ -865,6 +879,7 @@ impl Wealth {
 struct Resources {
     sample: Option<ResourceSample>,
     event_thread_cpu_ns: Option<u64>,
+    flow: [u64; 5],
 }
 use crate::model_lifecycle::resource_pressure::thread_cpu_ns;
 impl Resources {
@@ -872,6 +887,7 @@ impl Resources {
         Self {
             sample: log.resources(),
             event_thread_cpu_ns: thread_cpu_ns(),
+            flow: mm_core::joint::response::flow_metrics(),
         }
     }
     /// The change since `open`. CPU steal and memory pressure are separate
@@ -880,6 +896,10 @@ impl Resources {
     /// time tasks stalled on memory. `resource_sources` says which the host
     /// offered (`ResourceSample::*` bits); a source not offered has no field.
     fn change(&self, open: &Self, out: &mut Vec<(&'static str, i128)>) {
+        for (i, name) in ["flow_cache_hits", "flow_operator_builds", "flow_build_errors", "flow_build_ns"].into_iter().enumerate() {
+            out.push((name, i128::from(self.flow[i].saturating_sub(open.flow[i]))));
+        }
+        out.push(("flow_process_max_build_ns", self.flow[4].into()));
         if let (Some(now), Some(then)) = (self.event_thread_cpu_ns, open.event_thread_cpu_ns) {
             out.push(("event_thread_cpu_ns", i128::from(now.saturating_sub(then))));
         }
@@ -1143,6 +1163,16 @@ impl OperatingMetrics {
     }
 
     /// Count dequeued wire frames before Core acceptance or deduplication.
+    pub fn note_market_cpu(&mut self, start: u64) {
+        if let Some(ns) = thread_cpu_ns().and_then(|t| t.checked_sub(start)) {
+            self.each(|totals| {
+                totals.market_cpu[0] += 1;
+                totals.market_cpu[1] = totals.market_cpu[1].saturating_add(ns);
+                totals.market_cpu[2] = totals.market_cpu[2].max(ns);
+            });
+        }
+    }
+
     pub fn note_frame(&mut self, body: &crate::stream::Body) {
         use mm_core::input::PublicStream::*;
         let i = match body {
@@ -1970,6 +2000,14 @@ impl OperatingMetrics {
             totals.decisions += 1;
             if decision.live_scan.is_some() {
                 let e = scan.evidence;
+                if let Some(clocks) = e.clocks_ns
+                    && let Some(previous) = totals.previous_clocks.replace(clocks) {
+                    for i in 0..3 { totals.clock_changes[i] += u64::from(previous[i] != clocks[i]); }
+                }
+                for (total, value) in totals.economic_counts.iter_mut().zip([
+                    e.positive_cash, e.fifo_blocked, e.sampling_blocked, e.search_blocked,
+                    e.fifo_atoms.iter().sum(), e.fifo_classes.iter().sum(),
+                ]) { *total = total.saturating_add(value); }
                 totals.latest_scan = Some(e);
                 totals.scan_insufficient_support = totals.scan_insufficient_support.saturating_add(e.insufficient_support);
                 totals.scan_single_block += u64::from(e.time_blocks == 1);
@@ -2162,6 +2200,9 @@ impl OperatingMetrics {
         };
         latency.record(Stage::AttemptToSend, send_ns.saturating_sub(trace.attempt_ns));
         if let Some(certificate) = intent.and_then(|intent| intent.decision_certificate.as_ref()) {
+            if let Some(elapsed) = intent.and_then(|i| send_ns.checked_sub(i.created_ns)) {
+                latency.record(Stage::DecisionCommitToSend, elapsed);
+            }
             if let Some(elapsed_ns) = send_ns.checked_sub(certificate.checked_ns) {
                 latency.record(Stage::DecisionCutToSend, elapsed_ns);
             }

@@ -1321,6 +1321,15 @@ pub struct ScanEvidence {
     /// coordinates are money (gross, fee, release, net), last is utility error.
     #[serde(deserialize_with = "Option::deserialize")]
     pub economics: Option<[i64; 5]>,
+    /// Signed terms sum to net cash before fixed-point rounding.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub cash_parts_pico: Option<[i64; 6]>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub rejected_cash_parts_pico: Option<[i64; 6]>,
+    pub positive_cash: u64,
+    pub fifo_blocked: u64,
+    pub sampling_blocked: u64,
+    pub search_blocked: u64,
     pub family_bound: u64,
     pub legal: u64,
     /// Utility gain, sampling, FIFO, search increment, marked gain,

@@ -60,7 +60,7 @@ rejected_index 是下界最高且下界非正的候选在上述记录中的零�
 
 ## 运算上界的读法
 
-每侧每个价格最多七个数量来源，分别为参考量、最小合法量、单侧驻点或断点优胜量、服务端点、库存过零点、旧单余量、容量。新挂单细化上限取容量和最大样本服务量的较小值，至少保留合法最小量。潜在服务为零仍计入未覆盖。单侧各有一次撤单，双侧只对每价合法且可估值的一个数量和撤单做组合，单腿下界非正也可参与联合估值。仅一个领先价格对增加至多四个联合邻点和八次独立单腿复核。含 Keep 的评分家族上界为 1+2(7P+1)+(P+1)²+12，P=6 时为 148。该上界不包含未提案的价格和数量，不能据此断言全局最优。
+每侧每个价格最多七个数量来源，分别为参考量、最小合法量、单侧驻点或断点优胜量、服务端点、库存过零点、旧单余量、容量。新挂单细化上限取容量和最大样本服务量的较小值，至少保留合法最小量。潜在服务为零仍计入未覆盖。单侧各有一次撤单，双侧只对每价合法且可估值的一个数量和撤单做组合，单腿下界非正也可参与联合估值。仅一个领先价格对增加至多四个联合邻点和八次独立单腿复核。含 Keep 的评分家族上界为 1+2(7P+1)+(P+1)²+12，P=6 时为 148。实际 family_bound 在读取收益之前按各价数量上限、可用断点数、可用撤单和不交叉价格对收紧。无可细化价格对时去除联合邻点预算。禁止按最终胜出或实际遍历数量缩小家族。该上界不包含未提案的价格和数量，不能据此断言全局最优。
 
 决策记录中 no_service 是未覆盖价格的子集。mandate_refused、额度拒绝和 unsafe_pair 分开计数。nonpositive_gain 记录相对 Keep 的效用点估计非正，uncertain_gain 记录点估计为正但下界未过零。best_rejected_pico 记录下界最高的已估值落选非正下界方案的点估计和下界，各乘 10¹² 后取整，单位为无量纲效用，不是现金。没有这类候选时为 null。
 
@@ -81,3 +81,11 @@ scan_pair_quantities_domain 统计进入联合候选列表的组合，已剔除�
 3. surface_started 应等于 surface_active、surface_matured 与 surface_dropped 之和。reset 统计中断次数，dropped 统计丢掉的起点数。容量和间距导致的未启动另计。change_fraction 只覆盖不重叠成熟区间的相邻观测。
 4. match_excluded 按持单窗、释放窗、答复延迟、价差、在场订单额外价位顺序互斥计数。共同权重下路径有效量为 1/∑w²，时间块有效量为 1/∑(∑块内 w)²，后者乘 1000 写入 block_effective_milli。只有一个时间块时在费用和候选循环前拒绝经济估值。各候选复用分组，按校准后的真实权重重新计算误差。scan_weighted 是计算有效量均值的扫描次数分母。
 5. Post、Cancel、Amend 按此顺序记录 clock_source、answer_mass_ppm、rejection_source、timing_missing、outcome_missing。保留累计答复概率首次达到 0.5 的时间点，未达一半即缺失，不能对截断分布重归一化。operation_ns 为各操作向上取二次幂的答复时钟。clocks_ns 依次为 Post 延迟、持单和释放窗口。没有 Post 时钟无法构造共同窗口。Cancel 或 Amend 时钟缺失或不早于持单终点时，该操作不可估值。Post 和 Cancel 在首次答复前的结构性假设明确标记，已答复后不因统计衰减再次启用。Amend 需要独立拒绝和终止证据。缺少结果证据只阻止依赖该操作的候选。非原子双侧的独立准入规则见报价归因。
+
+### 运行切面与归因
+
+- 持单、释放、Post、价差及在场价位仍须精确匹配。操作证据按真实时间边界读取。撤单可读取同时刻的 Post 或 Amend 前缀，改单可读取同时刻的 Post 排队快照。禁用操作不约束无关候选。相邻起点按可复用路径检查间距，避免窗口交替时重复占满在途容量。
+- 双侧先估联合价值，非原子发送仍要求每个单腿独立合格。scan_pair_quantities_valued、scan_pair_nonpositive_leg 和 scan_pair_positive_blocked 分开记录。scan_positive_cash 统计净现金为正的已估值候选。对相对 Keep 效用点估计为正而下界未过零者，依次归入 scan_fifo_blocked、scan_sampling_blocked 或 scan_search_blocked，三者互斥。
+- cash_parts_pico 与 rejected_cash_parts_pico 分别对应当前展示方案及下界最高的非正下界方案。按顺序为起始清算基准抵扣、进入价差、负 Maker 费用、持单及剩余库存价格变动、反向 Maker 释放价差、负末端清算压力（含 Taker 费）。六项均为现金乘 10¹² 后取整，取整之前合计等于净现金。压力估值不生成 Taker 指令。marked_gain 与压力后 gain 的差额用于核对相对 Keep 的效用影响。
+- scan_fifo_atoms、scan_fifo_classes 分别累计合并前后排位数。scan_lag_changes、scan_hold_changes、scan_release_changes 比较相邻已识别扫描窗口。market_apply_cpu_ns 和 market_max_apply_cpu_ns 只统计事件线程应用公开帧的 CPU 时间，分母为 market_cpu_samples。ingress_to_applied_decision 与 decision_commit_to_send 区分输入至决策应用、已写入意图至发送的耗时。
+- flow_cache_hits、flow_operator_builds、flow_build_errors、flow_build_ns 是跨工作线程累计量在报告期间的增量，flow_process_max_build_ns 是进程历史峰值。常驻算子按每线程 SCRATCH_BYTES 逻辑预算逐出，临时构建工作区单独受限。无可用算子时返回未知，不替换为静态预测。

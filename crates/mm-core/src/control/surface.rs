@@ -197,8 +197,16 @@ impl Sample {
                 + std::mem::size_of::<Vec<(i64,i64)>>() + 2 * std::mem::size_of::<usize>())
             .sum::<usize>()
     }
-    fn slot(&self, amend: bool) -> usize {
-        usize::from(amend && self.start.amend.is_some_and(|t| t != self.lag))
+    // Prefixes are identified by time, not by the command that froze them.
+    fn slot(&self, time: Option<u64>) -> usize {
+        usize::from(time.is_some_and(|t| t != self.lag))
+    }
+    fn cancellation(&self, level: &Level, time: Option<u64>) -> Option<Print> {
+        let t = time?;
+        if t == self.lag { return Some(level.entries[0].before); }
+        if self.start.amend == Some(t) { return Some(level.entries[1].before); }
+        if self.start.cancel == Some(t) { return level.before_cancel; }
+        None
     }
     fn depth(&mut self, now: u64, mut quantity: impl FnMut(usize, i64) -> Option<i64>) {
         let age = now.saturating_sub(self.start.at);
@@ -321,7 +329,8 @@ const INTERRUPTS: [&str; 12] = [
 // cannot be pooled without reconstructing their actual counterfactual.
 fn mismatch(row: &Sample, b: &BookCut, h: u64, lag: u64, release: u64) -> Option<usize> {
     [row.h != h, row.release_ns != release, row.lag != lag || (b.resting.contains(&true)
-            && ((b.amend.is_some() && b.amend != row.start.amend) || (b.cancel.is_some() && b.cancel != row.start.cancel))),
+            && (b.amend.is_some_and(|t| t != lag && Some(t) != row.start.amend)
+                || b.cancel.is_some_and(|t| t != lag && Some(t) != row.start.amend && Some(t) != row.start.cancel))),
         row.start.price[1] - row.start.price[0] != b.price[1] - b.price[0],
         (0..2).any(|s| b.working[s].is_some_and(|p|
                 row.start.working[s].is_none_or(|old| old - row.start.price[s] != p - b.price[s])))]
@@ -447,8 +456,8 @@ impl Surface {
         let spacing = (h + release_ns).div_ceil(ORIGINS as u64);
         if starts.len() >= ORIGINS {
             self.skipped_capacity = self.skipped_capacity.saturating_add(1);
-        } else if starts.last().is_some_and(|a| {
-            (a.h, a.lag, a.release_ns) == (h, lag, release_ns) && b.at - a.start.at < spacing
+        } else if starts.iter().rev().take_while(|a| b.at - a.start.at < spacing).any(|a| {
+            mismatch(a, &b, h, lag, release_ns).is_none()
         }) {
             self.skipped_spacing = self.skipped_spacing.saturating_add(1);
         } else {
@@ -642,6 +651,10 @@ pub struct Economics {
 pub struct Score {
     /// Entry spread before fees. Gross less spread is markout when flat.
     pub entry_spread: f64,
+    pub maker_paid: f64,
+    pub movement: f64,
+    pub reverse_maker: f64,
+    pub initial_credit: f64,
     pub gain: f64,
     /// Cash in the same units as Economics::wealth, including the
     /// initial immediate-exit benchmark credit in raw and net.
@@ -674,6 +687,8 @@ pub struct Action {
     pub termination: bool,
     pub cancel_trace: bool,
     pub amend_trace: bool,
+    pub(super) amend_ns: Option<u64>,
+    pub(super) cancel_ns: Option<u64>,
     pub new: Option<Leg>,
 }
 impl Action {
@@ -685,6 +700,7 @@ impl Action {
             termination: false,
             cancel_trace: false,
             amend_trace: false,
+            amend_ns: None, cancel_ns: None,
         }
     }
     fn filled(self, row: &Sample, s: usize) -> (f64, f64, f64) {
@@ -693,7 +709,7 @@ impl Action {
     fn at(self, row: &Sample, s: usize, bin: usize) -> (f64, f64, f64) {
         // A rejected amendment still uses the requested amendment trace.
         // Keep has no command and uses the common observation grid.
-        let slot = row.slot(self.amend_trace || self.old.is_some() && (self.new.is_some() || self.termination));
+        let slot = row.slot(self.amend_ns);
         let prints = |l: &Level| match bin {
             0 => l.entries[slot].before,
             1 => l.entries[slot].mid,
@@ -706,7 +722,7 @@ impl Action {
             let l = &row.leg[s][leg.k];
             let cancel_prefix = self.cancel_trace && bin < 2;
             let v = if cancel_prefix || self.change && self.new.is_none() && !self.termination {
-                l.before_cancel.expect("cancel clock matched before scoring")
+                row.cancellation(l, self.cancel_ns).expect("cancel clock matched before scoring")
             } else if !self.change || self.new.is_some_and(|n| row.leg[s][n.k].entries[slot].queue.is_none()) {
                 prints(l)
             } else { l.entries[slot].before };
@@ -768,6 +784,9 @@ impl Sample {
             q += sign(s) as f64 * v;
         }
         let gross = c + paid;
+        let mut reverse_maker = 0.;
+        let mut terminal_move = 0.;
+        let mut terminal_fee = 0.;
         let mut occupancy = None;
         if q != 0. {
             let s = usize::from(q > 0.);
@@ -778,20 +797,26 @@ impl Sample {
             let out = l.queue.map_or(0., |z| l.late.fill(z as f64).min(q.abs()));
             let rest = q.abs() - out;
             let side = q.signum();
-            c += side * out * (self.end.price[s] as f64 - self.end.mid()) * e.tick
-                - out * fees.maker[s];
+            reverse_maker = side * out * (self.end.price[s] as f64 - self.end.mid()) * e.tick;
+            c += reverse_maker - out * fees.maker[s];
             paid += out * fees.maker[s];
             if diagnostic.is_some() {
                 occupancy = Some((self.exits[s].exposure(q.abs(), self.release_ns), rest));
             }
             if rest > 0. {
                 let (sweep, taker_fee) = fees.sweep(1-s,rest)?;
-                c += rest * side * (self.last.mid() - self.end.mid()) * e.tick - sweep;
+                terminal_move = rest * side * (self.last.mid() - self.end.mid()) * e.tick;
+                terminal_fee = taker_fee;
+                c += terminal_move - sweep;
                 stress = sweep;
                 paid += taker_fee;
             }
         }
         if let Some((score, w)) = diagnostic {
+            score.entry_spread += w * (fills[1].1 - fills[0].1) * e.tick;
+            score.maker_paid += w * (paid - terminal_fee);
+            score.movement += w * (q * m * e.tick + terminal_move);
+            score.reverse_maker += w * reverse_maker;
             score.raw_cash += w * gross;
             score.fees_paid += w * paid;
             score.release_cost += w * (gross - paid - c);
@@ -905,12 +930,18 @@ impl Query<'_> {
         {
             return Err("Unknown: invalid valuation inputs");
         }
+        let a = a.map(|mut p| {
+            p.cancel_ns = self.b.cancel;
+            if p.amend_trace || p.old.is_some() && (p.new.is_some() || p.termination) {
+                p.amend_ns = self.b.amend;
+            }
+            p
+        });
         let keep = a.map(|p| Action {
             change: false,
             new: None,
             ..p
         });
-        let opening = e.inventory == 0 && a.iter().all(|leg| leg.old.is_none());
         let mut result = Score::default();
         let mut var = 0.;
         let mut sq = 0.;
@@ -925,8 +956,8 @@ impl Query<'_> {
         for (idx, &(row, base)) in self.rows.iter().enumerate() {
             if (0..2).any(|s| {
                 ((a[s].cancel_trace || a[s].change && !a[s].termination && a[s].new.is_none())
-                    && a[s].old.is_some_and(|(n,_)| row.leg[s][n.k].before_cancel.is_none()))
-                    || a[s].new.is_some_and(|n| row.leg[s][n.k].entries[row.slot(a[s].old.is_some())].outside)
+                    && a[s].old.is_some_and(|(n,_)| row.cancellation(&row.leg[s][n.k], a[s].cancel_ns).is_none()))
+                    || a[s].new.is_some_and(|n| row.leg[s][n.k].entries[row.slot(a[s].amend_ns)].outside)
                     || a[s].old.is_some_and(|(n, _)| row.leg[s][n.k].outside)
             }) {
                 return Err("Unknown: entry queue coverage");
@@ -1025,9 +1056,6 @@ impl Query<'_> {
             if !k.is_finite() {
                 return Err("Unknown: nonfinite Keep utility");
             }
-            if opening && g != 0 {
-                result.entry_spread += w * (fills[1].1 - fills[0].1) * e.tick;
-            }
             // Mark residual inventory at the terminal mid only to attribute
             // stress. Dispatch still charges the entire priced liquidation.
             result.marked_gain += w * (utility(c + stress,e.wealth) - marked_keep);
@@ -1071,6 +1099,7 @@ impl Query<'_> {
             return Err("Unknown: insufficient effective paths");
         }
         // Only occupied blocks contribute to either sum.
+        result.initial_credit = initial;
         result.raw_cash += initial;
         result.net_cash += initial;
         let blocks = &blocks[..self.time_blocks()];
@@ -1137,6 +1166,7 @@ impl Query<'_> {
             let value = |l: [Leg; 2]| {
                 let actions = array::from_fn(|s| Action {
                     old: old[s],
+                    amend_ns: old[s].and(self.b.amend),
                     ..Action::post(l[s])
                 });
                 row.cash(row.fills(actions), e, cost, None).map(|v| v.0)
@@ -1229,7 +1259,7 @@ impl Query<'_> {
         let mut first = 0.;
         for &(row,w) in &self.rows {
             let level = &row.leg[s][leg.k];
-            let entry = level.entries[row.slot(self.b.resting[s])];
+            let entry = level.entries[row.slot(if self.b.resting[s] { self.b.amend } else { None })];
             if entry.outside { return None; }
             let d = (entry.fill(level.total) as i64).min(cap);
             if d <= 0 { continue; }
@@ -1364,6 +1394,14 @@ mod tests {
         assert_eq!(l.entries[1].fill(l.total),1.);
         b.bind_working(0,99);
         assert_eq!(mismatch(row,&b,8,2,8),None);
+        b.cancel = Some(4);
+        b.amend = Some(2);
+        assert_eq!(mismatch(row,&b,8,2,8),None);
+        assert_eq!(row.cancellation(&l,b.cancel).unwrap().at,4.);
+        assert_eq!(row.slot(b.amend),0);
+        b.cancel = Some(5);
+        assert_eq!(mismatch(row,&b,8,2,8),Some(2));
+        b.cancel = Some(3);
         b.bind_working(0,80);
         assert_eq!(mismatch(row,&b,8,2,8),Some(4));
     }
@@ -1459,6 +1497,45 @@ mod tests {
             assert!(sign * score.gain > 0.);
             assert!(sign * score.net_cash > 0.);
         }
+    }
+
+    #[test]
+    fn rank_tail_is_equivalent_at_every_service_boundary() {
+        let row = sample();
+        let mut next = row.clone();
+        next.start.at += row.h + row.release_ns;
+        let q = query(&row, &next);
+        let bound = q.rank_ceiling(0, LEG.k);
+        assert_eq!(bound, 3);
+        for change in [false, true] {
+            let action = |rank| Action {
+                old: Some((LEG, rank)), change, cancel_ns: row.start.cancel,
+                ..Default::default()
+            };
+            for bin in 0..3 {
+                assert_eq!(action(bound).at(&row,0,bin), action(bound+100).at(&row,0,bin));
+            }
+        }
+    }
+
+    #[test]
+    fn partial_reverse_maker_release_decomposes_residual_stress_once() {
+        let mut row = sample();
+        row.release[1].queue = Some(0);
+        row.release[1].late.at = 1.;
+        row.last.price = [98, 100];
+        let mut fees = Fees::default();
+        fees.maker[1] = 0.125;
+        fees.push(0, 2, 1.5, 0.5);
+        let mut score = Score::default();
+        let (cash, stress) = row.cash([(2., -2., 0.5), (0., 0., 0.)], E, &fees,
+            Some((&mut score,1.))).unwrap();
+        assert_eq!(stress, 1.5);
+        assert_eq!(score.maker_paid, 0.625);
+        assert_eq!(score.movement, -1.);
+        assert_eq!(score.reverse_maker, 1.);
+        assert_eq!(cash, score.entry_spread - score.maker_paid + score.movement
+            + score.reverse_maker - stress);
     }
 
     #[test]
@@ -1583,6 +1660,8 @@ mod tests {
         assert_eq!(score.joint, 0.);
         assert_eq!(score.fees_paid, LEG.fee);
         assert_eq!(score.raw_cash - score.fees_paid - score.release_cost, score.net_cash);
+        assert_eq!(score.initial_credit + score.entry_spread - score.maker_paid + score.movement
+            + score.reverse_maker - score.stress, score.net_cash);
     }
 
     #[test]

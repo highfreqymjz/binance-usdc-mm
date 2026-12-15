@@ -787,7 +787,7 @@ fn dyadic(drift: &[f64], n: usize, step_seconds: f64, doublings: usize) -> Resul
     Ok((nodes, defect))
 }
 
-// One bounded operator per worker. The two constant coordinates are
+// Bounded window cache per worker. The two constant coordinates are
 // baseline rates, so neither current depth nor memory belongs in the key.
 struct FlowOperator {
     beta: Vec<f64>,
@@ -797,8 +797,69 @@ struct FlowOperator {
     clocks: [u64; 3],
     rows: [[Vec<f64>; 2]; 3],
 }
+#[derive(Default)]
+struct FlowCache {
+    operators: std::collections::VecDeque<FlowOperator>,
+    used: usize,
+}
+
+impl FlowOperator {
+    fn bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.beta.capacity() * 8
+            + self.excitation.capacity() * std::mem::size_of::<Vec<Vec<f64>>>()
+            + self.excitation.iter().map(|v| v.capacity() * std::mem::size_of::<Vec<f64>>()).sum::<usize>()
+            + self.excitation.iter().flatten().map(|v| v.capacity() * 8).sum::<usize>()
+            + self.rows.iter().flatten().map(|v| v.capacity() * 8).sum::<usize>()
+    }
+}
+
 thread_local! {
-    static FLOW: std::cell::RefCell<Option<FlowOperator>> = const { std::cell::RefCell::new(None) };
+    static FLOW: std::cell::RefCell<FlowCache> = std::cell::RefCell::new(FlowCache::default());
+}
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+static FLOW_HITS: AtomicU64 = AtomicU64::new(0);
+static FLOW_BUILDS: AtomicU64 = AtomicU64::new(0);
+static FLOW_FAILURES: AtomicU64 = AtomicU64::new(0);
+static FLOW_BUILD_NS: AtomicU64 = AtomicU64::new(0);
+static FLOW_MAX_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide counters for all workers. Never read by the solver.
+pub fn flow_metrics() -> [u64; 5] {
+    [FLOW_HITS.load(Relaxed), FLOW_BUILDS.load(Relaxed), FLOW_FAILURES.load(Relaxed),
+        FLOW_BUILD_NS.load(Relaxed), FLOW_MAX_NS.load(Relaxed)]
+}
+
+impl FlowCache {
+    fn get(&mut self, law: &Parameters, clocks: [u64;3], mult: f64, strengths: [f64;2]) -> Result<&FlowOperator> {
+        // Do not retain previous models. All entries use one generator.
+        if self.operators.front().is_some_and(|op| op.mult != mult || op.strengths != strengths
+            || op.beta != law.beta || op.excitation != law.excitation) {
+            self.operators.clear();
+            self.used = 0;
+        }
+        if let Some(i) = self.operators.iter().position(|op| op.clocks == clocks) {
+            if i > 0 { self.operators.swap(0, i); }
+            FLOW_HITS.fetch_add(1, Relaxed);
+        } else {
+            let start = std::time::Instant::now();
+            let built = flow_operator(law, clocks, mult, strengths);
+            let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            FLOW_BUILDS.fetch_add(1, Relaxed);
+            FLOW_BUILD_NS.fetch_add(ns, Relaxed);
+            FLOW_MAX_NS.fetch_max(ns, Relaxed);
+            let op = built.inspect_err(|_| { FLOW_FAILURES.fetch_add(1, Relaxed); })?;
+            let bytes = op.bytes();
+            let budget = crate::control::surface::SCRATCH_BYTES;
+            if bytes > budget { return Err("conditional operator exceeds cache budget".into()); }
+            while self.used > budget - bytes {
+                let old = self.operators.pop_back().ok_or("invalid flow cache accounting")?;
+                self.used -= old.bytes();
+            }
+            self.used += bytes;
+            self.operators.push_front(op);
+        }
+        self.operators.front().ok_or_else(|| "empty conditional flow cache".into())
+    }
 }
 
 fn flow_operator(law: &Parameters, clocks: [u64; 3], mult: f64, strengths: [f64; 2]) -> Result<FlowOperator> {
@@ -873,14 +934,9 @@ pub(crate) fn conditional_marks(
     }
     FLOW.with(|slot| {
         let mut cache = slot.borrow_mut();
-        if !cache.as_ref().is_some_and(|op| op.clocks == clocks && op.mult == mult
-            && op.strengths == strengths && op.beta == law.beta && op.excitation == law.excitation)
-        {
-            *cache = None;
-            *cache = Some(flow_operator(law, clocks, mult, strengths)?);
-        }
+        let op = cache.get(law, clocks, mult, strengths)?;
         let mut counts = [[0.; 2]; 3];
-        for (out, rows) in counts.iter_mut().zip(&cache.as_ref().unwrap().rows) {
+        for (out, rows) in counts.iter_mut().zip(&op.rows) {
             for (value, row) in out.iter_mut().zip(rows) {
                 *value = row.iter().zip(memory.iter().flatten().chain(mu)).map(|(x,y)| x*y).sum::<f64>();
                 if !value.is_finite() || *value < 0. { return Err("invalid conditional mark count".into()); }
@@ -1125,6 +1181,22 @@ pub(crate) mod conditional_flow_tests {
             let seconds = ns as f64 * 1e-9;
             for (count, rate) in counts.into_iter().zip([2., 4.]) { assert!((count - rate * seconds).abs() < 64. * f64::EPSILON); }
         }
+    }
+
+    #[test]
+    fn switching_windows_reuses_only_the_current_generator() {
+        let mut cache = super::FlowCache::default();
+        let mut p = parameters();
+        let a = [2,8,16];
+        let b = [2,16,32];
+        let original = cache.get(&p,a,2.,[0.5;2]).unwrap().rows.clone();
+        cache.get(&p,b,2.,[0.5;2]).unwrap();
+        assert_eq!(cache.get(&p,a,2.,[0.5;2]).unwrap().rows, original);
+        assert_eq!(cache.operators.len(), 2);
+        p.excitation[0][1][0] = 0.25;
+        assert_ne!(cache.get(&p,a,2.,[0.5;2]).unwrap().rows, original);
+        assert_eq!(cache.operators.len(), 1);
+        assert!(cache.used <= crate::control::surface::SCRATCH_BYTES);
     }
 
     #[test]

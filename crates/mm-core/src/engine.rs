@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 245;
+pub const STATE_VERSION: u32 = 246;
 mod diagnostics;
 mod market_evidence;
 pub use market_evidence::DepthEvidence;

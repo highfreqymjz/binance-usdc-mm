@@ -380,6 +380,9 @@ fn prepare<'a>(
         c.features.as_deref().ok_or("Unknown: features")?,clocks)?;
     evidence.clocks_ns = Some([l,h,release]);
     evidence.timing_missing = clocks.map(|t| t.is_none_or(|v| v >= h));
+    // Disabled operations must not constrain Keep or the other side.
+    if !c.amend_allowed || evidence.outcome_missing[2] { b.amend = None; }
+    if !c.cancel_allowed || evidence.outcome_missing[1] { b.cancel = None; }
     let end = c.now_ns.checked_add(h).and_then(|t| t.checked_add(release))
         .ok_or("Unknown: execution horizon overflows clock")?;
     if end >= c.earliest_funding_ns {
@@ -701,6 +704,10 @@ impl Cut<'_> {
                     let w = p0 * p1 * p * r;
                     if baseline.is_some() {
                         result.entry_spread += w * score.entry_spread;
+                        result.maker_paid += w * score.maker_paid;
+                        result.movement += w * score.movement;
+                        result.reverse_maker += w * score.reverse_maker;
+                        result.initial_credit += w * score.initial_credit;
                         result.maker_notional += w * score.maker_notional;
                         result.raw_cash += w * score.raw_cash;
                         result.fees_paid += w * score.fees_paid;
@@ -848,11 +855,17 @@ fn attribution(score: &Score) -> Option<[i64;7]> {
         score.marked_gain, score.stress, score.remaining].map(|x| (x*1e12).round());
     values.iter().all(|x| x.abs() < i64::MAX as f64).then(|| values.map(|x| x as i64))
 }
+fn cash_parts(score: &Score) -> Option<[i64; 6]> {
+    let parts = [score.initial_credit, score.entry_spread, -score.maker_paid,
+        score.movement, score.reverse_maker, -score.stress].map(|x| (x * 1e12).round());
+    parts.iter().all(|x| x.abs() < i64::MAX as f64).then(|| parts.map(|x| x as i64))
+}
 fn record_moments(evidence: &mut ScanEvidence, score: &Score) {
     let values = [score.raw_cash, score.fees_paid, score.release_cost, score.net_cash, score.error];
     evidence.economics = values.iter().all(|v| v.is_finite() && (v * 1e12).abs() < i64::MAX as f64)
         .then(|| values.map(|v| (v * 1e12).round() as i64));
     evidence.attribution_pico = attribution(score);
+    evidence.cash_parts_pico = cash_parts(score);
     let probabilities = [score.fills[0], score.fills[1], score.joint];
     evidence.fills_ppm = probabilities.iter().all(|p| p.is_finite() && (0.0..=1.0).contains(p))
         .then(|| probabilities.map(|v| (v * 1e6).round() as u64));
@@ -912,7 +925,7 @@ pub(crate) fn select(
                 },
             ))
         }
-        if c.protective { continue; }
+        if c.protective || cut.old[s].is_some() && !c.amend_allowed { continue; }
         let op = if cut.old[s].is_some() { 2 } else { 0 };
         if evidence.timing_missing[op] || evidence.outcome_missing[op] {
             evidence.operation_missing[op] += 1;
@@ -1031,17 +1044,30 @@ pub(crate) fn select(
     // there are at most reference, minimum, stationary, service endpoint,
     // inventory zero, old remainder and capacity. Only one leading price
     // pair can add four joint lattice neighbours and eight new singles.
-    let widths =
-        [0, 1].map(|s| prices[s].len() + usize::from(cut.old[s].is_some() && c.cancel_allowed));
-    let count = 1
-        + candidates.len()
-        + 5 * (prices[0].len() + prices[1].len())
-        + widths[0] * widths[1]
-        + if !prices[0].is_empty() && !prices[1].is_empty() {
-            12
-        } else {
-            0
-        };
+    let mut refinement = 0;
+    for s in 0..2 {
+        let reducing = (s == 1 && c.inventory_lots > 0) || (s == 0 && c.inventory_lots < 0);
+        for leg in &prices[s] {
+            let (_, cap, _) = limits[s][leg.k].unwrap();
+            let available = cap.saturating_sub(leg.n) - i64::from(reference > leg.n && reference <= cap);
+            // Two service proposals, the cap, and only applicable anchors.
+            let upper = 3 + usize::from(reducing) + usize::from(cut.old[s].is_some());
+            refinement += upper.min(usize::try_from(available).unwrap_or(usize::MAX));
+        }
+    }
+    let cancels = [0, 1].map(|s| usize::from(cut.old[s].is_some() && c.cancel_allowed));
+    let mut pairs = cancels[0] * (prices[1].len() + cancels[1]) + cancels[1] * prices[0].len();
+    let mut joint_extra = 0;
+    for x in &prices[0] {
+        for y in &prices[1] {
+            if b.px(0,x.k) >= b.px(1,y.k) { continue; }
+            pairs += 1;
+            if limits[0][x.k].unwrap().1 > x.n || limits[1][y.k].unwrap().1 > y.n {
+                joint_extra = 12;
+            }
+        }
+    }
+    let count = 1 + candidates.len() + refinement + pairs + joint_extra;
     evidence.family_bound = count as u64;
     // Reserve at the predeclared family bound. No path or posterior is
     // copied into a decision. One fixed-width record per proposal.
@@ -1342,6 +1368,12 @@ pub(crate) fn select(
                 }
             };
             let Interval { lower, upper } = score;
+            evidence.positive_cash += u64::from(moments.net_cash > 0.);
+            if moments.gain > 0. && lower <= 0. {
+                if moments.gain <= moments.fifo { evidence.fifo_blocked += 1; }
+                else if moments.gain <= moments.fifo + moments.sampling { evidence.sampling_blocked += 1; }
+                else { evidence.search_blocked += 1; }
+            }
             let values = [moments.net_cash, moments.gain, moments.error].map(|v| (v * 1e12).round());
             result.coverage.candidate_values_pico[index] = values.iter()
                 .all(|v| v.is_finite() && v.abs() < i64::MAX as f64)
@@ -1362,6 +1394,7 @@ pub(crate) fn select(
                 if lower > best_rejected {
                     best_rejected = lower;
                     evidence.rejected_attribution_pico = attribution(&moments);
+                    evidence.rejected_cash_parts_pico = cash_parts(&moments);
                     result.coverage.rejected_index = Some(index);
                     if cut.e.inventory == 0 && cut.old == [None, None] {
                         let scaled = [

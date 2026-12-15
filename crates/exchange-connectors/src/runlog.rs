@@ -252,6 +252,7 @@ pub enum Reason {
     LatencyDecisionCompute,
     /// Command prepared by its decision → its Attempt event.
     LatencyDecisionToAttempt,
+    LatencyDecisionCommitToSend,
     /// Attempt event → its durable watermark seen by the event thread (the
     /// journal's fsync wakes the service loop; the wake is inside the wait).
     LatencyAttemptToDurable,
@@ -1361,6 +1362,7 @@ latency_stages! {
     DecisionDueToProposal => LatencyDecisionDueToProposal, segment!("decision_due_to_proposal"),
     DecisionCutToProposal => LatencyDecisionCutToProposal, segment!("decision_cut_to_proposal"),
     DecisionCompute => LatencyDecisionCompute, segment!("decision_compute"),
+    DecisionCommitToSend => LatencyDecisionCommitToSend, segment!("decision_commit_to_send"),
     DecisionToAttempt => LatencyDecisionToAttempt, segment!("decision_to_attempt"),
     AttemptToDurable => LatencyAttemptToDurable, segment!("attempt_to_durable"),
     AttemptToSend => LatencyAttemptToSend, segment!("attempt_to_send"),

@@ -1977,6 +1977,8 @@ pub(crate) fn run_claimed(
                             stream::Body::Public(_) | stream::Body::Heartbeat { private: false, .. }
                         );
                         let filter_units_before = engine.state().queue_filter_units_total();
+                        let cpu_start = matches!(&record.body, stream::Body::Public(_))
+                            .then(crate::model_lifecycle::resource_pressure::thread_cpu_ns).flatten();
                         let applying = Instant::now();
                         // A venue frame arrives decoded by its stream worker
                         // and is handed to the Core as it is.
@@ -2026,6 +2028,7 @@ pub(crate) fn run_claimed(
                             }
                         };
                         let apply_ns = u64::try_from(applying.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                        if let Some(start) = cpu_start { operating.note_market_cpu(start); }
                         latency.record(Stage::SessionApply, apply_ns);
                         if public_alive { operating.note_depth(engine.state(), now); }
                         // The same application less its queue filter
