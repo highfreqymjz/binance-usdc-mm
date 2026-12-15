@@ -6,6 +6,17 @@
 
 [主规范](FINAL_SYSTEM_DESIGN.md) §8 为唯一交付次序。[局部内核](LOCAL_KERNEL.md) 和 [高频经营](HFT_VOLUME.md) 为待实施合同。以下旧分工、旧门槛及旧代码结论只作历史取证。未修改生产代码。基线 main 69ce040c 与东京旧 bf9c1cb0 同树。旧运行约 830 秒触发全局 OOM，记录峰值 1,653,886,976 B，模型安装 15，Control 安装和决策均 0。262,144 已 stage 不能代替定价。未重新核实当前线上账户或进程。Release 子集 82/101 通过，12 个 select 和 7 个连接器失败，尚未逐项归因。
 
+### 阶段一现场取证与修复（2026-12-14，分支 claude/stage1-ledger-fence，基线 b502fcee，未部署）
+
+只读取证东京 `mm-real@mm` 03:02 OOM 前后的 journal 与 runlog（进程 883784，空仓无单）：
+- **检查点从未成功。** runlog 三次 `core_checkpoint_failed: missing field archived_trades`。`Ledger` 在归档为空时省略 `archived_trades`/`archived_cash`，`LedgerWire` 却要求这两个字段，检查点回读校验失败，只留下 `core.wal.ckpt…4325.tmp`。修复：缺省即空（写者自身的编码），未知字段仍拒绝；增加空账本往返测试。
+- **Watchdog 无法接管。** Trader 被 OOM 杀后，Watchdog 连续 5 次报 `stale writer or insufficient fenced write window`，systemd 放弃重启。原因是取得 term 后，`run_stoppable` 重放 286 MB 无检查点的应急 WAL（每次 16–20 s CPU），期间不续租，6 s 租约过期，随后 `Driver::with_claim` 的 guard 拒绝。修复：新增 `Authority::reclaim`。在排他锁下，如果租约记录仍是本 owner/term，说明 acquire 从未改写过它，此时续回同一 term；被他人 acquire 后拒绝。过期期间不可能有围栏写。附测试。
+- **OOM 根因。** 约 80 s 内 RSS 从 52 MB 升到 1.45 GB，之后十分钟停在 1.47–1.5 GB，MemAvailable 只有 110–160 MB，最后 `trader-learning` 的普通分配触发全局 OOM。原因是求解器准入可以用满整个 MemAvailable。修复：求解器准入、短缺判定和 `unreserved_memory_headroom` 改用 `solver_headroom` = 实测余量 − (Dirty+Writeback) − 本运行内单观测间隔“未经准入”的 RSS 增长峰值；入口队列仍用实测余量，以免重复计提而拒收私有流。runlog 新增 `unreclaimable_cache_bytes`、`unadmitted_growth_peak_bytes`。
+- **初始乘积（LOCAL_KERNEL §2.1/§8）。** `StageCut` 只保存双侧因子（n_b+n_a 项），`stage` 惰性枚举乘积，逐项做即时应答后立即并入合并表，按真实类型逐项准入。原先同一乘积同时有 3–4 份（其中一份按 `(ModelState,f64)` 预留，实际是 `(ModelState,Interval,f64)`）。分支律、现金和误差不变。没有做低质量截断，因为现有 TV×已读值跨度误差对未读原子不成立。共同延迟条件化未做，因为 Core 没有跨侧联合相位信念。
+- **未做。** 求解器预留随所有权返还（需要在每个 reserve 处加令牌）；6 s 租约与约 14 s 空档在本次现场没有复现，Trader 的 `lease_margin` 约 4.0 s、`driver_gap` p999 为 31–42 ms。
+
+验证：macOS `cargo check`/`clippy` 和 `cargo zigbuild x86_64-unknown-linux-gnu.2.39 --workspace --all-targets` 均为 0 error、0 warning。**未运行测试**（本机限制），未部署。首份价值发布、恢复、内存边界均为 NotVerified。
+
 |现有源码|真实缺口与负责人|
 |---|---|
 |M/control/pipeline.rs、publication.rs、value/reward_moments.rs|#407 取消全域展开，保留可验证矩原语，接入流式基准、联合动作、实际 Diff 和续值误差|

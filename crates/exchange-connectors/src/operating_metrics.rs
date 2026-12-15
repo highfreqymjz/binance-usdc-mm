@@ -765,6 +765,10 @@ impl Resources {
         }
         if now.has(ResourceSample::MEMORY_AVAILABLE) {
             out.push(("memory_available_bytes", i128::from(now.memory_available_bytes)));
+            out.push(("unreclaimable_cache_bytes", i128::from(now.unreclaimable_cache_bytes)));
+        }
+        if now.has(ResourceSample::RSS) {
+            out.push(("unadmitted_growth_peak_bytes", i128::from(now.unadmitted_growth_peak_bytes)));
         }
     }
 }
