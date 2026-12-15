@@ -172,6 +172,9 @@ pub struct Volume {
     application_estimate_usd: Option<f64>,
     official_minus_estimate_usd: Option<f64>,
     gap_usd: Option<f64>,
+    /// Local execution estimate only, independent of venue approval.
+    target_window_complete: bool,
+    target_status: &'static str,
     required_usd_per_calendar_second: Option<f64>,
     required_usd_per_effective_second: Option<f64>,
     necessary_solusdc_participation: Option<f64>,
@@ -233,9 +236,10 @@ pub(super) fn build(
     let day = end / DAY;
     let week = day.saturating_sub((day + 3) % 7) * DAY;
     let start = end.saturating_sub(WINDOW);
-    let target = ev
-        .and_then(|e| e.target_ns)
-        .unwrap_or(open.saturating_add(WINDOW));
+    let target = match ev.and_then(|e| e.target_ns) {
+        Some(at) => at,
+        None => open.checked_add(WINDOW).ok_or("volume checkpoint overflow")?,
+    };
     let retain = target.saturating_sub(WINDOW);
     let remaining = target.saturating_sub(end).min(WINDOW) as f64 / BILLION;
     if let Some(e) = ev {
@@ -444,10 +448,28 @@ pub(super) fn build(
     }) {
         missing_evidence.push("commission_in_other_asset");
     }
-    let maximum_gap_on_known_usd = (target >= end && !retained_dispute).then(|| {
+    // Retained trades are already limited to [target - WINDOW, min(end,
+    // target)). A late report must not silently drop a missed checkpoint
+    // or use today's shorter history to certify yesterday's window.
+    let target_window_complete = target >= WINDOW && undated.fills == 0
+        && ev.and_then(|e| e.history_from_ns).is_some_and(|from| from <= retain.min(start));
+    if !target_window_complete {
+        missing_evidence.push("incomplete_target_history");
+    }
+    if retained.unconverted_atoms != 0 {
+        missing_evidence.push("missing_target_fx");
+    }
+    let maximum_gap_on_known_usd = (!retained_dispute).then(|| {
         (target_units - retained.converted_atom_usd_nanos).max(0) as f64 / scale as f64 / BILLION
     });
-    let gap = maximum_gap_on_known_usd.filter(|_| complete && retained.unconverted_atoms == 0);
+    let gap = maximum_gap_on_known_usd.filter(|_| target_window_complete && retained.unconverted_atoms == 0);
+    let target_status = match gap {
+        None => "unknown",
+        Some(0.) => "covered",
+        Some(_) if target <= end => "missed",
+        Some(_) if ev.and_then(|e| e.remaining_effective_seconds) == Some(0.) => "no_effective_time",
+        Some(_) => "open",
+    };
     let required = |seconds: f64| {
         let gap = gap?;
         if gap == 0. {
@@ -519,6 +541,8 @@ pub(super) fn build(
             .zip(estimate)
             .map(|(a, b)| a - b),
         gap_usd: gap,
+        target_window_complete,
+        target_status,
         required_usd_per_calendar_second: required(remaining),
         required_usd_per_effective_second: ev
             .and_then(|e| e.remaining_effective_seconds)

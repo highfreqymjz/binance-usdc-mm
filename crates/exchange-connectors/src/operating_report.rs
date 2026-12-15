@@ -670,6 +670,18 @@ mod tests {
         assert_eq!(volume["rolling_out_by_target"]["raw_atoms"], 198);
         assert_eq!(volume["volume_progress"]["gross_execution_atoms"], 396);
         assert_eq!(volume["volume_progress"]["retained_atom_usd_nanos"], 198_000_000_000_u64);
+        let mut checkpoint = evidence.clone();
+        checkpoint["remaining_effective_seconds"] = json!(0);
+        assert_eq!(report(&checkpoint)?["target_status"], "no_effective_time");
+        checkpoint["target_ns"] = json!(end - DAY);
+        assert_eq!(report(&checkpoint)?["target_status"], "unknown");
+        checkpoint["history_from_ns"] = json!(start - DAY);
+        let late = report(&checkpoint)?;
+        assert_eq!(late["target_status"], "missed");
+        assert_eq!(late["retained_at_target"]["fills"], 1);
+        assert!(late["gap_usd"].is_number());
+        assert!(late["required_usd_per_calendar_second"].is_null());
+        assert!(late["volume_progress"].is_null());
         let receipt = json!({"trade_id": 1, "native_trade_id": 1, "source": "statement",
             "quote_qty": "198.000000000000000001", "commission": "-1", "commission_asset": "USDC"});
         evidence["receipts"] = json!([receipt]);
