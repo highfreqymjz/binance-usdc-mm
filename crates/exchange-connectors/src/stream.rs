@@ -206,7 +206,6 @@ pub struct Options {
     pub gate: Arc<AtomicBool>,
     pub timeout_ms: u64,
     pub maximum_bytes: usize,
-    pub duration: Option<Duration>,
     pub private: bool,
     pub origin: Instant,
     pub base_ns: u64,
@@ -403,7 +402,6 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
             body,
         })
     };
-    let expired = || options.duration.is_some_and(|duration| started.elapsed() >= duration);
     let mut poll = mio::Poll::new().map_err(|e| e.to_string())?;
     if let Some(ping_now) = &options.ping_now {
         ping_now.bind(&poll)?;
@@ -416,12 +414,12 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
         // fixed-interval busy sleep. The gate AtomicBool cannot be registered with
         // mio, so we poll with a bounded timeout and re-check.
         while !options.gate.load(Ordering::Relaxed) {
-            if options.stop.load(Ordering::Relaxed) || expired() {
+            if options.stop.load(Ordering::Relaxed) {
                 return Ok(());
             }
             network::wait_ready(&mut poll, &mut gate_events, Some(tuning.control_interval))?;
         }
-        if expired() || options.stop.load(Ordering::Relaxed) {
+        if options.stop.load(Ordering::Relaxed) {
             break;
         }
         // Typed cause of this attempt's failure, when it decides the retry policy.
@@ -542,7 +540,7 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
             if connections == 0 { return Err("stream has no links".into()); }
             let registered = links.len() + usize::from(options.ping_now.is_some());
             let mut events = mio::Events::with_capacity(registered);
-            while !expired() && !options.stop.load(Ordering::Relaxed) {
+            while !options.stop.load(Ordering::Relaxed) {
                 let now = Instant::now();
                 let mut wake = connected + lifetime;
                 for link in &links {
@@ -764,7 +762,6 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                     // Resubscribe once the service has declared this
                     // connection's gap: its queued records are applied.
                     while !options.declared.requested(ended_attempt)
-                        && !expired()
                         && !options.stop.load(Ordering::Relaxed)
                     {
                         std::thread::sleep(tuning.control_interval);
@@ -782,7 +779,6 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                 };
                 let until = Instant::now().checked_add(delay).ok_or("stream retry deadline overflow")?;
                 while Instant::now() < until
-                    && !expired()
                     && !options.stop.load(Ordering::Relaxed)
                 {
                     std::thread::sleep(

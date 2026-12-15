@@ -22,12 +22,11 @@ Type=simple
 User=mm
 Group=mm
 EnvironmentFile=/etc/mm/%i.env
-Environment=MM_BIN=/opt/mm/current/bin/exchange-connectors MM_STATE_ROOT=/var/lib/mm MM_STOP_WAIT_S=300
-ExecStart=/opt/mm/current/bin/mm-real-run %i
+ExecStart=/opt/mm/current/bin/mm-service real start %i
 # Clean stop: write the stop file; the service cancels every order, reduces
 # the position to zero with reduce-only orders, reconciles and exits. One it
 # cannot flatten in time is terminated and the watchdog keeps protecting.
-ExecStop=/opt/mm/current/bin/mm-real-stop %i
+ExecStop=/opt/mm/current/bin/mm-service real stop %i
 TimeoutStopSec=330
 KillMode=control-group
 # No automatic restart: the independent watchdog handles failure takeover.

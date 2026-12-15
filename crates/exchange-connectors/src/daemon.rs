@@ -986,8 +986,8 @@ impl ConfigFile {
         Ok(())
     }
 }
-/// A finite duration stops the service after the interval. None runs until stop_file appears.
-pub fn run(config: ConfigFile, resume: bool, duration: Option<Duration>) -> Result<Report> {
+/// The live sender continues until a stop request or a protective shutdown.
+pub fn run(config: ConfigFile, resume: bool) -> Result<Report> {
     config.validate_execution_scope()?;
     // Sibling deployments share the account/IP request scopes and may see the same
     // available collateral. Keep the lock for the entire ordinary sender lifetime.
@@ -995,7 +995,7 @@ pub fn run(config: ConfigFile, resume: bool, duration: Option<Duration>) -> Resu
     let root = instance.parent().ok_or("Live instance has no state root")?;
     let sender_slot = std::fs::File::open(root).map_err(|error| error.to_string())?;
     sender_slot.try_lock().map_err(|error| format!("cannot acquire the single Live sender slot: {error}"))?;
-    run_claimed(config, resume, duration, None)
+    run_claimed(config, resume, None)
 }
 /// Whether emergency exit has work to plan/send or a reduction-authorized
 /// residual position that still needs an exit attempt at `now_ns`.
@@ -1052,7 +1052,6 @@ pub(crate) fn exit_before_stop(
 pub(crate) fn run_claimed(
     config: ConfigFile,
     resume: bool,
-    duration: Option<Duration>,
     claimed: Option<u64>,
 ) -> Result<Report> {
     use crate::runlog::{Category, Event as Log, Reason, Stage};
@@ -1409,7 +1408,6 @@ pub(crate) fn run_claimed(
             gate: if private { private_gate.clone() } else { public_gate.clone() },
             timeout_ms: config.timeout_ms,
             maximum_bytes: config.maximum_record_bytes,
-            duration,
             private,
             origin,
             base_ns,
@@ -1598,8 +1596,7 @@ pub(crate) fn run_claimed(
             if shutdown.is_none()
                 && (startup_interrupted
                     || config.stop_file.exists()
-                    || stop_requested.load(Ordering::SeqCst)
-                    || duration.is_some_and(|d| origin.elapsed() >= d))
+                    || stop_requested.load(Ordering::SeqCst))
             {
                 let started_ns = base_ns
                         .checked_add(
@@ -2648,7 +2645,7 @@ pub(crate) fn run_claimed(
     report_incident_failure(engine.state().sequence);
     report
 }
-/// The start of a stop (stop file or duration): this run's own
+/// The start of a stop (stop file or signal): this run's own
 /// `shutdown_requested` halt, which no reconciliation of this run may clear
 /// (only the halt the previous run left may be cleared that way), and the
 /// driver switched to the exit.

@@ -518,7 +518,8 @@ audit_handoff() {
   [[ ! -e $dir/handback.pending && ! -e $dir/compliance_halt.json &&
      -f $dir/emergency/core.wal && -f $dir/core.wal ]] || return 3
   for path in "$source" "$target"; do
-    python3 -I "$source/bin/mm-release-manifest.py" "$path" --expected "$(basename "$path")" \
+    # Each installed release verifies its own immutable file set and schema.
+    python3 -I "$path/bin/mm-release-manifest.py" "$path" --expected "$(basename "$path")" \
       --machine "$(uname -m)" --production >/dev/null
   done
   old=$(versions "$source/bin/exchange-connectors")

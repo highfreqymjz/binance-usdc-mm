@@ -4,7 +4,6 @@
 # deploy/README.md). Never build on the live server.
 #
 # usage: mm-release-build.sh --out DIR --toolchain VERSION
-#        [--deployed-commit SHA]
 #        [--target-dir DIR] [--cross-zig --target TRIPLE --glibc-version X.Y]
 #
 # Produces DIR/<release_sha>/ with bin/exchange-connectors,
@@ -21,13 +20,9 @@ target=${CARGO_TARGET_DIR:-$repo/target}
 triple=
 cross=0
 glibc=
-deployed_commit=
-deployed_build_key=
 while (($#)); do
   case $1 in
     --out) out=$2; shift ;;
-    --deployed-build-key) deployed_build_key=$2; shift ;;
-    --deployed-commit) deployed_commit=${2:?expected deployed manifest source commit}; shift ;;
     --toolchain) toolchain=$2; shift ;;
     --target-dir) target=$2; shift ;;
     --target) triple=$2; shift ;;
@@ -39,11 +34,6 @@ while (($#)); do
   shift
 done
 [[ -n $out ]] || { echo "mm-release-build: --out is required" >&2; exit 64; }
-if [[ -n $deployed_commit ]]; then
-  [[ $deployed_commit =~ ^[0-9a-f]{40}$|^[0-9a-f]{64}$ ]] || { echo "invalid deployed commit" >&2; exit 64; }
-  git -C "$repo" cat-file -e "$deployed_commit^{commit}"
-  [[ -z $(git -C "$repo" status --porcelain) ]] || { echo "release comparison requires clean committed inputs" >&2; exit 1; }
-fi
 [[ $toolchain =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]] || { echo "mm-release-build: --toolchain requires an exact Rust version" >&2; exit 64; }
 if [[ $cross == 0 && $(uname -s) != Linux ]]; then
   echo "mm-release-build: non-Linux hosts require explicit --cross-zig --target and --glibc-version" >&2
@@ -74,20 +64,6 @@ else
   glibc=$actual_glibc
 fi
 sysroot=$(rustc +"$toolchain" --print sysroot)
-if [[ -n $deployed_commit && -n $deployed_build_key ]]; then
-  build_key=$(python3 -I -c 'import hashlib,sys; print(hashlib.sha256("\n".join(sys.argv[1:]).encode()).hexdigest())' \
-    "$compiler" "$triple" "$glibc" "$host" "$cross" "$zig_version" "$zigbuild_version" release)
-  if [[ $build_key == "$deployed_build_key" ]]; then
-    if git -C "$repo" diff --quiet --no-ext-diff "$deployed_commit" HEAD -- . \
-      ':(exclude,glob)docs/**/*.md' ':(exclude)README.md' ':(exclude)deploy/README.md'; then
-      echo "mm-release-build: no runtime changes since $deployed_commit; skip upload and activation" >&2
-      exit 0
-    else
-      diff_status=$?
-      [[ $diff_status == 1 ]] || exit "$diff_status"
-    fi
-  fi
-fi
 readobj="$sysroot/lib/rustlib/$host/bin/llvm-readobj"
 [[ -x $readobj ]] || { echo "mm-release-build: pinned toolchain needs llvm-tools for ELF/ABI verification" >&2; exit 1; }
 build_started=$SECONDS
@@ -101,7 +77,7 @@ mkdir -p "$stage/bin" "$stage/systemd"
 install -m 0755 "$target/$triple/release/exchange-connectors" "$stage/bin/exchange-connectors"
 build_elapsed=$((SECONDS - build_started))
 install -m 0644 "$repo/deploy/live.json" "$stage/live.json"
-for f in mm-real-run mm-real-stop mm-watchdog-run mm-watchdog-stop mm-mkconfig.py mm-release-manifest.py mm-release-install.sh; do
+for f in mm-service mm-mkconfig.py mm-release-manifest.py mm-release-install.sh; do
   install -m 0755 "$repo/deploy/bin/$f" "$stage/bin/$f"
 done
 for u in "$repo"/deploy/systemd/*.service; do
@@ -133,7 +109,7 @@ for root, _, names in os.walk(stage):
         p = os.path.join(root, n)
         files[os.path.relpath(p, stage)] = hashlib.sha256(open(p, 'rb').read()).hexdigest()
 manifest = {
-    "schema": "mm-release-v3",
+    "schema": "mm-release-v4",
     "source_commit": commit,
     "source_clean": clean == "true",
     "cargo_lock_sha256": lock,

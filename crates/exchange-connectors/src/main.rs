@@ -26,22 +26,6 @@ struct Cli {
     #[command(subcommand)]
     command: Mode,
 }
-/// Mirrors `mm_core::journal::TailPolicy`; overrides `wal_tail_policy` in the config.
-#[derive(Clone, Copy, clap::ValueEnum)]
-enum TailPolicy {
-    /// Refuse a WAL whose final record is incomplete.
-    Strict,
-    /// Quarantine and drop one incomplete final record, then continue.
-    RepairTorn,
-}
-impl From<TailPolicy> for mm_core::journal::TailPolicy {
-    fn from(policy: TailPolicy) -> Self {
-        match policy {
-            TailPolicy::Strict => Self::Strict,
-            TailPolicy::RepairTorn => Self::RepairTorn,
-        }
-    }
-}
 #[derive(Subcommand)]
 enum Mode {
     /// Independently fence and recover a failed owner into an emergency Core WAL.
@@ -53,11 +37,6 @@ enum Mode {
         approved_config_sha256: String,
         #[arg(long)]
         emergency_wal: PathBuf,
-        /// Incomplete final record of the primary core WAL: refuse, or fork without it.
-        #[arg(long, value_enum)]
-        tail_policy: Option<TailPolicy>,
-        #[arg(long)]
-        seconds: Option<u64>,
     },
     /// Submit a bounded typed request to the owner-only service socket.
     Control {
@@ -97,11 +76,6 @@ enum Mode {
         approved_config_sha256: String,
         #[arg(long)]
         resume: bool,
-        /// Incomplete final WAL record on --resume: refuse, or quarantine and drop it.
-        #[arg(long, value_enum, requires = "resume")]
-        tail_policy: Option<TailPolicy>,
-        #[arg(long)]
-        seconds: Option<u64>,
     },
     /// The WebSocket API's own request limits (`rateLimits` of one unsigned
     /// `session.status` on the command endpoint), for the configuration
@@ -266,13 +240,10 @@ impl Cli {
     }
 
     fn approved(
-        &self, path: &std::path::Path, digest: &str, tail: Option<TailPolicy>, role: &str,
+        &self, path: &std::path::Path, digest: &str, role: &str,
     ) -> Result<exchange_connectors::daemon::ConfigFile> {
-        let mut config = exchange_connectors::daemon::load_approved(path, self.byte_limit()?, digest)?;
+        let config = exchange_connectors::daemon::load_approved(path, self.byte_limit()?, digest)?;
         self.check_identity(&config).map_err(|reason| format!("{role} {reason}"))?;
-        if let Some(policy) = tail {
-            config.wal_tail_policy = policy.into();
-        }
         Ok(config)
     }
 }
@@ -284,17 +255,14 @@ fn run_cli(cli: Cli) -> Result<()> {
             config,
             approved_config_sha256,
             emergency_wal,
-            tail_policy,
-            seconds,
         } => {
-            let config = cli.approved(config, approved_config_sha256, *tail_policy, "watchdog")?;
+            let config = cli.approved(config, approved_config_sha256, "watchdog")?;
             // The watchdog later runs on emergency WALs elsewhere; the halt
             // file belongs to the primary state directory.
             exchange_connectors::network::arm(&exchange_connectors::daemon::state_dir(&config))?;
             let result = exchange_connectors::watchdog::run(
                 config,
                 emergency_wal.clone(),
-                seconds.map(Duration::from_secs),
             )?;
             write_json(&mut std::io::stdout().lock(), &result)
         }
@@ -372,14 +340,11 @@ fn run_cli(cli: Cli) -> Result<()> {
             config,
             approved_config_sha256,
             resume,
-            tail_policy,
-            seconds,
         } => {
-            let config = cli.approved(config, approved_config_sha256, *tail_policy, "service")?;
+            let config = cli.approved(config, approved_config_sha256, "service")?;
             let report = exchange_connectors::daemon::run(
                 config,
                 *resume,
-                seconds.map(Duration::from_secs),
             )?;
             write_json(&mut std::io::stdout().lock(), &report)
         }

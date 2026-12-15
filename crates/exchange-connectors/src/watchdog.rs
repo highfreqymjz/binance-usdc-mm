@@ -386,7 +386,6 @@ pub struct Outcome {
 pub fn run(
     mut config: ConfigFile,
     emergency_wal: PathBuf,
-    duration: Option<Duration>,
 ) -> Result<Outcome> {
     // Before the wait for the primary's lease: a SIGTERM or SIGINT while
     // waiting ends the watchdog without a takeover (`signals`).
@@ -457,7 +456,6 @@ pub fn run(
         base_ns: 0,
         epoch: execution.clock_epoch.clone(),
     };
-    let started = Instant::now();
     let authority = Authority::open(&execution.authority, config.maximum_record_bytes)?;
     let preflight_worker = if resume_emergency {
         None
@@ -480,8 +478,7 @@ pub fn run(
     let poll_interval = Duration::from_nanos(preflight_interval_ns)
         .min(Duration::from_millis(execution.scheduling.delivery_margin_ms));
     let term = loop {
-        if duration.is_some_and(|d| started.elapsed() >= d)
-            || stop.load(std::sync::atomic::Ordering::SeqCst)
+        if stop.load(std::sync::atomic::Ordering::SeqCst)
             || emergency_stop_file.exists()
         {
             return Ok(Outcome {
@@ -616,8 +613,7 @@ pub fn run(
     config.stop_file = emergency_stop_file;
     config.core_wal = emergency_wal;
     config.control_socket = None;
-    let remaining = duration.map(|d| d.saturating_sub(started.elapsed()));
-    let report = crate::daemon::run_claimed(config, true, remaining, Some(term))?;
+    let report = crate::daemon::run_claimed(config, true, Some(term))?;
     Ok(Outcome {
         source_torn_tail,
         took_over: true,

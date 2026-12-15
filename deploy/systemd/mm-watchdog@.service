@@ -20,10 +20,9 @@ Type=simple
 User=mm
 Group=mm
 EnvironmentFile=/etc/mm/%i.env
-Environment=MM_BIN=/opt/mm/current/bin/exchange-connectors MM_STATE_ROOT=/var/lib/mm
-ExecStart=/opt/mm/current/bin/mm-watchdog-run %i
+ExecStart=/opt/mm/current/bin/mm-service watchdog start %i
 # Stop: write stop file, let the watchdog finish its emergency plan and exit.
-ExecStop=/opt/mm/current/bin/mm-watchdog-stop %i
+ExecStop=/opt/mm/current/bin/mm-service watchdog stop %i
 TimeoutStopSec=330
 KillMode=control-group
 Restart=on-failure

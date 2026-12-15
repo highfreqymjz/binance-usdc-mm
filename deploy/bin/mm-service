@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# Shared systemd entry point. The processes and stop signals remain independent.
+set -euo pipefail
+[[ $# == 3 && $3 == mm ]] || exit 64
+role=$1
+case $role in real|watchdog) ;; *) exit 64 ;; esac
+dir=/var/lib/mm/mm
+config=$dir/config.json
+bin=/opt/mm/current/bin/exchange-connectors
+receipt=$dir/report.invocation
+if [[ $role == real ]]; then
+  stop=$dir/stop
+  report=$dir/report.json
+else
+  stop=$dir/emergency/core.stop
+  report=$dir/watchdog-report.json
+fi
+
+case $2 in
+  stop)
+    pid=${MAINPID:-}
+    [[ -n $pid ]] || exit 0
+    [[ $pid =~ ^[1-9][0-9]*$ ]] || exit 64
+    kill -0 "$pid" 2>/dev/null || exit 0
+    if [[ $role == real ]]; then
+      touch -- "$stop"
+    else
+      if [[ -d $dir/emergency ]]; then touch -- "$stop"; fi
+      kill -TERM "$pid" 2>/dev/null || true
+    fi
+    # Leave systemd 30 seconds inside its 330 second stop timeout.
+    for ((i=0; i<300; i++)); do
+      kill -0 "$pid" 2>/dev/null || exit 0
+      sleep 1
+    done
+    echo "$role did not complete a clean stop" >&2
+    exit 1 ;;
+  start) ;;
+  *) exit 64 ;;
+esac
+
+if [[ $role == real && -e $receipt ]]; then
+  rm -f -- "$receipt"
+  sync -f -- "$dir"
+fi
+[[ ${ENVIRONMENT:-} == live && ${VENUE:-} == binance && -n ${SYMBOL:-} && -f $config ]] ||
+  { echo "missing live identity or config" >&2; exit 78; }
+if [[ $role == real && ( -e $dir/compliance_halt.json || -e $dir/emergency/core.wal || -e $dir/handback.pending ) ]]; then
+  echo "Trader blocked by compliance halt or unfinished takeover" >&2
+  exit 3
+fi
+
+# The executable and launcher must come from one verified immutable
+# release; the config is run under its own SHA-256 (no separate approval file).
+if ! identity=$(python3 -I - "$config" "$bin" "${BASH_SOURCE[0]}" "$role" <<'PY_RELEASE'
+import hashlib, importlib.util, json, os, platform, sys
+from pathlib import Path
+config_path, binary, launcher = sys.argv[1:4]
+try:
+    binary_path = Path(binary).resolve(strict=True)
+    release = binary_path.parent.parent
+    if platform.system() != "Linux" or Path(launcher).resolve(strict=True) != release / "bin/mm-service":
+        raise ValueError("Service requires its launcher and binary from the same immutable Linux release")
+    sys.dont_write_bytecode = True
+    spec = importlib.util.spec_from_file_location("release_manifest", release / "bin/mm-release-manifest.py")
+    manifest = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(manifest)
+    manifest.verify(release, release.name, platform.machine(), production=True)
+    if "\n" in str(binary_path) or "\r" in str(binary_path):
+        raise ValueError("invalid executable path")
+    approved = manifest.approved_config(release, config_path)
+    c = json.loads(approved, object_pairs_hook=manifest.unique_object)
+    binding = c["binding"]
+    if (binding["venue"], binding["environment"], binding["contract"]["identity"]["instrument"]) != (
+            "binance", "live", os.environ["SYMBOL"]):
+        raise ValueError("live identity mismatch")
+    root = Path(config_path).parent
+    if c["core_wal"] != str(root / "core.wal") or c["stop_file"] != str(root / "stop"):
+        raise ValueError("unexpected state paths")
+    if sys.argv[4] == "real":
+        if (not isinstance(c.get("execution"), dict) or c.get("control_socket") is None
+                or c.get("runlog") is None or not isinstance(c.get("model_lifecycle"), dict)
+                or c["core"]["mandate"].get("operating") is None):
+            raise ValueError("incomplete live configuration")
+        for name in ("binding", "core"):
+            caps = c[name]["contract"]["capabilities"]
+            if not caps.get("cancel") or not (caps.get("reduce_only_limit") or caps.get("reduce_only_market")):
+                raise ValueError("missing cancellation or reduction capability")
+    print(hashlib.sha256(approved).hexdigest())
+    print(binary_path)
+    print(len(approved))
+except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+    sys.exit("mm-service: " + str(error))
+PY_RELEASE
+)
+then
+  exit 77
+fi
+approved_config_sha=$(sed -n 1p <<<"$identity")
+bin=$(sed -n 2p <<<"$identity")
+config_bytes=$(sed -n 3p <<<"$identity")
+
+args=("$role" --config "$config" --approved-config-sha256 "$approved_config_sha")
+invocation=${INVOCATION_ID:-}
+if [[ $role == real ]]; then
+  [[ -z $invocation || $invocation =~ ^[0-9a-f]{32}$ ]] || exit 78
+  if [[ -e $dir/core.wal ]]; then args+=(--resume); fi
+else
+  mkdir -p -- "$dir/emergency"
+  args+=(--emergency-wal "$dir/emergency/core.wal")
+fi
+rm -f -- "$stop"
+command=("$bin" --maximum-bytes "$config_bytes" --venue "$VENUE" --environment live --symbol "$SYMBOL")
+set +e
+if [[ $role == watchdog ]]; then
+  "${command[@]}" "${args[@]}" >"$report.new" &
+  child=$!
+  trap 'kill -TERM "$child" 2>/dev/null || true' TERM INT
+  while :; do
+    wait "$child"
+    rc=$?
+    kill -0 "$child" 2>/dev/null || break
+  done
+  trap - TERM INT
+else
+  "${command[@]}" "${args[@]}" >"$report.new"
+  rc=$?
+fi
+set -e
+if [[ -s $report.new ]]; then
+  cat "$report.new"
+  mv -f -- "$report.new" "$report"
+  if [[ $role == real && $rc == 0 && -n $invocation && ! -e $dir/compliance_halt.json ]]; then
+    sync -f -- "$dir"
+    printf '%s\n' "$invocation" >"$receipt.new"
+    sync -- "$receipt.new"
+    mv -f -- "$receipt.new" "$receipt"
+    sync -f -- "$dir"
+  fi
+else
+  rm -f -- "$report.new"
+fi
+if [[ $role == real && -e $dir/compliance_halt.json ]]; then
+  echo "mm-service: venue compliance halt is present; exit 3" >&2
+  exit 3
+fi
+exit "$rc"
