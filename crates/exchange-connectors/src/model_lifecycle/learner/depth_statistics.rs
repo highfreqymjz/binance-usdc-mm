@@ -14,7 +14,7 @@ struct Read {
     edge: i64,
     tick: i64,
     // Only occupied prices. Other covered ticks are known empty.
-    lots: BTreeMap<i64, u64>,
+    lots: Vec<(i64, u64)>,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -40,10 +40,70 @@ struct Window {
     last: u64,
     excluded: BTreeSet<u64>,
     // Opening and closing lots for all nonempty endpoints.
-    endpoints: BTreeMap<u64, (u64, u64)>,
+    endpoints: Vec<(u64, (u64, u64))>,
 }
 
 impl Window {
+    // The last retained key is reserved for the closing time delta.
+    fn clip(&mut self, stop: u64) -> bool {
+        if self.first >= stop {
+            return false;
+        }
+        if self.last >= stop {
+            self.last = stop - 1;
+            while self.excluded.last().is_some_and(|&d| d >= stop) {
+                self.excluded.pop_last();
+            }
+            self.endpoints
+                .truncate(self.endpoints.partition_point(|&(d, _)| d < stop));
+        }
+        true
+    }
+
+    // Select a boundary from the sorted union, without allocating a
+    // second key set or visiting unoccupied ticks. Only needed when the
+    // worst-case number of new keys could exceed the remaining space.
+    fn overflow_boundary(&self, cells: &BTreeMap<u64, Cell>, limit: usize) -> Option<u64> {
+        if self.excluded.len() + self.endpoints.len() + 2 <= limit.saturating_sub(cells.len()) {
+            return None;
+        }
+        let mut existing = cells.keys().copied().peekable();
+        let mut endpoints = self.endpoints.iter().map(|&(d, _)| d).peekable();
+        let mut excluded = self.excluded.iter().copied().peekable();
+        let mut bounds = [self.first, self.last + 1].into_iter().peekable();
+        let mut last = 0;
+        for _ in 0..limit {
+            let next = [
+                existing.peek(),
+                endpoints.peek(),
+                excluded.peek(),
+                bounds.peek(),
+            ]
+            .into_iter()
+            .flatten()
+            .copied()
+            .min()?;
+            if existing.peek() == Some(&next) {
+                existing.next();
+            }
+            if endpoints.peek() == Some(&next) {
+                endpoints.next();
+            }
+            if excluded.peek() == Some(&next) {
+                excluded.next();
+            }
+            if bounds.peek() == Some(&next) {
+                bounds.next();
+            }
+            last = next;
+        }
+        (existing.peek().is_some()
+            || endpoints.peek().is_some()
+            || excluded.peek().is_some()
+            || bounds.peek().is_some())
+        .then_some(last)
+    }
+
     fn distance(&self, side: usize, price: i64) -> Option<u64> {
         if self.tick <= 0
             || price <= 0
@@ -65,6 +125,12 @@ struct Side {
     excluded: BTreeSet<i64>,
     counted: Option<Window>,
     cells: BTreeMap<u64, Cell>,
+    // Empty scratch vectors rotate with the retained window. Their
+    // contents are neither evidence nor part of a checkpoint.
+    #[serde(skip)]
+    read_buffer: Vec<(i64, u64)>,
+    #[serde(skip)]
+    endpoint_buffer: Vec<(u64, (u64, u64))>,
 }
 
 impl Side {
@@ -72,6 +138,75 @@ impl Side {
         self.read = None;
         self.excluded.clear();
         self.counted = None;
+    }
+
+    // Collapse all difference entries at and beyond stop onto one
+    // closing key. No exposure crosses into a future, wider cohort.
+    fn clip(&mut self, stop: u64) {
+        let mut closing = 0i128;
+        while self.cells.last_key_value().is_some_and(|(&d, _)| d >= stop) {
+            let (_, cell) = self.cells.pop_last().expect("nonempty tail");
+            closing += cell.delta_ns;
+        }
+        if closing != 0 {
+            self.cells.insert(
+                stop,
+                Cell {
+                    delta_ns: closing,
+                    ..Cell::default()
+                },
+            );
+        }
+        if self.counted.as_mut().is_some_and(|w| !w.clip(stop)) {
+            self.counted = None;
+        }
+    }
+
+    // Narrow the open read before the first price we cannot keep.
+    // A missing exception must never look like a valid empty tick.
+    fn shorten_read(&mut self, side: usize, price: i64) {
+        let Some(read) = &mut self.read else { return };
+        if side == 0 {
+            read.edge = read.edge.max(price + read.tick);
+            read.lots
+                .truncate(read.lots.partition_point(|&(p, _)| p >= read.edge));
+            while self.excluded.first().is_some_and(|&p| p < read.edge) {
+                self.excluded.pop_first();
+            }
+        } else {
+            read.edge = read.edge.min(price - read.tick);
+            read.lots
+                .truncate(read.lots.partition_point(|&(p, _)| p <= read.edge));
+            while self.excluded.last().is_some_and(|&p| p > read.edge) {
+                self.excluded.pop_last();
+            }
+        }
+    }
+
+    fn exclude(&mut self, side: usize, price: i64, limit: usize) -> bool {
+        let Some(r) = &self.read else { return true };
+        let inside = if side == 0 {
+            r.edge <= price && price < r.best
+        } else {
+            r.best < price && price <= r.edge
+        };
+        if !inside || price % r.tick != 0 || self.excluded.contains(&price) {
+            return true;
+        }
+        if self.excluded.len() < limit {
+            self.excluded.insert(price);
+            return true;
+        }
+        let stop = if side == 0 {
+            price.min(*self.excluded.first().expect("positive limit"))
+        } else {
+            price.max(*self.excluded.last().expect("positive limit"))
+        };
+        self.shorten_read(side, stop);
+        if price != stop {
+            self.excluded.insert(price);
+        }
+        false
     }
 
     // A delayed trade or own change retracts its last counted window
@@ -89,22 +224,32 @@ impl Side {
         if w.excluded.contains(&d) {
             return true;
         }
-        if w.excluded.len() >= limit || (self.cells.len() >= limit && !self.cells.contains_key(&d))
-        {
-            return false;
+        let clipped = self.cells.len() >= limit && !self.cells.contains_key(&d);
+        if clipped {
+            // The last existing key closes all ranges. With one new
+            // key, the larger of d and the penultimate key is the stop.
+            let stop = self.cells.keys().rev().nth(1).copied().unwrap_or(d).max(d);
+            self.clip(stop);
+            if d >= stop {
+                return false;
+            }
         }
+        let Some(w) = &mut self.counted else {
+            return false;
+        };
         w.excluded.insert(d);
         let cell = self.cells.entry(d).or_default();
         cell.excluded_ns += u128::from(w.ns);
-        if let Some((a, b)) = w.endpoints.remove(&d) {
+        if let Ok(i) = w.endpoints.binary_search_by_key(&d, |e| e.0) {
+            let (a, b) = std::mem::take(&mut w.endpoints[i].1);
             cell.lot_ns -= u128::from(a) * u128::from(w.ns);
             cell.removed -= u128::from(a.saturating_sub(b));
             cell.added -= u128::from(b.saturating_sub(a));
         }
-        true
+        !clipped
     }
 
-    fn close(&mut self, side: usize, old: Read, new: &Read, limit: usize) -> bool {
+    fn close(&mut self, side: usize, old: &Read, new: &Read, limit: usize) -> bool {
         let ns = new.clock_ns.saturating_sub(old.clock_ns);
         let tick = old.tick as u64;
         let edge = if side == 0 {
@@ -135,59 +280,69 @@ impl Side {
             first,
             last,
             excluded: BTreeSet::new(),
-            endpoints: BTreeMap::new(),
+            endpoints: std::mem::take(&mut self.endpoint_buffer),
         };
         for &price in &self.excluded {
             if let Some(d) = w.distance(side, price) {
                 w.excluded.insert(d);
             }
         }
-        for (&price, &a) in &old.lots {
-            if let Some(d) = w.distance(side, price)
-                && !w.excluded.contains(&d)
-            {
-                w.endpoints.insert(d, (a, 0));
-            }
-        }
-        for (&price, &b) in &new.lots {
-            if let Some(d) = w.distance(side, price)
-                && !w.excluded.contains(&d)
-            {
-                w.endpoints.entry(d).or_default().1 = b;
-            }
-        }
-        // Two range endpoints represent all empty ticks, including
-        // those with no prior observations. No reconstruction by span.
-        let cells = &mut self.cells;
-        // Endpoints and exclusions are disjoint. Count missing keys
-        // before changing any total, including the two range boundaries.
-        let needed = [first, last + 1]
-            .into_iter()
-            .chain(
-                w.excluded
-                    .iter()
-                    .chain(w.endpoints.keys())
-                    .copied()
-                    .filter(|&d| d != first),
-            )
-            .filter(|d| !cells.contains_key(d))
-            .count();
-        if needed > limit.saturating_sub(cells.len()) {
+        // Both reads are best-first, so the union is already in
+        // increasing opening-distance order. No per-price tree builds.
+        let required = old.lots.len() + new.lots.len();
+        if w.endpoints.try_reserve_exact(required).is_err() {
+            self.endpoint_buffer = w.endpoints;
             return false;
         }
+        let mut left = old.lots.iter().copied().peekable();
+        let mut right = new.lots.iter().copied().peekable();
+        loop {
+            let price = match (left.peek(), right.peek()) {
+                (Some(&(a, _)), Some(&(b, _))) => {
+                    if side == 0 {
+                        a.max(b)
+                    } else {
+                        a.min(b)
+                    }
+                }
+                (Some(&(p, _)), None) | (None, Some(&(p, _))) => p,
+                (None, None) => break,
+            };
+            let a = left.next_if(|&(p, _)| p == price).map_or(0, |x| x.1);
+            let b = right.next_if(|&(p, _)| p == price).map_or(0, |x| x.1);
+            if let Some(d) = w.distance(side, price)
+                && !w.excluded.contains(&d)
+                && (a != 0 || b != 0)
+            {
+                w.endpoints.push((d, (a, b)));
+            }
+        }
+        let boundary = w.overflow_boundary(&self.cells, limit);
+        if let Some(stop) = boundary {
+            self.clip(stop);
+            if !w.clip(stop) {
+                w.endpoints.clear();
+                self.endpoint_buffer = w.endpoints;
+                return false;
+            }
+        }
+        let cells = &mut self.cells;
         cells.entry(first).or_default().delta_ns += i128::from(ns);
-        cells.entry(last + 1).or_default().delta_ns -= i128::from(ns);
+        cells.entry(w.last + 1).or_default().delta_ns -= i128::from(ns);
         for &d in &w.excluded {
             cells.entry(d).or_default().excluded_ns += u128::from(ns);
         }
-        for (&d, &(a, b)) in &w.endpoints {
+        for &(d, (a, b)) in &w.endpoints {
             let cell = cells.entry(d).or_default();
             cell.lot_ns += u128::from(a) * u128::from(ns);
             cell.removed += u128::from(a.saturating_sub(b));
             cell.added += u128::from(b.saturating_sub(a));
         }
-        self.counted = Some(w);
-        true
+        if let Some(mut previous) = self.counted.replace(w) {
+            previous.endpoints.clear();
+            self.endpoint_buffer = previous.endpoints;
+        }
+        boundary.is_none()
     }
 
     fn published(&self) -> Vec<DepthLevelEvidence> {
@@ -229,8 +384,7 @@ impl DepthLevelStatistics {
         budget / (2 * row)
     }
 
-    fn reset(&mut self, side: usize) {
-        self.sides[side] = Side::default();
+    fn budget_change(&mut self) {
         self.revision = self.revision.saturating_add(1);
         self.budget_interruptions = self.budget_interruptions.saturating_add(1);
     }
@@ -238,13 +392,39 @@ impl DepthLevelStatistics {
     pub(super) fn validate_checkpoint(&self, state: &State) -> Result<()> {
         let tick = state.config.contract.units().tick;
         let limit = Self::limit(State::MAX_CALIBRATION_INDEX_BYTES as usize);
-        for side in &self.sides {
+        for (index, side) in self.sides.iter().enumerate() {
             if tick <= 0
                 || side.cells.len() > limit
                 || side.excluded.len() > limit
+                || (side.read.is_none() && !side.excluded.is_empty())
                 || side.read.as_ref().is_some_and(|read| {
                     read.tick != tick
+                        || side.excluded.iter().any(|&p| {
+                            p <= 0
+                                || p % tick != 0
+                                || if index == 0 {
+                                    p >= read.best || p < read.edge
+                                } else {
+                                    p <= read.best || p > read.edge
+                                }
+                        })
                         || read.lots.len() > limit / 4
+                        || read.lots.windows(2).any(|pair| {
+                            if index == 0 {
+                                pair[0].0 <= pair[1].0
+                            } else {
+                                pair[0].0 >= pair[1].0
+                            }
+                        })
+                        || read.lots.iter().any(|&(p, _)| {
+                            p <= 0
+                                || p % tick != 0
+                                || if index == 0 {
+                                    p >= read.best || p < read.edge
+                                } else {
+                                    p <= read.best || p > read.edge
+                                }
+                        })
                         || read.furthest_retreat <= 0
                         || read.furthest_retreat % tick != 0
                         || read.best <= 0
@@ -260,6 +440,18 @@ impl DepthLevelStatistics {
                 active = active
                     .checked_add(cell.delta_ns)
                     .ok_or("depth exposure overflow")?;
+                if let Some(w) = &side.counted
+                    && (w.first..=w.last).contains(&d)
+                {
+                    // At an excluded key the following empty ticks are
+                    // still retractable. Check the whole range via deltas.
+                    if active < i128::from(w.ns)
+                        || (!w.excluded.contains(&d)
+                            && cell.excluded_ns > (active - i128::from(w.ns)) as u128)
+                    {
+                        return Err("missing depth correction exposure".into());
+                    }
+                }
                 if d == 0
                     || cell.excluded_ns > i128::MAX as u128
                     || active < cell.excluded_ns as i128
@@ -278,15 +470,28 @@ impl DepthLevelStatistics {
                     || w.from >= w.to
                     || w.tick != tick
                     || w.best <= 0
+                    || w.best % tick != 0
+                    || w.last > (i64::MAX / tick) as u64
+                    || !side.cells.contains_key(&w.first)
+                    || !side.cells.contains_key(&(w.last + 1))
+                    || w.excluded.iter().any(|&d| {
+                        d < w.first
+                            || d > w.last
+                            || side
+                                .cells
+                                .get(&d)
+                                .is_none_or(|c| c.excluded_ns < u128::from(w.ns))
+                    })
                     || w.excluded.len() > limit
-                    || w.endpoints.len() > limit
+                    || w.endpoints.len() > limit / 2
+                    || w.endpoints.windows(2).any(|pair| pair[0].0 >= pair[1].0)
                 {
                     return Err("invalid depth correction range".into());
                 }
-                for (&d, &(a, b)) in &w.endpoints {
+                for &(d, (a, b)) in &w.endpoints {
                     if d < w.first
                         || d > w.last
-                        || w.excluded.contains(&d)
+                        || (w.excluded.contains(&d) && (a != 0 || b != 0))
                         || side.cells.get(&d).is_none_or(|c| {
                             c.lot_ns < u128::from(a) * u128::from(w.ns)
                                 || c.added < u128::from(b.saturating_sub(a))
@@ -304,15 +509,67 @@ impl DepthLevelStatistics {
     pub(super) fn trim(&mut self, budget: usize) {
         let limit = Self::limit(budget);
         for side in 0..2 {
-            let s = &self.sides[side];
-            if s.cells.len() > limit
-                || s.excluded.len() > limit
-                || s.read.as_ref().is_some_and(|r| r.lots.len() > limit / 4)
-                || s.counted
-                    .as_ref()
-                    .is_some_and(|w| w.excluded.len() > limit || w.endpoints.len() > limit)
+            let s = &mut self.sides[side];
+            if limit < 4 {
+                if !s.cells.is_empty()
+                    || s.read.is_some()
+                    || s.counted.is_some()
+                    || s.read_buffer.capacity() != 0
+                    || s.endpoint_buffer.capacity() != 0
+                {
+                    *s = Side::default();
+                    self.budget_change();
+                }
+                continue;
+            }
+            let mut narrowed = false;
+            if s.cells.len() > limit {
+                let stop = *s.cells.keys().nth(limit - 1).expect("over capacity");
+                s.clip(stop);
+                narrowed = true;
+            }
+            if let Some(read) = &s.read
+                && read.lots.len() > limit / 4
             {
-                self.reset(side);
+                let stop = read.lots[limit / 4].0;
+                s.shorten_read(side, stop);
+                narrowed = true;
+            }
+            if s.excluded.len() > limit {
+                let stop = if side == 0 {
+                    s.excluded.iter().rev().nth(limit)
+                } else {
+                    s.excluded.iter().nth(limit)
+                };
+                let stop = stop.copied().expect("over capacity");
+                s.shorten_read(side, stop);
+                narrowed = true;
+            }
+            if let Some(w) = &s.counted
+                && w.endpoints.len() > limit / 2
+            {
+                let stop = w.endpoints[limit / 2].0;
+                s.clip(stop);
+                narrowed = true;
+            }
+            if s.read_buffer.capacity() > limit / 4 {
+                s.read_buffer = Vec::new();
+            }
+            if s.endpoint_buffer.capacity() > limit / 2 {
+                s.endpoint_buffer = Vec::new();
+            }
+            if let Some(r) = &mut s.read
+                && r.lots.capacity() > limit / 4
+            {
+                r.lots.shrink_to_fit();
+            }
+            if let Some(w) = &mut s.counted
+                && w.endpoints.capacity() > limit / 2
+            {
+                w.endpoints.shrink_to_fit();
+            }
+            if narrowed {
+                self.budget_change();
             }
         }
     }
@@ -329,19 +586,15 @@ impl DepthLevelStatistics {
 
     fn censor(&mut self, side: usize, price: i64, ms: Option<u64>, limit: usize) {
         let s = &mut self.sides[side];
-        let Some(read) = &s.read else { return };
-        if ms.is_none_or(|t| t > read.ms) {
-            if s.excluded.len() >= limit && !s.excluded.contains(&price) {
-                s.forget();
-                self.budget_interruptions = self.budget_interruptions.saturating_add(1);
-                return;
-            }
-            s.excluded.insert(price);
+        let open_ms = s.read.as_ref().map(|r| r.ms);
+        if open_ms.is_some_and(|open| ms.is_none_or(|t| t > open)) && !s.exclude(side, price, limit)
+        {
+            self.budget_interruptions = self.budget_interruptions.saturating_add(1);
         }
-        if ms.is_none_or(|t| t <= read.ms) {
+        if open_ms.is_none_or(|open| ms.is_none_or(|t| t <= open)) {
             let n = s.counted.as_ref().map(|w| w.excluded.len());
             if !s.retract(side, price, ms, limit) {
-                self.reset(side);
+                self.budget_change();
             } else if n != s.counted.as_ref().map(|w| w.excluded.len()) {
                 self.revision = self.revision.saturating_add(1);
             }
@@ -465,8 +718,15 @@ impl DepthLevelStatistics {
                 furthest_retreat: best,
                 edge,
                 tick: units.tick,
-                lots: BTreeMap::new(),
+                lots: std::mem::take(&mut s.read_buffer),
             };
+            let requested = book.len().saturating_sub(1).min(limit / 4);
+            if read.lots.try_reserve_exact(requested).is_err() {
+                s.read = None;
+                s.excluded.clear();
+                self.budget_interruptions = self.budget_interruptions.saturating_add(1);
+                continue;
+            }
             let mut scan = |levels: &mut dyn Iterator<Item = (&i64, &i64)>| {
                 for (&price, &quantity) in levels {
                     if price == best {
@@ -483,7 +743,7 @@ impl DepthLevelStatistics {
                     }
                     let own = new.get(&(sign, price)).copied().unwrap_or(0);
                     let external = (i128::from(quantity) - own).max(0) / i128::from(units.lot);
-                    read.lots.insert(price, external as u64);
+                    read.lots.push((price, external as u64));
                 }
             };
             if bid {
@@ -491,25 +751,20 @@ impl DepthLevelStatistics {
             } else {
                 scan(&mut book.iter());
             }
-            if let Some(old) = s.read.take() {
-                if !s.close(side, old, &read, limit) {
-                    self.reset(side);
-                } else {
-                    self.revision = self.revision.saturating_add(1);
+            if let Some(mut old) = s.read.take() {
+                if !s.close(side, &old, &read, limit) {
+                    self.budget_interruptions = self.budget_interruptions.saturating_add(1);
                 }
+                old.lots.clear();
+                s.read_buffer = old.lots;
+                self.revision = self.revision.saturating_add(1);
             }
-            let s = &mut self.sides[side];
             s.read = Some(read);
             s.excluded.clear();
             // Ambiguous displayed quantity is never treated as known external size.
             for key @ &(owner, price) in new.keys() {
-                if owner == sign && new.get(key) != low.get(key) {
-                    if s.excluded.len() >= limit {
-                        s.forget();
-                        self.budget_interruptions = self.budget_interruptions.saturating_add(1);
-                        break;
-                    }
-                    s.excluded.insert(price);
+                if owner == sign && new.get(key) != low.get(key) && !s.exclude(side, price, limit) {
+                    self.budget_interruptions = self.budget_interruptions.saturating_add(1);
                 }
             }
         }

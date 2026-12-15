@@ -14,7 +14,6 @@ struct Entry {
     price: i64,
     decision_ns: u64,
     decision_depth: Option<i64>,
-    raw_decision_depth: Option<i64>,
     offset: Option<i64>,
     amend: bool,
     counted: bool,
@@ -98,7 +97,7 @@ pub(super) struct DepthLevelFit {
     entries: DepthFitGroup,
 }
 
-/// Per distance (key d: d ticks behind the best, both sides) the
+/// Score at exact d, then sum by dyadic band [lower, 2 * lower) on both sides. The
 /// scored levels, Σ(k − λ) (bias), Pearson's Σ(k − λ)²/λ (≈ levels under
 /// the law; much larger: over-dispersed or dependent), the log score
 /// Σ ln p_λ(k) and the levels impossible under it (k > 0 at λ = 0); levels
@@ -106,7 +105,7 @@ pub(super) struct DepthLevelFit {
 /// apart.
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct DepthFitGroup {
-    distances: std::collections::BTreeMap<u64, DepthLevelFitCell>,
+    by_lower_tick: std::collections::BTreeMap<u64, DepthLevelFitCell>,
     budget_refusals: u64,
     without_law: u64,
 }
@@ -132,13 +131,18 @@ impl DepthFitGroup {
             self.without_law = self.without_law.saturating_add(1);
             return;
         };
-        if self.distances.len() >= budget / size_of::<(u64, DepthLevelFitCell)>()
-            && !self.distances.contains_key(&distance)
+        let Some(power) = distance.checked_ilog2() else {
+            self.without_law = self.without_law.saturating_add(1);
+            return;
+        };
+        let lower = 1u64 << power;
+        if self.by_lower_tick.len() >= budget / size_of::<(u64, DepthLevelFitCell)>()
+            && !self.by_lower_tick.contains_key(&lower)
         {
             self.budget_refusals = self.budget_refusals.saturating_add(1);
             return;
         }
-        let cell = self.distances.entry(distance).or_default();
+        let cell = self.by_lower_tick.entry(lower).or_default();
         cell.levels = cell.levels.saturating_add(1);
         let k = lots as f64;
         cell.residual += k - mean;
@@ -152,6 +156,19 @@ impl DepthFitGroup {
         let (ln_factorial, _) = mm_core::control::value::ln_gamma(k + 1.0);
         cell.log_score += k * mean.ln() - mean - ln_factorial;
     }
+}
+
+// Both cut scores and the generation cohort must use the same
+// decision-time own bounds, including pending amendments.
+fn external_lots(cut: &State, sign: i8, atoms: i64, raw: i64) -> Option<i64> {
+    let key = (i64::from(sign), atoms);
+    if cut.own_display_ambiguous(key.0, key.1).ok()? {
+        return None;
+    }
+    let own = cut.own_displayed_certain().ok()?.get(&key).copied().unwrap_or(0);
+    let lot = i128::from(cut.config.contract.units().lot);
+    if lot <= 0 || own < 0 || own % lot != 0 { return None; }
+    i64::try_from(i128::from(raw) - own / lot).ok().filter(|&lots| lots >= 0)
 }
 
 impl DepthLevelFit {
@@ -174,10 +191,7 @@ impl DepthLevelFit {
                 else { break };
                 let Some(atoms) = price.checked_mul(units.tick) else { break };
                 let Some(raw) = covered_depth_lots(&decided.book, sign, atoms, units.lot) else { break };
-                if decided.own_display_ambiguous(i64::from(sign), atoms).unwrap_or(true) { continue; }
-                let Ok(own) = decided.own_displayed_certain() else { continue };
-                let own = own.get(&(i64::from(sign), atoms)).copied().unwrap_or(0) / i128::from(units.lot);
-                let lots = i64::try_from(i128::from(raw) - own).ok();
+                let lots = external_lots(decided, sign, atoms, raw);
                 self.cuts.observe(Some(queue), index, distance, lots, budget);
 
             }
@@ -269,8 +283,8 @@ impl EntryFeedback {
         let limit = budget / size_of::<(u64, DepthLevelFitCell)>();
         let fit = &mut self.depth_level_fit;
         for group in [&mut fit.cuts, &mut fit.entries] {
-            while group.distances.len() > limit {
-                group.distances.pop_last();
+            while group.by_lower_tick.len() > limit {
+                group.by_lower_tick.pop_last();
                 group.budget_refusals = group.budget_refusals.saturating_add(1);
             }
         }
@@ -663,23 +677,22 @@ impl EntryFeedback {
                     self.memory_paused_samples = self.memory_paused_samples.saturating_add(1);
                     continue;
                 }
-                let raw_depth = decision_cut.and_then(|cut| price.checked_mul(units.tick)
-                    .and_then(|p| covered_depth_lots(&cut.book, side, p, units.lot)));
-                let own_lots: i64 = decision_cut.into_iter().flat_map(|cut| cut.execution.orders.values())
-                    .filter(|o| o.resting && o.side == side && o.price_ticks == price)
-                    .map(|o| o.remaining_lots).sum();
-                let depth = raw_depth.map(|lots| (lots - own_lots).max(0));
+                let depth = decision_cut.and_then(|cut| {
+                    let atoms = price.checked_mul(units.tick)?;
+                    let raw = covered_depth_lots(&cut.book, side, atoms, units.lot)?;
+                    external_lots(cut, side, atoms, raw)
+                });
                 let offset = decision_cut.and_then(|cut| cut.external_touch().ok())
                     .and_then(|t| price.checked_sub(if side > 0 { t.bid_ticks } else { t.ask_ticks }))
                     .and_then(|delta| delta.checked_mul(i64::from(side)));
                 if let Some(behind) = offset.filter(|&offset| offset < 0) {
-                    let queue = before.model.as_deref().and_then(|model| model.execution.queue_removal.as_ref());
+                    let queue = decision_cut.and_then(|cut| cut.model.as_deref()).and_then(|model| model.execution.queue_removal.as_ref());
                     self.depth_level_fit.observe_entry(queue, usize::from(side < 0), behind.unsigned_abs(), depth, after.calibration_index_budget_bytes() as usize);
                 }
                 self.open.push(Entry {
                     amend: matches!(command.action, Action::Amend { .. }), offset, counted: false, bridge: None,
                     command_id: command.id, key, side, price, decision_ns: record.decision.now_ns,
-                    decision_depth: depth, raw_decision_depth: raw_depth, attempted_ns: None, sent_ns: None, answer_ns: None,
+                    decision_depth: depth, attempted_ns: None, sent_ns: None, answer_ns: None,
                     direct_answer_ns: None, effect_ms: None, effect_delay_ns: None, first_depth: None,
                     booked_fill_lots: 0, latest_fill_ms: None, first_fill_after_depth_ms: None,
                 });
@@ -883,10 +896,25 @@ impl EntryFeedback {
     }
 }
 
+// The full bridge distributions belong to the checkpoint and model.
+// A control response has a fixed wire limit regardless of the number
+// of generations, depth keys or possible queue positions.
+#[derive(Default, Serialize)]
+struct CohortTotals {
+    side: i8,
+    amend: bool,
+    distinct_cohorts: usize,
+    bridge_atoms: usize,
+    observed: u64,
+    accepted: u64,
+    reached: u64,
+    censored: u64,
+}
+
 #[derive(Serialize)]
 pub(super) struct EntryFeedbackStatus<'a> {
     revision: u64,
-    cohorts: &'a [mm_core::control::model::EntryCohort],
+    cohort_totals: [CohortTotals; 4],
     open: usize,
     pending_censor_corrections: usize,
     retained_index_bytes: usize,
@@ -905,9 +933,23 @@ pub(super) struct EntryFeedbackStatus<'a> {
 
 impl EntryFeedback {
     pub(super) fn status(&self, budget_bytes: usize) -> EntryFeedbackStatus<'_> {
+        let mut cohort_totals = std::array::from_fn(|i| CohortTotals {
+            side: if i < 2 { 1 } else { -1 },
+            amend: i % 2 != 0,
+            ..CohortTotals::default()
+        });
+        for c in &self.cohorts {
+            let group = &mut cohort_totals[2 * usize::from(c.side < 0) + usize::from(c.amend)];
+            group.distinct_cohorts += 1;
+            group.bridge_atoms = group.bridge_atoms.saturating_add(c.bridge_mass.len());
+            group.observed = group.observed.saturating_add(c.observed);
+            group.accepted = group.accepted.saturating_add(c.accepted);
+            group.reached = group.reached.saturating_add(c.reached);
+            group.censored = group.censored.saturating_add(c.censored);
+        }
         EntryFeedbackStatus {
             revision: self.revision,
-            cohorts: &self.cohorts,
+            cohort_totals,
             open: self.open.len(),
             pending_censor_corrections: self.censored_keys.len(),
             retained_index_bytes: self.correction_index_bytes(),
