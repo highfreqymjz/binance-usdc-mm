@@ -355,8 +355,13 @@ impl MakerFee {
     /// settlement money, without the private empirical correction.
     pub fn official_execution(&self, price_atoms: i64, quantity_atoms: i64) -> Option<Interval> {
         if price_atoms <= 0 || quantity_atoms < 0 { return None; }
-        let numerator = i128::from(price_atoms).checked_mul(i128::from(quantity_atoms))?
-            .checked_mul(self.notional_multiplier)?.checked_mul(i128::from(self.rate_millibp))?
+        let notional_atoms = i128::from(price_atoms).checked_mul(i128::from(quantity_atoms))?
+            .checked_mul(self.notional_multiplier)?;
+        self.official_notional(notional_atoms)
+    }
+
+    fn official_notional(&self, notional_atoms: i128) -> Option<Interval> {
+        let numerator = notional_atoms.checked_mul(i128::from(self.rate_millibp))?
             .checked_mul(self.finer)?;
         let denominator = crate::contracts::FEE_RATE_DENOMINATOR.checked_mul(self.coarser)?;
         if denominator <= 0 || self.units_per_money <= 0 { return None; }
@@ -372,9 +377,10 @@ impl MakerFee {
     /// official interval encloses schedule rounding. The added historical
     /// mean is a conditional expectation input per unit of notional.
     fn fee_per_atom(&self, price_atoms: i64) -> Option<Interval> {
-        let official = self.official_execution(price_atoms, 1)?;
-        let notional_atoms = i128::from(price_atoms)
-            .checked_mul(self.notional_multiplier)?;
+        if price_atoms <= 0 { return None; }
+        let notional_atoms = i128::from(price_atoms).checked_mul(self.notional_multiplier)?;
+        let official = self.official_notional(notional_atoms)?;
+        if self.fee_residual_rate == Interval::point(0.) { return Some(official); }
         let money_units = if self.finer > 1 {
             self.units_per_money.checked_div(self.finer)?
         } else {
@@ -416,6 +422,15 @@ fn per_lot_valuation_covers_every_two_fill_partition() {
             }
             if rate == 0 { assert_eq!(lot, Interval::point(0.)); }
             assert!(fee.official_execution(i64::MAX, -1).is_none());
+            if rate != 0 {
+                assert!(fee.official_execution(i64::MAX, i64::MAX).is_none());
+            }
+            let corrected = MakerFee { fee_residual_rate: Interval::point(0.125), ..fee };
+            let notional = Interval::from_integer(i128::from(price))
+                .div_positive(Interval::from_integer(100_000_000)).unwrap();
+            let expected = fee.official_execution(price, 1).unwrap()
+                .add(notional.mul(corrected.fee_residual_rate).unwrap()).unwrap();
+            assert_eq!(corrected.fee_per_atom(price), Some(expected));
         }
     }
 }
