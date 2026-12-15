@@ -519,7 +519,7 @@ for name in reversed(targets):
     if name != "core.wal" and ".seg" not in name:
         continue
     frames = collections.deque(maxlen=6)
-    with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)) as wal:
+    with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd), "rb") as wal:
         wal.seek(48)
         while length := wal.read(4):
             size = int.from_bytes(length, "little")
