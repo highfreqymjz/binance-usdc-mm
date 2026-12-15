@@ -337,6 +337,15 @@ struct OmittedPrefix {
 impl OmittedPrefix {
     fn of(law: &MarketLaw, state: &State) -> Self {
         let bridge = &state.public_trade_bridge;
+        // While a model is installed Core feeds its memory directly and
+        // does not fill the cold bridge. Start a different basis at this
+        // cut, with the whole previously observed prefix charged.
+        if state.model.is_some() {
+            return match state.last_public_trade.as_ref().filter(|t| t.receive_ns >= law.time_origin_ns) {
+                Some(t) => Self { marks_upper: state.sequence.saturating_add(1), through_ns: t.receive_ns },
+                None => Self::default(),
+            };
+        }
         match bridge.prior_receive_ns.filter(|&t| t >= law.time_origin_ns) {
             Some(through_ns) => Self { marks_upper: bridge.from_sequence, through_ns },
             None => Self::default(),
@@ -347,7 +356,9 @@ impl OmittedPrefix {
         if self.marks_upper == 0 { return true; }
         let Some(age) = now.checked_sub(self.through_ns) else { return false };
         let seconds = ((age as f64).next_down() / 1e9).next_down().max(0.);
-        law.parameters.history_error(self.marks_upper, seconds).is_ok_and(|e| e.negligible())
+        let (Ok(end), Ok(start)) = (law.model_time(now), law.model_time(self.through_ns)) else { return false };
+        let elapsed = seconds.min((end - start).next_down().max(0.));
+        law.parameters.history_error(self.marks_upper, elapsed).is_ok_and(|e| e.negligible())
     }
 }
 
@@ -398,6 +409,9 @@ impl CandidateExposure {
 
     /// Form the memory from the retained trades of `state`.
     fn form(law: &MarketLaw, state: &State) -> Option<mm_core::joint::hawkes::Memory> {
+        if state.model.is_some() {
+            return mm_core::joint::hawkes::Memory::empty(&law.parameters, law.model_time(state.clock_ns).ok()?).ok();
+        }
         let lot = state.config.contract.units().lot;
         let mut trades = state.public_trade_bridge.trades.iter().map(|(_, trade)| trade)
             .filter(|trade| trade.receive_ns >= law.time_origin_ns).peekable();

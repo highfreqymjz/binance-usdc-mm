@@ -567,6 +567,7 @@ mod memory_tests {
             time_origin_ns: origin,
             instrument: "BTCUSDC".into(),
             parameters: Parameters {
+                shared_direction: 0.,
                 packet_sizes: vec![(1, 1)],
                 beta: vec![0.5, 2.0],
                 excitation: vec![vec![vec![0.1, 0.1]; 2]; 2],
@@ -1991,6 +1992,7 @@ impl Model {
             marks: MarkLaw { bins: vec![], tail_start: 1, tail_probability: 1.0, tail_success: 0.5, tail_offset: 0, fit_events: 2.0, fit_tail_events: 1.0 },
         };
         let parameters = Parameters {
+            shared_direction: 0.,
             packet_sizes: vec![(1, 1)],
             beta: vec![1.0],
             excitation: vec![vec![vec![0.0]; 2]; 2],

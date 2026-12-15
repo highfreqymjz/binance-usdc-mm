@@ -36,7 +36,7 @@ pub(in crate::model_lifecycle) mod official_mark;
 pub(in crate::model_lifecycle) mod depth_levels;
 
 const WINDOW_FORMAT: &str = "public-runs-v5";
-const BATCH_OBSERVATION: &str = "covered-compound-packets-v6";
+const BATCH_OBSERVATION: &str = "covered-exchangeable-packets-v7";
 pub(super) const STATUS: &str = "public-learner.json";
 pub(super) const STATUS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 const CANDIDATE_VERSION: u32 = 35;
@@ -364,6 +364,7 @@ mod evidence_tests {
             marks: MarkLaw { bins: vec![], tail_start: 1, tail_probability: 1.0, tail_success: 0.5, tail_offset: 0, fit_events: 2.0, fit_tail_events: 1.0 },
         };
         let law = Parameters {
+            shared_direction: 0.,
             packet_sizes: vec![(1, 1)],
             beta: vec![1.0],
             excitation: vec![vec![vec![0.0], vec![0.0]], vec![vec![0.0], vec![0.0]]],
@@ -434,7 +435,7 @@ fn poisson_log_likelihood(stats: &mm_core::joint::online::OnlineStats, rates: &[
     }
     let value = stats.channels.iter().zip(rates).map(|(channel, rate)| {
         channel.events as f64 * rate.ln() - rate * stats.exposure_seconds + channel.log_mark_probability
-    }).sum::<f64>() + stats.packet_log_factorial - stats.unordered_batch_log_factorial
+    }).sum::<f64>() + stats.directions.reference(rates).ok()? + stats.packet_log_factorial - stats.unordered_batch_log_factorial
         - stats.extra_packet_marks as f64 * rates.iter().sum::<f64>().ln();
     value.is_finite().then_some(value)
 }

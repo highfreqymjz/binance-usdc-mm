@@ -966,7 +966,7 @@ impl ResponseOperator {
         let horizon_rounding: Vec<f64> = absolute(horizon).iter().zip(absolute(refined_horizon))
             .map(|(coarse, fine)| gamma * (coarse + fine)).collect();
         let channel_rows = (0..channels).map(|i| {
-            let flat: Vec<f64> = law.excitation[i].iter().flatten().copied().collect();
+            let flat: Vec<f64> = law.excitation[i].iter().flatten().map(|a| a * multiplicity).collect();
             if flat.iter().all(|&value| value == 0.0) {
                 return None;
             }
@@ -1143,7 +1143,7 @@ mod tests {
             marks: MarkLaw { bins: vec![], tail_start: 1, tail_probability: 1.0, tail_success: 0.5, tail_offset: 0, fit_events: 2.0, fit_tail_events: 1.0 },
         };
         let kinds = [EventKind::ConsumeAsk, EventKind::ConsumeBid];
-        Parameters { packet_sizes: vec![(1, 1)], beta, channels: excitation.iter().enumerate().map(|(i, _)| channel(kinds[i])).collect(), excitation }
+        Parameters { shared_direction: 0., packet_sizes: vec![(1, 1)], beta, channels: excitation.iter().enumerate().map(|(i, _)| channel(kinds[i])).collect(), excitation }
     }
 
     fn impact(strength: f64, jump: f64) -> EventImpact {

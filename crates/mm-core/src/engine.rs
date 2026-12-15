@@ -3164,18 +3164,21 @@ impl State {
         let proposed = model.market.conditional_exposure.partition.as_ref().unwrap_or(&coarse);
         let seconds = ((funding.disposal_cutoff_ns.checked_sub(now_ns).ok_or("regressive release cutoff")?
             as f64).next_up() / 1e9).next_up();
-        let mut crossings = 0;
+        let (cross, mut joint) = proposed.projection_risks(parameters, &cut.memory_h, &cut.features, seconds)?;
+        let mut crossings = usize::from(cross);
         if proposed.boxes.len() > 1 {
-            crossings += usize::from(proposed.crosses(parameters, &cut.memory_h, &cut.features, seconds)?);
             for point in model.market.conditional_exposure.points.iter() {
-                work.charge(1 + parameters.channels.len() * parameters.beta.len())?;
-                crossings += usize::from(proposed.crosses(parameters, &point.memory, &point.features, seconds)?);
+                work.charge(1 + parameters.channels.len().pow(2) * parameters.beta.len())?;
+                let (cross, ambiguous) = proposed.projection_risks(parameters, &point.memory, &point.features,
+                    seconds.max(point.seconds))?;
+                crossings += usize::from(cross);
+                joint |= ambiguous;
             }
         }
         // An unresolved crossing is internal to the aggregated cell. Do
         // not invent an exponential waiting time. A compound jump is
         // projected once, never by chaining singleton successor indices.
-        let partition = if crossings > 0 || parameters.packet_sizes.last().is_some_and(|p| p.0 > 1) {
+        let partition = if crossings > 0 || joint {
             &coarse
         } else { proposed };
         let law_started = std::time::Instant::now();

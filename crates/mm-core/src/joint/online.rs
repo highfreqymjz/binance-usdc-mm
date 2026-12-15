@@ -20,7 +20,7 @@ use super::numeric::StabilityWorkspace;
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
-pub const ONLINE_STATS_VERSION: u32 = 12;
+pub const ONLINE_STATS_VERSION: u32 = 13;
 
 /// Time-discounted information and the forgetting rate κ (1/s) learned from
 /// the frozen forward likelihood.
@@ -830,8 +830,15 @@ impl ProjectedNaturalGradient {
             endpoint.push((rate,tangent));
         }
         if !total.is_finite() || (extra > 0. && total <= 0.) { return Err("invalid packet rate".into()); }
-        let common = if extra > 0. { extra / total } else { 0. };
-        let common_v = if extra > 0. { common * (total_v / total) } else { 0. };
+        let same = if size > 1 { counts.iter().position(|&n| n == size) } else { None };
+        let (_, shared) = super::hawkes::packet::adjustment(candidate.shared_direction, size,
+            same.map(|i| endpoint[i].0), total);
+        // d log mixture is the posterior mean of the two scores.
+        // Differentiate that posterior as well for the forgetting tangent.
+        let shared_v = same.map_or(0., |i| shared * (1.-shared) * extra
+            * (total_v / total - endpoint[i].1 / endpoint[i].0));
+        let common = if extra > 0. { extra * (1.-shared) / total } else { 0. };
+        let common_v = if extra > 0. { common * (total_v / total) + extra * shared_v / total } else { 0. };
         // Per target: ∂A/∂κ and which coordinates the projection clamped.
         tangents.resize_with(channels, Vec::new);
         clamped.resize_with(channels, Vec::new);
@@ -846,9 +853,9 @@ impl ProjectedNaturalGradient {
                 return Err("online estimator: information dimension mismatch".into());
             }
             let (rate, rate_v) = endpoint[target];
-            let own = if observed > 0 { observed as f64 / rate } else { 0. };
+            let own = if observed > 0 { (observed as f64 - extra * shared) / rate } else { 0. };
             let factor_rate = own - common;
-            let tangent_rate = common_v - if observed > 0 { own * (rate_v / rate) } else { 0. };
+            let tangent_rate = common_v - if observed > 0 { own * (rate_v / rate) + extra * shared_v / rate } else { 0. };
             let slope = baseline * (1. - fraction);
             let feature_v = features.iter().zip(v).map(|(a,b)| a*b).sum::<f64>();
             let bend_v = slope * (1. - 2. * fraction) * feature_v;
@@ -958,10 +965,12 @@ impl ProjectedNaturalGradient {
         // of observed marks. Bin widths and packet multiplicities cancel.
         let likelihood = |law: &Parameters| -> Result<f64> {
             let (mut log, mut sum) = (0., 0.);
+            let mut mono_rate = None;
             for (i, channel) in law.channels.iter().enumerate() {
                 let b = channel.cap * channel.baseline_fraction(features)?;
                 let rate = memory.integrate_excitation(&law.excitation[i], |j| decay[j], b);
                 sum += rate;
+                if same == Some(i) { mono_rate = Some(rate); }
                 let mean = memory.integrate_excitation(&law.excitation[i], |j| integrals[j], b * dt);
                 if !mean.is_finite() || mean < 0. { return Err("invalid integrated intensity".into()); }
                 log -= mean;
@@ -977,7 +986,9 @@ impl ProjectedNaturalGradient {
                         + tail_excess[i] as f64 * (-m.tail_success).ln_1p();
                 }
             }
-            if extra > 0. { log -= extra * sum.ln(); }
+            if extra > 0. {
+                log += super::hawkes::packet::adjustment(law.shared_direction, size, mono_rate, sum).0 - extra * sum.ln();
+            }
             if !log.is_finite() { return Err("invalid forward packet score".into()); }
             Ok(log)
         };
@@ -1119,7 +1130,8 @@ fn copy_marks(target: &mut MarkLaw, source: &MarkLaw) {
 
 /// Copy the law `source` into the storage of `target`.
 fn copy_law(target: &mut Parameters, source: &Parameters) {
-    let Parameters { beta, excitation, channels, packet_sizes } = source;
+    let Parameters { beta, excitation, channels, packet_sizes, shared_direction } = source;
+    target.shared_direction = *shared_direction;
     target.packet_sizes.clone_from(packet_sizes);
     target.beta.clone_from(beta);
     target.excitation.clone_from(excitation);
@@ -1389,16 +1401,12 @@ pub struct OnlineStats {
     pub unordered_batch_log_factorial: f64,
     /// Sum of log(K!) and of K-1 over scored packets, including ties
     /// arriving in later records. Shared by the constant-rate comparator.
-    #[serde(default)]
+    pub directions: super::hawkes::packet::DirectionScore,
     pub packet_log_factorial: f64,
-    #[serde(default)]
     pub packet_log_normalizer: f64,
-    #[serde(default)]
     pub extra_packet_marks: u64,
     /// Completed intervals scored but left out of the recursive fit.
-    #[serde(default)]
     pub declined_updates: u64,
-    #[serde(default)]
     pub current_packet_size: u64,
     /// Endpoint and per-channel mark multiplicities for the open batch.
     #[serde(deserialize_with = "Option::deserialize")]
@@ -1412,7 +1420,7 @@ impl OnlineStats {
             .iter()
             .map(|c| c.log_intensity + c.log_mark_probability - c.compensator)
             .sum::<f64>()
-            + self.packet_log_factorial - self.packet_log_normalizer - self.unordered_batch_log_factorial
+            + self.directions.log + self.packet_log_factorial - self.packet_log_normalizer - self.unordered_batch_log_factorial
     }
 }
 
@@ -1535,6 +1543,7 @@ impl OnlineFilter {
                 at_initial_boundary: false,
                 estimator: None,
                 unordered_batch_log_factorial: 0.0,
+                directions: super::hawkes::packet::DirectionScore::new(parameters),
                 packet_log_factorial: 0.,
                 packet_log_normalizer: 0.,
                 extra_packet_marks: 0,
@@ -1567,6 +1576,8 @@ impl OnlineFilter {
             })
             || !stats.unordered_batch_log_factorial.is_finite()
             || stats.unordered_batch_log_factorial < 0.0
+            || !stats.directions.log.is_finite() || stats.directions.rho != law.shared_direction
+            || stats.directions.reference(&vec![1.; law.channels.len()]).is_err()
             || !stats.packet_log_normalizer.is_finite()
             || !stats.packet_log_factorial.is_finite() || stats.packet_log_factorial < 0.
             || stats.batch_marks.iter().flatten().try_fold(0u64, |n, (_,c)| n.checked_add(*c)) != Some(stats.current_packet_size)
@@ -1908,6 +1919,8 @@ impl OnlineFilter {
                             if self.stats.current_packet_size > 1 {
                                 let total = self.stats.left_rates.iter().sum::<f64>();
                                 if !total.is_finite() || total <= 0. { return Err("invalid packet intensity".into()); }
+                                self.stats.directions.extend(self.stats.current_packet_size, *channel,
+                                    &self.stats.batch_marks, &self.stats.left_rates, total)?;
                                 self.stats.packet_log_normalizer += total.ln();
                                 self.stats.packet_log_factorial += (self.stats.current_packet_size as f64).ln();
                                 self.stats.extra_packet_marks = self.stats.extra_packet_marks.checked_add(1)
@@ -1970,6 +1983,7 @@ mod tests {
     #[test]
     fn information_distance_is_zero_at_the_estimate_and_grows_with_departure() {
         let law = Parameters {
+            shared_direction: 0.,
             packet_sizes: vec![(1, 1)],
             beta: vec![1.0],
             excitation: vec![vec![vec![0.2]]],
@@ -2014,6 +2028,7 @@ mod tests {
         // K, repeated identical marks still contribute just one arrival.
         for (a, k) in [(0., 1usize), (0.2, 0), (0.2, 1), (0.2, 2)] {
             let mut law = Parameters {
+                shared_direction: 0.,
                 packet_sizes: vec![(1, 1)],
                 beta: vec![1.0],
                 excitation: vec![vec![vec![a]]],
@@ -2059,8 +2074,44 @@ mod tests {
     }
 
     #[test]
+    fn tied_direction_score_differentiates_the_mixture_before_the_joint_jump() {
+        for second in [0, 1] {
+            let mut law = crate::control::condition::tests::law(0.2);
+            law.channels[0].weights = vec![0.];
+            law.channels.push(law.channels[0].clone());
+            law.channels[1].kind = EventKind::ConsumeAsk;
+            law.excitation = vec![vec![vec![0.2],vec![0.]],vec![vec![0.],vec![0.]]];
+            law.packet_sizes = vec![(2,1)];
+            law.shared_direction = 0.6;
+            let mut f = OnlineFilter::new(&law, "test").unwrap();
+            f.enable_learning(&law);
+            f.observe(&law, 0., &[], Some(&[]), 1).unwrap();
+            f.stats.memory.as_mut().unwrap().h[0][0] = 1.;
+            f.stats.estimator.as_mut().unwrap().forgetting.parameter_sensitivity[0][1] = 1.;
+            for (i, channel) in [0,second].into_iter().enumerate() {
+                let events = [(channel,1)];
+                f.collect_learning_events(&mut law, 1., &events).unwrap();
+                f.observe(&law, 1., &events, None, 2+i as u64).unwrap();
+            }
+            f.finish_learning_interval(&mut law).unwrap();
+            let density = |a:f64| {
+                let d = (-2_f64).exp();
+                let r = 0.5 + a*d;
+                let p = r/(r+0.5);
+                let prob = if second==0 {0.6*p + 0.4*p*p} else {0.8*p*(1.-p)};
+                ((r+0.5)*prob*0.3*0.3).ln() - 1. - a*(1.-d)/2.
+            };
+            let derivative = (density(0.200001)-density(0.199999))/2e-6;
+            assert!((f.stats.log_likelihood()-density(0.2)).abs()<1e-12);
+            let fit = &f.stats.estimator.as_ref().unwrap().forgetting;
+            assert!((fit.forward_rate_score-derivative).abs()<1e-8);
+        }
+    }
+
+    #[test]
     fn online_scoring_retains_left_limit_intensity_across_tied_arrivals() {
         let law = Parameters {
+            shared_direction: 0.,
             packet_sizes: vec![(1, 1)],
             beta: vec![1.0],
             excitation: vec![vec![vec![0.0]]],

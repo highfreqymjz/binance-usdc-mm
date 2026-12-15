@@ -1,4 +1,4 @@
-//! One arrival, one draw of K, K iid labels at the left limit. No order,
+//! One arrival, one draw of K, K exchangeable labels at the left limit. No order,
 //! reaction, report, new excitation or time advance between labels.
 //! Aggregate queue service before applying FIFO. Price responses are
 //! additive displacements from the common pre-packet book.
@@ -126,6 +126,7 @@ pub(super) fn compose(
     state: &ModelState,
     tick: i64,
     law: &crate::joint::hawkes::Parameters,
+    labels: impl Iterator<Item = usize>,
     events: &mut Vec<PredictedEvent>,
     start: usize,
     work: &mut dyn SolverWork,
@@ -150,39 +151,67 @@ pub(super) fn compose(
         }
     }
     let rate: f64 = events[start..].iter().map(|e| e.rate).sum();
+    let mut labels = labels;
+    let rho = law.shared_direction;
     let mut single = Distribution::new();
+    let mut grouped = BTreeMap::<usize, (f64, Distribution)>::new();
     for event in events.drain(start..) {
+        let i = labels.next().ok_or("missing packet channel")?;
+        let mut conditional = if rho > 0. {
+            let cell = grouped.entry(i).or_default();
+            cell.0 += event.rate;
+            Some(&mut cell.1)
+        } else {
+            None
+        };
         work.charge(event.marks.len())?;
         for m in event.marks {
             if m.probability == 0. {
                 continue;
             }
-            put(
-                &mut single,
-                Impact::of(&m, bbo, core.market)?,
-                m.probability * (event.rate / rate),
-                work,
-            )?;
+            let x = Impact::of(&m, bbo, core.market)?;
+            put(&mut single, x, m.probability * (event.rate / rate), work)?;
+            if let Some(d) = conditional.as_deref_mut() {
+                put(d, x, m.probability * event.rate, work)?;
+            }
         }
     }
+    if labels.next().is_some() {
+        return Err("unused packet channel".into());
+    }
     let mut all = Distribution::new();
-    let mut power = Distribution::from([(Impact::default(), 1.)]);
-    let mut size = 0;
-    for &(k, n) in &law.packet_sizes {
-        while size < k {
-            work.charge(power.len().saturating_mul(single.len()).saturating_add(1))?;
-            let mut next = Distribution::new();
-            for (&head, &p) in &power {
-                for (&label, &q) in &single {
-                    put(&mut next, head.add(label, &caps)?, p * q, work)?;
+    let mut mix = |distribution: Distribution, weight: f64| -> Result<()> {
+        let mut power = Distribution::from([(Impact::default(), 1.)]);
+        let mut size = 0;
+        for &(k, n) in &law.packet_sizes {
+            while size < k {
+                work.charge(
+                    power
+                        .len()
+                        .saturating_mul(distribution.len())
+                        .saturating_add(1),
+                )?;
+                let mut next = Distribution::new();
+                for (&head, &p) in &power {
+                    for (&label, &q) in &distribution {
+                        put(&mut next, head.add(label, &caps)?, p * q, work)?;
+                    }
                 }
+                power = next;
+                size += 1;
             }
-            power = next;
-            size += 1;
+            for (&x, &p) in &power {
+                put(&mut all, x, p * (n as f64 / den as f64) * weight, work)?;
+            }
         }
-        for (&x, &p) in &power {
-            put(&mut all, x, p * (n as f64 / den as f64), work)?;
+        Ok(())
+    };
+    mix(single, 1. - rho)?;
+    for (channel_rate, mut conditional) in grouped.into_values() {
+        for value in conditional.values_mut() {
+            *value /= channel_rate;
         }
+        mix(conditional, rho * channel_rate / rate)?;
     }
     reserve_solver_items::<(JointMark, [Change; 7])>(work, all.len())?;
     let mut marks = all
@@ -206,6 +235,7 @@ mod tests {
     fn two_labels_share_the_clock_and_consume_each_queue_once() {
         let mut process = law(0.1);
         process.packet_sizes = vec![(2, 1)];
+        process.shared_direction = 0.5;
         let mut state = base();
         state.core.touch_lots = [Some(4); 2];
         let mut events = Vec::new();
@@ -233,7 +263,16 @@ mod tests {
                 }],
             });
         }
-        compose(&state, 1, &process, &mut events, 0, &mut usize::MAX.clone()).unwrap();
+        compose(
+            &state,
+            1,
+            &process,
+            0..2,
+            &mut events,
+            0,
+            &mut usize::MAX.clone(),
+        )
+        .unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].rate, 4.);
         assert_eq!(events[0].marks.len(), 3);
@@ -249,9 +288,9 @@ mod tests {
             assert_eq!(
                 m.probability,
                 match served {
-                    [2, 0] => 1. / 16.,
-                    [1, 1] => 6. / 16.,
-                    [0, 2] => 9. / 16.,
+                    [2, 0] => 5. / 32.,
+                    [1, 1] => 6. / 32.,
+                    [0, 2] => 21. / 32.,
                     _ => panic!(),
                 }
             );

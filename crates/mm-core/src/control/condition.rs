@@ -131,10 +131,36 @@ impl ConditionPartition {
 
     /// Projection at both ends suffices: every coordinate is monotone
     /// during uninterrupted decay and each box is convex in that order.
-    pub(crate) fn crosses(&self, law: &Parameters, h: &[Vec<f64>], x: &[f64], seconds: f64) -> Result<bool> {
-        if self.boxes.len() == 1 { return Ok(false); }
-        let start = self.project(&intensities(law, h, x)?)?;
-        Ok(start != self.project(&intensities(law, &decayed(law, h, seconds), x)?)?)
+    pub(crate) fn projection_risks(
+        &self, law: &Parameters, h: &[Vec<f64>], x: &[f64], seconds: f64,
+    ) -> Result<(bool, bool)> {
+        use super::interval::Interval;
+        if self.boxes.len() == 1 { return Ok((false, false)); }
+        let rates = intensities(law, h, x)?;
+        let start = self.project(&rates)?;
+        let crosses = start != self.project(&intensities(law, &decayed(law, h, seconds), x)?)?;
+        let Some(&(k, _)) = law.packet_sizes.last().filter(|p| p.0 > 1) else {
+            return Ok((crosses, false));
+        };
+        // One compound arrival drawn at a quadrature point can add at
+        // most K max_j sum_r A_ijr beta_r to coordinate i. If the box
+        // contains this corner, every order-free joint successor projects
+        // to that same cell. Otherwise recompute on an aggregate cell.
+        for ((row, &rate), upper) in law.excitation.iter().zip(&rates).zip(&self.boxes[start].upper) {
+            let Some(upper) = upper else { continue };
+            let mut peak = 0_f64;
+            for source in row {
+                let mut gain = Interval::point(0.);
+                for (&a, &beta) in source.iter().zip(&law.beta) {
+                    gain = gain.add(Interval::point(a).scale(beta)?)?;
+                }
+                peak = peak.max(gain.upper);
+            }
+            if Interval::point(rate).add(Interval::from_integer(k.into()).scale(peak)?)?.upper >= *upper {
+                return Ok((crosses, true));
+            }
+        }
+        Ok((crosses, false))
     }
 
     pub(crate) fn validate(&self, channels: usize) -> Result<()> {
@@ -760,6 +786,7 @@ pub(crate) mod tests {
             tail_offset: 0, fit_events: 2.0, fit_tail_events: 1.0,
         };
         Parameters {
+            shared_direction: 0.,
             packet_sizes: vec![(1, 1)],
             beta: vec![2.0],
             excitation: vec![vec![vec![excitation]]],

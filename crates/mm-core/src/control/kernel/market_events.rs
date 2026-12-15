@@ -1125,7 +1125,7 @@ impl<'a> ProductionLaw<'a> {
                     tick_atoms, channels, &response.joint_classes, &mark, &shift, &phases,
                     queue, &model.execution.service, &model.execution.disposal_depth,
                     &model.execution.touch_depth, &model.execution.report_delay,
-                    &model.execution.price_residual, support, sizes, mixture,
+                    &model.execution.price_residual, support, sizes, (mixture, model.market.parameters.shared_direction),
                 ))?;
                 (key, rates)
             } else { (String::new(), Vec::new()) };
@@ -2900,7 +2900,7 @@ impl EventLaw for ProductionLaw<'_> {
 impl ProductionLaw<'_> {
     fn predict_state(&self, state: &ModelState, out: &mut Vec<PredictedEvent>, work: &mut dyn SolverWork) -> Result<usize> {
         let row = self.condition.get(state.core.market).ok_or("unknown public condition leaf")?;
-        let ConditionRow::Built { .. } = row else {
+        let ConditionRow::Built { trades, .. } = row else {
             return Err("Unknown: no observed exposure in this public condition".into());
         };
         let first = out.len();
@@ -2915,7 +2915,8 @@ impl ProductionLaw<'_> {
         }
         let first_trade = out.len();
         self.trades(state, row, out, work)?;
-        packet::compose(state, self.tick_atoms, self.market, out, first_trade, work)?;
+        packet::compose(state, self.tick_atoms, self.market, trades.iter().filter(|t| t.rate > 0.).map(|t| t.channel),
+            out, first_trade, work)?;
         self.shifts(state, out)?;
         if state.core.official_mark_exact_atoms.is_some() {
             let law = self.mark.as_ref().map_err(|reason| unknown(reason))?;

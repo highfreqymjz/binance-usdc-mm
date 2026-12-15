@@ -1,6 +1,7 @@
 pub mod batch;
 
 pub mod history;
+pub mod packet;
 use super::numeric::{StabilityWorkspace, nonnegative_add_upper, nonnegative_product_upper, positive_mass_of, sigmoid};
 use crate::Result;
 use serde::{Deserialize, Serialize};
@@ -312,9 +313,10 @@ impl Channel {
 #[serde(deny_unknown_fields)]
 pub struct Parameters {
     /// (K, number of nonempty covered packets), strictly increasing K.
-    /// One exogenous multiplicity draw per arrival, followed by K iid
+    /// One exogenous multiplicity draw per arrival, followed by K exchangeable
     /// marked labels drawn from the common pre-jump intensities.
     pub packet_sizes: Vec<(u64, u64)>,
+    pub shared_direction: f64,
     pub beta: Vec<f64>,
     pub excitation: Vec<Vec<Vec<f64>>>,
     pub channels: Vec<Channel>,
@@ -377,7 +379,7 @@ impl Parameters {
 
     fn integrate_into(&self, workspace: &mut StabilityWorkspace) -> Result<()> {
         let n = self.channels.len();
-        if n == 0
+        if n == 0 || !(0.0..1.0).contains(&self.shared_direction)
             || self.beta.is_empty()
             || self.beta.iter().any(|b| !b.is_finite() || *b <= 0.0)
             || self.excitation.len() != n
@@ -913,6 +915,7 @@ mod conditional_mark_tests {
             },
         };
         let law = Parameters {
+            shared_direction: 0.,
             packet_sizes: vec![(1, 1)],
             beta: vec![0.5, 500.0],
             excitation: vec![

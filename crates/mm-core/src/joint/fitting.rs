@@ -449,6 +449,11 @@ fn fit_hawkes_observations(
         let start = w.events.partition_point(|x| x.0 == w.start);
         w.events[start..].chunk_by(|a, b| a.0 == b.0).map(|packet| packet.len())
     }))?;
+    let shared_direction = Parameters::fit_shared_direction(request.windows.iter().flat_map(|w| {
+        let start = w.events.partition_point(|x| x.0 == w.start);
+        w.events[start..].chunk_by(|a,b| a.0==b.0).filter(|p| p.len()>1)
+            .map(|p| p.iter().map(|x| x.1).collect())
+    }), &rates)?;
     let wn = n * k;
     let caps = wn + 1 + n * n + n;
     let decode = |x: &[f64]| -> Result<Parameters> {
@@ -457,6 +462,7 @@ fn fit_hawkes_observations(
             return Err("decay faster than the time resolution or the latency".into());
         }
         let p = Parameters {
+            shared_direction,
             packet_sizes: packet_sizes.clone(),
             beta: vec![beta],
             excitation: (0..n)

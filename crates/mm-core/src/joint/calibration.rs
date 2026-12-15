@@ -125,6 +125,7 @@ mod tests {
             tail_start: 3, tail_probability: 0.4, tail_success: 0.3, tail_offset: 0, fit_events: 2.0, fit_tail_events: 1.0,
         };
         let law = Parameters {
+            shared_direction: 0.,
             packet_sizes: vec![(1, 1)],
             beta: vec![2.0],
             excitation: vec![vec![vec![0.5]]],

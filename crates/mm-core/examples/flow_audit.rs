@@ -43,6 +43,14 @@ impl Reference {
             }
             self.h[i] += beta * q as f64 / (q as f64 + channel.mark_scale);
         }
+        if t>0. && events.len()>1 {
+            let p = rates[events[0].0] / (rates[0]+rates[1]);
+            let all_same = events.iter().all(|e| e.0==events[0].0);
+            let k = events.len() as i32;
+            let likelihood = (1. - law.shared_direction) * p.powi(k)
+                + if all_same { law.shared_direction*p } else { 0. };
+            self.log += likelihood.ln() - k as f64 * p.ln();
+        }
         self.t = t;
     }
 
@@ -50,6 +58,52 @@ impl Reference {
         let expected = self.log + self.marks;
         assert!((expected-filter.stats.log_likelihood()).abs() < 1e-6,
             "independent marked likelihood differs at {}", self.t);
+    }
+}
+
+// Compare clocks on the real held-out gaps under the same frozen
+// parameters. Each threshold is the training packet rate of that side.
+// This is a diagnostic partition, never a strategy input.
+#[derive(Default)]
+struct Diagnostics {
+    pairs: usize,
+    mixed: usize,
+    expected_mixed: f64,
+    missing_k: usize,
+    possible: usize,
+    crossed: usize,
+    exponential: f64,
+    clock_disagreement: f64,
+}
+
+impl Diagnostics {
+    fn observe(&mut self, law: &Parameters, before: &Reference, t: f64,
+               events: &[(usize, i64)], threshold: [f64; 2]) {
+        let dt = t - before.t;
+        let beta = law.beta[0];
+        let mut left = [0.; 2];
+        for i in 0..2 {
+            let channel = &law.channels[i];
+            let base = channel.cap / (1. + (-channel.weights[0]).exp());
+            let x = law.excitation[i][0][0]*before.h[0] + law.excitation[i][1][0]*before.h[1];
+            left[i] = base + x*(-beta*dt).exp();
+            let gap = threshold[i] - base;
+            if gap > 0. && x > gap {
+                let tau = (x/gap).ln()/beta;
+                let p = -(-dt/tau).exp_m1();
+                let crossed = dt > tau;
+                self.possible += 1;
+                self.crossed += usize::from(crossed);
+                self.exponential += p;
+                self.clock_disagreement += if crossed { 1. - p } else { p };
+            }
+        }
+        self.missing_k += usize::from(!law.packet_sizes.iter().any(|x| x.0 == events.len() as u64));
+        if events.len() == 2 {
+            self.pairs += 1;
+            self.mixed += usize::from(events[0].0 != events[1].0);
+            self.expected_mixed += 2. * left[0] * left[1] / (left[0] + left[1]).powi(2);
+        }
     }
 }
 
@@ -124,6 +178,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Sensitivity grid fixed before scoring. No parameter selection on test.
     for beta in [0.5, 2., 10.] {
         let mut law = Parameters {
+            shared_direction: Parameters::fit_shared_direction(training.chunk_by(|a,b| a.0==b.0)
+                .filter(|p|p.len()>1).map(|p|p.iter().map(|e|e.1).collect()), &rate)?,
             packet_sizes: Parameters::packet_histogram(training.chunk_by(|a, b| a.0 == b.0).map(|p| p.len()))?,
             beta: vec![beta],
             channels: channels.clone(),
@@ -140,12 +196,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .channels
                 .iter()
                 .map(|c| c.log_intensity - c.compensator)
-                .sum::<f64>() - filter.stats.packet_log_normalizer
+                .sum::<f64>() + filter.stats.directions.log - filter.stats.packet_log_normalizer
                 + filter.stats.packet_log_factorial - filter.stats.unordered_batch_log_factorial
         };
+        let mut diagnostic = Diagnostics::default();
         let mut i = 0;
         let mut before = 0.;
         let mut training_factorial = 0.;
+        let mut training_direction = 0.;
         let mut training_unordered = 0.;
         let mut poisson = 0.;
         let mut reference = Reference::default();
@@ -167,6 +225,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 filter.observe(&law, time, &events, Some(&[]), watermark)?;
                 reference.check(&filter);
                 if let Some((fixed, params)) = frozen.as_mut() {
+                    diagnostic.observe(params, &frozen_reference, time, &events, rate);
                     frozen_reference.advance(params, time, &events);
                     fixed.observe(params, time, &events, Some(&[]), watermark)?;
                     frozen_reference.check(fixed);
@@ -178,12 +237,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             reference.advance(&law, end as f64, &[]);
             reference.check(&filter);
             if end == 43200 {
+                let age = -f64::EPSILON.ln() / beta;
+                let bound = law.history_error(split as u64, age)?;
+                let actual = reference.h.iter().sum::<f64>() * (-beta * age).exp();
+                assert!(actual <= bound.memory_l1);
+                println!("beta={beta} omitted_prefix={split} age={age} residual_h={actual:e} upper={bound:?}");
                 frozen_reference = reference.clone();
                 before = score(&filter);
                 training_factorial = filter.stats.packet_log_factorial;
+                training_direction = filter.stats.directions.reference(&rate)?;
                 training_unordered = filter.stats.unordered_batch_log_factorial;
                 frozen = Some((filter.clone(), law.clone()));
             } else {
+                println!("rho={} mixed_prediction={}", law.shared_direction, (1.-law.shared_direction)*diagnostic.expected_mixed);
+                println!("beta={beta} K2={} mixed={} expected_mixed={} unseen_K={} clocks={} crossings={} exponential={} expected_disagreements={}",
+                    diagnostic.pairs, diagnostic.mixed, diagnostic.expected_mixed, diagnostic.missing_k,
+                    diagnostic.possible, diagnostic.crossed, diagnostic.exponential, diagnostic.clock_disagreement);
                 let (fixed, params) = frozen.as_mut().ok_or("missing training cut")?;
                 fixed.observe(params, end as f64, &[], Some(&[]), watermark)?;
                 frozen_reference.advance(params, end as f64, &[]);
@@ -200,6 +269,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     score(&filter) - score(fixed)
                 );
                 let test_packets = tape[split..].chunk_by(|a, b| a.0 == b.0).count();
+                poisson += fixed.stats.directions.reference(&rate)? - training_direction;
                 poisson += fixed.stats.packet_log_factorial - training_factorial
                     - (fixed.stats.unordered_batch_log_factorial - training_unordered)
                     - (tape.len() - split - test_packets) as f64 * rate.iter().sum::<f64>().ln();

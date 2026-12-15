@@ -1180,9 +1180,9 @@ pub(crate) fn optimize_live_quotes(
         if table.condition_partition.boxes.len() > 1 {
             let horizon = continuation.funding_evidence.as_ref().ok_or("Unknown: missing decay horizon")?
                 .disposal_cutoff_ns.checked_sub(continuation.valid_from_ns).ok_or("invalid decay horizon")?;
-            if table.condition_partition.crosses(&model.market.parameters, &inputs.memory_h, &inputs.features,
-                ((horizon as f64).next_up() / 1e9).next_up())? {
-                return Err("Unknown: deterministic decay crosses a released cell".into());
+            if table.condition_partition.projection_risks(&model.market.parameters, &inputs.memory_h, &inputs.features,
+                ((horizon as f64).next_up() / 1e9).next_up())? != (false, false) {
+                return Err("Unknown: decay or compound jump crosses a released cell".into());
             }
         }
         let lattice = &continuation.inventory_boundary.inventory_lattice;
