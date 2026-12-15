@@ -172,7 +172,8 @@ enum StayInput<'a> {
 
 impl<'a> StayInput<'a> {
     fn of(before: &State, after: &State, event: &'a Event, sequence: u64) -> Self {
-        if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
+        if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. }
+            | Event::MarketRecovered { .. } | Event::PublicHistoryOrigin { .. })
             || after.clock_ns < before.clock_ns
             || before.book.invalid.is_some() || after.book.invalid.is_some()
             || before.public_sources.values().any(|source| source.identified_gap())
@@ -490,15 +491,6 @@ struct OmittedPrefix {
 impl OmittedPrefix {
     fn of(law: &MarketLaw, state: &State) -> Self {
         let bridge = &state.public_trade_bridge;
-        // While a model is installed Core feeds its memory directly and
-        // does not fill the cold bridge. Start a different basis at this
-        // cut, with the whole previously observed prefix charged.
-        if state.model.is_some() {
-            return match state.last_public_trade.as_ref().filter(|t| t.receive_ns >= law.time_origin_ns) {
-                Some(t) => Self { marks_upper: state.sequence.saturating_add(1), through_ns: t.receive_ns },
-                None => Self::default(),
-            };
-        }
         match bridge.prior_receive_ns.filter(|&t| t >= law.time_origin_ns) {
             Some(through_ns) => Self { marks_upper: bridge.from_sequence, through_ns },
             None => Self::default(),
@@ -565,10 +557,7 @@ impl CandidateExposure {
     }
 
     /// Form the memory from the retained trades of `state`.
-    fn form(law: &MarketLaw, state: &State, at: u64) -> Option<mm_core::joint::hawkes::Memory> {
-        if state.model.is_some() {
-            return mm_core::joint::hawkes::Memory::empty(&law.parameters, law.model_time(at).ok()?).ok();
-        }
+    fn form(law: &MarketLaw, state: &State) -> Option<mm_core::joint::hawkes::Memory> {
         let lot = state.config.contract.units().lot;
         let mut trades = state.public_trade_bridge.trades.iter().map(|(_, trade)| trade)
             .filter(|trade| trade.receive_ns >= law.time_origin_ns).peekable();
@@ -590,7 +579,7 @@ impl CandidateExposure {
         self.exposure = ConditionExposureStatistics::default();
     }
 
-    fn record(&mut self, before: &State, after: &State, input: StayInput<'_>, sequence: u64) {
+    fn record(&mut self, after: &State, input: StayInput<'_>, sequence: u64) {
         let Some(law) = &self.law else { return };
         let (at, trade) = match input {
             StayInput::Idle => return,
@@ -599,12 +588,11 @@ impl CandidateExposure {
         };
         let formed = self.memory.is_none();
         if formed {
-            // The cold bridge already contains the new trade. With an
-            // installed law only the prefix BEFORE this receipt is omitted.
-            let origin = if after.model.is_some() { before } else { after };
-            let Some(memory) = Self::form(law, origin, at) else { return };
+            // The after-cut bridge includes the current trade whether or
+            // not a model is serving. Never excite that trade a second time.
+            let Some(memory) = Self::form(law, after) else { return };
             self.memory = Some(memory);
-            self.prefix = OmittedPrefix::of(law, origin);
+            self.prefix = OmittedPrefix::of(law, after);
         }
         let Some(memory) = &mut self.memory else { return };
         let Ok(end) = law.model_time(at) else { return self.interrupt() };
@@ -613,7 +601,7 @@ impl CandidateExposure {
         }
         // Keep exciting h while the omitted prefix decays.
         let mut channel = None;
-        if (!formed || after.model.is_some()) && let Some(trade) = trade {
+        if !formed && let Some(trade) = trade {
             let Ok(index) = law.channel_for_aggressor(trade.side) else { return self.interrupt() };
             let lot = after.config.contract.units().lot;
             if lot <= 0 || trade.quantity <= 0 || trade.quantity % lot != 0
@@ -990,7 +978,7 @@ impl MarketStatistics {
             self.candidate_exposure.exposure.left = None;
         }
         self.condition_exposure.record(before, after, input, sequence);
-        self.candidate_exposure.record(before, after, input, sequence);
+        self.candidate_exposure.record(after, input, sequence);
         self.depth_levels.observe(before, after, event);
         self.level_removal.observe(before, after, event);
         let budget = after.calibration_index_budget_bytes() as usize;
@@ -1675,7 +1663,8 @@ impl QueueRemovalCalibration {
                 self.close_unreached(now_ns, ahead_upper, served, &removals);
             }
         }
-        if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
+        if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. }
+            | Event::MarketRecovered { .. } | Event::PublicHistoryOrigin { .. })
             || after.clock_ns < before.clock_ns || !covered(before) || !covered(after)
         {
             // Prints may be missing: the open generations are not evidence.
@@ -2266,7 +2255,8 @@ impl InventoryExitStatistics {
     fn observe(&mut self, before: &State, after: &State, event: &Event) {
         let prior = before.ledger.position;
         let current = after.ledger.position;
-        if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
+        if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. }
+            | Event::MarketRecovered { .. } | Event::PublicHistoryOrigin { .. })
             || after.clock_ns < before.clock_ns
             || (current != 0 && prior != 0 && current.signum() != prior.signum())
         {

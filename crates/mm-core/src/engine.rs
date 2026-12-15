@@ -468,8 +468,8 @@ impl DecisionRecord {
         crate::joint::controller::fingerprint(&self.decision)
     }
 }
-/// Accepted aggregate trades kept while no model is installed, in
-/// application order. A first installation replays the ones applied after
+/// Bounded suffix of accepted aggregate trades in application order.
+/// A new memory basis needs the trades before and after
 /// the Learner's publication cut, so the analytic memory the Learner formed
 /// at that cut is carried exactly to the installation cut (final design
 /// §11): the live Core head moves on while a model is fitted and published.
@@ -1499,8 +1499,8 @@ pub struct State {
     /// mark law changed, so the memory is reused and no warm-up is repeated.
     #[serde(deserialize_with = "required_option")]
     pub carried_memory: Option<CarriedMemory>,
-    /// Accepted public trades since the last history origin while no model
-    /// is installed; empty under an installed model.
+    /// Accepted public trades since the last history origin. Retained
+    /// across covered basis changes, with an explicit evicted prefix.
     pub public_trade_bridge: PublicTradeBridge,
     /// Configured protective cancel lifetime, committed before evaluating actions.
     pub feedback_cancel_ttl_ns: u64,
@@ -3765,9 +3765,10 @@ impl State {
             let lots = trade.normal_quantity.map_or(0, |quantity| quantity / units.lot);
             (trade.receive_ns / 1_000_000, lots, usize::from(trade.side > 0))
         };
-        let mut prints: Vec<(u64, i64, usize)> = self.public_trade_bridge.trades.iter()
-            .filter(|(_, trade)| trade.receive_ns > self.book.receive_ns)
+        let mut prints: Vec<(u64, i64, usize)> = self.public_trade_bridge.trades.iter().rev()
+            .take_while(|(_, trade)| trade.receive_ns > self.book.receive_ns)
             .map(|(_, trade)| print(trade)).collect();
+        prints.reverse();
         if prints.is_empty()
             && let Some(trade) = &self.last_public_trade
         {
@@ -7515,6 +7516,11 @@ impl State {
                 if self.model_unavailable.is_none() {
                     return Err("market recovery without an outage".into());
                 }
+                // A genuine recovery establishes a fresh observation origin.
+                self.public_trade_bridge.restart(
+                    self.sequence.saturating_add(1),
+                    self.last_public_trade.as_ref().map(|trade| trade.receive_ns),
+                );
                 let market = MarketState::new(&model, model.sha256()?, *now_ns)?;
                 self.market = Some(Arc::new(market));
                 self.model_since_ns = Some(*now_ns);
@@ -7732,9 +7738,9 @@ impl State {
                     return Err("invalid public trade amount".into());
                 }
                 // Trade feed evidence only: account health is unaffected.
-                if self.model.is_none() {
-                    self.public_trade_bridge.record(self.sequence, trade);
-                }
+                // Every accepted print goes into the same bounded suffix.
+                // Alternative kernels require their own decay and marks.
+                self.public_trade_bridge.record(self.sequence, trade);
                 let units = *self.config.contract.units();
                 let price_ticks = (trade.price % units.tick == 0).then(|| trade.price / units.tick);
                 let ordinary = trade.normal_quantity
@@ -7962,7 +7968,6 @@ impl State {
                     formed_ns = bound.formed_from_ns;
                     market.omitted_prehistory_from_ns = Some(bound.formed_from_ns);
                 }
-                self.public_trade_bridge.restart(self.sequence.saturating_add(1), None);
                 self.model_epoch = self
                     .model_epoch
                     .checked_add(1)
@@ -8113,10 +8118,14 @@ impl State {
                 self.model_since_ns = None;
                 self.last_decision = None;
                 self.model_fault = None;
-                self.public_trade_bridge.restart(
-                    self.sequence.saturating_add(1),
-                    self.last_public_trade.as_ref().map(|trade| trade.receive_ns),
-                );
+                // A planned parameter change is not a missing trade. Keep
+                // its suffix only if the outgoing memory was continuous.
+                if replacement_market.is_none() || self.carried_memory.is_none() {
+                    self.public_trade_bridge.restart(
+                        self.sequence.saturating_add(1),
+                        self.last_public_trade.as_ref().map(|trade| trade.receive_ns),
+                    );
+                }
                 self.model_unavailable = Some(format!("model epoch retired: {reason}"));
                 self.replacement_market = replacement_market.clone();
                 self.public_sources = self.public_sources.iter()
@@ -12234,4 +12243,27 @@ fn censored_event_seconds(cap: f64, rate: f64) -> Option<f64> {
     if !(cap.is_finite() && cap > 0.0 && rate.is_finite() && rate >= 0.0) { return None; }
     let mass = rate * cap;
     Some(if mass == 0.0 { cap } else { (-(-mass).exp_m1() / rate).min(cap) })
+}
+
+#[test]
+fn trade_bridge_preserves_the_exact_cut_and_accounts_for_eviction() {
+    let mut bridge = PublicTradeBridge {
+        from_sequence: 0, prior_receive_ns: None, trades: imbl::Vector::new(),
+    };
+    let n = PublicTradeBridge::CAPACITY as u64;
+    for t in 1..=n+1 {
+        bridge.record(t, &crate::facts::PublicTrade {
+            trade_id: t, side: 1, price: 1, quantity: 1, normal_quantity: Some(1),
+            receive_ns: t, trade_ids: None,
+        });
+    }
+    assert_eq!(bridge.trades.len(), PublicTradeBridge::CAPACITY);
+    assert!(bridge.since(1).is_none());
+    assert_eq!(bridge.since(2).unwrap().0, Some(1));
+    let (prior, later) = bridge.since(n).unwrap();
+    assert_eq!(prior, Some(n-1));
+    assert_eq!(later.map(|t| t.trade_id).collect::<Vec<_>>(), [n,n+1]);
+    bridge.restart(n+2, Some(n+1));
+    assert!(bridge.since(n).is_none());
+    assert_eq!(bridge.since(n+2).unwrap().1.count(), 0);
 }

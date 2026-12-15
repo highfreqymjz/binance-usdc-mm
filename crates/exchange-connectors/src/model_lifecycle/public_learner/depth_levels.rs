@@ -13,9 +13,9 @@
 //! channel multiplicities. Their final imbalance starts the next interval.
 //! The excitation's integral is the same for every count and cancels from
 //! their differences. A count's differences against the count in force
-//! accumulate (`model::ScoreGain`, aged at the market law's learned
-//! forgetting rate) until a gain is positive beyond its standard error:
-//! that count comes in force and the evidence starts over. The approximation
+//! accumulate until an actual packet closes the exposure. A switch pays
+//! the description length of the chosen depth in addition to accounting
+//! for paired sampling noise. Depth-only updates are not independent trials. The approximation
 //! only chooses the count: the next full fit (on a window collected with the
 //! new covariate) estimates the excitation again with it.
 //!
@@ -36,6 +36,8 @@ type Samples = BTreeMap<usize, Option<f64>>;
 struct Candidate {
     weights: Vec<[f64; 2]>,
     information: Vec<[f64; 3]>,
+    /// Paired predictable log score since the last nonempty packet.
+    open_gain: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -84,6 +86,7 @@ impl DepthLevels {
     pub(crate) fn interrupt(&mut self) {
         self.previous = None;
         self.pending = None;
+        for c in self.candidates.values_mut() { c.open_gain = 0.; }
     }
 
     fn prune(&mut self, samples: &Samples) {
@@ -140,7 +143,7 @@ impl DepthLevels {
             return Err("invalid depth scoring interval".into());
         }
         for (&level, c) in &self.candidates {
-            if !level_ok(level) || channels != Some(c.weights.len()) || c.weights.len() != c.information.len()
+            if !level_ok(level) || !c.open_gain.is_finite() || channels != Some(c.weights.len()) || c.weights.len() != c.information.len()
                 || c.weights.iter().flatten().any(|w| !w.is_finite())
                 || c.information.iter().any(|&[w, x, v]|
                     !(w.is_finite() && w >= 0. && x.abs() <= 1. && v.is_finite() && v >= 0.))
@@ -195,7 +198,7 @@ impl DepthLevels {
                 <[f64; 2]>::try_from(channel.weights.as_slice())
                     .map_err(|_| "depth candidate requires intercept and imbalance weights".to_owned())
             }).collect::<Result<Vec<_>>>()?;
-            self.candidates.insert(levels, Candidate { weights, information: vec![[0.0; 3]; channels] });
+            self.candidates.insert(levels, Candidate { weights, information: vec![[0.0; 3]; channels], open_gain: 0. });
         }
         // Under a memory shortage the largest counts leave first.
         while self.candidates.len() > 1 && short {
@@ -292,13 +295,27 @@ impl DepthLevels {
                 }
             }
         }
-        let Some(&in_force) = scores.get(&self.in_force) else { return Ok(None) };
-        for (&levels, &score) in &scores {
-            if levels != self.in_force && (score - in_force).is_finite() {
-                self.gains.entry(levels).or_default().add(end_ns, score - in_force, forgetting_per_second);
+        let Some(&in_force) = scores.get(&self.in_force) else {
+            for c in self.candidates.values_mut() { c.open_gain = 0.; }
+            return Ok(None);
+        };
+        for (&levels, candidate) in &mut self.candidates {
+            if levels == self.in_force { continue; }
+            let Some(&score) = scores.get(&levels) else {
+                candidate.open_gain = 0.;
+                continue;
+            };
+            candidate.open_gain = discount * candidate.open_gain + (score - in_force);
+            if !candidate.open_gain.is_finite() {
+                return Err("nonfinite paired depth log score".into());
+            }
+            if size != 0 {
+                let gain = std::mem::take(&mut candidate.open_gain);
+                self.gains.entry(levels).or_default().add(end_ns, gain, forgetting_per_second);
             }
         }
-        let leading = self.gains.iter().filter(|(level, gain)| gain.established()
+        if size == 0 { return Ok(None); }
+        let leading = self.gains.iter().filter(|(level, gain)| gain.supports_depth_change(self.candidates.len())
             && scores.contains_key(*level) && imbalances.get(*level).is_some_and(Option::is_some))
             .max_by(|a, b| a.1.sum.total_cmp(&b.1.sum)).map(|(levels, _)| *levels);
         Ok(leading)
