@@ -1816,18 +1816,20 @@ impl RowAssembly {
         let mut local_floor = self.local_floor;
         let mut frontier_size = added_seeds.max(1);
         while first + next < representatives.nodes.len() {
-            // Pay for one successor per first-layer slot before stopping.
-            // With a delayed post the seed is a pending command, and its
-            // accepted successor is the first row that can actually fill.
+            // First price the command chain, not the Cartesian product
+            // of public depth redraws. All physical exits still need a
+            // certificate. A compatible refinement can revisit those exits.
             if next == added_seeds && disposal_horizon.is_some() {
-                frontier_size = (representatives.nodes.len() - first).max(1);
+                if self.first_frontier {
+                    frontier_size = added_seeds.max(1);
+                } else {
+                    frontier_size = (representatives.nodes.len() - first).max(1);
+                }
                 local_floor = local_floor.map(|min| min.max(frontier_size));
             }
-            // A live miss may visit the seed plans and their immediate
-            // successors (including acceptance). Do not recursively grow
-            // their physical future on the event thread. The monetary
-            // solver still needs a certified first-exit bound for each leaf.
-            if self.first_frontier && next >= frontier_size.max(self.priced_floor) && next >= added_seeds {
+            if self.first_frontier && next >= frontier_size.max(self.priced_floor)
+                && priority.last().is_none_or(|&(tier, _, _)| tier == 0)
+            {
                 self.stop = Some(ExpansionStop::Frontier);
                 break;
             }
@@ -2054,16 +2056,25 @@ impl RowAssembly {
                                     (prior.representatives.nodes[i].state() == state).then_some(&prior.rows.status[i])
                                 })
                             } else { None };
-                            if matches!(old, Some(RowStatus::Unbuilt)) && width[0].is_finite() {
+                            if !self.first_frontier && matches!(old, Some(RowStatus::Unbuilt)) && width[0].is_finite() {
                                 reach[target - first].p = -1.0;
                                 continue;
                             }
                             reach[target - first].seed_successor = matches!(old, Some(RowStatus::Built))
-                                || (next < added_seeds && local_floor.is_some() && disposal_horizon.is_some());
+                                || (!self.first_frontier && next < added_seeds && local_floor.is_some() && disposal_horizon.is_some());
                             reach[target - first].width = width;
                             reach[target - first].cost = cost;
                         } else {
                             priority.remove(&reach[target - first].key(target));
+                        }
+                        if self.first_frontier && (next < added_seeds || incoming.seed_successor)
+                            && state.core.pending.iter().any(Option::is_some)
+                        {
+                            let to = representatives.nodes[target].state();
+                            // Phase changes and answers can be shared by
+                            // multiple paths. Upgrade even an existing key.
+                            reach[target - first].seed_successor |= state.phase != to.phase
+                                || state.core.pending != to.core.pending;
                         }
                         // Adjoint of the marked backward operator. The
                         // first/second rates already include mark intensity.
