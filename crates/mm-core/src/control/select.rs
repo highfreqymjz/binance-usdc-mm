@@ -1241,7 +1241,9 @@ pub(crate) fn optimize_live_quotes(
         let positive = selection.choice.is_some();
         // Plans the quote gate, quota or reachable lattice refuse are
         // outside the legal domain: not a gap of the search.
-        let search_incomplete = search_ended;
+        // A geometric shortcut can exhaust the released rows without
+        // exhausting the legal quote domain. Never report that as a loss.
+        let search_incomplete = search_ended || selection.coverage.sides.iter().any(|s| s.uncovered > 0);
         let ranking_unproven = selection.choice.is_some_and(|position| {
             let winner = selection.valued[position].bound();
             search_incomplete || model_unidentified || selection.runner_up_upper >= winner
@@ -1275,7 +1277,8 @@ pub(crate) fn optimize_live_quotes(
             model_unidentified,
             numerical_unresolved,
             numerical_unresolved_posts,
-            no_positive_edge: !positive && !search_incomplete && !model_unidentified && !numerical_unresolved,
+            no_positive_edge: selection.valued_count > 1 && !positive
+                && !search_incomplete && !model_unidentified && !numerical_unresolved,
         });
         Ok(())
     })();

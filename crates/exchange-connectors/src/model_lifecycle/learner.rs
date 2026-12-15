@@ -3702,7 +3702,7 @@ impl LearnerState {
         // booked in the unobserved span was not seen arriving: the trades
         // waiting for it are settled from the ledger when it next changes.
         self.execution.entry.invalidate_decision_fill_history();
-        self.execution.labels.resume_after_gap(state, &self.execution.entry, &mut self.execution.queue_removal.forgetting)?;
+        self.execution.labels.resume_after_gap(state, cut, &self.execution.entry, &mut self.execution.queue_removal.forgetting)?;
         self.execution.interrupt(state);
         // An order still open rested through records that were not observed
         // (its fills there are not counted): its exposure is not counted
@@ -3861,7 +3861,7 @@ impl LearnerState {
         execution.queue_removal.observe(
             before, event, after, &execution.entry, &fills, &zero_fill_terminals,
         );
-        execution.labels.observe(sequence, before, event, after, cut.as_deref(), &execution.entry, &mut execution.queue_removal.forgetting)?;
+        execution.labels.observe((sequence, hash), before, event, after, cut.as_deref(), &execution.entry, &mut execution.queue_removal.forgetting)?;
         execution.commands.observe_channel(event);
         let recent = &mut execution.decision_cuts;
         if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. }) {
@@ -4055,6 +4055,8 @@ struct CoreHistoryCounts {
 
 #[derive(Serialize)]
 struct Status<'a> {
+    first_missing_ordinary_row: Option<&'a (usize, String)>,
+    unbuilt_ordinary_rows: Option<usize>,
     contract: &'a str,
     wal_sequence: Option<u64>,
     execution_fills: u64,
@@ -5047,8 +5049,11 @@ impl ControlSolver {
         let correction_budget_bytes = current.position.as_ref().map_or(0, |(_, _, state)| {
             state.calibration_index_budget_bytes() as usize
         });
+        let rows = self.release_solve.as_ref().map(|(_, solve)| solve.row_diagnostics());
         self.pending_status = encode_status(
             &Status {
+                first_missing_ordinary_row: rows.and_then(|r| r.0),
+                unbuilt_ordinary_rows: rows.map(|r| r.1),
                 contract: &learner_identity,
                 wal_sequence: current.position.as_ref().map(|p| p.0),
                 execution_fills: current.execution.fills,

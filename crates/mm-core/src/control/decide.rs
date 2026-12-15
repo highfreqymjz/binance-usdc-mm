@@ -746,7 +746,7 @@ fn visit_staged(
                 let (low, high, small, large) = ranges[*side];
                 command.kind == CommandKind::Post && command.replacement.is_some_and(|r|
                     !(low..=high).contains(&r.price_ticks) || !(small..=large).contains(&r.lots))
-            })) => StagedPlan::Unvalued(candidate, "Unknown: a decision state lies outside the released rows".into()),
+            })) => StagedPlan::Unvalued(candidate, "Unknown: pending Post outside released price or size range".into()),
             None => {
                 super::inventory::reserve_solver_items::<Staged>(work, cuts.len())?;
                 let mut all = Vec::with_capacity(cuts.len());

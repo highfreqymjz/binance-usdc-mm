@@ -8,7 +8,7 @@ import unittest
 SCRIPT = Path(__file__).resolve().parents[1] / "deploy/bin/mm-deploy.sh"
 SERVER = SCRIPT.read_text().split("<<'SERVER_SH' || true\n", 1)[1].split("\nSERVER_SH\n", 1)[0]
 FUNCTIONS = SERVER[SERVER.index("check_versions()"):SERVER.index("stage_release()")]
-CURRENT = "trader-learning-v23.json.gz"
+CURRENT = "trader-learning-v24.json.gz"
 
 
 def invoke(function, *args):
@@ -71,7 +71,7 @@ sudo() {
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             keep = {".env", "mm.env", "core.wal", "handback.json", "trader-learning-vx.json.gz"}
-            old = "trader-learning-v22.json.gz"
+            old = "trader-learning-v23.json.gz"
             for name in keep | {CURRENT, CURRENT + ".partial", old, "model_lifecycle.json"}:
                 (directory / name).write_text(name)
             link = directory / (old + ".partial")
