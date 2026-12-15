@@ -748,8 +748,9 @@ enum Job {
 struct Dependencies {
     incumbent: Option<(String, u64, usize, bool)>,
     mark_receipt: Option<u64>,
-    /// The price response's attributed trade evidence (`impact_evidence`):
-    /// read only while a refusal awaits it.
+    /// Physical prices and quantities, independent of receipt time.
+    touch: Option<[i64; 4]>,
+    /// The price response's attributed trade evidence.
     impact_evidence: ([u64; 2], u64),
     model_available: bool,
     /// The own-order statistics behind the command and queue laws.
@@ -785,6 +786,7 @@ impl Dependencies {
                     candidate.imbalance_levels, candidate.prospective.is_some())
             }),
             mark_receipt: learning.public.official_mark().receipt_sequence(),
+            touch: state.last_ticker.as_ref().map(|b| [b.bid, b.bid_quantity, b.ask, b.ask_quantity]),
             impact_evidence: learning.public.official_mark().impact_evidence(),
             model_available: state.model_fault.is_none() && state.model_unavailable.is_none()
                 && state.model.is_some(),
@@ -805,6 +807,8 @@ impl Dependencies {
         [
             (self.incumbent != later.incumbent, "market_law"),
             (self.model_available != later.model_available, "model_availability"),
+            (self.touch != later.touch, "touch"),
+            (self.impact_evidence != later.impact_evidence, "trade_attribution"),
             (self.execution != later.execution, "execution_statistics"),
             (self.touch_due != later.touch_due, "touch_law_refuted"),
             // Becoming due, or a new trade for a cold probe that formed no
