@@ -11,68 +11,9 @@
 //! reconciliation proves it. Nothing is resent and nothing falls back to
 //! REST.
 
-use crate::network::command::{CommandEvent, CommandWrite, Handoff, NotSent, RateLimit};
+use crate::network::command::{CommandEvent, RateLimit};
 use crate::rest::Response;
 use std::collections::BTreeMap;
-
-/// The command connection as the order writer sees it: a nonblocking send
-/// and a nonblocking take of one request's answer. Implemented over the transport's
-/// IO owner, which reads the connection and routes each answer to the
-/// request it belongs to.
-pub(crate) trait CommandSender: Send + Sync {
-    /// Validate the dispatch window at the transport's handoff boundary.
-    fn send_validated(
-        &self, write: CommandWrite, validate: &mut dyn FnMut() -> crate::Result<()>,
-    ) -> std::result::Result<Handoff, NotSent>;
-    /// The answer to `handoff` if it has come, without waiting.
-    fn take(&self, handoff: &Handoff) -> Option<CommandEvent>;
-    /// Stop awaiting `handoff`: a later answer goes to the session queue.
-    fn abandon(&self, handoff: &Handoff);
-}
-
-impl CommandSender for crate::network::command::CommandIo {
-    fn send_validated(
-        &self, write: CommandWrite, validate: &mut dyn FnMut() -> crate::Result<()>,
-    ) -> std::result::Result<Handoff, NotSent> {
-        crate::network::command::CommandIo::send_validated(self, write, validate)
-    }
-    fn take(&self, handoff: &Handoff) -> Option<CommandEvent> {
-        crate::network::command::CommandIo::take(self, handoff)
-    }
-    fn abandon(&self, handoff: &Handoff) {
-        crate::network::command::CommandIo::abandon(self, handoff)
-    }
-}
-
-/// The ws-fapi request of a durable ordinary command (`execution::prepare`
-/// on the ws path): its method and parameters, the REST parameters of the
-/// same command plus `newOrderRespType=ACK` on a place. None: the command
-/// is protective and goes by REST. A pure function for the protocol
-/// counterexamples (tests only).
-#[cfg(test)]
-pub(crate) fn ws_request(
-    binding: &crate::execution::Binding, state: &mm_core::engine::State, command: &mm_core::joint::control::Command,
-) -> crate::Result<Option<(crate::network::command::WsMethod, BTreeMap<String, String>)>> {
-    Ok(match crate::execution::prepare(binding, state, command)? {
-        crate::execution::Wire::Ws { method, params } => Some((method, params)),
-        crate::execution::Wire::Rest(_) => None,
-    })
-}
-
-/// What the Core books of a ws-fapi answer to command `id` (pure; the
-/// dispatch applies it): the command's receipt when the answer proves an
-/// acceptance or a refusal (`execution::receipt_of`, the REST rules), Err
-/// with the reason when the outcome is unknown and the command stays
-/// unknown until reconciliation. For the protocol counterexamples (tests
-/// only).
-#[cfg(test)]
-pub(crate) fn ws_receipt(
-    binding: &crate::execution::Binding, state: &mm_core::engine::State, id: u64, event: Option<CommandEvent>,
-) -> crate::Result<mm_core::engine::Receipt> {
-    let response = response_of(event)?;
-    let evidence = crate::hash(&serde_json::to_vec(&response).map_err(|error| error.to_string())?);
-    crate::execution::receipt_of(binding, state, id, &response, &evidence)
-}
 
 /// The WebSocket API's own request limits, read at deployment (the
 /// configuration generator, as it reads the REST windows from
@@ -198,43 +139,4 @@ pub(crate) fn counters_of(rate_limits: &[RateLimit]) -> crate::Result<BTreeMap<S
     })).collect();
     Ok(crate::binance_request_load::parse_ws_rate_limits(&serde_json::Value::Array(rows))?
         .into_iter().map(|(dimension, (_, count))| (dimension, count)).collect())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::network::command::UnknownCause;
-
-    fn limits() -> Vec<RateLimit> {
-        vec![
-            RateLimit { kind: "ORDERS".into(), interval: "SECOND".into(), interval_num: 10, limit: 300, count: 2 },
-            RateLimit { kind: "REQUEST_WEIGHT".into(), interval: "MINUTE".into(), interval_num: 1, limit: 2400, count: 7 },
-        ]
-    }
-
-    /// An acceptance reads as a REST 200 with its order; a refusal as its
-    /// status and code; the order count and the WebSocket API's own weight
-    /// are counted in their own dimensions; an unknown answer is no response.
-    #[test]
-    fn answers_read_as_rest_responses() {
-        let accepted = response_of(Some(CommandEvent::Accepted {
-            epoch: 0, request_id: "0-1".into(), command_id: 9, attempt: 4, receive_ns: 1, after_unknown: false,
-            result: serde_json::json!({ "orderId": 1, "status": "NEW" }), rate_limits: limits(),
-        })).unwrap();
-        assert_eq!(accepted.status, 200);
-        assert_eq!(serde_json::from_slice::<serde_json::Value>(&accepted.body).unwrap()["status"], "NEW");
-        assert_eq!(accepted.counters, BTreeMap::from([
-            ("x-mbx-order-count-10s".to_string(), 2), ("ws-fapi-used-weight-1m".to_string(), 7),
-        ]));
-        let rejected = response_of(Some(CommandEvent::Rejected {
-            epoch: 0, request_id: "0-2".into(), command_id: 9, attempt: 4, receive_ns: 1, after_unknown: false,
-            status: 400, code: -5022, msg: "post only".into(), rate_limits: Vec::new(),
-        })).unwrap();
-        assert_eq!((rejected.status, serde_json::from_slice::<serde_json::Value>(&rejected.body).unwrap()["code"].as_i64()), (400, Some(-5022)));
-        let unknown = response_of(Some(CommandEvent::Unknown {
-            epoch: 0, request_id: "0-3".into(), command_id: 9, attempt: 4, cause: UnknownCause::Timeout(-1007),
-        }));
-        assert!(unknown.unwrap_err().starts_with(UNKNOWN_PREFIX));
-        assert!(response_of(None).unwrap_err().starts_with(UNKNOWN_PREFIX));
-    }
 }

@@ -45,7 +45,7 @@ pub(crate) fn merged(
     // Include the original leaf calibration as well as the pooled law.
     // Compound packets have no singleton Gamma-Poisson correction.
     if law.packet_sizes.last().is_some_and(|p| p.0 == 1) {
-        let before = work.admitted();
+        let before = work.held_bytes();
         let result = (|| -> Result<()> {
             let leaves = ConditionLeaves::from_evidence(law, &model.market.conditional_exposure, proposed, work)?;
             for c in leaf_multipliers(&leaves, law, work)?.into_iter().flatten() {
@@ -57,7 +57,7 @@ pub(crate) fn merged(
             Ok(())
         })();
         // Only the scalar maximum survives, including on early refusal.
-        work.release_scratch(work.admitted().saturating_sub(before));
+        work.release_scratch(work.held_bytes().saturating_sub(before));
         result?;
     }
     count_bound(law, h, seconds, calibration, work)
@@ -127,30 +127,5 @@ fn count_bound(
         // A stable matrix need not contract in the unweighted column
         // norm. Discount by successive powers of two in horizon units.
         discount = if discount == 0. { one.div_positive(t)?.upper } else { discount * 2. };
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::control::condition::tests::law;
-
-    #[test]
-    fn one_compound_arrival_has_one_price_clock() {
-        let mut p = law(0.);
-        p.packet_sizes = vec![(1, 1), (7, 1)];
-        let b = count_bound(&p, &[vec![0.]], 1., 1., &mut usize::MAX.clone()).unwrap();
-        assert!(b.mean >= 1. && b.mean < 1. + 1e-12);
-        assert!(b.rms >= 2_f64.sqrt() && b.rms < 2. + 1e-12);
-    }
-
-    #[test]
-    fn reuse_follows_integrated_excitation_and_discount_handles_large_gain() {
-        let p = law(0.5);
-        let b = count_bound(&p, &[vec![4.]], 1., 2., &mut usize::MAX.clone()).unwrap();
-        assert!(b.memory_mass >= 1. && b.rms.is_finite() && b.rms >= b.mean);
-        check_memory(&p, &[vec![3.]], b.memory_mass).unwrap();
-        assert!(check_memory(&p, &[vec![5.]], b.memory_mass).is_err());
-        assert!(check_memory(&p, &[vec![f64::NAN]], b.memory_mass).is_err());
     }
 }

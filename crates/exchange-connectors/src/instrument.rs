@@ -35,18 +35,12 @@ pub fn validate(binding: &Binding, raw: &Value) -> Result<Option<u64>> {
     let c = &binding.contract;
     let spec =
         crate::protocol::metadata::compile(raw, &c.identity.instrument, c.identity.rules_version)?;
-    let symbol = raw["symbols"].as_array().and_then(|symbols| symbols.iter().find(|row|
-        row["symbol"].as_str() == Some(c.identity.instrument.as_str())))
-        .ok_or("missing bound symbol")?;
-    let clearance = crate::wide_atoms(symbol["liquidationFee"].as_str()
-        .ok_or("missing Binance liquidationFee")?, 18)?;
-    if c.liquidation_fee_18 != Some(clearance) {
+    if c.liquidation_fee_18 != Some(spec.liquidation_fee_18) {
         return Err("Binance liquidationFee differs from bound contract".into());
     }
     if spec.status != "TRADING"
         || spec.margin_asset != c.identity.settlement_currency
-        || mm_core::joint::controller::fingerprint(&spec.rules)?
-            != mm_core::joint::controller::fingerprint(&c.limits)?
+        || spec.rules != c.limits
         || c.multiplier_numerator != c.multiplier_denominator
     {
         return Err("Binance discovered rules differ from bound contract".into());
@@ -64,12 +58,7 @@ pub fn validate(binding: &Binding, raw: &Value) -> Result<Option<u64>> {
         return Err("Binance symbol does not accept the bound order types".into());
     }
     if let Some(market) = &c.market_limits
-        && spec
-            .market_rules
-            .as_ref()
-            .map(mm_core::joint::controller::fingerprint)
-            .transpose()?
-            != Some(mm_core::joint::controller::fingerprint(market)?)
+        && spec.market_rules.as_ref() != Some(market)
     {
         return Err("Binance MARKET_LOT_SIZE differs from bound market rules".into());
     }

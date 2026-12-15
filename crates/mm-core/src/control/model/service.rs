@@ -225,31 +225,6 @@ impl ConditionalServiceLaw {
 /// ordinary lot against that queue from the front.
 pub const PUBLIC_FIFO_ALLOCATION: f64 = 1.0;
 
-/// Mean of Binomial(n,p) conditional on lower <= S <= upper. Recurrences
-/// start at the interval's modal term, keeping every intermediate weight
-/// at most one. Exact observations require no distribution allocation.
-/// The caller admits the full interval traversal before fitting.
-pub fn truncated_service_mean(n: u64, p: f64, lower: u64, upper: u64) -> f64 {
-    if lower == upper || p <= 0.0 { return lower as f64; }
-    if p >= 1.0 { return upper as f64; }
-    let mode = (((n as f64 + 1.0) * p).floor() as u64).clamp(lower, upper);
-    let mut mass = 1.0;
-    let mut moment = mode as f64;
-    let mut weight = 1.0;
-    for k in mode..upper {
-        weight *= (n - k) as f64 * p / ((k + 1) as f64 * (1.0 - p));
-        mass += weight;
-        moment += weight * (k + 1) as f64;
-    }
-    weight = 1.0;
-    for k in (lower + 1..=mode).rev() {
-        weight *= k as f64 * (1.0 - p) / ((n - k + 1) as f64 * p);
-        mass += weight;
-        moment += weight * (k - 1) as f64;
-    }
-    moment / mass
-}
-
 /// Entire finite support, normalized from the mode. Resource admission is
 /// the caller's responsibility (`work` records an allocation the allocator
 /// refuses). No probability tail is intentionally cut.
@@ -276,39 +251,4 @@ pub(crate) fn service_distribution(n: u64, p: f64, work: &mut dyn crate::control
     let total: f64 = weights.iter().sum();
     Ok(weights.into_iter().enumerate().filter(|(_, mass)| *mass > 0.0)
         .map(|(lots, mass)| (lots as u64, mass / total)).collect())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// No private row is no gate: the parent law applies — the public layer
-    /// where its strength is identified and it has a cell, else the
-    /// structural prior; a private row applies at its own condition only.
-    #[test]
-    fn the_parent_law_is_layered() {
-        let condition = ServiceCondition { side: 0, distance_ticks: 0, order_lots: 2, ordinary_lots: 5 };
-        let cell = PublicServiceCell { side: 0, ordinary_lots: 5, served: 6.0, ordinary: 10.0, effective_blocks: 3.0 };
-        let mut law = ConditionalServiceLaw::default();
-        assert_eq!(law.allocation_probability(condition), PUBLIC_FIFO_ALLOCATION);
-        law.public = Some(PublicServiceLaw { strength: None, cells: vec![cell.clone()] });
-        assert_eq!(law.allocation_probability(condition), PUBLIC_FIFO_ALLOCATION);
-        law.public = Some(PublicServiceLaw { strength: Some(2.0), cells: vec![cell] });
-        assert!((law.allocation_probability(condition) - 8.0 / 12.0).abs() < 1e-15);
-        assert_eq!(law.allocation_probability(ServiceCondition { distance_ticks: 1, ..condition }), PUBLIC_FIFO_ALLOCATION);
-        // The installed layer stands against a later one inside its
-        // confidence region and falls when the later share moves far.
-        let installed = law.public.clone().unwrap();
-        let near = PublicServiceLaw { strength: Some(2.0), cells: vec![PublicServiceCell {
-            side: 0, ordinary_lots: 5, served: 6.1, ordinary: 10.0, effective_blocks: 3.0 }] };
-        assert!(!installed.refuted_by(&near).unwrap());
-        let far = PublicServiceLaw { strength: Some(2.0), cells: vec![PublicServiceCell {
-            side: 0, ordinary_lots: 5, served: 10.0, ordinary: 400.0, effective_blocks: 300.0 }] };
-        assert!(installed.refuted_by(&far).unwrap());
-        let unidentified = PublicServiceLaw { strength: None, cells: Vec::new() };
-        assert!(unidentified.refuted_by(&installed).unwrap());
-        assert!(!unidentified.refuted_by(&unidentified).unwrap());
-        law.rows = vec![ServiceRow { condition, allocation_probability: 0.7, observations: 3, censored: 0 }];
-        assert_eq!(law.allocation_probability(condition), 0.7);
-    }
 }

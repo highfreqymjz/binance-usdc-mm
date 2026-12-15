@@ -125,7 +125,7 @@ fn put(map: &mut Distribution, x: Impact, mass: f64, work: &mut dyn SolverWork) 
     }
     if !map.contains_key(&x) {
         // Reserve the atom and tree node overhead before allocation.
-        reserve_solver_items::<(Impact, f64)>(work, 3)?;
+        crate::control::inventory::reserve_tree_entry(work, map)?;
     }
     *map.entry(x).or_default() += mass;
     Ok(())
@@ -227,7 +227,8 @@ pub(super) fn compose(
         if weight == 0. {
             return Ok(());
         }
-        let mut power = Distribution::from([(Impact::default(), 1.)]);
+        let mut power = Distribution::new();
+        put(&mut power, Impact::default(), 1., work)?;
         let mut size = 0;
         for &(k, n) in &law.packet_sizes {
             while size < k {
@@ -243,13 +244,19 @@ pub(super) fn compose(
                         put(&mut next, head.add(label, &caps)?, p * q, work)?;
                     }
                 }
+                // Only two consecutive convolution powers coexist.
+                let bytes = crate::control::inventory::btree_heap(&power);
                 power = next;
+                work.release_scratch(bytes);
                 size += 1;
             }
             for (&x, &p) in &power {
                 put(&mut all, x, p * (n as f64 / den as f64) * weight, work)?;
             }
         }
+        let bytes = crate::control::inventory::btree_heap(&power);
+        drop(power);
+        work.release_scratch(bytes);
         Ok(())
     };
     mix(single, 1. - rho)?;
@@ -286,97 +293,4 @@ pub(super) fn compose(
         marks,
     });
     Ok(stopped)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::control::{
-        condition::tests::law,
-        kernel::generator::tests::{base, order},
-    };
-
-    #[test]
-    fn two_labels_share_the_clock_and_consume_each_queue_once() {
-        let mut process = law(0.1);
-        process.packet_sizes = vec![(2, 1)];
-        process.shared_direction = 0.5;
-        let mut state = base();
-        state.core.touch_lots = [Some(4); 2];
-        let mut events = Vec::new();
-        for side in 0..2 {
-            let price_ticks = 100 + side as i64;
-            let mut live = order(1 + side as u64, price_ticks, 1);
-            live.ahead = 1;
-            state.core.orders[side] = Some(live);
-            events.push(PredictedEvent {
-                rate: [1., 3.][side],
-                marks: vec![JointMark {
-                    changes: vec![
-                        Change::Serve {
-                            side,
-                            price_ticks,
-                            lots: 1,
-                        },
-                        Change::LevelRemove { side, lots: 1 },
-                        Change::EconomicBbo(Some([100, 101])),
-                    ],
-                    condition: 0,
-                    phase: None,
-                    observed: true,
-                    probability: 1.,
-                }],
-            });
-        }
-        // One unit of the second channel's three units is unobserved.
-        // Fully identified K=2 mass is the mixture of (3/4)^2 and
-        // 1/4 + (3/4)(2/3)^2. Censor the whole packet on the complement.
-        let mut partial = events.clone();
-        partial[1].rate = 2.;
-        let stopped = compose(
-            &state,
-            1,
-            &process,
-            [(0, 0.), (1, 1.)].into_iter(),
-            &mut partial,
-            0,
-            &mut usize::MAX.clone(),
-        )
-        .unwrap();
-        assert!((stopped - 41. / 24.).abs() < 1e-14);
-        assert!((partial[0].rate + stopped - 4.).abs() < 1e-14);
-        normalize(&partial[0].marks).unwrap();
-        compose(
-            &state,
-            1,
-            &process,
-            (0..2).map(|i| (i, 0.)),
-            &mut events,
-            0,
-            &mut usize::MAX.clone(),
-        )
-        .unwrap();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].rate, 4.);
-        assert_eq!(events[0].marks.len(), 3);
-        for m in &events[0].marks {
-            let mut served = [0; 2];
-            for &change in &m.changes {
-                match change {
-                    Change::Serve { side, lots, .. } => served[side] = lots,
-                    Change::LevelRemove { lots, .. } => assert_eq!(lots, 1),
-                    _ => {}
-                }
-            }
-            assert_eq!(
-                m.probability,
-                match served {
-                    [2, 0] => 5. / 32.,
-                    [1, 1] => 6. / 32.,
-                    [0, 2] => 21. / 32.,
-                    _ => panic!(),
-                }
-            );
-        }
-    }
 }

@@ -29,44 +29,20 @@ use std::{
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub directory: PathBuf,
-    #[serde(default = "d_file_bytes")]
     pub maximum_file_bytes: u64,
-    #[serde(default = "d_file_age")]
     pub maximum_file_age_ms: u64,
     /// Retention for event and fault diagnostics.
-    #[serde(default = "d_window")]
     pub debug_window_ms: u64,
-    #[serde(default = "d_total_bytes")]
     pub maximum_total_bytes: u64,
-    #[serde(default = "d_queue")]
     pub queue_capacity: usize,
-    #[serde(default = "d_latency")]
     pub latency_window_ms: u64,
-}
-fn d_file_bytes() -> u64 {
-    64 << 20
-}
-fn d_file_age() -> u64 {
-    1_000
-}
-fn d_total_bytes() -> u64 {
-    128 << 20
-}
-fn d_queue() -> usize {
-    4096
-}
-fn d_window() -> u64 {
-    60_000
-}
-fn d_latency() -> u64 {
-    10_000
 }
 impl Config {
     pub fn validate(&self) -> crate::Result<()> {
         if self.directory.as_os_str().is_empty()
             // Oversized diagnostics are dropped rather than exceeding this cap.
             || self.maximum_file_bytes < 1024
-            || self.maximum_total_bytes < self.maximum_file_bytes
+            || self.maximum_total_bytes.saturating_sub(self.maximum_file_bytes) < 2 * 1024
             || self.maximum_file_age_ms == 0
             || !(30_000..=60_000).contains(&self.debug_window_ms)
             || self.queue_capacity == 0
@@ -473,7 +449,7 @@ pub fn redact(text: &str) -> String {
 
 /// One run log record. Fields are few and fixed; numbers are integers.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct Entry {
+pub struct Entry<D = serde_json::Value> {
     pub seq: u64,
     /// Same clock domain as WAL receive_ns/clock_ns (service base + monotonic).
     pub mono_ns: u64,
@@ -502,7 +478,7 @@ pub struct Entry {
     /// (its dimensions are named by the venue); arbitrary log detail
     /// remains redacted and short.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub diagnostic: Option<serde_json::Value>,
+    pub diagnostic: Option<D>,
 }
 
 /// Builder for an event; `detail` is always redacted.
@@ -592,8 +568,29 @@ impl Event {
     }
 }
 
+// Keep only the bounded wire representation in the queue, never the
+// original tree (which can own arbitrarily large spare capacities).
+type QueuedEntry = Entry<Box<serde_json::value::RawValue>>;
+
+fn bounded_diagnostic(value: serde_json::Value, shared: &Shared, state: Option<u64>, wal: Option<u64>)
+    -> Option<Box<serde_json::value::RawValue>>
+{
+    let mut bytes = Vec::new();
+    let writer = crate::model_lifecycle::LimitedWriter::new(&mut bytes, 16 * 1024);
+    if serde_json::to_writer(writer, &value).is_ok()
+        && let Ok(json) = String::from_utf8(bytes)
+        && let Ok(raw) = serde_json::value::RawValue::from_string(json)
+    {
+        return Some(raw);
+    }
+    shared.truncated_diagnostics.fetch_add(1, Ordering::Relaxed);
+    serde_json::value::to_raw_value(&serde_json::json!({
+        "state_sequence": state, "wal_seq": wal, "diagnostic_oversize": true,
+    })).ok()
+}
+
 enum Message {
-    Entry(Box<Entry>),
+    Entry(Box<QueuedEntry>),
     Close,
 }
 /// State shared by emitters and the writer. It holds no sender, so the
@@ -682,7 +679,8 @@ impl RunLog {
                 .collect(),
             detail: event.detail,
             hash: event.hash,
-            diagnostic: event.diagnostic,
+            diagnostic: event.diagnostic.and_then(|value|
+                bounded_diagnostic(value, shared, event.state_sequence, event.wal_seq)),
         };
         match tx.try_send(Message::Entry(Box::new(entry))) {
             Ok(()) => {}
@@ -859,6 +857,8 @@ struct Writer {
     prefix: String,
     summary_prefix: String,
     shared: Arc<Shared>,
+    debug_failed: bool,
+    summary_failed: bool,
     last_maintenance: Instant,
 }
 impl Writer {
@@ -877,6 +877,8 @@ impl Writer {
             prefix,
             summary_prefix,
             shared,
+            debug_failed: false,
+            summary_failed: false,
             last_maintenance: Instant::now(),
         }
     }
@@ -884,14 +886,12 @@ impl Writer {
     fn reserve_floor(&self) -> u64 {
         self.config.maximum_total_bytes - self.config.maximum_file_bytes
     }
-    /// A summary segment closes at half the retained budget (and at each UTC
-    /// day): deleting the oldest segment then always leaves at least half
-    /// of the budget's history, never an empty class.
+    /// Keep room for two summary segments alongside a full debug file.
     fn summary_segment_bytes(&self) -> u64 {
-        self.reserve_floor() / 2
+        self.config.maximum_file_bytes.min(self.reserve_floor() / 2)
     }
     fn run(&mut self, rx: mpsc::Receiver<Message>) {
-        self.prune();
+        self.prune(0);
         let mut open = true;
         while open {
             let first = match rx.recv_timeout(Duration::from_millis(200)) {
@@ -908,19 +908,7 @@ impl Writer {
                 .take(self.config.queue_capacity)
             {
                 match message {
-                    Message::Entry(mut entry) => {
-                        if entry.diagnostic.as_ref().is_some_and(|value| {
-                            serde_json::to_vec(value).map_or(true, |wire| wire.len() > 16 * 1024)
-                        }) {
-                            self.shared.truncated_diagnostics.fetch_add(1, Ordering::Relaxed);
-                            entry.diagnostic = Some(serde_json::json!({
-                                "state_sequence": entry.state_sequence,
-                                "wal_seq": entry.wal_seq,
-                                "diagnostic_oversize": true,
-                            }));
-                        }
-                        self.write_entry(&entry);
-                    }
+                    Message::Entry(entry) => self.write_entry(&entry),
                     Message::Close => open = false,
                 }
                 if !open {
@@ -931,6 +919,8 @@ impl Writer {
             self.flush();
             if !open || self.last_maintenance.elapsed() >= Duration::from_secs(1) {
                 self.last_maintenance = Instant::now();
+                self.debug_failed = false;
+                self.summary_failed = false;
                 if self
                     .file
                     .as_ref()
@@ -938,7 +928,7 @@ impl Writer {
                 {
                     self.file = None;
                 }
-                self.prune();
+                self.prune(0);
             }
         }
     }
@@ -973,7 +963,7 @@ impl Writer {
             self.write_entry(&entry);
         }
     }
-    fn write_entry(&mut self, entry: &Entry) {
+    fn write_entry(&mut self, entry: &QueuedEntry) {
         let Ok(line) = serde_json::to_string(entry) else {
             self.write_failure();
             return;
@@ -984,7 +974,9 @@ impl Writer {
             return;
         }
         if bytes > self.config.maximum_file_bytes {
-            self.shared.dropped.fetch_add(1, Ordering::Relaxed);
+            if entry.reason != Reason::RunlogDropped {
+                self.shared.dropped.fetch_add(1, Ordering::Relaxed);
+            }
             return;
         }
         let rotate = self.file.as_ref().is_some_and(|(_, _, size, opened)| {
@@ -996,11 +988,16 @@ impl Writer {
             self.flush();
             self.file = None;
         }
-        if self.file.is_none() {
+        // A full or unavailable directory must not trigger a directory
+        // scan for every queued line. Retry each class at maintenance.
+        if self.file.is_none() && !self.debug_failed {
             self.open();
+            self.debug_failed = self.file.is_none();
         }
         let Some((file, _, size, _)) = &mut self.file else {
-            self.write_failure();
+            if entry.reason != Reason::RunlogDropped {
+                self.shared.dropped.fetch_add(1, Ordering::Relaxed);
+            }
             return;
         };
         if file.write_all(line.as_bytes()).is_ok() && file.write_all(b"\n").is_ok() {
@@ -1008,11 +1005,12 @@ impl Writer {
             self.stats.written += 1;
         } else {
             self.write_failure();
+            self.debug_failed = true;
             self.file = None;
         }
     }
     /// A record of the summary class, into the current summary segment.
-    fn write_summary(&mut self, entry: &Entry, line: &str, bytes: u64) {
+    fn write_summary(&mut self, entry: &QueuedEntry, line: &str, bytes: u64) {
         let limit = self.summary_segment_bytes();
         if bytes > limit {
             self.shared.dropped.fetch_add(1, Ordering::Relaxed);
@@ -1028,11 +1026,12 @@ impl Writer {
             self.flush();
             self.summary = None;
         }
-        if self.summary.is_none() {
+        if self.summary.is_none() && !self.summary_failed {
             self.open_summary(day);
+            self.summary_failed = self.summary.is_none();
         }
         let Some(segment) = &mut self.summary else {
-            self.write_failure();
+            self.shared.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         };
         if segment.file.write_all(line.as_bytes()).is_ok() && segment.file.write_all(b"\n").is_ok() {
@@ -1040,6 +1039,7 @@ impl Writer {
             self.stats.written += 1;
         } else {
             self.write_failure();
+            self.summary_failed = true;
             self.summary = None;
         }
     }
@@ -1051,19 +1051,15 @@ impl Writer {
             .mode(0o600)
             .open(path)
         {
-            Ok(file) => {
+            Ok(file) if file.try_lock().is_ok() => {
                 self.stats.files += 1;
                 Some(std::io::BufWriter::new(file))
             }
-            Err(_) => {
-                self.write_failure();
-                None
-            }
+            _ => None,
         }
     }
     fn open(&mut self) {
-        if !self.prune() {
-            self.shared.dropped.fetch_add(1, Ordering::Relaxed);
+        if !self.prune(self.config.maximum_file_bytes) {
             return;
         }
         let path = self
@@ -1073,12 +1069,12 @@ impl Writer {
         self.file_index += 1;
         if let Some(file) = self.create(&path) {
             self.file = Some((file, path, 0, Instant::now()));
+        } else {
+            self.write_failure();
         }
     }
     fn open_summary(&mut self, day: u64) {
-        // The class is bounded by deleting its oldest segments; a directory
-        // still over the budget costs debug records (`open`), not these.
-        self.prune();
+        if !self.prune(self.summary_segment_bytes()) { return; }
         let path = self
             .config
             .directory
@@ -1086,6 +1082,8 @@ impl Writer {
         self.summary_index += 1;
         if let Some(file) = self.create(&path) {
             self.summary = Some(SummarySegment { file, path, bytes: 0, day });
+        } else {
+            self.write_failure();
         }
     }
     fn flush(&mut self) {
@@ -1093,12 +1091,14 @@ impl Writer {
             && file.flush().is_err()
         {
             self.write_failure();
+            self.debug_failed = true;
             self.file = None;
         }
         if let Some(segment) = &mut self.summary
             && segment.file.flush().is_err()
         {
             self.write_failure();
+            self.summary_failed = true;
             self.summary = None;
         }
     }
@@ -1109,40 +1109,52 @@ impl Writer {
     /// class is small and bounded by its window, so the pressure is the
     /// summary class reaching the budget, and the trailing debug window
     /// stays whole.
-    fn prune(&mut self) -> bool {
+    fn prune(&mut self, opening: u64) -> bool {
         let current = self.file.as_ref().map(|(_, p, _, _)| p.clone());
         let current_summary = self.summary.as_ref().map(|segment| segment.path.clone());
         let Ok(dir) = std::fs::read_dir(&self.config.directory) else {
             self.write_failure();
             return false;
         };
-        let age = Duration::from_millis(self.config.maximum_file_age_ms.min(1_000));
+        // Reserve the entire remaining capacity of both open segments.
+        // Flush first so metadata includes buffered bytes.
+        self.flush();
+        let debug = self.file.as_ref().map_or(0, |(_, _, n, _)| self.config.maximum_file_bytes.saturating_sub(*n));
+        let summary = self.summary.as_ref().map_or(0, |s| self.summary_segment_bytes().saturating_sub(s.bytes));
+        let reserve_floor = self.config.maximum_total_bytes.saturating_sub(opening)
+            .saturating_sub(debug).saturating_sub(summary);
+        let mut incomplete = false;
         // name, path, bytes, summary, removable, expired
         let mut files: Vec<(String, PathBuf, u64, bool, bool, bool)> = dir
-            .filter_map(|e| e.ok())
             .filter_map(|e| {
+                let e = e.inspect_err(|_| incomplete = true).ok()?;
                 let name = e.file_name().into_string().ok()?;
                 if !name.starts_with("runlog-") || !name.ends_with(".ndjson") {
                     return None;
                 }
-                let meta = e.metadata().ok()?;
+                let meta = match e.metadata() {
+                    Ok(meta) if meta.is_file() => meta,
+                    Ok(_) => return None,
+                    Err(error) => {
+                        if error.kind() != std::io::ErrorKind::NotFound { incomplete = true; }
+                        return None;
+                    }
+                };
                 let path = e.path();
                 if name.starts_with(SUMMARY_PREFIX) {
                     let removable = Some(&path) != current_summary.as_ref();
                     return Some((name, path, meta.len(), true, removable, false));
                 }
-                let own = name.starts_with(&self.prefix);
                 let elapsed = meta.modified().ok().and_then(|m| m.elapsed().ok());
-                let stale = elapsed.is_some_and(|e| e >= age);
                 let expired = elapsed
                     .is_some_and(|e| e >= Duration::from_millis(self.config.debug_window_ms));
-                let removable = (own || stale) && Some(&path) != current.as_ref();
+                let removable = Some(&path) != current.as_ref();
                 Some((name, path, meta.len(), false, removable, expired))
             })
             .collect();
         // Names order each class by start time and segment index.
         files.sort();
-        let reserve_floor = self.reserve_floor();
+        if incomplete { self.write_failure(); return false; }
         let mut total = files.iter().fold(0u64, |sum, f| sum.saturating_add(f.2));
         let passes: [fn(bool, bool) -> bool; 3] = [
             |summary, expired| !summary && expired,
@@ -1154,13 +1166,30 @@ impl Writer {
                 if !*removable || !selects(*summary, *expired) || (pass > 0 && total <= reserve_floor) {
                     continue;
                 }
-                if std::fs::remove_file(&*path).is_ok() {
-                    total = total.saturating_sub(*len);
-                    *removable = false;
-                    *len = 0;
+                // A second writer can share this directory. Hold the
+                // lease through unlink, even for an old summary segment.
+                let removed = std::fs::File::open(&*path).and_then(|file| {
+                    match file.try_lock() {
+                        Ok(()) => std::fs::remove_file(&*path).map(|_| true),
+                        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+                        Err(std::fs::TryLockError::Error(error)) => Err(error),
+                    }
+                });
+                match removed {
+                    Ok(false) => continue,
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                        self.write_failure();
+                        continue;
+                    }
+                    _ => {
+                        total = total.saturating_sub(*len);
+                        *removable = false;
+                        *len = 0;
+                    }
                 }
             }
         }
+        if total > reserve_floor && opening > 0 { self.write_failure(); }
         total <= reserve_floor
     }
     fn write_failure(&mut self) {
@@ -1871,15 +1900,12 @@ impl Watch {
 /// Opens the run log, or returns a disabled one. A run log that cannot start
 /// must not stop the service, so the error only goes to stderr.
 pub fn open(
-    config: Option<&Config>,
+    config: &Config,
     origin: Instant,
     base_ns: u64,
     config_hash: &str,
     values: &[(&'static str, i128)],
 ) -> (RunLog, Option<Guard>) {
-    let Some(config) = config else {
-        return (RunLog::disabled(), None);
-    };
     match start(config, origin, base_ns) {
         Ok((log, guard)) => {
             let mut event = Event::new(Category::Process, Reason::ProcessStart)

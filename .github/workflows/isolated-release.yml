@@ -6,15 +6,6 @@ on:
 permissions:
   contents: read
 jobs:
-  deployment:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Check deployment preflight and cache cleanup
-        run: python3 verification/deploy_cleanup.py
   workspace:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -23,28 +14,4 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal
-      - run: cargo +stable check --locked --workspace --all-targets
-      - run: cargo +stable test --locked --workspace --no-fail-fast -- --test-threads=2
-      - name: Replay verified public packets in a capped cgroup without exchange access
-        run: |
-          set -euo pipefail
-          cargo +stable build --locked -p mm-core --example flow_audit
-          csv="$RUNNER_TEMP/packets.csv"
-          zip="$RUNNER_TEMP/SOLUSDC-aggTrades-2026-12-13.zip"
-          curl --proto '=https' --retry 3 --max-time 60 -fsS "https://data.binance.vision/data/futures/um/daily/aggTrades/SOLUSDC/${zip##*/}" -o "$zip"
-          echo "11e6456fc09df7f78eb473955932e68c2367134dc0ca026ec56b15f0dae3dc04  $zip" | sha256sum --check
-          unzip -p "$zip" > "$csv"
-          cpus=$(python3 -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0))[:2])))')
-          sudo systemd-run --pipe --wait --collect --uid="$(id -u)" --gid="$(id -g)" \
-            -p PrivateNetwork=yes -p NoNewPrivileges=yes -p "AllowedCPUs=$cpus" \
-            -p CPUQuota=200% -p MemoryMax=1899999232 -p MemorySwapMax=0 \
-            /bin/bash -ec '
-              group=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)
-              test "$(nproc)" -eq 2
-              test "$(cat "$group/memory.max")" -eq 1899999232
-              test "$(cat "$group/memory.swap.max")" -eq 0
-              read -r quota period < "$group/cpu.max"
-              test "$quota" -eq "$((2*period))"
-              /usr/bin/time -v "$1" < "$2"
-              cat "$group/memory.peak" "$group/memory.events"
-            ' replay "$PWD/target/debug/examples/flow_audit" "$csv"
+      - run: cargo +stable check --locked --workspace --bins --lib

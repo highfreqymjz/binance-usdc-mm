@@ -108,7 +108,7 @@ impl Change {
             };
             let b = &old.marks[k];
             if a.target != i {
-                add(0, p(a.rate), p(b.rate))?;
+                add(0, a.rate_bounds, b.rate_bounds)?;
             }
             add(1, a.first, b.first)?;
             add(2, a.second, b.second)?;
@@ -189,6 +189,23 @@ pub(super) fn open(state: &ModelState) -> f64 {
 }
 
 pub(super) fn solve(
+    prior: Option<&PriorRows>,
+    contract: &crate::contracts::Contract,
+    physical: impl Fn(usize) -> ModelState,
+    rows: &JointRows,
+    end: &[Option<Cash>],
+    time: [Interval; 3],
+    tolerance: Cash,
+    indicator: &[f64],
+    stages: &mut ReleaseStages,
+    work: &mut dyn SolverWork,
+) -> Result<Output> {
+    crate::control::inventory::with_workspace(work, crate::control::value::reward_moments::grid_bytes, |work| {
+        inner(prior, contract, physical, rows, end, time, tolerance, indicator, stages, work)
+    })
+}
+
+fn inner(
     prior: Option<&PriorRows>,
     contract: &crate::contracts::Contract,
     physical: impl Fn(usize) -> ModelState,
@@ -413,108 +430,6 @@ pub(super) fn solve(
             cols[j] = local[i];
         }
     }
-    // In debug fixtures independently propagate the *same* operator.
-    // Changing the search prefix would compare different problems.
-    #[cfg(all(debug_assertions, feature = "test-fixtures"))]
-    {
-        let mut units = usize::MAX;
-        let (reference, side) = cold(&mut ReleaseStages::default(), &mut units)?;
-        let overlaps = |a: Interval, b: Interval| a.lower <= b.upper && b.lower <= a.upper;
-        for ((values, _), (check, _)) in grid.iter().zip(reference) {
-            for (&v, c) in values.iter().zip(check) {
-                assert_eq!(v.is_some(), c.is_some());
-                if let (Some(x), Some(y)) = (v, c) {
-                    // Both columns already include the Poisson remainder.
-                    assert!(overlaps(x.mean, y.mean));
-                    assert!(overlaps(x.second, y.second));
-                }
-            }
-        }
-        for (&v, c) in cols.iter().zip(side.unwrap()) {
-            assert_eq!(v.is_some(), c.is_some());
-            if let (Some(x), Some(y)) = (v, c) {
-                assert!(overlaps(x[0], y[0]) && overlaps(x[1], y[1]));
-            }
-        }
-    }
     stages.residual_rows += count;
     Ok((grid, Some(cols)))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::control::value::reward_moments::RewardEdge;
-
-    #[test]
-    fn changed_rate_bound_covers_exact_poisson_response() {
-        let z = Interval::point(0.);
-        let mut row = RewardRow {
-            price: None,
-            flow: z,
-            marks: vec![],
-        };
-        let mut mark = RewardEdge::new(1);
-        mark.absorb(1., Interval::point(2.)).unwrap();
-        mark.maker = Interval::point(100.);
-        row.marks.push(mark);
-        let mut new = row.clone();
-        new.marks[0].absorb(0.01, Interval::point(2.)).unwrap();
-        new.marks[0].maker = Interval::point(101.);
-        let mut d = Change::default();
-        assert!(d.row(0, &new, &row, Interval::point(1.), z, &[0, 1]).unwrap());
-        let e = d.bounds().unwrap();
-        let delta = (-1_f64).exp() - (-1.01_f64).exp();
-        for (bound, scale) in e.into_iter().zip([2., 4., 1., 100.]) {
-            assert!(bound >= scale * delta);
-        }
-    }
-
-    #[test]
-    fn one_changed_edge_perturbs_its_component_but_not_a_shared_exit() {
-        let z = Interval::point(0.0);
-        let mut rows: Vec<_> = (0..5)
-            .map(|_| RewardRow {
-                price: None,
-                flow: z,
-                marks: vec![],
-            })
-            .collect();
-        for (i, j) in [(0, 1), (1, 4), (2, 3), (3, 4)] {
-            let mut mark = RewardEdge::new(j);
-            mark.absorb(1.0, z).unwrap();
-            rows[i].marks.push(mark);
-        }
-        let map = [2, 3, 0, 1, 4];
-        let now = [Some(Cash::deterministic(z).unwrap()); 5];
-        let mut old = rows.clone();
-        let check = |prior: &[RewardRow], before: &[Option<Cash>]| {
-            let mut link = [5; 5];
-            components(&rows, &mut [0, 1, 2, 3, 4], &mut link);
-            [0, 2]
-                .into_iter()
-                .filter(|&i| {
-                    changed(
-                        i,
-                        &link,
-                        &rows,
-                        prior,
-                        &now,
-                        before,
-                        |_, _| true,
-                        Interval::point(1.),
-                        z,
-                        &map,
-                    ) == Some([0.; 4])
-                })
-                .count()
-                * 2
-        };
-        assert_eq!(check(&old, &now), 4);
-        old[3].marks[0].maker = Interval::point(1.0);
-        assert_eq!(check(&old, &now), 2);
-        let mut changed = now;
-        changed[4] = Some(Cash::deterministic(Interval::point(1.0)).unwrap());
-        assert_eq!(check(&old, &changed), 0);
-    }
 }

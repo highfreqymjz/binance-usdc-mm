@@ -8,11 +8,12 @@ pub mod public_learner;
 pub(crate) mod background;
 pub(crate) mod placement;
 mod evidence_checkpoint;
+pub(crate) use evidence_checkpoint::LimitedWriter;
 
 pub(crate) mod host;
 
 /// Persistent own-evidence format used by the operator's cold switch.
-pub const LEARNING_CHECKPOINT: &str = "trader-learning-v26.json.gz";
+pub const LEARNING_CHECKPOINT: &str = "trader-learning-v29.json.gz";
 pub(crate) mod resource_pressure;
 
 use crate::{
@@ -633,7 +634,7 @@ impl Lifecycle {
                 }
                 // Changes in what background work waits for and in what the
                 // fast path is served by, for the run log.
-                while let Some(detail) = learning.take_background_note() {
+                for detail in learning.take_background_notes() {
                     notes.push(Note { phase: self.status.phase, detail, model_sha256: None, values: Vec::new() });
                 }
                 // Statistics that stopped, were formed again or could not be

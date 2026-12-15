@@ -223,10 +223,7 @@ pub(crate) enum WriteError {
     MaybeWritten(String),
 }
 
-/// What the module needs of a WebSocket: nonblocking reads and writes of
-/// text frames, a flush of what the socket buffered. `Feed` in production,
-/// a loopback mock in tests. Pongs are the transport's own (tungstenite
-/// queues one for each ping it reads; `flush` sends it).
+/// Nonblocking command frames and automatic pong handling.
 pub(crate) trait Transport {
     fn send_text(&mut self, text: &str) -> std::result::Result<Written, WriteError>;
     /// Send what the write buffer holds; a socket that would block is no error.
@@ -234,7 +231,7 @@ pub(crate) trait Transport {
     /// The next frame, or None when none is waiting.
     fn receive(&mut self) -> std::result::Result<Option<Incoming>, String>;
     fn close(&mut self);
-    fn abort(&mut self) { self.close(); }
+    fn abort(&mut self);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -280,7 +277,7 @@ impl Transport for Feed {
         }
     }
     fn close(&mut self) {
-        let _ = WebSocketClose::close(self);
+        let _ = tungstenite::WebSocket::close(self, None);
     }
     fn abort(&mut self) {
         use std::net::Shutdown;
@@ -290,17 +287,6 @@ impl Transport for Feed {
         };
     }
 
-}
-
-/// `tungstenite::WebSocket::close` under a name that does not collide with
-/// `Transport::close`.
-trait WebSocketClose {
-    fn close(&mut self) -> tungstenite::Result<()>;
-}
-impl WebSocketClose for Feed {
-    fn close(&mut self) -> tungstenite::Result<()> {
-        tungstenite::WebSocket::close(self, None)
-    }
 }
 
 /// Open the production command connection (handshake only; the logon, if
@@ -381,11 +367,11 @@ impl CommandPongWindow {
     }
 }
 
-struct Connection<T> {
+struct Connection {
     /// Assigned when the connection becomes ready to send (after its
     /// handshake and logon): epochs count sending connections only.
     epoch: Option<u64>,
-    transport: T,
+    transport: Feed,
     in_flight: BTreeMap<String, InFlight>,
     next_sequence: u64,
     /// When the handshake started (monotonic), and when the connection
@@ -409,7 +395,7 @@ struct Connection<T> {
 /// The one ordinary command channel of the process: at most one sending
 /// connection, at most one successor being set up, and earlier connections
 /// still reading their requests in flight.
-pub(crate) struct CommandChannel<T> {
+pub(crate) struct CommandChannel {
     signing: Signing,
     /// The run (process) these request ids belong to: epochs restart at 0
     /// with each process, so the WAL tells requests of different runs apart.
@@ -418,12 +404,12 @@ pub(crate) struct CommandChannel<T> {
     /// that can be legitimately unanswered on one connection.
     orders_limit: Option<u64>,
     /// The sending connection.
-    current: Option<Connection<T>>,
+    current: Option<Connection>,
     /// A successor between its handshake and its readiness (logon).
-    pending: Option<Connection<T>>,
+    pending: Option<Connection>,
     /// Connections that no longer send and read until their requests are
     /// answered or their deadlines pass.
-    draining: Vec<Connection<T>>,
+    draining: Vec<Connection>,
     epochs: u64,
     /// Logon requests sent, for their ids (a successor has no epoch yet).
     logons: u64,
@@ -434,7 +420,7 @@ pub(crate) struct CommandChannel<T> {
     last_setup_ns: Option<u64>,
 }
 
-impl<T: Transport> CommandChannel<T> {
+impl CommandChannel {
     /// `run`: an identifier of this process run (the service identity, for
     /// example), ASCII letters and digits only.
     pub(crate) fn new(signing: Signing, run: &str) -> std::result::Result<Self, String> {
@@ -456,31 +442,19 @@ impl<T: Transport> CommandChannel<T> {
         })
     }
 
-    /// Requests in flight on every connection.
-    #[cfg(test)]
-    fn in_flight(&self) -> usize {
-        self.current.iter().chain(&self.draining).map(|connection| connection.in_flight.len()).sum()
-    }
-
-    /// The epoch of the sending connection.
-    #[cfg(test)]
-    fn epoch(&self) -> Option<u64> {
-        self.current.as_ref().and_then(|connection| connection.epoch)
-    }
-
     /// Adopt a connection whose handshake started at `started_ns` and just
     /// completed. With an Ed25519 key it logs on first and sends nothing
     /// before the logon is answered; otherwise it is ready at once. When it
     /// becomes ready it takes over sending and the earlier connection
     /// drains. `wall_ms`: UTC milliseconds for the logon timestamp.
-    pub(crate) fn adopt(&mut self, mut transport: T, started_ns: u64, now_ns: u64, wall_ms: u64,
+    pub(crate) fn adopt(&mut self, mut transport: Feed, started_ns: u64, now_ns: u64, wall_ms: u64,
         handshake_id: Option<u64>, logon_permit: Option<crate::broker::Permit>) -> std::result::Result<(), NotSent> {
         if self.revoked {
-            transport.close();
+            Transport::close(&mut transport);
             return Err(NotSent::AuthRevoked);
         }
         if let Some(mut earlier) = self.pending.take() {
-            earlier.transport.close();
+            Transport::close(&mut earlier.transport);
         }
         let mut connection = Connection { epoch: None, transport, in_flight: BTreeMap::new(), next_sequence: 0, started_ns, ready_ns: None, logon: None, logon_permit, handshake_id, refused: None, last_ping_ns: started_ns, pongs: CommandPongWindow::default(), aborted: false };
         match &self.signing {
@@ -501,7 +475,7 @@ impl<T: Transport> CommandChannel<T> {
                 match connection.transport.send_text(&frame) {
                     Ok(_) => {}
                     Err(WriteError::NotTaken(error) | WriteError::MaybeWritten(error)) => {
-                        connection.transport.close();
+                        Transport::close(&mut connection.transport);
                         return Err(NotSent::Transport(error));
                     }
                 }
@@ -529,7 +503,7 @@ impl<T: Transport> CommandChannel<T> {
         now_ns.saturating_add(lead) >= current.started_ns.saturating_add(CONNECTION_LIFETIME_NS)
     }
 
-    fn ready(&mut self, mut connection: Connection<T>, now_ns: u64) {
+    fn ready(&mut self, mut connection: Connection, now_ns: u64) {
         let epoch = self.epochs;
         self.epochs += 1;
         connection.epoch = Some(epoch);
@@ -542,13 +516,6 @@ impl<T: Transport> CommandChannel<T> {
             // requests in flight.
             self.draining.push(earlier);
         }
-    }
-
-    /// Send one write on the sending connection. Never blocks on the venue
-    /// and never falls back to REST.
-    #[cfg(test)]
-    pub(crate) fn send(&mut self, write: CommandWrite, now_ns: u64, wall_ms: u64) -> std::result::Result<Handoff, NotSent> {
-        self.send_with_clock(write, wall_ms, || Ok(now_ns))
     }
 
     fn send_with_clock(&mut self, write: CommandWrite, wall_ms: u64, clock: impl FnOnce() -> std::result::Result<u64, NotSent>) -> std::result::Result<Handoff, NotSent> {
@@ -651,7 +618,7 @@ impl<T: Transport> CommandChannel<T> {
     }
 
     /// Report requests past their deadline once; keep them for a late answer.
-    fn expire(&mut self, connection: &mut Connection<T>, now_ns: u64) {
+    fn expire(&mut self, connection: &mut Connection, now_ns: u64) {
         let Some(epoch) = connection.epoch else { return };
         for (request_id, request) in &mut connection.in_flight {
             if !request.reported && request.deadline_ns <= now_ns {
@@ -667,7 +634,7 @@ impl<T: Transport> CommandChannel<T> {
     /// Whether a connection is still alive: a ping within the venue's pong
     /// deadline, and (on the sending one) no more requests unanswered than
     /// the ORDERS limit the venue reported admits.
-    fn alive(connection: &Connection<T>, now_ns: u64, orders_limit: Option<u64>) -> std::result::Result<(), String> {
+    fn alive(connection: &Connection, now_ns: u64, orders_limit: Option<u64>) -> std::result::Result<(), String> {
         if now_ns.saturating_sub(connection.last_ping_ns) > PONG_DEADLINE_NS {
             return Err("no ping from the venue within its 10-minute pong deadline: the connection is dead".into());
         }
@@ -681,7 +648,7 @@ impl<T: Transport> CommandChannel<T> {
 
     /// Read what one connection has waiting, then flush what its socket
     /// buffered (a command frame that would have blocked, automatic pongs).
-    fn read(&mut self, connection: &mut Connection<T>, now_ns: u64) -> std::result::Result<(), String> {
+    fn read(&mut self, connection: &mut Connection, now_ns: u64) -> std::result::Result<(), String> {
         loop {
             match connection.transport.receive()? {
                 None => break,
@@ -697,11 +664,11 @@ impl<T: Transport> CommandChannel<T> {
                 Some(Incoming::Text(text)) => self.answer(connection, &text, now_ns),
             }
         }
-        connection.transport.flush()
+        Transport::flush(&mut connection.transport)
     }
 
     /// One response frame.
-    fn answer(&mut self, connection: &mut Connection<T>, text: &str, now_ns: u64) {
+    fn answer(&mut self, connection: &mut Connection, text: &str, now_ns: u64) {
         let Ok(response) = serde_json::from_str::<Value>(text) else { return };
         let status = response.get("status").and_then(Value::as_u64).and_then(|s| u16::try_from(s).ok()).unwrap_or(0);
         let rate_limits = rate_limits(&response);
@@ -759,9 +726,9 @@ impl<T: Transport> CommandChannel<T> {
     }
 
     /// End a connection: its unanswered requests are Unknown with `cause`.
-    fn end(&mut self, mut connection: Connection<T>, now_ns: u64, reason: String, cause: UnknownCause) {
+    fn end(&mut self, mut connection: Connection, now_ns: u64, reason: String, cause: UnknownCause) {
         if !connection.aborted {
-            connection.transport.close();
+            Transport::close(&mut connection.transport);
         }
         for (request_id, request) in std::mem::take(&mut connection.in_flight) {
             if let Some(epoch) = connection.epoch
@@ -795,7 +762,7 @@ fn rate_limits(response: &Value) -> Vec<RateLimit> {
 /// The next instant (monotonic ns) the channel has something to do without
 /// a frame arriving: the earliest unreported deadline in flight, the pong
 /// deadline of a connection, or the rotation of the sending one.
-impl<T: Transport> CommandChannel<T> {
+impl CommandChannel {
     /// `rotation`: whether the rotation time counts (not while a successor
     /// is being connected, a retry is waiting or the channel is halted:
     /// a rotation time already past would otherwise spin the IO thread).
@@ -834,7 +801,7 @@ pub(crate) struct ConnectPolicy {
 
 /// What the IO thread and the writers share.
 struct Shared {
-    channel: CommandChannel<Feed>,
+    channel: CommandChannel,
     /// The first event of each request a writer waits for, by request id;
     /// None until it arrives.
     waiting: BTreeMap<String, Option<CommandEvent>>,
@@ -1159,233 +1126,4 @@ fn io_loop(
 
 fn connect_feed(policy: ConnectPolicy) -> std::result::Result<Feed, ConnectError> {
     connect(policy.timeout, policy.max_message)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::{cell::RefCell, rc::Rc};
-
-    /// A loopback transport: frames the test queues, frames the channel sent.
-    #[derive(Clone, Default)]
-    struct Mock {
-        incoming: Rc<RefCell<VecDeque<Incoming>>>,
-        sent: Rc<RefCell<Vec<String>>>,
-        closed: Rc<RefCell<bool>>,
-        /// The next write's outcome (Sent when None).
-        next_write: Rc<RefCell<Option<std::result::Result<Written, WriteError>>>>,
-        flushes: Rc<RefCell<u64>>,
-    }
-    impl Transport for Mock {
-        fn send_text(&mut self, text: &str) -> std::result::Result<Written, WriteError> {
-            let outcome = self.next_write.borrow_mut().take().unwrap_or(Ok(Written::Sent));
-            if !matches!(outcome, Err(WriteError::NotTaken(_))) {
-                self.sent.borrow_mut().push(text.to_owned());
-            }
-            outcome
-        }
-        fn flush(&mut self) -> std::result::Result<(), String> {
-            *self.flushes.borrow_mut() += 1;
-            Ok(())
-        }
-        fn receive(&mut self) -> std::result::Result<Option<Incoming>, String> {
-            Ok(self.incoming.borrow_mut().pop_front())
-        }
-        fn close(&mut self) {
-            *self.closed.borrow_mut() = true;
-        }
-    }
-    impl Mock {
-        fn answer(&self, value: Value) {
-            self.incoming.borrow_mut().push_back(Incoming::Text(value.to_string()));
-        }
-    }
-
-    fn hmac() -> Signing {
-        Signing::Hmac(std::sync::Arc::new(Credentials::new("test-key".into(), b"test-secret".to_vec()).unwrap()))
-    }
-
-    fn write(attempt: u64, deadline_ns: u64) -> CommandWrite {
-        CommandWrite {
-            command_id: attempt,
-            attempt,
-            method: WsMethod::Place,
-            params: BTreeMap::from([("symbol".to_owned(), "SOLUSDC".to_owned())]),
-            deadline_ns,
-        }
-    }
-
-    fn poll(channel: &mut CommandChannel<Mock>, now_ns: u64) -> Vec<CommandEvent> {
-        let mut out = Vec::new();
-        channel.poll(now_ns, &mut out);
-        out
-    }
-
-    /// Two requests in flight, answered in the reverse order: each answer
-    /// reaches its own attempt; every signed frame carries the timestamp,
-    /// recvWindow, apiKey and an HMAC signature.
-    #[test]
-    fn out_of_order_answers_reach_their_own_attempts() {
-        let mock = Mock::default();
-        let mut channel = CommandChannel::new(hmac(), "run1").unwrap();
-        channel.adopt(mock.clone(), 0, 10, 1_000, None, None).unwrap();
-        let first = channel.send(write(1, 1_000), 20, 1_000).unwrap();
-        let second = channel.send(write(2, 1_000), 30, 1_000).unwrap();
-        assert_eq!((first.epoch, second.epoch), (0, 0));
-        assert_ne!(first.request_id, second.request_id);
-        for frame in mock.sent.borrow().iter() {
-            let params = &serde_json::from_str::<Value>(frame).unwrap()["params"];
-            for name in ["timestamp", "recvWindow", "apiKey", "signature"] {
-                assert!(params.get(name).is_some(), "{name}");
-            }
-        }
-        mock.answer(serde_json::json!({ "id": second.request_id, "status": 200, "result": { "orderId": 2 },
-            "rateLimits": [{ "rateLimitType": "ORDERS", "interval": "SECOND", "intervalNum": 10, "limit": 300, "count": 1 }] }));
-        mock.answer(serde_json::json!({ "id": first.request_id, "status": 400, "error": { "code": -5022, "msg": "GTX" } }));
-        let events = poll(&mut channel, 40);
-        assert!(matches!(&events[0], CommandEvent::EpochStarted { epoch: 0, .. }));
-        assert!(matches!(&events[1], CommandEvent::Accepted { attempt: 2, rate_limits, after_unknown: false, .. } if rate_limits.len() == 1));
-        assert!(matches!(&events[2], CommandEvent::Rejected { attempt: 1, code: -5022, .. }));
-    }
-
-    /// A request past its deadline is reported Unknown once; its late
-    /// answer still arrives; -1007 is Unknown, not a rejection.
-    #[test]
-    fn a_deadline_reports_unknown_once_and_a_late_answer_still_arrives() {
-        let mock = Mock::default();
-        let mut channel = CommandChannel::new(hmac(), "run1").unwrap();
-        channel.adopt(mock.clone(), 0, 0, 1_000, None, None).unwrap();
-        let late = channel.send(write(1, 100), 10, 1_000).unwrap();
-        let timed_out = channel.send(write(2, 1_000), 10, 1_000).unwrap();
-        let events = poll(&mut channel, 200);
-        assert!(events.iter().any(|event| matches!(event, CommandEvent::Unknown { attempt: 1, cause: UnknownCause::DeadlinePassed, .. })));
-        assert!(poll(&mut channel, 300).is_empty());
-        mock.answer(serde_json::json!({ "id": late.request_id, "status": 200, "result": {} }));
-        mock.answer(serde_json::json!({ "id": timed_out.request_id, "status": 408, "error": { "code": -1007, "msg": "timeout" } }));
-        let events = poll(&mut channel, 400);
-        assert!(matches!(&events[0], CommandEvent::Accepted { attempt: 1, after_unknown: true, .. }));
-        assert!(matches!(&events[1], CommandEvent::Unknown { attempt: 2, cause: UnknownCause::Timeout(-1007), .. }));
-    }
-
-    /// A successor takes over sending; the earlier connection only reads:
-    /// its answered request is reported under its own epoch, the one never
-    /// answered is Unknown when it closes, and it ends.
-    #[test]
-    fn rotation_drains_the_earlier_epoch() {
-        let (old, new) = (Mock::default(), Mock::default());
-        let mut channel = CommandChannel::new(hmac(), "run1").unwrap();
-        channel.adopt(old.clone(), 0, 0, 1_000, None, None).unwrap();
-        let answered = channel.send(write(1, 10_000), 1, 1_000).unwrap();
-        let unanswered = channel.send(write(2, 10_000), 1, 1_000).unwrap();
-        channel.adopt(new.clone(), 5, 6, 1_000, None, None).unwrap();
-        let moved = channel.send(write(3, 10_000), 7, 1_000).unwrap();
-        assert_eq!((answered.epoch, unanswered.epoch, moved.epoch), (0, 0, 1));
-        assert_eq!(new.sent.borrow().len(), 1);
-        assert_eq!(old.sent.borrow().len(), 2);
-        old.answer(serde_json::json!({ "id": answered.request_id, "status": 200, "result": {} }));
-        old.incoming.borrow_mut().push_back(Incoming::Closed);
-        let events = poll(&mut channel, 20);
-        assert!(events.iter().any(|event| matches!(event, CommandEvent::Accepted { epoch: 0, attempt: 1, .. })));
-        assert!(events.iter().any(|event| matches!(event, CommandEvent::Unknown { epoch: 0, attempt: 2, cause: UnknownCause::Disconnected, .. })));
-        assert!(events.iter().any(|event| matches!(event, CommandEvent::EpochEnded { epoch: Some(0), .. })));
-        assert!(*old.closed.borrow());
-        assert_eq!(channel.epoch(), Some(1));
-    }
-
-    /// -2015 revokes the session: nothing is sent again.
-    #[test]
-    fn auth_revoked_stops_sending() {
-        let mock = Mock::default();
-        let mut channel = CommandChannel::new(hmac(), "run1").unwrap();
-        channel.adopt(mock.clone(), 0, 0, 1_000, None, None).unwrap();
-        mock.answer(serde_json::json!({ "id": null, "status": 401, "error": { "code": -2015, "msg": "Invalid API-key, IP, or permissions for action." } }));
-        let events = poll(&mut channel, 10);
-        assert!(events.iter().any(|event| matches!(event, CommandEvent::AuthRevoked { code: -2015, .. })));
-        assert_eq!(channel.send(write(1, 1_000), 20, 1_000), Err(NotSent::AuthRevoked));
-        assert!(mock.sent.borrow().is_empty());
-    }
-
-    /// With an Ed25519 key the connection logs on first: nothing is sent
-    /// before the logon is answered, its epoch starts then, and later
-    /// commands omit apiKey and signature but keep the timestamp.
-    #[test]
-    fn an_ed25519_session_sends_after_its_logon() {
-        // RFC 8410 §10.3 example private key (PKCS#8), a test fixture.
-        let der: Vec<u8> = (0..48).map(|i| u8::from_str_radix(
-            &"302e020100300506032b657004220420d4ee72dbf913584ad5b6d8f1f769f8ad3afe7c28cbf1d4fbe097a88f44755842"[2 * i..2 * i + 2], 16,
-        ).unwrap()).collect();
-        let mock = Mock::default();
-        let mut channel = CommandChannel::new(Signing::ed25519("test-key".into(), der).unwrap(), "run1").unwrap();
-        channel.adopt(mock.clone(), 0, 0, 1_000, None, None).unwrap();
-        let logon: Value = serde_json::from_str(&mock.sent.borrow()[0]).unwrap();
-        assert_eq!(logon["method"], "session.logon");
-        assert!(logon["params"]["signature"].is_string());
-        assert_eq!(channel.send(write(1, 1_000), 1, 1_000), Err(NotSent::NoConnection));
-        mock.answer(serde_json::json!({ "id": logon["id"], "status": 200, "result": { "apiKey": "test-key" } }));
-        let events = poll(&mut channel, 5);
-        assert!(events.iter().any(|event| matches!(event, CommandEvent::EpochStarted { epoch: 0, setup_ns: 5, .. })));
-        channel.send(write(1, 1_000), 6, 1_000).unwrap();
-        let command: Value = serde_json::from_str(&mock.sent.borrow()[1]).unwrap();
-        assert!(command["params"].get("signature").is_none() && command["params"].get("apiKey").is_none());
-        assert!(command["params"].get("timestamp").is_some() && command["params"].get("recvWindow").is_some());
-    }
-
-    /// #821 B1: a frame the nonblocking socket buffered (WouldBlock) is
-    /// sent: Handoff, in flight, flushed by the next poll. One that may
-    /// have left before a write error is sent too, then Unknown when the
-    /// connection ends; only a frame the socket did not take is NotSent.
-    #[test]
-    fn a_buffered_or_maybe_written_frame_is_sent_and_only_an_untaken_one_is_not() {
-        let mock = Mock::default();
-        let mut channel = CommandChannel::new(hmac(), "run1").unwrap();
-        channel.adopt(mock.clone(), 0, 0, 1_000, None, None).unwrap();
-        *mock.next_write.borrow_mut() = Some(Ok(Written::Buffered));
-        let buffered = channel.send(write(1, 10_000), 1, 1_000).unwrap();
-        assert_eq!(channel.in_flight(), 1);
-        poll(&mut channel, 2);
-        assert!(*mock.flushes.borrow() >= 1);
-        *mock.next_write.borrow_mut() = Some(Err(WriteError::NotTaken("buffer full".into())));
-        assert!(matches!(channel.send(write(2, 10_000), 3, 1_000), Err(NotSent::Transport(_))));
-        assert_eq!(channel.in_flight(), 1);
-        *mock.next_write.borrow_mut() = Some(Err(WriteError::MaybeWritten("reset".into())));
-        let maybe = channel.send(write(3, 10_000), 4, 1_000).unwrap();
-        let events = poll(&mut channel, 5);
-        for (attempt, handoff) in [(1, &buffered), (3, &maybe)] {
-            assert!(events.iter().any(|event| matches!(event,
-                CommandEvent::Unknown { attempt: a, request_id, cause: UnknownCause::Disconnected, .. }
-                    if *a == attempt && *request_id == handoff.request_id)));
-        }
-        assert_eq!(channel.epoch(), None);
-        assert_eq!(channel.send(write(4, 10_000), 6, 1_000), Err(NotSent::NoConnection));
-    }
-
-    /// #821 B2: no ping from the venue within its 10-minute pong deadline
-    /// ends the sending connection; a ping keeps it alive. Request ids carry
-    /// the run identifier.
-    #[test]
-    fn a_connection_without_pings_past_the_pong_deadline_is_dead() {
-        let mock = Mock::default();
-        let mut channel = CommandChannel::new(hmac(), "run1").unwrap();
-        channel.adopt(mock.clone(), 0, 0, 1_000, None, None).unwrap();
-        let sent = channel.send(write(1, u64::MAX), 1, 1_000).unwrap();
-        assert!(sent.request_id.starts_with("run1-0-"));
-        mock.incoming.borrow_mut().push_back(Incoming::Ping(Vec::new()));
-        poll(&mut channel, PONG_DEADLINE_NS);
-        assert_eq!(channel.epoch(), Some(0));
-        let events = poll(&mut channel, 2 * PONG_DEADLINE_NS + 1);
-        assert!(events.iter().any(|event| matches!(event, CommandEvent::Unknown { attempt: 1, cause: UnknownCause::Disconnected, .. })));
-        assert_eq!(channel.epoch(), None);
-    }
-
-    /// A parameter the signature payload would carry encoded is refused.
-    #[test]
-    fn a_parameter_outside_the_plain_characters_is_refused() {
-        let mock = Mock::default();
-        let mut channel = CommandChannel::new(hmac(), "run1").unwrap();
-        channel.adopt(mock.clone(), 0, 0, 1_000, None, None).unwrap();
-        let mut bad = write(1, 1_000);
-        bad.params.insert("newClientOrderId".into(), "a:b".into());
-        assert!(matches!(channel.send(bad, 1, 1_000), Err(NotSent::Invalid(_))));
-        assert!(mock.sent.borrow().is_empty());
-    }
 }

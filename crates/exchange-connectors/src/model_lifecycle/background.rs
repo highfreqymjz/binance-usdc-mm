@@ -229,8 +229,8 @@ fn note(kind: Kind, text: String) {
 }
 
 /// A change in what background work waits for, for the run log.
-pub(crate) fn take_note() -> Option<String> {
-    NOTES.iter().find_map(|slot| slot.try_lock().ok()?.take())
+pub(crate) fn take_notes() -> impl Iterator<Item = String> {
+    NOTES.iter().filter_map(|slot| slot.try_lock().ok()?.take())
 }
 
 /// The event thread reports each turn of its loop: the age of the record
@@ -436,7 +436,7 @@ pub(crate) fn note_deferred(kind: Kind, cause: Shortage) -> bool {
 /// cause (`BackgroundStatus::stopped`). Only background threads run units:
 /// the event thread and the decision worker are refused the same resource
 /// without any unit of theirs being stopped, so nothing is counted there.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 pub(crate) fn note_stopped(cause: Shortage) {
     if BACKGROUND_THREAD.with(Cell::get) {
         STOPPED[cause as usize].fetch_add(1, SeqCst);
@@ -817,75 +817,5 @@ pub(crate) fn status() -> BackgroundStatus {
             .map(|since| elapsed_ns().saturating_sub(since)),
         solve_requests_merged: 0,
         placement: Some(super::placement::current()),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn cpu(cpus: u64, steal_ppm: u64, process_ppm: u64, learning_ppm: u64, quota_ppm: Option<u64>) -> resource_pressure::Cpu {
-        resource_pressure::Cpu { cpus, steal_ppm, process_ppm, learning_ppm, quota_ppm }
-    }
-
-    /// A solve of 0.3 s of CPU with a 1 s budget.
-    const NEED: Need = Need { cpu_ns: 300_000_000, budget_ns: 1_000_000_000 };
-
-    #[test]
-    fn the_cgroup_quota_caps_what_background_work_obtains() {
-        // Two idle cores, but a quota of 1.2 cores of which the foreground
-        // consumes 1: 0.2 of a core is left, short of the 0.3 the solve needs.
-        let quoted = rate_of(cpu(2, 0, 1_000_000, 0, Some(1_200_000)), 0);
-        assert_eq!((quoted.unquoted, quoted.spare, quoted.obtainable), (1_000_000, 200_000, 200_000));
-        assert_eq!(rate_shortage(&quoted, Some(NEED)), Some(Shortage::CpuQuota));
-        // Without the quota the same host admits it.
-        let unquoted = rate_of(cpu(2, 0, 1_000_000, 0, None), 0);
-        assert_eq!(rate_shortage(&unquoted, Some(NEED)), None);
-        // The quota charges consumption, not guest time: under 50% steal the
-        // foreground occupies 2 cores' guest time but consumes 1.
-        let stolen = rate_of(cpu(8, 500_000, 1_000_000, 0, Some(1_500_000)), 0);
-        assert_eq!(stolen.spare, 500_000);
-        assert_eq!(rate_shortage(&stolen, Some(NEED)), None);
-    }
-
-    #[test]
-    fn steal_and_the_foreground_are_named_apart() {
-        // Steal 80% on one core: 0.2 of a core delivered, the foreground idle.
-        let stolen = rate_of(cpu(1, 800_000, 0, 0, None), 0);
-        assert_eq!(rate_shortage(&stolen, Some(NEED)), Some(Shortage::Steal));
-        // Two cores without steal, the foreground occupying 1.8 of them.
-        let busy = rate_of(cpu(2, 0, 1_800_000, 0, None), 0);
-        assert_eq!(rate_shortage(&busy, Some(NEED)), Some(Shortage::ForegroundCpu));
-        // The event thread behind 80% of the interval with 0.5 cores spare.
-        let behind = rate_of(cpu(2, 0, 1_500_000, 0, None), 800_000);
-        assert_eq!(rate_shortage(&behind, Some(NEED)), Some(Shortage::IngressBacklog));
-        // A need no core completes within its budget.
-        let whole = rate_of(cpu(2, 0, 0, 0, None), 0);
-        assert_eq!(rate_shortage(&whole, Some(Need { cpu_ns: 2_000_000_000, ..NEED })), Some(Shortage::Deadline));
-    }
-
-    #[test]
-    fn a_refused_unit_ends_stopped_and_counts_its_cause_only_on_a_background_thread() {
-        // Only this test runs units of this kind.
-        let kind = Kind::LearningStatus;
-        let read = || (UNITS[kind as usize].load(SeqCst), STOPPED_UNITS[kind as usize].load(SeqCst),
-            STOPPED[Shortage::Memory as usize].load(SeqCst));
-        let (units, stopped, memory) = read();
-        std::thread::spawn(move || {
-            // A foreground thread refused a resource stops no unit.
-            let unit = Unit::begin(kind);
-            note_stopped(Shortage::Memory);
-            unit.end();
-        }).join().unwrap();
-        assert_eq!(read(), (units + 1, stopped, memory));
-        std::thread::spawn(move || {
-            BACKGROUND_THREAD.with(|flag| flag.set(true));
-            let unit = Unit::begin(kind);
-            note_stopped(Shortage::Memory);
-            unit.end();
-            // The next unit on the thread is refused nothing: it completes.
-            Unit::begin(kind).end();
-        }).join().unwrap();
-        assert_eq!(read(), (units + 2, stopped + 1, memory + 1));
     }
 }

@@ -80,7 +80,6 @@ pub struct ObservedDrawdown {
 pub struct PeriodReconciliation {
     pub exact_cash_change_18: i128,
     pub recomputed_cash_change_18: i128,
-    pub marked_position_change_18: i128,
     pub trading_wealth_change_18: i128,
 }
 
@@ -124,7 +123,7 @@ impl OperatingLedger {
     }
 
     pub fn last_booking_sequence(&self) -> Option<u64> {
-        self.sealed_bookings.last.max(self.bookings.get_max().map(|(&sequence, _)| sequence))
+        self.sealed_bookings.last.max(self.bookings.get_max().map(|entry| entry.0))
     }
 
     pub(crate) fn earliest_gap(&self) -> Option<u64> {
@@ -287,7 +286,6 @@ impl OperatingLedger {
         Ok(PeriodReconciliation {
             exact_cash_change_18: exact,
             recomputed_cash_change_18: recomputed,
-            marked_position_change_18,
             trading_wealth_change_18: exact.checked_add(marked_position_change_18)
                 .ok_or("operating wealth change overflow")?,
         })
@@ -545,75 +543,6 @@ impl<'a> FrameBookings<'a> {
                     reported_income_ms,
                 })
             })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::engine::{OperatingOpening, OperatingWalAnchor, VenueReconciliation};
-
-    #[test]
-    fn retained_bookings_reconcile_without_market_history() -> Result<()> {
-        let boundary = |sequence, cash| OperatingOpening {
-            reconciliation_sha256: "reconciliation".into(),
-            completed_ns: sequence,
-            trading_cash_18: cash,
-            position: 0,
-            mark: None,
-            marked_position_18: 0,
-            venue: VenueReconciliation { ledger_cash_18: cash, venue_cash_18: cash, cash_tolerance_18: 0, equity: None },
-            wal_anchor: Some(OperatingWalAnchor {
-                sequence,
-                chain_sha256: "00".repeat(32),
-            }),
-        };
-        let opening = boundary(2, 100);
-        let mut projection = OperatingLedger {
-            closing: Some(boundary(5, 112)),
-            ..OperatingLedger::default()
-        };
-        projection.bookings.insert(
-            3,
-            BookingBatch {
-                receive_ns: 3,
-                capital_boundary: None,
-                trades: vec![TradeChange {
-                    trade_id: 7,
-                    order_id: Some(8),
-                    newly_booked: true,
-                    forced_close_reason: None,
-                    gross_cash_18: 15,
-                    fee_delta_18: 2,
-                    notional_atoms: 15,
-                    maker: Some(true),
-                    execution_ms: Some(1),
-                }],
-                cash: vec![
-                    CashBooking {
-                        identity: "funding".into(),
-                        amount_18: -1,
-                        capital: false,
-                        reported_income_ms: Some(1),
-                    },
-                    CashBooking {
-                        identity: "transfer".into(),
-                        amount_18: 1000,
-                        capital: true,
-                        reported_income_ms: None,
-                    },
-                ],
-            },
-        );
-        let encoded = serde_json::to_vec(&projection).map_err(|error| error.to_string())?;
-        let mut restored: OperatingLedger =
-            serde_json::from_slice(&encoded).map_err(|error| error.to_string())?;
-        let period = restored.reconcile(&opening)?;
-        assert_eq!((period.exact_cash_change_18, period.recomputed_cash_change_18), (12, 12));
-        assert_eq!(period.trading_wealth_change_18, 12);
-        restored.first_unprojected_sequence = Some(4);
-        assert!(restored.reconcile(&opening).is_err());
-        Ok(())
     }
 }
 

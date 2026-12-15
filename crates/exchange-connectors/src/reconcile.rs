@@ -23,17 +23,19 @@ pub fn order_status(binding: &Binding, bytes: &[u8]) -> Result<Vec<Order>> {
     if v["positionSide"].as_str() != Some("BOTH") {
         return Err("order outside one-way position mode".into());
     }
-    let terminal = match v["status"].as_str() {
-        Some("NEW" | "PARTIALLY_FILLED") => false,
-        Some("FILLED" | "CANCELED" | "EXPIRED" | "EXPIRED_IN_MATCH") => true,
-        _ => return Err("unsupported status".into()),
-    };
+    let status = v["status"].as_str();
+    if status == Some("REJECTED") {
+        return Err("a rejected order cannot prove command acceptance".into());
+    }
+    let total = decimal(&v["origQty"], u.quantity_decimals)?;
     let filled = decimal(&v["executedQty"], u.quantity_decimals)?;
+    let terminal = crate::private::order_terminal(status, total, filled)?;
     // The order record states when the order entered the book: a query
     // gives its creation time (`time`); a placement response gives only the
     // time of its last change (`updateTime`), which is its entry while
     // nothing of it has executed.
-    let placed_ms = v["time"].as_u64().or_else(|| v["updateTime"].as_u64().filter(|_| filled == 0));
+    let placed_ms = v["time"].as_u64().filter(|&ms| ms > 0)
+        .or_else(|| v["updateTime"].as_u64().filter(|&ms| ms > 0 && !terminal && filled == 0));
     let order = Order {
         client_id: v["clientOrderId"].as_str().map(str::to_owned),
         exchange_order_id: v["orderId"].as_u64().ok_or("missing order id")?.to_string(),
@@ -44,15 +46,15 @@ pub fn order_status(binding: &Binding, bytes: &[u8]) -> Result<Vec<Order>> {
             Some("SELL") => -1,
             _ => return Err("invalid status side".into()),
         },
-        total: decimal(&v["origQty"], u.quantity_decimals)?,
+        total,
         filled,
         terminal,
         placed_ms,
         updated_ms: v["updateTime"].as_u64(),
         evidence_hash: h,
     };
-    if order.total <= 0 || order.filled < 0 || order.filled > order.total {
-        return Err("invalid order status quantities".into());
+    if order.placed_ms.zip(order.updated_ms).is_some_and(|(placed, updated)| updated < placed) {
+        return Err("order update predates venue creation".into());
     }
     Ok(vec![order])
 }
@@ -147,7 +149,10 @@ fn matched_receipt(
         || order.filled > order.total
         || order.filled < 0
         || (terminal && !order.terminal)
-        || price.is_some_and(|p| p.checked_mul(binding.contract.units().tick) != order.price)
+        || order.price != Some(match price {
+            Some(p) => p.checked_mul(binding.contract.units().tick).ok_or("order price overflow")?,
+            None => state.venue_order_price(id)?,
+        })
     {
         return Err("order evidence does not prove intended command".into());
     }
@@ -164,16 +169,24 @@ fn matched_receipt(
     {
         return Err("no observable amendment change; correlated amend event required".into());
     }
-    // A generation took effect when it entered the book, and the order
-    // record states that exchange time, so a generation whose private event
-    // is late or never arrives still has its effect time (SYSTEM_INVARIANTS §2 权威事实、时钟与信息状态).
-    // A new order's record gives its entry. An amendment's gives the time of
-    // the record's last change: the amendment itself while nothing has
-    // executed since the fills the Core has booked, a later fill otherwise
-    // (then no time).
+    // updateTime is the last order change. A fill can be fully
+    // booked and still be that change. Only a strictly later update
+    // on a live, changed order identifies the amendment's book entry.
     let placed_ms = match intent.command.action {
         Action::Post { .. } => order.placed_ms,
-        Action::Amend { .. } => order.updated_ms.filter(|_| order.filled == managed.order.filled),
+        Action::Amend { .. } if !order.terminal && order.filled == managed.order.filled => {
+            let mut time = order.updated_ms.filter(|&ms| ms > 0);
+            if let Some(update) = time {
+                for (trade_id, _) in managed.order.trades_in(0, u64::MAX) {
+                    let fill = state.ledger.lookup_trade(trade_id)?;
+                    if !fill.as_ref().and_then(|t| t.execution_ms).is_some_and(|ms| ms > 0 && ms < update) {
+                        time = None;
+                        break;
+                    }
+                }
+            }
+            time
+        }
         _ => None,
     };
     Ok(Receipt {
@@ -245,6 +258,7 @@ pub fn snapshot(
             id,
             generation: known.generation,
             side: o.side,
+            price_atoms: o.price.ok_or("missing recovery order price")?,
             total: o.total,
             filled: o.filled,
             terminal: o.terminal,

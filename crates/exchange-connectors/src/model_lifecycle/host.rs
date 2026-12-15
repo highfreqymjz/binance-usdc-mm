@@ -103,6 +103,9 @@ pub(crate) struct Learning {
     /// The installed model and control stay until their own validity ends.
     failure: Option<String>,
     cost: LearningCost,
+    /// Last newly applied source frame. Local decisions and installations
+    /// advance the WAL but do not supply a previously missing market law.
+    source_cut: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -190,6 +193,7 @@ impl Learning {
             },
             failure: None,
             cost: LearningCost::default(),
+            source_cut: 0,
         })
     }
 
@@ -210,7 +214,13 @@ impl Learning {
         let policy = self.config.public_learning.as_ref().ok_or("learning requires the public policy")?;
         self.control.track_candidate(self.public.incumbent(), before);
         self.control.observe(&self.config, sequence, hash, before, event, after)?;
-        self.public.observe(policy, &self.spec, sequence, hash, before, event, after)
+        self.public.observe(policy, &self.spec, sequence, hash, before, event, after)?;
+        if let Event::EvidenceFrame(frame) | Event::EvidenceApplied { frame, .. } = event
+            && before.source_sequences.get(&frame.source) != after.source_sequences.get(&frame.source)
+        {
+            self.source_cut = sequence;
+        }
+        Ok(())
     }
 
     /// The records after the statistics' cut up to the Core cut `cut`, whose
@@ -748,8 +758,13 @@ enum Job {
 struct Dependencies {
     incumbent: Option<(String, u64, usize, bool)>,
     mark_receipt: Option<u64>,
+    /// The held review time, once new scored evidence can advance it.
+    due_review: Option<u64>,
     /// Physical prices and quantities, independent of receipt time.
     touch: Option<[i64; 4]>,
+    external_touch: Option<mm_core::control::market::Touch>,
+    /// A round trip can leave both the touch and the net position unchanged.
+    booked_trades: usize,
     last_print_id: Option<u64>,
     /// The price response's attributed trade evidence.
     impact_evidence: ([u64; 2], u64),
@@ -787,7 +802,14 @@ impl Dependencies {
                     candidate.imbalance_levels, candidate.prospective.is_some())
             }),
             mark_receipt: learning.public.official_mark().receipt_sequence(),
+            due_review: pending.map(|p| p.model.review_at_ns)
+                .or_else(|| state.model.as_ref().map(|m| m.review_at_ns))
+                .filter(|&held| state.clock_ns >= held
+                    && (state.control.is_some() || pending.is_some_and(|p| p.snapshot.is_some()))
+                    && learning.public.review_at_ns(state.clock_ns).is_some_and(|next| next > held)),
             touch: state.last_ticker.as_ref().map(|b| [b.bid, b.bid_quantity, b.ask, b.ask_quantity]),
+            external_touch: state.external_touch().ok(),
+            booked_trades: state.ledger.trade_count(),
             last_print_id: state.last_public_trade.as_ref().map(|t| t.trade_id),
             impact_evidence: learning.public.official_mark().impact_evidence(),
             model_available: state.model_fault.is_none() && state.model_unavailable.is_none()
@@ -809,7 +831,9 @@ impl Dependencies {
         [
             (self.incumbent != later.incumbent, "market_law"),
             (self.model_available != later.model_available, "model_availability"),
-            (self.touch != later.touch, "touch"),
+            (later.due_review.is_some() && self.due_review != later.due_review, "market_review"),
+            (self.booked_trades != later.booked_trades, "booked_trades"),
+            (self.touch != later.touch || self.external_touch != later.external_touch, "touch"),
             (self.impact_evidence != later.impact_evidence, "trade_attribution"),
             (self.execution != later.execution, "execution_statistics"),
             (self.touch_due != later.touch_due, "touch_law_refuted"),
@@ -828,8 +852,7 @@ impl Dependencies {
 enum Reference {
     /// Applicable at the current facts and not yet due for renewal.
     Serving,
-    /// Applicable, and half of what it covers has passed: its successor is
-    /// solved now so that it installs before this one ends.
+    /// Applicable and within the measured lead for solving and delivery.
     RenewalDue,
     /// None installed, or the installed one does not apply here: outside
     /// its validity, or the current facts (Funding window or rate, funded
@@ -862,6 +885,10 @@ impl Reference {
         if installed == Self::Serving {
             return installed;
         }
+        Self::pending(state, release).map_or(installed, |snapshot| Self::of(snapshot, state, lead_ns))
+    }
+
+    fn pending<'a>(state: &State, release: Option<&'a Publication>) -> Option<&'a ControlSnapshot> {
         let now_ns = state.clock_ns;
         release.and_then(|release| Some((release, release.snapshot.as_deref()?)))
             .filter(|(release, snapshot)| {
@@ -869,13 +896,14 @@ impl Reference {
                     && state.check_control_publication_order(snapshot, now_ns).is_ok()
                     && state.check_control_applicability(&release.model, snapshot, now_ns).is_ok()
             })
-            .map_or(installed, |(_, snapshot)| Self::of(snapshot, state, lead_ns))
+            .map(|(_, snapshot)| snapshot)
     }
 }
 
 /// The last pass started: its cut, its inputs and what the reference could
 /// serve then.
 struct Solved {
+    source_cut: u64,
     cut: (u64, [u8; 32]),
     dependencies: Dependencies,
     reference: Reference,
@@ -926,7 +954,7 @@ struct SolveJob {
     started: Instant,
     statistics: LearnerState,
     incumbent: Option<MarketCandidate>,
-    review_until_ns: Option<u64>,
+    review_at_ns: Option<u64>,
     official_mark: public_learner::official_mark::Learning,
     /// The published public FIFO service law, read at the cut of the
     /// Official Mark snapshot above. Without evidence it is the structural
@@ -955,6 +983,7 @@ enum Outcome {
         /// The command outcome counts this solve reconciled on its copy of
         /// the statistics of this learning generation.
         reconciliation: Option<CommandReconciliation>,
+        phases: Option<super::learner::PhaseProgress>,
         /// The lots the disposal depth law must track (#407 K4/K6).
         exit_depth_required: Option<usize>,
         /// `ControlSolver::take_release_refresh` after the pass: how the
@@ -1064,9 +1093,9 @@ impl LearningThread {
                     self.solver_generation = generation;
                 }
                 let solver = &mut self.solver;
-                let SolveJob { started, mut statistics, incumbent, review_until_ns, official_mark, public_service, memory_continuity_interrupted } = *job;
+                let SolveJob { started, mut statistics, incumbent, review_at_ns, official_mark, public_service, memory_continuity_interrupted } = *job;
                 let publication = solver.solve(
-                    &self.config, &mut statistics, incumbent.as_ref(), review_until_ns, &official_mark, public_service,
+                    &self.config, &mut statistics, incumbent.as_ref(), review_at_ns, &official_mark, public_service,
                     memory_continuity_interrupted, started, self.flow.renewal_lead_ns.load(Ordering::Acquire),
                     self.flow.publication_reserve_ns.load(Ordering::Relaxed),
                 );
@@ -1080,6 +1109,7 @@ impl LearningThread {
                     touch_evaluated: solver.touch_evidence_evaluated(),
                     unreleased_model: solver.unreleased_model().map(str::to_owned),
                     reconciliation: solver.take_reconciliation(),
+                    phases: statistics.take_phase_progress(),
                     exit_depth_required: solver.take_exit_depth_required(),
                     release_refresh: solver.take_release_refresh(),
                     release_metrics: solver.take_release_metrics(),
@@ -1117,6 +1147,7 @@ impl LearningThread {
 /// What the lifecycle reports about learning.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LearningStatus {
+    pub dropped_background_notes: u64,
     pub formed: String,
     /// Wall time spent forming the statistics at start (checkpoint replay
     /// or WAL rebuild).
@@ -1171,7 +1202,9 @@ pub struct LearningStatus {
     /// `market_events::untracked_level`, about 6√(α/κ)+1 atoms each).
     pub last_level_law_atoms: Option<usize>,
     pub largest_level_law_atoms: usize,
-    /// Last final-release canonical-state and realtime value coverage counts.
+    /// Coverage at solve time, bound to the offered snapshot, or to the
+    /// installed snapshot when a model-only publication leaves it in force.
+    pub release_metrics_snapshot_sha256: Option<String>,
     pub release_metrics: Option<mm_core::engine::ReleaseMetrics>,
     /// The fill forecast counts of the statistics at the last pass (by
     /// cause and exact queue leaves; cumulative), with the orders whose
@@ -1577,12 +1610,15 @@ impl Driver {
             }
             Outcome::Solved {
                 generation, publication, refusal, awaits, measured,
-                touch_evaluated, unreleased_model, reconciliation, exit_depth_required, release_refresh, release_metrics,
+                touch_evaluated, unreleased_model, reconciliation, phases, exit_depth_required, release_refresh, release_metrics,
             } => {
                 self.solving = false;
                 if generation != self.generation || self.learning.failure.is_some() {
                     self.renewing = false;
                     return Ok(());
+                }
+                if let Some(progress) = phases {
+                    self.learning.control.apply_phase_progress(progress)?;
                 }
                 self.status.solves += 1;
                 self.status.solve_awaits = awaits.map(|awaits| format!("{awaits:?}"));
@@ -1606,10 +1642,29 @@ impl Driver {
                 // on the solve's copy: the funded domain it needs comes back.
                 // The refresh of the release in force, once per pass: the
                 // lifecycle writes it into its per-solve run log record.
-                if let Some(metrics) = release_metrics {
-                    self.status.last_level_law_atoms = Some(metrics.level_law_atoms);
-                    self.status.largest_level_law_atoms = self.status.largest_level_law_atoms.max(metrics.level_law_atoms);
-                    self.status.release_metrics = Some(metrics);
+                if let Ok(offered) = &publication {
+                    let digest = offered.as_ref().and_then(|p| p.snapshot_sha256.as_ref());
+                    if let (Some(metrics), Some(key)) = (release_metrics, digest) {
+                        self.status.last_level_law_atoms = Some(metrics.level_law_atoms);
+                        self.status.largest_level_law_atoms = self.status.largest_level_law_atoms.max(metrics.level_law_atoms);
+                        self.status.release_metrics = Some(metrics);
+                        self.status.release_metrics_snapshot_sha256 = Some(key.clone());
+                    } else if let Some(key) = &self.status.release_metrics_snapshot_sha256 {
+                        // A failed attempt does not replace a release. Keep
+                        // coverage only for the same offered or installed table.
+                        let retained = digest.map_or_else(
+                            || self.follower.state().is_ok_and(|state| {
+                                state.applicable_installed_control(state.clock_ns)
+                                    .and_then(|control| control.sha256()).is_ok_and(|sha| sha == *key)
+                            }),
+                            |sha| sha == key,
+                        );
+                        if !retained {
+                            self.status.last_level_law_atoms = None;
+                            self.status.release_metrics = None;
+                            self.status.release_metrics_snapshot_sha256 = None;
+                        }
+                    }
                 }
                 if let Some(refresh) = release_refresh {
                     self.status.last_release_refresh = Some(refresh);
@@ -1692,6 +1747,8 @@ impl Driver {
                 self.latest = None;
                 self.status.solve_awaits = None;
                 self.status.release_metrics = None;
+                self.status.release_metrics_snapshot_sha256 = None;
+                self.status.last_level_law_atoms = None;
                 self.solved = None;
                 self.awaiting = None;
                 self.touch_evaluated = None;
@@ -1780,6 +1837,10 @@ impl Driver {
             let awaiting = self.awaiting.is_some_and(|awaits| self.awaiting_holds(awaits, &state));
             let trigger = match &self.solved {
                 None => Some("first"),
+                // A new private booking can change the required inventory
+                // domain even while the preceding root awaits public data.
+                Some(last) if awaiting && last.dependencies.booked_trades != dependencies.booked_trades =>
+                    Some("booked_trades"),
                 // A refusal that only a new attributed trade can answer is
                 // not retried on every parameter, wealth or Mark change: each
                 // retry was a full pass reaching the same refusal.
@@ -1799,6 +1860,20 @@ impl Driver {
                     .or_else(|| (!awaiting && self.unreleased_model.is_some()
                         && self.unreleased_model != self.unreleased_model_tried).then_some("unreleased_model"))
                     .or_else(|| (!awaiting && last.cut != cut).then(|| match reference {
+                        // Expand only after installation. A pending successor
+                        // should reach the writer before another pass can
+                        // replace it. Never spin on the same observation.
+                        // Do not let repeatedly installing a Keep-only table
+                        // drive another identical pass without a source update.
+                        // A changed dependency above still requests a solve.
+                        Reference::Serving if last.reference == Reference::Serving
+                            && last.source_cut == self.learning.source_cut
+                            && self.status.release_metrics.is_some_and(|m| m.candidates_valued == 0
+                                && m.stages.graph_blocked_candidates == m.candidates_total
+                                && m.stages.next_search.is_none()) => None,
+                        Reference::Serving if installed.as_ref().is_ok_and(|control|
+                            control.continuation.released.as_ref().is_some_and(|table| table.needs_expansion())
+                            && Reference::pending(&state, self.latest.as_deref()).is_none()) => Some("expansion"),
                         Reference::Serving => None,
                         Reference::RenewalDue => Some("renewal"),
                         Reference::Unserved => Some("unserved"),
@@ -1845,14 +1920,14 @@ impl Driver {
                         memory_continuity_interrupted: self.learning.control.take_memory_continuity_interrupted(),
                         statistics: self.learning.control.snapshot_at(Arc::clone(&state))?,
                         incumbent: self.learning.public.incumbent().cloned(),
-                        review_until_ns: self.learning.public.review_until_ns(now_ns),
+                        review_at_ns: self.learning.public.review_at_ns(now_ns),
                         official_mark,
                         public_service: self.learning.public.public_service_law(),
                     };
                     self.learning.note_snapshot(started);
                     self.jobs.send(Job::Solve(self.generation, Box::new(job))).map_err(|_| "learning thread stopped")?;
                     self.solving = true;
-                    self.solved = Some(Solved { cut, dependencies, reference });
+                    self.solved = Some(Solved { source_cut: self.learning.source_cut, cut, dependencies, reference });
                     self.unreleased_model_tried = self.unreleased_model.clone();
                     self.awaiting = None;
                 }
@@ -1898,7 +1973,14 @@ impl Driver {
             self.requests.pending.map_or(0, |(_, since)| since.saturating_add(1)), Ordering::Release,
         );
         if !self.requests.notes.is_empty() {
-            Flow::slot(&self.flow.notes).extend(self.requests.notes.drain(..));
+            let mut queue = Flow::slot(&self.flow.notes);
+            for note in self.requests.notes.drain(..) {
+                if queue.len() >= self.config.runlog.queue_capacity {
+                    queue.pop_front();
+                    self.status.dropped_background_notes = self.status.dropped_background_notes.saturating_add(1);
+                }
+                queue.push_back(note);
+            }
         }
         let report = Arc::new(Report { status: self.status.clone(), refusal, latest: self.latest.clone() });
         *Flow::slot(&self.flow.report) = report;
@@ -2132,8 +2214,10 @@ impl Host {
 
     /// A change in what background work waits for, or in what the fast
     /// path is served by, for the run log; oldest first.
-    pub(crate) fn take_background_note(&mut self) -> Option<String> {
-        self.flow.notes.try_lock().ok().and_then(|mut notes| notes.pop_front()).or_else(background::take_note)
+    pub(crate) fn take_background_notes(&mut self) -> impl Iterator<Item = String> + use<> {
+        // Detach one finite batch. Producers may refill while we log it.
+        let batch = self.flow.notes.try_lock().map(|mut notes| std::mem::take(&mut *notes)).unwrap_or_default();
+        batch.into_iter().chain(background::take_notes())
     }
 
     /// The statistics at a Core checkpoint cut, for its checkpoint thread:

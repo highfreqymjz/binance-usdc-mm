@@ -83,7 +83,7 @@ impl PriceQuotient {
             let mut hash = std::collections::hash_map::DefaultHasher::new();
             (i128::from(ask) - i128::from(bid), lots, indicator.map(|g| g[i].to_bits())).hash(&mut hash);
             for e in &row.marks {
-                (e.rate.to_bits(), e.target == i, e.common_cash.is_some()).hash(&mut hash);
+                (e.rate.to_bits(), e.rate_bounds.lower.to_bits(), e.rate_bounds.upper.to_bits(), e.target == i, e.common_cash.is_some()).hash(&mut hash);
             }
             let source = *candidates.entry(hash.finish()).or_insert(i);
             if i == source { continue; }
@@ -100,7 +100,7 @@ impl PriceQuotient {
             // filter and Funding breakpoints, has already been evaluated.
             // Edges either reset to one absolute target or move with o.
             let compatible = base.marks.iter().zip(&row.marks).enumerate().all(|(k, (a, b))| {
-                if a.rate != b.rate || (indicator.is_some() && a.maker != b.maker) || (a.target == source) != (b.target == i) { return false; }
+                if a.rate != b.rate || a.rate_bounds != b.rate_bounds || (indicator.is_some() && a.maker != b.maker) || (a.target == source) != (b.target == i) { return false; }
                 if a.target != b.target && displacement(&rows[a.target], &rows[b.target]) != Some(d) { return false; }
                 let Some(slope) = cash_slope(a, b, d) else { return false };
                 if id == usize::MAX { return true; }
@@ -266,7 +266,7 @@ impl PriceQuotient {
             let mut out = Slopes::zero();
             let mut exit = zero;
             for ((a, b), &c) in rows[i].marks.iter().zip(&rows[family.example].marks).zip(&family.cash) {
-                let r = Interval::point(a.rate);
+                let r = a.rate_bounds;
                 let mut t = Slopes::zero();
                 if a.target != b.target {
                     let dest = &self.families[self.index[a.target]];

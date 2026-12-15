@@ -380,7 +380,7 @@ pub struct Outcome {
     pub report: Option<Report>,
 }
 pub fn run(
-    config: ConfigFile,
+    mut config: ConfigFile,
     emergency_wal: PathBuf,
     maximum_source_records: usize,
     duration: Option<Duration>,
@@ -388,25 +388,7 @@ pub fn run(
     // Before the wait for the primary's lease: a SIGTERM or SIGINT while
     // waiting ends the watchdog without a takeover (`signals`).
     crate::signals::install()?;
-    run_until(
-        config,
-        emergency_wal,
-        maximum_source_records,
-        duration,
-        crate::signals::requested(),
-    )
-}
-/// `run`, stopped while it waits for the primary's lease by `stop` (the
-/// flag the signal handler sets). Once the lease is
-/// taken the takeover runs as the service, whose production entry reads the
-/// handler's flag itself.
-fn run_until(
-    mut config: ConfigFile,
-    emergency_wal: PathBuf,
-    maximum_source_records: usize,
-    duration: Option<Duration>,
-    stop: &std::sync::atomic::AtomicBool,
-) -> Result<Outcome> {
+    let stop = crate::signals::requested();
     config.validate()?;
     let configuration_hash = configuration_hash(&config)?;
     if maximum_source_records == 0

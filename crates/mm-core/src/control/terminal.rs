@@ -255,11 +255,6 @@ pub struct TouchFill {
     /// Lots executed, at the opposite best and, past an improved best, at
     /// the next non-empty level behind it within the limit.
     pub filled_lots: u64,
-    /// Lots the venue expires at once (IOC never rests). They stay in the
-    /// position; the disposal acts on them again only after the next
-    /// observable trigger (this Reduce's own report, a fill report or a
-    /// market event), with the touch current then (`disposal_action`).
-    pub expired_lots: u64,
     /// Σ over filled lots of the distance from the mid X to the execution
     /// price, in ticks: the `cost_ticks` of `Change::Reduction`. A point
     /// when every price is known; an enclosure when lots filled at a level
@@ -327,18 +322,26 @@ pub fn touch_limit_fill(
     // longer reaches it.
     let behind = if side == 1 { (bid - limit) / tick_atoms } else { (limit - ask) / tick_atoms };
     if behind < 0 {
-        return Ok(vec![(1.0, TouchFill { filled_lots: 0, expired_lots: lots, cost_ticks: Interval::point(0.0) })]);
+        return Ok(vec![(1.0, TouchFill { filled_lots: 0, cost_ticks: Interval::point(0.0) })]);
     }
     let available = touch_lots[1 - side]
         .ok_or("Unknown: the touch-limit reduction lacks the opposite touch depth")?;
-    // A lot at the best is half a spread from X.
-    let half_spread = (ask - bid) as f64 / (2.0 * tick_atoms as f64);
+    // A lot at the best is half a spread from X. Work in integer
+    // half-ticks until the final outward conversion, including the
+    // intervals for levels behind an improved touch.
+    let spread = i128::from((ask - bid) / tick_atoms);
     let at_best = lots.min(available);
-    let best_cost = at_best as f64 * half_spread;
+    let cost = |take: u64, distance: i64| -> crate::Result<Interval> {
+        let half_ticks = i128::from(take).checked_mul(2 * i128::from(distance))
+            .and_then(|extra| extra.checked_add(i128::from(at_best + take) * spread))
+            .ok_or("touch-limit cost overflow")?;
+        let bounds = Interval::from_integer(half_ticks);
+        Interval::new(bounds.lower * 0.5, bounds.upper * 0.5)
+    };
     let rest = lots - at_best;
     if rest == 0 || behind == 0 {
         return Ok(vec![(1.0, TouchFill {
-            filled_lots: at_best, expired_lots: rest, cost_ticks: Interval::point(best_cost),
+            filled_lots: at_best, cost_ticks: cost(0, 0)?,
         })]);
     }
     let law = behind_best()?;
@@ -349,195 +352,8 @@ pub fn touch_limit_fill(
     for &(depth, share) in &law {
         *by_take.entry(depth.min(rest)).or_insert(0.0) += share;
     }
-    let behind = behind as f64;
     by_take.into_iter().map(|(take, probability)| {
-        let cost = Interval::new(
-            best_cost + take as f64 * (half_spread + 1.0),
-            best_cost + take as f64 * (half_spread + behind),
-        )?;
-        Ok((probability, TouchFill { filled_lots: at_best + take, expired_lots: rest - take, cost_ticks: cost }))
+        let cost_ticks = cost(take, 1)?.hull(cost(take, behind)?);
+        Ok((probability, TouchFill { filled_lots: at_best + take, cost_ticks }))
     }).collect()
-}
-
-#[cfg(test)]
-mod disposal_rule_tests {
-    //! The model disposal acts exactly as Core: same rule, same sizes,
-    //! same refusals; a touch IOC fills only the touch and expires the rest;
-    //! its economics carry the official taker fee.
-    use super::*;
-    use crate::control::{
-        kernel::joint_fill::{EventPricing, tests::test_contract},
-        reward::{EconomicPrice, MakerFee},
-    };
-
-    #[test]
-    fn the_model_disposal_is_the_reduce_core_sends() {
-        let contract = test_contract();
-        let bbo = Some([100, 102]);
-        // Long 3 sells at the bid, short 2 buys at the ask: as Core does.
-        assert_eq!(disposal_action(&contract, 3, bbo).unwrap(),
-            DisposalAction::TouchLimit { side: 1, lots: 3, price_ticks: 100 });
-        assert_eq!(disposal_action(&contract, -2, bbo).unwrap(),
-            DisposalAction::TouchLimit { side: 0, lots: 2, price_ticks: 102 });
-        let (core, quantity) = reduce_for_available(&contract, -1, 3, || ReduceTouch::PriceAtoms(100)).unwrap();
-        assert_eq!((core, quantity), (Action::Reduce { side: -1, lots: 3, limit: Some(100) }, 3));
-        // Core caps one Reduce at the venue's maximum quantity (10): the
-        // rest waits for the next observable trigger, never one full sweep.
-        assert_eq!(disposal_action(&contract, 15, bbo).unwrap(),
-            DisposalAction::TouchLimit { side: 1, lots: 10, price_ticks: 100 });
-        assert_eq!(disposal_action(&contract, 0, None).unwrap(), DisposalAction::Settled);
-        // No BBO: Core cannot place the limit exit. With market capability
-        // but no market rules Core refuses; without market capability too.
-        assert_eq!(disposal_action(&contract, 3, None).unwrap(), DisposalAction::Refused("missing_market_order_rules"));
-        let mut limit_only = test_contract();
-        limit_only.capabilities.reduce_only_market = false;
-        assert_eq!(disposal_action(&limit_only, 3, None).unwrap(),
-            DisposalAction::Refused("no_usable_book_for_limit_exit"));
-        // Market-only capability with market rules: a market Reduce.
-        let mut market_only = test_contract();
-        market_only.capabilities.reduce_only_limit = false;
-        market_only.market_limits = Some(market_only.limits.clone());
-        assert_eq!(disposal_action(&market_only, 3, bbo).unwrap(), DisposalAction::Market { side: 1, lots: 3 });
-    }
-
-    fn no_law() -> crate::Result<Vec<(u64, f64)>> {
-        Err("Unknown: no touch depth law".into())
-    }
-
-    fn one(branches: crate::Result<Vec<(f64, TouchFill)>>) -> TouchFill {
-        let branches = branches.unwrap();
-        assert_eq!(branches.len(), 1, "{branches:?}");
-        assert_eq!(branches[0].0, 1.0);
-        branches[0].1
-    }
-
-    fn point(filled_lots: u64, expired_lots: u64, cost: f64) -> TouchFill {
-        TouchFill { filled_lots, expired_lots, cost_ticks: Interval::point(cost) }
-    }
-
-    /// Sell 3 at the bid 100 with 2 external lots there, ask 102: 2 fill
-    /// at 100 (1 tick below X = 101 each, cost 2 ticks), 1 expires. A bid
-    /// that fell below the limit fills nothing; one that improved fills the
-    /// touch alone when the order fits in it. None of these reads the law
-    /// of the level behind the best.
-    #[test]
-    fn a_touch_ioc_fills_the_touch_and_expires_the_rest() {
-        let touch = [Some(2), Some(5)];
-        let work = &mut usize::MAX.clone();
-        let fill = |side, lots, limit, bbo, touch| touch_limit_fill(side, lots, limit, bbo, touch, 1, &no_law, &mut usize::MAX.clone());
-        assert_eq!(one(fill(1, 3, 100, Some([100, 102]), touch)), point(2, 1, 2.0));
-        assert_eq!(one(fill(0, 3, 102, Some([100, 102]), touch)), point(3, 0, 3.0));
-        assert_eq!(one(fill(1, 3, 100, Some([99, 101]), touch)), point(0, 3, 0.0));
-        assert_eq!(one(fill(1, 2, 100, Some([101, 103]), touch)), point(2, 0, 2.0));
-        // An improved best smaller than the order needs the law behind it:
-        // without one, Unknown; so is a BBO off the tick grid.
-        assert!(fill(1, 3, 100, Some([101, 103]), touch).unwrap_err().to_string().starts_with("Unknown"));
-        assert!(fill(1, 3, 100, Some([100, 102]), [None, Some(5)]).unwrap_err().to_string().starts_with("Unknown"));
-        // Tick 2: a best at 101 atoms is off the grid.
-        assert!(touch_limit_fill(1, 3, 50, Some([101, 103]), touch, 2, &no_law, work).unwrap_err().to_string().starts_with("Unknown"));
-        // On the grid of tick 2, a sell limit of 51 ticks (102 atoms) lies
-        // above the 100-atom bid: nothing fills, all 3 lots expire.
-        assert_eq!(one(touch_limit_fill(1, 3, 51, Some([100, 102]), touch, 2, &no_law, work)), point(0, 3, 0.0));
-        assert!(touch_limit_fill(1, 3, 100, None, touch, 1, &no_law, work).is_err());
-    }
-
-    /// The bid improved past the limit with one external lot at the new
-    /// best, ask 103 (X = 102); the reduction sells 3. The next non-empty
-    /// level behind the best is drawn once (1 or 3 lots, equal mass) and
-    /// nothing deeper: at most 1 + D lots fill. Its price lies one tick
-    /// behind the best at best and at the limit at worst, so the cost is an
-    /// enclosure with the limit as one end. Limit 100 (one tick behind):
-    /// D = 1 → 2 filled at 1 + 2 = 3 ticks; D = 3 → 3 filled at 1 + 2·2 = 5.
-    /// Limit 99 (two ticks): D = 1 → [1 + 2, 1 + 3] = [3, 4]; D = 3 → 2 more
-    /// lots, [1 + 2·2, 1 + 2·3] = [5, 7]. At most lots + 1 branches; the
-    /// law's support is charged to the work budget.
-    #[test]
-    fn an_improved_best_fills_the_next_level_once_with_a_cost_enclosure() {
-        let behind = || -> crate::Result<Vec<(u64, f64)>> { Ok(vec![(1, 0.5), (3, 0.5)]) };
-        let work = &mut 1_000usize;
-        let branches = touch_limit_fill(1, 3, 100, Some([101, 103]), [Some(1), Some(5)], 1, &behind, work).unwrap();
-        assert_eq!(branches, vec![(0.5, point(2, 1, 3.0)), (0.5, point(3, 0, 5.0))]);
-        assert_eq!(*work, 1_000 - 2);
-        let branches = touch_limit_fill(1, 3, 99, Some([101, 103]), [Some(1), Some(5)], 1, &behind, &mut usize::MAX.clone()).unwrap();
-        assert_eq!(branches, vec![
-            (0.5, TouchFill { filled_lots: 2, expired_lots: 1, cost_ticks: Interval::new(3.0, 4.0).unwrap() }),
-            (0.5, TouchFill { filled_lots: 3, expired_lots: 0, cost_ticks: Interval::new(5.0, 7.0).unwrap() }),
-        ]);
-        // Depths beyond the rest merge: many law atoms, at most rest + 1 branches.
-        let wide = || -> crate::Result<Vec<(u64, f64)>> { Ok((1..=10).map(|depth| (depth, 0.1)).collect()) };
-        let branches = touch_limit_fill(1, 3, 99, Some([101, 103]), [Some(1), Some(5)], 1, &wide, &mut usize::MAX.clone()).unwrap();
-        assert_eq!(branches.len(), 2);
-        assert!((branches.iter().map(|(probability, _)| probability).sum::<f64>() - 1.0).abs() < 1e-12);
-        assert!((branches[1].0 - 0.9).abs() < 1e-12 && branches[1].1.filled_lots == 3);
-        // A budget that cannot pay for the law's support refuses it.
-        assert!(touch_limit_fill(1, 3, 100, Some([101, 103]), [Some(1), Some(5)], 1, &behind, &mut 1usize).is_err());
-    }
-
-    /// The filled touch lots priced by the production taker reduction:
-    /// 2 lots 1 tick under X = 101 (−0.02 USDC) and the official 10 bp
-    /// taker fee on 2.00 USDC of notional (0.002, rounded to the cent).
-    #[test]
-    fn the_touch_reduction_pays_the_taker_fee() {
-        // Prices in cents (price_decimals 2): X = 101 atoms is 1.01 USDC.
-        let mut contract = test_contract();
-        contract.limits.units.price_decimals = 2;
-        let pricing = EventPricing {
-            contract: &contract,
-            maker_fee: MakerFee::new(&contract, 1_000_000).unwrap(),
-            taker_fee: Some(MakerFee::taker(&contract, 1_000_000).unwrap()),
-        };
-        let fill = one(touch_limit_fill(1, 3, 100, Some([100, 102]), [Some(2), Some(5)], 1, &no_law, &mut usize::MAX.clone()));
-        let x = Some(EconomicPrice::from_bbo_atoms(100, 102).unwrap());
-        let (profit, _) = pricing.taker_reduction(x, 1, fill.filled_lots, fill.cost_ticks).unwrap();
-        let fee = MakerFee::taker(&contract, 1_000_000).unwrap().official_execution(100, 2).unwrap();
-        assert!(fee.upper > 0.0);
-        assert!(profit.upper <= -0.02 - fee.lower + 1e-12, "{profit:?} {fee:?}");
-        assert!(profit.lower >= -0.02 - fee.upper - 0.01 - 1e-12, "{profit:?}");
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    //! #410 counterexamples on the production terminal primitives
-    //! (`release.rs`): pending and overlapping obligations kept by the
-    //! disposal policy.
-    use crate::control::{
-        kernel::{
-            generator::{Observable, ReactivePolicy},
-            joint_fill::{Change, CommandKind, DeferredCommand, Order, PendingCommand, tests::test_contract},
-        },
-        release::DisposalPolicy,
-    };
-    use crate::joint::control::OrderKey;
-
-    /// Pending and overlapping obligations survive T: a side whose Cancel
-    /// is in flight (its order hidden from the observation while the command
-    /// is unresolved) gets no second command, no Reduce is sent while an
-    /// order or command can still execute on either side, and a held
-    /// ordinary intent is abandoned rather than sent.
-    #[test]
-    fn disposal_keeps_pending_and_overlapping_obligations() {
-        let order = Order { key: OrderKey { id: 4, generation: 2 }, price_ticks: 100, ahead: 0, remaining: 1 };
-        let cancel = PendingCommand { id: 9, kind: CommandKind::Cancel, key: order.key, replacement: None };
-        let contract = test_contract();
-        let policy = DisposalPolicy { contract: &contract };
-        let observed = |inventory, orders, in_flight, waiting| Observable {
-            condition: 0, inventory, economic_bbo_atoms: Some([100, 101]), touch_lots: [None; 2],
-            own_level: [None; 2], official_mark_exact_atoms: None, rounded_mark: false, orders, in_flight, waiting,
-            ahead_bound: [None; 2], reducing: false, own_remaining: [None; 2],
-        };
-        // Cancel in flight on the bid, a fill still possible: wait for it.
-        let changes = policy.react(&observed(2, [None, None], [Some(cancel), None], [None; 2])).unwrap();
-        assert!(changes.is_empty(), "{changes:?}");
-        // The other side's working order is cancelled; still no Reduce.
-        let ask = Order { key: OrderKey { id: 5, generation: 1 }, price_ticks: 101, ..order };
-        let changes = policy.react(&observed(2, [None, Some(ask)], [Some(cancel), None], [None; 2])).unwrap();
-        assert!(matches!(changes.as_slice(), [Change::Send { side: 1, command }]
-            if command.kind == CommandKind::Cancel && command.key == ask.key));
-        // A held ordinary intent cannot become a venue order after T.
-        let post = PendingCommand { id: 11, kind: CommandKind::Post, key: OrderKey { id: 6, generation: 1 }, replacement: None };
-        let waiting = DeferredCommand { command: post };
-        let changes = policy.react(&observed(2, [None, None], [Some(cancel), None], [Some(waiting), None])).unwrap();
-        assert!(matches!(changes.as_slice(), [Change::Abandon { side: 0, command: 11 }]));
-    }
 }

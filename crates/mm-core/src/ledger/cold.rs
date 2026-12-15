@@ -157,12 +157,85 @@ impl<K: Serialize + DeserializeOwned + Eq, V: Serialize + DeserializeOwned> Inde
         })
     }
 
+    fn leaf(&mut self, key: &K, value: &V) -> Result<Link> {
+        let mut bytes = vec![0];
+        serde_json::to_writer(&mut bytes, &(key, value)).map_err(storage_error)?;
+        self.put(&bytes, Sha256::digest(&bytes).into())
+    }
+
     fn branch(&mut self, bit: u8, links: [Link; 2]) -> Result<Link> {
         let mut bytes = Vec::with_capacity(2 + 2 * Link::SIZE);
         bytes.extend_from_slice(&[1, bit]);
         links[0].encode(&mut bytes);
         links[1].encode(&mut bytes);
         self.put(&bytes, Self::branch_digest(bit, links))
+    }
+
+    /// Rebase a compact index onto a newer immutable root. Keys are only
+    /// inserted or replaced. A new split above an old subtree routes the
+    /// entire old subtree to one side, determined by any of its keys.
+    /// Postorder traversal uses at most one pending sibling per digest bit.
+    pub(crate) fn catch_up(&mut self, latest: &Self) -> Result<()> {
+        if self == latest { return Ok(()); }
+        let root = latest.root.ok_or("history root disappeared")?;
+        enum Step {
+            Visit(Link, Option<Link>, Option<u8>),
+            Join(u8),
+        }
+        let mut pending = vec![Step::Visit(root, self.root, None)];
+        let mut ready = Vec::new();
+        while let Some(step) = pending.pop() {
+            let child = match step {
+                Step::Join(bit) => {
+                    let right = ready.pop().ok_or("missing right history child")?;
+                    let left = ready.pop().ok_or("missing left history child")?;
+                    self.branch(bit, [left, right])?
+                }
+                Step::Visit(new, Some(old), _) if new.digest == old.digest => old,
+                Step::Visit(new, old, parent) => match latest.read(new)? {
+                    Node::Leaf(key, value) => self.leaf(&key, &value)?,
+                    Node::Branch(bit, children) => {
+                        if parent.is_some_and(|p| p >= bit) {
+                            return Err(storage_error("invalid history index depth"));
+                        }
+                        let mut prior = [None; 2];
+                        if let Some(old) = old {
+                            let mut cursor = old;
+                            let mut previous = parent;
+                            loop {
+                                match self.read(cursor)? {
+                                    Node::Branch(b, pair) if b == bit && cursor.offset == old.offset => {
+                                        prior = pair.map(Some);
+                                        break;
+                                    }
+                                    Node::Branch(b, pair) if b > bit && previous.is_none_or(|p| b > p) => {
+                                        previous = Some(b);
+                                        cursor = pair[0];
+                                    }
+                                    Node::Branch(..) => return Err(storage_error("invalid history split")),
+                                    Node::Leaf(key, _) => {
+                                        prior[direction(&Self::key_hash(&key)?, bit)] = Some(old);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        pending.push(Step::Join(bit));
+                        for side in [1, 0] {
+                            pending.push(Step::Visit(children[side], prior[side], Some(bit)));
+                        }
+                        continue;
+                    }
+                },
+            };
+            ready.push(child);
+        }
+        if ready.len() != 1 || ready[0].digest != root.digest {
+            return Err(storage_error("rebased history root mismatch"));
+        }
+        self.root = ready.pop();
+        self.count = latest.count;
+        Ok(())
     }
 
     pub(crate) fn get(&self, key: &K) -> Result<Option<V>> {
@@ -183,6 +256,41 @@ impl<K: Serialize + DeserializeOwned + Eq, V: Serialize + DeserializeOwned> Inde
                 }
             }
         }
+    }
+
+    /// Remove one resolved identity. Rebuild only the search path and
+    /// publish the new root after every fallible append has succeeded.
+    fn remove_leaf(&mut self, key: Option<&K>) -> Result<Option<(K, V)>> {
+        let Some(mut cursor) = self.root else { return Ok(None) };
+        // With no key, take the leftmost leaf for incremental migration.
+        let hash = key.map(Self::key_hash).transpose()?.unwrap_or_default();
+        let mut path = Vec::new();
+        let value = loop {
+            match self.read(cursor)? {
+                Node::Leaf(old, value) if key.is_none_or(|k| k == &old) => break (old, value),
+                Node::Leaf(..) => return Ok(None),
+                Node::Branch(bit, pair) => {
+                    if path.last().is_some_and(|&(parent, _, _)| parent >= bit) {
+                        return Err(storage_error("invalid history index depth"));
+                    }
+                    let side = direction(&hash, bit);
+                    path.push((bit, pair, side));
+                    cursor = pair[side];
+                }
+            }
+        };
+        if let Some((_, pair, side)) = path.pop() {
+            let mut child = pair[1 - side];
+            for (bit, mut pair, side) in path.into_iter().rev() {
+                pair[side] = child;
+                child = self.branch(bit, pair)?;
+            }
+            self.root = Some(child);
+            self.count -= 1;
+        } else {
+            *self = Self::default();
+        }
+        Ok(Some(value))
     }
 
     pub(crate) fn insert(&mut self, key: &K, value: &V) -> Result<()> {
@@ -223,9 +331,7 @@ impl<K: Serialize + DeserializeOwned + Eq, V: Serialize + DeserializeOwned> Inde
             }
         }
         if replace && cursor.is_none() { return Err("missing archived identity".into()); }
-        let mut bytes = vec![0];
-        serde_json::to_writer(&mut bytes, &(key, value)).map_err(|e| e.to_string())?;
-        let mut child = self.put(&bytes, Sha256::digest(&bytes).into())?;
+        let mut child = self.leaf(key, value)?;
         if let Some(bit) = divergence {
             let prefix = path.partition_point(|&(p, _, _)| p < bit);
             let sibling = if prefix == 0 {
@@ -269,21 +375,14 @@ impl<K: Serialize + DeserializeOwned + Eq, V: Serialize + DeserializeOwned> Inde
         while let Some((key, value)) = rows.next_element::<(K, V)>()? {
             let hash = Self::key_hash(&key).map_err(A::Error::custom)?;
             if let Some(prior) = previous {
-                if hash <= prior {
-                    index.close_subtrees(&mut pending, 0).map_err(A::Error::custom)?;
-                    index.insert(&key, &value).map_err(A::Error::custom)?;
-                    while let Some((key, value)) = rows.next_element::<(K, V)>()? {
-                        index.insert(&key, &value).map_err(A::Error::custom)?;
-                    }
-                    return Ok(index);
+                if hash < prior {
+                    return Err(A::Error::custom("archive identities out of digest order"));
                 }
                 let bit = first_different_bit(&prior, &hash).ok_or_else(|| A::Error::custom("duplicate history digest"))?;
                 index.close_subtrees(&mut pending, bit).map_err(A::Error::custom)?;
                 pending.push((bit, index.root.take().ok_or_else(|| A::Error::custom("missing history subtree"))?));
             }
-            let mut bytes = vec![0];
-            serde_json::to_writer(&mut bytes, &(&key, &value)).map_err(A::Error::custom)?;
-            index.root = Some(index.put(&bytes, Sha256::digest(&bytes).into()).map_err(A::Error::custom)?);
+            index.root = Some(index.leaf(&key, &value).map_err(A::Error::custom)?);
             index.count = index.count.checked_add(1).ok_or_else(|| A::Error::custom("history count overflow"))?;
             previous = Some(hash);
         }
@@ -355,5 +454,90 @@ impl<'de, K: Serialize + DeserializeOwned + Eq, V: Serialize + DeserializeOwned>
             }
         }
         d.deserialize_seq(Rows(PhantomData))
+    }
+}
+
+/// Unresolved annotations only. Ordinary bursts stay in RAM. Overflow
+/// shares the immutable file backing and checkpoint codec of the ledger.
+/// A settled ID releases its slot, never an arbitrary older observation.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, bound(serialize = "V: Serialize + DeserializeOwned", deserialize = "V: Serialize + DeserializeOwned"))]
+pub struct PendingTrades<V> {
+    hot: std::collections::BTreeMap<u64, V>,
+    overflow: Index<u64, V>,
+    draining: Index<u64, V>,
+    // Restoring a checkpoint already rewrites just the reachable leaves.
+    #[serde(skip)]
+    appended: usize,
+}
+
+impl<V> Default for PendingTrades<V> {
+    fn default() -> Self {
+        Self { hot: Default::default(), overflow: Index::default(), draining: Index::default(), appended: 0 }
+    }
+}
+
+impl<V: Copy + Serialize + DeserializeOwned> PendingTrades<V> {
+    pub fn spilled(&self) -> usize { self.overflow.len() + self.draining.len() }
+    pub fn len(&self) -> usize { self.hot.len() + self.spilled() }
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+    pub fn get(&self, id: u64) -> Result<Option<V>> {
+        if let Some(value) = self.hot.get(&id) { return Ok(Some(*value)); }
+        if let Some(value) = self.overflow.get(&id)? { return Ok(Some(value)); }
+        self.draining.get(&id)
+    }
+
+    // Each cold insertion pays for at most one migration. A single
+    // unresolved trade must not pin the paths of every later correction.
+    // Mutate cloned roots so an I/O error cannot strand a moved identity.
+    fn spill(&mut self, id: u64, value: V) -> Result<()> {
+        if self.draining.is_empty() && self.appended >= self.overflow.len().saturating_mul(2).max(128) {
+            self.draining = std::mem::take(&mut self.overflow);
+            self.appended = 0;
+        }
+        let mut current = self.overflow.clone();
+        let mut old = self.draining.clone();
+        let moved = old.remove_leaf(None)?;
+        if let Some((key, pending)) = moved {
+            current.insert(&key, &pending)?;
+        }
+        current.insert(&id, &value)?;
+        self.appended = self.appended.saturating_add(1 + usize::from(moved.is_some()));
+        self.overflow = current;
+        self.draining = old;
+        Ok(())
+    }
+
+    pub fn insert(&mut self, id: u64, value: V, budget: u32) -> Result<()> {
+        use crate::control::inventory::tree_bytes;
+        if self.get(id)?.is_some() { return Ok(()); }
+        let budget = u64::from(budget);
+        if tree_bytes::<u64, V>(self.hot.len() + 1) <= budget {
+            self.hot.insert(id, value);
+            return Ok(());
+        }
+        // Converge to a reduced budget without a whole-map pause.
+        if tree_bytes::<u64, V>(self.hot.len()) > budget
+            && let Some((&key, &pending)) = self.hot.first_key_value()
+        {
+            self.spill(key, pending)?;
+            self.hot.remove(&key);
+        }
+        self.spill(id, value)
+    }
+
+    pub fn remove(&mut self, id: u64) -> Result<Option<V>> {
+        if let Some(value) = self.hot.remove(&id) { return Ok(Some(value)); }
+        if let Some((_, value)) = self.overflow.remove_leaf(Some(&id))? {
+            if self.overflow.is_empty() { self.appended = 0; }
+            return Ok(Some(value));
+        }
+        Ok(self.draining.remove_leaf(Some(&id))?.map(|(_, value)| value))
+    }
+
+    pub fn visit(&self, mut visit: impl FnMut(u64, V) -> Result<()>) -> Result<()> {
+        for (&id, &value) in &self.hot { visit(id, value)?; }
+        self.overflow.visit(|&id, &value| visit(id, value))?;
+        self.draining.visit(|&id, &value| visit(id, value))
     }
 }

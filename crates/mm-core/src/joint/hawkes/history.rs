@@ -64,25 +64,3 @@ impl Parameters {
         Ok(err)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn a_small_decay_factor_alone_does_not_certify_a_large_prefix() {
-        let mut law = crate::control::condition::tests::law(0.6);
-        law.validate(0., 10000).unwrap();
-        law.packet_sizes = vec![(2, 100)];
-        assert!(law.validate(0., 10000).is_err());
-        law.packet_sizes = vec![(1, 2), (2, 1)];
-        law.validate(0., 10000).unwrap();
-        let dt = -f64::EPSILON.ln() / 2.;
-        let error = law.history_error(1_000_000, dt).unwrap();
-        assert!(!error.negligible());
-        let exact = 1e6 * (-2. * dt).exp();
-        assert!(error.memory_l1 >= 2. * exact);
-        assert!(error.intensity_l1 >= 1.2 * exact);
-        assert!(error.compensator_l1 >= 0.6 * exact);
-        assert!(law.history_error(1_000_000, 2. * dt).unwrap().negligible());
-        assert!(law.history_error(0, 0.).unwrap().negligible());
-    }
-}

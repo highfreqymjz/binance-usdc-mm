@@ -4,7 +4,9 @@
 
 值班以[最终设计](FINAL_SYSTEM_DESIGN.md)、[同版验收](IMPLEMENTATION_STATUS.md#生产流水线与证据分级)和已安装发布为准。恢复及历史账务依赖的 WAL 按实际水位保存。
 
-**价值发布切换。** State 227、Model 66、Snapshot 135、公开候选 35、在线统计 13，学习检查点 v26。State 版本不同时部署预检会在停机前拒绝切换，原 WAL 保留。缺少当前合同字段的旧数据拒绝恢复。模型或快照升级仅在本次停机回执匹配、旧程序严格验链、确认空仓且零挂单零在途、无交还及其他停机责任后才切换。切换后复核同一 WAL 头，锁定并删除已退役的主日志、分段及检查点，最后同步目录。保留账户配置和核账身份。旧格式不交给新程序。相同版本继续原 WAL，拒绝降级。升级前应独立保留成交、核账及授权使用证据，禁止以重建日志重置授权。
+**价值发布切换。** State 228、Model 67、Snapshot 136、公开候选 36、在线统计 14，学习检查点 v29。State 版本不同时部署预检会在停机前拒绝切换，原 WAL 保留。缺少当前合同字段的旧数据拒绝恢复。模型或快照升级仅在本次停机回执匹配、旧程序严格验链、确认空仓且零挂单零在途、无交还及其他停机责任后才切换。切换后复核同一 WAL 头，锁定并删除已退役的主日志、分段及检查点，最后同步目录。保留账户配置和核账身份。旧格式不交给新程序。相同版本继续原 WAL，拒绝降级。状态检查点格式或版本不符、读取不可用时停止恢复，不跳过该文件改读更旧的检查点。同版损坏恢复仍须验证日志链并重建至已提交头。升级前应独立保留成交、核账及授权使用证据，禁止以重建日志重置授权。
+
+**配置格式。** 当前版本需要显式提供 WAL 尾部策略和分段大小、执行模式、启动额度读数、节流参数及完整日志配置。首次安装使用同版 `mm-mkconfig.py`。已有实例缺字段时拒绝加载，保留原账本、授权和未结责任。学习检查点只接受 v29（内部 schema 9）。
 
 **启动与预热。** 核对构建与授权、账户模式、费率、持仓、活动订单及在途命令。桥接深度快照并核验私有回报覆盖。在同一切面恢复 Core 和 Trader 学习状态。事实缺口限制相关动作，独立保护及核账继续运行。
 
@@ -49,7 +51,7 @@ WS API 方法清单（USDⓈ-M，`wss://ws-fapi.binance.com/ws-fapi/v1`）：`or
 
 | REST 端点（权重） | 用途 | 频率 | WS 等价（权重） | 决定与理由 |
 |---|---|---|---|---|
-| `GET /fapi/v3/account`（5） | 轻刷新账户快照：钱包、权益、可用保证金、外部仓位检查 | 每 2 s（轻刷新）；完整核账前后各 1 次 | `v2/account.status`（5，WS 池）：字段同 V3（按代码实际读取的字段逐项核对的结论，不是官方声明）（顶层合计、`assets` 含 `walletBalance`/`marginBalance`/`availableBalance`、`positions` 含 `symbol`/`positionSide`/`positionAmt`） | **轻刷新迁移到 WS**：频繁且语义等价。走普通命令连接 `CommandIo`，`Kind::WsAccountRead` 经 Core 预算准入（`ws_account_read`=WS 池 5，`validate_capability_costs` 校验下限），授权围栏与记账窗口检查同 `order.status` 查证；应答 `result` 作为证据体入 WAL，`rateLimits` 记到 WS 池。无发送中的命令连接时轻刷新仍读 REST（读请求不改变交易所状态，不因连接缺失放弃健康续期；REST 负载检查按此最坏情况保留这两项）。完整核账保持 REST，不依赖交易连接。 |
+| `GET /fapi/v3/account`（5） | 轻刷新账户快照：钱包、权益、可用保证金、外部仓位检查 | 每 2 s（轻刷新）；完整核账前后各 1 次 | `v2/account.status`（5，WS 池）：字段同 V3（按代码实际读取的字段逐项核对的结论，不是官方声明）（顶层合计、`assets` 含 `walletBalance`/`marginBalance`/`availableBalance`、`positions` 含 `symbol`/`positionSide`/`positionAmt`） | **轻刷新迁移到 WS**：频繁且语义等价。走普通命令连接 `CommandIo`，`Kind::WsAccountRead` 经 Core 预算准入（`ws_account_read`=WS 池 5，`validate_capability_costs` 校验下限），授权围栏与记账窗口检查同 `order.status` 查证；应答 `result` 作为证据体入 WAL，`rateLimits` 记到 WS 池。普通轻刷新在命令连接不可用时不改走 REST，不续期，已发送的请求仍按原通道结算。应急保护独立使用 REST。完整核账保持 REST，不依赖交易连接。 |
 | `GET /fapi/v3/positionRisk`（5，带 symbol） | 轻刷新仓位、持仓模式核验 | 同上 | `v2/account.position`（5）：字段同 V3（按代码实际读取的字段逐项核对的结论，不是官方声明） positionRisk，同样只返回有仓位或挂单的合约 | **同上迁移**（带同一 `symbol`）。 |
 | `GET /fapi/v1/openOrders`（1，带 symbol） | 轻刷新/完整核账的挂单快照 | 每 2 s + 完整核账 | 无（WS 只有按单 `order.status`） | 保留：无等价方法；实时订单事实来自 `ORDER_TRADE_UPDATE`。 |
 | `GET /fapi/v1/openAlgoOrders`（1） | 外部条件单核验 | 每 2 s + 完整核账 | 无 | 保留：无等价方法。 |
@@ -174,7 +176,7 @@ watchdog 预检、状态检查和 WAL 分叉使用同一检查点书签读取逻
 
 交还操作须满足（主机脚本不在仓库内，按此核对）：
 
-- 保留实例状态目录下的 `trader-learning-v26.json.gz`，不随旧主 WAL 一起删除或移走。文件缺失时走第 3 种结果。
+- 保留实例状态目录下的 `trader-learning-v29.json.gz`，不随旧主 WAL 一起删除或移走。文件缺失时走第 3 种结果。
 - 提升应急账本时保留旧主账本的 Core 检查点文件（`core.wal.ckpt*`，与提升后的检查点同名规则、同目录）。应急 WAL 尚未回收分叉前缀时，其首条记录紧接检查点 C，Trader 可用 C 的状态做第 1 种连续恢复；这些旧检查点不被 Core 选作恢复起点（有更新的应急检查点），下一次 Core 检查点完成时按保留数清除。
 - 接管后尽早交还。应急进程写满保留数的检查点后会回收更早的 WAL，分叉前缀和应急初期记录随之不可读，只能得到第 2 种结果；缺口内的账务事实仍在 Core 账本和检查点里，只是学习统计无法逐条观察。
 - 启动后核对 `learning.continued_from`、`learning.unobserved`、`learning.history_lost` 与 `execution_law_withheld`，并确认随后写出的学习检查点落在当前账本的切面上（Trader 在第 2、3 种结果后会立即请求一次检查点）。

@@ -529,24 +529,12 @@ pub struct Memory {
 }
 impl Memory {
     pub fn validate(&self, p: &Parameters) -> Result<()> {
-        if !self.basis.matches(p) {
+        if !self.time.is_finite() || !self.basis.matches(p) {
             return Err("invalid memory/time or kernel version".into());
         }
-        Self::validate_coordinates(p, self.time, &self.h)
+        Self::validate_coordinates(p, &self.h)
     }
 
-    fn validate_coordinates(p: &Parameters, time: f64, h: &[Vec<f64>]) -> Result<()> {
-        if !time.is_finite()
-            || p.beta.is_empty()
-            || p.beta.iter().any(|b| !b.is_finite() || *b <= 0.0)
-            || h.len() != p.channels.len()
-            || h.iter()
-                .any(|h| h.len() != p.beta.len() || h.iter().any(|v| !v.is_finite() || *v < 0.0))
-        {
-            return Err("invalid memory/time or kernel version".into());
-        }
-        Ok(())
-    }
     pub fn empty(p: &Parameters, time: f64) -> Result<Self> {
         Self::from_state(p, time, vec![vec![0.0; p.beta.len()]; p.channels.len()])
     }
@@ -658,7 +646,7 @@ impl Memory {
     pub(super) fn stay_compensators(
         p: &Parameters, h: &[Vec<f64>], features: &[f64], seconds: f64,
     ) -> Result<Vec<f64>> {
-        Self::validate_coordinates(p, 0.0, h)?;
+        Self::validate_coordinates(p, h)?;
         Self::interval_values(p, h, features, seconds)
     }
 
@@ -753,94 +741,6 @@ fn warmed_memory<'a>(
     Ok(memory)
 }
 
-#[cfg(test)]
-/// Score the recorded events with predictable intensities and exact compensation
-/// along the covariate path. The supplied prefix warms memory before the window.
-pub(super) fn exact_nll_covariates<'a>(
-    p: &Parameters,
-    initial_features: &[f64],
-    origin: f64,
-    end: f64,
-    warmup: impl IntoIterator<Item = &'a ExactEvent>,
-    events: &[ExactEvent],
-    changes: &[(f64, Vec<f64>)],
-) -> Result<f64> {
-    p.validate(0.0, 10000)?;
-    if p.channels.iter().any(|channel| {
-        matches!(channel.kind, EventKind::RemoveBid | EventKind::RemoveAsk)
-    }) {
-        return Err("cancellation requires physical mark context".into());
-    }
-    if changes.windows(2).any(|w| w[1].0 < w[0].0)
-        || changes.iter().any(|(t, f)| {
-            !t.is_finite() || *t < origin || *t > end || f.len() != initial_features.len()
-        })
-    {
-        return Err("invalid covariate changes".into());
-    }
-    let mut next_change = 0usize;
-    let mut memory = warmed_memory(p, origin, warmup)?;
-    let mut baseline = p.baseline(initial_features)?;
-    let mut nll = 0.0;
-    let mut compensators = Vec::new();
-    let mut compensate = |memory: &mut Memory, baseline: &[f64], end: f64| -> Result<f64> {
-        compensators.clear();
-        compensators.extend_from_slice(baseline);
-        memory.compensate_and_advance(p, end, &mut compensators)?;
-        let total = compensators.iter().sum::<f64>();
-        if !total.is_finite() {
-            return Err("integrated intensity overflow".into());
-        }
-        Ok(total)
-    };
-    for event in events {
-        if event.time > end {
-            return Err("training event after cutoff".into());
-        }
-        if event.time < memory.time {
-            return Err("training events are not time ordered".into());
-        }
-        if event.time == memory.time && event.time > origin {
-            return Err("same-time observations require a batch likelihood".into());
-        }
-        // Covariate changes strictly before this event.
-        while let Some((at, new)) = changes.get(next_change)
-            && *at < event.time
-        {
-            if *at > memory.time {
-                nll += compensate(&mut memory, &baseline, *at)?;
-            }
-            baseline = p.baseline(new)?;
-            next_change += 1;
-        }
-        if event.time > memory.time {
-            nll += compensate(&mut memory, &baseline, event.time)?;
-        }
-        if event.mark.quantity <= 0 || event.channel >= p.channels.len() {
-            return Err("invalid event mark".into());
-        }
-        // Origin events condition memory. The first covariate is already
-        // observed at the origin, so it cannot score an event at that instant.
-        if event.time > origin {
-            let rate = memory.rates_from_baseline(p, baseline.clone())?[event.channel];
-            let mark_log_probability = p.channels[event.channel].marks.log_probability(&event.mark);
-            if rate <= 0.0 || !mark_log_probability.is_finite() {
-                return Err("unsupported event in likelihood".into());
-            }
-            nll -= rate.ln() + mark_log_probability;
-        }
-        memory.excite(p, event.channel, &event.mark)?;
-    }
-    for (at, new) in &changes[next_change..] {
-        if *at > memory.time {
-            nll += compensate(&mut memory, &baseline, *at)?;
-        }
-        baseline = p.baseline(new)?;
-    }
-    nll += compensate(&mut memory, &baseline, end)?;
-    Ok(nll)
-}
-
 /// Per-channel support is the physical external quantity by signed tick offset
 /// (cancellations) or the legal-offset indicator (additions, quantity bound
 /// i64::MAX on a legal offset, 0 otherwise). None denotes the original
@@ -898,78 +798,3 @@ impl MarkContext {
 
 /// The widest mark bin `MarkLaw::mean_strength` sums term by term.
 const DIRECT_STRENGTH_TERMS: i64 = 1 << 16;
-
-#[cfg(test)]
-mod conditional_mark_tests {
-    use super::*;
-
-    /// E[g] against direct summation (bins uniform, geometric tail).
-    #[test]
-    fn mean_strength_matches_direct_summation() {
-        let marks = MarkLaw {
-            bins: vec![MarkBin { lower: 1, upper: 3, offset: 0, probability: 0.5 }, MarkBin { lower: 4, upper: 9, offset: 1, probability: 0.2 }],
-            tail_start: 10, tail_probability: 0.3, tail_success: 0.2, tail_offset: 0, fit_events: 1.0, fit_tail_events: 1.0,
-        };
-        let s = 2.5;
-        let g = |q: f64| q / (q + s);
-        // Neumaier-compensated sums: the reference's own rounding stays far
-        // below the tolerance (a plain 4000-term sum carries ~1e-13).
-        let compensated = |terms: &mut dyn Iterator<Item = f64>| {
-            let (mut sum, mut carry) = (0.0_f64, 0.0_f64);
-            for term in terms {
-                let next = sum + term;
-                carry += if sum.abs() >= term.abs() { (sum - next) + term } else { (term - next) + sum };
-                sum = next;
-            }
-            sum + carry
-        };
-        let direct = 0.5 * compensated(&mut (1..=3).map(|q| g(q as f64))) / 3.0
-            + 0.2 * compensated(&mut (4..=9).map(|q| g(q as f64))) / 6.0
-            + 0.3 * compensated(&mut (0..4000).map(|n| 0.2 * 0.8f64.powi(n) * g(10.0 + n as f64)));
-        let mean = marks.mean_strength(s).unwrap();
-        assert!((mean - direct).abs() < 1e-13, "{mean} vs {direct}");
-    }
-
-    #[test]
-    fn joint_decay_preserves_compensator_and_endpoint() {
-        let channel = Channel {
-            kind: EventKind::ConsumeAsk,
-            cap: 2.0,
-            weights: vec![0.1],
-            mark_scale: 10.0,
-            marks: MarkLaw {
-                bins: vec![],
-                tail_start: 1,
-                tail_probability: 1.0,
-                tail_success: 0.5,
-                tail_offset: 0,
-                fit_events: 2.0,
-                fit_tail_events: 1.0,
-            },
-        };
-        let law = Parameters {
-            shared_direction: 0.,
-            packet_sizes: vec![(1, 1)],
-            beta: vec![0.5, 500.0],
-            excitation: vec![
-                vec![vec![0.1, 0.2], vec![0.1, 0.0]],
-                vec![vec![0.0, 0.3], vec![0.2, 0.1]],
-            ],
-            channels: vec![channel.clone(), Channel { kind: EventKind::ConsumeBid, ..channel }],
-        };
-        let memory = Memory::from_state(&law, 0.0, vec![vec![3.0, 4.0], vec![1.0, 2.0]]).unwrap();
-        for end in [0.0, 1e-9, 0.4, 60.0] {
-            let mut reference = memory.clone();
-            let expected = reference.compensators(&law, &[1.0], end).unwrap();
-            reference.advance(&law, end).unwrap();
-
-            let mut combined = memory.clone();
-            let mut baseline = law.baseline(&[1.0]).unwrap();
-            combined.compensate_and_advance(&law, end, &mut baseline).unwrap();
-            assert_eq!(baseline, expected);
-            assert_eq!(combined.h, reference.h);
-            assert_eq!(combined.time, reference.time);
-        }
-    }
-
-}

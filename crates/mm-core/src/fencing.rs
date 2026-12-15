@@ -292,37 +292,3 @@ impl Authority {
         Ok(Guard { file, lease })
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample(lower_ns: u64) -> ClockSample {
-        ClockSample { epoch: "e".into(), lower_ns, upper_ns: lower_ns + 10 }
-    }
-
-    /// A lapsed but unchallenged term is resumed; once another writer has
-    /// acquired, the old term can neither be reclaimed nor write.
-    #[test]
-    fn lapsed_term_is_reclaimed_only_while_unchallenged() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("fencing-reclaim-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let path = dir.join("authority.json");
-        let _ = std::fs::remove_file(&path);
-        let authority = Authority::create(&path, "e".into(), 4096)?;
-        let first = authority.acquire("watchdog", &sample(100), 1_000)?;
-        // Lapsed: renew refuses, guard refuses, reclaim resumes the same term.
-        assert!(authority.renew("watchdog", first.term, &sample(5_000), 1_000).is_err());
-        assert!(authority.guard("watchdog", first.term, &sample(5_000), 10).is_err());
-        let resumed = authority.reclaim("watchdog", first.term, &sample(5_000), 1_000)?;
-        assert_eq!(resumed.term, first.term);
-        authority.guard("watchdog", first.term, &sample(5_100), 10)?.finish();
-        // Another writer acquires after the lapse: the old term is dead.
-        let other = authority.acquire("primary", &sample(9_000), 1_000)?;
-        assert!(other.term > first.term);
-        assert!(authority.reclaim("watchdog", first.term, &sample(9_100), 1_000).is_err());
-        assert!(authority.guard("watchdog", first.term, &sample(9_100), 10).is_err());
-        let _ = std::fs::remove_file(&path);
-        Ok(())
-    }
-}

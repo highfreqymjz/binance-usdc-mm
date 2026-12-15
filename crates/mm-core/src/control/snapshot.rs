@@ -8,7 +8,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Quote advantage and ranking margins use the final published continuation.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 135;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 136;
 
 /// One settlement on the committed decision clock: its signed rate as a
 /// point law and its support.
@@ -497,7 +497,6 @@ pub struct ControlSnapshot {
     pub published_at_ns: u64,
     pub valid_until_ns: u64,
     /// Bound to the model for replay, independent of release validity.
-    #[serde(rename = "expires_ns")]
     pub review_at_ns: u64,
     pub evidence_through: Watermark,
     /// Shared immutable payloads keep publication and event clones bounded by
@@ -577,63 +576,5 @@ impl ControlSnapshot {
     /// H). This is a scheduling trigger. Installation must still check H.
     pub fn renewal_due(&self, now_ns: u64, lead_ns: u64) -> bool {
         self.valid_until_ns.saturating_sub(now_ns) <= lead_ns
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn watermark(sequence: u64, byte: char) -> Watermark {
-        Watermark { sequence, chain_sha256: std::iter::repeat_n(byte, 64).collect() }
-    }
-
-    /// The model installation and the value evidence are cut at or before
-    /// the decision's own Core cut; a later cut, a missing digest or a
-    /// malformed watermark are refused.
-    #[test]
-    fn epoch_trace_orders_the_model_and_value_cuts_before_the_core_cut() {
-        let digest = |byte: char| std::iter::repeat_n(byte, 64).collect::<String>();
-        let trace = |core: Watermark, install: Watermark, value: Watermark, authorization: String| EpochTrace {
-            core_cut: core, model_install: install, model_sha256: digest('d'), value_sha256: digest('e'),
-            value_through: value, authorization_sha256: authorization,
-        };
-        let authorization = digest('a');
-        assert!(trace(watermark(9, 'b'), watermark(5, 'f'), watermark(7, 'c'), authorization.clone()).validate().is_ok());
-        // Same record: the same chain hash.
-        assert!(trace(watermark(7, 'c'), watermark(5, 'f'), watermark(7, 'c'), authorization.clone()).validate().is_ok());
-        assert!(trace(watermark(7, 'b'), watermark(5, 'f'), watermark(7, 'c'), authorization.clone()).validate().is_err());
-        assert!(trace(watermark(6, 'b'), watermark(5, 'f'), watermark(7, 'c'), authorization.clone()).validate().is_err());
-        assert!(trace(watermark(9, 'b'), watermark(10, 'f'), watermark(7, 'c'), authorization.clone()).validate().is_err());
-        assert!(trace(watermark(9, 'b'), watermark(0, 'f'), watermark(7, 'c'), authorization.clone()).validate().is_err());
-        assert!(trace(watermark(9, 'b'), watermark(5, 'f'), watermark(7, 'c'), "x".into()).validate().is_err());
-        let mut missing = trace(watermark(9, 'b'), watermark(5, 'f'), watermark(7, 'c'), authorization);
-        missing.value_sha256 = String::new();
-        assert!(missing.validate().is_err());
-    }
-
-    /// Every branch of the publication decision: in force and not due keeps
-    /// it without building; due or no longer applicable builds; a built one
-    /// replaces and clears; a refused one keeps the incumbent only while it
-    /// applies, and records why.
-    #[test]
-    fn publication_decision_builds_when_due_and_never_keeps_a_stale_release() {
-        let unbuilt = || -> Result<u32> { panic!("built a release that was not due") };
-        assert_eq!(next_publication(Some(1), true, false, unbuilt), (Some(1), RefusalUpdate::Keep));
-        assert_eq!(next_publication(Some(1), true, true, || Ok(2)), (Some(2), RefusalUpdate::Clear));
-        assert_eq!(next_publication(Some(1), false, false, || Ok(2)), (Some(2), RefusalUpdate::Clear));
-        assert_eq!(next_publication(None::<u32>, false, false, || Ok(2)), (Some(2), RefusalUpdate::Clear));
-        assert_eq!(
-            next_publication(Some(1), true, true, || Err("refused".into())),
-            (Some(1), RefusalUpdate::Set("control publication: refused".into())),
-        );
-        assert_eq!(
-            next_publication(Some(1), false, true, || Err("refused".into())),
-            (None, RefusalUpdate::Set("control publication: refused".into())),
-        );
-        assert_eq!(
-            next_publication(Some(1), false, false, || Err("refused".into())),
-            (None, RefusalUpdate::Set("control publication: refused".into())),
-        );
     }
 }

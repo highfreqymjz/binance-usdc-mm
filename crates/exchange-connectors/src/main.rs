@@ -9,7 +9,7 @@ use std::os::unix::net::UnixStream;
 use std::{
     io::Write,
     path::PathBuf,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 #[derive(Parser)]
 #[command(about = "Binance USD-M service and operator commands")]
@@ -215,16 +215,6 @@ enum HaltRelease {
     },
 }
 
-fn now_ms() -> Result<u64> {
-    u64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| "system clock before epoch")?
-            .as_millis(),
-    )
-    .map_err(|_| "system clock overflow".into())
-}
-
 fn write_json_line(out: &mut impl Write, value: &impl Serialize) -> Result<()> {
     serde_json::to_writer(&mut *out, value).map_err(|e| e.to_string())?;
     out.write_all(b"\n").map_err(|e| e.to_string())
@@ -253,6 +243,23 @@ fn run() -> Result<()> {
     let cli = Cli::parse();
     run_cli(cli)
 }
+impl Cli {
+    fn approved(
+        &self, path: &std::path::Path, digest: &str, tail: Option<TailPolicy>, role: &str,
+    ) -> Result<exchange_connectors::daemon::ConfigFile> {
+        let mut config = exchange_connectors::daemon::load_approved(path, self.maximum_bytes, digest)?;
+        if config.binding.venue != self.venue || config.binding.environment != self.environment
+            || config.binding.contract.identity.instrument != self.symbol
+        {
+            return Err(format!("{role} CLI/config identity mismatch"));
+        }
+        if let Some(policy) = tail {
+            config.wal_tail_policy = policy.into();
+        }
+        Ok(config)
+    }
+}
+
 fn run_cli(cli: Cli) -> Result<()> {
     exchange_connectors::validate_symbol(&cli.symbol)?;
     match &cli.command {
@@ -264,20 +271,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             tail_policy,
             seconds,
         } => {
-            let mut config = exchange_connectors::daemon::load_approved(
-                config,
-                cli.maximum_bytes,
-                approved_config_sha256,
-            )?;
-            if let Some(policy) = tail_policy {
-                config.wal_tail_policy = (*policy).into();
-            }
-            if config.binding.venue != cli.venue
-                || config.binding.environment != cli.environment
-                || config.binding.contract.identity.instrument != cli.symbol
-            {
-                return Err("watchdog CLI/config identity mismatch".into());
-            }
+            let config = cli.approved(config, approved_config_sha256, *tail_policy, "watchdog")?;
             // The watchdog later runs on emergency WALs elsewhere; the halt
             // file belongs to the primary state directory.
             exchange_connectors::network::arm(&exchange_connectors::daemon::state_dir(&config))?;
@@ -404,20 +398,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             tail_policy,
             seconds,
         } => {
-            let mut config = exchange_connectors::daemon::load_approved(
-                config,
-                cli.maximum_bytes,
-                approved_config_sha256,
-            )?;
-            if let Some(policy) = tail_policy {
-                config.wal_tail_policy = (*policy).into();
-            }
-            if config.binding.venue != cli.venue
-                || config.binding.environment != cli.environment
-                || config.binding.contract.identity.instrument != cli.symbol
-            {
-                return Err("service CLI/config identity mismatch".into());
-            }
+            let config = cli.approved(config, approved_config_sha256, *tail_policy, "service")?;
             let report = exchange_connectors::daemon::run(
                 config,
                 *resume,
@@ -447,7 +428,7 @@ fn run_cli(cli: Cli) -> Result<()> {
         },
         Mode::WsLimits { state_dir } => {
             exchange_connectors::network::arm(state_dir)?;
-            let requested_ms = now_ms()?;
+            let requested_ms = exchange_connectors::rest::system_wall_ms()?;
             let answer = exchange_connectors::command_link::read_ws_rate_limits(
                 Duration::from_millis(cli.timeout_ms), cli.maximum_bytes,
             )?;
@@ -462,7 +443,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                         .collect::<std::collections::BTreeMap<_, _>>(),
                     // This read's own cost in the WebSocket API weight pool.
                     "weight_spent": {"handshake": 5, "session.status": 2},
-                    "requested_at_ms": requested_ms, "received_at_ms": now_ms()?,
+                    "requested_at_ms": requested_ms, "received_at_ms": exchange_connectors::rest::system_wall_ms()?,
                 }),
             )
         }
@@ -498,7 +479,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             } else {
                 None
             };
-            let requested_ms = now_ms()?;
+            let requested_ms = exchange_connectors::rest::system_wall_ms()?;
             let started = Instant::now();
             let r = client.query_with_time_range(
                 *query,
@@ -509,7 +490,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 *start_time_ms,
                 *end_time_ms,
             )?;
-            let received_ms = now_ms()?;
+            let received_ms = exchange_connectors::rest::system_wall_ms()?;
             let elapsed_ns = u64::try_from(started.elapsed().as_nanos())
                 .map_err(|_| "query elapsed time overflow")?;
             let body_sha256 = exchange_connectors::hash(&r.body);
@@ -656,7 +637,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 if bytes.len() > cli.maximum_bytes { return Err("volume evidence exceeds input limit".into()); }
                 Ok(bytes)
             }).transpose()?;
-            let report = exchange_connectors::operating_report::run_with_evidence(
+            let report = exchange_connectors::operating_report::run(
                 checkpoint, &config.binding, evidence.as_deref(),
             )?;
             write_json(&mut std::io::stdout().lock(), &report)

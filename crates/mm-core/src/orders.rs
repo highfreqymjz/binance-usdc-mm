@@ -104,6 +104,7 @@ pub struct Order {
     trades: OrderTrades,
 }
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StoredOrder {
     side: i64,
     total: i64,
@@ -165,7 +166,10 @@ impl Order {
     }
     /// Whether this order already recorded the given execution identity.
     pub fn has_trade(&self, id: u64) -> bool {
-        self.trades.get(id).is_some()
+        self.trade_quantity(id).is_some()
+    }
+    pub(crate) fn trade_quantity(&self, id: u64) -> Option<i64> {
+        self.trades.get(id)
     }
     pub fn trades_in(&self, first: u64, last: u64) -> impl Iterator<Item = (u64, i64)> + '_ {
         self.trades.range(first, last)

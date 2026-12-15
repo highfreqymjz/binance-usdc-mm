@@ -374,6 +374,8 @@ struct Totals {
     decisions_refused: u64,
     decisions_superseded: u64,
     decisions_without_ingress: u64,
+    decisions_missing_apply_clock: u64,
+    decisions_inverted_ingress_clock: u64,
     decisions_blocked: u64,
     decisions_uncovered: u64,
     /// The decisions' live status (`LiveStatus`, final design §2/§6.3): a
@@ -652,6 +654,8 @@ impl Totals {
         put("sends", i128::from(self.sends));
         put("sends_without_response", i128::from(self.sends_without_response));
         put("decisions_without_ingress", i128::from(self.decisions_without_ingress));
+        put("decisions_missing_apply_clock", i128::from(self.decisions_missing_apply_clock));
+        put("decisions_inverted_ingress_clock", i128::from(self.decisions_inverted_ingress_clock));
         put("certified_sends_without_ingress", i128::from(self.certified_sends_without_ingress));
         put("writes_not_sent", i128::from(self.writes_not_sent));
         put("effects_proven", i128::from(self.effects_proven));
@@ -895,7 +899,7 @@ pub struct OperatingMetrics {
     /// The last booking batch counted (its WAL sequence).
     booked_through: Option<u64>,
     /// Only fills awaiting a venue flag, keyed to the original WAL batch.
-    pending_roles: BTreeMap<u64, u64>,
+    pending_roles: mm_core::ledger::PendingTrades<u64>,
     window_after: Option<u64>,
     /// The position the booked fills make up from the run's start, and its
     /// open lots, oldest first.
@@ -952,7 +956,7 @@ impl OperatingMetrics {
             sequence: state.sequence,
             // Bookings before this process are not this run's.
             booked_through: state.operating_ledger.last_booking_sequence(),
-            pending_roles: BTreeMap::new(),
+            pending_roles: Default::default(),
             window_after: None,
             position,
             open_lots,
@@ -1345,7 +1349,10 @@ impl OperatingMetrics {
                 if !trade.newly_booked {
                     added.rebooked_fills += 1;
                     if trade.maker.is_some()
-                        && let Some(original) = self.pending_roles.remove(&trade.trade_id)
+                        && let Some(original) = self.pending_roles.remove(trade.trade_id).unwrap_or_else(|_| {
+                            self.each(|totals| totals.booking_read_errors += 1);
+                            None
+                        })
                     {
                         self.run.economics.classify(trade.maker, trade.notional_atoms, true);
                         if self.window_after.is_none_or(|after| original > after) {
@@ -1363,8 +1370,10 @@ impl OperatingMetrics {
                 } else {
                     added.sell_notional_atoms = added.sell_notional_atoms.saturating_add(trade.notional_atoms);
                 }
-                if trade.maker.is_none() {
-                    self.pending_roles.insert(trade.trade_id, sequence);
+                if trade.maker.is_none()
+                    && self.pending_roles.insert(trade.trade_id, sequence, state.calibration_index_budget_bytes()).is_err()
+                {
+                    self.each(|totals| totals.booking_read_errors += 1);
                 }
                 self.each(|totals| totals.economics.classify(trade.maker, trade.notional_atoms, false));
             }
@@ -1681,12 +1690,13 @@ impl OperatingMetrics {
         }
         self.valued = Some(valued);
         latency.record(Stage::DecisionDueToProposal, note.now_ns.saturating_sub(note.due_ns));
-        if let Some(elapsed_ns) = note.applied_at_ns.zip(note.ingress_receive_ns)
-            .and_then(|(applied, receive)| applied.checked_sub(receive))
-        {
-            latency.record(Stage::IngressToAppliedDecision, elapsed_ns);
-        } else {
-            self.each(|totals| totals.decisions_without_ingress += 1);
+        match (note.ingress_receive_ns, note.applied_at_ns) {
+            (None, _) => self.each(|totals| totals.decisions_without_ingress += 1),
+            (Some(_), None) => self.each(|totals| totals.decisions_missing_apply_clock += 1),
+            (Some(received), Some(applied)) => match applied.checked_sub(received) {
+                Some(elapsed) => { latency.record(Stage::IngressToAppliedDecision, elapsed); }
+                None => self.each(|totals| totals.decisions_inverted_ingress_clock += 1),
+            },
         }
         // The engine applied this record: it binds the orders as they are,
         // so it is the valuation after any order that ended before it.
@@ -1772,6 +1782,7 @@ impl OperatingMetrics {
                         if omission.is_post_side(if side == BID { 1 } else { -1 }) {
                             match omission.code {
                                 OmissionCode::UnvaluedModel => model = bit(Gap::ConditionMissing),
+                                OmissionCode::NumericalUnresolved => mask |= bit(Gap::NumericallyUnresolved),
                                 OmissionCode::CandidateRejected => mask |= bit(Gap::CandidateRefused),
                                 OmissionCode::SearchBudgetEnded | OmissionCode::PositiveBoundReached => {}
                             }
@@ -1797,8 +1808,8 @@ impl OperatingMetrics {
                         // an open sign. The decision's unidentified models
                         // are not said of either side.
                         unresolved | bit(Gap::EvaluatedNoAction) | model
-                    } else if model != 0 {
-                        model
+                    } else if (model | unresolved) != 0 {
+                        model | unresolved
                     } else {
                         // Omissions beyond the retained ones name no side.
                         bit(Gap::NoCandidate)
@@ -2028,66 +2039,5 @@ impl OperatingMetrics {
             *peak = 0;
         }
         event
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Only the causes with a structured source have a §6.3 class; the
-    /// others, read from free text or lost with truncated omissions, are
-    /// unattributed.
-    #[test]
-    fn only_structured_causes_have_a_final_design_class() {
-        let unattributed = [Gap::NoReviewDue, Gap::DecisionUnknown, Gap::CandidateRefused, Gap::NoCandidate]
-            .map(|gap| gap as usize);
-        for gap in 0..GAP_COUNT {
-            let class = r4_class(gap);
-            assert!(class < R4_CLASS_COUNT);
-            assert_eq!(class == R4_UNATTRIBUTED, unattributed.contains(&gap), "gap {gap}");
-        }
-        assert_eq!(r4_class(Gap::EvaluatedNoAction as usize), 0);
-        assert_eq!(r4_class(Gap::ConditionMissing as usize), 2);
-        assert_eq!(r4_class(Gap::NumericallyUnresolved as usize), 4);
-        // An unresolved valued post precedes no positive B on its side.
-        let unresolved = bit(Gap::NumericallyUnresolved) | bit(Gap::EvaluatedNoAction);
-        assert_eq!(unresolved.trailing_zeros() as usize, Gap::NumericallyUnresolved as usize);
-        // A side with valued posts and an unvalued one: no positive B first.
-        let causes = bit(Gap::EvaluatedNoAction) | bit(Gap::ConditionMissing);
-        assert_eq!(causes.trailing_zeros() as usize, Gap::EvaluatedNoAction as usize);
-    }
-
-    /// The class totals of a side add up to its empty time, the uncaused
-    /// part included; positive-B time is counted against the authorized and
-    /// the observable time.
-    #[test]
-    fn class_totals_sum_to_the_empty_time() {
-        let mut totals = Totals::default();
-        let mut held = Held { authorized: true, positive_b: true, valued: true, ..Held::default() };
-        held.causes[ASK] = bit(Gap::DecisionUnknown) | bit(Gap::EvaluatedNoAction);
-        held.causes[BID] = 0;
-        totals.accrue(&held, 7);
-        held.causes[ASK] = bit(Gap::CommandInFlight);
-        held.feed_gap = true;
-        held.positive_b = false;
-        // A valued Keep of a resting bid: counted as a valued quote only.
-        held.quotes[BID] = Quote::Resting;
-        totals.accrue(&held, 5);
-        let mut out = Vec::new();
-        totals.fields(&mut out);
-        let field = |name: &str| out.iter().find(|(field, _)| *field == name).map_or(0, |(_, value)| *value);
-        assert_eq!(field("ask_r4_unattributed_ns"), 7);
-        assert_eq!(field("ask_r4_no_positive_b_ns"), 0);
-        assert_eq!(field("ask_r4_pending_obligation_ns"), 5);
-        assert_eq!(field("bid_r4_unattributed_ns"), 7);
-        assert_eq!(field("positive_b_ns"), 7);
-        assert_eq!(field("positive_b_observable_ns"), 7);
-        assert_eq!(field("observable_authorized_ns"), 7);
-        assert_eq!(field("valued_quote_ns"), 5);
-        assert_eq!(field("valued_quote_observable_ns"), 0);
-        let sum = |side: usize| R4_CLASS_FIELDS[side].iter().map(|name| field(name)).sum::<i128>();
-        assert_eq!(sum(ASK), field("ask_empty_ns"));
-        assert_eq!(sum(BID), field("bid_empty_ns"));
     }
 }

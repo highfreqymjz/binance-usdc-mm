@@ -8,9 +8,8 @@
 //! `BMMCKP01 | u32 LE header length | header JSON | zlib state JSON | SHA-256 of all before`
 //!
 //! The header requires `engine::STATE_VERSION`, the structure of the state it
-//! holds. A checkpoint of another structure version is
-//! refused as incompatible, never read: resuming then needs a full replay
-//! (or a checkpoint written by a binary of this version).
+//! holds. A foreign schema stops recovery before payload decompression.
+//! Never skip a version boundary to select an older state.
 //!
 //! The header names the state's byte length and SHA-256. A checkpoint is
 //! written under a temporary name, fsynced, renamed and its directory
@@ -67,14 +66,9 @@ pub struct Header {
 /// Why a checkpoint cannot be used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
-    /// Intact, but of another state structure version than this binary's:
-    /// not damage, so it is never quarantined (an older or newer binary may
-    /// still read it).
-    Incompatible {
-        sequence: u64,
-        found: u32,
-        expected: u32,
-    },
+    /// The checksummed file is outside the current format. Do not
+    /// quarantine it as damaged or try an older recovery anchor.
+    Incompatible(String),
     /// Temporary storage or a checkpoint file could not be accessed.
     Unavailable(String),
     /// Damaged, foreign or inconsistent.
@@ -122,17 +116,7 @@ impl<R: Read> Read for VerifiedBody<R> {
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Incompatible {
-                sequence,
-                found,
-                expected,
-            } => write!(
-                f,
-                "checkpoint at record {sequence} holds state version {found}; this binary reads \
-                 state version {expected} only (a full replay, or a checkpoint written by a \
-                 version {expected} binary, is required)"
-            ),
-            Self::Unavailable(reason) | Self::Invalid(reason) => f.write_str(reason),
+            Self::Incompatible(reason) | Self::Unavailable(reason) | Self::Invalid(reason) => f.write_str(reason),
         }
     }
 }
@@ -329,15 +313,20 @@ fn decode_reader<R: Read + Seek>(mut source: R, length: u64) -> std::result::Res
     source.rewind().map_err(unavailable)?;
     let mut prefix = [0u8; 12];
     source.read_exact(&mut prefix).map_err(unavailable)?;
-    if &prefix[..8] != MAGIC { return Err(invalid("checkpoint schema mismatch")); }
+    if &prefix[..8] != MAGIC {
+        return Err(Refusal::Incompatible("checkpoint schema mismatch".into()));
+    }
     let head_len = u64::from(u32::from_le_bytes(prefix[8..].try_into().unwrap()));
     let offset = 12 + head_len;
     let payload_len = content_len.checked_sub(offset)
         .ok_or_else(|| invalid("checkpoint header length out of bounds"))?;
     let header: Header = serde_json::from_reader(BufReader::new((&mut source).take(head_len)))
-        .map_err(|e| if e.is_io() { Refusal::Unavailable(err(e)) } else { invalid(&err(e)) })?;
-    if header.version != VERSION {
-        return Err(invalid("checkpoint format version mismatch"));
+        .map_err(|e| if e.is_io() { Refusal::Unavailable(err(e)) } else { Refusal::Incompatible(err(e)) })?;
+    if header.version != VERSION || header.state_version != crate::engine::STATE_VERSION {
+        return Err(Refusal::Incompatible(format!(
+            "checkpoint at {} requires format {} and state {}, found format {} and state {}",
+            header.sequence, VERSION, crate::engine::STATE_VERSION, header.version, header.state_version,
+        )));
     }
     if header.state_bytes > MAXIMUM_BYTES || parse_hex(&header.chain_hash).is_none() {
         return Err(invalid("checkpoint header exceeds bounds or lacks its chain hash"));
@@ -350,28 +339,24 @@ fn decode_reader<R: Read + Seek>(mut source: R, length: u64) -> std::result::Res
         size: 0,
         limit: header.state_bytes,
     };
-    let current_version = header.state_version == crate::engine::STATE_VERSION;
-    let decoded = if current_version {
-        let buffered = BufReader::with_capacity(1 << 16, &mut verified);
-        Some(serde_json::from_reader(buffered).map_err(|e| state_refusal(err(e)))?)
-    } else {
-        // Verify integrity before classifying a foreign schema without parsing it.
-        io::copy(&mut verified, &mut io::sink()).map_err(|e| state_refusal(err(e)))?;
-        None
-    };
+    let buffered = BufReader::with_capacity(1 << 16, &mut verified);
+    let decoded = serde_json::from_reader(buffered).map_err(|e| {
+        // A checksummed payload with a different field contract must
+        // never be skipped in favour of an earlier recovery anchor.
+        let data_error = e.is_data();
+        let reason = err(e);
+        if data_error && !reason.starts_with(crate::history_file::STORAGE_ERROR) {
+            Refusal::Incompatible(reason)
+        } else {
+            state_refusal(reason)
+        }
+    })?;
     if verified.source.total_in() != payload_len {
         return Err(invalid("incomplete or trailing checkpoint payload"));
     }
     if verified.size != header.state_bytes || header.state_sha256 != hex(&verified.hash.finalize()) {
         return Err(invalid("checkpoint header disagrees with its state"));
     }
-    let Some(decoded) = decoded else {
-        return Err(Refusal::Incompatible {
-            sequence: header.sequence,
-            found: header.state_version,
-            expected: crate::engine::STATE_VERSION,
-        });
-    };
     fn body<R: Read + Seek>(source: &mut R, offset: u64, length: u64)
         -> std::result::Result<impl BufRead + '_, Refusal> {
         source.seek(SeekFrom::Start(offset)).map_err(|e| Refusal::Unavailable(err(e)))?;
@@ -388,6 +373,7 @@ fn decode_reader<R: Read + Seek>(mut source: R, length: u64) -> std::result::Res
 /// to re-encode to the very bytes it was parsed from.
 fn parse_state(header: &Header, mut state: State, body: impl BufRead) -> std::result::Result<State, Refusal> {
     state.ledger.validate_recovered_contract(&state.config.contract).map_err(state_refusal)?;
+    state.validate_execution_ownership().map_err(state_refusal)?;
     state.validate_settled_reports().map_err(state_refusal)?;
     let invalid = |reason: &str| Refusal::Invalid(reason.into());
     [

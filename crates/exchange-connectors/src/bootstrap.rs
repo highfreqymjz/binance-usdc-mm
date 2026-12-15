@@ -12,7 +12,6 @@ use std::collections::BTreeSet;
 pub struct Policy {
     pub exclusive_scopes: Vec<String>,
     // A restart can have no provisioning reads. Missing evidence grants no credit.
-    #[serde(default)]
     pub readings: Vec<Reading>,
 }
 #[derive(Clone, Serialize, Deserialize)]

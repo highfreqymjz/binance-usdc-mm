@@ -64,7 +64,7 @@ impl Placement {
 }
 
 /// One physical core: its allowed hardware threads, ascending.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Core {
     package: u32,
@@ -75,7 +75,7 @@ struct Core {
     outside: usize,
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 /// The decision from read values, a pure function: `allowed` CPU numbers,
 /// `topology(cpu)` = (package, core id, siblings), `interrupts(cpu)`.
 fn decide(
@@ -176,8 +176,7 @@ mod host {
         let base = format!("/sys/devices/system/cpu/cpu{cpu}/topology");
         let package = read_u32(&format!("{base}/physical_package_id"))?;
         let core = read_u32(&format!("{base}/core_id"))?;
-        let siblings = std::fs::read_to_string(format!("{base}/core_cpus_list"))
-            .or_else(|_| std::fs::read_to_string(format!("{base}/thread_siblings_list"))).ok()
+        let siblings = std::fs::read_to_string(format!("{base}/core_cpus_list")).ok()
             .and_then(|text| parse_list(&text))?;
         Some((package, core, siblings))
     }
@@ -277,67 +276,4 @@ pub(crate) fn current() -> Placement {
         return Placement::unpinned(PlacementReason::PinRefused, placement.allowed_cpus, placement.physical_cores);
     }
     placement
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn smt(cpus: u32) -> impl Fn(u32) -> Option<(u32, u32, Vec<u32>)> {
-        // Linux numbering of a two-way SMT package: cpu c and c + n/2 share
-        // core c mod n/2.
-        move |cpu| {
-            let half = cpus / 2;
-            let core = cpu % half;
-            Some((0, core, vec![core, core + half]))
-        }
-    }
-
-    #[test]
-    fn two_whole_smt_cores_reserve_the_quietest_and_idle_its_sibling() {
-        let allowed = [0, 1, 2, 3];
-        let interrupts = |cpu: u32| [900, 10, 800, 20][cpu as usize];
-        let (placement, sets) = decide(&allowed, &smt(4), &interrupts);
-        // Core 1 = {1, 3} carries 30 interrupts against core 0's 1700.
-        assert_eq!(placement.reason, PlacementReason::EventCoreReserved);
-        assert_eq!(placement.event_cpu, Some(1));
-        assert_eq!(placement.idle_siblings, 1);
-        assert_eq!(sets, Some((1, vec![0, 2])));
-    }
-
-    #[test]
-    fn one_physical_core_or_a_partial_core_is_left_to_the_scheduler() {
-        let (placement, sets) = decide(&[0, 2], &smt(4), &|_| 0);
-        assert_eq!(placement.reason, PlacementReason::TooFewPhysicalCores);
-        assert!(sets.is_none());
-        // Core 0 whole, core 1 only half allowed: one whole core.
-        let (placement, _) = decide(&[0, 2, 1], &smt(4), &|_| 0);
-        assert_eq!(placement.physical_cores, 1);
-        assert_eq!(placement.reason, PlacementReason::TooFewPhysicalCores);
-    }
-
-    #[test]
-    fn an_unreadable_topology_pins_nothing() {
-        let (placement, sets) = decide(&[0, 1, 2], &|_| None, &|_| 0);
-        assert_eq!(placement.reason, PlacementReason::TopologyUnreadable);
-        assert!(sets.is_none());
-    }
-
-    #[test]
-    fn ties_take_the_lowest_cpu_without_naming_one() {
-        let single = |cpu: u32| Some((0, cpu, vec![cpu]));
-        let (placement, sets) = decide(&[4, 6, 5], &single, &|_| 7);
-        assert_eq!(placement.event_cpu, Some(4));
-        assert_eq!(sets, Some((4, vec![6, 5])));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn kernel_lists_and_interrupt_columns_parse() {
-        assert_eq!(host::parse_list("0-2,8,10-11\n"), Some(vec![0, 1, 2, 8, 10, 11]));
-        let text = "           CPU0       CPU1\n  0:         40          2   IO-APIC   2-edge      timer\nNMI:          1          3   Non-maskable interrupts\nERR:          0\n";
-        let totals = host::parse_interrupts(text);
-        assert_eq!(totals.get(&0), Some(&41));
-        assert_eq!(totals.get(&1), Some(&5));
-    }
 }

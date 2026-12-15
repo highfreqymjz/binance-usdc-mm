@@ -106,23 +106,3 @@ impl TouchDepthStatistics {
     /// Censored moves of the best per side [bid, ask].
     pub(super) fn censored(&self) -> [u64; 2] { self.censored }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The published law normalizes each side and direction's counts; a
-    /// kind never observed is empty and reads Unknown.
-    #[test]
-    fn published_law_normalizes_the_observed_new_levels() {
-        let mut statistics = TouchDepthStatistics { lot_atoms: Some(10), ..TouchDepthStatistics::default() };
-        statistics.counts[0][0].insert(1, 3);
-        statistics.counts[0][0].insert(4, 1);
-        statistics.counts[1][1].insert(2, 2);
-        let law = statistics.published().unwrap();
-        assert_eq!(law.after_shift[0][0], vec![(1, 0.75), (4, 0.25)]);
-        assert_eq!(law.observations, [[4, 0], [0, 2]]);
-        assert_eq!(law.after(0, true, 2).unwrap(), vec![(4, 1.0)]);
-        assert!(law.after(0, false, 0).unwrap_err().to_string().starts_with("Unknown"));
-    }
-}

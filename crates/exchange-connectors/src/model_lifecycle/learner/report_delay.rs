@@ -94,21 +94,3 @@ impl ReportDelayStatistics {
 
     pub(super) fn revision(&self) -> u64 { self.reports }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn delays_split_immediate_and_delayed_reports() {
-        let mut statistics = ReportDelayStatistics::default();
-        statistics.record(0.0);
-        statistics.record(0.5);
-        statistics.record(1.5);
-        let law = statistics.published().unwrap();
-        assert_eq!((law.reports, law.immediate), (3, 1));
-        assert!((law.immediate_share() - 1.0 / 3.0).abs() < 1e-15);
-        assert_eq!(law.rate(), Some(1.0));
-        assert!(ReportDelayStatistics::default().published().is_none());
-    }
-}

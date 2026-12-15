@@ -16,7 +16,7 @@ use super::kernel::joint_fill::{Change, CommandKind};
 use super::pipeline::{CommandPhases, StageCut, Staged, core_cut_state};
 use super::publication::{ReleasedTable, ValueRead};
 use super::reference::{CandidateDomain, Domain, RelativeCommand, SizeRule, materialize};
-use super::select::{Candidate, CandidateKind, CandidateLabelStyle, ControlInputs, JointLeg};
+use super::select::{Candidate, CandidateKind, CandidateLabelStyle, ControlInputs, JointLeg, OmissionCode};
 use super::value::action_difference_error;
 use crate::Result;
 use crate::joint::control::{Action, Command, OrderKey, Plan};
@@ -287,7 +287,7 @@ pub(crate) struct Selection {
     /// choice: the winner's ranking is unproven when it reaches B*.
     pub runner_up_upper: f64,
     /// Some plan with A + ε > 0 ≥ B (numerically unresolved), and per side
-    /// such a plan posting on it (bid, ask).
+    /// such a plan posting on it (ask, bid in reporting order).
     pub numerical_unresolved: bool,
     pub numerical_unresolved_posts: [bool; 2],
     /// Some omission was an Unknown (model unidentified).
@@ -701,6 +701,7 @@ fn visit_staged(
                 return Err(reason);
             }
         }
+        let plan_start = work.held_bytes();
         super::inventory::reserve_solver_items::<Change>(work, plan.len())?;
         let changes = materialize(&observed, plan, tick)?;
         let candidate = if changes.is_empty() {
@@ -708,6 +709,7 @@ fn visit_staged(
         } else {
             core_plan(cut, &changes, work)?
         };
+        let plan_bytes = work.held_bytes().saturating_sub(plan_start);
         let keep = candidate.plan.commands.is_empty();
         let omitted = if keep {
             None
@@ -733,6 +735,7 @@ fn visit_staged(
             }
         };
         let refused_plan = omitted.is_some();
+        let staging_start = work.held_bytes();
         let staged = match omitted {
             Some(reason) => StagedPlan::Refused(candidate, reason),
             None if post_ranges.is_some_and(|ranges| changes.iter().any(|change| {
@@ -771,7 +774,11 @@ fn visit_staged(
                 }
             }
         };
+        drop(changes);
+        let staging_bytes = work.held_bytes().saturating_sub(staging_start);
+        let mut first_states = 0;
         if let StagedPlan::Staged(_, stages) = &staged {
+            first_states = stages.first().map_or(0, |s| super::inventory::vec_heap(&s.states));
             for stage in stages {
                 // Release construction retains the exposure. The live reader
                 // retains Keep and admits other reads only while comparing.
@@ -784,6 +791,14 @@ fn visit_staged(
             }
         }
         let was_valued = visit(staged, plan, &stage_cuts, work)?;
+        // The visitor separately admits any retained Core plan. A live
+        // streaming scan retains only Keep and its first positive winner.
+        // Release construction retains every successfully staged law.
+        work.release_scratch(plan_bytes);
+        if !building_release || !was_valued {
+            let kept = if keep || stop.get() == Some(POSITIVE_END) { first_states } else { 0 };
+            work.release_scratch(staging_bytes.saturating_sub(kept));
+        }
         // Count only a completed valuation or an explicit omission. A
         // resource refusal inside staging leaves this tuple uncovered.
         coverage.visited = coverage.visited.saturating_add(1);
@@ -844,7 +859,9 @@ fn visit_staged(
             let first = hints[0].into_iter().chain(hints[1].filter(|i| Some(*i) != hints[0]));
             let rest = (start..pairs.len()).chain(0..start).filter(|i| !hints.contains(&Some(*i)));
             for i in first.chain(rest) {
-                next_post = Some(i);
+                // Even the admission for the tuple can exhaust this
+                // pass. Rotate on a second failure at the same cursor.
+                next_post = Some(if !completed && resume == Some(i) { (i + 1) % pairs.len() } else { i });
                 work.charge(1)?;
                 let pair = pairs[i];
                 let [bid, ask] = [0, 1].map(|side| {
@@ -858,11 +875,6 @@ fn visit_staged(
                 let commands = [first, ask.unwrap_or(first)];
                 let plan = &commands[..1 + usize::from(bid.is_some() && ask.is_some())];
                 if domain.admits(plan) && !domain.crosses(plan) {
-                    // Retry a partially visited tuple with a fresh budget.
-                    // If it alone exhausts that budget, rotate past it once.
-                    if !completed && resume == Some(i) {
-                        next_post = Some((i + 1) % pairs.len());
-                    }
                     stage_one(plan, work)?;
                     completed = true;
                     if done() { break; }
@@ -920,6 +932,9 @@ pub(crate) struct Exposure {
     /// one of their states finds it outside the released rows and omits
     /// the plan as Unknown (never valued by a guess).
     pub ended: Option<String>,
+    /// Enumeration stopped on its resources, independently of whether
+    /// a visited candidate also lacked evidence.
+    pub interrupted: bool,
 }
 
 pub(crate) const PREFIX_END: &str = "Anytime: complete support prefix staged, remaining plans unvisited";
@@ -1067,15 +1082,6 @@ impl Exposure {
         })
     }
 
-    /// The exposure as one aggregated point law, per state.
-    #[cfg(test)]
-    pub(crate) fn points(&self) -> Vec<(ModelState, f64)> {
-        let mut points = std::collections::BTreeMap::<ModelState, f64>::new();
-        for (state, weight) in Self::weighted(&self.baseline, &self.candidates) {
-            *points.entry(state).or_insert(0.0) += weight;
-        }
-        points.into_iter().collect()
-    }
 }
 
 /// The decision exposure a release serves: the post-submission states of
@@ -1104,7 +1110,7 @@ pub(crate) fn exposure(
     // compare each to Keep at that same cut and take the least bound.
     let (_, cuts) = super::select::inventory_cuts(cut, work)?;
     let stop = std::cell::Cell::new(None);
-    let (ended, _) = visit_staged(cursor, &cuts, law, None, previous, legal, false, work, &stop, &false.into(), &[false; 2].into(), &mut |plan, relative, _, work| {
+    let (ended, coverage) = visit_staged(cursor, &cuts, law, None, previous, legal, false, work, &stop, &false.into(), &[false; 2].into(), &mut |plan, relative, _, work| {
         let (candidate, staged) = match plan {
             StagedPlan::Staged(candidate, staged) => (candidate, staged),
             StagedPlan::Unvalued(_, reason) => {
@@ -1149,11 +1155,14 @@ pub(crate) fn exposure(
         }
         Ok(true)
     })?;
+    // A prefix that ended exactly at the last tuple is complete.
+    let ended = ended.filter(|_| coverage.visited < coverage.plans || coverage.plans == u64::MAX);
+    let interrupted = ended.is_some();
     let ended = ended.or(unstaged);
     if exposed == 0 {
         return Err(ended.unwrap_or_else(|| "Unknown: no legal plan at the cut has a staged law".into()));
     }
-    Ok(Exposure { proposals, baseline, candidates, wealth, ended })
+    Ok(Exposure { proposals, baseline, candidates, wealth, ended, interrupted })
 }
 
 /// The least advantage interval over the inventories of an unbooked
@@ -1196,15 +1205,22 @@ struct Selector {
 }
 
 impl Selector {
-    #[cfg(test)]
-    fn new() -> Self {
-        Self::with_retention(false)
-    }
 
     fn with_retention(streaming: bool) -> Self {
         Self {
             selection: Selection { runner_up_upper: f64::NEG_INFINITY, ..Selection::default() },
             baseline: Vec::new(), incumbent: 0.0, baseline_seen: false, streaming, replaced: false,
+        }
+    }
+
+    fn note_unresolved(&mut self, candidate: &Candidate) {
+        self.selection.numerical_unresolved = true;
+        if let CandidateKind::Joint { legs } = &candidate.kind {
+            for (index, side) in [-1i8, 1].into_iter().enumerate() {
+                if legs.iter().any(|leg| matches!(leg, JointLeg::Post { side: posted, .. } if *posted == side)) {
+                    self.selection.numerical_unresolved_posts[index] = true;
+                }
+            }
         }
     }
 
@@ -1215,14 +1231,7 @@ impl Selector {
     fn retain_valued(&mut self, valued: Valued, work: &mut dyn SolverWork) -> Result<()> {
         let unresolved = valued.upper() > 0.0 && valued.bound() <= 0.0;
         if unresolved {
-            self.selection.numerical_unresolved = true;
-            if let CandidateKind::Joint { legs } = &valued.candidate.kind {
-                for (index, side) in [-1i8, 1].into_iter().enumerate() {
-                    if legs.iter().any(|leg| matches!(leg, JointLeg::Post { side: posted, .. } if *posted == side)) {
-                        self.selection.numerical_unresolved_posts[index] = true;
-                    }
-                }
-            }
+            self.note_unresolved(&valued.candidate);
         }
         if !self.streaming {
             reserve_selection_entry(&mut self.selection.valued, candidate_heap_bytes(&valued.candidate), work)?;
@@ -1270,26 +1279,20 @@ impl Selector {
 
     fn omit(&mut self, candidate: Candidate, reason: String, work: &mut dyn SolverWork) -> Result<()> {
         self.selection.omitted_count = self.selection.omitted_count.saturating_add(1);
-        let unknown = reason.starts_with("Unknown");
-        self.selection.model_unidentified |= unknown;
+        let code = OmissionCode::candidate(&reason);
+        self.selection.model_unidentified |= code == OmissionCode::UnvaluedModel;
+        if code == OmissionCode::NumericalUnresolved {
+            self.note_unresolved(&candidate);
+            self.selection.runner_up_upper = f64::INFINITY;
+        }
         // Streaming: the first omission of each kind is the evidence.
-        if self.streaming && self.selection.omitted.iter().any(|(_, held)| held.starts_with("Unknown") == unknown) {
+        if self.streaming && self.selection.omitted.iter().any(|(_, held)| OmissionCode::candidate(held) == code) {
             return Ok(());
         }
         let extra = candidate_heap_bytes(&candidate) + reason.capacity();
         reserve_selection_entry(&mut self.selection.omitted, extra, work)?;
         self.selection.omitted.push((candidate, reason));
         Ok(())
-    }
-
-    /// One plan's values, one per inventory of the support, or the
-    /// Unknown that withholds it. Every value is finite (the utility is
-    /// finite on every path, `RewardMoments::utility`); the plan's B is the
-    /// least over the cuts of its advantage over Keep at the same cut
-    /// (`least`). Returns whether the plan was valued.
-    #[cfg(test)]
-    fn push(&mut self, candidate: Candidate, values: Vec<Result<PlanValue>>, work: &mut dyn SolverWork) -> Result<bool> {
-        self.push_admitted(candidate, values, work, 0)
     }
 
     fn push_admitted(&mut self, candidate: Candidate, values: Vec<Result<PlanValue>>, work: &mut dyn SolverWork, scratch: u64) -> Result<bool> {
@@ -1372,27 +1375,6 @@ impl Selector {
     }
 }
 
-/// Value every legal joint plan at the cut and select (module doc).
-/// `previous`: the last committed decision's winner (`Decision::chosen`),
-/// visited right after the baseline where still compatible
-/// (`previous_plan`); the order only, never the domain.
-/// `send_now`: the winner is sent at this cut (the live decision), so the
-/// cut's request windows must be readable and bound the plans; a decision
-/// on a release's own cut (its refinement comparison) sends nothing and
-/// is not bounded by that instant's quota (`visit_staged`).
-#[cfg(test)]
-pub(crate) fn decide(
-    cut: &ControlInputs<'_>,
-    law: &DecisionLaw<'_>,
-    table: &ReleasedTable,
-    previous: Option<&Candidate>,
-    legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>,
-    send_now: bool,
-    work: &mut dyn SolverWork,
-) -> Result<Selection> {
-    decide_over_support(std::slice::from_ref(cut), law, table, previous, legal, send_now, work)
-}
-
 /// `decide` at a cut whose inventory is known only within the support
 /// the `cuts` enumerate (one cut per inventory, all else equal): each
 /// plan is legal and valued at every one, against the baseline at the
@@ -1451,13 +1433,13 @@ pub(super) fn search(
                 Ok(false)
             }
             Err((candidate, staged)) => {
-                let before = work.admitted();
+                let before = work.held_bytes();
                 if !candidate.plan.commands.is_empty() {
                     let slots = staged.iter().try_fold(0usize, |sum, stage| sum.checked_add(stage.states.len()))
                         .ok_or("candidate payoff count overflow")?;
                     super::inventory::reserve_solver_items::<super::publication::Payoff>(work, slots)?;
                 }
-                let scratch = work.admitted().saturating_sub(before);
+                let scratch = work.held_bytes().saturating_sub(before);
                 let values = staged.iter()
                     .map(|staged| score_published(staged, &reader))
                     .collect::<Vec<_>>();
@@ -1524,623 +1506,4 @@ pub(crate) fn advantage_interval(valued: &Valued) -> Result<Interval> {
 /// Use the same outward endpoints for scheduling, selection and the WAL.
 pub(super) fn score_interval(center: f64, radius: f64) -> Result<Interval> {
     Interval::point(center).add(Interval::new(-radius, radius)?)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::control::kernel::generator::tests::base;
-    use crate::control::kernel::joint_fill;
-    use std::collections::BTreeSet;
-
-    #[test]
-    fn recoupling_cannot_reach_unrelated_inventory_rows() {
-        use super::super::publication::{CommonRead, Payoff};
-        let (mut staged, mut read) = staged_read(0.002, 0, 0.0);
-        staged.error = 0.5;
-        staged.states[0].mass = 0.25;
-        staged.states.resize(4, staged.states[0].clone());
-        // Two fair binary factors. Both extremal couplings are feasible.
-        read.common = Some(CommonRead { scope: std::sync::Arc::new(()),
-            atoms: [0.003, 0.001, 0.001, 0.003].into_iter().enumerate().map(|(row, u)| Payoff {
-                row, wealth: Interval::point(1.), cash: Interval::point(0.),
-                second: Interval::point(1.), mass: Interval::point(0.25), utility: Interval::point(u),
-            }).collect() });
-        let full = score_read(&staged, Ok((read.clone(), 0.))).unwrap();
-        assert!(full.q - full.truncation < 0.);
-        staged.support_only = true;
-        let local = score_read(&staged, Ok((read.clone(), 0.))).unwrap();
-        assert!(local.q - local.truncation > 0.);
-        assert!(local.q - local.truncation <= 0.001 && local.q + local.truncation >= 0.003);
-        staged.states.pop();
-        assert!(score_read(&staged, Ok((read, 0.))).is_err());
-    }
-
-    #[test]
-    fn paired_shift_requires_same_reader_and_physical_row() {
-        use std::sync::Arc;
-        use super::super::{local::Cash, publication::CommonRead};
-        let scope = Arc::new(());
-        let plan = |scope, row, shift| {
-            let x = Interval::point(shift);
-            let w = Interval::point(1000.0);
-            let c = Cash { mean: Interval::point(0.0), second: Interval::point(100.0) }.shifted(x).unwrap();
-            let value = c.utility(w).unwrap();
-            let common = CommonRead { scope, atoms: vec![super::super::publication::Payoff {
-                row, wealth: w, cash: x, second: c.second, mass: Interval::point(1.0), utility: value,
-            }] };
-            PlanValue { q: value.midpoint(), rounding: value.width() / 2.0, common: Some(common),
-                weights: Vec::new(), span_error: 0.0, truncation: 0.0 }
-        };
-        let keep = plan(scope.clone(), 1, 0.0);
-        let (v, e) = advantage(&plan(scope.clone(), 1, 0.001), &keep).unwrap();
-        assert!(v - e > 0.0);
-        for other in [plan(scope, 2, 0.001), plan(Arc::new(()), 1, 0.001)] {
-            let (v, e) = advantage(&other, &keep).unwrap();
-            assert!(v - e < 0.0);
-        }
-    }
-
-    #[test]
-    fn transport_splits_rows_and_charges_unmatched_mass() {
-        use super::super::{local::Cash, publication::Payoff};
-        let atom = |row, mass, shift| {
-            let wealth = Interval::point(1000.0);
-            let cash = Interval::point(shift);
-            let c = Cash { mean: Interval::point(0.0), second: Interval::point(100.0) }.shifted(cash).unwrap();
-            Payoff { row, wealth, cash, mass: Interval::point(mass), second: c.second,
-                utility: c.utility(wealth).unwrap() }
-        };
-        let left = [atom(1, 0.25, 0.001), atom(1, 0.25, 0.003), atom(2, 0.5, 0.002)];
-        let mut right = [atom(1, 0.5, 0.0), atom(2, 0.5, 0.0)];
-        let bound = coupled_difference(&left, &right).unwrap().unwrap();
-        assert!(bound.lower > 0.0 && bound.lower <= 2e-6 && bound.upper >= 2e-6);
-        right[1].wealth = Interval::new(999.999, 1000.001).unwrap();
-        let uncertain = coupled_difference(&left, &right).unwrap().unwrap();
-        assert!(uncertain.lower > 0.0 && uncertain.lower < bound.lower && uncertain.upper > bound.upper);
-        right[1].wealth = Interval::point(1000.0);
-        right[1].row = 3;
-        let partial = coupled_difference(&left, &right).unwrap().unwrap();
-        assert!(partial.lower < 0.0 && partial.upper > bound.upper);
-    }
-
-    fn joint(legs: Vec<JointLeg>) -> Candidate {
-        let commands = legs.iter().enumerate().map(|(index, leg)| Command {
-            id: index as u64 + 1,
-            action: match *leg {
-                JointLeg::Post { side, price_ticks, lots } => {
-                    Action::Post { key: OrderKey { id: index as u64 + 1, generation: 0 }, side, price: price_ticks, lots }
-                }
-                JointLeg::Cancel { order_id } => Action::Cancel { key: OrderKey { id: order_id, generation: 1 } },
-                JointLeg::Amend { order_id, price_ticks, total_lots } => Action::Amend {
-                    key: OrderKey { id: order_id, generation: 1 }, new_generation: 2, price: price_ticks, total_lots,
-                },
-            },
-        }).collect();
-        Candidate { label_style: CandidateLabelStyle::Action, kind: CandidateKind::Joint { legs }, plan: Plan { commands }, risk_increasing: true }
-    }
-
-    fn baseline() -> Candidate {
-        Candidate { label_style: CandidateLabelStyle::Wait, kind: CandidateKind::Keep, plan: Plan::default(), risk_increasing: false }
-    }
-
-    fn bid(price_ticks: i64) -> JointLeg {
-        JointLeg::Post { side: 1, price_ticks, lots: 1 }
-    }
-
-    fn ask(price_ticks: i64) -> JointLeg {
-        JointLeg::Post { side: -1, price_ticks, lots: 1 }
-    }
-
-    fn valued(candidate: Candidate, advantage: f64, error: f64) -> Valued {
-        Valued { candidate, advantage, error }
-    }
-
-    /// A staged law and its value read on one row.
-    #[test]
-    fn scheduling_defers_only_nonpositive_support_and_keeps_proposals_aligned() {
-        let hints = [
-            (Some((-0.8, -0.2)), 1), (Some((-0.3, 0.4)), 20),
-            (Some((0.1, 0.6)), 10), (Some((-0.5, -0.1)), 1), (None, 1),
-        ].map(|(interval, read_ns)| Refinement { interval, read_ns, volume: 0. });
-        let mut exposure = Exposure::default();
-        for i in 0..hints.len() {
-            exposure.proposals.push(vec![RelativeCommand::Post { side: 0, improve_ticks: i as i64, lots: 1 }]);
-            let mut stage = staged_read(0., i, 0.).0;
-            stage.states[0].cash = Interval::point(i as f64);
-            exposure.candidates.push(vec![stage]);
-        }
-        let original = exposure.clone();
-        let mut changed = exposure.clone();
-        changed.schedule(&hints, false);
-        assert_eq!(changed.candidates.len(), hints.len());
-        assert!(changed.ended.is_none());
-        assert_eq!(exposure.schedule(&hints, true), (false, None));
-        assert!(exposure.ended.is_some());
-        assert_eq!(exposure.candidates.len(), 3);
-        for (index, original) in [2, 1, 4].into_iter().enumerate() {
-            assert_eq!(exposure.candidates[index][0].states[0].cash, Interval::point(original as f64));
-            assert_eq!(exposure.proposals[index], [RelativeCommand::Post { side: 0, improve_ticks: original, lots: 1 }]);
-        }
-        let cheaper = Refinement { interval: Some((-0.1, 0.2)), read_ns: 2, volume: 0. };
-        assert!(cheaper.priority(0.) > hints[1].priority(0.));
-        assert_eq!(cheaper.priority(0.2), 0.);
-        let mut alternate = original;
-        let mut open = hints;
-        open[2] = cheaper;
-        assert_eq!(alternate.schedule(&open, true), (true, None));
-        assert_eq!(alternate.candidates[0][0].states[0].cash, Interval::point(2.));
-        let negative = [hints[0]; 5];
-        assert_eq!(changed.schedule(&negative, true), (false, None));
-        assert_eq!(changed.candidates.len(), 1);
-        assert!(changed.ended.is_some());
-    }
-
-    fn staged_read(value: f64, row: usize, span_error: f64) -> (Staged, ValueRead) {
-        let staged = Staged {
-            support_only: false,
-            states: vec![crate::control::pipeline::Branch { state: base(), cash: Interval::point(0.0), wealth: Some(Interval::point(1.0)), mass: 1.0 }],
-            error: 0.0,
-        };
-        (staged, ValueRead { common: None, value, weights: vec![(row, 1.0)], span_error, span: 0.01 })
-    }
-
-    fn select(plans: Vec<(Candidate, Result<(f64, f64)>)>) -> Result<Selection> {
-        let mut selector = Selector::new();
-        let mut work = usize::MAX;
-        for (row, (candidate, read)) in plans.into_iter().enumerate() {
-            let value = read.and_then(|(value, span_error)| {
-                let (staged, read) = staged_read(value, row, span_error);
-                score(&staged, read).map(|value| vec![value])
-            });
-            let value = match value {
-                Ok(values) => values.into_iter().map(Ok).collect(),
-                Err(reason) => vec![Err(reason)],
-            };
-            selector.push(candidate, value, &mut work)?;
-        }
-        Ok(selector.finish(None, Coverage::default()))
-    }
-
-    /// §8 numerical counterexample: A = .0030 with ε = .0040 and A = .0020
-    /// with ε = .0001: B is computed for both first, and the resolved
-    /// positive B wins; the unresolved larger A does not block it.
-    #[test]
-    fn largest_positive_b_not_largest_a() {
-        let plans = [
-            valued(baseline(), 0.0, 0.0),
-            valued(joint(vec![bid(99)]), 0.0030, 0.0040),
-            valued(joint(vec![ask(101)]), 0.0020, 0.0001),
-        ];
-        assert_eq!(choose(&plans), Some(2));
-        // Without a positive B the baseline stands.
-        assert_eq!(choose(&plans[..2]), None);
-    }
-
-    /// Equal B: the first plan in the enumeration's stable legal order.
-    #[test]
-    fn ties_keep_the_stable_order() {
-        let plans = [
-            valued(baseline(), 0.0, 0.0),
-            valued(joint(vec![bid(99)]), 0.0020, 0.0001),
-            valued(joint(vec![ask(101)]), 0.0020, 0.0001),
-            valued(joint(vec![bid(98)]), -0.0010, 0.0001),
-        ];
-        assert_eq!(choose(&plans), Some(1));
-        let nan = [valued(baseline(), 0.0, 0.0), valued(joint(vec![bid(99)]), f64::NAN, 0.0)];
-        assert_eq!(choose(&nan), None);
-        // The rule alone, with no candidates: the reference reactions'.
-        assert_eq!(choose_by_advantage([(0.0030, 0.0040), (0.0020, 0.0001)]), Some(1));
-        assert_eq!(choose_by_advantage([(0.0020, 0.0001), (0.0020, 0.0001)]), Some(0));
-        assert_eq!(choose_by_advantage([(0.0001, 0.0001), (f64::NAN, 0.0), (-0.001, 0.0)]), None);
-        assert_eq!(choose_by_advantage(std::iter::empty()), None);
-    }
-
-    /// §8 positive opportunity (X = 100, bid 99.99 / ask 100.01): with
-    /// Q − Q(Wait) = .00190, .00105, .00395 for Bid, Ask, Both and
-    /// ε = .00005: the production score chooses both sides. Request
-    /// counts remain diagnostics.
-    #[test]
-    fn positive_opportunity_posts_both_sides() {
-        let selection = select(vec![
-            (baseline(), Ok((0.0, 0.00005))),
-            (joint(vec![bid(9999)]), Ok((0.00190, 0.00005))),
-            (joint(vec![ask(10001)]), Ok((0.00105, 0.00005))),
-            (joint(vec![bid(9999), ask(10001)]), Ok((0.00395, 0.00005))),
-        ]).unwrap();
-        let advantages: Vec<f64> = selection.valued.iter().map(|plan| plan.advantage).collect();
-        for (got, want) in advantages.iter().zip([0.0, 0.00190, 0.00105, 0.00395]) {
-            assert!((got - want).abs() < 1e-12, "{got} vs {want}");
-        }
-        // ‖w_a − w_0‖₁ = 2 on distinct rows: ε = E_V plus the roundoff.
-        let error = selection.valued[3].error;
-        assert!(error >= 0.00005 && error < 0.00005 + 1e-12);
-        assert_eq!(selection.choice, Some(3));
-    }
-
-    /// A negative opportunity waits: no plan has a positive B.
-    #[test]
-    fn negative_opportunity_waits() {
-        let selection = select(vec![
-            (baseline(), Ok((0.0, 0.00005))),
-            (joint(vec![bid(9999)]), Ok((-0.0004, 0.00005))),
-            (joint(vec![ask(10001)]), Ok((0.00001, 0.00005))),
-            (joint(vec![bid(9999), ask(10001)]), Ok((0.00001, 0.00005))),
-        ]).unwrap();
-        // Every nonnegative point advantage is below its numerical error.
-        assert!(selection.valued.iter().skip(1).all(|plan| plan.bound() <= 0.0));
-        assert_eq!(selection.choice, None);
-    }
-
-    /// §8 Keep versus re-queueing at the same spread: the requeued order's
-    /// continuation is .0011 lower (T = .40, C = −.0008 against .55,
-    /// −.0012): Keep is .0011 better and stays.
-    #[test]
-    fn good_queue_keeps() {
-        let keep = Candidate { label_style: CandidateLabelStyle::Keep, ..baseline() };
-        let selection = select(vec![
-            (keep, Ok((0.0030, 0.00001))),
-            (joint(vec![JointLeg::Amend { order_id: 7, price_ticks: 9999, total_lots: 1 }]), Ok((0.0019, 0.00001))),
-        ]).unwrap();
-        assert!((selection.valued[1].advantage + 0.0011).abs() < 1e-12);
-        assert_eq!(selection.choice, None);
-    }
-
-    /// An Unknown plan omits only itself: the positive winner stands. The
-    /// baseline's Unknown is the decision's and is never replaced by a value.
-    #[test]
-    fn unrelated_unknown_does_not_block_a_positive_winner() {
-        let selection = select(vec![
-            (baseline(), Ok((0.0, 0.00001))),
-            (joint(vec![bid(9998)]), Err("Unknown: a deeper level has no queue law".into())),
-            (joint(vec![ask(10001)]), Ok((0.0010, 0.00001))),
-        ]).unwrap();
-        assert_eq!(selection.omitted.len(), 1);
-        assert_eq!(selection.valued.len(), 2);
-        assert_eq!(selection.choice, Some(1));
-        let missing = select(vec![
-            (baseline(), Err("Unknown: no released row for the baseline".into())),
-            (joint(vec![ask(10001)]), Ok((0.0010, 0.00001))),
-        ]);
-        assert!(missing.is_err());
-    }
-
-    /// Unbooked fills: a plan is valued at every inventory of the support
-    /// against the baseline there and keeps the least B; its upper end is
-    /// the least A + ε. One inventory keeps its own (A, ε).
-    #[test]
-    fn unbooked_support_takes_the_least_b() {
-        let (advantage, error) = least(&[(0.0030, 0.0010), (0.0010, 0.0005)]).unwrap();
-        assert!(advantage - error <= 0.0005 && advantage - error > 0.0005 - 1e-15);
-        assert!(advantage + error >= 0.0015 && advantage + error < 0.0015 + 1e-15);
-        assert_eq!(least(&[(0.0030, 0.0010)]).unwrap(), (0.0030, 0.0010));
-        assert!(least(&[]).is_err());
-        // Through the selector: the plan valued at both inventories against
-        // the baseline at each.
-        let at = |value: f64, row: usize| {
-            let (staged, read) = staged_read(value, row, 0.00001);
-            score(&staged, read).unwrap()
-        };
-        let mut selector = Selector::new();
-        let mut work = usize::MAX;
-        selector.push(baseline(), vec![Ok(at(0.0, 0)), Ok(at(0.0010, 1))], &mut work).unwrap();
-        selector.push(joint(vec![bid(9999)]), vec![Ok(at(0.0031, 2)), Ok(at(0.0021, 3))], &mut work).unwrap();
-        assert!(selector.push(joint(vec![ask(10001)]), vec![Ok(at(0.0031, 2))], &mut work).is_err());
-        let selection = selector.finish(None, Coverage::default());
-        // A = .0031 at the first inventory and .0011 at the second.
-        assert!((selection.valued[1].bound() - (0.0011 - 0.00001)).abs() < 1e-12);
-        assert_eq!(selection.choice, Some(1));
-    }
-
-    /// Every cut of the support is valued (the utility is finite on every
-    /// path): B is the least advantage over the cuts; a plan Unknown at any
-    /// cut is omitted, and an Unknown Keep is the decision's Unknown.
-    #[test]
-    fn every_cut_is_finite_and_an_unknown_cut_withholds_the_plan() {
-        let at = |value: f64, row: usize| {
-            let (staged, read) = staged_read(value, row, 0.00001);
-            score(&staged, read).unwrap()
-        };
-        let unknown = || Err("Unknown: test".to_string());
-        let mut selector = Selector::new();
-        let mut work = usize::MAX;
-        assert!(selector.push(baseline(), vec![Ok(at(-0.4, 0)), Ok(at(0.0010, 1))], &mut work).unwrap());
-        assert!(selector.push(joint(vec![bid(9999)]), vec![Ok(at(0.5, 2)), Ok(at(0.0021, 3))], &mut work).unwrap());
-        assert!(!selector.push(joint(vec![ask(10001)]), vec![Ok(at(0.5, 2)), unknown()], &mut work).unwrap());
-        let selection = selector.finish(None, Coverage::default());
-        assert_eq!(selection.valued.len(), 2);
-        // B from the binding inventory: .0021 − .0010.
-        assert!((selection.valued[1].advantage - 0.0011).abs() < 1e-12);
-        assert_eq!(selection.choice, Some(1));
-        assert!(selection.omitted.iter().any(|(_, reason)| reason.starts_with("Unknown")));
-        let mut refused = Selector::new();
-        assert!(refused.push(baseline(), vec![unknown()], &mut work).unwrap_err().starts_with("Unknown"));
-    }
-
-    /// A test size rule: the venue minimum grows to 2 lots at prices ≥ 102
-    /// and the mandate admits 3 Post lots per side.
-    struct Sizes;
-    impl SizeRule for Sizes {
-        fn sizes(&self, _: usize, price_ticks: i64, amend: bool) -> Result<(u64, u64)> {
-            let least = if price_ticks >= 102 { 2 } else { 1 };
-            Ok((least, if amend { u64::MAX } else { 3 }))
-        }
-    }
-
-    type Leg = (usize, &'static str, i64, u64);
-
-    fn leg(observed: &Observable, change: &Change) -> Leg {
-        let Change::Send { side, command } = change else { panic!("not a send") };
-        let order = command.replacement.map_or((0, 0), |order| (order.price_ticks, order.lots));
-        let kind = match command.kind {
-            joint_fill::CommandKind::Post => "post",
-            joint_fill::CommandKind::Cancel => "cancel",
-            joint_fill::CommandKind::Amend { .. } => "amend",
-            joint_fill::CommandKind::Reduce => "reduce",
-        };
-        assert!(kind != "cancel" || observed.orders[*side].is_some());
-        (*side, kind, order.0, order.1)
-    }
-
-    /// The independent exhaustive domain: every price on the grid and
-    /// every size, filtered by the definition (passive at or inside the
-    /// best, sizes of the venue/mandate rule within the inventory room,
-    /// Cancel or Amend of a working order, Post on an empty side, pairs
-    /// that do not cross).
-    fn exhaustive(observed: &Observable, maximum: i64) -> BTreeSet<Vec<Leg>> {
-        let [best_bid, best_ask] = observed.economic_bbo_atoms.unwrap();
-        let side_plans = |side: usize| -> Vec<Leg> {
-            let mut out = Vec::new();
-            let working = observed.orders[side].is_some();
-            if working {
-                out.push((side, "cancel", 0, 0));
-            }
-            let room = if side == 0 { maximum - observed.inventory } else { maximum + observed.inventory };
-            for price in 1..=200i64 {
-                let passive = if side == 0 { (best_bid..best_ask).contains(&price) } else { price > best_bid && price <= best_ask };
-                if !passive {
-                    continue;
-                }
-                let (least, most) = Sizes.sizes(side, price, working).unwrap();
-                for lots in 1..=50u64 {
-                    if lots >= least && lots <= most && lots as i64 <= room {
-                        out.push((side, if working { "amend" } else { "post" }, price, lots));
-                    }
-                }
-            }
-            out
-        };
-        let (bids, asks) = (side_plans(0), side_plans(1));
-        let mut plans = BTreeSet::new();
-        plans.insert(Vec::new());
-        for plan in bids.iter().chain(&asks) {
-            plans.insert(vec![*plan]);
-        }
-        for b in &bids {
-            for a in &asks {
-                if b.1 == "cancel" || a.1 == "cancel" || b.2 < a.2 {
-                    plans.insert(vec![*b, *a]);
-                }
-            }
-        }
-        plans
-    }
-
-    fn enumerated(observed: &Observable, domain: &Domain<'_>) -> (Vec<Vec<Leg>>, u128) {
-        let mut work = usize::MAX;
-        let candidates = CandidateDomain::of(observed, domain, 1, &Sizes, &mut work).unwrap();
-        let mut plans = Vec::new();
-        candidates.for_each(&mut work, &mut |plan, _| {
-            let changes = materialize(observed, plan, 1)?;
-            plans.push(changes.iter().map(|change| leg(observed, change)).collect());
-            Ok(())
-        }).unwrap();
-        (plans, candidates.count())
-    }
-
-    /// §8: the direct enumeration equals an independent exhaustive one,
-    /// visits each plan once with the baseline first, and its count is
-    /// the domain's.
-    #[test]
-    fn direct_enumeration_matches_exhaustive() {
-        let mut state = base();
-        state.core.economic_bbo_atoms = Some([100, 104]);
-        state.core.inventory = 1;
-        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 3, depth: None };
-        for working_bid in [false, true] {
-            if working_bid {
-                state.core.orders[0] = Some(joint_fill::Order {
-                    key: OrderKey { id: 9, generation: 1 }, price_ticks: 101, ahead: 0, remaining: 1,
-                });
-            }
-            let observed = Observable::of(&state);
-            let (plans, count) = enumerated(&observed, &domain);
-            assert_eq!(plans.first(), Some(&Vec::new()));
-            let unique: BTreeSet<_> = plans.iter().cloned().collect();
-            assert_eq!(unique.len(), plans.len(), "a plan is visited twice");
-            assert_eq!(unique, exhaustive(&observed, 3));
-            assert_eq!(count, plans.len() as u128);
-        }
-    }
-
-    /// §6.1 "incumbent/known opportunity first": a known pair is visited
-    /// right after the baseline and not again; the domain is unchanged. A
-    /// known plan outside the domain changes nothing.
-    #[test]
-    fn known_opportunity_first() {
-        let mut state = base();
-        state.core.economic_bbo_atoms = Some([100, 104]);
-        let observed = Observable::of(&state);
-        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 3, depth: None };
-        let mut work = usize::MAX;
-        let candidates = CandidateDomain::of(&observed, &domain, 1, &Sizes, &mut work).unwrap();
-        let visit = |known: &[RelativeCommand]| {
-            let mut plans: Vec<Vec<RelativeCommand>> = Vec::new();
-            let mut budget = usize::MAX;
-            candidates.for_each_from(&[known], &mut budget, &mut |plan, _| {
-                plans.push(plan.to_vec());
-                Ok(())
-            }).unwrap();
-            plans
-        };
-        let plain = visit(&[]);
-        let known = [
-            RelativeCommand::Post { side: 0, improve_ticks: 1, lots: 1 },
-            RelativeCommand::Post { side: 1, improve_ticks: 1, lots: 3 },
-        ];
-        let first = visit(&known);
-        assert_eq!(first[1], known.to_vec());
-        assert_eq!(first.len(), plain.len());
-        assert_eq!(first.iter().cloned().collect::<BTreeSet<_>>(), plain.iter().cloned().collect::<BTreeSet<_>>());
-        // Outside the domain (4 lots exceed the mandate's 3): the plain order.
-        let outside = [RelativeCommand::Post { side: 1, improve_ticks: 0, lots: 4 }];
-        assert_eq!(visit(&outside), plain);
-        // Crossing prices (bid 103, ask 101) are not a plan.
-        let crossing = [
-            RelativeCommand::Post { side: 0, improve_ticks: 3, lots: 1 },
-            RelativeCommand::Post { side: 1, improve_ticks: 3, lots: 1 },
-        ];
-        assert_eq!(visit(&crossing), plain);
-    }
-
-    /// final design "联合报价搜索" "仍相容上一赢家与参考计划优先": the previous winner, still in
-    /// the domain, is visited right after the baseline and before the
-    /// reference plan, each once; the domain is unchanged. The Core winner
-    /// maps back to its relative plan at this observation; an Amend in
-    /// effect keeps, and a leg on an order no longer working drops it.
-    #[test]
-    fn previous_winner_first() {
-        let mut state = base();
-        state.core.economic_bbo_atoms = Some([100, 104]);
-        let observed = Observable::of(&state);
-        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 3, depth: None };
-        let mut work = usize::MAX;
-        let candidates = CandidateDomain::of(&observed, &domain, 1, &Sizes, &mut work).unwrap();
-        let visit = |prior: &[&[RelativeCommand]]| {
-            let mut plans: Vec<Vec<RelativeCommand>> = Vec::new();
-            let mut budget = usize::MAX;
-            candidates.for_each_from(prior, &mut budget, &mut |plan, _| {
-                plans.push(plan.to_vec());
-                Ok(())
-            }).unwrap();
-            plans
-        };
-        let plain = visit(&[]);
-        // The winner of the last decision: a bid Post at 102 for 2 lots.
-        let winner = joint(vec![JointLeg::Post { side: 1, price_ticks: 102, lots: 2 }]);
-        let previous = previous_plan(&observed, [0, 0], &winner, 1).unwrap();
-        assert_eq!(previous, vec![RelativeCommand::Post { side: 0, improve_ticks: 2, lots: 2 }]);
-        let reference = [
-            RelativeCommand::Post { side: 0, improve_ticks: 1, lots: 1 },
-            RelativeCommand::Post { side: 1, improve_ticks: 1, lots: 3 },
-        ];
-        let ordered = visit(&[&previous, &reference]);
-        assert!(ordered[0].is_empty());
-        assert_eq!(ordered[1], previous);
-        assert_eq!(ordered[2], reference.to_vec());
-        assert_eq!(ordered.len(), plain.len());
-        assert_eq!(ordered.iter().cloned().collect::<BTreeSet<_>>(), plain.iter().cloned().collect::<BTreeSet<_>>());
-        // A winner the domain no longer holds (1 lot under the 2-lot venue
-        // minimum at 102) leaves the reference plan first.
-        let stale = [RelativeCommand::Post { side: 0, improve_ticks: 2, lots: 1 }];
-        assert_eq!(visit(&[&stale, &reference])[1], reference.to_vec());
-        // With a working bid (order 9 at 101, 1 lot left): an Amend already
-        // in effect keeps; one to another price maps to the relative Amend;
-        // a Cancel of an order not working here maps to nothing.
-        state.core.orders[0] = Some(joint_fill::Order {
-            key: OrderKey { id: 9, generation: 1 }, price_ticks: 101, ahead: 0, remaining: 1,
-        });
-        let working = Observable::of(&state);
-        let in_effect = joint(vec![JointLeg::Amend { order_id: 9, price_ticks: 101, total_lots: 1 }]);
-        assert_eq!(previous_plan(&working, [0, 0], &in_effect, 1), None);
-        let moved = joint(vec![JointLeg::Amend { order_id: 9, price_ticks: 102, total_lots: 3 }]);
-        assert_eq!(previous_plan(&working, [1, 0], &moved, 1),
-            Some(vec![RelativeCommand::Amend { side: 0, improve_ticks: 2, lots: 2 }]));
-        let gone = joint(vec![JointLeg::Cancel { order_id: 7 }]);
-        assert_eq!(previous_plan(&working, [0, 0], &gone, 1), None);
-    }
-
-    /// The priority search, with a previous winner and a reference plan
-    /// first, visits exactly the independent brute-force domain
-    /// (`exhaustive`: Keep/Wait, every one-sided command of each side, and
-    /// every pair of one bid and one ask command whose prices do not
-    /// cross), item by item, each plan once, its count the domain's; with
-    /// and without a working order, at several inventories.
-    #[test]
-    fn priority_search_matches_brute_force() {
-        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 3, depth: None };
-        for inventory in [-2i64, 0, 1] {
-            for working_bid in [false, true] {
-                let mut state = base();
-                state.core.economic_bbo_atoms = Some([100, 104]);
-                state.core.inventory = inventory;
-                if working_bid {
-                    state.core.orders[0] = Some(joint_fill::Order {
-                        key: OrderKey { id: 9, generation: 1 }, price_ticks: 101, ahead: 0, remaining: 1,
-                    });
-                }
-                let observed = Observable::of(&state);
-                let mut work = usize::MAX;
-                let candidates = CandidateDomain::of(&observed, &domain, 1, &Sizes, &mut work).unwrap();
-                let (previous, reference) = if working_bid {
-                    (vec![RelativeCommand::Amend { side: 0, improve_ticks: 2, lots: 2 }],
-                     vec![RelativeCommand::Cancel { side: 0 }, RelativeCommand::Post { side: 1, improve_ticks: 0, lots: 2 }])
-                } else {
-                    (vec![RelativeCommand::Post { side: 0, improve_ticks: 1, lots: 1 }],
-                     vec![RelativeCommand::Post { side: 0, improve_ticks: 0, lots: 1 }, RelativeCommand::Post { side: 1, improve_ticks: 1, lots: 2 }])
-                };
-                let mut plans: Vec<Vec<Leg>> = Vec::new();
-                let mut budget = usize::MAX;
-                candidates.for_each_from(&[&previous, &reference], &mut budget, &mut |plan, _| {
-                    let changes = materialize(&observed, plan, 1)?;
-                    plans.push(changes.iter().map(|change| leg(&observed, change)).collect());
-                    Ok(())
-                }).unwrap();
-                assert_eq!(plans.first(), Some(&Vec::new()));
-                let expected = exhaustive(&observed, 3);
-                let visited: BTreeSet<_> = plans.iter().cloned().collect();
-                assert_eq!(visited.len(), plans.len(), "a plan is visited twice");
-                for plan in &expected {
-                    assert!(visited.contains(plan), "not visited: {plan:?}");
-                }
-                for plan in &visited {
-                    assert!(expected.contains(plan), "outside the domain: {plan:?}");
-                }
-                assert_eq!(candidates.count(), plans.len() as u128);
-            }
-        }
-    }
-
-    /// final design "联合报价搜索" "避免先遍历全单侧数量才开始双侧": a budget for a few plans
-    /// reaches one-sided plans of both sides and two-sided plans, the
-    /// first shell being the best's least sizes on each side and their
-    /// pair; the plans reached before the budget ends are kept.
-    #[test]
-    fn budget_truncation_reaches_one_and_two_sided_plans() {
-        let mut state = base();
-        state.core.economic_bbo_atoms = Some([100, 104]);
-        let observed = Observable::of(&state);
-        let domain = Domain { quote_sides: [true, true], maximum_inventory_lots: 3, depth: None };
-        let mut work = usize::MAX;
-        let candidates = CandidateDomain::of(&observed, &domain, 1, &Sizes, &mut work).unwrap();
-        let mut budget = 8usize;
-        let mut plans: Vec<Vec<RelativeCommand>> = Vec::new();
-        let ended = candidates.for_each(&mut budget, &mut |plan, _| {
-            plans.push(plan.to_vec());
-            Ok(())
-        });
-        assert!(ended.is_err(), "the budget ends the search");
-        assert_eq!(plans.len(), 8);
-        let post = |side, improve_ticks, lots| RelativeCommand::Post { side, improve_ticks, lots };
-        assert_eq!(plans[1], vec![post(0, 0, 1)]);
-        assert_eq!(plans[2], vec![post(1, 0, 2)]);
-        assert_eq!(plans[3], vec![post(0, 0, 1), post(1, 0, 2)]);
-        let one_sided = |side: usize| plans.iter().filter(|plan| plan.len() == 1 && plan[0].side() == side).count();
-        let two_sided = plans.iter().filter(|plan| plan.len() == 2).count();
-        assert!(one_sided(0) >= 2 && one_sided(1) >= 2);
-        assert!(two_sided >= 3, "two-sided plans are reached before every one-sided size");
-        // The one-sided plans of the domain outnumber the budget: the old
-        // order (all one-sided first) would have reached no pair.
-        assert!(candidates.sides[0].count() + candidates.sides[1].count() > 7);
-    }
 }

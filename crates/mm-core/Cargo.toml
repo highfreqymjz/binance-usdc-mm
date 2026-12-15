@@ -3,11 +3,6 @@ name = "mm-core"
 version = "1.0.0"
 edition = "2024"
 rust-version = "1.94"
-[features]
-# Test constructors for other crates' tests (`Model::test_minimal`); never
-# enabled by a production build.
-test-fixtures = []
-
 [dependencies]
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "float_roundtrip"] }
@@ -19,7 +14,3 @@ libm = "0.2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
-
