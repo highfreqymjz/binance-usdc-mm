@@ -667,7 +667,19 @@ fn visit_staged(
                     match stage_cut.stage(cut, (!keep).then_some(&candidate.plan), law.phases, work) {
                         Ok(mut staged) => {
                             for branch in &mut staged.states {
-                                branch.state = branch.state.without_transient();
+                                let state = branch.state.without_transient();
+                                // Both publication and live reads use the generator's
+                                // zero-continuation representative for settled cash.
+                                // The branch retains its actual wealth and prior cash.
+                                // A Post, pending receipt or fill still needs its
+                                // exact queue, Mark and market coordinates.
+                                branch.state = if !state.print_exit && state.core.inventory == 0
+                                    && state.core.settled()
+                                {
+                                    super::terminal::disposal_continuation(state)
+                                } else {
+                                    state
+                                };
                             }
                             all.push(staged);
                         }

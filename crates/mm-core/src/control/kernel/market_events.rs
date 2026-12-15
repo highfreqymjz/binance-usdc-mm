@@ -1563,7 +1563,7 @@ fn saturated_tail(
 }
 
 /// The service law of a print of the unbounded tail (quantities from
-/// `from`, fitted mass `tail_mass`) carried by the saturating observed
+/// `from`, conditional on reaching it) carried by the saturating observed
 /// `mark` at the own order's price (`condition`, its ordinary lots
 /// aside). A tail print of quantity Q keeps the mark's unordinary part,
 /// so its ordinary lots are V = Q − (total − ordinary) (declared: the
@@ -1578,7 +1578,7 @@ fn saturated_tail(
 /// successor. No tail mass is dropped or renormalized.
 #[allow(clippy::too_many_arguments)]
 fn tail_service(
-    service: &crate::control::model::ConditionalServiceLaw, marks_law: &crate::joint::hawkes::MarkLaw, offset: i64, from: i64, tail_mass: f64,
+    service: &crate::control::model::ConditionalServiceLaw, marks_law: &crate::joint::hawkes::MarkLaw, offset: i64, from: i64,
     mark: &crate::joint::response::AlignedTradeMark, condition: crate::control::model::ServiceCondition,
     work: &mut dyn SolverWork,
 ) -> Result<Vec<(u64, f64)>> {
@@ -1591,8 +1591,8 @@ fn tail_service(
     // event. Quantities at the structural prior need no separate atom.
     let mut cursor = from;
     let mut saturated = 0.0;
-    let mass = |lo, hi| marks_law.quantity_interval_mass(offset, lo, hi)
-        .map_err(|reason| unknown(&reason));
+    let mass = |lo, hi| marks_law.partition_weight(offset, from, lo, hi)?
+        .ok_or_else(|| "Unknown: tail service requires a coarser mark partition".to_string());
     let scanned = service.rows.len().saturating_add(service.public.as_ref().map_or(0, |p| p.cells.len()));
     work.charge(scanned)?;
     for lots in service.allocated_quantities(condition.side, condition.distance_ticks, condition.order_lots) {
@@ -1607,7 +1607,7 @@ fn tail_service(
             continue;
         }
         if cursor < quantity {
-            saturated += mass(cursor, Some(quantity - 1))? / tail_mass;
+            saturated += mass(cursor, Some(quantity - 1))?;
         }
         cursor = quantity.checked_add(1).ok_or("Unknown: tail quantity overflow")?;
         let before = work.held_bytes();
@@ -1615,7 +1615,7 @@ fn tail_service(
         let temporary = work.held_bytes().saturating_sub(before);
         for (lots, probability) in distribution {
             let lots = lots.min(ordinary);
-            let share = weight / tail_mass * probability;
+            let share = weight * probability;
             if !(share > 0.0 && share.is_finite()) {
                 return Err("Unknown: unrepresentable conditional tail service mass".into());
             }
@@ -1626,7 +1626,7 @@ fn tail_service(
         }
         work.release_scratch(temporary);
     }
-    saturated += mass(cursor, None)? / tail_mass;
+    saturated += mass(cursor, None)?;
     if saturated > 0.0 {
         if !served.contains_key(&ordinary) {
             crate::control::inventory::reserve_tree_entry(work, &served)?;
@@ -1707,8 +1707,21 @@ impl ProductionLaw<'_> {
         let mut resolved = Vec::new();
         resolved.try_reserve_exact(quantities.len()).map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: resolved trades"))?;
         let mut resolved_mass = 0.0;
+        let weight = |lo, hi| marks_law.partition_weight(transition.offset, lower, lo, hi);
+        let mass = |lo, hi| weight(lo, hi)?
+            .ok_or_else(|| "Unknown: trade range requires a coarser mark partition".to_string());
+        let total_mass = mass(lower, upper)?;
         let last_observation = quantities.last().copied();
         for lots in quantities {
+            // Never isolate an atom (or leave a suffix) that cannot
+            // carry its own weight. Observations are ordered. Stopping
+            // here leaves the *entire* remaining interval in the last
+            // hole below, including all its unobserved quantities.
+            let Some(atom) = weight(lots, Some(lots))? else { break };
+            if upper.is_none_or(|hi| lots < hi) {
+                let Some(next) = lots.checked_add(1) else { break };
+                if weight(next, upper)?.is_none() { break; }
+            }
             let before = work.held_bytes();
             let shares = self.response.aligned_trade_shares(transition.channel, lots, |_| true, work)?;
             // Never scale the identified prints up to silently replace a
@@ -1725,16 +1738,14 @@ impl ProductionLaw<'_> {
                 work.release_scratch(work.held_bytes().saturating_sub(before));
                 continue;
             }
-            let mass = marks_law.quantity_interval_mass(transition.offset, lots, Some(lots))?;
-            if mass > 0.0 {
-                resolved_mass += mass;
-                resolved.push((lots, shares, mass));
+            if atom > 0.0 {
+                resolved_mass += atom;
+                resolved.push((lots, shares, atom));
             } else {
                 drop(shares);
                 work.release_scratch(work.held_bytes().saturating_sub(before));
             }
         }
-        let total_mass = marks_law.quantity_interval_mass(transition.offset, lower, upper)?;
         // An unbounded range beyond its largest observed print: the
         // fitted law's own mass of the quantities above it (never the
         // observed mass renormalized), carried by the FIFO-saturated
@@ -1742,8 +1753,32 @@ impl ProductionLaw<'_> {
         let unobserved = match (upper, resolved.last()) {
             (None, Some(&(largest, _, _))) if Some(largest) == last_observation => {
                 let from = largest.checked_add(1).ok_or("trade range overflow")?;
-                let mass = marks_law.quantity_interval_mass(transition.offset, from, None)?;
-                (mass > 0.0).then_some((from, mass))
+                // For any saturating observed mark its nonordinary part
+                // is at most largest. A service exception at V therefore
+                // has Q - from <= V - 1. If a required refinement can
+                // lose even one atom, leave the extrapolation in the
+                // stopped interval instead of assuming FIFO there.
+                let side = match self.aggressor.get(transition.channel) {
+                    Some(1) => 1,
+                    Some(-1) => 0,
+                    _ => return Err("trade channel has no aggressor side".into()),
+                };
+                let public = self.service.public.as_ref().filter(|table| table.strength.is_some());
+                work.charge(self.service.rows.len().saturating_add(public.map_or(0, |table| table.cells.len())))?;
+                let furthest = self.service.rows.iter()
+                    .filter(|row| row.condition.side == side && row.allocation_probability != 1.0)
+                    .map(|row| row.condition.ordinary_lots)
+                    .chain(public.into_iter().flat_map(|table| table.cells.iter())
+                        .filter(|cell| cell.side == side && cell.served < cell.ordinary)
+                        .map(|cell| cell.ordinary_lots))
+                    .max().unwrap_or(0);
+                let can_split = match i64::try_from(furthest).ok().and_then(|n| from.checked_add(n)) {
+                    Some(end) if end == from => true,
+                    Some(end) => marks_law.partition_weight(transition.offset, from, end - 1, Some(end - 1))?.is_some()
+                        && marks_law.partition_weight(transition.offset, from, end, None)?.is_some(),
+                    None => false,
+                };
+                if can_split { Some((from, mass(from, None)?)) } else { None }
             }
             _ => None,
         };
@@ -1754,12 +1789,12 @@ impl ProductionLaw<'_> {
         let mut cursor = Some(lower);
         for &(lots, _, _) in &resolved {
             if let Some(lo) = cursor && lo < lots {
-                missing += marks_law.quantity_interval_mass(transition.offset, lo, Some(lots - 1))?;
+                missing += mass(lo, Some(lots - 1))?;
             }
             cursor = lots.checked_add(1);
         }
         if let Some(lo) = cursor && unobserved.is_none() && upper.is_none_or(|hi| lo <= hi) {
-            missing += marks_law.quantity_interval_mass(transition.offset, lo, upper)?;
+            missing += mass(lo, upper)?;
         }
         let rounding = 64.0 * f64::EPSILON * total_mass.max(covered + missing)
             * (resolved.len() as f64 + 2.0);
@@ -1813,7 +1848,7 @@ impl ProductionLaw<'_> {
                 out.push(PredictedEvent { rate: 0., marks: Vec::new() });
                 continue;
             }
-            let tail_entry = tail.as_ref().map(|(from, _, mass)| (cached.entries.len(), *from, *mass));
+            let tail_entry = tail.as_ref().map(|(from, _, _)| (cached.entries.len(), *from));
             let resolved = cached.entries.iter().map(|(lots, shares, mass)| (*lots, shares, *mass))
                 .chain(tail.iter().map(|(from, shares, mass)| (*from, shares, *mass)));
             // One event per transition: the quantities are marks of it,
@@ -1824,7 +1859,7 @@ impl ProductionLaw<'_> {
             let mut event_marks: Vec<JointMark> = Vec::new();
             for (entry, (_lots, shares, mass)) in resolved.enumerate() {
                 let share = mass / resolved_mass;
-                let tail = tail_entry.filter(|(index, ..)| *index == entry).map(|(_, from, mass)| (from, mass));
+                let tail = tail_entry.filter(|(index, _)| *index == entry).map(|(_, from)| from);
                 // Write directly into the event. Only this suffix is
                 // conditional on the current quantity. Charging the
                 // entire prefix on each append makes a linear support
@@ -1850,8 +1885,8 @@ impl ProductionLaw<'_> {
                                 order_lots: order.remaining,
                                 ordinary_lots: ordinary,
                             };
-                            if let Some((from, tail_mass)) = tail {
-                                tail_service(self.service, marks_law, transition.offset, from, tail_mass, mark, condition, work)?
+                            if let Some(from) = tail {
+                                tail_service(self.service, marks_law, transition.offset, from, mark, condition, work)?
                             } else {
                                 let p = self.service.allocation_probability(condition);
                                 crate::control::model::service_distribution(ordinary, p, work)?
@@ -3023,8 +3058,9 @@ impl ProductionLaw<'_> {
             || c.unreported.iter().any(Option::is_some) || c.awaiting_receipt.iter().any(Option::is_some)
             || (!resting && c.pending.iter().all(Option::is_none))
             || c.pending.iter().flatten().any(|p| p.kind != CommandKind::Post || p.replacement.is_none())
-            || self.growth.is_none() || self.queue.is_none() || self.touch.is_none()
-            || self.mark.is_err() || self.shift.is_err() || self.phases[0].is_err() || self.phases[1].is_err()
+            // PriceGrowth already certifies the shift, mark and required
+            // command clocks. Level events check their own local inputs.
+            || self.growth.is_none()
         { return Ok(false); }
         Ok(self.gap_support(state, work)?.missing(state))
     }
@@ -3164,11 +3200,9 @@ impl ProductionLaw<'_> {
         let Some(ConditionRow::Built { trades, .. }) = self.condition.get(leaf) else { return Ok(unavailable) };
         let mut gap = unavailable;
         for (index, t) in trades.iter().enumerate().filter(|(_, t)| t.rate > 0.) {
-            let Some(classes) = self.response.joint_classes.get(t.channel) else { return Ok(unavailable) };
-            work.charge(classes.len())?;
-            if !classes.iter().any(|c| !c.aligned_marks.is_empty()) || classes.iter().any(|c| !c.tilt.is_empty()) {
-                return Ok(unavailable);
-            }
+            // Use exactly the partition that trades() will consume.
+            // Empty and tilted classes have unresolved mass, not complete
+            // coverage. Never erase a gap found in another channel.
             let resolved = self.resolve(leaf, index, t, work)?;
             gap.fixed |= resolved.missing > 0.;
             if !gap.fixed && resolved.unobserved.is_some() {

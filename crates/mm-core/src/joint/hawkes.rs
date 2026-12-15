@@ -167,14 +167,50 @@ impl MarkLaw {
             && self.tail_probability > 0.0
             && upper.is_none_or(|hi| lo <= hi)
         {
-            let log_survival = (-self.tail_success).ln_1p();
-            let survival = ((lo - self.tail_start) as f64 * log_survival).exp();
-            let fraction = upper.map_or(1.0, |hi| {
-                -((hi - lo + 1) as f64 * log_survival).exp_m1()
-            });
-            return Some((lo, self.tail_probability * survival * fraction));
+            return Some((lo, self.tail_probability * self.geometric_weight(self.tail_start, lo, upper)));
         }
         None
+    }
+
+    /// P(lo <= Q <= hi | Q >= origin) inside the geometric component.
+    /// Cancel the common survival analytically, before either absolute
+    /// probability is rounded. A zero for a nonempty interval means the
+    /// caller must keep a coarser partition, never delete the interval.
+    fn geometric_weight(&self, origin: i64, lo: i64, hi: Option<i64>) -> f64 {
+        let log_survival = (-self.tail_success).ln_1p();
+        let survival = ((lo - origin) as f64 * log_survival).exp();
+        let fraction = hi.map_or(1.0, |end| {
+            -((end - lo + 1) as f64 * log_survival).exp_m1()
+        });
+        survival * fraction
+    }
+
+    /// Relative weights for a refinement of one physical transition.
+    /// The transition rate already contains its absolute mark mass.
+    /// None requests a coarser partition when a positive geometric
+    /// component would lose relative precision in the subnormal range.
+    pub(crate) fn partition_weight(
+        &self, offset: i64, origin: i64, lo: i64, hi: Option<i64>,
+    ) -> Result<Option<f64>> {
+        if origin < 1 || lo < origin || hi.is_some_and(|end| end < lo) {
+            return Err("invalid mark partition interval".into());
+        }
+        if offset != self.tail_offset || self.tail_probability == 0.0 {
+            return self.quantity_interval_mass(offset, lo, hi).map(Some);
+        }
+        if origin < self.tail_start {
+            // A mixed partition has finite-bin weights in absolute
+            // units. Do not cancel the tail probability in only part
+            // of it, even for a subinterval wholly inside the tail.
+            if self.geometric_quantity_mass(offset, lo, hi)
+                .is_some_and(|(_, part)| part < f64::MIN_POSITIVE)
+            {
+                return Ok(None);
+            }
+            return self.quantity_interval_mass(offset, lo, hi).map(Some);
+        }
+        let weight = self.geometric_weight(origin, lo, hi);
+        Ok((weight >= f64::MIN_POSITIVE).then_some(weight))
     }
 
     /// E[g(Q)] for g(q) = q/(q + s) (`Channel::excitation_strength`) under

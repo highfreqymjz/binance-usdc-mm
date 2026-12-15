@@ -335,7 +335,13 @@ pub(crate) fn core_cut_state<'a>(cut: &'a ControlInputs<'_>) -> Result<(joint_fi
     if initial.inventory != cut.inventory_lots && initial.inventory != 0 {
         return Err("Unknown: an unbooked reduction requires an updated collateral cut".into());
     }
-    if initial.inventory == 0 && initial.isolated_basis.is_some() {
+    // A flat isolated account need not have a position-risk row. There
+    // is no carried position principal or margin. Seed the coordinate
+    // before hidden fills and future executions so the first opening
+    // posts its own margin and fee. Never infer a nonflat basis.
+    if initial.inventory == 0
+        && (cut.contract.liquidation_fee_18.is_some() || initial.isolated_basis.is_some())
+    {
         initial.isolated_basis = Some([0; 2]);
     }
     track_own_levels(cut, &mut initial)?;
