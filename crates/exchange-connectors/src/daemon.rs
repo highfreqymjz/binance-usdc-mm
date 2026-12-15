@@ -3128,6 +3128,7 @@ pub fn shutdown_is_clean(
             .zip(sweep.algo_ns)
             .is_some_and(|(checked, swept)| checked >= swept);
     shutdown_is_flat(state)
+        && state.position_confirmed
         && state.ledger.missing_fees() == 0
         && workers_quiescent
         && swept

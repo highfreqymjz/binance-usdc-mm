@@ -180,7 +180,7 @@ handback() {
     # Interrupted after the emergency ledger was archived: the promoted
     # ledger and handback.json are already in place.
     [[ -f $dir/handback.json ]] || { echo "handback marker without its emergency ledger or handback.json: inspect $dir" >&2; exit 3; }
-    identity=$(handback_verify "$archive/emergency/core.wal")
+    identity=$(handback_verify "$archive/emergency/core.wal" --require-clean-stop)
     promoted=$(handback_verify "$dir/core.wal")
     [[ $identity == "$promoted" ]] || handback_fail "archived and promoted ledgers differ"
     mv -- "$marker" "$archive/handback.pending"
@@ -329,8 +329,7 @@ r = json.load(open(sys.argv[1]))
 sys.exit(0 if r.get("clean_shutdown") is True and r.get("position") == 0 else 1)' "$report"; then
     systemctl stop "$watchdog"
     if [[ -e $dir/emergency/core.wal ]]; then
-      echo "takeover during stop; no flat receipt for the emergency WAL" >&2
-      exit 3
+      handback
     fi
     protect_on_exit=0
     echo "stopped: flat and reconciled"
@@ -338,11 +337,38 @@ sys.exit(0 if r.get("clean_shutdown") is True and r.get("position") == 0 else 1)
     handback
     protect_on_exit=0
     echo "stopped: watchdog certified a clean stop and handed back the ledger"
+  elif [[ ( $active == inactive || $active == failed ) && -f $dir/handback.json ]]; then
+    # A previous stop finished handback but no Trader has consumed it yet.
+    systemctl stop "$watchdog"
+    if [[ -e $dir/emergency/core.wal ]]; then
+      handback
+    else
+      handback_verify "$dir/core.wal" --require-clean-stop >/dev/null
+    fi
+    protect_on_exit=0
   else
     echo "stop not certified flat; requesting independent protection ($watchdog)" >&2
     [[ -f $report ]] && python3 -I -c 'import json,sys; r=json.load(open(sys.argv[1])); print({k: r.get(k) for k in ("clean_shutdown","position","halted")})' "$report" >&2
     exit 1
   fi
+}
+
+clear_learning() {
+  # A clean stop has no remaining execution duties. Only disposable model
+  # files are removed. Never glob the ledger, authority or accounting logs.
+  sudo -n -u mm python3 -I - "$dir" <<'PYCACHE'
+import os, pathlib, re, sys
+root = pathlib.Path(sys.argv[1])
+for file in root.iterdir():
+    if re.fullmatch(r"trader-learning(?:-v[0-9]+)?\.json\.gz(?:\.partial)?|model_lifecycle\.json(?:\.partial)?", file.name):
+        if file.is_file() and not file.is_symlink():
+            file.unlink()
+fd = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    os.fsync(fd)
+finally:
+    os.close(fd)
+PYCACHE
 }
 
 do_status() {
@@ -400,7 +426,7 @@ PYSTATUS
 recovery_check() {
   as_mm "$staged/bin/exchange-connectors" --venue "$(as_mm printenv VENUE)" \
     --environment live --symbol "$(as_mm printenv SYMBOL)" \
-    --maximum-bytes "$(record_bound)" recovery-check --config "$dir/config.json" --wal "$1"
+    --maximum-bytes "$(record_bound)" recovery-check --config "$dir/config.json" --wal "$1" "${@:2}"
 }
 
 stage_release() {
@@ -458,6 +484,7 @@ PYFILES
     exit 0
   fi
   [[ $change == changed ]] || exit 78
+  previous=$source
   stage_release "$1"
   check_instance "$staged/bin"
   if [[ -e $dir/emergency/core.wal ]]; then
@@ -471,7 +498,7 @@ operation=$1
 shift
 case $operation in
   start) do_start ;;
-  stop) do_stop ;;
+  stop) do_stop; clear_learning ;;
   install) install_first "$1" ;;
   status) do_status ;;
   # do_stop includes any emergency handback before activation.
@@ -479,9 +506,33 @@ case $operation in
     preflight "$1"
     do_stop
     if [[ -n $checked_config ]]; then verify_instance; fi
-    recovery_check "$dir/core.wal"
+    recovery_check "$dir/core.wal" --require-clean-stop
     bash "$staged/bin/mm-release-install.sh" --release "$staged" --switch
-    do_start ;;
+    clear_learning
+    do_start
+    # Remove only the verified former installation. No arbitrary path, old
+    # staging directory, or state directory is ever a deletion target.
+    python3 -I - "$previous" "$staged" <<'PYPRUNE'
+import hashlib, json, pathlib, re, shutil, sys
+old, active = map(pathlib.Path, sys.argv[1:])
+root = pathlib.Path("/opt/mm/releases")
+if (not shutil.rmtree.avoids_symlink_attacks or old == active
+        or old.parent != root or old.resolve(strict=True) != old
+        or not re.fullmatch("[0-9a-f]{64}",old.name)
+        or pathlib.Path("/opt/mm/current").resolve(strict=True) != active):
+    sys.exit("cannot establish previous release ownership")
+raw = (old/"manifest.json").read_bytes()
+if hashlib.sha256(raw).hexdigest() != old.name:
+    sys.exit("previous manifest changed")
+files = set(json.loads(raw)["files"]) | {"manifest.json"}
+for entry in old.rglob("*"):
+    relative = entry.relative_to(old).as_posix()
+    if entry.is_symlink() or not ((entry.is_dir() and relative in {"bin","systemd"})
+                                or (entry.is_file() and relative in files)):
+        sys.exit("unmanaged previous release content; cleanup refused")
+shutil.rmtree(old)
+PYPRUNE
+    ;;
   *) exit 64 ;;
 esac
 SERVER_SH

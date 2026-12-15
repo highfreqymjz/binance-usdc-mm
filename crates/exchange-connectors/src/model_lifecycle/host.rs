@@ -34,13 +34,9 @@
 //!   budget; statistics that lose their records after that are formed
 //!   again at the head and report the span as unobserved.
 //! - The statistics are written beside each Core checkpoint, at its cut.
-//!   A restart replays the retained records after that cut through the same
-//!   observer. When the ledger no longer holds those records (a watchdog
-//!   takeover handed back: the promoted ledger starts after the takeover's
-//!   own checkpoints), the saved statistics continue at the oldest later
-//!   Core checkpoint and the span between is reported as unobserved.
-//!   Only a missing statistics checkpoint permits rebuilding from the
-//!   complete WAL. A missing prefix, invalid checkpoint or failed observation is an error.
+//!   A clean stop starts a new learning cut with no historical statistics.
+//!   On abnormal interruption we still authenticate the retained evidence,
+//!   report gaps and refuse unverifiable private history.
 use super::{
     background::{self, BackgroundStatus, Kind, Shortage},
     learner::{Awaits, CommandReconciliation, QuotePublisher, ExecutionInputs, LearnerState, Publication},
@@ -584,10 +580,11 @@ fn archived_ancestry(
     Ok(false)
 }
 
-/// Validate a fixed authenticated cut without opening a writer, acquiring
-/// trading authority, or contacting the venue. Handback must still verify
-/// the promoted primary with its own learning evidence before switching.
-pub fn check_recovery(config: ConfigFile, wal: &std::path::Path) -> Result<serde_json::Value> {
+/// Check the real ledger and authorization without starting a writer,
+/// restoring derived statistics or contacting the venue.
+pub fn check_recovery(
+    config: ConfigFile, wal: &std::path::Path, require_clean_stop: bool,
+) -> Result<serde_json::Value> {
     let limit = config.maximum_record_bytes;
     let report = Engine::verify_offline(wal, limit)?;
     if report.torn_tail.is_some() || report.checkpoints.iter().any(|(_, result)| result.is_err()) {
@@ -600,6 +597,9 @@ pub fn check_recovery(config: ConfigFile, wal: &std::path::Path) -> Result<serde
     }
     let state = Engine::inspect_state(wal, limit, mm_core::journal::TailPolicy::Strict)?;
     config.binding.check_state(&state)?;
+    if require_clean_stop && !state.certified_stop() {
+        return Err("release switch requires a final certified clean stop".into());
+    }
     if mm_core::joint::controller::fingerprint(&state.config.mandate)?
         != mm_core::joint::controller::fingerprint(&config.core.mandate)?
     {

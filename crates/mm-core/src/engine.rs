@@ -6212,6 +6212,13 @@ impl State {
         self.ledger.position == 0 && self.execution_settled()
     }
 
+    /// Teardown disconnected the private stream. Use the final committed
+    /// stop receipt, not the invalidated connection flag, as the exit proof.
+    pub fn certified_stop(&self) -> bool {
+        self.service_stop.as_ref().is_some_and(|s| s.clean && s.sequence == self.sequence)
+            && self.session_settled() && self.ledger.missing_fees() == 0
+    }
+
     /// No resting order, unsettled terminal report or pending command.
     pub fn execution_settled(&self) -> bool {
         self.active_order_ids().is_empty()

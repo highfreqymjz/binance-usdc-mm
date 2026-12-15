@@ -127,8 +127,10 @@ enum Mode {
         #[arg(long)]
         checkpoint: PathBuf,
     },
-    /// Inspect a recovery cut offline using the live ledger and learning readers.
+    /// Inspect the ledger and mandate offline, without loading a model.
     RecoveryCheck {
+        #[arg(long)]
+        require_clean_stop: bool,
         #[arg(long)]
         config: PathBuf,
         #[arg(long)]
@@ -525,9 +527,9 @@ fn run_cli(cli: Cli) -> Result<()> {
             )?;
             write_json(&mut std::io::stdout().lock(), &cleared)
         }
-        Mode::RecoveryCheck { config, wal } => {
+        Mode::RecoveryCheck { config, wal, require_clean_stop } => {
             let report = exchange_connectors::model_lifecycle::check_recovery(
-                cli.load_config(config)?, wal,
+                cli.load_config(config)?, wal, *require_clean_stop,
             )?;
             write_json(&mut std::io::stdout().lock(), &report)
         }
@@ -545,9 +547,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 let state = mm_core::engine::Engine::inspect_state(
                     wal, cli.byte_limit()?, mm_core::journal::TailPolicy::Strict,
                 )?;
-                if !state.service_stop.as_ref().is_some_and(|s| s.clean && s.sequence == state.sequence)
-                    || !state.session_settled() || state.ledger.missing_fees() != 0
-                {
+                if !state.certified_stop() {
                     return Err("no final clean stop on the protected ledger".into());
                 }
             }
