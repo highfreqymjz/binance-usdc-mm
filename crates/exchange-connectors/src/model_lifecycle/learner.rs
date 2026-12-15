@@ -687,11 +687,17 @@ impl LevelRemovalStatistics {
                 self.forget(side);
             }
             if let Some(mut level) = self.followed[side].take() {
-                let followed_seconds = after.clock_ns.saturating_sub(level.since_ns) as f64 / 1e9;
-                self.lot_seconds[side] += (level.level_lots - level.own_lots).max(0) as f64 * followed_seconds;
-                self.level_seconds[side] += followed_seconds;
-                level.since_ns = after.clock_ns;
                 let own = own_at(level.price_atoms);
+                // Integrate each constant exposure once, at the same
+                // observation as its count, or when its basis changes.
+                // An intervening ticker is not a new queue sample.
+                let closes_depth = matches!(depth, Some((Some(to), false)) if to > level.depth_ms);
+                if closes_depth || own != level.own_lots || best != Some(level.price_atoms) {
+                    let seconds = after.clock_ns.saturating_sub(level.since_ns) as f64 / 1e9;
+                    self.lot_seconds[side] += (level.level_lots - level.own_lots).max(0) as f64 * seconds;
+                    self.level_seconds[side] += seconds;
+                    level.since_ns = after.clock_ns;
+                }
                 let own_filled: i64 = facts.iter().filter_map(|fact| match fact {
                     mm_core::input::Fact::Fill { trade, .. }
                         if trade.price == level.price_atoms && (trade.side > 0) == (own_side > 0) => Some(trade.quantity / units.lot),
@@ -3741,7 +3747,7 @@ impl LearnerState {
         // booked in the unobserved span was not seen arriving: the trades
         // waiting for it are settled from the ledger when it next changes.
         self.execution.entry.invalidate_decision_fill_history();
-        self.execution.labels.resume_after_gap(state, &self.execution.entry, &mut self.execution.queue_removal.forgetting)?;
+        self.execution.labels.resume_after_gap(state, cut, &self.execution.entry, &mut self.execution.queue_removal.forgetting)?;
         self.execution.interrupt(state);
         // An order still open rested through records that were not observed
         // (its fills there are not counted): its exposure is not counted
@@ -3900,19 +3906,19 @@ impl LearnerState {
         execution.queue_removal.observe(
             before, event, after, &execution.entry, &fills, &zero_fill_terminals,
         );
-        execution.labels.observe(sequence, before, event, after, cut.as_deref(), &execution.entry, &mut execution.queue_removal.forgetting)?;
+        execution.labels.observe((sequence, hash), before, event, after, cut.as_deref(), &execution.entry, &mut execution.queue_removal.forgetting)?;
         execution.commands.observe_channel(event);
         let recent = &mut execution.decision_cuts;
         if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. }) {
             recent.clear();
+        } else if before.control.is_some() && recent.back().is_none_or(|last| last.sequence != before.sequence) {
+            // The next observer already receives 'after' as 'before'.
+            // Retain only departing cuts that could have supplied a decision.
+            recent.push_back(Arc::clone(before));
         }
         // A decision's review ends within the Mark's continuity bound of its
         // cut (`State::market_applicable_until_ns`): older cuts bind none.
         let age = mm_core::facts::MARK_CONTINUITY_NS;
-        if recent.back().is_none_or(|last| !Arc::ptr_eq(last, before)) {
-            recent.push_back(Arc::clone(before));
-        }
-        recent.push_back(Arc::clone(after));
         while recent.front().is_some_and(|state| state.clock_ns.saturating_add(age) < after.clock_ns) {
             recent.pop_front();
         }
@@ -4097,6 +4103,8 @@ struct CoreHistoryCounts {
 
 #[derive(Serialize)]
 struct Status<'a> {
+    first_missing_ordinary_row: Option<&'a (usize, String)>,
+    unbuilt_ordinary_rows: Option<usize>,
     contract: &'a str,
     wal_sequence: Option<u64>,
     execution_fills: u64,
@@ -5089,8 +5097,11 @@ impl ControlSolver {
         let correction_budget_bytes = current.position.as_ref().map_or(0, |(_, _, state)| {
             state.calibration_index_budget_bytes() as usize
         });
+        let rows = self.release_solve.as_ref().map(|(_, solve)| solve.row_diagnostics());
         self.pending_status = encode_status(
             &Status {
+                first_missing_ordinary_row: rows.and_then(|r| r.0),
+                unbuilt_ordinary_rows: rows.map(|r| r.1),
                 contract: &learner_identity,
                 wal_sequence: current.position.as_ref().map(|p| p.0),
                 execution_fills: current.execution.fills,

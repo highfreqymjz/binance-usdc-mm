@@ -109,7 +109,7 @@ sudo() {
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             keep = {".env", "mm.env", "core.wal", "handback.json", "trader-learning-vx.json.gz"}
-            old = "trader-learning-v22.json.gz"
+            old = "trader-learning-v23.json.gz"
             for name in keep | {CURRENT, CURRENT + ".partial", old, "model_lifecycle.json"}:
                 (directory / name).write_text(name)
             link = directory / (old + ".partial")

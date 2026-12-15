@@ -458,6 +458,10 @@ pub(crate) trait EventLaw {
     /// exists. Direct decision seeds always need their own event law.
     fn beyond_depth_support(&self, _state: &ModelState) -> bool { false }
 
+    /// Before any exposure becomes executable the whole remaining cash
+    /// can sometimes be enclosed without identifying a point trade law.
+    fn censored_post(&self, _state: &ModelState, _work: &mut dyn SolverWork) -> Result<bool> { Ok(false) }
+
     fn predict(&self, state: &ModelState, contract: &crate::contracts::Contract, work: &mut dyn SolverWork) -> Result<Prediction>;
     fn disposal_depth(&self) -> Option<&super::super::model::DisposalDepthLaw> {
         None
@@ -912,6 +916,9 @@ pub(crate) enum RowStatus {
     /// The event law or a successor could not be read; the row is absent
     /// and every value depending on it is unavailable.
     Missing(String),
+    /// A flat delayed Post with incomplete public mark attribution. Not a
+    /// point law. Its full-time cash interval must include nonexecution.
+    CensoredPost,
     /// The work budget stopped before this row was built.
     Unbuilt,
 }
@@ -1819,6 +1826,17 @@ impl RowAssembly {
                 return Err(reason);
             }
             let state = representatives.nodes[index].state();
+            // A censored root has no point generator and is never reused as
+            // one. The rolling reader must independently certify all the
+            // cash moments for every duration including the zero-fill case.
+            if retain_rewards && counting.is_none() && self.shared_horizon_ns.is_some()
+                && index < seeds && law.censored_post(&state, work)?
+            {
+                built[index] = Err(RowStatus::CensoredPost);
+                reach[index - first].p = -1.0;
+                next += 1;
+                continue;
+            }
             let restored = match &self.prior_rows {
                 Some(cache) if retain_rewards && counting.is_none() =>
                     cache.restore(&state, index, representatives, work),
@@ -2186,7 +2204,7 @@ impl JointRows {
         let mut certified = vec![true; n];
         let mut stack: Vec<usize> = (0..n).filter(|&i| match self.status[i] {
             RowStatus::Built => false,
-            RowStatus::Unbuilt => !boundary[i],
+            RowStatus::Unbuilt | RowStatus::CensoredPost => !boundary[i],
             RowStatus::Missing(_) => true,
         }).collect();
         for &i in &stack {
@@ -2194,7 +2212,7 @@ impl JointRows {
         }
         // A certified boundary is a leaf: its (truncated) entries are
         // covered by its certificate, not read.
-        let leaf = |i: usize| self.status[i] == RowStatus::Unbuilt && boundary[i];
+        let leaf = |i: usize| matches!(self.status[i], RowStatus::Unbuilt | RowStatus::CensoredPost) && boundary[i];
         while let Some(j) = stack.pop() {
             for &i in &source[incoming[j]..incoming[j + 1]] {
                 if certified[i] && !leaf(i) {

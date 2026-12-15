@@ -516,7 +516,7 @@ impl ProjectedNaturalGradient {
     /// The minimizer x of (x − y)ᵀ RᵀR (x − y) over x_j ≥ 0 for
     /// j ≥ `unconstrained`, by the primal active-set method: `held` marks
     /// the coordinates at 0, whose multipliers are nonnegative at the
-    /// result. `information` receives RᵀR when any coordinate is held.
+    /// result. Keep R in square-root form even on a constrained face.
     #[allow(clippy::too_many_arguments)]
     fn project(
         r: &[f64],
@@ -537,21 +537,15 @@ impl ProjectedNaturalGradient {
         if !held.contains(&true) {
             return Ok(());
         }
-        information.clear();
-        information.extend((0..n * n).map(|index| {
-            let (i, j) = (index / n, index % n);
-            (0..=i.min(j)).map(|k| r[k * n + i] * r[k * n + j]).sum::<f64>()
-        }));
         // The model value at the last point a held coordinate was released
         // from: a release that does not lower it is rounding, not descent.
         let mut released_at = f64::INFINITY;
         loop {
             // z: the minimizer with the held coordinates at 0.
+            Self::factor_free(r, held, factor, free)?;
             offset.clear();
-            offset.extend((0..n).map(|f| {
-                (0..n).filter(|a| held[*a]).map(|a| information[f * n + a] * y[a]).sum::<f64>()
-            }));
-            Self::solve_free(information, held, offset, factor, free)?;
+            offset.resize(n, 0.0);
+            Self::solve_free(factor, held, free, offset, |k| y[k])?;
             // The first bound the segment x → z meets.
             let mut step = 1.0;
             let mut blocking = None;
@@ -577,8 +571,14 @@ impl ProjectedNaturalGradient {
                 continue;
             }
             // Multipliers of the held coordinates: the model's gradient there.
-            let gradient = |a: usize| (0..n).map(|k| information[a * n + k] * (x[k] - y[k])).sum::<f64>();
-            let value = (0..n).map(|k| (x[k] - y[k]) * gradient(k)).sum::<f64>();
+            // Evaluate ||R(x-y)||² and RᵀR(x-y) without subtracting
+            // nearly equal entries of a normal matrix.
+            information.clear();
+            information.extend((0..n).map(|i| {
+                (i..n).map(|j| r[i*n+j] * (x[j]-y[j])).sum::<f64>()
+            }));
+            let gradient = |a: usize| (0..=a).map(|k| r[k*n+a] * information[k]).sum::<f64>();
+            let value = information.iter().map(|z| z*z).sum::<f64>();
             if !value.is_finite() {
                 return Err("online estimator: nonfinite information projection".into());
             }
@@ -594,45 +594,55 @@ impl ProjectedNaturalGradient {
             }
         }
     }
-    /// Solve I_FF u = b_F in place for the coordinates F not held, by
-    /// Cholesky factorization of that block of the row-major n×n `information`.
-    fn solve_free(
-        information: &[f64],
-        held: &[bool],
-        b: &mut [f64],
-        factor: &mut Vec<f64>,
-        free: &mut Vec<usize>,
-    ) -> Result<()> {
+    /// Orthogonal row rotations on the existing square root. With F
+    /// the free coordinates and Z the held ones, Q R_F = [T; 0].
+    /// Apply the same rotations to R_Z for both projection and tangent.
+    /// T retains positive pivots even when forming RᵀR would lose the prior.
+    fn factor_free(r: &[f64], held: &[bool], factor: &mut Vec<f64>, free: &mut Vec<usize>) -> Result<()> {
         let n = held.len();
         free.clear();
-        free.extend((0..n).filter(|j| !held[*j]));
-        let m = free.len();
+        free.extend((0..n).filter(|&j| !held[j]));
         factor.clear();
-        factor.resize(m * m, 0.0);
-        for i in 0..m {
-            for j in 0..=i {
-                let cross = (0..j).map(|k| factor[i * m + k] * factor[j * m + k]).sum::<f64>();
-                let value = information[free[i] * n + free[j]] - cross;
-                factor[i * m + j] = if i == j {
-                    if !(value > 0.0) {
-                        return Err("online estimator: information is not positive definite".into());
-                    }
-                    value.sqrt()
-                } else {
-                    value / factor[j * m + j]
-                };
+        factor.extend_from_slice(r);
+        for (i, &column) in free.iter().enumerate() {
+            for k in (i+1..=column).rev() {
+                let b = factor[k*n+column];
+                if b == 0.0 { continue; }
+                let a = factor[i*n+column];
+                let norm = a.hypot(b);
+                let (c, s) = (a / norm, b / norm);
+                for j in 0..n {
+                    let (u, v) = (factor[i*n+j], factor[k*n+j]);
+                    factor[i*n+j] = c.mul_add(u, s*v);
+                    factor[k*n+j] = c.mul_add(v, -s*u);
+                }
+                factor[i*n+column] = norm;
+                factor[k*n+column] = 0.0;
+            }
+            let pivot = factor[i*n+column];
+            if !(pivot > 0.0 && pivot.is_finite()) {
+                return Err("online estimator: singular free information factor".into());
             }
         }
-        for i in 0..m {
-            let cross = (0..i).map(|k| factor[i * m + k] * b[free[k]]).sum::<f64>();
-            b[free[i]] = (b[free[i]] - cross) / factor[i * m + i];
+        Ok(())
+    }
+
+    /// T u = T⁻ᵀ b + (Q R_Z)_top z. For projection b=0. For its
+    /// derivative b contains only the information sensitivity terms.
+    fn solve_free(
+        factor: &[f64], held: &[bool], free: &[usize], b: &mut [f64],
+        z: impl Fn(usize) -> f64,
+    ) -> Result<()> {
+        let n = held.len();
+        for (i, &f) in free.iter().enumerate() {
+            let cross = (0..i).map(|k| factor[k*n+f] * b[free[k]]).sum::<f64>();
+            b[f] = (b[f] - cross) / factor[i*n+f];
         }
-        for i in (0..m).rev() {
-            let cross = (i + 1..m).map(|k| factor[k * m + i] * b[free[k]]).sum::<f64>();
-            b[free[i]] = (b[free[i]] - cross) / factor[i * m + i];
-        }
-        if free.iter().any(|j| !b[*j].is_finite()) {
-            return Err("online estimator: nonfinite information solve".into());
+        for (i, &f) in free.iter().enumerate().rev() {
+            let rhs = (0..n).filter(|&k| held[k]).map(|k| factor[i*n+k] * z(k)).sum::<f64>();
+            let cross = free[i+1..].iter().map(|&k| factor[i*n+k] * b[k]).sum::<f64>();
+            b[f] = (b[f] + rhs - cross) / factor[i*n+f];
+            if !b[f].is_finite() { return Err("online estimator: nonfinite information solve".into()); }
         }
         Ok(())
     }
@@ -927,13 +937,13 @@ impl ProjectedNaturalGradient {
                 offset.extend((0..n).map(|f| {
                     (0..n).map(|k| {
                         if clamped[k] {
-                            sensitivity[f * n + k] * proposal[k] + information[f * n + k] * (v[k] + correction[k])
+                            sensitivity[f * n + k] * proposal[k]
                         } else {
                             -sensitivity[f * n + k] * (projected[k] - proposal[k])
                         }
                     }).sum::<f64>()
                 }));
-                Self::solve_free(information, clamped, offset, factor, free)?;
+                Self::solve_free(factor, clamped, free, offset, |k| v[k] + correction[k])?;
                 for (j, tangent) in correction.iter_mut().enumerate() {
                     if !clamped[j] {
                         *tangent += offset[j];

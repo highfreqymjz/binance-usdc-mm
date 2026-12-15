@@ -231,6 +231,9 @@ pub struct ReleaseMetrics {
 
 #[derive(Clone)]
 pub struct ReleaseSolve {
+    // Diagnostic evidence belongs to the solve, not the model or WAL.
+    first_missing: Option<(usize, String)>,
+    unbuilt_rows: usize,
     ordinary_cache: Option<Arc<crate::control::kernel::generator::PriorRows>>,
     widened: bool,
     repriced: bool,
@@ -258,6 +261,12 @@ pub struct ReleaseSolve {
 }
 
 impl ReleaseSolve {
+    /// First unavailable ordinary law and untouched frontier size. A missing
+    /// law is not a work interruption, and neither is an economic loss.
+    pub fn row_diagnostics(&self) -> (Option<&(usize, String)>, usize) {
+        (self.first_missing.as_ref(), self.unbuilt_rows)
+    }
+
     pub fn metrics(&self) -> ReleaseMetrics {
         ReleaseMetrics {
             canonical_states: self.canonical_states,
@@ -3264,7 +3273,11 @@ impl State {
         let prefix = incumbent.map_or(shell, |old| {
             let solve = old.solve;
             let progress = if !reprice && !refine_frontier && same_bookings && solve.baseline_valued && solve.stages.positive_candidates == 0 {
-                solve.candidates_valued.min(solve.candidates_total)
+                // An interval over the entire commitment has no point
+                // generator to refine. Rotate instead of compounding that
+                // same missing evidence into a growing prefix.
+                solve.candidates_valued.saturating_sub(solve.stages.censored_posts)
+                    .min(solve.candidates_total)
             } else { 0 };
             solve.candidates_total.saturating_add(progress).max(shell)
         });
@@ -3398,7 +3411,15 @@ impl State {
                 carry, identity, representatives: Arc::clone(&published.representatives),
                 rows: Arc::clone(&published.generator),
             }));
+        use crate::control::kernel::generator::RowStatus;
+        let rows = &published.generator.status;
+        let first_missing = rows.iter().enumerate().find_map(|(i, row)| match row {
+            RowStatus::Missing(reason) => Some((i, reason.clone())),
+            _ => None,
+        });
+        let unbuilt_rows = rows.iter().filter(|r| **r == RowStatus::Unbuilt).count();
         Ok((table, fee_schedule_until_ns, ReleaseSolve {
+            first_missing, unbuilt_rows,
             ordinary_cache, widened, repriced: reprice, touch,
             retried: reprice && incumbent.is_some_and(|old| old.solve.repriced),
             booked_trades, exit_proofs,

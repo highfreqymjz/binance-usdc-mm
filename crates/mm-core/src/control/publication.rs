@@ -174,6 +174,8 @@ pub struct ReleaseStages {
     pub ordinary_rows_ns: u64,
     pub reused_generator_rows: usize,
     pub ordinary_states: usize,
+    /// Interval-only roots, reported separately from identified point rows.
+    pub censored_posts: usize,
     pub relative_structures: usize,
     pub ordinary_edges: usize,
     pub maximum_exit_per_second: f64,
@@ -1170,7 +1172,7 @@ fn boundary_certificates(
         work.charge(1)?;
         let refused = work.refusals();
         let certificate = match (status, physical.nodes.get(index)) {
-            (RowStatus::Unbuilt, Some(node)) => match inputs.law.boundary_certificate(&node.state(), horizon, inputs, work) {
+            (RowStatus::Unbuilt | RowStatus::CensoredPost, Some(node)) => match inputs.law.boundary_certificate(&node.state(), horizon, inputs, work) {
                 Err(reason) if reason.starts_with("Unknown:") && !work.refused_since(refused) => None,
                 other => other?,
             },
@@ -1179,7 +1181,10 @@ fn boundary_certificates(
         if let Some(certificate) = &certificate {
             certificate.validate()?;
         }
-        out.push(certificate);
+        // No arrival or no execution is possible. An envelope that
+        // excludes either zero moment is not evidence for an opening.
+        out.push(certificate.filter(|c| !matches!(status, RowStatus::CensoredPost)
+            || (c.moments.mean.contains(0.0) && c.moments.second.contains(0.0))));
     }
     Ok(out)
 }
@@ -2051,7 +2056,12 @@ fn ordinary_moment_piece(
     reserve_solver_items::<Option<(usize, Interval)>>(work, funded.len())?;
     let mut starts = vec![None; funded.len()];
     for (restricted, &row) in kept.iter().enumerate() {
-        if boundary[restricted].is_none() {
+        // An ordinary frontier exit is never an initial condition. A
+        // censored Post, in contrast, is a root with a time-uniform bound:
+        // rolling reads only at the cut and needs no interior derivative.
+        if boundary[restricted].is_none() || (inputs.rolling && inputs.funding.is_empty()
+            && matches!(band_rows.status[row], super::kernel::generator::RowStatus::CensoredPost))
+        {
             starts[row] = Some((restricted, reference_wealth));
         }
     }
@@ -2366,6 +2376,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         ordinary_rows_ns: elapsed_ns(rows_started),
         reused_generator_rows: shared.reused_rows,
         ordinary_states: shared.rows.status.len(),
+        censored_posts: shared.rows.status.iter().filter(|s| matches!(s, super::kernel::generator::RowStatus::CensoredPost)).count(),
         market_clock_ns: inputs.market_clock_ns,
         relative_structures: shared.representatives.relative_states(),
         ordinary_edges: shared.rows.column.len(),

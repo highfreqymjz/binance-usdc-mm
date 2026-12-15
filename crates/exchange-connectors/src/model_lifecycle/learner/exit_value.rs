@@ -122,7 +122,6 @@ impl DepthSide {
     /// Credit one standing profile (its prefix sums, counted up to
     /// `counted_to` lots) with `weight` stored seconds and `age`.
     fn credit(&mut self, prefix: &[Interval], counted_to: usize, weight: f64, age: f64) {
-        let tracked = self.seconds.len() - 1;
         let d = prefix.len();
         if let Some(support) = &mut self.cost_support {
             for (cost, cell) in prefix.iter().zip(&mut support.covered[1..]) {
@@ -133,6 +132,11 @@ impl DepthSide {
                 *cell = Some(cell.map_or(*cost, |previous| previous.hull(*cost)));
             }
         }
+        self.credit_time(d, counted_to, weight, age);
+    }
+
+    fn credit_time(&mut self, d: usize, counted_to: usize, weight: f64, age: f64) {
+        let tracked = self.seconds.len() - 1;
         if d == counted_to && d < tracked {
             // Counted up to a smaller K that has grown since: the profile
             // says only D ≥ that K.
@@ -206,7 +210,9 @@ pub(super) struct ExitCensoring {
 #[derive(Clone)]
 struct Standing {
     since_ns: u64,
-    book: (u64, u64),
+    book: (u64, u64, Option<(i64, i64)>),
+    /// Cost support was already incorporated for this unchanged profile.
+    credited: bool,
     own: std::collections::BTreeMap<(i64, i64), i128>,
     /// The own quantity certainly displayed (the lower bound): where it
     /// differs from `own` a level is ambiguous.
@@ -371,20 +377,28 @@ impl ExitDepthLaw {
         if self.rate * self.offset(now) > MAXIMUM_SCALE_EXPONENT {
             self.fold(now);
         }
-        if let Some(standing) = self.standing.take() {
+        if let Some(mut standing) = self.standing.take() {
             if now > standing.since_ns {
                 let dt = (now - standing.since_ns) as f64 / 1e9;
                 // The sojourn credited at its midpoint u.
                 let middle = self.offset(standing.since_ns) + 0.5 * dt;
                 let weight = dt * (self.rate * middle).exp();
-                if standing.profiles.iter().any(Option::is_some) {
+                // Every WAL cut still contributes its elapsed time. Only
+                // the first credit of a physical observation schedules a
+                // solve. Installing that solve is not new depth evidence.
+                if !standing.credited && standing.profiles.iter().any(Option::is_some) {
                     self.revision = self.revision.saturating_add(1);
                 }
                 for (side, profile) in self.sides.iter_mut().zip(&standing.profiles) {
                     if let Some(prefix) = profile {
-                        side.credit(prefix, standing.tracked, weight, -middle * weight);
+                        if standing.credited {
+                            side.credit_time(prefix.len(), standing.tracked, weight, -middle * weight);
+                        } else {
+                            side.credit(prefix, standing.tracked, weight, -middle * weight);
+                        }
                     }
                 }
+                standing.credited = true;
             }
             // Forecasts whose target this sojourn reached: the D standing at T.
             for index in 0..2 {
@@ -422,13 +436,15 @@ impl ExitDepthLaw {
                 self.sides[index].forecast = Some(DepthForecast { target_ns: target, probability, derivative, standing_lots });
             }
         }
-        let book = (after.book.epoch, after.book.sequence);
+        let coverage = after.book.coverage.as_ref().filter(|_| after.book.invalid.is_none())
+            .map(|range| (range.bid_floor, range.ask_ceiling));
+        let book = (after.book.epoch, after.book.sequence, coverage);
         let (Ok(own), Ok(certain)) = (after.own_displayed_bounds(), after.own_displayed_certain()) else {
             self.standing = None;
             return;
         };
         if let Some(standing) = self.standing.as_mut()
-            && standing.book == book && &standing.own == own && &standing.certain == certain
+            && standing.tracked == tracked && standing.book == book && &standing.own == own && &standing.certain == certain
         {
             standing.since_ns = now;
             return;
@@ -446,7 +462,7 @@ impl ExitDepthLaw {
                 }
             }
         }
-        self.standing = Some(Standing { since_ns: now, book, own: own.clone(), certain: certain.clone(), tracked, profiles });
+        self.standing = Some(Standing { since_ns: now, book, credited: false, own: own.clone(), certain: certain.clone(), tracked, profiles });
     }
 
     /// Score one matured forecast and take the Newton step on κ.
