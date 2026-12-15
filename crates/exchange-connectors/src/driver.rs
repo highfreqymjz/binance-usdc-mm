@@ -81,6 +81,9 @@ impl Clock {
             .ok_or("clock overflow".into())
     }
     pub(crate) fn fencing_sample(&self) -> Result<ClockSample> {
+        Self::sample_epoch(&self.epoch)
+    }
+    pub(crate) fn sample_epoch(epoch: &str) -> Result<ClockSample> {
         let mut ts = std::mem::MaybeUninit::<libc::timespec>::uninit();
         // CLOCK_MONOTONIC shares an origin across local processes and is not
         // advanced or rolled back by NTP/wall-clock corrections.
@@ -100,7 +103,7 @@ impl Clock {
             })
             .ok_or("shared clock overflow")?;
         Ok(ClockSample {
-            epoch: self.epoch.clone(),
+            epoch: epoch.to_owned(),
             lower_ns: n,
             upper_ns: n,
         })

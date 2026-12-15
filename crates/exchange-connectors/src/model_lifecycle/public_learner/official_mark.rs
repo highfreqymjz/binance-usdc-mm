@@ -1943,6 +1943,10 @@ impl Learning {
             return;
         }
         self.receipt_forgetting = ReceiptForgetting::default();
+        self.interrupt_regression(reason);
+    }
+
+    fn interrupt_regression(&mut self, reason: &str) {
         // A break on the Official Mark clock does not break independent
         // depth or aggregate-trade receipt history.
         self.response_open.clear();
@@ -2194,6 +2198,32 @@ impl Learning {
         Ok(())
     }
 
+    fn observe_receipt_pair(&mut self, current: &Observation, bbo: Option<[i64; 2]>) -> Result<()> {
+        let Some(previous) = &self.previous else { return Ok(()) };
+        if previous.epoch != current.epoch || previous.connection != current.connection
+            || current.receive_ns.checked_sub(previous.receive_ns)
+                .is_none_or(|ns| ns >= mm_core::facts::MARK_CONTINUITY_NS)
+        {
+            self.receipt_forgetting = ReceiptForgetting::default();
+            return Ok(());
+        }
+        let exact_atoms = [previous.exact_atoms()?, current.exact_atoms()?];
+        if let Some(closing_bbo_atoms) = bbo
+            && current.bbo_epoch.is_some() && current.bbo_epoch == previous.bbo_epoch
+        {
+            self.receipt_forgetting.observe(&MarkReceiptPair {
+                sequences: [previous.record_sequence, current.record_sequence],
+                receive_ns: [previous.receive_ns, current.receive_ns],
+                exact_atoms, closing_bbo_atoms,
+            })?;
+        } else {
+            self.censored_bbo_pairs = self.censored_bbo_pairs.checked_add(1)
+                .ok_or("Mark basis censor count overflow")?;
+            self.receipt_forgetting = ReceiptForgetting::default();
+        }
+        Ok(())
+    }
+
     fn consume_increment(&mut self, batch: &LearningReceipt<'_>,
         coordinates: Result<(String, [f64; COORDINATES])>,
         forgetting_rate: Option<f64>) -> Result<()>
@@ -2240,8 +2270,13 @@ impl Learning {
                 return Ok(());
             }
         };
+        // The interval law consumes the venue clocks and closing
+        // basis only. A QR change of features, beta or quantity bins
+        // cannot censor an otherwise continuous pair. Consume it once
+        // before retiring the previous regression coordinates.
+        self.observe_receipt_pair(&current, bbo)?;
         if self.market_basis_sha256.as_ref() != Some(&current.market_basis_sha256) {
-            self.interrupt(batch.record_sequence, "Official-Mark market observation basis changed");
+            self.interrupt_regression("Official-Mark market observation basis changed");
             self.complete_score()?;
             self.moments = ConditionalMoments::default();
             self.coordinate_support = None;
@@ -2261,21 +2296,6 @@ impl Learning {
                 let tick = batch.applied_state.config.contract.units().tick;
                 let exact_atoms = [previous.exact_atoms()?, current.exact_atoms()?];
                 let change = change_ticks(exact_atoms[1], exact_atoms[0], tick)?;
-                // The Mark clock and the basis share the same observed
-                // exposure. Never span a missing endpoint or a ticker reset.
-                if let Some(closing_bbo_atoms) = bbo
-                    && current.bbo_epoch.is_some() && current.bbo_epoch == previous.bbo_epoch
-                {
-                    self.receipt_forgetting.observe(&MarkReceiptPair {
-                        sequences: [previous.record_sequence, current.record_sequence],
-                        receive_ns: [previous.receive_ns, current.receive_ns],
-                        exact_atoms, closing_bbo_atoms,
-                    })?;
-                } else {
-                    self.censored_bbo_pairs = self.censored_bbo_pairs.checked_add(1)
-                        .ok_or("Mark basis censor count overflow")?;
-                    self.receipt_forgetting = ReceiptForgetting::default();
-                }
                 let observed = [duration as f64 / 1e9, change, change * change];
                 if let Some(frozen) = &mut self.frozen {
                     if batch.record_sequence <= frozen.trained_through_sequence {
@@ -2515,4 +2535,36 @@ fn feature_coordinates(features: &[f64], bid_rate: f64, ask_rate: f64) -> Result
     });
     if result.iter().any(|x| !x.is_finite()) { return Err("Official Mark nonfinite public coordinates".into()); }
     Ok(result)
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+    #[test]
+    fn changed_coordinates_preserve_only_continuous_mark_pairs() {
+        let point = |n: u64| Observation {
+            record_sequence: n, receive_ns: n * 100_000_000, price_atoms: 100,
+            residual: None, epoch: 3, connection: Some(5), bbo_epoch: Some(2),
+            market_basis_sha256: format!("{n:064x}"), coordinates: [1.; COORDINATES],
+        };
+        let mut learning = Learning::default();
+        learning.previous = Some(point(1));
+        learning.observe_receipt_pair(&point(2), Some([99,101])).unwrap();
+        learning.interrupt_regression("changed coordinates");
+        let law = learning.receipt_forgetting.statistics().unwrap();
+        assert_eq!((law.covered_from, law.through_sequence), (1,2));
+        assert_eq!(law.weight, 1.);
+        learning.previous = Some(point(2));
+        let mut broken = point(3);
+        broken.connection = Some(6);
+        learning.observe_receipt_pair(&broken, Some([99,101])).unwrap();
+        assert!(learning.receipt_forgetting.statistics().is_none());
+        learning.observe_receipt_pair(&point(3), Some([99,101])).unwrap();
+        assert!(learning.receipt_forgetting.statistics().is_some());
+        learning.previous = Some(point(3));
+        let mut ticker_reset = point(4);
+        ticker_reset.bbo_epoch = Some(3);
+        learning.observe_receipt_pair(&ticker_reset, Some([99,101])).unwrap();
+        assert!(learning.receipt_forgetting.statistics().is_none());
+    }
 }

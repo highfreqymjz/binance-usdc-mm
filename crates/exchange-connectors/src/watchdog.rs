@@ -132,7 +132,14 @@ impl Readiness {
         }
         let heartbeat: Heartbeat =
             serde_json::from_slice(&bytes).map_err(|e| format!("{WATCHDOG_UNAVAILABLE}: {e}"))?;
-        self.check_heartbeat(&heartbeat, lease, sample, write_budget_ns)?;
+        // Atomic rename can give this reader a heartbeat newer than
+        // the sample taken before acquiring the authority guard. Bound
+        // the observation AND the remaining write window after the read.
+        let read = crate::driver::Clock::sample_epoch(&sample.epoch)?;
+        if sample.lower_ns > sample.upper_ns || read.lower_ns < sample.upper_ns {
+            return Err(format!("{WATCHDOG_UNAVAILABLE}: regressive heartbeat read clock"));
+        }
+        self.check_heartbeat(&heartbeat, lease, &read, write_budget_ns)?;
         Ok(heartbeat.valid_until_ns)
     }
     fn check_heartbeat(
@@ -531,6 +538,13 @@ pub fn run(
         }
         match authority.inspect() {
             Ok(lease) => {
+                // inspect may have raced a renewal. Date the observation
+                // at completion, without extending the preflight proof.
+                let observed = clock.fencing_sample()?;
+                if observed.lower_ns < sample.upper_ns || observed.lower_ns < lease.last_lower_ns {
+                    return Err("watchdog lease observation clock regressed".into());
+                }
+                let sample = observed;
                 if lease.epoch != sample.epoch {
                     return Err("watchdog clock epoch differs from primary".into());
                 }
@@ -544,6 +558,7 @@ pub fn run(
                 if sample.lower_ns < lease.valid_until_ns
                     && lease.owner == primary_owner
                     && let Some(proof) = preflight
+                    && sample.upper_ns < proof.valid_until_ns
                 {
                     readiness.publish(&lease, &sample, proof)?;
                 }
@@ -608,4 +623,27 @@ pub fn run(
         took_over: true,
         report: Some(report),
     })
+}
+
+#[test]
+fn heartbeat_must_fit_the_window_after_reading() {
+    use mm_core::fencing::{ClockSample, Lease};
+    let readiness = Readiness {
+        authority: PathBuf::new(), configuration_hash: "c".into(), binding_hash: "b".into(),
+        credential_hash: "k".into(), executable_hash: "x".into(),
+    };
+    let primary = Lease { epoch: "clock".into(), term: 2, owner: "primary".into(),
+        last_lower_ns: 100, valid_until_ns: 170 };
+    let mut heartbeat = Heartbeat {
+        schema: 2, configuration_hash: "c".into(), binding_hash: "b".into(),
+        credential_hash: "k".into(), executable_hash: "x".into(),
+        process_id: std::process::id().checked_add(1).unwrap(), primary: primary.clone(),
+        observed_ns: 112, preflight_started_ns: 90, preflight_valid_until_ns: 150, valid_until_ns: 135,
+    };
+    let sample = |t| ClockSample { epoch: "clock".into(), lower_ns: t, upper_ns: t };
+    assert!(readiness.check_heartbeat(&heartbeat, &primary, &sample(110), 10).is_err());
+    assert!(readiness.check_heartbeat(&heartbeat, &primary, &sample(115), 10).is_ok());
+    assert!(readiness.check_heartbeat(&heartbeat, &primary, &sample(125), 10).is_err());
+    heartbeat.primary.term = 1;
+    assert!(readiness.check_heartbeat(&heartbeat, &primary, &sample(115), 10).is_err());
 }
