@@ -287,45 +287,57 @@ pub struct MakerFee {
     fee_residual_rate: Interval,
 }
 
+/// A single eligibility read and one conversion to contract units.
+/// The private residual affects the maker leg only.
+#[derive(Clone, Copy)]
+pub(crate) struct FeeCut {
+    pub maker: MakerFee,
+    pub until_ns: Option<u64>,
+    taker_rate: i64,
+}
+
+impl FeeCut {
+    pub fn new(contract: &Contract, now_ns: u64) -> Result<Self> {
+        let (maker, fees) = MakerFee::official(contract, now_ns)?;
+        let until_ns = fees.expires_ms.map(|ms| ms.checked_mul(1_000_000)
+            .ok_or("fee schedule expiry overflow")).transpose()?;
+        Ok(Self { maker, until_ns, taker_rate: fees.taker_fee_millibp })
+    }
+
+    pub fn valuation(self, residual: &super::model::FeeResidualLaw) -> Result<(MakerFee, MakerFee)> {
+        if self.taker_rate < 0 {
+            return Err("terminal protective taker execution cannot receive a fee rebate".into());
+        }
+        let taker = MakerFee { rate_millibp: self.taker_rate, ..self.maker };
+        Ok((self.maker.with_fee_residual_law(residual)?, taker))
+    }
+}
+
 impl MakerFee {
-    /// The fee law of the account's schedule usable at `now_ns`.
-    pub fn new(contract: &crate::contracts::Contract, now_ns: u64) -> Result<Self> {
+    pub fn new(contract: &Contract, now_ns: u64) -> Result<Self> {
+        Ok(Self::official(contract, now_ns)?.0)
+    }
+
+    fn official(contract: &Contract, now_ns: u64) -> Result<(Self, &crate::contracts::FeeSchedule)> {
         let fees = contract.fee_schedule.as_ref()
             .filter(|fees| fees.usable_at(now_ns / 1_000_000))
             .ok_or("no eligible official fee schedule")?;
-        Self::from_schedule(contract, fees, fees.maker_fee_millibp)
-    }
-
-    fn from_schedule(contract: &Contract, fees: &crate::contracts::FeeSchedule, rate_millibp: i64) -> Result<Self> {
         let units = contract.units();
         let scale = fees.rounding_scale;
         let finer = 10_i128.checked_pow(u32::from(scale.saturating_sub(contract.money_decimals)))
             .ok_or("fee scale overflow")?;
         let coarser = 10_i128.checked_pow(u32::from(contract.money_decimals.saturating_sub(scale)))
             .ok_or("fee scale overflow")?;
-        Ok(Self {
+        Ok((Self {
             schedule_version: fees.version,
-            rate_millibp,
+            rate_millibp: fees.maker_fee_millibp,
             notional_multiplier: contract.notional_multiplier()?,
             tick_atoms: units.tick,
             lot_atoms: units.lot,
             finer, coarser,
             units_per_money: 10_i128.checked_pow(u32::from(scale)).ok_or("fee scale overflow")?,
             fee_residual_rate: Interval::point(0.0),
-        })
-    }
-
-    /// The official taker fee law of the same schedule (final design §5.2:
-    /// the authorized disposal's protective reductions take liquidity).
-    /// Private Maker fee calibration does not apply to taker executions.
-    pub fn taker(contract: &crate::contracts::Contract, now_ns: u64) -> Result<Self> {
-        let fees = contract.fee_schedule.as_ref()
-            .filter(|fees| fees.usable_at(now_ns / 1_000_000))
-            .ok_or("no eligible official fee schedule")?;
-        if fees.taker_fee_millibp < 0 {
-            return Err("terminal protective taker execution cannot receive a fee rebate".into());
-        }
-        Self::from_schedule(contract, fees, fees.taker_fee_millibp)
+        }, fees))
     }
 
     pub fn schedule_identity(self) -> MakerFeeScheduleIdentity {

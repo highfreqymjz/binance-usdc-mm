@@ -364,10 +364,18 @@ pub struct JointFillForecast {
     pub error: f64,
 }
 
-/// One order's frozen fill forecast at a decision.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Effective change on the accepted branch. Exposure also covers the
+/// surviving old order in a rejected or racing amendment.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum ForecastChange {
+    Keep,
+    Cancel,
+    Place(i64),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct OrderFillForecast {
+    pub(super) change: ForecastChange,
     pub side: i8,
     pub order_id: u64,
     pub generation: u64,
@@ -389,15 +397,11 @@ pub use super::forecast::ForecastRefusal;
 pub struct FillForecastOutcome {
     pub orders: Vec<OrderFillForecast>,
     pub joint: Option<JointFillForecast>,
-    pub corrected_error: Option<String>,
+    /// One schedule from the same contract cut as the exposures.
+    pub maker_fee: super::reward::MakerFee,
+    pub corrected_error: Option<(ForecastRefusal, String)>,
     pub base_error: Option<String>,
-    /// Reason the corrected forecast is Unknown.
-    pub corrected_refusal: Option<ForecastRefusal>,
-    /// The corrected forecast stands but its tilt response could not be
-    /// formed (`forecast::JointStepForecast::response_refusal`): why.
-    pub response_refusal: Option<ForecastRefusal>,
-    /// The queue states the counted orders can pass through
-    /// (`forecast::queue_states`); zero without an order to forecast.
+    /// Number of joint FIFO ranks, zero if preparation did not finish.
     pub queue_states: u64,
 }
 
@@ -943,144 +947,60 @@ thread_local! {
     pub static EVENT_THREAD_COMPUTE_BUDGET_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
 }
 
-/// The frozen fill forecasts of a decision's chosen plan (Keep when no
-/// plan was chosen), for its labels (final design §6.3): the plan staged
-/// at the decision's cut, and each order present after it forecast to its
-/// first print or touch shift under the production law and the base law
-/// (ω = 1), the two-sided joint when both sides have one. Computed
-/// off the decision path, by the Learner's thread on the same Core state
-/// the decision read; a forecast that cannot be formed leaves the label
-/// missing and never touches the decision.
-type FillTargets = [Option<(crate::joint::control::OrderKey, i64, u64)>; 2];
-
-fn decision_fill_targets(
-    inputs: &ControlInputs<'_>,
-    decision: &Decision,
-) -> Result<(Option<[i64; 2]>, FillTargets)> {
-    let plan = match decision.choice {
-        Choice::Candidate(index) => {
-            &decision
-                .evaluated
-                .get(index)
-                .ok_or("decision choice outside its plans")?
-                .candidate
-                .plan
-        }
-        _ => {
-            &decision
-                .evaluated
-                .get(decision.baseline)
-                .ok_or("decision baseline outside its plans")?
-                .candidate
-                .plan
-        }
-    };
-    let mut targets: FillTargets = [None, None];
-    for o in inputs
-        .orders
-        .iter()
-        .filter(|o| !o.reduce_only && o.remaining_lots > 0)
-    {
-        targets[usize::from(o.side < 0)] = Some((
-            crate::joint::control::OrderKey {
-                id: o.order_id,
-                generation: o.generation,
-            },
-            o.price_ticks,
-            o.remaining_lots as u64,
-        ));
-    }
-    for cmd in &plan.commands {
-        match &cmd.action {
-            Action::Post {
-                key,
-                side,
-                price,
-                lots,
-            } => targets[usize::from(*side < 0)] = Some((key.clone(), *price, *lots as u64)),
-            Action::Amend {
-                key,
-                new_generation,
-                price,
-                total_lots,
-            } => {
-                let o = inputs
-                    .orders
-                    .iter()
-                    .find(|o| o.order_id == key.id)
-                    .ok_or("amend target")?;
-                targets[usize::from(o.side < 0)] = Some((
-                    crate::joint::control::OrderKey {
-                        id: key.id,
-                        generation: *new_generation,
-                    },
-                    *price,
-                    // A reduction may lose the race with a fill or be
-                    // rejected. The old remainder still bounds that branch.
-                    u64::try_from(
-                        total_lots
-                            .checked_sub(o.filled_lots)
-                            .ok_or("amend exposure overflow")?
-                            .max(o.remaining_lots),
-                    )
-                    .map_err(|_| "amend exposure")?,
-                ));
-            }
-            _ => {}
-        }
-    }
-    Ok((inputs.economic_bbo.map(|t| [t.bid, t.ask]), targets))
-}
-
-/// Freeze identifiable exposure independently of the diagnostic solver.
+/// Resolve the actual plan once at the decision cut, before moment work.
+/// Each side has at most one ordinary order. An amend changes generation
+/// but does not eliminate the old remainder on the rejection branch.
 pub(crate) fn fill_exposures_of_decision(
     inputs: &ControlInputs<'_>,
     decision: &Decision,
 ) -> Result<Vec<OrderFillForecast>> {
-    let (bbo, targets) = decision_fill_targets(inputs, decision)?;
-    let Some([bid, ask]) = bbo else {
-        return Ok(Vec::new());
+    let index = match decision.choice {
+        Choice::Candidate(index) => index,
+        Choice::Baseline => decision.baseline,
+        Choice::Unknown(_) => return Err("unknown decision has no forecast plan".into()),
     };
-    let reference_ticks = (bid as f64 + ask as f64) / (2.0 * inputs.tick_atoms as f64);
-    targets
-        .into_iter()
-        .enumerate()
-        .filter_map(|(side, target)| {
-            target
-                .filter(|(_, _, lots)| *lots > 0)
-                .map(|(key, price_ticks, lots)| {
-                    Ok(OrderFillForecast {
-                        side: if side == 0 { 1 } else { -1 },
-                        order_id: key.id,
-                        generation: key.generation,
-                        price_ticks,
-                        lots: i64::try_from(lots).map_err(|_| "fill exposure quantity overflow")?,
-                        reference_ticks,
-                        endpoint_ns: decision.review_ns,
-                        corrected: None,
-                        base: None,
-                    })
-                })
-        })
-        .collect()
-}
-
-pub(crate) fn fill_forecasts_of_decision(
-    inputs: &ControlInputs<'_>,
-    model: &Model,
-    surface: &super::surface::Surface,
-    decision: &Decision,
-    work: &mut dyn super::inventory::SolverWork,
-) -> Result<FillForecastOutcome> {
-    work.charge(1)?;
-    super::decide::forecasts(
-        surface,
-        inputs,
-        model,
-        decision,
-        fill_exposures_of_decision(inputs, decision)?,
-        work,
-    )
+    let plan = &decision.evaluated.get(index).ok_or("decision choice outside its plans")?.candidate.plan;
+    let touch = inputs.economic_bbo.ok_or("missing forecast reference touch")?;
+    let reference_ticks = (touch.bid as f64 + touch.ask as f64) / (2. * inputs.tick_atoms as f64);
+    let order = |side, order_id, generation, price_ticks, lots, change| OrderFillForecast {
+        side, order_id, generation, price_ticks, lots, change, reference_ticks,
+        endpoint_ns: decision.review_ns, corrected: None, base: None,
+    };
+    let mut targets = [None, None];
+    let mut filled = [0; 2];
+    for o in inputs.orders.iter().filter(|o| !o.reduce_only && o.remaining_lots > 0) {
+        let side = usize::from(o.side < 0);
+        if targets[side].is_some() { return Err("multiple forecast orders on one side".into()); }
+        filled[side] = o.filled_lots;
+        targets[side] = Some(order(o.side, o.order_id, o.generation, o.price_ticks,
+            o.remaining_lots, ForecastChange::Keep));
+    }
+    for cmd in &plan.commands {
+        match &cmd.action {
+            Action::Post { key, side, price, lots } => {
+                let target = &mut targets[usize::from(*side < 0)];
+                if target.is_some() || *lots <= 0 { return Err("invalid post exposure".into()); }
+                *target = Some(order(*side, key.id, key.generation, *price, *lots, ForecastChange::Place(*lots)));
+            }
+            Action::Cancel { key } | Action::Amend { key, .. } => {
+                let target = targets.iter_mut().flatten().find(|o| {
+                    o.order_id == key.id && o.generation == key.generation && o.change == ForecastChange::Keep
+                }).ok_or("missing working forecast generation")?;
+                if let Action::Amend { total_lots, new_generation, price, .. } = &cmd.action {
+                    let n = total_lots.checked_sub(filled[usize::from(target.side < 0)])
+                        .filter(|n| *n > 0).ok_or("invalid amended remainder")?;
+                    target.change = ForecastChange::Place(n);
+                    target.lots = target.lots.max(n);
+                    target.price_ticks = *price;
+                    target.generation = *new_generation;
+                } else {
+                    target.change = ForecastChange::Cancel;
+                }
+            }
+            Action::Reduce { .. } => return Err("protective command forecast".into()),
+        }
+    }
+    Ok(targets.into_iter().flatten().collect())
 }
 
 pub(crate) fn optimize_live_quotes(

@@ -1833,7 +1833,7 @@ struct ExecutionStatistics {
     labels: private_calibration::DecisionLabels,
     /// Recent committed cuts needed to match decisions to their facts.
     #[serde(skip)]
-    decision_cuts: VecDeque<Arc<State>>,
+    decision_cuts: VecDeque<((u64, [u8; 32]), Arc<State>)>,
     fills: u64,
     partial_fills: u64,
     cancels: u64,
@@ -2143,7 +2143,7 @@ impl ExecutionStatistics {
             depth_levels_revision: 0,
             best_level_evidence: [[0; 2]; 4],
             post_revision: self.labels.post_risk.revision(),
-            price_residual_labels: self.labels.price_residual_law().labels,
+            price_residual_labels: self.labels.price_label_counts(),
             fee_residual_observations: self.labels.fee_residual_observations_for(fee_schedule),
             fee_schedule,
         }
@@ -2198,8 +2198,8 @@ impl ExecutionStatistics {
         {
             return Some("booked-fee calibration holds fewer observations than the law in force".into());
         }
-        let price = self.labels.price_residual_law();
-        if (0..2).any(|side| price.labels[side] < law.price_residual.labels[side]) {
+        let labels = self.labels.price_label_counts();
+        if (0..2).any(|side| labels[side] < law.price_residual.labels[side]) {
             return Some("price-tilt calibration holds fewer side-specific labels than the law in force".into());
         }
         law.confirmation_latency.as_ref().and_then(|latency| {
@@ -3687,13 +3687,21 @@ impl LearnerState {
         let previous = self.previous;
         self.memory_continuity_interrupted |= matches!(event, Event::Restart | Event::ClockDiscontinuity { .. });
 
+        // State sequence is not a WAL identity. Bind both queue entry and
+        // label formation to the very same committed observation, including
+        // decisions evaluated asynchronously before subsequent records.
         let cut = if let Event::Decision { record, .. } = event {
-            if before.sequence == record.sequence {
-                Some(Arc::clone(before))
+            let core = &record.epochs.core_cut;
+            let key = (core.sequence, mm_core::journal::parse_hex(&core.chain_sha256)
+                .ok_or("invalid decision Core watermark")?);
+            let source = if previous == Some(key) {
+                Some(before)
             } else {
                 self.execution.decision_cuts.iter().rev()
-                    .find(|state| state.sequence == record.sequence).cloned()
-            }
+                    .find(|(at, _)| *at == key).map(|(_, state)| state)
+            };
+            source.filter(|state| state.sequence == record.sequence
+                && state.model_install.as_ref() == Some(&record.epochs.model_install)).cloned()
         } else {
             None
         };
@@ -3726,16 +3734,16 @@ impl LearnerState {
         let recent = &mut execution.decision_cuts;
         if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. }) {
             recent.clear();
-        } else if before.control.is_some() && recent.back().is_none_or(|last| last.sequence != before.sequence) {
+        } else if before.control.is_some() && let Some(at) = previous {
             // The next observer already receives 'after' as 'before'.
             // Retain only departing cuts that could have supplied a decision.
-            recent.push_back(Arc::clone(before));
+            recent.push_back((at, Arc::clone(before)));
         }
         // A decision's review ends within the Mark's continuity bound of its
         // cut (`State::market_applicable_until_ns`): older cuts bind none.
         let age = mm_core::facts::MARK_CONTINUITY_NS;
         while recent.len() > mm_core::engine::Engine::APPENDED_CUTS
-            || recent.front().is_some_and(|state| state.clock_ns.saturating_add(age) <= after.clock_ns) {
+            || recent.front().is_some_and(|(_, state)| state.clock_ns.saturating_add(age) <= after.clock_ns) {
             recent.pop_front();
         }
         if matches!(event, Event::Restart) {

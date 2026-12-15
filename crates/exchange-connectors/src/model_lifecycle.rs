@@ -13,7 +13,7 @@ pub(crate) use evidence_checkpoint::LimitedWriter;
 pub(crate) mod host;
 
 /// Persistent own-evidence format used by the operator's cold switch.
-pub const LEARNING_CHECKPOINT: &str = "trader-learning-v46.json.gz";
+pub const LEARNING_CHECKPOINT: &str = "trader-learning-v47.json.gz";
 pub(crate) mod resource_pressure;
 
 use crate::{
@@ -573,9 +573,6 @@ impl Lifecycle {
                                 ("forecast_unknown_work", i128::from(forecast.unknown_work.saturating_sub(seen.unknown_work))),
                                 ("forecast_unknown_memory", i128::from(forecast.unknown_memory.saturating_sub(seen.unknown_memory))),
                                 ("forecast_unknown_law", i128::from(forecast.unknown_law.saturating_sub(seen.unknown_law))),
-                                ("forecast_response_unknown_work", i128::from(forecast.response_unknown_work.saturating_sub(seen.response_unknown_work))),
-                                ("forecast_response_unknown_memory", i128::from(forecast.response_unknown_memory.saturating_sub(seen.response_unknown_memory))),
-                                ("forecast_response_unknown_law", i128::from(forecast.response_unknown_law.saturating_sub(seen.response_unknown_law))),
                             ],
                         });
                         self.forecasts_recorded = Some(forecast.clone());

@@ -144,7 +144,7 @@ use super::{
     model::Model,
     reward::MakerFee,
     select::{
-        Decision, FillForecastMoments, FillForecastOutcome, JointFillForecast, OrderFillForecast,
+        ForecastChange, FillForecastMoments, FillForecastOutcome, JointFillForecast,
     },
     surface::{Action as Move, BookCut, Economics, GRID, KeepValue, Leg, Query, Score, Surface},
 };
@@ -301,16 +301,19 @@ struct Cut<'a> {
     post_shift: [f64; 2],
     q: Query<'a>,
     e: Economics,
-    maker: MakerFee,
     old: [Option<Leg>; 2],
     queue: [Vec<(i64, f64)>; 2],
     baseline: Option<Vec<KeepValue>>,
+    branches: BranchValues,
 }
 fn prepare<'a>(
     surface: &'a Surface,
     c: &ControlInputs<'_>,
     m: &Model,
-    valuation: Option<&mut dyn SolverWork>,
+    maker: MakerFee,
+    taker: Option<MakerFee>,
+    fee_until_ns: Option<u64>,
+    work: &mut dyn SolverWork,
     evidence: &mut ScanEvidence,
 ) -> Result<Cut<'a>> {
     let clock = m.execution.confirmation_latency.as_ref();
@@ -345,8 +348,7 @@ fn prepare<'a>(
     if end >= c.funding_review_limit_ns {
         return Err("Unknown: execution exceeds exchange clock proof".into());
     }
-    if end >= super::publication::fee_schedule_until(c.contract, c.now_ns)?.unwrap_or(u64::MAX)
-    {
+    if fee_until_ns.is_some_and(|until| end >= until) {
         return Err("Unknown: fee schedule changes within execution horizon".into());
     }
     let mut b = surface.current();
@@ -402,8 +404,6 @@ fn prepare<'a>(
     evidence.weighted_paths = q.paths() as u64;
     evidence.effective_milli = (q.effective_paths() * 1e3).round() as u64;
     evidence.max_weight_ppm = (q.max_weight() * 1e6).round() as u64;
-    let maker =
-        MakerFee::new(c.contract, c.now_ns)?.with_fee_residual_law(&m.execution.fee_residual)?;
     let e = Economics {
         wealth: c.economic_wealth.ok_or("Unknown: wealth")?.lower,
         tick: c.money_per_lot_tick,
@@ -451,8 +451,8 @@ fn prepare<'a>(
         .confirmation_latency
         .as_ref()
         .ok_or("Unknown: command law")?;
-    let baseline = if let Some(work) = valuation {
-        q.price_fees(e, maker, MakerFee::taker(c.contract, c.now_ns)?)
+    let baseline = if let Some(taker) = taker {
+        q.price_fees(e, maker, taker)
             .ok_or_else(|| {
                 if e.inventory != 0 { evidence.exit_uncovered += 1; }
                 "Unknown: fee lattice or starting depth"
@@ -471,6 +471,7 @@ fn prepare<'a>(
         None
     };
     Ok(Cut {
+        branches: BranchValues::default(),
         baseline,
         horizon: h,
         lag: l,
@@ -482,15 +483,81 @@ fn prepare<'a>(
         post_shift: m.execution.post_risk.shift(h),
         q,
         e,
-        maker,
         old,
         queue,
     })
 }
 type Proposal = [Option<Move>; 2];
+
+/// A command rejection leaves the old order; an amend termination
+/// leaves no order. The resulting action, not its probability or the
+/// submitted plan, determines every path moment at a fixed FIFO rank.
+/// One scan owns one cut, one trials count and one calibrated law.
+type BranchResult = std::result::Result<Score, &'static str>;
+#[derive(Default)]
+struct BranchValues(Vec<(Proposal, Vec<BranchResult>)>);
+
+impl BranchValues {
+    fn slot(&mut self, action: Proposal, ranks: usize, work: &mut dyn SolverWork) -> Result<usize> {
+        let index = match self.0.iter().position(|(key, _)| *key == action) {
+            Some(i) => i,
+            None => {
+                work.reserve(ranks.checked_mul(std::mem::size_of::<BranchResult>())
+                    .and_then(|bytes| bytes.checked_add(std::mem::size_of::<(Proposal, Vec<BranchResult>)>()))
+                    .ok_or("Unknown: branch byte overflow")?)?;
+                let mut values = Vec::new();
+                if self.0.try_reserve_exact(1).is_err() || values.try_reserve_exact(ranks).is_err() {
+                    work.refuse(super::inventory::ResourceRefusal::Memory);
+                    return Err("Unknown: branch valuation workspace".into());
+                }
+                self.0.push((action, values));
+                self.0.len() - 1
+            }
+        };
+        Ok(index)
+    }
+
+    fn value(
+        &mut self, index: usize, rank: usize, paths: usize,
+        work: &mut dyn SolverWork, compute: impl FnOnce() -> BranchResult,
+    ) -> Result<Score> {
+        let values = &mut self.0[index].1;
+        // Every nonzero branch visits queue pairs in the same order.
+        // A depth refusal is intrinsic to the branch. Budget refusals
+        // happen before the solve and must never be stored.
+        if rank == values.len() {
+            work.charge(paths)?;
+            values.push(compute());
+        } else {
+            work.charge(1)?;
+        }
+        Ok(values[rank]?)
+    }
+}
+
+#[test]
+fn branch_values_share_only_the_same_outcome_and_rank() {
+    let mut cache = BranchValues::default();
+    let mut work = 100usize;
+    let leg = Move::post(Leg { k: 0, n: 3, fee: 0. });
+    let bid = cache.slot([Some(leg), None], 2, &mut work).unwrap();
+    let repeated = cache.slot([Some(leg), None], 2, &mut work).unwrap();
+    let ask = cache.slot([None, Some(leg)], 2, &mut work).unwrap();
+    assert_eq!(bid, repeated);
+    assert_ne!(bid, ask);
+    let priced = || Ok(Score { gain: 2., ..Default::default() });
+    assert_eq!(cache.value(bid, 0, 7, &mut work, priced).unwrap().gain, 2.);
+    assert_eq!(cache.value(repeated, 0, 7, &mut work, || panic!()).unwrap().gain, 2.);
+    assert!(cache.value(bid, 1, 7, &mut work, || Err("depth")).is_err());
+    assert!(cache.value(repeated, 1, 7, &mut work, || panic!()).is_err());
+    let mut exhausted = 0usize;
+    assert!(cache.value(ask, 0, 7, &mut exhausted, priced).is_err());
+    assert!(cache.value(ask, 0, 7, &mut work, priced).is_ok());
+}
+
 impl Cut<'_> {
     fn score(
-        &self,
+        &mut self,
         a: Proposal,
         trials: usize,
         work: &mut dyn SolverWork,
@@ -498,7 +565,7 @@ impl Cut<'_> {
         let score = self.integrate(a, trials, work)?;
         Ok((score_interval(score.gain, score.error)?, score))
     }
-    fn integrate(&self, a: Proposal, trials: usize, work: &mut dyn SolverWork) -> Result<Score> {
+    fn integrate(&mut self, a: Proposal, trials: usize, work: &mut dyn SolverWork) -> Result<Score> {
         // Conditional on the price path, venue command outcomes precede
         // service after the latency boundary. A rejection keeps the old order.
         let distribution = |s: usize| -> Result<[(Option<Move>, f64); 3]> {
@@ -530,90 +597,100 @@ impl Cut<'_> {
                 (
                     Some(Move {
                         change: true,
+                        termination: true,
                         ..Default::default()
                     }),
                     stop,
                 ),
             ])
         };
+        // Only rejection and termination can map distinct proposals
+        // to the same effective branch. Two accepted posts are unique.
         let bids = distribution(0)?;
         let asks = distribution(1)?;
+        let ranks = self.queue[0].len() * self.queue[1].len();
+        // At most applied, rejected and terminated per command.
+        let mut branches = [([None; 2], 0., 0., None); 3 * 3];
+        let mut used = 0;
+        for (bid, p) in bids {
+            for (ask, r) in asks {
+                if p * r <= 0. { continue; }
+                let action = [bid, ask];
+                // Flat Keep contributes exactly zero, without renormalizing.
+                if self.baseline.is_some() && action == [None, None]
+                    && self.old == [None, None] && self.e.inventory == 0
+                {
+                    continue;
+                }
+                let reusable = self.baseline.is_some() && (0..2).any(|s| match action[s] {
+                    None if self.old[s].is_none() => self.outcomes[0].0.is_some_and(|r| r > 0.),
+                    None => self.outcomes[1..].iter().any(|(r, _)| r.is_some_and(|x| x > 0.)),
+                    Some(p) => p.new.is_none() && self.outcomes[2].1.is_some_and(|t| t > 0.),
+                });
+                let slot = if reusable { Some(self.branches.slot(action, ranks, work)?) } else { None };
+                branches[used] = (action, p, r, slot);
+                used += 1;
+            }
+        }
         let mut result = Score::default();
         let mut variance = 0.;
         for (i, &(z0, p0)) in self.queue[0].iter().enumerate() {
             for (j, &(z1, p1)) in self.queue[1].iter().enumerate() {
+                let rank = i * self.queue[1].len() + j;
                 let baseline = self.baseline.as_ref().map(|cache| {
-                    let start = (i * self.queue[1].len() + j) * self.q.paths();
+                    let start = rank * self.q.paths();
                     &cache[start..start + self.q.paths()]
                 });
                 let mut conditional = 0.;
-                for (bid, p) in bids {
-                    for (ask, r) in asks {
-                        if p * r <= 0. {
-                            continue;
-                        }
-                        let a = [bid, ask];
-                        // A fully rejected action is exactly Keep on every
-                        // path. Its paired difference and error are zero.
-                        // Preserve its probability (no renormalization).
-                        // Forecasts and turnover of existing orders still
-                        // need the actual path. A flat no-op has neither.
-                        if baseline.is_some() && a == [None, None]
-                            && self.old == [None, None] && self.e.inventory == 0
-                        {
-                            continue;
-                        }
-                        if work.time_left().is_some_and(|t| t.is_zero()) {
-                            work.refuse(super::inventory::ResourceRefusal::Work);
-                            return Err("Unknown: conditional execution deadline".into());
-                        }
-                        work.charge(self.q.paths())?;
-                        let actions = std::array::from_fn(|s| {
-                            let mut v = a[s].unwrap_or_default();
-                            v.old = self.old[s].map(|l| (l, [z0, z1][s]));
-                            v
-                        });
-                        let score = self
-                            .q
-                            .tilted(
-                                actions,
-                                self.e,
-                                trials,
-                                self.tilt,
-                                self.post_shift,
-                                baseline,
-                            )?;
-                        let w = p0 * p1 * p * r;
-                        if baseline.is_some() {
-                            result.entry_spread += w * score.entry_spread;
-                            result.maker_notional += w * score.maker_notional;
-                            result.raw_cash += w * score.raw_cash;
-                            result.fees_paid += w * score.fees_paid;
-                            result.release_cost += w * score.release_cost;
-                            result.net_cash += w * score.net_cash;
-                            result.joint += w * score.joint;
-                            for side in 0..2 { result.fills[side] += w * score.fills[side]; }
-                            conditional += p * r * score.gain;
-                            result.gain += w * score.gain;
-                            result.error += w * score.error;
-                            result.waiting += w * score.waiting;
-                            result.exposure += w * score.exposure;
-                            result.remaining += w * score.remaining;
-                            continue;
-                        }
-                        for i in 0..2 {
-                            result.lots[i] += w * score.lots[i];
-                            result.fills[i] += w * score.fills[i];
-                            result.lots2[i] += w * score.lots2[i];
-                            result.mark[i] += w * score.mark[i];
-                            for j in 0..2 {
-                                result.cumulative[i][j] += w * score.cumulative[i][j];
-                                result.sensitivity[i][j] += w * score.sensitivity[i][j];
-                            }
-                        }
-                        result.joint += w * score.joint;
-                        result.cross += w * score.cross;
+                for &(a, p, r, slot) in &branches[..used] {
+                    if work.time_left().is_some_and(|t| t.is_zero()) {
+                        work.refuse(super::inventory::ResourceRefusal::Work);
+                        return Err("Unknown: conditional execution deadline".into());
                     }
+                    let actions = std::array::from_fn(|s| {
+                        let mut v = a[s].unwrap_or_default();
+                        v.old = self.old[s].map(|l| (l, [z0, z1][s]));
+                        v
+                    });
+                    let evaluate = || self.q.tilted(
+                        actions, self.e, trials, self.tilt, self.post_shift, baseline,
+                    );
+                    let score = if let Some(slot) = slot {
+                        self.branches.value(slot, rank, self.q.paths(), work, evaluate)?
+                    } else {
+                        work.charge(self.q.paths())?;
+                        evaluate()?
+                    };
+                    let w = p0 * p1 * p * r;
+                    if baseline.is_some() {
+                        result.entry_spread += w * score.entry_spread;
+                        result.maker_notional += w * score.maker_notional;
+                        result.raw_cash += w * score.raw_cash;
+                        result.fees_paid += w * score.fees_paid;
+                        result.release_cost += w * score.release_cost;
+                        result.net_cash += w * score.net_cash;
+                        result.joint += w * score.joint;
+                        for side in 0..2 { result.fills[side] += w * score.fills[side]; }
+                        conditional += p * r * score.gain;
+                        result.gain += w * score.gain;
+                        result.error += w * score.error;
+                        result.waiting += w * score.waiting;
+                        result.exposure += w * score.exposure;
+                        result.remaining += w * score.remaining;
+                        continue;
+                    }
+                    for i in 0..2 {
+                        result.lots[i] += w * score.lots[i];
+                        result.fills[i] += w * score.fills[i];
+                        result.lots2[i] += w * score.lots2[i];
+                        result.mark[i] += w * score.mark[i];
+                        for j in 0..2 {
+                            result.cumulative[i][j] += w * score.cumulative[i][j];
+                            result.sensitivity[i][j] += w * score.sensitivity[i][j];
+                        }
+                    }
+                    result.joint += w * score.joint;
+                    result.cross += w * score.cross;
                 }
                 variance += p0 * p1 * conditional * conditional;
             }
@@ -744,7 +821,9 @@ pub(crate) fn select(
     result: &mut Selection,
 ) -> Result<()> {
     work.reserve(super::surface::SCRATCH_BYTES)?;
-    let cut = prepare(surface, c, m, Some(work), evidence)?;
+    let fees = super::reward::FeeCut::new(c.contract, c.now_ns)?;
+    let (maker, taker) = fees.valuation(&m.execution.fee_residual)?;
+    let mut cut = prepare(surface, c, m, maker, Some(taker), fees.until_ns, work, evidence)?;
     let b = cut.q.b;
     *result = Selection {
         valued: vec![Valued {
@@ -791,11 +870,11 @@ pub(crate) fn select(
             continue;
         };
         let cap = capacity.saturating_add(cut.old[s].map_or(0, |l| l.n));
-        let touch_fee = cut
-            .maker
-            .split_lot(b.price[s])
-            .ok_or("Unknown: touch fee")?
-            .upper;
+        let fee_at = |price| -> Result<f64> {
+            if let Some(old) = cut.old[s] && b.px(s, old.k) == price { return Ok(old.fee); }
+            Ok(maker.split_lot(price).ok_or("Unknown: price fee")?.upper)
+        };
+        let touch_fee = fee_at(b.price[s])?;
         let reference = cut.q.reference(s, touch_fee, cut.e);
         let mut grid = std::array::from_fn::<_, GRID, _>(|k| k);
         if let Some(reference) = reference {
@@ -835,14 +914,7 @@ pub(crate) fn select(
                 stats.no_legal_quantity += 1;
                 continue;
             }
-            let fee = if k == 0 {
-                touch_fee
-            } else {
-                cut.maker
-                    .split_lot(price)
-                    .ok_or("Unknown: price fee")?
-                    .upper
-            };
+            let fee = if k == 0 { touch_fee } else { fee_at(price)? };
             let leg = Leg { k, n: min, fee };
             work.charge(cut.q.paths())?;
             let Some((max_service, first)) = cut.q.first_marginal(s, leg, cut.e) else {
@@ -881,7 +953,8 @@ pub(crate) fn select(
         .max(c.inventory_lots.saturating_abs());
     let reference = anchor.max(floor).min(room).min(liquidity.max(floor));
     result.coverage.reference_lots = if prices.iter().all(Vec::is_empty) { 0 } else { reference };
-    let unchanged = |s: usize, l: Leg| cut.old[s].is_some_and(|o| o.k == l.k && o.n == l.n);
+    let resting = cut.old;
+    let unchanged = |s: usize, l: Leg| resting[s].is_some_and(|o| o.k == l.k && o.n == l.n);
     // Each price is queried at the common size and its own legal floor.
     // If a common lot is infeasible on one side, retain its minimum.
     for size in [Some(reference), None] {
@@ -1320,63 +1393,28 @@ pub(crate) fn forecasts(
     surface: &Surface,
     c: &ControlInputs<'_>,
     m: &Model,
-    d: &Decision,
-    mut orders: Vec<OrderFillForecast>,
+    fee_until_ns: Option<u64>,
+    outcome: &mut FillForecastOutcome,
     work: &mut dyn SolverWork,
-) -> Result<FillForecastOutcome> {
+) -> Result<()> {
+    work.charge(1)?;
     work.reserve(super::surface::SCRATCH_BYTES)?;
-    let mut cut = prepare(surface, c, m, None, &mut ScanEvidence::default())?;
+    let mut cut = prepare(surface, c, m, outcome.maker_fee, None, fee_until_ns, work, &mut ScanEvidence::default())?;
+    outcome.queue_states = (cut.queue[0].len() * cut.queue[1].len()) as u64;
+    let orders = &mut outcome.orders;
     let mut a = [None, None];
-    if let Some(chosen) = d.chosen() {
-        for cmd in &chosen.candidate.plan.commands {
-            match &cmd.action {
-                Action::Cancel { key } => {
-                    let o = c
-                        .orders
-                        .iter()
-                        .find(|o| o.order_id == key.id)
-                        .ok_or("cancel target")?;
-                    a[usize::from(o.side < 0)] = Some(Move {
-                        change: true,
-                        ..Default::default()
-                    })
-                }
-                Action::Post { .. } | Action::Amend { .. } => {
-                    let id = match &cmd.action {
-                        Action::Post { key, .. } | Action::Amend { key, .. } => key.id,
-                        _ => unreachable!(),
-                    };
-                    let o = orders
-                        .iter()
-                        .find(|o| o.order_id == id)
-                        .ok_or("missing forecast target")?;
-                    let s = usize::from(o.side < 0);
-                    let k = (0..GRID)
-                        .find(|&k| cut.q.b.px(s, k) == o.price_ticks)
-                        .ok_or("unsupported forecast price")?;
-                    // Exposure covers both generations. Only the requested
-                    // remainder is executable on the accepted amend branch.
-                    let n = match &cmd.action {
-                        Action::Amend {
-                            key, total_lots, ..
-                        } => {
-                            let old = c
-                                .orders
-                                .iter()
-                                .find(|p| p.order_id == key.id && p.generation == key.generation)
-                                .ok_or("missing amended generation")?;
-                            total_lots
-                                .checked_sub(old.filled_lots)
-                                .filter(|n| *n > 0)
-                                .ok_or("invalid amended remainder")?
-                        }
-                        _ => o.lots,
-                    };
-                    a[s] = Some(Move::post(Leg { k, n, fee: 0. }))
-                }
-                _ => return Err("protective command forecast".into()),
+    for order in orders.iter() {
+        let s = usize::from(order.side < 0);
+        a[s] = match order.change {
+            ForecastChange::Keep => None,
+            ForecastChange::Cancel => Some(Move { change: true, ..Default::default() }),
+            ForecastChange::Place(n) => {
+                let k = (0..GRID).find(|&k| cut.q.b.px(s, k) == order.price_ticks)
+                    .ok_or("unsupported forecast price")?;
+                // The forecast pass reads quantities only, never cash.
+                Some(Move::post(Leg { k, n, fee: 0. }))
             }
-        }
+        };
     }
     let score = cut.integrate(a, 1, work)?;
     let applied = cut.tilt;
@@ -1388,56 +1426,45 @@ pub(crate) fn forecasts(
         });
     cut.post_shift = [0.; 2];
     let base = if unchanged {
-        score
+        Some(score)
     } else {
-        cut.integrate(a, 1, work)?
+        match cut.integrate(a, 1, work) {
+            Ok(base) => Some(base),
+            Err(error) => {
+                outcome.base_error = Some(error);
+                None
+            }
+        }
     };
-    let (h, lag) = (cut.horizon, cut.lag);
-    for o in &mut orders {
+    let h = cut.horizon;
+    let endpoint = c.now_ns.checked_add(h).ok_or("forecast time")?;
+    for o in orders.iter_mut() {
         let s = usize::from(o.side < 0);
-        o.endpoint_ns = c.now_ns.checked_add(h).ok_or("forecast time")?;
-        let trace = |v: &Score| {
-            Some(super::select::FillTrace {
+        let lag = cut.q.b.entry_lag(s, cut.lag);
+        o.endpoint_ns = endpoint;
+        let moments = |v: &Score, tilt| FillForecastMoments {
+            probability: v.fills[s].clamp(0., 1.),
+            lots: v.lots[s],
+            lots_squared: v.lots2[s],
+            lot_mark_ticks: v.mark[s],
+            lot_mark_sensitivity: Some(v.sensitivity[s]),
+            applied_tilt: Some(tilt),
+            error: 0.,
+            trace: Some(super::select::FillTrace {
                 levels: vec![
                     (lag, v.cumulative[s][0]),
                     (lag + (h - lag) / 2, v.cumulative[s][1]),
                     (h, v.fills[s]),
                 ],
-            })
+            }),
         };
-        o.base = Some(FillForecastMoments {
-            probability: base.fills[s].clamp(0., 1.),
-            lots: base.lots[s],
-            lots_squared: base.lots2[s],
-            lot_mark_ticks: base.mark[s],
-            lot_mark_sensitivity: Some(base.sensitivity[s]),
-            applied_tilt: Some([0.; 2]),
-            error: 0.,
-            trace: trace(&base),
-        });
-        o.corrected = Some(FillForecastMoments {
-            probability: score.fills[s].clamp(0., 1.),
-            lots: score.lots[s],
-            lots_squared: score.lots2[s],
-            lot_mark_ticks: score.mark[s],
-            lot_mark_sensitivity: Some(score.sensitivity[s]),
-            applied_tilt: Some(applied),
-            error: 0.,
-            trace: trace(&score),
-        });
+        o.base = base.as_ref().map(|v| moments(v, [0.; 2]));
+        o.corrected = Some(moments(&score, applied));
     }
-    let joint = (orders.len() == 2).then_some(JointFillForecast {
+    outcome.joint = (orders.len() == 2).then_some(JointFillForecast {
         probability: score.joint.clamp(0., 1.),
         lots: score.cross,
         error: 0.,
     });
-    Ok(FillForecastOutcome {
-        orders,
-        joint,
-        corrected_error: None,
-        base_error: None,
-        corrected_refusal: None,
-        response_refusal: None,
-        queue_states: (cut.queue[0].len() * cut.queue[1].len()) as u64,
-    })
+    Ok(())
 }

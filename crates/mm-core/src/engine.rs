@@ -3094,7 +3094,7 @@ impl State {
         &self,model:&Model,now_ns:u64,operating_end_ns:u64,valid_until_ns:u64,rolling:bool,
         work:&mut dyn crate::control::inventory::SolverWork,
     )->Result<(crate::control::publication::SurfaceBinding, Option<u64>, ReleaseMetrics)>{
-        use crate::control::{publication,reward::MakerFee};
+        use crate::control::{publication,reward::FeeCut};
         work.charge(1)?;
         let contract=&self.config.contract;
         let market=self.market.as_deref().filter(|m|m.degraded.is_none()).ok_or("Unknown: market unavailable")?;
@@ -3103,9 +3103,9 @@ impl State {
         let account=self.control_account_cut(now_ns)?;
         let cut=self.control_inputs_for_model(model,market,now_ns,&account,None)?;
         if cut.economic_wealth.is_none_or(|v|v.lower<=0.) {return Err("Unknown: operating wealth".into())}
-        MakerFee::new(contract,now_ns)?.with_fee_residual_law(&model.execution.fee_residual)?;
-        MakerFee::taker(contract,now_ns)?;
-        let until=publication::fee_schedule_until(contract,now_ns)?;
+        let fees = FeeCut::new(contract, now_ns)?;
+        fees.valuation(&model.execution.fee_residual)?;
+        let until = fees.until_ns;
         let bridge_ns=valid_until_ns.min(operating_end_ns).min(until.unwrap_or(u64::MAX));
         let observations=self.surface.len();
         let table=publication::SurfaceBinding{rolling,start_ns:now_ns,operating_end_ns,bridge_ns,
@@ -4258,13 +4258,6 @@ impl State {
         let intent = self.commands.get(&command_id).ok_or("unknown command")?;
         Ok(!matches!(intent.command.action, Action::Reduce { .. }))
     }
-    /// Identifiable order exposures at the exact decision cut, even when
-    /// the background moment solver cannot produce a forecast.
-    pub fn decision_fill_exposures(&self, decision: &crate::control::select::Decision) -> Result<Vec<crate::control::select::OrderFillForecast>> {
-        let inputs = self.control_inputs(decision.now_ns)?;
-        crate::control::select::fill_exposures_of_decision(&inputs, decision)
-    }
-
     /// The fill forecasts of `decision`'s chosen plan (Keep when none was
     /// chosen), formed at this state, the cut the decision read, off the
     /// decision path (final design §6.3, §12): the labels' frozen
@@ -4288,15 +4281,37 @@ impl State {
         }
         let market = self.market.as_deref().ok_or("no market state")?;
         let inputs = self.control_inputs_for_model(model, market, decision.now_ns, &account, memory_h)?;
-        let mut work = crate::control::inventory::ResourceLimitedWork::new(
+        use crate::control::inventory::{ResourceLimitedWork, ResourceRefusal, SolverWork};
+        use crate::control::select::{FillForecastOutcome, ForecastRefusal, fill_exposures_of_decision};
+        // The exposure is known before any moment solve. Never recreate
+        // inputs or infer a different release after a solver refusal.
+        let fees = crate::control::reward::FeeCut::new(&self.config.contract, decision.now_ns)?;
+        let mut outcome = FillForecastOutcome {
+            orders: fill_exposures_of_decision(&inputs, decision)?,
+            maker_fee: fees.maker,
+            joint: None,
+            corrected_error: None,
+            base_error: None,
+            queue_states: 0,
+        };
+        if outcome.orders.is_empty() { return Ok(outcome); }
+        let mut work = ResourceLimitedWork::new(
             control.continuation.inventory_boundary.maximum_solver_work,
-            check_solver_resources,
-            started,
-            crate::control::inventory::ResourceLimitedWork::budget(decision.now_ns, decision.review_ns),
+            check_solver_resources, started,
+            ResourceLimitedWork::budget(decision.now_ns, decision.review_ns),
         )?.with_scratch_release(release_solver_scratch);
-        crate::control::select::fill_forecasts_of_decision(
-            &inputs, model, &self.surface, decision, &mut work,
-        )
+        let before = work.refusals();
+        if let Err(error) = crate::control::decide::forecasts(
+            &self.surface, &inputs, model, fees.until_ns, &mut outcome, &mut work,
+        ) {
+            let cause = match work.refusals().since(before) {
+                Some(ResourceRefusal::Work) => ForecastRefusal::Work,
+                Some(ResourceRefusal::Memory) => ForecastRefusal::Memory,
+                None => ForecastRefusal::Law,
+            };
+            outcome.corrected_error = Some((cause, error));
+        }
+        Ok(outcome)
     }
 
     /// Resolve the current published action at this cut. Without a current

@@ -1714,9 +1714,8 @@ struct DecisionLabel {
     /// The frozen cut and the versions in force at it (`LabelVersion`, by
     /// the decision sequence that first froze them).
     decision_sequence: u64,
-    core_cut_sequence: Option<u64>,
-    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
-    core_cut_clock_ns: Option<u64>,
+    core_cut_sequence: u64,
+    core_cut_clock_ns: u64,
     decided_ns: u64,
     version: u64,
     /// The chosen action and its order.
@@ -1811,7 +1810,7 @@ struct OtherSide {
 struct LabelVersion {
     model_sha256: String,
     basis_sha256: String,
-    authorization_sha256: Option<String>,
+    authorization_sha256: String,
     /// The Core cut the execution law in force (queue removal, command and
     /// residual laws) was formed through.
     execution_through: u64,
@@ -1822,7 +1821,6 @@ struct LabelVersion {
 #[serde(deny_unknown_fields)]
 struct UnplacedFill {
     sequence: u64,
-    state_sequence: u64,
     /// History returned an existing booking whose first WAL record was lost.
     recovered_booking: bool,
     order_id: u64,
@@ -1944,9 +1942,8 @@ impl DecisionLabel {
 
     fn fill_time_match(&self, fill: UnplacedFill) -> FillTimeMatch {
         if fill.recovered_booking {
-            let Some((clock, cut_ns, execution_ms)) = self.execution_clock
-                .zip(self.core_cut_clock_ns).zip(fill.execution_ms)
-                .map(|((clock, cut_ns), execution_ms)| (clock, cut_ns.max(self.decided_ns), execution_ms))
+            let cut_ns = self.core_cut_clock_ns.max(self.decided_ns);
+            let Some((clock, execution_ms)) = self.execution_clock.zip(fill.execution_ms)
             else {
                 return FillTimeMatch::Uncertain;
             };
@@ -2157,13 +2154,8 @@ impl ClassScores {
     }
 }
 
-/// Fill forecasts of decision orders (#754): the orders whose corrected
-/// forecast was solved, those that came out Unknown by cause
-/// (`select::ForecastRefusal`: solver work or deadline, memory admission,
-/// the law), and both per ⌈log₂ L⌉ of the exact leaves L =
-/// Π (ahead + 1)(remaining + 1) of the counted orders' queue axes. The bins
-/// are a diagnostic only: nothing decides on them. Forecasts that never
-/// reached the solve (`forecast_setup_failures`) are counted apart.
+/// Forecast outcomes at each decision. Only a prepared surface has
+/// a known number of joint FIFO ranks for the diagnostic histogram.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ForecastCounts {
@@ -2171,12 +2163,7 @@ pub(crate) struct ForecastCounts {
     pub(crate) unknown_work: u64,
     pub(crate) unknown_memory: u64,
     pub(crate) unknown_law: u64,
-    /// Orders whose corrected forecast stands without its tilt response
-    /// (no window response for the price tilt fit), by cause.
-    pub(crate) response_unknown_work: u64,
-    pub(crate) response_unknown_memory: u64,
-    pub(crate) response_unknown_law: u64,
-    /// ⌈log₂ L⌉ → [orders, Unknown].
+    /// ⌈log₂ ranks⌉ → [orders, Unknown].
     pub(crate) by_queue_states: BTreeMap<u32, [u64; 2]>,
 }
 
@@ -2188,23 +2175,19 @@ impl ForecastCounts {
             return;
         }
         self.orders = self.orders.saturating_add(orders);
-        let bin = u64::BITS - outcome.queue_states.saturating_sub(1).leading_zeros();
-        let entry = self.by_queue_states.entry(bin).or_default();
-        entry[0] = entry[0].saturating_add(orders);
-        if let Some(refusal) = outcome.corrected_refusal {
+        if outcome.queue_states > 0 {
+            let bin = u64::BITS - (outcome.queue_states - 1).leading_zeros();
+            let entry = self.by_queue_states.entry(bin).or_default();
+            entry[0] = entry[0].saturating_add(orders);
+            if outcome.corrected_error.is_some() {
+                entry[1] = entry[1].saturating_add(orders);
+            }
+        }
+        if let Some((refusal, _)) = &outcome.corrected_error {
             let count = match refusal {
                 ForecastRefusal::Work => &mut self.unknown_work,
                 ForecastRefusal::Memory => &mut self.unknown_memory,
                 ForecastRefusal::Law => &mut self.unknown_law,
-            };
-            *count = count.saturating_add(orders);
-            entry[1] = entry[1].saturating_add(orders);
-        }
-        if let Some(refusal) = outcome.response_refusal {
-            let count = match refusal {
-                ForecastRefusal::Work => &mut self.response_unknown_work,
-                ForecastRefusal::Memory => &mut self.response_unknown_memory,
-                ForecastRefusal::Law => &mut self.response_unknown_law,
             };
             *count = count.saturating_add(orders);
         }
@@ -2235,8 +2218,6 @@ pub(super) struct LabelCounts {
     last_base_forecast_error: Option<String>,
     forecast_setup_failures: u64,
     last_forecast_setup_error: Option<String>,
-    exposure_setup_failures: u64,
-    last_exposure_setup_error: Option<String>,
     /// A frozen forecast outside the realizable domain of F.
     unrealizable_forecasts: u64,
     /// Two-sided steps: frozen joints outside the Fréchet bounds
@@ -2826,7 +2807,6 @@ impl DecisionLabels {
                     }
                     let fill = UnplacedFill {
                         sequence: 0,
-                        state_sequence: 0,
                         recovered_booking: true,
                         order_id,
                         generation: trade.managed_order_generation,
@@ -3477,8 +3457,8 @@ impl DecisionLabels {
             if !label.covers_order(fill.order_id) {
                 return true;
             }
-            let before_cut = label.core_cut_sequence.filter(|_| fill.state_sequence != 0)
-                .map_or(fill.sequence <= label.decision_sequence, |cut| fill.state_sequence <= cut);
+            // Both sequences are WAL positions, including deferred decisions.
+            let before_cut = fill.sequence <= label.core_cut_sequence;
             if (before_cut && !fill.recovered_booking) || label.prints_through.zip(fill.native_trade_id)
                 .is_some_and(|(through, native)| native <= through)
             {
@@ -3521,7 +3501,7 @@ impl DecisionLabels {
         uncertain
     }
 
-    fn fill(&mut self, sequence: u64, state_sequence: u64, previous: Option<&mm_core::ledger::Trade>,
+    fn fill(&mut self, sequence: u64, previous: Option<&mm_core::ledger::Trade>,
         trade: &mm_core::ledger::Trade, lot: i64, historical: bool, received_ns: u64, budget: usize,
     ) {
         let Some(order_id) = trade.managed_order_id else { return };
@@ -3557,7 +3537,7 @@ impl DecisionLabels {
                 .saturating_add(u64::from(trade.native_trade_id.is_none()));
         }
         let fill = UnplacedFill {
-            sequence, state_sequence, recovered_booking: previous.is_some(),
+            sequence, recovered_booking: previous.is_some(),
             order_id, generation, native_trade_id: trade.native_trade_id,
             trade_id: trade.id, execution_ms: trade.execution_ms, received_ns: Some(received_ns), price: trade.price,
             side: trade.side, lots: trade.quantity / lot,
@@ -3586,7 +3566,7 @@ impl DecisionLabels {
     /// the private calibration), off the Trader's decision path. A forecast
     /// that cannot be formed records the label as missing. An order whose
     /// label is still open is the same exposure, not a new label.
-    fn decision(&mut self, sequence: u64, record: &mm_core::engine::DecisionRecord, before: &State) {
+    fn decision(&mut self, sequence: u64, record: &mm_core::engine::DecisionRecord, before: &State, commit: &State, covered_interval: bool) {
         let decision = &record.decision;
         let chosen = match &decision.choice {
             Choice::Unknown(_) => {
@@ -3605,50 +3585,44 @@ impl DecisionLabels {
         if decision.evaluated.get(chosen).is_none() || record.plan.commands.len() > 2 {
             return;
         }
-        // The preceding state supplies resting generations only for its own cut.
-        if record.sequence != before.sequence {
-            self.counts.without_point_forecast = self.counts.without_point_forecast.saturating_add(1);
-            return;
-        }
         for (side, evidence) in self.sides.iter_mut().enumerate() {
             evidence.consume(side, sequence, record, before, chosen);
         }
-        let Ok(maker_fee) = mm_core::control::reward::MakerFee::new(&before.config.contract, decision.now_ns) else {
+        // Consumption occurred on the evaluated cut. A later trade can
+        // prevent opening a prospective label, never erase that decision.
+        if !covered_interval || !covered(before)
+            || before.last_public_trade != commit.last_public_trade
+            || !before.last_ticker.as_ref().zip(commit.last_ticker.as_ref())
+                .is_some_and(|(then, now)| then.bid == now.bid && then.ask == now.ask)
+        {
             self.counts.without_point_forecast = self.counts.without_point_forecast.saturating_add(1);
             return;
-        };
-        let (mut forecasts, mut joint_fill_forecast) = match crate::model_lifecycle::resource_pressure::with_solver_memory(|| {
+        }
+        let formed = match crate::model_lifecycle::resource_pressure::with_solver_memory(|| {
             before.decision_fill_forecasts(
                 decision, crate::model_lifecycle::resource_pressure::check_solver_memory,
                 crate::model_lifecycle::resource_pressure::release_solver_scratch,
             )
         }) {
-            Ok(formed) => {
-                self.counts.forecast.record(&formed);
-                if let Some(error) = formed.corrected_error {
-                    self.counts.corrected_forecast_failures = self.counts.corrected_forecast_failures.saturating_add(1);
-                    self.counts.last_corrected_forecast_error = Some(error);
-                }
-                if let Some(error) = formed.base_error {
-                    self.counts.base_forecast_failures = self.counts.base_forecast_failures.saturating_add(1);
-                    self.counts.last_base_forecast_error = Some(error);
-                }
-                (formed.orders, formed.joint)
-            }
+            Ok(formed) => formed,
             Err(error) => {
                 self.counts.forecast_setup_failures = self.counts.forecast_setup_failures.saturating_add(1);
                 self.counts.last_forecast_setup_error = Some(error);
-                match before.decision_fill_exposures(decision) {
-                    Ok(exposures) => (exposures, None),
-                    Err(error) => {
-                        self.counts.exposure_setup_failures = self.counts.exposure_setup_failures.saturating_add(1);
-                        self.counts.last_exposure_setup_error = Some(error);
-                        self.counts.without_point_forecast = self.counts.without_point_forecast.saturating_add(1);
-                        return;
-                    }
-                }
+                self.counts.without_point_forecast = self.counts.without_point_forecast.saturating_add(1);
+                return;
             }
         };
+        self.counts.forecast.record(&formed);
+        if let Some((_, error)) = formed.corrected_error {
+            self.counts.corrected_forecast_failures = self.counts.corrected_forecast_failures.saturating_add(1);
+            self.counts.last_corrected_forecast_error = Some(error);
+        }
+        if let Some(error) = formed.base_error {
+            self.counts.base_forecast_failures = self.counts.base_forecast_failures.saturating_add(1);
+            self.counts.last_base_forecast_error = Some(error);
+        }
+        let maker_fee = formed.maker_fee;
+        let (mut forecasts, mut joint_fill_forecast) = (formed.orders, formed.joint);
         if forecasts.is_empty() {
             if !record.plan.commands.is_empty() || before.orders.values().any(|managed| !managed.order.terminal && managed.order.total > managed.order.filled) {
                 self.counts.without_point_forecast = self.counts.without_point_forecast.saturating_add(1);
@@ -3683,8 +3657,9 @@ impl DecisionLabels {
         if forecasts.iter().any(|forecast| forecast.base.is_none() || forecast.corrected.is_none()) {
             self.counts.without_point_forecast = self.counts.without_point_forecast.saturating_add(1);
         }
-        let execution_through = before.model.as_ref().map_or(0, |model| model.execution.evidence.through.sequence);
-        let authorization = before.control.as_ref().map(|snapshot| snapshot.authorization_sha256.as_str());
+        let Some(model) = before.model.as_ref() else { return };
+        let execution_through = model.execution.evidence.through.sequence;
+        let authorization = record.epochs.authorization_sha256.as_str();
         let command_of = |order_id: u64| record.plan.commands.iter().find(|command| match &command.action {
             Action::Post { key, .. } | Action::Cancel { key } | Action::Amend { key, .. } => key.id == order_id,
             Action::Reduce { .. } => false,
@@ -3764,14 +3739,14 @@ impl DecisionLabels {
             self.counts.opened = self.counts.opened.saturating_add(1);
             let version = match self.versions.iter().next_back().filter(|(_, held)| {
                 held.model_sha256 == decision.model_sha256 && held.basis_sha256 == decision.basis_sha256
-                    && held.authorization_sha256.as_deref() == authorization && held.execution_through == execution_through
+                    && held.authorization_sha256 == authorization && held.execution_through == execution_through
             }) {
                 Some((version, _)) => *version,
                 None => {
                     self.versions.insert(sequence, LabelVersion {
                         model_sha256: decision.model_sha256.clone(),
                         basis_sha256: decision.basis_sha256.clone(),
-                        authorization_sha256: authorization.map(str::to_owned),
+                        authorization_sha256: authorization.to_owned(),
                         execution_through,
                     });
                     sequence
@@ -3782,8 +3757,8 @@ impl DecisionLabels {
             self.labels.push_back(DecisionLabel {
                 service_window: ServiceWindow::default(),
                 decision_sequence: sequence,
-                core_cut_sequence: Some(before.sequence),
-                core_cut_clock_ns: Some(before.clock_ns),
+                core_cut_sequence: record.epochs.core_cut.sequence,
+                core_cut_clock_ns: before.clock_ns,
                 decided_ns: decision.now_ns,
                 version,
                 action,
@@ -3863,15 +3838,9 @@ impl DecisionLabels {
             || after.clock_ns < before.clock_ns;
         let covered_interval = !clock_interrupted && covered(before) && covered(after)
             && units.lot > 0 && units.tick > 0;
-        if covered_interval && let Event::Decision { record, .. } = event {
-            let cut = decision_cut.filter(|cut| {
-                covered(cut)
-                    && cut.last_public_trade == before.last_public_trade
-                    && cut.last_ticker.as_ref().zip(before.last_ticker.as_ref())
-                        .is_some_and(|(then, now)| then.bid == now.bid && then.ask == now.ask)
-            });
-            if let Some(cut) = cut {
-                self.decision(sequence, record, cut);
+        if let Event::Decision { record, .. } = event {
+            if let Some(source) = decision_cut {
+                self.decision(sequence, record, source, before, covered_interval);
             } else {
                 self.counts.without_point_forecast = self.counts.without_point_forecast.saturating_add(1);
             }
@@ -3893,7 +3862,7 @@ impl DecisionLabels {
                 }
                 if result.is_ok() && track && (historical || previous != Some(booked)) {
                     saw_fill = true;
-                    self.fill(sequence, after.sequence, previous, booked, units.lot, historical, received,
+                    self.fill(sequence, previous, booked, units.lot, historical, received,
                         *budget.get_or_insert_with(|| after.calibration_index_budget_bytes() as usize));
                 }
             })?;
@@ -4135,6 +4104,10 @@ impl DecisionLabels {
 
     /// The fill price tilt θ the event law applies (`tilt_fill_marks`):
     /// zero, the public law, until the window fit is identified.
+    pub(super) fn price_label_counts(&self) -> [u64; 2] {
+        self.price.labels_per_side()
+    }
+
     pub(super) fn price_residual_law(&self) -> mm_core::control::model::FillPriceResidualLaw {
         self.price_tilt_reading().0
     }

@@ -37,19 +37,3 @@ impl SurfaceBinding {
 pub struct SurfaceSummary {
     pub observations: usize,
 }
-pub(crate) fn fee_schedule_until(
-    contract: &crate::contracts::Contract,
-    at_ns: u64,
-) -> Result<Option<u64>> {
-    let fees = contract
-        .fee_schedule
-        .as_ref()
-        .filter(|fees| fees.usable_at(at_ns / 1_000_000))
-        .ok_or("no eligible official fee schedule")?;
-    fees.expires_ms
-        .map(|ms| {
-            ms.checked_mul(1_000_000)
-                .ok_or_else(|| "fee schedule expiry overflow".into())
-        })
-        .transpose()
-}
