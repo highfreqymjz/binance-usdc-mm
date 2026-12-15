@@ -1,4 +1,4 @@
-//! Economic ledger quantities for one event step (final design §2, §8).
+//! Economic ledger quantities for one event step (final design §4–5).
 //!
 //! Cash enters terminal wealth once. Request limits and capital usage
 //! are accounted for by the request ledger and operating statistics.

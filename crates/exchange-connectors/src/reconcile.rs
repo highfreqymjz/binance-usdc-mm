@@ -105,7 +105,8 @@ pub fn private_terminal_receipt(
     binding.check_state(state)?;
     let intent = state.commands.get(&command_id).ok_or("unknown command")?;
     if !order.terminal
-        || receive_ns < intent.created_ns
+        // A queued terminal can predate a cancel attempt even if the command already existed.
+        || intent.attempted_ns.is_none_or(|attempt| receive_ns < attempt)
         || !matches!(
             intent.command.action,
             Action::Post { .. } | Action::Reduce { .. } | Action::Cancel { .. }

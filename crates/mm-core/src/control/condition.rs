@@ -45,15 +45,57 @@ pub(crate) fn intensities(
     Ok((base, rates))
 }
 
+/// First dyadic endpoint with one expected packet of executable
+/// exposure after each latency. This is a conditional first moment,
+/// not a promise to fill or an inverse instantaneous side rate.
+pub(super) fn packet_windows(
+    p: &Parameters, memory: &[Vec<f64>], base: &[f64], rate: f64,
+    lag: u64, moments: MarkMoments,
+) -> Result<([u64; 2], [[f64; 2]; 3])> {
+    if !lag.is_power_of_two() || !rate.is_finite() || rate <= 0.
+        || !moments.packet.is_finite() || moments.packet < 1. {
+        return Err("Unknown: no packet clock".into());
+    }
+    let double = |t: u64| t.checked_mul(2).ok_or("Unknown: packet clock overflow");
+    let first = double(lag)?;
+    // The instantaneous rate seeds the search only. Verify both neighbors
+    // with integrated future excitation and memory at the release origin.
+    let guess = ((lag as f64 + 1e9 / rate).ceil() as u64)
+        .checked_next_power_of_two().unwrap_or(1 << 63).max(first);
+    let mut pair = [guess; 2];
+    let evaluate = |[h, r]: [u64; 2]| crate::joint::response::conditional_marks(
+        p, memory, base, [lag, h, r], moments.packet, moments.strength,
+    );
+    let mut counts = evaluate(pair)?;
+    for phase in 0..2 {
+        let enough = |m: &[[f64; 2]; 3]| m[phase+1].iter().sum::<f64>() >= moments.packet;
+        let trial = |mut pair: [u64;2], t| {
+            pair[phase..].fill(t);
+            pair
+        };
+        if !enough(&counts) {
+            while !enough(&counts) {
+                pair = trial(pair, double(pair[phase])?);
+                counts = evaluate(pair)?;
+            }
+        } else {
+            while pair[phase] > first {
+                let shorter = trial(pair, pair[phase] / 2);
+                let next = evaluate(shorter)?;
+                if !enough(&next) { break; }
+                pair = shorter;
+                counts = next;
+            }
+        }
+    }
+    Ok((pair, counts))
+}
+
 pub(super) fn coordinates(
-    params: &Parameters, memory: &[Vec<f64>], base: &[f64],
-    [lag, horizon_ns, release]: [u64; 3], moments: MarkMoments,
+    [waiting, live, exit]: [[f64; 2]; 3], lag: u64, horizon_ns: u64, moments: MarkMoments,
     [buy, sell]: [usize; 2], imbalance: f64,
 ) -> Result<[f64; 5]> {
     let lots = moments.lots;
-    let [waiting, live, exit] = crate::joint::response::conditional_marks(
-        params, memory, base, [lag, horizon_ns, release], moments.packet, moments.strength,
-    )?;
     let pressure = |counts: [f64; 2], units: [f64; 2]| {
         let positive = counts[buy] * units[buy];
         let negative = counts[sell] * units[sell];
@@ -68,4 +110,35 @@ pub(super) fn coordinates(
     ];
     if x.iter().any(|v| !v.is_finite()) { return Err("Unknown: nonfinite QR coordinate".into()); }
     Ok(x)
+}
+
+#[test]
+fn packet_clock_preserves_long_exposure_and_counts_packets_once() {
+    let p = crate::joint::response::conditional_flow_tests::parameters();
+    let moments = MarkMoments { packet: 2., strength: [0.25; 2], lots: [3.5; 2] };
+    let lag = 1 << 21;
+    let (pair, counts) = packet_windows(&p, &[vec![0.],vec![0.]],
+        &[0.05, 1e-40], 0.05, lag, moments).unwrap();
+    assert_eq!(pair, [1 << 35; 2]);
+    for phase in [1,2] {
+        assert!((counts[phase][0] - 0.1 * (pair[0] - lag) as f64 * 1e-9).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn release_clock_propagates_the_decaying_burst_and_checks_both_neighbors() {
+    let mut p = crate::joint::response::conditional_flow_tests::parameters();
+    p.excitation[0][0][0] = 0.25;
+    let moments = MarkMoments { packet: 2., strength: [0.25; 2], lots: [3.5; 2] };
+    let lag = 1 << 21;
+    let memory = [vec![6.],vec![0.]];
+    let base = [0.1,0.1];
+    let ([h,r], counts) = packet_windows(&p, &memory, &base, 1.7, lag, moments).unwrap();
+    assert!(r > h);
+    for (phase, clocks) in [(1,[lag,h/2,r]), (2,[lag,h,r/2])] {
+        let shorter = crate::joint::response::conditional_marks(&p, &memory, &base,
+            clocks, moments.packet, moments.strength).unwrap();
+        assert!(shorter[phase].iter().sum::<f64>() < moments.packet);
+        assert!(counts[phase].iter().sum::<f64>() >= moments.packet);
+    }
 }

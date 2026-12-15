@@ -2,18 +2,17 @@
 # Operate the one market-making instance on HOST. Run on the operator host.
 #
 #   bash mm-deploy.sh install HOST
-#   bash mm-deploy.sh update  HOST
 #   bash mm-deploy.sh start   HOST
 #   bash mm-deploy.sh status  HOST
 #   bash mm-deploy.sh stop    HOST
 #
-# Installation never starts trading. A deploy preserves the existing instance.
+# install prepares the host once. Only start builds and launches the Trader.
 set -euo pipefail
 usage() {
-  sed -n '4,8p' "${BASH_SOURCE[0]}" | sed 's/^# *//' >&2
+  sed -n '4,7p' "${BASH_SOURCE[0]}" | sed 's/^# *//' >&2
   exit 64
 }
-(( $# >= 2 )) || usage
+(( $# == 2 )) || usage
 operation=$1
 host=$2
 shift 2
@@ -37,7 +36,6 @@ if [[ $1 != status ]]; then
   flock -n 9 || { echo "another mm operation is in progress" >&2; exit 75; }
 fi
 protect_on_exit=0
-checked_config=
 restore_protection() {
   local rc=$?
   trap - EXIT
@@ -68,14 +66,13 @@ as_mm() {
 # moves. The emergency ledger stays whole until the promoted copy verifies
 # and handback.json is durable, so an interruption at any step leaves either
 # the watchdog's ledger intact (it is restarted on any failure) or a
-# finished handback; running start again resumes from the marker.
+# finished handback; running stop again resumes from the marker.
 record_bound() {
   python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["maximum_record_bytes"])' "$dir/config.json"
 }
 
 handback_verify() {
-  local verifier=${staged:-/opt/mm/current}/bin/exchange-connectors
-  as_mm "$verifier" --venue "$(as_mm printenv VENUE)" \
+  as_mm "$bin/exchange-connectors" --venue "$(as_mm printenv VENUE)" \
       --environment live --symbol "$(as_mm printenv SYMBOL)" \
       --maximum-bytes "$(record_bound)" wal-verify --wal "$1" "${@:2}" | python3 -I -c '
 import json, sys
@@ -92,7 +89,7 @@ print(head, report["head_sha256"])'
 }
 
 handback_fail() {
-  echo "$1: handback incomplete; run start again to resume" >&2
+  echo "$1: handback incomplete; run stop again to resume" >&2
   exit 3
 }
 
@@ -235,50 +232,19 @@ handback() {
   echo "watchdog takeover handed back at record $head; primary segments archived in $archive"
 }
 
-# Always run the release's own parser as the service user. No live discovery
-# is performed for an existing config, including on a cold restart.
-instance_config() {
-  local release_bin=$1 venue symbol
-  shift
-  venue=$(as_mm printenv VENUE)
-  symbol=$(as_mm printenv SYMBOL)
-  [[ $(as_mm printenv ENVIRONMENT) == live ]] || { echo "ENVIRONMENT must be live" >&2; return 78; }
-  as_mm python3 -I "$release_bin/mm-mkconfig.py" \
-      --venue "$venue" --symbol "$symbol" --out "$dir" "$@"
-}
-
-check_instance() {
-  checked_config=$(instance_config "$1" --check-existing)
-  [[ $checked_config =~ ^[0-9a-f]{64}$ ]] || { echo "invalid config preflight result" >&2; return 78; }
-}
-
-verify_instance() {
-  local current
-  current=$(as_mm sha256sum -- "$dir/config.json")
-  [[ ${current%% *} == "$checked_config" ]] || { echo "config changed since preflight" >&2; return 78; }
-}
-
 check_env() {
   [[ -f $env && ! -L $env && $(stat -c %U:%G:%a "$env") == mm:mm:600 ]] || { echo "require regular $env owned by mm:mm with mode 0600" >&2; exit 78; }
 }
 
 do_start() {
-  [[ -x $bin/mm-service ]] || { echo "install a live release first" >&2; exit 78; }
-  check_env
   if [[ ! -f $dir/config.json ]]; then
     [[ ! -L $dir && ! -L $dir/config.json ]] && unit_never_started "$real" && unit_never_started "$watchdog" ||
       { echo "missing config on an existing instance" >&2; exit 78; }
     install -d -o mm -g mm -m 0750 "$dir"
-    instance_config "$bin"
-  elif [[ -z $checked_config ]]; then
-    protect_on_exit=1
-    check_instance "$bin"
+    as_mm python3 -I "$bin/mm-mkconfig.py" \
+      --venue "$(as_mm printenv VENUE)" --symbol "$(as_mm printenv SYMBOL)" --out "$dir"
   fi
   protect_on_exit=1
-  if [[ -e $dir/emergency/core.wal || -f $dir/handback.pending ]]; then
-    handback
-  fi
-  if [[ -n $checked_config ]]; then verify_instance; fi
   start_primary start
   systemctl start "$watchdog"
   # Observe an actual renewal with protection online. Never restart on failure.
@@ -330,6 +296,8 @@ sys.exit(0 if r.get("clean_shutdown") is True and r.get("position") == 0 else 1)
     systemctl stop "$watchdog"
     if [[ -e $dir/emergency/core.wal ]]; then
       handback
+    else
+      handback_verify "$dir/core.wal" --require-clean-stop >/dev/null
     fi
     protect_on_exit=0
     echo "stopped: flat and reconciled"
@@ -383,6 +351,8 @@ def pick(data, names):
     return {key:data.get(key) for key in names.split()}
 def emit(label, data):
     print(label, json.dumps(data,ensure_ascii=False,separators=(",",":")))
+if not pathlib.Path("/opt/mm/current").is_symlink():
+    sys.exit("no installed release; run start")
 release = pathlib.Path("/opt/mm/current").resolve(strict=True)
 emit("installed_git",json.loads((release/"manifest.json").read_bytes())["source_commit"])
 for unit, folder, emergency in [(real,pathlib.Path(root),False),(guard,pathlib.Path(root)/"emergency",True)]:
@@ -423,96 +393,39 @@ if (pathlib.Path(root)/"emergency/core.wal").exists():
 PYSTATUS
 }
 
-recovery_check() {
-  as_mm "$staged/bin/exchange-connectors" --venue "$(as_mm printenv VENUE)" \
-    --environment live --symbol "$(as_mm printenv SYMBOL)" \
-    --maximum-bytes "$(record_bound)" recovery-check --config "$dir/config.json" --wal "$1" "${@:2}"
-}
-
-stage_release() {
-  local dest=$1
-  bash "$dest/bin/mm-release-install.sh" --release "$dest"
-  staged=/opt/mm/releases/$(basename "$dest")
-}
-
 install_first() {
   [[ ! -e /opt/mm/current && ! -L /opt/mm/current && ! -e $dir && ! -L $dir ]] &&
     unit_never_started "$real" && unit_never_started "$watchdog" ||
     { echo "installation requires a fresh host; existing state retained" >&2; exit 78; }
-  stage_release "$1"
   if ! id -u mm >/dev/null 2>&1; then
     useradd --system --user-group --no-create-home --shell /usr/sbin/nologin mm
   fi
   [[ $(id -u mm) != 0 && $(id -gn mm) == mm ]] || exit 78
   install -d -o root -g mm -m 0750 /etc/mm /var/lib/mm
-  bash "$staged/bin/mm-release-install.sh" --release "$staged" --switch
-  echo "installed; provision /etc/mm/mm.env (mm:mm, 0600), then start"
+  echo "host ready; provision /etc/mm/mm.env (mm:mm, 0600), then start"
 }
 
-preflight() {
-  check_env
-  local source
-  [[ -f $dir/config.json && -L /opt/mm/current ]] ||
-    { echo "update requires an initialized instance" >&2; exit 78; }
-  source=$(realpath -e /opt/mm/current)
-  [[ $source =~ ^/opt/mm/releases/[0-9a-f]{64}$ ]] || exit 78
-  python3 -I "$source/bin/mm-release-manifest.py" "$source" --expected "${source##*/}" \
-    --machine "$(uname -m)" --production >/dev/null
-  # Build timestamps and elapsed seconds change on a rebuild. Compare the
-  # verified runtime file digests, including policy, launcher and unit files.
-  local change
-  change=$(python3 -I - "$source" "$1" <<'PYFILES'
-import hashlib, json, pathlib, sys
-def runtime(root):
-    # The upload was verified over SSH. Rebind the comparison to that exact
-    # manifest before deciding whether a permanent installation is needed.
-    root = pathlib.Path(root)
-    raw = (root / "manifest.json").read_bytes()
-    if hashlib.sha256(raw).hexdigest() != root.name:
-        sys.exit("release identity changed during preflight")
-    manifest = json.loads(raw)
-    files = manifest["files"]
-    return manifest["source_commit"], {k:v for k,v in files.items() if k != "build-provenance.json"}
-print("same" if runtime(sys.argv[1]) == runtime(sys.argv[2]) else "changed")
-PYFILES
-  )
-  if [[ $change == same ]]; then
-    check_instance "$source/bin"
-    verify_instance
-    echo "runtime unchanged; services and ledger untouched"
-    do_status
-    exit 0
-  fi
-  [[ $change == changed ]] || exit 78
-  previous=$source
-  stage_release "$1"
-  check_instance "$staged/bin"
-  if [[ -e $dir/emergency/core.wal ]]; then
-    recovery_check "$dir/emergency/core.wal"
-  else
-    recovery_check "$dir/core.wal"
-  fi
-}
-
-operation=$1
-shift
-case $operation in
-  start) do_start ;;
+case $1 in
   stop) do_stop; clear_learning ;;
-  install) install_first "$1" ;;
+  install) install_first ;;
   status) do_status ;;
-  # do_stop includes any emergency handback before activation.
-  update)
-    preflight "$1"
-    do_stop
-    if [[ -n $checked_config ]]; then verify_instance; fi
-    recovery_check "$dir/core.wal" --require-clean-stop
-    bash "$staged/bin/mm-release-install.sh" --release "$staged" --switch
-    clear_learning
+  start)
+    check_env
+    [[ $(as_mm printenv ENVIRONMENT) == live && $(as_mm printenv VENUE) == binance ]] || exit 78
+    [[ ! -L $dir && ! -L $dir/config.json && ! -e $dir/emergency/core.wal && ! -e $dir/handback.pending ]] ||
+      { echo "finish stop before starting a new Trader" >&2; exit 3; }
+    previous=
+    if [[ -L /opt/mm/current ]]; then
+      previous=$(realpath -e /opt/mm/current)
+      [[ $previous =~ ^/opt/mm/releases/[0-9a-f]{64}$ ]] || exit 78
+    fi
+    bash "$2/bin/mm-release-install.sh"
+    active_release=/opt/mm/releases/${2##*/}
     do_start
+    [[ -n $previous && $previous != "$active_release" ]] || exit 0
     # Remove only the verified former installation. No arbitrary path, old
     # staging directory, or state directory is ever a deletion target.
-    python3 -I - "$previous" "$staged" <<'PYPRUNE'
+    python3 -I - "$previous" "$active_release" <<'PYPRUNE'
 import hashlib, json, pathlib, re, shutil, sys
 old, active = map(pathlib.Path, sys.argv[1:])
 root = pathlib.Path("/opt/mm/releases")
@@ -543,11 +456,9 @@ server() {
 }
 
 case $operation in
-  status|start|stop)
-    (( $# == 0 )) || usage
+  status|stop|install)
     server "$operation" ;;
-  install|update)
-    (( $# == 0 )) || usage
+  start)
     platform=$(ssh -o BatchMode=yes "$host" 'set -eu
       test "$(uname -s)" = Linux
       test -d /run/systemd/system

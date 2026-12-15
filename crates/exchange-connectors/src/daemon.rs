@@ -824,6 +824,29 @@ pub struct Report {
     pub model: String,
 }
 impl ConfigFile {
+    /// Shared by offline release activation and the claimed writer before recovery.
+    pub fn inspect_resume(&self) -> Result<()> {
+        let state = Engine::inspect_state(
+            &self.core_wal,
+            self.maximum_record_bytes,
+            self.wal_tail_policy,
+        )?;
+        self.binding.check_state(&state)?;
+        if !self.execution.emergency_only {
+            if mm_core::joint::controller::fingerprint(&state.config.mandate)?
+                != mm_core::joint::controller::fingerprint(&self.core.mandate)?
+            {
+                return Err("configured mandate differs from the recovered ledger".into());
+            }
+            if state.service_identity.as_ref().is_none_or(|id| id.source_commit != crate::SOURCE_COMMIT)
+                && !state.certified_stop()
+            {
+                return Err("stop the previous Trader cleanly before changing the executable".into());
+            }
+        }
+        Ok(())
+    }
+
     /// (soft, reserved) distances below `maximum_core_wal_bytes`.
     pub fn core_wal_reserves(&self) -> (u64, u64) {
         (self.maximum_core_wal_bytes / 8, self.maximum_core_wal_bytes / 16)
@@ -1073,12 +1096,7 @@ pub(crate) fn run_claimed(
     // Inspect it read-only before recovery can repair a torn tail, quarantine
     // checkpoint files, append Restart, create Core WALs, or arm egress.
     if resume {
-        let state = Engine::inspect_state(
-            &config.core_wal,
-            config.maximum_record_bytes,
-            config.wal_tail_policy,
-        )?;
-        config.binding.check_state(&state)?;
+        config.inspect_resume()?;
     }
     // The watchdog checks for a stale stop file before waiting for its
     // lease. A stop arriving during its takeover is a live shutdown request.
@@ -1121,8 +1139,7 @@ pub(crate) fn run_claimed(
     engine.set_checkpoint_policy(Some(checkpoint_policy(&config)))?;
     engine.fit_journal_to_disk(config.maximum_core_wal_bytes)?;
     config.binding.bind_engine(&mut engine)?;
-    // What this run is, before anything it decides or books (final design
-    // §6.2 身份与发布: traceable to the source, build and configuration).
+    // Record source and configuration before this run decides or books anything.
     let approved_hash = config.approved_config_sha256.as_ref()
         .ok_or("the service runs only a configuration loaded by its approved SHA-256")?;
     engine.apply(Event::ServiceIdentity {

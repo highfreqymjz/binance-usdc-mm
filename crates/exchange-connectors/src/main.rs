@@ -127,17 +127,11 @@ enum Mode {
         #[arg(long)]
         checkpoint: PathBuf,
     },
-    /// Inspect the ledger and mandate offline, without loading a model.
-    RecoveryCheck {
-        #[arg(long)]
-        require_clean_stop: bool,
-        #[arg(long)]
-        config: PathBuf,
-        #[arg(long)]
-        wal: PathBuf,
-    },
     /// Validate a complete execution config offline without requesting credentials.
     ValidateExecution {
+        /// Inspect the existing execution ledger without repairing or appending.
+        #[arg(long)]
+        resume: bool,
         #[arg(long)]
         config: PathBuf,
     },
@@ -527,12 +521,6 @@ fn run_cli(cli: Cli) -> Result<()> {
             )?;
             write_json(&mut std::io::stdout().lock(), &cleared)
         }
-        Mode::RecoveryCheck { config, wal, require_clean_stop } => {
-            let report = exchange_connectors::model_lifecycle::check_recovery(
-                cli.load_config(config)?, wal, *require_clean_stop,
-            )?;
-            write_json(&mut std::io::stdout().lock(), &report)
-        }
         Mode::WalVerify { wal, require_clean_stop } => {
             let report = mm_core::engine::Engine::verify_offline(wal, cli.byte_limit()?)?;
             if report.instrument != cli.symbol {
@@ -565,9 +553,19 @@ fn run_cli(cli: Cli) -> Result<()> {
             )?;
             write_json(&mut std::io::stdout().lock(), &report)
         }
-        Mode::ValidateExecution { config } => {
-            let config = cli.load_config(config)?;
-            config.validate_execution_start()
+        Mode::ValidateExecution { config, resume } => {
+            let path = config;
+            let config = cli.load_config(path)?;
+            if config.core_wal != path.with_file_name("core.wal")
+                || config.stop_file != path.with_file_name("stop")
+            {
+                return Err("unexpected instance state paths".into());
+            }
+            config.validate_execution_start()?;
+            if *resume {
+                config.inspect_resume()?;
+            }
+            Ok(())
         }
     }
 }

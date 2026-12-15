@@ -30,10 +30,10 @@ pub const ONLINE_STATS_VERSION: u32 = 15;
 ///
 /// ```text
 ///   ρ  = exp(−κ Δt)
-///   I' = ρ I + (1 − ρ) I₀ + J,         J = f fᵀ, f = ∇L (zero without arrival), I₀ = identity
+///   I' = ρ I + (1 − ρ) I₀ + J,         J = f fᵀ, f = ∇(L − μ), I₀ = identity
 ///   D' = ρ D − Δt ρ (I − I₀) + dJ[v],  D = ∂I/∂κ, dJ[v] = (∂f v) fᵀ + f (∂f v)ᵀ
-///   A  = I'⁻¹ g,                        g = ∇L − ∇μ
-///   dA = I'⁻¹ (∇g v − D' A),            ∇g = ∇²(L − μ)
+///   A  = I'⁻¹ g,                        g = f − (1 − ρ) θ
+///   dA = I'⁻¹ (dg − D' A),              dg = ∇f v − (1 − ρ)v − Δt ρ θ
 ///   y  = θ + A
 ///   Π(y) = argmin (x − y)ᵀ I' (x − y) over excitation coordinates ≥ 0
 ///   θ' = (1 − α) θ + α Π(y)
@@ -708,6 +708,7 @@ impl ProjectedNaturalGradient {
             return Err("online estimator: decay clock overflow".into());
         }
         let rho = (-kappa * elapsed).exp();
+        let prior_mass = -(-kappa * elapsed).exp_m1();
         if !(0.0..=1.0).contains(&rho) {
             return Err("online estimator: invalid forgetting factor".into());
         }
@@ -908,13 +909,23 @@ impl ProjectedNaturalGradient {
                     let j = i - weights;
                     (memory.h[j / integrals.len()][j % integrals.len()] * integrals[j % integrals.len()], 0.)
                 };
-                fisher_row[i] = factor_rate * rate_gradient[i];
-                fisher_tangent[i] = tangent_rate * rate_gradient[i] + factor_rate * tangent;
-                gradient[i] = fisher_row[i] - integrated;
-                gradient_tangent[i] = fisher_tangent[i] - tangent * dt;
+                // Empirical information of the complete observation,
+                // including its compensator even when there was no jump.
+                fisher_row[i] = factor_rate * rate_gradient[i] - integrated;
+                fisher_tangent[i] = tangent_rate * rate_gradient[i] + (factor_rate - dt) * tangent;
+                gradient[i] = fisher_row[i];
+                gradient_tangent[i] = fisher_tangent[i];
             }
             score += gradient.iter().zip(v).map(|(a,b)| a*b).sum::<f64>();
-            let informative = factor_rate != 0.;
+            // Restore the score of the prior in exactly the proportion
+            // restored in I. The prospective score above is unpenalized.
+            for (i, theta) in channel.weights.iter()
+                .chain(candidate.excitation[target].iter().flatten()).enumerate()
+            {
+                gradient[i] -= prior_mass * theta;
+                gradient_tangent[i] -= prior_mass * v[i] + elapsed * rho * theta;
+            }
+            let informative = fisher_row.iter().any(|&f| f != 0.);
             // D' = ρ D − Δt ρ (I − I₀) + (∂f v) fᵀ + f (∂f v)ᵀ.
             let r = &mut self.information_factors[target];
             Self::excess_information(r, n, excess);
@@ -1037,7 +1048,11 @@ impl ProjectedNaturalGradient {
         {
             return Err("online estimator: nonfinite frozen score".into());
         }
-        let mut admissible = |law: &Parameters| likelihood(law).is_ok_and(|l| l >= initial)
+        let penalty = |law: &Parameters| 0.5 * prior_mass * law.channels.iter()
+            .flat_map(|c| &c.weights).chain(law.excitation.iter().flatten().flatten())
+            .map(|x| x * x).sum::<f64>();
+        let objective = initial - penalty(parameters);
+        let mut admissible = |law: &Parameters| likelihood(law).is_ok_and(|l| l - penalty(law) >= objective)
             && law.validate_online(&self.stability_weights, stability).is_ok();
         let mut accepted = 1.0;
         if !admissible(candidate) {
@@ -2015,5 +2030,20 @@ impl OnlineFilter {
             self.stats.features[1..].copy_from_slice(values);
         }
         Ok(())
+    }
+}
+
+#[test]
+fn covered_silence_supplies_information_and_raw_forward_score() {
+    let mut p = crate::joint::response::conditional_flow_tests::parameters();
+    let mut fit = ProjectedNaturalGradient::new(&p, p.certified_weights(0., 10000).unwrap());
+    let memory = Memory::empty(&p, 0.).unwrap();
+    let dt = 1_000.;
+    assert!(fit.step(&mut p, &memory, &[1.,0.], dt, &[0,0],
+        &[vec![0,0],vec![0,0]], &[0,0], &mut StepWorkspace::default()).unwrap());
+    assert_eq!(fit.forgetting.forward_log_likelihood, -4. * dt);
+    for ch in &p.channels {
+        // Sherman–Morrison with unit initial precision and score −dt.
+        assert!((ch.weights[0] + dt / (1. + dt * dt)).abs() < 1e-12);
     }
 }

@@ -751,6 +751,25 @@ fn utility(c: f64, w: f64) -> f64 {
     let z = c / w;
     if c < 0. { z - z * z * 0.5 } else { z.ln_1p() }
 }
+/// Weighted centered second moment for normalized path or FIFO mass.
+/// E[d²] - E[d]² can erase all variation for near-equal gains.
+#[derive(Default)]
+pub(super) struct GainVariance {
+    mass: f64,
+    mean: f64,
+    pub(super) centered: f64,
+}
+impl GainVariance {
+    pub(super) fn add(&mut self, w: f64, gain: f64) {
+        if w == 0. { return; }
+        let next = self.mass + w;
+        let delta = gain - self.mean;
+        self.centered += (self.mass / next) * w * delta * delta;
+        self.mean += (w / next) * delta;
+        self.mass = next;
+    }
+}
+
 pub(super) type KeepValue = std::cell::OnceCell<Option<[f64;2]>>;
 type Fills = [(f64, f64, f64); 2];
 
@@ -945,7 +964,7 @@ impl Query<'_> {
             ..p
         });
         let mut result = Score::default();
-        let mut var = 0.;
+        let mut var = GainVariance::default();
         let mut sq = 0.;
         let initial = self.initial;
         // Price calibration is conditional on the joint execution class.
@@ -1066,7 +1085,7 @@ impl Query<'_> {
             blocks[block].0 += w;
             blocks[block].1 += w * diff;
             result.gain += w * diff;
-            var += w * diff * diff;
+            var.add(w, diff);
             sq += w * w;
         }
         if baseline.is_none() {
@@ -1094,7 +1113,7 @@ impl Query<'_> {
             }
             return Ok(result);
         }
-        if !sq.is_finite() || !var.is_finite() {
+        if !sq.is_finite() || !var.centered.is_finite() {
             return Err("Unknown: nonfinite path moments");
         }
         if sq >= 1. {
@@ -1114,7 +1133,7 @@ impl Query<'_> {
             .map(|(p, d)| (d - p * result.gain).powi(2))
             .sum::<f64>()
             / (1. - b2);
-        let independent = (var - result.gain.powi(2)).max(0.) * sq / (1. - sq);
+        let independent = var.centered * sq / (1. - sq);
         result.sampling = clustered.max(independent).sqrt();
         result.error = result.sampling * (2. * (2. * trials.max(1) as f64).ln()).sqrt();
         if !result.error.is_finite() || !result.gain.is_finite() {
@@ -1494,8 +1513,9 @@ mod tests {
             let mut row = sample();
             row.start.at += i * (row.h + row.release_ns);
             let memory = if i == 0 { [vec![32.], vec![0.]] } else { [vec![0.], vec![32.]] };
-            row.start.qr = coordinates(&law, &memory, &[1., 1.],
-                [row.lag, row.h, row.release_ns], moments, [0, 1], 0.).unwrap();
+            let counts = crate::joint::response::conditional_marks(&law, &memory, &[1., 1.],
+                [row.lag, row.h, row.release_ns], moments.packet, moments.strength).unwrap();
+            row.start.qr = coordinates(counts, row.lag, row.h, moments, [0, 1], 0.).unwrap();
             row.x = Surface::coordinates(&row.start);
             row.last.price = row.last.price.map(|px| px + delta);
             row.last.levels = row.last.price.map(|px| Arc::new(vec![(px, 2)]));

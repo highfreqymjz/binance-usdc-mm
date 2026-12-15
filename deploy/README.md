@@ -14,43 +14,39 @@ v1.0 发布源码、数学及权威不变量、#408 第一阶段资格及维护�
 
 学习在 Trader 进程内运行（事件线程增量观察、一个低优先级后台求解线程），没有单独的 Learner 服务。实际资源占用在目标机核对 `mm-real@` 的 cgroup `memory.current`、`memory.peak`、`memory.events`，以及 `model_lifecycle.json` 中的学习开销。资源预算须依据目标机观测确定。
 
-## 五个命令
+## 停旧程序，启动新程序
 
-唯一实例 `mm` 使用 Live。以下命令在本地仓库根目录执行，`tokyo` 是 SSH 主机别名。
+在本地仓库根目录执行。只有停机成功才继续启动，`tokyo` 是 SSH 主机别名。
 
 ```bash
-bash deploy/bin/mm-deploy.sh install tokyo
+bash deploy/bin/mm-deploy.sh stop tokyo &&
 bash deploy/bin/mm-deploy.sh start tokyo
-bash deploy/bin/mm-deploy.sh status tokyo
-bash deploy/bin/mm-deploy.sh update tokyo
-bash deploy/bin/mm-deploy.sh stop tokyo
 ```
 
-- 首次安装只准备系统账户、目录、程序和两个 systemd 单元。安装后在目标机准备 `/etc/mm/mm.env`，属主和组为 `mm:mm`，权限为 `0600`。使用普通 KEY=VALUE 行，设置 `VENUE=binance`、`SYMBOL=SOLUSDC`、`ENVIRONMENT=live` 和账户凭据。REST 使用 `BINANCE_API_KEY`、`BINANCE_API_SECRET`。使用 Ed25519 会话时按签名配置提供 `BINANCE_ED25519_API_KEY` 和 `BINANCE_ED25519_PRIVATE_KEY_PATH`。密钥留在主机上。
-- `start` 会启动实盘。首次启动读取交易所信息和包内 `live.json`，生成实例配置。恢复时沿用配置和账本。尾部处理策略由配置确定。仅空目录初始化会获得一次性建账标记，启动器在建账前消耗标记。启动中断后若主 WAL 与标记均缺失，须核实初始化和历史证据，禁止手工补标记。
+查看状态用 `bash deploy/bin/mm-deploy.sh status tokyo`。首次准备空主机才需要 `bash deploy/bin/mm-deploy.sh install tokyo`。
+
+- 首次安装只准备系统账户和目录。安装后在目标机准备 `/etc/mm/mm.env`，属主和组为 `mm:mm`，权限为 `0600`。使用普通 KEY=VALUE 行，设置 `VENUE=binance`、`SYMBOL=SOLUSDC`、`ENVIRONMENT=live` 和账户凭据。REST 使用 `BINANCE_API_KEY`、`BINANCE_API_SECRET`。使用 Ed25519 会话时按签名配置提供 `BINANCE_ED25519_API_KEY` 和 `BINANCE_ED25519_PRIVATE_KEY_PATH`。密钥留在主机上。
+- `start` 根据目标机环境构建本地干净提交，上传并安装程序和两个 systemd 单元，随后启动实盘。仍有运行进程或未完成交还时拒绝启动。首次启动读取交易所信息和包内 `live.json`，生成实例配置。恢复时沿用配置和账本。替换单元和 current 前，候选程序以 mm 身份离线校验配置并只读检查主账本。缺少原发送者身份或源码提交变化时，必须有账本末端的结清证明。尾部处理策略由配置确定。仅空目录初始化会获得一次性建账标记，启动器在建账前消耗标记。启动中断后若主 WAL 与标记均缺失，须核实初始化和历史证据，禁止手工补标记。
 - `status` 展示已安装 Git SHA、服务、本次运行最近快照的年龄、交易授权、保护、账户、学习、报价和延迟。快照有独立水位。缺测值保留为空，历史快照不能证明当前交易资格。报价下界使用效用单位，财富变动包含估值变化。
-- `update` 在干净工作区构建，上传并复核内容。Git SHA 和运行文件均相同则保持服务原状，不重复安装。有变化时先用目标程序读取现有配置与已验证的账本切面，通过后安全停机、交还并复核最终账本，再切换和启动。升级可能触发撤单和平仓。拒绝恢复时不清空状态。详见[运行手册](../docs/OPERATIONS.md)。
 - `stop` 请求撤单、只减仓退出和核账。没有本次干净平仓凭据时保留独立保护。
 
 本地需要 Git、SSH、rsync、Python 3、项目 [Rust 工具链](rust-version)、llvm-tools、目标标准库与离线 Cargo 依赖。脚本探测目标架构和 glibc，跨平台或 glibc 不同时还需要 Zig 和 cargo-zigbuild。构建输出位于 `target/mm-releases`。目标机需要 x86_64 或 aarch64 Linux、glibc、systemd、busctl、Bash、Python 3、rsync、flock、用户管理工具和非交互 sudo。发布摘要用于完整性检查，软件版本使用 Git SHA。
 
 ### 每次干净切换重新预热
 
-正常停止后清除学习检查点、其临时文件和模型状态文件。更新时在目标程序验证最终账本、完成程序切换后清理，新服务启动并确认主写者续租后删除上一次经校验的发布目录。相同版本没有实际切换时维持运行。
+正常停止后清除学习检查点、临时文件和模型状态文件。新程序启动并确认主写者续租后删除上一份已识别的发布目录。构建、上传和预热占用停机时间。
 
 再次启动时，Trader 在原交易账本上提交 `BeginWarmup`，撤销旧模型和报价权限，清除 Hawkes 记忆、曲面及学习统计，直接使用新的实盘观测预热。没有固定预热时长。真实订单、成交、资金、手续费、授权、水位、接管证据和账本历史继续保留。异常中断没有干净停机凭据时保留恢复证据。启动后的交易所核账仍是新增风险的前提。
 
 ### 启动与交还的失败语义
 
 - 目标机使用 `flock` 串行化改变实例的命令，`status` 仍可读取。启动从 `busctl --json=short` 读取 Trader 单元的 `TimeoutStartUSec`。等待旧租约失效、等待本次主写者凭据各受该有限超时约束。它只限制服务管理等待，不能延长写入权限。
-- 冷启动先确认旧租约已过期，重复启动观察本次请求后的续租，不要求任期增加。读取使用共享文件锁、记录哈希、配置时钟域、主写者身份和本机单调时钟。损坏记录、时钟倒退、超时和 Trader 退出都不能证明启动成功。启动脚本不写入或重置租约。
+- 冷启动先确认旧租约已过期，启动后观察本次请求后的续租，不要求任期增加。读取使用共享文件锁、记录哈希、配置时钟域、主写者身份和本机单调时钟。损坏记录、时钟倒退、超时和 Trader 退出都不能证明启动成功。启动脚本不写入或重置租约。
 - 正常确认主写者后启动 Watchdog。启动失败、交还中断、未确认平仓或脚本收到 HUP、INT、TERM 时，退出处理请求启动 Watchdog，并保留失败状态。Trader 单元失败时也通过 `OnFailure` 请求保护。服务 active 不能证明保护心跳、接管或订单资格有效，发送仍依赖 Rust 围栏、实时心跳、账本与所有既有校验。
-- 停止回执在新运行开始时作废，干净报告落盘后才持久化本次 ID。服务已停止且无 InvocationID 时只考虑该单元最新日志记录，身份缺失时拒绝用旧报告证明平仓。停 Watchdog 后再次检查接管。存在未核账的交还或接管时，禁止按已平仓实例处理不兼容升级；既有实例无法读取持久格式时拒绝切换。
+- 停止回执在新运行开始时作废，干净报告落盘后才持久化本次 ID。服务已停止且无 InvocationID 时只考虑该单元最新日志记录，身份缺失时拒绝用旧报告证明平仓。停 Watchdog 后再次检查接管。未完成交还时禁止启动新实例。
 - Trader 与接管后的 Watchdog 共用同一停机流程。保护进程接管后，交还直接要求已验证的应急 WAL 以干净停机记录结束。没有合格回执时拒绝交还并请求重新启动保护。部署程序只校验本地凭据和账本完整性，不再复制并截断日志推算交易所状态。
-- 每次交还重新验证最新应急账本，在独立目录复制，核对序列与链哈希后提升，旧主账本和中断的提升分开保留。写完 `handback.json` 并持久化后才归档应急目录。中断后重新执行 `start`；不要删除部分副本、旧主检查点或接管记录。旧主检查点在归档内，学习连续性须以实际恢复记录为准。
+- 每次交还重新验证最新应急账本，在独立目录复制，核对序列与链哈希后提升，旧主账本和中断的提升分开保留。写完 `handback.json` 并持久化后才归档应急目录。中断后重新执行 `stop`；不要删除部分副本、旧主检查点或接管记录。旧主检查点在归档内，学习连续性须以实际恢复记录为准。
 - 机器断电、SIGKILL、时钟域变更及 systemd 或磁盘故障可能阻止退出处理或保护启动。恢复前检查两个单元、真实租约、WAL、检查点、未决责任与交易所账户。不得手工改租约或用旧报告解除保护。上述分支仍待目标机验收。
-
-交叉编译时在 `update` 命令后追加目标和 glibc 参数；`VERSION` 是已安装并批准的精确 Rust 版本（需同工具链的 `llvm-tools`）。
 
 代码包不携带模型。Trader 内持续递归学习同一模型、复用同基统计，统计复核时间不等于生产有效期。前台读取仍适用的完整 Model+Value；新发布原子切换，真实经济/事实/保护不适用时限制对应动作。当前发单资格以 #408 实际证据判定。
 
@@ -140,7 +136,7 @@ INTERVAL_MS=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["r
 普通 Post/Amend/Cancel 只走长期 ws-fapi；核对账户实际密钥支持、权限、唯一发送者、连接轮换、共享 ORDERS 与实际 IP 权重池、未知命令核账、独立 Watchdog。禁止普通 REST 自动回退重发。支持等价且更快的查询/流优先迁移，其余必要 REST 明列原因。目标机按 OPERATIONS 与最终规范实测；没有发单授权不做真实命令实验。
 
 
-交接、恢复异常路径及目标机实际吞吐/首份发布检查见 [实施现状](../docs/IMPLEMENTATION_STATUS.md) 与 [#408](https://github.com/highfreqymjz/binance-usdc-mm/issues/408)；RSI 按 [最终规范 §6.4](../docs/FINAL_SYSTEM_DESIGN.md)。不得以重启代替解决 ingress overload，不得因模型复核/普通参数更新反复丢失可用价值。
+交接、恢复异常路径及目标机实际吞吐/首份发布检查见 [实施现状](../docs/IMPLEMENTATION_STATUS.md) 与 [#408](https://github.com/highfreqymjz/binance-usdc-mm/issues/408)；资源验收按 [最终规范 §6](../docs/FINAL_SYSTEM_DESIGN.md)。不得以重启代替解决 ingress overload，不得因模型复核/普通参数更新反复丢失可用价值。
 
 ### 算法资源验收
-最终规范 §4.4 A0/A1–A10 不是部署授权或实现完成证明。获准版本记录实际 SHA、首份/连续发布、完整候选、失败阶段、状态/边数、CPU/steal/RSS/cgroup v1/v2、积压与学习。不能用扩容、延长视界/TTL、放宽财富证书、强制交易或无报价低延迟冒充通过。保护、WAL、交还不变；见 #407/#408/#409。
+历史验收索引 A0/A1–A10 不是部署授权或实现完成证明。获准版本记录实际 SHA、首份/连续发布、完整候选、失败阶段、状态/边数、CPU/steal/RSS/cgroup v1/v2、积压与学习。不能用扩容、延长视界/TTL、放宽财富证书、强制交易或无报价低延迟冒充通过。保护、WAL、交还不变；见 #407/#408/#409。

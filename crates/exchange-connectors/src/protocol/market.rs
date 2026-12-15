@@ -209,6 +209,7 @@ enum Wire<'a> {
 struct Combined<'k, 'a> {
     /// The named stream, kept for the caller when the event is refused.
     kind: &'k Cell<Option<Kind>>,
+    instrument: &'k str,
     lifetime: PhantomData<&'a ()>,
 }
 impl<'de: 'a, 'a> Visitor<'de> for Combined<'_, 'a> {
@@ -217,21 +218,29 @@ impl<'de: 'a, 'a> Visitor<'de> for Combined<'_, 'a> {
         formatter.write_str("a combined stream frame")
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Wire<'a>, A::Error> {
-        let mut named = false;
         let mut wire = None;
         let mut unread: Option<&'de RawValue> = None;
         while let Some(key) = map.next_key_seed(Key(&["stream", "data"]))? {
             match key {
                 Some("stream") => {
+                    if self.kind.get().is_some() {
+                        self.kind.set(None);
+                        return Err(de::Error::duplicate_field("stream"));
+                    }
                     let name: &str = field(&mut map, "stream")?;
-                    named = true;
-                    self.kind.set(match name.split('@').nth(1) {
-                        Some("bookTicker") => Some(Kind::BookTicker),
-                        Some("depth") => Some(Kind::Depth),
-                        Some("aggTrade") => Some(Kind::AggTrade),
-                        Some("markPrice") => Some(Kind::MarkPrice),
-                        _ => None,
-                    });
+                    let suffix = name.split_once('@')
+                        .filter(|(symbol, _)| symbol.eq_ignore_ascii_case(self.instrument))
+                        .map(|(_, suffix)| suffix);
+                    self.kind.set(Some(match suffix {
+                        Some("bookTicker") => Kind::BookTicker,
+                        Some("depth@100ms") => Kind::Depth,
+                        Some("aggTrade") => Kind::AggTrade,
+                        Some("markPrice@1s") => Kind::MarkPrice,
+                        _ => return Err(de::Error::custom("unexpected public stream")),
+                    }));
+                }
+                Some("data") if wire.is_some() || unread.is_some() => {
+                    return Err(de::Error::duplicate_field("data"));
                 }
                 Some("data") => match self.kind.get() {
                     Some(Kind::BookTicker) => wire = Some(Wire::Ticker(field(&mut map, "data")?)),
@@ -245,7 +254,7 @@ impl<'de: 'a, 'a> Visitor<'de> for Combined<'_, 'a> {
                 }
             }
         }
-        if !named {
+        if self.kind.get().is_none() {
             return Err(de::Error::custom("field `stream` is missing"));
         }
         if let Some(unread) = unread {
@@ -430,6 +439,7 @@ impl Scope {
         let wire = deserializer
             .deserialize_map(Combined {
                 kind: &kind,
+                instrument: &self.instrument,
                 lifetime: PhantomData,
             })
             .and_then(|wire| deserializer.end().map(|()| wire));
@@ -440,7 +450,8 @@ impl Scope {
             Ok(Wire::Mark(mark)) => self.mark(&mark, receive_ns),
             // JSON, but not the documented event. A depth event that cannot
             // be read leaves the book unknown.
-            Err(e) if e.is_data() && kind.get() == Some(Kind::Depth) => {
+            // An ambiguous envelope cannot rule out a lost depth delta.
+            Err(e) if e.is_data() && matches!(kind.get(), None | Some(Kind::Depth)) => {
                 Err(Reject::Book(e.to_string()))
             }
             Err(e) if e.is_data() => Err(Reject::Frame(e.to_string())),

@@ -1,31 +1,17 @@
 #!/usr/bin/env bash
 # Install and verify an immutable Linux release.
-# usage: mm-release-install.sh --release DIR [--switch]
 set -euo pipefail
-script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-prefix=/opt/mm
-unit_dir=/etc/systemd/system
-release=
-switch=0
-while (($#)); do
-  case $1 in
-    --release) release=$2; shift ;;
-    --switch) switch=1 ;;
-    -h | --help) sed -n '2,7p' "$0"; exit 0 ;;
-    *) echo "mm-release-install: unknown option $1" >&2; exit 64 ;;
-  esac
-  shift
-done
-python3 -I - "$script_dir/mm-release-manifest.py" "$prefix" "$unit_dir" "$release" "$switch" <<'PY'
-import fcntl, importlib.util, os, platform, re, shutil, stat, subprocess, sys, tempfile
+release=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
+python3 -I - "$release" <<'PY'
+import json, fcntl, importlib.util, os, platform, re, shutil, stat, subprocess, sys, tempfile
 from pathlib import Path
-helper, prefix, units, source, switch = sys.argv[1:]
+source = sys.argv[1]
+helper = Path(source) / "bin/mm-release-manifest.py"
 sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location('release_manifest', helper)
 manifest = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(manifest)
-prefix, units = Path(prefix), Path(units)
-switch = switch == '1'
+prefix, units = Path('/opt/mm'), Path('/etc/systemd/system')
 stage = None
 
 def sync_dir(path):
@@ -40,7 +26,7 @@ def verify(path, expected):
 
 def require_stopped():
     if not Path('/run/systemd/system').is_dir():
-        raise ValueError('activation requires a systemd host; install without --switch for staging')
+        raise ValueError('activation requires a systemd host')
     result = subprocess.run([
         'systemctl', 'list-units', 'mm-*@*.service',
         '--state=active,activating,reloading,deactivating', '--no-legend', '--plain', '--no-pager',
@@ -61,19 +47,40 @@ def require_stopped():
                 if unit_pattern.fullmatch(group):
                     raise ValueError(f'stop/reconcile {group} before switching, PID {process.name} remains')
 
+def inspect_instance(dest):
+    root = Path('/var/lib/mm/mm')
+    if root.is_symlink():
+        raise ValueError('aliased instance directory')
+    if not root.exists() or not any(root.iterdir()):
+        return
+    config = root / 'config.json'
+    policy = json.loads((dest / 'live.json').read_bytes())
+    wal = root / 'core.wal'
+    marker = root / 'initialize.once'
+    if (wal.is_symlink() or marker.is_symlink() or config.is_symlink()
+            or not config.is_file() or any(os.path.lexists(root / name) for name in
+                ('handback.pending', 'emergency/core.wal', 'compliance_halt.json'))):
+        raise ValueError('unsafe instance paths, unresolved takeover or compliance halt')
+    args = ['sudo', '-n', '-u', 'mm', '--', str(dest / 'bin/exchange-connectors'),
+            '--venue', 'binance', '--environment', 'live', '--symbol', policy['symbol'],
+            '--maximum-bytes', str(policy['maximum_record_bytes']),
+            'validate-execution', '--config', str(config)]
+    if wal.is_file() and not marker.exists():
+        args.append('--resume')
+    elif wal.exists() or not marker.is_dir() or any(marker.iterdir()):
+        raise ValueError('missing or ambiguous live ledger')
+    subprocess.run(args, check=True)
+
 try:
     if platform.system() != 'Linux':
         raise ValueError('installation requires the target Linux host')
-    if not source:
-        raise ValueError('choose --release DIR')
-    if not prefix.is_absolute() or not units.is_absolute() or any(c in str(prefix) + str(units) for c in '\r\n\t '):
-        raise ValueError('prefix/unit-dir must be absolute paths without whitespace')
     releases = prefix / 'releases'
     releases.mkdir(parents=True, exist_ok=True)
     # Serialize staging, existing-content checks and current/unit activation.
     lock = os.open(prefix / '.install.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     with os.fdopen(lock, 'r+') as lock_file:
         fcntl.flock(lock_file, fcntl.LOCK_EX)
+        require_stopped()
         source = Path(source).absolute()
         identity = source.name
         if not re.fullmatch('[0-9a-f]{64}', identity):
@@ -99,36 +106,36 @@ try:
             stage = None
             sync_dir(releases)
         print(f'installed releases/{identity}')
-        if switch:
-            require_stopped()
-            current = prefix / 'current'
-            if current.exists() and not current.is_symlink():
-                raise ValueError('current exists and is not a symlink')
-            units.mkdir(parents=True, exist_ok=True)
-            for unit in sorted((dest / 'systemd').glob('*.service')):
-                content = unit.read_text()
-                fd, temporary = tempfile.mkstemp(prefix='.' + unit.name + '-', dir=units)
-                try:
-                    with os.fdopen(fd, 'w') as stream:
-                        stream.write(content)
-                        stream.flush()
-                        os.fchmod(stream.fileno(), 0o644)
-                        os.fsync(stream.fileno())
-                    os.replace(temporary, units / unit.name)
-                finally:
-                    if os.path.exists(temporary):
-                        os.unlink(temporary)
-            sync_dir(units)
-            link = prefix / ('.current-' + str(os.getpid()))
+        current = prefix / 'current'
+        if current.exists() and not current.is_symlink():
+            raise ValueError('current exists and is not a symlink')
+        inspect_instance(dest)
+        require_stopped()
+        units.mkdir(parents=True, exist_ok=True)
+        for unit in sorted((dest / 'systemd').glob('*.service')):
+            content = unit.read_text()
+            fd, temporary = tempfile.mkstemp(prefix='.' + unit.name + '-', dir=units)
             try:
-                os.symlink('releases/' + identity, link)
-                os.replace(link, current)
+                with os.fdopen(fd, 'w') as stream:
+                    stream.write(content)
+                    stream.flush()
+                    os.fchmod(stream.fileno(), 0o644)
+                    os.fsync(stream.fileno())
+                os.replace(temporary, units / unit.name)
             finally:
-                if link.is_symlink():
-                    link.unlink()
-            sync_dir(prefix)
-            subprocess.run(['systemctl', 'daemon-reload'], check=True)
-            print(f'current -> releases/{identity}')
+                if os.path.exists(temporary):
+                    os.unlink(temporary)
+        sync_dir(units)
+        link = prefix / ('.current-' + str(os.getpid()))
+        try:
+            os.symlink('releases/' + identity, link)
+            os.replace(link, current)
+        finally:
+            if link.is_symlink():
+                link.unlink()
+        sync_dir(prefix)
+        subprocess.run(['systemctl', 'daemon-reload'], check=True)
+        print(f'current -> releases/{identity}')
 except (OSError, ValueError, subprocess.SubprocessError) as error:
     sys.exit(f'mm-release-install: {error}')
 finally:

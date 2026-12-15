@@ -12,7 +12,6 @@ pub(crate) use evidence_checkpoint::LimitedWriter;
 
 pub(crate) mod host;
 
-pub use host::check_recovery;
 const LEARNING_CHECKPOINT: &str = "trader-learning.json.gz";
 pub(crate) mod resource_pressure;
 
@@ -858,15 +857,15 @@ impl Lifecycle {
                     return Ok(());
                 }
                 // A different observation basis requires a new epoch.
-                // Preserve a serving bundle. Without one, a replacement
-                // must bring its own complete observed stays. Waiting for
+                // A replacement must bring its own complete observed stays.
+                // Waiting for
                 // a snapshot that itself requires the new basis deadlocks.
                 if engine.state().model_cuts_verified()
                     && engine.state().model_unavailable.is_none()
                     && engine.state().model_fault.is_none()
-                    && learner::pins_epoch(engine.state(), engine.state().applicable_installed_control(now_ns).ok())
+                    && learner::pins_epoch(engine.state(), model.market.qualification.is_some())
                 {
-                    self.status.refusal = Some("retaining live market memory until renewal".into());
+                    self.status.refusal = Some("retaining market memory for unsettled execution or pending prospective evidence".into());
                     return Ok(());
                 }
                 if engine.state().check_model_retirement(now_ns).is_ok() {

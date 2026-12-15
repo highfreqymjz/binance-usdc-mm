@@ -1,4 +1,4 @@
-//! Maximum-likelihood fitting of the public marked Hawkes law on covered
+//! Regularized likelihood fitting of the public marked Hawkes law on covered
 //! observations. A fitted law is judged prospectively, on observations after
 //! its cut, by its consumer; nothing here is held out.
 use super::{
@@ -439,10 +439,9 @@ pub fn fit_hawkes_batches(
     };
     // x = [w_ck (n·k), ln β, sqrt a_ej (n²), y_c (n), ln cap_c (n)]. Each
     // channel's baseline cap·sigmoid(w·x) has its cap fitted with the rest:
-    // the likelihood decides it, no multiple of an empirical rate bounds
-    // it. Where the covariates never saturate the sigmoid the cap and the
-    // intercept trade off along a flat direction, which leaves the fitted
-    // law on the observed covariates unchanged.
+    // regularize the cap/intercept ridge and complete separation on small
+    // samples. Measure both clock scales relative to the observed packet
+    // clock so a change of time units leaves the objective unchanged.
     let packet_sizes = Parameters::packet_histogram(request.windows.iter().flat_map(|w| {
         let start = w.events.partition_point(|x| x.0 == w.start);
         w.events[start..].chunk_by(|a, b| a.0 == b.0).map(|packet| packet.len())
@@ -506,8 +505,8 @@ pub fn fit_hawkes_batches(
     // Start every channel at its empirical rate at the sigmoid's centre:
     // cap 2r, weights zero (the start does not constrain the optimum).
     let mut start: Vec<f64> = std::iter::repeat_n(0.0, n * k).collect();
-    // Start at beta = 1 or half the cap, whichever is smaller.
-    start.push((0.5 * decay_cap).ln().min(0.0));
+    let log_decay = (packets as f64 / exposure).min(decay_cap).ln();
+    start.push(log_decay.min(decay_cap.ln().next_down()));
     start.extend(std::iter::repeat_n((0.1 / n as f64).sqrt(), n * n));
     // Start each scale at the geometric midpoint of its observed quantities.
     start.extend(std::iter::repeat_n(0.0, n));
@@ -518,7 +517,15 @@ pub fn fit_hawkes_batches(
     let terms: usize = parts.iter().map(|part| part.terms).sum();
     let fit = minimize(&start, f64::EPSILON * terms.max(1) as f64, stop, |x| {
         between_evaluations();
-        nll(&decode(x)?)
+        let law = decode(x)?;
+        // Unit precision on dimensionless physical coordinates (a, not
+        // sqrt(a)). Spectral stability alone cannot bound a one-way edge.
+        let penalty = law.channels.iter().zip(&rates).map(|(channel, rate)| {
+            (channel.cap.ln() - (2. * rate).ln()).powi(2)
+                + channel.weights.iter().map(|w| w * w).sum::<f64>()
+        }).sum::<f64>() + (x[wn] - log_decay).powi(2)
+            + law.excitation.iter().flatten().flatten().map(|a| a * a).sum::<f64>();
+        Ok(nll(&law)? + 0.5 * penalty)
     })?;
     let parameters = decode(&fit.parameters)?;
     Ok(HawkesFit {
@@ -530,4 +537,25 @@ pub fn fit_hawkes_batches(
         note: "visible packet likelihood conditional on multiplicity with integrated exposure".into(),
         parameters: Some(parameters),
     })
+}
+
+#[test]
+fn separated_directions_do_not_send_the_opposite_baseline_to_zero() {
+    let request = HawkesRequest {
+        kinds: vec![EventKind::ConsumeAsk, EventKind::ConsumeBid],
+        windows: vec![EventWindow {
+            start: 0., end: 4., warmup: vec![],
+            events: vec![(1.,0,1), (2.,1,1), (3.,0,1), (4.,1,1)],
+            covariates: vec![(0.,vec![1.]), (1.,vec![-1.]), (2.,vec![1.]), (3.,vec![-1.])],
+        }],
+        mark_edges: vec![2], time_resolution: 0.001, execution_latency: 0., covariates: 1,
+    };
+    let fit = fit_hawkes_batches(&request, &[vec![1.,2.,3.,4.]], || {}, &mut || None).unwrap();
+    let p = fit.parameters.unwrap();
+    let ask = p.baseline(&[1.,1.]).unwrap();
+    let bid = p.baseline(&[1.,-1.]).unwrap();
+    assert!(ask[0] > bid[0] && bid[1] > ask[1]);
+    for (i, channel) in p.channels.iter().enumerate() {
+        assert!(ask[i].min(bid[i]) > 0. && ask[i].max(bid[i]) < channel.cap);
+    }
 }

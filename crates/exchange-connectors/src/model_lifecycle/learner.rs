@@ -87,16 +87,13 @@ pub struct Publication {
     pub encoded_at: std::time::Instant,
 }
 
-/// A verified, quotable continuation stays in service even when flat.
-/// A settled flat Keep-only table must not pin an unusable basis.
-/// Open execution retains the retirement and reconciliation checks.
-pub(super) fn pins_epoch(state: &State, installed: Option<&ControlSnapshot>) -> bool {
-    installed.is_some_and(|control| {
-        (state.control_cuts_verified() && control.continuation.maximum_gross_lots > 0)
-            || state.ledger.position != 0
-            || state.active_orders().next().is_some()
-            || state.pending_commands().next().is_some()
-    })
+/// Keep serving outstanding obligations. A flat warmup epoch must not
+/// monopolize the memory basis merely because a size domain was solved.
+/// A replacement for a prospectively qualified law must itself be scored.
+pub(super) fn pins_epoch(state: &State, replacement_scored: bool) -> bool {
+    !state.session_settled() || state.ledger.missing_fees() != 0
+        || (!replacement_scored && state.model.as_ref()
+            .is_some_and(|m| m.market.qualification.is_some()))
 }
 
 impl Publication {
@@ -4212,8 +4209,7 @@ impl QuotePublisher {
         // Reaching a model's review time asks for a re-read of its evidence
         // (`needs_model` below); it does not withdraw the release in force,
         // which applies for its own H.
-        // The writer will not retire a serving epoch, or an epoch that
-        // still owns unsettled orders. During that interval keep updating
+        // While obligations or a qualified incumbent pin the basis, keep updating
         // its execution laws and pricing its rows. The public learner
         // continues tracking the other basis independently. Its stays
         // are not a live Hawkes memory for this cut.
@@ -4222,7 +4218,7 @@ impl QuotePublisher {
             let installed = state.model.as_ref()?;
             (state.model_cuts_verified() && state.model_fault.is_none()
                 && state.model_unavailable.is_none()
-                && (pins_epoch(state, installed_control)
+                && (pins_epoch(state, incumbent.is_some_and(|c| c.prospective.is_some()))
                     || ((incumbent.is_some_and(|fit| !candidate_shares_basis(&installed.market, fit))
                         || model.as_ref().is_some_and(|(held, _)| !held.market.shares_memory_basis(&installed.market)))
                         && state.check_model_retirement(state.clock_ns).is_err())))

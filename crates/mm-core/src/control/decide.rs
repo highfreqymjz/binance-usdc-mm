@@ -177,66 +177,9 @@ fn command_clocks(model: &Model) -> [Option<u64>; 3] {
     })
 }
 
-/// Hold and passive release share one *exclusive* proof deadline. Service
-/// estimates select observation windows, never promise a fill. If a requested
-/// window is longer than the proof, value the shorter observed path and
-/// charge the existing residual liquidation cost at its actual endpoint.
-fn service_windows(lag: u64, budget: u64, seconds: [f64; 2]) -> Result<[u64; 2]> {
-    if !lag.is_power_of_two() || seconds.iter().any(|s| s.is_nan() || *s <= 0.) {
-        return Err("Unknown: no service clock".into());
-    }
-    // Both windows must contain a strictly positive interval after placement.
-    // Reserve the shorter request in full if it fits in half the budget.
-    let half = budget / 2;
-    let floor_bin = |n: u64| 1u64 << n.ilog2();
-    if half <= lag || floor_bin(half) <= lag {
-        return Err("Unknown: proof too short for placement and release".into());
-    }
-    let window = |duration: f64, capacity: u64| {
-        let cap = floor_bin(capacity);
-        let ns = (duration * 1e9).ceil();
-        // Censor before conversion: even a finite tiny rate may have a
-        // reciprocal outside the u64 nanosecond domain.
-        if ns >= (cap - lag) as f64 { return cap; }
-        (lag + (ns as u64).max(1)).next_power_of_two().min(cap)
-    };
-    let reserved = window(seconds[1], half);
-    let hold = window(seconds[0], budget - reserved);
-    Ok([hold, window(seconds[1], budget - hold)])
-}
-
-pub(crate) fn window_budget(now: u64, proof_until: u64, fee_until: Option<u64>) -> Option<u64> {
-    proof_until.min(fee_until.unwrap_or(u64::MAX)).checked_sub(now)?.checked_sub(1)
-}
-
 #[test]
-fn service_windows_censor_extreme_clocks_without_crossing_the_proof() {
-    let lag = 2_097_152;
-    let budget = window_budget(100, 10_000_000_100, None).unwrap();
-    assert_eq!(service_windows(lag, budget, [0.5, 1099.]).unwrap(), [536_870_912, 8_589_934_592]);
-    assert_eq!(service_windows(lag, budget, [0.5, 0.1]).unwrap(), [536_870_912, 134_217_728]);
-    for seconds in [[1e100, 1e100], [0.5, f64::INFINITY], [f64::INFINITY, 0.1]] {
-        for n in 0..64 {
-            for bound in [(1u64 << n) - 1, 1u64 << n, (1u64 << n) + 1] {
-                let result = service_windows(lag, bound, seconds);
-                if bound < 4 * lag { assert!(result.is_err()); continue; }
-                let [h,r] = result.unwrap();
-                assert!(h > lag && r > lag && h.is_power_of_two() && r.is_power_of_two());
-                assert!(h + r <= bound);
-            }
-        }
-    }
-    assert_eq!(window_budget(100, 200, Some(121)), Some(20));
-    assert_eq!(window_budget(100, 100, None), None);
-    assert!(service_windows(lag, budget, [f64::NAN, 1.]).is_err());
-}
-
-#[test]
-fn long_queue_clock_produces_matchable_disjoint_paths_before_expiry() {
-    let lag = 2_097_152;
-    let budget = window_budget(0, 6_685_340_492, None).unwrap();
-    let [h, release] = service_windows(lag, budget, [0.5, 137.]).unwrap();
-    assert_eq!([h, release], [536_870_912, 4_294_967_296]);
+fn disjoint_paths_match_only_the_forecast_clocks() {
+    let [lag, h, release] = [1 << 21, 1 << 29, 1 << 32];
     let mut surface = Surface::default();
     let mut b = BookCut { at: 1, price: [99, 101], depth: [2, 2], ..BookCut::default() };
     for _ in 0..2 {
@@ -260,7 +203,7 @@ fn long_queue_clock_produces_matchable_disjoint_paths_before_expiry() {
 /// is common to both directions and cancels in the directional pressure ratios.
 fn condition_cut(
     b: &mut BookCut, m: &Model, memory: &[Vec<f64>], features: &[f64],
-    clocks: [Option<u64>; 3], budget: u64,
+    clocks: [Option<u64>; 3],
 ) -> Result<(u64,u64,u64)> {
     let law = &m.market;
     let params = &law.parameters;
@@ -269,25 +212,14 @@ fn condition_cut(
     let sell = law.channel_for_aggressor(-1)?;
     let total = rates[buy] + rates[sell];
     let moments = super::condition::moments(law)?;
-    let lots = moments.lots;
-    let packet = moments.packet;
-    let (buy_lots, sell_lots) = (rates[buy] * lots[buy], rates[sell] * lots[sell]);
     let lag = clocks[0].ok_or("Unknown: no passive placement clock")?;
-    // Wait for one market packet after placement. For inventory, measure
-    // the time to serve the external touch plus one lot in either direction.
-    // These are observation windows, never guarantees of a fill.
-    let flow = [sell_lots * packet, buy_lots * packet];
-    if !total.is_finite() || total <= 0. || flow.iter().any(|v| !v.is_finite() || *v <= 0.) {
-        return Err("Unknown: no service clock".into());
-    }
-    let release_seconds = ((b.depth[0] as f64 + 1.) / flow[0])
-        .max((b.depth[1] as f64 + 1.) / flow[1]);
-    let [horizon_ns, release] = service_windows(lag, budget, [total.recip(), release_seconds])?;
+    let ([horizon_ns, release], counts) =
+        super::condition::packet_windows(params, memory, &base, total, lag, moments)?;
     b.cancel = clocks[1].filter(|&t| t < horizon_ns);
     b.amend = clocks[2].filter(|&t| t < horizon_ns);
     let [_, imbalance] = features else { return Err("Unknown: QR depth coordinate".into()) };
     b.qr = super::condition::coordinates(
-        params, memory, &base, [lag, horizon_ns, release], moments, [buy, sell], *imbalance,
+        counts, lag, horizon_ns, moments, [buy, sell], *imbalance,
     )?;
     Ok((horizon_ns, lag, release))
 }
@@ -353,9 +285,9 @@ pub(crate) fn external_book(
 }
 
 pub(crate) fn origin_clocks(
-    b: &mut BookCut, model: &Model, memory: &[Vec<f64>], features: &[f64], budget: u64,
+    b: &mut BookCut, model: &Model, memory: &[Vec<f64>], features: &[f64],
 ) -> Result<(u64,u64,u64)> {
-    condition_cut(b, model, memory, features, command_clocks(model), budget)
+    condition_cut(b, model, memory, features, command_clocks(model))
 }
 struct Cut<'a> {
     horizon: u64,
@@ -455,10 +387,8 @@ fn prepare<'a>(
     for order in c.orders.iter().filter(|o| o.resting && !o.reduce_only && o.remaining_lots > 0) {
         b.bind_working(usize::from(order.side < 0), order.price_ticks);
     }
-    let budget = window_budget(c.now_ns, c.funding_review_limit_ns, fee_until_ns)
-        .ok_or("Unknown: execution proof expired")?;
     let (h,l,release) = condition_cut(&mut b,m,&c.memory_h,
-        c.features.as_deref().ok_or("Unknown: features")?,clocks,budget)?;
+        c.features.as_deref().ok_or("Unknown: features")?,clocks)?;
     evidence.clocks_ns = Some([l,h,release]);
     evidence.timing_missing = clocks.map(|t| t.is_none_or(|v| v >= h));
     // Disabled operations must not constrain Keep or the other side.
@@ -513,7 +443,21 @@ fn prepare<'a>(
     };
     let b = &q.b;
     let mut old = [None; 2];
-    let mut queue = [vec![(0, 1.)], vec![(0, 1.)]];
+    // Charge capacity growth, including the merged tail. Charging one
+    // atom per push misses Vec's spare capacity and repeats admission
+    // checks even for pushes that do not allocate.
+    let push_rank = |ranks: &mut Vec<(i64, f64)>, atom, work: &mut dyn SolverWork| -> Result<()> {
+        if ranks.len() == ranks.capacity() {
+            let extra = ranks.len().max(1);
+            let bytes = extra.checked_mul(std::mem::size_of::<(i64, f64)>())
+                .ok_or("Unknown: FIFO rank byte overflow")?;
+            work.reserve(bytes)?;
+            ranks.try_reserve_exact(extra).map_err(|_| "Unknown: FIFO rank allocation")?;
+        }
+        ranks.push(atom);
+        Ok(())
+    };
+    let mut queue = [Vec::new(), Vec::new()];
     for o in c.orders.iter().filter(|o| o.remaining_lots > 0) {
         let s = usize::from(o.side < 0);
         if !o.resting || o.command_pending || o.reduce_only || old[s].is_some() {
@@ -538,7 +482,6 @@ fn prepare<'a>(
         });
         let belief = o.queue_ahead.as_ref().ok_or("Unknown: FIFO posterior")?;
         belief.validate()?;
-        queue[s].clear();
         work.charge(q.paths())?;
         let ceiling = q.rank_ceiling(s, k);
         let mut tail = 0.;
@@ -550,15 +493,17 @@ fn prepare<'a>(
                 tail += w;
                 continue;
             }
-            work.reserve_memory(std::mem::size_of::<(i64, f64)>())?;
-            queue[s].try_reserve(1).map_err(|_| "Unknown: FIFO rank allocation")?;
-            queue[s].push((z, w));
+            push_rank(&mut queue[s], (z, w), work)?;
         }
         if tail > 0. {
-            queue[s].try_reserve(1).map_err(|_| "Unknown: FIFO tail allocation")?;
-            queue[s].push((ceiling, tail));
+            push_rank(&mut queue[s], (ceiling, tail), work)?;
         }
         evidence.fifo_classes[s] = queue[s].len() as u64;
+    }
+    for s in 0..2 {
+        if old[s].is_none() {
+            push_rank(&mut queue[s], (0, 1.), work)?;
+        }
     }
     let ranks = queue[0].len().checked_mul(queue[1].len()).ok_or("Unknown: FIFO product overflow")?;
     let n = ranks.checked_mul(q.paths()).ok_or("Unknown: FIFO path product overflow")?;
@@ -752,7 +697,7 @@ impl Cut<'_> {
         let amend_trace = [0, 1].map(|s| self.old[s].is_some() && a[s].is_some_and(|op| op.new.is_some()));
         let cancel_trace = a.map(|p| p.is_some_and(|op| op.new.is_none()));
         let mut result = Score::default();
-        let mut variance = 0.;
+        let mut variance = super::surface::GainVariance::default();
         for (i, &(z0, p0)) in self.queue[0].iter().enumerate() {
             for (j, &(z1, p1)) in self.queue[1].iter().enumerate() {
                 let rank = i * self.queue[1].len() + j;
@@ -820,10 +765,13 @@ impl Cut<'_> {
                     result.joint += w * score.joint;
                     result.cross += w * score.cross;
                 }
-                variance += p0 * p1 * conditional * conditional;
+                variance.add(p0 * p1, conditional);
             }
         }
-        result.fifo = (variance - result.gain * result.gain).max(0.).sqrt();
+        if !variance.centered.is_finite() {
+            return Err("Unknown: nonfinite FIFO variance".into());
+        }
+        result.fifo = variance.centered.sqrt();
         result.error += result.fifo;
         Ok(result)
     }

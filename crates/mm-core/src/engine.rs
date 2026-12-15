@@ -3691,7 +3691,7 @@ impl State {
             // quantity subtracted or let a fresh own order serve itself.
             self.surface.interrupt("ambiguous");
         } else if fresh && inputs.book.receive_ns > self.surface.current_ns() {
-            use crate::control::decide::{external_book, origin_clocks, window_budget};
+            use crate::control::decide::{external_book, origin_clocks};
             let observation = external_book(
                 &inputs.book, inputs.book.receive_ns,
                 self.control.as_ref().map(|c| i64::from(c.continuation.maximum_gross_lots)),
@@ -3700,12 +3700,9 @@ impl State {
             if let Ok(mut b) = observation {
                 let origin = (|| {
                     let now = self.clock_ns;
-                    let (_, clock, (funding, _)) = self.current_inventory_funding(now).ok()?;
-                    let fees = crate::control::reward::FeeCut::new(&self.config.contract, now).ok()?;
-                    let budget = window_budget(now, funding.min(clock.valid_until_ns?), fees.until_ns)?;
                     let market = self.market.as_deref()?;
                     let memory = Self::decayed_memory(&inputs.model, market, now).ok()?;
-                    origin_clocks(&mut b, &inputs.model, &memory, market.features.as_deref()?, budget).ok()
+                    origin_clocks(&mut b, &inputs.model, &memory, market.features.as_deref()?).ok()
                 })();
                 self.surface.observe(b, origin, |side, tick| {
                     let book = &inputs.book;

@@ -1304,7 +1304,9 @@ impl PublicState {
                     let reason = format!("prospective rate departure from the Poisson reference ({score:e}); refitting");
                     return self.refute_trial(reason).map(|()| true);
                 }
-                return Ok(false);
+                // A trial remains a trial. Do not freeze its published
+                // coefficients at the very first fit if Wald identifies
+                // a change on the same continuously observed basis.
             }
             if ratio > 0.0 {
                 newly_qualified = true;
@@ -1359,7 +1361,7 @@ impl PublicState {
                 updates: estimator.updates,
                 exposure_seconds,
             }),
-            prospective,
+            prospective: prospective.filter(|_| self.qualified),
         };
         self.last_decision = Some(format!(
             "published adaptive law {}: Wald distance {distance:e} from the law in force on {degrees} degrees of freedom",

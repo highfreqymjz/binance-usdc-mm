@@ -655,20 +655,20 @@ impl PriceResponse {
     /// or joint-mark requirements on a trade itself.
     pub fn numerical_check(&self, law: &Parameters, memory_h: &[Vec<f64>]) -> Result<()> {
         let operator = self.operator(law)?;
-        let error = operator.decayed(&operator.horizon_error, memory_h, &law.beta, 0.0)?;
+        let error = operator.project(&operator.horizon_error, memory_h)?;
         let mut variance = 0.0;
         for (impact, row) in self.impacts.iter().zip(&operator.channel_rows) {
             let Some(row) = row else { continue };
             let standard_error = impact.jump_standard_error().ok_or(
                 "Unknown: a mean price jump has no standard error (at most one effective event)")?;
-            let response = operator.decayed(row, memory_h, &law.beta, 0.0)?;
+            let response = operator.project(row, memory_h)?;
             variance += standard_error * standard_error * response * response;
         }
         let sampling = variance.sqrt();
         if !(error.is_finite() && sampling.is_finite()) {
             return Err("conditional price response numerical check overflow".into());
         }
-        let rounding = operator.decayed(&operator.horizon_rounding, memory_h, &law.beta, 0.0)?;
+        let rounding = operator.project(&operator.horizon_rounding, memory_h)?;
         if error > sampling && error > rounding {
             return Err(format!(
                 "numerical error of the price potential {error:e} ticks exceeds its sampling standard error {sampling:e} ticks and the rounding of its last step {rounding:e} ticks (operator defect {:e})",
@@ -687,9 +687,22 @@ impl PriceResponse {
         {
             return Err("conditional price response belongs to another Hawkes parameter version".into());
         }
-        self.operator.0.get_or_init(|| {
+        let op = self.operator.0.get_or_init(|| {
             ResponseOperator::build(law, &self.impacts, self.maximum_seconds).map(Arc::new)
-        }).clone()
+        }).clone()?;
+        // A cloned response can retain its OnceLock while a caller changes
+        // an input. Compare the generator directly without hashing the full
+        // quantity distributions on every observation.
+        if op.maximum_seconds != self.maximum_seconds || op.beta != law.beta
+            || op.excitation != law.excitation || op.multiplicity != law.packet_mean()?
+            || law.channels.len() != op.marks.len() || self.impacts.len() != op.marks.len()
+            || self.impacts.iter().zip(&op.marks).any(|(impact, pair)| {
+                (impact.excitation_strength, impact.jump_ticks) != *pair
+            })
+        {
+            return Err("conditional response inputs changed after construction".into());
+        }
+        Ok(op)
     }
 }
 
@@ -703,6 +716,10 @@ struct Node {
 /// cᵀ∫₀ᵛe^{Ds}ds on the dyadic nodes v₀2^m, with D and c for the remainder
 /// below v₀. Coordinates are (channel j, decay k) ↦ j·K + k.
 pub struct ResponseOperator {
+    beta: Vec<f64>,
+    excitation: Vec<Vec<Vec<f64>>>,
+    multiplicity: f64,
+    marks: Vec<(f64, f64)>,
     dimension: usize,
     decays: usize,
     step_seconds: f64,
@@ -1064,6 +1081,8 @@ impl ResponseOperator {
             Node { propagator, response }
         }).collect();
         Ok(Self {
+            beta: law.beta.clone(), excitation: law.excitation.clone(), multiplicity,
+            marks: impacts.iter().map(|i| (i.excitation_strength, i.jump_ticks)).collect(),
             dimension: n, decays, step_seconds, nodes, drift, price, maximum_seconds, defect,
             horizon_error, horizon_rounding, channel_rows,
         })
@@ -1120,25 +1139,19 @@ impl ResponseOperator {
         Ok(())
     }
 
-    /// Σ_jk row_(jk) e^{−β_k elapsed} h_jk: the response of the memory `h`
-    /// after `elapsed` seconds without an event.
-    pub fn decayed(&self, row: &[f64], h: &[Vec<f64>], beta: &[f64], elapsed: f64) -> Result<f64> {
-        if beta.len() != self.decays || h.len() * self.decays != self.dimension
+    /// Project memory already advanced to the observation cut.
+    pub fn project(&self, row: &[f64], h: &[Vec<f64>]) -> Result<f64> {
+        if h.len().checked_mul(self.decays) != Some(self.dimension)
             || h.iter().any(|channel| channel.len() != self.decays) || row.len() != self.dimension
         {
             return Err("conditional price response memory dimension".into());
         }
-        let mut total = 0.0;
-        for (k, &decay) in beta.iter().enumerate() {
-            let factor = (-decay * elapsed).exp();
-            for (j, channel) in h.iter().enumerate() {
-                total += row[j * self.decays + k] * factor * channel[k];
-            }
+        let total: f64 = row.iter().zip(h.iter().flatten()).map(|(a, b)| a * b).sum();
+        if !total.is_finite() {
+            return Err("conditional price response projection overflow".into());
         }
         Ok(total)
     }
-
-
 }
 
 #[test]

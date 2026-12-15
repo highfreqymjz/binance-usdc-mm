@@ -4,13 +4,10 @@
 usage: mm-mkconfig.py --venue binance --symbol SOLUSDC
                       --out DIR
 
-Use --check-existing for read-only validation of the installed configuration.
 The runtime normalizes exchange filters, costs, limits and account evidence.
 """
 import argparse
-import hashlib
 from pathlib import Path
-import runpy
 import re
 import shutil
 import subprocess
@@ -118,28 +115,6 @@ def publish_config(directory, config, binary, venue, symbol):
         except FileExistsError as error:
             raise Refused(f"{target} already exists") from error
     sync_directory(directory)
-
-
-def check_existing(args, directory):
-    manifest = runpy.run_path(str(RELEASE / "bin/mm-release-manifest.py"))
-    if os.path.realpath(directory) != directory:
-        raise Refused("instance directory must be unaliased")
-    path = Path(directory) / "config.json"
-    original = manifest["approved_config"](RELEASE, path)
-    config = json.loads(original, object_pairs_hook=manifest["unique_object"])
-    policy = json.loads((RELEASE / "live.json").read_bytes(), object_pairs_hook=manifest["unique_object"])
-    execution = config["execution"]
-    if config["core_wal"] != str(path.parent / "core.wal") or config["stop_file"] != str(path.parent / "stop"):
-        raise Refused("instance paths disagree with deployment")
-    schedule = execution["scheduling"]
-    if not isinstance(schedule, dict) or set(schedule) != set(policy["scheduling"]):
-        raise Refused("incomplete or unknown scheduling fields")
-    if len(original) > policy["maximum_record_bytes"]:
-        raise Refused("config exceeds the launcher's byte bound")
-    validate_config(BINARY, args.venue, args.symbol, path, len(original))
-    if manifest["approved_config"](RELEASE, path) != original:
-        raise Refused("config changed during validation")
-    return hashlib.sha256(original).hexdigest()
 
 
 # Binance USDⓈ-M reports trade commissions with 8 decimal places.
@@ -277,13 +252,9 @@ def main(argv=None):
     ap.add_argument("--venue", required=True, choices=["binance"])
     ap.add_argument("--symbol", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--check-existing", action="store_true", help="validate an existing instance offline")
     a = ap.parse_args(argv)
     try:
         out = os.path.abspath(a.out)
-        if a.check_existing:
-            print(check_existing(a, out))
-            return 0
         os.makedirs(out, mode=0o750, exist_ok=True)
         print(json.dumps(prepare_live(a, out), indent=1))
     except Refused as e:

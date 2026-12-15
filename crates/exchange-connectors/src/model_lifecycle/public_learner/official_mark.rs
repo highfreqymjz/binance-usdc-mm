@@ -975,7 +975,6 @@ struct ResponseAnchor {
     connection: Option<u32>,
     market_parameters_sha256: String,
     operator: std::sync::Arc<mm_core::joint::response::ResponseOperator>,
-    beta: Vec<f64>,
     memory: Vec<Vec<f64>>,
     doubled_mid_ticks: i64,
 }
@@ -2081,7 +2080,7 @@ impl Learning {
                 receive_ns: current.receive_ns, epoch: current.epoch, connection: current.connection,
                 market_parameters_sha256: model.market.parameters_sha256.clone(),
                 operator: response.operator(&model.market.parameters)?,
-                beta: model.market.parameters.beta.clone(), memory: memory.h,
+                memory: memory.h,
                 doubled_mid_ticks: touch.bid_ticks.checked_add(touch.ask_ticks).ok_or("touch overflow")?,
             })
         })().ok();
@@ -2117,7 +2116,7 @@ impl Learning {
             let start = std::mem::replace(open, OpenInterval { start: end.clone(), receipts: 0 }).start;
             let seconds = end.receive_ns.saturating_sub(start.receive_ns) as f64 / 1e9;
             let scored = start.operator.response_row(seconds, &mut row)
-                .and_then(|()| start.operator.decayed(&row, &start.memory, &start.beta, 0.0));
+                .and_then(|()| start.operator.project(&row, &start.memory));
             if let Ok(forecast) = scored {
                 if self.response_levels.len() <= level {
                     self.response_levels.resize_with(level + 1, Default::default);

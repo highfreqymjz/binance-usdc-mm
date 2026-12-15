@@ -1340,6 +1340,21 @@ impl Session {
         // it is account evidence only (`evidence.foreign` latches the
         // account refresh).
         if evidence.event == "ORDER_TRADE_UPDATE" && !evidence.foreign {
+            // Keep independently identified fills, but never release a resting
+            // order or acknowledge a command from an incoherent event pair.
+            if !matches!(
+                (update.execution.as_deref(), update.status.as_deref()),
+                (Some("NEW"), Some("NEW"))
+                    | (Some("TRADE"), Some("PARTIALLY_FILLED" | "FILLED"))
+                    | (Some("AMENDMENT"), Some("NEW" | "PARTIALLY_FILLED"))
+                    | (Some("CANCELED"), Some("CANCELED"))
+                    | (Some("EXPIRED"), Some("EXPIRED" | "EXPIRED_IN_MATCH"))
+                    | (Some("REJECTED"), Some("REJECTED"))
+            ) || update.transaction_ms.is_none_or(|ms| ms == 0)
+            {
+                batch.requires_account_refresh = true;
+                return Ok(batch);
+            }
             if update.execution.as_deref() == Some("AMENDMENT") {
                 let raw_id = update.modify_id.ok_or("amendment lacks modifyId")?;
                 let observed = evidence.orders.first().ok_or("amendment lacks order state")?;
@@ -1550,7 +1565,7 @@ impl Session {
         let private::FillBatch {
             facts,
             external,
-            requires_account_refresh: terminal_generation_unknown,
+            requires_account_refresh: private_refresh,
         } = self.private_facts(engine.state(), &evidence, receive_ns)?;
         let event = Some(evidence.event.as_str());
         let foreign_contract_event = evidence.foreign;
@@ -1599,7 +1614,7 @@ impl Session {
                 .and_then(|client| self.binding.order_id(client).ok())
                 .is_none_or(|id| !engine.state().orders.contains_key(&id))
         });
-        let requires_account_refresh = terminal_generation_unknown
+        let requires_account_refresh = private_refresh
             || foreign_contract_event || evidence.unknown || external > 0 || unknown_order
             || evidence.update.execution.as_deref() == Some("CALCULATED")
             || matches!(
@@ -1612,8 +1627,8 @@ impl Session {
         if requires_account_refresh {
             eprintln!(
                 "account refresh required: private event {event:?}, external {external}, unknown order \
-                 {unknown_order}, foreign contract {foreign_contract_event}, unknown generation \
-                 {terminal_generation_unknown}"
+                 {unknown_order}, foreign contract {foreign_contract_event}, private evidence refresh \
+                 {private_refresh}"
             );
             engine.apply(Event::Trip {
                 reason: "account_refresh_required".into(),

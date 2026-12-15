@@ -136,7 +136,7 @@ gap_fields! {
     /// The last decision valued a post of this side whose B sign its
     /// numerical error leaves open (Â + ε > 0 ≥ Â − ε, or an empirical
     /// error), and kept the baseline (`LiveStatus::numerical_unresolved_posts`,
-    /// final design §6.3 数值未分辨). Before `EvaluatedNoAction`: a side
+    /// final design §6 数值未分辨). Before `EvaluatedNoAction`: a side
     /// whose valued posts include an unresolved one was not shown to have
     /// no positive B.
     NumericallyUnresolved => "numerically_unresolved",
@@ -151,10 +151,10 @@ gap_fields! {
     /// omissions, so this is a lower bound.
     ConditionMissing => "condition_missing",
 }
-/// The no-quote reasons of the final design §6.3 that a structured cause
+/// The no-quote reasons of the final design §6 that a structured cause
 /// gives today, plus the empty time no structured cause names: 无正 B、真实
 /// 非法、条件缺失、V 不适用、数值未分辨、计算预算、未决责任、保护. Each side's
-/// primary gap time is summed into the class of its cause (`r4_class`);
+/// primary gap time is summed into the class of its cause (`gap_class`);
 /// with the unattributed time they partition `{side}_empty_ns`. 数值未分辨
 /// is per side from `LiveStatus::numerical_unresolved_posts`;
 /// `model_unidentified` describes the whole decision and is counted per
@@ -162,23 +162,23 @@ gap_fields! {
 /// omissions, `ConditionMissing`). A cause read only from free text (an
 /// Unknown decision, a refused or missing candidate) is unattributed rather
 /// than guessed.
-const R4_CLASS_COUNT: usize = 9;
-const R4_CLASS_FIELDS: [[&str; R4_CLASS_COUNT]; 2] = [
+const GAP_CLASS_COUNT: usize = 9;
+const GAP_CLASS_FIELDS: [[&str; GAP_CLASS_COUNT]; 2] = [
     [
-        "ask_r4_no_positive_b_ns", "ask_r4_illegal_ns", "ask_r4_condition_missing_ns",
-        "ask_r4_value_not_applicable_ns", "ask_r4_numerically_unresolved_ns", "ask_r4_compute_budget_ns",
-        "ask_r4_pending_obligation_ns", "ask_r4_protection_ns", "ask_r4_unattributed_ns",
+        "ask_gap_class_no_positive_b_ns", "ask_gap_class_illegal_ns", "ask_gap_class_condition_missing_ns",
+        "ask_gap_class_value_not_applicable_ns", "ask_gap_class_numerically_unresolved_ns", "ask_gap_class_compute_budget_ns",
+        "ask_gap_class_pending_obligation_ns", "ask_gap_class_protection_ns", "ask_gap_class_unattributed_ns",
     ],
     [
-        "bid_r4_no_positive_b_ns", "bid_r4_illegal_ns", "bid_r4_condition_missing_ns",
-        "bid_r4_value_not_applicable_ns", "bid_r4_numerically_unresolved_ns", "bid_r4_compute_budget_ns",
-        "bid_r4_pending_obligation_ns", "bid_r4_protection_ns", "bid_r4_unattributed_ns",
+        "bid_gap_class_no_positive_b_ns", "bid_gap_class_illegal_ns", "bid_gap_class_condition_missing_ns",
+        "bid_gap_class_value_not_applicable_ns", "bid_gap_class_numerically_unresolved_ns", "bid_gap_class_compute_budget_ns",
+        "bid_gap_class_pending_obligation_ns", "bid_gap_class_protection_ns", "bid_gap_class_unattributed_ns",
     ],
 ];
-/// Index into `R4_CLASS_FIELDS` of the empty time with no structured cause.
-const R4_UNATTRIBUTED: usize = 8;
-/// The §6.3 class of a gap cause, by index into `R4_CLASS_FIELDS`.
-fn r4_class(gap: usize) -> usize {
+/// Index into `GAP_CLASS_FIELDS` of the empty time with no structured cause.
+const GAP_UNATTRIBUTED: usize = 8;
+/// The §6 class of a gap cause, by index into `GAP_CLASS_FIELDS`.
+fn gap_class(gap: usize) -> usize {
     const NO_POSITIVE_B: usize = 0;
     const ILLEGAL: usize = 1;
     const CONDITION_MISSING: usize = 2;
@@ -188,7 +188,7 @@ fn r4_class(gap: usize) -> usize {
     const PENDING_OBLIGATION: usize = 6;
     const PROTECTION: usize = 7;
     const CLASSES: [usize; GAP_COUNT] = {
-        let mut classes = [R4_UNATTRIBUTED; GAP_COUNT];
+        let mut classes = [GAP_UNATTRIBUTED; GAP_COUNT];
         // The mandate, the operating period, the venue's request window and
         // the exchange filters (no legal quantity in reach) make no post of
         // the side legal.
@@ -217,7 +217,7 @@ fn r4_class(gap: usize) -> usize {
         // retained ones.
         classes
     };
-    CLASSES.get(gap).copied().unwrap_or(R4_UNATTRIBUTED)
+    CLASSES.get(gap).copied().unwrap_or(GAP_UNATTRIBUTED)
 }
 const QUOTE_FIELDS: [[&str; 5]; 2] = [
     ["ask_empty_ns", "ask_placing_ns", "ask_changing_ns", "ask_unverified_ns", "ask_resting_ns"],
@@ -344,7 +344,7 @@ struct Totals {
     elapsed_ns: u64,
     authorized_ns: u64,
     /// Authorized time with the book feed and the private/account facts
-    /// usable (§6.3 可观测时段分母), and the authorized and observable time in
+    /// usable (§6 可观测时段分母), and the authorized and observable time in
     /// which the last applied decision had chosen a positive B command (from
     /// that note to the next; a Keep of resting orders is not counted here).
     observable_authorized_ns: u64,
@@ -353,7 +353,7 @@ struct Totals {
     /// Authorized (and observable) time with an order of either side
     /// resting under a valued decision (`Held::valued`): a positive B
     /// command or an estimated Keep of the incumbent. With the above, the
-    /// §6.3 有正 B 的可估覆盖 in time: the quotes the model chose and keeps.
+    /// §6 有正 B 的可估覆盖 in time: the quotes the model chose and keeps.
     valued_quote_ns: u64,
     valued_quote_observable_ns: u64,
     sides: [SideTotals; 2],
@@ -395,13 +395,13 @@ struct Totals {
     paired_entry_atom_ns: i128,
     paired_entry_atoms: i128,
     holding_clock_errors: u64,
-    /// The decisions' live status (`LiveStatus`, final design §2/§6.3): a
+    /// The decisions' live status (`LiveStatus`, final design §2/§6): a
     /// positive B was chosen; the chosen one with the whole legal domain
     /// valued and its ranking proven; ranking unproven; search incomplete;
     /// a model dependency unidentified; a sign the error cannot fix; the
     /// whole domain valued with no possible positive B; and decisions
     /// recorded without a live status. Counts of decisions, whose rate
-    /// follows the market's activity: the §6.3 coverage is the time-weighted
+    /// follows the market's activity: the §6 coverage is the time-weighted
     /// `positive_b_ns` over `authorized_ns` / `observable_authorized_ns`.
     decisions_positive_b: u64,
     decisions_positive_b_proven: u64,
@@ -654,15 +654,15 @@ impl Totals {
             for (name, ns) in QUOTE_FIELDS[side].iter().zip(totals.quote_ns) {
                 put(name, i128::from(ns));
             }
-            let mut classes = [0u64; R4_CLASS_COUNT];
-            classes[R4_UNATTRIBUTED] = totals.uncaused_ns;
+            let mut classes = [0u64; GAP_CLASS_COUNT];
+            classes[GAP_UNATTRIBUTED] = totals.uncaused_ns;
             for (cause, (primary, concurrent)) in GAP_FIELDS[side].iter().enumerate() {
                 put(primary, i128::from(totals.primary_ns[cause]));
                 put(concurrent, i128::from(totals.concurrent_ns[cause]));
-                let class = &mut classes[r4_class(cause)];
+                let class = &mut classes[gap_class(cause)];
                 *class = class.saturating_add(totals.primary_ns[cause]);
             }
-            for (name, ns) in R4_CLASS_FIELDS[side].iter().zip(classes) {
+            for (name, ns) in GAP_CLASS_FIELDS[side].iter().zip(classes) {
                 put(name, i128::from(ns));
             }
             put(REFILL_FIELDS[side][0], i128::from(totals.refills_after_fill));
@@ -827,7 +827,7 @@ struct Wealth {
 }
 impl Wealth {
     /// The change since `open`, and the check of the attribution of
-    /// final design §6.3 (已配对价差与未配对库存): passive pairs + inherited closes + change of the
+    /// final design §6 (已配对价差与未配对库存): passive pairs + inherited closes + change of the
     /// unpaired mark value − fees + Funding + other trading cash equals the
     /// change of exact trading cash plus the change of the position's mark
     /// value. It is checked when both ends have a Mark, every lot has a
@@ -2147,7 +2147,7 @@ impl OperatingMetrics {
                         mask |= bit(Gap::NoLegalQuantity);
                     }
                     // A valued post of this side whose sign the error
-                    // leaves open (§6.3 数值未分辨).
+                    // leaves open (§6 数值未分辨).
                     let unresolved = if decision.live_status
                         .is_some_and(|status| status.numerical_unresolved_posts[side])
                     {

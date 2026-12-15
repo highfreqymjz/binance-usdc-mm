@@ -4,9 +4,9 @@
 
 值班以[最终设计](FINAL_SYSTEM_DESIGN.md)、[同版验收](IMPLEMENTATION_STATUS.md)和已安装发布为准。恢复及历史账务依赖的 WAL 按实际水位保存。
 
-**更新与恢复。** 软件版本使用 Git SHA。目标程序通过 `recovery-check` 只读验证真实账本、合约和授权。完成停机及必要交还后的最终账本须以干净停机回执结束。无需恢复上次的学习检查点即可切换。Core 历史仍包含算法事件和检查点，无法安全解码时拒绝升级。
+**停机与启动。** 先执行 `stop`。确认旧程序安全退出并完成必要交还后执行 `start`。程序启动时检查账本、合约和授权，干净停止后从新行情预热。Core 历史仍包含算法事件和检查点，无法安全解码时拒绝启动。
 
-**执行调度配置。** 首次安装由发布包的 [live.json](../deploy/live.json) 和交易所读数生成配置。已有实例使用目标版本的 `validate-execution` 离线核对完整配置，切换和启动前复核同一 SHA-256。调度字段缺失、多余或摘要变化均拒绝启动。部署脚本不修改配置。
+**执行调度配置。** 首次启动从 [live.json](../deploy/live.json) 和交易所读数生成配置。已有实例由启动器读取配置并绑定摘要，Rust 进程验证同一配置。
 
 | 字段 | 用途 |
 | --- | --- |
@@ -111,7 +111,7 @@ WS API 方法清单（USDⓈ-M，`wss://ws-fapi.binance.com/ws-fapi/v1`）：`or
 
 `latency_decision_cut_to_diff` 从提交快照计至工作线程生成决策记录，包含排队，截止于日志编码之前。只统计已应用的 Keep 和选中候选。按 cut_to_diff_samples 和窗口分位数比较，零样本不报告耗时。缺时钟的有效决策单列于 `cut_to_diff_missing`。另查拒绝、被取代和 Unknown 计数，有效决策的延迟分布不代表全部请求成功率。编码完成、发出和回报另计。
 
-读数位置（只读，不是策略门）：运行日志 `operating_window` 与状态快照 `window/run`。有结构化来源的空档按最终规范 §6.3 汇总为 `{ask,bid}_r4_{no_positive_b,illegal,condition_missing,value_not_applicable,numerically_unresolved,compute_budget,pending_obligation,protection}_ns`；原因只有自由文本或随遗漏截断丢失的（`decision_unknown`、`candidate_refused`、`no_candidate`、`no_review_due` 及无原因时段）计入 `_r4_unattributed_ns`，不猜测归类；各类之和等于 `{side}_empty_ns`。该侧保留的遗漏中有 `UnvaluedModel`（缺适用律或价值）时记 `{side}_gap_condition_missing_ns` 并计入条件缺失；同侧另有已估值但无正 B 的价位时以无正 B 为主原因、条件缺失为并发原因；决策最多保留 4 条遗漏，故此项为下界。「数值未分辨」按侧计时：select 在决策只保留选中计划之前，按侧记下是否有该侧 Post 的计划符号未分辨（Â+ε>0≥Â−ε，`LiveStatus::numerical_unresolved_posts`，[卖, 买]）；该侧保持基准时它先于「无正 B」成为主原因（`{side}_gap_numerically_unresolved_ns`，归入 `_r4_numerically_unresolved_ns`）；同一侧同时有条件缺失（`UnvaluedModel` 遗漏）和未分辨的 Post 时，主原因也记为「数值未分辨」，条件缺失作为并发原因计入 `{side}_with_condition_missing_ns`。「模型未识别」仍是整个决策的标签，只按决策计数；它按侧的部分是上面的条件缺失（`UnvaluedModel` 遗漏）。有正 B 的覆盖按时间计，两组读数：`positive_b_ns`÷`authorized_ns`（及 `positive_b_observable_ns`÷`observable_authorized_ns`，分母为行情与账户事实均可用的授权时间）只计「上一次决策选中正 B 命令」到下一次决策之间的时间，挂单在簿而决策选 Keep 时不计，稳态下接近 0；`valued_quote_ns`÷`authorized_ns`（及 `valued_quote_observable_ns`）计「至少一侧订单在簿，且上一次已估值决策选了正 B 或保持现任」的时间，这才是模型选择并保持报价的覆盖。门控关闭（停机、deadman、断流等）期间两者都不计。决策计数：`decisions_positive_b`、`decisions_positive_b_proven`、`decisions_ranking_unproven`、`decisions_search_incomplete`、`decisions_model_unidentified`、`decisions_numerically_unresolved`、`decisions_no_positive_edge`、`decisions_without_live_status`。延迟分段（含排队）见 `segments` 的 `latency_*`：`latency_decision_cut_to_proposal`、`latency_ingress_to_applied_decision`、`latency_attempt_to_durable`、`latency_attempt_to_send`、`latency_send_to_ack_ws`（普通命令经 ws-fapi 的往返）、`latency_send_to_ack_rest`（保护撤单与处置单经 REST 的往返）、`latency_refill_to_send` 等。后台发布在 Trader 线程上的耗时见 `model_lifecycle.json` 的 `timings`（读报告、安装/切换含 WAL 记账、市场记忆重建，最近值与最大值）；求解本身的墙钟/CPU 见 `learning.background.kinds.control_solve`。
+读数位置（只读，不是策略门）：运行日志 `operating_window` 与状态快照 `window/run`。有结构化来源的空档按最终规范 §6 汇总为 `{ask,bid}_gap_class_{no_positive_b,illegal,condition_missing,value_not_applicable,numerically_unresolved,compute_budget,pending_obligation,protection}_ns`；原因只有自由文本或随遗漏截断丢失的（`decision_unknown`、`candidate_refused`、`no_candidate`、`no_review_due` 及无原因时段）计入 `_gap_class_unattributed_ns`，不猜测归类；各类之和等于 `{side}_empty_ns`。该侧保留的遗漏中有 `UnvaluedModel`（缺适用律或价值）时记 `{side}_gap_condition_missing_ns` 并计入条件缺失；同侧另有已估值但无正 B 的价位时以无正 B 为主原因、条件缺失为并发原因；决策最多保留 4 条遗漏，故此项为下界。「数值未分辨」按侧计时：select 在决策只保留选中计划之前，按侧记下是否有该侧 Post 的计划符号未分辨（Â+ε>0≥Â−ε，`LiveStatus::numerical_unresolved_posts`，[卖, 买]）；该侧保持基准时它先于「无正 B」成为主原因（`{side}_gap_numerically_unresolved_ns`，归入 `_gap_class_numerically_unresolved_ns`）；同一侧同时有条件缺失（`UnvaluedModel` 遗漏）和未分辨的 Post 时，主原因也记为「数值未分辨」，条件缺失作为并发原因计入 `{side}_with_condition_missing_ns`。「模型未识别」仍是整个决策的标签，只按决策计数；它按侧的部分是上面的条件缺失（`UnvaluedModel` 遗漏）。有正 B 的覆盖按时间计，两组读数：`positive_b_ns`÷`authorized_ns`（及 `positive_b_observable_ns`÷`observable_authorized_ns`，分母为行情与账户事实均可用的授权时间）只计「上一次决策选中正 B 命令」到下一次决策之间的时间，挂单在簿而决策选 Keep 时不计，稳态下接近 0；`valued_quote_ns`÷`authorized_ns`（及 `valued_quote_observable_ns`）计「至少一侧订单在簿，且上一次已估值决策选了正 B 或保持现任」的时间，这才是模型选择并保持报价的覆盖。门控关闭（停机、deadman、断流等）期间两者都不计。决策计数：`decisions_positive_b`、`decisions_positive_b_proven`、`decisions_ranking_unproven`、`decisions_search_incomplete`、`decisions_model_unidentified`、`decisions_numerically_unresolved`、`decisions_no_positive_edge`、`decisions_without_live_status`。延迟分段（含排队）见 `segments` 的 `latency_*`：`latency_decision_cut_to_proposal`、`latency_ingress_to_applied_decision`、`latency_attempt_to_durable`、`latency_attempt_to_send`、`latency_send_to_ack_ws`（普通命令经 ws-fapi 的往返）、`latency_send_to_ack_rest`（保护撤单与处置单经 REST 的往返）、`latency_refill_to_send` 等。后台发布在 Trader 线程上的耗时见 `model_lifecycle.json` 的 `timings`（读报告、安装/切换含 WAL 记账、市场记忆重建，最近值与最大值）；求解本身的墙钟/CPU 见 `learning.background.kinds.control_solve`。
 
 **线程放置（`learning.background.placement`）。** 调度由操作系统完成，不另设调度器。Trader 启动时只读一次目标机：允许的 CPU（`sched_getaffinity`，已含 cpuset/taskset）、`/sys/devices/system/cpu/cpuN/topology` 的物理核与 SMT 兄弟、`/proc/interrupts` 的逐 CPU 中断数。允许集中有至少两个完整物理核时，事件线程绑到中断最少的物理核（同数取 CPU 号最小者）的第一个硬件线程，其 SMT 兄弟空置，其余线程（网络、命令、写者、学习）在剩余 CPU 上运行，后台仍为 nice 19 或 idle 类；不足两个完整物理核或拓扑不可读时不绑核。源码不指定任何 CPU 号；`reason` 为 `EventCoreReserved`/`TooFewPhysicalCores`/`TopologyUnreadable`/`PinRefused`/`Unsupported`。如需改变放置，由运维用 cpuset/taskset 改变允许集，而不是改源码。
 
@@ -193,17 +193,16 @@ watchdog 预检、状态检查和 WAL 分叉使用同一检查点书签读取逻
 
 运行中观察失败不再清空统计：后台线程重读学习检查点，在该检查点是本写者保留的 Core 检查点切面或近期链切面时，从它接到当前账本头，失败记录所在的区间记入 `unobserved`；无法认证时拒绝恢复并记录 `restoration_refusal`。
 
-## 运维：五个命令
+## 运维命令
 
 一个固定实例 `mm`：一个 Trader（`mm-real@mm`）和一个独立 Watchdog（`mm-watchdog@mm`）。运维者只提供 `/etc/mm/mm.env`（`VENUE`、`SYMBOL`、`ENVIRONMENT=live` 与 API 凭据，0600，属主 mm）。没有 policy、授权文件、人工 SHA、截止日期或审批步骤。
 
 | 命令 | 作用 |
 |---|---|
-| `bash deploy/bin/mm-deploy.sh start HOST` | 首次启动从交易所生成配置（新实例，inception 为当前时刻）；之后的启动恢复同一 WAL 与状态。存在 `emergency/core.wal` 或 `handback.pending` 时执行现有可续交还流程；核实应急 WAL/checkpoint、复制/验证、保留旧账本、旧写入租约到期及新 Trader 核账。失败保留真实责任与保护，不删 WAL。 |
+| `bash deploy/bin/mm-deploy.sh start HOST` | 构建本地当前提交并上传，确认旧服务已退出，再安装、启动和预热。未完成交还时先完成停机。 |
 | `bash deploy/bin/mm-deploy.sh stop HOST` | 请求当前写入者撤单、只减仓退出和核账。必要时完成接管交还，确认安全后停掉两个单元并清理派生学习文件。失败时请求保护。 |
-| `bash deploy/bin/mm-deploy.sh install HOST` | 仅首次安装，创建服务账户和目录，安装程序和单元后保持停止。 |
+| `bash deploy/bin/mm-deploy.sh install HOST` | 首次准备系统账户和目录。 |
 | `bash deploy/bin/mm-deploy.sh status HOST` | 核对已安装 Git SHA、两个单元、本次快照年龄、授权、保护与经营水位。 |
-| `bash deploy/bin/mm-deploy.sh update HOST` | 自动探测构建目标并上传。相同运行文件跳过切换。变更时验证配置与恢复能力，安全停机、交还、复验后切换并启动。 |
 
 人工解除停机统一用 `clear-halt`：`compliance --state-dir DIR --sha256 SHA256` 封存复核过的合规文件；`request-cooldown --config CONFIG --blocked-until-ms MS --note NOTE` 在停机且持有 WAL 写锁时解除匹配的冷却；`operator --config CONFIG --halt REASON --confirm-halt REASON --note NOTE` 仅解除 `external_algo_order` 或 `margin_call`，解除后重新核账。
 
@@ -252,12 +251,12 @@ exchange-connectors --venue binance --environment live --symbol "$SYMBOL" \
 - 学习状态中的 `status_errors` 累计公共与控制学习状态的编码、投递或写入错误。两类状态各限 1 MiB，失败时旧文件可能仍在，需核对其中的 WAL 位置。`dropped_background_notes` 记录后台说明队列丢弃量。检查 `touch_budget_interruptions`、`labels_budget_refused`、`truncated_budget_refused` 和 `traces_refused`，区分容量不足、标签尚未成熟与真实零成交。交易命令的效果时延缺证计入 `effects_unproven`。
 - 运行窗口用 `roles_awaiting` 和 `roles_spilled` 查看等待成交角色更正的总数和文件索引条数。学习状态对应手续费的指标为 `fees_awaiting` 和 `fees_spilled`。文件索引分批迁移，旧快照释放后才能回收旧段。未结身份持续增加仍需磁盘空间。核对 `booking_read_errors` 和磁盘余量，避免将缺证窗口当作完整统计。
 
-日常诊断先核实实际运行 SHA，查看现有 status、model_lifecycle.json、control-learner.json、public-learner.json、runlog、journal；按 request_waits→各 feed/clock→账户/保护→public scorer exposure→release stages/last_refusal→control installs→baseline/candidate coverage→decisions→Desired/Attempt/Effect→Fill/refill/labels 追查首个失败。系统活着或模型不断安装不能证明可发单；无正 B 与 Unknown、未覆盖、非法分开。过载先查处理吞吐、积压时间和真实 stage 成本，不只重启或扩大队列。所有性能/经营研究、冷升级和反馈记录按 [实施状态](IMPLEMENTATION_STATUS.md) 与 [RSI §6.4](FINAL_SYSTEM_DESIGN.md)。
+日常诊断先核实实际运行 SHA，查看现有 status、model_lifecycle.json、control-learner.json、public-learner.json、runlog、journal；按 request_waits→各 feed/clock→账户/保护→public scorer exposure→release stages/last_refusal→control installs→baseline/candidate coverage→decisions→Desired/Attempt/Effect→Fill/refill/labels 追查首个失败。系统活着或模型不断安装不能证明可发单；无正 B 与 Unknown、未覆盖、非法分开。过载先查处理吞吐、积压时间和真实 stage 成本，不只重启或扩大队列。所有性能/经营研究、冷升级和反馈记录按 [实施状态](IMPLEMENTATION_STATUS.md) 与 [资源与验收 §6](FINAL_SYSTEM_DESIGN.md)。
 
-### 计算阻塞（最终规范 §4.4）
+### 计算阻塞（最终规范 §6）
 使用现有 last_refusal、ReleaseMetrics.stages 记录失败阶段、状态/边/标记、退出率来源、CPU/steal/RSS/cgroup v1/v2、积压年龄、完整候选及 Fit/CatchUp/Solve 前进性。#924 台架 OOM 与 #925 东京 CPU deadline 分开；数据覆盖/价格响应/NaN 与算法并行修。不得盲目扩大预算/经济视界/TTL、放宽财富证书或强制报价；适用旧发布可服务，其余明确 Unknown/合法 Keep/Wait/必要保护。验收同等有效覆盖下的尾延迟改善、首份/连续发布、补单与真实学习，未测不宣告通过。
 
-### 最小充分交易准入排障（FINAL_SYSTEM_DESIGN §6.1.1）
+### 最小充分交易准入排障（FINAL_SYSTEM_DESIGN §5–6）
 有价值无单时先区分实际合法域、真实读数、B 下界、当前切面/权威依赖、Attempt。使用现有拒绝记录核每一门的实际消费者；局部不确定性只影响依赖该输入的候选，真实共享账务/权限/保护故障仍阻断。禁止追加统计成熟/全域覆盖/排名完成门，禁止关掉真实安全以追求报价率。已证正 B 的合法候选不等无关后台诊断；验证仍适用旧域、单侧不对称深度、独立保护及真正缺失的反例。
 
 ## 高频运行验收与交班
@@ -266,4 +265,4 @@ exchange-connectors --venue binance --environment live --symbol "$SYMBOL" \
 
 ### 持久格式
 
-更新由目标程序验证真实账本及授权能否安全承接。禁止通过清空目录、搬走 WAL 或重置授权绕过恢复拒绝。
+启动时核验账本和授权。禁止通过清空目录、搬走 WAL 或重置授权绕过恢复拒绝。

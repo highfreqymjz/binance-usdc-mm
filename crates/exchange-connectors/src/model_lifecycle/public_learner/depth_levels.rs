@@ -267,7 +267,7 @@ impl DepthLevels {
                 let gradient = event_score - seconds * slope;
                 // Same identity prior and learned forgetting as the
                 // recursive trainer. Discount only the observed excess.
-                let scale = event_score * event_score;
+                let scale = gradient * gradient;
                 let [weight, center, scatter] = candidate.information[i];
                 let retained = weight * discount;
                 let next = retained + scale;
@@ -282,9 +282,11 @@ impl DepthLevels {
                 let mass = 1. + next;
                 let pivot = mean * (next / mass);
                 let residual = 1. + variance + mean * pivot;
-                let delta = gradient * (x - pivot) / residual;
                 let [a, b] = candidate.weights[i];
-                let weights = [a + (gradient / mass - pivot * delta), b + delta];
+                let g0 = gradient - (1. - discount) * a;
+                let g1 = gradient * x - (1. - discount) * b;
+                let delta = (g1 - pivot * g0) / residual;
+                let weights = [a + (g0 / mass - pivot * delta), b + delta];
                 if weights[0].abs() + weights[1].abs() < f64::INFINITY {
                     candidate.weights[i] = weights;
                 }

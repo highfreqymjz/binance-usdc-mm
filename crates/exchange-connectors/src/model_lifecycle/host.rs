@@ -580,44 +580,6 @@ fn archived_ancestry(
     Ok(false)
 }
 
-/// Check the real ledger and authorization without starting a writer,
-/// restoring derived statistics or contacting the venue.
-pub fn check_recovery(
-    config: ConfigFile, wal: &std::path::Path, require_clean_stop: bool,
-) -> Result<serde_json::Value> {
-    let limit = config.maximum_record_bytes;
-    let report = Engine::verify_offline(wal, limit)?;
-    if report.torn_tail.is_some() || report.checkpoints.iter().any(|(_, result)| result.is_err()) {
-        return Err("unverified WAL tail or checkpoint".into());
-    }
-    if wal != config.core_wal.as_path()
-        && wal != crate::daemon::state_dir(&config).join("emergency/core.wal").as_path()
-    {
-        return Err("unexpected recovery path".into());
-    }
-    let state = Engine::inspect_state(wal, limit, mm_core::journal::TailPolicy::Strict)?;
-    config.binding.check_state(&state)?;
-    if require_clean_stop && !state.certified_stop() {
-        return Err("release switch requires a final certified clean stop".into());
-    }
-    if mm_core::joint::controller::fingerprint(&state.config.mandate)?
-        != mm_core::joint::controller::fingerprint(&config.core.mandate)?
-    {
-        return Err("configured mandate differs from the recovered ledger".into());
-    }
-    Ok(serde_json::json!({
-        "ledger_recoverable": true,
-        "sequence": state.sequence,
-        "learning": "fresh warmup after certified clean stop",
-        "position": state.ledger.position,
-        "position_confirmed": state.position_confirmed,
-        "live_orders": state.active_orders().len(),
-        "pending_commands": state.pending_commands().count(),
-        "last_recovery_issues": state.recovery.as_ref().map(|report| &report.issues),
-        "venue_reconciliation": "required on live start",
-    }))
-}
-
 /// Missing or invalidated statistics require complete authenticated history. Never skip a failed
 /// observation by retrying at a later cut with partially observed history.
 fn restore(config: &Arc<ConfigFile>, head: (u64, [u8; 32])) -> Result<(Learning, Formed, State)> {
