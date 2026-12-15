@@ -1,29 +1,16 @@
 #!/usr/bin/env bash
 # Operate the one market-making instance on HOST. Run on the operator host.
 #
+#   bash mm-deploy.sh install HOST OUT_DIR --toolchain VERSION [cross-build options]
+#   bash mm-deploy.sh deploy  HOST OUT_DIR --toolchain VERSION [cross-build options]
 #   bash mm-deploy.sh start   HOST
+#   bash mm-deploy.sh status  HOST [--handoff STAGED_RELEASE_SHA256]
 #   bash mm-deploy.sh stop    HOST
-#   bash mm-deploy.sh restart HOST
-#   bash mm-deploy.sh status  HOST
-#   bash mm-deploy.sh audit-handoff HOST STAGED_RELEASE_SHA256
-#   bash mm-deploy.sh update  HOST OUT_DIR --toolchain VERSION [cross-build options]
 #
-# One fixed instance ("mm"): one Trader (mm-real@mm) and its independent
-# Watchdog (mm-watchdog@mm). The operator provides only /etc/mm/mm.env
-# (VENUE, SYMBOL, ENVIRONMENT=live and the API credentials, mode 0600,
-# owner mm). Operation is continuous: no deadline, policy or approval file.
-#
-# start    first start generates the config from the venue (fresh instance,
-#          inception now); a later start resumes the same WAL and state.
-# stop     cancel every order, reduce the position to zero with reduce-only
-#          orders, reconcile and exit. The Watchdog is stopped only after a
-#          clean flat stop; otherwise it keeps protecting what is left.
-# restart  stop, then start.
-# update   verify and stage before stopping. Resume the ledger in place.
-# status   release, services, memory and the last stop report.
+# Installation never starts trading. A deploy preserves the existing instance.
 set -euo pipefail
 usage() {
-  sed -n '4,9p' "${BASH_SOURCE[0]}" | sed 's/^# *//' >&2
+  sed -n '4,8p' "${BASH_SOURCE[0]}" | sed 's/^# *//' >&2
   exit 64
 }
 (( $# >= 2 )) || usage
@@ -344,7 +331,7 @@ instance_config() {
   venue=$(as_mm printenv VENUE)
   symbol=$(as_mm printenv SYMBOL)
   [[ $(as_mm printenv ENVIRONMENT) == live ]] || { echo "ENVIRONMENT must be live" >&2; return 78; }
-  as_mm python3 -I "$release_bin/mm-mkconfig.py" --policy "$release_bin/../live.json" \
+  as_mm python3 -I "$release_bin/mm-mkconfig.py" \
       --venue "$venue" --symbol "$symbol" --out "$dir" "$@"
 }
 
@@ -360,14 +347,18 @@ verify_instance() {
 }
 
 do_start() {
-  protect_on_exit=1
+  [[ -x $bin/mm-service ]] || { echo "install a live release first" >&2; exit 78; }
   [[ -f $env ]] || { echo "missing $env (VENUE, SYMBOL, ENVIRONMENT=live, credentials)" >&2; exit 78; }
   if [[ ! -f $dir/config.json ]]; then
+    [[ ! -L $dir && ! -L $dir/config.json ]] && unit_never_started "$real" && unit_never_started "$watchdog" ||
+      { echo "missing config on an existing instance" >&2; exit 78; }
     install -d -o mm -g mm -m 0750 "$dir"
     instance_config "$bin"
   elif [[ -z $checked_config ]]; then
+    protect_on_exit=1
     check_instance "$bin"
   fi
+  protect_on_exit=1
   if [[ -e $dir/emergency/core.wal || -f $dir/handback.pending ]]; then
     handback
   fi
@@ -394,17 +385,13 @@ unit_never_started() {
 
 do_stop() {
   local invocation report active
-  if [[ ! -e $dir && ! -L $dir ]] &&
-     unit_never_started "$real" && unit_never_started "$watchdog"; then
-    echo "no previous instance to stop"
-    return 0
-  fi
+  [[ -f $dir/config.json ]] || { echo "no initialized instance" >&2; exit 78; }
   protect_on_exit=1
   invocation=$(systemctl show --property=InvocationID --value "$real")
   # An inactive unit has no InvocationID: its last run's identity is in the
   # journal (systemd stamps every record of a run with it). Without this an
   # instance already stopped clean and flat was refused as unclean and the
-  # update stopped before switching (Tokyo, 2026-12-13).
+  # switch could not proceed.
   if [[ -z $invocation || $invocation == 00000000000000000000000000000000 ]]; then
     invocation=$(journalctl -u "$real" -o json -n 1 --no-pager | python3 -I -c '
 import json, sys
@@ -435,9 +422,7 @@ sys.exit(0 if r.get("clean_shutdown") is True and r.get("position") == 0 else 1)
        systemctl is-active --quiet "$watchdog"; then
     # The watchdog has taken over the stopped Trader and protects on its
     # own ledger: the instance is stopped, and the next start hands the
-    # verified emergency ledger back (`handback`). A release from before the
-    # stop receipt (report.invocation), or a Trader that failed and was taken
-    # over, ends here.
+    # verified emergency ledger back.
     protect_on_exit=0
     echo "stopped: the watchdog has taken over and keeps protecting; start hands back"
   else
@@ -465,39 +450,69 @@ versions() {
   "$1" --venue "$(as_mm printenv VENUE)" --environment live --symbol "$(as_mm printenv SYMBOL)" versions
 }
 
-# Compare the installed bytes before interrupting either authority.
-check_versions() {
-  python3 -I - "$@" <<'PYVERS'
-import json, re, sys
-old, new = map(json.loads, sys.argv[1:3])
-for v in ([old, new] if sys.argv[3] == "existing" else [new]):
-    if not all(type(v.get(k)) is int for k in ("state", "snapshot", "model", "online_stats")):
-        sys.exit("persistent versions unavailable")
-if sys.argv[3] == "existing" and old["state"] != new["state"]:
-    sys.exit("state format mismatch: switch refused, WAL retained")
-checkpoint = new.get("learning_checkpoint")
-if not isinstance(checkpoint, str) or not re.fullmatch(r"trader-learning-v[0-9]+\.json\.gz", checkpoint):
-    sys.exit("invalid learning checkpoint identity")
-# Only same-format restarts can reuse this instance. Never reset
-# learning, retire a ledger or remove an archive as part of switching.
-if sys.argv[3] == "existing" and old != new:
-    sys.exit("incompatible persistent evidence; existing WAL and learning checkpoint retained")
-PYVERS
-}
-
+# Validate the actual persistent format contract before stopping either writer.
 stage_release() {
-  local dest=$1 old='{}' state=fresh new
+  local dest=$1
   bash "$dest/bin/mm-release-install.sh" --release "$dest"
   staged=/opt/mm/releases/$(basename "$dest")
-  if [[ -d $dir ]]; then
-    state=existing
-    old=$(versions "$bin/exchange-connectors")
+}
+
+install_first() {
+  [[ ! -e /opt/mm/current && ! -L /opt/mm/current && ! -e $dir && ! -L $dir ]] &&
+    unit_never_started "$real" && unit_never_started "$watchdog" ||
+    { echo "installation requires a fresh host; existing state retained" >&2; exit 78; }
+  stage_release "$1"
+  if ! id -u mm >/dev/null 2>&1; then
+    useradd --system --user-group --no-create-home --shell /usr/sbin/nologin mm
   fi
+  [[ $(id -u mm) != 0 && $(id -gn mm) == mm ]] || exit 78
+  install -d -o root -g mm -m 0750 /etc/mm /var/lib/mm
+  bash "$staged/bin/mm-release-install.sh" --release "$staged" --switch
+  echo "installed; provision /etc/mm/mm.env (mm:mm, 0600), then start"
+}
+
+preflight() {
+  local old new source
+  [[ -f $dir/config.json && -L /opt/mm/current ]] ||
+    { echo "deploy requires an initialized instance" >&2; exit 78; }
+  source=$(realpath -e /opt/mm/current)
+  [[ $source =~ ^/opt/mm/releases/[0-9a-f]{64}$ ]] || exit 78
+  python3 -I "$source/bin/mm-release-manifest.py" "$source" --expected "${source##*/}" \
+    --machine "$(uname -m)" --production >/dev/null
+  stage_release "$1"
+  old=$(versions "$bin/exchange-connectors")
   new=$(versions "$staged/bin/exchange-connectors")
-  check_versions "$old" "$new" "$state"
-  if [[ $state == existing ]]; then
-    check_instance "$staged/bin"
+  python3 -I - "$old" "$new" <<'PYVERS'
+import json, re, sys
+old, new = map(json.loads, sys.argv[1:])
+for v in (old, new):
+    if not all(type(v.get(k)) is int for k in ("state", "snapshot", "model", "online_stats")):
+        sys.exit("persistent versions unavailable")
+    if not re.fullmatch(r"trader-learning-v[0-9]+\.json\.gz", v.get("learning_checkpoint", "")):
+        sys.exit("invalid learning checkpoint identity")
+if old != new:
+    changed = sorted(k for k in old.keys() | new.keys() if old.get(k) != new.get(k))
+    sys.exit("switch refused before stop; persistent format changed: " + ", ".join(changed))
+PYVERS
+  check_instance "$staged/bin"
+  # Build timestamps and elapsed seconds change on a rebuild. Compare the
+  # verified runtime file digests, including policy, launcher and unit files.
+  local change
+  change=$(python3 -I - "$source" "$staged" <<'PYFILES'
+import json, pathlib, sys
+def runtime(root):
+    files = json.loads((pathlib.Path(root) / "manifest.json").read_bytes())["files"]
+    return {k:v for k,v in files.items() if k != "build-provenance.json"}
+print("same" if runtime(sys.argv[1]) == runtime(sys.argv[2]) else "changed")
+PYFILES
+  )
+  if [[ $change == same ]]; then
+    verify_instance
+    echo "runtime unchanged; services and ledger untouched"
+    do_status
+    exit 0
   fi
+  [[ $change == changed ]] || exit 78
 }
 
 # Offline, read-only evidence inspection. No promotion, ledger conversion,
@@ -620,15 +635,12 @@ case $operation in
   audit-handoff) audit_handoff "$1" ;;
   start) do_start ;;
   stop) do_stop ;;
-  restart)
-    if [[ -f $dir/config.json ]]; then check_instance "$bin"; fi
-    do_stop
-    do_start ;;
+  install) install_first "$1" ;;
   status) do_status ;;
   # A takeover is handed back before the install, which runs with every mm
   # unit stopped. The trap remains armed from handback through startup.
-  switch)
-    stage_release "$1"
+  deploy)
+    preflight "$1"
     do_stop
     if [[ -e $dir/emergency/core.wal || -f $dir/handback.pending ]]; then
       protect_on_exit=1
@@ -646,19 +658,20 @@ server() {
 }
 
 case $operation in
-  audit-handoff)
-    (( $# == 1 )) && [[ $1 =~ ^[0-9a-f]{64}$ ]] || usage
-    server audit-handoff "$1" ;;
-  start|stop|restart|status)
+  status)
+    if (( $# == 0 )); then server status
+    elif (( $# == 2 )) && [[ $1 == --handoff && $2 =~ ^[0-9a-f]{64}$ ]]; then
+      server audit-handoff "$2"
+    else usage; fi ;;
+  start|stop)
     (( $# == 0 )) || usage
-    server "$operation"
-    ;;
-  update)
+    server "$operation" ;;
+  install|deploy)
     (( $# >= 2 )) || usage
     out=$1
     shift
     for arg in "$@"; do
-      case $arg in --out|--deployed-commit|--deployed-build-key|-h|--help) echo "invalid build argument: $arg" >&2; exit 64;; esac
+      case $arg in --out|-h|--help) echo "invalid build argument: $arg" >&2; exit 64;; esac
     done
     # Always a full release from this source: never old binaries under new scripts.
     release=$(bash "$here/mm-release-build.sh" --out "$out" "$@")
@@ -681,7 +694,7 @@ path.parent.rmdir()
 PYCLEAN
     }
     trap 'cleanup_upload || echo "upload cleanup failed" >&2' EXIT
-    server switch "$dest"
+    server "$operation" "$dest"
     ;;
   *) usage ;;
 esac

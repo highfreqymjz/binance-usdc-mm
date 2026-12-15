@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Provision the continuously operating Live execution instance.
 
-usage: mm-mkconfig.py --venue binance --symbol SOLUSDC [--bin PATH]
-                      --out DIR --policy PATH
+usage: mm-mkconfig.py --venue binance --symbol SOLUSDC
+                      --out DIR
 
 Use --check-existing for read-only validation of the installed configuration.
 The runtime normalizes exchange filters, costs, limits and account evidence.
@@ -18,6 +18,9 @@ import json
 import os
 import sys
 import tempfile
+
+RELEASE = Path(__file__).resolve().parents[1]
+BINARY = str(RELEASE / "bin/exchange-connectors")
 import time
 
 class Refused(Exception):
@@ -114,26 +117,23 @@ def publish_config(directory, config, binary, venue, symbol):
 
 
 def check_existing(args, directory):
-    release = Path(__file__).resolve().parents[1]
-    manifest = runpy.run_path(str(release / "bin/mm-release-manifest.py"))
-    if (Path(args.bin).resolve() != release / "bin/exchange-connectors"
-            or Path(args.policy).resolve() != release / "live.json"
-            or os.path.realpath(directory) != directory):
-        raise Refused("validation requires the installed release and an unaliased instance")
+    manifest = runpy.run_path(str(RELEASE / "bin/mm-release-manifest.py"))
+    if os.path.realpath(directory) != directory:
+        raise Refused("instance directory must be unaliased")
     path = Path(directory) / "config.json"
-    original = manifest["approved_config"](release, path)
+    original = manifest["approved_config"](RELEASE, path)
     config = json.loads(original, object_pairs_hook=manifest["unique_object"])
-    policy = json.loads((release / "live.json").read_bytes(), object_pairs_hook=manifest["unique_object"])
+    policy = json.loads((RELEASE / "live.json").read_bytes(), object_pairs_hook=manifest["unique_object"])
     execution = config["execution"]
-    if any(Path(config[key]).parent != path.parent for key in ("core_wal", "stop_file")):
+    if config["core_wal"] != str(path.parent / "core.wal") or config["stop_file"] != str(path.parent / "stop"):
         raise Refused("instance paths disagree with deployment")
     schedule = execution["scheduling"]
     if not isinstance(schedule, dict) or set(schedule) != set(policy["scheduling"]):
         raise Refused("incomplete or unknown scheduling fields")
     if len(original) > policy["maximum_record_bytes"]:
         raise Refused("config exceeds the launcher's byte bound")
-    validate_config(args.bin, args.venue, args.symbol, path, len(original))
-    if manifest["approved_config"](release, path) != original:
+    validate_config(BINARY, args.venue, args.symbol, path, len(original))
+    if manifest["approved_config"](RELEASE, path) != original:
         raise Refused("config changed during validation")
     return hashlib.sha256(original).hexdigest()
 
@@ -156,7 +156,7 @@ def live_initial_config(policy, args, spec, directory, bounds):
     if rules["symbol"] != args.symbol or not 0 <= spec["liquidation_fee_18"] <= 10**18:
         raise Refused("invalid instrument identity or liquidation fee")
     # The first authenticated read provides the new instance's inception timestamp.
-    read = (args.bin, args.venue, args.symbol, directory, bounds)
+    read = (BINARY, args.venue, args.symbol, directory, bounds)
     account_evidence = read_evidence(*read, "account-config", "/fapi/v1/accountConfig", True, symbol_scoped=False)
     account = account_evidence["payload"]
     inception = account_evidence["source"]["requested_at_ms"]
@@ -248,7 +248,7 @@ def prepare_live(args, directory):
         raise Refused("Live initialization requires a fresh Trader directory")
     if os.path.realpath(directory) != directory:
         raise Refused("Live Trader directory must be unaliased")
-    with open(args.policy, encoding="utf-8") as source:
+    with open(RELEASE / "live.json", encoding="utf-8") as source:
         policy = json.load(source)
     if policy["symbol"] != args.symbol or policy["command_key"] not in ("hmac", "ed25519"):
         raise Refused("symbol or signing method differs from the live policy")
@@ -257,14 +257,14 @@ def prepare_live(args, directory):
             raise Refused("invalid live policy field " + field)
     bounds = ("--maximum-bytes", str(policy["maximum_record_bytes"]),
               "--timeout-ms", str(policy["maximum_cycle_ms"]))
-    evidence = read_evidence(args.bin, args.venue, args.symbol, directory, bounds, "instruments", "/fapi/v1/exchangeInfo")
+    evidence = read_evidence(BINARY, args.venue, args.symbol, directory, bounds, "instruments", "/fapi/v1/exchangeInfo")
     config = live_initial_config(policy, args, evidence["normalized"], directory, bounds)
     for field, filename in (("core_wal", "core.wal"), ("stop_file", "stop"),
                             ("status_socket", "status.sock"), ("control_socket", "control.sock")):
         config[field] = os.path.join(directory, filename)
     config["execution"]["authority"] = os.path.join(directory, "authority.json")
     size_core_wal(config, directory, policy["minimum_wal_bytes"])
-    publish_config(directory, config, args.bin, args.venue, args.symbol)
+    publish_config(directory, config, BINARY, args.venue, args.symbol)
     return {"config": os.path.join(directory, "config.json"), "symbol": args.symbol, "instruments_sha256": evidence["source"]["body_sha256"]}
 
 
@@ -272,9 +272,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--venue", required=True, choices=["binance"])
     ap.add_argument("--symbol", required=True)
-    ap.add_argument("--bin", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "exchange-connectors"), help="installed runtime executable")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--policy", required=True, help="release live policy JSON")
     ap.add_argument("--check-existing", action="store_true", help="validate an existing instance offline")
     a = ap.parse_args(argv)
     try:

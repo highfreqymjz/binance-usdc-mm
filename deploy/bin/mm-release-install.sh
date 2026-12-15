@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Install and verify an immutable Linux release.
-# usage: mm-release-install.sh --release DIR [--prefix /opt/mm] [--switch]
-#          [--unit-dir /etc/systemd/system]
+# usage: mm-release-install.sh --release DIR [--switch]
 set -euo pipefail
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 prefix=/opt/mm
@@ -11,8 +10,6 @@ switch=0
 while (($#)); do
   case $1 in
     --release) release=$2; shift ;;
-    --prefix) prefix=$2; shift ;;
-    --unit-dir) unit_dir=$2; shift ;;
     --switch) switch=1 ;;
     -h | --help) sed -n '2,7p' "$0"; exit 0 ;;
     *) echo "mm-release-install: unknown option $1" >&2; exit 64 ;;
@@ -109,7 +106,7 @@ try:
                 raise ValueError('current exists and is not a symlink')
             units.mkdir(parents=True, exist_ok=True)
             for unit in sorted((dest / 'systemd').glob('*.service')):
-                content = unit.read_text().replace('/opt/mm', str(prefix))
+                content = unit.read_text()
                 fd, temporary = tempfile.mkstemp(prefix='.' + unit.name + '-', dir=units)
                 try:
                     with os.fdopen(fd, 'w') as stream:
