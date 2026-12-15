@@ -2392,7 +2392,7 @@ impl OperatingMetrics {
                 "ask_utility_lower_pico": best[1], "positive": scan.positive_gain,
                 "uncertain": scan.uncertain_gain, "nonpositive": scan.nonpositive_gain,
                 "illegal": scan.legal_refused, "unpriced": scan.score_unavailable,
-                "no_service": scan.no_service, "quota_refused": scan.quota_refused,
+                "no_service": scan.no_service, "quota_refused": scan.plans_quota_refused,
                 "mandate_refused": scan.mandate_refused,
             }))
         });
