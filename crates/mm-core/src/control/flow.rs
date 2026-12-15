@@ -99,6 +99,33 @@ impl Recovery {
     }
 }
 
+// Only produced coordinates count toward change rates and variance. Missing
+// evidence breaks adjacency, including across private reattributions.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Coordinate {
+    valid: u64,
+    adjacent: u64,
+    changes: u64,
+    mean: f64,
+    m2: f64,
+    previous: Option<f64>,
+}
+
+impl Coordinate {
+    fn observe(&mut self, value: Option<f64>) {
+        let prior = std::mem::replace(&mut self.previous, value);
+        let Some(x) = value else { return };
+        if let Some(y) = prior {
+            self.adjacent = self.adjacent.saturating_add(1);
+            self.changes = self.changes.saturating_add(u64::from(x != y));
+        }
+        self.valid = self.valid.saturating_add(1);
+        let delta = x - self.mean;
+        self.mean += delta / self.valid as f64;
+        self.m2 += delta * (x - self.mean);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Flow {
@@ -127,6 +154,8 @@ pub(crate) struct Flow {
     last_print_ns: u64,
     incomplete: bool,
     incomplete_frames: u64,
+    #[serde(default)]
+    coordinates: [Coordinate; FEATURES],
 }
 
 impl Flow {
@@ -221,6 +250,7 @@ impl Flow {
                 last_print_ns: 0,
                 incomplete: false,
                 incomplete_frames: 0,
+                coordinates: Default::default(),
             });
             return;
         };
@@ -229,6 +259,7 @@ impl Flow {
         if f.suspended || (sequence == f.sequence
             && (price != f.price || lots != f.lots || depth != f.features[1])) {
             f.suspended = false;
+            for coordinate in &mut f.coordinates { coordinate.observe(None); }
             f.sequence = sequence;
             f.ns = ns;
             f.price = price;
@@ -272,6 +303,9 @@ impl Flow {
             f.xy[i] += x * movement;
             f.xx[i] += x * x;
         }
+        let mut valid = [false; FEATURES];
+        valid[..4].fill(true);
+        valid[6] = true;
         let mut ofi = 0i128;
         let mut refill = 0i128;
         for s in 0..2 {
@@ -293,10 +327,12 @@ impl Flow {
             }
             let age = (ns - f.since[s]) as f64;
             if f.lifetimes[s].observed_start && let Some(mean) = f.lifetimes[s].mean() {
+                valid[4 + s] = true;
                 features[4 + s] = age / (age + mean);
                 if f.lifetimes[s].age_loss < f.lifetimes[s].constant_loss
                     && let Some((_, residual)) = f.lifetimes[s].estimate(ns - f.since[s])
                 {
+                    valid[7] = true;
                     features[7] += sign as f64 * (residual - mean) / (mean + residual);
                 }
             }
@@ -313,6 +349,7 @@ impl Flow {
             && f.lifetimes[2].age_loss < f.lifetimes[2].constant_loss
             && let Some((_, residual)) = f.lifetimes[2].estimate(ns - f.joint_since)
         {
+            valid[8] = true;
             features[8] = imbalance * mean / (mean + residual);
         }
         if f.incomplete || f.last_print_ns > ns {
@@ -320,16 +357,21 @@ impl Flow {
         } else {
             let [sold, bought] = f.pending_quantity.map(|q| q as f64);
             let normalizer = scale + sold + bought;
+            valid[9] = true;
             features[9] = (bought - sold) / normalizer;
             if price == f.price && sold + bought > 0. {
                 let replenished =
                     [0, 1].map(|i| (lots[i] - f.lots[i]) as f64 + f.pending_quantity[i] as f64);
+                valid[10] = true;
                 features[10] = (replenished[0] - replenished[1]) / normalizer;
             }
         }
         f.incomplete = false;
         f.last_print_ns = 0;
         f.pending_quantity = [0; 2];
+        for (i, coordinate) in f.coordinates.iter_mut().enumerate() {
+            coordinate.observe((valid[i] && features[i].is_finite()).then_some(features[i]));
+        }
         f.features = features;
         f.price = price;
         f.lots = lots;
@@ -344,6 +386,29 @@ impl Flow {
         out.push(("flow_discounted", discounted as i128));
         out.push(("flow_scored_frames", i128::from(self.scored_frames)));
         out.push(("flow_incomplete_frames", i128::from(self.incomplete_frames)));
+        macro_rules! keys {
+            ($name:literal) => { [
+                concat!("flow_", $name, "_valid_ppm"),
+                concat!("flow_", $name, "_change_ppm"),
+                concat!("flow_", $name, "_variance_ppm2"),
+            ] };
+        }
+        let names = [
+            keys!("imbalance"), keys!("depth"), keys!("ofi"), keys!("refill"),
+            keys!("bid_age"), keys!("ask_age"), keys!("recovery"), keys!("residual_age"),
+            keys!("joint_age"), keys!("print"), keys!("replenishment"),
+        ];
+        for (keys, c) in names.iter().zip(&self.coordinates) {
+            if self.scored_frames > 0 {
+                out.push((keys[0], i128::from(c.valid) * 1_000_000 / i128::from(self.scored_frames)));
+            }
+            if c.adjacent > 0 {
+                out.push((keys[1], i128::from(c.changes) * 1_000_000 / i128::from(c.adjacent)));
+            }
+            if c.valid > 1 {
+                out.push((keys[2], (c.m2 * 1e12 / (c.valid - 1) as f64) as i128));
+            }
+        }
         out.push(("flow_feature", index as i128));
         out.push(("flow_direction_ppm", (signal * 1e6) as i128));
         if self.scored_frames > 0 {
@@ -456,6 +521,23 @@ impl Flow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn missing_service_breaks_change_comparisons_without_zero_imputation() {
+        let mut flow = None;
+        Flow::update(&mut flow, 1, 1, 10, [10, 11], [3, 4], 0.);
+        Flow::update(&mut flow, 1, 2, 20, [10, 11], [3, 4], 0.);
+        flow.as_mut().unwrap().incomplete = true;
+        Flow::update(&mut flow, 1, 3, 30, [10, 11], [3, 4], 0.);
+        flow.as_mut().unwrap().pending_quantity[0] = 1;
+        Flow::update(&mut flow, 1, 4, 40, [10, 11], [3, 4], 0.);
+        let f = flow.unwrap();
+        assert_eq!(f.coordinates[9].valid, 2);
+        assert_eq!(f.coordinates[9].adjacent, 0);
+        assert_eq!(f.coordinates[10].valid, 1);
+        assert!(f.coordinates[9].m2 > 0.);
+        assert_eq!(f.coordinates[0].valid, 3);
+    }
+
     #[test]
     fn ofi_clock_and_reset() {
         let mut x = None;

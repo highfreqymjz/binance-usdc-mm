@@ -10,7 +10,7 @@ pub use service::{ConditionalServiceLaw, PUBLIC_FIFO_ALLOCATION, PublicServiceCe
 
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 75;
+pub const MODEL_SCHEMA_VERSION: u32 = 76;
 
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +75,7 @@ pub struct MarketQualification {
     pub exposure_seconds: f64,
     /// Likelihood of the sequence of predictable online parameters.
     pub log_likelihood: f64,
+    pub poisson_log_likelihood: f64,
     pub scored_through: Watermark,
 }
 
@@ -398,6 +399,7 @@ impl MarketLaw {
                 || !q.exposure_seconds.is_finite()
                 || q.exposure_seconds <= 0.0
                 || !q.log_likelihood.is_finite()
+                || !q.poisson_log_likelihood.is_finite()
                 || q.events == 0
             {
                 return Err("invalid market qualification".into());

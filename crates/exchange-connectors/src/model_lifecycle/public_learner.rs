@@ -612,6 +612,11 @@ struct Status<'a> {
     last_refusal: &'a Option<String>,
     last_decision: &'a Option<String>,
     candidate: Option<&'a MarketCandidate>,
+    /// Selection on the training host is distinct from writer installation.
+    candidate_poisson_reduction: Option<bool>,
+    trainer_qualified: bool,
+    trainer_parameters_sha256: Option<&'a str>,
+    trainer_log_likelihood_gain: Option<f64>,
     /// While the fitted law is on trial: its prospective log-likelihood
     /// ratio against its Poisson reduction and the bound that ends the trial
     /// either way (replaced below, released above); the law serves
@@ -1713,13 +1718,13 @@ impl PublicState {
     /// thread writes it.
     pub(super) fn status(&self, contract: &str, recovery: &Recovery) -> Result<Vec<u8>> {
         let fit_running = self.fit_running();
-        let trial_log_likelihood_ratio = self.trainer.as_ref()
-            .filter(|_| !self.qualified)
+        let trainer_log_likelihood_gain = self.trainer.as_ref()
             .and_then(|(trainer, _)| {
                 let stats = &trainer.score.filter.stats;
                 let poisson = poisson_log_likelihood(stats, trainer.poisson_rates().ok()?)?;
                 Some(stats.log_likelihood() - poisson)
             });
+        let trial_log_likelihood_ratio = trainer_log_likelihood_gain.filter(|_| !self.qualified);
         let window = self.runs.iter().filter(|run| !run.events.is_empty());
         let window_start_seconds = window.clone().next().map(|run| run.start);
         let window_end_seconds = window.last().and_then(|run| run.events.back()).map(|event| event.end);
@@ -1773,6 +1778,12 @@ impl PublicState {
                     .as_ref()
                     .map(|incumbent| &incumbent.candidate),
                 trial_log_likelihood_ratio,
+                candidate_poisson_reduction: self.incumbent.as_ref()
+                    .map(|incumbent| incumbent.reduction_exposure_seconds.is_some()),
+                trainer_qualified: self.qualified,
+                trainer_parameters_sha256: self.trainer.as_ref()
+                    .map(|(trainer, _)| trainer.candidate.parameters_sha256.as_str()),
+                trainer_log_likelihood_gain,
                 trainer_online: self
                     .trainer
                     .as_ref()

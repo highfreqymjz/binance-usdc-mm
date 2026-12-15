@@ -26,7 +26,10 @@ pub struct ControlInputs<'a> {
     pub touch: Touch,
     pub(crate) economic_bbo: Option<&'a crate::facts::Ticker>,
     /// The current native top and live prints are covered by this L2 cut.
+    pub(crate) depth_class: u8,
     pub(crate) aligned_depth: bool,
+    pub(crate) aligned_touch: [bool; 2],
+    pub(crate) depth_refusal: Option<&'static str>,
 
     pub book: &'a crate::facts::Book,
     pub contract: &'a crate::contracts::Contract,
@@ -67,6 +70,7 @@ pub struct ControlInputs<'a> {
     pub(crate) request_windows: std::result::Result<Vec<RequestWindow>, String>,
     /// Next official Funding settlement on the decision clock.
     pub funding_review_limit_ns: u64,
+    pub(crate) earliest_funding_ns: u64,
     pub next_order_id: u64,
     pub next_command_id: u64,
 }
@@ -1156,22 +1160,24 @@ pub(crate) fn optimize_live_quotes(
     let execute = (|| -> Result<()> {
         // Ordinary valuation requires settled delivery. Keep the protective
         // cancellation path independent of pricing and the release table.
-        let support = *inputs.unallocated.as_ref().map_err(Clone::clone)?;
-        if review_ns >= inputs.funding_review_limit_ns {
-            return Err("reference review reaches the Funding or clock validity limit".into());
-        }
         let continuation = control.continuation.as_ref();
         let check_reachable = |state: &DesiredState| {
             continuation.check_portfolio(inputs.inventory_lots, state.reachable_inventory_lots)
         };
-        check_reachable(&working)?;
         // Loss of support never establishes an economic edge. Withdraw one
         // identified generation while preserving liability through the ACK.
         if inputs.cancel_allowed
             && inputs.request_headroom > 0
             && inputs.admitted(CommandOperation::Cancel)? > 0
         {
-            let book = surface.current();
+            let mut book = surface.current();
+            // The cancellation grid must use the same touch as pricing.
+            // Losing a deeper rank alone does not prove an adverse move.
+            if !inputs.aligned_depth && inputs.depth_refusal.is_none() && inputs.tick_atoms > 0
+                && let Some(top) = inputs.economic_bbo
+            {
+                book.price = [top.bid / inputs.tick_atoms, top.ask / inputs.tick_atoms];
+            }
             if let Some(o) = inputs.orders.iter().find(|o| {
                 if o.remaining_lots <= 0 || !o.resting || o.reduce_only || o.command_pending {
                     return false;
@@ -1209,6 +1215,14 @@ pub(crate) fn optimize_live_quotes(
                 return Ok(());
             }
         }
+        let support = *inputs.unallocated.as_ref().map_err(Clone::clone)?;
+        if review_ns >= inputs.earliest_funding_ns {
+            return Err("Unknown: reference review reaches funding settlement".into());
+        }
+        if review_ns >= inputs.funding_review_limit_ns {
+            return Err("Unknown: reference review exceeds exchange clock proof".into());
+        }
+        check_reachable(&working)?;
         if only_wait {
             return Ok(());
         }
@@ -1234,22 +1248,29 @@ pub(crate) fn optimize_live_quotes(
             quote_legal(&candidate.plan, review_ns, w)?;
             check_reachable(&working.propose(inputs, candidate)?)
         };
-        let selection = super::decide::select(
+        let mut evidence = ScanEvidence { depth_class: inputs.depth_class, ..Default::default() };
+        let mut selection = super::decide::Selection::default();
+        let outcome = super::decide::select(
             surface,
             inputs,
             model,
             decision.evaluated[0].candidate.clone(),
             legal,
             &mut work,
-        )?;
-        decision.live_scan = Some(LiveScanCoverage::of(
-            &selection.coverage,
+            &mut evidence,
+            &mut selection,
+        );
+        // Even a scan blocked before pricing must explain its missing evidence.
+        let mut scan = LiveScanCoverage::of(
+            &mut selection.coverage,
             &table.valuation_touch,
             &inputs.touch,
             u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
             work.peak_bytes(),
-            selection.coverage.matched_rows,
-        ));
+        );
+        scan.evidence = evidence;
+        decision.live_scan = Some(scan);
+        outcome?;
         if selection.stopped_positive {
             decision.omissions.push(Omission::text(
                 OmissionSubject::Search,
@@ -1333,12 +1354,57 @@ pub(crate) fn optimize_live_quotes(
     Ok(decision)
 }
 
+/// Operation arrays use Post, Cancel, Amend. Side arrays use bid, ask.
+/// Fixed-point units below are journal diagnostics, never decision inputs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScanEvidence {
+    pub timing_missing: [bool; 3],
+    pub outcome_missing: [bool; 3],
+    pub channel_samples: [u64; 3],
+    pub own_samples: [u64; 3],
+    pub operation_missing: [u64; 3],
+    pub pair_leaders: [u64; 2],
+    pub pair_blocked: [u64; 2],
+    pub single_illegal: [u64; 2],
+    pub single_unknown: [u64; 2],
+    pub single_nonpositive: [u64; 2],
+    pub single_uncertain: [u64; 2],
+    pub depth_omitted: [u64; 2],
+    /// 0 unavailable, 1 aligned, 2 ticker ahead, 3 service ahead, 4 both.
+    pub depth_class: u8,
+    pub exit_uncovered: u64,
+    /// Sequential exclusions by execution horizon, release, latency, spread.
+    pub match_excluded: [u64; 4],
+    pub matched: u64,
+    pub weighted_paths: u64,
+    pub effective_milli: u64,
+    pub max_weight_ppm: u64,
+    /// Selected plan or highest lower-bound rejected plan. First four
+    /// coordinates are money (gross, fee, release, net), last is utility error.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub economics: Option<[i64; 5]>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub fills_ppm: Option<[u64; 3]>,
+}
+
 /// Coverage of the live direct enumeration (§6.1: evaluated, eligible and
 /// uncovered counts). Plan counts saturate at u64::MAX. Sides are indexed
 /// ask 0, bid 1.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LiveScanCoverage {
+    /// [bid grid, bid lots, ask grid, ask lots, outcome]. Grid -1 is
+    /// unchanged, 0 cancel, positive values are one-based grid indices.
+    pub candidates: Vec<[i64; 5]>,
+    pub pair_nonpositive_leg: u64,
+    pub pair_positive_blocked: u64,
+    pub pair_crossed: u64,
+    pub terminal_unavailable: u64,
+    pub score_unavailable: u64,
+    pub legal_refused: u64,
+    pub positive_gain: u64,
+    pub evidence: ScanEvidence,
     pub no_service: u64,
     pub mandate_refused: u64,
     pub unsafe_pair: u64,
@@ -1347,6 +1413,10 @@ pub struct LiveScanCoverage {
     /// [point gain, lower endpoint] of the rejection with highest lower endpoint.
     #[serde(deserialize_with = "Option::deserialize")]
     pub best_rejected_pico: Option<[i64; 2]>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub rejected_index: Option<usize>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub rejected_opening_nano: Option<[i64; 5]>,
     pub reference_lots: i64,
     pub peak_reserved_bytes: u64,
     pub local_rows: usize,
@@ -1377,12 +1447,11 @@ pub struct LiveScanCoverage {
 
 impl LiveScanCoverage {
     fn of(
-        coverage: &super::decide::Coverage,
+        coverage: &mut super::decide::Coverage,
         priced: &Touch,
         live: &Touch,
         elapsed_ns: u64,
         peak_reserved_bytes: u64,
-        local_rows: usize,
     ) -> Self {
         let post = |side: &super::decide::SideCoverage| PostSideCoverage {
             prices: side.prices,
@@ -1391,15 +1460,26 @@ impl LiveScanCoverage {
             uncovered: side.uncovered,
         };
         Self {
+            pair_nonpositive_leg: coverage.pair_nonpositive_leg,
+            pair_positive_blocked: coverage.pair_positive_blocked,
+            pair_crossed: coverage.pair_crossed,
+            terminal_unavailable: coverage.terminal_unavailable,
+            score_unavailable: coverage.score_unavailable,
+            legal_refused: coverage.legal_refused,
+            positive_gain: coverage.positive_gain,
+            candidates: std::mem::take(&mut coverage.candidates),
+            evidence: ScanEvidence::default(),
             no_service: coverage.no_service,
             mandate_refused: coverage.mandate_refused,
             unsafe_pair: coverage.unsafe_pair,
             nonpositive_gain: coverage.nonpositive_gain,
             uncertain_gain: coverage.uncertain_gain,
             best_rejected_pico: coverage.best_rejected_pico,
+            rejected_index: coverage.rejected_index,
+            rejected_opening_nano: coverage.rejected_opening_nano,
             reference_lots: coverage.reference_lots,
             peak_reserved_bytes,
-            local_rows,
+            local_rows: coverage.matched_rows,
             bbo_changed: (priced.bid_ticks, priced.ask_ticks) != (live.bid_ticks, live.ask_ticks),
             depth_changed: priced.depth_lots != live.depth_lots
                 || priced.next_gap_ticks != live.next_gap_ticks

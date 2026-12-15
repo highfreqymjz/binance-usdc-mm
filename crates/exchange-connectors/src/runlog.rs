@@ -307,6 +307,9 @@ pub enum Reason {
     HoldingTime,
     /// The operating measurements of one window.
     OperatingWindow,
+    InstalledMarket,
+    FeatureCalibration,
+    MarketEvidence,
 }
 impl Reason {
     /// Classifies a stream worker disconnect reason (free text) into a code.
@@ -558,7 +561,8 @@ impl Event {
                 self.reason,
                 Reason::DecisionTaken | Reason::DecisionRefused
             ))
-            || (self.category == Category::Operating && self.reason == Reason::OperatingWindow)
+            || (self.category == Category::Operating && matches!(self.reason, Reason::OperatingWindow
+                | Reason::InstalledMarket | Reason::FeatureCalibration | Reason::MarketEvidence))
         {
             self.diagnostic = Some(value);
         }

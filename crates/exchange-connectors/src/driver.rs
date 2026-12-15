@@ -1047,22 +1047,7 @@ impl Driver {
             .checked_mul(1_000_000)
             .ok_or("write bound overflow")?;
         let health = engine.state().health.as_ref();
-        // The kernel refuses a renewal request while its feeds are not
-        // usable for risk; that is a skipped renewal, not a fatal stop.
-        let feeds = engine
-            .state()
-            .system_health
-            .as_ref()
-            .is_none_or(|h| h.risk_usable(now));
-        // The account snapshot may outlive the safety evidence (for
-        // example after a model fault). Preflight the same interlock as
-        // DeadmanRequested through the entire admission window. A missing
-        // proof requires a health refresh, never an attempted renewal.
-        let end = now.checked_add(admission_ns).ok_or("renewal admission overflow")?;
-        let mut safety = engine.state().safety.clone();
-        safety.tick(end / 1_000_000)?;
-        if feeds && safety.healthy(engine.state().config.contract.identity.rules_version)
-            && deadman_write_fits(health, now, admission_ns)? {
+        if engine.state().renewal_health_deadline(now, admission_ns, false)?.is_some() {
             return Ok(true);
         }
         let observed = health.map(|h| h.observed_ns);
@@ -1486,6 +1471,12 @@ impl Driver {
                     self.note_renewal_lost(engine, &reason);
                 }
             }
+            Err(reason) if kind == Kind::Deadman && reason == crate::service::RENEWAL_PROOF_EXPIRED => {
+                // The transport clock advanced after scheduling, before
+                // ServiceAttempt. There is no attempt or answer to settle.
+                self.last_recovery_ns = 0;
+                self.note_renewal_lost(engine, &reason);
+            }
             Err(reason) if reason == crate::service::READ_PENDING => {}
             Err(reason) if budget_refused(&reason) => {
                 if kind != Kind::Deadman {
@@ -1581,18 +1572,12 @@ impl Driver {
         }
         if self.protection.pending_write_kind() == Some(Kind::Deadman)
             && (self.config.emergency_only
-                || !engine.state().halted.is_empty()
-                || !deadman_write_fits(
-                    engine.state().health.as_ref(),
+                || engine.state().renewal_health_deadline(
                     now,
                     u64::try_from(self.client.timeout().as_nanos())
                         .map_err(|_| "deadman timeout overflow")?,
-                )?
-                || engine
-                    .state()
-                    .system_health
-                    .as_ref()
-                    .is_some_and(|health| !health.risk_usable(now)))
+                    true,
+                )?.is_none())
         {
             self.protection.cancel_unsent();
         }
@@ -2127,29 +2112,6 @@ impl RecoveryBackoff {
             .ok_or("backoff overflow")?;
         Ok(self.consecutive >= config.scheduling.maximum_unconverged_cycles)
     }
-}
-
-/// Whether a deadman write admitted at `now_ns` and bounded by
-/// `maximum_admission_ns` ends before every deadline of `health`: account,
-/// public and private transport, strategy. No health: it does not.
-pub(crate) fn deadman_write_fits(
-    health: Option<&mm_core::engine::AccountHealth>,
-    now_ns: u64,
-    maximum_admission_ns: u64,
-) -> Result<bool> {
-    let deadline = now_ns
-        .checked_add(maximum_admission_ns)
-        .ok_or("write deadline overflow")?;
-    Ok(health.is_some_and(|h| {
-        [
-            h.valid_until_ns,
-            h.public_valid_until_ns,
-            h.private_valid_until_ns,
-            h.transport_valid_until_ns,
-        ]
-        .iter()
-        .all(|t| deadline < *t)
-    }))
 }
 
 /// A deadman renewal that completed in this poll (`after` differs from

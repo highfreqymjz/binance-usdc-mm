@@ -1970,6 +1970,7 @@ pub(crate) fn run_claimed(
                             }
                         }
                         let private = record.body.private();
+                        operating.note_frame(&record.body);
                         let private_frame = matches!(record.body, stream::Body::Private(_));
                         let public_alive = matches!(
                             record.body,
@@ -2026,6 +2027,7 @@ pub(crate) fn run_claimed(
                         };
                         let apply_ns = u64::try_from(applying.elapsed().as_nanos()).unwrap_or(u64::MAX);
                         latency.record(Stage::SessionApply, apply_ns);
+                        if public_alive { operating.note_depth(engine.state(), now); }
                         // The same application less its queue filter
                         // expansion (the Core's cumulative count of
                         // entries formed, before and after), once the
