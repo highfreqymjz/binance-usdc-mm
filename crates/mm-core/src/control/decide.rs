@@ -735,11 +735,15 @@ pub(crate) fn select(
     }
     let mut singles: [Vec<(Move, bool)>; 2] = [Vec::new(), Vec::new()];
     let order = if c.ask_first { [1, 0] } else { [0, 1] };
-    let individual = order.into_iter().flat_map(|s| {
-        proposals[s].iter().skip(1).map(move |&p| {
+    // Compare both withdrawals first, then alternate sides so one long
+    // quantity list cannot starve the opposite touch.
+    let lists = &proposals;
+    let individual = (1..lists[0].len().max(lists[1].len())).flat_map(|i| {
+        order.into_iter().filter_map(move |s| {
+            let &p = lists[s].get(i)?;
             let mut pair = [None; 2];
             pair[s] = p;
-            pair
+            Some(pair)
         })
     });
     let pairs = proposals[0]
@@ -748,7 +752,7 @@ pub(crate) fn select(
         .flat_map(|&x| proposals[1].iter().skip(1).map(move |&y| [x, y]));
     let mut volume = 0.;
     result.coverage.visited = 1;
-    for [bid, ask] in individual.chain(extra).chain(pairs) {
+    'search: for [bid, ask] in individual.chain(extra).chain(pairs) {
         if result.choice.is_some()
             && (work.remaining() == 0
                 || work.time_left().is_some_and(|t| {
@@ -771,7 +775,25 @@ pub(crate) fn select(
             continue;
         }
         let before = work.refusals();
+        // A later candidate cannot invalidate a fully priced and admitted
+        // plan. Only a work stop is recoverable here. Allocation failures
+        // still abort; the commit and dispatch deadlines remain independent.
+        let finish = |work: &mut dyn SolverWork, result: &mut Selection| {
+            if result.choice.is_some()
+                && work.refusals().since(before) == Some(super::inventory::ResourceRefusal::Work)
+            {
+                work.recovered();
+                result.search_ended = Some(POSITIVE_END.to_owned());
+                result.coverage.visited -= 1;
+                true
+            } else {
+                false
+            }
+        };
         if let Err(reason) = legal(&candidate, work) {
+            if finish(work, &mut result) {
+                break;
+            }
             if work.refused_since(before) {
                 return Err(reason);
             }
@@ -790,6 +812,7 @@ pub(crate) fn select(
                     let plan = proposal(c, one, b)?;
                     let ok = match legal(&plan, work).and_then(|_| cut.score(one, count, work)) {
                         Ok(v) => v.gain > v.error,
+                        Err(_) if finish(work, &mut result) => break 'search,
                         Err(reason) if work.refused_since(before) => return Err(reason),
                         Err(_) => false,
                     };
@@ -809,6 +832,9 @@ pub(crate) fn select(
         let score = match cut.score(a, count, work) {
             Ok(v) => v,
             Err(reason) => {
+                if finish(work, &mut result) {
+                    break;
+                }
                 if work.refused_since(before) {
                     return Err(reason);
                 }
@@ -847,8 +873,8 @@ pub(crate) fn select(
         }
         let v = Valued {
             candidate,
-            advantage: (upper + lower) * 0.5,
-            error: (upper - lower) * 0.5,
+            advantage: score.gain,
+            error: score.error,
         };
         let best = result.valued.last().unwrap().bound().max(0.);
         let turnover = score.lots.iter().sum::<f64>();
