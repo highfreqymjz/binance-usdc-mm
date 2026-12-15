@@ -796,6 +796,7 @@ impl Lifecycle {
                     let published_snapshot = snapshot.as_ref().filter(|snapshot| {
                         snapshot.model_sha256.as_str() == model_sha256.as_str()
                             && engine.state().check_control_publication_order(snapshot, now_ns).is_ok()
+                            && engine.state().check_control_memory(model, snapshot, now_ns).is_ok()
                     });
                     // A release that restates the installed economic law at a
                     // later evidence cut, with no control snapshot to attach,

@@ -4796,8 +4796,9 @@ impl ControlSolver {
             // A model-only release can leave Trader on its verified bundle.
             // Keep that inventory solve available after publication and restart.
             let last_snapshot = current.position.as_ref().and_then(|(_, _, state)| {
-                if let Some(snapshot) = published_snapshot
+                if let (Some(publication), Some(snapshot)) = (previous, published_snapshot)
                     && state.check_control_publication_order(snapshot, state.clock_ns).is_ok()
+                    && state.check_control_memory(&publication.model, snapshot, state.clock_ns).is_ok()
                 {
                     return Some(snapshot);
                 }
@@ -4876,7 +4877,7 @@ impl ControlSolver {
                         && reference.authorization_sha256 == authorization_sha256
                         && !reference.renewal_due(now_ns, renewal_lead_ns)
                         && reference.covers(now_ns)
-                        && state.check_control_applicability(reference, now_ns).is_ok()
+                        && state.check_control_applicability(m, reference, now_ns).is_ok()
                         // Expansion requests a successor without retiring the applicable release.
                         && funded.as_ref().is_none_or(|(lattice, gross)| {
                             *gross <= reference.continuation.maximum_gross_lots
@@ -4991,6 +4992,7 @@ impl ControlSolver {
                             && previous.continuation.matches_solve_inputs(continuation)
                             && previous.covers(now_ns)
                             && previous.valid_until_ns <= evidence_until_ns
+                            && state.check_control_memory(m, previous, now_ns).is_ok()
                             && state.check_inventory_funding(previous, now_ns).is_ok()
                     });
                     // A new Value release of this model at this cut when the one in force no longer applies or its

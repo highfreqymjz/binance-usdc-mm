@@ -1557,14 +1557,6 @@ pub struct State {
     /// mark law changed, so the memory is reused and no warm-up is repeated.
     #[serde(deserialize_with = "required_option")]
     pub carried_memory: Option<CarriedMemory>,
-    /// Decayed Hawkes `memory_h` snapshot reused for repeated reads at the
-    /// same cut. It
-    /// holds the memory already decayed to `now_ns`, so a later read at an
-    /// unchanged cut skips both the clone and the decay pass. Cleared by any
-    /// market-memory mutation (trade excitation, time advance, model
-    /// install/switch); purely an internal read cache, no economic semantics.
-    #[serde(skip)]
-    hawkes_decayed_cache: Arc<std::sync::Mutex<Option<(u64, Vec<Vec<f64>>)>>>,
     /// Accepted public trades since the last history origin while no model
     /// is installed; empty under an installed model.
     pub public_trade_bridge: PublicTradeBridge,
@@ -2153,7 +2145,6 @@ impl State {
             model_outages: 0,
             model_since_ns: None,
             carried_memory: None,
-            hawkes_decayed_cache: Arc::new(std::sync::Mutex::new(None)),
             public_trade_bridge: PublicTradeBridge {
                 from_sequence: 0,
                 prior_receive_ns: None,
@@ -4224,13 +4215,6 @@ impl State {
         self.control_inputs_for_model(model, market, now_ns, &account)
     }
 
-    /// Invalidates the cached decayed Hawkes memory so the next cut reads
-    /// fresh from `market.memory`. Purely an internal read cache; no
-    /// economic semantics.
-    fn clear_hawkes_decayed_cache(&self) {
-        let _ = self.hawkes_decayed_cache.lock().ok().map(|mut cache| *cache = None);
-    }
-
     fn control_inputs_for_model(
         &self,
         model: &Model,
@@ -4266,30 +4250,9 @@ impl State {
                 return Err("market outside the model support".into());
             }
         }
-        let memory_h = {
-            let mut cached = None;
-            if let Ok(cache) = self.hawkes_decayed_cache.lock() {
-                if let Some((ns, h)) = cache.as_ref() {
-                    if *ns == now_ns {
-                        cached = Some(h.clone());
-                    }
-                }
-            }
-            cached
-        };
-        let memory_h = match memory_h {
-            Some(h) => h,
-            None => {
-                let mut memory = market.memory.clone();
-                memory.advance(&model.market.parameters, model.model_time(now_ns)?)?;
-                let _ = self
-                    .hawkes_decayed_cache
-                    .lock()
-                    .ok()
-                    .map(|mut cache| *cache = Some((now_ns, memory.h.clone())));
-                memory.h
-            }
-        };
+        // A background cut and the Trader may have different excitations
+        // at the same nanosecond. Read only this cut's immutable memory.
+        let memory_h = Self::decayed_memory(model, market, now_ns)?;
         if self.ledger.position % units.lot != 0 {
             return Err("position is not a lot multiple".into());
         }
@@ -4760,17 +4723,29 @@ impl State {
             return Err("Unknown: local operating publication expired or not yet active".into());
         }
         let model = self.model.as_ref().ok_or("Funding validation lacks an installed model")?;
-        // Deferred decisions and durable economic attempts can outlive the
-        // cut that read the table. Decay is harmless, new packets need not be.
-        if let Some(bound) = control.continuation.released.as_ref().and_then(|t| t.merged_memory_mass) {
-            let market = self.market.as_deref().filter(|m| m.degraded.is_none())
-                .ok_or("Unknown: merged Hawkes memory unavailable")?;
-            let mut memory = market.memory.clone();
-            memory.advance(&model.market.parameters, model.model_time(now_ns)?)?;
-            crate::control::condition::projection::check_memory(&model.market.parameters, &memory.h, bound)?;
-        }
-        self.check_control_applicability(control, now_ns)?;
+        self.check_control_applicability(model, control, now_ns)?;
         Ok(control)
+    }
+
+    fn decayed_memory(model: &Model, market: &MarketState, now_ns: u64) -> Result<Vec<Vec<f64>>> {
+        let mut memory = market.memory.clone();
+        memory.advance(&model.market.parameters, model.model_time(now_ns)?)?;
+        Ok(memory.h)
+    }
+
+    /// A pending switch must use the candidate's excitation parameters
+    /// on the carried memory. Recheck after any packets since the solve.
+    pub fn check_control_memory(&self, model: &Model, control: &ControlSnapshot, now_ns: u64) -> Result<()> {
+        let Some(bound) = control.continuation.released.as_ref().and_then(|t| t.merged_memory_mass)
+            else { return Ok(()) };
+        let installed = self.model.as_deref().ok_or("Unknown: missing Hawkes memory basis")?;
+        if !std::ptr::eq(installed, model) && !model.market.shares_memory_basis(&installed.market) {
+            return Err("Unknown: merged release requires a different Hawkes memory basis".into());
+        }
+        let market = self.market.as_deref().filter(|m| m.degraded.is_none())
+            .ok_or("Unknown: merged Hawkes memory unavailable")?;
+        let h = Self::decayed_memory(model, market, now_ns)?;
+        crate::control::condition::projection::check_memory(&model.market.parameters, &h, bound)
     }
 
     /// The applicability domain of a control snapshot at the current cut.
@@ -4794,7 +4769,8 @@ impl State {
     /// (`check_reachable`), so the release stays installed and serves again
     /// as soon as the portfolio is back inside, while a successor for the
     /// wider domain is built.
-    pub fn check_control_applicability(&self, control: &ControlSnapshot, now_ns: u64) -> Result<()> {
+    pub fn check_control_applicability(&self, model: &Model, control: &ControlSnapshot, now_ns: u64) -> Result<()> {
+        self.check_control_memory(model, control, now_ns)?;
         self.check_inventory_funding_current(control, now_ns)?;
         let account = self.control_account_cut(now_ns)?;
         self.check_account_lattice(&account)?;
@@ -7714,7 +7690,6 @@ impl State {
                     return Err("market recovery without an outage".into());
                 }
                 let market = MarketState::new(&model, model.sha256()?, *now_ns)?;
-                self.clear_hawkes_decayed_cache();
                 self.market = Some(Arc::new(market));
                 self.model_since_ns = Some(*now_ns);
                 self.model_unavailable = None;
@@ -7959,7 +7934,6 @@ impl State {
                 }
                 // The aggregate trade is an observed public event of the
                 // installed market law.
-                self.clear_hawkes_decayed_cache();
                 if let (Some(model), Some(market)) = (self.model.clone(), self.market.as_mut())
                     && self.model_unavailable.is_none()
                 {
@@ -8134,7 +8108,6 @@ impl State {
                 self.model = Some(model);
                 self.model_cuts_verified = *cuts_verified;
                 self.market = Some(Arc::new(market));
-                self.clear_hawkes_decayed_cache();
                 self.control = None;
                 self.control_cuts_verified = false;
                 self.last_decision = None;
@@ -8145,7 +8118,8 @@ impl State {
             Event::InstallControl { snapshot, now_ns, cuts_verified } => {
                 self.clock(*now_ns)?;
                 self.check_control_contract(snapshot)?;
-                self.model.as_deref().ok_or("control snapshot without an installed model")?;
+                let model = self.model.as_deref().ok_or("control snapshot without an installed model")?;
+                self.check_control_memory(model, snapshot, *now_ns)?;
                 self.check_inventory_funding(snapshot, *now_ns)?;
                 self.check_control_publication_order(snapshot, *now_ns)?;
                 if let Some(installed) = &self.control {
@@ -8184,6 +8158,7 @@ impl State {
                 let previous = self.model.as_ref().ok_or("model switch lacks an installed model")?;
                 if let Some(snapshot) = snapshot {
                     self.check_control_binding(model, snapshot)?;
+                    self.check_control_memory(model, snapshot, *now_ns)?;
                     self.check_inventory_funding(snapshot, *now_ns)?;
                     self.check_control_publication_order(snapshot, *now_ns)?;
                 }
@@ -8195,7 +8170,6 @@ impl State {
                 if !model.covers_model_evidence(previous) {
                     return Err("model switch has stale evidence".into());
                 }
-                self.clear_hawkes_decayed_cache();
                 let market = Arc::make_mut(self.market.as_mut().ok_or("model switch lacks market state")?);
                 if market.degraded.is_some() {
                     return Err("model switch lacks covered market memory".into());

@@ -507,7 +507,13 @@ pub struct ControlSnapshot {
 
 impl PartialEq for ControlSnapshot {
     fn eq(&self, other: &Self) -> bool {
-        self.sha256().ok() == other.sha256().ok()
+        // Independent deserialization and publication can produce distinct
+        // allocations of the same payload. Never match two digest failures.
+        if std::ptr::eq(self, other) { return true; }
+        if let (Some(left), Some(right)) = (self.sha256_cache.get(), other.sha256_cache.get()) {
+            return left == right;
+        }
+        matches!((self.sha256(), other.sha256()), (Ok(left), Ok(right)) if left == right)
     }
 }
 impl ControlSnapshot {

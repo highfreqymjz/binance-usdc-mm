@@ -750,7 +750,7 @@ struct Dependencies {
     mark_receipt: Option<u64>,
     /// Physical prices and quantities, independent of receipt time.
     touch: Option<[i64; 4]>,
-    last_print: Option<u64>,
+    last_print_id: Option<u64>,
     /// The price response's attributed trade evidence.
     impact_evidence: ([u64; 2], u64),
     model_available: bool,
@@ -763,7 +763,7 @@ struct Dependencies {
     /// law Unknown, no quote), no publication waiting to install carries
     /// one, and this host can measure one now (memory headroom observed, a
     /// time share left): a pass forms it. While no probe has formed an entry
-    /// yet, this holds the time of the Core's last public trade (the cold
+    /// yet, this holds the ID of the Core's last public trade (the cold
     /// probe's input), so a pass that formed none is retried once a new
     /// trade arrives; once a probe has, it holds None.
     queue_filter_budget_due: Option<Option<u64>>,
@@ -788,7 +788,7 @@ impl Dependencies {
             }),
             mark_receipt: learning.public.official_mark().receipt_sequence(),
             touch: state.last_ticker.as_ref().map(|b| [b.bid, b.bid_quantity, b.ask, b.ask_quantity]),
-            last_print: state.last_public_trade.as_ref().map(|t| t.receive_ns),
+            last_print_id: state.last_public_trade.as_ref().map(|t| t.trade_id),
             impact_evidence: learning.public.official_mark().impact_evidence(),
             model_available: state.model_fault.is_none() && state.model_unavailable.is_none()
                 && state.model.is_some(),
@@ -799,7 +799,7 @@ impl Dependencies {
                 && super::resource_pressure::unreserved_memory_headroom().is_some()
                 && super::resource_pressure::queue_filter_share_ns(crate::runlog::apply_besides_queue_filter_p99_ns()).is_some())
                 .then(|| (super::resource_pressure::queue_filter_probes() == 0)
-                    .then(|| state.last_public_trade.as_ref().map(|trade| trade.receive_ns)).flatten()),
+                    .then(|| state.last_public_trade.as_ref().map(|trade| trade.trade_id)).flatten()),
             wealth: state.reconciled_economic_wealth().ok(),
         })
     }
@@ -864,10 +864,10 @@ impl Reference {
         }
         let now_ns = state.clock_ns;
         release.and_then(|release| Some((release, release.snapshot.as_deref()?)))
-            .filter(|(_, snapshot)| {
+            .filter(|(release, snapshot)| {
                 state.control.as_deref().is_none_or(|control| control != *snapshot)
                     && state.check_control_publication_order(snapshot, now_ns).is_ok()
-                    && state.check_control_applicability(snapshot, now_ns).is_ok()
+                    && state.check_control_applicability(&release.model, snapshot, now_ns).is_ok()
             })
             .map_or(installed, |(_, snapshot)| Self::of(snapshot, state, lead_ns))
     }
@@ -1784,7 +1784,7 @@ impl Driver {
                 // not retried on every parameter, wealth or Mark change: each
                 // retry was a full pass reaching the same refusal.
                 Some(last) if awaiting && self.awaiting == Some(Awaits::MarketMemory) =>
-                    (last.reference != reference || last.dependencies.last_print != dependencies.last_print
+                    (last.reference != reference || last.dependencies.last_print_id != dependencies.last_print_id
                         || last.dependencies.incumbent != dependencies.incumbent
                         || last.dependencies.model_available != dependencies.model_available
                         || last.dependencies.impact_evidence != dependencies.impact_evidence)

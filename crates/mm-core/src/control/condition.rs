@@ -242,6 +242,10 @@ impl ConditionLeaves {
             return Err("Unknown: conditional Hawkes exposure is absent or resource-truncated".into());
         }
         partition.validate(law.channels.len())?;
+        crate::control::inventory::reserve_solver_buffers(work, &[
+            (partition.boxes.len(), std::mem::size_of::<ConditionLeaf>()),
+            (partition.boxes.len().saturating_mul(law.channels.len()), 2 * std::mem::size_of::<f64>()),
+        ])?;
         let mut leaves = Self {
             leaves: partition.boxes.iter().map(|leaf| ConditionLeaf {
                 lower: leaf.lower.iter().map(|bound| bound.unwrap_or(f64::NEG_INFINITY)).collect(),
@@ -585,14 +589,23 @@ pub(super) fn high_seconds(
 /// dispersion between leaves around a global law that used the same data,
 /// a declared reuse (empirical Bayes), not an independent prior. 1 where
 /// the strength is not identified.
-fn leaf_multipliers(leaves: &ConditionLeaves, law: &Parameters) -> Result<Vec<Vec<f64>>> {
+fn leaf_multipliers(leaves: &ConditionLeaves, law: &Parameters, work: &mut dyn SolverWork) -> Result<Vec<Vec<f64>>> {
     let channels = law.channels.len();
+    let cells = channels.saturating_mul(leaves.leaves.len());
+    crate::control::inventory::reserve_solver_buffers(work, &[
+        (leaves.leaves.len(), std::mem::size_of::<Vec<f64>>()),
+        (cells, std::mem::size_of::<f64>()),
+    ])?;
     let ones = vec![vec![1.0; channels]; leaves.leaves.len()];
     if leaves.leaves.iter().flat_map(|leaf| &leaf.points).any(|point| point.events.len() != channels) {
         return Err("condition exposure requires all channel counts".into());
     }
     // Per-label Poisson offsets are not packet compensators.
     if law.packet_sizes.last().is_some_and(|p| p.0 > 1) { return Ok(ones); }
+    crate::control::inventory::reserve_solver_buffers(work, &[
+        (channels, std::mem::size_of::<Vec<(u64, f64, f64)>>()),
+        (cells, std::mem::size_of::<(u64, f64, f64)>()),
+    ])?;
     let mut counts = vec![vec![(0u64, 0.0f64, 1.0f64); leaves.leaves.len()]; channels];
     for (index, leaf) in leaves.leaves.iter().enumerate() {
         for point in &leaf.points {
@@ -604,6 +617,9 @@ fn leaf_multipliers(leaves: &ConditionLeaves, law: &Parameters) -> Result<Vec<Ve
                 let entry = &mut counts[channel][index];
                 entry.0 = entry.0.checked_add(point.events[channel]).ok_or("event count overflow")?;
                 entry.1 += exposure[channel];
+                if !exposure[channel].is_finite() || exposure[channel] < 0.0 || !entry.1.is_finite() {
+                    return Err("Unknown: invalid cumulative channel exposure".into());
+                }
             }
         }
     }
@@ -629,31 +645,41 @@ fn leaf_multipliers(leaves: &ConditionLeaves, law: &Parameters) -> Result<Vec<Ve
 /// c_e Σ_z B_e(z)/W, trade flux by segment, decay exits.
 pub(crate) fn condition_rows(leaves: &ConditionLeaves, law: &Parameters, work: &mut dyn SolverWork) -> Result<Vec<ConditionRow>> {
     let channels = law.channels.len();
-    let multipliers = leaf_multipliers(leaves, law)?;
+    let multipliers = leaf_multipliers(leaves, law, work)?;
     let mut rows = Vec::with_capacity(leaves.leaves.len());
     for (index, leaf) in leaves.leaves.iter().enumerate() {
         let total: f64 = leaf.points.iter().map(|point| point.weight).sum();
-        if leaf.points.is_empty() || !(total > 0.0) {
+        if leaf.points.is_empty() {
             rows.push(ConditionRow::NoExposure);
             continue;
         }
+        if !total.is_finite() || total <= 0.0 {
+            return Err("Unknown: invalid total condition duration".into());
+        }
+        crate::control::inventory::reserve_solver_buffers(work, &[
+            (channels, std::mem::size_of::<Vec<f64>>() + std::mem::size_of::<f64>()),
+            (leaf.points.len().saturating_mul(channels), std::mem::size_of::<f64>()),
+        ])?;
         let mut channel_rates = vec![0.0; channels];
         let mut decay = std::collections::BTreeMap::<usize, f64>::new();
-        // Per channel, the points' trade weights share·c B(z)/ω_z (zero
-        // rates carry no trade).
-        crate::control::inventory::reserve_solver_items::<f64>(work, leaf.points.len().saturating_mul(channels))?;
-        let mut weights = vec![Vec::with_capacity(leaf.points.len()); channels];
+        let mut weights: Vec<_> = (0..channels).map(|_| Vec::with_capacity(leaf.points.len())).collect();
         for point in &leaf.points {
-            let share = point.weight / total;
+            if !point.weight.is_finite() || point.weight <= 0.0 {
+                return Err("Unknown: invalid condition segment duration".into());
+            }
             let rates = intensities(law, &point.memory, &point.features)?;
             if leaves.project(&rates)? != index || point.exposure.len() != channels {
                 return Err("condition point lies outside its leaf".into());
             }
             for channel in 0..channels {
-                // The segment's mean calibrated intensity c B(z)/ω_z.
-                let rate = multipliers[index][channel] * point.exposure[channel] / point.weight;
-                channel_rates[channel] += share * rate;
-                weights[channel].push(share * rate);
+                // Cancel the segment duration before dividing, even for tiny segments.
+                let exposure = point.exposure[channel];
+                let weight = multipliers[index][channel] * (exposure / total);
+                channel_rates[channel] += weight;
+                if !channel_rates[channel].is_finite() || weight < 0.0 || (exposure > 0.0 && weight == 0.0) {
+                    return Err("Unknown: unrepresentable condition flux".into());
+                }
+                weights[channel].push(weight);
             }
             if let Some((seconds, successor)) = point.decay {
                 let first = decay.entry(successor).or_insert(seconds);
@@ -1037,7 +1063,7 @@ pub(crate) mod tests {
             crate::joint::calibration::exposure_integral(&law_excited, &stay.memory, &stay.features, stay.seconds).unwrap()[0]
         }).sum();
         assert!((total_b - whole_b).abs() < 1e-9 * whole_b, "{total_b} {whole_b}");
-        let multipliers = leaf_multipliers(&leaves, &law_excited).unwrap();
+        let multipliers = leaf_multipliers(&leaves, &law_excited, &mut usize::MAX.clone()).unwrap();
         let sums: Vec<(u64, f64, f64)> = leaves.leaves.iter().map(|leaf| (
             leaf.points.iter().map(|point| point.events[0]).sum::<u64>(),
             leaf.points.iter().map(|point| point.exposure[0]).sum::<f64>(),

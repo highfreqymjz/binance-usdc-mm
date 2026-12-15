@@ -24,7 +24,7 @@ use crate::Result;
 /// The exact base compensator B_e = ∫₀^Δ λ⁰_e ds of a stay of `seconds`
 /// without events from memory `memory` and covariates `features`.
 pub fn exposure_integral(law: &Parameters, memory: &[Vec<f64>], features: &[f64], seconds: f64) -> Result<Vec<f64>> {
-    Memory::from_state(law, 0.0, memory.to_vec())?.compensators(law, features, seconds)
+    Memory::stay_compensators(law, memory, features, seconds)
 }
 
 /// ln Γ(a + n) − ln Γ(a): the exact log sum for few events, lgamma beyond.

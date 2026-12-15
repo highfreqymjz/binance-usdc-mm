@@ -529,14 +529,18 @@ pub struct Memory {
 }
 impl Memory {
     pub fn validate(&self, p: &Parameters) -> Result<()> {
-        if !self.time.is_finite()
-            || !self.basis.matches(p)
+        if !self.basis.matches(p) {
+            return Err("invalid memory/time or kernel version".into());
+        }
+        Self::validate_coordinates(p, self.time, &self.h)
+    }
+
+    fn validate_coordinates(p: &Parameters, time: f64, h: &[Vec<f64>]) -> Result<()> {
+        if !time.is_finite()
             || p.beta.is_empty()
             || p.beta.iter().any(|b| !b.is_finite() || *b <= 0.0)
-            || self.h.len() != p.channels.len()
-            || self
-                .h
-                .iter()
+            || h.len() != p.channels.len()
+            || h.iter()
                 .any(|h| h.len() != p.beta.len() || h.iter().any(|v| !v.is_finite() || *v < 0.0))
         {
             return Err("invalid memory/time or kernel version".into());
@@ -626,11 +630,17 @@ impl Memory {
         &self,
         row: &[Vec<f64>],
         integral: impl Fn(usize) -> f64,
-        mut value: f64,
+        value: f64,
+    ) -> f64 {
+        Self::integrate_row(&self.h, row, integral, value)
+    }
+
+    fn integrate_row(
+        h: &[Vec<f64>], row: &[Vec<f64>], integral: impl Fn(usize) -> f64, mut value: f64,
     ) -> f64 {
         for (j, a) in row.iter().enumerate() {
             for (k, x) in a.iter().enumerate() {
-                value += x * (self.h[j][k] * integral(k));
+                value += x * (h[j][k] * integral(k));
             }
         }
         value
@@ -639,11 +649,39 @@ impl Memory {
     /// Each channel's compensator ∫ λ⁰ ds from the memory's time to `end`
     /// without events: μΔ + Σ_jk a_ejk h_jk (1 − e^{−β_k Δ})/β_k (the base
     /// exposure B of the leaf calibration, `calibration::exposure_integral`).
-    /// The same integral as `compensate_and_advance`, on a copy.
     pub fn compensators(&self, p: &Parameters, features: &[f64], end: f64) -> Result<Vec<f64>> {
+        self.validate(p)?;
+        Self::interval_values(p, &self.h, features, end - self.time)
+    }
+
+    /// Coordinates from a stay recorded under this law, already at its left endpoint.
+    pub(super) fn stay_compensators(
+        p: &Parameters, h: &[Vec<f64>], features: &[f64], seconds: f64,
+    ) -> Result<Vec<f64>> {
+        Self::validate_coordinates(p, 0.0, h)?;
+        Self::interval_values(p, h, features, seconds)
+    }
+
+    fn interval_values(p: &Parameters, h: &[Vec<f64>], features: &[f64], dt: f64) -> Result<Vec<f64>> {
+        if !dt.is_finite() || dt < 0.0 {
+            return Err("invalid exposure interval".into());
+        }
         let mut values = p.baseline(features)?;
-        self.clone().compensate_and_advance(p, end, &mut values)?;
+        let integral: Vec<_> = p.beta.iter().map(|&beta| Self::integrated_decay(beta, dt)).collect();
+        Self::integrate_channels(p, h, dt, &mut values, |basis| integral[basis])?;
         Ok(values)
+    }
+
+    fn integrate_channels(
+        p: &Parameters, h: &[Vec<f64>], dt: f64, baseline: &mut [f64], integral: impl Fn(usize) -> f64,
+    ) -> Result<()> {
+        for (value, row) in baseline.iter_mut().zip(&p.excitation) {
+            *value = Self::integrate_row(h, row, &integral, *value * dt);
+            if !value.is_finite() {
+                return Err("integrated intensity overflow".into());
+            }
+        }
+        Ok(())
     }
 
     /// Use the same interval for the left-state compensator and the
@@ -663,12 +701,7 @@ impl Memory {
             let exponent = -beta * dt;
             (exponent.exp(), Self::integrated_decay(*beta, dt))
         }).collect();
-        for (value, row) in baseline.iter_mut().zip(&p.excitation) {
-            *value = self.integrate_excitation(row, |basis| factors[basis].1, *value * dt);
-            if !value.is_finite() {
-                return Err("integrated intensity overflow".into());
-            }
-        }
+        Self::integrate_channels(p, &self.h, dt, baseline, |basis| factors[basis].1)?;
         self.apply_decay(end, factors.into_iter().map(|(decay, _)| decay));
         Ok(())
     }

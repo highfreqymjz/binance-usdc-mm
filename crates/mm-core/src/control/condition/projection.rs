@@ -45,13 +45,20 @@ pub(crate) fn merged(
     // Include the original leaf calibration as well as the pooled law.
     // Compound packets have no singleton Gamma-Poisson correction.
     if law.packet_sizes.last().is_some_and(|p| p.0 == 1) {
-        let leaves = ConditionLeaves::from_evidence(law, &model.market.conditional_exposure, proposed, work)?;
-        for c in leaf_multipliers(&leaves, law)?.into_iter().flatten() {
-            if !c.is_finite() || c < 0. {
-                return Err("Unknown: invalid pre-merge calibration".into());
+        let before = work.admitted();
+        let result = (|| -> Result<()> {
+            let leaves = ConditionLeaves::from_evidence(law, &model.market.conditional_exposure, proposed, work)?;
+            for c in leaf_multipliers(&leaves, law, work)?.into_iter().flatten() {
+                if !c.is_finite() || c < 0. {
+                    return Err("Unknown: invalid pre-merge calibration".into());
+                }
+                calibration = calibration.max(c);
             }
-            calibration = calibration.max(c);
-        }
+            Ok(())
+        })();
+        // Only the scalar maximum survives, including on early refusal.
+        work.release_scratch(work.admitted().saturating_sub(before));
+        result?;
     }
     count_bound(law, h, seconds, calibration, work)
 }
