@@ -281,3 +281,37 @@ impl super::Levels {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn depth_rank_prefix_and_history_survive_rotations() {
+        let mut tree = super::super::Levels::new();
+        let mut ordered = std::collections::BTreeMap::new();
+        for i in 1..=127 {
+            let p = (i * 37) % 127 + 1;
+            tree.insert(p, i);
+            ordered.insert(p, i);
+        }
+        let frozen = tree.clone();
+        for p in (1..128).step_by(3) {
+            assert_eq!(tree.remove(&p), ordered.remove(&p));
+        }
+        for p in (2..128).step_by(5) {
+            assert_eq!(tree.insert(p, p * 2), ordered.insert(p, p * 2));
+        }
+        assert_eq!(frozen.len(), 127);
+        assert_eq!(frozen.prefix(127, true), Some((1, 8128)));
+        for desc in [false, true] {
+            let mut rows: Vec<_> = ordered.iter().collect();
+            if desc { rows.reverse(); }
+            let mut total = 0i128;
+            for (i, (&p, &q)) in rows.into_iter().enumerate() {
+                total += i128::from(q);
+                assert_eq!(tree.rank(p, desc), Some((i + 1, q)));
+                assert_eq!(tree.prefix(i + 1, desc), Some((p, total)));
+            }
+            assert_eq!(tree.prefix(ordered.len()+1, desc), None);
+        }
+    }
+}

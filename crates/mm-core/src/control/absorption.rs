@@ -837,3 +837,27 @@ pub(super) fn calendar(
     }
     report
 }
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+    #[test]
+    fn restricted_exponential_moments() {
+        let (s, m, d) = truncated_clock(I::point(2.), I::point(0.)).unwrap();
+        assert_eq!(s, I::point(1.));
+        assert_eq!(m, I::point(2.));
+        assert!(d.lower <= 4. && d.upper >= 4.);
+        for hazard in [1e-12, 0.125, 0.126, 1., 50.] {
+            let (s, m, d) = truncated_clock(I::point(1.), I::point(hazard)).unwrap();
+            let survival = (-hazard).exp();
+            assert!(s.lower <= survival && survival <= s.upper);
+            let mean = -(-hazard).exp_m1() / hazard;
+            assert!(m.lower <= mean && mean <= m.upper);
+            assert!(d.lower >= 0. && d.upper <= 1. && d.upper >= mean * mean);
+            if hazard == 1. {
+                let second = 2. - 4. * survival;
+                assert!(d.lower <= second && second <= d.upper);
+            }
+        }
+    }
+}

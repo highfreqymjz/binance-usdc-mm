@@ -1590,6 +1590,7 @@ fn tail_service(
     let probes = lookup(service.rows.len()) + service.public.as_ref().map_or(0, |p| lookup(p.cells.len()));
     work.charge(probes)?;
     let minimum = u64::try_from(from).map_err(|_| "negative tail offset")?.saturating_sub(unordinary);
+    let mut scanned = 0usize;
     for lots in service.allocated_quantities(condition.side, condition.distance_ticks, condition.order_lots, minimum) {
         work.charge(probes + 1)?;
         let Some(quantity) = lots.checked_add(unordinary).and_then(|quantity| i64::try_from(quantity).ok()) else { continue };
@@ -1605,6 +1606,7 @@ fn tail_service(
         if cursor < quantity {
             saturated += mass(cursor, Some(quantity - 1))?;
         }
+        scanned += 1;
         cursor = quantity.checked_add(1).ok_or("Unknown: tail quantity overflow")?;
         let before = work.held_bytes();
         let distribution = crate::control::model::service_distribution(lots, p, ordinary, work)?;

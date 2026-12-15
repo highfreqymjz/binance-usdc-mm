@@ -752,6 +752,7 @@ struct Dependencies {
     /// The price response's attributed trade evidence.
     impact_evidence: ([u64; 2], u64),
     model_available: bool,
+    memory_formation: Option<u64>,
     /// The own-order statistics behind the command and queue laws.
     execution: ExecutionInputs,
     /// The touch counts since those behind the solver's model refute its
@@ -801,6 +802,7 @@ impl Dependencies {
             booked_trades: state.ledger.trade_count(),
             last_print_id: state.last_public_trade.as_ref().map(|t| t.trade_id),
             impact_evidence: learning.public.official_mark().impact_evidence(),
+            memory_formation: state.model_since_ns,
             model_available: state.model_fault.is_none() && state.model_unavailable.is_none()
                 && state.model.is_some(),
             execution: learning.control.execution_inputs(state),
@@ -818,6 +820,7 @@ impl Dependencies {
     /// The first input that differs from `later`, by name.
     fn changed(&self, later: &Self) -> Option<&'static str> {
         [
+            (self.memory_formation != later.memory_formation, "memory_formation"),
             (self.incumbent != later.incumbent, "market_law"),
             (self.model_available != later.model_available, "model_availability"),
             (!self.candidate_stays && later.candidate_stays, "candidate_stays"),
@@ -1862,6 +1865,11 @@ impl Driver {
             let awaiting = self.awaiting.is_some_and(|awaits| self.awaiting_holds(awaits, &state));
             let trigger = match &self.solved {
                 None => Some("first"),
+                // Recovery can reform the same memory basis between two
+                // observations. A price-response wait must not suppress
+                // the one solve that renews its prehistory evidence.
+                Some(last) if awaiting && last.dependencies.memory_formation != dependencies.memory_formation =>
+                    Some("memory_formation"),
                 // A new private booking can change the required inventory
                 // domain even while the preceding root awaits public data.
                 Some(last) if awaiting && last.dependencies.booked_trades != dependencies.booked_trades =>

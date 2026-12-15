@@ -10,7 +10,7 @@ v1.0 发布源码、数学及权威不变量、#408 第一阶段资格及维护�
 
 ## 发布反馈
 
-当前发布入口完成构建、上传和安装。决策结果、模型身份、资格与拒绝原因通过 Live 实例的只读状态 socket、Runlog 和 Trader 进程内学习状态查看。部署前后的实际验证须按[数学验收](../docs/IMPLEMENTATION_STATUS.md#生产流水线与证据分级)及[实现状态](../docs/IMPLEMENTATION_STATUS.md)登记，并绑定源码、二进制、配置、模型和 WAL 水位。此工作树没有可执行的东京观察入口，源码或文档记录不能替代现场证据。
+当前发布入口完成构建、上传和安装。决策结果、模型身份、资格与拒绝原因通过 Live 实例的只读状态 socket、Runlog 和 Trader 进程内学习状态查看。部署前后的实际验证须按[数学验收](../docs/IMPLEMENTATION_STATUS.md#生产流水线与证据分级)及[实现状态](../docs/IMPLEMENTATION_STATUS.md)登记，并绑定源码、二进制、配置、模型和 WAL 水位。同版状态查询见下文，现场证据必须绑定实际版本。
 
 学习在 Trader 进程内运行（事件线程增量观察、一个低优先级后台求解线程），没有单独的 Learner 服务。实际资源占用在目标机核对 `mm-real@` 的 cgroup `memory.current`、`memory.peak`、`memory.events`，以及 `model_lifecycle.json` 中的学习开销。资源预算须依据目标机观测确定。
 
@@ -20,7 +20,7 @@ v1.0 发布源码、数学及权威不变量、#408 第一阶段资格及维护�
 
 安装器核验发布摘要、清单、Linux ABI、配置权限、磁盘空间和服务账户。模型安装、撤回和学习统计的持久化见[运行手册](../docs/OPERATIONS.md)。
 
-## 五个命令
+## 常规命令与封存交接
 
 一个固定实例 `mm`：Trader `mm-real@mm` 与独立 Watchdog `mm-watchdog@mm`。运维者只提供 `/etc/mm/mm.env`（0600，属主 mm）：`VENUE=binance`、`SYMBOL`、`ENVIRONMENT=live` 与 `BINANCE_API_KEY`/`BINANCE_API_SECRET`（或 Ed25519 的 `BINANCE_ED25519_API_KEY`/`BINANCE_ED25519_PRIVATE_KEY_PATH`）。没有 policy、授权文件、人工 SHA、截止日期、部署报告或审批步骤；启动器只核验发布清单完整性，并以自算的配置 SHA 启动。
 
@@ -36,7 +36,7 @@ bash deploy/bin/mm-deploy.sh update  "$TARGET_HOST" "$BUILD_OUTPUT" --toolchain 
 - `stop`：撤单、reduce-only 清仓至零、核账后退出；仅本次 systemd 调用的可信停止 receipt、干净且平仓且无接管才停止 Watchdog，否则保留保护。
 - `restart` 在停机前校验配置。交还完成后复核摘要，按需更新调度字段，再启动服务。
 - `status`：当前发布、两个服务的状态/CPU/内存与最近停机报告。
-- `update` 从干净源码构建、上传并校验，在目标机预装后核对持久格式，用待发布程序离线校验配置。仅当原配置与候选配置都和预检摘要一致时才发布变更。Core 状态格式不匹配时在停机前退出。模型或快照升级仅在本次停机回执匹配、旧程序严格验链、确认空仓且零挂单零在途、无交还及其他停机责任后才切换。切换后复核同一 WAL 头，锁定并归档已退役的主日志、分段及检查点，最后同步目录。保留账户配置和核账身份。旧格式不交给新程序。相同版本继续原 WAL，拒绝降级。按新程序声明的文件名清理过期学习缓存。
+- `update` 从干净源码构建、上传并校验，在目标机预装后核对持久格式，用待发布程序离线校验配置。仅当原配置与候选配置都和预检摘要一致时才发布变更。持久化格式不同时在停机前退出。独立的 migrate 仅允许 [已核清期间的跨格式交接](../docs/OPERATIONS.md#已核清期间的跨格式交接)，保留旧账本与证据。
 
 ### 启动与交还的失败语义
 

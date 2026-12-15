@@ -1124,6 +1124,13 @@ pub(crate) fn run_claimed(
         source_clean: crate::SOURCE_CLEAN,
         approved_config_sha256: approved_hash.clone(),
     })?;
+    // A new ledger cannot inherit a positive clock proof. Persist the
+    // same interlock as an expired proof, including after a sealed
+    // epoch. Only a fresh clock measurement AND a full reconciliation
+    // can release it via Session::set_clear_clock_halt_on_reconcile.
+    if !resume {
+        engine.apply(Event::Trip { reason: crate::clock_check::SERVER_CLOCK_HALT.into() })?;
+    }
     // Resume reconstructs Config from the WAL. Admit a newly supplied
     // report before the first reconciliation opens the next period.
     // Missing or mismatched optional evidence disables only volume ranking.

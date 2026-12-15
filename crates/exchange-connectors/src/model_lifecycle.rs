@@ -13,7 +13,7 @@ pub(crate) use evidence_checkpoint::LimitedWriter;
 pub(crate) mod host;
 
 /// Persistent own-evidence format used by the operator's cold switch.
-pub const LEARNING_CHECKPOINT: &str = "trader-learning-v43.json.gz";
+pub const LEARNING_CHECKPOINT: &str = "trader-learning-v44.json.gz";
 pub(crate) mod resource_pressure;
 
 use crate::{
@@ -790,6 +790,12 @@ impl Lifecycle {
                 }
                 let same_basis = model.market.shares_memory_basis(&installed.market);
                 if same_basis {
+                    let formed = engine.state().model_since_ns;
+                    let covered = installed.market.prehistory_cut_at(formed, now_ns).is_ok();
+                    if let Err(reason) = model.market.prehistory_cut_at(formed, now_ns) {
+                        self.status.refusal = Some(format!("replacement awaits current formation: {reason}"));
+                        return Ok(());
+                    }
                     let installed_control = engine.state().applicable_installed_control(now_ns).ok();
                     let published_snapshot = snapshot.as_ref().filter(|snapshot| {
                         snapshot.model_sha256.as_str() == model_sha256.as_str()
@@ -804,7 +810,7 @@ impl Lifecycle {
                     // snapshot still switches.
                     if published_snapshot.is_none()
                         && engine.state().model_cuts_verified()
-                        && model.same_economic_law(installed)
+                        && covered && model.same_economic_law(installed)
                         && (engine.state().control.is_none() || installed_control.is_some())
                     {
                         return Ok(());
@@ -822,7 +828,7 @@ impl Lifecycle {
                     if published_snapshot.is_none()
                         && engine.state().model_cuts_verified()
                         && engine.state().control_cuts_verified()
-                        && installed_within_validity
+                        && covered && installed_within_validity
                     {
                         self.status.refusal = Some(
                             "new model awaits a matching applicable control snapshot; retaining the current bundle".into(),

@@ -114,7 +114,7 @@ impl Publication {
 }
 
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
-    fingerprint(&("control-learner-v79", policy, binding))
+    fingerprint(&("control-learner-v80", policy, binding))
 }
 
 // ---------------------------------------------------------------- market statistics
@@ -655,9 +655,6 @@ struct FollowedLevel {
     depth_ms: u64,
     /// (exchange ms, ordinary lots) of the prints at the price after it.
     pending_prints: Vec<(u64, i64)>,
-    /// Own lots that left the level without a fill (a cancel or an
-    /// amendment) and are not yet seen as a fall of it.
-    own_left_lots: i64,
     /// Own confirmed lots at the price when `level_lots` was read, and the
     /// own lots filled there since: with them the net change of the
     /// external lots over a depth window is identified.
@@ -673,7 +670,9 @@ struct CountedFall {
     price_atoms: i64,
     from_ms: u64,
     to_ms: u64,
-    removed_lots: i64,
+    // Signed before taking positive parts. A late print can turn
+    // a net removal into net replenishment in the same window.
+    external_net: i128,
 }
 
 /// Public base law of the queue leaving without a trade (final design §6,
@@ -731,25 +730,38 @@ fn external_lots(cut: &State, sign: i8, atoms: i64, raw: i64) -> Option<i64> {
 /// L₁ − L₀ = (added − removed − P_ext) + (O₁ − O₀) and P = P_ext + F, so
 /// added − removed = (L₁ − L₀) + P − (O₁ − O₀) − F. Own cancellations are in
 /// O₁ − O₀ already.
-fn external_net_change(level: [i64; 2], printed: i64, own: [i64; 2], own_filled: i64) -> i64 {
-    (level[1] - level[0])
-        .saturating_add(printed)
-        .saturating_sub(own[1] - own[0])
-        .saturating_sub(own_filled)
+fn external_net_change(level: [i64; 2], printed: i128, own: [i64; 2], own_filled: i64) -> i128 {
+    i128::from(level[1]) - i128::from(level[0]) + printed
+        - i128::from(own[1]) + i128::from(own[0]) - i128::from(own_filled)
 }
 
 impl LevelRemovalStatistics {
+    fn validate_checkpoint(&self) -> Result<()> {
+        for side in 0..2 {
+            if [self.removed_lots[side], self.added_lots[side], self.lot_seconds[side], self.level_seconds[side]]
+                .into_iter().any(|v| !v.is_finite() || v < 0.0)
+                || self.counted[side].as_ref().is_some_and(|w| w.from_ms >= w.to_ms
+                    || w.price_atoms <= 0 || w.external_net < -2 * i128::from(i64::MAX)) {
+                return Err("invalid touch queue correction".into());
+            }
+        }
+        Ok(())
+    }
+
     fn forget(&mut self, side: usize) {
         self.followed[side] = None;
         self.counted[side] = None;
     }
 
-    /// Take `lots` back from the counted fall of `side` at `price_atoms`.
-    fn take_back(&mut self, side: usize, price_atoms: i64, lots: i64) -> i64 {
-        let Some(fall) = self.counted[side].as_mut().filter(|fall| fall.price_atoms == price_atoms) else { return 0 };
-        let taken = lots.min(fall.removed_lots).max(0);
-        fall.removed_lots -= taken;
+    // Correct both positive parts of a signed net. An own cancellation
+    // can only explain an existing fall. A print can also prove additions.
+    fn correct(&mut self, side: usize, price: i64, lots: i64, print: bool) -> i64 {
+        let Some(w) = self.counted[side].as_mut().filter(|w| w.price_atoms == price) else { return 0 };
+        let before = w.external_net;
+        let taken = before.saturating_neg().clamp(0, i128::from(lots.max(0))) as i64;
+        w.external_net = before.saturating_add(i128::from(if print { lots } else { taken }));
         self.removed_lots[side] = (self.removed_lots[side] - taken as f64).max(0.0);
+        self.added_lots[side] += (w.external_net.max(0) - before.max(0)) as f64;
         taken
     }
 
@@ -786,12 +798,15 @@ impl LevelRemovalStatistics {
                 continue;
             };
             let lots = ordinary / units.lot;
-            // A print at the closing time of the counted fall belongs to it
-            // as far as that fall still has lots it can account for.
-            let closes = self.counted[side].as_ref().is_some_and(|fall| fall.price_atoms == trade.price
-                && ms == fall.to_ms && lots <= fall.removed_lots);
-            match self.followed[side].as_mut().filter(|level| level.price_atoms == trade.price) {
-                Some(level) if ms > level.depth_ms || (ms == level.depth_ms && !closes) => {
+            // Apply the same (from, to] rule before and after closure.
+            if lots <= 0 { continue; }
+            if self.counted[side].as_ref().is_some_and(|w| w.price_atoms == trade.price
+                && ms > w.from_ms && ms <= w.to_ms) {
+                self.correct(side, trade.price, lots, true);
+                continue;
+            }
+            if let Some(level) = self.followed[side].as_mut()
+                && level.price_atoms == trade.price && ms > level.depth_ms {
                     // Without the complete print set the next depth fall
                     // cannot certify removals. Restart at the next depth.
                     if reserve_observation(&mut level.pending_prints, after.calibration_index_budget_bytes() as usize) {
@@ -799,13 +814,6 @@ impl LevelRemovalStatistics {
                     } else {
                         self.forget(side);
                     }
-                }
-                _ => {
-                    // Its window was closed without it.
-                    if self.counted[side].as_ref().is_some_and(|fall| ms > fall.from_ms && ms <= fall.to_ms) {
-                        self.take_back(side, trade.price, lots);
-                    }
-                }
             }
         }
         let depth = match frame {
@@ -854,24 +862,18 @@ impl LevelRemovalStatistics {
                 // counted, or of the next one.
                 level.own_filled_lots = level.own_filled_lots.saturating_add(own_filled);
                 let own_left = (level.own_lots - own - own_filled).max(0);
-                level.own_left_lots = level.own_left_lots.saturating_add(own_left - self.take_back(side, level.price_atoms, own_left));
+                let previous = self.correct(side, level.price_atoms, own_left, false);
+                // A cancellation already explained by the prior window
+                // cannot also be an external addition in this one.
+                level.own_at_depth = level.own_at_depth.saturating_sub(previous).max(0);
                 level.own_lots = own;
                 if let Some((Some(to), false)) = depth.filter(|(ms, _)| ms.is_some_and(|ms| ms > level.depth_ms)) {
                     let now = level_at(level.price_atoms);
-                    let fall = (level.level_lots - now).max(0);
-                    let mut printed = 0_i64;
-                    level.pending_prints.sort_unstable();
+                    let mut printed = 0_i128;
                     level.pending_prints.retain(|&(ms, lots)| {
-                        // A print at the update's own time belongs to it as
-                        // far as the fall accounts for its lots.
-                        let inside = ms < to || (ms == to && printed.saturating_add(lots) <= fall);
-                        if inside {
-                            printed = printed.saturating_add(lots);
-                        }
-                        !inside
+                        if ms <= to { printed += i128::from(lots); }
+                        ms > to
                     });
-                    let removed = (fall - printed).saturating_sub(level.own_left_lots).max(0);
-                    self.removed_lots[side] += removed as f64;
                     // External additions − removals over the window: the
                     // total change, plus the prints (external and own), less
                     // the own lots' change and own fills. Only a positive net
@@ -879,13 +881,13 @@ impl LevelRemovalStatistics {
                     let external_net = external_net_change(
                         [level.level_lots, now], printed, [level.own_at_depth, own], level.own_filled_lots,
                     );
+                    self.removed_lots[side] += (-external_net).max(0) as f64;
                     self.added_lots[side] += external_net.max(0) as f64;
                     level.own_at_depth = own;
                     level.own_filled_lots = 0;
                     self.counted[side] = Some(CountedFall {
-                        price_atoms: level.price_atoms, from_ms: level.depth_ms, to_ms: to, removed_lots: removed,
+                        price_atoms: level.price_atoms, from_ms: level.depth_ms, to_ms: to, external_net,
                     });
-                    level.own_left_lots = 0;
                     level.depth_ms = to;
                     level.level_lots = now;
                 }
@@ -899,7 +901,7 @@ impl LevelRemovalStatistics {
                     let own_lots = own_at(price_atoms)?;
                     Some(FollowedLevel {
                         price_atoms, level_lots: level_at(price_atoms), own_lots,
-                        since_ns: after.clock_ns, depth_ms, pending_prints: Vec::new(), own_left_lots: 0,
+                        since_ns: after.clock_ns, depth_ms, pending_prints: Vec::new(),
                         own_at_depth: own_lots, own_filled_lots: 0,
                     })
                 });
@@ -3607,6 +3609,7 @@ impl LearnerState {
     /// Bind restored statistics to the Core cut they were saved at and
     /// check what their encoding cannot carry.
     pub(super) fn resume_at(&mut self, sequence: u64, hash: [u8; 32], state: &Arc<State>) -> Result<()> {
+        self.statistics.level_removal.validate_checkpoint()?;
         self.statistics.depth_levels.validate_checkpoint(state)?;
         self.exit_depth.validate_checkpoint()?;
         self.restore_index_budgets(state);
@@ -3633,6 +3636,7 @@ impl LearnerState {
             return Err("an unobserved span must end after the saved learning cut".into());
         }
         config.public_learning.as_ref().ok_or("execution learning requires a public policy")?;
+        self.statistics.level_removal.validate_checkpoint()?;
         self.statistics.depth_levels.validate_checkpoint(state)?;
         self.exit_depth.validate_checkpoint()?;
         self.restore_index_budgets(state);
