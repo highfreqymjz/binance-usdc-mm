@@ -26,7 +26,6 @@ use super::kernel::generator::{
 use super::kernel::joint_fill::Change;
 use super::kernel::moments::{TraceRequest, count_functionals, count_functionals_with_response};
 use super::kernel::generator::JointMark;
-use super::kernel::joint_fill::State;
 use crate::Result;
 use crate::joint::control::OrderKey;
 
@@ -58,9 +57,19 @@ impl ReactivePolicy for Held {
     }
 }
 
-fn mid_ticks(state: &State, tick_atoms: i64) -> Result<f64> {
-    let [bid, ask] = state.economic_bbo_atoms.ok_or("Unknown: a forecast state has no economic BBO")?;
-    Ok((bid as f64 + ask as f64) / (2.0 * tick_atoms as f64))
+/// Use the same statistic for the finite tilt and its derivative. Take
+/// the price difference in atoms before conversion to avoid cancellation.
+fn fill_statistic(state: &ModelState, mark: &JointMark, tick_atoms: i64,
+    shift: Option<super::kernel::joint_fill::PriceShift>) -> Result<[f64; 2]> {
+    if mark.driver == 0 || mark.probability == 0. { return Ok([0.;2]); }
+    let (next, sides) = fill_effect(state, &mark.changes, shift)?;
+    if sides == [0;2] { return Ok([0.;2]); }
+    if tick_atoms <= 0 { return Err("invalid forecast tick".into()); }
+    let mid = |s: &ModelState| s.core.economic_bbo_atoms
+        .map(|[b,a]| i128::from(b) + i128::from(a))
+        .ok_or("Unknown: a forecast state has no economic BBO");
+    let jump = (mid(&next)? - mid(state)?) as f64 / (2. * tick_atoms as f64);
+    Ok(sides.map(|n| n as f64 * jump))
 }
 
 /// Apply the mark at the state's prices and count own fills by side.
@@ -91,39 +100,34 @@ fn fill_effect(from: &ModelState, changes: &[Change], shift: Option<super::kerne
 /// Normalize only conditional execution given an identified external
 /// driver. Include zero fills in the denominator. Compound packets with
 /// no identifiable external parent keep the public law and zero slope.
-fn conditional_tilt(marks: &mut [JointMark], logits: &[f64]) -> Result<()> {
-    let mut start = 0;
-    while start < marks.len() {
-        let driver = marks[start].driver;
-        let mut end = start + 1;
-        while end < marks.len() && marks[end].driver == driver { end += 1; }
-        if end < marks.len() && marks[end].driver < driver {
-            return Err("unordered execution drivers".into());
+fn conditional_tilt(group: &mut [JointMark], logits: &mut [f64]) -> Result<()> {
+    if group.len() != logits.len() { return Err("conditional tilt shape mismatch".into()); }
+    if logits.windows(2).all(|w| w[0] == w[1]) { return Ok(()); }
+    let offset = group.iter().zip(logits.iter()).filter(|(m,_)| m.probability > 0.)
+        .map(|(_,x)| *x).fold(f64::NEG_INFINITY,f64::max);
+    let mut mass = 0.;
+    let mut maximum = f64::NEG_INFINITY;
+    for (mark, score) in group.iter().zip(logits.iter_mut()) {
+        if mark.probability > 0. {
+            mass += mark.probability;
+            *score = (*score - offset) + mark.probability.ln();
+            maximum = maximum.max(*score);
         }
-        if driver != 0 && end > start + 1 {
-            let rows = &mut marks[start..end];
-            let scores = &logits[start..end];
-            let max = rows.iter().zip(scores).filter(|(m,_)| m.probability > 0.)
-                .map(|(_,v)| *v).fold(f64::NEG_INFINITY, f64::max);
-            let mut mass = 0.;
-            let mut norm = 0.;
-            for (m, v) in rows.iter().zip(scores) {
-                if m.probability > 0. {
-                    mass += m.probability;
-                    norm += m.probability * (v-max).exp();
-                }
-            }
-            if mass > 0. {
-                if !(norm.is_finite() && norm > 0.) { return Err("Unknown: conditional service normalization".into()); }
-                for (m, v) in rows.iter_mut().zip(scores) {
-                    if m.probability == 0. { continue; }
-                    let p = mass * ((m.probability * (v-max).exp()) / norm);
-                    if !(p.is_finite() && p > 0.) { return Err("Unknown: conditional service support lost".into()); }
-                    m.probability = p;
-                }
-            }
+    }
+    if mass == 0. { return Ok(()); }
+    let mut norm = 0.;
+    for (mark,score) in group.iter().zip(logits.iter_mut()) {
+        if mark.probability > 0. {
+            *score = (*score-maximum).exp();
+            norm += *score;
         }
-        start = end;
+    }
+    if !(norm.is_finite() && norm > 0.) { return Err("Unknown: conditional service normalization".into()); }
+    for (mark,score) in group.iter_mut().zip(logits.iter()) {
+        if mark.probability == 0. { continue; }
+        let p = mass * (*score / norm);
+        if !(p.is_finite() && p > 0.) { return Err("Unknown: conditional service support lost".into()); }
+        mark.probability = p;
     }
     Ok(())
 }
@@ -136,26 +140,24 @@ pub(crate) fn tilt_fill_marks(state: &ModelState, marks: &mut [JointMark], theta
         return Ok(());
     }
     work.charge(marks.len())?;
-    if marks.iter().all(|m| m.driver == 0) { return Ok(()); }
-    let mut tilted: Vec<f64> = Vec::new();
-    super::inventory::reserve_solver_items::<f64>(work, marks.len())?;
-    tilted.try_reserve_exact(marks.len()).map_err(|_| super::inventory::allocation_refused(work, "tilt exponents"))?;
-    for mark in marks.iter() {
-        if mark.driver == 0 { tilted.push(0.); continue; }
-        let (next, sides) = fill_effect(state, &mark.changes, None)?;
-        let exponent = if mark.probability > 0.0 && sides != [0; 2] {
-            let jump = mid_ticks(&next.core, tick_atoms)? - mid_ticks(&state.core, tick_atoms)?;
-            let exponent = theta[0] * sides[0] as f64 * jump + theta[1] * sides[1] as f64 * jump;
-            if !exponent.is_finite() {
-                return Err("fill price tilt exponent is not finite".into());
-            }
-            exponent
-        } else {
-            0.0
-        };
-        tilted.push(exponent);
+    let mut tilted = Vec::new();
+    let mut previous = 0;
+    for group in marks.chunk_by_mut(|l,r| l.driver == r.driver) {
+        let driver = group[0].driver;
+        if driver < previous { return Err("unordered execution drivers".into()); }
+        previous = driver;
+        if driver == 0 || group.len() == 1 { continue; }
+        tilted.clear();
+        super::inventory::grow_buffer(work, &mut tilted, group.len(), "tilt exponents")?;
+        for mark in group.iter() {
+            let [bid,ask] = fill_statistic(state, mark, tick_atoms, None)?;
+            let exponent = theta[0].mul_add(bid, theta[1] * ask);
+            if !exponent.is_finite() { return Err("nonfinite execution tilt".into()); }
+            tilted.push(exponent);
+        }
+        conditional_tilt(group, &mut tilted)?;
     }
-    conditional_tilt(marks, &tilted)
+    Ok(())
 }
 
 /// Buffers of `tilt_slopes`, admitted once per row build for the most
@@ -164,20 +166,18 @@ pub(crate) fn tilt_fill_marks(state: &ModelState, marks: &mut [JointMark], theta
 pub(crate) struct TiltScratch {
     /// ∂p_θ(m)/∂θ_s per mark, per side.
     pub slopes: Vec<[f64; 2]>,
-    statistics: Vec<[f64; 2]>,
 }
 
 impl TiltScratch {
     pub(crate) fn heap_bytes(&self) -> u64 {
         use super::inventory::vec_heap;
-        vec_heap(&self.slopes).saturating_add(vec_heap(&self.statistics))
+        vec_heap(&self.slopes)
     }
 
     /// Room for `marks` marks, admitted by the solver memory budget.
     pub(crate) fn admit(&mut self, marks: usize, work: &mut dyn SolverWork) -> Result<()> {
         use super::inventory::grow_buffer;
-        grow_buffer(work, &mut self.slopes, marks, "tilt slope allocation")?;
-        grow_buffer(work, &mut self.statistics, marks, "tilt statistics allocation")
+        grow_buffer(work, &mut self.slopes, marks, "tilt slope allocation")
     }
 }
 
@@ -186,47 +186,44 @@ pub(crate) fn tilt_slopes(state: &ModelState, marks: &[JointMark], tick_atoms: i
     if scratch.slopes.capacity() < marks.len() {
         return Err("tilt slopes were not admitted for this event".into());
     }
-    let TiltScratch { slopes, statistics } = scratch;
+    let slopes = &mut scratch.slopes;
     slopes.clear();
-    statistics.clear();
-
-    for mark in marks {
-        if mark.driver == 0 { statistics.push([0.; 2]); continue; }
-        let (next, sides) = fill_effect(state, &mark.changes, shift)?;
-        let statistic = if mark.probability > 0.0 && sides != [0; 2] {
-            let jump = mid_ticks(&next.core, tick_atoms)? - mid_ticks(&state.core, tick_atoms)?;
-            [sides[0] as f64 * jump, sides[1] as f64 * jump]
-        } else {
-            [0.0; 2]
-        };
-        if statistic.iter().any(|value| !value.is_finite()) {
-            return Err("fill price tilt statistic is not finite".into());
+    for group in marks.chunk_by(|a,b| a.driver == b.driver) {
+        if group[0].driver == 0 || group.len() == 1 {
+            slopes.resize(slopes.len()+group.len(), [0.;2]);
+            continue;
         }
-        statistics.push(statistic);
+        for mark in group { slopes.push(fill_statistic(state, mark, tick_atoms, shift)?); }
     }
-    conditional_slopes(marks, statistics, slopes);
-    Ok(())
+    conditional_slopes(marks, slopes)
 }
 
-fn conditional_slopes(marks: &[JointMark], stats: &[[f64;2]], slopes: &mut Vec<[f64;2]>) {
+fn conditional_slopes(marks: &[JointMark], slopes: &mut [[f64;2]]) -> Result<()> {
     let mut start = 0;
-    while start < marks.len() {
-        let driver = marks[start].driver;
-        let mut end = start;
-        let mut mass = 0.;
-        let mut weighted = [0.;2];
-        while end < marks.len() && marks[end].driver == driver {
-            let p = marks[end].probability;
-            mass += p;
-            for k in 0..2 { weighted[k] += p * stats[end][k]; }
-            end += 1;
+    for group in marks.chunk_by(|a,b| a.driver == b.driver) {
+        let values = &mut slopes[start..start+group.len()];
+        start += group.len();
+        let mass: f64 = group.iter().map(|m| m.probability).sum();
+        if group[0].driver == 0 || group.len() == 1 || mass == 0. {
+            values.fill([0.;2]);
+            continue;
         }
-        for i in start..end {
-            slopes.push(if driver == 0 || mass == 0. || end == start+1 { [0.;2] }
-                else { [0,1].map(|k| marks[i].probability * (stats[i][k]-weighted[k]/mass)) });
+        // Center on an observed statistic first. A constant statistic has
+        // exactly zero derivative even for subnormal driver probabilities.
+        let origin = values[0];
+        let mut mean = [0.;2];
+        for (mark,v) in group.iter().zip(values.iter()) {
+            let share = mark.probability / mass;
+            for k in 0..2 { mean[k] += share * (v[k] - origin[k]); }
         }
-        start = end;
+        for (mark,v) in group.iter().zip(values) {
+            for k in 0..2 {
+                v[k] = mark.probability * ((v[k] - origin[k]) - mean[k]);
+                if !v[k].is_finite() { return Err("nonfinite conditional response".into()); }
+            }
+        }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -238,20 +235,20 @@ mod conditional_tests {
             JointMark {driver, demand_delta: [0; 2], probability, changes: vec![], condition:0, phase:None, observed:true});
         let eval = |x:f64| {
             let mut m = base.clone();
-            conditional_tilt(&mut m,&[0.,0.,x,0.]).unwrap();
+            conditional_tilt(&mut m[1..3],&mut [0.,x]).unwrap();
             m
         };
         let marks = eval(0.7);
         assert!((marks[1].probability+marks[2].probability-0.5).abs()<1e-15);
         assert_eq!(marks[0].probability,0.1);
         assert_eq!(marks[3].probability,0.4);
-        let mut slopes=vec![];
-        conditional_slopes(&marks,&[[0.;2],[0.;2],[1.,0.],[1.,0.]],&mut slopes);
+        let mut slopes = [[0.;2],[0.;2],[1.,0.],[1.,0.]];
+        conditional_slopes(&marks,&mut slopes).unwrap();
         let (a,b)=(eval(0.700001),eval(0.699999));
         for i in 0..4 {
             assert!((slopes[i][0]-(a[i].probability-b[i].probability)/2e-6).abs()<1e-9);
         }
-        assert!(conditional_tilt(&mut base.clone(),&[0.,0.,-1000.,0.]).is_err());
+        assert!(conditional_tilt(&mut base.clone()[1..3],&mut [0.,-1000.]).is_err());
     }
 }
 

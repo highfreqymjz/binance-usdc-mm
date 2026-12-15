@@ -761,49 +761,42 @@ impl StageCut {
             let belief = order.queue_ahead.as_ref()
                 .ok_or("Unknown: a working order has no FIFO belief at the cut")?;
             // The joint (A, U) law; the hidden fill is min(Q, U).
-            let mut count = 0usize;
-            let mut total = Interval::point(0.0);
-            for (_, _, mass) in belief.joint_atoms() {
-                work.charge(1)?;
-                if !mass.is_finite() || mass < 0.0 { return Err("invalid FIFO probability".into()); }
-                count += 1;
-                total = total.add(Interval::point(mass))?;
-            }
-            super::inventory::reserve_solver_items::<(u64, u64, f64)>(work, count)?;
-            let delta = total.sub(Interval::point(1.0))?;
-            queue_l1[side] = delta.upper.max(-delta.lower);
-            if total.lower <= 0.0 || queue_l1[side] > 64.0 * f64::EPSILON * count.max(1) as f64 {
-                return Err("Core FIFO belief is not normalized".into());
-            }
             let remaining = u64::try_from(order.remaining_lots).map_err(|_| "negative remaining lots")?;
-            let mut merged = Vec::new();
-            merged.try_reserve_exact(count).map_err(|_| {
+            let count = belief.joint_len();
+            let kept = belief.capped_len(order.remaining_lots);
+            work.charge(count)?;
+            super::inventory::reserve_solver_items::<(u64, u64, f64)>(work, kept)?;
+            let mut merged: Vec<(u64,u64,f64)> = Vec::new();
+            merged.try_reserve_exact(kept).map_err(|_| {
                 super::inventory::allocation_refused(work, "queue support allocation failed")
             })?;
+            // FIFO joint atoms are ordered by (ahead, unreported).
+            // Capping preserves order, so merge in one forward pass.
+            let mut total = Interval::point(0.);
+            let mut rounding = Interval::point(0.);
             for (ahead, unreported, mass) in belief.joint_atoms() {
+                if !mass.is_finite() || mass <= 0. {
+                    return Err("Unknown: invalid or underflowed FIFO probability".into());
+                }
+                total = total.add(Interval::point(mass))?;
                 let ahead = u64::try_from(ahead).map_err(|_| "negative Core FIFO belief")?;
                 let fill = u64::try_from(unreported).map_err(|_| "negative unreported fill")?.min(remaining);
-                merged.push((ahead, fill, mass));
-            }
-            merged.sort_unstable_by_key(|&(ahead, fill, _)| (ahead, fill));
-            // Capping unreported fills at the remaining lots can merge
-            // distinct atoms. Carry the rounding of each merge into L1.
-            let mut kept = 0usize;
-            for i in 0..merged.len() {
-                let (ahead, fill, mass) = merged[i];
-                if kept > 0 && (merged[kept - 1].0, merged[kept - 1].1) == (ahead, fill) {
-                    let slot = &mut merged[kept - 1].2;
+                if let Some((a,f,slot)) = merged.last_mut() && (*a,*f) == (ahead,fill) {
                     let sum = Interval::point(*slot).add(Interval::point(mass))?;
                     *slot += mass;
                     let residual = sum.sub(Interval::point(*slot))?;
-                    queue_l1[side] = Interval::point(queue_l1[side])
-                        .add(Interval::point(residual.upper.max(-residual.lower)))?.upper;
+                    rounding = rounding.add(Interval::point(residual.upper.max(-residual.lower)))?;
                 } else {
-                    merged[kept] = (ahead, fill, mass);
-                    kept += 1;
+                    if merged.len() >= kept { return Err("invalid FIFO support order".into()); }
+                    merged.push((ahead, fill, mass));
                 }
             }
-            merged.truncate(kept);
+            let delta = total.sub(Interval::point(1.0))?;
+            let deviation = delta.upper.max(-delta.lower);
+            if total.lower <= 0.0 || deviation > 64.0 * f64::EPSILON * count.max(1) as f64 {
+                return Err("Core FIFO belief is not normalized".into());
+            }
+            queue_l1[side] = rounding.add(Interval::point(deviation))?.upper;
             Ok(Some(merged))
         };
         let [bid_phases, ask_phases] = phase_laws;

@@ -314,8 +314,7 @@ fn queue_filter_samples() -> std::sync::MutexGuard<'static, QueueFilterSamples> 
     QUEUE_FILTER_SAMPLES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Budget evaluations at which the live entries the memory admits bound
-/// the work of one event (`work` clamped to `states`).
+/// Budget evaluations where a fully materialized expansion would be memory-bound.
 static QUEUE_FILTER_STATES_BINDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// `QUEUE_FILTER_STATES_BINDING`, for the lifecycle status.
@@ -398,7 +397,7 @@ pub(crate) fn queue_filter_share_ns(other_apply_p99_ns: Option<u64>) -> Option<u
 /// quantities only, formed from a batch of samples: work = the time share
 /// (`queue_filter_share_ns`) over the batch's mean CPU ns per entry;
 /// states = floor(B / bytes per entry) at the smallest memory B the batch
-/// measured (the conservative bound); work never above states (counted).
+/// measured. Streamed work may exceed the number of live entries.
 /// None while a batch lacks either measurement or leaves no room: the queue
 /// law is then Unknown in the Core.
 ///
@@ -406,8 +405,7 @@ pub(crate) fn queue_filter_share_ns(other_apply_p99_ns: Option<u64>) -> Option<u
 /// model rebuild and a full control solve, so it is replaced only when it
 /// is unsafe or plainly too tight, not when the measurements merely move:
 /// - unsafe, checked first and without any standard error: a memory
-///   sample since admits fewer live entries than the published work (the
-///   live bound one event reaches);
+///   sample since admits fewer live entries than the smaller published budget;
 /// - unsafe: the work the time share now leaves falls below the published
 ///   work even at the reference's lowest credible CPU ns per entry (mean −
 ///   z·SE), or the CPU ns per entry since lies significantly above the
@@ -441,12 +439,11 @@ pub(crate) fn queue_filter_budget(
         }
         let states = states.min.max(0.0).floor().min(u64::MAX as f64) as u64;
         let work = (share_ns as f64 / ns_mean).floor().min(u64::MAX as f64) as u64;
-        // One event cannot form more entries than may live at once: where
-        // the memory admits fewer, it binds the work too (counted).
+        // Streamed reductions enforce their own live support bound.
         if work > states {
             QUEUE_FILTER_STATES_BINDING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let budget = QueueFilterBudget { states, work: work.min(states) };
+        let budget = QueueFilterBudget { states, work };
         budget.validate().ok().map(|()| budget)
     };
     let mut samples = queue_filter_samples();
@@ -494,7 +491,7 @@ pub(crate) fn queue_filter_budget(
     // else from the whole batch, so the new reference can be tested against.
     let renewal = if since.0.n >= 3 && since.1.n >= 3 { since } else { whole };
     // Memory first: it needs no standard error.
-    if since.1.n > 0 && since.1.min < published.work as f64 {
+    if since.1.n > 0 && since.1.min < published.states.min(published.work) as f64 {
         return adopt(&mut samples, renewal);
     }
     // The reference carries no standard error yet: the samples since join

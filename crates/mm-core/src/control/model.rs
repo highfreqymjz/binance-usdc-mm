@@ -1740,7 +1740,7 @@ impl QueueFilterBudget {
     /// (the window enumeration's (state, queue ahead, mass) and the entry
     /// bridge's (state, mass)).
     pub fn bytes_per_state() -> usize {
-        std::mem::size_of::<((i64, i64, i64), i64, f64)>()
+        std::mem::size_of::<((i64, i64, i64), i64, i64, f64)>()
             .max(std::mem::size_of::<((i64, Option<i64>, i64, i64, i64), f64)>())
     }
 

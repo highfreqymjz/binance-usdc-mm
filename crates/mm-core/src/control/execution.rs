@@ -753,7 +753,7 @@ impl ExecutionBelief {
         if lot <= 0 || !(0.0..=1.0).contains(&allocation) {
             return Err("invalid queue filter probe".into());
         }
-        let mut work = FilterWork { states, work: u64::MAX, charged: 0, refusals: 0, stop: Some(stop), next_stop_check: 0 };
+        let mut work = FilterWork { states, retained: 0, work: u64::MAX, charged: 0, refusals: 0, stop: Some(stop), next_stop_check: 0 };
         for side in 0..2 {
             let best = if side == 0 { book.bids.last_key_value() } else { book.asks.first_key_value() };
             let Some((_, &quantity)) = best else { continue };
@@ -811,7 +811,7 @@ impl ExecutionBelief {
     /// earlier budget is not replayed without a bound). Returns the entries
     /// formed and whether every expansion completed.
     pub fn queue_filter_work(&self, states: u64, stop: &mut dyn FnMut() -> bool) -> Result<(u64, bool)> {
-        let mut work = FilterWork { states, work: u64::MAX, charged: 0, refusals: 0, stop: Some(stop), next_stop_check: 0 };
+        let mut work = FilterWork { states, retained: 0, work: u64::MAX, charged: 0, refusals: 0, stop: Some(stop), next_stop_check: 0 };
         for order in self.orders.values() {
             let Some(track) = &order.queue_track else { continue };
             if track.view(track.others_level_lots, &mut work).is_none() {
@@ -1078,8 +1078,8 @@ impl QueueEntry {
                 draws.clear();
                 match kind {
                     1 => draws.push((0, 1.0)),
-                    0 => groups[0].conditional(index, service_left, &mut draws),
-                    _ => groups[1].conditional(index, service_left, &mut draws),
+                    0 => groups[0].conditional(index, service_left, &mut draws, work)?,
+                    _ => groups[1].conditional(index, service_left, &mut draws, work)?,
                 }
                 let arrivals = binomial(remaining, share, work)?;
                 // Admit the memory of this state's successors before
@@ -1332,10 +1332,15 @@ impl PrintService<'_> {
         let mut states: BTreeMap<(i64, i64, i64), (f64, QueueBelief)> = BTreeMap::new();
         for (total, mass) in totals {
             let removed = (fall_lots - total).max(0);
-            if work.admit(before.atoms.len()).is_none() {
-                return Ok(None);
+            // Every starting total has the very same pre-window belief.
+            // Duplicate totals only change its weight.
+            let key = (removed, total, level_before_lots);
+            if let Some((held,_)) = states.get_mut(&key) {
+                *held += mass;
+            } else {
+                if work.admit(before.joint_len()).is_none() { return Ok(None); }
+                states.insert(key,(mass,before.clone()));
             }
-            merge_state(&mut states, (removed, total, level_before_lots), mass, before);
         }
         let mut exposure = AheadRemovals::default();
         let mut previous = from_ms;
@@ -1350,30 +1355,31 @@ impl PrintService<'_> {
             let mut next: Vec<((i64, i64, i64), i64, i64, f64)> = Vec::new();
             for ((remaining, service_left, population), (mass, belief)) in states {
                 draws.clear();
-                if last { draws.push((0, 1.0)); } else { self.conditional(index, service_left, &mut draws); }
+                if last { draws.push((0, 1.0)); }
+                else if self.conditional(index, service_left, &mut draws, work).is_none() { return Ok(None); }
                 let Some(counts) = binomial(remaining, fraction, work) else { return Ok(None) };
                 for (count, probability) in counts {
                     let branch = mass * probability;
                     if branch == 0.0 { continue; }
-                    // The copy, and the removal's allocation over its k ≤
-                    // count for every atom, before either is done.
-                    // The removal also fills a dense vector over the
-                    // belief's span widened by the count.
-                    let count_lots = usize::try_from(count).unwrap_or(usize::MAX);
-                    let span = belief.atoms.last().zip(belief.atoms.first())
-                        .map_or(0, |(high, low)| usize::try_from(high.0 - low.0).unwrap_or(usize::MAX));
-                    let Some(removal) = belief.atoms.len().checked_mul(count_lots.saturating_add(2))
-                        .map(|allocation| allocation.max(span.saturating_add(count_lots).saturating_add(1)))
-                        else { return Ok(None) };
-                    if work.admit(removal).is_none() {
-                        return Ok(None);
+                    // The support of a hypergeometric draw has width
+                    // 1+min(ahead, behind, count, population-count).
+                    // Sparse atoms pay no memory for gaps in their prices.
+                    if work.admit(belief.joint_len()).is_none() { return Ok(None); }
+                    if count > 0 && population > 0 {
+                        let n = count.min(population);
+                        let width = belief.atoms.iter().try_fold(0usize, |sum,&(a,_)| {
+                            let a = a.min(population);
+                            let span = a.min(population-a).min(n).min(population-n);
+                            sum.checked_add(usize::try_from(span).ok()?)?.checked_add(1)
+                        });
+                        if width.and_then(|v| work.admit(v)).is_none() { return Ok(None); }
                     }
                     let mut after = belief.clone();
                     exposure = exposure.plus(remove(&mut after, count, population)?.scaled(branch));
                     // The joint (A, U) support: a service of others past
                     // the lots ahead reached lots behind the order, so the
                     // order was wholly served (U saturates at REACHED_PAST).
-                    let support = after.joint_atoms().count();
+                    let support = after.joint_len();
                     // Admit the memory of these successors before forming them.
                     let Some(additional) = support.checked_mul(draws.len()) else { return Ok(None) };
                     if work.admit(additional).is_none() || next.try_reserve(additional).is_err() {
@@ -1401,7 +1407,7 @@ impl PrintService<'_> {
             }
             previous = ms;
         }
-        if work.admit(states.values().map(|(_, belief)| belief.joint_atoms().count()).sum()).is_none() {
+        if work.admit(states.values().fold(0usize, |n, (_, belief)| n.saturating_add(belief.joint_len()))).is_none() {
             return Ok(None);
         }
         let mut joint = states.iter()
@@ -1412,24 +1418,6 @@ impl PrintService<'_> {
             return Err("queue window lost its conditional mass".into());
         }
         Ok(Some((QueueBelief::from_joint(joint)?, exposure)))
-    }
-}
-
-/// Add `mass` of `belief` to the state `key`, mixing beliefs by mass.
-fn merge_state(states: &mut BTreeMap<(i64, i64, i64), (f64, QueueBelief)>, key: (i64, i64, i64), mass: f64, belief: &QueueBelief) {
-    match states.get_mut(&key) {
-        Some((held, existing)) => {
-            let total = *held + mass;
-            let joint = existing.joint_atoms().map(|(a, u, w)| (a, u, w * *held / total))
-                .chain(belief.joint_atoms().map(|(a, u, w)| (a, u, w * mass / total)));
-            if let Ok(mixed) = QueueBelief::from_joint(joint) {
-                *existing = mixed;
-            }
-            *held = total;
-        }
-        None => {
-            states.insert(key, (mass, belief.clone()));
-        }
     }
 }
 
@@ -1520,6 +1508,18 @@ impl QueueBelief {
         Self { atoms: vec![(lots.max(0), 1.0)], beyond: Vec::new() }
     }
 
+    pub(super) fn joint_len(&self) -> usize {
+        self.atoms.len().saturating_add(self.beyond.len().saturating_sub(1))
+    }
+
+    /// Once the remaining quantity is filled, larger unreported volumes
+    /// have the same order liability. Only that suffix may be coalesced.
+    pub(super) fn capped_len(&self, remaining: i64) -> usize {
+        let first = self.beyond.partition_point(|atom| atom.0 < remaining);
+        let past = first + usize::from(first < self.beyond.len());
+        self.atoms.len().saturating_add(past.saturating_sub(1))
+    }
+
     /// Visit the conditional FIFO law without copying the hidden-service
     /// distribution or allocating its expansion before solver admission.
     pub(crate) fn joint_atoms(&self) -> impl Iterator<Item = (i64, i64, f64)> + '_ {
@@ -1552,7 +1552,7 @@ impl QueueBelief {
             return Err("joint queue belief has no mass".into());
         }
         let mut belief = Self { atoms: atoms.into_iter().collect(), beyond: past.into_iter().collect() };
-        belief.settle();
+        belief.normalize_atoms();
         belief.normalize_beyond();
         Ok(belief)
     }
@@ -1672,6 +1672,10 @@ impl QueueBelief {
             prior.1 += next.1;
             true
         });
+        self.normalize_atoms();
+    }
+
+    fn normalize_atoms(&mut self) {
         let merged = &mut self.atoms;
         merged.retain(|atom| atom.1 > 0.0);
         let total: f64 = merged.iter().map(|atom| atom.1).sum();
@@ -1707,13 +1711,63 @@ impl QueueBelief {
         if lots <= 0 {
             return Some(());
         }
+        if !(0.0..=1.0).contains(&allocation) { return None; }
+        if allocation == 0.0 { return Some(()); }
+        if allocation == 1.0 {
+            // FIFO shift. The positive-ahead prefix reaches the front in
+            // reverse order of past service. Existing service then follows
+            // in ascending order. No tree or product support is needed.
+            work.admit(self.joint_len())?;
+            let reached = self.atoms.partition_point(|a| a.0 <= lots);
+            if reached == 0 {
+                for a in &mut self.atoms { a.0 -= lots; }
+                return Some(());
+            }
+            let front = self.zero_mass();
+            let skip = usize::from(front > 0.);
+            let mut past: Vec<(i64,f64)> = Vec::new();
+            past.try_reserve_exact(reached.checked_add(self.beyond.len().saturating_sub(1))?).ok()?;
+            let mut add = |u: i64, weight: f64| {
+                let u = u.min(REACHED_PAST);
+                if let Some(last) = past.last_mut() && last.0 == u {
+                    last.1 += weight;
+                } else {
+                    past.push((u,weight));
+                }
+            };
+            for &(ahead,weight) in self.atoms[skip..reached].iter().rev() {
+                add(lots - ahead,weight);
+            }
+            if front > 0. {
+                if self.beyond.is_empty() { add(lots,front); }
+                for &(u,weight) in &self.beyond {
+                    let mass = front * weight;
+                    if mass <= 0. { return None; }
+                    add(u.saturating_add(lots),mass);
+                }
+            }
+            let cumulative = self.atoms[..reached].iter().map(|a| a.1).sum();
+            self.atoms.drain(..reached-1);
+            self.atoms[0] = (0,cumulative);
+            for a in &mut self.atoms[1..] { a.0 -= lots; }
+            self.beyond = past;
+            self.normalize_atoms();
+            self.normalize_beyond();
+            return Some(());
+        }
         let law = binomial(lots, allocation, work)?;
         // The joint (A, U) support: U only at A = 0. A print of S lots
         // reaching the queue moves (a, u) to (a − S, u) while S ≤ a, else
         // to (0, u + S − a): the service past the front is the own order's
         // (unreported until its private report).
-        let branches = self.joint_atoms().count().checked_mul(law.len())?;
-        work.admit(branches)?;
+        let branches = self.joint_len().checked_mul(law.len())?;
+        // FIFO successors lie on two axes, never at A>0 and U>0.
+        let max_a = self.atoms.last()?.0.saturating_sub(law.first()?.0).max(0);
+        let max_u = self.beyond.last().map_or(0, |x| x.0)
+            .saturating_add(law.last()?.0).min(REACHED_PAST);
+        let support = usize::try_from(max_a.saturating_add(max_u).saturating_add(1))
+            .unwrap_or(usize::MAX).min(branches);
+        work.admit_cost(support, branches)?;
         let next = self.joint_atoms().flat_map(|(ahead, u, mass)| {
             law.iter().map(move |&(served, probability)| {
                 let (left, past) = Self::displace(ahead, served);
@@ -1731,10 +1785,11 @@ impl QueueBelief {
         let level = level.max(0);
         if self.atoms.last().is_some_and(|atom| atom.0 > level) {
             let zero_before = self.zero_mass();
-            for atom in &mut self.atoms {
-                atom.0 = atom.0.min(level);
-            }
-            self.settle();
+            let first = self.atoms.partition_point(|atom| atom.0 < level);
+            let tail = self.atoms[first..].iter().map(|a| a.1).sum();
+            self.atoms.truncate(first);
+            self.atoms.push((level,tail));
+            self.normalize_atoms();
             self.rebalance_beyond(zero_before);
         }
     }
@@ -1830,7 +1885,7 @@ impl QueueBelief {
         } else {
             self.atoms.extend(sparse);
         }
-        self.settle();
+        self.normalize_atoms();
         self.rebalance_beyond(zero_before);
         Ok((expected, variance))
     }
@@ -1901,6 +1956,7 @@ pub type Print = (u64, i64, f64);
 /// second guard against the allocator.
 pub struct FilterWork<'a> {
     states: u64,
+    retained: u64,
     work: u64,
     charged: u64,
     /// Admissions refused in the event.
@@ -1917,27 +1973,37 @@ impl<'a> FilterWork<'a> {
     /// The budget of the installed model; without one nothing is admitted.
     pub fn of(budget: Option<super::model::QueueFilterBudget>) -> Self {
         let (states, work) = budget.map_or((0, 0), |budget| (budget.states, budget.work));
-        Self { states, work, charged: 0, refusals: 0, stop: None, next_stop_check: 0 }
+        Self { states, retained: 0, work, charged: 0, refusals: 0, stop: None, next_stop_check: 0 }
     }
 
     /// Admit `additional` entries (formed, copied or touched). Every entry
     /// the event forms is counted as live until the event ends — an upper
     /// bound of its peak memory, whatever is dropped before — and as work.
     fn admit(&mut self, additional: usize) -> Option<()> {
+        self.admit_cost(additional, additional)
+    }
+
+    // Products streamed into a bounded accumulator cost one visit per
+    // term and storage only for the accumulator. Probes have no measured
+    // work ceiling yet, so retain the physical ceiling per inner loop.
+    fn admit_cost(&mut self, entries: usize, visits: usize) -> Option<()> {
         let stopped = self.charged >= self.next_stop_check && self.stop.as_mut().is_some_and(|stop| {
             self.next_stop_check = self.charged.saturating_mul(2).max(1);
             stop()
         });
-        let admitted = u64::try_from(additional).ok().filter(|_| !stopped).and_then(|additional| {
+        let admitted = u64::try_from(visits.max(entries)).ok().filter(|_| !stopped).and_then(|additional| {
             let total = self.charged.checked_add(additional)?;
             let left = self.work.checked_sub(additional)?;
-            (total <= self.states).then_some((total, left))
+            let retained = self.retained.checked_add(u64::try_from(entries).ok()?)?;
+            (retained <= self.states && (self.stop.is_none() || additional <= self.states))
+                .then_some((total, left, retained))
         });
-        let Some((total, left)) = admitted else {
+        let Some((total, left, retained)) = admitted else {
             self.refusals = self.refusals.saturating_add(1);
             return None;
         };
         self.work = left;
+        self.retained = retained;
         self.charged = total;
         Some(())
     }
@@ -1957,31 +2023,37 @@ struct PrintService<'a> {
     /// Each suffix stores its first represented total and the consecutive
     /// probabilities from there. Deterministic service shifts the origin
     /// without allocating a zero prefix proportional to the trade size.
-    suffix: Vec<(i64, Vec<f64>)>,
+    suffix: Vec<(i64, Arc<Vec<f64>>)>,
 }
 
 impl<'a> PrintService<'a> {
     /// None when the memory of the convolutions is not admitted.
     fn new(prints: &'a [Print], work: &mut FilterWork) -> Option<Self> {
+        work.admit(prints.len().checked_mul(2)?.checked_add(1)?)?;
         let mut laws = Vec::new();
+        laws.try_reserve_exact(prints.len()).ok()?;
         for print in prints {
             let law = binomial(print.1, print.2, work)?;
-            laws.try_reserve(1).ok()?;
             laws.push(law);
         }
         let mut suffix = Vec::new();
         suffix.try_reserve_exact(laws.len().checked_add(1)?).ok()?;
-        suffix.push((0_i64, vec![1.0]));
+        suffix.push((0_i64, Arc::new(vec![1.0])));
         for law in laws.iter().rev() {
             let (origin, last) = suffix.last()?;
             let first = law.first()?.0;
             let start = origin.checked_add(first)?;
+            if law.len() == 1 {
+                let shared = Arc::clone(last);
+                suffix.push((start,shared));
+                continue;
+            }
             let span = usize::try_from(law.last()?.0.checked_sub(first)?).ok()?;
             let width = last.len().checked_add(span)?;
             start.checked_add(i64::try_from(width - 1).ok()?)?;
             // The convolution forms |last|·|law| terms into `width` cells, all
             // kept to the end of the expansion.
-            work.admit(last.len().checked_mul(law.len())?.max(width))?;
+            work.admit_cost(width, last.len().checked_mul(law.len())?)?;
             let mut next = Vec::new();
             next.try_reserve_exact(width).ok()?;
             next.resize(width, 0.0);
@@ -1991,7 +2063,7 @@ impl<'a> PrintService<'a> {
                     next[served + rest] += probability * mass;
                 }
             }
-            suffix.push((start, next));
+            suffix.push((start, Arc::new(next)));
         }
         suffix.reverse();
         Some(Self { prints, laws, suffix })
@@ -2005,19 +2077,29 @@ impl<'a> PrintService<'a> {
     }
 
     /// P(S_i = s | Σ_{j≥i} S_j = remaining).
-    fn conditional(&self, index: usize, remaining: i64, draws: &mut Vec<(i64, f64)>) {
-        let at = |(start, values): &(i64, Vec<f64>), r: i64| {
+    fn conditional(&self, index: usize, remaining: i64, draws: &mut Vec<(i64, f64)>, work: &mut FilterWork) -> Option<()> {
+        let at = |(start, values): &(i64, Arc<Vec<f64>>), r: i64| {
             r.checked_sub(*start).and_then(|offset| usize::try_from(offset).ok())
                 .and_then(|offset| values.get(offset).copied()).unwrap_or(0.0)
         };
         let here = at(&self.suffix[index], remaining);
-        if !(here > 0.0) {
-            return;
+        if !(here > 0.0) { return None; }
+        // Intersect the sorted law with the translated suffix support
+        // before evaluating conditional weights or allocating draws.
+        let (start, values) = &self.suffix[index+1];
+        let hi = remaining.checked_sub(*start)?;
+        let lo = hi.saturating_sub(i64::try_from(values.len()-1).ok()?);
+        let law = &self.laws[index];
+        let first = law.partition_point(|&(k,_)| k < lo);
+        let end = law.partition_point(|&(k,_)| k <= hi);
+        let support = &law[first..end];
+        work.admit(support.len())?;
+        draws.try_reserve_exact(support.len()).ok()?;
+        for &(served,probability) in support {
+            let mass = probability * at(&self.suffix[index+1],remaining-served);
+            if mass > 0. { draws.push((served,mass/here)); }
         }
-        draws.extend(self.laws[index].iter().filter_map(|&(served, probability)| {
-            let mass = probability * at(&self.suffix[index + 1], remaining - served);
-            (mass > 0.0).then_some((served, mass / here))
-        }))
+        (!draws.is_empty()).then_some(())
     }
 }
 

@@ -119,8 +119,7 @@ pub struct Status {
     /// release (final design §5.0; #408 measurement): taken once per
     /// installed snapshot, by its identity.
     pub release_solve: Option<mm_core::control::SolveSummary>,
-    /// Queue filter budget evaluations at which the memory bound the work
-    /// of one event (states < work; work clamped to states, #828).
+    /// Evaluations where materializing every visited term would exceed memory.
     pub queue_filter_states_binding: u64,
     /// CPU ns per queue filter entry the budget in force divides by (the
     /// probe's batch mean); None before a probe measured it.
