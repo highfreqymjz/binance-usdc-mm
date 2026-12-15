@@ -3615,14 +3615,14 @@ impl State {
     /// consumer advances a copy to its own clock and the state is not
     /// decayed at every frame.
     fn refresh_market(&mut self) -> Result<()> {
-        let Some(model) = self.model.clone() else {
-            self.market_inputs = None;
+        let Some(model) = self.model.clone().filter(|_| {
+            self.market.is_some() && self.model_unavailable.is_none()
+        }) else {
+            if self.market_inputs.take().is_some() || self.surface.current().at != 0 {
+                self.surface.reset();
+            }
             return Ok(());
         };
-        if self.market.is_none() || self.model_unavailable.is_some() {
-            self.market_inputs = None;
-            return Ok(());
-        }
         let inputs = MarketInputs {
             own_displayed: self.own_displayed_index()?.totals.clone(),
             certain: self.own_displayed_index()?.certain.clone(),
@@ -3644,15 +3644,32 @@ impl State {
         } else {
             market.observe_book(&inputs.model.market, &inputs.book, &inputs.own_displayed, &inputs.certain)?;
         }
-        if market.degraded.is_some() || inputs.own_displayed!=inputs.certain {self.surface.reset()}
-        else if inputs.book.receive_ns>self.surface.current().at{
-          let observation=(||->Result<_>{
-            let (h,l,r)=crate::control::decide::timing(&inputs.model)?;
-            let b=crate::control::decide::observation(&inputs.book,inputs.book.receive_ns,&inputs.model,
-             &Self::decayed_memory(&inputs.model,market,self.clock_ns)?,market.features.as_deref().ok_or("missing market features")?,&inputs.own_displayed)?;
-            Ok((b,h,l,r))
-          })();
-          if let Ok((b,h,l,r))=observation{self.surface.observe(b,h,l,r)}else{self.surface.reset()}
+        // Never start a window on a cached book after a model change, gap
+        // or private event. Its timestamp would precede its own features.
+        let fresh = self.market_inputs.as_ref().is_some_and(|last| {
+            last.book.epoch != inputs.book.epoch || last.book.sequence != inputs.book.sequence
+        });
+        if market.degraded.is_some() || inputs.own_displayed != inputs.certain {
+            self.surface.reset();
+        } else if fresh && inputs.book.receive_ns > self.surface.current().at {
+            let observation = (|| -> Result<_> {
+                let (h, lag, release) = crate::control::decide::timing(&inputs.model)?;
+                let b = crate::control::decide::observation(
+                    &inputs.book, inputs.book.receive_ns, &inputs.model,
+                    &Self::decayed_memory(&inputs.model, market, self.clock_ns)?,
+                    market.features.as_deref().ok_or("missing market features")?,
+                    &inputs.own_displayed,
+                )?;
+                Ok((b, h, lag, release))
+            })();
+            if let Ok((b, h, lag, release)) = observation {
+                self.surface.observe(b, h, lag, release);
+            } else {
+                self.surface.reset();
+            }
+        } else if fresh {
+            // A second update at the same timestamp cannot reuse old depth.
+            self.surface.reset();
         }
         self.market_inputs = Some(inputs);
         Ok(())
@@ -7709,8 +7726,19 @@ impl State {
                 if self.model.is_none() {
                     self.public_trade_bridge.record(self.sequence, trade);
                 }
-                let units=self.config.contract.units();
-                if let Some(q)=trade.normal_quantity{self.surface.print(trade.receive_ns,usize::from(trade.side>0),trade.price/units.tick,q/units.lot)}else{self.surface.reset()}
+                let units = *self.config.contract.units();
+                let ordinary = trade.normal_quantity
+                    .filter(|q| q % units.lot == 0)
+                    .map(|q| q / units.lot);
+                if let Some(lots) = ordinary
+                    && trade.price % units.tick == 0
+                    && matches!(trade.side, -1 | 1)
+                {
+                    self.surface.print(trade.receive_ns, usize::from(trade.side > 0),
+                        trade.price / units.tick, lots);
+                } else {
+                    self.surface.reset();
+                }
                 self.last_public_trade = Some(trade.clone());
                 // Its ordinary (non-RPI) lots serve the same-price queue
                 // ahead of an own resting order, in the depth window its
@@ -7741,7 +7769,7 @@ impl State {
                         }.filter(|price| price % units.tick == 0).map(|price| price / units.tick);
                         self.execution.observe_trade(
                             trade.side, trade.price / units.tick,
-                            trade.normal_quantity.map(|quantity| quantity / units.lot), trade.trade_ids,
+                            ordinary, trade.trade_ids,
                             service, resting_best,
                             self.model.as_ref().and_then(|model| model.queue_filter_budget),
                         )?;

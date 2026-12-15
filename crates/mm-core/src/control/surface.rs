@@ -274,7 +274,7 @@ impl Expert {
                 }
                 let outcome = if l.queue.is_none() {
                     1
-                } else if l.first.is_some_and(|t| t <= until) {
+                } else if l.first.is_some_and(|t| t < until) {
                     0
                 } else {
                     2
@@ -301,7 +301,13 @@ impl Expert {
     }
     fn incidence(&self, side: usize, bin: usize, x: &X) -> [f64; 3] {
         let a = dot(&self.hazard[side][bin][0], x);
-        let b = dot(&self.hazard[side][bin][1], x);
+        // A post-only crossing can reject only at arrival. Survivors
+        // cannot transition to a second arrival in the next interval.
+        let b = if bin == 0 {
+            dot(&self.hazard[side][bin][1], x)
+        } else {
+            f64::NEG_INFINITY
+        };
         let hi = a.max(b).max(0.);
         let p = [(a - hi).exp(), (b - hi).exp(), (-hi).exp()];
         let total = p.iter().sum::<f64>();
@@ -686,6 +692,9 @@ impl Sample {
     }
 }
 impl Query<'_> {
+    pub fn paths(&self) -> usize {
+        self.rows.len()
+    }
     // Translate each path to today's price level. The spread at origin
     // is identical by construction, so this translation is an integer.
     pub fn price_fees(
@@ -765,12 +774,12 @@ impl Query<'_> {
         let initial = self.initial;
         // Price calibration is conditional on the joint execution class.
         // It must not alter the probability of either fill or their intersection.
-        let mut data = Vec::with_capacity(self.rows.len());
+        let mut data = [(0usize, [0.; 2], 0.); SUPPORT];
         let mut mass = [0.; 4];
         let mut high = [f64::NEG_INFINITY; 4];
         let mut norm = [0.; 4];
         let mut mean = [[0.; 2]; 4];
-        for &(row, base) in &self.rows {
+        for (idx, &(row, base)) in self.rows.iter().enumerate() {
             if (0..2).any(|s| a[s].new.is_some_and(|n| row.leg[s][n.k].outside)) {
                 return None;
             }
@@ -783,15 +792,15 @@ impl Query<'_> {
             }
             high[group] = high[group].max(logit);
             mass[group] += base;
-            data.push((row, base, group, f, logit));
+            data[idx] = (group, f, logit);
         }
-        for &(_, base, g, _, l) in &data {
+        for (&(_, base), &(g, _, l)) in self.rows.iter().zip(&data) {
             norm[g] += base * (l - high[g]).exp()
         }
-        let width = (data.len() as f64).sqrt().floor() as usize;
+        let width = (self.rows.len() as f64).sqrt().floor() as usize;
         let mut blocks = [(0., 0.); SUPPORT];
-        for (idx, (row, base, g, f, l)) in data.into_iter().enumerate() {
-            let w = base * ((l - high[g]).exp() / norm[g]) * mass[g];
+        for (idx, (&(row, base), &(g, f, l))) in self.rows.iter().zip(&data).enumerate() {
+            let w = (base * (l - high[g]).exp() / norm[g]) * mass[g];
             for i in 0..2 {
                 mean[g][i] += w * f[i];
                 for j in 0..2 {

@@ -254,6 +254,9 @@ pub(crate) fn observation(
     for s in 0..2 {
         let mut index = 0;
         let mut add = |(&price, &size): (&i64, &i64)| -> Result<bool> {
+            if price % book.units.tick != 0 || size % book.units.lot != 0 {
+                return Err("Unknown: depth off contract lattice".into());
+            }
             let q = i128::from(size)
                 - own
                     .get(&(if s == 0 { 1 } else { -1 }, price))
@@ -446,7 +449,11 @@ impl Cut<'_> {
                             continue;
                         }
                         let a = [bid, ask];
-                        work.charge(1)?;
+                        if work.time_left().is_some_and(|t| t.is_zero()) {
+                            work.refuse(super::inventory::ResourceRefusal::Work);
+                            return Err("Unknown: conditional execution deadline".into());
+                        }
+                        work.charge(self.q.paths())?;
                         let actions = std::array::from_fn(|s| {
                             let mut v = a[s].unwrap_or_default();
                             v.old = self.old[s].map(|l| (l, [z0, z1][s]));
@@ -579,7 +586,7 @@ pub(crate) fn select(
     legal: impl Fn(&Candidate, &mut dyn SolverWork) -> Result<()>,
     work: &mut dyn SolverWork,
 ) -> Result<Selection> {
-    work.reserve_memory(super::surface::SCRATCH_BYTES)?;
+    work.reserve(super::surface::SCRATCH_BYTES)?;
     let cut = prepare(surface, c, m)?;
     let b = cut.q.b;
     let mut result = Selection {
@@ -852,7 +859,7 @@ pub(crate) fn forecasts(
     mut orders: Vec<OrderFillForecast>,
     work: &mut dyn SolverWork,
 ) -> Result<FillForecastOutcome> {
-    work.reserve_memory(super::surface::SCRATCH_BYTES)?;
+    work.reserve(super::surface::SCRATCH_BYTES)?;
     let mut cut = prepare(surface, c, m)?;
     let mut a = [None, None];
     if let Some(chosen) = d.chosen() {
