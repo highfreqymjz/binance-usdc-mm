@@ -7,6 +7,8 @@ pub mod learner;
 pub mod public_learner;
 mod evidence_checkpoint;
 pub(crate) mod host;
+#[cfg(test)]
+mod replay_check;
 pub(crate) mod resource_pressure;
 
 use crate::{

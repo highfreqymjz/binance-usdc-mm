@@ -10218,7 +10218,7 @@ impl Engine {
             // resumes from, and observes the retained records after it.
             let mut refusal = None;
             let decoded = decoded_events.ok_or("checkpoint replay needs decoded events")?;
-            for (anchor, candidate) in crate::checkpoint::list(path)? {
+            for (anchor, candidate) in crate::checkpoint::list(path)?.into_iter().rev() {
                 if anchor > sequence {
                     continue;
                 }
