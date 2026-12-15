@@ -13,7 +13,7 @@ pub(crate) use evidence_checkpoint::LimitedWriter;
 pub(crate) mod host;
 
 /// Persistent own-evidence format used by the operator's cold switch.
-pub const LEARNING_CHECKPOINT: &str = "trader-learning-v44.json.gz";
+pub const LEARNING_CHECKPOINT: &str = "trader-learning-v45.json.gz";
 pub(crate) mod resource_pressure;
 
 use crate::{
@@ -118,7 +118,7 @@ pub struct Status {
     /// The reduction readings of the installed control snapshot's value
     /// release (final design §5.0; #408 measurement): taken once per
     /// installed snapshot, by its identity.
-    pub release_solve: Option<mm_core::control::SolveSummary>,
+    pub execution_surface: Option<mm_core::control::SurfaceSummary>,
     /// Evaluations where materializing every visited term would exceed memory.
     pub queue_filter_states_binding: u64,
     /// CPU ns per queue filter entry the budget in force divides by (the
@@ -143,10 +143,6 @@ pub struct Status {
     pub queue_filter_evaluations: u64,
     #[serde(deserialize_with = "Option::deserialize")]
     pub queue_filter_refusal_rate: Option<f64>,
-    /// The reward terms of the installed release's enclosures (reward
-    /// diagnostic): each piece's own row of largest reward half-width, and
-    /// the disposal's, with their contributions.
-    pub release_enclosure: Vec<mm_core::control::EnclosureSource>,
     /// The private fill price tilt the installed model's event law applies
     /// (`ProductionLaw::fill_tilt`, the same in publication, refresh, live
     /// decisions and fill forecasts); None without an installed model. The
@@ -235,10 +231,6 @@ pub struct Lifecycle {
     /// stopped units, their wall and CPU time): each newer pass is recorded
     /// once, by the difference.
     solves_recorded: Option<(u64, u64, u64, u64)>,
-    /// The release refresh counts (by `RefreshOutcome`) last recorded.
-    refreshes_recorded: Option<std::collections::BTreeMap<String, u64>>,
-    /// The largest deep level law (atoms) already in the run log.
-    level_law_atoms_recorded: usize,
     /// The fill forecast counts last recorded in the run log.
     forecasts_recorded: Option<learner::ForecastCounts>,
     /// The journal encoding of the control snapshot in force, kept from
@@ -380,7 +372,7 @@ impl Lifecycle {
                 installation_cut_refusals: 0,
                 installation_history_refusals: 0,
                 timings: Timings::default(),
-                release_solve: None,
+                execution_surface: None,
                 queue_filter_states_binding: 0,
                 queue_filter_ns_per_entry: None,
                 queue_filter_other_apply_p99_ns: None,
@@ -389,7 +381,7 @@ impl Lifecycle {
                 queue_filter_refusing_orders: 0,
                 queue_filter_evaluations: 0,
                 queue_filter_refusal_rate: None,
-                release_enclosure: Vec::new(),
+
                 installed_fill_tilt: None,
                 learning: learning.as_ref().map(|host| host.status().clone()),
             },
@@ -401,8 +393,6 @@ impl Lifecycle {
             reduction_of: None,
             solves_recorded: None,
             forecasts_recorded: None,
-            refreshes_recorded: None,
-            level_law_atoms_recorded: 0,
             control_encoding: None,
         })
     }
@@ -566,42 +556,6 @@ impl Lifecycle {
                     }
                     Some(_) => {}
                     None => self.solves_recorded = Some(totals),
-                }
-                // How each solve refreshed the release in force (§6.2,
-                // `RefreshOutcome`): one record per outcome whose count grew
-                // since the last record, named in the detail (an enum name)
-                // with the number of passes. The host's report carries the
-                // counts, so a pass is recorded once whenever it is seen.
-                let refreshes = &learning.status().release_refreshes;
-                match &self.refreshes_recorded {
-                    Some(seen) if seen != refreshes => {
-                        for (outcome, count) in refreshes {
-                            let passes = count.saturating_sub(seen.get(outcome).copied().unwrap_or(0));
-                            if passes > 0 {
-                                notes.push(Note {
-                                    phase: self.status.phase,
-                                    detail: format!("release refresh {outcome}"),
-                                    model_sha256: None,
-                                    values: vec![("release_refresh_passes", i128::from(passes))],
-                                });
-                            }
-                        }
-                        self.refreshes_recorded = Some(refreshes.clone());
-                    }
-                    Some(_) => {}
-                    None => self.refreshes_recorded = Some(refreshes.clone()),
-                }
-                // A new largest deep level law (deep reactions, #857
-                // F3): its atoms multiply the installation's successors.
-                let atoms = learning.status().largest_level_law_atoms;
-                if atoms > self.level_law_atoms_recorded {
-                    notes.push(Note {
-                        phase: self.status.phase,
-                        detail: "deep level law atoms".to_string(),
-                        model_sha256: None,
-                        values: vec![("largest_level_law_atoms", i128::try_from(atoms).unwrap_or(i128::MAX))],
-                    });
-                    self.level_law_atoms_recorded = atoms;
                 }
                 // The fill forecasts of decision labels since the last
                 // record (#754): orders forecast and Unknown by cause, as
@@ -907,9 +861,7 @@ impl Lifecycle {
                 if engine.state().model_cuts_verified()
                     && engine.state().model_unavailable.is_none()
                     && engine.state().model_fault.is_none()
-                    && (learner::pins_epoch(engine.state(), engine.state().applicable_installed_control(now_ns).ok())
-                        || !model.market.conditional_exposure.complete
-                        || model.market.conditional_exposure.points.is_empty())
+                    && learner::pins_epoch(engine.state(), engine.state().applicable_installed_control(now_ns).ok())
                 {
                     self.status.refusal = Some("retaining live market memory until renewal".into());
                     return Ok(());
@@ -1105,8 +1057,8 @@ impl Lifecycle {
         let installed = state.control.as_ref().and_then(|control| control.sha256().ok());
         if installed != self.reduction_of {
             let table = state.control.as_ref().and_then(|control| control.continuation.released.as_ref());
-            self.status.release_solve = table.map(|table| table.solve_summary());
-            self.status.release_enclosure = table.map(|table| table.enclosure_sources()).unwrap_or_default();
+            self.status.execution_surface = table.map(|table| table.surface_summary());
+
             self.reduction_of = installed;
         }
         if let Some(control) = &state.control {

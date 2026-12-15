@@ -95,6 +95,13 @@ pub fn minimize(
                 {
                     best = v;
                     moved = true;
+                    // A deterministic objective cannot improve on the
+                    // newly accepted point by returning to the previous
+                    // one. Only omit a bit-exact reversal: the rounded
+                    // reverse step can land on a different coordinate.
+                    if sign < 0. && (x[j] + step).to_bits() == previous.to_bits() {
+                        break;
+                    }
                 } else {
                     x[j] = previous;
                 }
@@ -383,4 +390,30 @@ pub fn stability_certificate(
     }
     let bound = workspace.certify(margin, iterations)?;
     Ok((bound, workspace.witness))
+}
+
+#[test]
+fn pattern_search_skips_only_exact_reversals() {
+    let mut tried = Vec::new();
+    let mut calls = 0;
+    let fit = minimize(&[0.], 0., || {
+        calls += 1;
+        (calls == 3).then_some(Termination::Deadline)
+    }, |x| {
+        tried.push(x[0]);
+        Ok((x[0] + 2.).powi(2))
+    }).unwrap();
+    assert_eq!(tried, [0., -1., -2.]);
+    assert_eq!(fit.parameters, [-2.]);
+    assert_eq!(fit.evaluations, 3);
+    assert_eq!(fit.termination, Termination::Deadline);
+
+    // The negative move rounds to -1. The reverse move lands at
+    // zero, a distinct point from the tiny positive origin.
+    let mut calls = 0;
+    let fit = minimize(&[1e-20], 0., || {
+        calls += 1;
+        (calls == 3).then_some(Termination::Deadline)
+    }, |x| Ok(if x[0] > 0. { 2. } else { x[0].abs() })).unwrap();
+    assert_eq!(fit.parameters, [0.]);
 }

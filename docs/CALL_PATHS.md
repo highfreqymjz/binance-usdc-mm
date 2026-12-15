@@ -20,15 +20,9 @@
 
 ## 学习、决策和执行
 
-- 全簿由 `facts::Book` 维护。深档队列经 `learner/depth_statistics.rs` 累计有效区间时间及价量，发布到 `QueueRemovalEvidence::depth`，供 `depth_rates`、`CandidateDomain::of` 和 `queue_entry` 读取。`learning_window::Assembler` 按深度树、覆盖、代际、自有量上下界缓存一个采样结果。`depth_levels::DepthLevels` 先评分再更新。深度缩短时由 `shorter_depth → shorten → restart_depth_fit` 换窗，拒收帧不会进入原深度的估计。`MarketState::observe_book → flow::Flow` 排列两侧访问次序。
-- `State::release_from_facts → sizing::hints → reference::SideDomain::priority → decide::exposure` 形成联合支持。价格响应和 FIFO 使用同一外部成交标记。单笔包保留驱动组，复合包由 `market_events::packet::compose` 合并需求。
-- `publication::SharedOrdinary → local::finite_tail → absorption::escape` 验证库存尾部。非单调事件和迟报保留在联合算子内。有限时间传播保留真实日历边界。
-- 普通空仓由 `select::optimize_live_quotes → decide::exposure → publication::opening_support → SharedOrdinary::build → opening::Cut::build → LocalScan::read → Selector::read_staged` 直接估值。条件事件经 `opening_race → node_row → RewardEdge` 进入分支效用。失败记录 local_failure 并返回 Unknown，无第二次扫描。持仓和保护由独立的发布表读取路径处理。
-
-
-1. **学习状态**　`model_lifecycle/host.rs` 启动或恢复学习任务。`Learning::observe → LearnerState::observe`，公开流估计和联合拟合见 `public_learner.rs`、`joint` 下的 fitting、hawkes、online 模块。学习检查点与交易日志分开管理。
-2. **模型发布**　从 `ControlSolver::solve` 跟到核心 `control/publication::build`。`ProductionLaw::predict` 提供事件预测。事件生成、状态转移和联合成交见 `control/kernel`。滚动求解由 `publication/rolling::solve` 进入 `uniformize_grid_with`，有限期尾值见 `local::finite_tail`。连接层 `model_lifecycle::tick` 经 `Engine::install_model` 和 `switch_model` 管理发布。
-3. **报价决策**　`Session::tick_model` 和 `submit_cut` 交接决策快照。后台从 `State::decide` 进入 `control/select::optimize_live_quotes` 和 `control/decide::decide_over_support`。实盘扫描按提案顺序保留基线和首个优势下界严格为正的候选，覆盖范围随决策记录。结果回到会话后由 `Engine::commit_decision` 提交，`apply_decision` 更新状态。
+1. **行情与学习**　facts::Book 接收深度，State::refresh_market 扣除自身展示并更新 Surface。Event::PublicTrade 更新真实订单的 FIFO 信念及条件服务样本。实际成交只入私有账务。成熟标签由 model_lifecycle/learner/private_calibration.rs 计分。
+2. **模型发布**　QuotePublisher 经 State::release_from_facts 生成 SurfaceBinding。ControlSnapshot 绑定实际模型、水位、授权和经济适用窗口。
+3. **报价决策**　Session::tick_model → submit_cut → State::decide → control/select::optimize_live_quotes → decide::select → Query::tilted。DesiredState 生成的计划须与候选一致，Engine::commit_decision 复验模型、价格、代际、风险和可达库存。State::decision_fill_forecasts 冻结实际订单的前瞻预测。
 4. **命令发送**　`Driver::start_dispatch → AsyncDispatch::start`。在 `execution.rs` 查看引擎绑定、意图、发送许可与 `await_attempt`、`send_permitted`，在 `network/command.rs` 查看 `CommandIo::send_validated`。普通写命令走 WS。
 5. **结果回流**　`CommandChannel::answer → command_link::response_of → AsyncDispatch::poll`。命令响应、私有订单事件和后续对账分别见 `outcome.rs`、`private.rs`、`reconcile.rs`。查未决责任时需同时追踪三条路径。
 6. **退出与接管**　正常退出见 `daemon::exit_before_stop` 与 `Driver::safe_exit`。独立服务 `mm-watchdog-run` 从 Watchdog 进入 `watchdog::run → run_claimed`。这两条路径处理实际订单和账户责任。

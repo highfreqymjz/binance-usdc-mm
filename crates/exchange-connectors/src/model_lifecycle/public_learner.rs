@@ -1068,7 +1068,7 @@ impl PublicState {
     /// observed span. It is an amount-of-evidence proxy that says when the
     /// law must be re-read, not a proven period over which its forecast
     /// holds; it is not the release applicability H nor any solve budget
-    /// (`ControlSolver::solve`). A fresh WAL/account cut cannot roll it.
+    /// (`QuotePublisher`). A fresh WAL/account cut cannot roll it.
     pub(super) fn review_at_ns(&self, now_ns: u64) -> Option<u64> {
         let candidate = self.incumbent()?;
         let (at, span) = match &self.trainer {

@@ -44,17 +44,7 @@ impl EconomicPrice {
         Ok(Self(i128::from(bid) + i128::from(ask)))
     }
 
-    fn from_execution_atoms(atoms: i64) -> Result<Self> {
-        if atoms <= 0 {
-            return Err("invalid execution price".into());
-        }
-        Ok(Self(2 * i128::from(atoms)))
-    }
 
-    /// Exact twice-mid for bounds on execution prices.
-    pub(crate) fn twice_atoms(self) -> i128 {
-        self.0
-    }
 
     /// Value the signed inventory in settlement currency at this exact BBO.
     pub fn inventory_value(self, contract: &Contract, position_atoms: i64) -> Result<Interval> {
@@ -84,12 +74,6 @@ impl AccountingMark {
         position_value(contract, position_atoms, self.0, MARK_ATOM_SCALE)
     }
 
-    /// Funding uses the signed position and the Official Mark at settlement.
-    pub(crate) fn funding_cash(
-        self, contract: &Contract, position_atoms: i64, rate: Interval,
-    ) -> Result<Interval> {
-        self.inventory_value(contract, position_atoms)?.mul(rate)?.scale(-1.0)
-    }
 
 }
 
@@ -282,77 +266,11 @@ pub(crate) fn economic_margin_atoms(
     Ok(margin)
 }
 
-/// Full resource reservation for an opening order generation at a known
-/// account state. Margin and the maximum fee liability are separate native
-/// account obligations, so both occupy capital while the order can still
-/// execute.
-pub(crate) fn economic_opening_order_reserve_atoms(
-    contract: &Contract,
-    position_atoms: i64,
-    side: i8,
-    quantity_atoms: i64,
-    price_atoms: i64,
-    at_ns: u64,
-) -> Result<i128> {
-    if quantity_atoms < 0 || !matches!(side, -1 | 1) {
-        return Err("invalid opening-order resource reservation".into());
-    }
-    if quantity_atoms == 0 {
-        return Ok(0);
-    }
-    let margin = contract.opening_order_margin(position_atoms, side, quantity_atoms, price_atoms)?;
-    let fee = economic_opening_order_fee_reserve_atoms(contract, quantity_atoms, price_atoms, at_ns)?;
-    margin
-        .checked_add(fee)
-        .ok_or_else(|| "opening-order margin and fee reserve overflow".into())
-}
-
-/// Conservative positive fee liability for the remaining quantity of one
-/// working Maker generation. A rebate is not available capital until booked.
-pub(crate) fn economic_opening_order_fee_reserve_atoms(
-    contract: &Contract,
-    quantity_atoms: i64,
-    price_atoms: i64,
-    at_ns: u64,
-) -> Result<i128> {
-    if quantity_atoms < 0 {
-        return Err("negative outstanding opening-order fee quantity".into());
-    }
-    if quantity_atoms == 0 {
-        return Ok(0);
-    }
-    contract.execution_fee_reserve(price_atoms, quantity_atoms, false, at_ns)
-}
 
 
-/// Self-financing reward of an execution at the contemporaneous BBO,
-/// with the signed execution quantity and its fee in settlement currency.
-pub(crate) fn economic_execution(
-    contract: &Contract, quantity_atoms: i64, x: Option<EconomicPrice>, execution_atoms: i64, fee: Interval,
-) -> Result<Interval> {
-    let x = x.ok_or("Unknown: execution lacks its economic BBO")?;
-    let execution = EconomicPrice::from_execution_atoms(execution_atoms)?;
-    position_value(contract, quantity_atoms, x.0 - execution.0, 2)?.sub(fee)
-}
 
-/// Money value of `quantity_atoms` moved by `ticks` price ticks (a real
-/// expected offset), enclosed outward: quantity × ticks × tick × multiplier
-/// / money scale.
-pub(crate) fn tick_offset_value(contract: &Contract, quantity_atoms: i64, ticks: f64) -> Result<Interval> {
-    if !ticks.is_finite() {
-        return Err("invalid tick offset".into());
-    }
-    let atoms = position_value(contract, quantity_atoms, i128::from(contract.units().tick), 1)?;
-    atoms.mul(Interval::point(ticks))
-}
 
-/// Net cash of one execution in the same native units as economic_execution.
-pub(crate) fn execution_cash(
-    contract: &Contract, quantity_atoms: i64, execution_atoms: i64, fee: Interval,
-) -> Result<Interval> {
-    let execution = EconomicPrice::from_execution_atoms(execution_atoms)?;
-    position_value(contract, quantity_atoms, -execution.0, 2)?.sub(fee)
-}
+
 
 /// Enclosures for economic profit (money) and request count and capital-time
 /// in their own units. Risk is not a separate
@@ -468,10 +386,12 @@ pub struct MakerFee {
 }
 
 impl MakerFee {
+    #[cfg(test)]
     pub(crate) fn exact_zero(self) -> bool {
         self.rate_millibp == 0 && self.fee_residual_rate == Interval::point(0.0)
     }
 
+    #[cfg(test)]
     pub(crate) fn absolute_fee_per_atom(self, maximum_price: i64, notional: Interval) -> Result<Interval> {
         let official = self.official_execution(maximum_price, 1).ok_or("Unknown: uncovered execution fee")?;
         let residual = self.fee_residual_rate;
@@ -481,6 +401,7 @@ impl MakerFee {
     /// Upper bound in integer settlement atoms, including separate rounding
     /// on each possible partial fill. For a protective sweep the interval
     /// evaluator also allows one full fee quantum per quantity atom.
+    #[cfg(test)]
     pub(crate) fn collateral_debit(self, price: i64, unit: Interval, money: Interval,
         volume: i128, sweep: bool) -> Option<i128>
     {
@@ -610,6 +531,7 @@ impl MakerFee {
     /// quantum per quantity atom can be lost or added, and the result is
     /// an integer number of quanta. Integral rates on the execution grid
     /// incur no rounding. Only the uncalibrated taker schedule applies.
+    #[cfg(test)]
     pub(crate) fn sweep_fee(self, notional: Interval, atoms: i64) -> Result<Interval> {
         if self.rate_millibp < 0 || atoms <= 0 || self.fee_residual_rate != Interval::point(0.0)
             || notional.lower <= 0.0 || self.units_per_money <= 0

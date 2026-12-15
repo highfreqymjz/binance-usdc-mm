@@ -256,7 +256,7 @@ impl PhaseLaw {
         let mut n = 0u64;
         loop {
             work.charge(k)?;
-            let weight = crate::control::value::reward_moments::poisson_weight(&tails, n)?;
+            let weight = crate::control::value::poisson_weight(&tails, n)?;
             let tail = tails.advance()?;
             for (target, value) in accumulated.iter_mut().zip(&current) {
                 *target = target.weighted(weight, *value)?.probability()?;
@@ -352,7 +352,7 @@ impl PhaseLaw {
     fn formation_score(&self, atoms: &[(f64, f64)], work: &mut dyn crate::control::inventory::SolverWork) -> Result<f64> {
         use crate::control::interval::Interval;
         use crate::control::inventory::{reserve_solver_items, with_workspace};
-        use crate::control::value::{PoissonTails, reward_moments::poisson_weight};
+        use crate::control::value::{PoissonTails, poisson_weight};
         // Only the unmarked density is consumed. Share P^n r among all
         // ages, r = answer rates, P = I + D0/lambda. No vector posterior
         // per atom and no stored history of powers.

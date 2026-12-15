@@ -19,7 +19,7 @@
 #          clean flat stop; otherwise it keeps protecting what is left.
 # restart  stop, then start.
 # update   verify and stage before stopping. Resume the ledger in place.
-# migrate separately seal a verified flat 229 epoch before starting 232.
+# migrate separately seal a verified flat 232 epoch before starting 237.
 #         Never delete old evidence or change the operating mandate.
 # status   release, services, memory and the last stop report.
 set -euo pipefail
@@ -525,7 +525,8 @@ def read(name):
     with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)) as f:
         return json.load(f)
 r, c = read("report.json"), read("config.json")
-if (r.get("clean_shutdown") is not True or type(r.get("position")) is not int or r["position"] != 0
+if (set(read("status.json")["halt_reasons"]) != {"shutdown_requested"}
+        or r.get("clean_shutdown") is not True or type(r.get("position")) is not int or r["position"] != 0
         or not {"shutdown_requested", "private_connection_lost"} <= set(r["halted"])
         or set(r["halted"]) - {"shutdown_requested", "private_connection_lost", "watchdog_unavailable", "server_clock_offset"}
         or r.get("failures") != 0 or r.get("decisions_chosen") != 0
@@ -632,7 +633,7 @@ if mode == "archive":
             shutil.copyfileobj(src, dst)
             dst.flush()
             os.fsync(dst)
-    for name in ("trader-learning-v34.json.gz", "public-learner.json", "control-learner.json", "model_lifecycle.json"):
+    for name in ("trader-learning-v44.json.gz", "public-learner.json", "control-learner.json", "model_lifecycle.json"):
         if name in os.listdir(fd):
             os.rename(name, name, src_dir_fd=fd, dst_dir_fd=dest)
     for name in targets[1:]:
@@ -663,18 +664,18 @@ import json,sys,pathlib
 old,new=map(json.loads,sys.argv[1:3])
 def epoch(v):
     return tuple(v[k] for k in ("state","model","snapshot","online_stats","learning_checkpoint"))
-if epoch(old)!=(229,70,141,14,"trader-learning-v34.json.gz") or epoch(new)!=(232,73,144,15,"trader-learning-v44.json.gz"):
+if epoch(old)!=(232,73,144,15,"trader-learning-v44.json.gz") or epoch(new)!=(237,74,145,15,"trader-learning-v45.json.gz"):
     sys.exit("unknown closed epoch transition")
 root=pathlib.Path(sys.argv[3])
 s=json.loads((root/'status.json').read_bytes())
 c=json.loads((root/'config.json').read_bytes())
 manifest=json.loads((pathlib.Path(sys.argv[4]).parent/'manifest.json').read_bytes())
-if (manifest["source_commit"]!="82a5b35d14096bed2232865c784c7f75c2eac052"
+if (manifest["source_commit"]!="14067bd3d25716617d6279248778721168436551"
     or c["binding"]["contract"]["identity"]["instrument"]!="SOLUSDC"
     or c["core"]["mandate"].get("operating")!={}
     or s["consumed_loss"]!=0 or s["missing_fees"]!=0 or s["position"]!=0
     or s["active_orders"] or s["pending_commands"] or s["runtime"]["decisions_chosen"]!=0
-    or set(s["halt_reasons"])-{"server_clock_offset"}):
+    or set(s["halt_reasons"])!={"shutdown_requested"}):
     sys.exit("source epoch not eligible for flat closure")
 PYGATE
   else

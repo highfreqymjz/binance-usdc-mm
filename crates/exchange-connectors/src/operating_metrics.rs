@@ -2157,21 +2157,9 @@ impl OperatingMetrics {
             "decision_sequence": decision.map(|record| record.sequence),
             // The installed release's reduction readings (§5.0): its
             // refusals by name, rows, nonzeros, structural bound and work.
-            "release_solve": state.control.as_ref()
+            "execution_surface": state.control.as_ref()
                 .and_then(|control| control.continuation.released.as_ref())
-                .map(|table| table.solve_summary()),
-            // How that release weighed its reference proposals (#752).
-            // Its largest enclosure reward term over the pieces, and the
-            // disposal's (diagnostic; the full list is in the status).
-            "release_enclosure": state.control.as_ref()
-                .and_then(|control| control.continuation.released.as_ref())
-                .map(|table| {
-                    let sources = table.enclosure_sources();
-                    let piece = sources.iter().filter(|source| !source.disposal)
-                        .max_by(|a, b| a.term.contribution.total_cmp(&b.term.contribution)).cloned();
-                    let disposal = sources.into_iter().find(|source| source.disposal);
-                    serde_json::json!({ "largest_piece": piece, "disposal": disposal })
-                }),
+                .map(|table| table.surface_summary()),
         }));
         if let Some(identity) = &state.service_identity {
             event = event.value("service_identity_sequence", identity.sequence);

@@ -349,33 +349,6 @@ impl MarkLaw {
         survival * fraction
     }
 
-    /// Relative weights for a refinement of one physical transition.
-    /// The transition rate already contains its absolute mark mass.
-    /// None requests a coarser partition when a positive geometric
-    /// component would lose relative precision in the subnormal range.
-    pub(crate) fn partition_weight(
-        &self, offset: i64, origin: i64, lo: i64, hi: Option<i64>,
-    ) -> Result<Option<f64>> {
-        if origin < 1 || lo < origin || hi.is_some_and(|end| end < lo) {
-            return Err("invalid mark partition interval".into());
-        }
-        if offset != self.tail_offset || self.tail_probability == 0.0 {
-            return self.quantity_interval_mass(offset, lo, hi).map(Some);
-        }
-        if origin < self.tail_start {
-            // A mixed partition has finite-bin weights in absolute
-            // units. Do not cancel the tail probability in only part
-            // of it, even for a subinterval wholly inside the tail.
-            if self.geometric_quantity_mass(offset, lo, hi)
-                .is_some_and(|(_, part)| part < f64::MIN_POSITIVE)
-            {
-                return Ok(None);
-            }
-            return self.quantity_interval_mass(offset, lo, hi).map(Some);
-        }
-        let weight = self.geometric_weight(origin, lo, hi);
-        Ok((weight >= f64::MIN_POSITIVE).then_some(weight))
-    }
 
     /// E[g(Q)] for g(q) = q/(q + s) (`Channel::excitation_strength`) under
     /// this law, every offset together (g reads the quantity only). A bin

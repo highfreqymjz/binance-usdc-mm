@@ -3815,7 +3815,7 @@ impl DecisionLabels {
             // capacity still held by earlier open decisions.
             let trace_bytes = |pair: [&Option<Forecast>; 2]| pair.into_iter().flatten()
                 .filter_map(|f| f.trace.as_ref())
-                .map(|t| t.levels.capacity() * size_of::<(u32, f64)>()).sum::<usize>();
+                .map(|t| t.levels.capacity() * size_of::<(u64, f64)>()).sum::<usize>();
             let remaining = self.labels.iter().fold(budget, |left, label| {
                 left.saturating_sub(trace_bytes([&label.base, &label.corrected]))
             });

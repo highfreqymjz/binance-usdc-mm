@@ -53,22 +53,15 @@ impl MarkReceiptPair {
 /// BBO the Mark it gives, (bid + ask + b/s)/2 atoms, is the Mark's ceiling
 /// to half atoms, and the true Mark lies in the half atom below it. Every
 /// whole-atom boundary is a half-atom point, so the margin's Mark — the
-/// exact Mark rounded up to whole atoms (`kernel::generator`) — is the
-/// same bit for bit, and so is the generator's basis feature, read at half
-/// atoms. Funding, which reads the exact Mark, carries the half atom in
-/// its reward enclosure (`release::funding_jump`). No transition that
-/// moves fills reads the Mark (`joint_fill`: an Official Mark change
-/// leaves the orders as they are); a policy acting on margin would have to
-/// re-examine this. The distinct bases are then the whole-atom values the
-/// basis takes, whatever the number of pairs or the forgetting rate.
+/// exact Mark rounded up to whole atoms — is unchanged. Execution prices
+/// remain separate from these accounting statistics.
 pub fn quantized_basis(basis: i128) -> Result<i128> {
     let scale = 10_i128.pow(u32::from(crate::facts::MARK_EXACT_SCALE));
     let up = basis.div_euclid(scale) + i128::from(basis.rem_euclid(scale) != 0);
     up.checked_mul(scale).ok_or_else(|| "Official Mark basis overflow".into())
 }
 
-/// The Mark update law's sufficient statistics (`kernel::market_events::
-/// MarkUpdateLaw`), each pair weighted exp(−η·age) at the published
+/// Each pair of Mark observations is weighted exp(−η·age) at the published
 /// forgetting rate η: the weight of the pairs, their weighted duration, the
 /// weight of each closing basis 2M − (bid + ask) (10^-MARK_EXACT_SCALE
 /// atoms) quantized up to whole atoms within one covered BBO epoch.

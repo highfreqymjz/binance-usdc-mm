@@ -1,14 +1,30 @@
-//! Shared numerical primitives of the value layer: Fox–Glynn Poisson
-//! weights and tails (`PoissonTails`) and the published
-//! per-node values a piece's physical cash moments are read into
-//! (`ReleasedMoments`). The one production value solve is the coupled cash
-//! moment propagation of `reward_moments::uniformize_grid_with`.
-
 use super::inventory::SolverWork;
 use crate::Result;
 
-mod price_quotient;
-pub(crate) mod reward_moments;
+use super::interval::Interval;
+pub(crate) fn poisson_weight(tails: &PoissonTails, step: u64) -> Result<Interval> {
+    pmf_interval(tails.pmf(step))
+}
+
+pub(crate) fn pmf_interval((weight, error): (f64, f64)) -> Result<Interval> {
+    if !error.is_finite() || error >= 1.0 {
+        return Interval::new(0.0, 1.0);
+    }
+    let error = Interval::point(error);
+    let one = Interval::point(1.0);
+    let estimate = Interval::point(weight);
+    let lower = estimate.div_positive(one.add(error)?)?.lower.next_down();
+    // A subnormal (including zero) needs one absolute rounding unit
+    // before correcting the relative error of the exponential.
+    let numerator = if weight < f64::MIN_POSITIVE {
+        Interval::point(weight.next_up())
+    } else {
+        estimate
+    };
+    let upper = numerator.div_positive(one.sub(error)?)?.upper.next_up();
+    Interval::new(lower.max(0.0), upper.min(1.0))
+}
+
 const EPS: f64 = f64::EPSILON;
 
 /// ln Γ(z) for z ≥ 1 (Lanczos, g = 7, nine terms) with an absolute
@@ -55,32 +71,14 @@ pub(crate) fn poisson_pmf(k: u64, x: f64) -> (f64, f64) {
     (exponent.exp(), error.exp_m1() + EPS)
 }
 
-/// The weight S(m) = Pr(N > m) and the tail moments M1(m) = E[(N − m)₊],
-/// M2(m) = E[(N − m)₊((N − m)₊ − 1)], each with an absolute error bound.
+/// Poisson survival probability with absolute error.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PoissonTail {
     pub survival: f64,
     pub survival_error: f64,
-    pub m1: f64,
-    pub m1_error: f64,
-    pub m2: f64,
-    pub m2_error: f64,
 }
 
-impl PoissonTail {
-    pub(crate) fn m1_upper(&self) -> f64 {
-        self.m1 + self.m1_error
-    }
-
-    pub(crate) fn m2_upper(&self) -> f64 {
-        self.m2 + self.m2_error
-    }
-}
-
-/// Tails of one Poisson mean x: S(m) = Pr(N > m), M1(m) = E[(N − m)₊] and the
-/// factorial moment M2(m) = E[(N − m)₊((N − m)₊ − 1)], each with an absolute
-/// error bound, for any m in O(1) after an O(√x) table (Fox–Glynn).
-///
+/// Survival at any index in constant time after constructing the table.
 /// Weights. From the mode μ = ⌊x⌋ with w_μ = 1, w_{k+1} = w_k x/(k + 1) and
 /// w_{k−1} = w_k k/x; each step adds at most 2ε to a weight's relative
 /// error, so |ŵ_k/w_k − 1| ≤ 2ε|k − μ| (to first order, the constant 1.01
@@ -97,13 +95,7 @@ impl PoissonTail {
 /// p̂_k = ŵ_k/W carries the normalization error δ = E/W besides its
 /// rounding.
 ///
-/// Tails. On [L − 1, R], with p̂ = 0 outside [L, R], backward from R:
-///   S(m) = S(m + 1) + p̂_{m+1},  M1(m) = M1(m + 1) + S(m),
-///   M2(m) = M2(m + 1) + 2 M1(m + 1),
-/// identities of the tails, each a sum of nonnegative terms. Below L − 1 the
-/// truncated weights vanish, so with n = L − 1 − m:
-///   S(m) = S(L − 1),  M1(m) = M1(L − 1) + n S(L − 1),
-///   M2(m) = M2(L − 1) + 2n M1(L − 1) + n(n − 1) S(L − 1).
+/// Backward survival S(m)=S(m+1)+p(m+1). Below L−1 it is constant.
 /// Above R the omitted tail contracts by at least the geometric
 /// majorant ratio per step, including the excess factorial moments.
 /// The error of a tail is its value times the normalization and rounding
@@ -125,7 +117,7 @@ struct TailTable {
     /// p̂_k for k in [L, R].
     probability: Vec<f64>,
     /// S, M1, M2 at m = L − 1 + i (i = 0 is m = L − 1, absent when L = 0).
-    tails: Vec<[f64; 3]>,
+    tails: Vec<f64>,
     /// The first m of `tails`.
     first: u64,
     /// δ: the normalization error relative to the normalized values.
@@ -140,7 +132,6 @@ struct TailTable {
 }
 
 impl PoissonTails {
-
     pub(crate) fn admitted(mean: f64, work: &mut dyn SolverWork) -> Result<Self> {
         if !(mean.is_finite() && mean >= 0.0) {
             return Err("invalid Poisson mean".into());
@@ -149,7 +140,10 @@ impl PoissonTails {
             work.charge(items)?;
             work.reserve_memory(bytes)
         })?;
-        Ok(Self { next: 0, table: std::sync::Arc::new(table) })
+        Ok(Self {
+            next: 0,
+            table: std::sync::Arc::new(table),
+        })
     }
 
     /// The tail at the next m (0 on the first call).
@@ -170,16 +164,27 @@ impl PoissonTails {
     pub(crate) fn pmf(&self, m: u64) -> (f64, f64) {
         self.table.pmf(m)
     }
-
 }
 
 impl TailTable {
     fn new(x: f64, mut admit: impl FnMut(usize, usize) -> Result<()>) -> Result<Self> {
-        admit(1, std::mem::size_of::<Self>() + std::mem::size_of::<[f64; 4]>())?;
+        admit(
+            1,
+            std::mem::size_of::<Self>() + std::mem::size_of::<[f64; 4]>(),
+        )?;
         if x == 0.0 {
             return Ok(Self {
-                mean: 0.0, left: 0, right: 0, probability: vec![1.0], tails: vec![[0.0; 3]], first: 0,
-                normalization: 0.0, left_mass: 0.0, right_weight: 0.0, right_ratio: 0.0, reach: 0,
+                mean: 0.0,
+                left: 0,
+                right: 0,
+                probability: vec![1.0],
+                tails: vec![0.],
+                first: 0,
+                normalization: 0.0,
+                left_mass: 0.0,
+                right_weight: 0.0,
+                right_ratio: 0.0,
+                reach: 0,
             });
         }
         if x > (u64::MAX / 4) as f64 {
@@ -194,7 +199,10 @@ impl TailTable {
             let r = x / (r_index as f64 + 1.0);
             let q = 1.0 - r;
             let big = r_index as f64;
-            (w * r / q, w * (big * big * r / q + 2.0 * big * r / (q * q) + r * (1.0 + r) / (q * q * q)))
+            (
+                w * r / q,
+                w * (big * big * r / q + 2.0 * big * r / (q * q) + r * (1.0 + r) / (q * q * q)),
+            )
         };
         loop {
             let index = mode + right_weights.len() as u64 - 1;
@@ -207,7 +215,9 @@ impl TailTable {
             // Charge the new sample and leave room for geometric capacity
             // growth and the old allocation during reallocation.
             admit(1, 4 * std::mem::size_of::<f64>())?;
-            right_weights.try_reserve(1).map_err(|_| "Poisson tail table allocation refused")?;
+            right_weights
+                .try_reserve(1)
+                .map_err(|_| "Poisson tail table allocation refused")?;
             right_weights.push(next);
             total += next;
         }
@@ -221,7 +231,11 @@ impl TailTable {
                 return 0.0;
             }
             let rho = l as f64 / x;
-            if rho < 1.0 { w * rho / (1.0 - rho) } else { f64::INFINITY }
+            if rho < 1.0 {
+                w * rho / (1.0 - rho)
+            } else {
+                f64::INFINITY
+            }
         };
         loop {
             let reach = (left.max(1) as f64).powi(2);
@@ -230,7 +244,9 @@ impl TailTable {
             }
             let next = lowest * left as f64 / x;
             admit(1, 4 * std::mem::size_of::<f64>())?;
-            left_weights.try_reserve(1).map_err(|_| "Poisson tail table allocation refused")?;
+            left_weights
+                .try_reserve(1)
+                .map_err(|_| "Poisson tail table allocation refused")?;
             left_weights.push(next);
             total += next;
             lowest = next;
@@ -242,10 +258,18 @@ impl TailTable {
         let (right_mass_scaled, _) = right_remainder(right_w, right);
         let normalization = (left_mass_scaled + right_mass_scaled) / w_total;
         // p̂ on [L, R].
-        let length = usize::try_from(right - left + 1).map_err(|_| "Poisson tail table size overflow")?;
-        admit(length, length.checked_mul(std::mem::size_of::<f64>()).ok_or("Poisson weights overflow")?)?;
+        let length =
+            usize::try_from(right - left + 1).map_err(|_| "Poisson tail table size overflow")?;
+        admit(
+            length,
+            length
+                .checked_mul(std::mem::size_of::<f64>())
+                .ok_or("Poisson weights overflow")?,
+        )?;
         let mut probability = Vec::new();
-        probability.try_reserve_exact(length).map_err(|_| "Poisson tail table allocation refused")?;
+        probability
+            .try_reserve_exact(length)
+            .map_err(|_| "Poisson tail table allocation refused")?;
         for w in left_weights.iter().rev() {
             probability.push(w / w_total);
         }
@@ -254,21 +278,32 @@ impl TailTable {
         }
         // Tails on [L − 1, R] backward (m = L − 1 only when L > 0).
         let first = left.saturating_sub(1);
-        let count = usize::try_from(right - first + 1).map_err(|_| "Poisson tail table size overflow")?;
-        admit(count, count.checked_mul(std::mem::size_of::<[f64; 3]>()).ok_or("Poisson tails overflow")?)?;
+        let count =
+            usize::try_from(right - first + 1).map_err(|_| "Poisson tail table size overflow")?;
+        admit(
+            count,
+            count
+                .checked_mul(std::mem::size_of::<f64>())
+                .ok_or("Poisson tails overflow")?,
+        )?;
         let mut tails = Vec::new();
-        tails.try_reserve_exact(count).map_err(|_| "Poisson tail table allocation refused")?;
-        tails.resize(count, [0.0; 3]);
-        let (mut s, mut m1, mut m2) = (0.0_f64, 0.0_f64, 0.0_f64);
+        tails
+            .try_reserve_exact(count)
+            .map_err(|_| "Poisson tail table allocation refused")?;
+        tails.resize(count, 0.);
+        let mut s = 0.;
         for m in (first..right).rev() {
-            let previous_m1 = m1;
             s += probability[(m + 1 - left) as usize];
-            m2 += 2.0 * previous_m1;
-            m1 += s;
-            tails[(m - first) as usize] = [s, m1, m2];
+            tails[(m - first) as usize] = s;
         }
         Ok(Self {
-            mean: x, left, right, probability, tails, first, normalization,
+            mean: x,
+            left,
+            right,
+            probability,
+            tails,
+            first,
+            normalization,
             left_mass: left_mass_scaled / w_total,
             right_weight: right_w / w_total,
             right_ratio: x / (right as f64 + 1.0),
@@ -281,66 +316,55 @@ impl TailTable {
     /// from R down to m (three per step, nonnegative terms).
     fn rounding(&self, m: u64) -> f64 {
         let steps = self.right.saturating_sub(m) as f64;
-        1.01 * EPS * (2.0 * self.reach as f64 + (self.right - self.left + 1) as f64 + 3.0 * steps + 4.0)
+        1.01 * EPS
+            * (2.0 * self.reach as f64 + (self.right - self.left + 1) as f64 + 3.0 * steps + 4.0)
     }
 
-    /// The right remainders (S, M1, M2) beyond R at m ≤ R.
-    fn right_remainders(&self, m: u64) -> [f64; 3] {
-        if self.right_weight == 0.0 {
-            return [0.0; 3];
-        }
-        let r = self.right_ratio;
-        let q = 1.0 - r;
-        let d = self.right.saturating_sub(m) as f64;
-        let w = self.right_weight;
-        [
-            w * r / q,
-            w * (d * r / q + r / (q * q)),
-            w * (d * d * r / q + 2.0 * d * r / (q * q) + r * (1.0 + r) / (q * q * q)),
-        ]
+    fn right_remainder(&self) -> f64 {
+        self.right_weight * self.right_ratio / (1. - self.right_ratio)
     }
 
     fn at(&self, m: u64) -> PoissonTail {
         if self.mean == 0.0 {
-            return PoissonTail { survival: 0.0, survival_error: 0.0, m1: 0.0, m1_error: 0.0, m2: 0.0, m2_error: 0.0 };
+            return PoissonTail {
+                survival: 0.0,
+                survival_error: 0.0,
+            };
         }
         if m >= self.right {
-            let [s, m1, m2] = self.right_remainders(self.right);
+            let s = self.right_remainder();
             // p(k+d) <= p(k) r^d for k>R, d=m-R. A constant error
             // beyond R can make a relative posterior tolerance unreachable.
             let mut steps = m - self.right;
             let mut ratio = self.right_ratio.next_up().min(1.0);
             let mut factor = 1.0_f64;
             while steps != 0 {
-                if steps & 1 != 0 { factor = (factor * ratio).next_up().min(1.0); }
+                if steps & 1 != 0 {
+                    factor = (factor * ratio).next_up().min(1.0);
+                }
                 ratio = (ratio * ratio).next_up().min(1.0);
                 steps >>= 1;
             }
-            let bound = |tail: f64| if tail == 0.0 { 0.0 } else { (tail * factor).next_up() };
-            return PoissonTail { survival: 0.0, survival_error: bound(s), m1: 0.0, m1_error: bound(m1), m2: 0.0, m2_error: bound(m2) };
+            let bound = |tail: f64| {
+                if tail == 0.0 {
+                    0.0
+                } else {
+                    (tail * factor).next_up()
+                }
+            };
+            return PoissonTail {
+                survival: 0.0,
+                survival_error: bound(s),
+            };
         }
-        let (values, left_gap, extra) = if m >= self.first {
-            (self.tails[(m - self.first) as usize], 0.0, 0.0)
-        } else {
-            // Closed form below L − 1 (the table starts at L − 1 ≥ 0 here).
-            let [s, m1, m2] = self.tails[0];
-            let n = (self.first - m) as f64;
-            let values = [s, m1 + n * s, m2 + 2.0 * n * m1 + n * (n - 1.0) * s];
-            (values, (self.left - m) as f64, 6.0 * EPS)
-        };
-        let relative = self.normalization + self.rounding(m) + extra;
-        let right = self.right_remainders(m);
-        let error = |value: f64, remainder: f64, gap_power: i32| {
-            (value * relative + remainder + self.left_mass * left_gap.powi(gap_power) * f64::from(u8::from(left_gap > 0.0)))
-                * (1.0 + 4.0 * EPS)
-        };
+        let survival = self.tails[m.saturating_sub(self.first) as usize];
+        let left = if m < self.first { self.left_mass } else { 0. };
+        let survival_error =
+            (survival * (self.normalization + self.rounding(m)) + self.right_remainder() + left)
+                * (1. + 4. * EPS);
         PoissonTail {
-            survival: values[0],
-            survival_error: error(values[0], right[0], 0),
-            m1: values[1],
-            m1_error: error(values[1], right[1], 1),
-            m2: values[2],
-            m2_error: error(values[2], right[2], 2),
+            survival,
+            survival_error,
         }
     }
 
@@ -352,6 +376,9 @@ impl TailTable {
             return poisson_pmf(m, self.mean);
         }
         let p = self.probability[(m - self.left) as usize];
-        (p, (self.normalization + self.rounding(self.right)) * (1.0 + 4.0 * EPS))
+        (
+            p,
+            (self.normalization + self.rounding(self.right)) * (1.0 + 4.0 * EPS),
+        )
     }
 }

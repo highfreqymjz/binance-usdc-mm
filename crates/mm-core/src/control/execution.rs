@@ -159,7 +159,7 @@ pub struct ExecutionBelief {
     /// (exchange ms of a depth update, best bid and ask in ticks after it)
     /// of the depth updates a later print may still precede: the resting
     /// best a print's allocation condition reads is that of the last depth
-    /// update no later than the print (`observe_trade`), not a book that
+    /// update strictly before the print (`observe_trade`), not a book that
     /// already holds updates after it. Bounded by the published budget's
     /// live entries; the oldest leaves first.
     best_by_depth: imbl::Vector<(u64, [Option<i64>; 2])>,
@@ -275,6 +275,12 @@ impl ExecutionBelief {
         let mut work = FilterWork::of(budget);
         if tick <= 0 || lot <= 0 {
             return Err("invalid units".into());
+        }
+        // Never carry a pre-bridge best across an observation gap.
+        if self.depth_rebased || self.depth_ms.is_some_and(|ms|
+            self.best_by_depth.back().is_some_and(|entry| entry.0 > ms))
+        {
+            self.best_by_depth = Default::default();
         }
         // The best of this depth update, for prints that precede later ones.
         if let Some(ms) = self.depth_ms
@@ -606,6 +612,9 @@ impl ExecutionBelief {
         budget: Option<super::model::QueueFilterBudget>,
     ) -> Result<()> {
         let mut work = FilterWork::of(budget);
+        // RPI-only prints still excite public flow but supply no ordinary
+        // queue service and require no allocation law or historical best.
+        if ordinary_lots == Some(0) { return Ok(()); }
         let resting_best_ticks = self.resting_best_before_print(aggressor, resting_best_ticks);
         let allocation = |order: &OrderBelief, lots: i64| -> Option<f64> {
             let best = resting_best_ticks?;
@@ -659,7 +668,6 @@ impl ExecutionBelief {
                 if order.queue_track.as_ref().is_some_and(|track| track.reached) {
                     // Reached orders remain at risk up to the remaining size.
                     // Already reported executions must not serve them twice.
-                    if ordinary_lots == Some(0) { break 'order; }
                     let key = OrderKey { id: order.order_id, generation: order.generation };
                     let subsequent = self.report_cuts.iter().find(|cut| cut.key == key)
                         .and_then(|cut| cut.subsequent(native_ids, print_ms));
@@ -783,20 +791,19 @@ impl ExecutionBelief {
         Ok((work.charged, work.refusals == 0))
     }
 
-    /// The resting best before the current print (`print_ms`): `current`,
-    /// the book's, when its last depth update is no later than the print,
-    /// else the last recorded update no later than it; none retained, the
-    /// condition is unknown. Updates older than that one are dropped: later
-    /// prints are no earlier.
+    /// Last strictly preceding observation. The closing depth in the
+    /// same exchange millisecond may already include this aggregate.
+    /// Keep the predecessor for other prints sharing the timestamp.
     fn resting_best_before_print(&mut self, aggressor: i8, current: Option<i64>) -> Option<i64> {
         let resting = usize::from(aggressor > 0);
         let best = match (self.depth_ms, self.print_ms) {
-            (Some(depth), Some(print)) if depth > print => self.best_by_depth.iter().rev()
-                .find(|entry| entry.0 <= print).and_then(|entry| entry.1[resting]),
-            _ => current,
+            (Some(depth), Some(print)) if depth < print => current,
+            (Some(_), Some(print)) => self.best_by_depth.iter().rev()
+                .find(|entry| entry.0 < print).and_then(|entry| entry.1[resting]),
+            _ => None,
         };
         if let Some(print) = self.print_ms {
-            while self.best_by_depth.len() > 1 && self.best_by_depth.get(1).is_some_and(|entry| entry.0 <= print) {
+            while self.best_by_depth.len() > 1 && self.best_by_depth.get(1).is_some_and(|entry| entry.0 < print) {
                 self.best_by_depth.pop_front();
             }
         }
@@ -1512,13 +1519,6 @@ impl QueueBelief {
         self.atoms.len().saturating_add(self.beyond.len().saturating_sub(1))
     }
 
-    /// Once the remaining quantity is filled, larger unreported volumes
-    /// have the same order liability. Only that suffix may be coalesced.
-    pub(super) fn capped_len(&self, remaining: i64) -> usize {
-        let first = self.beyond.partition_point(|atom| atom.0 < remaining);
-        let past = first + usize::from(first < self.beyond.len());
-        self.atoms.len().saturating_add(past.saturating_sub(1))
-    }
 
     /// Visit the conditional FIFO law without copying the hidden-service
     /// distribution or allocating its expansion before solver admission.
@@ -2131,4 +2131,23 @@ pub fn covered_depth_lots(
         book.asks.get(&price_atoms).copied().unwrap_or(0)
     };
     (level >= 0 && level % lot == 0).then_some(level / lot)
+}
+
+#[cfg(test)]
+#[test]
+fn equal_time_and_delayed_prints_never_borrow_the_closing_book() {
+    let mut belief = ExecutionBelief::default();
+    belief.depth_ms = Some(30);
+    for ms in [10, 20, 30] {
+        belief.best_by_depth.push_back((ms, [Some(ms as i64), Some(ms as i64 + 1)]));
+    }
+    belief.print_ms = Some(10);
+    assert_eq!(belief.resting_best_before_print(1, Some(31)), None);
+    belief.print_ms = Some(20);
+    assert_eq!(belief.resting_best_before_print(1, Some(31)), Some(11));
+    assert_eq!(belief.resting_best_before_print(-1, Some(30)), Some(10));
+    belief.print_ms = Some(30);
+    assert_eq!(belief.resting_best_before_print(1, Some(31)), Some(21));
+    belief.print_ms = Some(31);
+    assert_eq!(belief.resting_best_before_print(1, Some(31)), Some(31));
 }

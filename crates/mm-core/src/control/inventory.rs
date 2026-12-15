@@ -83,12 +83,6 @@ pub trait SolverWork {
     }
 }
 
-/// An admitted buffer the allocator could not provide: recorded on `work`
-/// as a memory refusal, with the caller's message.
-pub(crate) fn allocation_refused(work: &mut dyn SolverWork, message: &str) -> String {
-    work.refuse(ResourceRefusal::Memory);
-    message.to_string()
-}
 
 /// CPU time the calling thread has consumed (`CLOCK_THREAD_CPUTIME_ID`):
 /// what a stage of a solve needed, apart from the time it waited for the
@@ -334,29 +328,8 @@ pub(crate) fn vec_heap<T>(vector: &Vec<T>) -> u64 {
     u64::try_from(vector.capacity().saturating_mul(std::mem::size_of::<T>())).unwrap_or(u64::MAX)
 }
 
-/// Release only a uniquely owned vector whose full capacity was
-/// admitted to this solver. Nested allocations have separate owners.
-pub(crate) fn drop_buffer<T>(work: &mut dyn SolverWork, buffer: Vec<T>) {
-    let held = vec_heap(&buffer);
-    drop(buffer);
-    work.release_scratch(held);
-}
 
-/// Heap bytes of a String's buffer, exact.
-pub(crate) fn string_heap(text: &String) -> u64 {
-    u64::try_from(text.capacity()).unwrap_or(u64::MAX)
-}
 
-/// An upper bound on a BTreeMap's node allocations (a B-tree's node count
-/// is not observable from its length, so no exact figure exists). The
-/// standard B-tree keeps at most 11 entries per node and at least 5 in
-/// every node but the root, so it has at most ⌊len/5⌋ + 1 nodes; each is
-/// at most an internal node: 11 keys, 11 values, 12 child pointers and its
-/// header (parent pointer, index and length). The entries' own heap is the
-/// caller's to add.
-pub(crate) fn btree_heap<K, V>(map: &std::collections::BTreeMap<K, V>) -> u64 {
-    tree_bytes::<K, V>(map.len())
-}
 
 pub fn tree_bytes<K, V>(len: usize) -> u64 {
     if len == 0 {
@@ -374,45 +347,9 @@ pub fn tree_bytes<K, V>(len: usize) -> u64 {
     u64::try_from(nodes.saturating_mul(node)).unwrap_or(u64::MAX)
 }
 
-pub(crate) fn reserve_tree_entry<K, V>(work: &mut dyn SolverWork, map: &std::collections::BTreeMap<K, V>) -> Result<()> {
-    let len = map.len().checked_add(1).ok_or("tree size overflow")?;
-    let extra = tree_bytes::<K, V>(len) - btree_heap(map);
-    if extra == 0 {
-        return Ok(());
-    }
-    work.reserve(usize::try_from(extra).map_err(|_| "tree allocation overflow")?)
-}
 
-/// Grow a buffer whose whole capacity is already charged to this work.
-/// The allocator may hold both allocations until the copy finishes.
-pub(crate) fn grow_buffer<T>(
-    work: &mut dyn SolverWork, buffer: &mut Vec<T>, capacity: usize, reason: &str,
-) -> Result<()> {
-    grow_buffer_inner(work, buffer, capacity, reason, false)
-}
 
-/// Only final Unbuilt row bookkeeping may bypass the clock.
-pub(crate) fn grow_buffer_inner<T>(
-    work: &mut dyn SolverWork, buffer: &mut Vec<T>, capacity: usize, reason: &str, finishing: bool,
-) -> Result<()> {
-    if capacity <= buffer.capacity() { return Ok(()); }
-    let previous = vec_heap(buffer);
-    let requested = capacity.checked_mul(size_of::<T>()).ok_or("solver buffer size overflow")?;
-    if finishing { work.reserve_memory(requested)?; } else { work.reserve(requested)?; }
-    if buffer.try_reserve_exact(capacity - buffer.len()).is_err() {
-        work.release_scratch(requested as u64);
-        return Err(allocation_refused(work, reason));
-    }
-    work.release_scratch(previous);
-    Ok(())
-}
 
-/// Admit a push without giving Vec a second, implicit growth policy.
-pub(crate) fn reserve_push<T>(work: &mut dyn SolverWork, buffer: &mut Vec<T>, reason: &str) -> Result<()> {
-    if buffer.len() < buffer.capacity() { return Ok(()); }
-    let capacity = buffer.len().checked_mul(2).ok_or("solver capacity overflow")?.max(1);
-    grow_buffer(work, buffer, capacity, reason)
-}
 
 pub(crate) fn reserve_solver_items<T>(work: &mut dyn SolverWork, count: usize) -> Result<()> {
     reserve_solver_buffers(work, &[(count, std::mem::size_of::<T>())])

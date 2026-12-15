@@ -1,5 +1,4 @@
-//! Immutable operating evidence, prices of constraints and local continuation
-//! bounds, including the Learner-selected inventory reference policy.
+//! Immutable operating evidence and current conditional surface binding.
 use super::interval::Interval;
 use super::inventory::InventoryBoundary;
 use super::mark_risk::OfficialMarkRiskEvidence;
@@ -7,10 +6,8 @@ use super::model::{Model, Watermark, is_sha256};
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
-/// Quote advantage and ranking margins use the final published continuation.
-// The value operator and price response conditioning changed. Legacy
-// snapshots can still be decoded for replay but cannot authorize sends.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 144;
+/// Only the current binding may authorize new commands.
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 145;
 
 /// One settlement on the committed decision clock: its signed rate as a
 /// point law and its support.
@@ -139,7 +136,7 @@ pub struct LocalContinuation {
     /// it (`decide`). Its last piece ends at the operating end and it
     /// covers the continuation's validity.
     #[serde(deserialize_with = "Option::deserialize")]
-    pub released: Option<super::publication::ReleasedTable>,
+    pub released: Option<super::publication::SurfaceBinding>,
     /// Peak simultaneous solver reservations per delivered row. Includes
     /// transient work, excludes independent resident state. Diagnostic
     /// only, never a substitute for host admission or an RSS bound.
@@ -148,14 +145,14 @@ pub struct LocalContinuation {
 }
 
 impl LocalContinuation {
-    /// Whether the release is time-homogeneous (`ReleasedTable::rolling`):
+    /// Whether the release is time-homogeneous (`SurfaceBinding::rolling`):
     /// solved in remaining economic time at `valid_from_ns`, and read by
     /// every cut in [valid_from, valid_until) at that table time.
     pub fn rolling(&self) -> bool {
         self.released.as_ref().is_some_and(|table| table.rolling)
     }
 
-    /// The table time of a cut at `now_ns` (`ReleasedTable::table_ns`).
+    /// The table time of a cut at `now_ns` (`SurfaceBinding::table_ns`).
     pub fn table_ns(&self, now_ns: u64) -> u64 {
         if self.rolling() { self.valid_from_ns.min(now_ns) } else { now_ns }
     }
@@ -231,7 +228,7 @@ impl LocalContinuation {
         }
         if let Some(table) = &self.released {
             table.validate()?;
-            let earliest = table.pieces.last().map(|piece| piece.start_ns);
+            let earliest = Some(table.start_ns);
             if table.operating_end_ns != self.operating_end_ns || earliest.is_none_or(|start| start > self.valid_from_ns) {
                 return Err("released value table does not cover the continuation".into());
             }

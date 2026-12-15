@@ -369,6 +369,22 @@ impl ClockWatch {
 }
 /// Book invalidation reason after a clock jump.
 pub const CLOCK_JUMP: &str = "clock_jump";
+
+fn review_clock(serving: bool, committed: u64, quiet: Option<u64>) -> Option<u64> {
+    serving.then_some(quiet.unwrap_or(committed).max(committed))
+}
+
+#[cfg(test)]
+#[test]
+fn backlog_reviews_each_committed_cut_without_claiming_silence() {
+    for committed in [10, 11, 11, 13] {
+        assert_eq!(review_clock(true, committed, None), Some(committed));
+    }
+    assert_eq!(review_clock(true, 13, Some(17)), Some(17));
+    assert_eq!(review_clock(false, 13, None), None);
+    assert_eq!(review_clock(false, 13, Some(17)), None);
+}
+
 fn absolute_clock_base(previous_ns: u64, wall_time_ns: u64) -> Result<u64> {
     if wall_time_ns == 0 {
         return Err("absolute economic clock is unavailable".into());
@@ -2071,6 +2087,13 @@ pub(crate) fn run_claimed(
                             }
                             failures += 1;
                             report_input_fault(&runlog, engine.state(), private, reason);
+                        } else if shutdown.is_none() && !execution.emergency_only
+                            && session.review_working_orders(&mut engine)?
+                        {
+                            // Give a ready cancellation the driver immediately.
+                            // This is not proof of silence or permission to post.
+                            drain_cut = true;
+                            break;
                         }
                     }
                     Err((private, reason)) => {
@@ -2380,8 +2403,10 @@ pub(crate) fn run_claimed(
                 emit_lifecycle_notes(notes, &engine);
                 lifecycle.publish_status();
             }
-            if let Some(ceiling) = quiet {
-                let reviewed = session.tick_model(&mut engine, ceiling);
+            // Poll even on bounded drains. Only a proven quiet interval
+            // permits advancing beyond the committed event clock.
+            if let Some(at) = review_clock(serving, engine.state().clock_ns, quiet) {
+                let reviewed = session.tick_model(&mut engine, at);
                 emit_decision_notes(&runlog, &mut session, engine.state(), &mut operating, &mut latency);
                 reviewed?;
             }

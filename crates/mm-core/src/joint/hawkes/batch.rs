@@ -115,16 +115,22 @@ impl Memory {
             integral.push(Self::integrated_decay(*beta, dt));
         }
         rates.clear();
+        let arrival = !counts.is_empty();
         let mut compensator = 0.;
         for ((&b, row), &mass) in baseline.iter().zip(&law.excitation).zip(support_masses) {
             if mass == 0. { rates.push(0.); continue; }
             compensator += self.integrate_excitation(row, |j| integral[j], b * dt);
-            rates.push(self.integrate_excitation(row, |j| decay[j], b));
+            if arrival {
+                rates.push(self.integrate_excitation(row, |j| decay[j], b));
+            }
         }
         if !compensator.is_finite() || compensator < 0. {
             return Err("invalid integrated packet intensity".into());
         }
         self.apply_decay(end, decay.iter().copied());
+        // Empty intervals still pay the complete integrated hazard and
+        // advance memory. No endpoint rate or mark likelihood is read.
+        if !arrival { return Ok(-compensator); }
         let forecast = Forecast { rates, compensator, support_masses };
         let likelihood = forecast.log_probability(law, context, counts)?;
         for (&(channel, quantity, _), &count) in counts {
@@ -208,21 +214,24 @@ pub(in crate::joint) fn nll(
     let mut features = initial_features;
     // The baseline changes only with the features: computed where a batch
     // first reads features it differs on.
-    let mut baseline: Option<Vec<f64>> = None;
+    let mut baseline = Vec::with_capacity(law.channels.len());
+    let mut changed = true;
     let mut nll = 0.0;
     for batch in batches {
-        let current = match &mut baseline {
-            Some(current) => current,
-            empty => empty.insert(law.baseline(features)?),
-        };
+        if changed {
+            law.check_baseline_features(features)?;
+            baseline.clear();
+            for channel in &law.channels {
+                baseline.push(channel.baseline(features)?);
+            }
+            changed = false;
+        }
         let ll = memory.observe_batch_counts(
-            law, current, &context, &support_masses, batch.start, batch.end, &batch.counts, &mut scratch,
+            law, &baseline, &context, &support_masses, batch.start, batch.end, &batch.counts, &mut scratch,
         )?;
         nll -= ll;
         if let Some(next) = batch.features_after.as_deref() {
-            if next != features {
-                baseline = None;
-            }
+            changed = next != features;
             features = next;
         }
     }
@@ -230,4 +239,26 @@ pub(in crate::joint) fn nll(
         return Err("batch fit likelihood overflow".into());
     }
     Ok(nll)
+}
+
+#[test]
+fn empty_batches_preserve_hazard_memory_and_predictable_features() {
+    let law = Parameters {
+        packet_sizes: vec![(1, 1)], shared_direction: 0.,
+        beta: vec![2.], excitation: vec![vec![vec![0.25]]],
+        channels: vec![super::Channel {
+            kind: EventKind::ConsumeAsk, cap: 2., weights: vec![0., 1.],
+            mark_scale: 1., marks: crate::joint::fitting::mark_law(&[1, 2], &[2]).unwrap(),
+        }],
+    };
+    let mark = Mark { quantity: 1, offset: 0 };
+    let event = |time| ExactEvent { time, channel: 0, mark: mark.clone() };
+    let batches = prepare(0., &[event(1.)], &[0.25, 0.5, 1.],
+        vec![(0.25, vec![1., 1.]), (0.5, vec![1., 1.]), (1., vec![1., -1.])]).unwrap();
+    let got = nll(&law, 0., &[1., 0.], &[], &[event(0.)], &batches).unwrap();
+    let base = 2. * crate::joint::numeric::sigmoid(1.);
+    let decay = (-2_f64).exp();
+    let hazard = 0.25 + 0.75 * base + 0.125 * (1. - decay);
+    let expected = hazard - (base + 0.25 * decay).ln() - law.channels[0].marks.log_probability(&mark);
+    assert!((got - expected).abs() < 1e-13, "{got} vs {expected}");
 }

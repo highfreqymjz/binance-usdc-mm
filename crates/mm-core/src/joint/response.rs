@@ -38,6 +38,7 @@
 //! Official Mark clock.
 use super::hawkes::Parameters;
 use crate::Result;
+#[cfg(test)]
 use crate::control::interval::Interval;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock};
@@ -248,18 +249,14 @@ pub struct JointQuantityImpact {
     pub unresolved_quantity_weight: f64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct AlignedTradeShares {
-    pub marks: Vec<(AlignedTradeMark, Interval)>,
-    pub unresolved: Interval,
-}
-
 // Outward rounding grows with tree depth. Linear accumulation can
 // make a fully observed quantity look unidentified as the book ages.
+#[cfg(test)]
 fn weight_sum<T>(items: &[(T, f64)]) -> Result<Interval> {
     weight_sum_by(items, |item| item.1)
 }
 
+#[cfg(test)]
 fn weight_sum_by<T>(items: &[T], value: impl Fn(&T) -> f64 + Copy) -> Result<Interval> {
     match items {
         [] => Ok(Interval::point(0.0)),
@@ -276,19 +273,6 @@ impl JointQuantityImpact {
         lots >= self.total_lower_lots && self.total_upper_lots.is_none_or(|hi| lots <= hi)
     }
 
-    fn total_weight_upper(&self, lots: i64) -> Result<Interval> {
-        if self.total_upper_lots == Some(self.total_lower_lots) {
-            return Ok(Interval::point(self.weight));
-        }
-        let unresolved = self.unresolved_quantity_weight;
-        let exact = self.quantity_weights.binary_search_by_key(&lots, |entry| entry.0)
-            .ok().map_or(0.0, |index| self.quantity_weights[index].1);
-        let unresolved = Interval::point(unresolved);
-        let represented = weight_sum(&self.quantity_weights)?
-            .add(unresolved)?;
-        let other = Interval::point(self.weight).sub(represented)?.max(Interval::point(0.0));
-        Interval::point(exact).add(unresolved)?.add(other)
-    }
 
     /// The first condition this class fails, by name.
     fn failure(&self) -> Option<&'static str> {
@@ -651,86 +635,7 @@ impl PriceResponse {
         Ok(())
     }
 
-    /// The distinct total quantities (lots) of the same-event aligned marks
-    /// of `channel` at or above `lower_lots`, ascending: the quantities a
-    /// print of an unbounded tail was observed to take with its mark.
-    pub(crate) fn aligned_totals(
-        &self, channel: usize, lower_lots: i64,
-        work: &mut dyn crate::control::inventory::SolverWork,
-    ) -> Result<Vec<i64>> {
-        let classes = self.joint_classes.get(channel).map_or(&[][..], Vec::as_slice);
-        let count = classes.iter().try_fold(0usize, |total, class| total.checked_add(class.aligned_marks.len()))
-            .ok_or("aligned trade support size overflow")?;
-        work.charge(count)?;
-        crate::control::inventory::reserve_solver_items::<i64>(work, count)?;
-        let mut totals = Vec::new();
-        totals.try_reserve_exact(count).map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: aligned trade support"))?;
-        totals.extend(classes.iter().flat_map(|class| class.aligned_marks.iter())
-            .filter(|(mark, _)| mark.total_lots >= lower_lots)
-            .map(|(mark, _)| mark.total_lots));
-        work.charge(totals.len().saturating_mul(totals.len().max(1).ilog2() as usize + 1))?;
-        totals.sort_unstable();
-        totals.dedup();
-        Ok(totals)
-    }
 
-    /// Aligned observation shares conditional on one exact total quantity.
-    /// The same denominator covers attributed, unattributed, and untracked
-    /// observations. The residual receives the unassigned share. These
-    /// intervals enclose rounding of the empirical submeasure, whose
-    /// out-of-sample use requires a separate prediction-error assessment.
-    pub(crate) fn aligned_trade_shares(
-        &self,
-        channel: usize,
-        total_lots: i64,
-        keep: impl Fn(&AlignedTradeMark) -> bool,
-        work: &mut dyn crate::control::inventory::SolverWork,
-    ) -> Result<AlignedTradeShares> {
-        let one = Interval::point(1.0);
-        let zero = Interval::point(0.0);
-        let mut result = AlignedTradeShares { marks: Vec::new(), unresolved: one };
-        let Some(classes) = self.joint_classes.get(channel) else {
-            return Ok(result);
-        };
-        work.charge(classes.len())?;
-        let mut denominator = zero;
-        let mut attributed = zero;
-        for class in classes.iter().filter(|class| class.contains_total(total_lots)) {
-            if !class.tilt.is_empty() {
-                return Ok(AlignedTradeShares { marks: Vec::new(), unresolved: one });
-            }
-            work.charge(class.quantity_weights.len().saturating_add(class.aligned_marks.len()))?;
-            denominator = denominator.add(class.total_weight_upper(total_lots)?)?;
-            let first = class.aligned_marks.partition_point(|(mark, _)| mark.total_lots < total_lots);
-            let end = class.aligned_marks.partition_point(|(mark, _)| mark.total_lots <= total_lots);
-            let marks = &class.aligned_marks[first..end];
-            attributed = attributed.add(weight_sum(marks)?)?;
-            for &(mark, weight) in marks {
-                let weight = Interval::point(weight);
-                if keep(&mark) {
-                    if result.marks.len() == result.marks.capacity() {
-                        let additional = result.marks.capacity().max(1);
-                        crate::control::inventory::reserve_solver_items::<(AlignedTradeMark, Interval)>(work, additional)?;
-                        result.marks.reserve_exact(additional);
-                    }
-                    result.marks.push((mark, weight));
-                }
-            }
-        }
-        if result.marks.is_empty() {
-            return Ok(result);
-        }
-        // Discounted summaries are accumulated separately. Attributed
-        // observations are part of the denominator even if their stored
-        // total slightly exceeds the reported observation weight.
-        let denominator = denominator.max(attributed);
-        let kept = weight_sum_by(&result.marks, |(_, w)| w.lower)?;
-        for (_, weight) in &mut result.marks {
-            *weight = weight.div_positive(denominator)?.probability()?;
-        }
-        result.unresolved = one.sub(kept.div_positive(denominator)?.probability()?)?.probability()?;
-        Ok(result)
-    }
 
     /// Whether the numerical value of Ψ(L; h) at memory `memory_h` is
     /// accurate enough to use. Its numerical error estimate (the difference

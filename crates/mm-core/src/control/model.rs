@@ -7,10 +7,10 @@ use crate::joint::hawkes::{EventKind, Memory, Parameters};
 use serde::{Deserialize, Serialize};
 mod service;
 pub use service::{ConditionalServiceLaw, PUBLIC_FIFO_ALLOCATION, PublicServiceCell, PublicServiceLaw, ServiceCondition, ServiceRow};
-pub(crate) use service::service_distribution;
+
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 73;
+pub const MODEL_SCHEMA_VERSION: u32 = 74;
 
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,8 +217,7 @@ pub struct ConditionExposurePoint {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConditionalExposureEvidence {
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub partition: Option<super::condition::ConditionPartition>,
+
     pub parameters_sha256: String,
     pub through: Watermark,
     pub covered_seconds: f64,
@@ -232,83 +231,22 @@ pub struct ConditionalExposureEvidence {
 impl ConditionalExposureEvidence {
     fn same_support(&self, other: &Self) -> bool {
         self.parameters_sha256 == other.parameters_sha256
-            && self.partition == other.partition && self.complete == other.complete
+            && self.complete == other.complete
             && self.covered_seconds == other.covered_seconds && self.points == other.points
     }
 
     /// The same observed stays under another parameter identity on the same
-    /// memory basis. The partition is fitted per parameters, so it is left
-    /// for that fit (`fit_partition`).
+    /// memory basis.
     pub fn reidentified(mut self, parameters_sha256: &str) -> Self {
         self.parameters_sha256 = parameters_sha256.into();
-        self.partition = None;
+
         self
     }
     pub fn empty(parameters_sha256: String, through: Watermark) -> Self {
-        Self { partition: None, parameters_sha256, through, covered_seconds: 0.0, complete: true, points: Default::default() }
-    }
-
-    /// On model publication only, compare each channel's low/high rate
-    /// regimes at its exposure-weighted mean. The Poisson likelihood gain
-    /// must pay for the extra fitted rate and the choice of channel.
-    pub fn fit_partition(&mut self, law: &Parameters) -> Result<()> {
-        use super::condition::{ConditionPartition, intensities};
-        let n = law.channels.len();
-        let mut partition = ConditionPartition::coarse(n);
-        if self.points.iter().any(|p| p.events.len() != n) {
-            return Err("condition exposure requires all channel counts".into());
-        }
-        if self.complete && self.points.len() > 1 && n > 0 {
-            let mut mean = vec![0.0; n];
-            for p in self.points.iter() {
-                let rates = intensities(law, &p.memory, &p.features)?;
-                for (m, r) in mean.iter_mut().zip(rates) {
-                    *m += r * (p.seconds / self.covered_seconds);
-                }
-            }
-            let compound = law.packet_sizes.last().is_some_and(|p| p.0 > 1);
-            let mut bins = vec![[(0.0_f64, 0.0_f64); 2]; n];
-            for p in self.points.iter() {
-                // Compare total packet arrival rates across each proposed
-                // split. K simultaneous labels share one arrival and one
-                // compensator. Keep their counts for the conditional marks.
-                let arrival = if p.events.iter().any(|&count| count != 0) { 1.0 } else { 0.0 };
-                for (axis, base) in law.baseline(&p.features)?.into_iter().enumerate() {
-                    let high = super::condition::high_seconds(law, p, axis, base, mean[axis])?;
-                    bins[axis][0].0 += p.seconds - high;
-                    bins[axis][1].0 += high;
-                    // Single-label channels retain their own Poisson count.
-                    bins[axis][usize::from(high == p.seconds)].1 +=
-                        if compound { arrival } else { p.events[axis] as f64 };
-                }
-            }
-            let log_fit = |t: f64, k: f64| if k == 0.0 { 0.0 } else { k * (k / t).ln() };
-            let mut best = (self.points.len() as f64).ln() + 2.0 * (n as f64).ln();
-            let mut split = None;
-            for (axis, [(t, k), (u, j)]) in bins.into_iter().enumerate() {
-                if t <= 0.0 || u <= 0.0 { continue; }
-                let gain = 2.0 * (log_fit(t, k) + log_fit(u, j) - log_fit(t + u, k + j));
-                if gain.is_finite() && gain > best {
-                    best = gain;
-                    split = Some(axis);
-                }
-            }
-            if let Some(axis) = split {
-                let mut high = partition.boxes[0].clone();
-                high.lower[axis] = Some(mean[axis]);
-                partition.boxes[0].upper[axis] = Some(mean[axis]);
-                partition.boxes.push(high);
-            }
-        }
-        partition.validate(n)?;
-        self.partition = Some(partition);
-        Ok(())
+        Self { parameters_sha256, through, covered_seconds: 0.0, complete: true, points: Default::default() }
     }
 
     fn validate(&self, law: &MarketLaw) -> Result<()> {
-        if let Some(partition) = &self.partition {
-            partition.validate(law.parameters.channels.len())?;
-        }
         self.through.validate()?;
         if self.parameters_sha256 != law.parameters_sha256
             || !is_sha256(&self.parameters_sha256)
@@ -323,7 +261,10 @@ impl ConditionalExposureEvidence {
                 || point.memory.iter().any(|channel| channel.len() != law.parameters.beta.len()
                     || channel.iter().any(|value| !value.is_finite() || *value < 0.0))
                 || point.features.len() != law.features.len()
-                || point.features.iter().any(|value| !value.is_finite())
+                // The merged Hawkes bound ranges over the entire physical
+                // depth domain. Reject evidence outside that same domain.
+                || !matches!(point.features.as_slice(), [bias, imbalance]
+                    if *bias == 1. && (-1.0..=1.0).contains(imbalance))
                 || !(point.seconds.is_finite() && point.seconds > 0.0)
                 || point.events.len() != law.parameters.channels.len()
             {
@@ -1004,21 +945,6 @@ impl TouchDepthLaw {
         Ok(())
     }
 
-    /// The new level's lots on `side` after a move of its best, conditioned
-    /// on at least `minimum` lots (an own order already at the new best
-    /// shows that many external lots ahead of it). Unknown without mass.
-    pub(crate) fn conditioned(&self, side: usize, improved: bool, minimum: u64,
-        work: &mut dyn super::inventory::SolverWork,
-    ) -> Result<(&[(u64, f64)], f64)> {
-        let all = &self.after_shift.get(side).ok_or("invalid touch depth side")?[usize::from(!improved)];
-        let law = &all[all.partition_point(|(lots, _)| *lots < minimum)..];
-        work.charge(law.len().max(1))?;
-        let total = law.iter().map(|(_, p)| p).sum::<f64>();
-        if !total.is_finite() || total <= 0.0 {
-            return Err("Unknown: no observed new best level of this kind".into());
-        }
-        Ok((law, total))
-    }
 }
 
 /// The public law of the external displayed depth a reduce-only sweep takes
@@ -1057,8 +983,7 @@ struct IndexedDepth {
     measured: MeasuredDepth,
     #[serde(skip)]
     positive: Vec<DepthPoint>,
-    #[serde(skip)]
-    maximum_cost: f64,
+
 }
 
 #[derive(Debug, PartialEq)]
@@ -1089,11 +1014,11 @@ impl IndexedDepth {
             || mass.iter().any(|p| !p.is_finite() || *p < 0.0)
             || (mass.iter().sum::<f64>() - 1.0).abs() > 1e-9
         { return Err("invalid disposal depth cells".into()); }
-        let mut maximum_cost = 0.0_f64;
+
         for cost in support.covered.iter().chain(&support.partial).flatten() {
             cost.validate()?;
             if cost.lower < 0.0 { return Err("negative disposal cost".into()); }
-            maximum_cost = maximum_cost.max(cost.upper);
+
         }
         let mut positive = Vec::new();
         positive.try_reserve_exact(mass.iter().filter(|p| **p > 0.0).count())
@@ -1109,7 +1034,7 @@ impl IndexedDepth {
             tail += mass[point.lots];
             point.tail = tail;
         }
-        Ok(Self { measured, positive, maximum_cost })
+        Ok(Self { measured, positive })
     }
 }
 
@@ -1119,13 +1044,7 @@ impl DisposalDepthSide {
             .map(|index| Self(std::sync::Arc::new(index)))
     }
 
-    pub(crate) fn maximum_cost(&self) -> f64 { self.0.maximum_cost }
 
-    pub(crate) fn full_cost(&self, count: usize) -> Option<Interval> {
-        let cost = &self.0.measured.cost_support;
-        if count > cost.maximum_request_lots || self.0.positive.first()?.lots < count { return None; }
-        cost.covered.get(count).copied().flatten()
-    }
 
     /// E[min(D, lots)] with the censored last cell counted at K. This
     /// is a lower bound beyond K, only used to plan calendar coverage.
@@ -1152,13 +1071,6 @@ pub struct SweepCostSupport {
     pub maximum_request_lots: usize,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct SweepOutcome {
-    pub filled_lots: u64,
-    pub probability: f64,
-    pub cost_ticks: Interval,
-}
-
 impl DisposalDepthLaw {
     pub fn validate(&self) -> Result<()> {
         if self.tick_atoms <= 0 || self.lot_atoms <= 0
@@ -1170,32 +1082,6 @@ impl DisposalDepthLaw {
         Ok(())
     }
 
-    /// Only positive partials and one tail. A single outcome can cover
-    /// arbitrarily many displayed lots without allocating per-lot marks.
-    pub(crate) fn sweep(&self, side: usize, lots: u64)
-        -> Result<impl ExactSizeIterator<Item = Result<SweepOutcome>> + '_>
-    {
-        let law = &self.sides.get(side).ok_or("invalid sweep side")?.as_ref()
-            .ok_or("Unknown: no disposal depth law on the reducing side")?.0;
-        let count = usize::try_from(lots).map_err(|_| "sweep size overflow")?;
-        let support = &law.measured.cost_support;
-        if count > support.maximum_request_lots {
-            return Err("Unknown: sweep exceeds measured cost support".into());
-        }
-        let split = law.positive.partition_point(|p| p.lots < count);
-        let n = split + usize::from(split < law.positive.len());
-        Ok(law.positive[..n].iter().map(move |point| {
-            let (filled, probability, costs) = if point.lots < count {
-                (point.lots, law.measured.probability[point.lots], &support.partial)
-            } else {
-                (count, point.tail, &support.covered)
-            };
-            let cost_ticks = if filled == 0 { Interval::point(0.0) } else {
-                costs[filled].ok_or("Unknown: sweep lacks a cost enclosure for its fill outcome")?
-            };
-            Ok(SweepOutcome { filled_lots: filled as u64, probability, cost_ticks })
-        }))
-    }
 }
 
 /// One retained point of a command's answer-time law: the law at

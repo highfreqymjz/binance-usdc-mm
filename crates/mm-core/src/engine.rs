@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 232;
+pub const STATE_VERSION: u32 = 237;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -201,137 +201,13 @@ pub struct WalCommit {
     pub wal_bytes: u64,
 }
 
-/// Measurements retained from a completed canonical value solve.
+/// Frozen support and memory of this release, without fabricated graph counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ReleaseMetrics {
-    /// Rows of the final published release (physical state × calendar
-    /// cursor).
-    pub canonical_states: usize,
-    /// Distinct physical states among them.
-    pub physical_states: usize,
-    pub generator_nonzeros: usize,
-    pub representation_bytes: u64,
-    pub table_bytes: u64,
-    pub currently_covered_states: usize,
-    pub level_law_atoms: usize,
-    /// Coverage over the joint support of the plans the release serves:
-    /// whether the baseline is valued, and how many of the legal
-    /// candidates (`candidates_total`) are valued on their whole staged
-    /// support. Whether a valued candidate then shows a positive
-    /// advantage, an unresolved sign or none is the decision's
-    /// (`Selection::numerical_unresolved`, `no_positive_edge`).
-    pub baseline_valued: bool,
-    pub candidates_valued: usize,
-    pub candidates_total: usize,
-    /// False when the exposure enumeration ended before every legal plan.
-    pub exposure_complete: bool,
-    /// Measured time of each solve stage (`publication::ReleaseStages`).
-    pub stages: crate::control::publication::ReleaseStages,
-}
-
-#[derive(Clone)]
-pub struct ReleaseSolve {
-    // Diagnostic evidence belongs to the solve, not the model or WAL.
-    first_missing: Option<(usize, String)>,
-    unbuilt_rows: usize,
-    ordinary_cache: Option<Arc<crate::control::kernel::generator::PriorRows>>,
-    widened: bool,
-    repriced: bool,
-    retried: bool,
-    touch: Option<[i64; 4]>,
-    external_touch: Touch,
-    condition_leaf: usize,
-    order_root: Option<String>,
-    // Scheduling evidence only. Never authorizes use of a prior value.
-    booked_trades: usize,
-    retry_cursor: Option<[u64; 4]>,
-    exit_proofs: Arc<crate::control::kernel::market_events::ExitProofs>,
-    /// The most atoms a deep installation's level law took in the solve's
-    /// passes (`market_events::untracked_level`; 1 for followed levels, 0
-    /// without an installation): the branching scale of deep reactions.
-    pub(crate) level_law_atoms: usize,
-    /// Canonical generator size of the final published release.
-    pub(crate) canonical_states: usize,
-    pub(crate) physical_states: usize,
-    pub(crate) generator_nonzeros: usize,
-    pub(crate) representation_bytes: u64,
-    pub(crate) table_bytes: u64,
-    pub(crate) currently_covered_states: usize,
-    pub(crate) stages: crate::control::publication::ReleaseStages,
-    pub(crate) baseline_valued: bool,
-    pub(crate) candidates_valued: usize,
-    pub(crate) candidates_total: usize,
-    pub(crate) exposure_complete: bool,
-}
-
-impl ReleaseSolve {
-    /// Release only reproducible work. The installed table and its
-    /// certificates, root identity and search cursor remain unchanged.
-    pub fn evict_workspace(&mut self) {
-        self.ordinary_cache = None;
-        self.exit_proofs = Arc::default();
-    }
-
-    /// Scheduling only. The ticker and the depth excluding own orders
-    /// are distinct inputs to staging, and a round trip may end flat.
-    pub fn matches_root(&self, state: &State, table: &crate::control::publication::ReleasedTable) -> bool {
-        self.booked_trades == state.ledger.trade_count()
-            && self.touch == state.last_ticker.as_ref().map(|x| [x.bid, x.bid_quantity, x.ask, x.ask_quantity])
-            && state.external_touch().is_ok_and(|touch| touch == self.external_touch)
-            && state.release_order_root().is_ok_and(|root| root == self.order_root)
-            && state.release_condition_leaf(table).is_ok_and(|leaf| leaf == self.condition_leaf)
-    }
-
-    /// Keep only the proposal order of a refused expansion. Its rows,
-    /// prices and diagnostic readings never replace the incumbent's.
-    pub fn resume_after_refusal(&mut self, attempt: &Self) {
-        if self.booked_trades == attempt.booked_trades {
-            self.retry_cursor = attempt.stages.next_search;
-        }
-    }
-
-    /// First unavailable ordinary law and untouched frontier size. A missing
-    /// law is not a work interruption, and neither is an economic loss.
-    pub fn row_diagnostics(&self) -> (Option<&(usize, String)>, usize) {
-        (self.first_missing.as_ref(), self.unbuilt_rows)
-    }
-
-    pub fn metrics(&self) -> ReleaseMetrics {
-        ReleaseMetrics {
-            canonical_states: self.canonical_states,
-            physical_states: self.physical_states,
-            generator_nonzeros: self.generator_nonzeros,
-            representation_bytes: self.representation_bytes,
-            table_bytes: self.table_bytes,
-            currently_covered_states: self.currently_covered_states,
-            baseline_valued: self.baseline_valued,
-            candidates_valued: self.candidates_valued,
-            candidates_total: self.candidates_total,
-            exposure_complete: self.exposure_complete,
-            stages: self.stages,
-            level_law_atoms: self.level_law_atoms,
-        }
-    }
-}
-
-/// How ordinary moment columns were refreshed under the current law.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RefreshOutcome {
-    ResidualCertified,
-    /// The change is not bounded on the published rows or candidates:
-    /// solved anew.
-    Unbounded,
-}
-
-/// The release in force, offered to the next solve for reuse (§6.2): the
-/// active model of its snapshot (the model the live decision reads its
-/// table under; after a reuse, no longer the one the table was solved
-/// for), its solve and its published table.
-#[derive(Clone, Copy)]
-pub struct IncumbentRelease<'a> {
-    pub model: &'a Model,
-    pub solve: &'a ReleaseSolve,
-    pub table: &'a crate::control::publication::ReleasedTable,
+    pub observations: usize,
+    pub parameter_bytes: usize,
+    pub matured: u64,
+    pub interrupted: u64,
 }
 
 /// The compatible Model+Value release of one decision (`State::compatible_release`).
@@ -1673,11 +1549,7 @@ pub struct State {
     pub reduce_halts: BTreeSet<String>,
     /// Position, receipt time and action of the most recent disputed reduction.
     last_reduce_refusal: Option<(i64, u64, Action)>,
-    /// The condition chain of the model being valued, built once per frozen
-    /// market law and exposure and read by every release and decision
-    /// (`ConditionCache`). Derived, not state: never journaled.
-    #[serde(skip)]
-    pub(crate) condition_cache: Arc<crate::control::kernel::market_events::ConditionCache>,
+    pub(crate) surface: crate::control::surface::Surface,
 }
 /// The release and approved configuration a service run declared at start.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2322,7 +2194,7 @@ impl State {
             position_confirmed: false,
             reduce_halts: BTreeSet::new(),
             last_reduce_refusal: None,
-            condition_cache: Arc::default(),
+            surface: Default::default(),
         })
     }
 
@@ -2955,11 +2827,6 @@ impl State {
     /// Construct the inventory boundary directly from authoritative facts.
     /// A settled, unfunded flat lattice has exactly zero future trading wealth,
     /// quadratic variation and Funding under its only admissible policy.
-    /// The release in force (`incumbent`) is offered for reuse (§6.2:
-    /// `release_from_facts`); returns the solve the continuation's table
-    /// came from (None: the exact settled flat policy, no release) and how
-    /// the incumbent was refreshed (None: none was offered or the policy is
-    /// flat).
     #[allow(clippy::too_many_arguments)]
     pub fn local_continuation_from_facts(
         &self, model: &Model, now_ns: u64, through: &crate::control::model::Watermark,
@@ -2967,8 +2834,8 @@ impl State {
         started: std::time::Instant,
         check_solver_resources: fn(usize) -> Result<()>,
         release_solver_scratch: fn(u64),
-        incumbent: Option<IncumbentRelease<'_>>,
-    ) -> Result<(crate::control::snapshot::LocalContinuation, Option<ReleaseSolve>, Option<RefreshOutcome>)> {
+
+    ) -> Result<(crate::control::snapshot::LocalContinuation, Option<ReleaseMetrics>)> {
         use crate::control::{
             inventory::{InventoryBoundary, InventoryFunding, SolverWork, reserve_solver_items},
             snapshot::{ContinuationApproximation, LocalContinuation},
@@ -3133,38 +3000,26 @@ impl State {
             };
             // An expiring release has no authority to switch the exit tier.
             let rolling = rolling_until_ns.is_some();
-            let (released, fee_schedule_until_ns, solve, refresh) = self.release_from_facts(
-                model, &mark, &funding_scope, &lattice, now_ns, end,
+            let (released, fee_schedule_until_ns, solve) = self.release_from_facts(
+                model, now_ns, end,
                 // A rolling release's switch horizon H is economic, inside
                 // (now, T]; only an absolute one is cut at its validity.
                 if rolling { end } else { valid_until_ns },
-                inputs.publication_reserve_ns, rolling, incumbent, &mut work,
+                rolling, &mut work,
             )?;
-            // The release's rows are priced on the official fee schedule
-            // usable at this cut: it is not reused past that schedule's end
-            // (`RowEconomics::ordinary`; None: no expiry). A rolling cut's
-            // read window must end before it too.
+            // Do not read the publication beyond the fee schedule.
             let valid_until_ns = fee_schedule_until_ns.map_or(valid_until_ns, |until| {
                 valid_until_ns.min(if rolling { until.saturating_sub(window_ns) } else { until })
             });
             if valid_until_ns <= now_ns {
                 return Err("Unknown: the official fee schedule ends at the continuation's cut".into());
             }
-            // An absolute release covers only to the H it selected
-            // (`publication::build`): the continuation, the snapshot's
-            // `valid_until_ns` and renewal schedule follow it, so
-            // no reader or renewal schedule outlives the table. A rolling
-            // one is read at its table time, where H is still ahead.
             let valid_until_ns = if rolling { valid_until_ns } else { valid_until_ns.min(released.bridge_ns) };
             if valid_until_ns <= now_ns {
                 return Err("Unknown: the release's selected horizon ends at the continuation's cut".into());
             }
-            // The measured b_state (§7): peak simultaneous reservations per
-            // published state.
-            let states = released.rows.len();
-            if states == 0 {
-                return Err("Unknown: the release publishes no state".into());
-            }
+            // Publication bookkeeping is independent of execution outcomes.
+            let states = released.observations.max(1);
             work.reserve_memory(crate::joint::controller::FINGERPRINT_BUFFER_BYTES)?;
             let solve_bytes_per_state = work.peak_bytes() as f64 / states as f64;
             let evidence_sha256 = crate::joint::controller::fingerprint(&(
@@ -3184,7 +3039,7 @@ impl State {
             continuation.validate()?;
             self.check_official_mark_risk_units(&continuation)?;
             self.check_inventory_funding_at(&continuation, now_ns)?;
-            return Ok((continuation, Some(solve), refresh));
+            return Ok((continuation, Some(solve)));
         }
         // The exact flat policy has no event transitions and no
         // approximation error.
@@ -3208,375 +3063,33 @@ impl State {
         };
         continuation.validate()?;
         self.check_inventory_funding_at(&continuation, now_ns)?;
-        Ok((continuation, None, None))
+        Ok((continuation, None))
     }
 
-    /// The one value release at this cut: the frozen model's
-    /// event law (`ProductionLaw::from_model`), the decision exposure of
-    /// the visited legal plans at the cut (`decide::exposure`), the ordinary
-    /// economics (official maker schedule) and the disposal's (official
-    /// taker schedule for its reduce-only reductions), the Funding
-    /// calendar through T_g at its supported rates, and the net-wealth
-    /// terminal closeout certificate. One build at the cut's price resolution.
-    ///
-    /// Wealth-coordinate reuse requires a certified bound on the changed
-    /// successors. Until such a certificate is available, solve anew.
-    #[allow(clippy::too_many_arguments)]
     fn release_from_facts(
-        &self, model: &Model, mark: &crate::control::mark_risk::OfficialMarkRiskEvidence,
-        funding: &crate::control::snapshot::HorizonFundingEvidence,
-        lattice: &std::ops::RangeInclusive<i64>, now_ns: u64, operating_end_ns: u64, valid_until_ns: u64,
-        publication_reserve_ns: u64, rolling: bool,
-        incumbent: Option<IncumbentRelease<'_>>,
-        work: &mut dyn crate::control::inventory::SolverWork,
-    ) -> Result<(crate::control::publication::ReleasedTable, Option<u64>, ReleaseSolve, Option<RefreshOutcome>)> {
-        use crate::control::{decide, interval::Interval, kernel, pipeline, publication, reference};
-        let contract = &self.config.contract;
-        let market = self.market.as_deref().filter(|market| market.degraded.is_none())
-            .ok_or("Unknown: the release lacks covered market memory")?;
-        let installed = self.model.as_deref().ok_or("Unknown: release lacks an installed Hawkes memory basis")?;
-        if !std::ptr::eq(installed, model) && !model.market.shares_memory_basis(&installed.market) {
-            return Err("Unknown: release requires reconstructed memory for the proposed Hawkes basis".into());
-        }
-        let account = self.control_account_cut(now_ns)?;
-        let cut = self.control_inputs_for_model(model, market, now_ns, &account)?;
-        let wealth = cut.economic_wealth
-            .ok_or("Unknown: the release requires reconciled operating wealth")?;
-        let resolution = crate::control::value::reward_moments::finite_utility(
-            Interval::point(cut.money_per_lot_tick).div_positive(wealth)?)?.lower;
-        if !(resolution.is_finite() && resolution > 0.0) {
-            return Err("Unknown: the wealth valuation resolution is not positive".into());
-        }
-        let tick = cut.tick_atoms;
-        // The venue's size rule: reference reactions in the release and
-        // live decisions admit the same legal sizes.
-        let domain = reference::Domain {
-            quote_sides: [cut.bid_lots.is_some(), cut.ask_lots.is_some()],
-            maximum_inventory_lots: lattice.start().unsigned_abs().max(lattice.end().unsigned_abs()),
-            depth: None,
-        };
-        // The official Maker schedule with the private booked-fee residual
-        // measured under it (final design §12), and the disposal's taker
-        // schedule (`RowEconomics::ordinary` / `disposal`). The schedule's
-        // usable-until instant bounds the release's validity (wiring).
-        let (economics, ordinary_until_ns) = kernel::generator::RowEconomics::ordinary(contract, model, tick, now_ns)?;
-        let (disposal_economics, disposal_until_ns) = kernel::generator::RowEconomics::disposal(contract, model, tick, now_ns)?;
-        let fee_schedule_until_ns = match (ordinary_until_ns, disposal_until_ns) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        // The finite-commitment reference holds through the release's own
-        // validity end, then the cancel-and-reduce continuation through
-        // T_g (`ReleaseInputs::bridge_ns`); the fee schedule bounds it too.
-        let bridge_ns = fee_schedule_until_ns.map_or(valid_until_ns, |until| valid_until_ns.min(until))
-            .min(operating_end_ns);
-        if bridge_ns <= now_ns {
-            return Err("Unknown: the release's validity ends at its cut".into());
-        }
-        let settlements = publication::calendar(funding, now_ns, rolling, work)?;
-        let parameters = &model.market.parameters;
-        // Learner owns partition selection. Evidence without identifiable
-        // regimes projects onto a single box.
-        let coarse = crate::control::condition::ConditionPartition::coarse(parameters.channels.len());
-        let proposed = model.market.conditional_exposure.partition.as_ref().unwrap_or(&coarse);
-        let seconds = ((funding.disposal_cutoff_ns.checked_sub(now_ns).ok_or("regressive release cutoff")?
-            as f64).next_up() / 1e9).next_up();
-        let (cross, mut joint) = match cut.features.as_deref() {
-            Some(features) => proposed.projection_risks(parameters, &cut.memory_h, features, seconds)?,
-            // Use the all-book count bound when the observed own quantity
-            // cannot identify the fitted intensity cell.
-            None => (false, !proposed.unconditional(parameters.channels.len())),
-        };
-        let mut crossings = usize::from(cross);
-        if proposed.boxes.len() > 1 {
-            for point in model.market.conditional_exposure.points.iter() {
-                work.charge(1 + parameters.channels.len().pow(2) * parameters.beta.len())?;
-                let (cross, ambiguous) = proposed.projection_risks(parameters, &point.memory, &point.features,
-                    seconds.max(point.seconds))?;
-                crossings += usize::from(cross);
-                joint |= ambiguous;
-            }
-        }
-        // An unresolved crossing is internal to the aggregated cell. Do
-        // not invent an exponential waiting time. A compound jump is
-        // projected once, never by chaining singleton successor indices.
-        let projection = if crossings > 0 || joint {
-            Some(crate::control::condition::projection::merged(model, proposed, &cut.memory_h, seconds, work)
-                .map_err(|why| format!("Unknown: merged Hawkes count bound: {why}"))?)
-        } else { None };
-        let partition = if projection.is_some() { &coarse } else { proposed };
-        let law_started = std::time::Instant::now();
-        let refused_before = work.refusals();
-        let mut law = kernel::market_events::ProductionLaw::from_model(model, mark, tick, contract.units().lot, partition, Some(&self.condition_cache), work)
-            .map_err(|reason| format!("{reason} (stage event law after {} ns, {} exposure stays, {} leaves)",
-                law_started.elapsed().as_nanos(), model.market.conditional_exposure.points.len(), partition.boxes.len()))?;
-        // Monetary rows still require full identity. Only the physical
-        // marks can cross a change of Hawkes intensities.
-        let identity = law.identity.take().ok_or("event law built without its identity")?;
-        // A newly validated fee schedule is mandatory even on a hit.
-        // segment_ns only selects the active schedule for fees and reserves.
-        let row_identity = crate::joint::controller::fingerprint(&(&identity, contract, &economics.pricing.maker_fee))?;
-        let memo = self.condition_cache.predictions(law.frozen.template_identity.clone())?;
-        let retained_predictions = memo.begin_pass()?;
-        if let Some(old) = incumbent {
-            law.boundaries.proofs = Arc::clone(&old.solve.exit_proofs);
-        }
-        let exit_proofs = Arc::clone(&law.boundaries.proofs);
-        law.attach_predictions(memo.clone());
-        let law_ns = u64::try_from(law_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        let (leaves, rows) = &*law.chain;
-        let condition = pipeline::cut_condition(&cut, leaves, parameters)?;
-        let first_packet_horizon_ns = bridge_ns - now_ns;
-        let first_packet_survival_gap = rows.get(condition).and_then(|row| row.survival_gap(
-            parameters, &cut.memory_h, cut.features.as_deref()?, first_packet_horizon_ns as f64 / 1e9,
-        ));
-        let with_condition = |stages: publication::ReleaseStages| publication::ReleaseStages {
-            first_packet_survival_gap,
-            fill_report_samples: model.execution.report_delay.as_ref().map_or(0, |law| law.reports()),
-            report_stream_probes: match &model.execution.report_delay {
-                Some(crate::control::model::ReportDelayLaw::StreamRace {
-                    aggregate_probes, private_probes, ..
-                }) => Some([*aggregate_probes, *private_probes]),
-                _ => None,
-            },
-            first_packet_horizon_ns: Some(first_packet_horizon_ns),
-            event_law_ns: law_ns,
-            condition_stays: leaves.stays.len(),
-            condition_segments: leaves.leaves.iter().map(|leaf| leaf.points.len()).sum(),
-            condition_leaves: leaves.leaves.len(),
-            condition_trade_transitions: rows.iter().map(|row| match row {
-                crate::control::condition::ConditionRow::Built { trades, .. } => trades.len(),
-                crate::control::condition::ConditionRow::NoExposure => 0,
-            }).sum(),
-            deterministic_crossings: crossings,
-            condition_cells_merged: proposed.boxes.len() - partition.boxes.len(),
-            retained_predictions,
-            ..stages
-        };
-        let events = law.as_law();
-        let phases = pipeline::CommandPhases {
-            laws: [&law.frozen.phases[0], &law.frozen.phases[1], &law.frozen.phases[2]],
-            fill_fee: crate::control::reward::MakerFee::new(cut.contract, cut.now_ns)
-                .and_then(|fee| fee.with_fee_residual_law(&model.execution.fee_residual)).ok(),
-        };
-        // The cut's depth domain under this law's depth queue.
-        let domain = reference::Domain { depth: reference::Domain::depth_at_cut(&cut, law.queue), ..domain };
-        let hints = crate::control::sizing::hints(&cut, &events, condition, phases.fill_fee, work)?;
-        let decision_law = decide::DecisionLaw { hints, service: events.service, phases: &phases, condition, domain };
-        // Filter impossible transitions before staging. A first publication
-        // cannot require an already installed model or spend send quota.
-        let previous_winner = self.last_decision.as_deref()
-            .and_then(|record| record.decision.chosen())
-            .map(|chosen| &chosen.candidate);
-        let exposure_started = std::time::Instant::now();
-        let risk = self.plan_risk_cut(now_ns, account.depth);
-        let buffers = std::cell::RefCell::new((Vec::new(), Vec::new()));
-        let unavailable = std::cell::RefCell::new(None::<String>);
-        // Only root plans are filtered. Future reactions remain under the
-        // model's domain and are never gated on this cut's account or book.
-        // Never split an inventory cut. The cursor rotates even when
-        // the previous solve could only price Keep.
-        // A cold start should include the first single legs and their
-        // joint plan, even if neither single leg has positive advantage.
-        // Renewals rotate complete supports. Never accumulate the size lattice.
-        let sides = decision_law.domain.quote_sides.iter().filter(|&&enabled| enabled).count();
-        let shell = (1usize << sides).saturating_sub(1).max(1);
-        // After a booking the inventory/wealth root changed, even on
-        // a round trip back to flat. Reprice the previous breadth before
-        // growing it. Expand only by fully valued alternatives, and
-        // never infer spare capacity from an early positive stop.
-        let booked_trades = self.ledger.trade_count();
-        let same_bookings = incumbent.is_some_and(|old| old.solve.booked_trades == booked_trades);
-        // Keep the comparison window for one repricing. Continuous
-        // changes must still allow the next breadth pass or rotation.
-        let touch = self.last_ticker.as_ref().map(|x| [x.bid,x.bid_quantity,x.ask,x.ask_quantity]);
-        let order_root = self.release_order_root()?;
-        let reprice = rolling && settlements.is_empty() && same_bookings
-            && incumbent.is_some_and(|old| (!old.solve.repriced || (old.solve.stages.reserved_for_change && !old.solve.retried))
-                && old.solve.ordinary_cache.as_ref().is_some_and(|c| c.carry.is_some()
-                    && (c.identity != row_identity || touch != old.solve.touch || cut.touch != old.solve.external_touch
-                        || condition != old.solve.condition_leaf || order_root != old.solve.order_root)));
-        // After a successful breadth pass, spend the next compatible
-        // renewal on its unresolved frontier before widening again.
-        let refine_frontier = incumbent.is_some_and(|old| same_bookings && !old.solve.widened
-            && old.solve.stages.unresolved_candidates > 0
-            && old.solve.ordinary_cache.as_ref().is_some_and(|c| c.identity == row_identity));
-        // Keep at most one proposal per enabled nonempty subset of
-        // sides plus the incumbent. The saved cursor covers the remaining
-        // lots over successive solves, even if every proposal was valued.
-        let prefix = shell.saturating_add(usize::from(previous_winner.is_some()));
-        let search_start = incumbent.filter(|_| same_bookings).and_then(|old| {
-            // The refused attempt's cursor cannot replace the incumbent
-            // support on a mandatory repricing pass.
-            if reprice { return old.table.search_start; }
-            if old.solve.retry_cursor.is_some() {
-                return old.solve.retry_cursor;
-            }
-            if refine_frontier && old.solve.stages.unresolved_candidates > 0
-                && old.solve.ordinary_cache.as_ref().is_some_and(|c| c.identity == row_identity)
-                && old.solve.candidates_total >= shell
-            {
-                old.table.search_start
-            } else { old.solve.stages.next_search }
-        });
-        let mut cursor = search_start.unwrap_or_default();
-        let (_, cuts) = crate::control::select::inventory_cuts(&cut, work)?;
-        let mut exposure = decide::exposure(prefix, &mut cursor, None, &cuts, &decision_law, previous_winner, &|candidate, work| {
-            let mut scratch = buffers.borrow_mut();
-            let (overlay, certain) = &mut *scratch;
-            let result = self.check_live_plan(
-                &candidate.plan, now_ns, bridge_ns, model, &account.obligations, &risk, (overlay, certain), work,
-            );
-            if let Err(reason) = &result
-                && reason.starts_with("Unknown:")
-            {
-                unavailable.borrow_mut().get_or_insert_with(|| reason.clone());
-            }
-            result
-        }, work)
-            .map_err(|reason| format!("{reason} (stage decision exposure after {} ns; event law {law_ns} ns)",
-                exposure_started.elapsed().as_nanos()))?;
-        drop(buffers);
-        exposure.ended = exposure.ended.or(unavailable.into_inner());
-        let (refine_ranking, volume_promotion) = match incumbent {
-            Some(old) => exposure.prioritize(old.table, now_ns, cut.volume_rate, work)?,
-            None => (false, None),
-        };
-        let exposure_ns = u64::try_from(exposure_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        let reference = crate::control::reference::ReferencePolicy {
-            tick_atoms: economics.tick_atoms,
-            absorption: Some(crate::control::reference::AbsorptionLegality::of(contract)),
-        };
-        // A single frozen competing-event clock for Keep and all legs.
-        // Decay transitions move the conditional state, not the public book.
-        let market_clock_ns = (|| {
-            let crate::control::condition::ConditionRow::Built { channel_rates, .. } = rows.get(condition)?
-                else { return None };
-            let rate = channel_rates.iter().sum::<f64>();
-            let post = model.execution.confirmation_latency.as_ref()?.answered[0].last()?.seconds;
-            let residence = resting_window(&model.execution.evidence);
-            let after_post = if residence > 0.0 { censored_event_seconds(residence, rate)? } else { 0.0 };
-            Some(((post + after_post) * 1e9).ceil() as u64)
-        })();
-        let graph_identity = (rolling && settlements.is_empty())
-            .then_some(row_identity);
-        // A changed law must rebuild the generator. Its predecessor
-        // may still bound the new value after a full operator comparison.
-        let prior_values = incumbent.filter(|_| same_bookings && graph_identity.is_some())
-            .and_then(|old| old.solve.ordinary_cache.as_ref());
-        let prior_rows = prior_values.filter(|cache| Some(&cache.identity) == graph_identity.as_ref());
-        let widened = refine_frontier && prior_rows.is_some()
-            && incumbent.is_some_and(|old| old.table.search_start == search_start);
-        let inputs = publication::ReleaseInputs {
-            // A fresh law or changed touch must first price the action
-            // and its acceptance frontier before funding deeper expansion.
-            // Refine only the same physical support; every skipped successor
-            // still requires the ordinary calendar boundary certificate.
-            first_frontier: rolling && settlements.is_empty(),
-            protective: self.exit_tier() == ExitTier::Reduce,
-            prior_values, prior_rows, widened, reprice,
-            market_clock_ns,
-            track_volume: cut.volume_rate.is_some(),
-            reference: &reference,
-            law: &events, economics: &economics, disposal_economics: &disposal_economics, contract,
-            baseline: &exposure.baseline,
-            candidates: &exposure.candidates,
-            publication_reserve_ns,
-            refine_ranking,
-            incumbent: incumbent.map(|old| old.table),
-            same_bookings,
-            wealth: exposure.wealth.ok_or("Unknown: the release exposure has no reconciled wealth")?, exposure_ended: exposure.ended.as_deref(), now_ns, operating_end_ns, bridge_ns, cutoff_ns: funding.disposal_cutoff_ns,
-            funding: &settlements, budget: resolution, rolling,
-        };
-        let mut published = publication::build(&inputs, projection.map(|p| (&events, p)), work).inspect_err(|_| {
-            // Retained predictions must not hold the memory a pass needs.
-            if work.refused_since(refused_before) {
-                self.condition_cache.release_predictions(&memo);
-            }
-        }).map_err(|reason| format!(
-            "{reason}; before it: event law {law_ns} ns ({:?}), decision exposure {exposure_ns} ns over {} candidates",
-            with_condition(Default::default()), exposure.candidates.len()))?;
-        let (baseline_valued, candidates_valued) = published.coverage;
-        let candidates_total = exposure.candidates.len();
-        let exposure_complete = exposure.ended.is_none();
-        let interrupted = exposure.interrupted;
-        // Delivery needs only the selected coordinates, moments, and
-        // command phases. Release staged branches and per-solve caches
-        // before allocating the WAL table and its index.
-        // A proposal is only a search hint. Rebuild the entire
-        // candidate and recheck legality and advantage against live Keep.
-        let proposal = published.stages.leading_candidate
-            .and_then(|i| exposure.proposals.get_mut(i)).map(std::mem::take).unwrap_or_default();
-        drop(exposure);
-        let level_law_atoms = law.level_law_atoms.load(std::sync::atomic::Ordering::Relaxed);
-        let mut stages = with_condition(published.stages);
-        stages.reused_exit_proofs = law.boundaries.reused_proofs.load(std::sync::atomic::Ordering::Relaxed);
-        stages.template_hits = law.template_hits.load(std::sync::atomic::Ordering::Relaxed);
-        stages.exposure_ns = exposure_ns;
-        stages.volume_promotion = volume_promotion;
-        // A prefix stop exactly on the last tuple leaves a nonzero
-        // cursor, but no suffix. Advertise only real search work.
-        stages.next_search = (interrupted && cursor != [0; 4]).then_some(cursor);
-        let table_started = std::time::Instant::now();
-        let command_phases = law.frozen.phases.clone();
-        drop(law);
-        drop(memo);
-        let carry = published.pieces.first_mut().and_then(|p| p.carry.take());
-        let mut table = published.take_table(tick, &cut.touch, partition, command_phases, work)?;
-        // Completing the enumeration does not complete valuation. If
-        // every alternative lacks a graph law, request a new pass on
-        // fresh evidence. The host suppresses same-source repetitions.
-        let awaiting_graph = candidates_total > 0 && candidates_valued == 0
-            && stages.graph_blocked_candidates == candidates_total;
-        table.expansion_pending = interrupted || stages.coverage_interrupted || awaiting_graph;
-        table.size_hints = hints;
-        table.search_start = search_start;
-        table.proposal = proposal;
-        stages.table_ns = u64::try_from(table_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        let refresh = incumbent.map(|_| if stages.residual_rows > 0 {
-            RefreshOutcome::ResidualCertified
-        } else { RefreshOutcome::Unbounded });
-        let canonical_states = published.representatives.nodes.len();
-        let physical_states = published.representatives.physical_states();
-        let generator_nonzeros = published.stages.ordinary_edges
-            .saturating_add(published.stages.ordinary_diagonal_nonzeros);
-        let representation_bytes = published.representatives.heap_bytes().saturating_add(published.generator_bytes)
-            .saturating_add(carry.as_ref().map_or(0, |c| c.extra_bytes(
-                table.pieces.first().map_or(&[][..], |piece| piece.moments.nodes.as_slice()),
-            )));
-        let table_bytes = table.heap_bytes();
-        let currently_covered_states = table.covered_rows_at(now_ns);
-        let ordinary_cache = graph_identity
-            .filter(|_| work.memory_left().is_none_or(|bytes| bytes >= representation_bytes))
-            .map(|identity| Arc::new(kernel::generator::PriorRows {
-                carry, identity, representatives: Arc::clone(&published.representatives),
-                rows: Arc::clone(&published.generator),
-            }));
-        use crate::control::kernel::generator::RowStatus;
-        let rows = &published.generator.status;
-        // Report the law that actually invalidated the first candidate.
-        // An earlier, unrelated missing branch may be outside its support.
-        let first_missing = match stages.first_coverage_failure {
-            Some(publication::CoverageFailure::Missing(i)) => {
-                let Some(RowStatus::Missing(reason)) = rows.get(i) else {
-                    return Err("coverage dependency does not name a missing law".into());
-                };
-                Some((i, reason.clone()))
-            }
-            // Never attribute a timeout or missing terminal to a
-            // different candidate's missing ordinary row.
-            _ => None,
-        };
-        let unbuilt_rows = rows.iter().filter(|r| **r == RowStatus::Unbuilt).count();
-        Ok((table, fee_schedule_until_ns, ReleaseSolve {
-            first_missing, unbuilt_rows,
-            ordinary_cache, widened, repriced: reprice, touch, external_touch: cut.touch.clone(),
-            retried: reprice && incumbent.is_some_and(|old| old.solve.repriced),
-            condition_leaf: condition, order_root, booked_trades, retry_cursor: None, exit_proofs,
-            level_law_atoms, canonical_states, physical_states, generator_nonzeros,
-            representation_bytes, table_bytes, currently_covered_states,
-            baseline_valued, candidates_valued, candidates_total, exposure_complete, stages,
-        }, refresh))
+        &self,model:&Model,now_ns:u64,operating_end_ns:u64,valid_until_ns:u64,rolling:bool,
+        work:&mut dyn crate::control::inventory::SolverWork,
+    )->Result<(crate::control::publication::SurfaceBinding, Option<u64>, ReleaseMetrics)>{
+        use crate::control::{publication,reward::MakerFee};
+        work.charge(1)?;
+        let contract=&self.config.contract;
+        let market=self.market.as_deref().filter(|m|m.degraded.is_none()).ok_or("Unknown: market unavailable")?;
+        let installed=self.model.as_deref().ok_or("Unknown: missing market basis")?;
+        if !model.market.shares_memory_basis(&installed.market){return Err("Unknown: market basis changed".into())}
+        let account=self.control_account_cut(now_ns)?;
+        let cut=self.control_inputs_for_model(model,market,now_ns,&account)?;
+        if cut.economic_wealth.is_none_or(|v|v.lower<=0.) {return Err("Unknown: operating wealth".into())}
+        MakerFee::new(contract,now_ns)?.with_fee_residual_law(&model.execution.fee_residual)?;
+        MakerFee::taker(contract,now_ns)?;
+        let until=publication::fee_schedule_until(contract,now_ns)?;
+        let bridge_ns=valid_until_ns.min(operating_end_ns).min(until.unwrap_or(u64::MAX));
+        let observations=self.surface.len();
+        let table=publication::SurfaceBinding{rolling,start_ns:now_ns,operating_end_ns,bridge_ns,
+            valuation_touch:cut.touch.clone(),parameters:model.market.parameters_sha256.clone(),observations};
+        table.validate()?;
+        let bytes=std::mem::size_of_val(&table)+table.parameters.len();
+        work.reserve_memory(bytes)?;
+        Ok((table,until,ReleaseMetrics{observations,parameter_bytes:bytes,matured:self.surface.matured,interrupted:self.surface.dropped}))
     }
 
     fn funded_margin_and_price_from(
@@ -4005,7 +3518,7 @@ impl State {
         snapshot.validate()?;
         let continuation = snapshot.continuation.as_ref();
         if let Some(table) = &continuation.released {
-            table.validate_partition_binding(model)?;
+            table.validate_model_binding(model)?;
         }
         self.check_official_mark_risk_units(continuation)?;
         if let Some(response) = continuation.price_response() {
@@ -4130,6 +3643,16 @@ impl State {
             market.degrade("identified public trade history or depth gap");
         } else {
             market.observe_book(&inputs.model.market, &inputs.book, &inputs.own_displayed, &inputs.certain)?;
+        }
+        if market.degraded.is_some() || inputs.own_displayed!=inputs.certain {self.surface.reset()}
+        else if inputs.book.receive_ns>self.surface.current().at{
+          let observation=(||->Result<_>{
+            let (h,l,r)=crate::control::decide::timing(&inputs.model)?;
+            let b=crate::control::decide::observation(&inputs.book,inputs.book.receive_ns,&inputs.model,
+             &Self::decayed_memory(&inputs.model,market,self.clock_ns)?,market.features.as_deref().ok_or("missing market features")?,&inputs.own_displayed)?;
+            Ok((b,h,l,r))
+          })();
+          if let Ok((b,h,l,r))=observation{self.surface.observe(b,h,l,r)}else{self.surface.reset()}
         }
         self.market_inputs = Some(inputs);
         Ok(())
@@ -4292,6 +3815,40 @@ impl State {
                 .is_some_and(|cursor| !cursor.identified_gap())
     }
 
+    fn matching_sides(&self, ticker: &crate::facts::Ticker) -> [bool; 2] {
+        [
+            self.book.bids.last_key_value() == Some((&ticker.bid, &ticker.bid_quantity)),
+            self.book.asks.first_key_value() == Some((&ticker.ask, &ticker.ask_quantity)),
+        ]
+    }
+
+    /// The two public book streams share Binance update IDs. Prints have
+    /// their own namespace: compare only transaction times, never IDs or
+    /// arrival order. A late history repair must not move the live print cut.
+    fn queue_depth_scope(&self, ticker: &crate::facts::Ticker) -> (bool, [bool; 2]) {
+        use crate::input::PublicStream;
+        let unknown = (false, [false; 2]);
+        let Some(depth) = self.public_sources.get(PublicStream::DepthDelta.source()) else { return unknown };
+        let Some(top) = self.public_sources.get(PublicStream::BookTicker.source()) else { return unknown };
+        let Some(depth_ms) = depth.last.as_ref().and_then(|o| o.transaction_ms) else { return unknown };
+        let Some(top_ms) = top.last.as_ref().and_then(|o| o.transaction_ms) else { return unknown };
+        let Some(id) = top.native_sequence else { return unknown };
+        if !self.has_current_depth_coverage() || top.identified_gap()
+            || top.last_receive_ns != ticker.receive_ns || top.epoch != depth.epoch
+            || depth.native_sequence != Some(self.book.sequence)
+        {
+            return unknown;
+        }
+        let print_ms = match self.public_sources.get(PublicStream::AggregateTrade.source()) {
+            Some(prints) if prints.prints_continuous() && self.execution.print_ms.is_some()
+                && prints.native_sequence == self.last_public_trade.as_ref().map(|trade| trade.trade_id)
+                => self.execution.print_ms,
+            None if self.last_public_trade.is_none() => None,
+            _ => return unknown,
+        };
+        covered_ranks((self.book.sequence, depth_ms), (id, top_ms), print_ms, self.matching_sides(ticker))
+    }
+
     /// Exclusive depth deadline from the connection carrying the book.
     pub fn current_depth_until_ns(&self, now_ns: u64) -> Option<u64> {
         if !self.has_current_depth_coverage() || self.book.receive_ns > now_ns {
@@ -4362,6 +3919,38 @@ impl State {
             own
         }, mark, units.tick, units.lot)
     }
+    fn cut_features(
+        &self, model: &Model, market: &MarketState,
+        economic_bbo: Option<&crate::facts::Ticker>, aligned_depth: bool,
+    ) -> Result<Option<Vec<f64>>> {
+        // A single-level feature can be measured directly at the faster
+        // touch if both bounds of own display agree. Never fill deeper
+        // ranks with the previous batch, even when the socket is alive.
+        let features = if aligned_depth {
+            market.features.clone()
+        } else {
+            let own = self.own_displayed_index()?;
+            model.market.features.iter().map(|feature| match feature {
+                crate::control::model::MarketFeature::Intercept => Some(1.0),
+                crate::control::model::MarketFeature::DepthImbalance { levels: 1 } => {
+                    let ticker = economic_bbo?;
+                    let external = |side, price, quantity: i64| {
+                        let key = (side, price);
+                        let upper = own.totals.get(&key).copied().unwrap_or(0);
+                        let lower = own.certain.get(&key).copied().unwrap_or(0);
+                        let lots = i128::from(quantity) - upper;
+                        (upper == lower && lots > 0).then_some(lots)
+                    };
+                    let bid = external(1, ticker.bid, ticker.bid_quantity)?;
+                    let ask = external(-1, ticker.ask, ticker.ask_quantity)?;
+                    Some((bid - ask) as f64 / (bid + ask) as f64)
+                }
+                _ => None,
+            }).collect::<Option<Vec<_>>>()
+        };
+        Ok(features)
+    }
+
     /// Everything the controller reads at `now_ns`, from committed facts.
     pub fn control_inputs(&self, now_ns: u64) -> Result<ControlInputs<'_>> {
         let model = self.model.as_deref().ok_or("no installed model")?;
@@ -4442,6 +4031,9 @@ impl State {
         let next_command_id = self.next_command_id()?;
         let next_order_id = self.next_order_id()?;
         let economic_bbo = self.economic_bbo_at(now_ns)?;
+        let (aligned_depth, _) = economic_bbo.map(|ticker| self.queue_depth_scope(ticker))
+            .unwrap_or_default();
+        let features = self.cut_features(model, market, economic_bbo, aligned_depth)?;
         let economic_wealth = account.funded_account.as_ref().map(|_| {
             self.economic_equity_at_account(economic_bbo)
                 .and_then(crate::control::reward::positive_wealth)
@@ -4460,12 +4052,13 @@ impl State {
             inventory_lots,
             touch,
             economic_bbo,
+            aligned_depth,
             book: &self.book,
             contract,
             tick_atoms: units.tick,
             lot_atoms: units.lot,
             memory_h,
-            features: market.features.clone(),
+            features,
             orders: self.execution.orders.values().cloned().collect(),
             pending: self.pending_commands().filter_map(|(command_id, intent)| {
                 use crate::control::model::CommandOperation;
@@ -4663,7 +4256,7 @@ impl State {
             crate::control::inventory::ResourceLimitedWork::budget(decision.now_ns, decision.review_ns),
         )?.with_scratch_release(release_solver_scratch);
         crate::control::select::fill_forecasts_of_decision(
-            &inputs, model, control, &self.condition_cache, decision, &mut work,
+            &inputs, model, control, &self.surface, decision, &mut work,
         )
     }
 
@@ -4728,14 +4321,8 @@ impl State {
             let overlay = std::cell::RefCell::new((
                 Vec::new(), Vec::new(),
             ));
-            // The previous winner (final design "联合报价搜索" "仍相容上一赢家"): the last
-            // committed decision's chosen plan, searched first where still
-            // compatible.
-            let previous_winner = self.last_decision.as_deref()
-                .and_then(|record| record.decision.chosen())
-                .map(|chosen| &chosen.candidate);
             let decision = crate::control::select::optimize_live_quotes(
-                &inputs, model, control, &self.condition_cache, review_ns, started, check_solver_resources, previous_winner,
+                &inputs, model, control, &self.surface, review_ns, started, check_solver_resources,
                 |plan, review_ns, work| {
                     let mut buffers = overlay.borrow_mut();
                     let (overlay, certain) = &mut *buffers;
@@ -4909,16 +4496,11 @@ impl State {
     /// A pending switch must use the candidate's excitation parameters
     /// on the carried memory. Recheck after any packets since the solve.
     pub fn check_control_memory(&self, model: &Model, control: &ControlSnapshot, now_ns: u64) -> Result<()> {
-        let Some(bound) = control.continuation.released.as_ref().and_then(|t| t.merged_memory_mass)
-            else { return Ok(()) };
-        let installed = self.model.as_deref().ok_or("Unknown: missing Hawkes memory basis")?;
-        if !std::ptr::eq(installed, model) && !model.market.shares_memory_basis(&installed.market) {
-            return Err("Unknown: merged release requires a different Hawkes memory basis".into());
+        if let Some(table)=&control.continuation.released {table.validate_model_binding(model)?;
+            let market=self.market.as_deref().filter(|m|m.degraded.is_none()).ok_or("Unknown: degraded market")?;
+            Self::decayed_memory(model,market,now_ns)?;
         }
-        let market = self.market.as_deref().filter(|m| m.degraded.is_none())
-            .ok_or("Unknown: merged Hawkes memory unavailable")?;
-        let h = Self::decayed_memory(model, market, now_ns)?;
-        crate::control::condition::projection::check_memory(&model.market.parameters, &h, bound)
+        Ok(())
     }
 
     /// The applicability domain of a control snapshot at the current cut.
@@ -5794,9 +5376,13 @@ impl State {
             .first_key_value()
             .ok_or("missing canonical ask")?
             .0;
-        let (bid, ask) = self.current_book_ticker(now_ns)?
-            .filter(|ticker| ticker.receive_ns >= self.book.receive_ns)
-            .map_or((depth_bid, depth_ask), |ticker| (ticker.bid, ticker.ask));
+        // Also runs at final Maker validation. A later local receipt is
+        // insufficient to establish which exchange update it contains.
+        let ticker = self.economic_bbo_at(now_ns)?.ok_or("Unknown: missing current Maker BBO")?;
+        if !self.queue_depth_scope(ticker).0 {
+            return Err("Unknown: Maker depth does not cover the current BBO and trade cut".into());
+        }
+        let (bid, ask) = (depth_bid, depth_ask);
         if bid <= 0 || bid >= ask {
             return Err("post-only quote at or through opposite touch".into());
         }
@@ -5823,6 +5409,16 @@ impl State {
         Ok(self.current_book_ticker(at_ns)?.filter(|ticker| {
             ticker.bid > 0 && ticker.ask > ticker.bid
                 && ticker.bid_quantity > 0 && ticker.ask_quantity > 0
+                && !self.public_sources.get(crate::input::PublicStream::DepthDelta.source()).is_some_and(|depth| {
+                    // Do not resurrect an older or contradictory quote on
+                    // late delivery. Broken L2 cannot veto independent BBO.
+                    self.has_current_depth_coverage()
+                        && self.public_sources.get(crate::input::PublicStream::BookTicker.source()).is_some_and(|top| {
+                            depth.epoch > top.epoch || (depth.epoch == top.epoch
+                                && top.native_sequence.is_some_and(|id| id <= self.book.sequence)
+                                && self.matching_sides(ticker) != [true; 2])
+                        })
+                })
         }))
     }
 
@@ -6253,7 +5849,7 @@ impl State {
         if needs_evidence && let (Some(model), Some(table)) = (&self.model,
             self.control.as_ref().and_then(|c| c.continuation.released.as_ref()))
         {
-            table.validate_partition_binding(model)?;
+            table.validate_model_binding(model)?;
         }
         Ok(())
     }
@@ -6319,18 +5915,6 @@ impl State {
             return Ok(None);
         }
         self.execution_fingerprint(&()).map(Some)
-    }
-
-    /// Project the same decayed excitation and features as the live reader.
-    /// This is a scheduling key, never a substitute for the live law checks.
-    pub fn release_condition_leaf(&self, table: &crate::control::publication::ReleasedTable) -> Result<usize> {
-        let model = self.model.as_deref().ok_or("no installed model")?;
-        if table.condition_partition.unconditional(model.market.parameters.channels.len()) {
-            return Ok(0);
-        }
-        let market = self.market.as_deref().ok_or("no market state")?;
-        let memory = Self::decayed_memory(model, market, self.clock_ns)?;
-        table.condition_partition.project_cut(&model.market.parameters, &memory, market.features.as_deref())
     }
 
     fn execution_fingerprint(&self, sweep: &impl Serialize) -> Result<String> {
@@ -8125,6 +7709,8 @@ impl State {
                 if self.model.is_none() {
                     self.public_trade_bridge.record(self.sequence, trade);
                 }
+                let units=self.config.contract.units();
+                if let Some(q)=trade.normal_quantity{self.surface.print(trade.receive_ns,usize::from(trade.side>0),trade.price/units.tick,q/units.lot)}else{self.surface.reset()}
                 self.last_public_trade = Some(trade.clone());
                 // Its ordinary (non-RPI) lots serve the same-price queue
                 // ahead of an own resting order, in the depth window its
@@ -8137,7 +7723,18 @@ impl State {
                         // resting side's best then (`ExecutionBelief::observe_trade`).
                         let structural = crate::control::model::ConditionalServiceLaw::default();
                         let service = self.model.as_ref().map_or(&structural, |model| &model.execution.service);
-                        let resting_best = if trade.side > 0 {
+                        // A newer native touch can precede this print even
+                        // when the corresponding depth has not arrived.
+                        // Never infer within-millisecond matching order.
+                        let prior_top = self.public_sources.get(crate::input::PublicStream::BookTicker.source())
+                            .filter(|top| top.native_sequence.is_some_and(|id| id > self.book.sequence))
+                            .and_then(|top| top.last.as_ref()?.transaction_ms)
+                            .filter(|&ms| self.execution.print_ms.is_some_and(|print| ms < print)
+                                && self.execution.depth_ms.is_some_and(|depth| depth <= ms))
+                            .and(self.economic_bbo_at(trade.receive_ns)?);
+                        let resting_best = if let Some(top) = prior_top {
+                            Some(if trade.side > 0 { top.ask } else { top.bid })
+                        } else if trade.side > 0 {
                             self.book.asks.first_key_value().map(|(price, _)| *price)
                         } else {
                             self.book.bids.last_key_value().map(|(price, _)| *price)
@@ -8184,6 +7781,7 @@ impl State {
             }
             Event::BookSnapshot(snapshot) => {
                 self.clock(snapshot.receive_ns)?;
+                self.surface.reset();
                 self.book.snapshot(snapshot)?;
                 self.health = None;
                 self.safety.health = None;
@@ -11648,6 +11246,46 @@ impl Engine {
         }
         Ok(())
     }
+    /// A working Maker at or through the observed opposite price violates
+    /// the same passive boundary used for a new quote. Withdraw that
+    /// generation only. A crossed observation is never a private fill.
+    pub fn prepare_crossed_cancels(&mut self, cancel_ttl_ns: u64, now_ns: u64) -> Result<()> {
+        if !self.state.config.contract.capabilities.cancel || self.state.active_orders().len() == 0 {
+            return Ok(());
+        }
+        let Some(top) = self.state.economic_bbo_at(now_ns)? else { return Ok(()) };
+        let top_ms = self.state.public_sources.get(crate::input::PublicStream::BookTicker.source())
+            .and_then(|cursor| cursor.last.as_ref()?.transaction_ms);
+        let mut commands = Vec::new();
+        for (&id, managed) in self.state.active_orders() {
+            let order = &managed.order;
+            if managed.reduce_only || order.pending != Pending::None || order.remaining_bound() <= 0 {
+                continue;
+            }
+            if (order.side > 0 && managed.price >= top.ask) || (order.side < 0 && managed.price <= top.bid) {
+                // A late acknowledgement may refer to a generation that
+                // did not exist at this quote. Equal ms gives no ordering.
+                if self.state.generation_effective_ms(id, managed.generation)
+                    .is_some_and(|effect| top_ms.is_none_or(|ms| ms <= effect))
+                {
+                    continue;
+                }
+                commands.push(Command {
+                    id: self.state.next_command_id()?.checked_add(commands.len() as u64)
+                        .ok_or("crossed cancel identity overflow")?,
+                    action: Action::Cancel { key: OrderKey { id, generation: managed.generation } },
+                });
+            }
+        }
+        if !commands.is_empty() {
+            self.apply(Event::Prepare {
+                plan: Plan { commands }, now_ns,
+                expires_ns: now_ns.checked_add(cancel_ttl_ns).ok_or("crossed cancel deadline overflow")?,
+            })?;
+        }
+        Ok(())
+    }
+
     /// Persist protection before preparing cancellations. The scheduler retains
     /// this obligation while unresolved commands are awaiting venue evidence.
     pub fn prepare_protective_cancels(&mut self, cancel_ttl_ns: u64, now_ns: u64) -> Result<()> {
@@ -12226,6 +11864,34 @@ fn renewal_work(safety: &crate::safety::Safety) -> Result<Work> {
             .checked_mul(1_000_000)
             .ok_or("deadman renewal time overflow")?,
     })
+}
+
+/// (Native update ID, exchange transaction ms) for the two book feeds.
+/// A newer BBO can confirm an unchanged touch for a conditional queue
+/// read. It never advances the depth, FIFO history or deep coverage.
+fn covered_ranks(
+    (depth_id, depth_ms): (u64, u64), (top_id, top_ms): (u64, u64),
+    print_ms: Option<u64>, same: [bool; 2],
+) -> (bool, [bool; 2]) {
+    if print_ms.is_none_or(|ms| ms <= depth_ms) {
+        if top_id > depth_id && top_ms >= depth_ms { return (false, same); }
+        if top_id <= depth_id && top_ms <= depth_ms && same == [true; 2] { return (true, same); }
+    }
+    (false, [false; 2])
+}
+
+#[cfg(test)]
+#[test]
+fn depth_scope_respects_exchange_sequence_and_independent_print_time() {
+    let both = [true; 2];
+    let bid = [true, false];
+    let unknown = (false, [false; 2]);
+    assert_eq!(covered_ranks((8, 20), (7, 19), None, both), (true, both));
+    assert_eq!(covered_ranks((8, 20), (9, 21), Some(20), bid), (false, bid));
+    assert_eq!(covered_ranks((8, 20), (8, 20), Some(20), bid), unknown);
+    assert_eq!(covered_ranks((8, 20), (9, 19), Some(19), both), unknown);
+    assert_eq!(covered_ranks((8, 20), (8, 20), Some(21), both), unknown);
+    assert_eq!(covered_ranks((9, 21), (8, 20), Some(21), both), (true, both));
 }
 impl Engine {
     /// Fork the verified source prefix after fencing the former writer.

@@ -34,7 +34,8 @@ pub struct Session {
     /// The lifecycle's protection policy for the installed model.
     model: Option<ModelConfig>,
     /// Set only by the dedicated daemon entry point, never by service JSON.
-    /// The daemon reviews economics after its ordered ingress batch drains.
+    /// The daemon reviews working orders inside a batch and all due
+    /// economics at its boundary, including an interrupted drain.
     defer_economic_review: bool,
     pending_review_source: Option<ReviewSource>,
     command_receive_ns: RefCell<std::collections::BTreeMap<u64, u64>>,
@@ -530,6 +531,30 @@ impl Session {
         let trigger = self.pending_review_source.take();
         self.observe_model(engine, trigger.as_ref(), now_ns, true)?;
         self.refresh_health(engine, now_ns)
+    }
+
+    /// Run after the ingress handler has paired private balance evidence.
+    /// Use the single existing worker. While it is busy, the latest state
+    /// supersedes intermediate cuts without adding jobs to its inbox.
+    pub(crate) fn review_working_orders(&mut self, engine: &mut Engine) -> Result<bool> {
+        let urgent = self.pending_review_source.as_ref().is_some_and(|source| {
+            source.name.starts_with("private/")
+                || (source.name == mm_core::input::PublicStream::BookTicker.source()
+                    && engine.state().active_orders().len() != 0)
+        });
+        if !urgent { return Ok(false); }
+        let at = engine.state().clock_ns;
+        let ttl = match self.model.as_ref() {
+            Some(config) => Self::cancel_ttl_ns(engine, config)?,
+            None => engine.state().config.safety_policy.health_ttl_ms.checked_mul(1_000_000)
+                .ok_or("health ttl overflow")?,
+        };
+        engine.prepare_crossed_cancels(ttl, at)?;
+        self.tick_model(engine, at)?;
+        Ok(engine.state().pending_commands().any(|(_, intent)| {
+            intent.status == mm_core::engine::CommandStatus::Prepared
+                && matches!(intent.command.action, mm_core::joint::control::Action::Cancel { .. })
+        }))
     }
 
 
@@ -1160,7 +1185,6 @@ impl Session {
         if event.as_ref().is_ok_and(|(_, observation)| matches!(
             observation.stream,
             mm_core::input::PublicStream::DepthDelta | mm_core::input::PublicStream::DepthSnapshot
-                | mm_core::input::PublicStream::BookTicker
         )) {
             self.last_depth_transport_ns = receive_ns;
         }
