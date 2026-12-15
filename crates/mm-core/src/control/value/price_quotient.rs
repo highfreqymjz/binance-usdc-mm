@@ -100,7 +100,7 @@ impl PriceQuotient {
             // filter and Funding breakpoints, has already been evaluated.
             // Edges either reset to one absolute target or move with o.
             let compatible = base.marks.iter().zip(&row.marks).enumerate().all(|(k, (a, b))| {
-                if a.rate != b.rate || (a.target == source) != (b.target == i) { return false; }
+                if a.rate != b.rate || (indicator.is_some() && a.maker != b.maker) || (a.target == source) != (b.target == i) { return false; }
                 if a.target != b.target && displacement(&rows[a.target], &rows[b.target]) != Some(d) { return false; }
                 let Some(slope) = cash_slope(a, b, d) else { return false };
                 if id == usize::MAX { return true; }

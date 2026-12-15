@@ -501,7 +501,7 @@ mod tests {
     #[test]
     fn the_phase_family_is_nested_down_to_one_breakpoint() {
         let times = [0.01, 0.02, 0.03, 0.04, 0.05];
-        let points = times.iter().enumerate().map(|(i, &t)| point(t, 0.2 * (i + 1) as f64, 0.8 * t)).collect();
+        let points = times.iter().enumerate().map(|(i, &t)| point(t, 0.2 * (i + 1) as f64, t - 0.005)).collect();
         let law = law(points, Some(0.06), 0.0);
         let family = law.phase_family(CommandOperation::Post, &mut usize::MAX.clone()).unwrap();
         assert_eq!(family.len(), times.len());

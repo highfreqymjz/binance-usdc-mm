@@ -3343,7 +3343,12 @@ impl State {
         // model's domain and are never gated on this cut's account or book.
         // Grow the complete-plan prefix on renewal, including when
         // the last prefix yielded only Keep. Never split an inventory cut.
-        let prefix = incumbent.map_or(1, |old| old.solve.candidates_total.max(1).saturating_mul(2));
+        // A cold start should include the first single legs and their
+        // joint plan, even if neither single leg has positive advantage.
+        // Renewal still expands the prefix, with no permanent plan cap.
+        let sides = decision_law.domain.quote_sides.iter().filter(|&&enabled| enabled).count();
+        let shell = (1usize << sides).saturating_sub(1).max(1);
+        let prefix = incumbent.map_or(shell, |old| old.solve.candidates_total.saturating_mul(2).max(shell));
         let mut exposure = decide::exposure(prefix, &cut, &decision_law, previous_winner, &|candidate, work| {
             let mut scratch = buffers.borrow_mut();
             let (overlay, certain) = &mut *scratch;

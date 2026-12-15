@@ -378,19 +378,35 @@ pub(crate) fn quoting_rig(name: &str) -> RigResult<(Rig, std::sync::Arc<mm_core:
 pub(crate) fn quoting_rig_with(
     name: &str, edit: impl FnOnce(&mut mm_core::risk::RiskMandate),
 ) -> RigResult<(Rig, std::sync::Arc<mm_core::control::model::Model>, u64)> {
-    quoting_rig_configured(name, edit, |_| {})
+    quoting_rig_configured(name, edit, true)
 }
 
-/// `quoting_rig_with` under an adjusted Core configuration as well (its
-/// request costs, …), applied after the mandate.
+/// Same official costs with or without a counter baseline.
 pub(crate) fn quoting_rig_configured(
-    name: &str, edit: impl FnOnce(&mut mm_core::risk::RiskMandate), configure: impl FnOnce(&mut Config),
+    name: &str, edit: impl FnOnce(&mut mm_core::risk::RiskMandate), observe_counters: bool,
 ) -> RigResult<(Rig, std::sync::Arc<mm_core::control::model::Model>, u64)> {
     let mut mandate = mandate();
     mandate.operating = Some(mm_core::risk::OperatingAuthorization {});
     edit(&mut mandate);
     let mut config = config_with(mandate)?;
-    configure(&mut config);
+    // Use the same dimensions as the exchangeInfo reply and the WS pool.
+    use mm_core::request_budget::{Limit, ManagedRequests};
+    let mut limits = crate::binance_request_load::parse_limits(&Rig::exchange_info())?;
+    let ws = "ws-fapi-used-weight-1m";
+    limits.insert(ws.into(), Limit { window_ms: 60_000, capacity: 2400 });
+    let rest = "x-mbx-used-weight-1m";
+    let mut costs = std::collections::BTreeMap::new();
+    for kind in ["place", "amend", "reduce"] {
+        costs.insert(kind.into(), limits.keys().filter(|k| k.starts_with("x-mbx-order-count-"))
+            .map(|k| (k.clone(), 1)).collect());
+    }
+    for (kind, pool, cost) in [("deadman", rest, 10), ("public_read", rest, 20), ("listen_key", rest, 1),
+        ("ws_connect", rest, 1), ("ws_message", rest, 1), ("query", rest, 1), ("ws_cancel", ws, 1), ("ws_command_handshake", ws, 5), ("ws_command_logon", ws, 2),
+        ("ws_order_status", ws, 1), ("ws_account_read", ws, 5)] {
+        costs.insert(kind.into(), [(pool.into(), cost)].into());
+    }
+    costs.insert("cancel".into(), [(rest.into(), 1), (ws.into(), 1)].into());
+    config.requests = ManagedRequests::new(1, limits, costs)?;
     let mut rig = Rig::with_config(name, config)?;
     let now = rig.standard_market()?;
     // Where this chain can turn Unknown, by the code (not run):
@@ -415,6 +431,15 @@ pub(crate) fn quoting_rig_configured(
     ], now + 3_500_000)?;
     let at = now + 4_000_000;
     rig.account_health(at, 60_000_000_000, 101, 10_000, 10_000, None)?;
+    let state = rig.engine.state();
+    let costs = crate::binance_request_load::standing_reserve(&state.config, &state.requests, 2)?;
+    let time = accounting_at(at);
+    let counters = state.requests.budget.limits.iter().map(|(key, limit)| mm_core::request_budget::CounterSnapshot {
+        dimension: key.clone(), window_start_ms: time.lower_ms / limit.window_ms * limit.window_ms, used: 0,
+    }).collect();
+    rig.engine.apply(mm_core::engine::Event::ProtectRequests { costs })?;
+    if observe_counters { rig.engine.apply(mm_core::engine::Event::RequestCounters { time, counters })?; }
+    rig.session.refresh_health(&mut rig.engine, at)?;
     let (sequence, chain_sha256) = rig.engine.committed_watermark();
     let through = mm_core::control::model::Watermark { sequence, chain_sha256 };
     let state = rig.engine.state();
@@ -452,7 +477,8 @@ pub(crate) fn solve_quoting_release(
     let through = mm_core::control::model::Watermark { sequence, chain_sha256 };
     let state = rig.engine.state();
     let units = *state.config.contract.units();
-    let expires_ns = RIG_MODEL_END_NS;
+    let funding = state.funding_horizon_from_facts(model, &through, &[]);
+    let expires_ns = funding.as_ref().map_err(Clone::clone)?.operating_end_ns;
     let mark = state.official_mark.as_ref().ok_or("no Official Mark")?;
     let exact = mark.exact_atoms()?;
     let mark_evidence = mm_core::control::mark_risk::OfficialMarkRiskEvidence {
@@ -480,17 +506,28 @@ pub(crate) fn solve_quoting_release(
         )?),
         price_response_unavailable: None,
     };
-    let funding = state.funding_horizon_from_facts(model, &through, &[]);
+
+    // The Tokyo host ceiling is a bound on cumulative solver admissions
+    // in this fixture. This is not process RSS or host isolation.
+    const SOLVER_BYTES: u64 = 1_998_577_664;
+    thread_local! { static AVAILABLE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
     let inputs = mm_core::control::snapshot::ContinuationInputs {
         publication_reserve_ns: 0,
-        memory_headroom: None,
+        memory_headroom: Some(|| Some(AVAILABLE.get())),
         official_mark: Ok(mark_evidence),
         funding,
         solver: mm_core::control::snapshot::ContinuationSolverSettings::for_review()?,
     };
+    AVAILABLE.set(SOLVER_BYTES);
+    let started = std::time::Instant::now();
     let (continuation, solve, refresh) = state.local_continuation_from_facts(
-        model, state.clock_ns, &through, inputs, std::time::Instant::now(), |_| Ok(()), incumbent,
+        model, state.clock_ns, &through, inputs, std::time::Instant::now(), |n| {
+            AVAILABLE.set(AVAILABLE.get().checked_sub(n as u64).ok_or("rig solver memory exhausted")?);
+            Ok(())
+        }, incumbent,
     )?;
+    eprintln!("release elapsed_ns={} admitted_bytes={} {:?}", started.elapsed().as_nanos(),
+        SOLVER_BYTES - AVAILABLE.get(), solve.as_ref().map(|s| s.metrics()));
     Ok((continuation, solve, refresh, through))
 }
 
@@ -789,22 +826,36 @@ mod tests {
         Ok(())
     }
 
-    /// Request windows Core cannot read (a priced dimension without a
-    /// server-counter baseline) make the decision Unknown before its search,
-    /// never a decision that ignores them.
+    /// A missing observation gives every charged dimension zero
+    /// spendable capacity. Keep remains readable without a command.
     #[test]
-    fn unreadable_request_windows_make_the_decision_unknown() -> RigResult {
-        // A funded account (a cashless one has no wealth to scale the utility before any
-        // window is read) with the quoting chain's release installed.
-        let (rig, _, _) = quoting_rig_configured("windows", |_| {}, |config| {
-            config.requests.command_costs.insert("place".into(), [("requests".to_string(), 1u64)].into());
-        })?;
+    fn missing_counters_never_authorize_an_economic_command() -> RigResult {
+        let (rig, _, now) = quoting_rig_configured("windows", |_| {}, false)?;
         let (state, cut) = rig.engine.shared_cut()?;
-        // The search's first memory admission fails: were the window check
-        // after the search, this decision would end there instead.
-        let refused = state.decide(state.clock_ns, cut, |_| Err("the search ran before the window check".into()))
-            .err().ok_or("a decision ignored its request windows")?;
-        assert!(refused.to_string().starts_with("Unknown: request windows unavailable"), "{refused}");
+        let windows = state.requests.budget.window_states(|_| true)?;
+        assert!(!windows.is_empty() && windows.iter().all(|w| w.remaining == 0));
+        let record = state.decide(now, cut, |_| Ok(()))?;
+        assert!(record.plan.commands.is_empty() && record.certificate.is_none());
+        assert!(record.decision.live_scan.is_some_and(|scan| scan.plans_quota_refused > 0));
+        Ok(())
+    }
+
+    #[test]
+    fn first_rolling_release_prices_both_legs_and_the_pair_at_the_live_cut() -> RigResult {
+        let started = std::time::Instant::now();
+        let (rig, _, now) = quoting_rig("local-first-release")?;
+        let installed = started.elapsed();
+        let (state, cut) = rig.engine.shared_cut()?;
+        let record = state.decide(now, cut, |_| Ok(()))?;
+        let scan = record.decision.live_scan.ok_or("missing decision coverage")?;
+        eprintln!("fixture_install_ns={} decision_scan_ns={} domain={} valued={} pairs={} positive={}",
+            installed.as_nanos(), scan.elapsed_ns, scan.plans_domain, scan.quantities_valued,
+            scan.pair_quantities_valued, record.decision.advantage.is_some());
+        assert!(scan.quantities_valued >= 3 && scan.pair_quantities_valued > 0, "{scan:?}");
+        if record.decision.advantage.is_none() {
+            assert!(record.plan.commands.is_empty());
+            assert!(record.certificate.is_none());
+        }
         Ok(())
     }
 

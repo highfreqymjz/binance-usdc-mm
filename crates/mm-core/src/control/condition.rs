@@ -795,9 +795,15 @@ pub(crate) mod tests {
         ];
         law.channels[0].marks.tail_start = 2001;
         law.channels[0].marks.tail_probability = 0.2;
-        // Several points in the lowest leaf (λ < 1), each crossing λ = 1
-        // and λ = 2 at its own quantity.
-        let stays = [0.2, 0.5, 0.9, 1.0, 0.7].iter().map(|&h| point(h, 1e-3)).collect();
+        // Keep the low-leaf comparison and provide real exposure for
+        // both other leaves required by the split fixture.
+        // A stay starting exactly at h=1 decays from the split
+        // boundary. It can put a cut in the unrepresentable far tail;
+        // keep that refusal separate from the finite-mass comparison.
+        let boundary = leaves(&law, vec![point(1.0, 1e-3), point(2.4, 1e-3), point(4.0, 1e-3)]);
+        assert!(matches!(condition_rows(&boundary, &law, &mut usize::MAX.clone()),
+            Err(reason) if reason.contains("positive geometric mark mass underflows")));
+        let stays = [0.2, 0.5, 0.9, 0.8, 0.7, 2.4, 4.0].iter().map(|&h| point(h, 1e-3)).collect();
         let leaves = leaves(&law, stays);
         let rows = condition_rows(&leaves, &law, &mut usize::MAX.clone()).unwrap();
         let ConditionRow::Built { trades, .. } = &rows[0] else { panic!() };

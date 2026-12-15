@@ -67,6 +67,7 @@ pub mod execution;
 pub mod interval;
 pub mod inventory;
 pub mod kernel;
+pub mod local;
 pub mod mark_risk;
 pub(crate) mod pipeline;
 pub(crate) mod publication;

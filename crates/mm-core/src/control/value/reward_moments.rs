@@ -3,16 +3,17 @@
 //! Monetary amounts use the same unit as initial wealth. Each mark must
 //! carry its own cash change before marks sharing a successor are merged.
 
+use crate::control::local::{DualRow, SideColumns};
 use crate::{Result, control::interval::Interval};
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct RewardMoments {
+pub struct RewardMoments {
     pub mean: Interval,
     pub second: Interval,
 }
 
 impl RewardMoments {
-    pub(crate) fn deterministic(change: Interval) -> Result<Self> {
+    pub fn deterministic(change: Interval) -> Result<Self> {
         Ok(Self {
             mean: change,
             second: change.square()?,
@@ -46,25 +47,24 @@ impl RewardMoments {
     /// economic wealth (strictly positive); C the cumulative net cash with
     /// every cost and terminal responsibility.
     ///
-    /// Lower: u(x) ≥ x − x²/2 for every real x (equality for x < 0; for
-    /// x ≥ 0, log(1+x) − x + x²/2 has derivative x²/(1+x) ≥ 0 and is 0
-    /// at 0), so E u ≥ m₁/W − m₂/(2W²). Upper: u is concave, so Jensen
-    /// gives E u ≤ u(m₁/W). Both need only the two moments: no cash
-    /// support, wealth floor or gain ceiling. Every quantity is an outward
-    /// interval over the moment and wealth enclosures.
-    pub(crate) fn utility(self, wealth: Interval) -> Result<Interval> {
+    /// Since u(x)+x²/2 is convex, E[u] ≥ u(E[x])−Var(x)/2.
+    /// Evaluate with the same wealth on each side of the variance.
+    pub fn utility(self, wealth: Interval) -> Result<Interval> {
         wealth.validate()?;
         if wealth.lower <= 0.0 {
             return Err("Unknown: no strictly positive current economic wealth".into());
         }
         self.validate()?;
-        // Both terms use the SAME W. The quadratic lower bound is
-        // concave in 1/W, so one of the two endpoints attains its minimum.
+        // u(mean*r) - variance*r²/2 is concave in r = 1/W.
+        // The lower bound increases in mean, including below zero.
         let at = |w: f64| -> Result<f64> {
             let w = Interval::point(w);
             let mean = Interval::point(self.mean.lower).div_positive(w)?;
             let second = Interval::point(self.second.upper).div_positive(w)?.div_positive(w)?;
-            Ok(mean.sub(second.scale(0.5)?)?.lower)
+            let quadratic = mean.sub(second.scale(0.5)?)?;
+            if mean.lower <= 0.0 { return Ok(quadratic.lower); }
+            let variance = second.sub(mean.square()?)?.max(Interval::point(0.0));
+            Ok(quadratic.lower.max(finite_utility(mean)?.sub(variance.scale(0.5)?)?.lower))
         };
         let lower = at(wealth.lower)?.min(at(wealth.upper)?);
         let upper = finite_utility(self.mean.div_positive(wealth)?)?.upper;
@@ -139,6 +139,8 @@ pub(crate) struct RewardEdge {
     pub rate: f64,
     pub first: Interval,
     pub second: Interval,
+    /// Rate-weighted own Maker execution notional, in settlement money/s.
+    pub maker: Interval,
     /// A shared cash enclosure only if every mark has this same
     /// enclosure and the rate sum is exact. Never infer S from D²/R.
     pub common_cash: Option<Interval>,
@@ -147,7 +149,7 @@ pub(crate) struct RewardEdge {
 impl RewardEdge {
     pub(crate) fn new(target: usize) -> Self {
         let zero = Interval::point(0.0);
-        Self { target, rate: 0.0, first: zero, second: zero, common_cash: None }
+        Self { target, maker: zero, rate: 0.0, first: zero, second: zero, common_cash: None }
     }
 
     /// Absorb one mark of positive rate.
@@ -171,23 +173,25 @@ impl RewardEdge {
         Ok(())
     }
 
-    fn validate(&self, count: usize) -> Result<()> {
+    pub(crate) fn validate(&self, count: usize) -> Result<()> {
         if self.target >= count || !(self.rate.is_finite() && self.rate > 0.0) {
             return Err("invalid marked reward successor or rate".into());
         }
+        self.maker.validate()?;
+        if self.maker.lower < 0.0 { return Err("negative Maker notional".into()); }
         self.first.validate()?;
         self.second.validate()
     }
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct RewardRow {
+pub struct RewardRow {
     /// Absolute BBO and signed lots. A change of anchor is never an
     /// invisible jump, even if the current cash happens to be zero.
     pub price: Option<(Option<[i64; 2]>, i64)>,
     pub flow: Interval,
     /// One aggregate per successor, ascending in target.
-    pub marks: Vec<RewardEdge>,
+    pub(crate) marks: Vec<RewardEdge>,
 }
 
 fn magnitude(value: Interval) -> f64 {
@@ -198,6 +202,7 @@ fn magnitude(value: Interval) -> f64 {
 /// The diagonal of B = D + diag(flow) multiplies the source mean.
 #[derive(Clone, Copy)]
 struct RewardRates {
+    maker: Interval,
     exit: Interval,
     diagonal: Interval,
     first: Interval,
@@ -208,7 +213,7 @@ impl RewardRates {
     fn collect(index: usize, row: &RewardRow, count: usize) -> Result<(Self, f64)> {
         row.flow.validate()?;
         let zero = Interval::point(0.0);
-        let mut rates = Self { exit: zero, diagonal: row.flow, first: row.flow, second: zero };
+        let mut rates = Self { maker: zero, exit: zero, diagonal: row.flow, first: row.flow, second: zero };
         let mut off_diagonal = zero;
         for edge in &row.marks {
             edge.validate(count)?;
@@ -218,6 +223,7 @@ impl RewardRates {
                 rates.exit = rates.exit.add(Interval::point(edge.rate))?;
                 off_diagonal = off_diagonal.add(Interval::point(magnitude(edge.first)))?;
             }
+            rates.maker = rates.maker.add(edge.maker)?;
             rates.first = rates.first.add(edge.first)?;
             rates.second = rates.second.add(edge.second)?;
         }
@@ -235,39 +241,19 @@ impl RewardRates {
     }
 }
 
-/// P = I + L/Λ, u' = Pu + B1/Λ, v' = Pv + (S1 + 2Bu)/Λ.
-fn uniform_step(
-    index: usize,
-    row: &RewardRow,
-    rates: RewardRates,
-    current: &[RewardMoments],
-    uniform: Interval,
-    mut indicator: Option<(&[Interval], &mut Interval)>,
-) -> Result<RewardMoments> {
-    let idle = Interval::point(1.0)
-        .sub(rates.exit.div_positive(uniform)?)?
-        .max(Interval::point(0.0));
-    if let Some((from, to)) = &mut indicator { **to = from[index].mul(idle)?; }
-    let source = current[index];
-    let mut mean = source.mean.mul(idle)?.add(rates.first.div_positive(uniform)?)?;
-    let mut second = source.second.mul(idle)?;
-    let mut cross = rates.diagonal.mul(source.mean)?;
-    for edge in &row.marks {
-        if edge.target == index { continue; }
-        let successor = current[edge.target];
-        let probability = Interval::point(edge.rate).div_positive(uniform)?;
-        if let Some((from, to)) = &mut indicator {
-            **to = (**to).add(from[edge.target].mul(probability)?)?;
-        }
-        mean = mean.add(successor.mean.mul(probability)?)?;
-        second = second.add(successor.second.mul(probability)?)?;
-        cross = cross.add(edge.first.mul(successor.mean)?)?;
+impl RewardRates {
+    fn dual(self, inverse: Interval) -> Result<DualRow> {
+        Ok(DualRow {
+            idle: Interval::point(1.0).sub(self.exit.mul(inverse)?)?.probability()?,
+            drift: self.first.mul(inverse)?,
+            diagonal: self.diagonal,
+            square: self.second,
+            maker: self.maker.mul(inverse)?,
+        })
     }
-    second = second.add(rates.second.add(cross.scale(2.0)?)?.div_positive(uniform)?)?;
-    Ok(RewardMoments { mean, second })
 }
 
-fn poisson_weight(tails: &super::PoissonTails, step: u64) -> Result<Interval> {
+pub(crate) fn poisson_weight(tails: &super::PoissonTails, step: u64) -> Result<Interval> {
     let (weight, error) = tails.pmf(step);
     if !error.is_finite() || error >= 1.0 {
         return Interval::new(0.0, 1.0);
@@ -408,13 +394,16 @@ pub(crate) fn uniformize_grid_with(
     indicator: Option<&[f64]>,
     stages: &mut crate::control::publication::ReleaseStages,
     work: &mut dyn crate::control::inventory::SolverWork,
-) -> Result<(Vec<(Vec<Option<RewardMoments>>, PoissonMomentError)>, Option<Vec<Option<Interval>>>)> {
+) -> Result<(Vec<(Vec<Option<RewardMoments>>, PoissonMomentError)>, Option<Vec<Option<SideColumns>>>)> {
     let rows = generator.reward_rows()?;
     if indicator.is_some_and(|g| g.len() != terminal.len() || g.iter().any(|v| !(0.0..=1.0).contains(v))) {
         return Err("invalid unresolved indicator".into());
     }
     if rows.len() != terminal.len() {
         return Err("invalid reward moment segment".into());
+    }
+    if indicator.is_some() {
+        crate::control::inventory::reserve_solver_items::<Option<SideColumns>>(work, rows.len())?;
     }
     let unknown = uncertified(rows, terminal, work)?;
     use crate::control::inventory::reserve_solver_items;
@@ -501,9 +490,9 @@ fn reward_partition(
             rows[i].marks.iter().filter_map(move |edge| {
                 let target = labels[edge.target];
                 if target == labels[i] && edge.first == Interval::point(0.0)
-                    && edge.second == Interval::point(0.0) { return None; }
+                    && edge.second == Interval::point(0.0) && (indicator.is_none() || edge.maker == Interval::point(0.0)) { return None; }
                 Some((target, edge.rate.to_bits(), bits(edge.first), bits(edge.second),
-                    edge.common_cash.map(bits)))
+                    indicator.map(|_| bits(edge.maker)), edge.common_cash.map(bits)))
             })
         };
         for (i, row) in rows.iter().enumerate() {
@@ -544,7 +533,7 @@ fn uniformize_certified(
     tolerance: RewardMoments, inherited: PoissonMomentError, indicator: Option<&[f64]>,
     stages: &mut crate::control::publication::ReleaseStages,
     work: &mut dyn crate::control::inventory::SolverWork,
-) -> Result<(Vec<(Vec<RewardMoments>, PoissonMomentError)>, Option<Vec<Interval>>)> {
+) -> Result<(Vec<(Vec<RewardMoments>, PoissonMomentError)>, Option<Vec<SideColumns>>)> {
     use crate::control::inventory::reserve_solver_items;
     stages.certified_rows = stages.certified_rows.saturating_add(rows.len());
     let Some((map, sources)) = reward_partition(rows, terminal, indicator, work)? else {
@@ -560,6 +549,7 @@ fn uniformize_certified(
         row.marks.retain_mut(|edge| {
             edge.target = map[edge.target];
             edge.target != map[source] || edge.first != Interval::point(0.0) || edge.second != Interval::point(0.0)
+                || (indicator.is_some() && edge.maker != Interval::point(0.0))
         });
         compact.push(row);
     }
@@ -569,7 +559,7 @@ fn uniformize_certified(
     let size = map.len().saturating_mul(times.len());
     work.charge(size)?;
     reserve_solver_items::<RewardMoments>(work, size)?;
-    if probability.is_some() { reserve_solver_items::<Interval>(work, map.len())?; }
+    if probability.is_some() { reserve_solver_items::<SideColumns>(work, map.len())?; }
     let grid = grid.into_iter().map(|(values, error)| {
         (map.iter().map(|&i| values[i]).collect(), error)
     }).collect();
@@ -585,7 +575,7 @@ fn propagate(
     indicator: Option<&[f64]>,
     stages: &mut crate::control::publication::ReleaseStages,
     work: &mut dyn crate::control::inventory::SolverWork,
-) -> Result<(Vec<(Vec<RewardMoments>, PoissonMomentError)>, Option<Vec<Interval>>)> {
+) -> Result<(Vec<(Vec<RewardMoments>, PoissonMomentError)>, Option<Vec<SideColumns>>)> {
     use crate::control::inventory::reserve_solver_items;
     if rows.is_empty()
         || rows.len() != terminal.len()
@@ -633,6 +623,12 @@ fn propagate(
     stages.quotient_rows = stages.quotient_rows.saturating_add(count);
     stages.propagation_rate = stages.propagation_rate.max(rate);
     if rate == 0.0 || times.iter().all(|time| time.upper == 0.0) {
+        let columns = if let Some(g) = indicator {
+            reserve_solver_items::<SideColumns>(work, count)?;
+            let t = times[times.len()-1];
+            Some(g.iter().zip(&rates).map(|(&v,r)| Ok([Interval::point(v), r.maker.mul(t)?]))
+                .collect::<Result<Vec<_>>>()?)
+        } else { None };
         return times
             .iter()
             .map(|&seconds| {
@@ -646,7 +642,34 @@ fn propagate(
                 Ok((moments, inherited.shifted(flow)?))
             })
             .collect::<Result<Vec<_>>>()
-            .map(|grid| (grid, indicator.map(|g| g.iter().map(|&v| Interval::point(v)).collect())));
+            .map(|grid| (grid, columns));
+    }
+
+    // A local first-exit graph has no need for a Poisson grid. Every
+    // successor must be a fixed input; a missing terminal has already
+    // excluded the entire dependent component in uncertified().
+    if rows.iter().enumerate().all(|(i,row)| {
+        (row.marks.is_empty() && row.flow == Interval::point(0.0))
+            || (rates[i].exit.lower > 0.0 && row.marks.iter().all(|e| e.target == i
+                || (rows[e.target].marks.is_empty() && rows[e.target].flow == Interval::point(0.0))))
+    }) {
+        let mut grid = Vec::with_capacity(times.len());
+        let mut columns = None;
+        for (k, &t) in times.iter().enumerate() {
+            work.charge(cost)?;
+            if indicator.is_some() && k + 1 == times.len() {
+                reserve_solver_items::<SideColumns>(work, count)?;
+                columns = Some(Vec::with_capacity(count));
+            }
+            let mut values = Vec::with_capacity(count);
+            for (i,row) in rows.iter().enumerate() {
+                let (cash, side) = crate::control::local::one_exit(i,row,terminal,indicator,t)?;
+                values.push(cash);
+                if let Some(out) = &mut columns { out.push(side); }
+            }
+            grid.push((values,inherited.shifted(t.scale(coupling)?)?));
+        }
+        return Ok((grid, columns));
     }
 
     // Keep the absolute graph norm for Poisson tails. The quotient only
@@ -659,6 +682,11 @@ fn propagate(
         }
     }
     let uniform = Interval::point(rate);
+    let inverse = Interval::point(1.0).div_positive(uniform)?;
+    // Precompute row coefficients once, outside the Poisson loop.
+    reserve_solver_items::<DualRow>(work, count)?;
+    let dual = rates.into_iter().map(|r| r.dual(inverse)).collect::<Result<Vec<_>>>()?;
+    let maker_step = dual.iter().map(|r| r.maker.upper).fold(0.0, f64::max);
     // P is stochastic. Each step grows ||u|| by at most ||B||/Λ
     // and ||v|| by (||S1|| + 2||B||·||u||)/Λ. No assumption that
     // real marks are dominated by the physical departure clock.
@@ -712,15 +740,15 @@ fn propagate(
     let mut next = vec![zero; count];
     // The unresolved column r: accumulated at the last time node only.
     let last = grid.len() - 1;
-    let mut probability_current: Option<Vec<Interval>> = match indicator {
+    let mut probability_current: Option<Vec<SideColumns>> = match indicator {
         Some(g) => {
-            reserve_solver_items::<Interval>(work, count.saturating_mul(3))?;
-            Some(g.iter().map(|&v| Interval::point(v)).collect())
+            reserve_solver_items::<SideColumns>(work, count.saturating_mul(3))?;
+            Some(g.iter().map(|&v| [Interval::point(v), Interval::point(0.0)]).collect())
         }
         None => None,
     };
-    let mut probability_next = probability_current.as_ref().map(|_| vec![Interval::point(0.0); count]);
-    let mut probability_sum = probability_current.as_ref().map(|_| vec![Interval::point(0.0); count]);
+    let mut probability_next = probability_current.as_ref().map(|_| vec![[Interval::point(0.0); 2]; count]);
+    let mut probability_sum = probability_current.as_ref().map(|_| vec![[Interval::point(0.0); 2]; count]);
     if grid[last].error.is_some() {
         // A zero-length last node: r = g.
         probability_sum = probability_current.clone();
@@ -753,7 +781,7 @@ fn propagate(
             if position == last && let (Some(sums), Some(terms)) = (probability_sum.as_mut(), probability_current.as_ref()) {
                 for (index, (sum, term)) in sums.iter_mut().zip(terms).enumerate() {
                     if lifts.source(index) != index { continue; }
-                    *sum = sum.add(weight.mul(*term)?)?;
+                    for j in 0..2 { sum[j] = sum[j].add(weight.mul(term[j])?)?; }
                 }
             }
 
@@ -786,7 +814,9 @@ fn propagate(
                     for i in 0..count { sums[i] = sums[lifts.source(i)]; }
                     // 0 ≤ Pⁿg ≤ 1: the omitted Poisson mass bounds the tail.
                     for sum in sums.iter_mut() {
-                        *sum = sum.add(Interval::new(0.0, survival.upper)?)?
+                        // V_k <= k * max_i sum_j maker_ij / Lambda.
+                        sum[1] = sum[1].add(Interval::new(0.0, first.scale(maker_step)?.upper)?)?.max(Interval::point(0.0));
+                        sum[0] = sum[0].add(Interval::new(0.0, survival.upper)?)?
                             .max(Interval::point(0.0)).min(Interval::point(1.0));
                     }
                 }
@@ -817,7 +847,7 @@ fn propagate(
         }
         work.charge(cost)?;
 
-        for (index, (row, &summary)) in rows.iter().zip(&rates).enumerate() {
+        for (index, (row, &summary)) in rows.iter().zip(&dual).enumerate() {
             let source = lifts.source(index);
             if source != index {
                 if let Some(to) = &mut probability_next { to[index] = to[source]; }
@@ -825,7 +855,7 @@ fn propagate(
             }
             let indicator = probability_current.as_deref().zip(probability_next.as_mut())
                 .map(|(from, to)| (from, &mut to[index]));
-            next[index] = uniform_step(index, row, summary, &current, uniform, indicator)?;
+            next[index] = summary.step(index, row, &current, inverse, indicator)?;
         }
         lifts.advance(rows, &current, &mut next, uniform, work)?;
         if let (Some(from), Some(to)) = (probability_current.as_mut(), probability_next.as_mut()) {
@@ -865,7 +895,8 @@ mod tests {
         let row = RewardRow { price: None, flow: Interval::point(0.0), marks: vec![edge] };
         let uniform = Interval::point(4.0);
         let (rates, _) = RewardRates::collect(0, &row, 1).unwrap();
-        let step = uniform_step(0, &row, rates, &[successor], uniform, None).unwrap();
+        let inverse = Interval::point(1.0).div_positive(uniform).unwrap();
+        let step = rates.dual(inverse).unwrap().step(0, &row, &[successor], inverse, None).unwrap();
         let idle = 1.0 - 2.0 / 4.0;
         let (mut mean, mut second) = (idle * 1.5, idle * 4.0);
         for &(rate, change) in &marks {
@@ -917,6 +948,60 @@ mod tests {
 
 
 
+
+    #[test]
+    fn cyclic_publication_matches_independent_forward_measure() {
+        use crate::control::local::{price, Precision};
+        let p = Interval::point;
+        let mut budget = work();
+        let mut rows = [RewardRow::new(p(-0.25)), RewardRow::new(p(0.5))];
+        rows[0].mark(1, 2.0, p(3.0), p(100.0), &mut budget).unwrap();
+        rows[0].mark(0, 1.0, p(-1.0), p(5.0), &mut budget).unwrap();
+        rows[1].mark(0, 3.0, p(-2.0), p(98.0), &mut budget).unwrap();
+        let end = [RewardMoments::deterministic(p(-0.5)).unwrap(), RewardMoments::deterministic(p(1.0)).unwrap()];
+        let tol = RewardMoments { mean: p(1e-10), second: p(1e-10) };
+        let (grid, side) = uniformize_certified(&rows, &end, &[p(0.0),p(1.0)], tol,
+            PoissonMomentError::default(), Some(&[1.0,0.0]), &mut Default::default(), &mut budget).unwrap();
+        assert_eq!(grid[0].0, end);
+        let aux = side.unwrap();
+        for i in 0..2 {
+            let f = price(&rows, [(i,1.,p(0.))], 1., &end,
+                Precision { cash: 1e-10, square: 1e-10, notional: 1e-10 }, &mut budget).unwrap();
+            let c = grid[1].0[i];
+            for (a,b) in [(c.mean,f.cash.mean),(c.second,f.cash.second),(aux[i][1],f.maker)] {
+                assert!(a.lower <= b.upper && b.lower <= a.upper && a.width() < 1e-7);
+            }
+            let exact = 0.6 + ([1.0,0.0][i] - 0.6) * (-5.0_f64).exp();
+            assert!(aux[i][0].contains(exact));
+        }
+    }
+
+    #[test]
+    fn published_dual_matches_forward_cash_and_notional_without_lumping_volume() {
+        use crate::control::local::{price, Precision};
+        let p = Interval::point;
+        let mut rows: [RewardRow; 3] = std::array::from_fn(|_| RewardRow::new(p(0.0)));
+        let mut budget = work();
+        for (i, row) in rows[..2].iter_mut().enumerate() {
+            row.mark(2, 2.0, p(3.0), p(100.0 + i as f64), &mut budget).unwrap();
+            row.mark(i, 1.0, p(-1.0), p(5.0), &mut budget).unwrap();
+        }
+        let end = [RewardMoments::deterministic(p(-0.5)).unwrap(); 3];
+        let tol = RewardMoments { mean: p(1e-10), second: p(1e-10) };
+        let (grid, side) = uniformize_certified(&rows, &end, &[p(1.0)], tol,
+            PoissonMomentError::default(), Some(&[1.0,1.0,0.0]), &mut Default::default(), &mut budget).unwrap();
+        let aux = side.unwrap();
+        for i in 0..2 {
+            let f = price(&rows, [(i, 1.0, p(0.0))], 1.0, &end,
+                Precision { cash: 1e-10, square: 1e-10, notional: 1e-10 }, &mut budget).unwrap();
+            let c = grid[0].0[i];
+            for (a,b) in [(c.mean,f.cash.mean),(c.second,f.cash.second),(aux[i][1],f.maker)] {
+                assert!(a.lower <= b.upper && b.lower <= a.upper && a.width() < 1e-7);
+            }
+            assert!(aux[i][0].contains((-2.0_f64).exp()));
+            assert!(aux[i][1].contains((102.5+i as f64)*(1.0-(-2.0_f64).exp())));
+        }
+    }
 
     /// An exponential exit at rate λ with cash d into a certified boundary
     /// (absorbing inside the projection) whose envelope is (μ, σ²) gives

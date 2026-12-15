@@ -61,7 +61,7 @@ pub(super) fn propagate(
     terminal: &[Option<RewardMoments>], times: &[Interval], tolerance: RewardMoments,
     inherited: PoissonMomentError, indicator: &[f64], stages: &mut ReleaseStages,
     work: &mut dyn SolverWork,
-) -> Result<(Grid, Option<Vec<Option<Interval>>>)> {
+) -> Result<(Grid, Option<Vec<Option<crate::control::local::SideColumns>>>)> {
     let full = |stages: &mut ReleaseStages, work: &mut dyn SolverWork|
         uniformize_grid_with(rows, terminal, times, tolerance, inherited, Some(indicator), stages, work);
     let Some(table) = old else { return full(stages, work) };
@@ -136,7 +136,7 @@ pub(super) fn propagate(
     reserve_solver_items::<(usize, Option<RewardMoments>, f64)>(work, n-count)?;
     let fresh: Vec<_> = (0..n).filter(|&i| !matched[parent[i]]).collect();
     let mut grid = Vec::with_capacity(times.len());
-    reserve_solver_items::<Option<Interval>>(work, n)?;
+    reserve_solver_items::<Option<crate::control::local::SideColumns>>(work, n)?;
     let mut unresolved = vec![None; n];
     for &time in times {
         reserve_solver_items::<Option<RewardMoments>>(work, n)?;
@@ -150,14 +150,16 @@ pub(super) fn propagate(
             let m = RewardMoments { mean: read(0)?, second: read(1)?.max(zero) };
             if m.validate().is_err() { return full(stages, work); }
             column[i] = Some(m);
-            unresolved[i] = Some(read(2)?.clamp(0.0, 1.0)?);
+            // No volume residual proof. Zero is only a lower bound on
+            // executed notional, never an assertion of no executions.
+            unresolved[i] = Some([read(2)?.clamp(0.0, 1.0)?, zero]);
         }
         grid.push((column, inherited));
     }
     if fresh.iter().all(|&i| fixed(i)) {
         for &i in &fresh {
             for (column, _) in &mut grid { column[i] = terminal[i]; }
-            unresolved[i] = Some(Interval::point(indicator[i]));
+            unresolved[i] = Some([Interval::point(indicator[i]), zero]);
         }
     } else {
         let operator = rows.restrict(&fresh, work)?;

@@ -99,7 +99,21 @@ pub(crate) fn advantage(plan: &PlanValue, baseline: &PlanValue) -> Result<(f64, 
         .add(Interval::point(independent))?
         .add(Interval::point(plan.q.abs()).add(Interval::point(baseline.q.abs()))?.scale(4.0 * EPS)?)?.upper;
     let error = action_difference_error(&plan.weights, &baseline.weights, span_error, other)?;
-    Ok((plan.q - baseline.q, error))
+    let center = plan.q - baseline.q;
+    if span_error == 0.0 && plan.truncation == 0.0 && baseline.truncation == 0.0
+        && let (Some(a), Some(b)) = (&plan.common, &baseline.common)
+        && std::sync::Arc::ptr_eq(&a.scope, &b.scope)
+        && let (Some((i, w, x, left)), Some((j, v, y, right))) = (a.single, b.single)
+        && i == j && w == v && x != y
+    {
+        let paired = super::local::paired(left, right, x.sub(y)?, w)?;
+        let ordinary = Interval::point(center).add(Interval::new(-error, error)?)?;
+        let both = Interval::new(ordinary.lower.max(paired.lower), ordinary.upper.min(paired.upper))?;
+        let mid = both.midpoint();
+        let offset = both.sub(Interval::point(mid))?;
+        return Ok((mid, offset.upper.max(-offset.lower)));
+    }
+    Ok((center, error))
 }
 
 /// One valued plan.
@@ -571,6 +585,29 @@ fn visit_staged(
     // baseline (final design "联合报价搜索", `CandidateDomain::for_each_from`).
     let previous = previous.and_then(|winner| previous_plan(&observed, filled, winner, tick));
     let building_release = known.is_none();
+    // For a delayed Post, price and lots must survive in the staged
+    // pending slot. Check the released range before expanding FIFO and
+    // phase products. Absence is Unknown, never a dominance proof.
+    let post_ranges = known.filter(|t| send_now && t.rolling
+        && law.phases.waits_for_answer(CommandKind::Post)
+        && (t.rows.len() as u128) < domain.count()
+        && t.rows.len() < work.remaining()).map(|table| {
+        work.charge(table.rows.len())?;
+        let mut ranges = [(i64::MAX, i64::MIN, u64::MAX, 0u64); 2];
+        for row in &table.rows {
+            for (range, pending) in ranges.iter_mut().zip(row.core.pending) {
+                if let Some(command) = pending && command.kind == CommandKind::Post
+                    && let Some(order) = command.replacement
+                {
+                    range.0 = range.0.min(order.price_ticks);
+                    range.1 = range.1.max(order.price_ticks);
+                    range.2 = range.2.min(order.lots);
+                    range.3 = range.3.max(order.lots);
+                }
+            }
+        }
+        Ok::<_, String>(ranges)
+    }).transpose()?;
     let known = match known {
         Some(table) => match super::reference::DecisionKey::of(&observed, tick) {
             Ok(key) => table.reference.binary_search_by(|(entry, _)| entry.cmp(&key)).ok()
@@ -683,6 +720,12 @@ fn visit_staged(
         }
         let staged = match omitted {
             Some(reason) => StagedPlan::Refused(candidate, reason),
+            None if post_ranges.is_some_and(|ranges| changes.iter().any(|change| {
+                let Change::Send { side, command } = change else { return false };
+                let (low, high, small, large) = ranges[*side];
+                command.kind == CommandKind::Post && command.replacement.is_some_and(|r|
+                    !(low..=high).contains(&r.price_ticks) || !(small..=large).contains(&r.lots))
+            })) => StagedPlan::Unvalued(candidate, "Unknown: a decision state lies outside the released rows".into()),
             None => {
                 super::inventory::reserve_solver_items::<Staged>(work, cuts.len())?;
                 let mut all = Vec::with_capacity(cuts.len());
@@ -796,6 +839,7 @@ impl Exposure {
             else { return Ok(false) };
         let mut best = 0.0_f64;
         let mut challenger = None;
+        let mut maker = 0.0;
         let mut upper = 0.0_f64;
         let mut missing = None;
         let mut bounds = Vec::with_capacity(keep.len());
@@ -811,9 +855,13 @@ impl Exposure {
             }
             if let Ok((a,e)) = least(&bounds) {
                 best = best.max(a-e);
-                if a+e > upper && a-e <= 0.0 {
-                    upper = a+e;
-                    challenger = Some(i);
+                if a+e >= upper && a-e <= 0.0 {
+                    let floor = reader.maker_priority(candidate).unwrap_or(0.0);
+                    if a+e > upper || floor > maker {
+                        upper = a+e;
+                        maker = floor;
+                        challenger = Some(i);
+                    }
                 }
             }
         }
@@ -1234,6 +1282,29 @@ mod tests {
     use crate::control::kernel::generator::tests::base;
     use crate::control::kernel::joint_fill;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn paired_shift_requires_same_reader_and_physical_row() {
+        use std::sync::Arc;
+        use super::super::{local::Cash, publication::CommonRead};
+        let scope = Arc::new(());
+        let plan = |scope, row, shift| {
+            let x = Interval::point(shift);
+            let w = Interval::point(1000.0);
+            let c = Cash { mean: Interval::point(0.0), second: Interval::point(100.0) }.shifted(x).unwrap();
+            let value = c.utility(w).unwrap();
+            let common = CommonRead { scope, widths: Vec::new(), single: Some((row, w, x, c)) };
+            PlanValue { q: value.midpoint(), rounding: value.width() / 2.0, common: Some(common),
+                weights: Vec::new(), span_error: 0.0, truncation: 0.0 }
+        };
+        let keep = plan(scope.clone(), 1, 0.0);
+        let (v, e) = advantage(&plan(scope.clone(), 1, 0.001), &keep).unwrap();
+        assert!(v - e > 0.0);
+        for other in [plan(scope, 2, 0.001), plan(Arc::new(()), 1, 0.001)] {
+            let (v, e) = advantage(&other, &keep).unwrap();
+            assert!(v - e < 0.0);
+        }
+    }
 
     fn joint(legs: Vec<JointLeg>) -> Candidate {
         let commands = legs.iter().enumerate().map(|(index, leg)| Command {
