@@ -177,12 +177,90 @@ fn command_clocks(model: &Model) -> [Option<u64>; 3] {
     })
 }
 
+/// Hold and passive release share one *exclusive* proof deadline. Service
+/// estimates select observation windows, never promise a fill. If a requested
+/// window is longer than the proof, value the shorter observed path and
+/// charge the existing residual liquidation cost at its actual endpoint.
+fn service_windows(lag: u64, budget: u64, seconds: [f64; 2]) -> Result<[u64; 2]> {
+    if !lag.is_power_of_two() || seconds.iter().any(|s| s.is_nan() || *s <= 0.) {
+        return Err("Unknown: no service clock".into());
+    }
+    // Both windows must contain a strictly positive interval after placement.
+    // Reserve the shorter request in full if it fits in half the budget.
+    let half = budget / 2;
+    let floor_bin = |n: u64| 1u64 << n.ilog2();
+    if half <= lag || floor_bin(half) <= lag {
+        return Err("Unknown: proof too short for placement and release".into());
+    }
+    let window = |duration: f64, capacity: u64| {
+        let cap = floor_bin(capacity);
+        let ns = (duration * 1e9).ceil();
+        // Censor before conversion: even a finite tiny rate may have a
+        // reciprocal outside the u64 nanosecond domain.
+        if ns >= (cap - lag) as f64 { return cap; }
+        (lag + (ns as u64).max(1)).next_power_of_two().min(cap)
+    };
+    let reserved = window(seconds[1], half);
+    let hold = window(seconds[0], budget - reserved);
+    Ok([hold, window(seconds[1], budget - hold)])
+}
+
+pub(crate) fn window_budget(now: u64, proof_until: u64, fee_until: Option<u64>) -> Option<u64> {
+    proof_until.min(fee_until.unwrap_or(u64::MAX)).checked_sub(now)?.checked_sub(1)
+}
+
+#[test]
+fn service_windows_censor_extreme_clocks_without_crossing_the_proof() {
+    let lag = 2_097_152;
+    let budget = window_budget(100, 10_000_000_100, None).unwrap();
+    assert_eq!(service_windows(lag, budget, [0.5, 1099.]).unwrap(), [536_870_912, 8_589_934_592]);
+    assert_eq!(service_windows(lag, budget, [0.5, 0.1]).unwrap(), [536_870_912, 134_217_728]);
+    for seconds in [[1e100, 1e100], [0.5, f64::INFINITY], [f64::INFINITY, 0.1]] {
+        for n in 0..64 {
+            for bound in [(1u64 << n) - 1, 1u64 << n, (1u64 << n) + 1] {
+                let result = service_windows(lag, bound, seconds);
+                if bound < 4 * lag { assert!(result.is_err()); continue; }
+                let [h,r] = result.unwrap();
+                assert!(h > lag && r > lag && h.is_power_of_two() && r.is_power_of_two());
+                assert!(h + r <= bound);
+            }
+        }
+    }
+    assert_eq!(window_budget(100, 200, Some(121)), Some(20));
+    assert_eq!(window_budget(100, 100, None), None);
+    assert!(service_windows(lag, budget, [f64::NAN, 1.]).is_err());
+}
+
+#[test]
+fn long_queue_clock_produces_matchable_disjoint_paths_before_expiry() {
+    let lag = 2_097_152;
+    let budget = window_budget(0, 6_685_340_492, None).unwrap();
+    let [h, release] = service_windows(lag, budget, [0.5, 137.]).unwrap();
+    assert_eq!([h, release], [536_870_912, 4_294_967_296]);
+    let mut surface = Surface::default();
+    let mut b = BookCut { at: 1, price: [99, 101], depth: [2, 2], ..BookCut::default() };
+    for _ in 0..2 {
+        surface.observe(b.clone(), Some((h, lag, release)), |_, _| Some(2));
+        b.at += h;
+        surface.observe(b.clone(), None, |_, _| Some(2));
+        b.at += release;
+        surface.observe(b.clone(), None, |_, _| Some(2));
+        b.at += 1; // distinct next book update
+    }
+    let x = Surface::coordinates(&b);
+    let mut excluded = [0; 5];
+    let query = surface.window_at(b.clone(), h, lag, release, &mut excluded, x).unwrap();
+    assert_eq!((query.paths(), query.time_blocks()), (2, 2));
+    assert!(surface.window_at(b, h, lag, release / 2, &mut excluded, x).is_err());
+    assert_eq!(excluded[1], 2);
+}
+
 /// QR law coordinates shared by frozen samples and current decisions.
 /// Positive signs denote buys consuming the ask. The packet multiplicity
 /// is common to both directions and cancels in the directional pressure ratios.
 fn condition_cut(
     b: &mut BookCut, m: &Model, memory: &[Vec<f64>], features: &[f64],
-    clocks: [Option<u64>; 3],
+    clocks: [Option<u64>; 3], budget: u64,
 ) -> Result<(u64,u64,u64)> {
     let law = &m.market;
     let params = &law.parameters;
@@ -198,14 +276,13 @@ fn condition_cut(
     // Wait for one market packet after placement. For inventory, measure
     // the time to serve the external touch plus one lot in either direction.
     // These are observation windows, never guarantees of a fill.
-    let window = |seconds: f64| -> Result<u64> {
-        if !seconds.is_finite() || seconds <= 0. { return Err("Unknown: no service clock".into()); }
-        lag.checked_add((seconds * 1e9).ceil() as u64)
-            .and_then(u64::checked_next_power_of_two).ok_or_else(|| "Unknown: clock overflow".into())
-    };
-    let horizon_ns = window(total.recip())?;
-    let release = window(((b.depth[0] as f64 + 1.) / (sell_lots * packet))
-        .max((b.depth[1] as f64 + 1.) / (buy_lots * packet)))?;
+    let flow = [sell_lots * packet, buy_lots * packet];
+    if !total.is_finite() || total <= 0. || flow.iter().any(|v| !v.is_finite() || *v <= 0.) {
+        return Err("Unknown: no service clock".into());
+    }
+    let release_seconds = ((b.depth[0] as f64 + 1.) / flow[0])
+        .max((b.depth[1] as f64 + 1.) / flow[1]);
+    let [horizon_ns, release] = service_windows(lag, budget, [total.recip(), release_seconds])?;
     b.cancel = clocks[1].filter(|&t| t < horizon_ns);
     b.amend = clocks[2].filter(|&t| t < horizon_ns);
     let [_, imbalance] = features else { return Err("Unknown: QR depth coordinate".into()) };
@@ -214,15 +291,12 @@ fn condition_cut(
     )?;
     Ok((horizon_ns, lag, release))
 }
-pub(crate) fn observation(
+pub(crate) fn external_book(
     book: &crate::facts::Book,
     at: u64,
-    m: &Model,
-    memory: &[Vec<f64>],
-    features: &[f64],
     gross_lots: Option<i64>,
     own: &std::collections::BTreeMap<(i64, i64), i128>,
-) -> Result<(BookCut,u64,u64,u64)> {
+) -> Result<BookCut> {
     let mut b = BookCut {
         at,
         ..Default::default()
@@ -275,8 +349,13 @@ pub(crate) fn observation(
             b.bind_working(usize::from(side < 0), price / book.units.tick);
         }
     }
-    let (h,lag,release) = condition_cut(&mut b,m,memory,features,command_clocks(m))?;
-    Ok((b,h,lag,release))
+    Ok(b)
+}
+
+pub(crate) fn origin_clocks(
+    b: &mut BookCut, model: &Model, memory: &[Vec<f64>], features: &[f64], budget: u64,
+) -> Result<(u64,u64,u64)> {
+    condition_cut(b, model, memory, features, command_clocks(model), budget)
 }
 struct Cut<'a> {
     horizon: u64,
@@ -376,8 +455,10 @@ fn prepare<'a>(
     for order in c.orders.iter().filter(|o| o.resting && !o.reduce_only && o.remaining_lots > 0) {
         b.bind_working(usize::from(order.side < 0), order.price_ticks);
     }
+    let budget = window_budget(c.now_ns, c.funding_review_limit_ns, fee_until_ns)
+        .ok_or("Unknown: execution proof expired")?;
     let (h,l,release) = condition_cut(&mut b,m,&c.memory_h,
-        c.features.as_deref().ok_or("Unknown: features")?,clocks)?;
+        c.features.as_deref().ok_or("Unknown: features")?,clocks,budget)?;
     evidence.clocks_ns = Some([l,h,release]);
     evidence.timing_missing = clocks.map(|t| t.is_none_or(|v| v >= h));
     // Disabled operations must not constrain Keep or the other side.

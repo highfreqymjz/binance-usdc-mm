@@ -3691,18 +3691,23 @@ impl State {
             // quantity subtracted or let a fresh own order serve itself.
             self.surface.interrupt("ambiguous");
         } else if fresh && inputs.book.receive_ns > self.surface.current_ns() {
-            let observation = (|| -> std::result::Result<_, &'static str> {
-                let memory = Self::decayed_memory(&inputs.model, market, self.clock_ns).map_err(|_| "features")?;
-                crate::control::decide::observation(
-                    &inputs.book, inputs.book.receive_ns, &inputs.model,
-                    &memory,
-                    market.features.as_deref().ok_or("features")?,
-                    self.control.as_ref().map(|c| i64::from(c.continuation.maximum_gross_lots)),
-                    &inputs.own_displayed,
-                ).map_err(|_| "observation")
-            })();
-            if let Ok((b, h, lag, release)) = observation {
-                self.surface.observe(b, h, lag, release, |side, tick| {
+            use crate::control::decide::{external_book, origin_clocks, window_budget};
+            let observation = external_book(
+                &inputs.book, inputs.book.receive_ns,
+                self.control.as_ref().map(|c| i64::from(c.continuation.maximum_gross_lots)),
+                &inputs.own_displayed,
+            );
+            if let Ok(mut b) = observation {
+                let origin = (|| {
+                    let now = self.clock_ns;
+                    let (_, clock, (funding, _)) = self.current_inventory_funding(now).ok()?;
+                    let fees = crate::control::reward::FeeCut::new(&self.config.contract, now).ok()?;
+                    let budget = window_budget(now, funding.min(clock.valid_until_ns?), fees.until_ns)?;
+                    let market = self.market.as_deref()?;
+                    let memory = Self::decayed_memory(&inputs.model, market, now).ok()?;
+                    origin_clocks(&mut b, &inputs.model, &memory, market.features.as_deref()?, budget).ok()
+                })();
+                self.surface.observe(b, origin, |side, tick| {
                     let book = &inputs.book;
                     let coverage = book.coverage.as_ref()?;
                     let price = tick.checked_mul(book.units.tick)?;
@@ -3714,8 +3719,8 @@ impl State {
                     if external < 0 || lot <= 0 || external % lot != 0 { return None; }
                     i64::try_from(external / lot).ok()
                 });
-            } else if let Err(reason) = observation {
-                self.surface.interrupt(reason);
+            } else {
+                self.surface.interrupt("ladder");
             }
         } else if fresh {
             // A second update at the same timestamp cannot reuse old depth.

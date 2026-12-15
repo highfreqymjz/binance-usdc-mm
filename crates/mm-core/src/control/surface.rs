@@ -405,9 +405,7 @@ impl Surface {
     pub fn observe(
         &mut self,
         b: BookCut,
-        h: u64,
-        lag: u64,
-        release_ns: u64,
+        origin: Option<(u64, u64, u64)>,
         quantity: impl Fn(usize, i64) -> Option<i64>,
     ) {
         if b.at == 0 || b.at <= self.last.at {
@@ -415,12 +413,6 @@ impl Surface {
         }
         if b.price[0] <= 0 || b.price[1] <= b.price[0] || b.depth.iter().any(|v| *v <= 0) {
             return self.interrupt("ladder");
-        }
-        if h <= lag || release_ns <= lag || h.checked_add(release_ns).is_none() {
-            return self.interrupt("timing");
-        }
-        if b.qr.iter().any(|v| !v.is_finite()) {
-            return self.interrupt("features");
         }
         // All frozen starts consume the same book and prints. Retain only
         // compressed level statistics, never a copy of the event stream.
@@ -453,6 +445,16 @@ impl Surface {
             }
             true
         });
+        // A missing forecast prevents opening a new observation. It cannot
+        // erase previously frozen paths when the L2 observation itself is sound.
+        let Some((h, lag, release_ns)) = origin.filter(|&(h, lag, release)| {
+            h > lag && release > lag && h.checked_add(release).is_some()
+                && b.qr.iter().all(|v| v.is_finite())
+        }) else {
+            self.active = active;
+            self.last = b;
+            return;
+        };
         let spacing = (h + release_ns).div_ceil(ORIGINS as u64);
         if starts.len() >= ORIGINS {
             self.skipped_capacity = self.skipped_capacity.saturating_add(1);
@@ -1355,7 +1357,7 @@ mod tests {
         };
         b.levels = [Arc::new(vec![(99,2)]),Arc::new(vec![(101,2)])];
         let mut surface = Surface::default();
-        surface.observe(b.clone(), 8, 2, 8, |_, _| Some(2));
+        surface.observe(b.clone(), Some((8, 2, 8)), |_, _| Some(2));
         let mut row = surface.active[0].clone();
         row.advance(3, &b);
         row.print(4, 0, 99, 3.);
@@ -1364,12 +1366,28 @@ mod tests {
     }
 
     #[test]
+    fn continuous_book_matures_frozen_paths_during_a_forecast_gap() {
+        let mut b = sample().last;
+        let mut surface = Surface::default();
+        surface.observe(b.clone(), Some((8, 2, 8)), |_, _| Some(2));
+        b.at += 3;
+        surface.observe(b.clone(), None, |_, _| Some(2));
+        surface.print(b.at + 1, 0, 99, 3);
+        b.at += 13;
+        surface.observe(b.clone(), None, |_, _| Some(2));
+        assert_eq!(surface.current_ns(), b.at);
+        assert_eq!((surface.started, surface.matured, surface.dropped), (1, 1, 0));
+        assert_eq!(surface.samples[0].leg[0][0].total.at, 3.);
+        assert!(surface.active.is_empty());
+    }
+
+    #[test]
     fn fifo_uses_depth_beyond_funded_sweep_without_retroactive_updates() {
         let mut b = sample().last;
         let mut surface = Surface::default();
-        surface.observe(b.clone(), 8, 2, 8, |_, px| if px == 98 { Some(7) } else { Some(2) });
+        surface.observe(b.clone(), Some((8, 2, 8)), |_, px| if px == 98 { Some(7) } else { Some(2) });
         b.at += 2;
-        surface.observe(b, 8, 2, 8, |_, _| Some(0));
+        surface.observe(b, Some((8, 2, 8)), |_, _| Some(0));
         let row = &surface.active[0];
         assert_eq!(row.start.px(0, 1), 98);
         assert_eq!(row.leg[0][1].entries[0].queue, Some(7));
@@ -1382,7 +1400,7 @@ mod tests {
         b.amend = Some(4);
         b.cancel = Some(3);
         let mut surface = Surface::default();
-        surface.observe(b.clone(),8,2,8,|_,_| Some(2));
+        surface.observe(b.clone(),Some((8,2,8)),|_,_| Some(2));
         surface.print(3,0,99,3);
         surface.print(4,0,99,1);
         surface.print(5,0,99,3);
@@ -1614,7 +1632,7 @@ mod tests {
         let mut b = sample().last;
         for at in [1, 2] {
             b.at = at;
-            surface.observe(b.clone(), 8, 2, 8, |_, _| Some(2));
+            surface.observe(b.clone(), Some((8, 2, 8)), |_, _| Some(2));
         }
         assert_eq!(surface.active.len(), 2);
         surface.print(5, 0, 99, 3);
@@ -1623,7 +1641,7 @@ mod tests {
             assert_eq!(l.entries[0].fill(l.total),1.);
         }
         b.at = 17;
-        surface.observe(b.clone(), 8, 2, 8, |_, _| Some(2));
+        surface.observe(b.clone(), Some((8, 2, 8)), |_, _| Some(2));
         assert_eq!(surface.matured, 1);
         let mut excluded = [0; 5];
         let _ = surface.window(b, 9, 2, 8, &mut excluded);
