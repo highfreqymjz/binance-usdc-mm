@@ -39,7 +39,7 @@ const WINDOW_FORMAT: &str = "public-runs-v5";
 const BATCH_OBSERVATION: &str = "covered-exchangeable-packets-v7";
 pub(super) const STATUS: &str = "public-learner.json";
 pub(super) const STATUS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
-const CANDIDATE_VERSION: u32 = 36;
+const CANDIDATE_VERSION: u32 = 37;
 const ONLINE_CLOCK: &str = "local-monotonic-receive-time";
 
 
@@ -735,6 +735,23 @@ impl PublicState {
             )
     }
 
+    fn restart_depth_fit(&mut self, levels: usize, reason: &str) -> Result<()> {
+        let gate = self.gate.as_mut().ok_or("public gate was not opened")?;
+        gate.set_levels(levels)?;
+        gate.end("depth_levels_changed");
+        if let Some((trainer,_)) = &self.trainer {
+            self.mark_discount = trainer.score.filter.stats.estimator.as_ref().map(|e| e.forgetting.rate);
+        }
+        self.trainer = None;
+        self.qualified = false;
+        self.runs = Default::default();
+        self.refit_at = 0;
+        self.held = 0;
+        self.aggressors = [0;2];
+        self.last_decision = Some(format!("depth imbalance levels {levels} selected by {reason}; collecting a new fit"));
+        Ok(())
+    }
+
     /// Takes one committed public batch through the gates, and what they
     /// accept into the window and the scores.
     fn consume(
@@ -757,6 +774,10 @@ impl PublicState {
         let windowing = !self.qualified;
         let piece = gate.push_public(state, batch, core_trade_clock_rejected)?;
         let coverage_open = gate.has_open_run();
+        if let Some(samples) = gate.shorter_depth()
+            && let Some(levels) = self.depth_levels.shorten(samples,receive_ns) {
+            self.restart_depth_fit(levels,"observed coverage")?;
+        }
         if let Some(piece) = piece {
             if !piece.continues || self.run_serial == 0 {
                 self.official_mark.interrupt(batch.record_sequence, "public conditioning run changed");
@@ -804,22 +825,7 @@ impl PublicState {
                     parameters, stats.memory.as_ref(), &stats.features, forgetting,
                 )?;
                 if let Some(levels) = switched {
-                    // The new count's covariate enters through a new window
-                    // and a full fit, which estimates the excitation with it;
-                    // the law in force stays published until then.
-                    let gate = self.gate.as_mut().ok_or("public gate was not opened")?;
-                    gate.set_levels(levels)?;
-                    gate.end("depth_levels_changed");
-                    self.mark_discount = Some(forgetting);
-                    self.trainer = None;
-                    self.qualified = false;
-                    self.runs = Default::default();
-                    self.refit_at = 0;
-                    self.held = 0;
-                    self.aggressors = [0; 2];
-                    self.last_decision = Some(format!(
-                        "depth imbalance levels {levels} came in force on prospective evidence; a new window collects for its fit",
-                    ));
+                    self.restart_depth_fit(levels,"prospective evidence")?;
                     return Ok(());
                 }
             }
@@ -1240,6 +1246,11 @@ impl PublicState {
         }
         let deferred = Arc::unwrap_or_clone(std::mem::take(&mut self.deferred));
         let (mut trainer, mut learned) = caught_up?;
+        if trainer.candidate.imbalance_levels != self.depth_levels.in_force {
+            self.refuse_fit("depth coverage changed while fitting".into());
+            self.refit_at = 0;
+            return Ok(());
+        }
         let candidate = trainer.candidate.clone();
         // The last deferred operations, on the host thread: nothing waits
         // on the learning thread here.

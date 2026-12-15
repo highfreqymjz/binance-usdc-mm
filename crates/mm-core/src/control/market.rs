@@ -126,35 +126,16 @@ impl MarketState {
         book: &Book,
         own_displayed: &BTreeMap<(i64, i64), i128>,
     ) -> Result<()> {
-        self.observe_book_frontier(law, book, own_displayed).map(|_| ())
-    }
-
-    /// Return the deepest bid and ask used by the successful projection.
-    pub(crate) fn observe_book_frontier(
-        &mut self,
-        law: &MarketLaw,
-        book: &Book,
-        own_displayed: &BTreeMap<(i64, i64), i128>,
-    ) -> Result<Option<(i64, i64)>> {
         let mut features = Vec::with_capacity(law.features.len());
-        let mut frontier: Option<(i64, i64)> = None;
         for feature in &law.features {
             match feature {
                 MarketFeature::Intercept => features.push(1.0),
                 MarketFeature::DepthImbalance { levels } => {
-                    match depth_imbalance_at_frontier(book, *levels, own_displayed)? {
-                        Some((value, bid, ask)) => {
-                            features.push(value);
-                            frontier = Some(frontier.map_or((bid, ask), |(lowest_bid, highest_ask)| {
-                                (lowest_bid.min(bid), highest_ask.max(ask))
-                            }));
-                        }
-                        None => {
-                            self.flow = None;
-                            self.degraded = Some("depth imbalance unavailable".into());
-                            return Ok(None);
-                        }
-                    }
+                    let Some(value) = depth_imbalance(book,*levels,own_displayed)? else {
+                        self.degrade("depth imbalance unavailable");
+                        return Ok(());
+                    };
+                    features.push(value);
                 }
             }
         }
@@ -162,7 +143,7 @@ impl MarketState {
         self.features = features;
         self.initialize_prehistory(law)?;
         self.degraded = None;
-        Ok(frontier)
+        Ok(())
     }
     pub fn degrade(&mut self, reason: impl Into<String>) {
         self.flow = None;
@@ -178,7 +159,12 @@ pub fn depth_imbalance(
     levels: usize,
     own_displayed: &BTreeMap<(i64, i64), i128>,
 ) -> Result<Option<f64>> {
-    depth_imbalance_at_frontier(book, levels, own_displayed).map(|result| result.map(|(value, _, _)| value))
+    if levels == 0 { return Err("depth imbalance needs at least one level".into()); }
+    let mut value = None;
+    walk_depth(book,own_displayed,own_displayed,levels,|n,total| {
+        if n == levels { value = total.and_then(imbalance); }
+    });
+    Ok(value)
 }
 
 /// External cumulative imbalance at dyadic scales plus the installed
@@ -188,13 +174,30 @@ pub fn depth_imbalances(book: &Book, own_displayed: &BTreeMap<(i64, i64), i128>,
     -> BTreeMap<usize, Option<f64>>
 {
     let mut out = BTreeMap::new();
-    let (Some(coverage), None) = (&book.coverage, &book.invalid) else { return out };
+    walk_depth(book,own_displayed,certain,usize::MAX,|levels,total| {
+        if levels.is_power_of_two() || levels == installed {
+            out.insert(levels,total.and_then(imbalance));
+        }
+    });
+    out
+}
+
+fn imbalance([b,a]: [i128;2]) -> Option<f64> {
+    (b+a > 0).then(|| (b-a) as f64 / (b+a) as f64)
+}
+
+// The same coverage and own-quantity subtraction feeds fitting and
+// live projection. The live call stops at its installed level.
+fn walk_depth(book: &Book, own_displayed: &BTreeMap<(i64,i64),i128>,
+    certain: &BTreeMap<(i64,i64),i128>, limit: usize,
+    mut observe: impl FnMut(usize,Option<[i128;2]>)) {
+    let (Some(coverage), None) = (&book.coverage, &book.invalid) else { return };
     let bids = book.bids.iter().rev().take_while(|(price, _)| **price >= coverage.bid_floor);
     let asks = book.asks.iter().take_while(|(price, _)| **price <= coverage.ask_ceiling);
     let mut total = [0i128; 2];
     let mut known = true;
     let has_own = !own_displayed.is_empty() || !certain.is_empty();
-    for (index, (bid, ask)) in bids.zip(asks).enumerate() {
+    for (index, (bid, ask)) in bids.zip(asks).take(limit).enumerate() {
         if known {
             for (i, (&price, &quantity)) in [bid, ask].into_iter().enumerate() {
                 let key = (if i == 0 { 1 } else { -1 }, price);
@@ -210,67 +213,8 @@ pub fn depth_imbalances(book: &Book, own_displayed: &BTreeMap<(i64, i64), i128>,
                 total[i] += q;
             }
         }
-        let levels = index + 1;
-        if levels.is_power_of_two() || levels == installed {
-            let [b,a] = total;
-            out.insert(levels, (known && b + a > 0).then(|| (b - a) as f64 / (b + a) as f64));
-        }
+        observe(index+1,known.then_some(total));
     }
-    out
-}
-
-fn depth_imbalance_at_frontier(
-    book: &Book,
-    levels: usize,
-    own_displayed: &BTreeMap<(i64, i64), i128>,
-) -> Result<Option<(f64, i64, i64)>> {
-    if levels == 0 {
-        return Err("depth imbalance needs at least one level".into());
-    }
-    if book.invalid.is_some() {
-        return Ok(None);
-    }
-    let Some(coverage) = &book.coverage else {
-        return Ok(None);
-    };
-    let own = |side: i64, price: i64| -> i128 {
-        own_displayed.get(&(side, price)).copied().unwrap_or(0)
-    };
-    let mut bid = 0i128;
-    let mut lowest_bid = 0;
-    let mut counted = 0;
-    for (&price, &quantity) in book.bids.iter().rev() {
-        if price < coverage.bid_floor {
-            break;
-        }
-        bid += (i128::from(quantity) - own(1, price)).max(0);
-        lowest_bid = price;
-        counted += 1;
-        if counted == levels {
-            break;
-        }
-    }
-    if counted < levels {
-        return Ok(None);
-    }
-    let mut ask = 0i128;
-    let mut highest_ask = 0;
-    counted = 0;
-    for (&price, &quantity) in book.asks.iter() {
-        if price > coverage.ask_ceiling {
-            break;
-        }
-        ask += (i128::from(quantity) - own(-1, price)).max(0);
-        highest_ask = price;
-        counted += 1;
-        if counted == levels {
-            break;
-        }
-    }
-    if counted < levels || bid + ask <= 0 {
-        return Ok(None);
-    }
-    Ok(Some(((bid - ask) as f64 / (bid + ask) as f64, lowest_bid, highest_ask)))
 }
 
 /// What the one-step kernel reads of the public market at a decision: the

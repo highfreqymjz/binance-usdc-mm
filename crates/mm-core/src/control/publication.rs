@@ -481,7 +481,7 @@ impl PublishedValue {
             work.charge(count.saturating_mul(2).saturating_add(slots.saturating_mul(slots.max(1).ilog2() as usize + 2)))?;
         }
         let table = ReleasedTable {
-            size_hints: [0; 2],
+            size_hints: Default::default(),
             valuation_touch: valuation_touch.clone(),
             expansion_pending: false,
             merged_memory_mass: self.merged_memory_mass,
@@ -524,7 +524,7 @@ impl PublishedValue {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReleasedTable {
-    pub(crate) size_hints: [u64; 2],
+    pub(crate) size_hints: super::sizing::Hints,
     /// Diagnostic provenance only. Individual states still have to project.
     pub(crate) valuation_touch: super::market::Touch,
     /// Request another exposure pass after truncation or once new

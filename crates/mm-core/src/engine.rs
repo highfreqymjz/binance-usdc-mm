@@ -3335,7 +3335,7 @@ impl State {
         };
         // The cut's depth domain under this law's depth queue.
         let domain = reference::Domain { depth: reference::Domain::depth_at_cut(&cut, law.queue), ..domain };
-        let hints = crate::control::sizing::hints(&cut, &events, phases.fill_fee, work)?;
+        let hints = crate::control::sizing::hints(&cut, &events, condition, phases.fill_fee, work)?;
         let decision_law = decide::DecisionLaw { hints, service: events.service, phases: &phases, condition, domain };
         // Filter impossible transitions before staging. A first publication
         // cannot require an already installed model or spend send quota.

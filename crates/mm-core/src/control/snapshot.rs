@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 /// Quote advantage and ranking margins use the final published continuation.
 // The value operator and price response conditioning changed. Legacy
 // snapshots can still be decoded for replay but cannot authorize sends.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 143;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 144;
 
 /// One settlement on the committed decision clock: its signed rate as a
 /// point law and its support.

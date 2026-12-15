@@ -143,6 +143,8 @@ struct DepthSample {
 pub(crate) struct Assembler {
     #[serde(skip)]
     depth: Option<Arc<DepthSample>>,
+    #[serde(skip)]
+    depth_short: bool,
     spec: Spec,
     /// Book levels per side of the depth imbalance covariate in force
     /// (the public learner's choice, `public_learner::DepthLevels`).
@@ -167,6 +169,7 @@ impl Assembler {
         }
         Ok(Self {
             depth: None,
+            depth_short: false,
             spec,
             levels,
             last_time: None,
@@ -177,6 +180,13 @@ impl Assembler {
             epoch_by_source: BTreeMap::new(),
         })
     }
+    /// Only after all other gates have passed at this receipt. Never
+    /// substitute a shorter observation into the incumbent feature.
+    pub(crate) fn shorter_depth(&self) -> Option<&BTreeMap<usize, Option<f64>>> {
+        if !self.depth_short { return None; }
+        self.depth.as_deref().map(|d| &d.values)
+    }
+
     /// A new level count for the records from now on.
     pub(crate) fn set_levels(&mut self, levels: usize) -> Result<()> {
         if levels == 0 {
@@ -217,6 +227,7 @@ impl Assembler {
         batch: &crate::session::LearningReceipt<'_>,
         core_trade_clock_rejected: bool,
     ) -> Result<Option<PublicPiece>> {
+        self.depth_short = false;
         let frame = batch.frame;
         let observation = frame.facts.iter().find_map(|fact| match fact {
             mm_core::input::Fact::PublicObservation(value) => Some(value),
@@ -358,6 +369,8 @@ impl Assembler {
             }));
         }
         let imbalances = self.depth.as_ref().ok_or("depth sample unavailable")?.values.clone();
+        self.depth_short = !imbalances.contains_key(&self.levels)
+            && imbalances.values().any(Option::is_some);
         let imbalance = imbalances.get(&self.levels).copied().flatten()
             .ok_or("traded market depth imbalance unavailable")?;
         let continues = self.public_start.is_some();

@@ -29,23 +29,6 @@ use std::collections::BTreeMap;
 
 type Samples = BTreeMap<usize, Option<f64>>;
 
-fn read_previous<'de, D: serde::Deserializer<'de>>(d: D)
-    -> std::result::Result<Option<(f64, Samples)>, D::Error>
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum History { Sparse(BTreeMap<String, Option<f64>>), Dense(Vec<Option<f64>>) }
-    let Some((time, values)) = Option::<(f64, History)>::deserialize(d)? else { return Ok(None) };
-    let values = match values {
-        History::Dense(values) => values.into_iter().enumerate()
-            .filter_map(|(i, x)| (i+1).is_power_of_two().then_some((i+1, x))).collect(),
-        History::Sparse(values) => values.into_iter().map(|(k, x)|
-            k.parse::<usize>().map(|n| (n, x)).map_err(serde::de::Error::custom))
-            .collect::<std::result::Result<_, D::Error>>()?,
-    };
-    Ok(Some((time, values)))
-}
-
 /// One candidate count's baseline weights per channel and their
 /// accumulated Gauss–Newton information (symmetric 2 × 2: a, b, c).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -63,12 +46,11 @@ pub(in crate::model_lifecycle) struct DepthLevels {
     candidates: BTreeMap<usize, Candidate>,
     /// Per count other than the one in force, its accumulated gain over it.
     pub gains: BTreeMap<usize, ScoreGain>,
-    /// Counts dropped under a memory shortage, and counts a record did not
-    /// cover (no longer candidates).
+    /// Counts temporarily dropped under current memory pressure.
     pub dropped: Vec<usize>,
     pub uncovered: u64,
     /// The previous record's model time and imbalances, within one run.
-    #[serde(deserialize_with = "read_previous")]
+    #[serde(deserialize_with = "Option::deserialize")]
     previous: Option<(f64, Samples)>,
     /// Times the count in force changed, and the receipt of the last
     /// change: from it until a fit with the new count is adopted the law
@@ -99,6 +81,33 @@ impl DepthLevels {
         self.previous = None;
     }
 
+    fn prune(&mut self, samples: &Samples) {
+        let before = self.candidates.len();
+        self.candidates.retain(|level,_| samples.contains_key(level));
+        self.gains.retain(|level,_| samples.contains_key(level));
+        self.uncovered = self.uncovered.saturating_add((before-self.candidates.len()) as u64);
+    }
+
+    fn switch(&mut self, levels: usize, receive_ns: u64) {
+        self.in_force = levels;
+        self.gains.clear();
+        self.previous = None;
+        self.changes = self.changes.saturating_add(1);
+        self.changed_ns = Some(receive_ns);
+    }
+
+    /// A receipt refused solely for insufficient depth cannot enter
+    /// observe(). Use its coverage to choose the next training window.
+    pub(super) fn shorten(&mut self, samples: &Samples, receive_ns: u64) -> Option<usize> {
+        let observable = |n: usize| n < self.in_force && samples.get(&n).is_some_and(Option::is_some);
+        let levels = self.gains.iter().filter(|(n,_)| observable(**n))
+            .max_by(|a,b| a.1.sum.total_cmp(&b.1.sum)).map(|(&n,_)| n)
+            .or_else(|| samples.keys().rev().copied().find(|&n| observable(n)))?;
+        self.prune(samples);
+        self.switch(levels,receive_ns);
+        Some(levels)
+    }
+
     /// One accepted record at model time `time` (receipt `receive_ns`) with
     /// the imbalance at every covered count, a trade on `channel` if any,
     /// under the trainer's frozen `parameters` and its memory before this
@@ -111,52 +120,14 @@ impl DepthLevels {
         forgetting_per_second: f64,
     ) -> Result<Option<usize>> {
         let channels = parameters.channels.len();
-        // Candidates: every count covered so far; one a record does not
-        // cover leaves.
-        // A count is a covariate only if the Core book supplies it at every
-        // record: one a record does not cover leaves for good (it would
-        // degrade the Trader's market memory, `MarketState::observe_book`),
-        // even the count in force. A wider book after the next snapshot
-        // does not bring it back.
-        let covered = imbalances.keys().next_back().copied().unwrap_or(0);
-        let installed = self.in_force;
-        self.candidates.retain(|&l, _| l.is_power_of_two() || l == installed);
-        self.gains.retain(|&l, _| l.is_power_of_two() || l == installed);
-        let uncovered: Vec<usize> = self.candidates.keys().copied().filter(|&levels| levels > covered)
-            .chain((self.in_force > covered && !self.candidates.contains_key(&self.in_force)).then_some(self.in_force))
-            .collect();
-        for levels in &uncovered {
-            self.candidates.remove(levels);
-            self.gains.remove(levels);
-            if !self.dropped.contains(levels) {
-                self.dropped.push(*levels);
-            }
-        }
-        self.uncovered = self.uncovered.saturating_add(uncovered.len() as u64);
-        // Compare only surviving, observable candidates. A break without
-        // a scored alternative starts a new run at the observed depth.
-        if covered > 0 && self.in_force > covered {
-            let next = self.candidates.keys().copied()
-                .filter(|&levels| imbalances.get(&levels).is_some_and(Option::is_some))
-                .filter_map(|levels| self.gains.get(&levels).map(|gain| (levels, gain.sum)))
-                .max_by(|a, b| a.1.total_cmp(&b.1))
-                .map(|(levels, _)| levels);
-            let next = match next {
-                Some(levels) => levels,
-                None => imbalances.iter().rev()
-                    .find_map(|(&level, value)| (value.is_some() && !self.dropped.contains(&level)).then_some(level))
-                    .ok_or("no observable depth candidate after coverage loss")?,
-            };
-            self.in_force = next;
-            self.gains.clear();
-            self.changes = self.changes.saturating_add(1);
-            self.changed_ns = Some(receive_ns);
-            self.previous = Some((time, imbalances.clone()));
-            return Ok(Some(next));
-        }
+        self.prune(imbalances);
+        let short = super::official_mark::memory_short();
+        if !short { self.dropped.clear(); }
+        self.candidates.retain(|_,c| c.weights.len() == channels && c.information.len() == channels);
+        self.gains.retain(|l,_| self.candidates.contains_key(l));
         for &levels in imbalances.keys() {
             if !levels.is_power_of_two() && levels != self.in_force { continue; }
-            if self.dropped.contains(&levels) || self.candidates.contains_key(&levels) {
+            if (short && levels != self.in_force) || self.candidates.contains_key(&levels) {
                 continue;
             }
             let weights = parameters.channels.iter().map(|channel| {
@@ -166,7 +137,7 @@ impl DepthLevels {
             self.candidates.insert(levels, Candidate { weights, information: vec![[0.0; 3]; channels] });
         }
         // Under a memory shortage the largest counts leave first.
-        while self.candidates.len() > 1 && super::official_mark::memory_short() {
+        while self.candidates.len() > 1 && short {
             let Some(&largest) = self.candidates.keys().rev().find(|&&levels| levels != self.in_force) else { break };
             self.candidates.remove(&largest);
             self.gains.remove(&largest);
@@ -243,10 +214,7 @@ impl DepthLevels {
         let leading = self.gains.iter().filter(|(_, gain)| gain.established())
             .max_by(|a, b| a.1.sum.total_cmp(&b.1.sum)).map(|(levels, _)| *levels);
         if let Some(levels) = leading {
-            self.in_force = levels;
-            self.gains.clear();
-            self.changes = self.changes.saturating_add(1);
-            self.changed_ns = Some(receive_ns);
+            self.switch(levels,receive_ns);
             return Ok(Some(levels));
         }
         Ok(None)

@@ -23,7 +23,7 @@ use crate::joint::control::{Action, Command, OrderKey, Plan};
 /// The laws a decision stages with, shared by the release exposure and
 /// the decision itself.
 pub(crate) struct DecisionLaw<'a> {
-    pub hints: [u64; 2],
+    pub hints: super::sizing::Hints,
     pub service: &'a super::model::ConditionalServiceLaw,
     pub phases: &'a CommandPhases<'a>,
     /// The cut's public condition leaf (`pipeline::cut_condition`).
@@ -411,7 +411,7 @@ fn cut_domain(cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, work: &mut dyn Sol
     // work. All other quantities remain in the lazy enumeration.
     for (index, side) in domain.sides.iter_mut().enumerate() {
         let Some(level) = side.levels.iter().find(|l| l.improve_ticks == 0 && l.minimum <= l.maximum) else { continue };
-        side.hint = law.hints[index].clamp(level.minimum, level.maximum);
+        side.hint = law.hints.single[index].clamp(level.minimum, level.maximum);
         let rows = &law.service.rows;
         let split = rows.partition_point(|r| {
             let c = r.condition;
@@ -607,8 +607,12 @@ fn visit_staged(
     // If the first profitable singleton always ended a fresh scan, a
     // profitable two-sided plan would never reach the reader. Start a
     // fresh flat book with the joint proposal; resume the cursor normally.
-    let joint = [0,1].map(|side| RelativeCommand::Post {
-        side, improve_ticks: 0, lots: domain.sides[side].hint,
+    let joint = [0,1].map(|side| {
+        let d = &domain.sides[side];
+        let lots = law.hints.joint.and_then(|joint| d.levels.iter()
+            .find(|l| l.improve_ticks == 0 && l.minimum <= l.maximum)
+            .map(|l| joint[side].clamp(l.minimum,l.maximum))).unwrap_or(d.hint);
+        RelativeCommand::Post { side, improve_ticks: 0, lots }
     });
     let seed_joint = *cursor == [0;4] && cut.post_cursor.is_none()
         && matches!(baseline_style, CandidateLabelStyle::Wait)

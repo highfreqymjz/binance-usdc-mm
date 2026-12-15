@@ -20,7 +20,7 @@
 
 ## 学习、决策和执行
 
-- 全簿由 `facts::Book` 维护。`learning_window::Assembler` 按深度树、覆盖、代际、自有量上下界缓存一个采样结果。`depth_levels::DepthLevels` 先评分再更新。`MarketState::observe_book_frontier → flow::Flow` 排列两侧访问次序。
+- 全簿由 `facts::Book` 维护。`learning_window::Assembler` 按深度树、覆盖、代际、自有量上下界缓存一个采样结果。`depth_levels::DepthLevels` 先评分再更新。深度缩短时由 `shorter_depth → shorten → restart_depth_fit` 换窗，拒收帧不会进入原深度的估计。`MarketState::observe_book → flow::Flow` 排列两侧访问次序。
 - `State::release_from_facts → sizing::hints → reference::SideDomain::priority → decide::exposure` 形成联合支持。价格响应和 FIFO 使用同一外部成交标记。单笔包保留驱动组，复合包由 `market_events::packet::compose` 合并需求。
 - `publication::SharedOrdinary → local::finite_tail → absorption::escape` 验证库存尾部。非单调事件和迟报保留在联合算子内。有限时间传播保留真实日历边界。
 - `select::optimize_live_quotes` 在缓存没有正优势且存在缺证时，调用 `publication::live_support`。同一预算内构造当前支持，`LocalScan::read` 直接消费原计划及已生成分支。缓存和局部路径共用 `Selector::read_staged` 与 `delivery_bounds`。局部结果随决策使用，不替换后台模型。紧急保护独立执行。
