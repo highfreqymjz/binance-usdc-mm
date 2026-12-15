@@ -828,14 +828,14 @@ impl CommandIo {
     /// `validate_capability_costs` checks), charged at the Attempt before
     /// `send`; this channel keeps no balance of its own.
     pub(crate) fn send(&self, write: CommandWrite) -> std::result::Result<Handoff, NotSent> {
-        self.send_validated(write, None, || Ok(()))
+        self.send_validated(write, None, |_| Ok(()))
     }
 
     /// Revalidate the caller's authority window after locking and signing,
     /// immediately before the transport takes the frame.
     pub(crate) fn send_validated(
         &self, write: CommandWrite, sibling: Option<&(u64, Handoff)>,
-        validate: impl FnOnce() -> crate::Result<()>,
+        validate: impl FnOnce(u64) -> crate::Result<()>,
     ) -> std::result::Result<Handoff, NotSent> {
         let mut shared = self.lock();
         // The IO thread may have received a reply since the service
@@ -853,8 +853,8 @@ impl CommandIo {
         } else { None };
         let wall_ms = crate::rest::system_wall_ms().map_err(NotSent::Invalid)?;
         let handoff = shared.channel.send_with_clock(write, wall_ms, || {
-            validate().map_err(NotSent::Invalid)?;
             let now = self.clock.now_ns().map_err(NotSent::Invalid)?;
+            validate(now).map_err(NotSent::Invalid)?;
             if prior.is_some_and(|(sent, deadline)| now < sent || now >= deadline) {
                 return Err(NotSent::Invalid("joint handoff outside sibling window".into()));
             }

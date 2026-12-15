@@ -1240,6 +1240,23 @@ impl Driver {
             .then_some(next.id)
     }
 
+    fn withdraw_command(
+        &self, engine: &mut Engine, command_id: u64, now: u64, timeout_ns: Option<u64>,
+    ) -> Result<()> {
+        use crate::runlog::{Category, Event, Reason};
+        let sequence = engine.withdraw_unsent(command_id, now, timeout_ns)?;
+        let state = engine.state();
+        let reason = state.commands.get(&command_id)
+            .and_then(|intent| intent.resolved_evidence.as_deref())
+            .unwrap_or("unknown");
+        self.runlog.emit(Event::new(Category::Command, Reason::CommandWithdrawnBeforeAttempt)
+            .command(command_id)
+            .wal_seq(sequence)
+            .state_sequence(state.sequence)
+            .detail(reason));
+        Ok(())
+    }
+
     fn start_dispatch(
         &mut self, engine: &mut Engine, session: &Session, command_id: u64,
         time: TimeRange, timestamp: u64,
@@ -1968,6 +1985,17 @@ impl Driver {
         )?;
         match work {
             mm_core::engine::Work::Submit { command_id } => {
+                // Health may be refreshed, the intent expiry cannot.
+                // Retire this unattempted command even if the route is down.
+                let timeout_ns = u64::try_from(self.client.timeout().as_nanos())
+                    .map_err(|_| "command timeout overflow")?;
+                let checked = self.clock.now_ns()?;
+                if engine.state().commands.get(&command_id)
+                    .is_some_and(|intent| intent.no_delivery_window(checked, timeout_ns))
+                {
+                    self.withdraw_command(engine, command_id, checked, Some(timeout_ns))?;
+                    return Ok(None);
+                }
                 if engine.state().commands.get(&command_id).is_some_and(|intent| !self.route_ready(intent)) {
                     return Ok(None);
                 }
@@ -2013,8 +2041,18 @@ impl Driver {
                         if reason != crate::execution::WRITE_NOT_COVERED {
                             return Err(reason);
                         }
-                        // Refresh expiring health before another dispatch.
-                        self.last_recovery_ns = 0;
+                        // Signing preparation can consume the last slack.
+                        // Refresh only if a still-prepared intent can benefit.
+                        let checked = self.clock.now_ns()?;
+                        if let Some(intent) = engine.state().commands.get(&command_id)
+                            && intent.status == mm_core::engine::CommandStatus::Prepared
+                        {
+                            if intent.no_delivery_window(checked, timeout_ns) {
+                                self.withdraw_command(engine, command_id, checked, Some(timeout_ns))?;
+                            } else {
+                                self.last_recovery_ns = 0;
+                            }
+                        }
                     }
                 }
                 Ok(None)
@@ -2032,17 +2070,7 @@ impl Driver {
                 Ok(None)
             }
             mm_core::engine::Work::Withdraw { command_id } => {
-                use crate::runlog::{Category, Event, Reason};
-                let sequence = engine.withdraw_unsent(command_id, now)?;
-                let state = engine.state();
-                let reason = state.commands.get(&command_id)
-                    .and_then(|intent| intent.resolved_evidence.as_deref())
-                    .unwrap_or("unknown");
-                self.runlog.emit(Event::new(Category::Command, Reason::CommandWithdrawnBeforeAttempt)
-                    .command(command_id)
-                    .wal_seq(sequence)
-                    .state_sequence(state.sequence)
-                    .detail(reason));
+                self.withdraw_command(engine, command_id, now, None)?;
                 Ok(None)
             }
             mm_core::engine::Work::Emergency { plan, .. } if !plan.commands.is_empty() => {

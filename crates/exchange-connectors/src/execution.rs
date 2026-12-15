@@ -455,19 +455,19 @@ pub(crate) fn write_deadline(state: &mm_core::engine::State, id: u64) -> Result<
     Ok(deadline)
 }
 
-/// Whether a write admitted at `now_ns` completes, within
-/// `maximum_admission_ns` and its request timeout, before `deadline`.
+/// The wire must have its full timeout strictly before the cut expires.
+/// Only the wait for admission can shrink. Protective REST keeps its
+/// original full worker window. WAL liveness is independent of quote age.
 #[cfg(feature = "live-orders")]
-pub(crate) fn write_fits(
-    deadline: u64,
-    now_ns: u64,
-    maximum_admission_ns: u64,
-    timeout_ns: u64,
-) -> bool {
-    now_ns
-        .checked_add(maximum_admission_ns)
-        .and_then(|t| t.checked_add(timeout_ns))
-        .is_some_and(|t| t < deadline)
+fn admission_budget(
+    deadline: u64, now: u64, maximum: u64, timeout: u64, ws: bool,
+) -> Result<u64> {
+    let available = mm_core::engine::Intent::admission_slack(deadline, now, timeout)
+        .ok_or(WRITE_NOT_COVERED)?;
+    if !ws && available < maximum {
+        return Err(WRITE_NOT_COVERED.into());
+    }
+    Ok(available.min(maximum))
 }
 
 /// At most one bounded order write, with no Engine or WAL in the I/O worker.
@@ -641,8 +641,7 @@ impl WsWriter {
                         params: std::mem::take(&mut self.params),
                         deadline_ns: limit_deadline.min(self.completion_deadline_ns),
                     };
-                    let sent = self.commands.send_validated(write, self.sibling.as_ref(), || {
-                        let handoff_now = self.clock.now_ns()?;
+                    let sent = self.commands.send_validated(write, self.sibling.as_ref(), |handoff_now| {
                         let handoff_sample = self.clock.fencing_sample()?;
                         if !final_window(
                             self.before, self.maximum_admission_ns, self.timeout_ns, limit_deadline,
@@ -728,6 +727,7 @@ pub struct AsyncDispatch {
     deadline: std::sync::Arc<std::sync::Mutex<u64>>,
     finished: bool,
     timeout_ns: u64,
+    wal_deadline: std::time::Instant,
     completion_deadline: std::time::Instant,
     completion_deadline_ns: u64,
     durable_attempt: Option<u64>,
@@ -806,15 +806,19 @@ impl AsyncDispatch {
             let attempted = clock.origin.checked_add(std::time::Duration::from_nanos(
                 before.checked_sub(clock.base_ns).ok_or("attempt predates service clock")?,
             )).ok_or("asynchronous attempt time overflow")?;
-            let window_ns = options.maximum_admission_ns.checked_add(timeout_ns)
+            let admission_ns = admission_budget(
+                deadline, before, options.maximum_admission_ns, timeout_ns, ws,
+            )?;
+            let wal_window_ns = options.maximum_admission_ns.checked_add(timeout_ns)
+                .ok_or("asynchronous WAL window overflow")?;
+            let wal_deadline = attempted.checked_add(std::time::Duration::from_nanos(wal_window_ns))
+                .ok_or("asynchronous WAL deadline overflow")?;
+            let window_ns = admission_ns.checked_add(timeout_ns)
                 .ok_or("asynchronous completion window overflow")?;
             let completion_deadline_ns = before.checked_add(window_ns)
                 .ok_or("asynchronous completion deadline overflow")?;
             let completion_deadline = attempted.checked_add(std::time::Duration::from_nanos(window_ns))
                 .ok_or("asynchronous completion deadline overflow")?;
-            if !write_fits(deadline, before, options.maximum_admission_ns, timeout_ns) {
-                return Err(WRITE_NOT_COVERED.into());
-            }
             // Fail before admission if authority cannot cover the complete request.
             let sample = clock.fencing_sample()?;
             let guard = options.authority.guard(
@@ -851,7 +855,7 @@ impl AsyncDispatch {
             // reactor revalidates, including protective/economic cancels.
             let revalidated: Result<()> = (|| {
                 let after = clock.now_ns()?;
-                if after < before || after.saturating_sub(before) > options.maximum_admission_ns {
+                if after < before || after.saturating_sub(before) > admission_ns {
                     return Err("durable admission exceeded its time bound".into());
                 }
                 engine.state().attempt_still_admissible(id, after)?;
@@ -890,7 +894,7 @@ impl AsyncDispatch {
                     increasing,
                     clock: clock.clone(),
                     before,
-                    maximum_admission_ns: options.maximum_admission_ns,
+                    maximum_admission_ns: admission_ns,
                     timeout_ns,
                     completion_deadline_ns,
                     command_id: id,
@@ -1015,6 +1019,7 @@ impl AsyncDispatch {
                 deadline: live_deadline,
                 finished: false,
                 timeout_ns,
+                wal_deadline,
                 completion_deadline,
                 completion_deadline_ns,
                 durable_attempt,
@@ -1167,7 +1172,7 @@ impl AsyncDispatch {
         // Persist its terminal record through the same ordered chain once
         // that prefix is durable. A missed deadline still exits to recovery.
         if self.durable_attempt.is_some_and(|_| {
-            std::time::Instant::now() >= self.completion_deadline
+            std::time::Instant::now() >= self.wal_deadline
         }) {
             self.cancel_unsent();
             return Err("order admission exceeded its bounded WAL completion deadline".into());
