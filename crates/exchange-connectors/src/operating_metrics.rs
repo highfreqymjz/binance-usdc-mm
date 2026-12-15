@@ -398,7 +398,6 @@ struct Totals {
     /// Of `scan_plans_refused`, those the request windows (the current
     /// quota) refused: a plan-level count of live decisions, not by side.
     scan_plans_quota_refused: u64,
-    scan_budget_ended: u64,
     cut_to_diff_samples: u64,
     cut_to_diff_missing: u64,
     scan_positive_ended: u64,
@@ -654,7 +653,6 @@ impl Totals {
             put("valuations_per_second_milli", i128::from(self.scan_quantities_valued)
                 * 1_000_000_000_000 / i128::from(self.elapsed_ns));
         }
-        put("scan_budget_ended", i128::from(self.scan_budget_ended));
         put("scan_elapsed_ns", i128::from(self.scan_elapsed_ns));
         put("omissions", i128::from(self.omissions));
         put("sends", i128::from(self.sends));
@@ -1772,9 +1770,9 @@ impl OperatingMetrics {
         let valued = Valued {
             inputs: (
                 record.execution_signature.clone(),
-                record.economic_observation.clone().unwrap_or_default(),
+                record.economic_observation.clone(),
             ),
-            current: record.decision.now_ns == note.now_ns && record.economic_observation.is_some(),
+            current: record.decision.now_ns == note.now_ns,
         };
         if let Some((since, waiting)) = &self.change
             && (valued.current || *waiting == valued.inputs)
@@ -1840,10 +1838,8 @@ impl OperatingMetrics {
             totals.scan_plans_visited = totals.scan_plans_visited.saturating_add(scan.plans_visited);
             totals.scan_plans_refused = totals.scan_plans_refused.saturating_add(scan.plans_refused);
             totals.scan_plans_quota_refused = totals.scan_plans_quota_refused.saturating_add(scan.plans_quota_refused);
-            // Older decisions also set budget_ended on a deliberate positive stop.
             let positive_stop = decision.omissions.iter().any(|o| o.code == OmissionCode::PositiveBoundReached);
             totals.scan_positive_ended += u64::from(positive_stop);
-            totals.scan_budget_ended += u64::from(scan.budget_ended && !positive_stop);
             totals.scan_elapsed_ns = totals.scan_elapsed_ns.saturating_add(scan.elapsed_ns);
             totals.omissions = totals.omissions.saturating_add(omitted);
             for side in [ASK, BID] {
@@ -1872,10 +1868,7 @@ impl OperatingMetrics {
                         mask |= bit(Gap::SearchUncovered);
                     }
                     // Retained omissions of posts of this side, by their
-                    // structured code. `SearchBudgetEnded` names the search,
-                    // not a side; `CandidateRejected` mixes the mandate, the
-                    // quote gate and a valuation missing at some inventory of
-                    // the support, and stays unattributed.
+                    // structured code. Search stops do not name an order side.
                     let mut model = 0;
                     for omission in &decision.omissions {
                         if omission.is_post_side(if side == BID { 1 } else { -1 }) {
@@ -1883,7 +1876,7 @@ impl OperatingMetrics {
                                 OmissionCode::UnvaluedModel => model = bit(Gap::ConditionMissing),
                                 OmissionCode::NumericalUnresolved => mask |= bit(Gap::NumericallyUnresolved),
                                 OmissionCode::CandidateRejected => mask |= bit(Gap::CandidateRefused),
-                                OmissionCode::SearchBudgetEnded | OmissionCode::PositiveBoundReached => {}
+                                OmissionCode::PositiveBoundReached => {}
                             }
                         }
                     }

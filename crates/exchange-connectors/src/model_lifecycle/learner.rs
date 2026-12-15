@@ -1289,17 +1289,16 @@ struct QueueLabelTrack {
 #[serde(deny_unknown_fields)]
 struct PendingQueueLabel {
     ended_ns: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     first_fill_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     settled_positive_terminal: Option<(u64, bool)>,
     /// Exchange-time upper bound from a clean reconciled terminal record.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     reconciled_terminal_by_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     booked_fill_seen: bool,
     served_ahead: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     public_evidence_through_ms: Option<u64>,
     removals: mm_core::control::execution::AheadRemovals,
     track: QueueLabelTrack,
@@ -2918,7 +2917,7 @@ struct OperatingWindows {
     /// proxy and their fills' markouts, summed (`ExposureComparison`).
     comparison: ExposureComparison,
     /// The release and calendar the open window began under.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     boundary: Option<WindowBoundary>,
 }
 

@@ -348,23 +348,14 @@ instance_config() {
 }
 
 check_instance() {
-  checked_config=$(instance_config "$1" --check-upgrade)
-  [[ $checked_config =~ ^[0-9a-f]{64}:[0-9a-f]{64}$ ]] || { echo "invalid config preflight result" >&2; return 78; }
+  checked_config=$(instance_config "$1" --check-existing)
+  [[ $checked_config =~ ^[0-9a-f]{64}$ ]] || { echo "invalid config preflight result" >&2; return 78; }
 }
 
 verify_instance() {
   local current
   current=$(as_mm sha256sum -- "$dir/config.json")
-  [[ ${current%% *} == "${checked_config%:*}" ]] || { echo "config changed since preflight" >&2; return 78; }
-}
-
-apply_instance() {
-  local unit state
-  for unit in "$real" "$watchdog"; do
-    state=$(systemctl show --property=ActiveState --value "$unit")
-    [[ $state == inactive || $state == failed ]] || { echo "cannot replace config while $unit is $state" >&2; return 78; }
-  done
-  instance_config "$1" --apply-upgrade "$checked_config" >/dev/null
+  [[ ${current%% *} == "$checked_config" ]] || { echo "config changed since preflight" >&2; return 78; }
 }
 
 do_start() {
@@ -379,13 +370,7 @@ do_start() {
   if [[ -e $dir/emergency/core.wal || -f $dir/handback.pending ]]; then
     handback
   fi
-  if [[ -n $checked_config ]]; then
-    if [[ ${checked_config%:*} != "${checked_config#*:}" ]]; then
-      apply_instance "$bin"
-    else
-      verify_instance
-    fi
-  fi
+  if [[ -n $checked_config ]]; then verify_instance; fi
   start_primary start
   systemctl start "$watchdog"
   # Observe an actual renewal with protection online. Never restart on failure.
@@ -535,10 +520,6 @@ case $operation in
     fi
     if [[ -n $checked_config ]]; then verify_instance; fi
     bash "$staged/bin/mm-release-install.sh" --release "$staged" --switch
-    if [[ -n $checked_config ]]; then
-      apply_instance "$staged/bin"
-      checked_config="${checked_config#*:}:${checked_config#*:}"
-    fi
     do_start ;;
   *) exit 64 ;;
 esac

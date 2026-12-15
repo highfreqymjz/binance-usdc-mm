@@ -337,16 +337,6 @@ impl ValueVector {
     }
 }
 
-/// Frozen account fee schedule. An identified private execution has one
-/// rounding operation. Public service totals do not identify that partition.
-fn zero_fee_residual() -> Interval {
-    Interval::point(0.0)
-}
-
-fn is_zero_fee_residual(rate: &Interval) -> bool {
-    *rate == Interval::point(0.0)
-}
-
 /// Version and arithmetic identity of the official fee schedule frozen by a
 /// forecast. Empirical fee residuals are applicable only to this schedule
 /// version and contract unit mapping.
@@ -365,8 +355,9 @@ pub struct MakerFeeScheduleIdentity {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MakerFee {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "Option::deserialize")]
     schedule_version: Option<u64>,
     rate_millibp: i64,
     notional_multiplier: i128,
@@ -379,9 +370,6 @@ pub struct MakerFee {
     units_per_money: i128,
     /// Empirical booked-fee correction relative to the frozen official fee
     /// schedule, applied per unit of notional money.
-    /// Omit zero corrections in the journal encoding. Nonzero forecasts
-    /// carry the calibration frozen at decision time.
-    #[serde(default = "zero_fee_residual", skip_serializing_if = "is_zero_fee_residual")]
     fee_residual_rate: Interval,
 }
 
@@ -436,7 +424,7 @@ impl MakerFee {
             lot_atoms: units.lot,
             finer, coarser,
             units_per_money: 10_i128.checked_pow(u32::from(scale)).ok_or("fee scale overflow")?,
-            fee_residual_rate: zero_fee_residual(),
+            fee_residual_rate: Interval::point(0.0),
         })
     }
 

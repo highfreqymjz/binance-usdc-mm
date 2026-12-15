@@ -49,7 +49,7 @@ pub(crate) struct PublicTradeMark {
     pub price_atoms: i64,
     pub side: i8,
     pub lots: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     pub normal_quantity_atoms: Option<i64>,
 }
 impl PublicTradeMark {
@@ -68,10 +68,9 @@ impl PublicTradeMark {
 pub(crate) struct PublicEvent {
     pub end: f64,
     pub receive_ns: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     pub sampled_receive_ns: Option<u64>,
     /// Core rejected continuous time at the authoritative pre-receipt cut.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub core_trade_clock_rejected: bool,
     pub trade: Option<PublicTradeMark>,
     pub covariates: [f64; mm_core::control::model::MARKET_COVARIATES],
@@ -109,7 +108,7 @@ pub(crate) struct PublicRun {
     #[serde(deserialize_with = "Option::deserialize")]
     pub start_covariates: Option<[f64; mm_core::control::model::MARKET_COVARIATES]>,
     /// Largest known pre-sort trade time before the retained receipts.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     pub start_sampled_trade_ns: Option<u64>,
     // A fit or checkpoint holding the previous cut shares immutable
     // chunks. Appends and eviction never copy an entire run of receipts.
@@ -157,7 +156,7 @@ pub(crate) struct Assembler {
     /// Accepted exchange-timed aggressor trades by side for window progress.
     aggressor_events: [u64; 2],
     /// Coverage origin of the open run.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     public_start: Option<f64>,
     /// The ingress epoch of the newest accepted receipt of each source.
     epoch_by_source: BTreeMap<String, u64>,

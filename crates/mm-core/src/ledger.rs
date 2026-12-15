@@ -100,7 +100,6 @@ pub struct Ledger {
     pub cash_product_atoms: i128,
     notional_multiplier: i128,
     trades: OrdMap<u64, Trade>,
-    #[serde(default, skip_serializing_if = "Index::is_empty")]
     pub(crate) archived_trades: Index<u64, Trade>,
     #[serde(skip)]
     opening_cash: i128,
@@ -110,7 +109,6 @@ pub struct Ledger {
     /// evidence only. Overflow disables it without invalidating cash.
     #[serde(skip)]
     gross_execution_atoms: Option<i128>,
-    #[serde(default, skip_serializing_if = "Index::is_empty")]
     pub(crate) archived_cash: Index<String, (i128, i128, bool)>,
     #[serde(skip)]
     archived_capital_count: usize,
@@ -152,12 +150,8 @@ struct LedgerWire {
     cash_product_atoms: i128,
     notional_multiplier: i128,
     trades: OrdMap<u64, Trade>,
-    /// `Ledger` omits an empty archive when it writes (`Index::is_empty`),
-    /// so absence is the current format's encoding of "no archived record",
-    /// not a legacy default. A present but corrupt index is still refused.
-    #[serde(default)]
+    /// Both indices are mandatory, including empty archives.
     archived_trades: Index<u64, Trade>,
-    #[serde(default)]
     archived_cash: Index<String, (i128, i128, bool)>,
     cash_events: OrdMap<String, i128>,
     cash_residuals: OrdMap<String, i128>,

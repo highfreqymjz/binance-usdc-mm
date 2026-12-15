@@ -65,7 +65,7 @@ pub struct OrderBelief {
     /// priority, so the bound only falls: the running minimum of the level.
     #[serde(deserialize_with = "Option::deserialize")]
     pub same_level_ahead_lots: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     pub conditioned_effect_ms: Option<u64>,
     /// The belief over the external lots ahead of this resting generation
     /// (final design §6). None until the generation is seen resting on a
@@ -154,7 +154,7 @@ pub struct ExecutionBelief {
 #[serde(deserialize_with = "Option::deserialize")]
     pub print_ms: Option<u64>,
     /// Exchange-time span covered by one uninterrupted native trade sequence.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     pub continuous_prints: Option<(u64, u64)>,
     /// (exchange ms of a depth update, best bid and ask in ticks after it)
     /// of the depth updates a later print may still precede: the resting
@@ -837,9 +837,9 @@ impl ExecutionBelief {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueueTrack {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     pub entry_window_start_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     pub effective_ms: Option<u64>,
     /// Others' displayed lots at the price at the last conditioning cut;
     /// None while the depth there is not covered.
@@ -850,12 +850,12 @@ pub struct QueueTrack {
     pub ahead_at_rest_lots: f64,
     /// Entry distribution under the declared L2 bridge, prior to service
     /// after E. Absent for a generation first identified through its fill.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     pub entry_belief: Option<QueueBelief>,
     /// First raw L2 bound strictly after effect, including frames already
     /// buffered when the private timestamp arrives. A at this frame is in
     /// [0, displayed]. The bound describes this frame only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     pub first_depth_after_effect: Option<(u64, i64)>,
     /// Ordinary lots printed at the price after the effect time and before
     /// the order was first reached.
@@ -871,7 +871,6 @@ pub struct QueueTrack {
     pub pending_prints: Vec<Print>,
     /// Earlier depth windows still open on the continuous trade stream.
     /// Old snapshots have no such history and cannot replay past their cut.
-    #[serde(default, skip_serializing_if = "imbl::Vector::is_empty")]
     open_windows: imbl::Vector<Arc<QueueWindow>>,
     /// The last settled window, for a print of it that arrives late.
     pub last_window: Option<Arc<QueueWindow>>,
@@ -988,7 +987,7 @@ impl QueueTrack {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueueEntry {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     collecting_since: Option<u64>,
     /// (exchange ms of the depth update, displayed lots, own lots among
     /// them that leave when the generation takes effect).
@@ -1279,7 +1278,7 @@ impl QueueEntry {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueueWindow {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     frozen_odds: Option<f64>,
     before: QueueBelief,
     removals_before: AheadRemovals,
@@ -1500,9 +1499,7 @@ pub struct QueueBelief {
     /// since the last private report, U = Σ max(S − A, 0): (lots,
     /// probability), lots strictly increasing, summing to 1. Empty: the
     /// point U = 0 (no service past the front). The own fill is min(Q, U),
-    /// Q the order's remaining lots, applied where it is read
-    /// (`pipeline::StageCut`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Q the order's remaining lots. An unreported fill blocks ordinary valuation.
     beyond: Vec<(i64, f64)>,
 }
 

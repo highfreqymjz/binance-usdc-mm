@@ -249,31 +249,14 @@ pub enum JointLeg {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Candidate {
-    pub label_style: CandidateLabelStyle,
     pub kind: CandidateKind,
     pub plan: Plan,
     pub risk_increasing: bool,
 }
 
-/// How a candidate's display label is chosen. The label itself is formatted
-/// only when a decision is reported, rather than for every reference quote.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CandidateLabelStyle {
-    Action,
-    /// a0 with a working order or command: keep the obligations.
-    Keep,
-    /// a0 with none: no request.
-    Wait,
-}
-
 impl Candidate {
     pub fn label(&self) -> String {
-        match self.label_style {
-            CandidateLabelStyle::Action => candidate_label(&self.kind),
-            CandidateLabelStyle::Keep => "keep".into(),
-            CandidateLabelStyle::Wait => "wait".into(),
-        }
+        candidate_label(&self.kind)
     }
 }
 
@@ -286,8 +269,6 @@ pub enum OmissionCode {
     UnvaluedModel,
     /// The arithmetic could not enclose this plan's advantage.
     NumericalUnresolved,
-    /// The decision's resources ended the enumeration.
-    SearchBudgetEnded,
     PositiveBoundReached,
     /// The plan is not executable at the cut (quota, mandate, quote gate,
     /// reachable inventory) or not valued at every inventory of the support.
@@ -775,9 +756,21 @@ pub enum EconomicQualification {
     QueueLawMissing,
 }
 
+/// Expected diagnostics for the selected economic plan, never ledger entries.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuoteDiagnostics {
+    pub maker_notional: f64,
+    pub release_wait_seconds: f64,
+    pub inventory_lots_squared_seconds: f64,
+    pub terminal_lots: f64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Decision {
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub quote_diagnostics: Option<QuoteDiagnostics>,
     pub now_ns: u64,
     pub model_sha256: String,
     /// Economic snapshot identity.
@@ -1020,9 +1013,13 @@ fn decision_fill_targets(
                     *price,
                     // A reduction may lose the race with a fill or be
                     // rejected. The old remainder still bounds that branch.
-                    u64::try_from(total_lots.checked_sub(o.filled_lots)
-                        .ok_or("amend exposure overflow")?.max(o.remaining_lots))
-                        .map_err(|_| "amend exposure")?,
+                    u64::try_from(
+                        total_lots
+                            .checked_sub(o.filled_lots)
+                            .ok_or("amend exposure overflow")?
+                            .max(o.remaining_lots),
+                    )
+                    .map_err(|_| "amend exposure")?,
                 ));
             }
             _ => {}
@@ -1131,7 +1128,6 @@ pub(crate) fn optimize_live_quotes(
     let mut evaluated = Vec::with_capacity(2);
     evaluated.push(Evaluated {
         candidate: Candidate {
-            label_style: CandidateLabelStyle::Keep,
             kind: CandidateKind::Keep,
             plan: Plan::default(),
             risk_increasing: false,
@@ -1140,6 +1136,7 @@ pub(crate) fn optimize_live_quotes(
         elapsed_seconds,
     });
     let mut decision = Decision {
+        quote_diagnostics: None,
         now_ns: inputs.now_ns,
         model_sha256: epochs.model_sha256.clone(),
         basis_sha256: epochs.value_sha256.clone(),
@@ -1189,7 +1186,6 @@ pub(crate) fn optimize_live_quotes(
                 };
                 let candidate = Candidate {
                     kind: CandidateKind::Cancel { order_id: key.id },
-                    label_style: CandidateLabelStyle::Action,
                     plan: Plan {
                         commands: vec![crate::joint::control::Command {
                             id: inputs.next_command_id,
@@ -1247,33 +1243,22 @@ pub(crate) fn optimize_live_quotes(
             &mut work,
         )?;
         let local_rows = surface.len();
-        let stop_code = selection
-            .search_ended
-            .as_deref()
-            .map(|reason| match reason {
-                super::decide::POSITIVE_END => OmissionCode::PositiveBoundReached,
-
-                _ => OmissionCode::SearchBudgetEnded,
-            });
         decision.live_scan = Some(LiveScanCoverage::of(
             &selection.coverage,
             &table.valuation_touch,
             &inputs.touch,
-            selection.search_ended.is_some(),
             u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
             work.peak_bytes(),
             local_rows,
         ));
-        let search_ended = selection.search_ended.is_some();
-        if let (Some(reason), Some(code)) = (&selection.search_ended, stop_code) {
+        if selection.stopped_positive {
             decision.omissions.push(Omission::text(
                 OmissionSubject::Search,
-                code,
-                reason.clone(),
+                OmissionCode::PositiveBoundReached,
+                super::decide::POSITIVE_END,
             ));
         }
-        let model_unidentified =
-            selection.model_unidentified || stop_code == Some(OmissionCode::UnvaluedModel);
+        let model_unidentified = selection.model_unidentified;
         decision.evaluated_count = selection.valued_count;
         decision.omission_count = selection.omitted_count;
         for (candidate, reason) in selection.omitted {
@@ -1296,7 +1281,7 @@ pub(crate) fn optimize_live_quotes(
         // Plans the quote gate, quota or reachable lattice refuse are
         // outside the legal domain: not a gap of the search.
         // Price and size proposals cover a strict subset of the legal grid.
-        let search_incomplete = search_ended
+        let search_incomplete = selection.stopped_positive
             || selection
                 .coverage
                 .sides
@@ -1312,6 +1297,7 @@ pub(crate) fn optimize_live_quotes(
             decision.choice = Choice::Candidate(position);
             decision.desired_state = Some(working.propose(inputs, &valued.candidate)?);
             decision.economic_qualification = EconomicQualification::PositiveEstimatedAdvantage;
+            decision.quote_diagnostics = selection.diagnostics;
             let score = valued.score;
             decision.advantage = Some(AdvantageBound {
                 lower_bound: score.lower,
@@ -1374,8 +1360,6 @@ pub struct LiveScanCoverage {
     pub prices_valued: u32,
     /// Passive prices without a supported size proposal.
     pub prices_uncovered: u32,
-    /// The decision budget ended the enumeration.
-    pub budget_ended: bool,
     pub elapsed_ns: u64,
     pub posts: [PostSideCoverage; 2],
     /// Two-sided plans valued, and of the domain.
@@ -1388,7 +1372,6 @@ impl LiveScanCoverage {
         coverage: &super::decide::Coverage,
         priced: &Touch,
         live: &Touch,
-        budget_ended: bool,
         elapsed_ns: u64,
         peak_reserved_bytes: u64,
         local_rows: usize,
@@ -1420,7 +1403,6 @@ impl LiveScanCoverage {
             prices_uncovered: coverage.sides[0]
                 .uncovered
                 .saturating_add(coverage.sides[1].uncovered),
-            budget_ended,
             elapsed_ns,
             // The report indexes the ask 0, the bid 1; the decision bid 0, ask 1.
             posts: [post(&coverage.sides[1]), post(&coverage.sides[0])],
@@ -1444,4 +1426,32 @@ pub struct PostSideCoverage {
     pub no_legal_quantity: u32,
     /// No supported size proposal.
     pub uncovered: u32,
+}
+
+#[cfg(test)]
+mod current_format {
+    use super::*;
+
+    #[test]
+    fn scan_requires_current_fields_and_rejects_retired_fields() {
+        let current = serde_json::to_value(LiveScanCoverage::default()).unwrap();
+        assert!(serde_json::from_value::<LiveScanCoverage>(current.clone()).is_ok());
+        for field in ["local_rows", "peak_reserved_bytes"] {
+            let mut missing = current.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(serde_json::from_value::<LiveScanCoverage>(missing).is_err());
+        }
+        let mut stale = current;
+        stale["next_post"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<LiveScanCoverage>(stale).is_err());
+    }
+
+    #[test]
+    fn missing_fifo_tail_is_not_an_empty_tail() {
+        let current = serde_json::to_value(super::super::execution::QueueBelief::point(1)).unwrap();
+        let mut missing = current.clone();
+        missing.as_object_mut().unwrap().remove("beyond");
+        assert!(serde_json::from_value::<super::super::execution::QueueBelief>(current).is_ok());
+        assert!(serde_json::from_value::<super::super::execution::QueueBelief>(missing).is_err());
+    }
 }
