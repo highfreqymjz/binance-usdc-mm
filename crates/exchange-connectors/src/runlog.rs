@@ -1467,6 +1467,13 @@ pub struct ResourceSample {
     pub unreclaimable_cache_bytes: u64,
     /// Largest per-interval resident growth outside solver admission so far.
     pub unadmitted_growth_peak_bytes: u64,
+    pub solver_live_bytes: u64,
+    pub solver_peak_live_bytes: u64,
+    pub solver_memory_refusals: u64,
+    /// Public then private. Leases include the head and record being processed.
+    pub ingress_bytes: [u64;2],
+    pub ingress_peak_bytes: [u64;2],
+    pub ingress_refusals: [u64;2],
     /// Pressure stall totals of `/proc/pressure/*` (microseconds).
     pub psi_cpu_some_us: u64,
     pub psi_memory_some_us: u64,

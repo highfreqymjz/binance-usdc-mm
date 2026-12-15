@@ -21,9 +21,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// What a stream worker hands to the service: a record, or the reason the
-/// worker ended (`private`, reason) after its last record.
-type Handed = std::result::Result<stream::Record, (bool, String)>;
+use crate::model_lifecycle::resource_pressure::{IngressLease, admit_ingress, ingress_description};
+
+/// Successful handoffs transfer the decoded frame and its memory lease.
+/// A worker failure carries only the stream identity and reason.
+type Handed = std::result::Result<(stream::Record, IngressLease), (bool, String)>;
 
 /// The two streams' ingress queues, taken in receive order (SYSTEM_INVARIANTS:
 /// the local receive sequence defines the processing order). Each queue is
@@ -48,8 +50,6 @@ struct Ingress {
     /// The stream workers' clock: `base_ns` plus the time since `origin`.
     origin: Instant,
     base_ns: u64,
-    /// Credited as records leave the queues.
-    bytes: Arc<IngressBytes>,
 }
 
 impl Ingress {
@@ -59,10 +59,8 @@ impl Ingress {
         inflight: [Arc<std::sync::atomic::AtomicU64>; 2],
         origin: Instant,
         base_ns: u64,
-        bytes: Arc<IngressBytes>,
     ) -> Self {
         Self {
-            bytes,
             queues: [public, private],
             heads: [None, None],
             closed: [false, false],
@@ -77,11 +75,8 @@ impl Ingress {
         if self.heads[side].is_none() && !self.closed[side] {
             match self.queues[side].try_recv() {
                 Ok(handed) => {
-                    if let Ok(record) = &handed {
-                        self.bytes.release(side, record.retained_bytes());
-                    }
                     let order = match &handed {
-                        Ok(record) => record.receive_ns,
+                        Ok((record, _)) => record.receive_ns,
                         Err(_) => self.base_ns.saturating_add(
                             u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX),
                         ),
@@ -418,82 +413,6 @@ pub const PUBLIC_OVERLOAD_HALT: &str = "public_ingress_overload";
 /// Book invalidation (and evidence fault) once the core WAL can no longer
 /// record public observations: public observation stops for this run.
 pub const PUBLIC_WAL_RESERVE: &str = "core_wal_reserve_reached";
-/// The two stream queues' bytes against one measured budget, frozen once
-/// per observation (adding the current backlog back at every admission
-/// would grant the same free bytes again).
-///
-/// Private evidence cannot be shed (its overload stops the service);
-/// public evidence can (its overload declares a gap). So the private queue
-/// may take all of the budget the queues do not hold, and the public queue
-/// only what is left after keeping the private queue's measured peak
-/// backlog free for it. No fixed split: the reserve is the private
-/// stream's own observed demand in this process. Under a measured memory
-/// shortage the queues are granted nothing new, except that the private
-/// queue keeps its own measured peak: memory it has already held without
-/// harm, whose refusal would stop the service (Tokyo 12-13 05:37, a
-/// pressure reading zeroed the budget and refused a private record).
-pub struct IngressBytes {
-    budget: std::sync::Mutex<IngressBudget>,
-}
-
-#[derive(Default)]
-struct IngressBudget {
-    used: [u64; 2],
-    generation: u64,
-    total: u64,
-    /// The most bytes the private queue has held at once.
-    private_peak: u64,
-}
-
-const PRIVATE: usize = 1;
-
-impl IngressBytes {
-    pub fn new() -> Result<Self> {
-        crate::model_lifecycle::resource_pressure::start_observer();
-        Ok(Self { budget: Default::default() })
-    }
-
-    /// A stale reading leaves the last entitlement unchanged. A measured
-    /// shortage grants no bytes.
-    pub fn admit(&self, side: usize, bytes: u64) -> bool {
-        let mut budget = self.budget.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let held = budget.used[0].saturating_add(budget.used[1]);
-        if let Some((generation, room)) = crate::model_lifecycle::resource_pressure::ingress_memory()
-            && (generation == 0 || budget.generation != generation)
-        {
-            budget.generation = generation;
-            budget.total = if room == 0 { 0 } else { held.saturating_add(room) };
-        }
-        let free = budget.total.saturating_sub(held);
-        let room = if side == PRIVATE {
-            free.max(budget.private_peak.saturating_sub(budget.used[PRIVATE]))
-        } else {
-            free.saturating_sub(budget.private_peak.saturating_sub(budget.used[PRIVATE]))
-        };
-        if bytes > room {
-            return false;
-        }
-        budget.used[side] += bytes;
-        if side == PRIVATE {
-            budget.private_peak = budget.private_peak.max(budget.used[PRIVATE]);
-        }
-        true
-    }
-
-    /// The budget as the last refusal saw it, for the overload fault.
-    pub fn describe(&self) -> String {
-        let budget = self.budget.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        format!(
-            "ingress budget {} bytes at observation {}, public queue {} bytes, private queue {} bytes, private peak {} bytes",
-            budget.total, budget.generation, budget.used[0], budget.used[PRIVATE], budget.private_peak,
-        )
-    }
-
-    pub fn release(&self, side: usize, bytes: u64) {
-        let mut budget = self.budget.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        budget.used[side] = budget.used[side].saturating_sub(bytes);
-    }
-}
 /// Only authorizations wait here. Completions have a separate channel.
 /// Count the maximum windows touched by the accounting interval per pool.
 fn broker_queue_capacity(config: &ConfigFile, state: &mm_core::engine::State) -> Result<usize> {
@@ -1408,7 +1327,7 @@ pub(crate) fn run_claimed(
     let stop = Arc::new(AtomicBool::new(false));
     // One bounded queue per stream, so a full public queue never refuses a
     // private record; the two are taken in receive order (`Ingress`).
-    let ingress_bytes = Arc::new(IngressBytes::new()?);
+    crate::model_lifecycle::resource_pressure::start_observer();
     let (tx_public, rx_public) = mpsc::channel();
     let (tx_private, rx_private) = mpsc::channel();
     // Receive stamps read by the public and private stream workers and not
@@ -1417,7 +1336,7 @@ pub(crate) fn run_claimed(
         Arc::new(std::sync::atomic::AtomicU64::new(0)),
         Arc::new(std::sync::atomic::AtomicU64::new(0)),
     ];
-    let mut ingress = Ingress::new(rx_public, rx_private, inflight.clone(), origin, base_ns, ingress_bytes.clone());
+    let mut ingress = Ingress::new(rx_public, rx_private, inflight.clone(), origin, base_ns);
     // What ends this thread's idle park (#409 K0): a queued stream record,
     // a finished decision, a durable order attempt, a venue response.
     let service_waker = crate::wake::Waker::current();
@@ -1468,7 +1387,6 @@ pub(crate) fn run_claimed(
             continue;
         }
         let tx = if private { tx_private.clone() } else { tx_public.clone() };
-        let bytes = ingress_bytes.clone();
         let waker = service_waker.clone();
         let options = stream::Options {
             binding: stream_binding.clone(),
@@ -1507,13 +1425,10 @@ pub(crate) fn run_claimed(
                 // (`stream::Body`); the service never reads its bytes.
                 let connection = r.connection;
                 let disconnect = matches!(r.body, stream::Body::Ended { .. });
-                let side = usize::from(private);
-                let cost = r.retained_bytes();
-                let sent = if bytes.admit(side, cost) {
-                    tx.send(Ok(r)).map_err(|_| {
-                        bytes.release(side, cost);
-                        mpsc::TrySendError::Disconnected(())
-                    })
+                let cost = r.retained_bytes().saturating_add(
+                    (std::mem::size_of::<Handed>() - std::mem::size_of::<stream::Record>()) as u64);
+                let sent = if let Some(lease) = admit_ingress(private, cost) {
+                    tx.send(Ok((r, lease))).map_err(|_| mpsc::TrySendError::Disconnected(()))
                 } else {
                     Err(mpsc::TrySendError::Full(()))
                 };
@@ -1590,7 +1505,7 @@ pub(crate) fn run_claimed(
                 }
                 report_input_fault(&runlog, engine.state(), false, format!(
                     "public ingress overload: connection {connection} not observed after its last queued record ({})",
-                    ingress_bytes.describe(),
+                    ingress_description(),
                 ));
                 runlog.emit(overload_log(connection, journaled, engine.wal_sequence(), PUBLIC_OVERLOAD_HALT));
                 failures += 1;
@@ -1911,7 +1826,7 @@ pub(crate) fn run_claimed(
                     );
                     session.disconnect(&mut engine, true)?;
                     report_input_fault(&runlog, engine.state(), true,
-                        format!("private ingress overload: evidence lost ({})", ingress_bytes.describe()));
+                        format!("private ingress overload: evidence lost ({})", ingress_description()));
                     failures += 1;
                     engine.commit_pending()?;
                     stop_exit(&mut engine, &mut session, &mut driver);
@@ -1938,6 +1853,12 @@ pub(crate) fn run_claimed(
                 }
                 let Ok(received) = ingress.next() else {
                     break;
+                };
+                // The debit survives queue removal, all early exits, and
+                // processing of the decoded frame by the Core.
+                let (_lease, received) = match received {
+                    Ok((record, lease)) => (Some(lease), Ok(record)),
+                    Err(reason) => (None, Err(reason)),
                 };
                 drained = drained.checked_add(1).ok_or("drain count overflow")?;
                 if let Ok(record) = &received {

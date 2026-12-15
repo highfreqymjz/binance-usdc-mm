@@ -32,8 +32,10 @@ static OBSERVER_START: Once = Once::new();
 /// against the previous observation's generation. No I/O under this lock.
 struct MemoryWindow {
     generation: u64,
-    /// Measured host/cgroup headroom: what the ingress queues are admitted
-    /// against (their own growth is accounted by `IngressBytes`).
+    /// The queues and solvers spend one measured host/cgroup reading.
+    ingress: IngressBudget,
+    peak_live_bytes: u64,
+    solver_memory_refusals: u64,
     headroom: Option<u64>,
     /// What solver buffers may take of `headroom`: less the page cache that
     /// is not reclaimable without I/O (`Dirty` + `Writeback`) and less the
@@ -59,6 +61,7 @@ struct MemoryWindow {
 }
 
 static MEMORY: std::sync::Mutex<MemoryWindow> = std::sync::Mutex::new(MemoryWindow {
+    ingress: IngressBudget::EMPTY, peak_live_bytes: 0, solver_memory_refusals: 0,
     generation: 0, headroom: None, solver_headroom: None, pressured: false, solver_bytes: 0, during_sample: None, live_bytes: 0, live_ceiling: 0, expires_ms: 0,
 });
 
@@ -352,13 +355,21 @@ pub(crate) fn apply_besides_queue_filter_ns(apply_ns: u64, units: u64) -> Option
 }
 
 impl MemoryWindow {
+    /// The same ceiling binds ingress growth and simultaneous solves
+    /// even after a host reading, when reserved pages may be untouched.
+    fn live_room(&self) -> u64 {
+        if self.live_bytes == 0 { return u64::MAX; }
+        self.live_ceiling.saturating_sub(self.live_bytes)
+            .saturating_sub(self.ingress.used[0]).saturating_sub(self.ingress.used[1])
+    }
+
+    fn remaining(&self, measured: u64) -> u64 {
+        measured.saturating_sub(self.solver_bytes).saturating_sub(self.ingress.recent)
+            .min(self.live_room())
+    }
+
     fn solver_room(&self) -> Option<u64> {
-        // Resident buffers already reduce measured availability. Bound
-        // both views independently instead of subtracting them twice.
-        let fresh = self.solver_headroom?.saturating_sub(self.solver_bytes);
-        Some(if self.live_bytes == 0 { fresh } else {
-            fresh.min(self.live_ceiling.saturating_sub(self.live_bytes))
-        })
+        Some(self.remaining(self.solver_headroom?).saturating_sub(self.ingress.private_reserve()))
     }
 }
 
@@ -370,20 +381,83 @@ pub(crate) fn unreserved_memory_headroom() -> Option<u64> {
         .then_some(window.solver_room()?)
 }
 
-/// Fresh generation and measured queue headroom. A stale observation
-/// cannot increase the queues' previously granted entitlement.
-pub(crate) fn ingress_memory() -> Option<(u64, u64)> {
-    let window = memory_window();
-    if window.pressured || window.headroom == Some(0) {
-        return Some((window.generation, 0));
-    }
-    (elapsed_ms() < window.expires_ms).then_some((window.generation, window.headroom?))
+#[derive(Clone, Copy)]
+struct IngressBudget {
+    used: [u64; 2],
+    peak: [u64; 2],
+    refused: [u64; 2],
+    recent: u64,
+    during_sample: u64,
 }
 
+impl IngressBudget {
+    const EMPTY: Self = Self {
+        used: [0; 2], peak: [0; 2], refused: [0; 2], recent: 0, during_sample: 0,
+    };
 
-/// Sustained throughput budget under the driver's protection ceiling.
-/// During startup the ceiling alone bounds probes. No positive remainder
-/// means Unknown, never a free or unlimited FIFO expansion.
+    fn private_reserve(&self) -> u64 {
+        self.peak[1].saturating_sub(self.used[1])
+    }
+}
+
+/// A decoded frame owns this non-clonable debit from handoff through
+/// processing, including time spent as the head of a blocked queue.
+pub(crate) struct IngressLease {
+    side: usize,
+    bytes: u64,
+    generation: u64,
+    sampling: bool,
+}
+
+impl Drop for IngressLease {
+    fn drop(&mut self) {
+        let mut window = memory_window();
+        let same = self.generation == window.generation;
+        let carried = self.sampling && self.generation.checked_add(1) == Some(window.generation);
+        let ingress = &mut window.ingress;
+        ingress.used[self.side] -= self.bytes;
+        if same || carried { ingress.recent -= self.bytes; }
+        if same && self.sampling { ingress.during_sample -= self.bytes; }
+    }
+}
+
+pub(crate) fn admit_ingress(private: bool, bytes: u64) -> Option<IngressLease> {
+    let side = usize::from(private);
+    let mut window = memory_window();
+    let free = if window.pressured || elapsed_ms() >= window.expires_ms {
+        0
+    } else {
+        window.remaining(window.headroom.unwrap_or(0))
+    };
+    let reserve = window.ingress.private_reserve();
+    // The private stream retains its measured peak under pressure.
+    // A public refusal declares a gap. Private loss stops the service.
+    let room = if private { free.max(reserve) } else { free.saturating_sub(reserve) };
+    let generation = window.generation;
+    let sampling = window.during_sample.is_some();
+    let ingress = &mut window.ingress;
+    if bytes == u64::MAX || bytes > room || ingress.used[side].checked_add(bytes).is_none()
+        || ingress.recent.checked_add(bytes).is_none() {
+        ingress.refused[side] = ingress.refused[side].saturating_add(1);
+        return None;
+    }
+    ingress.used[side] += bytes;
+    ingress.recent += bytes;
+    if sampling { ingress.during_sample += bytes; }
+    ingress.peak[side] = ingress.peak[side].max(ingress.used[side]);
+    Some(IngressLease { side, bytes, generation, sampling })
+}
+
+pub(crate) fn ingress_description() -> String {
+    let (generation, ingress, solver) = {
+        let window = memory_window();
+        (window.generation, window.ingress, window.solver_bytes)
+    };
+    format!("observation {generation}, public {} bytes, private {} bytes, private peak {} bytes, unsampled ingress {} bytes, solver debits {solver} bytes",
+        ingress.used[0], ingress.used[1], ingress.peak[1], ingress.recent)
+}
+
+/// Sustained throughput under the driver's protection ceiling.
 fn remaining_share(ceiling: u64, interval: Option<u64>, other: Option<u64>) -> Option<u64> {
     interval.unwrap_or(ceiling).min(ceiling).checked_sub(other.unwrap_or(0)).filter(|&ns| ns > 0)
 }
@@ -603,6 +677,10 @@ pub(crate) fn check_solver_memory(additional_bytes: usize) -> mm_core::Result<()
         let mut scope = reserved.get().ok_or("Unknown: missing solver reservation")?;
         let mut window = memory_window();
         if let Some(cause) = limit_shortage(&window) {
+            if matches!(cause, Shortage::Memory) {
+                window.solver_memory_refusals = window.solver_memory_refusals.saturating_add(1);
+                RECLAIM.store(true, SeqCst);
+            }
             drop(window);
             super::background::note_stopped(cause);
             return Err(match cause {
@@ -621,16 +699,22 @@ pub(crate) fn check_solver_memory(additional_bytes: usize) -> mm_core::Result<()
         // live, freed temporaries included, and starts a new sum.
         scope.refresh(&window);
         if requested >= window.solver_room().unwrap_or(0) {
+            window.solver_memory_refusals = window.solver_memory_refusals.saturating_add(1);
             RECLAIM.store(true, SeqCst);
             drop(window);
             super::background::note_stopped(Shortage::Memory);
             return Err("Unknown: solver buffer exceeds current memory headroom".into());
         }
         if window.live_bytes == 0 {
-            window.live_ceiling = window.solver_headroom.unwrap_or(0);
+            // Existing records are already covered by the measured
+            // reading or its recent debits. Add them to the absolute
+            // ceiling exactly once, never at a subsequent observation.
+            window.live_ceiling = window.remaining(window.solver_headroom.unwrap_or(0))
+                .saturating_add(window.ingress.used[0]).saturating_add(window.ingress.used[1]);
         }
         // Admission bounds both totals by live_ceiling.
         window.live_bytes += requested;
+        window.peak_live_bytes = window.peak_live_bytes.max(window.live_bytes);
         window.solver_bytes += requested;
         if let Some(pending) = &mut window.during_sample {
             *pending += requested;
@@ -1009,7 +1093,17 @@ fn observe_resources(counters: &mut Counters) {
     {
         let mut window = memory_window();
         cumulative.samples = SAMPLES.fetch_add(1, SeqCst) + 1;
+        let carried = std::mem::take(&mut window.ingress.during_sample);
+        window.ingress.recent = carried;
+        cumulative.solver_live_bytes = window.live_bytes;
+        cumulative.solver_peak_live_bytes = window.peak_live_bytes;
+        cumulative.solver_memory_refusals = window.solver_memory_refusals;
+        cumulative.ingress_bytes = window.ingress.used;
+        cumulative.ingress_peak_bytes = window.ingress.peak;
+        cumulative.ingress_refusals = window.ingress.refused;
         *window = MemoryWindow {
+            ingress: window.ingress, peak_live_bytes: window.peak_live_bytes,
+            solver_memory_refusals: window.solver_memory_refusals,
             generation: cumulative.samples,
             headroom: if pressured { Some(0) } else { headroom },
             solver_headroom: if pressured { Some(0) } else { solver_headroom },

@@ -801,6 +801,17 @@ impl Resources {
         delta(ResourceSample::PSI_MEMORY, "psi_memory_full_us", now.psi_memory_full_us, then.psi_memory_full_us);
         delta(ResourceSample::PSI_IO, "psi_io_some_us", now.psi_io_some_us, then.psi_io_some_us);
         delta(ResourceSample::PSI_IO, "psi_io_full_us", now.psi_io_full_us, then.psi_io_full_us);
+        out.push(("solver_live_bytes", i128::from(now.solver_live_bytes)));
+        out.push(("solver_peak_live_bytes", i128::from(now.solver_peak_live_bytes)));
+        out.push(("solver_memory_refusals", i128::from(now.solver_memory_refusals.saturating_sub(then.solver_memory_refusals))));
+        for (side, names) in [
+            ["public_ingress_bytes", "public_ingress_peak_bytes", "public_ingress_refusals"],
+            ["private_ingress_bytes", "private_ingress_peak_bytes", "private_ingress_refusals"],
+        ].into_iter().enumerate() {
+            out.push((names[0], i128::from(now.ingress_bytes[side])));
+            out.push((names[1], i128::from(now.ingress_peak_bytes[side])));
+            out.push((names[2], i128::from(now.ingress_refusals[side].saturating_sub(then.ingress_refusals[side]))));
+        }
         if now.has(ResourceSample::RSS) {
             out.push(("rss_bytes", i128::from(now.rss_bytes)));
         }

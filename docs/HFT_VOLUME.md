@@ -131,3 +131,9 @@
 `stages.calendar_release` 按最终入选的候选报告从 `start_ns` 到 `through_ns` 的连续时段。`pieces` 为反向传递的段数，`funding_events` 为期间结算次数，`uncertain_funding_epochs` 为名义时刻有偏移窗口的次数。报告使用名义时间，不能用它推断实际结算毫秒级次序。缺段、算术不一致或没有可读瞬态行时不报数。
 
 `survival` 表示一直留在已建模瞬态内的概率范围，`first_boundary` 表示先到达未解边界的概率范围，`unresolved` 同时覆盖两项。`restricted_seconds`、`restricted_second_seconds_squared` 和 `restricted_notional_seconds` 分别以秒、秒平方、结算货币乘秒计。所有区间覆盖初始段各瞬态入口，行数仅描述初始段。它们和单段最慢行报告的统计对象不同。截止时仍在险的路径不算结清。区间不代表逐单精确分布或实际退出成本。
+
+## 入口与求解器的共享内存
+
+`solver_live_bytes` 是最近一次观察的活跃求解器预留。`public_ingress_bytes` 和 `private_ingress_bytes` 包含通道、排序队首及正在交付的记录。对应的 `solver_peak_live_bytes`、`public_ingress_peak_bytes` 和 `private_ingress_peak_bytes` 为进程内各自的历史峰值，出现时间可以不同，不能相加推断同时高水位。
+
+`solver_memory_refusals`、`public_ingress_refusals` 和 `private_ingress_refusals` 是两次窗口读数之间的拒绝次数。求解器仅统计内存压力及容量拒绝。读数过期或 CPU 限制单列原因。解码前的网络缓冲、通道内部结构、分配器开销以及退出求解范围后仍被引用的模型须结合 RSS、主机余量和缓存指标观察。

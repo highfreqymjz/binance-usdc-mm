@@ -122,9 +122,8 @@ pub enum Body {
 impl Record {
     /// The memory this record holds while queued: its own size, the boxed
     /// frame and every heap allocation of the decoded frame (vector and
-    /// string capacities; facts by their serialized size, which bounds the
-    /// strings they own). Ingress admits records by these bytes, not by a
-    /// uniform slot cost (`daemon::IngressBytes`).
+    /// string capacities). The public decoder's inline facts require
+    /// no auxiliary heap. Never serialize a second copy for admission.
     pub fn retained_bytes(&self) -> u64 {
         use std::mem::size_of;
         fn string(value: &String) -> usize { value.capacity() }
@@ -137,9 +136,16 @@ impl Record {
                         | protocol::market::Content::Depth { bids, asks, .. } =>
                             (bids.capacity() + asks.capacity()) * size_of::<mm_core::facts::Level>(),
                         protocol::market::Content::Trade(_) => 0,
-                        protocol::market::Content::Facts(facts) => facts.capacity() * size_of::<mm_core::input::Fact>()
-                            + facts.iter().map(|fact| serde_json::to_vec(fact).map_or(usize::MAX / 4, |bytes| bytes.len()))
-                                .fold(0usize, usize::saturating_add),
+                        protocol::market::Content::Facts(facts) => {
+                            use mm_core::input::Fact;
+                            // Keep in sync with the mark and ticker decoder.
+                            // A new heap-owning variant needs its own accounting.
+                            if !facts.iter().all(|fact| matches!(fact, Fact::Ticker(_) |
+                                Fact::OfficialMark(_) | Fact::ReferencePrice(_) | Fact::FundingForecast(_))) {
+                                return u64::MAX;
+                            }
+                            facts.capacity().saturating_mul(size_of::<Fact>())
+                        }
                     },
                     Err(protocol::market::Reject::Book(reason) | protocol::market::Reject::Frame(reason)) => string(reason),
                 };
