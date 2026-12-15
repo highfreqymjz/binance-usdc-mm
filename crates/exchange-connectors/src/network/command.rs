@@ -828,19 +828,37 @@ impl CommandIo {
     /// `validate_capability_costs` checks), charged at the Attempt before
     /// `send`; this channel keeps no balance of its own.
     pub(crate) fn send(&self, write: CommandWrite) -> std::result::Result<Handoff, NotSent> {
-        self.send_validated(write, || Ok(()))
+        self.send_validated(write, None, || Ok(()))
     }
 
     /// Revalidate the caller's authority window after locking and signing,
     /// immediately before the transport takes the frame.
     pub(crate) fn send_validated(
-        &self, write: CommandWrite, validate: impl FnOnce() -> crate::Result<()>,
+        &self, write: CommandWrite, sibling: Option<&(u64, Handoff)>,
+        validate: impl FnOnce() -> crate::Result<()>,
     ) -> std::result::Result<Handoff, NotSent> {
         let mut shared = self.lock();
+        // The IO thread may have received a reply since the service
+        // thread's last poll. Keep this check and the write under one
+        // lock, so no already-received resolution can be skipped.
+        let prior = if let Some((command_id, handoff)) = sibling {
+            let pending = shared.channel.current.as_ref()
+                .filter(|(connection, _)| connection.epoch == Some(handoff.epoch))
+                .and_then(|(connection, _)| connection.in_flight.get(&handoff.request_id))
+                .filter(|pending| !pending.reported && pending.command_id == *command_id
+                    && pending.command_id != write.command_id
+                    && shared.waiting.get(&handoff.request_id).is_some_and(Option::is_none))
+                .ok_or_else(|| NotSent::Invalid("joint command no longer pending on this connection".into()))?;
+            Some((handoff.sent_ns, pending.deadline_ns))
+        } else { None };
         let wall_ms = crate::rest::system_wall_ms().map_err(NotSent::Invalid)?;
         let handoff = shared.channel.send_with_clock(write, wall_ms, || {
             validate().map_err(NotSent::Invalid)?;
-            self.clock.now_ns().map_err(NotSent::Invalid)
+            let now = self.clock.now_ns().map_err(NotSent::Invalid)?;
+            if prior.is_some_and(|(sent, deadline)| now < sent || now >= deadline) {
+                return Err(NotSent::Invalid("joint handoff outside sibling window".into()));
+            }
+            Ok(now)
         })?;
         shared.waiting.insert(handoff.request_id.clone(), None);
         drop(shared);

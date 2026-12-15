@@ -149,6 +149,9 @@ pub struct Driver {
     reads: crate::service::AsyncReads,
     protection: crate::service::AsyncReads,
     dispatch: Option<crate::execution::AsyncDispatch>,
+    /// At most one already-sent sibling can wait alongside the only
+    /// writable slot. Each owns its own response, accounting and timeout.
+    sent_leg: Option<crate::execution::AsyncDispatch>,
     /// The end of the writer lease as last acquired or renewed (fencing
     /// clock), and the lease left at each renewal since the service loop
     /// last took them (`take_lease_margins`).
@@ -351,6 +354,7 @@ impl Driver {
             verifications: Vec::new(),
             identity_workers: crate::service::TaskPool::new("order-identity"),
             dispatch: None,
+            sent_leg: None,
             send_trace: None,
             dispatch_paused: false,
             hold: crate::execution::Hold::default(),
@@ -949,15 +953,25 @@ impl Driver {
     pub(crate) fn release_cancel(&mut self, engine: &mut Engine, session: &Session) -> Result<()> {
         if self.dispatch.as_ref().is_some_and(|task| task.is_cancel() && task.unsent()) {
             self.revalidate_pending(engine, session)?;
-            if self.dispatch.as_ref().is_some_and(|task| task.resume()) {
+            if self.resume_dispatch(engine)? {
                 engine.flush_pending_async()?;
             }
         }
         Ok(())
     }
-    pub(crate) fn finish_mutation_turn(&mut self) {
+    fn resume_dispatch(&mut self, engine: &mut Engine) -> Result<bool> {
+        let Some(task) = &mut self.dispatch else { return Ok(false) };
+        if !task.resume() { return Ok(false); }
+        // WS resume is synchronous. Journal delivery before any inbound
+        // evidence (including a peer's answer) can close the decision.
+        task.record_sent(engine)?;
+        if let Some(waker) = &self.waker { waker.wake(); }
+        Ok(true)
+    }
+    pub(crate) fn finish_mutation_turn(&mut self, engine: &mut Engine) -> Result<()> {
         self.dispatch_paused = false;
-        if let Some(task) = &self.dispatch { task.resume(); }
+        self.resume_dispatch(engine)?;
+        Ok(())
     }
     pub fn begin_shutdown(&mut self, engine: &mut Engine) -> Result<()> {
         self.note_abandoned_in_flight(engine, STOP_ABANDONED);
@@ -1199,12 +1213,48 @@ impl Driver {
         self.runlog.emit(event);
     }
     pub fn mutation_inflight(&self) -> bool {
-        self.dispatch.is_some() || self.protection.write_pending()
+        self.dispatch.is_some() || self.sent_leg.is_some() || self.protection.write_pending()
     }
+
+    /// Authorize overlap only for the two actual commands of one
+    /// economic decision. The regular scheduler still admits the next
+    /// command, and its own durable Attempt and final checks still apply.
+    fn prepared_sibling(
+        state: &mm_core::engine::State, first: &crate::execution::AsyncDispatch, now: u64,
+    ) -> Option<u64> {
+        use mm_core::engine::CommandStatus;
+        if !first.awaiting_ws_answer() { return None; }
+        let decision = state.last_decision.as_ref()?;
+        let certificate = decision.certificate.as_ref()?;
+        let [a, b] = decision.plan.commands.as_slice() else { return None };
+        let (sent, next) = if a.id == first.command_id() { (a, b) }
+            else if b.id == first.command_id() { (b, a) } else { return None };
+        let issued = state.commands.get(&sent.id)?;
+        let pending = state.commands.get(&next.id)?;
+        (issued.status == CommandStatus::Attempted && issued.sent_ns.is_some()
+            && pending.status == CommandStatus::Prepared && pending.attempted_ns.is_none()
+            && pending.sent_ns.is_none() && now < pending.expires_ns && now < issued.expires_ns
+            && &issued.command == sent && &pending.command == next
+            && issued.decision_certificate.as_ref() == Some(certificate)
+            && pending.decision_certificate.as_ref() == Some(certificate))
+            .then_some(next.id)
+    }
+
     fn start_dispatch(
         &mut self, engine: &mut Engine, session: &Session, command_id: u64,
         time: TimeRange, timestamp: u64,
     ) -> Result<()> {
+        if self.dispatch.is_some() {
+            return Err("occupied command writer".into());
+        }
+        let sibling = if let Some(first) = &self.sent_leg
+            && engine.state().commands.get(&command_id).is_some_and(|i| i.is_ordinary())
+        {
+            if Self::prepared_sibling(engine.state(), first, self.clock.now_ns()?) != Some(command_id) {
+                return Err(crate::execution::WRITE_NOT_COVERED.into());
+            }
+            Some(first.ws_handoff().ok_or(crate::execution::WRITE_NOT_COVERED)?)
+        } else { None };
         let options = self.config.dispatch_options(&self.authority, self.term, self.maximum_bytes, time, timestamp)?;
         let mut dispatch = crate::execution::AsyncDispatch::start(
             engine, &session.binding, command_id, &self.client, &self.credentials, options,
@@ -1212,7 +1262,7 @@ impl Driver {
             self.dispatch_paused, self.waker.clone(),
             // A safety-priority cancel can still be an economic order.cancel.
             // The durable intent alone selects the wire and its request pool.
-            self.command_io.as_ref(),
+            self.command_io.as_ref(), sibling,
         )?;
         dispatch.bind_decision_ingress(session.take_command_receive_ns(command_id));
         self.hold.bind(&dispatch);
@@ -1311,7 +1361,7 @@ impl Driver {
         }))
     }
     pub fn quiescent(&self) -> bool {
-        self.dispatch.is_none() && !self.protection.write_pending()
+        !self.mutation_inflight()
     }
     /// Reserve the actual bounded protection plan before normal risk work.
     /// A configuration that cannot fit it locks risk while the existing
@@ -1532,7 +1582,7 @@ impl Driver {
         for id in engine.state().expired_attempts(now) {
             // The active writer may already hold a timely answer. Its
             // bounded poll below owns both completion and timeout.
-            if self.dispatch.as_ref().is_some_and(|task| task.command_id() == id) {
+            if self.dispatch.iter().chain(self.sent_leg.iter()).any(|task| task.command_id() == id) {
                 continue;
             }
             engine.apply(mm_core::engine::Event::Timeout { command_id: id })?;
@@ -1557,6 +1607,14 @@ impl Driver {
         {
             self.protection.cancel_unsent();
         }
+        // Consume an available first answer before considering a second
+        // permit. Its resolution invalidates the pending economic cut.
+        if let Some(first) = &mut self.sent_leg && let Some(outcome) = first.poll(engine)? {
+            self.send_trace = Some(first.trace());
+            self.sent_leg = None;
+            self.revalidate_pending(engine, session)?;
+            return Ok(Some(outcome));
+        }
         if self.dispatch.is_some() {
             self.revalidate_pending(engine, session)?;
         }
@@ -1566,6 +1624,18 @@ impl Driver {
                 self.dispatch = None;
                 return Ok(Some(outcome));
             }
+            if self.sent_leg.is_some() || self.config.emergency_only
+                || Self::prepared_sibling(engine.state(), task, now).is_none()
+            {
+                return Ok(None);
+            }
+            // The WS writer has released its authority guard, journaled
+            // Sent and found no answer. Keep its waiter, never resend it.
+            self.sent_leg = self.dispatch.take();
+        }
+        if let Some(first) = &self.sent_leg
+            && (self.config.emergency_only || Self::prepared_sibling(engine.state(), first, now).is_none())
+        {
             return Ok(None);
         }
         let accounting_policy = self.accounting_policy(engine.state())?;

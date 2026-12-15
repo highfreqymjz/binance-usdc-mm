@@ -561,6 +561,7 @@ struct WsWriter {
     params: BTreeMap<String, String>,
     /// The request handed to the connection, awaiting its answer.
     sent: Option<crate::network::command::Handoff>,
+    sibling: Option<(u64, crate::network::command::Handoff)>,
     /// The write's outcome, once it has one: why it was never handed to the
     /// connection (its answer is taken from the connection, `take`).
     result: Option<Result<(Response, Option<u64>)>>,
@@ -640,7 +641,7 @@ impl WsWriter {
                         params: std::mem::take(&mut self.params),
                         deadline_ns: limit_deadline.min(self.completion_deadline_ns),
                     };
-                    let sent = self.commands.send_validated(write, || {
+                    let sent = self.commands.send_validated(write, self.sibling.as_ref(), || {
                         let handoff_now = self.clock.now_ns()?;
                         let handoff_sample = self.clock.fencing_sample()?;
                         if !final_window(
@@ -751,11 +752,12 @@ impl AsyncDispatch {
         paused: bool,
         waker: Option<crate::wake::Waker>,
         commands: Option<&std::sync::Arc<crate::network::command::CommandIo>>,
+        sibling: Option<(u64, crate::network::command::Handoff)>,
     ) -> Result<Self> {
         #[cfg(not(feature = "live-orders"))]
         {
             let _ = (engine, binding, id, client, credentials, options, clock,
-                authority_path, watchdog, paused, waker, commands);
+                authority_path, watchdog, paused, waker, commands, sibling);
             Err("live order transport is disabled in this build".into())
         }
         #[cfg(feature = "live-orders")]
@@ -896,6 +898,7 @@ impl AsyncDispatch {
                     method,
                     params,
                     sent: None,
+                    sibling,
                     result: None,
                 })),
                 // A protective REST write: its blocking HTTP request runs on a
@@ -1086,7 +1089,7 @@ impl AsyncDispatch {
     /// worker has reported it and before anything the venue answered is
     /// applied: the command's clock at the venue starts there, not at its
     /// attempt, which precedes it by an fsync and a re-check.
-    fn record_sent(&mut self, engine: &mut Engine) -> Result<()> {
+    pub(crate) fn record_sent(&mut self, engine: &mut Engine) -> Result<()> {
         if self.sent_recorded {
             return Ok(());
         }
@@ -1114,6 +1117,20 @@ impl AsyncDispatch {
     }
     pub(crate) fn command_id(&self) -> u64 {
         self.id
+    }
+    /// Only a completed WS handoff has released the sending authority.
+    /// A paused writer, worker thread or uncertain handoff owns its slot.
+    pub(crate) fn ws_handoff(&self) -> Option<(u64, crate::network::command::Handoff)> {
+        let Writer::Ws(writer) = &self.writer else { return None };
+        let writer = writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some((self.id, writer.sent.clone()?))
+    }
+
+    pub(crate) fn awaiting_ws_answer(&self) -> bool {
+        self.ws && !self.finished && self.sent_recorded && self.durable_attempt.is_none()
+            && self.sent_ns.load(std::sync::atomic::Ordering::Acquire) != 0
+            && !self.not_sent.load(std::sync::atomic::Ordering::Acquire)
+            && std::time::Instant::now() < self.completion_deadline
     }
     /// Whether the write, still unsent, may go on `state` at `now_ns`: the
     /// checks of its admission (`State::attempt_still_admissible`) and a

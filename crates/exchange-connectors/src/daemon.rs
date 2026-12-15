@@ -2492,7 +2492,7 @@ pub(crate) fn run_claimed(
                 latency.flush(&runlog, Some(window));
             }
             if let Some(driver) = &mut driver {
-                driver.finish_mutation_turn();
+                driver.finish_mutation_turn(&mut engine)?;
             }
             if drained == 0 && ingress.poll().is_err() {
                 // A bounded park avoids an idle spin while preserving
@@ -2530,7 +2530,6 @@ pub(crate) fn run_claimed(
     // Stop any prepared socket write before the final canonical mutations.
     if let Some(driver) = &mut driver {
         driver.invalidate_pending();
-        driver.finish_mutation_turn();
     }
     if let Some((connection, journaled)) = overload_open.take() {
         declared_public.request(connection);
