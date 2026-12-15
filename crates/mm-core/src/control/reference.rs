@@ -615,7 +615,7 @@ impl CandidateDomain {
     }
 
     /// Whether a plan is a priced pair whose bid is not below its ask.
-    fn crosses(&self, plan: &[RelativeCommand]) -> bool {
+    pub(crate) fn crosses(&self, plan: &[RelativeCommand]) -> bool {
         let level = |command: RelativeCommand| match command {
             RelativeCommand::Post { side, improve_ticks, .. } | RelativeCommand::Amend { side, improve_ticks, .. } => {
                 let domain = &self.sides[side];

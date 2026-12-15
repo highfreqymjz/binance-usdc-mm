@@ -677,10 +677,7 @@ fn visit_staged(
         };
         law.phases.waits_for_answer(kind)
     };
-    let result = domain.for_each_from_until(
-        &prior, cursor, work, &|| stop.get().is_some() || region_dominated.get(), &fixed_leg_dominated,
-        &|count| bounded_plans.set(bounded_plans.get().saturating_add(u64::try_from(count).unwrap_or(u64::MAX))),
-        &mut |plan, work| {
+    let mut stage_one = |plan: &[RelativeCommand], work: &mut dyn SolverWork| -> Result<()> {
         // Only release construction has no table. Reserve a measured
         // visit per exposed branch for each of the ordinary and disposal
         // graphs, certification, propagation and publication. Re-estimate
@@ -791,14 +788,6 @@ fn visit_staged(
         }
         let was_valued = visit(staged, plan, &stage_cuts, work)?;
         keep_visited |= keep;
-        // A flat domain without resting or pending orders can only add
-        // Posts. Every delayed Post retains a pending slot. No such slot
-        // anywhere means the whole complement is uncovered, not dominated.
-        if keep && matches!(baseline_style, CandidateLabelStyle::Wait)
-            && plans > 1 && post_ranges.is_some_and(|r| r.iter().all(|&(lo, hi, _, _)| lo > hi))
-        {
-            stop.set(Some("Unknown: release has no delayed Post support"));
-        }
         if was_valued {
             coverage.valued = coverage.valued.saturating_add(1);
             if plan.len() == 2 {
@@ -809,7 +798,66 @@ fn visit_staged(
             }
         }
         Ok(())
-    });
+    };
+    let done = || stop.get().is_some() || region_dominated.get();
+    // For a delayed Post from an empty book of our own, every positive
+    // branch must preserve *all* submitted legs as pending replacements.
+    // Canonicalization changes identifiers only. Invert the published
+    // tuples instead of walking the legal bid × ask lattice. Never form
+    // new pairs from different rows. Re-stage and recheck at today's cut.
+    let sparse = known.filter(|_| post_ranges.is_some()
+        && matches!(baseline_style, CandidateLabelStyle::Wait)
+        && domain.sides.iter().all(|side| !side.cancel && !side.amend)
+        && observed.in_flight.iter().all(Option::is_none)
+        && observed.waiting.iter().all(Option::is_none));
+    let result = if let Some(table) = sparse {
+        (|| -> Result<()> {
+            work.charge(1)?;
+            stage_one(&[], work)?;
+            if done() { return Ok(()); }
+            let best = super::reference::best_ticks(&observed, tick)?;
+            type Entry = (usize, RelativeCommand, Option<RelativeCommand>);
+            let n = table.rows.len();
+            super::inventory::reserve_solver_items::<Entry>(work, n)?;
+            work.charge(n.saturating_mul(n.max(1).ilog2() as usize + 1))?;
+            let mut entries = Vec::with_capacity(n);
+            for row in &table.rows {
+                let [bid, ask] = [0, 1].map(|side| {
+                    let slot = row.core.pending[side]?;
+                    if slot.kind != CommandKind::Post { return None; }
+                    let order = slot.replacement?;
+                    let improve_ticks = if side == 0 { order.price_ticks.checked_sub(best[0])? }
+                        else { best[1].checked_sub(order.price_ticks)? };
+                    Some(RelativeCommand::Post { side, improve_ticks, lots: order.lots })
+                });
+                let Some(first) = bid.or(ask) else { continue };
+                let second = bid.and(ask);
+                let pair = [first, second.unwrap_or(first)];
+                let plan = &pair[..1 + usize::from(second.is_some())];
+                let rank = prior.iter().position(|&p| p == plan).unwrap_or(prior.len());
+                entries.push((rank, first, second));
+            }
+            entries.sort_unstable();
+            entries.dedup();
+            for (_, first, second) in entries {
+                let pair = [first, second.unwrap_or(first)];
+                let plan = &pair[..1 + usize::from(second.is_some())];
+                if domain.admits(plan) && !domain.crosses(plan) {
+                    work.charge(1)?;
+                    stage_one(plan, work)?;
+                    if done() { break; }
+                }
+            }
+            Ok(())
+        })()
+    } else {
+        domain.for_each_from_until(&prior, cursor, work, &done, &fixed_leg_dominated,
+            &|count| bounded_plans.set(bounded_plans.get().saturating_add(u64::try_from(count).unwrap_or(u64::MAX))),
+            &mut stage_one)
+    };
+    if sparse.is_some() && result.is_ok() && !done() && coverage.visited < coverage.plans {
+        stop.set(Some("Unknown: delayed Post tuples outside released support"));
+    }
     if let Some(tally) = &tally {
         tally.coverage(&domain, &mut coverage);
     }
