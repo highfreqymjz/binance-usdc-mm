@@ -74,9 +74,10 @@ record_bound() {
 }
 
 handback_verify() {
-  as_mm "$bin/exchange-connectors" --venue "$(as_mm printenv VENUE)" \
+  local verifier=${staged:-/opt/mm/current}/bin/exchange-connectors
+  as_mm "$verifier" --venue "$(as_mm printenv VENUE)" \
       --environment live --symbol "$(as_mm printenv SYMBOL)" \
-      --maximum-bytes "$(record_bound)" wal-verify --wal "$1" | python3 -I -c '
+      --maximum-bytes "$(record_bound)" wal-verify --wal "$1" "${@:2}" | python3 -I -c '
 import json, sys
 report = json.load(sys.stdin)
 head = report["head_sequence"]
@@ -88,88 +89,6 @@ retained = report["gap"] is None or any(isinstance(result, dict) and "Ok" in res
 if type(head) is not int or head <= 0 or report["torn_tail"] is not None or not retained:
     sys.exit("ledger is not a complete verified chain")
 print(head, report["head_sha256"])'
-}
-
-verify_exposure() {
-  sudo -n -u mm "$bin/exchange-connectors" --venue "$(as_mm printenv VENUE)" \
-      --environment live --symbol "$(as_mm printenv SYMBOL)" \
-      --maximum-bytes "$(record_bound)" wal-exposure --wal "$1" | python3 -I -c '
-import json, sys
-e = json.load(sys.stdin)
-print(e, file=sys.stderr)
-flat = all(type(e.get(k)) is int and e[k] == 0 for k in ("position", "live_orders", "pending_commands"))
-sys.exit(0 if flat and type(e.get("position_confirmed")) is bool else 1)'
-}
-
-# Confirm exposure at the last connected state. Service teardown always
-# trips private_connection_lost, invalidating position_confirmed. Only a
-# verified, non-trading teardown may separate this cut from the live head.
-# Never truncate the authority WAL. Promote the full chain, including any
-# unclean stop and the takeover halt, and require recovery on restart.
-verify_watchdog_cut() {
-  as_mm python3 -I - "$dir/emergency" "$1" "$bin/exchange-connectors" "$(record_bound)" <<'PYWATCH'
-import collections, hashlib, json, os, pathlib, shutil, stat, subprocess, sys, tempfile
-directory, head, binary, limit = sys.argv[1:]
-source = pathlib.Path(directory)
-seq, digest = head.split()
-args = [binary, "--venue", os.environ["VENUE"], "--environment", "live",
-        "--symbol", os.environ["SYMBOL"], "--maximum-bytes", limit]
-with tempfile.TemporaryDirectory(dir=source, prefix=".verify-") as scratch:
-    prefix = pathlib.Path(scratch) / "core.wal"
-    for item in source.glob("core.wal*"):
-        if not stat.S_ISREG(item.lstat().st_mode):
-            sys.exit("unexpected emergency ledger file")
-        shutil.copyfile(item, prefix.parent / item.name)
-    last = max([prefix, *prefix.parent.glob("core.wal.seg*")],
-               key=lambda p: int(p.suffix[4:]) if p != prefix else 0)
-    suffix = collections.deque(maxlen=3)
-    requested = flat = False
-    with last.open("rb+") as wal:
-        wal.seek(48)
-        while size := wal.read(4):
-            n = int.from_bytes(size, "little")
-            if len(size) != 4 or not 0 < n <= int(limit):
-                sys.exit("invalid emergency frame")
-            start = wal.tell() - 4
-            body = wal.read(n)
-            sha = wal.read(32)
-            if len(body) != n or hashlib.sha256(body).digest() != sha:
-                sys.exit("emergency frame hash mismatch")
-            row = json.loads(body)
-            event = row["payload"]
-            if event == "Restart":
-                requested = flat = False
-            if event == {"Trip":{"reason":"shutdown_requested"}}:
-                requested, flat = True, False
-            if isinstance(event, dict) and "Reconciliation" in event:
-                r = event["Reconciliation"]
-                flat = requested and r["position"] == 0 and r["orders"] == [] and all(
-                    r[k] is True for k in ("complete_orders", "complete_fills", "complete_cash"))
-            suffix.append((start, row, sha.hex()))
-        if not flat or len(suffix) != 3:
-            sys.exit("no complete flat reconciliation during watchdog stop")
-        for i, (_, row, sha) in enumerate(reversed(suffix)):
-            if sha != digest or row["sequence"] != int(seq) - i:
-                sys.exit("watchdog teardown differs from verified head")
-            digest = row["previous_hash"]
-        book, trip, stop = [row["payload"] for _, row, _ in suffix]
-        if (book != {"BookInvalid":{"reason":"service_stopped"}}
-                or trip != {"Trip":{"reason":"private_connection_lost"}}
-                or not isinstance(stop, dict) or list(stop) != ["ServiceStopped"]):
-            sys.exit("unexpected watchdog teardown")
-        wal.truncate(suffix[0][0])
-    def inspect(command):
-        return json.loads(subprocess.check_output(args + [command, "--wal", str(prefix)]))
-    cut = inspect("wal-verify")
-    if (cut["head_sequence"] != int(seq) - 3 or cut["head_sha256"] != digest
-            or cut["torn_tail"] is not None):
-        sys.exit("invalid watchdog connected cut")
-    exposure = inspect("wal-exposure")
-    if exposure["position_confirmed"] is not True or any(
-            exposure[k] != 0 for k in ("position", "live_orders", "pending_commands")):
-        sys.exit("watchdog has not confirmed a flat connected cut")
-    print("verified flat watchdog cut", cut["head_sequence"], digest)
-PYWATCH
 }
 
 handback_fail() {
@@ -271,14 +190,7 @@ handback() {
   # The head is read from the emergency ledger itself on every attempt: a
   # failed attempt restarts the watchdog, which may append to it before
   # the resume, so a head kept in the marker could be stale.
-  identity=$(handback_verify "$dir/emergency/core.wal") || handback_fail "the emergency ledger does not verify"
-  # The Trader holds no lease while it reads its WAL and restores its
-  # statistics, and the watchdog only starts once it does: whatever the
-  # emergency ledger still holds would be unprotected for that time. The
-  # watchdog's authorized exit (cancel, reduce-only) is finished first; until
-  # then it keeps protecting and the start is refused.
-  verify_exposure "$dir/emergency/core.wal" && verify_watchdog_cut "$identity" ||
-    handback_fail "the watchdog ledger still holds inventory, live orders or unresolved commands; it keeps protecting until they are closed"
+  identity=$(handback_verify "$dir/emergency/core.wal" --require-clean-stop) || handback_fail "the emergency ledger does not verify"
   head=${identity%% *}
   if [[ ! -f $marker || -e $archive/emergency ]]; then
     install -d -o mm -g mm -m 0750 "$dir/archive"
@@ -422,13 +334,10 @@ sys.exit(0 if r.get("clean_shutdown") is True and r.get("position") == 0 else 1)
     fi
     protect_on_exit=0
     echo "stopped: flat and reconciled"
-  elif [[ ( $active == inactive || $active == failed ) && -e $dir/emergency/core.wal ]] &&
-       systemctl is-active --quiet "$watchdog"; then
-    # The watchdog has taken over the stopped Trader and protects on its
-    # own ledger: the instance is stopped, and the next start hands the
-    # verified emergency ledger back.
+  elif [[ ( $active == inactive || $active == failed ) && ( -e $dir/emergency/core.wal || -f $dir/handback.pending ) ]]; then
+    handback
     protect_on_exit=0
-    echo "stopped: the watchdog has taken over and keeps protecting; start hands back"
+    echo "stopped: watchdog certified a clean stop and handed back the ledger"
   else
     echo "stop not certified flat; requesting independent protection ($watchdog)" >&2
     [[ -f $report ]] && python3 -I -c 'import json,sys; r=json.load(open(sys.argv[1])); print({k: r.get(k) for k in ("clean_shutdown","position","halted")})' "$report" >&2
@@ -565,15 +474,10 @@ case $operation in
   stop) do_stop ;;
   install) install_first "$1" ;;
   status) do_status ;;
-  # A takeover is handed back before the install, which runs with every mm
-  # unit stopped. The trap remains armed from handback through startup.
+  # do_stop includes any emergency handback before activation.
   update)
     preflight "$1"
     do_stop
-    if [[ -e $dir/emergency/core.wal || -f $dir/handback.pending ]]; then
-      protect_on_exit=1
-      handback
-    fi
     if [[ -n $checked_config ]]; then verify_instance; fi
     recovery_check "$dir/core.wal"
     bash "$staged/bin/mm-release-install.sh" --release "$staged" --switch

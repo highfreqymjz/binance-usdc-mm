@@ -1041,6 +1041,9 @@ pub enum EventOf<C, M, D, R, F> {
         expires_ns: u64,
     },
     Restart,
+    /// Drop derived pricing rights only after a certified flat service boundary.
+    /// Separate from Restart so replay of older runs retains their original cuts.
+    BeginWarmup,
     /// Final durable result after workers stop and Core records are committed.
     ServiceStopped { clean: bool },
     /// What this run of the service is: the source commit its binary was
@@ -9012,6 +9015,38 @@ impl State {
                     source_clean: *source_clean,
                     approved_config_sha256: approved_config_sha256.clone(),
                 });
+            }
+            Event::BeginWarmup => {
+                if !self.previous_service_stop.as_ref().is_some_and(|stop| stop.clean)
+                    || !self.session_settled() || self.ledger.missing_fees() != 0
+                    || self.position_confirmed || self.recovery.is_some()
+                    || !self.halted.contains("reconciliation_required")
+                {
+                    return Err("warmup requires a clean stop and a fenced restart".into());
+                }
+                self.model = None;
+                self.model_install = None;
+                self.model_cuts_verified = false;
+                self.model_since_ns = None;
+                self.model_fault = None;
+                self.model_unavailable = None;
+                self.replacement_market = None;
+                self.market = None;
+                self.carried_memory = None;
+                self.control = None;
+                self.control_cuts_verified = false;
+                self.last_decision = None;
+                self.flat_ask_first = false;
+                self.surface = Default::default();
+                self.public_trade_bridge.restart(
+                    self.sequence.saturating_add(1),
+                    self.last_public_trade.as_ref().map(|trade| trade.receive_ns),
+                );
+                self.public_sources = self.public_sources.iter().map(|(key, source)| {
+                    let mut source = source.clone();
+                    source.rebase_origin();
+                    (key.clone(), source)
+                }).collect();
             }
             Event::ServiceStopped { clean } => {
                 if *clean && (!self.session_settled() || self.ledger.missing_fees() != 0) {

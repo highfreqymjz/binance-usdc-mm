@@ -213,6 +213,11 @@ impl Learning {
             }
         }
         self.control.track_candidate(self.public.incumbent(), before);
+        if matches!(event, Event::BeginWarmup) && self.control.observed().is_some() {
+            // Replay crosses the same boundary as a live launch. No label,
+            // prior fit or Hawkes excitation may leak across it.
+            *self = Self::new(Arc::clone(&self.config))?;
+        }
         self.control.observe(&self.config, sequence, hash, before, event, after)?;
         self.public.observe(&self.spec, sequence, hash, before, event, after)?;
         if let Event::EvidenceFrame(frame) | Event::EvidenceApplied { frame, .. } = event
@@ -588,18 +593,12 @@ pub fn check_recovery(config: ConfigFile, wal: &std::path::Path) -> Result<serde
     if report.torn_tail.is_some() || report.checkpoints.iter().any(|(_, result)| result.is_err()) {
         return Err("unverified WAL tail or checkpoint".into());
     }
-    let head = mm_core::journal::parse_hex(&report.head_sha256).ok_or("invalid Core head")?;
-    let config = Arc::new(config);
-    let (state, learning) = if wal == config.core_wal.as_path() {
-        let (_, formed, state) = restore(&config, (report.head_sequence, head))?;
-        (state, formed.note)
-    } else {
-        if wal != crate::daemon::state_dir(&config).join("emergency/core.wal").as_path() {
-            return Err("unexpected recovery path".into());
-        }
-        let state = Engine::inspect_state(wal, limit, mm_core::journal::TailPolicy::Strict)?;
-        (state, "pending verified handback".to_owned())
-    };
+    if wal != config.core_wal.as_path()
+        && wal != crate::daemon::state_dir(&config).join("emergency/core.wal").as_path()
+    {
+        return Err("unexpected recovery path".into());
+    }
+    let state = Engine::inspect_state(wal, limit, mm_core::journal::TailPolicy::Strict)?;
     config.binding.check_state(&state)?;
     if mm_core::joint::controller::fingerprint(&state.config.mandate)?
         != mm_core::joint::controller::fingerprint(&config.core.mandate)?
@@ -609,7 +608,7 @@ pub fn check_recovery(config: ConfigFile, wal: &std::path::Path) -> Result<serde
     Ok(serde_json::json!({
         "ledger_recoverable": true,
         "sequence": state.sequence,
-        "learning": learning,
+        "learning": "fresh warmup after certified clean stop",
         "position": state.ledger.position,
         "position_confirmed": state.position_confirmed,
         "live_orders": state.active_orders().len(),
@@ -2131,16 +2130,38 @@ impl Host {
     /// record is applied in this run.
     pub(crate) fn start(config: Arc<ConfigFile>, engine: &mut Engine) -> Result<Self> {
         super::resource_pressure::start_observer();
+        let fresh = engine.state().previous_service_stop.as_ref().is_some_and(|stop| stop.clean);
+        let before = if fresh {
+            let before = engine.shared_state();
+            engine.apply(Event::BeginWarmup)?;
+            Some(before)
+        } else {
+            None
+        };
         engine.commit_pending()?;
         let (sequence, hash) = engine.committed_watermark();
         let hash = mm_core::journal::parse_hex(&hash).ok_or("invalid Core head hash")?;
         let policy = config.public_learning.as_ref().ok_or("learning requires the public policy")?;
         let contract = public_learner::identity(policy, &config.binding)?;
         let forming = Instant::now();
-        // The Core state `restore` replayed to is the engine's own.
-        let (learning, formed, _) = restore(&config, (sequence, hash))?;
-        // Publish the rebuilt statistics by atomic replacement at the next
-        // checkpoint. A failed publication leaves the previous file untouched.
+        let (learning, formed) = if let Some(before) = before {
+            let mut learning = Learning::new(Arc::clone(&config))?;
+            learning.observe_record(sequence, hash, &before, &Event::BeginWarmup, &engine.shared_state())?;
+            learning.recovery.wal_sequence = Some(sequence);
+            // Publish the empty cut before any new trading can occur. Recovery
+            // after an abnormal interruption can then continue this run alone.
+            let SavedAtCut { directory, identity, saved } = learning.checkpoint(sequence, hash)?
+                .ok_or("fresh learning cut unavailable")?;
+            super::evidence_checkpoint::publish_state(&directory, CHECKPOINT, &identity, &saved)?;
+            (learning, Formed {
+                note: format!("fresh live warmup at clean restart {sequence}"),
+                continued_from: None,
+                unobserved: None,
+            })
+        } else {
+            let (learning, formed, _) = restore(&config, (sequence, hash))?;
+            (learning, formed)
+        };
         if formed.continued_from.is_none() || formed.unobserved.is_some()
             || formed.continued_from.is_some_and(|saved| engine.retained_checkpoint_hash(saved).is_none())
         {

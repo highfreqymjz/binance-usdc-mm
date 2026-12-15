@@ -111,14 +111,9 @@ enum Mode {
     },
     /// Check retained WAL frame hashes and stored checkpoint anchors.
     WalVerify {
+        /// Require the final committed clean stop from the shared exit driver.
         #[arg(long)]
-        wal: PathBuf,
-    },
-    /// The open exposure at the head of a WAL (strict tail): position,
-    /// live orders and commands without a final result. The handback takes
-    /// a watchdog ledger only once it holds none, so no inventory or order
-    /// is left unprotected while the Trader starts.
-    WalExposure {
+        require_clean_stop: bool,
         #[arg(long)]
         wal: PathBuf,
     },
@@ -536,32 +531,27 @@ fn run_cli(cli: Cli) -> Result<()> {
             )?;
             write_json(&mut std::io::stdout().lock(), &report)
         }
-        Mode::WalVerify { wal } => {
+        Mode::WalVerify { wal, require_clean_stop } => {
             let report = mm_core::engine::Engine::verify_offline(wal, cli.byte_limit()?)?;
             if report.instrument != cli.symbol {
                 return Err("WAL identity mismatch".into());
             }
-            write_json(&mut std::io::stdout().lock(), &report)?;
             if report.torn_tail.is_some()
                 || report.checkpoints.iter().any(|(_, status)| status.is_err())
             {
                 return Err("WAL tail or checkpoint integrity could not be verified".into());
             }
-            Ok(())
-        }
-        Mode::WalExposure { wal } => {
-            let state = mm_core::engine::Engine::inspect_state(
-                wal, cli.byte_limit()?, mm_core::journal::TailPolicy::Strict,
-            )?;
-            if state.config.contract.identity.instrument != cli.symbol {
-                return Err("WAL identity mismatch".into());
+            if *require_clean_stop {
+                let state = mm_core::engine::Engine::inspect_state(
+                    wal, cli.byte_limit()?, mm_core::journal::TailPolicy::Strict,
+                )?;
+                if !state.service_stop.as_ref().is_some_and(|s| s.clean && s.sequence == state.sequence)
+                    || !state.session_settled() || state.ledger.missing_fees() != 0
+                {
+                    return Err("no final clean stop on the protected ledger".into());
+                }
             }
-            write_json(&mut std::io::stdout().lock(), &serde_json::json!({
-                "position": state.ledger.position,
-                "position_confirmed": state.position_confirmed,
-                "live_orders": state.active_orders().len(),
-                "pending_commands": state.pending_commands().count(),
-            }))
+            write_json(&mut std::io::stdout().lock(), &report)
         }
         Mode::OperatingReport { config, checkpoint, volume_evidence } => {
             let config = cli.load_config(config)?;
