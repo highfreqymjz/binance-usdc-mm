@@ -1053,7 +1053,11 @@ fn decision_fill_targets(
                         generation: *new_generation,
                     },
                     *price,
-                    u64::try_from(total_lots - o.filled_lots).map_err(|_| "amend lots")?,
+                    // A reduction may lose the race with a fill or be
+                    // rejected. The old remainder still bounds that branch.
+                    u64::try_from(total_lots.checked_sub(o.filled_lots)
+                        .ok_or("amend exposure overflow")?.max(o.remaining_lots))
+                        .map_err(|_| "amend exposure")?,
                 ));
             }
             _ => {}

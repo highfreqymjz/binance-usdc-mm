@@ -19,7 +19,7 @@
 #          clean flat stop; otherwise it keeps protecting what is left.
 # restart  stop, then start.
 # update   verify and stage before stopping. Resume the ledger in place.
-# migrate separately seal a verified flat 232 epoch before starting 238.
+# migrate separately seal a verified flat 232 epoch before starting 239.
 #         Never delete old evidence or change the operating mandate.
 # status   release, services, memory and the last stop report.
 set -euo pipefail
@@ -664,7 +664,7 @@ import json,sys,pathlib
 old,new=map(json.loads,sys.argv[1:3])
 def epoch(v):
     return tuple(v[k] for k in ("state","model","snapshot","online_stats","learning_checkpoint"))
-if epoch(old)!=(232,73,144,15,"trader-learning-v44.json.gz") or epoch(new)!=(238,74,145,15,"trader-learning-v45.json.gz"):
+if epoch(old)!=(232,73,144,15,"trader-learning-v44.json.gz") or epoch(new)!=(239,75,146,15,"trader-learning-v45.json.gz"):
     sys.exit("unknown closed epoch transition")
 root=pathlib.Path(sys.argv[3])
 s=json.loads((root/'status.json').read_bytes())

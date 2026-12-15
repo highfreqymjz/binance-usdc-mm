@@ -10,7 +10,7 @@ pub use service::{ConditionalServiceLaw, PUBLIC_FIFO_ALLOCATION, PublicServiceCe
 
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 74;
+pub const MODEL_SCHEMA_VERSION: u32 = 75;
 
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -810,6 +810,61 @@ pub enum CommandOperation {
     Amend,
 }
 
+/// One competing-risk interval per side and dyadic forecast horizon.
+/// Outcomes are first fill, confirmed cancellation before fill, proved
+/// refusal and no fill at the endpoint. Missing histories have no row.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PostRisk {
+    cells: [std::collections::BTreeMap<u64, ([u64; 4], f64)>; 2],
+}
+
+impl PostRisk {
+    pub fn observe(&mut self, (side, h, p): (usize, u64, f64), outcome: usize) {
+        if side >= 2 || outcome >= 4 || !h.is_power_of_two() || !(0.0..=1.0).contains(&p) {
+            return;
+        }
+        let (counts, expected) = self.cells[side].entry(h).or_default();
+        if let Some(n) = counts[outcome].checked_add(1) {
+            counts[outcome] = n;
+            *expected += p;
+        }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.cells.iter().flat_map(|m| m.values()).flat_map(|(n,_)| n)
+            .copied().fold(0, u64::saturating_add)
+    }
+
+    pub fn covers(&self, old: &Self) -> bool {
+        (0..2).all(|s| old.cells[s].iter().all(|(h,(counts,_))|
+            self.cells[s].get(h).is_some_and(|(new,_)| (0..4).all(|i| new[i] >= counts[i]))))
+    }
+
+    // Relative odds against the *frozen public* forecast, with identical
+    // Jeffreys half-counts on observed and expected frequencies.
+    pub fn shift(&self, h: u64) -> [f64; 2] {
+        std::array::from_fn(|s| {
+            let Some((counts, expected)) = self.cells[s].get(&h) else { return 0. };
+            let n = counts.iter().map(|v| *v as f64).sum::<f64>();
+            let log_odds = |v: f64| (v + 0.5).ln() - (n - v + 0.5).ln();
+            log_odds(counts[0] as f64) - log_odds(*expected)
+        })
+    }
+
+    fn validate(&self) -> Result<()> {
+        for rows in &self.cells {
+            for (h, (counts, expected)) in rows {
+                let n = counts.iter().map(|v| *v as f64).sum::<f64>();
+                if !h.is_power_of_two() || n <= 0. || !(0.0..=n).contains(expected) {
+                    return Err("invalid post competing risks".into());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The own-execution law (final design §5): what the public aggressor
 /// stream does to an own passive order, as far as real own-order
 /// lifecycles identify it. Every unidentified quantity keeps its full
@@ -817,6 +872,7 @@ pub enum CommandOperation {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionLaw {
+    pub post_risk: PostRisk,
     pub service: ConditionalServiceLaw,
     /// How the queue ahead of an own order leaves without a trade. None
     /// (Unknown) until the public depth has covered exposure.
@@ -1624,6 +1680,7 @@ impl ExecutionLaw {
             && (self.fee_residual.observations == 0) == (other.fee_residual.observations == 0)
             && self.fee_residual.schedule == other.fee_residual.schedule
             && self.fee_residual.observed_mean_rate == other.fee_residual.observed_mean_rate
+            && self.post_risk == other.post_risk
             && self.price_residual.identified == other.price_residual.identified
             && self.price_residual.tilt == other.price_residual.tilt
             && match (&self.confirmation_latency, &other.confirmation_latency) {
@@ -1647,6 +1704,7 @@ impl ExecutionLaw {
         if let Some(depth) = &self.disposal_depth { depth.validate()?; }
         if let Some(touch) = &self.touch_depth { touch.validate()?; }
         self.fee_residual.validate()?;
+        self.post_risk.validate()?;
         self.price_residual.validate()?;
         if !self.evidence.exposure_seconds.is_finite()
             || self.evidence.exposure_seconds < 0.0

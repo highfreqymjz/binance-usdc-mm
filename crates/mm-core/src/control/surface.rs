@@ -399,6 +399,74 @@ pub struct Surface {
     pub matured: u64,
     pub dropped: u64,
 }
+// Order: neither, bid only, ask only, both. Preserve empirical odds
+// inside the Frechet interval; the log odds are monotone in P(both).
+fn touch_table(m: [f64; 4], h: [f64; 2], known: [bool; 2]) -> Option<[f64; 4]> {
+    if h.iter().any(|p| !p.is_finite() || !(0.0..=1.0).contains(p)) {
+        return None;
+    }
+    if known != [true, true] {
+        // When just one marginal is observable, keep its two conditional
+        // distributions intact. Neither a missing rank nor a missing cell
+        // justifies extrapolating a new execution.
+        let Some(s) = known.iter().position(|ok| *ok) else {
+            return Some(m);
+        };
+        let bit = 1 << s;
+        let yes = m[bit] + m[3];
+        let no = m[0] + m[3 - bit];
+        if yes == 0. || no == 0. {
+            return Some(m);
+        }
+        return Some(array::from_fn(|i| {
+            let (mass, prior) = if i & bit == 0 {
+                (no, 1. - h[s])
+            } else {
+                (yes, h[s])
+            };
+            (m[i] + m[i] / mass * prior) * 0.5
+        }));
+    }
+    if m.contains(&0.) {
+        // Restrict the independent prior to observed cells before pooling.
+        // This makes the resulting margins feasible even for diagonal support.
+        let [a, b] = h;
+        let mut prior = [(1. - a) * (1. - b), a * (1. - b), (1. - a) * b, a * b];
+        for i in 0..4 {
+            if m[i] == 0. {
+                prior[i] = 0.;
+            }
+        }
+        let z = prior.iter().sum::<f64>();
+        if z == 0. {
+            return Some(m);
+        }
+        return Some(array::from_fn(|i| (m[i] + prior[i] / z) * 0.5));
+    }
+    let a = (m[1] + m[3] + h[0]) * 0.5;
+    let b = (m[2] + m[3] + h[1]) * 0.5;
+    let odds = m[0].ln() + m[3].ln() - m[1].ln() - m[2].ln();
+    let cell = |z: f64| [((1. - a) - (b - z)).max(0.), a - z, b - z, z];
+    let mut lo = (b - (1. - a)).max(0.);
+    let mut hi = a.min(b);
+    if hi < lo {
+        return None;
+    }
+    for _ in 0..f64::MANTISSA_DIGITS {
+        let z = lo + (hi - lo) * 0.5;
+        if z == lo || z == hi {
+            break;
+        }
+        let [n, x, y, j] = cell(z);
+        if n.ln() + j.ln() - x.ln() - y.ln() < odds {
+            lo = z
+        } else {
+            hi = z
+        }
+    }
+    Some(cell(lo + (hi - lo) * 0.5))
+}
+
 impl Surface {
     pub fn len(&self) -> usize {
         self.samples.len()
@@ -582,30 +650,34 @@ impl Surface {
         for (_, v) in &mut rows {
             *v /= total
         }
-        // Marginal calibration via bounded iterative proportional fitting.
-        // Preserve the empirical joint support, including structural zeroes.
-        // Only calibrate identifiable touch observations. Leave the mass
-        // of unknown queue positions untouched for other price candidates.
-        for _ in 0..2 {
-            for s in 0..2 {
-                if rows.iter().any(|(r, _)| r.leg[s][0].outside) {
-                    continue;
-                }
-                let mass = rows
-                    .iter()
-                    .filter(|(r, _)| r.leg[s][0].first.is_some())
-                    .map(|(_, w)| w)
-                    .sum::<f64>();
-                if mass > 0. && mass < 1. {
-                    let target = (mass + hazard[s]) * 0.5;
-                    for (r, w) in &mut rows {
-                        *w *= if r.leg[s][0].first.is_some() {
-                            target / mass
-                        } else {
-                            (1. - target) / (1. - mass)
-                        }
-                    }
-                }
+        // Fit the touch table once. Never change one target while fitting
+        // the other. A path without observable rank is not a negative label.
+        let group = |r: &Sample| {
+            usize::from(r.leg[0][0].first.is_some()) + 2 * usize::from(r.leg[1][0].first.is_some())
+        };
+        let mut mass = [0.; 4];
+        let mut known = [true; 2];
+        for &(r, w) in &rows {
+            mass[group(r)] += w;
+            for (s, ok) in known.iter_mut().enumerate() {
+                *ok &= !r.leg[s][0].outside;
+            }
+        }
+        let fitted = touch_table(mass, hazard, known)?;
+        for (r, w) in &mut rows {
+            let g = group(r);
+            *w = (*w / mass[g]) * fitted[g];
+        }
+        rows.retain(|(_, w)| *w > 0.);
+        let norm = rows.iter().map(|v| v.1).sum::<f64>();
+        if rows.len() < 2 || !norm.is_finite() || norm <= 0. {
+            return None;
+        }
+        let mut hazard = [0.; 2];
+        for (r, w) in &mut rows {
+            *w /= norm;
+            for (s, h) in hazard.iter_mut().enumerate() {
+                *h += *w * f64::from(r.leg[s][0].first.is_some());
             }
         }
         Some(Query {
@@ -829,6 +901,7 @@ impl Query<'_> {
         e: Economics,
         trials: usize,
         tilt: [f64; 2],
+        post_shift: [f64; 2],
         trace: bool,
     ) -> Option<Score> {
         if !(e.wealth > 0.
@@ -861,7 +934,10 @@ impl Query<'_> {
         let mut norm = [0.; 4];
         let mut mean = [[0.; 2]; 4];
         for (idx, &(row, base)) in self.rows.iter().enumerate() {
-            if (0..2).any(|s| a[s].new.is_some_and(|n| row.leg[s][n.k].outside)) {
+            if (0..2).any(|s| {
+                a[s].new.is_some_and(|n| row.leg[s][n.k].outside)
+                    || a[s].old.is_some_and(|(n, _)| row.leg[s][n.k].outside)
+            }) {
                 return None;
             }
             let v: [f64; 2] = array::from_fn(|s| a[s].filled(row, s).0);
@@ -874,6 +950,28 @@ impl Query<'_> {
             high[group] = high[group].max(logit);
             mass[group] += base;
             data[idx] = (group, f, logit);
+        }
+        // Apply policy calibration only on new posts. Within each
+        // command/FIFO branch preserve structural zeros and the joint
+        // odds ratio. Rejected commands and Keep have no post correction.
+        let [x, y] = array::from_fn(|s| {
+            if a[s].old.is_none() && a[s].new.is_some() {
+                post_shift[s]
+            } else {
+                0.
+            }
+        });
+        if x != 0. || y != 0. {
+            for (m, l) in mass.iter_mut().zip([0., x, y, x + y]) {
+                *m *= l.exp();
+            }
+            let z = mass.iter().sum::<f64>();
+            if !z.is_finite() || z <= 0. {
+                return None;
+            }
+            for m in &mut mass {
+                *m /= z;
+            }
         }
         for (&(_, base), &(g, _, l)) in self.rows.iter().zip(&data) {
             norm[g] += base * (l - high[g]).exp()

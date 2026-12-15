@@ -697,7 +697,7 @@ const OWN_ACTION_CENSORING: &str = concat!(
     "awaiting_command_effect while it is pending), and is not scored as a whole step. It is scored on what it showed ",
     "up to the effect (own_action_censored): a fill, F_t > 0 at the effect's upper bound; none, F_t = 0 at its lower ",
     "bound, P(F_t > 0) from the forecast's traced probability column; a fill is in the step when its transaction time ",
-    "lies inside (decision, effect upper bound], and a fill that cannot be placed is not scored (unattributed). Each ",
+    "lies inside (decision, effect lower bound], and a fill that cannot be placed is not scored (unattributed). Each ",
     "score is read at the bound its outcome implies, so the scores favour the forecast by as much as the effect's ",
     "uncertainty allows (reported). The whole-step calibrations rest on the steps the policy left to their endpoint; ",
     "that is unbiased only if, given the frozen forecast state, the own cancellation is ignorable for the ",
@@ -1587,14 +1587,6 @@ enum LabelAction {
     Amend,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum StepEnd {
-    Print(std::sync::Arc<Vec<PrintRange>>),
-    TouchShift,
-    Horizon,
-}
-
 /// A cut-local clock proof used to order delayed private executions against
 /// the frozen decision and step boundary. Its uncertainty is deliberately
 /// retained instead of converting exchange milliseconds to a point time.
@@ -1680,62 +1672,21 @@ enum FillTimeMatch {
     Uncertain,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Single-print queue attribution is separate from the forecast horizon.
+/// A second print invalidates only the single-print service observation.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PrintRange {
-    first: u64,
-    last: u64,
-    price: i64,
-    aggressor: i8,
-    ordinary_lots: Option<i64>,
-}
-
-impl StepEnd {
-    fn retained_bytes(&self) -> usize {
-        match self {
-            Self::Print(ranges) => ranges.capacity().saturating_mul(size_of::<PrintRange>()),
-            _ => 0,
-        }
-    }
-
-    fn at(&self, price: i64, aggressor: i8) -> &[PrintRange] {
-        let Self::Print(ranges) = self else { return &[] };
-        let key = (price, aggressor);
-        let lo = ranges.partition_point(|r| (r.price, r.aggressor) < key);
-        let hi = ranges.partition_point(|r| (r.price, r.aggressor) <= key);
-        &ranges[lo..hi]
-    }
-
-    fn served(&self, price: i64, aggressor: i8) -> Option<i64> {
-        self.at(price, aggressor).iter().try_fold(0i64, |held, r|
-            held.checked_add(r.ordinary_lots?))
-    }
-
-    fn match_trade(&self, fill: UnplacedFill) -> FillTimeMatch {
-        let Some(native_trade_id) = fill.native_trade_id else { return FillTimeMatch::Uncertain };
-        match self {
-            Self::Print(_) => {
-                let mut interior = false;
-                let Some(aggressor) = fill.side.checked_neg().and_then(|s| i8::try_from(s).ok())
-                    else { return FillTimeMatch::Uncertain };
-                for range in self.at(fill.price, aggressor) {
-                    if native_trade_id == range.first || native_trade_id == range.last {
-                        return FillTimeMatch::Inside;
-                    }
-                    interior |= range.first < native_trade_id && native_trade_id < range.last;
-                }
-                if interior { FillTimeMatch::Uncertain } else { FillTimeMatch::Outside }
-            }
-            Self::TouchShift | Self::Horizon => FillTimeMatch::Outside,
-        }
-    }
+struct ServiceWindow {
+    seen: bool,
+    served_lots: Option<i64>,
+    condition: [Option<mm_core::control::model::ServiceCondition>; 2],
+    ahead: [Option<mm_core::control::execution::QueueBelief>; 2],
 }
 
 /// How the step of a label ended and what is still to come.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Closed {
-    end: StepEnd,
     /// The latest local instant included in the frozen step.
     observed_ns: u64,
     /// The local receive clock can no longer order a late command receipt.
@@ -1748,34 +1699,18 @@ struct Closed {
     fills_final: bool,
     /// A WAL gap may have hidden executions or competing command effects.
     needs_history: bool,
-    /// Ordinary lots printed at the order's price against it in the ending
-    /// frame; None when a print there carried no ordinary quantity.
-    served_lots: Option<i64>,
-    service_condition: Option<mm_core::control::model::ServiceCondition>,
-    other_service_condition: Option<mm_core::control::model::ServiceCondition>,
-    /// The Trader's belief over the external lots ahead of each order just
-    /// before the ending print (lots, mass): the conditional belief the
-    /// service observation is paired with, never a hidden true queue.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    service_ahead: Option<mm_core::control::execution::QueueBelief>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    other_service_ahead: Option<mm_core::control::execution::QueueBelief>,
-    /// The ending frame contained exactly one public print.
-    single_service_print: bool,
     /// The order was confirmed resting when the step ended.
     resting: bool,
 }
 
 /// One actual decision's frozen forecast and its label (final design §12).
 ///
-/// The forecast is of the decision's live step: from the cut to the first
-/// public event (an aggregate trade or a change of the touch) or the
-/// decision horizon. The label is the fill of the forecast's order in that
-/// step, by identity. The closing print determines which executions belong
-/// to the step regardless of private receive order after the decision.
+/// A complete label covers the entire forecast horizon. Only an effective
+/// command may truncate it. Public trades do not close the forecast.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DecisionLabel {
+    service_window: ServiceWindow,
     /// The frozen cut and the versions in force at it (`LabelVersion`, by
     /// the decision sequence that first froze them).
     decision_sequence: u64,
@@ -1908,6 +1843,13 @@ struct UnplacedFill {
 enum Delivery { Sent, AwaitingEvidence, Incomplete }
 
 impl DecisionLabel {
+    fn post_forecast(&self) -> Option<(usize, u64, f64)> {
+        if self.action != LabelAction::Post || self.endpoint_interrupted { return None; }
+        let h = self.endpoint_ns.checked_sub(self.decided_ns)?;
+        let p = self.base.as_ref()?.probability;
+        (h.is_power_of_two() && (0.0..=1.0).contains(&p)).then_some((usize::from(self.side < 0), h, p))
+    }
+
     fn covers_order(&self, order_id: u64) -> bool {
         self.order_id == order_id || self.other.as_ref().is_some_and(|other| other.order_id == order_id)
     }
@@ -2019,11 +1961,6 @@ impl DecisionLabel {
                 return FillTimeMatch::Uncertain;
             }
         }
-        if let Some(closed) = self.closed.as_ref()
-            && matches!(closed.end, StepEnd::Print(_))
-        {
-            return closed.end.match_trade(fill);
-        }
         let (Some(closed), Some(clock), Some(execution_ms)) =
             (self.closed.as_ref(), self.execution_clock, fill.execution_ms)
         else {
@@ -2068,7 +2005,7 @@ enum CompetingWrite {
     Pending(Vec<u64>),
     /// An own command took effect within the step, within the local
     /// instants given (the lower and the upper bound of its effect).
-    Effective([u64; 2]),
+    Effective([u64; 2], bool),
     Unordered,
 }
 
@@ -2096,6 +2033,7 @@ fn competing_write(label: &DecisionLabel, before: &State, after: &State, event: 
             continue;
         };
         let (Action::Cancel { key } | Action::Amend { key, .. }) = &intent.command.action else { continue };
+        let own_cancel = key.id == label.order_id && matches!(intent.command.action, Action::Cancel { .. });
         let Some(attempt_ns) = intent.attempted_ns.filter(|attempt| *attempt <= through_ns) else { continue };
         if !label.covers_generation(key) || intent.sent_ns.is_some_and(|sent| sent > through_ns) {
             continue;
@@ -2110,7 +2048,7 @@ fn competing_write(label: &DecisionLabel, before: &State, after: &State, event: 
                 });
                 if let Some([lower, upper]) = bounds {
                     if upper <= through_ns {
-                        return CompetingWrite::Effective([lower.max(attempt_ns), upper]);
+                        return CompetingWrite::Effective([lower.max(attempt_ns), upper], own_cancel);
                     }
                     if lower > through_ns {
                         continue;
@@ -2126,7 +2064,7 @@ fn competing_write(label: &DecisionLabel, before: &State, after: &State, event: 
                     // The effect follows the attempt; the answer bounds it
                     // from above only.
                     let received = command_result_receive_ns(event, id).unwrap_or(through_ns);
-                    return CompetingWrite::Effective([bounds.map_or(attempt_ns, |[lower, _]| lower.max(attempt_ns)), received]);
+                    return CompetingWrite::Effective([bounds.map_or(attempt_ns, |[lower, _]| lower.max(attempt_ns)), received], own_cancel);
                 }
                 unordered = true;
             }
@@ -2334,12 +2272,7 @@ pub(super) struct LabelCounts {
     unanswered: u64,
     /// A restart, a clock discontinuity or a public coverage gap.
     interrupted: u64,
-    /// The ending print carried no trade ids: its fills are not identifiable.
-    unidentified_print: u64,
-    print_storage_censored: u64,
-    /// Own executions were received, but no closing print identified
-    /// whether they belonged to the exposure.
-    unmatched_at_non_print_end: u64,
+    unmatched_at_horizon: u64,
     /// A buffered public event arrived before the cut and was applied after it.
     unordered_public_end: u64,
     /// Scored Post labels whose step ended before the order was confirmed resting.
@@ -2467,14 +2400,14 @@ struct CensoredStep {
     order_id: u64,
     generation: Option<u64>,
     amend_generation: Option<u64>,
-    other: Option<(u64, Option<u64>)>,
+    post: Option<(usize, u64, f64)>,
     filled: bool,
     base: [Option<(f64, f64)>; 2],
     corrected: [Option<(f64, f64)>; 2],
 }
 
 impl CensoredStep {
-    fn freeze(label: DecisionLabel, effect_ns: [u64; 2]) -> Self {
+    fn freeze(label: DecisionLabel, effect_ns: [u64; 2], own_cancel: bool) -> Self {
         let reads = |forecast: Option<Forecast>| {
             let trace = forecast.and_then(|f| f.trace);
             effect_ns.map(|at| trace.as_ref()?.probability_within(
@@ -2484,7 +2417,7 @@ impl CensoredStep {
         Self {
             decided_ns: label.decided_ns, effect_ns, execution_clock: label.execution_clock,
             order_id: label.order_id, generation: label.generation, amend_generation: label.amend_generation,
-            other: label.other.map(|other| (other.order_id, other.generation)),
+            post: own_cancel.then(|| label.post_forecast()).flatten(),
             filled: label.filled_lots > 0,
             base: reads(label.base), corrected: reads(label.corrected),
         }
@@ -2706,6 +2639,7 @@ pub(super) struct DecisionLabels {
     truncated: Vec<CensoredStep>,
     /// Those of them scored as right-censored (`OwnActionCensored`).
     own_action_censored: OwnActionCensored,
+    pub(super) post_risk: mm_core::control::model::PostRisk,
     fees: FeeScores,
     /// The conditional price response of own fills, both sides.
     price: super::price_tilt::PriceTilt,
@@ -3004,7 +2938,7 @@ impl DecisionLabels {
             if peer.decision_sequence != label.decision_sequence || peer.submission != label.submission
                 || peer.version != label.version || peer.endpoint_ns != label.endpoint_ns
                 || peer.order_id != pair.peer_id || peer.generation != Some(pair.peer_generation)
-                || !peer.closed.as_ref().is_some_and(|end| end.observed_ns == closed.observed_ns && end.end == closed.end)
+                || !peer.closed.as_ref().is_some_and(|end| end.observed_ns == closed.observed_ns)
             { continue; }
             if let Some(other) = &mut peer.split_pair
                 && other.peer_id == label.order_id && Some(other.peer_generation) == label.generation
@@ -3024,10 +2958,10 @@ impl DecisionLabels {
         if label.action == LabelAction::Keep
             && !label.endpoint_interrupted
             && let Some(closed) = &label.closed
-            && !closed.clock_interrupted && !closed.needs_history && closed.single_service_print
+            && !closed.clock_interrupted && !closed.needs_history
             && closed.competing_commands.is_empty()
-            && let Some(condition) = closed.service_condition
-            && let Some(ahead) = closed.service_ahead.as_ref()
+            && let Some(condition) = label.service_window.condition[0]
+            && let Some(ahead) = label.service_window.ahead[0].as_ref()
             && let Ok(filled) = u64::try_from(label.filled_lots)
             && let Some(control) = state.control.as_ref()
         {
@@ -3037,10 +2971,10 @@ impl DecisionLabels {
         }
         if !label.endpoint_interrupted
             && let Some(closed) = &label.closed
-            && !closed.clock_interrupted && !closed.needs_history && closed.single_service_print
+            && !closed.clock_interrupted && !closed.needs_history
             && closed.competing_commands.is_empty()
-            && let Some(condition) = closed.other_service_condition
-            && let Some(ahead) = closed.other_service_ahead.as_ref()
+            && let Some(condition) = label.service_window.condition[1]
+            && let Some(ahead) = label.service_window.ahead[1].as_ref()
             && let Some(other) = &label.other
             && let Ok(filled) = u64::try_from(other.filled_lots)
             && let Some(control) = state.control.as_ref()
@@ -3048,6 +2982,13 @@ impl DecisionLabels {
             self.service.observe(condition, filled, ahead, closed.observed_ns, queue_forgetting,
                 control.continuation.inventory_boundary.maximum_solver_work,
                 state.calibration_index_budget_bytes() as usize);
+        }
+        if let Some(key) = label.post_forecast()
+            && label.closed.as_ref().is_some_and(|c| c.fills_final && !c.needs_history && !c.clock_interrupted
+                && c.observed_ns == label.endpoint_ns && c.competing_commands.is_empty())
+        {
+            let outcome = if label.filled_lots > 0 { 0 } else if label.refused_post(state) { 2 } else { 3 };
+            self.post_risk.observe(key, outcome);
         }
         if label.refused_post(state) {
             self.counts.proved_post_refusals_scored = self.counts.proved_post_refusals_scored.saturating_add(1);
@@ -3078,7 +3019,7 @@ impl DecisionLabels {
             self.counts.ended_before_resting = self.counts.ended_before_resting
                 .saturating_add(u64::from(label.action == LabelAction::Post && !closed.resting));
             if label.front && closed.resting
-                && let Some(served) = closed.served_lots.filter(|served| *served > 0)
+                && let Some(served) = label.service_window.served_lots.filter(|served| *served > 0)
             {
                 let expected = served.min(label.lots);
                 self.counts.front_service_labels = self.counts.front_service_labels.saturating_add(1);
@@ -3181,12 +3122,12 @@ impl DecisionLabels {
 
     /// Freeze both ends of the competing write's effect interval. Settlement
     /// can still change fill attribution, but no later event needs the curve.
-    fn truncate(&mut self, index: usize, effect_ns: [u64; 2], state: &State) -> mm_core::Result<()> {
+    fn truncate(&mut self, index: usize, effect_ns: [u64; 2], own_cancel: bool, state: &State) -> mm_core::Result<()> {
         self.settle_label_fees(index, state, false)?;
         let label = self.drop_label(index);
-        if label.generation.is_some() && label.other.as_ref().is_none_or(|other| other.generation.is_some()) {
+        if label.generation.is_some() {
             if super::reserve_observation(&mut self.truncated, state.calibration_index_budget_bytes() as usize) {
-                self.truncated.push(CensoredStep::freeze(label, effect_ns));
+                self.truncated.push(CensoredStep::freeze(label, effect_ns, own_cancel));
             } else {
                 self.counts.truncated_budget_refused = self.counts.truncated_budget_refused.saturating_add(1);
             }
@@ -3202,29 +3143,24 @@ impl DecisionLabels {
         use CensoredOutcome::*;
         let [lower, upper] = step.effect_ns;
         if lower > upper || upper < step.decided_ns { return Ok(Unattributed); }
-        let orders = std::iter::once((step.order_id, step.generation, step.amend_generation))
-            .chain(step.other.map(|(id, generation)| (id, generation, None)));
-        // Do not reopen archived trades for a settled leg while its peer
-        // is still working. A later generation cannot certify zero fills
-        // for the generation the forecast named.
-        for (id, generation, amendment) in orders.clone() {
-            let Some(generation) = generation else { return Ok(Unattributed) };
-            let Some(order) = state.orders.get(&id) else { return Ok(Pending) };
-            if !order.order.terminal { return Ok(Pending); }
-            let Some(terminal) = Self::settled_generation(state, id, Some(order.generation))?
-                else { return Ok(Pending) };
-            if order.generation != generation && Some(order.generation) != amendment
-                || terminal.filled != order.order.filled {
-                return Ok(Unattributed);
-            }
+        // A peer effect can censor this forecast but cannot supply its fill.
+        let (id, generation, amendment) = (step.order_id, step.generation, step.amend_generation);
+        if generation.is_none() || lower < step.decided_ns { return Ok(Unattributed); }
+        let Some(managed) = state.orders.get(&id) else { return Ok(Pending) };
+        let order = &managed.order;
+        if !order.terminal { return Ok(Pending); }
+        let Some(terminal) = Self::settled_generation(state, id, Some(managed.generation))?
+            else { return Ok(Pending) };
+        if (Some(managed.generation) != generation && Some(managed.generation) != amendment)
+            || terminal.filled != order.filled {
+            return Ok(Unattributed);
         }
-        if step.filled { return Ok(Observed(true)); }
-        let mut uncertain = false;
-        for (id, generation, amendment) in orders {
-            let order = &state.orders[&id].order;
-            if order.filled == 0 { continue; }
+        // A fill already booked against the full label still needs proof
+        // that it preceded this earlier effect. Re-read its exchange time.
+        let mut uncertain = step.filled;
+        if order.filled > 0 {
             let Some(clock) = step.execution_clock.filter(|c| c.history_window_ms(step.decided_ns, upper).is_some())
-                else { uncertain = true; continue };
+                else { return Ok(Unattributed) };
             let mut quantity = 0i64;
             for (trade_id, lots) in order.trades() {
                 let Some(trade) = state.ledger.lookup_trade(trade_id)? else {
@@ -3244,7 +3180,7 @@ impl DecisionLabels {
                     continue;
                 };
                 if last <= step.decided_ns || first > upper { continue; }
-                if trade.managed_order_generation.is_some() && first > step.decided_ns && last <= upper {
+                if trade.managed_order_generation.is_some() && first > step.decided_ns && last <= lower {
                     return Ok(Observed(true));
                 }
                 uncertain = true;
@@ -3255,8 +3191,8 @@ impl DecisionLabels {
     }
 
     /// The truncated steps whose generations have settled, scored on what
-    /// they showed up to the effect (`censored_outcome`): a fill by the
-    /// effect's upper bound scores F_t > 0 there; none scores F_t = 0 at its
+    /// they showed up to the effect (`censored_outcome`): a fill proved by the
+    /// lower bound scores F_t > 0 there; none scores F_t = 0 at its
     /// lower bound (no fill by the upper bound means none by the lower);
     /// a fill that cannot be placed is not scored (unattributed).
     fn resolve_truncated(&mut self, state: &State) -> mm_core::Result<()> {
@@ -3271,6 +3207,9 @@ impl DecisionLabels {
                 }
                 Ok(CensoredOutcome::Pending) => return true,
                 Ok(CensoredOutcome::Observed(filled)) => {
+                    if let Some(key) = step.post {
+                        self.post_risk.observe(key, if filled { 0 } else { 1 });
+                    }
                     let censored = &mut self.own_action_censored;
                     censored.labels = censored.labels.saturating_add(1);
                     if filled {
@@ -3383,15 +3322,15 @@ impl DecisionLabels {
             _ if label.delivery(after, through_ns) == Delivery::Incomplete => Some(&mut self.counts.unexecuted_labels),
             _ => match &competing {
                 CompetingWrite::Clear | CompetingWrite::Pending(_) => None,
-                CompetingWrite::Effective(_) => Some(&mut self.counts.truncated_by_own_action),
+                CompetingWrite::Effective(..) => Some(&mut self.counts.truncated_by_own_action),
                 CompetingWrite::Unordered => Some(&mut self.counts.unordered_command_effect),
             },
         };
         if let Some(count) = unscored {
             *count = count.saturating_add(1);
-            if let CompetingWrite::Effective(effect_ns) = competing
+            if let CompetingWrite::Effective(effect_ns, own_cancel) = competing
                 && label.delivery(after, effect_ns[0]) == Delivery::Sent {
-                self.truncate(index, effect_ns, after)?;
+                self.truncate(index, effect_ns, own_cancel, after)?;
             } else {
                 self.censor(index, after)?;
             }
@@ -3429,7 +3368,6 @@ impl DecisionLabels {
                 index += 1;
                 continue;
             };
-            let is_print = matches!(closed.end, StepEnd::Print(_));
             let history = Self::fill_history_covers(label, entry, state);
             let no_fills = label.filled_lots == 0
                 && label.other.as_ref().is_none_or(|other| other.filled_lots == 0)
@@ -3443,7 +3381,7 @@ impl DecisionLabels {
             // a complete history, cumulative zero or the recovered settled
             // order's booking identities must certify quantity.
             let terminal_complete = !closed.needs_history
-                && terminal_settled && (is_print || clock_covers_step);
+                && terminal_settled && clock_covers_step;
             let needs_history = closed.needs_history;
             let ready = closed.fills_final || no_fills || history || terminal_complete;
             let recovered = !ready && needs_history && clock_covers_step
@@ -3479,11 +3417,7 @@ impl DecisionLabels {
             let fills_final = ready || recovered;
             let cannot_order = !needs_history && terminal_settled && !fills_final;
             if cannot_order {
-                let count = if is_print {
-                    &mut self.counts.unidentified_generation_labels
-                } else {
-                    &mut self.counts.unmatched_at_non_print_end
-                };
+                let count = &mut self.counts.unmatched_at_horizon;
                 *count = count.saturating_add(1);
                 self.censor(index, state)?;
                 continue;
@@ -3848,6 +3782,7 @@ impl DecisionLabels {
             // The Core froze the decision review endpoint with the forecast.
             let endpoint_ns = frozen.endpoint_ns;
             self.labels.push_back(DecisionLabel {
+                service_window: ServiceWindow::default(),
                 decision_sequence: sequence,
                 core_cut_sequence: Some(before.sequence),
                 core_cut_clock_ns: Some(before.clock_ns),
@@ -3991,47 +3926,17 @@ impl DecisionLabels {
             Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) => Some(frame),
             _ => None,
         };
-        // The prints of this frame: the ids they cover and ordinary lots
-        // by price and aggressor.
-        let facts = frame.map_or(&[][..], |frame| &frame.facts);
-        let print_count = facts.iter().filter(|fact| matches!(fact, Fact::PublicTrade(_))).count();
-        let printed = print_count != 0;
-        // Charge the expanded checkpoint footprint, even though all
-        // in-memory readers of this frame share one sorted vector.
-        let mut remaining = if printed {
-            self.labels.iter().filter_map(|l| l.closed.as_ref())
-                .fold(after.calibration_index_budget_bytes() as usize,
-                    |free, c| free.saturating_sub(c.end.retained_bytes()))
-        } else { 0 };
-        let mut print_ranges = Vec::new();
-        let mut refused = print_count > remaining / size_of::<PrintRange>()
-            || print_ranges.try_reserve_exact(print_count).is_err();
-        let mut identified = true;
-        if printed && !refused {
-            for fact in facts {
-                let Fact::PublicTrade(trade) = fact else { continue };
-                let Some((first, last)) = trade.trade_ids.filter(|(first,last)| first <= last)
-                    else { identified = false; break };
-                let ordinary_lots = trade.normal_quantity.and_then(|quantity|
-                    (quantity >= 0 && quantity <= trade.quantity && quantity % units.lot == 0)
-                        .then_some(quantity / units.lot));
-                print_ranges.push(PrintRange {
-                    first, last, price: trade.price, aggressor: trade.side, ordinary_lots,
-                });
-            }
-            print_ranges.sort_unstable_by_key(|r| (r.price, r.aggressor, r.first, r.last));
-        }
-        let public = frame.is_some_and(|frame| !frame.source.starts_with("private/") && !frame.source.ends_with("/transport"));
-        let touch_shift = public && before.last_ticker.as_ref().zip(after.last_ticker.as_ref())
-            .is_some_and(|(previous, current)| previous.bid != current.bid || previous.ask != current.ask);
+        let mut prints = frame.into_iter().flat_map(|f| &f.facts).filter_map(|fact| {
+            if let Fact::PublicTrade(t) = fact { Some(t) } else { None }
+        });
+        let first_print = prints.next();
+        let multiple = prints.next().is_some();
         let resting = |label: &DecisionLabel| after.execution.orders.values()
             .any(|order| order.order_id == label.order_id && order.resting && order.remaining_lots > 0
                 && (label.generation == Some(order.generation) || label.amend_generation == Some(order.generation)));
         // Core reconciles the cumulative terminal quantity against its
         // booked trades. An absent order or abandoned command cannot prove
         // the fill history complete.
-        let print_end = (printed && identified && !refused)
-            .then(|| StepEnd::Print(std::sync::Arc::new(print_ranges)));
         let mut index = 0;
         while index < self.labels.len() {
             if !self.labels[index].endpoint_interrupted && before.clock_ns < self.labels[index].endpoint_ns && self.labels[index].endpoint_ns <= after.clock_ns {
@@ -4064,15 +3969,14 @@ impl DecisionLabels {
                     continue;
                 }
             }
-            let public_event_ns = frame.filter(|_| printed || touch_shift).map(|frame| frame.receive_ns);
-            let observed_ns = public_event_ns.unwrap_or(after.clock_ns).min(self.labels[index].endpoint_ns);
+            let observed_ns = after.clock_ns.min(self.labels[index].endpoint_ns);
             let competing_commands = match competing_write(&self.labels[index], before, after, event, observed_ns) {
                 CompetingWrite::Clear => Vec::new(),
                 CompetingWrite::Pending(ids) => ids,
-                CompetingWrite::Effective(effect_ns) => {
+                CompetingWrite::Effective(effect_ns, own_cancel) => {
                     self.counts.truncated_by_own_action = self.counts.truncated_by_own_action.saturating_add(1);
                     if self.labels[index].delivery(after,effect_ns[0]) == Delivery::Sent {
-                        self.truncate(index, effect_ns, after)?;
+                        self.truncate(index, effect_ns, own_cancel, after)?;
                     } else {
                         self.censor(index, after)?;
                     }
@@ -4086,54 +3990,31 @@ impl DecisionLabels {
             };
             let delivery = self.labels[index].delivery(after, observed_ns);
             if self.labels[index].decision_sequence < sequence {
-                let end = if public_event_ns.is_some_and(|ns| ns < self.labels[index].decided_ns) {
-                    self.counts.unordered_public_end = self.counts.unordered_public_end.saturating_add(1);
-                    self.censor(index, after)?;
-                    continue;
-                } else if public_event_ns.is_some_and(|ns| ns > self.labels[index].endpoint_ns) {
-                    Some(StepEnd::Horizon)
-                } else if printed {
-                    if let Some(end) = &print_end {
-                        refused |= remaining < end.retained_bytes();
-                    }
-                    if refused {
-                        self.counts.print_storage_censored = self.counts.print_storage_censored.saturating_add(1);
+                let label = &self.labels[index];
+                if let (Some(trade), Some(frame)) = (first_print, frame)
+                    && frame.receive_ns <= label.endpoint_ns
+                {
+                    if frame.receive_ns < label.decided_ns {
+                        self.counts.unordered_public_end = self.counts.unordered_public_end.saturating_add(1);
                         self.censor(index, after)?;
                         continue;
                     }
-                    match &print_end {
-                        Some(end) => {
-                            remaining -= end.retained_bytes();
-                            Some(end.clone())
-                        },
-                        None => {
-                            self.counts.unidentified_print = self.counts.unidentified_print.saturating_add(1);
-                            self.censor(index, after)?;
-                            continue;
-                        }
-                    }
-                } else if touch_shift {
-                    Some(StepEnd::TouchShift)
-                } else if after.clock_ns >= self.labels[index].endpoint_ns {
-                    Some(StepEnd::Horizon)
-                } else {
-                    None
-                };
-                if let Some(end) = end {
-                    let price_atoms = self.labels[index].price_ticks.saturating_mul(units.tick);
-                    let print = matches!(&end, StepEnd::Print(_));
-                    let side = self.labels[index].side;
+                    let single = !multiple && !label.service_window.seen;
+                    let side = label.side;
+                    let ordinary = trade.normal_quantity.filter(|q| *q >= 0 && *q <= trade.quantity && *q % units.lot == 0)
+                        .map(|q| q / units.lot);
                     let service_condition = |side: i8, price_ticks: i64, lots: i64, kept: bool| {
                         // The production service condition belongs to one
                         // public print, not to a sum of prints in a frame.
-                        if !print || print_count != 1 || !kept { return None; }
+                        if !single || !kept { return None; }
                         let previous = before.last_ticker.as_ref()?;
                         let [bid, ask] = [previous.bid, previous.ask];
                         if bid <= 0 || ask <= bid || [bid, ask].iter().any(|price| price % units.tick != 0) {
                             return None;
                         }
                         let price_atoms = price_ticks.checked_mul(units.tick)?;
-                        let ordinary = end.at(price_atoms, -side).first()?.ordinary_lots?;
+                        if trade.price != price_atoms || trade.side != -side { return None; }
+                        let ordinary = ordinary?;
                         let side = usize::from(side < 0);
                         Some(mm_core::control::model::ServiceCondition {
                             side,
@@ -4158,21 +4039,23 @@ impl DecisionLabels {
                     let other_condition = label.other.as_ref().and_then(|other| {
                         service_condition(-side, other.price_ticks?, other.max_lots, other_ahead.is_some())
                     });
-                    let served_lots = end.served(price_atoms, -side);
+                    let served_lots = (single && trade.side == -side && label.price_ticks.checked_mul(units.tick) == Some(trade.price))
+                        .then_some(ordinary).flatten();
+                    self.labels[index].service_window = ServiceWindow {
+                        seen: true,
+                        served_lots,
+                        condition: [main_condition, other_condition],
+                        ahead: [main_condition.and(main_ahead), other_condition.and(other_ahead)],
+                    };
+                }
+                if after.clock_ns >= self.labels[index].endpoint_ns {
                     self.labels[index].closed = Some(Closed {
-                        end,
                         observed_ns,
                         clock_interrupted: false,
                         competing_commands,
                         chosen_sent_before_end: delivery == Delivery::Sent,
                         fills_final: false,
                         needs_history: false,
-                        served_lots,
-                        service_ahead: main_condition.and(main_ahead),
-                        other_service_ahead: other_condition.and(other_ahead),
-                        service_condition: main_condition,
-                        other_service_condition: other_condition,
-                        single_service_print: print && print_count == 1,
                         resting: resting(&self.labels[index]),
                     });
                 }
@@ -4279,8 +4162,6 @@ impl DecisionLabels {
                 .then(|| side.markout_lot_ticks / side.filled_lots as f64)),
             immature: self.labels.len(),
             placed_identity_bytes: self.labels.iter().fold(0usize, |n,l| n.saturating_add(l.fill_id_bytes())),
-            print_checkpoint_capacity_bytes: self.labels.iter().filter_map(|l| l.closed.as_ref())
-                .fold(0usize, |held, c| held.saturating_add(c.end.retained_bytes())),
             pending_fill_bytes: self.unplaced_fills.capacity().saturating_mul(size_of::<UnplacedFill>()),
             awaiting_step_end: self.labels.iter().filter(|label| label.closed.is_none()).count(),
             awaiting_fill_identity: self.labels.iter()
@@ -4299,6 +4180,7 @@ impl DecisionLabels {
             counts: &self.counts,
             paired_gain_zero_partial_full: self.classes.each_ref().map(ClassScores::gain),
             zero_fill: &self.classes[0],
+            post_risk: &self.post_risk,
             own_action_censored: &self.own_action_censored,
             truncated_awaiting_settlement: self.truncated.len(),
             trace_entries: {
@@ -4424,7 +4306,6 @@ pub(super) struct DecisionLabelStatus<'a> {
     immature: usize,
     placed_identity_bytes: usize,
     pending_fill_bytes: usize,
-    print_checkpoint_capacity_bytes: usize,
     awaiting_step_end: usize,
     awaiting_fill_identity: usize,
     awaiting_command_effect: usize,
@@ -4435,6 +4316,7 @@ pub(super) struct DecisionLabelStatus<'a> {
     zero_fill: &'a ClassScores,
     /// Steps own commands ended, scored as right-censored, and those still
     /// awaiting their generations' settlement.
+    post_risk: &'a mm_core::control::model::PostRisk,
     own_action_censored: &'a OwnActionCensored,
     truncated_awaiting_settlement: usize,
     /// The forecast traces the open labels hold: their entries, and the

@@ -301,6 +301,7 @@ struct Cut<'a> {
     release: u64,
     outcomes: [(Option<f64>, Option<f64>); 3],
     tilt: [f64; 2],
+    post_shift: [f64; 2],
     q: Query<'a>,
     e: Economics,
     maker: MakerFee,
@@ -385,6 +386,7 @@ fn prepare<'a>(surface: &'a Surface, c: &ControlInputs<'_>, m: &Model) -> Result
             (law.basis[i].rejection_share, law.basis[i].termination_share)
         }),
         tilt: m.execution.price_residual.tilt,
+        post_shift: m.execution.post_risk.shift(h),
         q,
         e,
         maker,
@@ -461,7 +463,7 @@ impl Cut<'_> {
                         });
                         let score = self
                             .q
-                            .tilted(actions, self.e, trials, self.tilt, trace)
+                            .tilted(actions, self.e, trials, self.tilt, self.post_shift, trace)
                             .ok_or("Unknown: terminal depth or moments")?;
                         let w = p0 * p1 * p * r;
                         conditional += p * r * score.gain;
@@ -889,11 +891,25 @@ pub(crate) fn forecasts(
                     let k = (0..GRID)
                         .find(|&k| cut.q.b.px(s, k) == o.price_ticks)
                         .ok_or("unsupported forecast price")?;
-                    a[s] = Some(Move::post(Leg {
-                        k,
-                        n: o.lots,
-                        fee: 0.,
-                    }))
+                    // Exposure covers both generations. Only the requested
+                    // remainder is executable on the accepted amend branch.
+                    let n = match &cmd.action {
+                        Action::Amend {
+                            key, total_lots, ..
+                        } => {
+                            let old = c
+                                .orders
+                                .iter()
+                                .find(|p| p.order_id == key.id && p.generation == key.generation)
+                                .ok_or("missing amended generation")?;
+                            total_lots
+                                .checked_sub(old.filled_lots)
+                                .filter(|n| *n > 0)
+                                .ok_or("invalid amended remainder")?
+                        }
+                        _ => o.lots,
+                    };
+                    a[s] = Some(Move::post(Leg { k, n, fee: 0. }))
                 }
                 _ => return Err("protective command forecast".into()),
             }
@@ -902,7 +918,9 @@ pub(crate) fn forecasts(
     let score = cut.integrate(a, 1, work, true)?;
     let applied = cut.tilt;
     cut.tilt = [0.; 2];
-    let base = if applied == cut.tilt {
+    let unchanged = applied == cut.tilt && cut.post_shift == [0.; 2];
+    cut.post_shift = [0.; 2];
+    let base = if unchanged {
         score
     } else {
         cut.integrate(a, 1, work, true)?

@@ -1,5 +1,5 @@
 # 实施状态
 
-基线 50be90ac 加当前工作树。生产资格 **NotVerified**。仅一条普通报价路径，见[实现合同](QUOTE_IMPLEMENTATION.md)和[调用链](CALL_PATHS.md)。当前 STATE 238、MODEL 74、SNAPSHOT 145、学习检查点 v45（内部格式 26）。启动时必须核对版本与账本，旧估值无权发送。
+基线 0311d347 加本次联合成交与标签修正。生产资格 **NotVerified**。仅一条普通报价路径，见[实现合同](QUOTE_IMPLEMENTATION.md)和[调用链](CALL_PATHS.md)。当前 STATE 239、MODEL 75、SNAPSHOT 146、学习检查点 v45（内部格式 27）。启动时必须核对版本与账本，旧估值无权发送。
 
 已进行核心库和 Linux 工作区编译检查。没有启动交易进程或替换线上服务。当前不进行历史行情实验。真实双核峰值、首单到成交、私人校准改善、净利润、接管与稳定性均未验收。有限报价覆盖、时延近似、联合分布与统计局限见[估值审计](QUOTE_VALUATION_AUDIT.md)。

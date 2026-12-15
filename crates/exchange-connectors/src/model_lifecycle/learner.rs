@@ -1807,6 +1807,7 @@ pub(super) struct ExecutionInputs {
     depth_levels_revision: u64,
     best_level_evidence: [[u64; 2]; 4],
     /// Matured window labels of the fill price tilt, per side.
+    post_revision: u64,
     price_residual_labels: [u64; 2],
     /// Booked fees consumed by the fee residual (including late commissions).
     fee_residual_observations: u64,
@@ -2137,6 +2138,7 @@ impl ExecutionStatistics {
             report_delay_revision: (0, false),
             depth_levels_revision: 0,
             best_level_evidence: [[0; 2]; 4],
+            post_revision: self.labels.post_risk.revision(),
             price_residual_labels: self.labels.price_residual_law().labels,
             fee_residual_observations: self.labels.fee_residual_observations_for(fee_schedule),
             fee_schedule,
@@ -2163,6 +2165,9 @@ impl ExecutionStatistics {
     }
 
     fn missing_from(&self, law: &ExecutionLaw, compare_service: bool, reports: u64) -> Option<String> {
+        if !self.labels.post_risk.covers(&law.post_risk) {
+            return Some("missing post competing-risk observations".into());
+        }
         if law.report_delay.as_ref().is_some_and(|delay| delay.reports() > reports) {
             return Some("fill report clock holds fewer paired live executions than the law in force".into());
         }
@@ -2268,6 +2273,9 @@ impl ExecutionStatistics {
             }
         }
 
+        if !refreshed.post_risk.covers(&installed.post_risk) {
+            refreshed.post_risk = installed.post_risk.clone();
+        }
         if installed.fee_residual.observations > 0
             && refreshed.fee_residual.schedule == installed.fee_residual.schedule
             && self.labels.fee_residual_observations_for(installed.fee_residual.schedule)
@@ -2326,6 +2334,7 @@ impl ExecutionStatistics {
             return Err("touch statistics lack covered BBO exposure".into());
         }
         Ok(ExecutionLaw {
+            post_risk: self.labels.post_risk.clone(),
             service: self.labels.service_law(&self.queue_removal.forgetting),
             queue_removal,
             fee_residual: self.labels.fee_residual_law(fee_schedule)?,
