@@ -44,7 +44,7 @@ impl Parameters {
 
 /// log L_mixture/L_iid and posterior weight of the shared channel.
 /// Computing in log space also handles a rare label repeated many times.
-pub(crate) fn adjustment(rho: f64, k: u64, same: Option<f64>, total: f64) -> (f64, f64) {
+pub fn adjustment(rho: f64, k: u64, same: Option<f64>, total: f64) -> (f64, f64) {
     if k < 2 || rho == 0. {
         return (0., 0.);
     }

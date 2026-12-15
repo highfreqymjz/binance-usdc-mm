@@ -709,6 +709,7 @@ impl PublicState {
     }
 
     fn interrupt_scores(&mut self, state: &State) -> Result<()> {
+        self.depth_levels.interrupt();
         if self.adopting {
             self.defer(DeferredScore::Interrupt, state);
             return Ok(());
@@ -735,9 +736,10 @@ impl PublicState {
             )
     }
 
-    fn restart_depth_fit(&mut self, levels: usize, reason: &str) -> Result<()> {
+    fn restart_depth_fit(&mut self, levels: usize, receive_ns: u64, reason: &str) -> Result<()> {
         let gate = self.gate.as_mut().ok_or("public gate was not opened")?;
         gate.set_levels(levels)?;
+        self.depth_levels.switch(levels, receive_ns);
         gate.end("depth_levels_changed");
         if let Some((trainer,_)) = &self.trainer {
             self.mark_discount = trainer.score.filter.stats.estimator.as_ref().map(|e| e.forgetting.rate);
@@ -774,9 +776,10 @@ impl PublicState {
         let windowing = !self.qualified;
         let piece = gate.push_public(state, batch, core_trade_clock_rejected)?;
         let coverage_open = gate.has_open_run();
+        let mut selected_depth = None;
         if let Some(samples) = gate.shorter_depth()
-            && let Some(levels) = self.depth_levels.shorten(samples,receive_ns) {
-            self.restart_depth_fit(levels,"observed coverage")?;
+            && let Some(levels) = self.depth_levels.shorten(samples) {
+            self.restart_depth_fit(levels, receive_ns, "observed coverage")?;
         }
         if let Some(piece) = piece {
             if !piece.continues || self.run_serial == 0 {
@@ -808,26 +811,16 @@ impl PublicState {
                     events: Default::default(),
                 });
             }
-            // The level count's prospective evidence, on the Learner's
-            // thread, before the trainer takes the record
-            // (`depth_levels::DepthLevels`).
-            if !piece.continues {
+            // Score only the trainer's closed interval. The current
+            // receipt has not yet changed its covariates or packet counts.
+            if !piece.continues || self.adopting {
                 self.depth_levels.interrupt();
             }
-            if let Some((trainer, _)) = &self.trainer {
-                let parameters = &trainer.candidate.parameters;
-                let channel = piece.event.trade.map(|trade| trade.hawkes_kind()).transpose()?
-                    .and_then(|kind| parameters.channels.iter().position(|channel| channel.kind == kind));
-                let stats = &trainer.score.filter.stats;
-                let forgetting = stats.estimator.as_ref().map_or(0.0, |estimator| estimator.forgetting.rate);
-                let switched = self.depth_levels.observe(
-                    piece.event.end, piece.event.receive_ns, &piece.imbalances, channel,
-                    parameters, stats.memory.as_ref(), &stats.features, forgetting,
+            if !self.adopting && let Some((trainer, learned)) = &self.trainer {
+                selected_depth = self.depth_levels.observe(
+                    piece.event.end, piece.event.receive_ns, &piece.imbalances,
+                    learned, &trainer.score.filter.stats,
                 )?;
-                if let Some(levels) = switched {
-                    self.restart_depth_fit(levels,"prospective evidence")?;
-                    return Ok(());
-                }
             }
             let event = piece.event;
             self.collected = self.collected.saturating_add(1);
@@ -921,6 +914,11 @@ impl PublicState {
             );
         }
         self.last_receive_ns = receive_ns;
+        // A depth switch must not drop this receipt from service,
+        // official mark or the current trial's event stream.
+        if let Some(levels) = selected_depth {
+            self.restart_depth_fit(levels, receive_ns, "prospective evidence")?;
+        }
         Ok(())
     }
 
@@ -1263,6 +1261,7 @@ impl PublicState {
             self.mark_bins = warmup.mark_bins.clone();
         }
         self.incumbent = Some(Incumbent { candidate, reduction_receipt_ns: None, reduction_exposure_seconds: None });
+        self.depth_levels.reset_fit();
         self.trainer = Some((trainer, learned));
         self.parameter_publications += 1;
         self.last_refusal = None;
@@ -1322,6 +1321,7 @@ impl PublicState {
             // Start a new fit from subsequent covered public observations.
             self.mark_discount = seed.score.filter.stats.estimator.as_ref().map(|e| e.forgetting.rate);
             self.trainer = None;
+            self.depth_levels.reset_fit();
             self.incumbent = None;
             self.qualified = false;
             self.last_refusal = Some("qualified public law lost event support; refitting".into());
@@ -1484,6 +1484,7 @@ impl PublicState {
     /// window held by then and seeds a new online estimator.
     fn refute_trial(&mut self, reason: String) -> Result<()> {
         let (seed, _) = self.trainer.take().ok_or("public trial without a trainer")?;
+        self.depth_levels.reset_fit();
         self.mark_discount = seed.score.filter.stats.estimator.as_ref().map(|e| e.forgetting.rate);
         let mut reduced = poisson_reduction(&seed.candidate)?;
         // Selection used the trial observations, not just the original fit.
@@ -1530,6 +1531,14 @@ impl PublicState {
         if let Some(gate) = &mut current.gate {
             gate.restore_public_gate()?;
         }
+        if current.gate.as_ref().is_some_and(|gate| gate.levels() != current.depth_levels.in_force)
+            || current.trainer.as_ref().is_some_and(|(seed, _)|
+                seed.candidate.imbalance_levels != current.depth_levels.in_force)
+        {
+            return Err("public checkpoint depth disagrees with learner".into());
+        }
+        current.depth_levels.check_restored(time_origin_ns,
+            current.trainer.as_ref().map(|(_, learned)| learned.channels.len()))?;
         if current.qualified && !current.runs.is_empty() {
             return Err("qualified public learner retained a warmup window".into());
         }
