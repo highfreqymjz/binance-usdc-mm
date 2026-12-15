@@ -69,7 +69,7 @@ struct Statistics {
     /// h's rounding is relative to (`Statistics::raw_rounding`).
     pseudo_square: Discounted,
     meat: [f64; 3],
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     last_ns: Option<u64>,
 }
 

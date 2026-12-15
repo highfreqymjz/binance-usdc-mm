@@ -1289,17 +1289,16 @@ struct QueueLabelTrack {
 #[serde(deny_unknown_fields)]
 struct PendingQueueLabel {
     ended_ns: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     first_fill_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     settled_positive_terminal: Option<(u64, bool)>,
     /// Exchange-time upper bound from a clean reconciled terminal record.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     reconciled_terminal_by_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     booked_fill_seen: bool,
     served_ahead: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     public_evidence_through_ms: Option<u64>,
     removals: mm_core::control::execution::AheadRemovals,
     track: QueueLabelTrack,
@@ -2164,14 +2163,14 @@ impl ExecutionStatistics {
         self.commands.select_phases(latency, installed.and_then(|law| law.confirmation_latency.as_ref()), work)
     }
 
-    fn missing_from(&self, law: &ExecutionLaw, compare_service: bool, reports: u64) -> Option<String> {
+    fn missing_from(&self, law: &ExecutionLaw, reports: u64) -> Option<String> {
         if !self.labels.post_risk.covers(&law.post_risk) {
             return Some("missing post competing-risk observations".into());
         }
         if law.report_delay.as_ref().is_some_and(|delay| delay.reports() > reports) {
             return Some("fill report clock holds fewer paired live executions than the law in force".into());
         }
-        if compare_service && law.service.rows.iter().any(|installed| {
+        if law.service.rows.iter().any(|installed| {
             self.labels.service_observations_for(installed.condition) < installed.observations
         }) {
             return Some("service condition holds fewer observations than the law in force".into());
@@ -2203,99 +2202,6 @@ impl ExecutionStatistics {
                 self.commands.own_samples(*operation) < latency.basis[*operation].own_samples
             }).map(|(_, name)| format!("fewer matured {name} commands than the law in force"))
         })
-    }
-
-    /// Retain only those fitted components whose cumulative evidence this
-    /// checkpoint cannot reproduce. Current public exposure and every
-    /// independently complete private component still advance in this law.
-    fn retain_incomplete_components(
-        &self,
-        refreshed: &mut ExecutionLaw,
-        installed: &ExecutionLaw,
-        compare_service: bool,
-    ) {
-        if let Some(old) = &installed.report_delay
-            && refreshed.report_delay.as_ref().is_none_or(|fresh| fresh.reports() < old.reports())
-        {
-            refreshed.report_delay = Some(old.clone());
-        }
-        let count = |law: &ExecutionLaw| law.queue_removal.as_ref().map_or(0, |removal| {
-            removal.evidence.reached_generations.saturating_add(removal.evidence.unreached_generations)
-        });
-        if compare_service {
-            let mut rows: BTreeMap<_, _> = installed.service.rows.iter()
-                .cloned().map(|row| (row.condition, row)).collect();
-            for row in &refreshed.service.rows {
-                let replace = rows.get(&row.condition)
-                    .is_none_or(|prior| row.observations > prior.observations);
-                if replace {
-                    rows.insert(row.condition, row.clone());
-                }
-            }
-            refreshed.service.rows = rows.into_values().collect();
-        }
-
-        let old_removal = installed.queue_removal.as_ref();
-        let incomplete_queue = count(refreshed) < count(installed)
-            || refreshed.queue_removal.as_ref().zip(installed.queue_removal.as_ref()).is_some_and(|(fresh, prior)| {
-                fresh.evidence.informative_generations < prior.evidence.informative_generations
-                    || fresh.evidence.information.labels < prior.evidence.information.labels
-            });
-        if let Some(old) = old_removal {
-            if refreshed.queue_removal.is_none() {
-                refreshed.queue_removal = Some(old.clone());
-            } else if incomplete_queue {
-                if let Some(new) = refreshed.queue_removal.as_mut() {
-                    new.ahead_odds = old.ahead_odds;
-                    let key = |cohort: &mm_core::control::model::EntryCohort| {
-                        (cohort.side, cohort.depth, cohort.offset_from_touch, cohort.amend)
-                    };
-                    let mut cohorts: BTreeMap<_, _> = old.evidence.entry_cohorts.iter()
-                        .cloned().map(|cohort| (key(&cohort), cohort)).collect();
-                    for cohort in new.evidence.entry_cohorts.iter().cloned() {
-                        let cohort_key = key(&cohort);
-                        let replace = cohorts.get(&cohort_key).is_none_or(|prior| {
-                            cohort.observed >= prior.observed && cohort.accepted >= prior.accepted
-                                && (cohort.observed > prior.observed || cohort.accepted > prior.accepted)
-                        });
-                        if replace {
-                            cohorts.insert(cohort_key, cohort);
-                        }
-                    }
-                    new.evidence.entry_cohorts = cohorts.into_values().collect::<Vec<_>>().into();
-                    new.evidence.reached_generations = old.evidence.reached_generations;
-                    new.evidence.unreached_generations = old.evidence.unreached_generations;
-                    new.evidence.informative_generations = old.evidence.informative_generations;
-                    new.evidence.odds_score = old.evidence.odds_score;
-                    new.evidence.odds_information = old.evidence.odds_information;
-                    new.evidence.information = old.evidence.information;
-                }
-            }
-        }
-
-        if !refreshed.post_risk.covers(&installed.post_risk) {
-            refreshed.post_risk = installed.post_risk.clone();
-        }
-        if installed.fee_residual.observations > 0
-            && refreshed.fee_residual.schedule == installed.fee_residual.schedule
-            && self.labels.fee_residual_observations_for(installed.fee_residual.schedule)
-                < installed.fee_residual.observations
-        {
-            refreshed.fee_residual = installed.fee_residual;
-        }
-
-        // The tilt is one joint parameter of both sides: a history gap that
-        // lost labels of either side keeps the installed fit whole.
-        let price = self.labels.price_residual_law();
-        if (0..2).any(|side| price.labels[side] < installed.price_residual.labels[side]) {
-            refreshed.price_residual = installed.price_residual;
-        }
-
-        if let Some(old) = &installed.confirmation_latency
-            && (0..3).any(|operation| self.commands.own_samples(operation) < old.basis[operation].own_samples)
-        {
-            refreshed.confirmation_latency = Some(old.clone());
-        }
     }
 
     fn law(
@@ -2917,7 +2823,7 @@ struct OperatingWindows {
     /// proxy and their fills' markouts, summed (`ExposureComparison`).
     comparison: ExposureComparison,
     /// The release and calendar the open window began under.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     boundary: Option<WindowBoundary>,
 }
 
@@ -3558,12 +3464,6 @@ pub(super) struct LearnerState {
     /// start) reconciles once, on the learning thread.
     #[serde(skip)]
     commands_reconciled: bool,
-    /// Set when these statistics were formed without continuing a learning
-    /// checkpoint (rebuilt from the retained WAL, or started empty), with the
-    /// reason, and saved with them: they hold less than the deployment's
-    /// history by construction, so a model installed before they began may
-    /// rest on more own-order evidence than they do.
-    began_without_history: Option<String>,
     statistics: MarketStatistics,
     execution: ExecutionStatistics,
     windows: OperatingWindows,
@@ -3678,23 +3578,12 @@ impl LearnerState {
         Ok(())
     }
 
-    /// Mark statistics formed without continuing a learning checkpoint.
-    pub(super) fn begin_without_history(&mut self, reason: &str) {
-        self.began_without_history = Some(reason.to_owned());
-    }
-
-    /// Whether statistics saved at record `saved`, whose cut the ledger can
-    /// no longer authenticate, are consistent with the model the Core holds
-    /// installed: statistics that continue the deployment's whole history
-    /// hold at least the own-order evidence of a law formed at or before
-    /// their cut. Statistics that began without history are exempt: holding
-    /// less is what they are.
+    /// A saved cut must cover all installed private evidence through that cut.
     pub(super) fn continues_installed(&self, saved: u64, installed: &Model) -> Result<()> {
-        if self.began_without_history.is_some() || installed.execution.evidence.through.sequence > saved {
+        if installed.execution.evidence.through.sequence > saved {
             return Ok(());
         }
-        match self.execution.missing_from(&installed.execution,
-            installed.schema_version == mm_core::control::model::MODEL_SCHEMA_VERSION, self.report_delay.reports()) {
+        match self.execution.missing_from(&installed.execution, self.report_delay.reports()) {
             Some(missing) => Err(format!(
                 "learning checkpoint holds less own-order evidence than the installed model ({missing})"
             )),
@@ -4093,11 +3982,8 @@ struct Status<'a> {
     latest_zero_time_observation: Option<&'a ZeroTimeObservation>,
     published_model: Option<&'a str>,
     published_snapshot: Option<&'a str>,
-    /// The own-order evidence the model in force holds and the statistics do
-    /// not: while set, that model keeps its execution law.
+    /// Why this cut cannot supply a new execution law.
     execution_law_withheld: Option<&'a str>,
-    /// Why these statistics hold no history from before they were formed.
-    statistics_began_without_history: Option<&'a str>,
     last_refusal: Option<&'a str>,
 }
 
@@ -4614,10 +4500,8 @@ impl QuotePublisher {
             .and_then(|(market, (_, _, state))| installed_law_in_force(state, market));
         let base_public = public_base(previous_model.map(|model| &model.execution), installed_law);
         let public_service = public_layer(base_public, public_service)?;
-        let withheld = market.zip(current.position.as_ref()).and_then(|(market, (_, _, state))| {
-            let installed = installed_law_in_force(state, market)?;
-            Some((installed.clone(), current.execution.missing_from(installed, true, current.report_delay.reports())?))
-        });
+        let withheld = installed_law.and_then(|law|
+            current.execution.missing_from(law, current.report_delay.reports()));
         if let Some(market) = market
             && let Some(review_at_ns) = if refreshed_public_fit {
                 review_at_ns
@@ -4632,7 +4516,10 @@ impl QuotePublisher {
                 &state.config.contract,
                 state.clock_ns,
             ).ok().map(|fee| fee.schedule_identity());
-            let refreshed = current.execution.law(&current.statistics, through.clone(), fee_schedule)
+            let refreshed = match &withheld {
+                Some(reason) => Err(format!("incomplete execution evidence: {reason}")),
+                None => current.execution.law(&current.statistics, through.clone(), fee_schedule),
+            }
                 .and_then(|mut law| {
                     law.disposal_depth = current.exit_depth.published();
                     law.touch_depth = current.touch_depth.published();
@@ -4695,26 +4582,7 @@ impl QuotePublisher {
                 }
                 Err(error) => Err(error),
             };
-            let execution = match (withheld.as_ref(), refreshed) {
-                (Some((installed, _)), Ok(mut law)) => {
-                    current.execution.retain_incomplete_components(
-                        &mut law,
-                        installed,
-                        previous_model.is_some_and(|previous| {
-                            previous.schema_version == mm_core::control::model::MODEL_SCHEMA_VERSION
-                        }),
-                    );
-                    Ok(law)
-                }
-                (Some((installed, reason)), Err(error)) => {
-                    current.last_refusal = Some(format!(
-                        "execution law refresh: {error}; retained installed components because {reason}"
-                    ));
-                    Ok(installed.clone())
-                }
-                (None, refreshed) => refreshed,
-            };
-            match execution {
+            match refreshed {
                 Ok(execution) => {
                     // Every touch law is an anytime enclosure (its threshold
                     // spends the coverage over all counts at once), so an
@@ -5125,8 +4993,7 @@ impl QuotePublisher {
                 latest_zero_time_observation: current.latest_zero_time_observation.as_ref(),
                 published_model: last_publication.as_ref().map(|p| p.model_sha256.as_str()),
                 published_snapshot: last_publication.as_ref().and_then(|p| p.snapshot_sha256.as_deref()),
-                execution_law_withheld: withheld.as_ref().map(|(_, missing)| missing.as_str()),
-                statistics_began_without_history: current.began_without_history.as_deref(),
+                execution_law_withheld: withheld.as_deref(),
                 last_refusal: current.last_refusal.as_deref(),
             },
         ));

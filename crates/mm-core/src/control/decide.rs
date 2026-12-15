@@ -1,6 +1,6 @@
 use super::interval::Interval;
 use super::inventory::SolverWork;
-use super::select::{Candidate, CandidateKind, CandidateLabelStyle, ControlInputs, JointLeg};
+use super::select::{Candidate, CandidateKind, ControlInputs, JointLeg};
 use crate::Result;
 use crate::joint::control::{Action, Command, OrderKey, Plan};
 /// One valued plan.
@@ -50,10 +50,12 @@ pub(crate) struct Selection {
     pub omitted: Vec<(Candidate, String)>,
     /// Index of the first certified positive plan, or None to keep the baseline.
     pub choice: Option<usize>,
+    pub diagnostics: Option<super::select::QuoteDiagnostics>,
     /// The resource that ended the enumeration before every plan was
     /// visited: the plans valued before it keep their B.
-    pub search_ended: Option<String>,
+    pub stopped_positive: bool,
     pub coverage: Coverage,
+    pub matched_rows: usize,
     /// Aggregates over every plan valued or omitted, retained or not
     /// (a streaming selection keeps only the baseline and the current
     /// best in `valued` and the first omission of each kind in `omitted`).
@@ -393,12 +395,9 @@ impl Cut<'_> {
         a: Proposal,
         trials: usize,
         work: &mut dyn SolverWork,
-    ) -> Result<(Interval, f64)> {
+    ) -> Result<(Interval, Score)> {
         let score = self.integrate(a, trials, work)?;
-        Ok((
-            score_interval(score.gain, score.error)?,
-            score.maker_notional,
-        ))
+        Ok((score_interval(score.gain, score.error)?, score))
     }
     fn integrate(&self, a: Proposal, trials: usize, work: &mut dyn SolverWork) -> Result<Score> {
         // Conditional on the price path, venue command outcomes precede
@@ -586,7 +585,6 @@ fn proposal(c: &ControlInputs<'_>, a: Proposal, b: BookCut) -> Result<Candidate>
     }
     Ok(Candidate {
         kind: CandidateKind::Joint { legs },
-        label_style: CandidateLabelStyle::Action,
         plan: Plan { commands },
         risk_increasing: risk,
     })
@@ -608,6 +606,7 @@ pub(crate) fn select(
             score: Interval::point(0.),
         }],
         valued_count: 1,
+        matched_rows: cut.q.paths(),
         ..Default::default()
     };
     let mut proposals = [vec![None], vec![None]];
@@ -775,7 +774,7 @@ pub(crate) fn select(
                     t <= work.elapsed() / u32::try_from(result.coverage.visited).unwrap_or(u32::MAX)
                 }))
         {
-            result.search_ended = Some(POSITIVE_END.to_owned());
+            result.stopped_positive = true;
             break;
         }
         result.coverage.visited += 1;
@@ -806,7 +805,7 @@ pub(crate) fn select(
                 && work.refusals().since(before) == Some(super::inventory::ResourceRefusal::Work)
             {
                 work.recovered();
-                result.search_ended = Some(POSITIVE_END.to_owned());
+                result.stopped_positive = true;
                 result.coverage.visited -= 1;
                 true
             } else {
@@ -852,7 +851,7 @@ pub(crate) fn select(
                 continue;
             }
         }
-        let (score, turnover) = match cut.score(a, count, work) {
+        let (score, moments) = match cut.score(a, count, work) {
             Ok(v) => v,
             Err(reason) => {
                 if finish(work, &mut result) {
@@ -892,6 +891,7 @@ pub(crate) fn select(
         if lower <= 0. && upper > 0. {
             result.numerical_unresolved = true
         }
+        let turnover = moments.maker_notional;
         let v = Valued { candidate, score };
         let best = result.valued.last().unwrap().score.lower;
         if lower > best
@@ -903,6 +903,20 @@ pub(crate) fn select(
                 && turnover > volume)
         {
             volume = turnover;
+            result.diagnostics = [
+                turnover,
+                moments.waiting,
+                moments.exposure,
+                moments.remaining,
+            ]
+            .iter()
+            .all(|v| v.is_finite() && *v >= 0.)
+            .then_some(super::select::QuoteDiagnostics {
+                maker_notional: turnover,
+                release_wait_seconds: moments.waiting,
+                inventory_lots_squared_seconds: moments.exposure,
+                terminal_lots: moments.remaining,
+            });
             if let Some(old) = result.valued.get(1) {
                 result.runner_up_upper = result.runner_up_upper.max(old.score.upper)
             }

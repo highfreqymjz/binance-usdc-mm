@@ -172,6 +172,7 @@ pub struct DecisionSummary {
     pub omissions: usize,
     pub prepared_commands: usize,
     pub economic_qualification: crate::control::select::EconomicQualification,
+    pub quote_diagnostics: Option<crate::control::select::QuoteDiagnostics>,
     pub current: bool,
 }
 
@@ -281,6 +282,7 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
                 omissions: record.decision.omitted_count(),
                 prepared_commands: record.plan.commands.len(),
                 economic_qualification: record.decision.economic_qualification,
+                quote_diagnostics: record.decision.quote_diagnostics,
                 current: decision_current(state, record, now_ns)?,
             })
         })

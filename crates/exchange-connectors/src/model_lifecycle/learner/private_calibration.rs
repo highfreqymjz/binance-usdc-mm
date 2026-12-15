@@ -1690,7 +1690,6 @@ struct Closed {
     /// The latest local instant included in the frozen step.
     observed_ns: u64,
     /// The local receive clock can no longer order a late command receipt.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     clock_interrupted: bool,
     competing_commands: Vec<u64>,
     chosen_sent_before_end: bool,
@@ -1715,7 +1714,7 @@ struct DecisionLabel {
     /// the decision sequence that first froze them).
     decision_sequence: u64,
     core_cut_sequence: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     core_cut_clock_ns: Option<u64>,
     decided_ns: u64,
     version: u64,
@@ -1824,7 +1823,6 @@ struct UnplacedFill {
     sequence: u64,
     state_sequence: u64,
     /// History returned an existing booking whose first WAL record was lost.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     recovered_booking: bool,
     order_id: u64,
     #[serde(deserialize_with = "Option::deserialize")]

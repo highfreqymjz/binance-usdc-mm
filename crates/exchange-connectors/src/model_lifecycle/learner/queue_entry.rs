@@ -27,7 +27,7 @@ struct Entry {
     first_depth: Option<(u64, i64)>,
     booked_fill_lots: i64,
     latest_fill_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     first_fill_after_depth_ms: Option<u64>,
 }
 
@@ -61,9 +61,9 @@ pub(super) struct EntryFeedback {
     /// Last clean account reconciliation with an explicit venue history window.
     fill_integrity: Option<FillIntegrityWatermark>,
     /// The unmerged batch actually observed by the decision-label learner.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     decision_fill_history_ms: Option<[u64; 2]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     history_batch_receive_ns: Option<u64>,
     /// The covered book's level at real entries behind the best against
     /// the model's invariant level law there (#857 F1).
@@ -198,7 +198,7 @@ type CohortKey = (i8, i64, i64, bool);
 struct CensoredAnchor {
     anchor_ms: u64,
     first_fill_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     reconciled_terminal_by_ms: Option<u64>,
 }
 
@@ -214,7 +214,7 @@ struct FillIntegrityWatermark {
     completed_ns: u64,
     snapshot_sha256: String,
     private_watermarks: std::collections::BTreeMap<String, u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     history_ms: Option<[u64; 2]>,
 }
 
@@ -223,7 +223,6 @@ struct FillIntegrityWatermark {
 struct CensoredWindow {
     anchor_ms: u64,
     terminal_ms: u64,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     filled_terminal: bool,
 }
 

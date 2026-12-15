@@ -438,6 +438,7 @@ pub struct DecisionRecord {
     /// The plan the chosen candidate prepares; empty for Keep, Unknown or a
     /// session without send authorization.
     pub plan: Plan,
+    #[serde(deserialize_with = "required_option")]
     pub certificate: Option<DecisionCertificate>,
     /// When the decision lapses: the end of its cut's market applicability
     /// or a calendar node (`State::decide`).
@@ -450,10 +451,9 @@ pub struct DecisionRecord {
     /// Fingerprint of the order and command facts at the decision.
     pub execution_signature: String,
     /// Fingerprint of the market and account facts relevant to quote valuation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub economic_observation: Option<String>,
+    pub economic_observation: String,
     /// Published transition cut when this record authorizes a working change.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub working_transition_cut: Option<String>,
     /// The sequence of the `ServiceIdentity` record of the run that decided:
     /// the source and the approved configuration it was decided under.
@@ -794,7 +794,6 @@ pub enum EventOf<C, M, D, R, F> {
         applied_ns: u64,
         /// The frame arrived on the public connection and proves it alive at
         /// its receive time; the kernel then refreshes derived feed health.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         public_transport: bool,
     },
     ModelFault {
@@ -828,7 +827,6 @@ pub enum EventOf<C, M, D, R, F> {
         now_ns: u64,
         #[serde(deserialize_with = "required_option")]
         memory_cut: Option<u64>,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cuts_verified: bool,
     },
     /// Ends the installed model's epoch: the model, its market state, its
@@ -846,7 +844,6 @@ pub enum EventOf<C, M, D, R, F> {
     InstallControl {
         snapshot: C,
         now_ns: u64,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cuts_verified: bool,
     },
     /// The Learner withdrew control for the installed model.
@@ -858,7 +855,6 @@ pub enum EventOf<C, M, D, R, F> {
         model: M,
         snapshot: Option<C>,
         now_ns: u64,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cuts_verified: bool,
     },
     /// One decision at the current cut (final design §9, §14.2): the
@@ -975,7 +971,6 @@ pub enum EventOf<C, M, D, R, F> {
         #[serde(skip_serializing_if = "Option::is_none")]
         delivery_timeout_ns: Option<u64>,
         now_ns: u64,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         check_command_evidence: bool,
     },
     Timeout {
@@ -1020,11 +1015,9 @@ pub enum EventOf<C, M, D, R, F> {
         /// `10^-18` money units, when it has more decimals than the money
         /// unit (`crate::rounded_atoms`); see `Ledger::cash_event`.
         /// Left out when zero.
-        #[serde(default, skip_serializing_if = "crate::ledger::is_zero")]
         residual: i128,
         /// A transfer, conversion or bonus: booked as cash, but no trading
         /// gain or loss, so excluded from trading P&L. Left out when false.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         capital: bool,
     },
     Trip {
@@ -1443,7 +1436,6 @@ pub struct State {
     #[serde(skip)]
     exit_prefix_cache: [OnceLock<Result<crate::facts::SweepPrefix>>; 2],
     terminal_reports: imbl::OrdMap<u64, TerminalReport>,
-    #[serde(default, skip_serializing_if = "crate::ledger::cold::Index::is_empty")]
     settled_reports: crate::ledger::cold::Index<u64, TerminalReport>,
     #[serde(skip)]
     settled_native_terminals: Vec<SettledNativeTerminal>,
@@ -1460,7 +1452,7 @@ pub struct State {
     pub system_health: Option<crate::health::SystemHealth>,
     /// WAL-ordered budget for new K8 samples. None: no budget granted yet,
     /// sampling paused.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "required_option")]
     calibration_index_budget: Option<u32>,
     /// The installed released model (final design §10): shared, immutable.
     #[serde(deserialize_with = "required_option")]
@@ -1478,9 +1470,7 @@ pub struct State {
     /// The immutable control snapshot the decisions read (final design §11).
     #[serde(deserialize_with = "required_option")]
     pub control: Option<Arc<ControlSnapshot>>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     model_cuts_verified: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     control_cuts_verified: bool,
     /// Public training and scoring cuts from the latest verified installation.
     /// They are retained independently of the active model and control rights.
@@ -1490,7 +1480,7 @@ pub struct State {
     #[serde(deserialize_with = "required_option")]
     previous_market_cut_receipt: Option<MarketCutReceipt>,
     /// Publication time of the most recently withdrawn control snapshot.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "required_option")]
     control_withdrawn_through_ns: Option<u64>,
     /// The last committed decision and the review it is held to.
     #[serde(deserialize_with = "required_option")]
@@ -1531,9 +1521,9 @@ pub struct State {
     pub source_receive_ns: imbl::OrdMap<String, u64>,
     #[serde(deserialize_with = "required_option")]
     pub recovery: Option<crate::recovery::Report>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "required_option")]
     pub handback_sequence: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "required_option")]
     pub operating_opening: Option<OperatingOpening>,
     pub operating_ledger: crate::operating_ledger::OperatingLedger,
     pub transport_evidence: imbl::OrdMap<u64, String>,
@@ -4322,17 +4312,7 @@ impl State {
         let epochs = crate::control::snapshot::EpochTrace::of(
             core_cut.clone(), release.model_install.clone(), release.control.model_sha256.clone(), release.control,
         )?;
-        let (decision, decision_working_cut) = {
-            let needs_working_cut = matches!(
-                &release.control.continuation.approximation,
-                crate::control::snapshot::ContinuationApproximation::Released
-            );
-            let working_cut = needs_working_cut
-                .then(|| self.working_transition_cut_from(
-                    &execution_signature,
-                    &economic_observation,
-                ))
-                .transpose()?;
+        let decision = {
             let control = release.control;
             let deadline = Self::economic_review_deadline(control, inputs.funding_review_limit_ns);
             // The decision holds while its cut applies: until the market
@@ -4346,7 +4326,7 @@ impl State {
             let overlay = std::cell::RefCell::new((
                 Vec::new(), Vec::new(),
             ));
-            let decision = crate::control::select::optimize_live_quotes(
+            crate::control::select::optimize_live_quotes(
                 &inputs, model, control, &self.surface, &epochs, review_ns, started, check_solver_resources,
                 |plan, review_ns, work| {
                     let mut buffers = overlay.borrow_mut();
@@ -4355,8 +4335,7 @@ impl State {
                         plan, now_ns, review_ns, model, &account.obligations, &risk, (overlay, certain), work,
                     )
                 },
-            )?;
-            (decision, working_cut)
+            )?
         };
         let review_ns = decision.review_ns;
         let mut plan = Plan::default();
@@ -4374,15 +4353,9 @@ impl State {
                 core_cut: core_cut.clone(),
             });
         }
-        let working_transition_cut = if !plan.commands.is_empty() {
-            Some(match decision_working_cut {
-                Some(cut) => cut,
-                None => self.working_transition_cut_from(&execution_signature, &economic_observation)?,
-            })
-        } else {
-            None
-        };
-        let economic_observation = Some(economic_observation);
+        let working_transition_cut = (!plan.commands.is_empty())
+            .then(|| self.working_transition_cut_from(&execution_signature, &economic_observation))
+            .transpose()?;
         let reevaluate_ns = window_reset_ns.map_or(review_ns, |reset| reset.min(review_ns));
         Ok(DecisionRecord {
             reevaluate_ns,
@@ -4997,15 +4970,17 @@ impl State {
             return Err(format!("deferred decision is ahead of the state: sequence {} of {}",
                 record.sequence, self.sequence));
         }
-        let economic_observation = record.economic_observation.as_ref()
-            .map(|_| self.economic_observation()).transpose()?;
+        if !crate::control::model::is_sha256(&record.economic_observation) {
+            return Err("invalid decision economic observation digest".into());
+        }
+        let economic_observation = self.economic_observation()?;
         let working_transition_cut = if deferred {
             record.working_transition_cut.clone()
         } else {
             record.working_transition_cut.as_ref().map(|_| {
                 self.working_transition_cut_from(
                     &execution_signature,
-                    economic_observation.as_deref().ok_or("economic cut identity missing")?,
+                    &economic_observation,
                 )
             }).transpose()?
         };
@@ -5021,9 +4996,7 @@ impl State {
             Some("reevaluation")
         } else if record.execution_signature != execution_signature {
             Some("execution signature")
-        } else if !deferred && record.economic_observation.as_ref().is_some_and(|expected| {
-            economic_observation.as_ref() != Some(expected)
-        }) {
+        } else if !deferred && record.economic_observation != economic_observation {
             Some("economic observation")
         } else {
             None
@@ -5041,7 +5014,7 @@ impl State {
         let model_install = self.model_install.as_ref().ok_or("decision without a bound model installation")?;
         if record.epochs.model_sha256 != record.decision.model_sha256
             || record.epochs.value_sha256 != record.decision.basis_sha256
-            || !record.epochs.binds(model_install, &model.sha256()?, control)?
+            || !record.epochs.binds(model_install, &record.decision.model_sha256, control)?
             || control.authorization_sha256 != self.authorization_identity()?
         {
             return Err("decision does not bind the current cut: epochs".into());
@@ -6066,7 +6039,7 @@ impl State {
         }
         if !self.decision_basis_sha256(now_ns)
             .is_ok_and(|basis| basis == last.decision.basis_sha256)
-            || last.economic_observation.as_ref() != Some(&self.economic_observation()?)
+            || last.economic_observation != self.economic_observation()?
         {
             return Ok(now_ns);
         }

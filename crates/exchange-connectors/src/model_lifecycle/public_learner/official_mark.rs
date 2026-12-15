@@ -22,7 +22,7 @@ struct Observation {
     price_atoms: i64,
     /// The Mark's venue precision below the atom (`OfficialMark::residual`);
     /// absent where the venue gave none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     residual: Option<mm_core::facts::SubAtoms>,
     epoch: u64,
     connection: Option<u32>,
@@ -173,9 +173,8 @@ impl ConditionalMoments {
 struct ProspectiveMoments {
     observations: u64,
     unsupported_predictions: u64,
-    #[serde(default, skip_serializing_if = "is_zero")]
     censored_intervals: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     unsupported_observed: Option<UnsupportedObservedMoments>,
     residual_sum: [f64; RESPONSES],
     residual_square_sum: [f64; RESPONSES],
@@ -184,7 +183,6 @@ struct ProspectiveMoments {
     last_sequence: Option<u64>,
 }
 
-fn is_zero(value: &u64) -> bool { *value == 0 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

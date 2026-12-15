@@ -40,7 +40,7 @@
 //!   own checkpoints), the saved statistics continue at the oldest later
 //!   Core checkpoint and the span between is reported as unobserved.
 //!   Only a missing statistics checkpoint permits rebuilding from the
-//!   retained WAL. Invalid checkpoints and failed observations are errors.
+//!   complete WAL. A missing prefix, invalid checkpoint or failed observation is an error.
 use super::{
     background::{self, BackgroundStatus, Kind, Shortage},
     learner::{Awaits, CommandReconciliation, QuotePublisher, ExecutionInputs, LearnerState, Publication},
@@ -475,12 +475,6 @@ pub struct Unobserved {
     /// The Core cut they continue at: records `after + 1 ..= through` are
     /// not in them.
     pub through: u64,
-    /// The ledger's chain confirmed the saved cut by its hash (the retained
-    /// WAL holds the record after that cut, or the writer retains the cut). False:
-    /// the records that would link it are gone, and the checkpoint was
-    /// accepted by its deployment identity and its agreement with the cuts
-    /// and counts the Core state carries as verified.
-    pub saved_cut_authenticated: bool,
     pub reason: String,
 }
 
@@ -489,14 +483,6 @@ struct Formed {
     note: String,
     continued_from: Option<u64>,
     unobserved: Option<Unobserved>,
-    history_lost: Option<String>,
-}
-
-impl Formed {
-    /// No learning checkpoint was continued.
-    fn lost(note: String, reason: String) -> Self {
-        Self { note, continued_from: None, unobserved: None, history_lost: Some(reason) }
-    }
 }
 
 fn read_saved(config: &ConfigFile) -> Result<Option<Saved>> {
@@ -681,37 +667,29 @@ fn restore(config: &Arc<ConfigFile>, head: (u64, [u8; 32])) -> Result<(Learning,
         }
         learning.recovery = recovery;
         let unobserved = (anchor != cut).then(|| Unobserved {
-            after: cut, through: anchor, saved_cut_authenticated: true,
+            after: cut, through: anchor,
             reason: "Core history at the saved cut was reclaimed".into(),
         });
         let note = format!("statistics restored at {cut}, observed after {anchor} through {}", head.0);
-        return Ok((learning, Formed { note, continued_from: Some(cut), unobserved, history_lost: None }, state));
+        return Ok((learning, Formed { note, continued_from: Some(cut), unobserved }, state));
     }
-    let lost = String::from("no learning checkpoint");
+    // Fresh formation requires the complete chain. A suffix cannot
+    // establish the private exposure or the consumed label watermark.
+    if reclaimed {
+        return Err("learning checkpoint missing and Core history incomplete".into());
+    }
     let mut learning = Learning::new(Arc::clone(config))?;
     let mut position = None;
-    let rebuilt = Engine::inspect_history_through_bookmarks(
-        &config.core_wal, config.maximum_record_bytes, head.0, Some(head.1), &mut position, Some(&DECODED_EVENTS),
+    let state = Engine::inspect_history_through_bookmarks(
+        path, limit, head.0, Some(head.1), &mut position, Some(&DECODED_EVENTS),
         |_| true,
         |sequence, hash, _, before, event, after| {
             learning.observe_record(sequence, hash, before, event, after)
         },
-    );
-    match rebuilt {
-        Ok(state) => {
-            learning.recovery.wal_sequence = Some(head.0);
-            let note = format!("{lost}; statistics rebuilt from the retained WAL through {}", head.0);
-            if reclaimed {
-                // Records before the first retained one were never observed.
-                learning.control.begin_without_history(&lost);
-                Ok((learning, Formed::lost(note, lost), state))
-            } else {
-                // The whole ledger from its first record: nothing is missing.
-                Ok((learning, Formed { note, continued_from: None, unobserved: None, history_lost: None }, state))
-            }
-        }
-        Err(reason) => Err(format!("{lost}; WAL rebuild: {reason}")),
-    }
+    )?;
+    learning.recovery.wal_sequence = Some(head.0);
+    let note = format!("statistics formed from the complete WAL through {}", head.0);
+    Ok((learning, Formed { note, continued_from: None, unobserved: None }, state))
 }
 
 enum Job {
@@ -1185,14 +1163,12 @@ pub struct LearningStatus {
     /// Wall time spent forming the statistics at start (checkpoint replay
     /// or WAL rebuild).
     pub formation_ns: u64,
-    /// The learning checkpoint cut the statistics continue from. None: no
-    /// checkpoint was continued and `history_lost` says why.
+    /// No saved cut means formation from the complete Core history.
     pub continued_from: Option<u64>,
     /// Records after that checkpoint the statistics did not observe.
     pub unobserved: Option<Unobserved>,
-    /// Why the statistics hold no history from before they were formed
-    /// (rebuilt from a retained WAL suffix).
-    pub history_lost: Option<String>,
+    /// A failed attempt cannot replace the statistics in force.
+    pub restoration_refusal: Option<String>,
     /// The reconciliation of the command outcome counts (Post rejections,
     /// amend terminations) with every command the Core state retains, made
     /// once after the statistics were formed: what they held, what the
@@ -1757,7 +1733,7 @@ impl Driver {
                 self.status.formed = format!("{reason}; {}", formed.note);
                 self.status.continued_from = formed.continued_from;
                 self.status.unobserved = formed.unobserved;
-                self.status.history_lost = formed.history_lost;
+                self.status.restoration_refusal = None;
                 self.status.commands = None;
                 self.status.last_resynchronized_failure = Some(reason);
                 self.decided = true;
@@ -1774,7 +1750,7 @@ impl Driver {
                 if self.forming == Forming::Asked(false) {
                     self.flow.alarm(format!("statistics not formed: {refusal}"));
                 }
-                self.status.history_lost = Some(refusal);
+                self.status.restoration_refusal = Some(refusal);
                 self.forming = Forming::Refused(cut.0);
                 false
             }
@@ -2120,7 +2096,7 @@ impl Host {
         let forming = Instant::now();
         // The Core state `restore` replayed to is the engine's own.
         let (learning, formed, _) = restore(&config, (sequence, hash))?;
-        if formed.unobserved.is_some() || formed.history_lost.is_some()
+        if formed.unobserved.is_some()
             || formed.continued_from.is_some_and(|saved| engine.retained_checkpoint_hash(saved).is_none())
         {
             // The statistics checkpoint on disk is not at a Core checkpoint
@@ -2146,7 +2122,6 @@ impl Host {
             formation_ns: u64::try_from(forming.elapsed().as_nanos()).unwrap_or(u64::MAX),
             continued_from: formed.continued_from,
             unobserved: formed.unobserved,
-            history_lost: formed.history_lost,
             ..LearningStatus::default()
         };
         let (queue, records) = mpsc::channel();
