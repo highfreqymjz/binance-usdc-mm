@@ -1603,8 +1603,11 @@ pub(crate) fn run_claimed(
                 // Stopped during startup: nothing was connected or sent, so
                 // there is no exit to wait for; the stop is judged at once
                 // (unclean while an account was never reconciled).
-                // A flat stop needs one recovery cycle to sweep and
-                // reconcile. With inventory the stop reduces it to zero
+                // The two serial sweeps precede a full reconciliation.
+                // Keep each request and cycle timeout unchanged. Leave room
+                // for the configured spacing and bounded retries if a read
+                // overlaps a private update or the connection is recovering.
+                // With inventory the stop reduces it to zero
                 // (reduce-only) and exits only once everything is
                 // reconciled; the unit's stop timeout ends a stop that cannot
                 // settle, and the watchdog keeps protecting what is left.
@@ -1612,7 +1615,11 @@ pub(crate) fn run_claimed(
                     eprintln!("stop requested during startup; no connection was opened");
                     Some(Instant::now())
                 } else if engine.state().ledger.position == 0 {
-                    Some(Instant::now().checked_add(Duration::from_millis(execution.recovery.maximum_cycle_ms))
+                    let grace = flat_stop_grace_ms(
+                        execution.maximum_admission_ms, execution.recovery.maximum_cycle_ms,
+                        execution.recovery.light.full_spacing_ms, execution.scheduling.maximum_unconverged_cycles,
+                    )?;
+                    Some(Instant::now().checked_add(Duration::from_millis(grace))
                         .ok_or("shutdown deadline overflow")?)
                 } else {
                     // With inventory the service manager owns the stop deadline.
@@ -3076,6 +3083,25 @@ fn parse_config(bytes: &[u8]) -> Result<ConfigFile> {
         policy.validate()?;
     }
     Ok(config)
+}
+
+fn flat_stop_grace_ms(admission: u64, cycle: u64, spacing: u64, attempts: u32) -> Result<u64> {
+    let retries = attempts.checked_sub(1).ok_or("missing shutdown recovery attempts")?;
+    // full_spacing is measured start-to-start.
+    let recovery = cycle.max(spacing).checked_mul(u64::from(retries))
+        .and_then(|v| v.checked_add(cycle)).ok_or("shutdown cycle overflow")?;
+    admission.checked_mul(2).and_then(|v| v.checked_add(recovery))
+        .ok_or_else(|| "shutdown sweep overflow".into())
+}
+
+#[cfg(test)]
+#[test]
+fn flat_stop_accounts_for_sweeps_and_recovery_spacing() {
+    assert_eq!(flat_stop_grace_ms(350, 950, 5000, 1).unwrap(), 1650);
+    assert_eq!(flat_stop_grace_ms(350, 950, 5000, 2).unwrap(), 6650);
+    assert_eq!(flat_stop_grace_ms(350, 950, 1, 2).unwrap(), 2600);
+    assert!(flat_stop_grace_ms(350, 950, 1, 0).is_err());
+    assert!(flat_stop_grace_ms(u64::MAX, 950, 1, 2).is_err());
 }
 
 /// A clean stop requires facts, not elapsed time or a successful cancel HTTP.

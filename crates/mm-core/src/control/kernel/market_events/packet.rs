@@ -68,7 +68,7 @@ impl Impact {
         bbo: [i64; 2],
         tick: i64,
         probability: f64,
-    ) -> Result<JointMark> {
+    ) -> Result<Option<JointMark>> {
         let core = &state.core;
         let mut next = bbo;
         let mut changes = Vec::with_capacity(7);
@@ -118,16 +118,16 @@ impl Impact {
             }
         }
         if next[0] <= 0 || next[1] <= next[0] {
-            return Err("Unknown: joint packet impact outside the book".into());
+            return Ok(None);
         }
         changes.push(Change::EconomicBbo(Some(next)));
-        Ok(JointMark { driver: 0, demand_delta: [0; 2],
+        Ok(Some(JointMark { driver: 0, demand_delta: [0; 2],
             probability,
             changes,
             condition: core.market,
             phase: None,
             observed: true,
-        })
+        }))
     }
 }
 
@@ -151,6 +151,7 @@ pub(super) fn compose(
     labels: impl Iterator<Item = (usize, f64)>,
     events: &mut Vec<PredictedEvent>,
     start: usize,
+    opening: bool,
     work: &mut dyn SolverWork,
 ) -> Result<f64> {
     // Each label provides the rate of the unresolved part separately.
@@ -297,45 +298,31 @@ pub(super) fn compose(
         mix(conditional, rho * channel_rate / rate)?;
     }
     let mut missing = all.remove(&stop).unwrap_or(0.);
-    if missing > 0.0 {
-        // This opening already admits a bounded stopped packet. Even
-        // individually valid labels can exhaust the spread together.
-        // Check after convolution: a partial displacement may be undone
-        // by a later label. Do not condition away these complete packets
-        // or discard all the other exits from the row.
-        work.charge(all.len())?;
-        all.retain(|impact, probability| {
-            let bid = i128::from(bbo[0]) + i128::from(impact.delta[0]);
-            let ask = i128::from(bbo[1]) + i128::from(impact.delta[1]);
-            if bid > 0 && bid < ask {
-                true
-            } else {
-                missing += *probability;
-                false
-            }
-        });
+    // Check the completed packet *after* applying retained-order
+    // constraints. A valid unconstrained move can cross the held price.
+    // An eligible opening can stop even when no label was missing.
+    work.charge(all.len())?;
+    reserve_solver_items::<(JointMark, [Change; 7])>(work, all.len())?;
+    let mut marks = Vec::with_capacity(all.len());
+    let mut known = 0.;
+    let terms = all.len() + 1;
+    for (impact, probability) in all {
+        match impact.mark(state, bbo, tick, probability)? {
+            Some(mark) => { known += probability; marks.push(mark); }
+            None if opening => missing += probability,
+            None => return Err("Unknown: joint packet impact outside the book".into()),
+        }
     }
-    let known = if missing == 0. {
-        compound
-    } else {
-        all.values().sum::<f64>()
-    };
-    if (missing + known - compound).abs() > 64. * f64::EPSILON * (all.len() + 1) as f64 * compound {
+    if (missing + known - compound).abs() > 64. * f64::EPSILON * terms as f64 * compound {
         return Err("Unknown: packet mass does not close".into());
     }
-    if known == 0. {
-        return Ok(rate.mul_add(missing, single_missing));
-    }
-    reserve_solver_items::<(JointMark, [Change; 7])>(work, all.len())?;
-    let mut marks = all
-        .into_iter()
-        .map(|(x, p)| x.mark(state, bbo, tick, p / known))
-        .collect::<Result<Vec<_>>>()?;
-    normalize(&mut marks)?;
     let stopped = rate.mul_add(missing, single_missing);
-    if (missing > 0. && stopped == 0.) || rate * known == 0. {
+    if (missing > 0. && rate * missing == 0.) || (known > 0. && rate * known == 0.) {
         return Err("Unknown: packet hazard underflows".into());
     }
+    if known == 0. { return Ok(stopped); }
+    for mark in &mut marks { mark.probability /= known; }
+    normalize(&mut marks)?;
     if events.len() == events.capacity() {
         reserve_solver_items::<PredictedEvent>(work, 1)?;
         events.try_reserve_exact(1).map_err(|_| crate::control::inventory::allocation_refused(work, "compound event"))?;

@@ -1211,13 +1211,7 @@ impl<'a> ProductionLaw<'a> {
                 let sizes = &model.market.parameters.packet_sizes;
                 // Label probabilities depend on rate ratios. Until they
                 // are re-proved, only identical rates share compound marks.
-                let compound = sizes.last().is_some_and(|p| p.0 > 1);
-                let mixture = compound.then(|| crate::joint::controller::fingerprint(&rates)).transpose()?;
-                if compound {
-                    for row in &mut rates {
-                        if !row.is_empty() { *row = Arc::from([row.iter().sum::<f64>()]); }
-                    }
-                }
+                let mixture = packet_template(sizes, &mut rates)?;
                 let key = crate::joint::controller::fingerprint(&(
                     tick_atoms, channels, &response.joint_classes, &mark, &shift, &phases,
                     queue, &model.execution.service, &model.execution.disposal_depth,
@@ -1253,6 +1247,30 @@ impl<'a> ProductionLaw<'a> {
             identity,
         })
     }
+}
+
+// A mixed packet law already stores singleton rates times P(K=1)
+// followed by the compound clock. Its complete rate vector is part
+// of the cache key, so no event may be rebound on a hit.
+fn packet_template(sizes: &[(u64,u64)], rates: &mut [Arc<[f64]>]) -> Result<Option<String>> {
+    if sizes.last().is_none_or(|p| p.0 <= 1) { return Ok(None); }
+    let identity = crate::joint::controller::fingerprint(&rates)?;
+    for row in rates { *row = Arc::default(); }
+    Ok(Some(identity))
+}
+
+#[cfg(test)]
+#[test]
+fn mixed_packet_cache_preserves_split_clocks() {
+    let mut rates = [Arc::<[f64]>::from([2., 6.])];
+    assert_eq!(packet_template(&[(1,1)], &mut rates).unwrap(), None);
+    assert_eq!(&*rates[0], &[2.,6.]);
+    let id = packet_template(&[(1,3),(2,1)], &mut rates).unwrap().unwrap();
+    let clocks = [1.5,4.5,2.];
+    let rebound = std::array::from_fn::<_,3,_>(|i| rates[0].get(i).copied().unwrap_or(clocks[i]));
+    assert_eq!(rebound, clocks);
+    let mut other = [Arc::<[f64]>::from([6., 2.])];
+    assert_ne!(packet_template(&[(1,3),(2,1)], &mut other).unwrap().unwrap(), id);
 }
 
 // Match exactly the event order in trades() and predict_state(). Only
@@ -3367,7 +3385,7 @@ impl ProductionLaw<'_> {
         let mut stopped = crate::control::inventory::with_workspace(work,
             |&(_, retained)| retained,
             |work| {
-                let stopped = packet::compose(state, self.tick_atoms, self.market, labels, out, first_trade, work)?;
+                let stopped = packet::compose(state, self.tick_atoms, self.market, labels, out, first_trade, opening, work)?;
                 let retained = out[first_trade..].iter().fold(0u64, |sum, event| {
                     event.marks.iter().fold(sum.saturating_add(crate::control::inventory::vec_heap(&event.marks)),
                         |sum, mark| sum.saturating_add(crate::control::inventory::vec_heap(&mark.changes)))
