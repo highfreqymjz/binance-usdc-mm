@@ -7,16 +7,8 @@ use crate::joint::control::{Action, Command, OrderKey, Plan};
 #[derive(Clone, Debug)]
 pub(crate) struct Valued {
     pub candidate: Candidate,
-    /// A(a) and ε(a) against a0 (0 and 0 for a0 itself).
-    pub advantage: f64,
-    pub error: f64,
-}
-
-impl Valued {
-    /// B(a) = A(a) − ε(a).
-    pub(crate) fn bound(&self) -> f64 {
-        advantage_interval(self).map_or(f64::NEG_INFINITY, |v| v.lower)
-    }
+    /// One outward-rounded interval, shared by admission, ranking and recording.
+    pub score: Interval,
 }
 /// What became of one side's passive prices in the enumeration.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -26,33 +18,20 @@ pub(crate) struct SideCoverage {
     /// Prices with no legal size (venue minimum, mandate capacity or
     /// inventory room).
     pub no_legal_quantity: u32,
-    /// Prices whose every legal size was valued as a one-sided plan.
+    /// Prices with at least one fully valued proposal.
     pub valued: u32,
-    /// Prices with a legal size the enumeration did not reach.
+    /// Prices with no supported size proposal.
     pub uncovered: u32,
-    /// Prices with a size the quote gate, request quota or reachable
-    /// lattice refused at the cut.
-    pub refused: u32,
-    /// Legal prices inside the covered book without a queue law on the
-    /// side: outside the covered domain.
-    pub lawless: u32,
-    /// Sizes the venue and mandate admit above the inventory room.
-    pub sizes_beyond_room: u64,
-    /// Deepest distance with a law, in ticks. Intermediate distances may be missing:
-    /// deeper legal prices are outside the covered domain.
-    pub covered_depth_ticks: u64,
 }
 
 /// Coverage of the direct enumeration (§6.1 "evaluated/eligible/uncovered
 /// counts"). Plan counts saturate at u64::MAX.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Coverage {
-    pub next_post: Option<usize>,
     /// Plans of the covered legal domain: Keep, one-sided, non-crossing pairs.
     pub plans: u64,
     /// Plans the enumeration reached (valued or omitted with a reason).
     pub visited: u64,
-    pub bounded: u64,
     pub valued: u64,
     /// Two-sided plans of the domain, and of them valued.
     pub pairs: u64,
@@ -89,26 +68,32 @@ pub(crate) struct Selection {
     pub numerical_unresolved_posts: [bool; 2],
     pub model_unidentified: bool,
 }
-fn quota_admits(cut: &ControlInputs<'_>, plan: &Plan) -> Result<bool> {
+// Request windows are immutable during selection. Cache only the capacity
+// of each operation, never a reservation or an authorization to dispatch.
+fn quota_admits(
+    cut: &ControlInputs<'_>,
+    plan: &Plan,
+    capacity: &mut [Option<u64>; 3],
+) -> Result<bool> {
     use super::model::CommandOperation;
-    for operation in [
-        CommandOperation::Post,
-        CommandOperation::Cancel,
-        CommandOperation::Amend,
-    ] {
-        let count = plan
-            .commands
-            .iter()
-            .filter(|command| {
-                matches!(
-                    (&command.action, operation),
-                    (Action::Post { .. }, CommandOperation::Post)
-                        | (Action::Cancel { .. }, CommandOperation::Cancel)
-                        | (Action::Amend { .. }, CommandOperation::Amend)
-                )
-            })
-            .count() as u64;
-        if count > 0 && count > cut.admitted(operation)? {
+    let mut counts = [0u64; 3];
+    for command in &plan.commands {
+        let (i, operation) = match &command.action {
+            Action::Post { .. } => (0, CommandOperation::Post),
+            Action::Cancel { .. } => (1, CommandOperation::Cancel),
+            Action::Amend { .. } => (2, CommandOperation::Amend),
+            Action::Reduce { .. } => return Ok(false),
+        };
+        let limit = match capacity[i] {
+            Some(n) => n,
+            None => {
+                let n = cut.admitted(operation)?;
+                capacity[i] = Some(n);
+                n
+            }
+        };
+        counts[i] += 1;
+        if counts[i] > limit {
             return Ok(false);
         }
     }
@@ -129,10 +114,6 @@ fn mandate_permits(cut: &ControlInputs<'_>, plan: &Plan) -> bool {
 }
 
 pub(crate) const POSITIVE_END: &str = "Anytime: positive lower bound, global ranking incomplete";
-pub(crate) fn advantage_interval(valued: &Valued) -> Result<Interval> {
-    score_interval(valued.advantage, valued.error)
-}
-
 /// Use the same outward endpoints for scheduling, selection and the WAL.
 pub(super) fn score_interval(center: f64, radius: f64) -> Result<Interval> {
     Interval::point(center).add(Interval::new(-radius, radius)?)
@@ -144,7 +125,7 @@ use super::{
     select::{
         Decision, FillForecastMoments, FillForecastOutcome, JointFillForecast, OrderFillForecast,
     },
-    surface::{Action as Move, BookCut, Economics, GRID, Leg, Query, Score, Surface},
+    surface::{Action as Move, BookCut, Economics, GRID, KeepValue, Leg, Query, Score, Surface},
 };
 pub(crate) fn timing(model: &Model) -> Result<(u64, u64, u64)> {
     // Round observed latency and memory half-life to dyadic ns buckets to
@@ -166,13 +147,13 @@ pub(crate) fn timing(model: &Model) -> Result<(u64, u64, u64)> {
         })
         .reduce(f64::max)
         .ok_or("Unknown: no command times")?;
-    let beta = model
+    let (beta, slow) = model
         .market
         .parameters
         .beta
         .iter()
-        .copied()
-        .reduce(f64::max)
+        .map(|&v| (v, v))
+        .reduce(|(fast, slow), (v, _)| (fast.max(v), slow.min(v)))
         .ok_or("Unknown: no memory rate")?;
     let bucket = |seconds: f64| {
         ((seconds * 1e9).ceil() as u64)
@@ -181,14 +162,6 @@ pub(crate) fn timing(model: &Model) -> Result<(u64, u64, u64)> {
     };
     let l = bucket(lag)?;
     let h = bucket((std::f64::consts::LN_2 / beta).max(2. * lag))?;
-    let slow = model
-        .market
-        .parameters
-        .beta
-        .iter()
-        .copied()
-        .reduce(f64::min)
-        .ok_or("Unknown: memory")?;
     let release = bucket((std::f64::consts::LN_2 / slow).max(2. * lag))?;
     if h <= l || h.checked_add(release).is_none() {
         return Err("Unknown: latency support".into());
@@ -307,8 +280,14 @@ struct Cut<'a> {
     maker: MakerFee,
     old: [Option<Leg>; 2],
     queue: [Vec<(i64, f64)>; 2],
+    baseline: Option<Vec<KeepValue>>,
 }
-fn prepare<'a>(surface: &'a Surface, c: &ControlInputs<'_>, m: &Model) -> Result<Cut<'a>> {
+fn prepare<'a>(
+    surface: &'a Surface,
+    c: &ControlInputs<'_>,
+    m: &Model,
+    valuation: Option<&mut dyn SolverWork>,
+) -> Result<Cut<'a>> {
     let (h, l, release) = timing(m)?;
     if c.official_mark.price_atoms <= 0
         || c.official_mark.receive_ns > c.now_ns
@@ -333,15 +312,11 @@ fn prepare<'a>(surface: &'a Surface, c: &ControlInputs<'_>, m: &Model) -> Result
         .ok_or("Unknown: insufficient paired support")?;
     let maker =
         MakerFee::new(c.contract, c.now_ns)?.with_fee_residual_law(&m.execution.fee_residual)?;
-    let taker = MakerFee::taker(c.contract, c.now_ns)?;
     let e = Economics {
         wealth: c.economic_wealth.ok_or("Unknown: wealth")?.lower,
         tick: c.money_per_lot_tick,
-
         inventory: c.inventory_lots,
     };
-    q.price_fees(e, maker, taker)
-        .ok_or("Unknown: fee lattice or starting depth")?;
     let mut old = [None; 2];
     let mut queue = [vec![(0, 1.)], vec![(0, 1.)]];
     for o in c.orders.iter().filter(|o| o.remaining_lots > 0) {
@@ -378,7 +353,24 @@ fn prepare<'a>(surface: &'a Surface, c: &ControlInputs<'_>, m: &Model) -> Result
         .confirmation_latency
         .as_ref()
         .ok_or("Unknown: command law")?;
+    let baseline = if let Some(work) = valuation {
+        q.price_fees(e, maker, MakerFee::taker(c.contract, c.now_ns)?)
+            .ok_or("Unknown: fee lattice or starting depth")?;
+        // Both dimensions are bounded by SUPPORT before allocation.
+        let n = queue[0].len() * queue[1].len() * q.paths();
+        work.reserve(n * std::mem::size_of::<KeepValue>())?;
+        let mut cache = Vec::new();
+        cache.try_reserve_exact(n).map_err(|_| {
+            work.refuse(super::inventory::ResourceRefusal::Memory);
+            "Unknown: Keep workspace"
+        })?;
+        cache.resize_with(n, KeepValue::new);
+        Some(cache)
+    } else {
+        None
+    };
     Ok(Cut {
+        baseline,
         horizon: h,
         lag: l,
         release,
@@ -396,16 +388,19 @@ fn prepare<'a>(surface: &'a Surface, c: &ControlInputs<'_>, m: &Model) -> Result
 }
 type Proposal = [Option<Move>; 2];
 impl Cut<'_> {
-    fn score(&self, a: Proposal, trials: usize, work: &mut dyn SolverWork) -> Result<Score> {
-        self.integrate(a, trials, work, false)
-    }
-    fn integrate(
+    fn score(
         &self,
         a: Proposal,
         trials: usize,
         work: &mut dyn SolverWork,
-        trace: bool,
-    ) -> Result<Score> {
+    ) -> Result<(Interval, f64)> {
+        let score = self.integrate(a, trials, work)?;
+        Ok((
+            score_interval(score.gain, score.error)?,
+            score.maker_notional,
+        ))
+    }
+    fn integrate(&self, a: Proposal, trials: usize, work: &mut dyn SolverWork) -> Result<Score> {
         // Conditional on the price path, venue command outcomes precede
         // service after the latency boundary. A rejection keeps the old order.
         let distribution = |s: usize| -> Result<[(Option<Move>, f64); 3]> {
@@ -442,8 +437,12 @@ impl Cut<'_> {
         let asks = distribution(1)?;
         let mut result = Score::default();
         let mut variance = 0.;
-        for &(z0, p0) in &self.queue[0] {
-            for &(z1, p1) in &self.queue[1] {
+        for (i, &(z0, p0)) in self.queue[0].iter().enumerate() {
+            for (j, &(z1, p1)) in self.queue[1].iter().enumerate() {
+                let baseline = self.baseline.as_ref().map(|cache| {
+                    let start = (i * self.queue[1].len() + j) * self.q.paths();
+                    &cache[start..start + self.q.paths()]
+                });
                 let mut conditional = 0.;
                 for (bid, p) in bids {
                     for (ask, r) in asks {
@@ -463,22 +462,34 @@ impl Cut<'_> {
                         });
                         let score = self
                             .q
-                            .tilted(actions, self.e, trials, self.tilt, self.post_shift, trace)
+                            .tilted(
+                                actions,
+                                self.e,
+                                trials,
+                                self.tilt,
+                                self.post_shift,
+                                baseline,
+                            )
                             .ok_or("Unknown: terminal depth or moments")?;
                         let w = p0 * p1 * p * r;
-                        conditional += p * r * score.gain;
-                        result.gain += w * score.gain;
-                        result.error += w * score.error;
-                        for i in 0..2 {
-                            result.fills[i] += w * score.fills[i];
-                            result.lots[i] += w * score.lots[i];
-                            result.lots2[i] += w * score.lots2[i];
-                            result.mark[i] += w * score.mark[i]
+                        if baseline.is_some() {
+                            result.maker_notional += w * score.maker_notional;
+                            conditional += p * r * score.gain;
+                            result.gain += w * score.gain;
+                            result.error += w * score.error;
+                            result.waiting += w * score.waiting;
+                            result.exposure += w * score.exposure;
+                            result.remaining += w * score.remaining;
+                            continue;
                         }
                         for i in 0..2 {
+                            result.lots[i] += w * score.lots[i];
+                            result.fills[i] += w * score.fills[i];
+                            result.lots2[i] += w * score.lots2[i];
+                            result.mark[i] += w * score.mark[i];
                             for j in 0..2 {
                                 result.cumulative[i][j] += w * score.cumulative[i][j];
-                                result.sensitivity[i][j] += w * score.sensitivity[i][j]
+                                result.sensitivity[i][j] += w * score.sensitivity[i][j];
                             }
                         }
                         result.joint += w * score.joint;
@@ -589,13 +600,12 @@ pub(crate) fn select(
     work: &mut dyn SolverWork,
 ) -> Result<Selection> {
     work.reserve(super::surface::SCRATCH_BYTES)?;
-    let cut = prepare(surface, c, m)?;
+    let cut = prepare(surface, c, m, Some(work))?;
     let b = cut.q.b;
     let mut result = Selection {
         valued: vec![Valued {
             candidate: keep,
-            advantage: 0.,
-            error: 0.,
+            score: Interval::point(0.),
         }],
         valued_count: 1,
         ..Default::default()
@@ -651,11 +661,14 @@ pub(crate) fn select(
                 stats.no_legal_quantity += 1;
                 continue;
             }
-            let fee = cut
-                .maker
-                .split_lot(price)
-                .ok_or("Unknown: price fee")?
-                .upper;
+            let fee = if k == 0 {
+                touch_fee
+            } else {
+                cut.maker
+                    .split_lot(price)
+                    .ok_or("Unknown: price fee")?
+                    .upper
+            };
             let sizes = cut.q.sizes(s, k, min, cap, fee, cut.e);
             if sizes.is_empty() {
                 stats.uncovered += 1;
@@ -685,17 +698,19 @@ pub(crate) fn select(
                 *item = Some((leg, ahead));
             }
         }
-        let bounds = |s: usize, k: usize| -> Option<(Leg, i64)> {
-            let mut it = proposals[s]
-                .iter()
-                .filter_map(|p| p.and_then(|p| p.new))
-                .filter(|l| l.k == k);
-            let lo = it.next()?;
-            Some((lo, it.last().unwrap_or(lo).n))
-        };
+        let bounds: [[Option<(Leg, i64)>; GRID]; 2] = std::array::from_fn(|s| {
+            std::array::from_fn(|k| {
+                let mut it = proposals[s]
+                    .iter()
+                    .filter_map(|p| p.and_then(|p| p.new))
+                    .filter(|l| l.k == k);
+                let lo = it.next()?;
+                Some((lo, it.next_back().unwrap_or(lo).n))
+            })
+        });
         for i in 0..GRID {
             for j in 0..GRID {
-                let (Some((x, u)), Some((y, v))) = (bounds(0, i), bounds(1, j)) else {
+                let (Some((x, u)), Some((y, v))) = (bounds[0][i], bounds[1][j]) else {
                     continue;
                 };
                 if b.px(0, i) >= b.px(1, j) {
@@ -750,7 +765,8 @@ pub(crate) fn select(
         .iter()
         .skip(1)
         .flat_map(|&x| proposals[1].iter().skip(1).map(move |&y| [x, y]));
-    let mut volume = 0.;
+    let mut volume: f64 = 0.;
+    let mut capacity = [None; 3];
     result.coverage.visited = 1;
     'search: for [bid, ask] in individual.chain(extra).chain(pairs) {
         if result.choice.is_some()
@@ -765,10 +781,17 @@ pub(crate) fn select(
         result.coverage.visited += 1;
 
         let a = [bid, ask];
+        // Individual proposals precede every pair. A failed or unidentified
+        // single cannot become admissible by retrying it on the same cut.
+        let single = (bid.is_some() != ask.is_some()).then(|| {
+            let s = usize::from(bid.is_none());
+            singles[s].push((a[s].unwrap(), false));
+            s
+        });
         let candidate = proposal(c, a, b)?;
         if !mandate_permits(c, &candidate.plan)
             || candidate.plan.commands.len() > c.request_headroom as usize
-            || !quota_admits(c, &candidate.plan)?
+            || !quota_admits(c, &candidate.plan, &mut capacity)?
         {
             result.coverage.quota_refused += 1;
             result.coverage.refused += 1;
@@ -811,7 +834,7 @@ pub(crate) fn select(
                     one[s] = Some(leg);
                     let plan = proposal(c, one, b)?;
                     let ok = match legal(&plan, work).and_then(|_| cut.score(one, count, work)) {
-                        Ok(v) => v.gain > v.error,
+                        Ok((interval, _)) => interval.lower > 0.,
                         Err(_) if finish(work, &mut result) => break 'search,
                         Err(reason) if work.refused_since(before) => return Err(reason),
                         Err(_) => false,
@@ -829,7 +852,7 @@ pub(crate) fn select(
                 continue;
             }
         }
-        let score = match cut.score(a, count, work) {
+        let (score, turnover) = match cut.score(a, count, work) {
             Ok(v) => v,
             Err(reason) => {
                 if finish(work, &mut result) {
@@ -846,12 +869,10 @@ pub(crate) fn select(
                 continue;
             }
         };
-        if bid.is_some() != ask.is_some() {
-            let s = usize::from(bid.is_none());
-            singles[s].push((a[s].unwrap(), score.gain > score.error))
+        let Interval { lower, upper } = score;
+        if let Some(s) = single {
+            singles[s].last_mut().unwrap().1 = lower > 0.;
         }
-        let lower = score.gain - score.error;
-        let upper = score.gain + score.error;
         if bid.is_some() && ask.is_some() {
             result.coverage.pairs_valued += 1
         }
@@ -871,22 +892,19 @@ pub(crate) fn select(
         if lower <= 0. && upper > 0. {
             result.numerical_unresolved = true
         }
-        let v = Valued {
-            candidate,
-            advantage: score.gain,
-            error: score.error,
-        };
-        let best = result.valued.last().unwrap().bound().max(0.);
-        let turnover = score.lots.iter().sum::<f64>();
-        if v.bound() > best
+        let v = Valued { candidate, score };
+        let best = result.valued.last().unwrap().score.lower;
+        if lower > best
             || (best > 0.
-                && v.bound() == best
+                && lower == best
                 && c.volume_rate.is_some_and(|v| v > 0.)
+                && volume.is_finite()
+                && turnover.is_finite()
                 && turnover > volume)
         {
             volume = turnover;
             if let Some(old) = result.valued.get(1) {
-                result.runner_up_upper = result.runner_up_upper.max(old.advantage + old.error)
+                result.runner_up_upper = result.runner_up_upper.max(old.score.upper)
             }
             result.valued.truncate(1);
             result.valued.push(v);
@@ -895,7 +913,7 @@ pub(crate) fn select(
             result.runner_up_upper = result.runner_up_upper.max(upper)
         }
     }
-    if count == 1 && result.coverage.sides.iter().any(|s| s.uncovered > 0) {
+    if result.coverage.sides.iter().any(|s| s.uncovered > 0) {
         result.model_unidentified = true
     }
     Ok(result)
@@ -909,7 +927,7 @@ pub(crate) fn forecasts(
     work: &mut dyn SolverWork,
 ) -> Result<FillForecastOutcome> {
     work.reserve(super::surface::SCRATCH_BYTES)?;
-    let mut cut = prepare(surface, c, m)?;
+    let mut cut = prepare(surface, c, m, None)?;
     let mut a = [None, None];
     if let Some(chosen) = d.chosen() {
         for cmd in &chosen.candidate.plan.commands {
@@ -962,15 +980,19 @@ pub(crate) fn forecasts(
             }
         }
     }
-    let score = cut.integrate(a, 1, work, true)?;
+    let score = cut.integrate(a, 1, work)?;
     let applied = cut.tilt;
     cut.tilt = [0.; 2];
-    let unchanged = applied == cut.tilt && cut.post_shift == [0.; 2];
+    // A post shift has no effect on an existing order or an idle side.
+    let unchanged = applied == cut.tilt
+        && (0..2).all(|s| {
+            cut.post_shift[s] == 0. || cut.old[s].is_some() || a[s].is_none_or(|p| p.new.is_none())
+        });
     cut.post_shift = [0.; 2];
     let base = if unchanged {
         score
     } else {
-        cut.integrate(a, 1, work, true)?
+        cut.integrate(a, 1, work)?
     };
     let (h, lag) = (cut.horizon, cut.lag);
     for o in &mut orders {

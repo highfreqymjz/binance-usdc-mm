@@ -644,7 +644,11 @@ impl Surface {
             total += weight;
             rows.push((row.as_ref(), weight));
         }
-        if rows.len() < 2 || !total.is_finite() || total <= 0. || !theo.is_finite() {
+        if !(2..=SUPPORT).contains(&rows.len())
+            || !total.is_finite()
+            || total <= 0.
+            || !theo.is_finite()
+        {
             return None;
         }
         for (_, v) in &mut rows {
@@ -724,10 +728,8 @@ pub struct Economics {
 #[derive(Default, Clone, Copy, Debug)]
 pub struct Score {
     pub gain: f64,
+    pub maker_notional: f64,
     pub error: f64,
-    pub cash: f64,
-    pub second: f64,
-    pub paired_second: f64,
     pub cumulative: [[f64; 2]; 2],
     pub fills: [f64; 2],
     pub lots: [f64; 2],
@@ -738,7 +740,6 @@ pub struct Score {
     pub waiting: f64,
     pub exposure: f64,
     pub remaining: f64,
-    pub effective: f64,
     pub sensitivity: [[f64; 2]; 2],
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -796,31 +797,37 @@ fn utility(c: f64, w: f64) -> f64 {
     let z = c / w;
     if c < 0. { z - z * z * 0.5 } else { z.ln_1p() }
 }
+pub(super) type KeepValue = std::cell::OnceCell<Option<f64>>;
+type Fills = [(f64, f64, f64); 2];
+
+// Entry offsets already include the actual partial lots at each price,
+// including the old generation before an amendment. Translate once to
+// the live origin. Release activity after H is outside the comparison.
+fn maker_notional(fills: Fills, mid: f64, tick: f64) -> f64 {
+    fills
+        .into_iter()
+        .map(|(n, entry, _)| n * mid + entry)
+        .sum::<f64>()
+        * tick
+}
 impl Sample {
+    fn fills(&self, actions: [Action; 2]) -> Fills {
+        array::from_fn(|s| actions[s].filled(self, s))
+    }
     fn cash(
         &self,
-        actions: [Action; 2],
+        fills: Fills,
         e: Economics,
         fees: &Fees,
-        score: &mut Score,
-        w: f64,
+        diagnostic: Option<(&mut Score, f64)>,
     ) -> Option<f64> {
         let m = self.end.mid() - self.start.mid();
         let mut q = e.inventory as f64;
         let mut c = q * m * e.tick;
-        let mut f = [0.; 2];
-        for s in 0..2 {
-            let (v, entry, cost) = actions[s].filled(self, s);
-            f[s] = v;
+        for (s, (v, entry, cost)) in fills.into_iter().enumerate() {
             c += (v * m - entry) * sign(s) as f64 * e.tick - cost;
             q += sign(s) as f64 * v;
-            score.fills[s] += w * f64::from(v > 0.);
-            score.lots[s] += w * v;
-            score.lots2[s] += w * v * v;
-            score.mark[s] += w * v * m;
         }
-        score.joint += w * f64::from(f[0] > 0. && f[1] > 0.);
-        score.cross += w * f[0] * f[1];
         if q != 0. {
             let s = usize::from(q > 0.);
             let l = self.release[s];
@@ -832,10 +839,12 @@ impl Sample {
             let side = q.signum();
             c += side * out * (self.end.price[s] as f64 - self.end.mid()) * e.tick
                 - out * fees.maker[s];
-            let (wait, area) = self.exits[s].exposure(q.abs(), self.release_ns);
-            score.waiting += w * wait;
-            score.exposure += w * area;
-            score.remaining += w * rest;
+            if let Some((score, w)) = diagnostic {
+                let (wait, area) = self.exits[s].exposure(q.abs(), self.release_ns);
+                score.waiting += w * wait;
+                score.exposure += w * area;
+                score.remaining += w * rest;
+            }
             if rest > 0. {
                 c += rest * side * (self.last.mid() - self.end.mid()) * e.tick
                     - self.last.sweep(1 - s, rest, e.tick, fees)?;
@@ -902,11 +911,13 @@ impl Query<'_> {
         trials: usize,
         tilt: [f64; 2],
         post_shift: [f64; 2],
-        trace: bool,
+        // Only valuation needs cash. Each FIFO pair owns its own slice
+        // of unweighted Keep utilities for the lifetime of this cut.
+        baseline: Option<&[KeepValue]>,
     ) -> Option<Score> {
         if !(e.wealth > 0.
             && e.tick > 0.
-            && self.fees.len() == self.rows.len()
+            && baseline.is_none_or(|k| k.len() == self.rows.len() && self.fees.len() == k.len())
             && e.wealth.is_finite())
             || a.iter().any(|p| {
                 p.new
@@ -928,7 +939,7 @@ impl Query<'_> {
         let initial = self.initial;
         // Price calibration is conditional on the joint execution class.
         // It must not alter the probability of either fill or their intersection.
-        let mut data = [(0usize, [0.; 2], 0.); SUPPORT];
+        let mut data = [(0usize, [(0., 0., 0.); 2], 0.); SUPPORT];
         let mut mass = [0.; 4];
         let mut high = [f64::NEG_INFINITY; 4];
         let mut norm = [0.; 4];
@@ -940,7 +951,8 @@ impl Query<'_> {
             }) {
                 return None;
             }
-            let v: [f64; 2] = array::from_fn(|s| a[s].filled(row, s).0);
+            let fills = row.fills(a);
+            let v = fills.map(|f| f.0);
             let group = usize::from(v[0] > 0.) + 2 * usize::from(v[1] > 0.);
             let f = v.map(|n| n * (row.end.mid() - row.start.mid()));
             let logit = f[0] * tilt[0] + f[1] * tilt[1];
@@ -949,7 +961,7 @@ impl Query<'_> {
             }
             high[group] = high[group].max(logit);
             mass[group] += base;
-            data[idx] = (group, f, logit);
+            data[idx] = (group, fills, logit);
         }
         // Apply policy calibration only on new posts. Within each
         // command/FIFO branch preserve structural zeros and the joint
@@ -973,51 +985,85 @@ impl Query<'_> {
                 *m /= z;
             }
         }
-        for (&(_, base), &(g, _, l)) in self.rows.iter().zip(&data) {
-            norm[g] += base * (l - high[g]).exp()
+        for (&(_, base), (g, _, l)) in self.rows.iter().zip(&mut data) {
+            *l = base * (*l - high[*g]).exp();
+            norm[*g] += *l;
         }
         let width = (self.rows.len() as f64).sqrt().floor() as usize;
         let mut blocks = [(0., 0.); SUPPORT];
-        for (idx, (&(row, base), &(g, f, l))) in self.rows.iter().zip(&data).enumerate() {
-            let w = (base * (l - high[g]).exp() / norm[g]) * mass[g];
-            for i in 0..2 {
-                mean[g][i] += w * f[i];
-                for j in 0..2 {
-                    result.sensitivity[i][j] += w * f[i] * f[j]
-                }
+        let mut second = 0.;
+        let mid = self.b.mid();
+        for (idx, (&(row, _), &(g, fills, weight))) in self.rows.iter().zip(&data).enumerate() {
+            let w = (weight / norm[g]) * mass[g];
+            if !w.is_finite() || w < 0. {
+                return None;
             }
-            if trace {
+            let v = fills.map(|f| f.0);
+            let Some(cache) = baseline else {
+                let f = v.map(|n| n * (row.end.mid() - row.start.mid()));
                 for i in 0..2 {
-                    for t in 0..2 {
-                        result.cumulative[i][t] += w * f64::from(a[i].at(row, i, t).0 > 0.)
+                    result.lots[i] += w * v[i];
+                    result.fills[i] += w * f64::from(v[i] > 0.);
+                    result.lots2[i] += w * v[i] * v[i];
+                    result.mark[i] += w * v[i] * (row.end.mid() - row.start.mid());
+                    mean[g][i] += w * f[i];
+                    for j in 0..2 {
+                        result.sensitivity[i][j] += w * f[i] * f[j];
+                        result.cumulative[i][j] += w * f64::from(a[i].at(row, i, j).0 > 0.);
                     }
                 }
+                result.joint += w * f64::from(g == 3);
+                result.cross += w * v[0] * v[1];
+                continue;
+            };
+            result.maker_notional += w * maker_notional(fills, mid, e.tick);
+            let fees = &self.fees[idx];
+            let c = row.cash(fills, e, fees, Some((&mut result, w)))? + initial;
+            let k = (*cache[idx].get_or_init(|| {
+                row.cash(row.fills(keep), e, fees, None)
+                    .map(|cash| utility(cash + initial, e.wealth))
+            }))?;
+            if !k.is_finite() {
+                return None;
             }
-            let c = row.cash(a, e, &self.fees[idx], &mut result, w)? + initial;
-            let k = row.cash(keep, e, &self.fees[idx], &mut Score::default(), 0.)? + initial;
-            let diff = utility(c, e.wealth) - utility(k, e.wealth);
+            let diff = utility(c, e.wealth) - k;
             blocks[idx / width].0 += w;
             blocks[idx / width].1 += w * diff;
             result.gain += w * diff;
             var += w * diff * diff;
             sq += w * w;
-            result.cash += w * c;
-            result.second += w * c * c;
-            result.paired_second += w * (c - k) * (c - k)
+            second += w * c * c;
         }
-        if sq >= 1. || !var.is_finite() {
-            return None;
-        }
-        for g in 0..4 {
-            if mass[g] > 0. {
-                for i in 0..2 {
-                    for j in 0..2 {
-                        result.sensitivity[i][j] -= mean[g][i] * mean[g][j] / mass[g]
+        if baseline.is_none() {
+            for g in 0..4 {
+                if mass[g] > 0. {
+                    for i in 0..2 {
+                        for j in 0..2 {
+                            result.sensitivity[i][j] -= mean[g][i] * mean[g][j] / mass[g];
+                        }
                     }
                 }
             }
+            if result
+                .sensitivity
+                .iter()
+                .flatten()
+                .chain(&result.mark)
+                .chain(&result.lots2)
+                .chain(&result.lots)
+                .chain(&result.fills)
+                .chain([&result.cross, &result.joint])
+                .any(|v| !v.is_finite())
+            {
+                return None;
+            }
+            return Some(result);
         }
-        result.effective = 1. / sq;
+        if sq >= 1. || !var.is_finite() || !second.is_finite() {
+            return None;
+        }
+        // Only occupied blocks contribute to either sum.
+        let blocks = &blocks[..self.rows.len().div_ceil(width)];
         let b2 = blocks.iter().map(|(p, _)| p * p).sum::<f64>();
         if b2 >= 1. {
             return None;
@@ -1029,7 +1075,7 @@ impl Query<'_> {
             / (1. - b2);
         let independent = (var - result.gain.powi(2)).max(0.) * sq / (1. - sq);
         result.error = (clustered.max(independent) * 2. * (2. * trials.max(1) as f64).ln()).sqrt();
-        if !result.error.is_finite() || !result.second.is_finite() || !result.gain.is_finite() {
+        if !result.error.is_finite() || !result.gain.is_finite() {
             return None;
         }
         Some(result)
@@ -1045,7 +1091,7 @@ impl Query<'_> {
             if r.leg[s][0].first.is_none() {
                 continue;
             }
-            let cash = |a| r.cash(a, e, cost, &mut Score::default(), 0.);
+            let cash = |a| r.cash(r.fills(a), e, cost, None);
             let keep = cash([Action::default(); 2])? + self.initial;
             let delta = cash(action)? + self.initial - keep;
             let derivative = if keep < 0. {
@@ -1090,7 +1136,7 @@ impl Query<'_> {
                     old: old[s],
                     ..Action::post(l[s])
                 });
-                row.cash(actions, e, cost, &mut Score::default(), 0.)
+                row.cash(row.fills(actions), e, cost, None)
             };
             let Some(base) = value(legs) else {
                 return vec![];
@@ -1272,5 +1318,109 @@ impl Query<'_> {
 impl Surface {
     pub fn current(&self) -> BookCut {
         self.last
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Sample {
+        let mut b = BookCut {
+            at: 1,
+            price: [99, 101],
+            depth: [2, 2],
+            ..Default::default()
+        };
+        b.levels[0][0] = (99, 2);
+        b.levels[1][0] = (101, 2);
+        let mut surface = Surface::default();
+        surface.observe(b, 8, 2, 8, |_, _| Some(true));
+        let mut row = **surface.active.as_ref().unwrap();
+        row.advance(3, &b);
+        row.print(4, 0, 99, 3.);
+        row.advance(17, &b);
+        row
+    }
+
+    fn query(row: &Sample) -> Query<'_> {
+        Query {
+            b: row.start,
+            rows: vec![(row, 0.5), (row, 0.5)],
+            fees: vec![Fees::default(), Fees::default()],
+            initial: 0.,
+            theo: 0.,
+            hazard: [0.; 2],
+        }
+    }
+
+    const E: Economics = Economics {
+        wealth: 100.,
+        tick: 1.,
+        inventory: 0,
+    };
+    const LEG: Leg = Leg {
+        k: 0,
+        n: 2,
+        fee: 0.25,
+    };
+
+    #[test]
+    fn cached_keep_prices_actual_rank_and_matches_fresh_comparison() {
+        let row = sample();
+        let q = query(&row);
+        for ahead in [0, 2, 3] {
+            let keep = Action {
+                old: Some((LEG, ahead)),
+                ..Default::default()
+            };
+            let cancel = Action {
+                change: true,
+                ..keep
+            };
+            let cache = [KeepValue::new(), KeepValue::new()];
+            let evaluate = |action, cells: &[KeepValue]| {
+                q.tilted(
+                    [action, Action::default()],
+                    E,
+                    2,
+                    [0.; 2],
+                    [0.; 2],
+                    Some(cells),
+                )
+                .unwrap()
+            };
+            assert_eq!(evaluate(keep, &cache).gain, 0.);
+            let warm = evaluate(cancel, &cache);
+            let fresh = evaluate(cancel, &[KeepValue::new(), KeepValue::new()]);
+            assert_eq!(warm.gain, fresh.gain);
+            assert_eq!(warm.error, fresh.error);
+            // Spread capture cancels the terminal sweep. Only the entry fee remains.
+            let n = (3 - ahead).min(2) as f64;
+            assert_eq!(warm.gain, -utility(-n * LEG.fee, E.wealth));
+        }
+    }
+
+    #[test]
+    fn observable_fill_survives_unknown_exit_but_cannot_authorize_risk() {
+        let mut row = sample();
+        row.last.levels[0] = [(0, 0); DEPTH];
+        let mut q = query(&row);
+        let a = [Action::post(LEG), Action::default()];
+        let cache = [KeepValue::new(), KeepValue::new()];
+        assert!(q.tilted(a, E, 1, [0.; 2], [0.; 2], Some(&cache)).is_none());
+        q.fees.clear();
+        let forecast = q.tilted(a, E, 1, [0.; 2], [0.; 2], None).unwrap();
+        assert_eq!(forecast.fills, [1., 0.]);
+        assert_eq!(forecast.lots, [1., 0.]);
+        assert_eq!(forecast.cumulative[0], [0., 1.]);
+    }
+
+    #[test]
+    fn equal_lots_do_not_imply_equal_maker_notional() {
+        let amended = [(2., -3., 0.5), (0., 0., 0.)];
+        let ask = [(0., 0., 0.), (2., 2., 0.5)];
+        assert_eq!(maker_notional(amended, 100., 0.5), (99. + 98.) * 0.5);
+        assert_eq!(maker_notional(ask, 100., 0.5), 101.);
     }
 }

@@ -1179,7 +1179,6 @@ impl LearningThread {
 /// What the lifecycle reports about learning.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LearningStatus {
-    #[serde(default)]
     pub status_errors: u64,
     pub dropped_background_notes: u64,
     pub formed: String,

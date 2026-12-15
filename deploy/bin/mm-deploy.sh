@@ -19,8 +19,6 @@
 #          clean flat stop; otherwise it keeps protecting what is left.
 # restart  stop, then start.
 # update   verify and stage before stopping. Resume the ledger in place.
-# migrate separately seal a verified flat 232 epoch before starting 239.
-#         Never delete old evidence or change the operating mandate.
 # status   release, services, memory and the last stop report.
 set -euo pipefail
 usage() {
@@ -112,7 +110,6 @@ import json, sys
 e = json.load(sys.stdin)
 print(e, file=sys.stderr)
 flat = all(type(e.get(k)) is int and e[k] == 0 for k in ("position", "live_orders", "pending_commands"))
-# A closed epoch is verified against its last reconciliation below.
 sys.exit(0 if flat and type(e.get("position_confirmed")) is bool else 1)'
 }
 
@@ -410,7 +407,6 @@ unit_never_started() {
 }
 
 do_stop() {
-  closed=0
   local invocation report active
   if [[ ! -e $dir && ! -L $dir ]] &&
      unit_never_started "$real" && unit_never_started "$watchdog"; then
@@ -448,7 +444,6 @@ sys.exit(0 if r.get("clean_shutdown") is True and r.get("position") == 0 else 1)
       exit 3
     fi
     protect_on_exit=0
-    closed=1
     echo "stopped: flat and reconciled"
   elif [[ ( $active == inactive || $active == failed ) && -e $dir/emergency/core.wal ]] &&
        systemctl is-active --quiet "$watchdog"; then
@@ -492,159 +487,16 @@ old, new = map(json.loads, sys.argv[1:3])
 for v in ([old, new] if sys.argv[3] == "existing" else [new]):
     if not all(type(v.get(k)) is int for k in ("state", "snapshot", "model", "online_stats")):
         sys.exit("persistent versions unavailable")
-if old and old["state"] != new["state"]:
-    sys.exit("incompatible ledger format: reconcile and migrate before switching, WAL retained")
+if sys.argv[3] == "existing" and old["state"] != new["state"]:
+    sys.exit("state format mismatch: switch refused, WAL retained")
 checkpoint = new.get("learning_checkpoint")
 if not isinstance(checkpoint, str) or not re.fullmatch(r"trader-learning-v[0-9]+\.json\.gz", checkpoint):
     sys.exit("invalid learning checkpoint identity")
 # Only same-format restarts can reuse this instance. Never reset
 # learning, retire a ledger or remove an archive as part of switching.
-if old and any(old.get(k) != new[k] for k in ("model", "snapshot", "online_stats", "learning_checkpoint")):
+if sys.argv[3] == "existing" and old != new:
     sys.exit("incompatible persistent evidence; existing WAL and learning checkpoint retained")
 PYVERS
-}
-
-seal_epoch() {
-  [[ $mode == migrate ]] || return 0
-  [[ $closed == 1 && ! -e $dir/handback.pending && ! -e $dir/handback.json &&
-     ! -e $dir/emergency/core.wal && ! -e $dir/compliance_halt.json &&
-     -f $dir/core.wal && ! -L $dir/core.wal ]] || return 3
-  local head bin=$outgoing
-  head=$(handback_verify "$dir/core.wal") || return 3
-  verify_exposure "$dir/core.wal" || return 3
-  if [[ $1 == check ]]; then
-    retired_head=$head
-  else
-    [[ $1 == archive && -n ${retired_head:-} && $head == "$retired_head" ]] || return 3
-  fi
-  python3 -I - "$dir" "$head" "$1" <<'PYRETIRE'
-import fcntl, json, os, re, stat, sys
-directory, head, mode = sys.argv[1:]
-fd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
-def read(name):
-    with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)) as f:
-        return json.load(f)
-r, c = read("report.json"), read("config.json")
-if (set(read("status.json")["halt_reasons"]) != {"shutdown_requested"}
-        or r.get("clean_shutdown") is not True or type(r.get("position")) is not int or r["position"] != 0
-        or not {"shutdown_requested", "private_connection_lost"} <= set(r["halted"])
-        or set(r["halted"]) - {"shutdown_requested", "private_connection_lost", "watchdog_unavailable", "server_clock_offset"}
-        or r.get("failures") != 0 or r.get("decisions_chosen") != 0
-        or r.get("repaired_tails") != [] or r.get("clock_jumps") != 0
-        or c["core"]["mandate"].get("operating") != {}
-        or c["binding"]["contract"]["identity"]["instrument"] != "SOLUSDC"
-        or c["core_wal"] != os.path.join(directory, "core.wal")
-        or r["deployment"] != c["binding"]["deployment"]):
-    sys.exit("unsettled, halted or mismatched instance")
-status = read("status.json")
-if (status["position"] != 0 or status["consumed_loss"] != 0 or status["missing_fees"] != 0
-        or status["active_orders"] or status["pending_commands"]):
-    sys.exit("closed transition requires zero consumed loss, fees due and obligations")
-targets = []
-locks = []
-for name in sorted(os.listdir(fd)):
-    if not name.startswith("core.wal"):
-        continue
-    if not re.fullmatch(r"core\.wal(?:\.seg[0-9]{6,}|\.ckpt[0-9]{20}(?:\.tmp|\.rejected(?:\.[0-9]+)?)?)?", name):
-        sys.exit("unexpected WAL path")
-    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-        sys.exit("unexpected WAL file type")
-    lock = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    locks.append(lock)
-    targets.append(name)
-if not targets or targets[0] != "core.wal":
-    sys.exit("missing WAL")
-# Trader tears down the private connection *after* reconciliation.
-# Authenticate the complete suffix at the verified head. No intervening
-# order, account change, execution or emergency takeover is admissible.
-import collections, hashlib
-tail = collections.deque(maxlen=6)
-for name in reversed(targets):
-    if name != "core.wal" and ".seg" not in name:
-        continue
-    frames = collections.deque(maxlen=6)
-    with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd), "rb") as wal:
-        wal.seek(48)
-        while length := wal.read(4):
-            size = int.from_bytes(length, "little")
-            if len(length) != 4 or not 0 < size <= c["maximum_record_bytes"]:
-                sys.exit("invalid closed WAL frame")
-            body = wal.read(size)
-            digest = wal.read(32)
-            if len(body) != size or len(digest) != 32:
-                sys.exit("short closed WAL frame")
-            frames.append((body, digest.hex()))
-    tail.extendleft(reversed(list(frames)[-(6-len(tail)):]))
-    if len(tail) == 6:
-        break
-sequence, expected = head.split()
-events = []
-for body, digest in reversed(tail):
-    row = json.loads(body)
-    if (hashlib.sha256(body).hexdigest() != expected or digest != expected
-            or row["sequence"] != int(sequence) - len(events)):
-        sys.exit("closed WAL suffix does not match verified head")
-    expected = row["previous_hash"]
-    events.append(row["payload"])
-recon, history, health, book, trip, stop = reversed(events)
-account = recon["Reconciliation"]
-frame = history["EvidenceFrame"]
-if (any(account[k] is not True for k in ("complete_orders", "complete_cash", "complete_fills"))
-        or account["position"] != 0 or account["orders"] != []
-        or frame["source"] != "recovery/history"
-        or any(list(fact) != ["FundingHistory"] for fact in frame["facts"])
-        or health["Health"]["reconciled_position"] != 0
-        or health["Health"]["facts_version"] + 4 != r["core_sequence"]
-        or book != {"BookInvalid": {"reason": "service_stopped"}}
-        or trip != {"Trip": {"reason": "private_connection_lost"}}
-        or stop != {"ServiceStopped": {"clean": True}}):
-    sys.exit("missing final flat reconciliation or unexpected shutdown sequence")
-if mode == "archive":
-    # Retain the closing account report independently of report.json,
-    # which is overwritten at the next shutdown. No WAL bytes are copied.
-    archive = "closed-" + hashlib.sha256(head.encode()).hexdigest() + ".json"
-    receipt = dict(head=head, report=r)
-    try:
-        saved = os.open(archive, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=fd)
-    except FileExistsError:
-        if read(archive) != receipt:
-            sys.exit("conflicting retirement receipt")
-    else:
-        with os.fdopen(saved, "w") as stream:
-            json.dump(receipt, stream, allow_nan=False)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.fsync(fd)
-    # Keep the verified chain outside the live WAL namespace. Move the
-    # primary last so an incomplete archive cannot signal a fresh boot.
-    folder = archive.removesuffix(".json")
-    os.mkdir(folder, 0o700, dir_fd=fd)
-    dest = os.open(folder, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
-    os.fsync(fd)
-    # Keep evidence and the approved configuration under the sealed
-    # head. The mandate, fencing authority and request history stay in
-    # force. The outgoing executable is the sole reader of old state.
-    for name in ("config.json", "report.json", "report.invocation", "status.json"):
-        import shutil
-        with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd), "rb") as src, \
-             os.fdopen(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dest), "wb") as dst:
-            shutil.copyfileobj(src, dst)
-            dst.flush()
-            os.fsync(dst)
-    for name in ("trader-learning-v44.json.gz", "public-learner.json", "control-learner.json", "model_lifecycle.json"):
-        if name in os.listdir(fd):
-            os.rename(name, name, src_dir_fd=fd, dst_dir_fd=dest)
-    for name in targets[1:]:
-        os.rename(name, name, src_dir_fd=fd, dst_dir_fd=dest)
-    os.fsync(dest)
-    os.fsync(fd)
-    os.rename("core.wal", "core.wal", src_dir_fd=fd, dst_dir_fd=dest)
-    os.fsync(dest)
-    os.fsync(fd)
-    print("archived closed WAL", head)
-PYRETIRE
 }
 
 stage_release() {
@@ -656,31 +508,7 @@ stage_release() {
     old=$(versions "$bin/exchange-connectors")
   fi
   new=$(versions "$staged/bin/exchange-connectors")
-  if [[ $state == existing ]]; then outgoing=$(realpath -e -- "$bin"); fi
-  if [[ $mode == migrate ]]; then
-    [[ $state == existing && -f $dir/core.wal && ! -e $dir/compliance_halt.json ]]
-    python3 -I - "$old" "$new" "$dir" "$outgoing" <<'PYGATE'
-import json,sys,pathlib
-old,new=map(json.loads,sys.argv[1:3])
-def epoch(v):
-    return tuple(v[k] for k in ("state","model","snapshot","online_stats","learning_checkpoint"))
-if epoch(old)!=(232,73,144,15,"trader-learning-v44.json.gz") or epoch(new)!=(239,75,146,15,"trader-learning-v45.json.gz"):
-    sys.exit("unknown closed epoch transition")
-root=pathlib.Path(sys.argv[3])
-s=json.loads((root/'status.json').read_bytes())
-c=json.loads((root/'config.json').read_bytes())
-manifest=json.loads((pathlib.Path(sys.argv[4]).parent/'manifest.json').read_bytes())
-if (manifest["source_commit"]!="14067bd3d25716617d6279248778721168436551"
-    or c["binding"]["contract"]["identity"]["instrument"]!="SOLUSDC"
-    or c["core"]["mandate"].get("operating")!={}
-    or s["consumed_loss"]!=0 or s["missing_fees"]!=0 or s["position"]!=0
-    or s["active_orders"] or s["pending_commands"] or s["runtime"]["decisions_chosen"]!=0
-    or set(s["halt_reasons"])!={"shutdown_requested"}):
-    sys.exit("source epoch not eligible for flat closure")
-PYGATE
-  else
-    check_versions "$old" "$new" "$state"
-  fi
+  check_versions "$old" "$new" "$state"
   if [[ $state == existing ]]; then
     check_instance "$staged/bin"
   fi
@@ -699,21 +527,18 @@ case $operation in
   # A takeover is handed back before the install, which runs with every mm
   # unit stopped. The trap remains armed from handback through startup.
   switch)
-    mode=$2
     stage_release "$1"
     do_stop
     if [[ -e $dir/emergency/core.wal || -f $dir/handback.pending ]]; then
       protect_on_exit=1
       handback
     fi
-    seal_epoch check
     if [[ -n $checked_config ]]; then verify_instance; fi
     bash "$staged/bin/mm-release-install.sh" --release "$staged" --switch
     if [[ -n $checked_config ]]; then
       apply_instance "$staged/bin"
       checked_config="${checked_config#*:}:${checked_config#*:}"
     fi
-    seal_epoch archive
     do_start ;;
   *) exit 64 ;;
 esac
@@ -728,7 +553,7 @@ case $operation in
     (( $# == 0 )) || usage
     server "$operation"
     ;;
-  update|migrate)
+  update)
     (( $# >= 2 )) || usage
     out=$1
     shift
@@ -756,7 +581,7 @@ path.parent.rmdir()
 PYCLEAN
     }
     trap 'cleanup_upload || echo "upload cleanup failed" >&2' EXIT
-    server switch "$dest" "$operation"
+    server switch "$dest"
     ;;
   *) usage ;;
 esac

@@ -16,7 +16,6 @@ use std::borrow::Cow;
 pub struct ControlInputs<'a> {
     pub(crate) protective: bool,
     pub(crate) ask_first: bool,
-    pub(crate) post_cursor: Option<usize>,
     pub(crate) volume_rate: Option<f64>,
     pub now_ns: u64,
     /// The reconciled economic wealth enclosure (positive) of the cut.
@@ -366,8 +365,6 @@ pub struct Evaluated {
     /// Dimensionless expected utility difference against Keep/Wait.
     /// Multiply by the common positive cut wealth to express it in money.
     /// Includes numerical enclosures even when command masses are known.
-    /// Unknown delivery laws retain the envelope of matched scenarios
-    /// (`Decision::outcome_support`).
     pub score: Interval,
     pub elapsed_seconds: Interval,
 }
@@ -786,10 +783,8 @@ pub struct Decision {
     /// Economic snapshot identity.
     pub basis_sha256: String,
     pub evaluated: Vec<Evaluated>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub evaluated_count: Option<usize>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub omission_count: Option<usize>,
+    pub evaluated_count: usize,
+    pub omission_count: usize,
     pub baseline: usize,
     pub choice: Choice,
     /// The economically selected resting inventory obligations, before venue execution.
@@ -803,11 +798,6 @@ pub struct Decision {
     /// Coverage of the live direct enumeration (§6.1).
     #[serde(deserialize_with = "Option::deserialize")]
     pub live_scan: Option<LiveScanCoverage>,
-    /// Present when unbooked executions leave the cut's inventory within a
-    /// support: every plan was valued at each inventory of it and
-    /// `Evaluated::score` holds its least advantage interval (§2).
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub outcome_support: Option<OutcomeSupport>,
     /// The winner's full action-advantage interval under the shared model.
     #[serde(deserialize_with = "Option::deserialize")]
     pub advantage: Option<AdvantageBound>,
@@ -852,9 +842,7 @@ pub struct LiveStatus {
     pub numerical_unresolved: bool,
     /// Of `numerical_unresolved`, per side (ask 0, bid 1, as the operating
     /// report indexes sides): a valued plan posting on that side whose sign
-    /// is not known. Read before the decision keeps only its chosen plan
-    /// (`retain_execution_evidence`), so the per-side no-quote time of §6.3
-    /// 数值未分辨 has a structured source.
+    /// is not known.
     pub numerical_unresolved_posts: [bool; 2],
     /// Every legal plan of the covered domain was reached and identified,
     /// and none has a possible positive advantage.
@@ -863,34 +851,11 @@ pub struct LiveStatus {
 
 impl Decision {
     pub fn candidate_count(&self) -> usize {
-        self.evaluated_count.unwrap_or(self.evaluated.len())
+        self.evaluated_count
     }
 
     pub fn omitted_count(&self) -> usize {
-        self.omission_count.unwrap_or(self.omissions.len())
-    }
-
-    pub(crate) fn retain_execution_evidence(&mut self) {
-        // The selected candidate owns the risk authorization and command
-        // forecast. Counts feed telemetry.
-        if self.evaluated.len() > 2 && self.baseline == 0 {
-            self.evaluated_count.get_or_insert(self.evaluated.len());
-            if let Choice::Candidate(index) = self.choice
-                && index > 0
-            {
-                self.evaluated.swap(1, index);
-                self.choice = Choice::Candidate(1);
-                self.evaluated.truncate(2);
-            } else {
-                self.evaluated.truncate(1);
-            }
-        }
-        if self.omissions.len() > 4 {
-            if self.omission_count.is_none() {
-                self.omission_count = Some(self.omissions.len());
-            }
-            self.omissions.truncate(4);
-        }
+        self.omission_count
     }
 
     pub fn chosen(&self) -> Option<&Evaluated> {
@@ -1102,7 +1067,6 @@ pub(crate) fn fill_exposures_of_decision(
 pub(crate) fn fill_forecasts_of_decision(
     inputs: &ControlInputs<'_>,
     model: &Model,
-    _control: &super::snapshot::ControlSnapshot,
     surface: &super::surface::Surface,
     decision: &Decision,
     work: &mut dyn super::inventory::SolverWork,
@@ -1123,6 +1087,7 @@ pub(crate) fn optimize_live_quotes(
     model: &Model,
     control: &super::snapshot::ControlSnapshot,
     surface: &super::surface::Surface,
+    epochs: &super::snapshot::EpochTrace,
     latest_review_ns: u64,
     started: std::time::Instant,
     check_solver_resources: fn(usize) -> Result<()>,
@@ -1176,11 +1141,10 @@ pub(crate) fn optimize_live_quotes(
     });
     let mut decision = Decision {
         now_ns: inputs.now_ns,
-        model_sha256: model.sha256()?,
-        basis_sha256: control.sha256()?,
-        evaluated_count: None,
-
-        omission_count: None,
+        model_sha256: epochs.model_sha256.clone(),
+        basis_sha256: epochs.value_sha256.clone(),
+        evaluated_count: evaluated.len(),
+        omission_count: 0,
         evaluated,
         baseline: 0,
         choice: Choice::Baseline,
@@ -1189,18 +1153,13 @@ pub(crate) fn optimize_live_quotes(
         omissions: Vec::with_capacity(4),
         economic_qualification: EconomicQualification::NotApplicable,
         live_scan: None,
-        outcome_support: None,
         advantage: None,
         live_status: None,
     };
     let execute = (|| -> Result<()> {
-        // Quantity the ledger has not booked yet and protective
-        // reduce-only fills leave the inventory of the cut within a known
-        // support: the live scan values every inventory in it. Only an
-        // execution with no side or booked part known is Unknown.
-        if let Err(reason) = &inputs.unallocated {
-            return Err(reason.clone());
-        }
+        // Ordinary valuation requires settled delivery. Keep the protective
+        // cancellation path independent of pricing and the release table.
+        let support = *inputs.unallocated.as_ref().map_err(Clone::clone)?;
         if review_ns >= inputs.funding_review_limit_ns {
             return Err("reference review reaches the Funding or clock validity limit".into());
         }
@@ -1247,6 +1206,7 @@ pub(crate) fn optimize_live_quotes(
                     score: Interval::point(0.),
                     elapsed_seconds,
                 });
+                decision.evaluated_count = decision.evaluated.len();
                 decision.choice = Choice::Candidate(1);
                 decision.desired_state = Some(target);
                 decision.economic_qualification = EconomicQualification::QueueLawMissing;
@@ -1260,7 +1220,7 @@ pub(crate) fn optimize_live_quotes(
         // order requires a continuation that covers its obligations.
         let Some(table) = continuation.released.as_ref() else {
             if inputs.inventory_lots != 0
-                || inputs.unallocated != Ok([0, 0])
+                || support != [0, 0]
                 || !inputs.pending.is_empty()
                 || !inputs.reductions.is_empty()
                 || inputs.orders.iter().any(|order| order.remaining_lots > 0)
@@ -1271,7 +1231,6 @@ pub(crate) fn optimize_live_quotes(
             }
             return Ok(());
         };
-        let support = inputs.unallocated.clone()?;
         if support != [0, 0] || !inputs.pending.is_empty() || !inputs.reductions.is_empty() {
             return Err("Unknown: unresolved delivery or position".into());
         }
@@ -1298,19 +1257,13 @@ pub(crate) fn optimize_live_quotes(
             });
         decision.live_scan = Some(LiveScanCoverage::of(
             &selection.coverage,
-            if local_rows > 0 {
-                &inputs.touch
-            } else {
-                &table.valuation_touch
-            },
+            &table.valuation_touch,
             &inputs.touch,
-            stop_code == Some(OmissionCode::SearchBudgetEnded),
+            selection.search_ended.is_some(),
             u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            work.peak_bytes(),
+            local_rows,
         ));
-        if let Some(scan) = &mut decision.live_scan {
-            scan.peak_reserved_bytes = Some(work.peak_bytes());
-            scan.local_rows = local_rows;
-        }
         let search_ended = selection.search_ended.is_some();
         if let (Some(reason), Some(code)) = (&selection.search_ended, stop_code) {
             decision.omissions.push(Omission::text(
@@ -1321,8 +1274,8 @@ pub(crate) fn optimize_live_quotes(
         }
         let model_unidentified =
             selection.model_unidentified || stop_code == Some(OmissionCode::UnvaluedModel);
-        decision.evaluated_count = Some(selection.valued_count);
-        decision.omission_count = Some(selection.omitted_count);
+        decision.evaluated_count = selection.valued_count;
+        decision.omission_count = selection.omitted_count;
         for (candidate, reason) in selection.omitted {
             let code = OmissionCode::candidate(&reason);
             decision.omissions.push(Omission::text(
@@ -1351,7 +1304,7 @@ pub(crate) fn optimize_live_quotes(
                 .any(|s| s.prices > 0 || s.uncovered > 0)
             || selection.coverage.visited < selection.coverage.plans;
         let ranking_unproven = selection.choice.is_some_and(|position| {
-            let winner = selection.valued[position].bound();
+            let winner = selection.valued[position].score.lower;
             search_incomplete || model_unidentified || selection.runner_up_upper >= winner
         });
         if let Some(position) = selection.choice {
@@ -1359,7 +1312,7 @@ pub(crate) fn optimize_live_quotes(
             decision.choice = Choice::Candidate(position);
             decision.desired_state = Some(working.propose(inputs, &valued.candidate)?);
             decision.economic_qualification = EconomicQualification::PositiveEstimatedAdvantage;
-            let score = super::decide::advantage_interval(valued)?;
+            let score = valued.score;
             decision.advantage = Some(AdvantageBound {
                 lower_bound: score.lower,
                 upper_bound: score.upper,
@@ -1367,10 +1320,9 @@ pub(crate) fn optimize_live_quotes(
         }
         decision.evaluated.clear();
         for valued in selection.valued {
-            let score = super::decide::advantage_interval(&valued)?;
             decision.evaluated.push(Evaluated {
                 candidate: valued.candidate,
-                score,
+                score: valued.score,
                 elapsed_seconds,
             });
         }
@@ -1402,35 +1354,25 @@ pub(crate) fn optimize_live_quotes(
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LiveScanCoverage {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub peak_reserved_bytes: Option<u64>,
-    #[serde(default, skip_serializing_if = "no_local_rows")]
+    pub peak_reserved_bytes: u64,
     pub local_rows: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_failure: Option<OmissionCode>,
-    /// Differences from the actual table being read. These never veto a plan.
+    /// Differences from the publication touch. The surface uses the live cut.
     pub bbo_changed: bool,
     pub depth_changed: bool,
     pub mark_changed: bool,
-    /// Next sparse tuple on resource interruption. Only an ordering hint.
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub next_post: Option<usize>,
-    /// Plans of the covered legal domain: the baseline, every one-sided
-    /// command and every pair whose prices do not cross.
+    /// Finite proposals including Keep, before venue checks.
     pub plans_domain: u64,
     /// Plans the enumeration reached: valued, or omitted with a reason.
     pub plans_visited: u64,
-    /// Plans skipped under one upper bound for the remaining region.
-    pub plans_bounded: u64,
     /// Plans the quote gate, request quota, mandate or reachable lattice
     /// refused; of them, those the request windows refused now.
     pub plans_refused: u64,
     pub plans_quota_refused: u64,
     /// Plans valued after the baseline, one- and two-sided.
     pub quantities_valued: u64,
-    /// Passive prices of both sides whose every legal size was valued.
+    /// Passive prices with at least one fully valued proposal.
     pub prices_valued: u32,
-    /// Passive prices of both sides with a legal size not reached.
+    /// Passive prices without a supported size proposal.
     pub prices_uncovered: u32,
     /// The decision budget ended the enumeration.
     pub budget_ended: bool,
@@ -1441,10 +1383,6 @@ pub struct LiveScanCoverage {
     pub pair_quantities_domain: u64,
 }
 
-fn no_local_rows(n: &usize) -> bool {
-    *n == 0
-}
-
 impl LiveScanCoverage {
     fn of(
         coverage: &super::decide::Coverage,
@@ -1452,21 +1390,18 @@ impl LiveScanCoverage {
         live: &Touch,
         budget_ended: bool,
         elapsed_ns: u64,
+        peak_reserved_bytes: u64,
+        local_rows: usize,
     ) -> Self {
         let post = |side: &super::decide::SideCoverage| PostSideCoverage {
             prices: side.prices,
             valued: side.valued,
             no_legal_quantity: side.no_legal_quantity,
             uncovered: side.uncovered,
-            refused: side.refused,
-            lawless: side.lawless,
-            sizes_beyond_room: side.sizes_beyond_room,
-            covered_depth_ticks: side.covered_depth_ticks,
         };
         Self {
-            peak_reserved_bytes: None,
-            local_rows: 0,
-            local_failure: None,
+            peak_reserved_bytes,
+            local_rows,
             bbo_changed: (priced.bid_ticks, priced.ask_ticks) != (live.bid_ticks, live.ask_ticks),
             depth_changed: priced.depth_lots != live.depth_lots
                 || priced.next_gap_ticks != live.next_gap_ticks
@@ -1474,10 +1409,8 @@ impl LiveScanCoverage {
             mark_changed: priced.mark_ticks != live.mark_ticks
                 || priced.mark_floor_ticks != live.mark_floor_ticks
                 || priced.margin_mark_atoms != live.margin_mark_atoms,
-            next_post: coverage.next_post,
             plans_domain: coverage.plans,
             plans_visited: coverage.visited,
-            plans_bounded: coverage.bounded,
             plans_refused: coverage.refused,
             plans_quota_refused: coverage.quota_refused,
             quantities_valued: coverage.valued.saturating_sub(1),
@@ -1499,40 +1432,16 @@ impl LiveScanCoverage {
 
 /// What became of one side's passive prices in a live enumeration. `prices`
 /// is every covered price with a law; `valued` and `no_legal_quantity` are
-/// disjoint, `uncovered` counts prices with a legal size not reached.
+/// disjoint, `uncovered` counts prices without size support.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PostSideCoverage {
     pub prices: u32,
-    /// Every legal size valued as a one-sided plan.
+    /// At least one proposal valued, including joint proposals.
     pub valued: u32,
     /// No legal size: the mandate capacity or inventory room is below the
     /// venue minimum at the price.
     pub no_legal_quantity: u32,
-    /// A legal size the enumeration did not reach (deadline or budget).
+    /// No supported size proposal.
     pub uncovered: u32,
-    /// A size the quote gate, request quota or reachable lattice refused.
-    pub refused: u32,
-    /// Legal prices inside the covered book with no queue law on the side:
-    /// outside the covered domain.
-    pub lawless: u32,
-    /// Sizes the venue and mandate admit above the inventory room.
-    pub sizes_beyond_room: u64,
-    /// Deepest distance with a law, in ticks. Intermediate distances may be missing.
-    pub covered_depth_ticks: u64,
-}
-
-/// The support of the inventory at the cut when the possible fills of
-/// protective reduce-only orders or Reduce commands leave it in an
-/// authoritative interval without a law in the economic model (§2;
-/// unsettled terminal reports only shift it by their exact quantity):
-/// every plan is valued at each inventory of it, paired with the baseline
-/// there, and its B is the least over them.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OutcomeSupport {
-    /// Lots added to the booked inventory, [lower, upper].
-    pub inventory: [i64; 2],
-    /// Inventories valued per plan.
-    pub valuations: u32,
 }
