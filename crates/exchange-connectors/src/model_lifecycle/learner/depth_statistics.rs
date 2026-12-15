@@ -696,6 +696,22 @@ impl DepthLevelStatistics {
                 continue;
             };
             let s = &mut self.sides[side];
+            // Check both endpoints, even equal-time updates and prices
+            // absent from the book but present in the own index.
+            let exclude_uncertain = |side_state: &mut Side, interruptions: &mut u64| {
+                for &(owner, price) in new.keys() {
+                    if owner != sign {
+                        continue;
+                    }
+                    let raw = book.get(&price).copied().unwrap_or(0) / units.lot;
+                    if external_lots(after, sign as i8, price, raw).is_none()
+                        && !side_state.exclude(side, price, limit)
+                    {
+                        *interruptions = interruptions.saturating_add(1);
+                    }
+                }
+            };
+            exclude_uncertain(s, &mut self.budget_interruptions);
             if let Some(r) = &mut s.read {
                 if ms < r.ms {
                     s.forget();
@@ -741,9 +757,16 @@ impl DepthLevelStatistics {
                         };
                         break;
                     }
-                    let own = new.get(&(sign, price)).copied().unwrap_or(0);
-                    let external = (i128::from(quantity) - own).max(0) / i128::from(units.lot);
-                    read.lots.push((price, external as u64));
+                    let raw = quantity / units.lot;
+                    let lots = if new.contains_key(&(sign, price)) {
+                        let Some(external) = external_lots(after, sign as i8, price, raw) else {
+                            continue;
+                        };
+                        external
+                    } else {
+                        raw
+                    };
+                    read.lots.push((price, lots as u64));
                 }
             };
             if bid {
@@ -761,12 +784,7 @@ impl DepthLevelStatistics {
             }
             s.read = Some(read);
             s.excluded.clear();
-            // Ambiguous displayed quantity is never treated as known external size.
-            for key @ &(owner, price) in new.keys() {
-                if owner == sign && new.get(key) != low.get(key) && !s.exclude(side, price, limit) {
-                    self.budget_interruptions = self.budget_interruptions.saturating_add(1);
-                }
-            }
+            exclude_uncertain(s, &mut self.budget_interruptions);
         }
     }
 }

@@ -712,6 +712,19 @@ struct LevelRemovalStatistics {
     level_seconds: [f64; 2],
 }
 
+// Use the same displayed bounds for touch and deep queue observations,
+// cut scores and the generation cohort, including pending amendments.
+fn external_lots(cut: &State, sign: i8, atoms: i64, raw: i64) -> Option<i64> {
+    let key = (i64::from(sign), atoms);
+    if cut.own_display_ambiguous(key.0, key.1).ok()? {
+        return None;
+    }
+    let own = cut.own_displayed_certain().ok()?.get(&key).copied().unwrap_or(0);
+    let lot = i128::from(cut.config.contract.units().lot);
+    if lot <= 0 || own < 0 || own % lot != 0 { return None; }
+    i64::try_from(i128::from(raw) - own / lot).ok().filter(|&lots| lots >= 0)
+}
+
 /// External additions less external removals at one level over a depth
 /// window. With total displayed lots L₀ → L₁, prints P (external and own
 /// ordinary lots), own lots O₀ → O₁ and own fills F in the window:
@@ -806,20 +819,22 @@ impl LevelRemovalStatistics {
             } else {
                 (&after.book.asks, after.book.asks.first_key_value().map(|(price, _)| *price), -1_i8)
             };
-            let own_at = |price_atoms: i64| -> i64 {
-                after.execution.orders.values()
-                    .filter(|order| order.resting && order.side == own_side
-                        && order.price_ticks.checked_mul(units.tick) == Some(price_atoms))
-                    .map(|order| order.remaining_lots).sum()
-            };
             let level_at = |price_atoms: i64| levels.get(&price_atoms).copied().unwrap_or(0) / units.lot;
+            let own_at = |price: i64| {
+                let displayed = level_at(price);
+                external_lots(after, own_side, price, displayed).map(|external| displayed - external)
+            };
             // A depth update without an exchange time, or a rebuilt book,
             // orders nothing: follow afresh from the next timed update.
             if matches!(depth, Some((None, _)) | Some((_, true))) {
                 self.forget(side);
             }
             if let Some(mut level) = self.followed[side].take() {
-                let own = own_at(level.price_atoms);
+                let Some(own) = own_at(level.price_atoms) else {
+                    // Drop the open exposure. The previous closed fall
+                    // may still need a delayed print correction.
+                    continue;
+                };
                 // Integrate each constant exposure once, at the same
                 // observation as its count, or when its basis changes.
                 // An intervening ticker is not a new queue sample.
@@ -839,7 +854,7 @@ impl LevelRemovalStatistics {
                 // counted, or of the next one.
                 level.own_filled_lots = level.own_filled_lots.saturating_add(own_filled);
                 let own_left = (level.own_lots - own - own_filled).max(0);
-                level.own_left_lots += own_left - self.take_back(side, level.price_atoms, own_left);
+                level.own_left_lots = level.own_left_lots.saturating_add(own_left - self.take_back(side, level.price_atoms, own_left));
                 level.own_lots = own;
                 if let Some((Some(to), false)) = depth.filter(|(ms, _)| ms.is_some_and(|ms| ms > level.depth_ms)) {
                     let now = level_at(level.price_atoms);
@@ -855,7 +870,7 @@ impl LevelRemovalStatistics {
                         }
                         !inside
                     });
-                    let removed = (fall - printed - level.own_left_lots).max(0);
+                    let removed = (fall - printed).saturating_sub(level.own_left_lots).max(0);
                     self.removed_lots[side] += removed as f64;
                     // External additions − removals over the window: the
                     // total change, plus the prints (external and own), less
@@ -880,10 +895,13 @@ impl LevelRemovalStatistics {
                 // The level is followed from a timed depth update on.
                 let depth_ms = self.followed[side].as_ref().map(|level| level.depth_ms)
                     .or(depth.and_then(|(ms, _)| ms));
-                self.followed[side] = best.zip(depth_ms).map(|(price_atoms, depth_ms)| FollowedLevel {
-                    price_atoms, level_lots: level_at(price_atoms), own_lots: own_at(price_atoms),
-                    since_ns: after.clock_ns, depth_ms, pending_prints: Vec::new(), own_left_lots: 0,
-                    own_at_depth: own_at(price_atoms), own_filled_lots: 0,
+                self.followed[side] = best.zip(depth_ms).and_then(|(price_atoms, depth_ms)| {
+                    let own_lots = own_at(price_atoms)?;
+                    Some(FollowedLevel {
+                        price_atoms, level_lots: level_at(price_atoms), own_lots,
+                        since_ns: after.clock_ns, depth_ms, pending_prints: Vec::new(), own_left_lots: 0,
+                        own_at_depth: own_lots, own_filled_lots: 0,
+                    })
                 });
             }
         }

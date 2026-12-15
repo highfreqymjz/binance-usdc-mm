@@ -1,4 +1,4 @@
-use super::{Event, State};
+use super::{Event, State, external_lots};
 use mm_core::control::execution::covered_depth_lots;
 use mm_core::engine::{CommandStatus, ReceiptOutcome};
 use mm_core::joint::control::{Action, OrderKey};
@@ -156,19 +156,6 @@ impl DepthFitGroup {
         let (ln_factorial, _) = mm_core::control::value::ln_gamma(k + 1.0);
         cell.log_score += k * mean.ln() - mean - ln_factorial;
     }
-}
-
-// Both cut scores and the generation cohort must use the same
-// decision-time own bounds, including pending amendments.
-fn external_lots(cut: &State, sign: i8, atoms: i64, raw: i64) -> Option<i64> {
-    let key = (i64::from(sign), atoms);
-    if cut.own_display_ambiguous(key.0, key.1).ok()? {
-        return None;
-    }
-    let own = cut.own_displayed_certain().ok()?.get(&key).copied().unwrap_or(0);
-    let lot = i128::from(cut.config.contract.units().lot);
-    if lot <= 0 || own < 0 || own % lot != 0 { return None; }
-    i64::try_from(i128::from(raw) - own / lot).ok().filter(|&lots| lots >= 0)
 }
 
 impl DepthLevelFit {
