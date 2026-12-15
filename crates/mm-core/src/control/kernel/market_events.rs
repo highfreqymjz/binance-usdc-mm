@@ -1659,26 +1659,13 @@ impl ProductionLaw<'_> {
         // A quantity without an aligned mark cannot be assigned a joint
         // successor. The observed support is checked against the entire
         // transition mass below, including an unbounded geometric tail.
-        let quantities: Vec<i64> = match upper {
-            Some(upper) => {
-                let count = upper.checked_sub(lower).and_then(|width| width.checked_add(1))
-                    .and_then(|count| usize::try_from(count).ok()).ok_or("trade range overflow")?;
-                work.charge(count)?;
-                crate::control::inventory::reserve_solver_items::<i64>(work, count)?;
-                let mut quantities = Vec::new();
-                quantities.try_reserve_exact(count).map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: trade quantities"))?;
-                quantities.extend(lower..=upper);
-                quantities
-            }
-            None => self.response.aligned_totals(transition.channel, lower, work)?,
-        };
-        // Each quantity's same-event marks, and its mass under the
-        // channel's mark law. A print whose millisecond has no
-        // identifiable owner (prints of both aggressors, or one without
-        // its quantities) and a quantity with no aligned print take the
-        // joint mark law of the identified prints of the same channel
-        // and range (declared approximation: identification independent
-        // of the mark); the unidentified share is not a mark.
+        // Intersect the frozen physical support with the actual aligned
+        // totals. Iterate observations, never the numerical width of a bin.
+        // The mass check below still integrates the entire Hawkes interval.
+        let mut quantities = self.response.aligned_totals(transition.channel, lower, work)?;
+        if let Some(high) = upper {
+            quantities.truncate(quantities.partition_point(|&q| q <= high));
+        }
         crate::control::inventory::reserve_solver_items::<(i64, crate::joint::response::AlignedTradeShares, f64)>(work, quantities.len())?;
         let mut resolved = Vec::new();
         resolved.try_reserve_exact(quantities.len()).map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: resolved trades"))?;
@@ -1687,6 +1674,12 @@ impl ProductionLaw<'_> {
             let shares = self.response.aligned_trade_shares(transition.channel, lots, |_| true, work)?;
             if shares.marks.is_empty() {
                 continue;
+            }
+            // Never scale the identified prints up to silently replace a
+            // real observation without a contemporaneous book.
+            let roundoff = 64.0 * f64::EPSILON * (shares.marks.len() as f64 + 2.0);
+            if shares.unresolved.upper > roundoff {
+                return Err("Unknown: unresolved same-event trade attribution".into());
             }
             let mass = marks_law.quantity_interval_mass(transition.offset, lots, Some(lots))?;
             if mass > 0.0 {
@@ -3027,6 +3020,41 @@ impl ProductionLaw<'_> {
 }
 
 impl EventLaw for ProductionLaw<'_> {
+    fn censored_post(&self, state: &ModelState, work: &mut dyn SolverWork) -> Result<bool> {
+        // This is a bound on the entire open-and-close path, not an
+        // imputation of a missing print, its service, or a report delay.
+        // Only a flat, as yet unaccepted opening can use it. The frozen
+        // joint price support must actually exist on every active channel.
+        let c = &state.core;
+        if c.inventory != 0 || c.orders.iter().any(Option::is_some)
+            || c.reduce.is_some() || c.deferred.iter().any(Option::is_some)
+            || c.unreported.iter().any(Option::is_some) || c.awaiting_receipt.iter().any(Option::is_some)
+            || c.pending.iter().all(Option::is_none)
+            || c.pending.iter().flatten().any(|p| p.kind != CommandKind::Post || p.replacement.is_none())
+            || self.growth.is_none() || self.queue.is_none() || self.touch.is_none()
+            || self.mark.is_err() || self.shift.is_err() || self.phases.iter().any(|law| law.is_err())
+        { return Ok(false); }
+        let Some(ConditionRow::Built { trades, .. }) = self.condition.get(c.market) else { return Ok(false) };
+        let mut gap = false;
+        for (channel, law) in self.market.channels.iter().enumerate() {
+            if !trades.iter().any(|t| t.channel == channel && t.rate > 0.0) { continue; }
+            let Some(classes) = self.response.joint_classes.get(channel) else { return Ok(false) };
+            let mut observed = 0usize;
+            for class in classes {
+                work.charge(class.aligned_marks.len().saturating_add(1))?;
+                if !class.tilt.is_empty() { return Ok(false); }
+                observed = observed.saturating_add(class.aligned_marks.len());
+            }
+            if observed == 0 { return Ok(false); }
+            // Pigeonhole proof, counting duplicate observations only makes
+            // this sufficient test weaker. No iteration over unobserved lots.
+            let width = law.marks.bins.iter().filter(|b| b.probability > 0.0)
+                .map(|b| (b.upper - b.lower + 1) as u128).sum::<u128>();
+            gap |= width > observed as u128;
+        }
+        Ok(gap)
+    }
+
     fn beyond_depth_support(&self, state: &ModelState) -> bool {
         let Some(queue) = self.queue else { return false };
         let Ok(best) = bbo_ticks(state, self.tick_atoms, "depth support") else { return false };
@@ -3054,6 +3082,14 @@ impl EventLaw for ProductionLaw<'_> {
             return Ok(Some(BoundaryCertificate { moments: RewardMoments::deterministic(Interval::point(0.0))? }));
         }
         let Some(mut growth) = self.committed_boundary(state, window, release, work)? else { return Ok(None) };
+        if at_switch.is_none() && self.censored_post(state, work)? {
+            // No execution model is inferred from the absence of private
+            // reports. No queue tail, quiet market or early settlement
+            // discount applies to this full-mass envelope.
+            growth.fifo = None;
+            growth.no_shift = None;
+            growth.static_print = None;
+        }
         if growth.no_shift.is_some() {
             self.switch_settlement(state, window, at_switch, release, &mut growth, work)?;
         }

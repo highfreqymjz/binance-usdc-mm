@@ -791,6 +791,14 @@ fn visit_staged(
         }
         let was_valued = visit(staged, plan, &stage_cuts, work)?;
         keep_visited |= keep;
+        // A flat domain without resting or pending orders can only add
+        // Posts. Every delayed Post retains a pending slot. No such slot
+        // anywhere means the whole complement is uncovered, not dominated.
+        if keep && matches!(baseline_style, CandidateLabelStyle::Wait)
+            && plans > 1 && post_ranges.is_some_and(|r| r.iter().all(|&(lo, hi, _, _)| lo > hi))
+        {
+            stop.set(Some("Unknown: release has no delayed Post support"));
+        }
         if was_valued {
             coverage.valued = coverage.valued.saturating_add(1);
             if plan.len() == 2 {

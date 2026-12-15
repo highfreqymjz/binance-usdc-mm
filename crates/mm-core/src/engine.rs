@@ -3263,7 +3263,11 @@ impl State {
         let prefix = incumbent.map_or(shell, |old| {
             let solve = old.solve;
             let progress = if !reprice && !refine_frontier && same_bookings && solve.baseline_valued && solve.stages.positive_candidates == 0 {
-                solve.candidates_valued.min(solve.candidates_total)
+                // An interval over the entire commitment has no point
+                // generator to refine. Rotate instead of compounding that
+                // same missing evidence into a growing prefix.
+                solve.candidates_valued.saturating_sub(solve.stages.censored_posts)
+                    .min(solve.candidates_total)
             } else { 0 };
             solve.candidates_total.saturating_add(progress).max(shell)
         });
