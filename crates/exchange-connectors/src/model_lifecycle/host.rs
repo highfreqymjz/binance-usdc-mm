@@ -971,12 +971,31 @@ fn work(
     // Jobs taken off the channel while a fit was running and not served
     // inside it: they run next, in the order they came.
     let mut deferred = std::collections::VecDeque::new();
+    let mut reclaimed_at = None;
+    let mut was_pressured = false;
     while !thread.stopped && !thread.flow.stopped.load(Ordering::Acquire) {
+        // Waiting indefinitely here deadlocks reclamation when memory
+        // pressure itself prevents the observer from submitting new jobs.
+        let sample = super::resource_pressure::samples();
+        let pressured = super::resource_pressure::host_shortage()
+            == Some(background::Shortage::Memory);
+        if reclaimed_at != Some(sample)
+            && (super::resource_pressure::take_reclaim_request() || (pressured && !was_pressured))
+        {
+            thread.solver.evict_workspace();
+            // SAFETY: glibc releases only unused heap pages. Run outside
+            // the admission lock, off the execution and protection paths.
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            unsafe { libc::malloc_trim(0); }
+            reclaimed_at = Some(sample);
+        }
+        was_pressured = pressured;
         let job = match deferred.pop_front() {
             Some(job) => job,
-            None => match jobs.recv() {
+            None => match jobs.recv_timeout(super::resource_pressure::OBSERVATION_INTERVAL) {
                 Ok(job) => job,
-                Err(_) => return,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
             },
         };
         match job {

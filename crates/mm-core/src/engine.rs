@@ -265,6 +265,13 @@ pub struct ReleaseSolve {
 }
 
 impl ReleaseSolve {
+    /// Release only reproducible work. The installed table and its
+    /// certificates, root identity and search cursor remain unchanged.
+    pub fn evict_workspace(&mut self) {
+        self.ordinary_cache = None;
+        self.exit_proofs = Arc::default();
+    }
+
     /// Scheduling only. The ticker and the depth excluding own orders
     /// are distinct inputs to staging, and a round trip may end flat.
     pub fn matches_root(&self, state: &State, table: &crate::control::publication::ReleasedTable) -> bool {

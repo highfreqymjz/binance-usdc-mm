@@ -86,6 +86,13 @@ static LAST_RSS: AtomicU64 = AtomicU64::new(0);
 /// measured concurrent demand outside solver admission. A solver buffer
 /// touched later than admitted, or larger than reserved, also lands here,
 /// which can only lower the solver's share (the safe direction).
+// One signal per refused allocation, coalesced on the learning thread.
+static RECLAIM: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn take_reclaim_request() -> bool {
+    RECLAIM.swap(false, SeqCst)
+}
+
 static UNADMITTED_GROWTH_PEAK: AtomicU64 = AtomicU64::new(0);
 /// CPU readings of the last observation interval; `CPUS` is 0 until two
 /// samples of `/proc/stat` and `/proc/self/stat` exist.
@@ -617,6 +624,7 @@ pub(crate) fn check_solver_memory(additional_bytes: usize) -> mm_core::Result<()
         // live, freed temporaries included, and starts a new sum.
         scope.refresh(&window);
         if requested >= window.solver_room().unwrap_or(0) {
+            RECLAIM.store(true, SeqCst);
             drop(window);
             super::background::note_stopped(Shortage::Memory);
             return Err("Unknown: solver buffer exceeds current memory headroom".into());

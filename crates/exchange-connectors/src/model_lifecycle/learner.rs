@@ -4420,6 +4420,12 @@ pub(super) struct ControlSolver {
 }
 
 impl ControlSolver {
+    pub(super) fn evict_workspace(&mut self) {
+        if let Some((_, solve)) = &mut self.release_solve {
+            solve.evict_workspace();
+        }
+    }
+
     /// Measurements from the final canonical release, once, for host status.
     pub(super) fn take_release_metrics(&mut self) -> Option<mm_core::engine::ReleaseMetrics> {
         self.release_metrics.take()
