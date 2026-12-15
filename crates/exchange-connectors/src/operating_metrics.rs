@@ -990,6 +990,10 @@ struct Valuation {
 /// The current window and the run so far, for the status snapshot.
 #[derive(Debug, Clone, Serialize)]
 pub struct OperatingStatus {
+    pub sequence: u64,
+    pub as_of_ns: u64,
+    pub account: serde_json::Value,
+    pub quote: Option<serde_json::Value>,
     pub installed_market: serde_json::Value,
     pub depth_evidence: serde_json::Value,
     pub window_depth_unknown_ns: BTreeMap<&'static str, u64>,
@@ -2366,14 +2370,50 @@ impl OperatingMetrics {
     }
 
     /// The current window and the run so far.
-    pub fn status(&self, state: &State, latency: &Latency, log: &RunLog) -> OperatingStatus {
+    pub fn status(&self, state: &State, latency: &Latency, log: &RunLog, emergency: bool) -> OperatingStatus {
         let now = self.now(state, log);
+        // Use only already priced single legs. Endpoint units are utility,
+        // not basis points. Unpriced or omitted actions have no estimate.
+        let quote = state.last_decision.as_ref().filter(|_| !emergency).and_then(|record| {
+            let scan = record.decision.live_scan.as_ref()?;
+            let mut best = [None::<i128>;2];
+            for (plan, value) in scan.candidates.iter().zip(&scan.candidate_values_pico) {
+                let Some([_,gain,error]) = value else { continue };
+                let side = match (plan[0],plan[2]) {
+                    (bid,-1) if bid > 0 => 0,
+                    (-1,ask) if ask > 0 => 1,
+                    _ => continue,
+                };
+                let lower = i128::from(*gain) - i128::from(*error);
+                best[side] = Some(best[side].map_or(lower, |b| b.max(lower)));
+            }
+            Some(serde_json::json!({
+                "sequence": record.sequence, "bid_utility_lower_pico": best[0],
+                "ask_utility_lower_pico": best[1], "positive": scan.positive_gain,
+                "uncertain": scan.uncertain_gain, "nonpositive": scan.nonpositive_gain,
+                "illegal": scan.legal_refused, "unpriced": scan.score_unavailable,
+                "no_service": scan.no_service, "quota_refused": scan.quota_refused,
+                "mandate_refused": scan.mandate_refused,
+            }))
+        });
         OperatingStatus {
-            installed_market: state.hawkes_diagnostics(self.last_ns),
+            sequence: state.sequence,
+            as_of_ns: self.last_ns,
+            account: serde_json::json!({
+                "money_decimals":state.config.contract.money_decimals,
+                "position_confirmed":state.position_confirmed,
+                "health":state.health.as_ref().map(|h| serde_json::json!({
+                    "observed_ns":h.observed_ns,"valid_until_ns":h.valid_until_ns,
+                    "equity_atoms":h.equity,"free_margin_atoms":h.free_margin,
+                    "reconciled_position":h.reconciled_position,
+                })),
+            }),
+            quote,
+            installed_market: if emergency { serde_json::Value::Null } else { state.hawkes_diagnostics(self.last_ns) },
             depth_evidence: state.depth_diagnostics(self.last_ns),
             window_depth_unknown_ns: self.window.depth_reason_ns.clone(),
             run_depth_unknown_ns: self.run.depth_reason_ns.clone(),
-            feature_calibration: state.scale_metrics(),
+            feature_calibration: if emergency { serde_json::Value::Null } else { state.scale_metrics() },
             latest_scan: self.run.latest_scan,
             window_inventory_release: self.release_window.clone()
                 .and_then(|clock| clock.finish(self.last_ns, state.ledger.position).ok()),
