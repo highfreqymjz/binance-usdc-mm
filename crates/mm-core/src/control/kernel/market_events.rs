@@ -26,6 +26,7 @@
 //! fill, and the forward law of the Official Mark for a state whose
 //! capital reads it.
 
+use std::sync::Arc;
 use super::generator::{EventLaw, JointMark, ModelState, PredictedEvent};
 use super::joint_fill::{Change, CommandKind, Effect};
 use super::phases::PhaseLaw;
@@ -37,7 +38,7 @@ use crate::joint::response::PriceResponse;
 
 /// The empirical touch-shift law: frames per second and the joint marks
 /// in ticks with their shares.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub(crate) struct ShiftLaw {
     pub rate: f64,
     pub marks: Vec<([i64; 2], f64)>,
@@ -80,7 +81,7 @@ impl ShiftLaw {
 /// 2M − (bid + ask) has its weighted share. While pairs without a closing
 /// BBO weigh more than the rounding of the weighted sum, the law is Unknown,
 /// never a basis imputed from another receipt.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub(crate) struct MarkUpdateLaw {
     pub rate: f64,
     /// Doubled basis in units of 10^-MARK_EXACT_SCALE price atoms, with
@@ -152,7 +153,8 @@ struct PriceGrowth {
     sweep_atoms: i64,
     step_atoms: i64,
     answer_step: i64,
-    single_touch: bool,
+    max_service: Option<u64>,
+    side_rate: [f64; 2],
     static_print: bool,
     shift_rate: f64,
     answer_rate: f64,
@@ -162,7 +164,7 @@ struct PriceGrowth {
 
 impl PriceGrowth {
     #[allow(clippy::too_many_arguments)]
-    fn of(shift: &ShiftLaw, mark: &MarkUpdateLaw, response: &PriceResponse, condition: &[ConditionRow],
+    fn of(shift: &ShiftLaw, mark: &MarkUpdateLaw, response: &PriceResponse, condition: &[ConditionRow], aggressor: &[i8],
         phases: &[std::result::Result<PhaseLaw, String>; 3],
         depth: Option<&crate::control::model::DisposalDepthLaw>, tick: i64,
         work: &mut dyn SolverWork,
@@ -175,7 +177,7 @@ impl PriceGrowth {
         for (delta, p) in &shift.marks {
             if *p > 0.0 { shift_up = shift_up.max(extension(delta[0], delta[1])?); }
         }
-        let mut single_touch = true;
+        let mut max_service = Some(1_u64);
         let mut static_print = true;
         let mut trade_up = 0_i64;
         for class in response.joint_classes.iter().flatten() {
@@ -185,9 +187,9 @@ impl PriceGrowth {
                     trade_up = trade_up.max(extension(m.bid_change_ticks, m.ask_change_ticks)?);
                     static_print &= m.bid_change_ticks == 0 && m.ask_change_ticks == 0
                         && m.price_offset_ticks == 0 && m.touch_quantities.is_none();
-                    single_touch &= m.total_lots == 1 && m.ordinary_lots == Some(1)
-                        && m.price_offset_ticks == 0 && m.bid_change_ticks == 0
-                        && m.ask_change_ticks == 0 && m.touch_quantities.is_none();
+                    max_service = max_service.and_then(|previous| {
+                        Some(previous.max(u64::try_from(m.ordinary_lots?).ok()?))
+                    });
                 }
             }
         }
@@ -217,13 +219,21 @@ impl PriceGrowth {
         let valid_rate = |rate: f64| rate.is_finite() && rate >= 0.0;
         if !valid_rate(shift.rate) || tick <= 0 { return Ok(None); }
         let mut trades = 0.0_f64;
+        let mut side_rate = [0.0_f64; 2];
         for row in condition {
             if let ConditionRow::Built { trades: transitions, .. } = row {
                 work.charge(transitions.len())?;
                 if transitions.iter().any(|t| !valid_rate(t.rate)) { return Ok(None); }
+                let mut rates = [Interval::point(0.0); 2];
                 let total = transitions.iter().try_fold(Interval::point(0.0), |sum, transition| {
+                    let side = match aggressor.get(transition.channel) {
+                        Some(-1) => 0, Some(1) => 1,
+                        _ => return Err("Unknown: missing trade side".into()),
+                    };
+                    rates[side] = rates[side].add(Interval::point(transition.rate))?;
                     sum.add(Interval::point(transition.rate))
                 })?;
+                for side in 0..2 { side_rate[side] = side_rate[side].max(rates[side].upper); }
                 trades = trades.max(total.upper);
             }
         }
@@ -234,7 +244,13 @@ impl PriceGrowth {
             })
         };
         let mut command = 0.0_f64;
-        for law in phases {
+        // The reference sends only Post and Cancel. A missing Amend
+        // clock precludes inherited amendments (checked at the state),
+        // but contributes no clock to a path that cannot issue one.
+        for (op, law) in phases.iter().enumerate() {
+            if op == 2 && law.is_err() {
+                continue;
+            }
             let Ok(law) = law else { return Ok(None) };
             if law.phases.iter().any(|p| !valid_rate(p.advance) || p.answer.iter().any(|&r| !valid_rate(r))) {
                 return Ok(None);
@@ -255,33 +271,59 @@ impl PriceGrowth {
         let answer_rate = Interval::point(command).scale(2.0)?.upper;
         let reduction_rate = fastest(post)?;
         if !rate.is_finite() || !answer_rate.is_finite() { return Ok(None); }
-        Ok(Some(Self { basis, sweep_atoms, step_atoms, rate, answer_step, answer_rate, reduction_rate, single_touch, static_print, shift_rate }))
+        Ok(Some(Self { basis, sweep_atoms, step_atoms, rate, answer_step, answer_rate, reduction_rate, max_service, side_rate, static_print, shift_rate }))
     }
 }
 
 /// Before a shift, a flat touch order needs at least k queue/print
-/// events (blockers plus the executing print). Count joins too: before
+/// events (each print serves at most B lots). Count joins too: before
 /// the kth event the displayed level cannot exceed its initial size
 /// plus k-1. This bounds removal rates without treating a join as a fill.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct FifoGate {
     events: u64,
+    service: f64,
     removal: f64,
     addition: f64,
     shift: f64,
 }
 
 impl FifoGate {
-    // Markov on falling factorials of a Poisson count (up to fourth
-    // order for bounded work). The minimum of valid bounds is valid.
+    // The survival is increasing in the mean. At its upper endpoint,
+    // p(k+n+1)/p(k+n) <= mu/(k+1). Use the same certified point mass
+    // as uniformization. No fixed truncation order or work per queue lot.
     fn tail(mean: Interval, k: u64) -> Result<Interval> {
-        let mut bound = Interval::point(1.0);
-        for index in 0..k.min(4) {
-            let divisor = Interval::from_integer(i128::from(k - index));
-            if mean.upper >= divisor.lower { break; }
-            bound = bound.mul(mean)?.div_positive(divisor)?;
-        }
+        use crate::control::value::{poisson_pmf, reward_moments::pmf_interval};
+        let one = Interval::point(1.0);
+        if k == 0 { return Ok(one); }
+        if mean.upper == 0.0 { return Ok(Interval::point(0.0)); }
+        let ratio = Interval::point(mean.upper).div_positive(Interval::from_integer(i128::from(k) + 1))?;
+        if ratio.upper >= 1.0 { return Ok(one); }
+        let mass = pmf_interval(poisson_pmf(k, mean.upper))?;
+        let bound = mass.div_positive(one.sub(ratio)?)?;
         Ok(Interval::point(bound.upper.min(1.0)))
+    }
+
+    /// Until the kth dominating point no order can have filled on a
+    /// quiet path. For an ordinary wait <= t and a first cancellation
+    /// answer with hazard >= a, P(S_k <= t+C) <= exp(at) E[exp(-a S_k)].
+    /// S_k is Erlang(k,v) on a clock independent of the command phases.
+    /// Use binary powering and the lower survival to avoid exp overflow.
+    fn reached_before_answer(self, a: f64, survival: f64) -> Result<f64> {
+        if a <= 0. || survival <= 0. || self.events == 0 { return Ok(1.); }
+        let p = Interval::point;
+        let v = p(self.service).add(p(self.removal))?.add(p(self.addition))?;
+        if v.upper == 0. { return Ok(0.); }
+        let mut factor = p(v.upper).div_positive(p(v.upper).add(p(a))?)?.upper.min(1.);
+        let mut bound = 1.;
+        let mut k = self.events;
+        while k > 0 {
+            if k & 1 == 1 { bound = p(bound).scale(factor)?.upper.min(1.); }
+            k >>= 1;
+            if k > 0 { factor = p(factor).square()?.upper.min(1.); }
+        }
+        if bound >= survival { return Ok(1.); }
+        Ok(p(bound).div_positive(p(survival))?.upper.min(1.))
     }
 
     // For market count N use E[(N)_j 1_G] = nu^j P(G with j extra
@@ -289,7 +331,7 @@ impl FifoGate {
     // possibility by union bound, without dividing by a small rate.
     fn restricted(self, t: Interval, nu: Interval) -> Result<[Interval; 3]> {
         let shift = t.scale(self.shift)?;
-        let count = nu.add(t.scale(self.removal)?)?.add(t.scale(self.addition)?)?;
+        let count = t.scale(self.service)?.add(t.scale(self.removal)?)?.add(t.scale(self.addition)?)?;
         let gate = |j| -> Result<Interval> {
             // A shift cannot execute the first maker fill. With no
             // inserted point, both a shift and an independent trade
@@ -315,10 +357,131 @@ pub(crate) struct CashGrowth {
     reduction_limit: i128,
     flat: bool,
     fifo: Option<FifoGate>,
-    static_print: Option<(f64, i128)>,
+    static_print: Option<(f64, i128, bool)>,
+    no_shift: Option<Interval>,
+    // A guaranteed mass settled before cutoff and its known cash. Set
+    // only after the growth lookup, using this cut's actual physical row.
+    settled: Option<(f64, Interval)>,
+    // Separate, disjoint mass closed by an actual protective execution.
+    protective: Option<(f64, Interval)>,
     answer_slope: f64,
     answer_rate: f64,
     reduction_rate: f64,
+}
+
+/// First resolution before a fixed cut, while a Cancel progresses
+/// through its actual phases. The other clock either kills the path
+/// (possible print against flat inventory) or includes a marked success
+/// (Maker exit of a carried lot). Rejects never count as cancellations.
+#[derive(Clone, Copy)]
+enum SettlementRace {
+    Cancel { print_cap: f64 },
+    Maker { total: f64, fill: f64 },
+}
+
+impl SettlementRace {
+    fn lower(self, cancel: &PhaseLaw, time: Interval) -> Result<f64> {
+        if time.lower <= 0.0 || cancel.immediate != [0.0; 3] || cancel.phases.is_empty() {
+            return Ok(0.0);
+        }
+        let other = match self {
+            Self::Cancel { print_cap } => print_cap,
+            Self::Maker { total, fill } if fill > 0.0 && fill <= total => total,
+            Self::Maker { .. } => return Ok(0.0),
+        };
+        let p = Interval::point;
+        let mut eventual = p(0.);
+        let mut maximum = 0.0_f64;
+        let mut slowest = f64::INFINITY;
+        let mut direct = 0.0;
+        for (i, phase) in cancel.phases.iter().enumerate().rev() {
+            let applied = p(phase.answer[0]).add(p(phase.answer[1]))?;
+            let success = match self {
+                Self::Maker { fill, .. } => p(fill),
+                Self::Cancel { .. } => applied,
+            };
+            let exit = applied.add(p(phase.answer[2]))?.add(p(other))?;
+            let total = exit.add(p(phase.advance))?;
+            if total.lower <= 0.0 { return Ok(0.0); }
+            // D_i = (success_i + advance_i D_{i+1}) / total_i.
+            // Remaining success after t is at most max D times survival.
+            eventual = success.add(eventual.scale(phase.advance)?)?.div_positive(total)?.probability()?;
+            maximum = maximum.max(eventual.upper);
+            slowest = slowest.min(exit.lower);
+            if i == 0 && success.lower > 0.0 {
+                let survival = p(time.lower).scale(-total.upper)?.exp()?;
+                direct = p(1.).sub(survival)?.mul(success)?.div_positive(total)?.probability()?.lower;
+            }
+        }
+        if cancel.phases.len() == 1 || slowest <= 0.0 { return Ok(direct); }
+        let residual = p(time.lower).scale(-slowest)?.exp()?.scale(maximum)?;
+        Ok(direct.max(eventual.sub(residual)?.lower))
+    }
+}
+
+/// Lower probabilities shared by all one-lot rows of a frozen law.
+/// before is the maximum possible remaining ordinary duration, after
+/// the minimum guaranteed disposal duration. Never use at a random
+/// first exit *within* disposal.
+#[derive(Clone, Copy, Debug)]
+struct SwitchClock {
+    before: f64,
+    after: f64,
+    cancelled: f64,
+    reduced: f64,
+    quiet_cancel: f64,
+    quiet_reduce: f64,
+    min_answer: f64,
+    survival: f64,
+}
+
+impl SwitchClock {
+    fn solve(before: f64, after: f64, print: f64, shift: f64,
+        cancel: &PhaseLaw, reduce: Option<&PhaseLaw>,
+    ) -> Result<Self> {
+        let p = Interval::point;
+        let survived = |rate: f64| p(before).scale(-rate)?.exp();
+        let applied = |competing, law, time| SettlementRace::Cancel { print_cap: competing }.lower(law, time);
+        // While flat, no potentially serving print before cancellation
+        // suffices. The cap covers every reachable Hawkes leaf.
+        let cancelled = survived(print)?.scale(applied(print, cancel, p(after))?)?.lower.max(0.);
+        // A second proof allows intervening prints while the queue
+        // ahead is not exhausted. First ignore all service, then debit
+        // the *whole* probability of reaching this order before answer.
+        let mut min_answer = f64::INFINITY;
+        for phase in &cancel.phases {
+            min_answer = min_answer.min(Interval::sum(phase.answer.map(p))?.lower);
+        }
+        if !min_answer.is_finite() || min_answer <= 0. { min_answer = 0.; }
+        let survival = survived(min_answer)?.lower;
+        let unchanged = survived(shift)?;
+        let quiet_cancel = unchanged.scale(applied(shift, cancel, p(after))?)?.lower;
+        let mut reduced = 0.;
+        let mut quiet_reduce = 0.;
+        if let Some(reduce) = reduce {
+            // A sufficient event: the first applied Cancel precedes any
+            // serving print or shift, then the first Reduce is accepted
+            // before a shift. Two durations <= h/2 sum to <= h. The
+            // clocks start in sequence, never concurrently. This partition
+            // only bounds probability; it never schedules a real order.
+            let half = p(after).scale(0.5)?;
+            let cap = p(print).add(p(shift))?.upper;
+            let c = applied(cap, cancel, half)?;
+            let r = applied(shift, reduce, half)?;
+            reduced = survived(cap)?.scale(c)?.scale(r)?.lower.max(0.);
+            quiet_reduce = unchanged.scale(applied(shift, cancel, half)?)?.scale(r)?.lower;
+        }
+        Ok(Self { before, after, cancelled, reduced, quiet_cancel, quiet_reduce, min_answer, survival })
+    }
+
+    fn probability(self, fifo: Option<FifoGate>, reduce: bool, work: &mut dyn SolverWork) -> Result<f64> {
+        let (direct, quiet) = if reduce { (self.reduced, self.quiet_reduce) }
+            else { (self.cancelled, self.quiet_cancel) };
+        let Some(gate) = fifo.filter(|_| quiet > direct && self.min_answer > 0.) else { return Ok(direct) };
+        work.charge(gate.events.checked_ilog2().unwrap_or(0) as usize + 1)?;
+        let lost = gate.reached_before_answer(self.min_answer, self.survival)?;
+        Ok(direct.max(Interval::point(quiet).sub(Interval::point(lost))?.lower))
+    }
 }
 
 impl CashGrowth {
@@ -351,11 +514,14 @@ impl CashGrowth {
                     Interval::point(answers.upper.min(ceiling.square()?.upper)))
             }
         };
-        let count = answer_mean.add(Interval::point(reductions.upper.min(limit.upper)))?;
-        let variance = answer_variance.add(Interval::point(reductions.upper.min(limit.square()?.upper)))?;
+        let reduction_mean = Interval::point(reductions.upper.min(limit.upper));
+        let reduction_variance = Interval::point(reductions.upper.min(limit.square()?.upper));
+        let count = answer_mean.add(reduction_mean)?;
+        let variance = answer_variance.add(reduction_variance)?;
         let jump = Interval::point(self.slope);
         let answer = Interval::point(self.answer_slope);
-        let fixed = Interval::point(self.lower.abs().max(self.upper.abs())).add(answer.mul(count)?)?;
+        let commands = answer.mul(count)?;
+        let fixed = Interval::point(self.lower.abs().max(self.upper.abs())).add(commands)?;
         // No market event from flat implies no execution and no cash.
         // Condition only on independent dominating clocks, never on an
         // assumption of independence between a fill and the price path.
@@ -364,8 +530,13 @@ impl CashGrowth {
             _ => [Interval::point(if self.flat { nu.upper.min(1.0) } else { 1.0 }), nu, nu.square()?],
         };
         let market = jump.mul(first)?;
-        let magnitude = fixed.mul(active)?.add(market)?.upper;
-        let mut mean = Interval::new(-magnitude, magnitude)?;
+        // Keep the two endpoints distinct for inventory carried into
+        // this state. The raw second moment still uses absolute growth.
+        let directional = |variable: Interval| -> Result<Interval> {
+            Interval::new(self.lower.min(0.0), self.upper.max(0.0))?.mul(active)?
+                .add(Interval::new(-variable.upper, variable.upper)?)
+        };
+        let mut mean = directional(commands.mul(active)?.add(market)?)?;
         let mut second = fixed.square()?.add(answer.square()?.mul(variance)?)?.mul(active)?
             .add(fixed.mul(market)?.scale(2.0)?)?
             .add(jump.square()?.mul(second_factorial.add(first)?)?)?.upper;
@@ -374,16 +545,47 @@ impl CashGrowth {
         // its last external lot. Charge at most one vacate per maker
         // fill, independently of the number of public prints. Shifts
         // still pay the full primary + completion cost.
-        if let Some((rate, lots)) = self.static_print {
+        if let Some((rate, lots, shared)) = self.static_print {
             let shifts = duration.scale(rate)?;
-            let retire = answer.mul(Interval::from_integer(lots))?;
-            let base = fixed.add(retire)?;
+            // With no cancellation before T, a vacate by fill and one
+            // by cancellation spend distinct lots of the same potential.
+            // Only protective reductions have a separate clock.
+            let (mean_count, var) = if shared {
+                (reduction_mean, reduction_variance)
+            } else { (count, variance) };
+            let retire = answer.mul(Interval::from_integer(lots).add(mean_count)?)?;
+            let base = Interval::point(self.lower.abs().max(self.upper.abs())).add(retire)?;
             let shift_cash = jump.mul(shifts)?;
-            let cap = base.mul(active)?.add(shift_cash)?.upper;
-            mean = Interval::new(mean.lower.max(-cap), mean.upper.min(cap))?;
-            second = second.min(base.square()?.add(answer.square()?.mul(variance)?)?.mul(active)?
+            let cap = directional(retire.mul(active)?.add(shift_cash)?)?;
+            mean = Interval::new(mean.lower.max(cap.lower), mean.upper.min(cap.upper))?;
+            second = second.min(base.square()?.add(answer.square()?.mul(var)?)?.mul(active)?
                 .add(base.mul(shift_cash)?.scale(2.0)?)?
                 .add(jump.square()?.mul(shifts.square()?.add(shifts)?)?)?.upper);
+            if let Some(quiet) = self.no_shift {
+                // E[1{J>0}] <= min(E[J],1). The adverse path has
+                // |C| <= bound + jump*J, even after forced reversal.
+                // Never multiply a conditional cash cost by an unrelated
+                // execution probability on this path.
+                let rare = Interval::point(shifts.upper.min(1.0));
+                let bound = Interval::point(self.lower.abs().max(self.upper.abs()))
+                    .add(answer.mul(Interval::from_integer(lots + self.reduction_limit))?)?;
+                let extra = bound.mul(rare)?.add(shift_cash)?.upper;
+                // Take exactly the certified submass, not an independent
+                // draw. All other quiet paths retain the original interval,
+                // including zero and the entire possible protection fee.
+                // The exceptional shift allowance is never thinned.
+                let (p, cash) = self.settled.unwrap_or((0.0, Interval::point(0.0)));
+                let (q, exit) = self.protective.unwrap_or((0.0, Interval::point(0.0)));
+                let other = Interval::point(1.0).sub(Interval::point(p))?.sub(Interval::point(q))?.probability()?;
+                let remainder = active.min(Interval::point(other.upper));
+                let tighter = quiet.mul(remainder)?.add(cash.scale(p)?)?.add(exit.scale(q)?)?
+                    .add(Interval::new(-extra, extra)?)?;
+                mean = Interval::new(mean.lower.max(tighter.lower), mean.upper.min(tighter.upper))?;
+                let rare_square = bound.square()?.mul(rare)?
+                    .add(bound.mul(shift_cash)?.scale(2.0)?)?
+                    .add(jump.square()?.mul(shifts.square()?.add(shifts)?)?)?;
+                second = second.min(quiet.square()?.mul(remainder)?.add(cash.square()?.scale(p)?)?.add(exit.square()?.scale(q)?)?.add(rare_square)?.upper);
+            }
         }
         Ok(BoundaryCertificate { moments: RewardMoments {
             mean,
@@ -512,17 +714,21 @@ pub(crate) struct ProductionLaw<'a> {
     pub resolutions: Option<&'a TradeResolutions>,
     /// Retained predictions of this law across passes; None: none kept.
     pub predictions: Option<&'a PredictionMemo>,
+    rates: &'a [Arc<[f64]>],
+    template_hits: &'a std::sync::atomic::AtomicUsize,
     /// The first-exit certificates of this release build
     /// (`committed_boundary`); None: computed at every read.
     pub boundaries: Option<&'a BoundaryMemo>,
 }
 
-/// Exact inputs remaining after condition closure, price support and
-/// commitments and the optional FIFO stopping barrier have been evaluated.
+/// Inputs to the pathwise cash bounds. FIFO is rebound at lookup:
+/// queue position changes probabilities, not the cash on a given path.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct GrowthKey {
-    fifo: Option<[u64; 3]>,
     passive_only: bool,
+    single_switch: bool,
+    touch: bool,
+    mark: i128,
     bid: i64, ask: i64, cap: i64, floor: i64, max_mark: i64,
     purchases: i64, sales: i64, q: i64, cursor: usize,
     basis_low: Option<i128>,
@@ -530,7 +736,7 @@ struct GrowthKey {
 
 /// Largest integer expansion of the price envelope certified free of
 /// liquidation, or None if even the starting band cannot be certified.
-/// The caller excludes any future collateral debit from fees or funding.
+/// The caller excludes fee or funding debits to surviving collateral.
 /// The bound is per LOT, in integer settlement atoms, as in collateral_fill.
 /// A partial reduction preserves an integer per-lot lower bound even after
 /// flooring. A reversal resets the basis before the new opening.
@@ -587,6 +793,8 @@ pub(crate) struct BoundaryMemo {
     /// (`funding_rate_tail`).
     funding_tail: std::sync::OnceLock<Vec<f64>>,
     condition_closed: std::sync::OnceLock<Vec<bool>>,
+    // At most one pair of clock bounds per side, local to this release.
+    switch: [std::sync::Mutex<Option<SwitchClock>>; 2],
 }
 
 /// Per Funding cursor c, an upper bound of Σ_{k ≥ c, t_k ≤ cutoff}
@@ -679,6 +887,8 @@ pub(crate) struct ConditionCache {
 /// laws, the BBO shift and Mark update laws and their price growth. A
 /// pure function of `law_identity`; derived once per identity.
 pub(crate) struct FrozenLaws {
+    pub(crate) template_identity: String,
+    rates: Vec<Arc<[f64]>>,
     aggressor: Vec<i8>,
     pub(crate) phases: [std::result::Result<PhaseLaw, String>; 3],
     shift: std::result::Result<ShiftLaw, String>,
@@ -691,17 +901,12 @@ pub(crate) struct FrozenLaws {
 // after releasing the map lock.
 type CachedResult<T> = std::result::Result<std::sync::Arc<T>, std::sync::Arc<str>>;
 
-/// The events `ProductionLaw::predict` gave each physical state under one
-/// law: a pure function of the law and the state. A release pass that ends
-/// at its compute deadline or a memory refusal leaves every state it
-/// expanded here, and the next pass under the same law reads them instead
-/// of predicting again: the work of a stopped pass carries over (A0:
-/// resumable solve). Not journaled; replaced when the law changes and
-/// dropped when a pass is refused memory, so retained predictions never
-/// hold the memory a new pass needs.
+/// Immutable physical marks and the first trade event offset. Discard
+/// on changes to support or mark laws and on memory pressure. The full
+/// law's current rates are rebound even when a prior pass was interrupted.
 #[derive(Debug, Default)]
 pub(crate) struct PredictionMemo {
-    states: std::sync::Mutex<std::collections::BTreeMap<ModelState, CachedResult<Vec<PredictedEvent>>>>,
+    states: std::sync::Mutex<std::collections::BTreeMap<ModelState, (usize, CachedResult<Vec<PredictedEvent>>)>>,
     /// The most atoms an installation's level law took under this law.
     level_law_atoms: std::sync::atomic::AtomicUsize,
 }
@@ -806,7 +1011,7 @@ impl ConditionCache {
         Ok(laws)
     }
 
-    /// The prediction memo of the law identified by `key`: the retained
+    /// The prediction memo of the mark support identified by `key`: the retained
     /// one when the key is the same, otherwise a new one replacing it.
     pub(crate) fn predictions(&self, key: String) -> Result<std::sync::Arc<PredictionMemo>> {
         let mut held = self.predictions.lock().map_err(|_| "prediction cache poisoned")?;
@@ -919,6 +1124,7 @@ pub(crate) struct OwnedProductionLaw<'a> {
     pub resolutions: TradeResolutions,
     /// The prediction memo this law reads and fills (`attach_predictions`).
     pub predictions: Option<std::sync::Arc<PredictionMemo>>,
+    pub template_hits: std::sync::atomic::AtomicUsize,
     /// The first-exit certificates of this build (`BoundaryMemo`).
     pub boundaries: BoundaryMemo,
     /// `law_identity` of this law, when it was built through a cache.
@@ -926,7 +1132,7 @@ pub(crate) struct OwnedProductionLaw<'a> {
 }
 
 impl OwnedProductionLaw<'_> {
-    /// Read and fill `memo`: the law's identity (`law_identity`) chose it.
+    /// The frozen template identity selects event marks, never rates.
     pub(crate) fn attach_predictions(&mut self, memo: std::sync::Arc<PredictionMemo>) {
         self.level_law_atoms.fetch_max(memo.level_law_atoms.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
         self.predictions = Some(memo);
@@ -953,6 +1159,8 @@ impl OwnedProductionLaw<'_> {
             level_law_atoms: Some(&self.level_law_atoms),
             resolutions: Some(&self.resolutions),
             predictions: self.predictions.as_deref(),
+            rates: &self.frozen.rates,
+            template_hits: &self.template_hits,
             boundaries: Some(&self.boundaries),
         }
     }
@@ -1011,22 +1219,40 @@ impl<'a> ProductionLaw<'a> {
             let shift = ShiftLaw::of(&model.execution.evidence, tick_atoms).map_err(|reason| unknown(&reason));
             let mark = MarkUpdateLaw::of(mark.mark_updates.as_ref()).map_err(|reason| unknown(&reason));
             let mut growth = match (&shift, &mark) {
-                (Ok(shifts), Ok(marks)) => PriceGrowth::of(shifts, marks, response, &chain.1, &phases,
+                (Ok(shifts), Ok(marks)) => PriceGrowth::of(shifts, marks, response, &chain.1, &aggressor, &phases,
                     model.execution.disposal_depth.as_ref(), tick_atoms, work)?,
                 _ => None,
             };
             if let Some(envelope) = &mut growth {
                 for channel in &model.market.parameters.channels {
                     work.charge(channel.marks.bins.len().saturating_add(1))?;
-                    envelope.single_touch &= channel.marks.tail_probability == 0.0
-                        && channel.marks.bins.iter().all(|bin| bin.upper <= 1);
+                    if channel.marks.tail_probability != 0.0 {
+                        envelope.max_service = None;
+                    }
+                    for bin in &channel.marks.bins {
+                        envelope.max_service = envelope.max_service.and_then(|m| Some(m.max(u64::try_from(bin.upper).ok()?)));
+                    }
                 }
             }
             let translation = match (&shift, &mark) {
                 (Ok(shifts), Ok(marks)) => Translation::of(shifts, marks, response),
                 _ => None,
             };
-            Ok(FrozenLaws { aggressor, phases, shift, mark, growth, translation })
+            // Only release solves attach a memo. Keep full law identity
+            // for the generator, coefficients, exit proofs and publication.
+            let (template_identity, rates) = if cache.is_some() {
+                let channels = model.market.parameters.channels.iter()
+                    .map(|c| (c.kind, &c.marks)).collect::<Vec<_>>();
+                let (support, rates) = template_support(&chain.1, work)?;
+                let key = crate::joint::controller::fingerprint(&(
+                    tick_atoms, channels, &response.joint_classes, &mark, &shift, &phases,
+                    queue, &model.execution.service, &model.execution.disposal_depth,
+                    &model.execution.touch_depth, &model.execution.report_delay,
+                    &model.execution.price_residual, support,
+                ))?;
+                (key, rates)
+            } else { (String::new(), Vec::new()) };
+            Ok(FrozenLaws { aggressor, phases, shift, mark, growth, translation, template_identity, rates })
         };
         let identity = cache.map(|_| law_identity(model, mark, tick_atoms, partition)).transpose()?;
         let frozen = match (cache, &identity) {
@@ -1048,10 +1274,44 @@ impl<'a> ProductionLaw<'a> {
             level_law_atoms: std::sync::atomic::AtomicUsize::new(0),
             resolutions: TradeResolutions::default(),
             predictions: None,
+            template_hits: std::sync::atomic::AtomicUsize::new(0),
             boundaries: BoundaryMemo::default(),
             identity,
         })
     }
+}
+
+// Match exactly the event order in trades() and predict_state(). Only
+// positive trade rates emit an event. A zero crossing changes support.
+// Include destinations and quantities even if the event count is unchanged.
+fn template_support(rows: &[ConditionRow], work: &mut dyn SolverWork) -> Result<(String, Vec<Arc<[f64]>>)> {
+    type Trade = (usize, i64, (i64, Option<i64>), usize);
+    type Shape = Option<(Vec<Trade>, Vec<usize>)>;
+    use crate::control::inventory::reserve_solver_items;
+    reserve_solver_items::<(Shape, Arc<[f64]>)>(work, rows.len())?;
+    let mut shapes: Vec<Shape> = Vec::with_capacity(rows.len());
+    let mut rates = Vec::with_capacity(rows.len());
+    for row in rows {
+        let ConditionRow::Built { trades, decay, .. } = row else {
+            shapes.push(None);
+            rates.push(Arc::<[f64]>::from([]));
+            continue;
+        };
+        work.charge(trades.len().saturating_add(decay.len()).saturating_add(1))?;
+        reserve_solver_items::<Trade>(work, trades.len())?;
+        reserve_solver_items::<usize>(work, decay.len())?;
+        reserve_solver_items::<f64>(work, trades.len().saturating_add(decay.len()).saturating_mul(2))?;
+        let mut keys = Vec::with_capacity(trades.len());
+        let mut current = Vec::with_capacity(trades.len() + decay.len());
+        for t in trades.iter().filter(|t| t.rate > 0.) {
+            keys.push((t.channel, t.offset, t.quantity, t.successor));
+            current.push(t.rate);
+        }
+        shapes.push(Some((keys, decay.iter().map(|x| x.0).collect())));
+        current.extend(decay.iter().map(|x| x.1));
+        rates.push(current.into());
+    }
+    Ok((crate::joint::controller::fingerprint(&shapes)?, rates))
 }
 
 /// Everything `ProductionLaw::from_model` reads, as one identity: the
@@ -1405,26 +1665,13 @@ impl ProductionLaw<'_> {
         // A quantity without an aligned mark cannot be assigned a joint
         // successor. The observed support is checked against the entire
         // transition mass below, including an unbounded geometric tail.
-        let quantities: Vec<i64> = match upper {
-            Some(upper) => {
-                let count = upper.checked_sub(lower).and_then(|width| width.checked_add(1))
-                    .and_then(|count| usize::try_from(count).ok()).ok_or("trade range overflow")?;
-                work.charge(count)?;
-                crate::control::inventory::reserve_solver_items::<i64>(work, count)?;
-                let mut quantities = Vec::new();
-                quantities.try_reserve_exact(count).map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: trade quantities"))?;
-                quantities.extend(lower..=upper);
-                quantities
-            }
-            None => self.response.aligned_totals(transition.channel, lower, work)?,
-        };
-        // Each quantity's same-event marks, and its mass under the
-        // channel's mark law. A print whose millisecond has no
-        // identifiable owner (prints of both aggressors, or one without
-        // its quantities) and a quantity with no aligned print take the
-        // joint mark law of the identified prints of the same channel
-        // and range (declared approximation: identification independent
-        // of the mark); the unidentified share is not a mark.
+        // Intersect the frozen physical support with the actual aligned
+        // totals. Iterate observations, never the numerical width of a bin.
+        // The mass check below still integrates the entire Hawkes interval.
+        let mut quantities = self.response.aligned_totals(transition.channel, lower, work)?;
+        if let Some(high) = upper {
+            quantities.truncate(quantities.partition_point(|&q| q <= high));
+        }
         crate::control::inventory::reserve_solver_items::<(i64, crate::joint::response::AlignedTradeShares, f64)>(work, quantities.len())?;
         let mut resolved = Vec::new();
         resolved.try_reserve_exact(quantities.len()).map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: resolved trades"))?;
@@ -1433,6 +1680,12 @@ impl ProductionLaw<'_> {
             let shares = self.response.aligned_trade_shares(transition.channel, lots, |_| true, work)?;
             if shares.marks.is_empty() {
                 continue;
+            }
+            // Never scale the identified prints up to silently replace a
+            // real observation without a contemporaneous book.
+            let roundoff = 64.0 * f64::EPSILON * (shares.marks.len() as f64 + 2.0);
+            if shares.unresolved.upper > roundoff {
+                return Err("Unknown: unresolved same-event trade attribution".into());
             }
             let mass = marks_law.quantity_interval_mass(transition.offset, lots, Some(lots))?;
             if mass > 0.0 {
@@ -2373,7 +2626,8 @@ impl ProductionLaw<'_> {
     /// for friction. Fees rounded up per atom are subadditive, so each
     /// range extension can be charged independently.
     fn committed_boundary(
-        &self, state: &ModelState, release: &crate::control::publication::ReleaseInputs<'_>,
+        &self, state: &ModelState, window: crate::control::publication::BoundaryWindow,
+        release: &crate::control::publication::ReleaseInputs<'_>,
         work: &mut dyn SolverWork,
     ) -> Result<Option<CashGrowth>> {
         let contract = release.contract;
@@ -2402,6 +2656,9 @@ impl ProductionLaw<'_> {
         let commands = core.pending.iter().flatten()
             .chain(core.deferred.iter().flatten().map(|intent| &intent.command))
             .chain(core.reduce.iter().map(|reduce| &reduce.command));
+        if self.phases[2].is_err() && commands.clone()
+            .any(|command| matches!(command.kind, CommandKind::Amend { .. }))
+        { return Ok(None); }
         for ticks in core.orders.iter().flatten().map(|order| order.price_ticks)
             .chain(commands.filter_map(|command| command.replacement.map(|order| order.price_ticks)))
             .chain(core.own_level.iter().flatten().map(|level| level.price_ticks))
@@ -2424,45 +2681,81 @@ impl ProductionLaw<'_> {
         // potential (final plan §3.2): P_b, P_a bound the cumulative Maker
         // buys and sells, the declared inventory absorption included.
         // Liquidation is accounted separately.
-        let [buy, sell] = core.commitment_potential()?;
+        // Disposal never sends a fresh Maker order. The synthetic
+        // opposite leg of the ordinary absorption policy ends at T.
+        let [buy, sell] = if window.disposal { core.committed_lots()? } else { core.commitment_potential()? };
         let atoms = |lots: u64| release.economics.pricing.quantity_atoms(lots);
         let purchases = atoms(buy)?;
         let sales = atoms(sell)?;
         let q = release.economics.pricing.quantity_atoms(core.inventory)?;
         let fifo = (|| -> Option<FifoGate> {
-            if q != 0 || !growth.single_touch
+            let batch = growth.max_service?;
+            // For carried inventory this gate is used only for a
+            // single resting reducing order, never to discount inventory.
+            if (q != 0 && (core.inventory.unsigned_abs() != 1
+                || core.orders[usize::from(core.inventory > 0)].is_none()
+                || core.orders[usize::from(core.inventory < 0)].is_some()
+                || core.pending.iter().any(Option::is_some))) || !growth.static_print
                 || core.reduce.is_some() || core.deferred.iter().any(Option::is_some)
                 || core.unreported.iter().any(Option::is_some) || core.own_level.iter().any(Option::is_some)
             { return None; }
-            let blockers = core.touch_lots[0]?.min(core.touch_lots[1]?)
-                .min(core.orders.iter().flatten().map(|order| order.ahead).min().unwrap_or(u64::MAX));
-            let mut removal = Interval::point(0.0);
-            let mut addition = Interval::point(0.0);
+            // While flat the reference can only retire inherited generations.
+            // A pending Post joins behind the surviving external level. Until
+            // a shift or a first execution, the opposite unowned touch cannot
+            // serve this queue. Ignore it even if it has no lots ahead.
+            let mut active = [false; 2];
+            let mut blockers = u64::MAX;
             for side in 0..2 {
-                let level = core.touch_lots[side]?;
                 let best = [bid, ask][side];
                 if let Some(order) = core.orders[side] {
-                    if order.price_ticks.checked_mul(self.tick_atoms)? != best { return None; }
+                    if order.price_ticks.checked_mul(self.tick_atoms)? != best
+                        || order.ahead > core.touch_lots[side]? { return None; }
+                    active[side] = true;
+                    blockers = blockers.min(order.ahead);
                 }
-                if let Some(cmd) = core.pending[side]
-                    && let Some(order) = cmd.replacement
-                    && order.price_ticks.checked_mul(self.tick_atoms)? != best { return None; }
+                if let Some(cmd) = core.pending[side] {
+                    if cmd.kind != CommandKind::Post || cmd.replacement?.price_ticks.checked_mul(self.tick_atoms)? != best
+                        || active[side] { return None; }
+                    active[side] = true;
+                    blockers = blockers.min(core.touch_lots[side]?);
+                }
+            }
+            let service = match active {
+                [true, false] => growth.side_rate[0],
+                [false, true] => growth.side_rate[1],
+                [true, true] => growth.rate,
+                _ => return None,
+            };
+            // Reaching our first lot consumes strictly more than the
+            // initial blockers. A one-lot cancellation also costs a point.
+            let events = (blockers / batch).checked_add(1)?;
+            if events == 1 { return None; }
+            let mut removal = Interval::point(0.0);
+            let mut addition = Interval::point(0.0);
+            for (side, held) in active.into_iter().enumerate() {
+                if !held { continue; }
+                let level = core.touch_lots[side]?.checked_add(events - 1)?;
                 let (join, leave) = self.level_rates(side).ok()?;
-                removal = removal.add(Interval::point(leave * level.checked_add(blockers)? as f64)).ok()?;
+                removal = removal.add(Interval::point(leave * level as f64)).ok()?;
                 addition = addition.add(Interval::point(join)).ok()?;
             }
-            (blockers > 0).then_some(FifoGate {
-                events: blockers.checked_add(1)?, removal: removal.upper, addition: addition.upper, shift: growth.shift_rate,
-            })
+            Some(FifoGate { events, service, removal: removal.upper, addition: addition.upper, shift: growth.shift_rate })
         })();
-        let fifo_key = fifo.map(|g| [g.events, g.removal.to_bits(), g.addition.to_bits()]);
         let passive_only = self.report.is_some_and(|law| law.reports == law.immediate && law.reports > 0)
             && core.unreported.iter().all(Option::is_none) && core.reduce.is_none()
             && core.deferred.iter().all(Option::is_none)
             && core.pending.iter().flatten().all(|p| p.kind == CommandKind::Post);
         let basis_low = core.isolated_basis.map(|b| b[0]);
-        let key = GrowthKey { basis_low, passive_only, fifo: fifo_key, bid, ask, cap, floor, max_mark, purchases, sales, q, cursor: state.funding_cursor };
-        if let Some(cached) = self.boundaries.and_then(|memo| memo.read(&key)) { return Ok(Some(cached)); }
+        let touch = (0..2).all(|side| {
+            let at_best = |ticks: i64| ticks.checked_mul(self.tick_atoms) == Some([bid, ask][side]);
+            core.orders[side].is_none_or(|o| at_best(o.price_ticks))
+                && core.pending[side].is_none_or(|cmd| cmd.replacement.is_some_and(|o| at_best(o.price_ticks)))
+                && core.own_level[side].is_none()
+        });
+        let key = GrowthKey { touch, mark: current, basis_low, passive_only, single_switch: window.single_switch, bid, ask, cap, floor, max_mark, purchases, sales, q, cursor: state.funding_cursor };
+        if let Some(cached) = self.boundaries.and_then(|memo| memo.read(&key)) {
+            return Ok(Some(CashGrowth { fifo, ..cached }));
+        }
         work.charge(contract.maintenance.len().saturating_add(1))?;
         // A forced close may retire all of q before any delayed fills.
         // Only same-direction inventory can enlarge the peak. Never net
@@ -2493,11 +2786,23 @@ impl ProductionLaw<'_> {
         // For expansion X (integer atoms), 1{X > R} <= X/(R+1).
         // Keep the price-dependent part of the fee on every jump. No
         // assumption of independence between fills, marks and liquidation.
+        // With one indivisible lot, an immediate protective execution
+        // closes the entire position. collateral_fill resets the basis at
+        // zero. The fee is cash, never a debit to surviving collateral.
+        let single = passive_only && peak == contract.units().lot;
         let radius = if rate == 0.0 && release.economics.pricing.maker_fee.exact_zero()
-            && taker.exact_zero() && clearance > 0
+            && (taker.exact_zero() || single) && clearance > 0
         {
             basis_low.and_then(|low| solvent_radius(contract, low, q, peak, floor, cap))
         } else { None };
+        // Without forced closure the first protective reduction reserves
+        // every same-side remainder and refuses any opposite commitment.
+        // Thereafter no new Maker can post and inventory cannot reverse.
+        // Pair count is max(q+ + buys, q- + sells). Above the solvent
+        // radius restore the full reversal bound, including base spread.
+        let pairs = if passive_only && radius.is_some() { i128::from(peak) } else { reduced };
+        let extra_spread = Interval::from_integer(contract.notional(cap - floor, 1)?).div_positive(money)?
+            .mul(Interval::from_integer(reduced - pairs))?;
         let clearance_unit = |price| -> Result<Interval> {
             Interval::from_integer(contract.notional(price, 1)?).div_positive(money)?
                 .mul(Interval::from_integer(clearance))?
@@ -2522,10 +2827,33 @@ impl ProductionLaw<'_> {
             let marked = Interval::from_integer(contract.notional(mark, peak)?).div_positive(money)?;
             let friction = fees.add(marked.scale(rate)?)?.upper;
             let spread = Interval::from_integer(contract.notional(range, 1)?).div_positive(money)?;
-            Ok(spread.mul(Interval::from_integer(reduced))?.add(Interval::point(friction))?.upper)
+            let mut value = spread.mul(Interval::from_integer(if base { pairs } else { reduced }))?;
+            if !base && pairs < reduced && let Some(r) = radius {
+                value = value.add(extra_spread.mul(Interval::from_integer(price.into()))?
+                    .div_positive(Interval::from_integer(i128::from(r) + 1))?)?;
+            }
+            Ok(value.add(Interval::point(friction))?.upper)
         };
-        let upper = terms(cap, max_mark, cap - floor, true)?;
-        let lower = -upper;
+        let symmetric = terms(cap, max_mark, cap - floor, true)?;
+        // The |q| initial legs are paired at the known economic mid X,
+        // never at an adversarial endpoint. Each long therefore earns
+        // [floor-X, cap-X] before expansion; reverse this for a short.
+        // All new pairs, forced closures, fees and jumps retain their
+        // full bounds. Evaluate distances in doubled atoms (odd spreads).
+        let (lower, upper) = if q == 0 {
+            (-symmetric, symmetric)
+        } else {
+            let twice_mid = i128::from(bid) + i128::from(ask);
+            let saved = |distance: i128| -> Result<f64> {
+                let cash = Interval::from_integer(distance).scale(0.5)?
+                    .mul(Interval::from_integer(contract.notional(1, q.checked_abs().ok_or("inventory overflow")?)?))?
+                    .div_positive(money)?;
+                Ok(Interval::point(symmetric).sub(cash)?.upper)
+            };
+            let up = saved(twice_mid - 2 * i128::from(floor))?;
+            let down = saved(2 * i128::from(cap) - twice_mid)?;
+            if q > 0 { (-down, up) } else { (-up, down) }
+        };
         let jump = |step| if step == 0 || reduced == 0 { Ok(0.0) } else { terms(step, step, step, false) };
         let slope = jump(growth.step_atoms)?;
         let answer_slope = jump(growth.answer_step)?;
@@ -2536,29 +2864,206 @@ impl ProductionLaw<'_> {
         if !(lower.is_finite() && upper.is_finite() && slope.is_finite() && slope >= 0.0) {
             return Ok(None);
         }
-        // Under the default reference there is no repricing before H.
-        // At each of H and T, at most two inherited working/in-flight
-        // generations can be retired. Between them a fresh passive Post
-        // can only be cancelled if inventory changed after it was sized:
-        // it was the only reducing order, reports are immediate and the
-        // absorbing policy keeps any compatible remainder. Charge both
-        // sides at each switch. Between switches only one reducing
-        // side can post at a time, so one extra cancellation per change
-        // covers every otherwise incompatible fresh generation.
         let fills = i128::from(buy) + i128::from(sell);
         let reduction_limit = i128::from(core.inventory).abs() + fills;
-        let answer_limit = passive_only.then_some(4 + fills + reduction_limit);
+        // Only a cancellation that retires a resting generation can
+        // vacate a level. ReferencePolicy only posts. At the final switch
+        // at most one generation per committed side survives. A distinct
+        // calendar absorption phase may cancel at both switches and on
+        // each intervening inventory change.
+        let sides = i128::from(buy > 0) + i128::from(sell > 0);
+        let answer_limit = passive_only.then_some(if window.single_switch {
+            sides
+        } else {
+            2 * sides + fills + reduction_limit
+        });
+        // Separate an isolated one-pair path from the independent
+        // exogenous shift clock. Until final retirement the only possible
+        // price change on a side is removal of its last own lot. A T cancel
+        // and a fill cannot consume the same lot. A protective execution
+        // retires the remaining unit, so its subsequent vacate cannot
+        // reprice any inventory. Retain the full bound after any shift.
+        let no_shift = if window.single_switch && passive_only && touch
+            && growth.static_print && peak == contract.units().lot
+            && radius.is_some_and(|r| i128::from(r) >= (fills + reduction_limit) * i128::from(growth.answer_step))
+        {
+            let scale = Interval::from_integer(scale);
+            let price = |x: i64| Interval::from_integer(x.into());
+            let mid = price(bid).add(price(ask))?.scale(0.5)?;
+            let away = price(growth.answer_step);
+            let low = if buy > 0 { price(bid).sub(away)? } else { price(bid) };
+            let high = if sell > 0 { price(ask).add(away)? } else { price(ask) };
+            let min_mid = low.add(price(ask))?.scale(0.5)?;
+            let max_mid = high.add(price(bid))?.scale(0.5)?;
+            let offset = Interval::from_integer(basis).div_positive(scale)?.scale(0.5)?
+                .max(price(growth.sweep_atoms));
+            let mark = Interval::from_integer(current).div_positive(scale)?;
+            let band = low.hull(high).hull(mark).hull(min_mid.sub(offset)?).hull(max_mid.add(offset)?);
+            // From flat the first trade is at its own touch. A cancellation
+            // on the other side can only move that other touch.
+            let distance = if q > 0 { band.sub(mid)? }
+                else if q < 0 { mid.sub(band)? }
+                else { band.sub(price(bid))?.hull(price(ask).sub(band)?) };
+            let unit = Interval::from_integer(contract.notional(1, peak)?).div_positive(money)?;
+            let path = distance.mul(unit)?.hull(Interval::point(0.0));
+            // At most one protective fill. Include the full rounded cost
+            // at the highest possible execution price, even on quiet paths.
+            let fee = if taker.exact_zero() { Interval::point(0.0) } else {
+                let ceiling = i64::try_from(i128::from(cap)
+                    + (fills + reduction_limit) * i128::from(growth.answer_step) + 1)
+                    .map_err(|_| "Unknown: protective fee price overflow")?;
+                taker.execution(ceiling, peak).ok_or("Unknown: protective fee unavailable")?
+                    .hull(Interval::point(0.0))
+            };
+            Some(path.sub(fee)?)
+        } else { None };
         let result = CashGrowth {
-            lower, upper, fifo, flat: q == 0, slope, rate: growth.rate,
+            lower, upper, fifo: None, no_shift, settled: None, protective: None, flat: q == 0, slope, rate: growth.rate,
             answer_slope, answer_rate: growth.answer_rate, reduction_rate: growth.reduction_rate,
-            reduction_limit, answer_limit, static_print: growth.static_print.then_some((growth.shift_rate, fills)),
+            reduction_limit, answer_limit, static_print: growth.static_print.then_some((growth.shift_rate, fills, passive_only && window.single_switch)),
         };
         if let Some(memo) = self.boundaries { memo.keep(key, result, work)?; }
-        Ok(Some(result))
+        Ok(Some(CashGrowth { fifo, ..result }))
+    }
+}
+
+impl ProductionLaw<'_> {
+    fn switch_clock(&self, side: usize, before: f64, after: f64, growth: PriceGrowth,
+        cancel: &PhaseLaw, work: &mut dyn SolverWork,
+    ) -> Result<SwitchClock> {
+        let cache = self.boundaries.map(|memo| &memo.switch[side]);
+        if let Some(lock) = cache && let Ok(entry) = lock.lock()
+            && let Some(c) = *entry && c.before == before && c.after == after { return Ok(c); }
+        let reduce = self.phases[0].as_ref().ok();
+        work.charge(cancel.phases.len().saturating_mul(5)
+            .saturating_add(reduce.map_or(0, |law| law.phases.len())))?;
+        let clock = SwitchClock::solve(before, after, growth.side_rate[side], growth.shift_rate, cancel, reduce)?;
+        if let Some(lock) = cache && let Ok(mut entry) = lock.lock() { *entry = Some(clock); }
+        Ok(clock)
+    }
+
+    /// Called only on the solvent, one-pair, static-print certificate.
+    /// A resting reducing order is kept by ReferencePolicy up to T.
+    /// Neither policy sends another Maker while this order survives.
+    fn switch_settlement(
+        &self, state: &ModelState, window: crate::control::publication::BoundaryWindow,
+        row: Option<&crate::control::value::reward_moments::RewardRow>,
+        release: &crate::control::publication::ReleaseInputs<'_>,
+        proof: &mut CashGrowth, work: &mut dyn SolverWork,
+    ) -> Result<()> {
+        let core = &state.core;
+        if core.pending.iter().any(Option::is_some) || core.awaiting_receipt.iter().any(Option::is_some)
+            || core.orders.iter().all(Option::is_none) || row.is_some_and(|r| r.flow != Interval::point(0.0))
+            || !release.funding.is_empty()
+        { return Ok(()); }
+        let (before, time) = match (window.ordinary_exit, row) {
+            (Some((prior, disposal)), None) => (prior.upper, disposal),
+            (None, Some(_)) if window.disposal => (0.0, window.duration),
+            _ => return Ok(()),
+        };
+        let Some(growth) = self.growth else { return Ok(()) };
+        let Ok(law) = &self.phases[1] else { return Ok(()) };
+        let zero = Interval::point(0.0);
+        if core.inventory == 0 {
+            let mut failed = zero;
+            for (side, order) in core.orders.iter().enumerate() {
+                if order.is_none() { continue; }
+                let p = self.switch_clock(side, before, time.lower, growth, law, work)?
+                    .probability(proof.fifo, false, work)?;
+                failed = failed.add(Interval::point(1.).sub(Interval::point(p))?)?;
+            }
+            let p = Interval::point(1.).sub(failed)?.lower;
+            proof.settled = (p > 0.).then_some((p, zero));
+            return Ok(());
+        }
+        let side = usize::from(core.inventory > 0);
+        let Some(order) = core.orders[side] else { return Ok(()) };
+        if core.inventory.unsigned_abs() != 1 || order.remaining != 1 || core.orders[1-side].is_some() {
+            return Ok(());
+        }
+        let Some([bid, ask]) = core.economic_bbo_atoms else { return Ok(()) };
+        let contract = release.contract;
+        let lot = contract.units().lot;
+        let money = Interval::from_integer(10_i128.pow(contract.money_decimals.into()));
+        let half = Interval::from_integer(contract.notional(ask - bid, lot)?).div_positive(money)?.scale(0.5)?;
+        // At T only, the first physical event can retire the whole lot
+        // passively. Compete with all physical clocks including self events.
+        if let Some(row) = row {
+            let amount = Interval::from_integer(contract.notional([bid, ask][side], lot)?).div_positive(money)?;
+            work.charge(row.marks.len())?;
+            let mut total = zero;
+            let mut served = zero;
+            for edge in &row.marks {
+                total = total.add(Interval::point(edge.rate))?;
+                served = served.add(edge.maker)?;
+            }
+            if served.lower > 0.0 && amount.lower > 0.0 {
+                work.charge(law.phases.len())?;
+                let p = SettlementRace::Maker {
+                    fill: served.div_positive(amount)?.lower, total: total.upper,
+                }.lower(law, time)?;
+                proof.settled = (p > 0.).then_some((p, half));
+            }
+        }
+        // On the other branch the reducing Maker is cancelled first.
+        // It can vacate its own side only. With no exogenous shift the
+        // opposite, unowned level retains its last lot (levels/trades).
+        // Thus an accepted touch-limit IOC executes at the original touch.
+        // A market sweep or an unavailable depth receives no credit.
+        let touch = [bid, ask][1-side];
+        // Limit the exact-touch shortcut to prices whose doubled
+        // execution levels are exact in taker_reduction_with_fee.
+        if ask > (1_i64 << (f64::MANTISSA_DIGITS - 1))
+            || core.touch_lots[1-side].is_none_or(|n| n == 0) { return Ok(()); }
+        let Ok(crate::control::terminal::DisposalAction::TouchLimit { side: exit, lots: 1, price_ticks })
+            = crate::control::terminal::disposal_action(contract, core.inventory, Some([bid, ask]))
+        else { return Ok(()) };
+        if exit != side || price_ticks.checked_mul(self.tick_atoms) != Some(touch) { return Ok(()); }
+        let Some(fee) = release.disposal_economics.pricing.taker_fee.and_then(|f| f.execution(touch, lot))
+            else { return Ok(()) };
+        let p = self.switch_clock(side, before, time.lower, growth, law, work)?
+            .probability(proof.fifo, true, work)?;
+        proof.protective = (p > 0.).then_some((p, zero.sub(half)?.sub(fee)?));
+        Ok(())
     }
 }
 
 impl EventLaw for ProductionLaw<'_> {
+    fn censored_post(&self, state: &ModelState, work: &mut dyn SolverWork) -> Result<bool> {
+        // This is a bound on the entire open-and-close path, not an
+        // imputation of a missing print, its service, or a report delay.
+        // Only a flat, as yet unaccepted opening can use it. The frozen
+        // joint price support must actually exist on every active channel.
+        let c = &state.core;
+        if c.inventory != 0 || c.orders.iter().any(Option::is_some)
+            || c.reduce.is_some() || c.deferred.iter().any(Option::is_some)
+            || c.unreported.iter().any(Option::is_some) || c.awaiting_receipt.iter().any(Option::is_some)
+            || c.pending.iter().all(Option::is_none)
+            || c.pending.iter().flatten().any(|p| p.kind != CommandKind::Post || p.replacement.is_none())
+            || self.growth.is_none() || self.queue.is_none() || self.touch.is_none()
+            || self.mark.is_err() || self.shift.is_err() || self.phases[0].is_err() || self.phases[1].is_err()
+        { return Ok(false); }
+        let Some(ConditionRow::Built { trades, .. }) = self.condition.get(c.market) else { return Ok(false) };
+        let mut gap = false;
+        for (channel, law) in self.market.channels.iter().enumerate() {
+            if !trades.iter().any(|t| t.channel == channel && t.rate > 0.0) { continue; }
+            let Some(classes) = self.response.joint_classes.get(channel) else { return Ok(false) };
+            let mut observed = 0usize;
+            for class in classes {
+                work.charge(class.aligned_marks.len().saturating_add(1))?;
+                if !class.tilt.is_empty() { return Ok(false); }
+                observed = observed.saturating_add(class.aligned_marks.len());
+            }
+            if observed == 0 { return Ok(false); }
+            // Pigeonhole proof, counting duplicate observations only makes
+            // this sufficient test weaker. No iteration over unobserved lots.
+            let width = law.marks.bins.iter().filter(|b| b.probability > 0.0)
+                .map(|b| (b.upper - b.lower + 1) as u128).sum::<u128>();
+            gap |= width > observed as u128;
+        }
+        Ok(gap)
+    }
+
     fn beyond_depth_support(&self, state: &ModelState) -> bool {
         let Some(queue) = self.queue else { return false };
         let Ok(best) = bbo_ticks(state, self.tick_atoms, "depth support") else { return false };
@@ -2573,17 +3078,33 @@ impl EventLaw for ProductionLaw<'_> {
 
 
     fn boundary_certificate(
-        &self, state: &ModelState, horizon: Interval,
-        release: &crate::control::publication::ReleaseInputs<'_>, work: &mut dyn SolverWork,
+        &self, state: &ModelState, window: crate::control::publication::BoundaryWindow,
+        release: &crate::control::publication::ReleaseInputs<'_>,
+        at_switch: Option<&crate::control::value::reward_moments::RewardRow>, work: &mut dyn SolverWork,
     ) -> Result<Option<crate::control::value::reward_moments::BoundaryCertificate>> {
         use crate::control::value::reward_moments::{BoundaryCertificate, RewardMoments};
         work.charge(1)?;
+        let horizon = window.duration;
         horizon.validate()?;
         if horizon.lower < 0.0 { return Err("negative first exit horizon".into()); }
         if crate::control::terminal::wealth_is_final(&state.core) && state.core.unreported.iter().all(Option::is_none) {
             return Ok(Some(BoundaryCertificate { moments: RewardMoments::deterministic(Interval::point(0.0))? }));
         }
-        let Some(growth) = self.committed_boundary(state, release, work)? else { return Ok(None) };
+        let Some(mut growth) = self.committed_boundary(state, window, release, work)? else { return Ok(None) };
+        if at_switch.is_none() && self.censored_post(state, work)? {
+            // No execution model is inferred from the absence of private
+            // reports. No queue tail, quiet market or early settlement
+            // discount applies to this full-mass envelope.
+            growth.fifo = None;
+            growth.no_shift = None;
+            growth.static_print = None;
+        }
+        if growth.no_shift.is_some() {
+            self.switch_settlement(state, window, at_switch, release, &mut growth, work)?;
+        }
+        // Non-flat cash is never multiplied by the opening gate. The
+        // effect of queue position is now in the protective submass.
+        if !growth.flat { growth.fifo = None; }
         let Some(build) = self.boundaries else { return growth.certificate(horizon).map(Some) };
         let (proof, reused) = build.proofs.0.lock().map_err(|_| "exit proof cache poisoned")?
             .evaluate(growth, horizon, work)?;
@@ -2606,22 +3127,28 @@ impl EventLaw for ProductionLaw<'_> {
         let Some(memo) = self.predictions else {
             let mut events = Vec::new();
             self.predict_state(state, &mut events, work)?;
-            return Ok(Prediction { events: std::sync::Arc::new(events), shift: None });
+            return Ok(Prediction { hawkes: None, events: std::sync::Arc::new(events), shift: None });
         };
         // The canonical anchor of the state's relative price structure
         // (`Translation`): one template per relative structure.
         let (key, back) = self.translation.and_then(|t| t.anchor(state, self.tick_atoms, contract))
             .map_or((*state, None), |(key, back)| (key, Some(back)));
         let found = memo.states.lock().map_err(|_| "prediction memo poisoned")?.get(&key).cloned();
-        if let Some(found) = found {
-            return Ok(Prediction { events: found.map_err(|reason| reason.to_string())?, shift: back });
+        if let Some((first, found)) = found {
+            let events = found.map_err(|reason| reason.to_string())?;
+            let rates = self.rates.get(key.core.market).ok_or("missing prediction leaf rates")?;
+            if first > events.len() || rates.len() > events.len() - first {
+                return Err("prediction support mismatch".into());
+            }
+            self.template_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(Prediction { hawkes: Some((first, rates.clone())), events, shift: back });
         }
         let mut predicted_events = Vec::new();
         let refused = work.refusals();
         let predicted = self.predict_state(&key, &mut predicted_events, work);
         let predicted_events = std::sync::Arc::new(predicted_events);
         let kept = match &predicted {
-            Ok(()) => Some(Ok(std::sync::Arc::clone(&predicted_events))),
+            Ok(_) => Some(Ok(std::sync::Arc::clone(&predicted_events))),
             // A state's own Unknown is the law's answer; a stop for want of
             // solver resources is the pass's and is not kept.
             Err(reason) if reason.starts_with("Unknown") && !work.refused_since(refused) => Some(Err(std::sync::Arc::from(reason.as_str()))),
@@ -2630,7 +3157,7 @@ impl EventLaw for ProductionLaw<'_> {
         if let Some(kept) = kept {
             let mut states = memo.states.lock().map_err(|_| "prediction memo poisoned")?;
             if let std::collections::btree_map::Entry::Vacant(slot) = states.entry(key) {
-                slot.insert(kept);
+                slot.insert((predicted.as_ref().copied().unwrap_or(0), kept));
             }
             drop(states);
             if let Some(atoms) = self.level_law_atoms {
@@ -2638,12 +3165,12 @@ impl EventLaw for ProductionLaw<'_> {
             }
         }
         predicted?;
-        Ok(Prediction { events: predicted_events, shift: back })
+        Ok(Prediction { hawkes: None, events: predicted_events, shift: back })
     }
 }
 
 impl ProductionLaw<'_> {
-    fn predict_state(&self, state: &ModelState, out: &mut Vec<PredictedEvent>, work: &mut dyn SolverWork) -> Result<()> {
+    fn predict_state(&self, state: &ModelState, out: &mut Vec<PredictedEvent>, work: &mut dyn SolverWork) -> Result<usize> {
         let row = self.condition.get(state.core.market).ok_or("unknown public condition leaf")?;
         let ConditionRow::Built { decay, .. } = row else {
             return Err("Unknown: no observed exposure in this public condition".into());
@@ -2658,6 +3185,7 @@ impl ProductionLaw<'_> {
         if state.core.official_mark_exact_atoms.is_none() && (state.core.inventory != 0 || !state.core.settled()) {
             return Err("Unknown: no Official Mark for a state whose capital reads it".into());
         }
+        let first_trade = out.len();
         self.trades(state, row, out, work)?;
         for &(successor, rate) in decay {
             out.push(PredictedEvent { rate, marks: vec![JointMark {
@@ -2690,7 +3218,7 @@ impl ProductionLaw<'_> {
             normalize(&mut event.marks)?;
             crate::control::forecast::tilt_fill_marks(state, &mut event.marks, self.fill_tilt, self.tick_atoms)?;
         }
-        Ok(())
+        Ok(first_trade)
     }
 }
 
@@ -2699,8 +3227,142 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
+    fn template_rates_follow_trade_then_decay_and_changes_of_support_invalidate() {
+        use crate::control::condition::TradeTransition;
+        let support = |trade, decay, successor, offset| {
+            let row = ConditionRow::Built {
+                channel_rates: vec![trade],
+                trades: vec![TradeTransition {
+                    channel: 0, offset, quantity: (1, None), rate: trade, successor,
+                }],
+                decay: vec![(0, decay)],
+            };
+            template_support(&[row, ConditionRow::NoExposure], &mut usize::MAX.clone()).unwrap()
+        };
+        let (original, before) = support(2., 3., 1, 0);
+        let (same, after) = support(7., 5., 1, 0);
+        assert_eq!(original, same);
+        assert_eq!(&*before[0], &[2., 3.]);
+        assert_eq!(&*after[0], &[7., 5.]);
+        assert!(after[1].is_empty());
+        assert_ne!(original, support(0., 3., 1, 0).0);
+        assert_ne!(original, support(2., 3., 0, 0).0);
+        assert_ne!(original, support(2., 3., 1, -1).0);
+    }
+
+    #[test]
+    fn cancellation_race_counts_applied_answers_only_and_keeps_the_deadline() {
+        use super::super::phases::Phase;
+        let p = Interval::point;
+        let mut law = PhaseLaw { phases: vec![Phase { answer: [3., 1., 2.], advance: 0. }],
+            breakpoints: vec![], immediate: [0.; 3] };
+        let close = SettlementRace::Maker { total: 4., fill: 1. };
+        let cancel = SettlementRace::Cancel { print_cap: 4. };
+        for t in [0., 0.001, 0.2, 1.] {
+            let finish = -(-10.0_f64 * t).exp_m1();
+            for (race, truth) in [(close, 0.1 * finish), (cancel, 0.4 * finish)] {
+                let actual = race.lower(&law, p(t)).unwrap();
+                assert!(actual <= truth && truth - actual < 1e-12, "{actual} > {truth}");
+            }
+        }
+        // Phase advance precedes an applied answer. Against an
+        // independent competing clock, success by t is the integrated
+        // Erlang(2) density discounted by exp(-4t).
+        law.phases = vec![Phase { answer: [0.; 3], advance: 3. }, Phase { answer: [3., 0., 0.], advance: 0. }];
+        for t in [0.001, 0.2, 1., 10.] {
+            let exact = 9. / 49. * (1. - (1. + 7. * t) * (-7.0_f64 * t).exp());
+            let bound = cancel.lower(&law, p(t)).unwrap();
+            assert!(bound >= 0. && bound <= exact + f64::EPSILON);
+            if t >= 1. { assert!(bound > 0.); }
+        }
+        assert_eq!(close.lower(&law, Interval::new(0., 1.).unwrap()).unwrap(), 0.);
+        law.immediate[2] = 1.;
+        assert_eq!(close.lower(&law, p(1.)).unwrap(), 0.);
+    }
+
+    #[test]
+    fn queue_competes_with_the_answer_not_the_entire_disposal_horizon() {
+        // With no ordinary wait, an exponential cancellation time and
+        // batch size one, the exact tail is the geometric race.
+        let mut gate = FifoGate { events: 5, service: 3., removal: 0., addition: 0., shift: 0. };
+        let exact = (3.0_f64 / 5.).powi(5);
+        let got = gate.reached_before_answer(2., 1.).unwrap();
+        assert!(got >= exact && got - exact < 1e-12);
+        // Integrate over the prior count Pois(3t) independently.
+        let t = 0.1_f64;
+        let mut mass = (-3.*t).exp();
+        let mut truth = 1.;
+        for i in 0..5 {
+            truth -= mass * (1. - (3.0_f64/5.).powi(5-i));
+            mass *= 3.*t / f64::from(i + 1);
+        }
+        let surv = Interval::point(-2.*t).exp().unwrap().lower;
+        assert!(gate.reached_before_answer(2., surv).unwrap() >= truth);
+        assert_eq!(gate.reached_before_answer(0., 1.).unwrap(), 1.);
+        assert_eq!(gate.reached_before_answer(2., 0.).unwrap(), 1.);
+        gate.events = u64::MAX;
+        let far = gate.reached_before_answer(2., 1.).unwrap();
+        assert!(far >= 0. && far < exact);
+    }
+
+    #[test]
+    fn protective_execution_requires_two_answers_and_uses_the_worst_ordinary_wait() {
+        use super::super::phases::Phase;
+        let phase = |answer| PhaseLaw { phases: vec![Phase { answer, advance: 0. }],
+            breakpoints: vec![], immediate: [0.; 3] };
+        let cancel = phase([3., 0., 1.]);
+        let reduce = phase([5., 0., 1.]);
+        // Cancel competes with prints at 2 and shifts at 1, Reduce
+        // only with shifts at 1. Both total clocks therefore have rate 7.
+        for before in [0., 0.5, 2.] {
+            for t in [0., 0.01, 0.1, 1., 10.] {
+                let c = SwitchClock::solve(before, t, 2., 1., &cancel, Some(&reduce)).unwrap();
+                let exact = (-3. * before).exp() * 15. / 49. * (1. - (1. + 7. * t) * (-7. * t).exp());
+                let flat = (-2. * before).exp() * 0.5 * (1. - (-6. * t).exp());
+                assert!(c.reduced >= 0. && c.reduced <= exact + f64::EPSILON);
+                assert!(c.cancelled <= flat && flat - c.cancelled < 1e-12);
+                if t > 0. { assert!(c.reduced > 0.); }
+            }
+        }
+        let rejected = phase([0., 0., 1.]);
+        for (first, second) in [(&rejected, Some(&reduce)), (&cancel, Some(&rejected)), (&cancel, None)] {
+            assert_eq!(SwitchClock::solve(0., 1., 2., 1., first, second).unwrap().reduced, 0.);
+        }
+    }
+
+    #[test]
+    fn known_settlement_is_not_charged_an_exit_fee_or_reused_as_an_earlier_exit() {
+        let mut g = CashGrowth { lower: -12., upper: 4., flat: false, fifo: None,
+            no_shift: Some(Interval::new(-10., 2.).unwrap()), settled: None, protective: None, static_print: Some((0., 1, true)),
+            rate: 2., slope: 2., answer_limit: Some(1), reduction_limit: 1,
+            reduction_rate: 1., answer_rate: 5., answer_slope: 1. };
+        let t = Interval::point(1.);
+        let mut cache = CertificateCache::default();
+        let mut work = usize::MAX;
+        let before = cache.evaluate(g, t, &mut work).unwrap().0.moments;
+        g.settled = Some((0.25, Interval::point(2.)));
+        let (after, reused) = cache.evaluate(g, t, &mut work).unwrap();
+        assert!(!reused);
+        // 1/4 settles passively at +2. The rest can still lose 10 each.
+        assert!(before.mean.contains(-10.) && after.moments.mean.contains(-7.));
+        assert!(after.moments.mean.lower > -7.000001 && after.moments.mean.contains(2.));
+        assert!(after.moments.second.contains(76.) && after.moments.second.upper < 76.000001);
+        // Disjoint from the Maker: half the paths pay 8 for an
+        // executed exit. The remaining quarter still spans [-10, 2].
+        g.protective = Some((0.5, Interval::point(-8.)));
+        let (both, reused) = cache.evaluate(g, t, &mut work).unwrap();
+        assert!(!reused);
+        assert!(both.moments.mean.contains(-6.) && both.moments.mean.contains(-3.));
+        assert!(both.moments.mean.lower > -6.000001 && both.moments.mean.upper < -2.999999);
+        assert!(both.moments.second.contains(58.) && both.moments.second.upper < 58.000001);
+        g.settled = None;
+        g.protective = None;
+        assert_eq!(cache.evaluate(g, t, &mut work).unwrap().0.moments, before);
+    }
+
+    #[test]
     fn fifo_gate_encloses_poisson_tail_and_size_biased_moments() {
-        let gate = FifoGate { events: 5, removal: 0.0, addition: 0.0, shift: 0.0 };
+        let gate = FifoGate { events: 5, service: 0.3, removal: 0.0, addition: 0.0, shift: 0.0 };
         let nu = 0.3_f64;
         let bounds = gate.restricted(Interval::point(1.0), Interval::point(nu)).unwrap();
         let mut p = (-nu).exp();
@@ -2720,8 +3382,53 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn fifo_tail_encloses_exact_mass_near_mode_and_far_from_it() {
+        for mu in [0.0_f64, 0.3, 1.0, 7.5, 30.0] {
+            let mut p = (-mu).exp();
+            let mut masses = Vec::new();
+            for k in 0..180 {
+                masses.push(p);
+                p *= mu / (k + 1) as f64;
+            }
+            for k in [0, 1, 2, 5, 10, 29, 30, 31, 40, 75] {
+                let bound = FifoGate::tail(Interval::point(mu), k).unwrap().upper;
+                let exact = masses[k as usize..].iter().sum::<f64>();
+                assert!(bound <= 1.0 && bound >= exact.min(1.0), "{mu}, {k}, {bound}, {exact}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_single_vacate_is_paid_once_even_when_cancel_and_fill_race() {
+        let growth = CashGrowth { lower: -2.0, upper: 1.0, flat: false, fifo: None,
+            no_shift: None, settled: None, protective: None, static_print: Some((0.0, 1, true)), rate: 5.0, slope: 2.0, answer_limit: Some(1),
+            reduction_limit: 0, reduction_rate: 0.0, answer_rate: 5.0, answer_slope: 1.0 };
+        let m = growth.certificate(Interval::point(1.0)).unwrap().moments;
+        assert!(m.mean.contains(-3.0) && m.mean.contains(2.0) && m.mean.width() < 5.000001);
+        assert!(m.second.contains(9.0) && m.second.upper < 9.000001);
+    }
+
+    #[test]
+    fn quiet_touch_tightens_inventory_without_losing_rare_shift_costs() {
+        let mut growth = CashGrowth { lower: -4.0, upper: 4.0, flat: false, fifo: None,
+            no_shift: Some(Interval::new(-1.0, 2.0).unwrap()), settled: None, protective: None, static_print: Some((0.0, 1, true)),
+            rate: 5.0, slope: 2.0, answer_limit: Some(1), reduction_limit: 1,
+            reduction_rate: 1.0, answer_rate: 5.0, answer_slope: 1.0 };
+        let t = Interval::point(1.0);
+        let quiet = growth.certificate(t).unwrap().moments;
+        assert!(quiet.mean.contains(-1.0) && quiet.mean.contains(2.0) && quiet.mean.width() < 3.000001);
+        assert!(quiet.second.contains(4.0) && quiet.second.upper < 4.000001);
+        growth.static_print = Some((0.125, 1, true));
+        let mixed = growth.certificate(t).unwrap().moments;
+        // C = 2 on J=0, C = 6+2J otherwise, J ~ Poisson(1/8).
+        let p = (-0.125_f64).exp();
+        assert!(mixed.mean.contains(6.0 - 4.0 * p + 0.25));
+        assert!(mixed.second.contains(36.0 - 32.0 * p + 3.0 + 4.0 * (0.125 + 0.125_f64.powi(2))));
+    }
+
+    #[test]
     fn absence_of_prints_only_annuls_flat_responsibility() {
-        let growth = CashGrowth { lower: -2.0, upper: 2.0, flat: true, fifo: None, static_print: None,
+        let growth = CashGrowth { lower: -2.0, upper: 2.0, flat: true, fifo: None, no_shift: None, settled: None, protective: None, static_print: None,
             rate: 0.0, slope: 3.0, answer_limit: None, reduction_limit: 0, reduction_rate: 0.0, answer_rate: 2.0, answer_slope: 1.0 };
         let t = Interval::point(1.0);
         let mut cache = CertificateCache::default();

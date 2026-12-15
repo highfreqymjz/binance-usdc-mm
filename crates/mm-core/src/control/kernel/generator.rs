@@ -441,6 +441,9 @@ pub(crate) struct PredictedEvent {
 /// Immutable canonical events. Translate only the changes consumed by
 /// the physical successor or the conditional fill response.
 pub(crate) struct Prediction {
+    // On a template hit, the contiguous trade and decay events consume
+    // the current leaf's rates. The shared marks are never mutated.
+    pub hawkes: Option<(usize, Arc<[f64]>)>,
     pub events: std::sync::Arc<Vec<PredictedEvent>>,
     pub shift: Option<super::joint_fill::PriceShift>,
 }
@@ -454,6 +457,10 @@ pub(crate) trait EventLaw {
     /// for first exit when a separate, queue-independent cash envelope
     /// exists. Direct decision seeds always need their own event law.
     fn beyond_depth_support(&self, _state: &ModelState) -> bool { false }
+
+    /// Before any exposure becomes executable the whole remaining cash
+    /// can sometimes be enclosed without identifying a point trade law.
+    fn censored_post(&self, _state: &ModelState, _work: &mut dyn SolverWork) -> Result<bool> { Ok(false) }
 
     fn predict(&self, state: &ModelState, contract: &crate::contracts::Contract, work: &mut dyn SolverWork) -> Result<Prediction>;
     fn disposal_depth(&self) -> Option<&super::super::model::DisposalDepthLaw> {
@@ -469,9 +476,12 @@ pub(crate) trait EventLaw {
     /// every remaining time in [0, `horizon`] seconds
     /// (`reward_moments::BoundaryCertificate`). None: the state has no
     /// certified continuation, and every row reaching it stays Unknown.
+    /// Only at the actual policy switch is the duration fixed and the
+    /// preceding built physical row available for the first-event race.
     fn boundary_certificate(
-        &self, _state: &ModelState, _horizon: Interval,
-        _release: &crate::control::publication::ReleaseInputs<'_>, _work: &mut dyn SolverWork,
+        &self, _state: &ModelState, _window: crate::control::publication::BoundaryWindow,
+        _release: &crate::control::publication::ReleaseInputs<'_>,
+        _at_switch: Option<&crate::control::value::reward_moments::RewardRow>, _work: &mut dyn SolverWork,
     ) -> Result<Option<crate::control::value::reward_moments::BoundaryCertificate>> {
         Ok(None)
     }
@@ -907,6 +917,9 @@ pub(crate) enum RowStatus {
     /// The event law or a successor could not be read; the row is absent
     /// and every value depending on it is unavailable.
     Missing(String),
+    /// A flat delayed Post with incomplete public mark attribution. Not a
+    /// point law. Its full-time cash interval must include nonexecution.
+    CensoredPost,
     /// The work budget stopped before this row was built.
     Unbuilt,
 }
@@ -1381,14 +1394,16 @@ fn node_row(
     } else {
         0
     };
-    'event_pass: for event in events.iter() {
+    'event_pass: for (position, event) in events.iter().enumerate() {
+        let rate = predicted.hawkes.as_ref().and_then(|(first, rates)|
+            rates.get(position.checked_sub(*first)?)).copied().unwrap_or(event.rate);
         let refused = work.refusals();
         if let Err(error) = work.charge(event.marks.len().saturating_add(1)) {
             if !work.refused_since(refused) { return Err(error); }
             row.truncated = true;
             break 'event_pass;
         }
-        if !(event.rate.is_finite() && event.rate >= 0.0) {
+        if !(rate.is_finite() && rate >= 0.0) {
             return Err("invalid predicted event rate".into());
         }
         let mass: f64 = event.marks.iter().map(|mark| mark.probability).sum();
@@ -1403,10 +1418,10 @@ fn node_row(
             crate::control::forecast::tilt_slopes(state, &event.marks, economics.tick_atoms, predicted.shift, scratch).map_err(response_error)?;
         }
         for (position, mark) in event.marks.iter().enumerate() {
-            if event.rate == 0.0 || mark.probability == 0.0 {
+            if rate == 0.0 || mark.probability == 0.0 {
                 continue;
             }
-            let flux = event.rate * mark.probability;
+            let flux = rate * mark.probability;
             if flux == 0.0 {
                 return Err("Unknown: positive joint mark intensity underflows".into());
             }
@@ -1478,7 +1493,7 @@ fn node_row(
             if let Some(tilt) = row.tilt.as_deref_mut() {
                 let slope = scratch.slopes[position];
                 for side in 0..2 {
-                    let response = event.rate * slope[side];
+                    let response = rate * slope[side];
                     if target == index {
                         tilt.self_increment[side] += response * successor.x_increment;
                     } else {
@@ -1567,6 +1582,7 @@ type BuiltRow = std::result::Result<Box<NodeRow>, RowStatus>;
 /// The immediate predecessor only. No dependency on old row numbers,
 /// reach mass, value, wealth, terminal cut or permission to send.
 pub(crate) struct PriorRows {
+    pub carry: Option<crate::control::publication::Carry>,
     pub identity: String,
     pub representatives: Arc<Representatives>,
     pub rows: Arc<JointRows>,
@@ -1620,6 +1636,8 @@ pub(crate) struct RowAssembly {
     interrupted: bool,
     pub(crate) local_floor: Option<usize>,
     pub(crate) priced_floor: usize,
+    pub(crate) shared_horizon_ns: Option<u64>,
+    pub(crate) widened: bool,
     pub(crate) resolution: Option<f64>,
 }
 
@@ -1726,21 +1744,26 @@ impl RowAssembly {
             reach.extend(representatives.nodes[first..].iter().map(|node| Frontier { seed_successor: false, p: node.exposure, first: 0.0, second: 0.0, width: [0.0;3], cost: 1.0 }));
         }
         let mut local_floor = self.local_floor;
+        let mut frontier_size = added_seeds.max(1);
         while first + next < representatives.nodes.len() {
             // Pay for one successor per first-layer slot before stopping.
             // With a delayed post the seed is a pending command, and its
             // accepted successor is the first row that can actually fill.
             if next == added_seeds && disposal_horizon.is_some() {
-                local_floor = local_floor.map(|min| min.max(representatives.nodes.len() - first));
+                frontier_size = (representatives.nodes.len() - first).max(1);
+                local_floor = local_floor.map(|min| min.max(frontier_size));
             }
             // Expand every seed, then stop at the first frontier for which
             // every remaining branch has a finite certificate estimate.
             // The publication pass must independently recertify each exit.
             if retain_rewards && next >= added_seeds
                 && local_floor.is_some_and(|minimum| next >= minimum.max(self.priced_floor))
-                && priority.last().is_some_and(|&(tier, key, _)| tier < 2
+                && priority.last().is_some_and(|&(tier, key, std::cmp::Reverse(index))| tier < 2
                     && self.resolution.is_none_or(|budget| tier == 0
-                        && f64::from_bits(key) <= budget / local_floor.unwrap_or(1).max(1) as f64))
+                        // Work cost orders the frontier. It does not
+                        // divide the cash uncertainty of stopping here.
+                        && f64::from_bits(key) * reach[index - first].cost
+                            <= budget / frontier_size as f64))
             {
                 break;
             }
@@ -1751,18 +1774,21 @@ impl RowAssembly {
                 // One sparse advance and at least one dense accumulation
                 // per Poisson step. The actual tail proof and memory
                 // reservations remain mandatory after this cost estimate.
-                let steps = (fastest * horizon).ceil() as usize;
+                let propagation_time = self.shared_horizon_ns.map_or(horizon, |ns| ns as f64 / 1e9);
+                let steps = (fastest * propagation_time).ceil() as usize;
                 let propagation = sparse.saturating_add(size).saturating_mul(steps.max(1));
                 let publication = size.saturating_mul(2);
                 let finish = certification.saturating_add(propagation).saturating_add(publication);
                 let spent = initial_work.saturating_sub(work.remaining());
                 let next_row = spent.div_ceil(next).max(1);
-                let disposal = disposal_horizon.map_or(0, |duration| {
+                // A rolling terminal reads one certificate per built row.
+                // It never constructs a second disposal generator.
+                let disposal = if self.shared_horizon_ns.is_some() { next } else { disposal_horizon.map_or(0, |duration| {
                     let steps = ((fastest * duration).ceil() as usize).max(1);
                     next_row.saturating_mul(size)
                         .saturating_add(certification)
                         .saturating_add(sparse.saturating_add(size).saturating_mul(steps))
-                });
+                }) };
                 // Project the outstanding rows of the *whole* next support,
                 // not just its most likely branch. The estimate only orders
                 // work. Each row still faces real resource admission and any
@@ -1801,6 +1827,17 @@ impl RowAssembly {
                 return Err(reason);
             }
             let state = representatives.nodes[index].state();
+            // A censored root has no point generator and is never reused as
+            // one. The rolling reader must independently certify all the
+            // cash moments for every duration including the zero-fill case.
+            if retain_rewards && counting.is_none() && self.shared_horizon_ns.is_some()
+                && index < seeds && law.censored_post(&state, work)?
+            {
+                built[index] = Err(RowStatus::CensoredPost);
+                reach[index - first].p = -1.0;
+                next += 1;
+                continue;
+            }
             let restored = match &self.prior_rows {
                 Some(cache) if retain_rewards && counting.is_none() =>
                     cache.restore(&state, index, representatives, work),
@@ -1881,8 +1918,22 @@ impl RowAssembly {
                                 reach[target - first].p = -1.0;
                                 continue;
                             }
-                            reach[target - first].seed_successor = next < added_seeds
-                                && local_floor.is_some() && disposal_horizon.is_some();
+                            // On breadth growth retain the preceding
+                            // certified stopping set. Current action seeds
+                            // are always expanded, even at an old exit.
+                            let old = if self.widened {
+                                self.prior_rows.as_ref().and_then(|prior| {
+                                    let state = representatives.nodes[target].state();
+                                    let i = prior.representatives.index(&state)?;
+                                    (prior.representatives.nodes[i].state() == state).then_some(&prior.rows.status[i])
+                                })
+                            } else { None };
+                            if matches!(old, Some(RowStatus::Unbuilt)) && width[0].is_finite() {
+                                reach[target - first].p = -1.0;
+                                continue;
+                            }
+                            reach[target - first].seed_successor = matches!(old, Some(RowStatus::Built))
+                                || (next < added_seeds && local_floor.is_some() && disposal_horizon.is_some());
                             reach[target - first].width = width;
                             reach[target - first].cost = cost;
                         } else {
@@ -2154,7 +2205,7 @@ impl JointRows {
         let mut certified = vec![true; n];
         let mut stack: Vec<usize> = (0..n).filter(|&i| match self.status[i] {
             RowStatus::Built => false,
-            RowStatus::Unbuilt => !boundary[i],
+            RowStatus::Unbuilt | RowStatus::CensoredPost => !boundary[i],
             RowStatus::Missing(_) => true,
         }).collect();
         for &i in &stack {
@@ -2162,7 +2213,7 @@ impl JointRows {
         }
         // A certified boundary is a leaf: its (truncated) entries are
         // covered by its certificate, not read.
-        let leaf = |i: usize| self.status[i] == RowStatus::Unbuilt && boundary[i];
+        let leaf = |i: usize| matches!(self.status[i], RowStatus::Unbuilt | RowStatus::CensoredPost) && boundary[i];
         while let Some(j) = stack.pop() {
             for &i in &source[incoming[j]..incoming[j + 1]] {
                 if certified[i] && !leaf(i) {
@@ -2507,7 +2558,7 @@ pub(crate) mod tests {
     pub(crate) struct Law(pub(crate) Box<dyn Fn(&ModelState) -> Result<Vec<PredictedEvent>>>);
     impl EventLaw for Law {
         fn predict(&self, state: &ModelState, _contract: &crate::contracts::Contract, _: &mut dyn SolverWork) -> Result<Prediction> {
-            Ok(Prediction { events: std::sync::Arc::new((self.0)(state)?), shift: None })
+            Ok(Prediction { hawkes: None, events: std::sync::Arc::new((self.0)(state)?), shift: None })
         }
     }
 
@@ -2550,6 +2601,7 @@ pub(crate) mod tests {
         let rows = build_reward_rows(&mut old, &law, &Wait, &pricing, 1_000_000_000,
             None, &[], None, &mut |_, _| Ok([f64::INFINITY, 0., 0.]), &mut work).unwrap();
         let mut cache = PriorRows {
+            carry: None,
             identity: String::new(), representatives: Arc::new(old), rows: Arc::new(rows),
         };
         let mut current = Representatives::default();

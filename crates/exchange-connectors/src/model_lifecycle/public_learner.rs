@@ -1580,8 +1580,9 @@ impl PublicState {
                 {
                     return Err("public learner candidate identity or cut mismatch".into());
                 }
+                let features = mm_core::control::model::MarketFeature::law(candidate.imbalance_levels);
                 if candidate.version != CANDIDATE_VERSION
-                    || candidate.parameters.channels.iter().any(|channel| channel.weights.len() != 3)
+                    || candidate.parameters.channels.iter().any(|channel| channel.weights.len() != features.len())
                 {
                     return Err("unsupported public candidate version".into());
                 }

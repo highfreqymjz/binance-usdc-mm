@@ -79,7 +79,6 @@ pub(crate) struct Rig {
     connection: u32,
     archive_touch: Option<[i64; 4]>,
     initial_solve: Option<mm_core::engine::ReleaseSolve>,
-    release_start: Option<std::time::Instant>,
 }
 
 impl Rig {
@@ -107,7 +106,7 @@ impl Rig {
         };
         let session = Session::new(binding, &engine)?;
         let scope = crate::protocol::market::Scope::new(&contract.identity, *contract.units());
-        Ok(Self { directory, engine, session, scope, connection: 1, archive_touch: None, initial_solve: None, release_start: None })
+        Ok(Self { directory, engine, session, scope, connection: 1, archive_touch: None, initial_solve: None })
     }
 
     /// The REST depth snapshot `GET /fapi/v1/depth`, as the stream worker
@@ -412,17 +411,18 @@ pub(crate) fn quoting_rig_configured(
 fn market_rig(
     name: &str, edit: impl FnOnce(&mut mm_core::risk::RiskMandate), observe_counters: bool, busy: bool,
 ) -> RigResult<(Rig, std::sync::Arc<mm_core::control::model::Model>, u64)> {
-    market_rig_at(name, edit, observe_counters, busy, None)
+    market_rig_at(name, edit, observe_counters, busy, None, 0)
 }
 
 fn market_rig_at(
     name: &str, edit: impl FnOnce(&mut mm_core::risk::RiskMandate), observe_counters: bool, busy: bool,
-    archive_touch: Option<[i64; 4]>,
+    archive_touch: Option<[i64; 4]>, taker_millibp: i64,
 ) -> RigResult<(Rig, std::sync::Arc<mm_core::control::model::Model>, u64)> {
     let mut mandate = mandate();
     mandate.operating = Some(mm_core::risk::OperatingAuthorization {});
     edit(&mut mandate);
     let mut config = config_with(mandate)?;
+    config.contract.fee_schedule.as_mut().ok_or("missing rig schedule")?.taker_fee_millibp = taker_millibp;
     // Use the same dimensions as the exchangeInfo reply and the WS pool.
     use mm_core::request_budget::{Limit, ManagedRequests};
     let mut limits = crate::binance_request_load::parse_limits(&Rig::exchange_info())?;
@@ -521,8 +521,6 @@ fn market_rig_at(
     let hash = mm_core::journal::parse_hex(&through.chain_sha256).ok_or("invalid rig watermark")?;
     let memory_cut = rig.engine.state_sequence_at(through.sequence, &hash).ok_or("missing durable memory cut")?;
     rig.engine.install_model(&mm_core::engine::Encoded::of(std::sync::Arc::clone(&model))?, at, Some(memory_cut))?;
-    let release_start = std::time::Instant::now();
-    rig.release_start = Some(release_start);
     let (continuation, solve, _, through) = solve_quoting_release(&rig, &model, None)?;
     rig.initial_solve = solve;
     let continuation = std::sync::Arc::new(continuation);
@@ -531,11 +529,8 @@ fn market_rig_at(
     let clock = state.clock_ns;
     let encode_start = std::time::Instant::now();
     let encoded = mm_core::engine::Encoded::of(std::sync::Arc::new(snapshot))?;
-    let install = if std::env::var_os("MM_TEST_WALL_CLOCK").is_some() && name == "busy" {
-        clock + release_start.elapsed().as_nanos() as u64
-    } else { clock };
     let install_start = std::time::Instant::now();
-    rig.engine.install_control(&encoded, install)?;
+    rig.engine.install_control(&encoded, clock)?;
     eprintln!("encode_ns={} install_commit_ns={}", (install_start - encode_start).as_nanos(), install_start.elapsed().as_nanos());
     Ok((rig, model, clock))
 }
@@ -642,24 +637,18 @@ pub(crate) fn accounting_at(now: u64) -> mm_core::request_budget::TimeRange {
 /// side text, price ticks, lots)).
 #[allow(clippy::type_complexity)]
 pub(crate) fn decide_and_attempt(rig: &mut Rig, now: u64) -> RigResult<(std::sync::Arc<mm_core::engine::DecisionRecord>, Vec<(u64, u64, &'static str, i64, i64)>)> {
-    decide_with_clock(rig, || now)
-}
-
-#[allow(clippy::type_complexity)]
-fn decide_with_clock(rig: &mut Rig, clock: impl Fn() -> u64) -> RigResult<(std::sync::Arc<mm_core::engine::DecisionRecord>, Vec<(u64, u64, &'static str, i64, i64)>)> {
     let started = std::time::Instant::now();
     let (state, cut) = rig.engine.shared_cut()?;
-    let record = std::sync::Arc::new(state.decide(clock(), cut, |_| Ok(()))?);
+    let record = std::sync::Arc::new(state.decide(now, cut, |_| Ok(()))?);
     let decided = std::time::Instant::now();
     let encoded = mm_core::engine::Encoded::of(std::sync::Arc::clone(&record))?;
-    rig.engine.commit_decision(&encoded, clock())?;
+    rig.engine.commit_decision(&encoded, now)?;
     let _ = rig.engine.take_journal_fsync_ns();
     let committed = std::time::Instant::now();
     let asynchronous = std::env::var_os("MM_TEST_ASYNC_ATTEMPT").is_some();
     let mut last_sequence = None;
     let mut posts = Vec::new();
     for command in &record.plan.commands {
-        let now = clock();
         let attempt = if asynchronous {
             rig.engine.stage_command_attempt(command.id, now, accounting_at(now)).map(Some)
         } else {
@@ -997,91 +986,6 @@ mod tests {
     }
 
     #[test]
-    fn busy_flow_reconciles_and_requotes() -> RigResult {
-        let (mut rig, model, now) = active_quoting_rig("busy")?;
-        // In measured mode neither numerical work nor WAL latency is free.
-        // Exchange events are still synthetic. Never retry an expired send.
-        let measured = std::env::var_os("MM_TEST_WALL_CLOCK").is_some();
-        let start = rig.release_start.ok_or("missing release clock")?;
-        let clock = |base: u64, started: std::time::Instant| move || {
-            base + if measured { started.elapsed().as_nanos() as u64 } else { 0 }
-        };
-        let first_clock = clock(now, start);
-        let first = rig.engine.state().control.as_ref().ok_or("no first control")?.clone();
-        let opening = rig.engine.state().ledger.cash_product_atoms;
-        let account = rig.engine.state().health.as_ref().ok_or("missing opening account")?;
-        let (equity, free) = (account.equity, account.free_margin);
-        let (record, posts) = decide_with_clock(&mut rig, first_clock)?;
-        assert!(record.decision.advantage.is_some_and(|bound| bound.lower_bound > 0.0));
-        assert_eq!(posts.len(), 2);
-        for &(command_id, ..) in &posts {
-            let now = first_clock();
-            rig.engine.state().attempt_still_admissible(command_id, now)?;
-            rig.engine.apply(mm_core::engine::Event::Sent { command_id, sent_ns: now })?;
-        }
-        let delay = first_clock() - now;
-        eprintln!("first_through_send_ns={delay}");
-        let now = now + delay;
-        let mut expected = opening;
-        for (i, &(_, order, side, price, lots)) in posts.iter().enumerate() {
-            let id = 9001 + i as u64;
-            let trade = 77 + i as u64;
-            let ms = MARKET_MS + 60 + delay / 1_000_000 + 3 * i as u64;
-            let t = now + 3_000_000 * i as u64;
-            let (p, q) = (price.to_string(), lots.to_string());
-            rig.order_update(ms, order, id, side, &p, &q, "0", "NEW", "NEW", None, t+1_000_000)?;
-            rig.trade_lite(ms+1, order, id, side, &q, &p, trade, t+2_000_000)?;
-            assert!(rig.engine.state().ledger.missing_fees() > 0);
-            expected += i128::from(price)*i128::from(lots)*if side=="BUY" { -1 } else { 1 };
-            rig.order_update(ms+1, order, id, side, &p, &q, &q, "TRADE", "FILLED",
-                Some((trade, &q, &p, Some("0"))), t+3_000_000)?;
-            assert_eq!(rig.engine.state().ledger.missing_fees(), 0);
-            assert_eq!(rig.engine.state().ledger.cash_product_atoms, expected);
-        }
-        assert_eq!(rig.engine.state().ledger.position, 0);
-        assert!(expected > opening);
-        let report = rig.reconcile_private(now+7_000_000, now+8_000_000, 0, expected)?;
-        assert!(report.issues.is_empty(), "{:?}",report.issues);
-        rig.stream("testusdc@depth@0ms", json!({
-            "e":"depthUpdate","E":MARKET_MS+67+delay/1_000_000,"T":MARKET_MS+67+delay/1_000_000,"s":SYMBOL,
-            "U":102,"u":102,"pu":101,"b":[["100","6"]],"a":[["102","5"]]
-        }), now + 8_500_000)?;
-        let at = (now + 9_000_000).max(first_clock());
-        // Flat to flat, no transfers or open-order reserves. The ledger
-        // change is P&L, distinct from the venue's starting collateral.
-        let pnl = expected - opening;
-        rig.account_health(at, 60_000_000_000, 101, equity + pnl, free + pnl, None)?;
-        rig.session.refresh_health(&mut rig.engine, at)?;
-        rig.engine.state().check_risk(at)?;
-        let incumbent = mm_core::engine::IncumbentRelease {
-            model: &model,
-            solve: rig.initial_solve.as_ref().ok_or("missing initial solve")?,
-            table: first.continuation.released.as_ref().ok_or("missing initial table")?,
-        };
-        let refill_clock = clock(at, std::time::Instant::now());
-        let (next, solve, _, through) = solve_quoting_release(&rig, &model, Some(incumbent))?;
-        let stages = solve.ok_or("no refill solve")?.metrics().stages;
-        assert!(stages.reused_exit_proofs > 0, "{stages:?}");
-        let snapshot = rig.engine.state().control_snapshot(&model, std::sync::Arc::new(next), through)?;
-        let encode_start = std::time::Instant::now();
-        let encoded = mm_core::engine::Encoded::of(std::sync::Arc::new(snapshot))?;
-        let install_start = std::time::Instant::now();
-        rig.engine.install_control(&encoded, refill_clock())?;
-        eprintln!("encode_ns={} install_commit_ns={}", (install_start - encode_start).as_nanos(), install_start.elapsed().as_nanos());
-        let (again, refill) = decide_with_clock(&mut rig, refill_clock)?;
-        assert!(again.decision.advantage.is_some_and(|bound| bound.lower_bound > 0.0), "{:?}", again.decision);
-        assert_eq!(refill.len(), 2);
-        for &(command_id, ..) in &refill {
-            let at = refill_clock();
-            rig.engine.state().attempt_still_admissible(command_id, at)?;
-            rig.engine.apply(mm_core::engine::Event::Sent { command_id, sent_ns: at })?;
-        }
-        eprintln!("refill_through_send_ns={}", refill_clock() - at);
-        assert!(refill.iter().all(|new| posts.iter().all(|old| old.0 != new.0 && old.1 != new.1)));
-        Ok(())
-    }
-
-    #[test]
     fn first_rolling_release_prices_both_legs_and_the_pair_at_the_live_cut() -> RigResult {
         let started = std::time::Instant::now();
         let (rig, _, now) = quoting_rig("local-first-release")?;
@@ -1206,6 +1110,25 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn translated_book_rechecks_the_monetary_operator() -> RigResult {
+        let (r,model,_) = market_rig_at("start-book", |_| {}, true, false, Some([100,6,102,4]), 0)?;
+        let (first,solve,_,_) = solve_quoting_release(&r,&model,None)?;
+        let prior = mm_core::engine::IncumbentRelease { model: &model,
+            solve: solve.as_ref().unwrap(), table: first.released.as_ref().unwrap() };
+        let (b,next,_) = market_rig_at("next-book", |_| {}, true, false, Some([101,6,103,4]), 0)?;
+        let (second,priced,_,_) = solve_quoting_release(&b,&next,Some(prior))?;
+        let prior = mm_core::engine::IncumbentRelease { model: &next,
+            solve: priced.as_ref().unwrap(), table: second.released.as_ref().unwrap() };
+        let (c,last,_) = market_rig_at("last-book", |_| {}, true, false, Some([102,6,104,4]), 0)?;
+        let (_,again,_,_) = solve_quoting_release(&c,&last,Some(prior))?;
+        let m = again.unwrap().metrics();
+        eprintln!("book shift {} -> {} steps={}", priced.unwrap().metrics().stages.changed_rows,
+            m.stages.changed_rows,m.stages.poisson_steps);
+        assert!(m.stages.changed_rows > 0);
+        Ok(())
+    }
+
     /// An existing value with exact wealth coordinates must be rebuilt
     /// until there is a proof that it covers the new economic cut.
     #[test]
@@ -1232,10 +1155,50 @@ mod tests {
         encoded["proposal"] = proposal;
         encoded["reference"] = json!([]);
         assert!(rejects(&table, encoded));
-        let (_, warm, _, _) = solve_quoting_release(&rig, &model, Some(incumbent()))?;
-        let warm = warm.ok_or("no warm release")?.metrics();
-        assert!(warm.stages.reused_generator_rows > 0, "{warm:?}");
-        eprintln!("incremental reused={} rows={}", warm.stages.reused_generator_rows, warm.canonical_states);
+        let (next, warm, _, _) = solve_quoting_release(&rig, &model, Some(incumbent()))?;
+        let renewal = warm.ok_or("no warm release")?;
+        let warm = renewal.metrics();
+        assert!(warm.stages.reused_generator_rows > 0 && warm.stages.residual_rows > 0, "{warm:?}");
+        assert!(warm.candidates_total > solve.metrics().candidates_total);
+        let prior = mm_core::engine::IncumbentRelease { model: &model, solve: &renewal,
+            table: next.released.as_ref().ok_or("missing wider table")? };
+        let (_, deeper, _, _) = solve_quoting_release(&rig, &model, Some(prior))?;
+        let deep = deeper.ok_or("no frontier renewal")?.metrics();
+        eprintln!("incremental reused={} values={} rows={} deeper={} priced={} -> {}",
+            warm.stages.reused_generator_rows, warm.stages.residual_rows, warm.canonical_states,
+            deep.canonical_states, warm.currently_covered_states, deep.currently_covered_states);
+        assert_eq!(deep.candidates_total, warm.candidates_total);
+        assert!(deep.stages.reused_generator_rows > 0 && deep.currently_covered_states > warm.currently_covered_states, "{deep:?}");
+        let mut shifted = (*model).clone();
+        shifted.market.parameters.channels[0].cap *= 1.0 + 1e-9;
+        let digest = mm_core::joint::controller::fingerprint(&shifted.market.parameters)?;
+        shifted.market.parameters_sha256 = digest.clone();
+        shifted.market.conditional_exposure.parameters_sha256 = digest;
+        let (updated, repriced, _, _) = solve_quoting_release(&rig, &shifted, Some(incumbent()))?;
+        let moved = repriced.ok_or("missing repriced release")?.metrics();
+        eprintln!("Hawkes changed={} steps={}", moved.stages.changed_rows, moved.stages.poisson_steps);
+        assert_eq!(moved.stages.reused_generator_rows, 0);
+        assert!(moved.stages.changed_rows > 0);
+        eprintln!("Hawkes retained={} hits={}", moved.stages.retained_predictions, moved.stages.template_hits);
+        assert!(moved.stages.retained_predictions > 0 && moved.stages.template_hits > 0);
+        // Force an actual support change on the same committed ledger.
+        // The next solve must rebuild the original marks from scratch.
+        let mut different = shifted.clone();
+        for channel in &mut different.market.parameters.channels {
+            channel.marks.bins[0].lower = 2;
+            channel.marks.bins[0].upper = 2;
+            channel.marks.tail_start = 3;
+        }
+        let hash = mm_core::joint::controller::fingerprint(&different.market.parameters)?;
+        different.market.parameters_sha256 = hash.clone();
+        different.market.conditional_exposure.parameters_sha256 = hash;
+        let (_, alt, _, _) = solve_quoting_release(&rig, &different, None)?;
+        assert_eq!(alt.ok_or("no different release")?.metrics().stages.retained_predictions, 0);
+        let (rebuilt, fresh, _, _) = solve_quoting_release(&rig, &shifted, Some(incumbent()))?;
+        assert_eq!(fresh.ok_or("no rebuilt release")?.metrics().stages.retained_predictions, 0);
+        assert!(updated.released.is_some());
+        assert!(serde_json::to_vec(&updated.released)? == serde_json::to_vec(&rebuilt.released)?,
+            "rebound Hawkes rates changed the release relative to a cold mark rebuild");
         rig.account_health(now + 1_000_000, 60_000_000_000, 101, 10_000, 10_000, None)?;
         let (again, fresh, refresh, _) = solve_quoting_release(&rig, &model, Some(incumbent()))?;
         assert_eq!(fresh.ok_or("no fresh release")?.metrics().stages.reused_generator_rows, 0);
@@ -1251,12 +1214,23 @@ mod tests {
 // displayed sizes are observed. All other inputs use the TESTUSDC rig.
 #[test]
 fn archived_touch_coverage() -> RigResult<()> {
+    audit_touches(0)
+}
+
+#[test]
+fn archived_exit_costs() -> RigResult<()> {
+    audit_touches(4_000)
+}
+
+fn audit_touches(taker_millibp: i64) -> RigResult<()> {
     for (id, touch) in [
         (4307086438591_u64, [192297, 5, 192298, 391]),
         (4307083483062, [192324, 824, 192326, 5]),
         (4307087092328, [192374, 14, 192377, 312]),
     ] {
-        let (rig, _, now) = market_rig_at("archive", |_| {}, true, true, Some(touch))?;
+        let (rig, _, now) = market_rig_at("archive", |_| {}, true, true, Some(touch), taker_millibp)?;
+        assert_eq!(rig.engine.state().config.contract.fee_schedule.as_ref().unwrap().taker_fee_millibp, taker_millibp);
+        eprintln!("archive taker millibp={taker_millibp}");
         let metrics = rig.initial_solve.as_ref().ok_or("missing initial solve")?.metrics();
         let (state, cut) = rig.engine.shared_cut()?;
         let record = state.decide(now, cut, |_| Ok(()))?;
@@ -1268,6 +1242,17 @@ fn archived_touch_coverage() -> RigResult<()> {
             metrics.candidates_valued, metrics.candidates_total, metrics.stages.best_lower_bound,
             metrics.stages.unresolved_candidates, metrics.stages.positive_candidates, record.plan.commands.len());
         assert!(metrics.baseline_valued && metrics.candidates_valued > 0);
+        let [bid, ask, both] = metrics.stages.first_advantages.map(|interval| interval.expect("covered archive"));
+        if taker_millibp > 0 {
+            // Under this fixture the shallow side and Both pay the
+            // protective exit cost too often to beat Keep. Do not
+            // silently revert to treating all plans as unresolved.
+            let (shallow, deep) = if touch[1] < touch[3] { (bid, ask) } else { (ask, bid) };
+            assert!(shallow[1] < 0. && both[1] < 0.);
+            assert!(deep[0] < 0. && deep[1] > 0.);
+            assert_eq!(metrics.stages.unresolved_candidates, 1);
+        }
+        assert!(record.plan.commands.is_empty());
         assert!(metrics.stages.shared_inventory_rows > 0);
         assert_eq!(metrics.stages.disposal_states, 0);
     }

@@ -184,6 +184,18 @@ pub fn price(
     precision: Precision,
     work: &mut dyn SolverWork,
 ) -> Result<Price> {
+    price_observed(rows, roots, seconds, end, precision, work, |_, _, _| {})
+}
+
+pub(super) fn price_observed(
+    rows: &[Row],
+    roots: impl IntoIterator<Item = (usize, f64, I)>,
+    seconds: f64,
+    end: &[Cash],
+    precision: Precision,
+    work: &mut dyn SolverWork,
+    mut observe: impl FnMut(usize, &Mass, f64),
+) -> Result<Price> {
     precision.check()?;
     let n = rows.len();
     if n == 0 || n != end.len() || !seconds.is_finite() || seconds < 0.0 {
@@ -241,6 +253,7 @@ pub fn price(
     let mut result = Mass::zero();
     if max_rate == 0.0 || seconds == 0.0 {
         for (i, src) in current.into_iter().enumerate() {
+            observe(i, &src, 1.0);
             let c = end[i].shifted(rows[i].flow.scale(seconds)?)?;
             result.add(src, one(), c.mean, c.second, z())?;
         }
@@ -271,6 +284,7 @@ pub fn price(
         let weight = poisson_weight(&tails, k)?;
         for &i in &active {
             let (src, c) = (&current[i], &end[i]);
+            observe(i, src, weight.midpoint());
             // The cash cross term is conditional on this exact endpoint.
             result.add(
                 *src,
@@ -480,22 +494,33 @@ fn solve_tail(
     let mut coupling = 0f64;
     let mut slowest = f64::INFINITY;
     for (i, row) in rows.iter().enumerate() {
-        let rate = row.rate(n, work)?;
+        work.charge(row.marks.len().saturating_add(1))?;
+        row.flow.validate()?;
         if settled[i] {
             if !row.marks.is_empty() || mag(row.flow) > 0.0 {
                 return Err("invalid settlement".into());
             }
+            if let Some(cut) = &cut {
+                current[i] = cut.end[i].ok_or("missing exit value")?;
+                current[i].validate()?;
+                next[i] = current[i];
+            }
             continue;
+        }
+        // The jump chain observes changes of state. Self prints pay
+        // drift and quadratic variation, but do not delay absorption.
+        let mut rate = z();
+        let mut cost = I::point(mag(row.flow));
+        for e in &row.marks {
+            e.validate(n)?;
+            if e.target != i { rate = rate.add(I::point(e.rate))?; }
+            cost = cost.add(I::point(mag(e.first)))?;
         }
         if rate.lower <= 0.0 {
             return Err("Unknown: dead end before settlement".into());
         }
         rates[i] = rate;
         live[i] = one();
-        let mut cost = I::point(mag(row.flow));
-        for e in &row.marks {
-            cost = cost.add(I::point(mag(e.first)))?;
-        }
         beta = beta.max(cost.div_positive(rate)?.upper);
         coupling = coupling.max(cost.upper);
         slowest = slowest.min(rate.lower);
@@ -520,7 +545,7 @@ fn solve_tail(
         return Ok(current);
     }
     // ||(Id-P)^-1||∞ <= k/(1-||P^k||∞). The transient matrix
-    // includes real self marks but no artificial uniformisation ticks.
+    // omits self transitions, retaining their cash in the forcing.
     let mut gain = None;
     for k in 1..=n {
         work.charge(n)?;
@@ -532,7 +557,7 @@ fn solve_tail(
             work.charge(row.marks.len())?;
             let mut p = z();
             for e in &row.marks {
-                p = p.add(live[e.target].scale(e.rate)?)?
+                if e.target != i { p = p.add(live[e.target].scale(e.rate)?)?; }
             }
             survival[i] = p.div_positive(rates[i])?.probability()?;
             alpha = alpha.max(survival[i].upper);
@@ -547,7 +572,10 @@ fn solve_tail(
     let correction = if let Some(cut) = cut {
         let survival = cut.time.scale(-slowest)?.div_positive(g)?.exp()?.mul(I::from_integer(k as i128))?;
         // ||m|| <= g beta. Bound the square with its own forcing term.
-        let mean = g.scale(beta)?;
+        let fixed = current.iter().fold([0.0_f64; 2], |v, c| {
+            [v[0].max(mag(c.mean)), v[1].max(mag(c.second))]
+        });
+        let mean = g.scale(beta)?.add(I::point(fixed[0]))?;
         let mut square = 0f64;
         let mut terminal = [0f64; 2];
         for (i, row) in rows.iter().enumerate() {
@@ -561,7 +589,8 @@ fn solve_tail(
             square = square.max(force.div_positive(rates[i])?.upper);
         }
         let d1 = mean.add(I::point(terminal[0]))?;
-        let d2 = g.mul(I::point(square).add(mean.scale(beta)?.scale(2.)?)?)?.add(I::point(terminal[1]))?;
+        let d2 = g.mul(I::point(square).add(mean.scale(beta)?.scale(2.)?)?)?
+            .add(I::point(fixed[1]))?.add(I::point(terminal[1]))?;
         let first = survival.mul(d1)?.upper;
         let second = survival.mul(d2.add(cut.time.scale(coupling)?.mul(d1)?.scale(2.)?)?)?.upper;
         if first >= precision.cash || second >= precision.square {
@@ -577,29 +606,18 @@ fn solve_tail(
                 continue;
             }
             work.charge(row.marks.len())?;
-            let mut m = row.flow;
-            let mut s = z();
-            for e in &row.marks {
-                let c = current[e.target];
-                m = m.add(e.first)?.add(c.mean.scale(e.rate)?)?;
-                s = s
-                    .add(e.second)?
-                    .add(e.first.mul(c.mean)?.scale(2.0)?)?
-                    .add(c.second.scale(e.rate)?)?;
-            }
-            m = m.div_positive(rates[i])?;
-            // Exponential holding time has second moment 2/r².
-            s = s
-                .add(row.flow.mul(m)?.scale(2.0)?)?
-                .div_positive(rates[i])?;
-            r1 = r1.max(mag(m.sub(current[i].mean)?));
-            r2 = r2.max(mag(s.sub(current[i].second)?));
-            next[i] = Cash {
-                mean: I::point(m.midpoint()),
-                second: I::point(s.midpoint()),
+            let c = exit(i, row, &current, None)?.limit;
+            // A certified exit can be a wide interval. Its physical width
+            // is not iteration error. Bound the distance of both endpoints
+            // from the previous interval using directed rounding.
+            let moved = |x: I, y: I| -> Result<f64> {
+                Ok(mag(I::point(x.lower).sub(I::point(y.lower))?)
+                    .max(mag(I::point(x.upper).sub(I::point(y.upper))?)))
             };
-            changed |=
-                m.midpoint() != current[i].mean.lower || s.midpoint() != current[i].second.lower;
+            r1 = r1.max(moved(c.mean, current[i].mean)?);
+            r2 = r2.max(moved(c.second, current[i].second)?);
+            changed |= current[i] != c;
+            next[i] = c;
         }
         let residual = g.scale(r1)?;
         let e1 = residual.add(I::point(correction[0]))?;
@@ -622,23 +640,22 @@ fn solve_tail(
     }
 }
 
-/// Only a closed final disposal segment can use the stationary shortcut.
-/// The caller proves settlement from physical obligations, never from a zero rate.
+/// A fixed row is a proved settlement or a certified first-exit
+/// interval covering every remaining time. A zero rate proves neither.
 pub(super) fn finite_tail(
     rows: &[Row], settled: &[bool], time: I, end: &[Option<Cash>], tolerance: Cash,
     work: &mut dyn SolverWork,
 ) -> Result<Option<Vec<Option<Cash>>>> {
     if rows.len() != end.len() || settled.len() != end.len() || !settled.contains(&true)
-        || !settled.contains(&false) || end.iter().zip(settled).any(|(m, done)|
-            m.is_none() || (*done && *m != Some(empty_cash())))
+        || !settled.contains(&false) || end.iter().any(Option::is_none)
     { return Ok(None); }
     let precision = Precision { cash: tolerance.mean.lower, square: tolerance.second.lower, notional: f64::MAX };
     // For a short segment the transient expansion already has a small
     // clock. Avoid paying for an absorption proof on that path.
-    for (row, &done) in rows.iter().zip(settled) {
+    for (i, (row, &done)) in rows.iter().zip(settled).enumerate() {
         if done { continue; }
         work.charge(row.marks.len().saturating_add(1))?;
-        if time.upper * row.marks.iter().map(|e| e.rate).sum::<f64>() <= 1. { return Ok(None); }
+        if time.upper * row.marks.iter().filter(|e| e.target != i).map(|e| e.rate).sum::<f64>() <= 1. { return Ok(None); }
     }
     let output_base = work.admitted();
     let mut output = buffer(rows.len(), None, work)?;
@@ -696,39 +713,44 @@ pub(crate) struct DualRow {
     pub diagonal: I,
     pub square: I,
     pub maker: I,
+    pub fixed_indicator: I,
 }
 
 impl DualRow {
+    // An absorbing target retains its terminal cash and indicator for
+    // every Poisson step. Include its cross term before scaling by 1/Lambda.
+    pub fn fold(&mut self, edge: &RewardEdge, p: I, value: Cash, indicator: I) -> Result<()> {
+        self.drift = self.drift.add(p.mul(value.mean)?)?;
+        self.square = self.square.add(value.second.scale(edge.rate)?)?
+            .add(edge.first.mul(value.mean)?.scale(2.0)?)?;
+        self.fixed_indicator = self.fixed_indicator.add(p.mul(indicator)?)?;
+        Ok(())
+    }
+
     pub fn step(
         self,
         i: usize,
-        row: &Row,
         current: &[Cash],
         inverse: I,
         mut side: Option<(&[SideColumns], &mut SideColumns)>,
-        probabilities: &[I],
+        dynamic: &[(&RewardEdge, I)],
     ) -> Result<Cash> {
         let here = current[i];
         let mut m = here.mean.mul(self.idle)?.add(self.drift)?;
         let mut s = here.second.mul(self.idle)?;
         let mut cross = self.diagonal.mul(here.mean)?;
         if let Some((x, y)) = &mut side {
-            y[0] = x[i][0].mul(self.idle)?;
+            y[0] = x[i][0].mul(self.idle)?.add(self.fixed_indicator)?;
             y[1] = x[i][1].mul(self.idle)?.add(self.maker)?;
         }
-        debug_assert_eq!(row.marks.len(), probabilities.len());
-        for (e, &p) in row.marks.iter().zip(probabilities) {
-            if e.target == i {
-                continue;
-            }
-
+        for &(e, p) in dynamic {
             let c = current[e.target];
-            m = m.add(p.mul(c.mean)?)?;
-            s = s.add(p.mul(c.second)?)?;
+            m = m.weighted(p, c.mean)?;
+            s = s.weighted(p, c.second)?;
             cross = cross.add(e.first.mul(c.mean)?)?;
             if let Some((x, y)) = &mut side {
                 for j in 0..2 {
-                    y[j] = y[j].add(x[e.target][j].mul(p)?)?;
+                    y[j] = y[j].weighted(p, x[e.target][j])?;
                 }
             }
         }
@@ -885,6 +907,24 @@ mod tests {
         check(result[0].unwrap().mean, p);
         check(result[0].unwrap().second, p);
         assert!(finite_tail(&rows, &[false, true], time, &[None, end[1]], tolerance, &mut work).unwrap().is_none());
+    }
+
+    #[test]
+    fn certified_exit_keeps_cash_width_and_self_mark_variance() {
+        let mut rows = [Row::new(z()), Row::new(z())];
+        let mut work = 10_000usize;
+        rows[0].mark(0, 2., one(), z(), &mut work).unwrap();
+        rows[0].mark(1, 1., z(), z(), &mut work).unwrap();
+        let boundary = Cash { mean: I::new(1.,2.).unwrap(), second: I::new(1.,4.).unwrap() };
+        let tol = Cash { mean: I::point(EPS.cash), second: I::point(EPS.square) };
+        let end = [Some(empty_cash()), Some(boundary)];
+        let v = finite_tail(&rows, &[false,true], I::point(100.), &end, tol, &mut work).unwrap().unwrap();
+        let c = v[0].unwrap();
+        // Geometric number of payments before exit: E N=2, E N²=10.
+        assert!(c.mean.contains(3.) && c.mean.contains(4.) && c.mean.width() < 1.000001);
+        assert!(c.second.contains(15.) && c.second.contains(22.) && c.second.width() < 7.000001);
+        assert_eq!(v[1], Some(boundary));
+        assert!(finite_tail(&rows, &[false,true], I::point(0.5), &end, tol, &mut work).unwrap().is_none());
     }
 
     #[test]

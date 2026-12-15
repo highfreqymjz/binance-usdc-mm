@@ -1625,7 +1625,7 @@ struct DecisionLabel {
     /// The reference captured as the committed clock first reaches that
     /// endpoint, while private fills can still be awaiting attribution.
     #[serde(deserialize_with = "Option::deserialize")]
-    endpoint_reference_ticks: Option<f64>,
+    endpoint_touch: Option<[i64;2]>,
     /// An interruption before the endpoint prevents a new price observation.
     endpoint_interrupted: bool,
     /// Clock proof captured with the decision. Missing proof means a late
@@ -2112,7 +2112,7 @@ struct FeeScores {
     /// Schedule-specific sufficient statistics.
     schedule_scores: Vec<FeeScheduleScore>,
     /// Ledger trade id and original schedule while the commission is pending.
-    awaiting: BTreeMap<u64, mm_core::control::reward::MakerFee>,
+    awaiting: BTreeMap<u64, (mm_core::control::reward::MakerFee, Option<[i64;2]>)>,
     /// η of the fee residual rates of every schedule: one fee block.
     forgetting: Forgetting,
 }
@@ -2262,7 +2262,9 @@ struct MaturedPrice {
     order_id: u64,
     generation: Option<u64>,
     version: Option<LabelVersion>,
-    matured_sequence: u64,
+    /// The WAL record that made this result final. State.sequence is a
+    /// different coordinate and cannot be compared to publication watermarks.
+    matured_at: Watermark,
     matured_ns: u64,
     endpoint_ns: u64,
     filled_lots: u64,
@@ -2276,7 +2278,7 @@ struct Consumption {
     sample: MaturedPrice,
     decision_sequence: u64,
     epochs: mm_core::control::snapshot::EpochTrace,
-    execution_through: u64,
+    execution_through: Watermark,
     applied: mm_core::control::model::FillPriceResidualLaw,
     advantage: Interval,
     commands: Vec<CommandEvidence>,
@@ -2304,6 +2306,65 @@ struct SideEvidence {
     markout_lot_ticks: f64,
     maker_fees_money: f64,
     maker_fees_observed: u64,
+    markout: MatchedMarkout,
+}
+
+/// One cohort for entry price, fee and BOTH exit marks. These are
+/// fill-conditional observations, never a second reward in the model.
+#[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MatchedMarkout {
+    trades: u64,
+    unavailable: u64,
+    // Entry notional, signed net mark to mid, signed net mark to exit touch.
+    #[serde(deserialize_with = "Option::deserialize")]
+    money: Option<[Interval;3]>,
+}
+
+impl MatchedMarkout {
+    fn observe(&mut self, contract: &mm_core::contracts::Contract,
+        trade: &mm_core::ledger::Trade, touch: Option<[i64;2]>) {
+        let sample = || -> Option<[Interval;3]> {
+            let [bid,ask] = touch?;
+            if trade.maker != Some(true) || trade.forced_close_reason.is_some()
+                || bid <= 0 || ask < bid || trade.quantity <= 0 || !matches!(trade.side, -1 | 1)
+            { return None; }
+            let scale = Interval::from_integer(10_i128.checked_pow(contract.money_decimals.into())?);
+            let money = |price| Interval::from_integer(contract.notional(price,trade.quantity).ok()?)
+                .div_positive(scale).ok();
+            let entry = money(trade.price)?;
+            let fee = booked_fee(contract,trade)?;
+            let exit = [money(bid)?,money(ask)?];
+            let mid = exit[0].add(exit[1]).ok()?.scale(0.5).ok()?;
+            let net = |x: Interval| x.sub(entry).ok()?.scale(trade.side as f64).ok()?.sub(fee).ok();
+            let mut total = [entry,net(mid)?,net(exit[usize::from(trade.side < 0)])?];
+            if let Some(old) = self.money {
+                for (v,y) in total.iter_mut().zip(old) { *v = v.add(y).ok()?; }
+            }
+            Some(total)
+        };
+        if let Some(x) = sample() {
+            self.money = Some(x);
+            self.trades = self.trades.saturating_add(1);
+        } else {
+            self.unavailable = self.unavailable.saturating_add(1);
+        }
+    }
+
+    fn bp(&self) -> Option<[Interval;2]> {
+        let [entry,mid,touch] = self.money?;
+        let rate = |x: Interval| x.div_positive(entry).ok()?.scale(10_000.).ok();
+        Some([rate(mid)?,rate(touch)?])
+    }
+}
+
+impl MaturedPrice {
+    fn included_in(&self, side: usize, execution: &Watermark, value: &Watermark,
+        applied: &mm_core::control::model::FillPriceResidualLaw,
+    ) -> bool {
+        execution.covers(&self.matured_at) && value.covers(&self.matured_at)
+            && applied.labels[side] >= self.fitted.labels[side]
+    }
 }
 
 impl SideEvidence {
@@ -2313,14 +2374,13 @@ impl SideEvidence {
         let Some(sample) = &self.pending else { return };
         let Some(model) = &state.model else { return };
         let applied = model.execution.price_residual;
-        let through = model.execution.evidence.through.sequence;
-        if through < sample.matured_sequence || applied.labels[side] < sample.fitted.labels[side]
-            || record.epochs.value_through.sequence < sample.matured_sequence
+        let through = &model.execution.evidence.through;
+        if !sample.included_in(side, through, &record.epochs.value_through, &applied)
             || record.epochs.model_sha256 != record.decision.model_sha256
         { return; }
         self.last_consumed = Some(Consumption {
             sample: self.pending.take().expect("pending sample"),
-            decision_sequence: sequence, epochs: record.epochs.clone(), execution_through: through,
+            decision_sequence: sequence, epochs: record.epochs.clone(), execution_through: through.clone(),
             applied, advantage: record.decision.evaluated[chosen].score,
             commands: record.plan.commands.iter().map(|c| CommandEvidence {
                 id: c.id, attempted_ns: None, sent_ns: None, status: None,
@@ -2332,7 +2392,6 @@ impl SideEvidence {
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DecisionLabels {
-    #[serde(default)]
     sides: [SideEvidence; 2],
     /// Immature labels in decision order.
     labels: std::collections::VecDeque<DecisionLabel>,
@@ -2578,7 +2637,7 @@ impl DecisionLabels {
 
     /// Consume one matured label, once: its forward errors, its fees and
     /// its price residual.
-    fn sample_price(&mut self, label: &DecisionLabel, state: &State, side: usize,
+    fn sample_price(&mut self, label: &DecisionLabel, state: &State, cut: (u64, [u8; 32]), side: usize,
         filled_lots: u64, forecast: f64, realized: f64,
     ) {
         let evidence = &mut self.sides[side];
@@ -2595,12 +2654,13 @@ impl DecisionLabels {
         evidence.pending = Some(MaturedPrice {
             decision_sequence: label.decision_sequence, order_id, generation,
             version: self.versions.get(&label.version).cloned(),
-            matured_sequence: state.sequence, matured_ns: state.clock_ns, endpoint_ns: label.endpoint_ns,
+            matured_at: Watermark { sequence: cut.0, chain_sha256: mm_core::journal::hex(&cut.1) },
+            matured_ns: state.clock_ns, endpoint_ns: label.endpoint_ns,
             filled_lots, forecast_lot_ticks: forecast, realized_lot_ticks: realized, fitted,
         });
     }
 
-    fn mature(&mut self, label: DecisionLabel, state: &State, queue_forgetting: &mut Forgetting) {
+    fn mature(&mut self, label: DecisionLabel, state: &State, cut: (u64, [u8; 32]), queue_forgetting: &mut Forgetting) {
         if label.action == LabelAction::Keep
             && !label.endpoint_interrupted
             && let Some(closed) = &label.closed
@@ -2631,7 +2691,9 @@ impl DecisionLabels {
         }
         let filled = label.filled_lots.min(label.lots).max(0);
         let class = if filled == 0 { 0 } else if filled < label.lots { 1 } else { 2 };
-        let change = label.endpoint_reference_ticks.map(|reference| reference - label.reference_ticks);
+        let change = label.endpoint_touch.filter(|_| !label.endpoint_interrupted)
+            .map(|[bid,ask]| (bid as f64 + ask as f64) * 0.5 / state.config.contract.units().tick as f64
+                - label.reference_ticks);
         let lot_mark = if filled == 0 { Some(0.0) } else { change.map(|change| filled as f64 * change) };
         let scores = &mut self.classes[class];
         scores.labels = scores.labels.saturating_add(1);
@@ -2662,7 +2724,7 @@ impl DecisionLabels {
                 (Some(realized), Some(corrected), Some(response), Some(applied)) => {
                     if self.price.label(usize::from(label.side >= 0), label.decided_ns, label.endpoint_ns,
                         other_filled as u64, realized, corrected, response, applied, other.base_lot_mark_ticks) {
-                        self.sample_price(&label, state, usize::from(label.side >= 0), other_filled as u64, corrected, realized);
+                        self.sample_price(&label, state, cut, usize::from(label.side >= 0), other_filled as u64, corrected, realized);
                     } else { self.counts.price_unavailable = self.counts.price_unavailable.saturating_add(1); }
                 }
                 _ => self.counts.price_unavailable = self.counts.price_unavailable.saturating_add(1),
@@ -2683,15 +2745,17 @@ impl DecisionLabels {
                 if self.price.label(usize::from(label.side < 0), label.decided_ns, label.endpoint_ns,
                     filled as u64, realized, corrected.lot_mark_ticks, response, applied,
                     label.base.as_ref().map(|base| base.lot_mark_ticks)) {
-                    self.sample_price(&label, state, usize::from(label.side < 0), filled as u64, corrected.lot_mark_ticks, realized);
+                    self.sample_price(&label, state, cut, usize::from(label.side < 0), filled as u64, corrected.lot_mark_ticks, realized);
                 } else { self.counts.price_unavailable = self.counts.price_unavailable.saturating_add(1); }
             }
             _ => self.counts.price_unavailable = self.counts.price_unavailable.saturating_add(1),
         }
     }
 
-    fn settle_label_fees(&mut self, index: usize, state: &State) -> mm_core::Result<()> {
+    fn settle_label_fees(&mut self, index: usize, state: &State, mature: bool) -> mm_core::Result<()> {
         let label = &self.labels[index];
+        let touch = label.endpoint_touch.filter(|_| mature && !label.endpoint_interrupted
+            && label.closed.as_ref().is_some_and(|c| c.fills_final && !c.clock_interrupted));
         let trades = label.fills.iter().chain(label.other.iter().flat_map(|other| &other.fills))
             .map(|&id| {
                 let trade = state.ledger.lookup_trade(id)?.ok_or("placed fill is missing from the ledger")?;
@@ -2714,11 +2778,12 @@ impl DecisionLabels {
                 Some(false) => {}
                 Some(true) if trade.fee.is_some() => {
                     let fee = self.fees.book(&state.config.contract, &trade, label.maker_fee, state.clock_ns)?;
+                    side.markout.observe(&state.config.contract, &trade, touch);
                     side.maker_fees_money += fee;
                     side.maker_fees_observed = side.maker_fees_observed.saturating_add(1);
                 }
                 _ => {
-                    self.fees.awaiting.entry(id).or_insert(label.maker_fee);
+                    self.fees.awaiting.entry(id).or_insert((label.maker_fee, touch));
                 }
             }
         }
@@ -2726,7 +2791,7 @@ impl DecisionLabels {
     }
 
     fn censor(&mut self, index: usize, state: &State) -> mm_core::Result<()> {
-        self.settle_label_fees(index, state)?;
+        self.settle_label_fees(index, state, false)?;
         self.drop_label(index);
         Ok(())
     }
@@ -2734,7 +2799,7 @@ impl DecisionLabels {
     /// Freeze both ends of the competing write's effect interval. Settlement
     /// can still change fill attribution, but no later event needs the curve.
     fn truncate(&mut self, index: usize, effect_ns: [u64; 2], state: &State) -> mm_core::Result<()> {
-        self.settle_label_fees(index, state)?;
+        self.settle_label_fees(index, state, false)?;
         let label = self.drop_label(index);
         if label.generation.is_some() && label.other.as_ref().is_none_or(|other| other.generation.is_some()) {
             self.truncated.push(PendingCensor(CensoredStep::freeze(label, effect_ns)));
@@ -2848,15 +2913,15 @@ impl DecisionLabels {
     /// M̃ = mid + Ψ(W; h) has W = 0 there, so it is the mid of the last
     /// committed best quote received at or before it, in the coordinate of
     /// the frozen `reference_ticks` (`InventoryReview::point_reference_ticks`).
-    fn reference_at(before: &State, after: &State, at_ns: u64, tick: i64) -> Option<f64> {
+    fn touch_at(before: &State, after: &State, at_ns: u64) -> Option<[i64;2]> {
         [after.last_ticker.as_ref(), before.last_ticker.as_ref()].into_iter().flatten()
             .filter(|ticker| ticker.receive_ns <= at_ns && ticker.bid > 0 && ticker.ask >= ticker.bid)
             .max_by_key(|ticker| ticker.receive_ns)
-            .map(|ticker| 0.5 * (ticker.bid as f64 + ticker.ask as f64) / tick as f64)
+            .map(|ticker| [ticker.bid, ticker.ask])
     }
 
     pub(super) fn resume_after_gap(
-        &mut self, state: &State, entry: &super::queue_entry::EntryFeedback, queue_forgetting: &mut Forgetting,
+        &mut self, state: &State, cut: (u64, [u8; 32]), entry: &super::queue_entry::EntryFeedback, queue_forgetting: &mut Forgetting,
     ) -> mm_core::Result<()> {
         self.settle_fees(state, &Event::Restart, state)?;
         // Reconcile a restored version table once, then retire on removal.
@@ -2883,7 +2948,7 @@ impl DecisionLabels {
                 index += 1;
             }
         }
-        self.finish_closed(state, entry, queue_forgetting)?;
+        self.finish_closed(state, cut, entry, queue_forgetting)?;
         self.finish_blocks(decision_floor_ns(state));
         Ok(())
     }
@@ -2896,7 +2961,7 @@ impl DecisionLabels {
             let label = &mut self.labels[index];
             if let Some(closed) = label.closed.as_mut() {
                 closed.clock_interrupted |= clock_interrupted;
-                label.endpoint_interrupted |= label.endpoint_reference_ticks.is_none();
+                label.endpoint_interrupted |= label.endpoint_touch.is_none();
                 index += 1;
             } else {
                 self.counts.interrupted = self.counts.interrupted.saturating_add(1);
@@ -2960,6 +3025,7 @@ impl DecisionLabels {
     fn finish_closed(
         &mut self,
         state: &State,
+        cut: (u64, [u8; 32]),
         entry: &super::queue_entry::EntryFeedback,
         queue_forgetting: &mut Forgetting,
     ) -> mm_core::Result<()> {
@@ -3032,10 +3098,10 @@ impl DecisionLabels {
                 index += 1;
                 continue;
             }
-            self.settle_label_fees(index, state)?;
+            self.settle_label_fees(index, state, true)?;
             let label = self.labels.remove(index).expect("closed label");
             let version = label.version;
-            self.mature(label, state, queue_forgetting);
+            self.mature(label, state, cut, queue_forgetting);
             self.retire_version(version);
         }
         self.prune_pending();
@@ -3371,7 +3437,7 @@ impl DecisionLabels {
                 price_ticks: frozen.price_ticks,
                 lots: frozen.lots,
                 endpoint_ns,
-                endpoint_reference_ticks: None,
+                endpoint_touch: None,
                 endpoint_interrupted: false,
                 execution_clock: ExecutionClock::at_cut(before, decision.now_ns),
                 corrected,
@@ -3394,7 +3460,7 @@ impl DecisionLabels {
     /// One committed record and the states around it, in WAL order.
     pub(super) fn observe(
         &mut self,
-        sequence: u64,
+        cut: (u64, [u8; 32]),
         before: &State,
         event: &Event,
         after: &State,
@@ -3402,6 +3468,7 @@ impl DecisionLabels {
         entry: &super::queue_entry::EntryFeedback,
         queue_forgetting: &mut Forgetting,
     ) -> mm_core::Result<()> {
+        let sequence = cut.0;
         self.settle_fees(before, event, after)?;
         for side in &mut self.sides {
             if let Some(link) = &mut side.last_consumed {
@@ -3461,7 +3528,7 @@ impl DecisionLabels {
                     index += 1;
                 }
             }
-            self.finish_closed(after, entry, queue_forgetting)?;
+            self.finish_closed(after, cut, entry, queue_forgetting)?;
             self.finish_blocks(decision_floor_ns(after));
             return Ok(());
         }
@@ -3513,8 +3580,8 @@ impl DecisionLabels {
         let mut index = 0;
         while index < self.labels.len() {
             if !self.labels[index].endpoint_interrupted && before.clock_ns < self.labels[index].endpoint_ns && self.labels[index].endpoint_ns <= after.clock_ns {
-                let endpoint_reference_ticks = Self::reference_at(before, after, self.labels[index].endpoint_ns, units.tick);
-                self.labels[index].endpoint_reference_ticks = endpoint_reference_ticks;
+                let endpoint_touch = Self::touch_at(before, after, self.labels[index].endpoint_ns);
+                self.labels[index].endpoint_touch = endpoint_touch;
             }
             if let Some(observed_ns) = self.labels[index].closed.as_ref().map(|closed| closed.observed_ns) {
                 if self.refresh_closed_commands(index, before, event, after, observed_ns)? {
@@ -3662,7 +3729,7 @@ impl DecisionLabels {
             }
             index += 1;
         }
-        self.finish_closed(after, entry, queue_forgetting)?;
+        self.finish_closed(after, cut, entry, queue_forgetting)?;
         self.finish_blocks(decision_floor_ns(after));
         Ok(())
     }
@@ -3692,10 +3759,11 @@ impl DecisionLabels {
             if trade.fee.is_none() || trade.maker.is_none() {
                 continue;
             }
-            let Some(forecast) = self.fees.awaiting.get(&id).copied() else { continue };
+            let Some((forecast,touch)) = self.fees.awaiting.get(&id).copied() else { continue };
             if trade.maker == Some(true) {
                 let fee = self.fees.book(&after.config.contract, &trade, forecast, after.clock_ns)?;
                 let side = &mut self.sides[usize::from(trade.side < 0)];
+                side.markout.observe(&after.config.contract, &trade, touch);
                 side.maker_fees_money += fee;
                 side.maker_fees_observed = side.maker_fees_observed.saturating_add(1);
             }
@@ -3745,6 +3813,7 @@ impl DecisionLabels {
             bid_ask: &self.sides,
             realized_spread_ticks: self.sides.each_ref().map(|side| (side.spread_lots > 0)
                 .then(|| side.spread_lot_ticks / side.spread_lots as f64)),
+            maker_mid_exit_touch_bp: self.sides.each_ref().map(|s| s.markout.bp()),
             conditional_signed_ticks: self.sides.each_ref().map(|side| (side.filled_lots > 0)
                 .then(|| side.markout_lot_ticks / side.filled_lots as f64)),
             immature: self.labels.len(),
@@ -3883,6 +3952,7 @@ struct DecisionLabelVersion<'a> {
 pub(super) struct DecisionLabelStatus<'a> {
     bid_ask: &'a [SideEvidence; 2],
     realized_spread_ticks: [Option<f64>; 2],
+    maker_mid_exit_touch_bp: [Option<[Interval;2]>;2],
     conditional_signed_ticks: [Option<f64>; 2],
     immature: usize,
     awaiting_step_end: usize,
@@ -4021,7 +4091,7 @@ mod price_label_tests {
             decision_sequence: 1, core_cut_sequence: Some(0), core_cut_clock_ns: Some(decided_ns),
             decided_ns, version: 1, action: LabelAction::Keep, command_id: None, order_id: 7,
             generation: Some(1), amend_generation: None, side: 1, price_ticks: 100, lots: 2,
-            endpoint_ns: decided_ns + 10, endpoint_reference_ticks: Some(100.5 + change),
+            endpoint_ns: decided_ns + 10, endpoint_touch: Some([100 + change as i64, 101 + change as i64]),
             endpoint_interrupted: false, execution_clock: None,
             corrected: Some(corrected), base: Some(forecast(0.0, None)),
             reference_ticks: 100.5,
@@ -4030,8 +4100,59 @@ mod price_label_tests {
         }
     }
 
+    #[test]
+    fn same_fill_price_endpoint_and_fee_define_the_conditional_markout() {
+        let cfg = crate::engine_rig::config_with(crate::engine_rig::mandate()).unwrap();
+        let mut trade = mm_core::ledger::Trade {
+            symbol: "TESTUSDC".into(), id: 7, native_trade_id: None, managed_order_id: Some(1),
+            managed_order_generation: Some(2), forced_close_reason: None, side: 1, quantity: 2,
+            price: 100, maker: Some(true), execution_ms: Some(1000), fee: None, fee_residual: 0,
+        };
+        let mut x = MatchedMarkout::default();
+        let touch = Some([100,102]);
+        x.observe(&cfg.contract,&trade,touch);
+        assert!(x.bp().is_none());
+        trade.fee = Some(1);
+        x.observe(&cfg.contract,&trade,None);
+        assert!(x.bp().is_none());
+        x.observe(&cfg.contract,&trade,touch);
+        let [mid,exit] = x.bp().unwrap();
+        assert!(mid.contains(50.) && exit.contains(-50.));
+        trade.side = -1;
+        trade.fee = Some(-1);
+        x.observe(&cfg.contract,&trade,Some([98,100]));
+        let [mid,exit] = x.bp().unwrap();
+        assert_eq!((x.trades,x.unavailable),(2,2));
+        assert!(mid.contains(100.) && exit.contains(0.));
+    }
+
     fn tilt_labels(labels: &DecisionLabels) -> u64 {
         serde_json::to_value(labels.price.status()).unwrap()["labels"].as_u64().unwrap()
+    }
+
+    #[test]
+    fn restored_sample_waits_for_both_wal_watermarks_and_fitted_labels() {
+        let state = State::new(crate::engine_rig::config_with(crate::engine_rig::mandate()).unwrap()).unwrap();
+        let start = state.config.contract.fee_schedule.as_ref().unwrap().effective_ms * 1_000_000;
+        let mut labels = DecisionLabels::default();
+        let cut = (state.sequence + 7, [12; 32]);
+        labels.mature(label(&state, start, 0, -1.0, forecast(-0.2, Some([0.5, 0.0]))),
+            &state, cut, &mut Forgetting::default());
+        let saved = serde_json::to_vec(&labels).unwrap();
+        let restored: DecisionLabels = serde_json::from_slice(&saved).unwrap();
+        let sample = restored.sides[0].pending.as_ref().unwrap();
+        let mark = |sequence, byte| Watermark { sequence, chain_sha256: mm_core::journal::hex(&[byte; 32]) };
+        let at = mark(cut.0, 12);
+        assert_eq!(sample.matured_at, at);
+        for stale in [mark(cut.0 - 1, 11), mark(cut.0, 13)] {
+            assert!(!sample.included_in(0, &stale, &at, &sample.fitted));
+            assert!(!sample.included_in(0, &at, &stale, &sample.fitted));
+        }
+        let mut missing = sample.fitted;
+        missing.labels[0] -= 1;
+        assert!(!sample.included_in(0, &at, &at, &missing));
+        assert!(sample.included_in(0, &at, &mark(cut.0 + 1, 14), &sample.fitted));
+        assert_eq!(tilt_labels(&restored), 1);
     }
 
     /// Matured zero-fill and filled labels both enter the window fit (a
@@ -4045,11 +4166,11 @@ mod price_label_tests {
         let fees = state.config.contract.fee_schedule.as_ref().expect("the rig contract has a fee schedule");
         let start = fees.effective_ms * 1_000_000;
         let mut labels = DecisionLabels::default();
-        labels.mature(label(&state, start, 0, -1.0, forecast(-0.2, Some([0.5, 0.0]))), &state, &mut Forgetting::default());
+        labels.mature(label(&state, start, 0, -1.0, forecast(-0.2, Some([0.5, 0.0]))), &state, (7, [7; 32]), &mut Forgetting::default());
         assert_eq!(tilt_labels(&labels), 1);
-        labels.mature(label(&state, start + 100, 2, -1.0, forecast(-0.2, Some([0.5, 0.0]))), &state, &mut Forgetting::default());
+        labels.mature(label(&state, start + 100, 2, -1.0, forecast(-0.2, Some([0.5, 0.0]))), &state, (8, [8; 32]), &mut Forgetting::default());
         assert_eq!(tilt_labels(&labels), 2);
-        labels.mature(label(&state, start + 200, 1, 1.0, forecast(0.1, None)), &state, &mut Forgetting::default());
+        labels.mature(label(&state, start + 200, 1, 1.0, forecast(0.1, None)), &state, (9, [9; 32]), &mut Forgetting::default());
         assert_eq!(tilt_labels(&labels), 2);
         assert_eq!(labels.counts.price_unavailable, 1);
         // Both labels are one side's: the fit stays the public law.
