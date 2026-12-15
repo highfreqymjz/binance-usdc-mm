@@ -195,9 +195,9 @@ handback_fail() {
 # Release the shared lock before sleeping. Neither a torn read nor a
 # previous boot's later monotonic sample can serve as a lease receipt.
 start_primary() {
-  python3 -I - "$dir/config.json" "$real" <<'PY_LEASE'
+  python3 -I - "$dir/config.json" "$real" "$1" <<'PY_LEASE'
 import fcntl, hashlib, json, subprocess, sys, time
-config, unit = sys.argv[1:]
+config, unit, action = sys.argv[1:]
 execution = json.load(open(config))["execution"]
 clock = time.monotonic_ns
 def systemd(*args):
@@ -245,7 +245,7 @@ def wait_for(mode, since):
         time.sleep(0.2)
     sys.exit("systemd startup budget expired waiting for " + mode + " lease")
 state = active()
-if state in ("inactive", "failed"):
+if state in ("inactive", "failed") and action == "start":
     wait_for("expired", clock())
     since = clock()
     subprocess.run(["systemctl", "start", unit], check=True)
@@ -389,8 +389,10 @@ do_start() {
       verify_instance
     fi
   fi
-  start_primary
+  start_primary start
   systemctl start "$watchdog"
+  # Observe an actual renewal with protection online. Never restart on failure.
+  start_primary verify
   systemctl is-active --quiet "$watchdog"
   systemctl is-active --quiet "$real"
   protect_on_exit=0

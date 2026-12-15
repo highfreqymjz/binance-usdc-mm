@@ -1299,24 +1299,6 @@ pub(crate) fn run_claimed(
         stop_requested.load(Ordering::SeqCst) || config.stop_file.exists()
     };
     let mut startup_interrupted = startup_stop();
-    let mut driver = (!startup_interrupted)
-        .then(|| {
-            crate::driver::Driver::with_claim(
-                execution.clone(),
-                &config.binding,
-                origin,
-                base_ns,
-                config.timeout_ms,
-                config.maximum_record_bytes,
-                config.core.safety_policy.delivery_budget_ms,
-                claimed,
-            )
-        })
-        .transpose()?;
-    if let Some(driver) = &mut driver {
-        driver.require_watchdog(watchdog_configuration_hash, &config.binding)?;
-        driver.set_runlog(runlog.clone());
-    }
     // Clock measurement is a budgeted, durable driver operation. Observe
     // a stop before connecting streams or beginning that bootstrap.
     startup_interrupted |= startup_stop();
@@ -1349,7 +1331,27 @@ pub(crate) fn run_claimed(
     let service_waker = crate::wake::Waker::current();
     session.bind_waker(service_waker.clone());
     session.bind_service_clock(origin, base_ns);
+    startup_interrupted |= startup_stop();
+    let mut driver = (!startup_interrupted)
+        .then(|| {
+            crate::driver::Driver::with_claim(
+                execution.clone(),
+                &config.binding,
+                origin,
+                base_ns,
+                config.timeout_ms,
+                config.maximum_record_bytes,
+                config.core.safety_policy.delivery_budget_ms,
+                claimed,
+                watchdog_configuration_hash,
+            )
+        })
+        .transpose()?;
     if let Some(driver) = &mut driver {
+        driver.set_runlog(runlog.clone());
+    }
+    startup_interrupted |= startup_stop();
+    if let Some(driver) = &mut driver && !startup_interrupted {
         driver.set_waker(service_waker.clone());
         // The ordinary command connection: its setup requests (handshake,
         // logon) are admitted by the broker as protection.

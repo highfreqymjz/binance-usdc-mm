@@ -260,6 +260,7 @@ impl Driver {
         maximum_bytes: usize,
         delivery_budget_ms: u64,
         claimed: Option<u64>,
+        configuration_hash: String,
     ) -> Result<Self> {
         if config.owner.is_empty()
             || config.clock_epoch.is_empty()
@@ -291,6 +292,14 @@ impl Driver {
             origin,
             base_ns,
             epoch: config.clock_epoch.clone(),
+        };
+        // Cold executable hashing can take longer than the writer lease.
+        // Establish the expected identity before taking the term. Live
+        // heartbeat, lock and term checks still guard every risk increase.
+        let watchdog = if config.emergency_only { None } else {
+            Some(crate::watchdog::Readiness::new(
+                config.authority.clone(), configuration_hash, binding, &credentials,
+            )?)
         };
         let authority = if config.authority.exists() {
             Authority::open(&config.authority, maximum_bytes)?
@@ -360,7 +369,7 @@ impl Driver {
             hold: crate::execution::Hold::default(),
             hold_bound: false,
             waker: None,
-            watchdog: None,
+            watchdog,
             watchdog_seen: false,
             config,
             authority,
@@ -841,25 +850,6 @@ impl Driver {
                 Event::new(Category::Recovery, Reason::ServerClockCheckFailed).detail(&reason),
             ),
             Some(Outcome::Within(_)) | None => {}
-        }
-        Ok(())
-    }
-    /// Called by the daemon with the original complete configuration hash.
-    /// A missing proof never grants risk authority; protective actions do not
-    /// depend on this gate. The independent process uses the same binding and
-    /// API key, plus the current owner/term under the existing authority guard.
-    pub fn require_watchdog(
-        &mut self,
-        configuration_hash: String,
-        binding: &Binding,
-    ) -> Result<()> {
-        if !self.config.emergency_only {
-            self.watchdog = Some(crate::watchdog::Readiness::new(
-                self.config.authority.clone(),
-                configuration_hash,
-                binding,
-                &self.credentials,
-            )?);
         }
         Ok(())
     }
