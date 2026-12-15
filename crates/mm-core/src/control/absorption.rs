@@ -18,6 +18,10 @@ pub struct Absorption {
     pub horizon_seconds: [f64; 2],
     pub survival_lower: f64,
     pub survival_upper: f64,
+    /// Maxima over transient initial rows. A boundary stops the local
+    /// kernel without certifying that the outstanding exposure is gone.
+    pub boundary_hit_by_horizon: [f64; 2],
+    pub unresolved_at_horizon: [f64; 2],
     pub restricted_seconds: [f64; 2],
     pub restricted_notional_seconds_upper: Option<f64>,
     pub max_expected_seconds_upper: f64,
@@ -155,7 +159,7 @@ pub(super) fn occupation(
     survival: f64,
     horizon: I,
     contract: &Contract,
-    includes_boundary: bool,
+    boundary: &[Option<super::value::reward_moments::BoundaryCertificate>],
     work: &mut dyn SolverWork,
 ) -> Result<Absorption> {
     let zero = I::point(0.);
@@ -163,7 +167,7 @@ pub(super) fn occupation(
         inverse_norm_upper: gain.upper,
         horizon_seconds: [horizon.lower, horizon.upper],
         survival_upper: survival,
-        includes_boundary,
+
         ..Default::default()
     };
     let mut last = None;
@@ -173,11 +177,7 @@ pub(super) fn occupation(
     let mut max_exit = 0_f64;
     let mut slowest = f64::INFINITY;
     let mut max_notional = zero;
-    let scale = I::from_integer(
-        10i128
-            .checked_pow(contract.money_decimals.into())
-            .ok_or("money scale overflow")?,
-    );
+    let scale = money_scale(contract)?;
     for &i in order {
         if settled[i] {
             continue;
@@ -202,32 +202,36 @@ pub(super) fn occupation(
         min_exit = min_exit.min(exit.lower);
         max_exit = max_exit.max(exit.upper);
         slowest = slowest.min(rates[i].upper);
-        match row.price {
-            Some((Some([b, a]), _)) if q > 0 => {
-                let atoms = contract.notional(1, contract.units().lot)?;
-                cost[i] = I::from_integer(atoms)
-                    .mul(I::from_integer(q.into()))?
-                    .mul(I::from_integer(i128::from(b) + i128::from(a)))?
-                    .scale(0.5)?
-                    .div_positive(scale)?;
-                max_notional = max_notional.max(cost[i]);
-            }
-            None => marked = false,
-            Some((None, q)) if q != 0 => marked = false,
-            _ => {}
+        if let Some(amount) = notional(row, contract, scale)? {
+            cost[i] = amount;
+            max_notional = max_notional.max(amount);
+        } else {
+            marked = false;
         }
     }
     // Nonnegative partial sums are lower bounds. A posteriori residual
     // times ||(I-P)^-1|| bounds the omitted mass for *any* seed. One
     // triangular pass is exact for acyclic releases, bounded for cycles.
-    let mut t = buffer(rows.len(), [zero; 3], work)?;
-    let step = |i: usize, x: &[[I; 3]]| -> Result<[I; 3]> {
-        let mut rhs = [I::point(1.), zero, cost[i]];
+    // The fourth coordinate is the harmonic measure of the unresolved
+    // exits. Reuse both sparse passes and the same inverse-norm proof.
+    let mut t = buffer(rows.len(), [zero; 4], work)?;
+    work.charge(boundary.len())?;
+    for (i, certificate) in boundary.iter().enumerate() {
+        if certificate.is_some() {
+            if !settled[i] {
+                return Err("unfixed first exit in release block".into());
+            }
+            report.includes_boundary = true;
+            t[i][3] = I::point(1.);
+        }
+    }
+    let step = |i: usize, x: &[[I; 4]]| -> Result<[I; 4]> {
+        let mut rhs = [I::point(1.), zero, cost[i], zero];
         for e in &rows[i].marks {
             if e.target == i {
                 continue;
             }
-            for j in 0..3 {
+            for j in 0..4 {
                 rhs[j] = rhs[j].add(e.rate_bounds.mul(x[e.target][j])?)?;
             }
         }
@@ -236,6 +240,7 @@ pub(super) fn occupation(
             mean,
             rhs[1].add(mean.scale(2.)?)?.div_positive(rates[i])?,
             rhs[2].div_positive(rates[i])?,
+            rhs[3].div_positive(rates[i])?.probability()?,
         ])
     };
     for &i in order {
@@ -245,8 +250,8 @@ pub(super) fn occupation(
             t[i] = v;
         }
     }
-    let mut peak = [zero; 3];
-    let mut residual = [zero; 3];
+    let mut peak = [zero; 4];
+    let mut residual = [zero; 4];
     let mut holding = zero;
     for &i in order {
         if settled[i] {
@@ -255,7 +260,7 @@ pub(super) fn occupation(
         work.charge(1 + rows[i].marks.len())?;
         let v = step(i, &t)?;
         holding = holding.max(I::point(1.).div_positive(rates[i])?);
-        for j in 0..3 {
+        for j in 0..4 {
             peak[j] = peak[j].max(t[i][j]);
             let d = v[j].sub(t[i][j])?;
             residual[j] = residual[j].max(I::point(d.upper.max(-d.lower)));
@@ -298,6 +303,31 @@ pub(super) fn occupation(
             );
     }
     report.survival_upper = I::new(report.survival_lower, upper)?.upper;
+    // For each initial row, the eventual boundary probability H equals
+    // boundary hits through T plus the continuation H on survivors.
+    // The latter is between zero and S(T). Hence unresolved mass at T
+    // dominates both H and S(T). Maxima can occur on different rows.
+    let hit = if report.includes_boundary {
+        I::new(
+            peak[3].lower.max(0.),
+            peak[3].add(gain.mul(residual[3])?)?.upper.min(1.),
+        )?
+    } else {
+        zero
+    };
+    let alive = I::new(report.survival_lower, report.survival_upper)?;
+    // max_exit bounds every starting row's absorption hazard. The
+    // slowest-state witness for max S would not suffice for this bound.
+    let reached = I::new(
+        hit.sub(alive)?.lower.max(0.),
+        hit.upper.min(one.sub(survival_at(max_exit)?)?.upper),
+    )?;
+    report.boundary_hit_by_horizon = [reached.lower, reached.upper];
+    let unresolved = I::new(
+        hit.lower.max(alive.lower),
+        alive.add(reached)?.upper.min(1.),
+    )?;
+    report.unresolved_at_horizon = [unresolved.lower, unresolved.upper];
     let integral = |rate: f64| -> Result<I> {
         if rate == 0. {
             return Ok(horizon);
@@ -318,4 +348,179 @@ pub(super) fn occupation(
         report.restricted_notional_seconds_upper = Some(max_notional.mul(held)?.upper.min(full));
     }
     Ok(report)
+}
+
+fn money_scale(contract: &Contract) -> Result<I> {
+    Ok(I::from_integer(
+        10i128
+            .checked_pow(contract.money_decimals.into())
+            .ok_or("money scale overflow")?,
+    ))
+}
+
+fn notional(row: &Row, contract: &Contract, scale: I) -> Result<Option<I>> {
+    let q = quantity(row);
+    match row.price {
+        Some((_, 0)) => Ok(Some(I::point(0.))),
+        Some((Some([b, a]), _)) => Ok(Some(
+            I::from_integer(contract.notional(1, contract.units().lot)?)
+                .mul(I::from_integer(q.into()))?
+                .mul(I::from_integer(i128::from(b) + i128::from(a)))?
+                .scale(0.5)?
+                .div_positive(scale)?,
+        )),
+        _ => Ok(None),
+    }
+}
+
+/// Restricted times only. No eventual settlement or inverse is assumed.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Window {
+    pub horizon_seconds: [f64; 2],
+    pub survival: [f64; 2],
+    pub boundary_hit_by_horizon: [f64; 2],
+    pub unresolved_at_horizon: [f64; 2],
+    pub restricted_seconds: [f64; 2],
+    pub restricted_second_seconds_squared: [f64; 2],
+    pub restricted_notional_seconds: Option<[f64; 2]>,
+}
+
+/// First physical change at t has density exp(-rt) times each edge
+/// rate. After a transient jump bound all remaining outcomes by [0,1].
+/// This also covers closed classes, a zero rate and short calendars.
+fn first_change(
+    rows: &[Row],
+    fixed: &[bool],
+    horizon: I,
+    contract: &Contract,
+    boundary: &[Option<super::value::reward_moments::BoundaryCertificate>],
+    work: &mut dyn SolverWork,
+) -> Result<Window> {
+    let visits = rows
+        .iter()
+        .fold(rows.len(), |v, r| v.saturating_add(r.marks.len()));
+    if visits > work.remaining() {
+        return Err("release window work unavailable".into());
+    }
+    let zero = I::point(0.);
+    let one = I::point(1.);
+    let scale = money_scale(contract)?;
+    let mut alive = zero;
+    let mut hit = zero;
+    let mut unresolved = zero;
+    let mut held = zero;
+    let mut second = zero;
+    let mut held_upper = zero;
+    let mut second_upper = zero;
+    let mut capital = Some(zero);
+    let mut max_cost = zero;
+    let mut has_boundary = false;
+    for (i, row) in rows.iter().enumerate() {
+        work.charge(1 + row.marks.len())?;
+        if fixed[i] {
+            if !row.marks.is_empty() || row.flow != zero {
+                return Err("unproved fixed row for release window".into());
+            }
+            has_boundary |= boundary[i].is_some();
+            continue;
+        }
+        let mut rate = zero;
+        let mut exit = zero;
+        let mut stop = zero;
+        let mut transient = zero;
+        for edge in &row.marks {
+            edge.validate(rows.len())?;
+            if edge.target == i {
+                continue;
+            }
+            rate = rate.add(edge.rate_bounds)?;
+            if fixed[edge.target] {
+                if boundary[edge.target].is_some() {
+                    stop = stop.add(edge.rate_bounds)?;
+                } else {
+                    exit = exit.add(edge.rate_bounds)?;
+                }
+            } else {
+                transient = transient.add(edge.rate_bounds)?;
+            }
+        }
+        let stay = horizon.mul(rate)?.scale(-1.)?.exp()?.probability()?;
+        let first = if rate.upper == 0. {
+            horizon
+        } else {
+            one.sub(stay)?.div_positive(rate)?.max(zero).min(horizon)
+        };
+        let stopped = stop.mul(first)?.probability()?;
+        let moved = transient.mul(first)?.probability()?;
+        let fixed_mass = exit.add(stop)?.mul(first)?.probability()?;
+        let after = one.sub(fixed_mass)?.probability()?;
+        alive = alive.max(I::new(stay.lower, after.upper)?);
+        hit = hit.max(I::new(stopped.lower, stopped.add(moved)?.upper.min(1.))?);
+        unresolved = unresolved.max(I::new(
+            stay.add(stopped)?.lower,
+            one.sub(exit.mul(first)?)?.upper.min(1.),
+        )?);
+        // E[min(J,T)^2] = 2 (E[min(J,T)] - T exp(-rT)) / r.
+        // Intersect with Jensen and the no-change witness at tiny rT.
+        let square = horizon.square()?;
+        let first_second = if rate.upper == 0. {
+            square
+        } else {
+            first
+                .sub(horizon.mul(stay)?)?
+                .scale(2.)?
+                .div_positive(rate)?
+                .max(stay.mul(square)?)
+                .max(first.square()?)
+                .min(square)
+        };
+        held = held.max(first);
+        second = second.max(first_second);
+        // Only a transient change can add time beyond the first jump.
+        held_upper = held_upper.max(first.add(moved.mul(horizon)?)?.min(horizon));
+        second_upper = second_upper.max(first_second.add(moved.mul(square)?)?.min(square));
+        if let Some(amount) = notional(row, contract, scale)? {
+            max_cost = max_cost.max(amount);
+            if let Some(value) = capital {
+                capital = Some(value.max(amount.mul(first)?));
+            }
+        } else {
+            capital = None;
+        }
+    }
+    Ok(Window {
+        horizon_seconds: [horizon.lower, horizon.upper],
+        survival: [alive.lower, alive.upper],
+        boundary_hit_by_horizon: if has_boundary {
+            [hit.lower, hit.upper]
+        } else {
+            [0.; 2]
+        },
+        unresolved_at_horizon: [unresolved.lower, unresolved.upper],
+        restricted_seconds: [held.lower, held_upper.upper],
+        restricted_second_seconds_squared: [second.lower, second_upper.upper],
+        restricted_notional_seconds: match capital {
+            Some(value) => Some([value.lower, max_cost.mul(held_upper)?.upper]),
+            None => None,
+        },
+    })
+}
+
+pub(super) fn window(
+    rows: &[Row],
+    fixed: &[bool],
+    horizon: I,
+    contract: &Contract,
+    boundary: &[Option<super::value::reward_moments::BoundaryCertificate>],
+    work: &mut dyn SolverWork,
+) -> Option<Window> {
+    if fixed.len() != rows.len() || boundary.len() != rows.len() || !fixed.contains(&false) {
+        return None;
+    }
+    let before = work.refusals();
+    let result = first_change(rows, fixed, horizon, contract, boundary, work).ok();
+    if work.refused_since(before) {
+        work.recovered();
+    }
+    result
 }

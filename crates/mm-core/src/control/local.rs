@@ -5,7 +5,7 @@ pub use super::value::reward_moments::{RewardMoments as Cash, RewardRow as Row};
 use super::{
     interval::Interval as I,
     inventory::{SolverWork, allocation_refused, reserve_solver_items},
-    value::reward_moments::RewardEdge,
+    value::reward_moments::{BoundaryCertificate, RewardEdge},
 };
 use crate::Result;
 
@@ -130,7 +130,7 @@ struct FiniteCut<'a> {
     time: I,
     end: &'a [Option<Cash>],
     contract: &'a crate::contracts::Contract,
-    includes_boundary: bool,
+    boundary: &'a [Option<BoundaryCertificate>],
     report: &'a mut Option<super::absorption::Absorption>,
 }
 
@@ -294,13 +294,13 @@ fn solve_tail(
             }
             // Diagnostics cannot consume the remaining publication budget.
             // Admit only if the entire bounded pass fits.
-            let visits = rows.iter().fold(n.saturating_mul(6), |v,r| v.saturating_add(r.marks.len().saturating_mul(3)));
-            let bytes = n.saturating_mul(std::mem::size_of::<[I;4]>());
+            let visits = rows.iter().fold(n.saturating_mul(7), |v,r| v.saturating_add(r.marks.len().saturating_mul(3)));
+            let bytes = n.saturating_mul(std::mem::size_of::<[I;5]>());
             if visits <= work.remaining() && work.memory_left().is_none_or(|m| m >= bytes as u64) {
                 let before = work.refusals();
                 *cut.report = super::inventory::with_workspace(work, |_|0, |work|
                     super::absorption::occupation(rows, settled, &order, &rates, g,
-                        survival_upper, cut.time, cut.contract, cut.includes_boundary, work)).ok();
+                        survival_upper, cut.time, cut.contract, cut.boundary, work)).ok();
                 if work.refused_since(before) { work.recovered(); }
             }
             return Ok(current);
@@ -316,24 +316,27 @@ fn solve_tail(
 /// interval covering every remaining time. A zero rate proves neither.
 pub(super) fn finite_tail(
     rows: &[Row], settled: &[bool], time: I, end: &[Option<Cash>], tolerance: Cash,
-    contract: &crate::contracts::Contract, includes_boundary: bool,
-    report: &mut Option<super::absorption::Absorption>, work: &mut dyn SolverWork,
+    contract: &crate::contracts::Contract, boundary: &[Option<BoundaryCertificate>],
+    report: &mut Option<super::absorption::Absorption>,
+    work: &mut dyn SolverWork,
 ) -> Result<Option<Vec<Option<Cash>>>> {
-    if rows.len() != end.len() || settled.len() != end.len() || !settled.contains(&true)
-        || !settled.contains(&false) || end.iter().any(Option::is_none)
+    if boundary.len() != rows.len() || rows.len() != end.len() || settled.len() != end.len()
+        || !settled.contains(&true) || !settled.contains(&false) || end.iter().any(Option::is_none)
     { return Ok(None); }
     // For a short segment the transient expansion already has a small
     // clock. Avoid paying for an absorption proof on that path.
     for (i, (row, &done)) in rows.iter().zip(settled).enumerate() {
         if done { continue; }
         work.charge(row.marks.len().saturating_add(1))?;
-        if time.upper * row.marks.iter().filter(|e| e.target != i).map(|e| e.rate).sum::<f64>() <= 1. { return Ok(None); }
+        if time.upper * row.marks.iter().filter(|e| e.target != i).map(|e| e.rate).sum::<f64>() <= 1. {
+            return Ok(None);
+        }
     }
     let output_base = work.held_bytes();
     let mut output = buffer(rows.len(), None, work)?;
     let before = work.refusals();
     let base = work.held_bytes();
-    let result = solve_tail(rows, settled, tolerance, FiniteCut { time, end, contract, includes_boundary, report }, work);
+    let result = solve_tail(rows, settled, tolerance, FiniteCut { time, end, contract, boundary, report }, work);
     let current = match result {
         Ok(current) => current,
         Err(error) => {

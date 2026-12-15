@@ -97,3 +97,9 @@
 `bid`、`ask` 和 `joint` 的 `age_ns` 是最后深度水位的价格年龄。`residual_mean_ns` 条件于存活超过 `landmark_ns`，时间点取不超过当前年龄的最大二次幂纳秒。`age_gain_ns2` 是条件均值相对无年龄均值的逐时间点平方误差改善。`recovery_wait_ns` 和 `recovery_ppm` 描述尚未恢复的价量，已完成次数和平均等待单列。它们是当前连续观察段的状态，不能当作各经营窗口新增事件数。
 
 `flow_feature` 为当前方向提案来源。0 是零方向，1–11 依次表示触价失衡、所选深度失衡、OFI、同价净增加、买价年龄、卖价年龄、恢复、双侧剩余寿命差、联合寿命交互、触价普通成交压力、同价全服务假设下的净补充差。`flow_direction_ppm` 是有符号方向预测。非零来源的 `flow_discounted` 为 1 表示按联合寿命衰减拟合，为 0 表示累计拟合。`flow_mse_gain_ppm` 是入选模型相对零方向的历史前瞻均方误差改善，存在择优偏差。成交与深度仅按接收顺序分窗，没有共同交易所序号，不能据此认定实际队列补充或撤单。`flow_incomplete_frames` 单列缺失普通成交量或接收顺序无法对齐的窗口，相关特征在此时不提供方向。
+
+## 库存段释放报告
+
+选中候选的 `stages.absorption` 与 `stages.disposal_absorption` 分别描述普通和处置齐次段。时长见 `horizon_seconds`。未得到齐次吸收报告时，`release_window` 和 `disposal_window` 可给出同段有限时间界，含截断一阶、二阶时间矩以及可定价时的名义额时间。缺报表示证据或预算不足，不按零处理。
+
+`survival`（吸收报告中为 `survival_lower/upper`）表示仍在块内的概率。`boundary_hit_by_horizon` 表示截至该时点已先到达未核清边界的概率。`unresolved_at_horizon` 同时包含这两类路径。各区间分别包围所有瞬态起始行中的最大值，不能将上下限直接相加。它们不能替代单笔成交的实际持有时间，也不代表跨全部日历段的最终平仓分布。

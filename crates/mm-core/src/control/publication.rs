@@ -207,6 +207,10 @@ pub struct ReleaseStages {
     pub absorption: Option<super::absorption::Absorption>,
     #[serde(default, skip_serializing_if="Option::is_none")]
     pub disposal_absorption: Option<super::absorption::Absorption>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub release_window: Option<super::absorption::Window>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub disposal_window: Option<super::absorption::Window>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub expansion_stop: Option<super::kernel::generator::ExpansionStop>,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -1911,12 +1915,16 @@ fn moment_disposal(
             };
             moments.push(cash.map(RewardMoments::deterministic).transpose()?);
         }
-        if rows.status.iter().all(|s| *s == super::kernel::generator::RowStatus::Built)
-            && moments.iter().all(Option::is_some) && physical.len() > 1
+        // An unresolved row may stop this homogeneous piece only with
+        // its own continuation certificate. apply_boundary installs it
+        // before finite_tail reads the terminal moments.
+        if physical.len() > 1 && rows.len() == physical.len()
+            && moments.iter().enumerate().all(|(i, m)|
+                certified[i] && (m.is_some() || boundary[i].is_some()))
         {
             reserve_solver_items::<bool>(work, physical.len())?;
             final_settlement = Some(physical.nodes.iter()
-                .map(|node| super::terminal::wealth_is_final(&node.state().core)).collect::<Vec<_>>());
+                .enumerate().map(|(i, node)| boundary[i].is_some() || super::terminal::settled_wealth_is_final(&node.state().core)).collect::<Vec<_>>());
         }
         segments.push(DisposalRewardSegment {
             rows, duration: disposal_duration(piece_start, inputs.cutoff_ns)?, funding: Vec::new(),
@@ -1955,13 +1963,18 @@ fn moment_disposal(
             poisson = poisson.shifted(cash_hull)?;
         }
         apply_boundary(&segment.boundary, &segment.certified, &mut moments, work)?;
-        let accelerated = if let Some(settled) = final_settlement.take() {
-            super::local::finite_tail(segment.rows.reward_rows()?, &settled, segment.duration, &moments, tolerance, inputs.contract, segment.boundary.iter().any(Option::is_some), &mut stages.disposal_absorption, work)?
+        let fixed = final_settlement.take();
+        let accelerated = if let Some(settled) = fixed.as_ref() {
+            super::local::finite_tail(segment.rows.reward_rows()?, settled, segment.duration, &moments, tolerance, inputs.contract, &segment.boundary, &mut stages.disposal_absorption, work)?
         } else { None };
         let propagated = match accelerated {
             Some(values) => (values, poisson),
             None => uniformize(&segment.rows, &moments, segment.duration, tolerance, poisson, stages, work)?,
         };
+        if stages.disposal_absorption.is_none() && let Some(settled) = fixed {
+            stages.disposal_window = super::absorption::window(segment.rows.reward_rows()?,
+                &settled, segment.duration, inputs.contract, &segment.boundary, work);
+        }
         if index == 0 && reusable && segment.rows.status.iter().all(|status|
             *status == super::kernel::generator::RowStatus::Built)
         {
@@ -2302,16 +2315,19 @@ fn ordinary_moment_piece(
         stages.shared_inventory_rows += rows.len();
         // A certified first exit is a fixed interval, never free
         // liquidation. Keep the actual T continuation for survivors.
-        let tail = {
+        let settled = {
             reserve_solver_items::<bool>(work, kept.len())?;
-            let settled: Vec<_> = (0..kept.len()).map(|i| {
+            (0..kept.len()).map(|i| {
                 if boundary[i].is_some() { return true; }
                 if !marked[i].marks.is_empty() { return false; }
                 let state = physical(i);
                 super::terminal::settled_wealth_is_final(&state.core)
-            }).collect();
-            super::local::finite_tail(marked, &settled, time, &terminal_moments, tolerance, inputs.contract, boundary.iter().any(Option::is_some), &mut stages.absorption, work)?
+            }).collect::<Vec<_>>()
         };
+        stages.absorption = None;
+        stages.release_window = None;
+        let tail = super::local::finite_tail(marked, &settled, time, &terminal_moments,
+            tolerance, inputs.contract, &boundary, &mut stages.absorption, work)?;
         if let Some(values) = tail {
             terminal_moments = values;
         } else {
@@ -2332,6 +2348,10 @@ fn ordinary_moment_piece(
             terminal_error = error;
             let at_cut = grid.swap_remove(0);
             rolling_grid = Some((at_cut, columns));
+        }
+        if stages.absorption.is_none() && terminal_moments.iter().all(Option::is_some) {
+            stages.release_window = super::absorption::window(marked, &settled, time,
+                inputs.contract, &boundary, work);
         }
     }
     // Published rows: Built rows with certified moments (`uncertified`
@@ -2728,6 +2748,8 @@ pub(crate) fn build(
         stages.horizons = stages.horizons.saturating_add(1);
         stages.absorption = None;
         stages.disposal_absorption = None;
+        stages.release_window = None;
+        stages.disposal_window = None;
         stages.residual_rows = 0;
         stages.compared_rows = 0;
         stages.changed_rows = 0;
