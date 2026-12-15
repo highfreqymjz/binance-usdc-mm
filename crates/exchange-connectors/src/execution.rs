@@ -43,11 +43,7 @@ impl Binding {
     }
     pub fn check_state(&self, state: &State) -> Result<()> {
         self.validate()?;
-        // Equal values serialize identically, so the per-record check needs
-        // no hashing; only unequal values are compared by wire identity.
-        if self.contract != state.config.contract
-            && fingerprint(&self.contract)? != fingerprint(&state.config.contract)?
-        {
+        if self.contract != state.config.contract {
             return Err("adapter/core contract mismatch".into());
         }
         if let Some(persisted) = &state.adapter_binding

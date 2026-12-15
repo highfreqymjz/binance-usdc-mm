@@ -840,12 +840,9 @@ impl ConfigFile {
     /// schedule is in effect (the fee gate decides on it, and the engine's
     /// logical clock cannot tell its expiry), and budget dimensions named
     /// after a Binance usage header have that header's window.
-    fn validate_venue_rules(&self, now_ms: u128) -> Result<()> {
-        if let Some(fees) = &self.binding.contract.fee_schedule
-            && (u128::from(fees.effective_ms) > now_ms
-                || fees.expires_ms.is_some_and(|e| u128::from(e) <= now_ms))
-        {
-            return Err("fee schedule not in effect now; refresh it before starting".into());
+    fn validate_venue_rules(&self, now_ms: u64) -> Result<()> {
+        if let Some(reason) = fee_schedule_lapse(&self.binding, now_ms) {
+            return Err(reason);
         }
         for (name, limit) in &self.core.requests.budget.limits {
             if name.starts_with("x-mbx-")
@@ -921,9 +918,7 @@ impl ConfigFile {
     pub fn validate(&self) -> Result<()> {
         self.binding.validate()?;
         self.validate_liveness()?;
-        self.validate_venue_rules(
-            u128::from(crate::rest::system_wall_ms()?),
-        )?;
+        self.validate_venue_rules(crate::rest::system_wall_ms()?)?;
         self.core.requests.budget.validate_throttle()?;
         let (soft, _) = self.core_wal_reserves();
         // The wal_budget halt latches one maximum record before the watermark;
@@ -973,8 +968,7 @@ impl ConfigFile {
         }
         execution.recovery.validate()?;
         validate_execution_timing(self)?;
-        if mm_core::joint::controller::fingerprint(&self.core.contract)?
-            != mm_core::joint::controller::fingerprint(&self.binding.contract)?
+        if self.core.contract != self.binding.contract
             || self.maximum_record_bytes == 0
             || self.timeout_ms == 0
             || self.maximum_core_wal_bytes < self.maximum_record_bytes as u64
@@ -2324,25 +2318,18 @@ pub(crate) fn run_claimed(
                 .ok_or("reactor clock overflow")?;
             // The fee gate's schedule is valid by the wall clock, which the
             // kernel cannot see: checked every turn, latched for the run.
-            if let Some(reason) = fee_schedule_lapse(&config.binding, wall_now / 1_000_000)
+            if session.fee_schedule_expired().is_none()
+                && let Some(reason) = fee_schedule_lapse(&config.binding, wall_now / 1_000_000)
                 && session.expire_fee_schedule(&mut engine, &reason, now)?
             {
                 engine.commit_pending()?;
-                runlog.emit(
-                    Log::new(Category::Gate, Reason::FeeScheduleExpired)
-                        .wal_seq(engine.wal_sequence())
-                        .value(
-                            "expires_ms",
-                            config
-                                .binding
-                                .contract
-                                .fee_schedule
-                                .as_ref()
-                                .and_then(|f| f.expires_ms)
-                                .unwrap_or(0),
-                        )
-                        .detail(&reason),
-                );
+                let mut entry = Log::new(Category::Gate, Reason::FeeScheduleExpired)
+                    .wal_seq(engine.wal_sequence())
+                    .detail(&reason);
+                if let Some(expiry) = config.binding.contract.fee_schedule.as_ref().and_then(|f| f.expires_ms) {
+                    entry = entry.value("expires_ms", expiry);
+                }
+                runlog.emit(entry);
             }
             let no_backlog = !checkpoint_cut && !drain_cut;
             // The drain ended at its time bound, not at an empty

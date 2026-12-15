@@ -416,7 +416,7 @@ pub(crate) fn stage_fills(
     state: &State,
     fills: &[Fill],
 ) -> Result<FillBatch> {
-    binding.check_state(state)?;
+    // Both session ingress paths check the engine binding before staging.
     let mut facts = Vec::new();
     let mut external = 0usize;
     for fill in fills {

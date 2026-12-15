@@ -167,7 +167,10 @@ fn read_wave(
     light: bool,
 ) -> Result<bool> {
     if answers.len() != queries.len() {
-        *answers = vec![None; queries.len()];
+        if !answers.is_empty() {
+            return Err("recovery query set changed during wave".into());
+        }
+        answers.resize_with(queries.len(), || None);
     }
     let mut waiting = false;
     let mut refused = None;
@@ -181,7 +184,33 @@ fn read_wave(
             io.query(engine, binding, *query, client_id.as_deref())
         };
         match read {
-            Ok(response) => *answer = Some(Ok(response)),
+            Ok(response) => {
+                // Validate on arrival, even while another response is pending.
+                // A light wave reports a control failure as an escalation.
+                let control = match query {
+                    Query::AccountConfig => binance_account::account_mode(binding, &response.body),
+                    Query::SymbolConfig => binance_account::symbol_mode(binding, &response.body),
+                    Query::ApiTradingStatus => binance_account::api_trading_status(&response.body)
+                        .and_then(|locked| if locked {
+                            Err("Binance account quantitative-trading status is locked".into())
+                        } else {
+                            Ok(())
+                        }),
+                    Query::OrderRateLimit => {
+                        let limits = crate::binance_request_load::parse_order_rate_limits(&response.body)?;
+                        crate::binance_request_load::validate_order_rate_limits(&limits, &engine.state().requests)
+                    }
+                    _ => Ok(()),
+                };
+                if let Err(reason) = control {
+                    if !light {
+                        return Err(reason);
+                    }
+                    *answer = Some(Err(reason));
+                    return Ok(false);
+                }
+                *answer = Some(Ok(response));
+            }
             Err(reason) if reason == crate::service::READ_PENDING => waiting = true,
             Err(reason) if crate::driver::budget_refused(&reason) => refused = Some(reason),
             Err(reason) if matches!(query, Query::Order) && reason == crate::service::QUERY_REJECTED => *answer = Some(Err(reason)),
@@ -210,35 +239,31 @@ fn answered(answers: &Answers, index: usize) -> Result<&Response> {
         _ => Err("recovery read answer absent".into()),
     }
 }
-/// An incompatible account mode or lock invalidates health even if another
-/// read in this wave is still pending.
-fn validate_account_controls(binding: &Binding, answers: &Answers, mode: usize, status: usize) -> Result<()> {
-    if answers[mode].is_some() {
-        binance_account::account_mode(binding, &answered(answers, mode)?.body)?;
-    }
-    if answers[mode + 1].is_some() {
-        binance_account::symbol_mode(binding, &answered(answers, mode + 1)?.body)?;
-    }
-    if answers[status].is_some() && binance_account::api_trading_status(&answered(answers, status)?.body)? {
-        return Err("Binance account quantitative-trading status is locked".into());
-    }
-    Ok(())
+/// A position can arrive before the account. Validate it immediately and
+/// retain the decoded row (including a proven flat account) until paired.
+#[derive(Default)]
+struct AccountPair {
+    position: Option<Option<Value>>,
+    observed: Option<binance_account::Observation>,
 }
-
-/// Validate a position immediately if it precedes the account. Once both
-/// arrive, retain the observation for commit while private overlap is proven.
-fn observe_account(
-    binding: &Binding, answers: &Answers, observed: &mut Option<binance_account::Observation>,
-) -> Result<()> {
-    if observed.is_some() || answers[1].is_none() {
-        return Ok(());
+impl AccountPair {
+    fn observe(&mut self, binding: &Binding, answers: &Answers) -> Result<()> {
+        if self.observed.is_some() || answers[1].is_none() {
+            return Ok(());
+        }
+        let positions = answered(answers, 1)?;
+        if self.position.is_none() {
+            self.position = Some(binance_account::validated_position(binding, &positions.body)?);
+        }
+        if answers[0].is_some() {
+            let account = answered(answers, 0)?;
+            self.observed = Some(binance_account::decode(
+                binding, &account.body, self.position.take().ok_or("position response absent")?,
+                vec![account.body_sha256(), positions.body_sha256()],
+            )?);
+        }
+        Ok(())
     }
-    let positions = &answered(answers, 1)?.body;
-    if answers[0].is_none() {
-        return binance_account::position_mode(binding, positions);
-    }
-    *observed = Some(binance_account::decode(binding, &answered(answers, 0)?.body, positions)?);
-    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,7 +279,7 @@ pub enum Progress {
 enum Stage {
     /// Together: the instrument rules (when due), and on Binance the
     /// account permission and modes, the symbol's margin type and, with a
-    /// bound fee schedule, the account's actual commission; all before any
+    /// bound fee schedule, the startup commission proof; all before any
     /// balance is read.
     Proof,
     /// Together: account and positions, before the listings.
@@ -277,14 +302,14 @@ pub struct Recovery {
     started_ns: u64,
     end_ms: u64,
     history_start_ms: Option<u64>,
-    account_before: Option<binance_account::Observation>,
+    account_before: AccountPair,
     active_orders: Vec<crate::private::Order>,
-    account_after: Option<binance_account::Observation>,
+    account_after: AccountPair,
     /// Remaining (kind, since, before) shards; `None` until planned.
     plan: Option<VecDeque<(Kind, u64, u64)>>,
     /// Client ids still to query individually (Binance pre-window orders).
-    lookups: Option<Vec<String>>,
-    lookup_orders: Vec<crate::private::Order>,
+    lookups: Vec<(Query, Option<String>)>,
+    orders: Vec<crate::private::Order>,
     order_rows: Vec<Value>,
     fill_rows: Vec<Value>,
     cash_rows: Vec<Value>,
@@ -304,11 +329,8 @@ pub struct Recovery {
     /// History kinds whose shards were not all read to their end (the page
     /// budget ran out): reported to the kernel as not complete.
     incomplete: BTreeSet<&'static str>,
-    /// Fixed for this wave, including polls after the rate response arrived.
-    read_commission: bool,
-    /// Whether this cycle reads the instrument rules; `without_rules`
-    /// turns it off.
-    read_rules: bool,
+    /// The query set cannot change while responses are arriving.
+    proof_queries: Vec<(Query, Option<String>)>,
     proof: Answers,
     before: Answers,
     after: Answers,
@@ -361,8 +383,27 @@ pub fn overlap_watermarks(
     );
     Ok(watermarks)
 }
+fn proof_queries(read_rules: bool, has_schedule: bool, commission_hash: Option<&str>) -> Vec<(Query, Option<String>)> {
+    let mut queries = vec![
+        (Query::AccountConfig, None),
+        (Query::SymbolConfig, None),
+        (Query::ApiTradingStatus, None),
+        (Query::OrderRateLimit, None),
+        (Query::FundingInfo, None),
+    ];
+    if read_rules {
+        queries.push((Query::Instruments, None));
+    }
+    if has_schedule && commission_hash.is_none() {
+        queries.push((Query::Commission, None));
+    }
+    queries
+}
+
 impl Recovery {
-    pub(crate) fn new(session: &Session, policy: Policy, started_ns: u64, end_ms: u64) -> Result<Self> {
+    pub(crate) fn new(
+        session: &Session, policy: Policy, started_ns: u64, end_ms: u64, read_rules: bool,
+    ) -> Result<Self> {
         if end_ms <= policy.inception_ms {
             return Err("recovery boundary is not after inception".into());
         }
@@ -372,12 +413,12 @@ impl Recovery {
             started_ns,
             end_ms,
             history_start_ms: None,
-            account_before: None,
+            account_before: AccountPair::default(),
             active_orders: vec![],
-            account_after: None,
+            account_after: AccountPair::default(),
             plan: None,
-            lookups: None,
-            lookup_orders: vec![],
+            lookups: vec![],
+            orders: vec![],
             order_rows: vec![],
             fill_rows: vec![],
             cash_rows: vec![],
@@ -387,8 +428,9 @@ impl Recovery {
             watermarks_before: None,
             transport_after_reads: None,
             incomplete: BTreeSet::new(),
-            read_commission: session.binding.contract.fee_schedule.is_some() && session.commission_hash.is_none(),
-            read_rules: true,
+            proof_queries: proof_queries(
+                read_rules, session.binding().contract.fee_schedule.is_some(), session.commission_hash.as_deref(),
+            ),
             proof: vec![],
             before: vec![],
             after: vec![],
@@ -403,12 +445,6 @@ impl Recovery {
             adjusted_funding_interval_ms: None,
             adjusted_funding_rate_bounds: None,
         })
-    }
-    /// This cycle uses still-valid canonical exchangeInfo evidence. The
-    /// driver must check that its expiry covers the next full recovery.
-    pub fn without_rules(mut self) -> Self {
-        self.read_rules = false;
-        self
     }
     pub(crate) fn started_ns(&self) -> u64 {
         self.started_ns
@@ -472,14 +508,13 @@ impl Recovery {
                 now.saturating_sub(self.started_ns) / 1_000_000);
             return Err("recovery cycle exceeded declared time bound".into());
         }
-        let binding = &session.binding.clone();
         // A wave whose reads all came back at once (a synchronous
         // transport, or answers already waiting) moves on in the same step;
         // the commit is judged at a later step, at its own clock reading.
         if !matches!(self.stage, Stage::Commit | Stage::Done) {
             loop {
                 let before = std::mem::discriminant(&self.stage);
-                self.read_stage(engine, session, binding, io)?;
+                self.read_stage(engine, session, io)?;
                 if std::mem::discriminant(&self.stage) == before
                     || matches!(self.stage, Stage::Commit)
                 {
@@ -544,8 +579,8 @@ impl Recovery {
                         Progress::AccountChanged
                     });
                 }
-                let before = self.account_before.as_ref().ok_or("account before absent")?;
-                let after = self.account_after.as_ref().ok_or("account after absent")?;
+                let before = self.account_before.observed.as_ref().ok_or("account before absent")?;
+                let after = self.account_after.observed.as_ref().ok_or("account after absent")?;
                 if before.position != after.position
                     || before.equivalent_cash != after.equivalent_cash
                     || self
@@ -555,16 +590,8 @@ impl Recovery {
                     self.stage = Stage::Done;
                     return Ok(Progress::AccountChanged);
                 }
-                let mut orders = binance_history_facts::orders(binding, &self.order_rows)?;
-                for found in &self.lookup_orders {
-                    // Lookups are issued only for missing client IDs.
-                    // Reusing a known exchange ID would join another
-                    // client's executions to an unrelated order.
-                    if orders.iter().any(|o| o.exchange_order_id == found.exchange_order_id) {
-                        return Err("individual lookup conflicts with exchange order history".into());
-                    }
-                    orders.push(found.clone());
-                }
+                let binding = &session.binding().clone();
+                let orders = std::mem::take(&mut self.orders);
                 // An order the open orders listed that a later read has
                 // terminal changed during the reads: nothing is committed.
                 let Some(orders) = merge_active(orders, &self.active_orders)? else {
@@ -575,17 +602,26 @@ impl Recovery {
                 // or settling attempts. A later snapshot rejection is too late.
                 let mut clients = BTreeMap::new();
                 let mut managed_ids = BTreeSet::new();
-                for order in &orders {
-                    let Some(client) = &order.client_id else { continue };
-                    if let Ok(id) = binding.order_id(client)
-                        && !managed_ids.insert(id)
-                    {
-                        return Err("managed client ID names multiple exchange orders".into());
-                    }
+                let mut own = Vec::new();
+                let mut external = Vec::new();
+                for order in orders {
+                    let Some(client) = &order.client_id else {
+                        external.push(order);
+                        continue;
+                    };
                     if clients.insert(order.exchange_order_id.clone(), client.clone()).is_some() {
                         return Err("exchange order ID has multiple history records".into());
                     }
+                    if let Ok(id) = binding.order_id(client) {
+                        if !managed_ids.insert(id) {
+                            return Err("managed client ID names multiple exchange orders".into());
+                        }
+                        own.push(order);
+                    } else {
+                        external.push(order);
+                    }
                 }
+                let orders = own;
                 // Orders this system did not place: no client id, or one
                 // outside this deployment's namespace. Binance documents
                 // liquidation ("autoclose-"), ADL ("adl_autoclose") and
@@ -597,11 +633,6 @@ impl Recovery {
                 // external fills remain unreconciled. An external order still open means activity this
                 // system does not control in its dedicated account: the
                 // cycle does not commit and the account stays unreconciled.
-                let (orders, external): (Vec<_>, Vec<_>) = orders.into_iter().partition(|o| {
-                    o.client_id
-                        .as_deref()
-                        .is_some_and(|c| binding.order_id(c).is_ok())
-                });
                 // A forced close found in history (ADL, liquidation,
                 // settlement) halts new risk with its own cause (#58).
                 let mut forced: Vec<&'static str> = external
@@ -740,7 +771,7 @@ impl Recovery {
                     self.stage = Stage::Done;
                     return Ok(Progress::AccountChanged);
                 }
-                let mut hashes = self.hashes.clone();
+                let mut hashes = std::mem::take(&mut self.hashes);
                 hashes.extend(before.evidence_hashes.iter().cloned());
                 hashes.extend(after.evidence_hashes.iter().cloned());
                 let report = session.recover(
@@ -840,9 +871,9 @@ impl Recovery {
         &mut self,
         engine: &mut Engine,
         session: &mut Session,
-        binding: &Binding,
         io: &mut crate::driver::RecoveryTransport<'_>,
     ) -> Result<()> {
+        let binding = session.binding();
         match self.stage {
             Stage::Proof => {
                 if self.plan.is_none() {
@@ -860,49 +891,27 @@ impl Recovery {
                         self.end_ms,
                     )?);
                 }
-                let mut queries = vec![];
-                if self.read_rules {
-                    queries.push((Query::Instruments, None));
-                }
                 if self.config_updates_at_proof.is_none() {
                     self.config_updates_at_proof = Some(config_updates(engine.state()));
                 }
-                queries.push((Query::AccountConfig, None));
-                queries.push((Query::SymbolConfig, None));
-                // Without a schedule the fee gate already withholds quotes.
-                if self.read_commission {
-                    queries.push((Query::Commission, None));
-                }
-                queries.push((Query::ApiTradingStatus, None));
-                queries.push((Query::OrderRateLimit, None));
-                queries.push((Query::FundingInfo, None));
-                let wave = read_wave(engine, binding, io, &queries, &mut self.proof, false);
-                let mode_at = usize::from(self.read_rules);
+                let queries = &self.proof_queries;
+                let wave = read_wave(engine, binding, io, queries, &mut self.proof, false);
                 // Keep the signed proof even if another read or the later
                 // account comparison forces the cycle to start over.
-                if self.read_commission && session.commission_hash.is_none()
-                    && let Some(Some(Ok(response))) = self.proof.get(mode_at + 2)
+                if session.commission_hash.is_none()
+                    && matches!(queries.last(), Some((Query::Commission, _)))
+                    && let Some(Some(Ok(response))) = self.proof.last()
                 {
                     let schedule = binding.contract.fee_schedule.as_ref().ok_or("fee schedule absent")?;
                     let rates = crate::fees::commission_for_symbol(&binding.contract.identity.instrument, &response.body)?;
                     crate::fees::check_schedule(schedule, rates)?;
                     session.commission_hash = Some(response.body_sha256());
                 }
-                validate_account_controls(binding, &self.proof, mode_at, queries.len() - 3)?;
-                let order_limits_at = queries.len() - 2;
-                if self.proof.get(order_limits_at).is_some_and(Option::is_some) {
-                    let order_limits = crate::binance_request_load::parse_order_rate_limits(
-                        &answered(&self.proof, order_limits_at)?.body,
-                    )?;
-                    crate::binance_request_load::validate_order_rate_limits(
-                        &order_limits,
-                        &engine.state().requests,
-                    )?;
-                }
                 if !wave? {
                     return Ok(());
                 }
-                let info = answered(&self.proof, queries.len() - 1)?;
+                let binding = session.binding();
+                let info = answered(&self.proof, 4)?;
                 let rows: Vec<serde_json::Value> = serde_json::from_slice(&info.body).map_err(|e| e.to_string())?;
                 let mut matching = rows.iter().filter(|row| row["symbol"].as_str() == Some(&binding.contract.identity.instrument));
                 let row = matching.next();
@@ -922,8 +931,8 @@ impl Recovery {
                 }).transpose()?;
                 if matching.next().is_some() { return Err("duplicate Funding adjustment for bound symbol".into()); }
                 self.hashes.push(info.body_sha256());
-                if self.read_rules {
-                    let r = answered(&self.proof, 0)?;
+                if matches!(queries.get(5), Some((Query::Instruments, _))) {
+                    let r = answered(&self.proof, 5)?;
                     let now = io.now_ns()?.max(engine.state().clock_ns);
                     // The reply (the whole market's rules, 1–2 MB) was
                     // parsed, checked against the binding and hashed by the
@@ -982,8 +991,8 @@ impl Recovery {
                     }
                     self.hashes.push(r.body_sha256());
                 }
-                self.hashes.push(answered(&self.proof, mode_at)?.body_sha256());
-                self.hashes.push(answered(&self.proof, mode_at + 1)?.body_sha256());
+                self.hashes.push(answered(&self.proof, 0)?.body_sha256());
+                self.hashes.push(answered(&self.proof, 1)?.body_sha256());
                 if let Some(hash) = &session.commission_hash {
                     self.hashes.push(hash.clone());
                 }
@@ -996,7 +1005,7 @@ impl Recovery {
                 }
                 let queries = [(Query::Account, None), (Query::Positions, None)];
                 let done = read_wave(engine, binding, io, &queries, &mut self.before, false)?;
-                observe_account(binding, &self.before, &mut self.account_before)?;
+                self.account_before.observe(binding, &self.before)?;
                 if !done {
                     return Ok(());
                 }
@@ -1010,7 +1019,7 @@ impl Recovery {
                     match io.query(engine, binding, Query::OpenOrders, None) {
                         Ok(response) => {
                             self.active_orders =
-                                crate::reconcile::open_orders(binding, &response.body)?;
+                                crate::reconcile::open_orders(binding, &response)?;
                             self.hashes.push(response.body_sha256());
                             self.open_orders_read = true;
                         }
@@ -1161,47 +1170,39 @@ impl Recovery {
                     }
                     self.hashes.append(&mut pager.evidence_hashes);
                 }
+                self.orders = binance_history_facts::orders(binding, &self.order_rows)?;
+                self.order_rows = Vec::new();
+                self.lookups = lookup_candidates(binding, engine.state(), &self.orders, &self.active_orders)?;
                 self.stage = Stage::Lookups;
             }
             Stage::Lookups => {
-                if self.lookups.is_none() {
-                    self.lookups = Some(lookup_candidates(
-                        binding,
-                        engine.state(),
-                        &binance_history_facts::orders(binding, &self.order_rows)?,
-                        &self.active_orders,
-                    )?);
-                }
-                let queries: Vec<_> = self
-                    .lookups
-                    .as_ref()
-                    .ok_or("lookups absent")?
-                    .iter()
-                    .map(|client_id| (Query::Order, Some(client_id.clone())))
-                    .collect();
                 // A rejected/not-found status is no evidence either way; the
                 // order stays unreconciled and blocks this cycle's commit.
                 if !read_wave(
                     engine,
                     binding,
                     io,
-                    &queries,
+                    &self.lookups,
                     &mut self.lookup_answers,
                     false,
                 )? {
                     return Ok(());
                 }
-                for (answer, (_, client_id)) in self.lookup_answers.iter().zip(&queries) {
+                for (answer, (_, client_id)) in self.lookup_answers.iter().zip(&self.lookups) {
                     let (Some(Ok(r)), Some(client_id)) = (answer, client_id) else {
                         continue;
                     };
-                    for order in crate::reconcile::order_status(binding, &r.body)? {
-                        if order.client_id.as_deref() == Some(client_id.as_str()) {
-                            self.hashes.push(order.evidence_hash.clone());
-                            self.lookup_orders.push(order);
-                        }
+                    let order = crate::reconcile::order_status(binding, r)?;
+                    if order.client_id.as_deref() != Some(client_id.as_str()) {
+                        return Err("individual lookup returned a different client id".into());
                     }
+                    if self.orders.iter().any(|o| o.exchange_order_id == order.exchange_order_id) {
+                        return Err("individual lookup conflicts with exchange order history".into());
+                    }
+                    self.hashes.push(order.evidence_hash.clone());
+                    self.orders.push(order);
                 }
+                self.lookup_answers.clear();
                 self.stage = Stage::AccountAfter;
             }
             Stage::AccountAfter => {
@@ -1211,11 +1212,11 @@ impl Recovery {
                     (Query::Mark, None),
                 ];
                 let done = read_wave(engine, binding, io, &queries, &mut self.after, false)?;
-                observe_account(binding, &self.after, &mut self.account_after)?;
+                self.account_after.observe(binding, &self.after)?;
                 // The private transport cursor once both account reads are
                 // in: the commit waits for a frame after it.
                 if self.transport_after_reads.is_none()
-                    && self.account_after.is_some()
+                    && self.account_after.observed.is_some()
                 {
                     self.transport_after_reads = Some(request_private_cut(engine, session));
                 }
@@ -1479,7 +1480,7 @@ pub struct Refresh {
     policy: Policy,
     stage: RefreshStage,
     started_ns: u64,
-    account: Option<binance_account::Observation>,
+    account: AccountPair,
     active_orders: Vec<crate::private::Order>,
     hashes: Vec<String>,
     mark: Option<i64>,
@@ -1493,7 +1494,7 @@ impl Refresh {
             policy,
             stage: RefreshStage::Reads,
             started_ns,
-            account: None,
+            account: AccountPair::default(),
             active_orders: vec![],
             hashes: vec![],
             mark: None,
@@ -1557,7 +1558,7 @@ impl Refresh {
         if self.policy.cycle_expired(self.started_ns, now)? {
             return Err("recovery cycle exceeded declared time bound".into());
         }
-        let binding = &session.binding;
+        let binding = session.binding();
         match self.stage {
             RefreshStage::Reads => {
                 if self.cursors_before.is_none() {
@@ -1585,12 +1586,12 @@ impl Refresh {
                 let wave = read_wave(engine, binding, io, &queries, &mut self.answers, true);
                 // A transient account/position mismatch or another failed
                 // query must not mask a mode change or trading lock.
-                if let Err(reason) = validate_account_controls(binding, &self.answers, 5, 7) {
+                if let Some(reason) = self.answers.iter().flatten().find_map(|a| a.as_ref().err()) {
                     self.stage = RefreshStage::Done;
-                    return Self::escalate(engine, reason);
+                    return Self::escalate(engine, reason.clone());
                 }
                 let done = wave?;
-                observe_account(binding, &self.answers, &mut self.account)?;
+                self.account.observe(binding, &self.answers)?;
                 if !done {
                     return Ok(RefreshProgress::Pending);
                 }
@@ -1598,7 +1599,7 @@ impl Refresh {
                 self.hashes.push(answered(&self.answers, 5)?.body_sha256());
                 self.hashes.push(answered(&self.answers, 6)?.body_sha256());
                 let response = answered(&self.answers, 2)?;
-                self.active_orders = crate::reconcile::open_orders(binding, &response.body)?;
+                self.active_orders = crate::reconcile::open_orders(binding, response)?;
                 self.hashes.push(response.body_sha256());
                 let r = answered(&self.answers, 3)?;
                 self.hashes.push(r.body_sha256());
@@ -1670,20 +1671,10 @@ impl Refresh {
                 if now >= public_until || now >= private_until {
                     return Ok(RefreshProgress::Pending);
                 }
-                let observed = self.account.as_ref().ok_or("account absent")?;
-                let (own, external): (Vec<_>, Vec<_>) =
-                    self.active_orders.iter().cloned().partition(|o| {
-                        o.client_id
-                            .as_deref()
-                            .is_some_and(|c| binding.order_id(c).is_ok())
-                    });
+                let observed = self.account.observed.as_ref().ok_or("account absent")?;
                 self.stage = RefreshStage::Done;
-                if !external.is_empty() {
-                    return Self::escalate(
-                        engine,
-                        "an open order this system did not place".into(),
-                    );
-                }
+                // snapshot checks namespace, ownership and duplicate IDs once.
+                // Retain the source hashes for the independent grant digest below.
                 let mut hashes = self.hashes.clone();
                 hashes.extend(observed.evidence_hashes.iter().cloned());
                 // A comparison only: the snapshot is never applied, so it
@@ -1706,7 +1697,7 @@ impl Refresh {
                         position: observed.position,
                         evidence_hashes: hashes,
                     },
-                    &own,
+                    &self.active_orders,
                 );
                 let (snapshot_hash, issues) =
                     match snapshot.and_then(|s| mm_core::recovery::reconcile(engine.state(), &s)) {
@@ -1899,23 +1890,21 @@ fn lookup_candidates(
     state: &mm_core::engine::State,
     window: &[crate::private::Order],
     active: &[crate::private::Order],
-) -> Result<Vec<String>> {
+) -> Result<Vec<(Query, Option<String>)>> {
     let seen: BTreeSet<_> = window
         .iter()
         .chain(active)
-        .filter_map(|o| o.client_id.clone())
+        .filter_map(|o| o.client_id.as_deref())
         .collect();
     let mut out = Vec::new();
     let mut ids: Vec<_> = state.recovery_order_ids().collect();
     ids.sort_unstable();
     for id in ids {
         let client_id = binding.client_id(id)?;
-        if !seen.contains(&client_id) {
-            out.push(client_id);
+        if !seen.contains(client_id.as_str()) {
+            out.push((Query::Order, Some(client_id)));
         }
     }
-    // Pop from the back; keep a deterministic ascending query order.
-    out.reverse();
     Ok(out)
 }
 
@@ -1955,4 +1944,31 @@ fn request_private_cut(engine: &Engine, session: &Session) -> u64 {
     let cursor = engine.state().source_sequences.get("private/transport").map_or(0, |(n, _)| *n);
     session.request_private_ping();
     cursor
+}
+
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[test]
+    fn rate_proof_is_independent_of_rule_refresh_and_account_retries() {
+        for rules in [false, true] {
+            for (bound, hash, expected) in [(true, None, 1), (true, Some("verified"), 0), (false, None, 0)] {
+                let queries = proof_queries(rules, bound, hash);
+                assert_eq!(queries.iter().filter(|(q, _)| matches!(q, Query::Commission)).count(), expected);
+                assert_eq!(matches!(queries.get(5), Some((Query::Instruments, _))), rules);
+                assert_eq!(matches!(queries.last(), Some((Query::Commission, _))), expected == 1);
+                assert!(matches!(queries[4].0, Query::FundingInfo));
+            }
+        }
+    }
+
+    #[test]
+    fn retired_rate_timer_is_not_a_configuration_option() {
+        assert!(serde_json::from_str::<LightPolicy>(r#"{"full_valid_ms":300000}"#).is_ok());
+        assert!(serde_json::from_str::<LightPolicy>(
+            r#"{"full_valid_ms":300000,"commission_refresh_ms":300000}"#
+        ).is_err());
+    }
 }

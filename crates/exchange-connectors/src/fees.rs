@@ -51,3 +51,27 @@ pub(crate) fn reported(amount: Option<&str>, asset: Option<&str>, settlement: &s
     }
     (None, 0)
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signed_rates_must_match_both_sides_of_the_bound_symbol() {
+        let raw = br#"{"symbol":"SOLUSDC","makerCommissionRate":"-0.00001","takerCommissionRate":"0.0004"}"#;
+        let rates = commission_for_symbol("SOLUSDC", raw).unwrap();
+        assert_eq!(rates, (-100, 4000));
+        assert!(commission_for_symbol("BTCUSDC", raw).is_err());
+        assert!(commission_for_symbol("SOLUSDC", br#"{"symbol":"SOLUSDC","makerCommissionRate":"0"}"#).is_err());
+        let schedule = FeeSchedule {
+            venue: "binance".into(), instrument: "SOLUSDC".into(), account: "fixture".into(),
+            source: "fixture".into(), version: 1, effective_ms: 1, expires_ms: None,
+            maker_fee_millibp: -100, taker_fee_millibp: 4000,
+            fee_currency: "USDC".into(), eligible: true, rounding_scale: 8,
+        };
+        check_schedule(&schedule, rates).unwrap();
+        assert!(check_schedule(&schedule, (0, rates.1)).is_err());
+        assert!(check_schedule(&schedule, (rates.0, 0)).is_err());
+    }
+}

@@ -1,7 +1,7 @@
 //! Binance USD-M account snapshots for linear, single-market accounting.
 //! Multi-collateral FX, hedge mode, external positions and inexact conversion
 //! fail closed instead of inheriting unproven account-mode assumptions.
-use crate::{Result, decimal, execution::Binding, hash};
+use crate::{Result, decimal, execution::Binding};
 use serde::Serialize;
 use serde_json::Value;
 pub(crate) const SNAPSHOT_CHANGED: &str =
@@ -172,8 +172,7 @@ fn entry_notional(
         .ok_or("entry tolerance overflow")?;
     Ok((notional, tolerance))
 }
-fn validated_position(binding: &Binding, positions_raw: &[u8]) -> Result<Option<Value>> {
-    binding.validate()?;
+pub(crate) fn validated_position(binding: &Binding, positions_raw: &[u8]) -> Result<Option<Value>> {
     let positions: Vec<Value> =
         serde_json::from_slice(positions_raw).map_err(|_| "invalid Binance position array")?;
     let mut bound = None;
@@ -194,13 +193,10 @@ fn validated_position(binding: &Binding, positions_raw: &[u8]) -> Result<Option<
     Ok(bound)
 }
 
-pub(crate) fn position_mode(binding: &Binding, positions_raw: &[u8]) -> Result<()> {
-    validated_position(binding, positions_raw).map(|_| ())
-}
-
-pub fn decode(binding: &Binding, account_raw: &[u8], positions_raw: &[u8]) -> Result<Observation> {
+pub(crate) fn decode(
+    binding: &Binding, account_raw: &[u8], bound: Option<Value>, evidence_hashes: Vec<String>,
+) -> Result<Observation> {
     let account: Value = serde_json::from_slice(account_raw).map_err(|_| "invalid account JSON")?;
-    let bound = validated_position(binding, positions_raw)?;
     let c = &binding.contract;
     let (position, entry, wallet, equity, free_margin, position_equity, isolated_account) = {
         // `/fapi/v3/account` (Account-Information-V3) has no permission,
@@ -356,7 +352,7 @@ pub fn decode(binding: &Binding, account_raw: &[u8], positions_raw: &[u8]) -> Re
         free_margin,
         position_equity,
         isolated_account,
-        evidence_hashes: vec![hash(account_raw), hash(positions_raw)],
+        evidence_hashes,
     })
 }
 
@@ -368,7 +364,6 @@ pub fn decode(binding: &Binding, account_raw: &[u8], positions_raw: &[u8]) -> Re
 /// <https://developers.binance.com/docs/derivatives/usds-margined-futures/account/rest-api/Account-Config>,
 /// <https://developers.binance.com/docs/derivatives/usds-margined-futures/account/rest-api/Symbol-Config>
 pub(crate) fn account_mode(binding: &Binding, account_config_raw: &[u8]) -> Result<()> {
-    binding.validate()?;
     let account: Value =
         serde_json::from_slice(account_config_raw).map_err(|_| "invalid account config JSON")?;
     if account["canTrade"] != true {
@@ -387,7 +382,6 @@ pub(crate) fn account_mode(binding: &Binding, account_config_raw: &[u8]) -> Resu
 }
 
 pub(crate) fn symbol_mode(binding: &Binding, symbol_config_raw: &[u8]) -> Result<()> {
-    binding.validate()?;
     let symbols: Value =
         serde_json::from_slice(symbol_config_raw).map_err(|_| "invalid symbol config JSON")?;
     let instrument = &binding.contract.identity.instrument;

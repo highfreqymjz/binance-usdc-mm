@@ -313,9 +313,9 @@ impl ExecutionBelief {
             }
         }
         // Own confirmed quantity at a price is part of its displayed level.
-        let own_resting_lots = |side: i8, price_atoms: i64| -> i64 {
+        let own_resting_lots = |side: i8, price_atoms: i64| -> Option<i64> {
             facts.iter().filter(|fact| fact.resting && fact.side == side && fact.price_atoms == price_atoms)
-                .map(|fact| fact.remaining_atoms / lot).sum()
+                .try_fold(0i64, |sum, fact| sum.checked_add(fact.remaining_atoms / lot))
         };
         let mut seen = std::collections::BTreeSet::new();
         let mut unresolved_ids = std::collections::BTreeSet::new();
@@ -355,7 +355,8 @@ impl ExecutionBelief {
             let ahead = same_level_ahead_lots.map(|same| {
                 Interval::point(0.0).hull(Interval::from_integer(i128::from(same)))
             });
-            let others = level.map(|level| (level - own_resting_lots(fact.side, fact.price_atoms)).max(0));
+            let own = own_resting_lots(fact.side, fact.price_atoms).ok_or("resting quantity overflow")?;
+            let others = level.map(|level| (level - own).max(0));
             let mut queue_ahead = prior.and_then(|prior| prior.queue_ahead.clone());
             let mut queue_entering = false;
             let mut queue_track = prior.filter(|_| !revised).and_then(|prior| prior.queue_track.clone());
@@ -371,12 +372,12 @@ impl ExecutionBelief {
                         && *generation == fact.generation && *price == price_ticks)
                     .map(|(_, _, entry)| entry.clone()))
                     .or_else(|| QueueEntry::begin(self.depth_ms, self.continuous_prints, self.depth_rebased, level,
-                        own_resting_lots(fact.side, fact.price_atoms), removal_ahead_odds, &work)),
+                        own, removal_ahead_odds, &work)),
             };
             {
                 let had_history = queue_entry.is_some();
                 QueueEntry::follow(&mut queue_entry, self.depth_ms, self.depth_rebased, level,
-                    own_resting_lots(fact.side, fact.price_atoms) - if fact.resting { remaining_lots } else { 0 }, removal_ahead_odds, &work);
+                    own - if fact.resting { remaining_lots } else { 0 }, removal_ahead_odds, &work);
                 if had_history && queue_entry.is_none() {
                     queue_track = None;
                 }
@@ -387,9 +388,12 @@ impl ExecutionBelief {
                     return None;
                 }
                 let amend_ticks = amend_price_atoms / tick;
-                let amend_level = covered_depth_lots(book, fact.side, amend_price_atoms, lot);
-                // The old generation's own lots leave that price at the effect.
-                let own_before = own_resting_lots(fact.side, amend_price_atoms);
+                let (amend_level, own_before) = if amend_price_atoms == fact.price_atoms {
+                    (level, own)
+                } else {
+                    (covered_depth_lots(book, fact.side, amend_price_atoms, lot),
+                        own_resting_lots(fact.side, amend_price_atoms)?)
+                };
                 let mut entry = match prior.and_then(|prior| prior.amend_entry.as_ref())
                     .filter(|(held, price, _)| *held == generation && *price == amend_ticks)
                 {

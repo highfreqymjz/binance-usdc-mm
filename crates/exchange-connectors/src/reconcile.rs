@@ -9,11 +9,13 @@ use mm_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-pub fn order_status(binding: &Binding, bytes: &[u8]) -> Result<Vec<Order>> {
-    binding.validate()?;
-    let v: Value = serde_json::from_slice(bytes).map_err(|_| "invalid order query JSON")?;
+pub(crate) fn order_status(binding: &Binding, response: &crate::rest::Response) -> Result<Order> {
+    let row: Value = serde_json::from_slice(&response.body).map_err(|_| "invalid order query JSON")?;
+    order_row(binding, &row, response.body_sha256())
+}
+
+pub(crate) fn order_row(binding: &Binding, v: &Value, h: String) -> Result<Order> {
     let u = binding.contract.units();
-    let h = hash(bytes);
     if v.get("code").is_some() {
         return Err("order not found/error is not a rejection proof".into());
     }
@@ -30,12 +32,8 @@ pub fn order_status(binding: &Binding, bytes: &[u8]) -> Result<Vec<Order>> {
     let total = decimal(&v["origQty"], u.quantity_decimals)?;
     let filled = decimal(&v["executedQty"], u.quantity_decimals)?;
     let terminal = crate::private::order_terminal(status, total, filled)?;
-    // The order record states when the order entered the book: a query
-    // gives its creation time (`time`); a placement response gives only the
-    // time of its last change (`updateTime`), which is its entry while
-    // nothing of it has executed.
-    let placed_ms = v["time"].as_u64().filter(|&ms| ms > 0)
-        .or_else(|| v["updateTime"].as_u64().filter(|&ms| ms > 0 && !terminal && filled == 0));
+    // A status or history update is not a creation event.
+    let placed_ms = v["time"].as_u64().filter(|&ms| ms > 0);
     let order = Order {
         client_id: v["clientOrderId"].as_str().map(str::to_owned),
         exchange_order_id: v["orderId"].as_u64().ok_or("missing order id")?.to_string(),
@@ -56,7 +54,7 @@ pub fn order_status(binding: &Binding, bytes: &[u8]) -> Result<Vec<Order>> {
     if order.placed_ms.zip(order.updated_ms).is_some_and(|(placed, updated)| updated < placed) {
         return Err("order update predates venue creation".into());
     }
-    Ok(vec![order])
+    Ok(order)
 }
 /// Only use evidence from a query begun after this command's durable attempt,
 /// or a correlated private update. Identity, quantity, side and price must agree.
@@ -314,10 +312,6 @@ pub fn snapshot(
     })
 }
 
-/// Current active-order snapshot, distinct from retained order history.
-/// Binance `GET /fapi/v1/openOrders` returns the active rows with `origQty`,
-/// `executedQty`, and `status`. Never interpret an empty history page as proof
-/// of no currently active orders.
 /// The symbol's open conditional (algo) orders in a Binance
 /// `GET /fapi/v1/openAlgoOrders` reply: an array of algo orders (`algoId`,
 /// `symbol`, `algoStatus`, ...). Every row of the symbol counts: the kernel
@@ -437,31 +431,24 @@ pub fn same_brackets(a: &[mm_core::risk::Bracket], b: &[mm_core::risk::Bracket])
                 }
         })
 }
-pub fn open_orders(binding: &Binding, bytes: &[u8]) -> Result<Vec<Order>> {
-    binding.validate()?;
-    let root: Value = serde_json::from_slice(bytes).map_err(|_| "invalid open orders JSON")?;
-    let mut result = Vec::new();
-    let evidence_hash = hash(bytes);
-    let _units = binding.contract.units();
-    for row in root.as_array().ok_or("missing active order array")? {
-        let mut orders = order_status(
-            binding,
-            &serde_json::to_vec(row).map_err(|e| e.to_string())?,
-        )?;
-        if orders.iter().any(|order| order.terminal) {
+/// Current active-order snapshot, distinct from retained order history.
+/// Binance `GET /fapi/v1/openOrders` returns the active rows with `origQty`,
+/// `executedQty`, and `status`. Never interpret an empty history page as proof
+/// of no currently active orders.
+pub(crate) fn open_orders(binding: &Binding, response: &crate::rest::Response) -> Result<Vec<Order>> {
+    let rows: Vec<Value> = serde_json::from_slice(&response.body).map_err(|_| "invalid open orders JSON")?;
+    let evidence_hash = response.body_sha256();
+    let mut result = Vec::with_capacity(rows.len());
+    let mut ids = BTreeSet::new();
+    for row in rows {
+        let order = order_row(binding, &row, evidence_hash.clone())?;
+        if order.terminal {
             return Err("terminal order in active snapshot".into());
         }
-        for order in &mut orders {
-            order.evidence_hash = evidence_hash.clone();
+        if !ids.insert(order.exchange_order_id.clone()) {
+            return Err("duplicate active order identity".into());
         }
-        result.extend(orders);
-    }
-    let mut ids = BTreeSet::new();
-    if result
-        .iter()
-        .any(|order| !ids.insert(order.exchange_order_id.clone()))
-    {
-        return Err("duplicate active order identity".into());
+        result.push(order);
     }
     Ok(result)
 }

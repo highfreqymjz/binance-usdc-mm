@@ -12,7 +12,7 @@
 //! - Binance error codes: <https://developers.binance.com/docs/derivatives/usds-margined-futures/error-code>
 //! - Binance new/modify/cancel order: <https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/New-Order>,
 //!   `.../Modify-Order`, `.../Cancel-Order`
-use crate::{execution::Binding, hash, private::Order, rest::Response};
+use crate::{execution::Binding, private::Order, rest::Response};
 use mm_core::joint::control::Action;
 use serde_json::Value;
 
@@ -104,7 +104,7 @@ pub fn classify(binding: &Binding, operation: Operation, response: &Response) ->
     if !body.is_object() {
         return Verdict::Unknown("response is not a JSON object".into());
     }
-    let evidence = hash(&response.body);
+    let evidence = response.body_sha256();
     binance(binding, operation, response.status, &body, evidence)
 }
 
@@ -136,13 +136,12 @@ fn binance(binding: &Binding, operation: Operation, status: u16, v: &Value, h: S
     {
         return Verdict::Unknown("amendment acknowledgement lacks matching modifyId".into());
     }
-    let Ok(bytes) = serde_json::to_vec(v) else {
-        return Verdict::Unknown("binance order unreadable".into());
-    };
-    match crate::reconcile::order_status(binding, &bytes).as_deref() {
-        Ok([order]) if order.terminal == (operation == Operation::Cancel) => {
-            let mut order = order.clone();
-            order.evidence_hash = h;
+    match crate::reconcile::order_row(binding, v, h) {
+        Ok(mut order) if order.terminal == (operation == Operation::Cancel) => {
+            // Only the direct, unfilled placement ACK identifies entry by updateTime.
+            if operation == Operation::Place && order.filled == 0 && v.get("time").is_none() {
+                order.placed_ms = order.updated_ms.filter(|&ms| ms > 0);
+            }
             Verdict::Accepted(order)
         }
         Ok(_) => Verdict::Unknown("binance order state does not match the command".into()),
