@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 /// committed facts. Prices in ticks, quantities in lots.
 #[derive(Clone)]
 pub struct ControlInputs<'a> {
+    pub(crate) post_cursor: Option<usize>,
     pub(crate) volume_rate: Option<f64>,
     pub now_ns: u64,
     /// The reconciled economic wealth enclosure (positive) of the cut.
@@ -1020,6 +1021,9 @@ pub(crate) fn fill_forecasts_of_decision(
     };
     let continuation = control.continuation.as_ref();
     let table = continuation.released.as_ref().ok_or("Unknown: the decision read no released value table")?;
+    if table.merged_memory_mass.is_some() {
+        return Err("Unknown: merged Hawkes cash bounds do not identify joint fill or price forecasts".into());
+    }
     let mark = continuation.official_mark_risk.as_ref()
         .ok_or("Unknown: the release lacks its Official Mark risk evidence")?;
     let law = super::kernel::market_events::ProductionLaw::from_model(
@@ -1177,6 +1181,9 @@ pub(crate) fn optimize_live_quotes(
         };
         let rates = super::condition::intensities(&model.market.parameters, &inputs.memory_h, &inputs.features)?;
         let condition = table.condition_partition.project(&rates)?;
+        if let Some(bound) = table.merged_memory_mass {
+            super::condition::projection::check_memory(&model.market.parameters, &inputs.memory_h, bound)?;
+        }
         if table.condition_partition.boxes.len() > 1 {
             let horizon = continuation.funding_evidence.as_ref().ok_or("Unknown: missing decay horizon")?
                 .disposal_cutoff_ns.checked_sub(continuation.valid_from_ns).ok_or("invalid decay horizon")?;
@@ -1213,8 +1220,13 @@ pub(crate) fn optimize_live_quotes(
         // integrated in the staged law S_a instead (max E[Q], not E[max Q]).
         let (support, cuts) = inventory_cuts(inputs, &mut work)?;
         let selection = super::decide::decide_over_support(&cuts, &decision_law, table, previous_winner, &legal, true, &mut work)?;
+        let stop_code = selection.search_ended.as_deref().map(|reason| match reason {
+            super::decide::POSITIVE_END => OmissionCode::PositiveBoundReached,
+            super::decide::UNSUPPORTED_POSTS => OmissionCode::UnvaluedModel,
+            _ => OmissionCode::SearchBudgetEnded,
+        });
         decision.live_scan = Some(LiveScanCoverage::of(
-            &selection.coverage, selection.search_ended.as_deref().is_some_and(|reason| reason != super::decide::POSITIVE_END),
+            &selection.coverage, stop_code == Some(OmissionCode::SearchBudgetEnded),
             u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
         ));
         if support != [0, 0] {
@@ -1224,13 +1236,11 @@ pub(crate) fn optimize_live_quotes(
             });
         }
         let search_ended = selection.search_ended.is_some();
-        if let Some(reason) = &selection.search_ended {
-            let code = if reason == super::decide::POSITIVE_END {
-                OmissionCode::PositiveBoundReached
-            } else { OmissionCode::SearchBudgetEnded };
+        if let (Some(reason), Some(code)) = (&selection.search_ended, stop_code) {
             decision.omissions.push(Omission::text(OmissionSubject::Search, code, reason.clone()));
         }
-        let model_unidentified = selection.model_unidentified;
+        let model_unidentified = selection.model_unidentified
+            || stop_code == Some(OmissionCode::UnvaluedModel);
         decision.evaluated_count = Some(selection.valued_count);
         decision.omission_count = Some(selection.omitted_count);
         for (candidate, reason) in selection.omitted {
@@ -1307,6 +1317,9 @@ pub(crate) fn optimize_live_quotes(
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LiveScanCoverage {
+    /// Next sparse tuple on resource interruption. Only an ordering hint.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub next_post: Option<usize>,
     /// Plans of the covered legal domain: the baseline, every one-sided
     /// command and every pair whose prices do not cross.
     pub plans_domain: u64,
@@ -1341,6 +1354,7 @@ impl LiveScanCoverage {
             covered_depth_ticks: side.covered_depth_ticks,
         };
         Self {
+            next_post: coverage.next_post,
             plans_domain: coverage.plans,
             plans_visited: coverage.visited,
             plans_bounded: coverage.bounded,
@@ -1549,6 +1563,7 @@ mod tests {
     fn cut(venue: &Venue, inventory_lots: i64, orders: Vec<OrderBelief>) -> ControlInputs<'_> {
         let (bid, ask) = (venue.ticker.bid, venue.ticker.ask);
         ControlInputs {
+            post_cursor: None,
             volume_rate: None,
             now_ns: 1_000,
             // 10 000 USDC of reconciled wealth against lots of ~100 USDC.
@@ -1651,6 +1666,7 @@ mod tests {
         ).unwrap();
         let pending_upper = moments.pending_bounds(&rows);
         let table = ReleasedTable {
+            merged_memory_mass: None,
             pending_posts: Default::default(),
             proposal: Vec::new(),
             search_start: None,

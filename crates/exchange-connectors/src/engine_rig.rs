@@ -411,11 +411,11 @@ pub(crate) fn quoting_rig_configured(
 fn market_rig(
     name: &str, edit: impl FnOnce(&mut mm_core::risk::RiskMandate), observe_counters: bool, busy: bool,
 ) -> RigResult<(Rig, std::sync::Arc<mm_core::control::model::Model>, u64)> {
-    market_rig_at(name, edit, observe_counters, busy, None, 0)
+    market_rig_at(name, edit, observe_counters, busy.then_some(10), None, 0)
 }
 
 fn market_rig_at(
-    name: &str, edit: impl FnOnce(&mut mm_core::risk::RiskMandate), observe_counters: bool, busy: bool,
+    name: &str, edit: impl FnOnce(&mut mm_core::risk::RiskMandate), observe_counters: bool, busy_lower: Option<i64>,
     archive_touch: Option<[i64; 4]>, taker_millibp: i64,
 ) -> RigResult<(Rig, std::sync::Arc<mm_core::control::model::Model>, u64)> {
     let mut mandate = mandate();
@@ -502,11 +502,11 @@ fn market_rig_at(
     let mut model = mm_core::control::model::Model::test_quoting(
         contract_sha256, &state.config.contract.identity.instrument, 1, expires_ns, through.clone(), units.tick, units.lot,
     )?;
-    if busy {
+    if let Some(lower) = busy_lower {
         for channel in &mut model.market.parameters.channels {
             channel.cap = 300.0;
             channel.mark_scale = 10.0;
-            channel.marks.bins[0].lower = 10;
+            channel.marks.bins[0].lower = lower;
             channel.marks.bins[0].upper = 10;
             channel.marks.tail_start = 11;
         }
@@ -1112,15 +1112,15 @@ mod tests {
 
     #[test]
     fn translated_book_rechecks_the_monetary_operator() -> RigResult {
-        let (r,model,_) = market_rig_at("start-book", |_| {}, true, false, Some([100,6,102,4]), 0)?;
+        let (r,model,_) = market_rig_at("start-book", |_| {}, true, None, Some([100,6,102,4]), 0)?;
         let (first,solve,_,_) = solve_quoting_release(&r,&model,None)?;
         let prior = mm_core::engine::IncumbentRelease { model: &model,
             solve: solve.as_ref().unwrap(), table: first.released.as_ref().unwrap() };
-        let (b,next,_) = market_rig_at("next-book", |_| {}, true, false, Some([101,6,103,4]), 0)?;
+        let (b,next,_) = market_rig_at("next-book", |_| {}, true, None, Some([101,6,103,4]), 0)?;
         let (second,priced,_,_) = solve_quoting_release(&b,&next,Some(prior))?;
         let prior = mm_core::engine::IncumbentRelease { model: &next,
             solve: priced.as_ref().unwrap(), table: second.released.as_ref().unwrap() };
-        let (c,last,_) = market_rig_at("last-book", |_| {}, true, false, Some([102,6,104,4]), 0)?;
+        let (c,last,_) = market_rig_at("last-book", |_| {}, true, None, Some([102,6,104,4]), 0)?;
         let (_,again,_,_) = solve_quoting_release(&c,&last,Some(prior))?;
         let m = again.unwrap().metrics();
         eprintln!("book shift {} -> {} steps={}", priced.unwrap().metrics().stages.changed_rows,
@@ -1228,7 +1228,7 @@ fn audit_touches(taker_millibp: i64) -> RigResult<()> {
         (4307083483062, [192324, 824, 192326, 5]),
         (4307087092328, [192374, 14, 192377, 312]),
     ] {
-        let (rig, _, now) = market_rig_at("archive", |_| {}, true, true, Some(touch), taker_millibp)?;
+        let (rig, _, now) = market_rig_at("archive", |_| {}, true, Some(10), Some(touch), taker_millibp)?;
         assert_eq!(rig.engine.state().config.contract.fee_schedule.as_ref().unwrap().taker_fee_millibp, taker_millibp);
         eprintln!("archive taker millibp={taker_millibp}");
         let metrics = rig.initial_solve.as_ref().ok_or("missing initial solve")?.metrics();
@@ -1248,5 +1248,28 @@ fn audit_touches(taker_millibp: i64) -> RigResult<()> {
         assert!(metrics.stages.shared_inventory_rows > 0);
         assert_eq!(metrics.stages.disposal_states, 0);
     }
+    Ok(())
+}
+
+#[test]
+fn delayed_post_competes_with_sparse_prints() -> RigResult<()> {
+    // Identical cut and clocks to the archive regression. The fitted
+    // interval includes quantities with no corresponding aligned response.
+    let (rig, _, now) = market_rig_at("sparse", |_| {}, true, Some(1),
+        Some([192297, 5, 192298, 391]), 0)?;
+    let metrics = rig.initial_solve.as_ref().ok_or("missing initial solve")?.metrics();
+    let (state, cut) = rig.engine.shared_cut()?;
+    let record = state.decide(now, cut, |_| Ok(()))?;
+    let scan = record.decision.live_scan.ok_or("no scan of the sparse table")?;
+    let exits = metrics.stages.stopped_print_rows;
+    eprintln!("sparse edges={} exits={} valued={} pairs={} intervals={:?}",
+        metrics.generator_nonzeros, exits, scan.quantities_valued,
+        scan.pair_quantities_valued, metrics.stages.first_advantages);
+    assert_eq!(scan.quantities_valued, 3);
+    assert_eq!(scan.pair_quantities_valued, 1);
+    assert!(scan.plans_visited < scan.plans_domain);
+    assert!(metrics.baseline_valued && metrics.candidates_valued > 0);
+    assert!(exits > 0 && metrics.generator_nonzeros > exits);
+    assert!(record.plan.commands.is_empty());
     Ok(())
 }

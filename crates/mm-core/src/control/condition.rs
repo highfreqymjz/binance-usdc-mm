@@ -31,6 +31,8 @@
 //! A leaf without exposure points has no row: nothing is invented for a
 //! condition the Trader never observed.
 
+pub(crate) mod projection;
+
 use super::inventory::SolverWork;
 use crate::Result;
 use crate::joint::hawkes::Parameters;
@@ -46,7 +48,7 @@ pub(crate) struct ConditionPoint {
     /// ω_z: seconds spent in the leaf.
     pub weight: f64,
     /// Events per channel that ended the stay, on its last segment; zeros
-    /// on the others; empty when the stay's counts were not recorded.
+    /// on the others. The vector covers every channel.
     pub events: Vec<u64>,
     /// B_e(z) = ∫ λ⁰_e ds over the segment, per channel.
     pub exposure: Vec<f64>,
@@ -83,6 +85,30 @@ pub(crate) enum ConditionRow {
     },
     /// No observed exposure in the leaf.
     NoExposure,
+}
+
+impl ConditionRow {
+    /// Absolute difference in first-packet survival at a fixed horizon,
+    /// holding covariates constant until the packet. This compares the
+    /// continuous base law with the calibrated, projected row. It does
+    /// not bound cash after a jump or replace moment certification.
+    pub(crate) fn survival_gap(
+        &self, law: &Parameters, h: &[Vec<f64>], x: &[f64], seconds: f64,
+    ) -> Option<f64> {
+        let Self::Built { channel_rates, .. } = self else { return None };
+        if channel_rates.len() != law.channels.len() || !seconds.is_finite() || seconds <= 0. {
+            return None;
+        }
+        let exact = crate::joint::calibration::exposure_integral(law, h, x, seconds)
+            .ok()?.into_iter().sum::<f64>();
+        let frozen = channel_rates.iter().sum::<f64>() * seconds;
+        if !(exact.is_finite() && frozen.is_finite() && exact >= 0. && frozen >= 0.) {
+            return None;
+        }
+        // exp(-min) * (1 - exp(-distance)), stable near equal rates.
+        let distance = (exact - frozen).abs();
+        Some((-exact.min(frozen)).exp() * (-distance).exp_m1().abs())
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -242,7 +268,7 @@ impl ConditionLeaves {
             if !(stay.seconds.is_finite() && stay.seconds > 0.0) {
                 return Err("condition stay length must be positive".into());
             }
-            if !stay.events.is_empty() && stay.events.len() != channels {
+            if stay.events.len() != channels {
                 return Err("condition stay events have the wrong channel count".into());
             }
             let mut previous: Option<&ConditionPoint> = None;
@@ -270,9 +296,7 @@ impl ConditionLeaves {
                 if exposure.len() != channels {
                     return Err("base compensator has the wrong channel count".into());
                 }
-                let events = if stay.events.is_empty() {
-                    Vec::new()
-                } else if last {
+                let events = if last {
                     stay.events.clone()
                 } else {
                     vec![0; channels]
@@ -560,15 +584,15 @@ pub(super) fn high_seconds(
 /// stream, so these events already shaped it: the multiplier calibrates the
 /// dispersion between leaves around a global law that used the same data,
 /// a declared reuse (empirical Bayes), not an independent prior. 1 where
-/// the strength is not identified or a stay's counts were not recorded.
+/// the strength is not identified.
 fn leaf_multipliers(leaves: &ConditionLeaves, law: &Parameters) -> Result<Vec<Vec<f64>>> {
     let channels = law.channels.len();
     let ones = vec![vec![1.0; channels]; leaves.leaves.len()];
+    if leaves.leaves.iter().flat_map(|leaf| &leaf.points).any(|point| point.events.len() != channels) {
+        return Err("condition exposure requires all channel counts".into());
+    }
     // Per-label Poisson offsets are not packet compensators.
     if law.packet_sizes.last().is_some_and(|p| p.0 > 1) { return Ok(ones); }
-    if leaves.leaves.iter().flat_map(|leaf| &leaf.points).any(|point| point.events.len() != channels) {
-        return Ok(ones);
-    }
     let mut counts = vec![vec![(0u64, 0.0f64, 1.0f64); leaves.leaves.len()]; channels];
     for (index, leaf) in leaves.leaves.iter().enumerate() {
         for point in &leaf.points {
@@ -795,7 +819,7 @@ pub(crate) mod tests {
     }
 
     fn point(h: f64, seconds: f64) -> ConditionStay {
-        ConditionStay { memory: vec![vec![h]], features: crate::control::model::MarketFeature::test_values(), seconds, events: Vec::new() }
+        ConditionStay { memory: vec![vec![h]], features: crate::control::model::MarketFeature::test_values(), seconds, events: vec![0] }
     }
 
     /// Baseline μ = sigmoid(0) = 0.5. Leaves split at λ = 1 and 2.
@@ -942,7 +966,7 @@ pub(crate) mod tests {
         let mut evidence = ConditionalExposureEvidence::empty("cd".repeat(32), Watermark { sequence: 1, chain_sha256: "ab".repeat(32) });
         // λ = 0.5 + 0.5 h: 0.8 (3 s), 1.7 (1 s), 2.5 (1 s).
         for (h, seconds) in [(0.6, 3.0), (2.4, 1.0), (4.0, 1.0)] {
-            std::sync::Arc::make_mut(&mut evidence.points).push(ConditionExposurePoint { memory: vec![vec![h]], features: crate::control::model::MarketFeature::test_values(), seconds, events: Vec::new() });
+            std::sync::Arc::make_mut(&mut evidence.points).push(ConditionExposurePoint { memory: vec![vec![h]], features: crate::control::model::MarketFeature::test_values(), seconds, events: vec![0] });
         }
         evidence.covered_seconds = 5.0;
         let coarse = ConditionPartition::coarse(1);
@@ -1030,11 +1054,10 @@ pub(crate) mod tests {
             let flux: f64 = trades.iter().map(|t| t.rate).sum();
             assert!((flux - channel_rates[0]).abs() < 1e-9 * channel_rates[0].max(1.0));
         }
-        // A stay without counts: the base law.
+        // Missing counts are distinct from observed zero arrivals.
         let mut unrecorded = stays;
         unrecorded[2].events.clear();
-        let leaves = self::leaves(&law_excited, unrecorded);
-        assert!(leaf_multipliers(&leaves, &law_excited).unwrap().iter().all(|row| row == &vec![1.0]));
+        assert!(ConditionLeaves::coarse(&law_excited, unrecorded).is_err());
     }
 
     /// Candidates rotate across (leaf, axis): a large top leaf (two

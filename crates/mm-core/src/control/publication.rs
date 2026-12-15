@@ -115,6 +115,7 @@ pub(crate) struct PublishedPiece {
 /// Generator storage belongs to the solve, not to the delivered value.
 #[derive(Debug)]
 pub(crate) struct PublishedValue {
+    merged_memory_mass: Option<f64>,
     pub generator: Arc<JointRows>,
     pub representatives: Arc<Representatives>,
     pub generator_bytes: u64,
@@ -167,6 +168,11 @@ pub struct ReleaseStages {
     pub condition_trade_transitions: usize,
     pub deterministic_crossings: usize,
     pub condition_cells_merged: usize,
+    /// Current cut, before any new packet or covariate change.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub first_packet_survival_gap: Option<f64>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub first_packet_horizon_ns: Option<u64>,
     /// Previously built event templates with identical support and marks.
     pub template_hits: usize,
     pub retained_predictions: usize,
@@ -174,8 +180,8 @@ pub struct ReleaseStages {
     pub ordinary_rows_ns: u64,
     pub reused_generator_rows: usize,
     pub ordinary_states: usize,
-    /// Interval-only roots, reported separately from identified point rows.
-    pub censored_posts: usize,
+    /// First packet exits, counted separately from decision roots.
+    pub stopped_print_rows: usize,
     pub relative_structures: usize,
     pub ordinary_edges: usize,
     pub maximum_exit_per_second: f64,
@@ -250,6 +256,72 @@ pub(crate) struct ValueRead {
 }
 
 impl PublishedValue {
+    /// Widen the delivered moments before any coverage or advantage read.
+    /// Keep the sparse operator and its residual carry purely projected.
+    fn enclose_merge(
+        &mut self, inputs: &ReleaseInputs<'_>, law: &super::kernel::market_events::ProductionLaw<'_>,
+        counts: super::condition::projection::Projection, work: &mut dyn SolverWork,
+    ) -> Result<()> {
+        use super::value::reward_moments::RewardMoments;
+        let hull = |a: RewardMoments, b: RewardMoments| RewardMoments {
+            mean: a.mean.hull(b.mean), second: a.second.hull(b.second),
+        };
+        for piece in &mut self.pieces {
+            let window = boundary_window(inputs, piece.start_ns)?;
+            let m = &mut piece.moments;
+            let n = m.mean_ceiling.len();
+            reserve_solver_items::<Option<RewardMoments>>(work, n)?;
+            let mut bounds = vec![None; n];
+            work.charge(m.rows.len())?;
+            // Multiple physical states can share a moment column. Include
+            // them all, removing only the physical rows without a proof.
+            for (slot, node) in m.rows.iter_mut().zip(&self.representatives.nodes) {
+                let Some(index) = *slot else { continue };
+                let before = work.refusals();
+                match law.merged_root(&node.state(), window, inputs, counts, work) {
+                    Ok(Some(bound)) => {
+                        bounds[index] = Some(bounds[index].map_or(bound, |old| hull(old, bound)));
+                    }
+                    Ok(None) => *slot = None,
+                    Err(reason) if reason.starts_with("Unknown:") && !work.refused_since(before) => *slot = None,
+                    Err(reason) => return Err(reason),
+                }
+            }
+            for node in &mut m.nodes {
+                work.charge(n)?;
+                if Arc::get_mut(&mut node.moments).is_none() {
+                    reserve_solver_items::<Option<RewardMoments>>(work, n)?;
+                }
+                for (value, bound) in Arc::make_mut(&mut node.moments).iter_mut().zip(&bounds) {
+                    if let (Some(v), Some(b)) = (value, bound) { *v = hull(*v, *b); }
+                }
+            }
+            // A time-uniform enclosure survives intersection of adjacent
+            // node cones. Rebuild every pruning summary from widened nodes.
+            work.charge(n.saturating_mul(m.nodes.len()))?;
+            reserve_solver_items::<Option<f64>>(work, n)?;
+            (m.mean_ceiling, m.hull) = ReleasedMoments::bounds(&m.rows, m.moment_slopes, &m.nodes)?;
+            // Keep the H-selection diagnostic consistent with the node
+            // reads. The residual solver still compares projected laws.
+            for node in &m.nodes {
+                for (moment, bound) in node.moments.iter().zip(&bounds) {
+                    let (Some(value), Some(_)) = (moment, bound) else { continue };
+                    let (utility, terms) = moment_value(*value, piece.reference_wealth,
+                        node.poisson, m.timing_path_cash, m.timing_mean_cash)?;
+                    if let Some(errors) = &mut piece.reward.moment_errors { errors.merge(terms); }
+                    piece.enclosure = piece.enclosure.max(utility.width());
+                }
+            }
+            piece.reward.contribution = piece.enclosure;
+            piece.reward.half_width = piece.enclosure / 2.;
+            m.maker_floor.clear();
+            m.maker_ceiling.clear();
+            m.unresolved.fill(Some(Interval::new(0., 1.)?));
+        }
+        self.merged_memory_mass = Some(counts.memory_mass);
+        Ok(())
+    }
+
     /// Transfer the selected solution to the table the WAL and live
     /// decisions consume.
     pub(crate) fn take_table(
@@ -283,7 +355,17 @@ impl PublishedValue {
         }
         let mut rows_by_state: Vec<usize> = (0..rows.len()).collect();
         rows_by_state.sort_unstable_by_key(|&row| rows[row]);
+        if self.rolling {
+            // Index storage stays live with the release. Sort in place,
+            // without a temporary tree or a second copy at publication.
+            work.charge(count)?;
+            let slots = rows.iter().filter_map(ReleasedTable::pending_pair).count();
+            reserve_solver_items::<PostPair>(work, slots)?;
+            reserve_solver_items::<(PostIndex, [usize; 2])>(work, 1)?;
+            work.charge(count.saturating_mul(2).saturating_add(slots.saturating_mul(slots.max(1).ilog2() as usize + 2)))?;
+        }
         let table = ReleasedTable {
+            merged_memory_mass: self.merged_memory_mass,
             pending_posts: Default::default(),
             proposal: Vec::new(),
             search_start: None,
@@ -339,6 +421,10 @@ pub struct ReleasedRowValue {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReleasedTable {
+    /// Maximum integrated excitation certified at a merged root.
+    /// Explicit null is reserved for an unmerged partition.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub(crate) merged_memory_mass: Option<f64>,
     // Runtime index, reconstructed from validated rows on replay.
     #[serde(skip)]
     pub(crate) pending_posts: PendingPosts,
@@ -737,7 +823,15 @@ pub struct SolveSummary {
 type PostRanges = [(i64, i64, u64, u64); 2];
 
 #[derive(Clone, Default, Debug)]
-pub(crate) struct PendingPosts(std::sync::OnceLock<PostRanges>);
+pub(crate) struct PendingPosts(std::sync::OnceLock<Arc<PostIndex>>);
+
+pub(crate) type PostPair = [Option<(i64, u64)>; 2];
+
+#[derive(Debug)]
+struct PostIndex {
+    ranges: PostRanges,
+    pairs: Vec<PostPair>,
+}
 
 // Derived cache state must not affect publication identity or WAL equality.
 impl PartialEq for PendingPosts {
@@ -745,25 +839,66 @@ impl PartialEq for PendingPosts {
 }
 
 impl ReleasedTable {
+    /// The builder either keeps the exact fitted boxes or collapses
+    /// them to the single unbounded box with a cash certificate.
+    pub(crate) fn validate_partition_binding(&self, model: &super::model::Model) -> Result<()> {
+        let fitted = model.market.conditional_exposure.partition.as_ref();
+        let channels = model.market.parameters.channels.len();
+        let unbounded = || matches!(self.condition_partition.boxes.as_slice(), [cell]
+            if cell.lower.len() == channels && cell.upper.len() == channels
+            && cell.lower.iter().chain(&cell.upper).all(Option::is_none));
+        let valid = match (fitted, self.merged_memory_mass) {
+            (Some(original), None) => original == &self.condition_partition,
+            (None, None) => unbounded(),
+            (Some(original), Some(mass)) => original.boxes.len() > 1
+                && mass.is_finite() && mass >= 0. && unbounded(),
+            (None, Some(_)) => false,
+        };
+        if !valid { return Err("Hawkes partition or merge certificate differs from model".into()); }
+        Ok(())
+    }
+
     /// A necessary condition for delayed post support, never proof of
     /// coverage. Prices and lots still have to project together in read_law.
-    pub(crate) fn post_ranges(&self) -> PostRanges {
-        *self.pending_posts.0.get_or_init(|| {
+    pub(crate) fn post_ranges(&self) -> Result<PostRanges> { Ok(self.post_index()?.ranges) }
+
+    pub(crate) fn post_pairs(&self) -> Result<&[PostPair]> { Ok(&self.post_index()?.pairs) }
+
+    // One immutable index per release, shared on clone. Only whole tuples
+    // are inverted. Never synthesize a two-leg action from separate rows.
+    fn pending_pair(row: &ModelState) -> Option<PostPair> {
+        if row.print_exit { return None; }
+        let pair = row.core.pending.map(|slot| {
+            let command = slot?;
+            if command.kind != super::kernel::joint_fill::CommandKind::Post { return None; }
+            let order = command.replacement?;
+            Some((order.price_ticks, order.lots))
+        });
+        (pair != [None, None]).then_some(pair)
+    }
+
+    fn post_index(&self) -> Result<&PostIndex> {
+        if self.pending_posts.0.get().is_none() {
             let mut ranges = [(i64::MAX, i64::MIN, u64::MAX, 0u64); 2];
-            for row in &self.rows {
-                for (range, pending) in ranges.iter_mut().zip(row.core.pending) {
-                    if let Some(command) = pending && command.kind == super::kernel::joint_fill::CommandKind::Post
-                        && let Some(order) = command.replacement
-                    {
-                        range.0 = range.0.min(order.price_ticks);
-                        range.1 = range.1.max(order.price_ticks);
-                        range.2 = range.2.min(order.lots);
-                        range.3 = range.3.max(order.lots);
+            let slots = self.rows.iter().filter_map(Self::pending_pair).count();
+            let mut pairs = Vec::new();
+            pairs.try_reserve_exact(slots).map_err(|_| "Unknown: pending Post index allocation refused")?;
+            pairs.extend(self.rows.iter().filter_map(Self::pending_pair));
+            pairs.sort_unstable();
+            pairs.dedup();
+            for pair in &pairs {
+                for (range, entry) in ranges.iter_mut().zip(*pair) {
+                    if let Some((price, lots)) = entry {
+                        range.0 = range.0.min(price);
+                        range.1 = range.1.max(price);
+                        range.2 = range.2.min(lots);
+                        range.3 = range.3.max(lots);
                     }
                 }
             }
-            ranges
-        })
+            self.pending_posts.0.get_or_init(|| Arc::new(PostIndex { ranges, pairs }));
+        }
+        self.pending_posts.0.get().map(Arc::as_ref).ok_or_else(|| "missing Post index".into())
     }
 
     /// How the release's reference proposals were weighed (§5.3): for the
@@ -831,6 +966,11 @@ impl ReleasedTable {
         }
         let channels = self.condition_partition.boxes.first().map_or(0, |leaf| leaf.lower.len());
         self.condition_partition.validate(channels)?;
+        if self.merged_memory_mass.is_some_and(|m| !m.is_finite() || m < 0.
+            || self.condition_partition.boxes.len() != 1)
+        {
+            return Err("invalid merged Hawkes memory certificate".into());
+        }
         let n = self.rows.len();
         if self.tick_atoms <= 0 || n == 0 || self.pieces.is_empty()
             || self.rows.iter().any(|state| *state != state.canonical())
@@ -848,7 +988,7 @@ impl ReleasedTable {
         {
             return Err("invalid released row index".into());
         }
-        if self.rolling { self.post_ranges(); }
+        if self.rolling { self.post_ranges()?; }
         for piece in &self.pieces {
             let nodes = &piece.moments.nodes;
             // These serialized values can prune a complete joint region.
@@ -886,6 +1026,10 @@ impl ReleasedTable {
         let mut bytes = vec_heap(&self.proposal)
             .saturating_add(vec_heap(&self.condition_partition.boxes)).saturating_add(vec_heap(&self.rows))
             .saturating_add(vec_heap(&self.rows_by_state)).saturating_add(vec_heap(&self.pieces));
+        if let Some(index) = self.pending_posts.0.get() {
+            bytes = bytes.saturating_add(vec_heap(&index.pairs))
+                .saturating_add(std::mem::size_of::<(PostIndex, [usize; 2])>() as u64);
+        }
         for condition in &self.condition_partition.boxes {
             bytes = bytes.saturating_add(vec_heap(&condition.lower)).saturating_add(vec_heap(&condition.upper));
         }
@@ -1172,7 +1316,7 @@ fn boundary_certificates(
         work.charge(1)?;
         let refused = work.refusals();
         let certificate = match (status, physical.nodes.get(index)) {
-            (RowStatus::Unbuilt | RowStatus::CensoredPost, Some(node)) => match inputs.law.boundary_certificate(&node.state(), horizon, inputs, work) {
+            (RowStatus::Unbuilt | RowStatus::StoppedPrint, Some(node)) => match inputs.law.boundary_certificate(&node.state(), horizon, inputs, work) {
                 Err(reason) if reason.starts_with("Unknown:") && !work.refused_since(refused) => None,
                 other => other?,
             },
@@ -1183,7 +1327,7 @@ fn boundary_certificates(
         }
         // No arrival or no execution is possible. An envelope that
         // excludes either zero moment is not evidence for an opening.
-        out.push(certificate.filter(|c| !matches!(status, RowStatus::CensoredPost)
+        out.push(certificate.filter(|c| !matches!(status, RowStatus::StoppedPrint)
             || (c.moments.mean.contains(0.0) && c.moments.second.contains(0.0))));
     }
     Ok(out)
@@ -2056,12 +2200,8 @@ fn ordinary_moment_piece(
     reserve_solver_items::<Option<(usize, Interval)>>(work, funded.len())?;
     let mut starts = vec![None; funded.len()];
     for (restricted, &row) in kept.iter().enumerate() {
-        // An ordinary frontier exit is never an initial condition. A
-        // censored Post, in contrast, is a root with a time-uniform bound:
-        // rolling reads only at the cut and needs no interior derivative.
-        if boundary[restricted].is_none() || (inputs.rolling && inputs.funding.is_empty()
-            && matches!(band_rows.status[row], super::kernel::generator::RowStatus::CensoredPost))
-        {
+        // A stopped print is a first exit, never a decision start.
+        if boundary[restricted].is_none() {
             starts[row] = Some((restricted, reference_wealth));
         }
     }
@@ -2351,7 +2491,11 @@ fn ordinary_moment_band(
 /// Start inside the applicability window. Prefer covered exposure mass,
 /// then smaller error, then longer service. Never turn an unknown row into
 /// a value. All attempts share one work counter and one deadline.
-pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Result<PublishedValue> {
+pub(crate) fn build(
+    inputs: &ReleaseInputs<'_>,
+    projection: Option<(&super::kernel::market_events::ProductionLaw<'_>, super::condition::projection::Projection)>,
+    work: &mut dyn SolverWork,
+) -> Result<PublishedValue> {
     if !(inputs.now_ns < inputs.bridge_ns && inputs.bridge_ns <= inputs.operating_end_ns
         && inputs.operating_end_ns <= inputs.cutoff_ns)
         || !(inputs.budget.is_finite() && inputs.budget > 0.0) || (inputs.baseline.is_empty() && inputs.candidates.is_empty())
@@ -2376,7 +2520,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         ordinary_rows_ns: elapsed_ns(rows_started),
         reused_generator_rows: shared.reused_rows,
         ordinary_states: shared.rows.status.len(),
-        censored_posts: shared.rows.status.iter().filter(|s| matches!(s, super::kernel::generator::RowStatus::CensoredPost)).count(),
+        stopped_print_rows: shared.rows.status.iter().filter(|s| matches!(s, super::kernel::generator::RowStatus::StoppedPrint)).count(),
         market_clock_ns: inputs.market_clock_ns,
         relative_structures: shared.representatives.relative_states(),
         ordinary_edges: shared.rows.column.len(),
@@ -2417,7 +2561,14 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         stages.compared_rows = 0;
         stages.changed_rows = 0;
         stages.reserved_for_change = false;
-        match shared.finish(inputs, inputs.now_ns + horizon, work, &mut stages) {
+        let solved = shared.finish(inputs, inputs.now_ns + horizon, work, &mut stages)
+            .and_then(|mut value| {
+                if let Some((law, counts)) = projection {
+                    value.enclose_merge(inputs, law, counts, work)?;
+                }
+                Ok(value)
+            });
+        match solved {
             Ok(mut candidate) => {
                 let started = std::time::Instant::now();
                 let coverage = candidate_coverage(&candidate, inputs, work, &mut stages);
@@ -2621,6 +2772,7 @@ impl SharedOrdinary {
             stages.time_nodes = stages.time_nodes.saturating_add(piece.moments.nodes.len());
         }
         Ok(PublishedValue {
+            merged_memory_mass: None,
             representatives, generator: Arc::clone(&self.rows), generator_bytes: self.generator_bytes, pieces,
             operating_end_ns: candidate.operating_end_ns,
             bridge_ns,

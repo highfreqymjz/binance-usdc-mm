@@ -922,7 +922,7 @@ impl StageCut {
             if let Some(reduce) = &mut core.reduce {
                 reduce.phase = reduce_phase;
             }
-            let state = ModelState { core, phase, funding_cursor: 0 };
+            let state = ModelState { print_exit: false, core, phase, funding_cursor: 0 };
             immediate_answers_into(0, state, cash, mass, sent_now, phases, cut.contract, send_ns, work, &mut |state, cash, mass, work| {
                 if !(mass > 0.0 && mass.is_finite()) { return Err("Unknown: invalid immediate answer mass".into()); }
                 match merged.entry((state, [cash.lower.to_bits(), cash.upper.to_bits()])) {

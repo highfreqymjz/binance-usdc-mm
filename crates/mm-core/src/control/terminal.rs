@@ -57,6 +57,7 @@ pub(super) fn disposal_continuation(state: ModelState) -> ModelState {
         inventory: 0,
     };
     ModelState {
+        print_exit: false,
         core,
         phase: [0; 2],
         funding_cursor: state.funding_cursor,

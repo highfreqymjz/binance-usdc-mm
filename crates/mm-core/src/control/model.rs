@@ -10,7 +10,7 @@ pub use service::{ConditionalServiceLaw, PUBLIC_FIFO_ALLOCATION, PublicServiceCe
 pub(crate) use service::service_distribution;
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 65;
+pub const MODEL_SCHEMA_VERSION: u32 = 66;
 
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,8 +221,8 @@ pub struct ConditionExposurePoint {
     pub features: Vec<f64>,
     pub seconds: f64,
     /// Events of each channel that ended this stay (the event counts N of
-    /// the condition calibration, §4). Empty: not recorded (evidence from
-    /// before counting); a chain with such a point keeps the public law.
+    /// the condition calibration, §4). Require one count per channel,
+    /// including explicit zeros for a stay without arrivals.
     pub events: Vec<u64>,
 }
 
@@ -268,9 +268,10 @@ impl ConditionalExposureEvidence {
         use super::condition::{ConditionPartition, intensities};
         let n = law.channels.len();
         let mut partition = ConditionPartition::coarse(n);
-        if self.complete && self.points.len() > 1 && n > 0
-            && self.points.iter().all(|p| p.events.len() == n)
-        {
+        if self.points.iter().any(|p| p.events.len() != n) {
+            return Err("condition exposure requires all channel counts".into());
+        }
+        if self.complete && self.points.len() > 1 && n > 0 {
             let mut mean = vec![0.0; n];
             for p in self.points.iter() {
                 let rates = intensities(law, &p.memory, &p.features)?;
@@ -278,16 +279,20 @@ impl ConditionalExposureEvidence {
                     *m += r * (p.seconds / self.covered_seconds);
                 }
             }
+            let compound = law.packet_sizes.last().is_some_and(|p| p.0 > 1);
             let mut bins = vec![[(0.0_f64, 0.0_f64); 2]; n];
             for p in self.points.iter() {
-                // The starting rate proposes a split. Its likelihood uses
-                // actual dwell times and the leaf at the event's left limit,
-                // just like ConditionLeaves::segment in the consumer.
+                // Compare total packet arrival rates across each proposed
+                // split. K simultaneous labels share one arrival and one
+                // compensator. Keep their counts for the conditional marks.
+                let arrival = if p.events.iter().any(|&count| count != 0) { 1.0 } else { 0.0 };
                 for (axis, base) in law.baseline(&p.features)?.into_iter().enumerate() {
                     let high = super::condition::high_seconds(law, p, axis, base, mean[axis])?;
                     bins[axis][0].0 += p.seconds - high;
                     bins[axis][1].0 += high;
-                    bins[axis][usize::from(high == p.seconds)].1 += p.events[axis] as f64;
+                    // Single-label channels retain their own Poisson count.
+                    bins[axis][usize::from(high == p.seconds)].1 +=
+                        if compound { arrival } else { p.events[axis] as f64 };
                 }
             }
             let log_fit = |t: f64, k: f64| if k == 0.0 { 0.0 } else { k * (k / t).ln() };
@@ -333,7 +338,7 @@ impl ConditionalExposureEvidence {
                 || point.features.len() != law.features.len()
                 || point.features.iter().any(|value| !value.is_finite())
                 || !(point.seconds.is_finite() && point.seconds > 0.0)
-                || !(point.events.is_empty() || point.events.len() == law.parameters.channels.len())
+                || point.events.len() != law.parameters.channels.len()
             {
                 return Err("invalid conditional market exposure point".into());
             }
@@ -2125,7 +2130,7 @@ impl Model {
             covered_seconds: 1000.0,
             complete: true,
             points: vec![ConditionExposurePoint {
-                memory: vec![vec![0.0]; 2], features: MarketFeature::test_values(), seconds: 1000.0, events: Vec::new(),
+                memory: vec![vec![0.0]; 2], features: MarketFeature::test_values(), seconds: 1000.0, events: vec![0; 2],
             }].into(),
         };
         // Every command answered: half by 10 ms, all by 50 ms; no refusal.

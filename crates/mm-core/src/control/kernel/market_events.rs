@@ -349,6 +349,32 @@ pub(crate) struct CashGrowth {
 }
 
 impl CashGrowth {
+    /// Full commitment from the decision root. Only the pathwise price
+    /// increments survive the projection. No projected Poisson trade rate,
+    /// FIFO discount, quiet-price mass or early completion is used here.
+    fn continuous_moments(
+        self, horizon: Interval, shift_rate: f64, counts: crate::control::condition::projection::Projection,
+    ) -> Result<crate::control::value::reward_moments::RewardMoments> {
+        let poisson = |rate: f64| -> Result<(Interval, Interval)> {
+            let mean = horizon.scale(rate)?.max(Interval::point(0.));
+            Ok((mean, mean.square()?.add(mean)?.sqrt()?))
+        };
+        let (shift, shift_rms) = poisson(shift_rate)?;
+        let (answers, answers_rms) = poisson(self.answer_rate)?;
+        let (reductions, reductions_rms) = poisson(self.reduction_rate)?;
+        let drift = shift.add(Interval::point(counts.mean))?.scale(self.slope)?
+            .add(answers.add(reductions)?.scale(self.answer_slope)?)?;
+        // Minkowski covers even perfectly correlated service and prices.
+        let rms = Interval::point(self.lower.abs().max(self.upper.abs()))
+            .add(shift_rms.add(Interval::point(counts.rms))?.scale(self.slope)?)?
+            .add(answers_rms.add(reductions_rms)?.scale(self.answer_slope)?)?;
+        Ok(crate::control::value::reward_moments::RewardMoments {
+            mean: Interval::new(self.lower.min(0.), self.upper.max(0.))?
+                .add(Interval::new(-drift.upper, drift.upper)?)?,
+            second: Interval::new(0., rms.square()?.upper)?,
+        })
+    }
+
     /// Moment bounds at any remaining duration up to the horizon.
     fn certificate(self, horizon: Interval) -> Result<crate::control::value::reward_moments::BoundaryCertificate> {
         use crate::control::value::reward_moments::{BoundaryCertificate, RewardMoments};
@@ -960,11 +986,13 @@ pub(crate) struct ResolvedTransition {
     entries: Vec<(i64, crate::joint::response::AlignedTradeShares, f64)>,
     unobserved: Option<(i64, f64)>,
     covered: f64,
+    missing: f64,
 }
 
 /// Resolved trade transitions of one law, by (condition leaf, transition).
 #[derive(Debug, Default)]
 pub(crate) struct TradeResolutions {
+    gaps: std::sync::Mutex<std::collections::HashMap<usize, bool>>,
     resolved: std::sync::Mutex<std::collections::HashMap<(usize, usize), CachedResult<ResolvedTransition>>>,
 }
 
@@ -1559,6 +1587,7 @@ impl ProductionLaw<'_> {
         let mut resolved = Vec::new();
         resolved.try_reserve_exact(quantities.len()).map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: resolved trades"))?;
         let mut resolved_mass = 0.0;
+        let last_observation = quantities.last().copied();
         for lots in quantities {
             let shares = self.response.aligned_trade_shares(transition.channel, lots, |_| true, work)?;
             if shares.marks.is_empty() {
@@ -1568,7 +1597,9 @@ impl ProductionLaw<'_> {
             // real observation without a contemporaneous book.
             let roundoff = 64.0 * f64::EPSILON * (shares.marks.len() as f64 + 2.0);
             if shares.unresolved.upper > roundoff {
-                return Err("Unknown: unresolved same-event trade attribution".into());
+                // Stop this entire lot class. A partially attributed
+                // denominator is never conditioned on the successful part.
+                continue;
             }
             let mass = marks_law.quantity_interval_mass(transition.offset, lots, Some(lots))?;
             if mass > 0.0 {
@@ -1576,16 +1607,13 @@ impl ProductionLaw<'_> {
                 resolved.push((lots, shares, mass));
             }
         }
-        if resolved.is_empty() || !(resolved_mass > 0.0) {
-            return Err("Unknown: no identified print of this trade range carries a mark".into());
-        }
         let total_mass = marks_law.quantity_interval_mass(transition.offset, lower, upper)?;
         // An unbounded range beyond its largest observed print: the
         // fitted law's own mass of the quantities above it (never the
         // observed mass renormalized), carried by the FIFO-saturated
         // successor (`saturated_tail`).
         let unobserved = match (upper, resolved.last()) {
-            (None, Some(&(largest, _, _))) => {
+            (None, Some(&(largest, _, _))) if Some(largest) == last_observation => {
                 let from = largest.checked_add(1).ok_or("trade range overflow")?;
                 let mass = marks_law.quantity_interval_mass(transition.offset, from, None)?;
                 (mass > 0.0).then_some((from, mass))
@@ -1593,20 +1621,31 @@ impl ProductionLaw<'_> {
             _ => None,
         };
         let covered = resolved_mass + unobserved.map_or(0.0, |(_, mass)| mass);
-        // Permit only accumulated floating-point rounding, not missing
-        // physical mass: a quantity within the observed range without an
-        // identified print stays uncovered.
-        let rounding = 64.0 * f64::EPSILON * total_mass.max(covered)
-            * (resolved.len() as f64 + 2.0);
-        if !total_mass.is_finite() || total_mass <= 0.0
-            || (total_mass - covered).abs() > rounding
-        {
-            return Err("Unknown: trade quantity range has uncovered joint mark mass".into());
+        // Integrate disjoint holes directly. Subtracting known mass from
+        // one can erase small positive gaps, especially in a geometric tail.
+        let mut missing = 0.;
+        let mut cursor = Some(lower);
+        for &(lots, _, _) in &resolved {
+            if let Some(lo) = cursor && lo < lots {
+                missing += marks_law.quantity_interval_mass(transition.offset, lo, Some(lots - 1))?;
+            }
+            cursor = lots.checked_add(1);
         }
-        Ok(ResolvedTransition { entries: resolved, unobserved, covered })
+        if let Some(lo) = cursor && unobserved.is_none() && upper.is_none_or(|hi| lo <= hi) {
+            missing += marks_law.quantity_interval_mass(transition.offset, lo, upper)?;
+        }
+        let rounding = 64.0 * f64::EPSILON * total_mass.max(covered + missing)
+            * (resolved.len() as f64 + 2.0);
+        if !total_mass.is_finite() || total_mass <= 0.0 || !missing.is_finite()
+            || (total_mass - (covered + missing)).abs() > rounding
+        {
+            return Err("Unknown: trade quantity partition does not close".into());
+        }
+        Ok(ResolvedTransition { entries: resolved, unobserved, covered, missing })
     }
 
-    fn trades(&self, state: &ModelState, row: &ConditionRow, out: &mut Vec<PredictedEvent>, work: &mut dyn SolverWork) -> Result<()> {
+    fn trades(&self, state: &ModelState, row: &ConditionRow, out: &mut Vec<PredictedEvent>,
+        mut stopped: Option<&mut Vec<f64>>, work: &mut dyn SolverWork) -> Result<()> {
         let ConditionRow::Built { trades, .. } = row else { unreachable!() };
         let bbo = bbo_ticks(state, self.tick_atoms, "a trade's marks")?;
         for (index, transition) in trades.iter().enumerate().filter(|(_, transition)| transition.rate > 0.0) {
@@ -1617,15 +1656,30 @@ impl ProductionLaw<'_> {
             };
             let marks_law = &self.market.channels.get(transition.channel).ok_or("unknown trade channel")?.marks;
             let cached = self.resolve(state.core.market, index, transition, work)?;
-            let tail = match cached.unobserved {
-                Some((from, mass)) => {
-                    let tail = saturated_tail(state, resting, &cached.entries)
-                        .ok_or("Unknown: no observed print of this range saturates the FIFO successor to carry its unbounded tail")?;
-                    Some((from, tail, mass))
-                }
-                None => None,
-            };
-            let resolved_mass = cached.covered;
+            let tail = cached.unobserved.and_then(|(from, mass)| {
+                saturated_tail(state, resting, &cached.entries).map(|shares| (from, shares, mass))
+            });
+            let mut missing = cached.missing;
+            let mut resolved_mass = cached.covered;
+            if tail.is_none() && let Some((_, mass)) = cached.unobserved {
+                missing += mass;
+                resolved_mass = cached.entries.iter().map(|e| e.2).sum();
+            }
+            let total = resolved_mass + missing;
+            let rate = transition.rate * (resolved_mass / total);
+            let gap = transition.rate * (missing / total);
+            if (missing > 0. && gap == 0.) || (resolved_mass > 0. && rate == 0.) {
+                return Err("Unknown: trade partition intensity underflows".into());
+            }
+            if let Some(gaps) = stopped.as_mut() {
+                gaps.push(gap);
+            } else if missing > 0. {
+                return Err("Unknown: trade quantity range has uncovered joint mark mass".into());
+            }
+            if resolved_mass == 0. {
+                out.push(PredictedEvent { rate: 0., marks: Vec::new() });
+                continue;
+            }
             let tail_entry = tail.as_ref().map(|(from, _, mass)| (cached.entries.len(), *from, *mass));
             let resolved = cached.entries.iter().map(|(lots, shares, mass)| (*lots, shares, *mass))
                 .chain(tail.iter().map(|(from, shares, mass)| (*from, shares, *mass)));
@@ -1758,8 +1812,8 @@ impl ProductionLaw<'_> {
                 event_marks.try_reserve(marks.len()).map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: trade marks"))?;
                 event_marks.append(&mut marks);
             }
-            normalize(&mut event_marks)?;
-            out.push(PredictedEvent { rate: transition.rate, marks: event_marks });
+            normalize(&event_marks)?;
+            out.push(PredictedEvent { rate, marks: event_marks });
         }
         Ok(())
     }
@@ -2494,7 +2548,7 @@ fn merge_identical(marks: &mut Vec<JointMark>, work: &mut dyn SolverWork) -> Res
     Ok(())
 }
 
-fn normalize(marks: &mut [JointMark]) -> Result<()> {
+fn normalize(marks: &[JointMark]) -> Result<()> {
     let total: f64 = marks.iter().map(|mark| mark.probability).sum();
     if !(total > 0.0) || (total - 1.0).abs() > 64.0 * f64::EPSILON * marks.len().max(1) as f64 {
         return Err("event marks are not one law".into());
@@ -2804,40 +2858,55 @@ impl ProductionLaw<'_> {
     }
 }
 
+impl ProductionLaw<'_> {
+    pub(crate) fn merged_root(
+        &self, state: &ModelState, window: crate::control::publication::BoundaryWindow,
+        release: &crate::control::publication::ReleaseInputs<'_>,
+        counts: crate::control::condition::projection::Projection, work: &mut dyn SolverWork,
+    ) -> Result<Option<crate::control::value::reward_moments::RewardMoments>> {
+        use crate::control::value::reward_moments::RewardMoments;
+        // A stopped packet is an internal boundary, never a fresh cut.
+        if state.print_exit { return Ok(None); }
+        if crate::control::terminal::wealth_is_final(&state.core)
+            && state.core.unreported.iter().all(Option::is_none)
+        {
+            return RewardMoments::deterministic(Interval::point(0.)).map(Some);
+        }
+        let Some(price) = self.growth else { return Ok(None) };
+        let Some(cash) = self.committed_boundary(state, window, release, work)? else { return Ok(None) };
+        cash.continuous_moments(window.duration, price.shift_rate, counts).map(Some)
+    }
+}
+
 impl EventLaw for ProductionLaw<'_> {
     fn censored_post(&self, state: &ModelState, work: &mut dyn SolverWork) -> Result<bool> {
-        // This is a bound on the entire open-and-close path, not an
-        // imputation of a missing print, its service, or a report delay.
-        // Only a flat, as yet unaccepted opening can use it. The frozen
-        // joint price support must actually exist on every active channel.
+        // Pending Posts cannot fill. Once accepted the public packet
+        // partition is valid only without private reweighting, since a
+        // missing label can participate in the same fill-tilt group.
         let c = &state.core;
-        if c.inventory != 0 || c.orders.iter().any(Option::is_some)
+        let resting = c.orders.iter().any(Option::is_some);
+        if c.inventory != 0 || (resting && self.fill_tilt != [0.; 2])
             || c.reduce.is_some() || c.deferred.iter().any(Option::is_some)
             || c.unreported.iter().any(Option::is_some) || c.awaiting_receipt.iter().any(Option::is_some)
-            || c.pending.iter().all(Option::is_none)
+            || (!resting && c.pending.iter().all(Option::is_none))
             || c.pending.iter().flatten().any(|p| p.kind != CommandKind::Post || p.replacement.is_none())
             || self.growth.is_none() || self.queue.is_none() || self.touch.is_none()
             || self.mark.is_err() || self.shift.is_err() || self.phases[0].is_err() || self.phases[1].is_err()
         { return Ok(false); }
-        let Some(ConditionRow::Built { trades, .. }) = self.condition.get(c.market) else { return Ok(false) };
-        let mut gap = false;
-        for (channel, law) in self.market.channels.iter().enumerate() {
-            if !trades.iter().any(|t| t.channel == channel && t.rate > 0.0) { continue; }
-            let Some(classes) = self.response.joint_classes.get(channel) else { return Ok(false) };
-            let mut observed = 0usize;
-            for class in classes {
-                work.charge(class.aligned_marks.len().saturating_add(1))?;
-                if !class.tilt.is_empty() { return Ok(false); }
-                observed = observed.saturating_add(class.aligned_marks.len());
-            }
-            if observed == 0 { return Ok(false); }
-            // Pigeonhole proof, counting duplicate observations only makes
-            // this sufficient test weaker. No iteration over unobserved lots.
-            let width = law.marks.bins.iter().filter(|b| b.probability > 0.0)
-                .map(|b| (b.upper - b.lower + 1) as u128).sum::<u128>();
-            gap |= width > observed as u128;
-        }
-        Ok(gap)
+        self.sparse_marks(c.market, work)
+    }
+
+    fn opening_race(&self, state: &ModelState, work: &mut dyn SolverWork) -> Result<Option<(super::generator::Prediction, f64)>> {
+        let mut events = Vec::new();
+        let (_, rate) = self.predict_clocks(state, &mut events, work, true)?;
+        Ok(Some((super::generator::Prediction { hawkes: None,
+            events: std::sync::Arc::new(events), shift: None }, rate)))
+    }
+
+    fn sparse_frontier(&self, state: &ModelState, work: &mut dyn SolverWork) -> Result<bool> {
+        if state.print_exit { return Ok(true); }
+        if state.core.orders.iter().all(Option::is_none) && state.core.inventory == 0 { return Ok(false); }
+        Ok(self.sparse_marks(state.core.market, work)? && !self.censored_post(state, work)?)
     }
 
     fn beyond_depth_support(&self, state: &ModelState) -> bool {
@@ -2867,7 +2936,17 @@ impl EventLaw for ProductionLaw<'_> {
             return Ok(Some(BoundaryCertificate { moments: RewardMoments::deterministic(Interval::point(0.0))? }));
         }
         let Some(mut growth) = self.committed_boundary(state, window, release, work)? else { return Ok(None) };
-        if self.censored_post(state, work)? {
+        if state.print_exit {
+            if !self.censored_post(state, work)? { return Ok(None); }
+            // The packet has already occurred. Charge one complete
+            // K-bounded price increment before running the future clocks.
+            // With a resting order the stopped packet itself may execute
+            // any portion of the commitment. Never require another print.
+            if state.core.orders.iter().any(Option::is_some) { growth.flat = false; }
+            growth.lower = Interval::point(growth.lower).sub(Interval::point(growth.slope))?.lower;
+            growth.upper = Interval::point(growth.upper).add(Interval::point(growth.slope))?.upper;
+        }
+        if state.print_exit || self.censored_post(state, work)? || self.sparse_frontier(state, work)? {
             // Full commitment only. Unknown support cannot justify a
             // queue, quiet-price or passive completion discount.
             growth.fifo = None;
@@ -2941,7 +3020,38 @@ impl EventLaw for ProductionLaw<'_> {
 }
 
 impl ProductionLaw<'_> {
+    fn sparse_marks(&self, leaf: usize, work: &mut dyn SolverWork) -> Result<bool> {
+        let Some(cache) = self.resolutions else { return self.detect_gap(leaf, work) };
+        if let Some(&gap) = cache.gaps.lock().map_err(|_| "trade gap cache poisoned")?.get(&leaf) {
+            return Ok(gap);
+        }
+        let gap = self.detect_gap(leaf, work)?;
+        work.reserve_memory(4 * std::mem::size_of::<(usize, bool)>())?;
+        cache.gaps.lock().map_err(|_| "trade gap cache poisoned")?.insert(leaf, gap);
+        Ok(gap)
+    }
+
+    fn detect_gap(&self, leaf: usize, work: &mut dyn SolverWork) -> Result<bool> {
+        let Some(ConditionRow::Built { trades, .. }) = self.condition.get(leaf) else { return Ok(false) };
+        let mut gap = false;
+        for (index, t) in trades.iter().enumerate().filter(|(_, t)| t.rate > 0.) {
+            let Some(classes) = self.response.joint_classes.get(t.channel) else { return Ok(false) };
+            work.charge(classes.len())?;
+            if !classes.iter().any(|c| !c.aligned_marks.is_empty()) || classes.iter().any(|c| !c.tilt.is_empty()) {
+                return Ok(false);
+            }
+            let resolved = self.resolve(leaf, index, t, work)?;
+            gap |= resolved.missing > 0.;
+        }
+        Ok(gap)
+    }
+
     fn predict_state(&self, state: &ModelState, out: &mut Vec<PredictedEvent>, work: &mut dyn SolverWork) -> Result<usize> {
+        self.predict_clocks(state, out, work, false).map(|v| v.0)
+    }
+
+    fn predict_clocks(&self, state: &ModelState, out: &mut Vec<PredictedEvent>, work: &mut dyn SolverWork, opening: bool) -> Result<(usize, f64)> {
+        if state.print_exit { return Err("Unknown: stopped packet has no point law".into()); }
         let row = self.condition.get(state.core.market).ok_or("unknown public condition leaf")?;
         let ConditionRow::Built { trades, .. } = row else {
             return Err("Unknown: no observed exposure in this public condition".into());
@@ -2957,9 +3067,15 @@ impl ProductionLaw<'_> {
             return Err("Unknown: no Official Mark for a state whose capital reads it".into());
         }
         let first_trade = out.len();
-        self.trades(state, row, out, work)?;
-        packet::compose(state, self.tick_atoms, self.market, trades.iter().filter(|t| t.rate > 0.).map(|t| t.channel),
-            out, first_trade, work)?;
+        let mut gaps = Vec::new();
+        if opening {
+            crate::control::inventory::reserve_solver_items::<f64>(work, trades.len())?;
+            gaps.reserve_exact(trades.len());
+        }
+        self.trades(state, row, out, opening.then_some(&mut gaps), work)?;
+        let labels = trades.iter().filter(|t| t.rate > 0.).enumerate()
+            .map(|(i, t)| (t.channel, if opening { gaps[i] } else { 0. }));
+        let stopped = packet::compose(state, self.tick_atoms, self.market, labels, out, first_trade, work)?;
         self.shifts(state, out)?;
         if state.core.official_mark_exact_atoms.is_some() {
             let law = self.mark.as_ref().map_err(|reason| unknown(reason))?;
@@ -2983,10 +3099,10 @@ impl ProductionLaw<'_> {
             }
             event.marks = std::mem::take(&mut marks);
             merge_identical(&mut event.marks, work)?;
-            normalize(&mut event.marks)?;
+            normalize(&event.marks)?;
             crate::control::forecast::tilt_fill_marks(state, &mut event.marks, self.fill_tilt, self.tick_atoms)?;
         }
-        Ok(first_trade)
+        Ok((first_trade, stopped))
     }
 }
 
@@ -3016,6 +3132,21 @@ pub(crate) mod tests {
         assert_ne!(original, support(0., 3., 1, 0).0);
         assert_ne!(original, support(2., 3., 0, 0).0);
         assert_ne!(original, support(2., 3., 1, -1).0);
+    }
+
+    #[test]
+    fn merged_cash_includes_adverse_fills_despite_projected_certain_settlement() {
+        let growth = CashGrowth { lower: -2., upper: 1., flat: true, fifo: None,
+            no_shift: Some(Interval::point(1.)), settled: Some((1., Interval::point(1.))),
+            static_print: Some((0., 1, true)), rate: 0., slope: 3., answer_limit: None,
+            reduction_limit: 0, reduction_rate: 0., answer_rate: 0., answer_slope: 0. };
+        let counts = crate::control::condition::projection::Projection {
+            memory_mass: 0., mean: 1., rms: 2.,
+        };
+        let m = growth.continuous_moments(Interval::point(1.), 0., counts).unwrap();
+        assert!(m.mean.contains(-5.) && m.mean.contains(4.));
+        assert!(m.second.contains(64.) && m.second.contains(0.));
+        assert!(m.utility(Interval::point(100.)).unwrap().lower < 0.);
     }
 
     #[test]

@@ -46,6 +46,9 @@ use std::sync::Arc;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ModelState {
+    /// Absorbing exit at a public packet with no identified successor.
+    /// The other coordinates are its *left* limit, never a new live state.
+    pub print_exit: bool,
     pub core: State,
     pub phase: [u8; 2],
     pub funding_cursor: usize,
@@ -55,17 +58,18 @@ pub(crate) struct ModelState {
 /// between calendar segments and does not change the event prediction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct PhysicalState {
+    print_exit: bool,
     core: State,
     phase: [u8; 2],
 }
 
 impl PhysicalState {
     fn of(state: &ModelState) -> Self {
-        Self { core: state.core, phase: state.phase }
+        Self { print_exit: state.print_exit, core: state.core, phase: state.phase }
     }
 
     fn prediction_state(self) -> ModelState {
-        ModelState { core: self.core, phase: self.phase, funding_cursor: 0 }
+        ModelState { print_exit: self.print_exit, core: self.core, phase: self.phase, funding_cursor: 0 }
     }
 }
 
@@ -75,6 +79,7 @@ impl ModelState {
     /// key.
     fn physical_state(self, anchors: &[OrderKey]) -> PhysicalState {
         PhysicalState {
+            print_exit: self.print_exit,
             core: canonical_generations(self.core, anchors),
             phase: self.phase,
         }
@@ -96,13 +101,14 @@ impl ModelState {
         core.time = 0;
         core.fills = counts.map(|count| count.unwrap_or(0));
         core.sent_ns = [None; 2];
-        Self { core, phase, funding_cursor: 0 }
+        Self { print_exit: false, core, phase, funding_cursor: 0 }
     }
 
     /// Remove transient clocks and forecast counts, keeping the Funding cursor.
     pub(crate) fn without_transient(self) -> Self {
         let mut normalized = Self::normalized(self.core, self.phase, None);
         normalized.funding_cursor = self.funding_cursor;
+        normalized.print_exit = self.print_exit;
         normalized
     }
 
@@ -110,7 +116,7 @@ impl ModelState {
     /// counting anchors (`canonical_generations`): the form a canonical
     /// representation and a release table index it by.
     pub(crate) fn canonical(&self) -> Self {
-        Self { core: canonical_generations(self.core, &identity_anchors(None)), phase: self.phase, funding_cursor: self.funding_cursor }
+        Self { print_exit: self.print_exit, core: canonical_generations(self.core, &identity_anchors(None)), phase: self.phase, funding_cursor: self.funding_cursor }
     }
 
     /// The counted fills of each side without the frozen bit, and whether
@@ -462,6 +468,12 @@ pub(crate) trait EventLaw {
     /// can sometimes be enclosed without identifying a point trade law.
     fn censored_post(&self, _state: &ModelState, _work: &mut dyn SolverWork) -> Result<bool> { Ok(false) }
 
+    fn sparse_frontier(&self, _state: &ModelState, _work: &mut dyn SolverWork) -> Result<bool> { Ok(false) }
+
+    /// Known competing clocks and the first unresolved packet hazard.
+    /// Only the stopped cash-moment graph can consume this projection.
+    fn opening_race(&self, _state: &ModelState, _work: &mut dyn SolverWork) -> Result<Option<(Prediction, f64)>> { Ok(None) }
+
     fn predict(&self, state: &ModelState, contract: &crate::contracts::Contract, work: &mut dyn SolverWork) -> Result<Prediction>;
     fn disposal_depth(&self) -> Option<&super::super::model::DisposalDepthLaw> {
         None
@@ -610,7 +622,7 @@ impl Node {
             self.back.state_in_units(self.shape.core, self.lot_unit)
                 .expect("immutable price anchor verified before admission")
         };
-        ModelState { core, phase: self.shape.phase, funding_cursor: self.funding_cursor }
+        ModelState { print_exit: self.shape.print_exit, core, phase: self.shape.phase, funding_cursor: self.funding_cursor }
     }
 
     pub(crate) fn counts(&self) -> [u64; 2] { self.shape.core.fills }
@@ -679,7 +691,7 @@ impl Representatives {
         if back.state_in_units(core, self.lot_unit).ok() != Some(physical.core) {
             return (physical, 0);
         }
-        (PhysicalState { core, phase: physical.phase }, ticks)
+        (PhysicalState { core, ..physical }, ticks)
     }
 
     pub(crate) fn index(&self, state: &ModelState) -> Option<usize> {
@@ -916,9 +928,8 @@ pub(crate) enum RowStatus {
     /// The event law or a successor could not be read; the row is absent
     /// and every value depending on it is unavailable.
     Missing(String),
-    /// A flat delayed Post with incomplete public mark attribution. Not a
-    /// point law. Its full-time cash interval must include nonexecution.
-    CensoredPost,
+    /// First unresolved print before a delayed Post takes effect.
+    StoppedPrint,
     /// The work budget stopped before this row was built.
     Unbuilt,
 }
@@ -1204,7 +1215,7 @@ fn value_successor(
     from: &ModelState,
     PhysicalSuccessor { state: physical, reward, maker, x_increment }: PhysicalSuccessor,
 ) -> Result<Successor> {
-    let state = ModelState { core: physical.core, phase: physical.phase, funding_cursor: from.funding_cursor };
+    let state = ModelState { print_exit: false, core: physical.core, phase: physical.phase, funding_cursor: from.funding_cursor };
     Ok(Successor { state, reward, maker, x_increment })
 }
 
@@ -1352,12 +1363,29 @@ fn node_row(
     // The law reads the physical state alone (the Funding cursor moves
     // only at calendar boundaries): one prediction serves every cursor.
     let physical = PhysicalState::of(state);
-    if prediction.as_ref().is_none_or(|(key, _)| *key != physical) {
-        *prediction = None;
-        let row = law.predict(&physical.prediction_state(), economics.pricing.contract, work)?;
-        *prediction = Some((physical, row));
-    }
-    let (_, predicted) = prediction.as_ref().ok_or("missing physical prediction")?;
+    let race = if retain_rewards && counting.is_none() && law.censored_post(state, work)? {
+        law.opening_race(state, work)?
+    } else { None };
+    let predicted = if let Some((known, rate)) = &race {
+        if !rate.is_finite() || *rate <= 0.0 { return Err("Unknown: invalid censored packet rate".into()); }
+        use crate::control::value::reward_moments::RewardEdge;
+        work.reserve_memory(2 * std::mem::size_of::<(usize, RewardEdge)>() + 2 * std::mem::size_of::<(usize, (f64, f64))>())?;
+        let target = representatives.register(&ModelState { print_exit: true, ..*state }, Some((work, true)))?;
+        // The continuation includes the entire unknown jump (including
+        // possible execution). Its cash must not also be charged here.
+        let mut edge = RewardEdge::new(target);
+        edge.absorb(*rate, Interval::point(0.0))?;
+        row.reward_marks.insert(target, edge);
+        row.entries.insert(target, (*rate, 0.0));
+        known
+    } else {
+        if prediction.as_ref().is_none_or(|(key, _)| *key != physical) {
+            *prediction = None;
+            let row = law.predict(&physical.prediction_state(), economics.pricing.contract, work)?;
+            *prediction = Some((physical, row));
+        }
+        &prediction.as_ref().ok_or("missing physical prediction")?.1
+    };
     let events = &predicted.events;
     {
         // The running capital time of the state's actual orders and its
@@ -1826,13 +1854,9 @@ impl RowAssembly {
                 return Err(reason);
             }
             let state = representatives.nodes[index].state();
-            // A censored root has no point generator and is never reused as
-            // one. The rolling reader must independently certify all the
-            // cash moments for every duration including the zero-fill case.
-            if retain_rewards && counting.is_none() && self.shared_horizon_ns.is_some()
-                && index < seeds && law.censored_post(&state, work)?
-            {
-                built[index] = Err(RowStatus::CensoredPost);
+            if state.print_exit {
+                if !retain_rewards || counting.is_some() { return Err("stopped print in point prediction".into()); }
+                built[index] = Err(RowStatus::StoppedPrint);
                 reach[index - first].p = -1.0;
                 next += 1;
                 continue;
@@ -1902,6 +1926,12 @@ impl RowAssembly {
                                 // finish recognizes the certified empty terminal.
                                 continue;
                             }
+                            let successor = representatives.nodes[target].state();
+                            if successor.print_exit {
+                                built[target] = Err(RowStatus::StoppedPrint);
+                                reach[target - first].p = -1.0;
+                                continue;
+                            }
                             let width = match boundary_width.as_mut() {
                                 Some(width) => width(&representatives.nodes[target].state(), work)?,
                                 None => [f64::INFINITY, 0.0, 0.0],
@@ -1912,7 +1942,7 @@ impl RowAssembly {
                             // all its incoming transitions intact. Each
                             // calendar piece must recertify the suffix.
                             if local_floor.is_some() && width[0].is_finite()
-                                && law.beyond_depth_support(&representatives.nodes[target].state())
+                                && (law.beyond_depth_support(&successor) || law.sparse_frontier(&successor, work)?)
                             {
                                 reach[target - first].p = -1.0;
                                 continue;
@@ -2204,7 +2234,7 @@ impl JointRows {
         let mut certified = vec![true; n];
         let mut stack: Vec<usize> = (0..n).filter(|&i| match self.status[i] {
             RowStatus::Built => false,
-            RowStatus::Unbuilt | RowStatus::CensoredPost => !boundary[i],
+            RowStatus::Unbuilt | RowStatus::StoppedPrint => !boundary[i],
             RowStatus::Missing(_) => true,
         }).collect();
         for &i in &stack {
@@ -2212,7 +2242,7 @@ impl JointRows {
         }
         // A certified boundary is a leaf: its (truncated) entries are
         // covered by its certificate, not read.
-        let leaf = |i: usize| matches!(self.status[i], RowStatus::Unbuilt | RowStatus::CensoredPost) && boundary[i];
+        let leaf = |i: usize| matches!(self.status[i], RowStatus::Unbuilt | RowStatus::StoppedPrint) && boundary[i];
         while let Some(j) = stack.pop() {
             for &i in &source[incoming[j]..incoming[j + 1]] {
                 if certified[i] && !leaf(i) {

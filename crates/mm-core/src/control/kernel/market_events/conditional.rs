@@ -119,7 +119,7 @@ impl ProductionLaw<'_> {
                     Err(e) if e.starts_with("Unknown:") && !work.refused_since(before) => continue,
                     Err(e) => return Err(e),
                 };
-                if resolved.unobserved.is_some() {
+                if resolved.missing > 0. || resolved.unobserved.is_some() {
                     continue;
                 }
                 let mut batch = u64::MAX;

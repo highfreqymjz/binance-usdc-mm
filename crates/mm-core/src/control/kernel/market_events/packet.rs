@@ -8,6 +8,9 @@ use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Default, Eq, Ord, PartialEq, PartialOrd)]
 struct Impact {
+    // At least one label has no identified joint successor. This atom
+    // absorbs the entire packet, including every other label's effect.
+    stopped: bool,
     service: [u64; 2],
     touch: [u64; 2],
     away: [u64; 2],
@@ -33,6 +36,12 @@ impl Impact {
     }
 
     fn add(mut self, rhs: Self, caps: &Self) -> Result<Self> {
+        if self.stopped || rhs.stopped {
+            return Ok(Self {
+                stopped: true,
+                ..Self::default()
+            });
+        }
         for i in 0..2 {
             self.service[i] = self.service[i]
                 .saturating_add(rhs.service[i])
@@ -126,13 +135,31 @@ pub(super) fn compose(
     state: &ModelState,
     tick: i64,
     law: &crate::joint::hawkes::Parameters,
-    labels: impl Iterator<Item = usize>,
+    labels: impl Iterator<Item = (usize, f64)>,
     events: &mut Vec<PredictedEvent>,
     start: usize,
     work: &mut dyn SolverWork,
-) -> Result<()> {
+) -> Result<f64> {
+    // Each label provides the rate of the unresolved part separately.
+    // event.rate carries *only* the identified part, with conditional marks.
     if law.packet_sizes.last().is_none_or(|p| p.0 == 1) || events.len() == start {
-        return Ok(());
+        let mut lost = 0.;
+        let mut n = 0;
+        for (_, r) in labels {
+            lost += r;
+            n += 1;
+        }
+        if n != events.len() - start {
+            return Err("packet label count mismatch".into());
+        }
+        if lost > 0. {
+            let mut index = 0;
+            events.retain(|e| {
+                index += 1;
+                index <= start || e.rate > 0.
+            });
+        }
+        return Ok(lost);
     }
     let (den, _) = law.packet_totals()?;
     let core = &state.core;
@@ -150,20 +177,36 @@ pub(super) fn compose(
                 .saturating_add(o.remaining);
         }
     }
-    let rate: f64 = events[start..].iter().map(|e| e.rate).sum();
-    let mut labels = labels;
+    reserve_solver_items::<(usize, f64)>(work, events.len() - start)?;
+    let labels: Vec<_> = labels.collect();
+    let rate: f64 = events[start..]
+        .iter()
+        .zip(&labels)
+        .map(|(e, (_, missing))| e.rate + missing)
+        .sum();
+    let stop = Impact {
+        stopped: true,
+        ..Impact::default()
+    };
+    let mut labels = labels.into_iter();
     let rho = law.shared_direction;
     let mut single = Distribution::new();
     let mut grouped = BTreeMap::<usize, (f64, Distribution)>::new();
     for event in events.drain(start..) {
-        let i = labels.next().ok_or("missing packet channel")?;
+        let (i, missing) = labels.next().ok_or("missing packet channel")?;
         let mut conditional = if rho > 0. {
             let cell = grouped.entry(i).or_default();
-            cell.0 += event.rate;
+            cell.0 += event.rate + missing;
             Some(&mut cell.1)
         } else {
             None
         };
+        if missing > 0. {
+            put(&mut single, stop, missing / rate, work)?;
+            if let Some(d) = conditional.as_deref_mut() {
+                put(d, stop, missing, work)?;
+            }
+        }
         work.charge(event.marks.len())?;
         for m in event.marks {
             if m.probability == 0. {
@@ -181,6 +224,9 @@ pub(super) fn compose(
     }
     let mut all = Distribution::new();
     let mut mix = |distribution: Distribution, weight: f64| -> Result<()> {
+        if weight == 0. {
+            return Ok(());
+        }
         let mut power = Distribution::from([(Impact::default(), 1.)]);
         let mut size = 0;
         for &(k, n) in &law.packet_sizes {
@@ -213,14 +259,33 @@ pub(super) fn compose(
         }
         mix(conditional, rho * channel_rate / rate)?;
     }
+    let missing = all.remove(&stop).unwrap_or(0.);
+    let known = if missing == 0. {
+        1.
+    } else {
+        all.values().sum::<f64>()
+    };
+    if (missing + known - 1.).abs() > 64. * f64::EPSILON * (all.len() + 1) as f64 {
+        return Err("Unknown: packet mass does not close".into());
+    }
+    if known == 0. {
+        return Ok(rate);
+    }
     reserve_solver_items::<(JointMark, [Change; 7])>(work, all.len())?;
     let mut marks = all
         .into_iter()
-        .map(|(x, p)| x.mark(state, bbo, tick, p))
+        .map(|(x, p)| x.mark(state, bbo, tick, p / known))
         .collect::<Result<Vec<_>>>()?;
     normalize(&mut marks)?;
-    events.push(PredictedEvent { rate, marks });
-    Ok(())
+    let stopped = rate * missing;
+    if (missing > 0. && stopped == 0.) || rate * known == 0. {
+        return Err("Unknown: packet hazard underflows".into());
+    }
+    events.push(PredictedEvent {
+        rate: rate * known,
+        marks,
+    });
+    Ok(stopped)
 }
 
 #[cfg(test)]
@@ -263,11 +328,29 @@ mod tests {
                 }],
             });
         }
+        // One unit of the second channel's three units is unobserved.
+        // Fully identified K=2 mass is the mixture of (3/4)^2 and
+        // 1/4 + (3/4)(2/3)^2. Censor the whole packet on the complement.
+        let mut partial = events.clone();
+        partial[1].rate = 2.;
+        let stopped = compose(
+            &state,
+            1,
+            &process,
+            [(0, 0.), (1, 1.)].into_iter(),
+            &mut partial,
+            0,
+            &mut usize::MAX.clone(),
+        )
+        .unwrap();
+        assert!((stopped - 41. / 24.).abs() < 1e-14);
+        assert!((partial[0].rate + stopped - 4.).abs() < 1e-14);
+        normalize(&partial[0].marks).unwrap();
         compose(
             &state,
             1,
             &process,
-            0..2,
+            (0..2).map(|i| (i, 0.)),
             &mut events,
             0,
             &mut usize::MAX.clone(),

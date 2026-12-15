@@ -85,7 +85,7 @@ pub struct Publication {
 }
 
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
-    fingerprint(&("control-learner-v70", policy, binding))
+    fingerprint(&("control-learner-v71", policy, binding))
 }
 
 // ---------------------------------------------------------------- market statistics
@@ -144,6 +144,9 @@ struct MarketStatistics {
 #[derive(Default, Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct ConditionExposureStatistics {
+    // Identity of the packet that can still receive simultaneous labels.
+    #[serde(deserialize_with = "Option::deserialize")]
+    endpoint_ns: Option<u64>,
     parameters_sha256: Option<String>,
     /// The most recent covered stay-time points under these parameters,
     /// oldest first. When the calibration memory budget is reached the
@@ -173,24 +176,14 @@ impl ConditionExposureStatistics {
 
     fn record(&mut self, before: &State, after: &State, event: &Event) {
         let channel = Self::excited_channel(before, after, event);
-        // An event at an instant the clock did not pass is counted with the
-        // stay that ended at that instant (the newest point, of the same
-        // parameters): same-instant events differ from it only by the
-        // excitation of the earlier ones at that instant (declared).
-        if self.complete && after.clock_ns == before.clock_ns
-            && let Some(channel) = channel
-            && after.model.as_deref().is_some_and(|model| self.parameters_sha256.as_deref() == Some(model.market.parameters_sha256.as_str()))
-            && self.count_same_instant(channel)
-        {
-            return;
-        }
         if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
-            || after.clock_ns <= before.clock_ns
+            || after.clock_ns < before.clock_ns
             || before.book.invalid.is_some()
             || after.book.invalid.is_some()
             || before.public_sources.values().any(|source| source.identified_gap())
             || after.public_sources.values().any(|source| source.identified_gap())
         {
+            self.endpoint_ns = None;
             return;
         }
         let (Some(model), Some(next_model), Some(market), Some(next_market)) = (
@@ -206,6 +199,15 @@ impl ConditionExposureStatistics {
             return;
         }
         let parameters_sha256 = &model.market.parameters_sha256;
+        if after.clock_ns == before.clock_ns {
+            if self.complete && self.endpoint_ns == Some(after.clock_ns)
+                && self.parameters_sha256.as_ref() == Some(parameters_sha256)
+                && let Some(channel) = channel
+            {
+                self.count_same_instant(channel);
+            }
+            return;
+        }
         // A failed interval closes this sample. Start a new contiguous
         // sample instead of mixing through a gap or poisoning the law forever.
         if !self.complete || self.parameters_sha256.as_deref() != Some(parameters_sha256) {
@@ -226,6 +228,7 @@ impl ConditionExposureStatistics {
             memory.h, features, seconds, model.market.parameters.channels.len(), channel,
             after.calibration_index_budget_bytes() as usize,
         );
+        self.endpoint_ns = self.complete.then_some(after.clock_ns);
     }
 
     /// One more event of `channel` at an instant the clock did not pass,
@@ -239,9 +242,9 @@ impl ConditionExposureStatistics {
 
     /// A stay of `seconds` at intensity memory `memory` and covariates
     /// `features`, ended by one event of `channel` (a trade received at its
-    /// end) or by none: merged into the newest point when its memory and
-    /// covariates are the same, else retained as a new point within
-    /// `budget` bytes.
+    /// end) or by none. Only uninterrupted zero-memory, event-free
+    /// prefixes have identical compensators after concatenation. Never
+    /// move an earlier packet to the end of a later interval.
     fn add_stay(
         &mut self, memory: Vec<Vec<f64>>, features: Vec<f64>, seconds: f64, channels: usize,
         channel: Option<usize>, budget: usize,
@@ -257,7 +260,8 @@ impl ConditionExposureStatistics {
         }
         if let Some(last) = self.points.back_mut()
             && last.memory == memory && last.features == features
-            && last.events.len() == events.len()
+            && last.events.len() == events.len() && last.events.iter().all(|&n| n == 0)
+            && memory.iter().flatten().all(|&h| h == 0.)
         {
             last.seconds += seconds;
             for (total, count) in last.events.iter_mut().zip(&events) {
@@ -489,8 +493,10 @@ impl CandidateExposure {
                 memory.h.clone(), features, (after.clock_ns - before.clock_ns) as f64 / 1e9,
                 law.parameters.channels.len(), channel, after.calibration_index_budget_bytes() as usize,
             );
+            self.exposure.endpoint_ns = self.exposure.complete.then_some(after.clock_ns);
         } else if let Some(channel) = channel
-            && end == start
+            && after.clock_ns == before.clock_ns
+            && self.exposure.complete && self.exposure.endpoint_ns == Some(after.clock_ns)
             && covered
         {
             self.exposure.count_same_instant(channel);
@@ -1301,7 +1307,7 @@ mod touch_evidence_tests {
     #[test]
     fn condition_exposure_keeps_the_recent_window() {
         let point = |seconds: f64, h: f64| mm_core::control::model::ConditionExposurePoint {
-            memory: vec![vec![h]], features: mm_core::control::model::MarketFeature::test_values(), seconds, events: Vec::new(),
+            memory: vec![vec![h]], features: mm_core::control::model::MarketFeature::test_values(), seconds, events: vec![0],
         };
         let mut statistics = super::ConditionExposureStatistics {
             parameters_sha256: Some("a".repeat(64)), complete: true, ..Default::default()
@@ -1322,8 +1328,8 @@ mod touch_evidence_tests {
     }
 
     /// A stay is ended by the trade received at its end: its channel
-    /// counts one on that stay's point; a stay at the same memory and
-    /// covariates merges seconds and counts; a trade at an instant the
+    /// counts one on that stay's point. Equal starting memory must not
+    /// move a packet into a later stay. A trade at an instant the
     /// clock did not pass counts with the newest point; a new memory is a
     /// new point; a stay of no time records nothing.
     #[test]
@@ -1335,14 +1341,15 @@ mod touch_evidence_tests {
         let budget = 1 << 20;
         statistics.add_stay(vec![vec![0.5]], vec![1.0], 2.0, 2, Some(1), budget);
         statistics.add_stay(vec![vec![0.5]], vec![1.0], 1.0, 2, None, budget);
-        assert_eq!(statistics.points.len(), 1);
-        assert_eq!((statistics.points[0].seconds, statistics.points[0].events.clone()), (3.0, vec![0, 1]));
+        assert_eq!(statistics.points.len(), 2);
+        assert_eq!((statistics.points[0].seconds, statistics.points[0].events.clone()), (2.0, vec![0, 1]));
         assert!(statistics.count_same_instant(0));
-        assert_eq!(statistics.points[0].events, vec![1, 1]);
+        assert_eq!(statistics.points[0].events, vec![0, 1]);
+        assert_eq!(statistics.points[1].events, vec![1, 0]);
         statistics.add_stay(vec![vec![0.9]], vec![1.0], 0.5, 2, Some(0), budget);
         statistics.add_stay(vec![vec![0.9]], vec![1.0], 0.0, 2, Some(0), budget);
-        assert_eq!(statistics.points.len(), 2);
-        assert_eq!((statistics.points[1].seconds, statistics.points[1].events.clone()), (0.5, vec![1, 0]));
+        assert_eq!(statistics.points.len(), 3);
+        assert_eq!((statistics.points[2].seconds, statistics.points[2].events.clone()), (0.5, vec![1, 0]));
         assert_eq!(statistics.covered_seconds, 3.5);
     }
 

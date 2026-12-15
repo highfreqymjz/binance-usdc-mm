@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 225;
+pub const STATE_VERSION: u32 = 226;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -3187,9 +3187,11 @@ impl State {
         // An unresolved crossing is internal to the aggregated cell. Do
         // not invent an exponential waiting time. A compound jump is
         // projected once, never by chaining singleton successor indices.
-        let partition = if crossings > 0 || joint {
-            &coarse
-        } else { proposed };
+        let projection = if crossings > 0 || joint {
+            Some(crate::control::condition::projection::merged(model, proposed, &cut.memory_h, seconds, work)
+                .map_err(|why| format!("Unknown: merged Hawkes count bound: {why}"))?)
+        } else { None };
+        let partition = if projection.is_some() { &coarse } else { proposed };
         let law_started = std::time::Instant::now();
         let refused_before = work.refusals();
         let mut law = kernel::market_events::ProductionLaw::from_model(model, mark, tick, partition, Some(&self.condition_cache), work)
@@ -3210,7 +3212,14 @@ impl State {
         law.attach_predictions(memo.clone());
         let law_ns = u64::try_from(law_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let (leaves, rows) = &*law.chain;
+        let condition = pipeline::cut_condition(&cut, leaves, parameters)?;
+        let first_packet_horizon_ns = bridge_ns - now_ns;
+        let first_packet_survival_gap = rows.get(condition).and_then(|row| row.survival_gap(
+            parameters, &cut.memory_h, &cut.features, first_packet_horizon_ns as f64 / 1e9,
+        ));
         let with_condition = |stages: publication::ReleaseStages| publication::ReleaseStages {
+            first_packet_survival_gap,
+            first_packet_horizon_ns: Some(first_packet_horizon_ns),
             event_law_ns: law_ns,
             condition_stays: leaves.stays.len(),
             condition_segments: leaves.leaves.iter().map(|leaf| leaf.points.len()).sum(),
@@ -3230,7 +3239,6 @@ impl State {
             fill_fee: crate::control::reward::MakerFee::new(cut.contract, cut.now_ns)
                 .and_then(|fee| fee.with_fee_residual_law(&model.execution.fee_residual)).ok(),
         };
-        let condition = pipeline::cut_condition(&cut, &law.chain.0, parameters)?;
         // The cut's depth domain under this law's depth queue.
         let domain = reference::Domain { depth: reference::Domain::depth_at_cut(&cut, law.queue), ..domain };
         let decision_law = decide::DecisionLaw { phases: &phases, condition, domain };
@@ -3273,11 +3281,13 @@ impl State {
         let prefix = incumbent.map_or(shell, |old| {
             let solve = old.solve;
             let progress = if !reprice && !refine_frontier && same_bookings && solve.baseline_valued && solve.stages.positive_candidates == 0 {
-                // An interval over the entire commitment has no point
-                // generator to refine. Rotate instead of compounding that
-                // same missing evidence into a growing prefix.
-                solve.candidates_valued.saturating_sub(solve.stages.censored_posts)
-                    .min(solve.candidates_total)
+                // Count decisions, not graph rows. One candidate may reach
+                // many stopped packets and many candidates can share one.
+                // Do not widen on unresolved censored reads alone.
+                let blocked = if solve.stages.stopped_print_rows > 0 {
+                    solve.stages.unresolved_candidates
+                } else { 0 };
+                solve.candidates_valued.saturating_sub(blocked).min(solve.candidates_total)
             } else { 0 };
             solve.candidates_total.saturating_add(progress).max(shell)
         });
@@ -3360,7 +3370,7 @@ impl State {
             wealth: exposure.wealth.ok_or("Unknown: the release exposure has no reconciled wealth")?, exposure_ended: exposure.ended.as_deref(), now_ns, operating_end_ns, bridge_ns, cutoff_ns: funding.disposal_cutoff_ns,
             funding: &settlements, budget: resolution, rolling,
         };
-        let mut published = publication::build(&inputs, work).inspect_err(|_| {
+        let mut published = publication::build(&inputs, projection.map(|p| (&events, p)), work).inspect_err(|_| {
             // Retained predictions must not hold the memory a pass needs.
             if work.refused_since(refused_before) {
                 self.condition_cache.release_predictions(&memo);
@@ -3852,6 +3862,9 @@ impl State {
     fn check_control_binding(&self, model: &Model, snapshot: &ControlSnapshot) -> Result<()> {
         snapshot.validate()?;
         let continuation = snapshot.continuation.as_ref();
+        if let Some(table) = &continuation.released {
+            table.validate_partition_binding(model)?;
+        }
         self.check_official_mark_risk_units(continuation)?;
         if let Some(response) = continuation.price_response() {
             if response.market_parameters_sha256 != model.market.parameters_sha256 {
@@ -4316,6 +4329,7 @@ impl State {
                 .and_then(crate::control::reward::positive_wealth)
         }).transpose()?;
         Ok(ControlInputs {
+            post_cursor: None,
             volume_rate: self.config.volume_progress.as_ref().and_then(|v| v.required_rate(self, now_ns)),
             now_ns,
             economic_wealth,
@@ -4558,13 +4572,17 @@ impl State {
         if !self.control_cuts_verified {
             return Err("Unknown: installed control requires WAL cut verification".into());
         }
-        let inputs = self.control_inputs_for_model(model, market, now_ns, &account)?;
+        let mut inputs = self.control_inputs_for_model(model, market, now_ns, &account)?;
         // Unreadable request windows make the decision Unknown before any
         // search is paid for.
         let window_reset_ns = Self::next_window_reset_ns(&inputs, now_ns)?;
         let epochs = crate::control::snapshot::EpochTrace::of(
             core_cut.clone(), release.model_install.clone(), model.sha256()?, release.control,
         )?;
+        inputs.post_cursor = self.last_decision.as_deref()
+            .filter(|record| record.epochs.value_sha256 == epochs.value_sha256
+                && record.execution_signature == execution_signature)
+            .and_then(|record| record.decision.live_scan?.next_post);
         let (mut decision, decision_working_cut) = {
             let needs_working_cut = matches!(
                 &release.control.continuation.approximation,
@@ -4741,7 +4759,16 @@ impl State {
         if !control.covers(now_ns) {
             return Err("Unknown: local operating publication expired or not yet active".into());
         }
-        self.model.as_ref().ok_or("Funding validation lacks an installed model")?;
+        let model = self.model.as_ref().ok_or("Funding validation lacks an installed model")?;
+        // Deferred decisions and durable economic attempts can outlive the
+        // cut that read the table. Decay is harmless, new packets need not be.
+        if let Some(bound) = control.continuation.released.as_ref().and_then(|t| t.merged_memory_mass) {
+            let market = self.market.as_deref().filter(|m| m.degraded.is_none())
+                .ok_or("Unknown: merged Hawkes memory unavailable")?;
+            let mut memory = market.memory.clone();
+            memory.advance(&model.market.parameters, model.model_time(now_ns)?)?;
+            crate::control::condition::projection::check_memory(&model.market.parameters, &memory.h, bound)?;
+        }
         self.check_control_applicability(control, now_ns)?;
         Ok(control)
     }
@@ -5184,7 +5211,7 @@ impl State {
     fn apply_decision(&mut self, record: &Arc<DecisionRecord>, now_ns: u64) -> Result<()> {
         self.clock(now_ns)?;
         let model = self.model.clone().ok_or("decision without an installed model")?;
-        let execution_signature = self.execution_signature_like(&record.execution_signature)?;
+        let execution_signature = self.execution_signature()?;
         // A decision evaluated off the event thread binds the earlier cut it
         // was evaluated at: no order or command changed since (same execution
         // signature), the cut is no older than the model's market freshness,
@@ -6061,6 +6088,12 @@ impl State {
         if (maker && !self.model_cuts_verified) || (needs_evidence && !self.control_cuts_verified) {
             return Err("command requires verified installation evidence".into());
         }
+        // A merged decision requires a certified bound through send.
+        if needs_evidence && let (Some(model), Some(table)) = (&self.model,
+            self.control.as_ref().and_then(|c| c.continuation.released.as_ref()))
+        {
+            table.validate_partition_binding(model)?;
+        }
         Ok(())
     }
     fn check_maker_commitment(&self, intent: &Intent, now_ns: u64) -> Result<()> {
@@ -6116,15 +6149,6 @@ impl State {
             })
             .clone()
             .map_err(Into::into)
-    }
-
-    /// The signature in the version a committed record was written with.
-    pub(crate) fn execution_signature_like(&self, recorded: &str) -> Result<String> {
-        if recorded.starts_with("active-v1:") {
-            return self.execution_fingerprint(&self.venue_sweep)
-                .map(|fingerprint| format!("active-v1:{fingerprint}"));
-        }
-        self.execution_signature()
     }
 
     fn execution_fingerprint(&self, sweep: &impl Serialize) -> Result<String> {
@@ -6248,7 +6272,7 @@ impl State {
             return now_ns.checked_add(1).ok_or_else(|| "decision review clock exhausted".into());
         }
         if now_ns >= last.reevaluate_ns
-            || last.execution_signature != self.execution_signature_like(&last.execution_signature)?
+            || last.execution_signature != self.execution_signature()?
         {
             return Ok(now_ns);
         }
