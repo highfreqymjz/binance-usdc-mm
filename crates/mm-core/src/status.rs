@@ -172,9 +172,6 @@ pub struct DecisionSummary {
     pub omissions: usize,
     pub prepared_commands: usize,
     pub economic_qualification: crate::control::select::EconomicQualification,
-    /// Present when a command outcome had no point law: the supports the
-    /// decision was judged over.
-    pub outcome_support: Option<crate::control::select::OutcomeSupport>,
     pub current: bool,
 }
 
@@ -284,7 +281,6 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
                 omissions: record.decision.omitted_count(),
                 prepared_commands: record.plan.commands.len(),
                 economic_qualification: record.decision.economic_qualification,
-                outcome_support: record.decision.outcome_support,
                 current: decision_current(state, record, now_ns)?,
             })
         })

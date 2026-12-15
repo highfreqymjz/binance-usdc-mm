@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 239;
+pub const STATE_VERSION: u32 = 240;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -213,6 +213,7 @@ pub struct ReleaseMetrics {
 /// The compatible Model+Value release of one decision (`State::compatible_release`).
 struct CompatibleRelease<'a> {
     account: ControlAccountCut,
+    memory_h: Option<Vec<Vec<f64>>>,
     model: &'a Arc<Model>,
     /// The WAL record that installed `model`.
     model_install: &'a crate::control::model::Watermark,
@@ -3077,7 +3078,7 @@ impl State {
         let installed=self.model.as_deref().ok_or("Unknown: missing market basis")?;
         if !model.market.shares_memory_basis(&installed.market){return Err("Unknown: market basis changed".into())}
         let account=self.control_account_cut(now_ns)?;
-        let cut=self.control_inputs_for_model(model,market,now_ns,&account)?;
+        let cut=self.control_inputs_for_model(model,market,now_ns,&account,None)?;
         if cut.economic_wealth.is_none_or(|v|v.lower<=0.) {return Err("Unknown: operating wealth".into())}
         MakerFee::new(contract,now_ns)?.with_fee_residual_law(&model.execution.fee_residual)?;
         MakerFee::taker(contract,now_ns)?;
@@ -3981,7 +3982,7 @@ impl State {
         let model = self.model.as_deref().ok_or("no installed model")?;
         let market = self.market.as_ref().ok_or("no market state")?;
         let account = self.control_account_cut(now_ns)?;
-        self.control_inputs_for_model(model, market, now_ns, &account)
+        self.control_inputs_for_model(model, market, now_ns, &account, None)
     }
 
     fn control_inputs_for_model(
@@ -3990,6 +3991,7 @@ impl State {
         market: &MarketState,
         now_ns: u64,
         account: &ControlAccountCut,
+        checked_memory: Option<Vec<Vec<f64>>>,
     ) -> Result<ControlInputs<'_>> {
         if let Some(reason) = market.degraded.as_ref().or(self.model_unavailable.as_ref()) {
             return Err(format!("Unknown: market coordinates unavailable: {reason}"));
@@ -4021,7 +4023,10 @@ impl State {
         }
         // A background cut and the Trader may have different excitations
         // at the same nanosecond. Read only this cut's immutable memory.
-        let memory_h = Self::decayed_memory(model, market, now_ns)?;
+        let memory_h = match checked_memory {
+            Some(h) => h,
+            None => Self::decayed_memory(model, market, now_ns)?,
+        };
         if self.ledger.position % units.lot != 0 {
             return Err("position is not a lot multiple".into());
         }
@@ -4066,7 +4071,6 @@ impl State {
         Ok(ControlInputs {
             protective: self.exit_tier() == ExitTier::Reduce,
             ask_first: market.flow.as_ref().is_some_and(|f| f.ask_first()),
-            post_cursor: None,
             volume_rate: self.config.volume_progress.as_ref().and_then(|v| v.required_rate(self, now_ns)),
             now_ns,
             economic_wealth,
@@ -4265,15 +4269,15 @@ impl State {
         release_solver_scratch: fn(u64),
     ) -> Result<crate::control::select::FillForecastOutcome> {
         let started = std::time::Instant::now();
-        let CompatibleRelease { model, control, account, .. } = self.compatible_release(decision.now_ns)?;
-        if model.sha256()? != decision.model_sha256 {
+        let CompatibleRelease { model, control, account, memory_h, .. } = self.compatible_release(decision.now_ns)?;
+        if control.model_sha256 != decision.model_sha256 {
             return Err("the decision's model is not this cut's".into());
         }
         if control.sha256()? != decision.basis_sha256 {
             return Err("the decision's publication is not this cut's".into());
         }
         let market = self.market.as_deref().ok_or("no market state")?;
-        let inputs = self.control_inputs_for_model(model, market, decision.now_ns, &account)?;
+        let inputs = self.control_inputs_for_model(model, market, decision.now_ns, &account, memory_h)?;
         let mut work = crate::control::inventory::ResourceLimitedWork::new(
             control.continuation.inventory_boundary.maximum_solver_work,
             check_solver_resources,
@@ -4281,7 +4285,7 @@ impl State {
             crate::control::inventory::ResourceLimitedWork::budget(decision.now_ns, decision.review_ns),
         )?.with_scratch_release(release_solver_scratch);
         crate::control::select::fill_forecasts_of_decision(
-            &inputs, model, control, &self.surface, decision, &mut work,
+            &inputs, model, &self.surface, decision, &mut work,
         )
     }
 
@@ -4311,18 +4315,14 @@ impl State {
         if !self.control_cuts_verified {
             return Err("Unknown: installed control requires WAL cut verification".into());
         }
-        let mut inputs = self.control_inputs_for_model(model, market, now_ns, &account)?;
+        let inputs = self.control_inputs_for_model(model, market, now_ns, &account, release.memory_h)?;
         // Unreadable request windows make the decision Unknown before any
         // search is paid for.
         let window_reset_ns = Self::next_window_reset_ns(&inputs, now_ns)?;
         let epochs = crate::control::snapshot::EpochTrace::of(
-            core_cut.clone(), release.model_install.clone(), model.sha256()?, release.control,
+            core_cut.clone(), release.model_install.clone(), release.control.model_sha256.clone(), release.control,
         )?;
-        inputs.post_cursor = self.last_decision.as_deref()
-            .filter(|record| record.epochs.value_sha256 == epochs.value_sha256
-                && record.execution_signature == execution_signature)
-            .and_then(|record| record.decision.live_scan?.next_post);
-        let (mut decision, decision_working_cut) = {
+        let (decision, decision_working_cut) = {
             let needs_working_cut = matches!(
                 &release.control.continuation.approximation,
                 crate::control::snapshot::ContinuationApproximation::Released
@@ -4347,7 +4347,7 @@ impl State {
                 Vec::new(), Vec::new(),
             ));
             let decision = crate::control::select::optimize_live_quotes(
-                &inputs, model, control, &self.surface, review_ns, started, check_solver_resources,
+                &inputs, model, control, &self.surface, &epochs, review_ns, started, check_solver_resources,
                 |plan, review_ns, work| {
                     let mut buffers = overlay.borrow_mut();
                     let (overlay, certain) = &mut *buffers;
@@ -4358,7 +4358,6 @@ impl State {
             )?;
             (decision, working_cut)
         };
-        decision.retain_execution_evidence();
         let review_ns = decision.review_ns;
         let mut plan = Plan::default();
         let mut certificate = None;
@@ -4384,19 +4383,7 @@ impl State {
             None
         };
         let economic_observation = Some(economic_observation);
-        let mut reevaluate_ns = window_reset_ns
-            .map_or(review_ns, |reset| reset.min(review_ns));
-        // A quiet feed need not strand a partial Post scan until its
-        // market facts expire. Continue only while the cursor advances,
-        // stopping on wrap or a stalled tuple. No change to send validity.
-        if plan.commands.is_empty()
-            && let Some(scan) = decision.live_scan
-            && scan.budget_ended
-            && let Some(next) = scan.next_post
-            && inputs.post_cursor.is_none_or(|prior| next > prior)
-        {
-            reevaluate_ns = reevaluate_ns.min(now_ns.saturating_add(scan.elapsed_ns.max(1)));
-        }
+        let reevaluate_ns = window_reset_ns.map_or(review_ns, |reset| reset.min(review_ns));
         Ok(DecisionRecord {
             reevaluate_ns,
             sequence: self.sequence,
@@ -4488,28 +4475,28 @@ impl State {
         let model = self.model.as_ref().ok_or("no installed model")?;
         let model_install = self.model_install.as_ref()
             .ok_or("Unknown: the installed model has no bound installation record")?;
-        let (control, account) = self.publication_with_account(now_ns)?;
+        let (control, account, memory_h) = self.publication_with_account(now_ns)?;
         if control.model_sha256.as_str() != model.sha256()? {
             return Err("Unknown: the published value release belongs to another model".into());
         }
         if control.authorization_sha256 != self.authorization_identity()? {
             return Err("Unknown: the published value release was solved under another authorization".into());
         }
-        Ok(CompatibleRelease { model, model_install, control, account })
+        Ok(CompatibleRelease { model, model_install, control, account, memory_h })
     }
 
     fn current_publication(&self, now_ns: u64) -> Result<&ControlSnapshot> {
-        self.publication_with_account(now_ns).map(|(control, _)| control)
+        self.publication_with_account(now_ns).map(|(control, _, _)| control)
     }
 
-    fn publication_with_account(&self, now_ns: u64) -> Result<(&ControlSnapshot, ControlAccountCut)> {
+    fn publication_with_account(&self, now_ns: u64) -> Result<(&ControlSnapshot, ControlAccountCut, Option<Vec<Vec<f64>>>)> {
         let control = self.control.as_deref().ok_or("Unknown: no published continuation")?;
         if !control.covers(now_ns) {
             return Err("Unknown: local operating publication expired or not yet active".into());
         }
         let model = self.model.as_ref().ok_or("Funding validation lacks an installed model")?;
-        let account = self.applicable_account(model, control, now_ns)?;
-        Ok((control, account))
+        let (account, memory_h) = self.applicable_account(model, control, now_ns)?;
+        Ok((control, account, memory_h))
     }
 
     fn decayed_memory(model: &Model, market: &MarketState, now_ns: u64) -> Result<Vec<Vec<f64>>> {
@@ -4521,11 +4508,19 @@ impl State {
     /// A pending switch must use the candidate's excitation parameters
     /// on the carried memory. Recheck after any packets since the solve.
     pub fn check_control_memory(&self, model: &Model, control: &ControlSnapshot, now_ns: u64) -> Result<()> {
-        if let Some(table)=&control.continuation.released {table.validate_model_binding(model)?;
-            let market=self.market.as_deref().filter(|m|m.degraded.is_none()).ok_or("Unknown: degraded market")?;
-            Self::decayed_memory(model,market,now_ns)?;
-        }
-        Ok(())
+        self.checked_control_memory(model, control, now_ns).map(|_| ())
+    }
+
+    // Owned by one immutable release read. Never carried across a later cut,
+    // a pending switch, or a dispatch verification.
+    fn checked_control_memory(
+        &self, model: &Model, control: &ControlSnapshot, now_ns: u64,
+    ) -> Result<Option<Vec<Vec<f64>>>> {
+        let Some(table) = &control.continuation.released else { return Ok(None) };
+        table.validate_model_binding(model)?;
+        let market = self.market.as_deref().filter(|m| m.degraded.is_none())
+            .ok_or("Unknown: degraded market")?;
+        Self::decayed_memory(model, market, now_ns).map(Some)
     }
 
     /// The applicability domain of a control snapshot at the current cut.
@@ -4549,17 +4544,19 @@ impl State {
     /// (`check_reachable`), so the release stays installed and serves again
     /// as soon as the portfolio is back inside, while a successor for the
     /// wider domain is built.
-    fn applicable_account(&self, model: &Model, control: &ControlSnapshot, now_ns: u64) -> Result<ControlAccountCut> {
-        self.check_control_memory(model, control, now_ns)?;
+    fn applicable_account(
+        &self, model: &Model, control: &ControlSnapshot, now_ns: u64,
+    ) -> Result<(ControlAccountCut, Option<Vec<Vec<f64>>>)> {
+        let memory_h = self.checked_control_memory(model, control, now_ns)?;
         self.check_inventory_funding_current(control, now_ns)?;
         let account = self.control_account_cut(now_ns)?;
         self.check_account_lattice(&account)?;
         account.margin().ok_or("Unknown: continuation requires a reconciled private account")?;
-        Ok(account)
+        Ok((account, memory_h))
     }
 
     pub fn check_control_applicability(&self, model: &Model, control: &ControlSnapshot, now_ns: u64) -> Result<()> {
-        let account = self.applicable_account(model, control, now_ns)?;
+        let (account, _) = self.applicable_account(model, control, now_ns)?;
         self.check_portfolio_at(&control.continuation, &account)
     }
 

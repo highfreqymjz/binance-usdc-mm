@@ -191,35 +191,6 @@ impl ConditionalServiceLaw {
             .map(|index| self.rows[index].allocation_probability)
     }
 
-    /// The ordinary lots at which a print at (`side`, `distance_ticks`) on an
-    /// order of `order_lots` has an allocation probability of its own (a
-    /// private row at that condition, or a public cell of the side at the
-    /// touch), ascending: at every other quantity `allocation_probability`
-    /// is the structural prior `PUBLIC_FIFO_ALLOCATION`.
-    pub fn allocated_quantities(
-        &self, side: usize, distance_ticks: i64, order_lots: u64, minimum: u64,
-    ) -> impl Iterator<Item = u64> + '_ {
-        // validate() establishes strict order in each source. Merge their
-        // matching subsequences directly, visiting a shared quantity once.
-        let start = ServiceCondition { side, distance_ticks, order_lots, ordinary_lots: minimum };
-        let first = self.rows.partition_point(|r| r.condition < start);
-        let mut private = self.rows[first..].iter()
-            .take_while(move |row| (row.condition.side, row.condition.distance_ticks, row.condition.order_lots)
-                == (side, distance_ticks, order_lots))
-            .map(|row| row.condition.ordinary_lots).peekable();
-        let cells = self.public.as_ref().filter(|law| law.strength.is_some() && distance_ticks == 0)
-            .map_or(&[][..], |law| law.cells.as_slice());
-        let first = cells.partition_point(|c| (c.side, c.ordinary_lots) < (side, minimum));
-        let mut public = cells[first..].iter().take_while(move |c| c.side == side)
-            .map(|cell| cell.ordinary_lots).peekable();
-        std::iter::from_fn(move || match (private.peek(), public.peek()) {
-            (Some(a), Some(b)) if a == b => { public.next(); private.next() }
-            (Some(a), Some(b)) if a < b => private.next(),
-            (_, Some(_)) => public.next(),
-            _ => private.next(),
-        })
-    }
-
     /// The allocation probability the production law uses: the private row
     /// at exactly this condition where one exists, else the public layer
     /// (`PublicServiceLaw::probability`) where it applies, else the

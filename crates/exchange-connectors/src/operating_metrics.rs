@@ -360,8 +360,6 @@ struct Totals {
     decision_peak_reserved_bytes: u64,
     local_reads: u64,
     local_rows: u64,
-    local_refusals: u64,
-    local_unknown: u64,
     observed_print_atoms: i128,
     ordinary_print_atoms: i128,
     available_print_atoms: i128,
@@ -621,8 +619,6 @@ impl Totals {
         put("decision_peak_reserved_bytes", i128::from(self.decision_peak_reserved_bytes));
         put("local_reads", i128::from(self.local_reads));
         put("local_rows", i128::from(self.local_rows));
-        put("local_refusals", i128::from(self.local_refusals));
-        put("local_unknown", i128::from(self.local_unknown));
         put("observed_print_atoms", self.observed_print_atoms);
         put("ordinary_print_atoms", self.ordinary_print_atoms);
         put("available_print_atoms", self.available_print_atoms);
@@ -1820,16 +1816,9 @@ impl OperatingMetrics {
                 Choice::Unknown(_) => totals.decisions_unknown += 1,
             }
             totals.decisions_uncovered += u64::from(scan.prices_uncovered > 0);
-            totals.decision_peak_reserved_bytes = totals.decision_peak_reserved_bytes.max(scan.peak_reserved_bytes.unwrap_or(0));
+            totals.decision_peak_reserved_bytes = totals.decision_peak_reserved_bytes.max(scan.peak_reserved_bytes);
             totals.local_reads += u64::from(scan.local_rows > 0);
             totals.local_rows = totals.local_rows.saturating_add(scan.local_rows as u64);
-            if let Some(reason) = scan.local_failure {
-                if reason == mm_core::control::select::OmissionCode::SearchBudgetEnded {
-                    totals.local_refusals += 1;
-                } else {
-                    totals.local_unknown += 1;
-                }
-            }
             match decision.live_status {
                 Some(status) => {
                     totals.decisions_positive_b += u64::from(status.positive_economic_advantage);

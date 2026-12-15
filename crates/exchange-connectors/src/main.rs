@@ -161,7 +161,7 @@ enum Mode {
     /// The persistent-format versions this binary reads and writes (Core
     /// state/WAL, control snapshot, model, online statistics), offline: the
     /// deployment entry compares them with an instance's to tell a
-    /// compatible update from a migration to a new WAL.
+    /// same-format update from a refused format change.
     Versions,
     /// Validate a complete execution config offline without requesting credentials.
     ValidateExecution {
