@@ -178,7 +178,7 @@ impl DepthLevels {
             return Ok(None);
         }
         let Some(Some(active)) = held.get(&self.in_force).copied() else { return Ok(None) };
-        let forgetting_per_second = stats.estimator.as_ref().map_or(0., |e| e.forgetting.rate);
+        let forgetting_per_second = stats.estimator.forgetting.rate;
         let discount = (-forgetting_per_second * seconds).exp();
         let channels = parameters.channels.len();
         self.prune(&held);

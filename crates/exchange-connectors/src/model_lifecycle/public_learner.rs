@@ -274,12 +274,11 @@ struct ProspectiveScore {
 }
 
 impl ProspectiveScore {
-    fn interrupt(&mut self, learned: Option<&mut Parameters>) {
+    fn interrupt(&mut self, learned: &mut Parameters) {
         if self.failure.is_some() {
             return;
         }
-        if let Some(parameters) = learned
-            && let Err(reason) = self.filter.finish_learning_interval(parameters)
+        if let Err(reason) = self.filter.finish_learning_interval(learned)
         {
             self.failure = Some(reason);
             return;
@@ -291,17 +290,16 @@ impl ProspectiveScore {
 
     fn observe(
         &mut self,
-        law: &Parameters,
         record: &PublicEvent,
         ordinal: u64,
         watermark: u64,
-        mut learned: Option<&mut Parameters>,
+        learned: &mut Parameters,
     ) {
         if self.failure.is_some() {
             return;
         }
         if self.ordinal != Some(ordinal) {
-            self.interrupt(learned.as_deref_mut());
+            self.interrupt(learned);
             if self.failure.is_some() {
                 return;
             }
@@ -310,8 +308,7 @@ impl ProspectiveScore {
         let time = record.end;
         let event = if let Some(trade) = record.trade {
             if !record.batch_trade_time(&mut self.last_sampled_trade_ns) {
-                if let Some(parameters) = learned.as_deref_mut()
-                    && let Err(reason) = self.filter.finish_learning_interval(parameters)
+                if let Err(reason) = self.filter.finish_learning_interval(learned)
                 {
                     self.failure = Some(reason);
                     return;
@@ -327,7 +324,7 @@ impl ProspectiveScore {
                     return;
                 }
             };
-            let Some(channel) = law.channels.iter().position(|c| c.kind == kind) else {
+            let Some(channel) = learned.channels.iter().position(|c| c.kind == kind) else {
                 self.failure = Some(format!(
                     "online Hawkes law lacks observed trade channel {kind:?}"
                 ));
@@ -338,10 +335,7 @@ impl ProspectiveScore {
             None
         };
         let events = event.as_slice();
-        if let Some(parameters) = learned.as_deref_mut()
-            && let Err(reason) = self
-                .filter
-                .collect_learning_events(parameters, time, events)
+        if let Err(reason) = self.filter.collect_learning_events(learned, time, events)
         {
             self.failure = Some(reason);
             return;
@@ -349,7 +343,7 @@ impl ProspectiveScore {
         // The current batch is still pending. Only completed earlier
         // intervals can change the parameters used to score it.
         if let Err(reason) = self.filter.observe(
-            learned.as_deref().unwrap_or(law),
+            learned,
             time,
             events,
             Some(&record.covariates),
@@ -562,8 +556,7 @@ impl CatchUp {
     /// `between` runs between replayed operations, as in `FitJob::run`.
     pub(super) fn run(self, stopped: &std::sync::atomic::AtomicBool, between: &mut dyn FnMut()) -> Result<(Scored, Parameters)> {
         let Self { mut trainer, mut learned, operations, cancelled } = self;
-        let parameters = trainer.candidate.parameters.clone();
-        replay_deferred(&mut trainer, &parameters, &mut learned, operations, &|| stopped.load(std::sync::atomic::Ordering::Acquire)
+        replay_deferred(&mut trainer, &mut learned, operations, &|| stopped.load(std::sync::atomic::Ordering::Acquire)
             || cancelled.load(std::sync::atomic::Ordering::Acquire), between)?;
         Ok((trainer, learned))
     }
@@ -572,7 +565,7 @@ impl CatchUp {
 /// Apply deferred operations to a trainer, in WAL order: what it would have
 /// seen had it existed when each record came.
 fn replay_deferred(
-    trainer: &mut Scored, parameters: &Parameters, learned: &mut Parameters, operations: Vec<DeferredScore>,
+    trainer: &mut Scored, learned: &mut Parameters, operations: Vec<DeferredScore>,
     stopped: &dyn Fn() -> bool, between: &mut dyn FnMut(),
 ) -> Result<()> {
     for operation in operations {
@@ -584,9 +577,9 @@ fn replay_deferred(
         if !super::background::wait_for_replay(stopped) { return Err("public replay stopped".into()); }
         match operation {
             DeferredScore::Observe { event, ordinal, sequence } => trainer.score.observe(
-                parameters, &event, ordinal, sequence, Some(learned),
+                &event, ordinal, sequence, learned,
             ),
-            DeferredScore::Interrupt => trainer.score.interrupt(Some(learned)),
+            DeferredScore::Interrupt => trainer.score.interrupt(learned),
         }
         if let Some(reason) = &trainer.score.failure {
             return Err(reason.clone());
@@ -716,7 +709,7 @@ impl PublicState {
             return Ok(());
         }
         if let Some((trainer, learned)) = &mut self.trainer {
-            trainer.score.interrupt(Some(learned));
+            trainer.score.interrupt(learned);
             if let Some(reason) = &trainer.score.failure {
                 return Err(reason.clone());
             }
@@ -744,7 +737,7 @@ impl PublicState {
         gate.end("depth_levels_changed");
         self.cancel_work(false);
         if let Some((trainer,_)) = &self.trainer {
-            self.mark_discount = trainer.score.filter.stats.estimator.as_ref().map(|e| e.forgetting.rate);
+            self.mark_discount = Some(trainer.score.filter.stats.estimator.forgetting.rate);
         }
         self.trainer = None;
         self.qualified = false;
@@ -833,11 +826,10 @@ impl PublicState {
                 }, state);
             } else if let Some((trainer, learned)) = &mut self.trainer {
                 trainer.score.observe(
-                    &trainer.candidate.parameters,
                     &event,
                     ordinal,
                     batch.record_sequence,
-                    Some(learned),
+                    learned,
                 );
                 if let Some(reason) = &trainer.score.failure {
                     return Err(reason.clone());
@@ -876,7 +868,7 @@ impl PublicState {
         // The trade stream's own learned forgetting rate (1/s), when an
         // online estimator of it is running.
         let forgetting_rate = self.checkpoint_candidates().find_map(|(_, filter)| {
-            filter?.stats.estimator.as_ref().map(|estimator| estimator.forgetting.rate)
+            Some(filter?.stats.estimator.forgetting.rate)
         });
         if coverage_open {
             self.official_mark.observe_trades(batch, forgetting_rate);
@@ -1102,7 +1094,7 @@ impl PublicState {
                 // Only accepted, closed intervals support renewal. The
                 // current packet and rejected steps are still in the score.
                 let span = seed.score.filter.completed_learning_exposure()?;
-                let rate = stats.estimator.as_ref().map_or(0.0, |e| e.forgetting.rate);
+                let rate = stats.estimator.forgetting.rate;
                 let effective = if rate > 0.0 { -(-rate * span).exp_m1() / rate } else { span };
                 (at, effective)
             }
@@ -1223,9 +1215,8 @@ impl PublicState {
         if self.drain_cancelled() { return Ok(None); }
         let cancelled = Arc::clone(self.adopting.as_ref().ok_or("public fit result lacks its adoption state")?);
         match outcome {
-            Ok(mut trainer) => {
+            Ok(trainer) => {
                 let learned = trainer.candidate.parameters.clone();
-                trainer.score.filter.enable_learning(&learned);
                 let operations = Arc::unwrap_or_clone(std::mem::take(&mut self.deferred));
                 self.replay_capacity = operations.capacity();
                 Ok(Some(CatchUp { cancelled, trainer, learned, operations }))
@@ -1257,7 +1248,7 @@ impl PublicState {
         let candidate = trainer.candidate.clone();
         // The last deferred operations, on the host thread: nothing waits
         // on the learning thread here.
-        replay_deferred(&mut trainer, &candidate.parameters, &mut learned, deferred,
+        replay_deferred(&mut trainer, &mut learned, deferred,
             &|| stopped.load(std::sync::atomic::Ordering::Acquire), &mut || {})?;
         self.last_decision = Some(format!(
             "published warmup law {} fitted through record {}; its prospective trial runs",
@@ -1325,7 +1316,7 @@ impl PublicState {
         if self.qualified && seed.score.filter.stats.unsupported_events != 0 {
             // This cumulative score cannot recover by appending events.
             // Start a new fit from subsequent covered public observations.
-            self.mark_discount = seed.score.filter.stats.estimator.as_ref().map(|e| e.forgetting.rate);
+            self.mark_discount = Some(seed.score.filter.stats.estimator.forgetting.rate);
             self.trainer = None;
             self.depth_levels.reset_fit();
             self.incumbent = None;
@@ -1439,8 +1430,8 @@ impl PublicState {
         // A simultaneous adaptive publication carries this same evidence.
         let Some((seed, learned)) = &self.trainer else { return Ok(false) };
         let Some(incumbent) = &mut self.incumbent else { return Ok(false) };
-        let update = seed.score.filter.stats.estimator.as_ref()
-            .zip(seed.score.filter.completed_learning_exposure());
+        let update = seed.score.filter.completed_learning_exposure()
+            .map(|exposure| (&seed.score.filter.stats.estimator, exposure));
         let departure = match update {
             Some((estimator, _)) => {
                 let (distance, degrees) = estimator.information_distance(learned, &incumbent.candidate.parameters)?;
@@ -1491,7 +1482,7 @@ impl PublicState {
     fn refute_trial(&mut self, reason: String) -> Result<()> {
         let (seed, _) = self.trainer.take().ok_or("public trial without a trainer")?;
         self.depth_levels.reset_fit();
-        self.mark_discount = seed.score.filter.stats.estimator.as_ref().map(|e| e.forgetting.rate);
+        self.mark_discount = Some(seed.score.filter.stats.estimator.forgetting.rate);
         let mut reduced = poisson_reduction(&seed.candidate)?;
         // Selection used the trial observations, not just the original fit.
         let (sequence, hash) = self.position.ok_or("Poisson selection lacks a committed cut")?;
@@ -1690,7 +1681,6 @@ impl PublicState {
                 let base = &seed.candidate.parameters;
                 if seed.fitted_through_ns <= time_origin_ns
                     || mm_core::control::model::model_time(time_origin_ns, seed.fitted_through_ns).is_err()
-                    || seed.score.filter.stats.estimator.is_none()
                     || learned.shared_direction != base.shared_direction
                     || learned.beta != base.beta
                     || learned.channels.len() != base.channels.len()
@@ -2035,12 +2025,21 @@ fn fit(
     }
     let search = fit.fit.as_ref().ok_or("public Hawkes fit lacks its search")?;
     let (fit_evaluations, fit_termination) = (search.evaluations, search.termination);
+    let filter = match fitted.seed {
+        Some((memory, covariates)) => OnlineFilter::from_observed_state(
+            &parameters,
+            ONLINE_CLOCK,
+            memory,
+            &covariates,
+        )?,
+        None => OnlineFilter::new(&parameters, ONLINE_CLOCK)?,
+    };
     let candidate = MarketCandidate {
         version: CANDIDATE_VERSION,
         instrument: instrument.into(),
         learner_contract: contract.into(),
         time_origin_ns: policy.time_origin_ns,
-        parameters_sha256: mm_core::joint::controller::fingerprint(&parameters)?,
+        parameters_sha256: filter.stats.parameters_sha256.clone(),
         parameters,
         trained_through: cut,
         prospective: None,
@@ -2061,15 +2060,6 @@ fn fit(
             fit_cpu_ns,
             fit_termination,
         }),
-    };
-    let filter = match fitted.seed {
-        Some((memory, covariates)) => OnlineFilter::from_observed_state(
-            &candidate.parameters,
-            ONLINE_CLOCK,
-            memory,
-            &covariates,
-        )?,
-        None => OnlineFilter::new(&candidate.parameters, ONLINE_CLOCK)?,
     };
     Ok(Scored {
         fitted_through_ns: fitted.fitted_through_ns,

@@ -507,10 +507,14 @@ impl Parameters {
     /// integrated dominating kernel under the acceptance rule of published
     /// laws (`StabilityWorkspace::certify`).
     pub fn validate(&self, margin: f64, iterations: usize) -> Result<()> {
+        self.certified_weights(margin, iterations).map(drop)
+    }
+
+    pub(super) fn certified_weights(&self, margin: f64, iterations: usize) -> Result<Vec<f64>> {
         let mut workspace = StabilityWorkspace::default();
         self.integrate_into(&mut workspace)?;
         workspace.certify(margin, iterations)?;
-        Ok(())
+        Ok(workspace.into_witness())
     }
     pub(super) fn validate_online(&self, weights: &[f64], workspace: &mut StabilityWorkspace) -> Result<()> {
         self.integrate_into(workspace)?;

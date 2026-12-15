@@ -209,6 +209,8 @@ pub struct StabilityWorkspace {
 }
 
 impl StabilityWorkspace {
+    pub(super) fn into_witness(self) -> Vec<f64> { self.witness }
+
     /// The row-major n×n matrix of the next certificate, zeroed, to fill.
     pub fn matrix_mut(&mut self, order: usize) -> &mut [f64] {
         self.order = order;
