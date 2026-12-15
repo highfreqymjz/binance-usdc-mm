@@ -2480,20 +2480,23 @@ impl ExecutionStatistics {
 // ---------------------------------------------------------------- operating windows
 
 #[derive(Default, Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 struct InventoryExitStatistics {
     open: Option<InventoryEpisode>,
     completed: u64,
     censored: u64,
     total_seconds: f64,
     censored_seconds: f64,
-    total_trading_pnl_atoms: i128,
+    total_trading_pnl_18: i128,
     pnl_observations: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 struct InventoryEpisode {
     started_ns: u64,
-    start_cash: Option<i128>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    start_cash_18: Option<i128>,
 }
 
 impl InventoryExitStatistics {
@@ -2513,8 +2516,8 @@ impl InventoryExitStatistics {
         if prior == 0 && current != 0 {
             self.open = Some(InventoryEpisode {
                 started_ns: after.clock_ns,
-                start_cash: if before.ledger.missing_fees() == 0 {
-                    before.ledger.trading_cash(before.config.contract.money_decimals).ok()
+                start_cash_18: if before.ledger.missing_fees() == 0 {
+                    before.ledger.exact_trading_cash_ratio(before.config.contract.money_decimals).ok().map(|v| v.0)
                 } else {
                     None
                 },
@@ -2523,12 +2526,12 @@ impl InventoryExitStatistics {
             self.completed = self.completed.saturating_add(1);
             self.total_seconds += after.clock_ns.saturating_sub(episode.started_ns) as f64 / 1e9;
             if after.ledger.missing_fees() == 0
-                && let Some(start) = episode.start_cash
-                && let Ok(end) = after.ledger.trading_cash(after.config.contract.money_decimals)
+                && let Some(start) = episode.start_cash_18
+                && let Ok((end, _)) = after.ledger.exact_trading_cash_ratio(after.config.contract.money_decimals)
                 && let Some(pnl) = end.checked_sub(start)
-                && let Some(total) = self.total_trading_pnl_atoms.checked_add(pnl)
+                && let Some(total) = self.total_trading_pnl_18.checked_add(pnl)
             {
-                self.total_trading_pnl_atoms = total;
+                self.total_trading_pnl_18 = total;
                 self.pnl_observations = self.pnl_observations.saturating_add(1);
             }
         }
@@ -2546,7 +2549,7 @@ struct ZeroTimeObservation {
     inventory_atoms: (i64, i64),
     order_or_command_changed: bool,
     executable_obligations_present: bool,
-    mark_price_atoms: (Option<i64>, Option<i64>),
+    mark_exact_atoms_18: (Option<i128>, Option<i128>),
     booked_trading_cash_delta_18: Option<i128>,
     booked_funding_delta_18: Option<i128>,
     marked_wealth_delta_18: Option<i128>,
@@ -2574,8 +2577,8 @@ impl ZeroTimeObservation {
         if previous_sequence.checked_add(1) != Some(sequence) {
             return None;
         }
-        let mark = (before.official_mark.as_ref().map(|mark| mark.price_atoms),
-            after.official_mark.as_ref().map(|mark| mark.price_atoms));
+        let price = |state: &State| state.current_official_mark().and_then(|mark| mark.exact_atoms().ok());
+        let mark = (price(before), price(after));
         let inventory = (before.ledger.position, after.ledger.position);
         let order_key = |(&id, order): (&u64, &mm_core::engine::ManagedOrder)| {
             (id, order.generation, order.price, order.order.total, order.order.filled, order.order.pending)
@@ -2629,7 +2632,7 @@ impl ZeroTimeObservation {
             inventory_atoms: inventory,
             order_or_command_changed,
             executable_obligations_present,
-            mark_price_atoms: mark,
+            mark_exact_atoms_18: mark,
             booked_trading_cash_delta_18: booked_cash,
             booked_funding_delta_18: booked_funding,
             marked_wealth_delta_18: marked_wealth,

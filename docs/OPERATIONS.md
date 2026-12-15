@@ -4,7 +4,7 @@
 
 值班以[最终设计](FINAL_SYSTEM_DESIGN.md)、[同版验收](IMPLEMENTATION_STATUS.md#生产流水线与证据分级)和已安装发布为准。恢复及历史账务依赖的 WAL 按实际水位保存。
 
-**价值发布切换。** State 226、Model 66、Snapshot 135、公开候选 35、在线统计 13，学习检查点 v25。State 版本不同时部署预检会在停机前拒绝切换，原 WAL 保留。缺少当前合同字段的旧数据拒绝恢复。模型或快照升级仅在本次停机回执匹配、旧程序严格验链、确认空仓且零挂单零在途、无交还及其他停机责任后才切换。切换后复核同一 WAL 头，锁定并删除已退役的主日志、分段及检查点，最后同步目录。保留账户配置和核账身份。旧格式不交给新程序。相同版本继续原 WAL，拒绝降级。升级前应独立保留成交、核账及授权使用证据，禁止以重建日志重置授权。
+**价值发布切换。** State 227、Model 66、Snapshot 135、公开候选 35、在线统计 13，学习检查点 v26。State 版本不同时部署预检会在停机前拒绝切换，原 WAL 保留。缺少当前合同字段的旧数据拒绝恢复。模型或快照升级仅在本次停机回执匹配、旧程序严格验链、确认空仓且零挂单零在途、无交还及其他停机责任后才切换。切换后复核同一 WAL 头，锁定并删除已退役的主日志、分段及检查点，最后同步目录。保留账户配置和核账身份。旧格式不交给新程序。相同版本继续原 WAL，拒绝降级。升级前应独立保留成交、核账及授权使用证据，禁止以重建日志重置授权。
 
 **启动与预热。** 核对构建与授权、账户模式、费率、持仓、活动订单及在途命令。桥接深度快照并核验私有回报覆盖。在同一切面恢复 Core 和 Trader 学习状态。事实缺口限制相关动作，独立保护及核账继续运行。
 
@@ -174,7 +174,7 @@ watchdog 预检、状态检查和 WAL 分叉使用同一检查点书签读取逻
 
 交还操作须满足（主机脚本不在仓库内，按此核对）：
 
-- 保留实例状态目录下的 `trader-learning-v25.json.gz`，不随旧主 WAL 一起删除或移走。文件缺失时走第 3 种结果。
+- 保留实例状态目录下的 `trader-learning-v26.json.gz`，不随旧主 WAL 一起删除或移走。文件缺失时走第 3 种结果。
 - 提升应急账本时保留旧主账本的 Core 检查点文件（`core.wal.ckpt*`，与提升后的检查点同名规则、同目录）。应急 WAL 尚未回收分叉前缀时，其首条记录紧接检查点 C，Trader 可用 C 的状态做第 1 种连续恢复；这些旧检查点不被 Core 选作恢复起点（有更新的应急检查点），下一次 Core 检查点完成时按保留数清除。
 - 接管后尽早交还。应急进程写满保留数的检查点后会回收更早的 WAL，分叉前缀和应急初期记录随之不可读，只能得到第 2 种结果；缺口内的账务事实仍在 Core 账本和检查点里，只是学习统计无法逐条观察。
 - 启动后核对 `learning.continued_from`、`learning.unobserved`、`learning.history_lost` 与 `execution_law_withheld`，并确认随后写出的学习检查点落在当前账本的切面上（Trader 在第 2、3 种结果后会立即请求一次检查点）。
@@ -220,7 +220,7 @@ exchange-connectors --venue binance --environment live --symbol "$SYMBOL" \
 |`as_of_ns`、`week_start_ns`|关账时间、所在周周一 UTC 零点，均为 Unix 纳秒|
 |`fx`|按起点排序且不重叠的数组，每段含 `from_ns`、`until_ns`、正整数 `usd_nanos_per_unit` 和 `source`。每单位结算币对应的美元纳元。无证据传空数组|
 |`receipts`|可选。按账本 `trade_id` 唯一的数组，每项含 `source`，可附 `native_trade_id`、字符串 `quote_qty`、字符串 `commission` 和 `commission_asset`。佣金和币种成对出现|
-|`history_from_ns`、`target_ns`、`remaining_effective_seconds`|可选。外部核对确认完整的历史起点、目标时刻、目标窗口剩余可交易秒数。默认目标为开账加 30 日|
+|`history_from_ns`、`target_ns`、`remaining_effective_seconds`|可选。外部核对确认完整的历史起点、目标时刻、目标窗口剩余可交易秒数。默认目标为同一账本首次经营开账加 30 日，重新开账不修改期限|
 |`official_30d_usd`、`solusdc_market_30d_usd`|可选。同期官方资格金额和市场成交额，单位美元|
 |`all`、`excluding_btc_eth`|可选。各含本周 `eligible_maker_usd` 和 `venue_maker_usd`，缺少官方分母时省略该组|
 |`application_ns`、`approval_ns`、`grace_start_ns`、`grace_end_ns`、`fee_effective_ns`、`fee_generation`、`first_receipt`|可选。分别记录申请、批准、宽限起止、费率生效及版本和首笔回执标识。生效时刻的成交归新段|

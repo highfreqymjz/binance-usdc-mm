@@ -451,8 +451,10 @@ pub(super) fn build(
     // Retained trades are already limited to [target - WINDOW, min(end,
     // target)). A late report must not silently drop a missed checkpoint
     // or use today's shorter history to certify yesterday's window.
+    // A future checkpoint can have a shorter history requirement than
+    // today's rolling estimate. Only its retained executions contribute.
     let target_window_complete = target >= WINDOW && undated.fills == 0
-        && ev.and_then(|e| e.history_from_ns).is_some_and(|from| from <= retain.min(start));
+        && ev.and_then(|e| e.history_from_ns).is_some_and(|from| from <= retain);
     if !target_window_complete {
         missing_evidence.push("incomplete_target_history");
     }
@@ -484,7 +486,10 @@ pub(super) fn build(
         .iter()
         .find(|r| r.from_ns <= end && end < r.until_ns)
         .filter(|_| {
+            // Scheduling still needs full rolling evidence. A known
+            // checkpoint gap alone cannot authorize volume priority.
             complete
+                && ev.and_then(|e| e.remaining_effective_seconds) != Some(0.)
                 && state.ledger.position == 0
                 && gap.is_some_and(|g| g > 0.)
                 && later.fills == 0
@@ -549,7 +554,7 @@ pub(super) fn build(
             .and_then(required),
         necessary_solusdc_participation: ev
             .and_then(|e| e.solusdc_market_30d_usd)
-            .map(|v| TARGET_USD / v),
+            .map(|v| TARGET_USD / v).filter(|ratio| ratio.is_finite()),
         weekly_share_all: share(ev.and_then(|e| e.all.as_ref()))?,
         weekly_share_excluding_btc_eth: share(ev.and_then(|e| e.excluding_btc_eth.as_ref()))?,
         evidence,

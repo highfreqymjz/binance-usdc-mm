@@ -568,7 +568,11 @@ impl SweepPrefix {
     /// Remove favourable levels from loss, but include every level in
     /// the fee price ceiling. A short exit can buy above the current Mark.
     pub(crate) fn adverse_product(&self, side: i8, reference: i64, quantity: i64) -> Result<(i128, i64)> {
-        if reference <= 0 || ![-1, 1].contains(&side) || quantity <= 0 || quantity > self.maximum_quantity {
+        // A positive sub-atom Mark can have a zero lower endpoint.
+        // For a buy to cover, this charges the entire sweep as loss.
+        if reference < 0 || (reference == 0 && side != 1)
+            || ![-1, 1].contains(&side) || quantity <= 0 || quantity > self.maximum_quantity
+        {
             return Err("invalid sweep reference or quantity".into());
         }
         let index = self.levels.partition_point(|level| level.cumulative_quantity < quantity);

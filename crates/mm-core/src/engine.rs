@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 226;
+pub const STATE_VERSION: u32 = 227;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -1664,15 +1664,7 @@ impl OperatingOpening {
     pub fn validate(&self, contract: &crate::contracts::Contract) -> Result<()> {
         let expected = match (&self.mark, self.position) {
             (None, 0) => Some(0),
-            (Some(mark), position) if position != 0 && mark.price_atoms > 0 => {
-                let factor = 10i128.pow(u32::from(
-                    crate::RESIDUAL_DECIMALS.checked_sub(contract.money_decimals)
-                        .ok_or("money unit finer than the residual unit")?,
-                ));
-                i128::from(position).checked_mul(i128::from(mark.price_atoms))
-                    .and_then(|value| value.checked_mul(contract.notional_multiplier().ok()?))
-                    .and_then(|value| value.checked_mul(factor))
-            }
+            (Some(mark), position) if position != 0 => Some(mark.position_value_18(contract, position)?),
             _ => None,
         };
         if expected != Some(self.marked_position_18) || self.completed_ns < self.mark.as_ref().map_or(0, |mark| mark.receive_ns) {
@@ -1688,6 +1680,34 @@ impl OperatingOpening {
 pub struct OperatingMark {
     pub price_atoms: i64,
     pub receive_ns: u64,
+    #[serde(deserialize_with = "required_option")]
+    pub residual: Option<crate::facts::SubAtoms>,
+}
+
+impl OperatingMark {
+    fn position_value_18(&self, contract: &Contract, position: i64) -> Result<i128> {
+        let mark = crate::facts::OfficialMark {
+            price_atoms: self.price_atoms, receive_ns: self.receive_ns, residual: self.residual,
+        };
+        if !mark.valid() { return Err("invalid operating Mark".into()); }
+        if position == 0 { return Ok(0); }
+        // price_18 × position × money atoms per product / 10^money_decimals.
+        // Cancel the denominator before multiplying to avoid intermediate
+        // overflow and refuse amounts finer than settlement precision.
+        const _: () = assert!(crate::facts::MARK_EXACT_SCALE == crate::RESIDUAL_DECIMALS);
+        let mut factors = [mark.exact_atoms()?, i128::from(position), contract.notional_multiplier()?];
+        let mut denominator = 10_i128.pow(u32::from(contract.money_decimals));
+        for factor in &mut factors {
+            if denominator == 1 { break; }
+            let (mut a, mut b) = (denominator, factor.rem_euclid(denominator));
+            while b != 0 { (a, b) = (b, a % b); }
+            *factor /= a;
+            denominator /= a;
+        }
+        if denominator != 1 { return Err("Mark value exceeds settlement precision".into()); }
+        factors.into_iter().try_fold(1_i128, i128::checked_mul)
+            .ok_or_else(|| "operating Mark value overflow".into())
+    }
 }
 
 /// Ledger trading wealth at a Core cut (`State::marked_trading_wealth`).
@@ -2342,28 +2362,45 @@ impl State {
             (None, m) => m.as_ref().map(|m| m.price_atoms),
         }
     }
+    /// Enclose the latest Mark in integer price atoms. The upper end
+    /// bounds margin and long liquidation slippage. The lower end
+    /// bounds short cover slippage and the loss on a pending bid.
+    fn risk_marks(&self, h: &AccountHealth) -> Result<[i64; 2]> {
+        match &self.official_mark {
+            Some(mark) if mark.receive_ns > h.observed_ns =>
+                Ok([mark.floor_ticks(1)?, mark.margin_atoms()?]),
+            _ => Ok([h.mark_price; 2]),
+        }
+    }
+
+    fn exit_reference(&self, h: &AccountHealth, position: i64) -> Result<i64> {
+        Ok(self.risk_marks(h)?[usize::from(position >= 0)])
+    }
+
     /// The account health judged at the latest mark (`latest_mark`): the
     /// account equity follows the latest Mark; free margin and isolated
     /// collateral only credit increases after private reconciliation. A market frame thus never clears the
     /// account health (FINAL_SYSTEM_DESIGN 15.6.1), and nothing that
     /// depends on the mark is judged at an older one.
     fn marked(&self, h: &AccountHealth) -> Result<AccountHealth> {
-        let mark = self.latest_mark().unwrap_or(h.mark_price);
+        let [lower, upper] = self.risk_marks(h)?;
+        let adverse = if self.ledger.position > 0 { lower } else { upper };
+        let value = if adverse == 0 { 0 } else { self.ledger.marked_position(adverse)? };
         let mut updated = h.clone();
         if let Some(cut) = h.isolated_account {
             // The isolated PnL belongs to the position-risk response's own
             // Mark. Take the endpoint giving the largest possible loss.
             let anchor = cut.position_mark[usize::from(self.ledger.position > 0)];
-            let loss = self.ledger.marked_position(mark)?
+            let loss = value
                 .checked_sub(self.ledger.marked_position(anchor)?)
                 .ok_or("isolated mark change overflow")?.min(0);
             updated.position_equity = Some(cut.position_equity()?[0]
                 .checked_add(loss).ok_or("position equity overflow")?);
         }
-        if mark == h.mark_price {
+        if lower == h.mark_price && upper == h.mark_price {
             return Ok(updated);
         }
-        let change = self.ledger.marked_position(mark)?
+        let change = value
             .checked_sub(self.ledger.marked_position(h.mark_price)?)
             .ok_or("mark change overflow")?;
         let loss = change.min(0);
@@ -2380,11 +2417,11 @@ impl State {
                 .contract
                 .margin_requirement(self.config.contract.notional(price, held)?)
         };
-        let rise = margin(mark)?
+        let rise = margin(upper)?
             .checked_sub(margin(h.mark_price)?)
             .ok_or("margin change overflow")?
             .max(0);
-        updated.mark_price = mark;
+        updated.mark_price = upper;
         updated.equity = h.equity.checked_add(change).ok_or("equity overflow")?;
         updated.free_margin = h
             .free_margin
@@ -2415,7 +2452,7 @@ impl State {
         // no new risk is sent, while cancels and reductions go on.
         let (isolated_equity, margin) = self.position_margin_without_exit(&marked, notional)?;
         let maintenance_and_exit = match self.exit_liability(
-            self.ledger.position, marked.mark_price, marked.mark_price, h.observed_ns,
+            self.ledger.position, self.exit_reference(&marked, self.ledger.position)?, marked.mark_price, h.observed_ns,
         ) {
             Ok(exit) => Some(margin.checked_add(exit.total()?).ok_or("margin reserve overflow")?),
             Err(reason) if reason.starts_with("Unknown") => None,
@@ -2438,18 +2475,27 @@ impl State {
     }
     /// Peak marked trading loss since the operating opening. Transfers are
     /// excluded by the trading ledger. This statistic never gates trading.
-    fn observe_trading_loss(&mut self, mark: i64) -> Result<()> {
+    fn observe_trading_loss(&mut self, mark: OperatingMark) -> Result<()> {
         let Some(opening) = &self.operating_opening else {
             return Ok(());
         };
         let decimals = self.config.contract.money_decimals;
         let factor = 10_i128.pow(u32::from(crate::RESIDUAL_DECIMALS - decimals));
+        if self.ledger.missing_fees() != 0 || self.operating_ledger.closing.is_some() {
+            return Ok(());
+        }
         let opening = opening.trading_wealth_18()?;
-        let opening = opening.div_euclid(factor)
-            .checked_add(i128::from(opening.rem_euclid(factor) != 0))
-            .ok_or("opening wealth overflow")?;
-        let wealth = self.ledger.trading_wealth(mark, decimals)?;
-        let loss = opening.checked_sub(wealth).ok_or("trading loss overflow")?;
+        let (cash, _) = self.ledger.exact_trading_cash_ratio(decimals)?;
+        // An unrepresentable sub-settlement observation cannot update a
+        // diagnostic and must not reject the venue frame.
+        let Ok(position) = mark.position_value_18(&self.config.contract, self.ledger.position) else {
+            return Ok(());
+        };
+        let loss = cash.checked_add(position).and_then(|wealth| opening.checked_sub(wealth))
+            .ok_or("trading loss overflow")?;
+        let loss = loss.div_euclid(factor)
+            .checked_add(i128::from(loss.rem_euclid(factor) != 0))
+            .ok_or("trading loss rounding overflow")?;
         self.safety.consumed_loss = self.safety.consumed_loss.max(loss);
         Ok(())
     }
@@ -2457,14 +2503,17 @@ impl State {
     /// Dedicated account equity in the BBO coordinate, from the current
     /// committed private cut. Used to invalidate an incompatible publication.
     pub fn reconciled_economic_wealth(&self) -> Result<crate::control::interval::Interval> {
-        let health = self.marked(self.reconciled(self.clock_ns)?)?;
-        self.economic_equity_at_account(&health, self.economic_bbo_at(self.clock_ns)?)
+        self.economic_equity_at_account(self.economic_bbo_at(self.clock_ns)?)
     }
 
     fn economic_equity_at_account(
-        &self, health: &AccountHealth, bbo: Option<&crate::facts::Ticker>,
+        &self, bbo: Option<&crate::facts::Ticker>,
     ) -> Result<crate::control::interval::Interval> {
         use crate::control::{interval::Interval, reward::{AccountingMark, EconomicPrice, inventory_basis}};
+        // Move directly from the private equity and its own Mark to X.
+        // The conservative margin price and adverse equity use different
+        // endpoints and cannot serve as one accounting observation.
+        let health = self.reconciled(self.clock_ns)?;
         if !self.position_confirmed || self.clock_ns >= health.private_valid_until_ns {
             return Err("Unknown: operating wealth needs current reconciled private evidence".into());
         }
@@ -2718,7 +2767,8 @@ impl State {
         let lot = contract.units().lot;
         let (health, margin, price) = account.funded_account.as_ref()
             .ok_or("Unknown: inventory lattice requires a reconciled private account")?;
-        let (mark, price) = (health.mark_price, *price);
+        let marks = self.risk_marks(health)?;
+        let price = *price;
         let position = self.ledger.position;
         // Search additional lots. The current endpoints already contain
         // existing same-side orders, so never append their residual twice.
@@ -2727,7 +2777,7 @@ impl State {
         let gross_base = i64::try_from(gross_base).map_err(|_| "inventory obligation overflow")?;
         let capacity = (i64::MAX / lot - gross_base).max(0);
         let liability = |signed| {
-            account.depth.liability(self, signed, mark, price, now_ns).and_then(ExitLiability::total)
+            account.depth.liability(self, signed, marks[usize::from(signed >= 0)], price, now_ns).and_then(ExitLiability::total)
         };
         let held_exit = liability(position);
         // Per direction: the liability of each current extreme is read
@@ -3555,7 +3605,7 @@ impl State {
         // price scenario widens it (solvency, margin tiers, exit liability
         // and pending duties carry the account's real risk).
         let held = position.checked_abs().ok_or("position overflow")?;
-        Ok(FundedExposureBase { wealth, mark, position, held, fill_loss: 0, fill_price_loss: 0 })
+        Ok(FundedExposureBase { wealth, marks: self.risk_marks(health)?, position, held, fill_loss: 0, fill_price_loss: 0 })
     }
 
     /// The equity that margins the open position and what it must cover:
@@ -3567,7 +3617,7 @@ impl State {
     /// certifiable.
     fn position_margin(&self, h: &AccountHealth, notional: i128, depth: &ExitDepth) -> Result<(i128, i128)> {
         let (equity, margin) = self.position_margin_without_exit(h, notional)?;
-        let exit = depth.liability(self, self.ledger.position, h.mark_price, h.mark_price, h.observed_ns)?.total()?;
+        let exit = depth.liability(self, self.ledger.position, self.exit_reference(h, self.ledger.position)?, h.mark_price, h.observed_ns)?.total()?;
         Ok((equity, margin.checked_add(exit).ok_or("margin reserve overflow")?))
     }
 
@@ -4287,8 +4337,8 @@ impl State {
         let next_command_id = self.next_command_id()?;
         let next_order_id = self.next_order_id()?;
         let economic_bbo = self.economic_bbo_at(now_ns)?;
-        let economic_wealth = account.funded_account.as_ref().map(|(health, _, _)| {
-            self.economic_equity_at_account(health, economic_bbo)
+        let economic_wealth = account.funded_account.as_ref().map(|_| {
+            self.economic_equity_at_account(economic_bbo)
                 .and_then(crate::control::reward::positive_wealth)
         }).transpose()?;
         Ok(ControlInputs {
@@ -5537,7 +5587,7 @@ impl State {
             .current_official_mark()
             .filter(|mark| mark.receive_ns <= now_ns)
             .ok_or("Unknown: no current official mark for the price band: new quotes withheld")?;
-        band.quote_bounds(mark.price_atoms)
+        band.quote_bounds(mark)
     }
 
     /// The Official Mark as a current authoritative fact: the latest
@@ -6421,18 +6471,18 @@ impl State {
         if !self.position_confirmed || self.ledger.missing_fees() != 0 {
             return None;
         }
-        let (trading_cash_18, factor) = self.ledger
+        let (trading_cash_18, _) = self.ledger
             .exact_trading_cash_ratio(self.config.contract.money_decimals).ok()?;
         let position = self.ledger.position;
         let mark = if position == 0 {
             None
         } else {
             let mark = self.current_official_mark().filter(|mark| mark.receive_ns <= at_ns)?;
-            Some(OperatingMark { price_atoms: mark.price_atoms, receive_ns: mark.receive_ns })
+            Some(OperatingMark { price_atoms: mark.price_atoms, receive_ns: mark.receive_ns, residual: mark.residual })
         };
         let marked_position_18 = match &mark {
             None => 0,
-            Some(mark) => self.ledger.marked_position(mark.price_atoms).ok()?.checked_mul(factor)?,
+            Some(mark) => mark.position_value_18(&self.config.contract, position).ok()?,
         };
         Some(MarkedWealth { position, mark, trading_cash_18, marked_position_18 })
     }
@@ -6519,7 +6569,10 @@ impl State {
             wal_anchor: None,
         });
         if opening {
-            self.operating_ledger.closing = None;
+            if reopening {
+                let Some(prior) = self.operating_opening.take() else { return };
+                self.operating_ledger.reopen(prior);
+            }
             self.operating_ledger.start_observed_drawdown(cut_wealth);
             self.operating_opening = boundary;
         } else {
@@ -7874,7 +7927,9 @@ impl State {
                 }
                 self.clock(mark.receive_ns)?;
                 self.official_mark = Some(mark.clone());
-                self.observe_trading_loss(mark.price_atoms)?;
+                self.observe_trading_loss(OperatingMark {
+                    price_atoms: mark.price_atoms, receive_ns: mark.receive_ns, residual: mark.residual,
+                })?;
                 // Not account evidence: the account health stays and is
                 // judged at this mark (`marked`), and so is the safety
                 // interlock's view of it, as an account health at this mark
@@ -8357,7 +8412,9 @@ impl State {
                     return Err("isolated equity disagrees with its account cut".into());
                 }
                 self.safety.tick(h.observed_ns / 1_000_000)?;
-                self.observe_trading_loss(h.mark_price)?;
+                self.observe_trading_loss(OperatingMark {
+                    price_atoms: h.mark_price, receive_ns: h.observed_ns, residual: None,
+                })?;
                 // No official mark can be newer than this health (the clock
                 // is monotonic), so this is the health at its own mark.
                 self.health = Some(h.clone());
@@ -10824,7 +10881,7 @@ impl Engine {
         let mut limit = oldest_sequence.saturating_sub(1).min(reclaim_through);
         // Keep the original facts from the first missing financial projection
         // onward. A readable checkpoint can still contain an incomplete ledger.
-        if let Some(gap) = self.state.operating_ledger.first_unprojected_sequence {
+        if let Some(gap) = self.state.operating_ledger.earliest_gap() {
             limit = limit.min(gap.saturating_sub(1));
         }
         // The verifier opens one segment at a time. Reclaiming through its
@@ -12519,8 +12576,8 @@ struct RiskCut {
 #[derive(Clone, Copy)]
 struct FundedExposureBase {
     wealth: i128,
-    /// The reconciled Mark the domain is priced at.
-    mark: i64,
+    /// Outward price-atom bounds for the reconciled Mark.
+    marks: [i64; 2],
     /// The signed position the base holds; `held` is its size.
     position: i64,
     held: i64,
@@ -12534,7 +12591,7 @@ struct FundedExposureBase {
 impl FundedExposureBase {
     fn add_obligation(&mut self, state: &State, now: u64, id: u64, display: &OwnDisplay) -> Result<()> {
         let contract = &state.config.contract;
-        let mark = self.mark;
+        let mark = self.marks[usize::from(display.side < 0)];
         if state.orders.get(&id).is_some_and(|order| order.reduce_only) {
             return Err("new exposure awaits settlement of reduce-only obligations".into());
         }
@@ -12560,8 +12617,8 @@ impl FundedExposureBase {
     ) -> Result<()> {
         let contract = &state.config.contract;
         let health = &cut.health;
-        let mark = health.mark_price;
-        let (wealth, upper_mark, held) = (self.wealth, self.mark, self.held);
+        let [lower_mark, upper_mark] = self.marks;
+        let (wealth, held) = (self.wealth, self.held);
         let margin_price = upper_mark.max(price);
         let maximum_inventory = low.checked_abs().ok_or("stress inventory overflow")?
             .max(high.checked_abs().ok_or("stress inventory overflow")?);
@@ -12569,12 +12626,12 @@ impl FundedExposureBase {
         // observed book against the Mark (`State::exit_liability`; the
         // obligations' fill cost is in `fill_loss`, the reduce-only fee of
         // the largest reachable inventory in `disposal_fee`).
-        let short = cut.depth.exit_cost(state, low.min(0), mark)?;
-        let long = cut.depth.exit_cost(state, high.max(0), mark)?;
+        let short = cut.depth.exit_cost(state, low.min(0), lower_mark)?;
+        let long = cut.depth.exit_cost(state, high.max(0), upper_mark)?;
         let exit = short.0.max(long.0);
         let held_exit = if self.position == low.min(0) { short.0 }
             else if self.position == high.max(0) { long.0 }
-            else { cut.depth.exit_cost(state, self.position, mark)?.0 };
+            else { cut.depth.exit_cost(state, self.position, self.marks[usize::from(self.position >= 0)])?.0 };
         // Do not price the long endpoint at the short cover's ask.
         let disposal_fee = contract.execution_fee_reserve(upper_mark.max(short.1), -low.min(0), true, now)?
             .max(contract.execution_fee_reserve(upper_mark.max(long.1), high.max(0), true, now)?);
@@ -12589,7 +12646,9 @@ impl FundedExposureBase {
             // and the exit of the whole reachable inventory. Flat, the
             // position's own equity is zero until that first margin arrives.
             let added = maximum_inventory.saturating_sub(held);
-            let posted = contract.margin_requirement(contract.notional(price.min(mark), added)?)?;
+            let posted = if lower_mark == 0 { 0 } else {
+                contract.margin_requirement(contract.notional(price.min(lower_mark), added)?)?
+            };
             let reachable_notional = contract.notional(upper_mark, maximum_inventory)?;
             (
                 own.checked_add(posted).ok_or("isolated equity overflow")?,

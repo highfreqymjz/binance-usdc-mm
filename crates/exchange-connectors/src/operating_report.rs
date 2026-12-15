@@ -274,7 +274,8 @@ pub fn run_with_evidence(checkpoint: &Path, binding: &crate::execution::Binding,
         cut.venue.ledger_cash_18.checked_add(cut.marked_position_18)
     };
     let mut growth = equity_at(opening).map(|equity| (equity, mm_core::control::interval::Interval::point(0.0)));
-    let execution_volume = volume::build(closing_state, opening.completed_ns, closing.completed_ns,
+    let origin = projection.first_opening_ns().unwrap_or(opening.completed_ns);
+    let execution_volume = volume::build(closing_state, origin, closing.completed_ns,
         &closing_anchor.chain_sha256, evidence)?;
     let mut execution_changes = Vec::new();
     let mut bookings = BTreeMap::<u64, TradeBooking>::new();

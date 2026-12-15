@@ -435,9 +435,43 @@ fn parse_state(header: &Header, mut state: State, body: impl BufRead) -> std::re
             && projection.closing.as_ref().and_then(|cut| cut.wal_anchor.as_ref())
                 .is_none_or(|anchor| sequence <= anchor.sequence)
     };
-    projection.visit_bookings(|sequence, _| {
-        if in_operating_range(sequence) { Ok(()) } else { Err("financial booking outside operating range".into()) }
+    // The booking archive spans reopens. Validate the disjoint WAL
+    // ranges first, then merge them with the ordered batches in one pass.
+    let mut previous_end = None;
+    for period in &projection.previous {
+        let (Some(start), Some(end)) = (&period.opening.wal_anchor, &period.closing.wal_anchor) else {
+            return Err(invalid("prior operating period lacks WAL anchors"));
+        };
+        period.opening.validate(&state.config.contract).map_err(state_refusal)?;
+        period.closing.validate(&state.config.contract).map_err(state_refusal)?;
+        if !valid_operating_anchor(start) || !valid_operating_anchor(end)
+            || start.sequence >= end.sequence || period.closing.position != 0
+            || period.opening.completed_ns >= period.closing.completed_ns
+            || previous_end.is_some_and(|(seq, time)| start.sequence <= seq || period.opening.completed_ns < time)
+            || period.first_unprojected_sequence.is_some_and(|seq| seq <= start.sequence || seq > end.sequence)
+        {
+            return Err(invalid("invalid prior operating period"));
+        }
+        previous_end = Some((end.sequence, period.closing.completed_ns));
+    }
+    if previous_end.is_some_and(|(seq, time)| opening_anchor.is_none_or(|start| start.sequence <= seq)
+        || state.operating_opening.as_ref().is_none_or(|cut| cut.completed_ns < time))
+    {
+        return Err(invalid("operating period overlaps previous close"));
+    }
+    let mut ranges = projection.previous.iter().map(|period| (
+        period.opening.wal_anchor.as_ref().expect("validated anchor").sequence,
+        period.closing.wal_anchor.as_ref().expect("validated anchor").sequence,
+    )).peekable();
+    projection.visit_all_bookings(|sequence, _| {
+        while ranges.peek().is_some_and(|&(_, end)| sequence > end) { ranges.next(); }
+        if ranges.peek().is_some_and(|&(start, _)| sequence > start) || in_operating_range(sequence) {
+            Ok(())
+        } else {
+            Err("financial booking outside operating range".into())
+        }
     }).map_err(state_refusal)?;
+    drop(ranges);
     if projection.first_unprojected_sequence.is_some_and(|sequence| !in_operating_range(sequence))
     {
         return Err(invalid("checkpoint financial projection lies outside its operating WAL range"));

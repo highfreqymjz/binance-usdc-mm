@@ -8,7 +8,7 @@ import unittest
 SCRIPT = Path(__file__).resolve().parents[1] / "deploy/bin/mm-deploy.sh"
 SERVER = SCRIPT.read_text().split("<<'SERVER_SH' || true\n", 1)[1].split("\nSERVER_SH\n", 1)[0]
 FUNCTIONS = SERVER[SERVER.index("check_versions()"):SERVER.index("stage_release()")]
-CURRENT = "trader-learning-v25.json.gz"
+CURRENT = "trader-learning-v26.json.gz"
 
 
 def invoke(function, *args):

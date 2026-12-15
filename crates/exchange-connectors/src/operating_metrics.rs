@@ -304,10 +304,9 @@ struct SideTotals {
 
 /// Counts of the ledger's bookings (`OperatingLedger::bookings`), in the
 /// ledger's own units: notional in money atoms, cash in 10^-18 settlement
-/// units. A fill is classified once, by the liquidity flag of its first
-/// booking; a later booking of the same trade (its fee or its flag arrived
-/// late) adds its fee and is counted in `rebooked_fills`, so a fill first
-/// booked without a flag stays under `unflagged`.
+/// units. A late liquidity flag reclassifies the original fill in each
+/// still-open aggregate that owns it. Only the fee delta and the count
+/// of updates belong to the later booking.
 #[derive(Clone, Default)]
 struct Economics {
     fills: u64,
@@ -326,6 +325,22 @@ struct Economics {
     funding_18: i128,
     other_cash_18: i128,
     capital_18: i128,
+}
+
+impl Economics {
+    fn classify(&mut self, maker: Option<bool>, atoms: i128, reclassify: bool) {
+        if reclassify {
+            self.unflagged_fills -= 1;
+            self.unflagged_notional_atoms -= atoms;
+        }
+        let (count, amount) = match maker {
+            Some(true) => (&mut self.maker_fills, &mut self.maker_notional_atoms),
+            Some(false) => (&mut self.taker_fills, &mut self.taker_notional_atoms),
+            None => (&mut self.unflagged_fills, &mut self.unflagged_notional_atoms),
+        };
+        *count += 1;
+        *amount = amount.saturating_add(atoms);
+    }
 }
 
 #[derive(Clone, Default)]
@@ -440,6 +455,7 @@ struct Totals {
     /// return: the attribution of a window with either is not checked.
     unpriced_closed_lots: u64,
     unresolved_fills: u64,
+    booking_read_errors: u64,
     /// Windows after which the lots were anchored again to the ledger's
     /// position at the Official Mark, because they no longer matched it or
     /// held a lot without a price: the attribution across one is not
@@ -586,6 +602,7 @@ impl Totals {
         put("inherited_close_atoms", self.inherited_close_atoms);
         put("unpriced_closed_lots", i128::from(self.unpriced_closed_lots));
         put("unresolved_fills", i128::from(self.unresolved_fills));
+        put("booking_read_errors", i128::from(self.booking_read_errors));
         put("attribution_reanchors", i128::from(self.attribution_reanchors));
         put("halted_with_position_ns", i128::from(self.halted_with_position_ns));
         put("reduce_order_ns", i128::from(self.reduce_order_ns));
@@ -668,9 +685,9 @@ struct Wealth {
     marked_18: Option<i128>,
     /// The ledger's margin occupied integrated over time (atoms × ns).
     capital_atom_ns: i128,
-    /// Σ over open lots of side × (Mark − opening price) × lots, money
-    /// atoms; None without a Mark or with a lot of unknown price.
-    unpaired_atoms: Option<i128>,
+    opening_sequence: Option<u64>,
+    /// Marked position less the signed opening cost, in 10^-18 money units.
+    unpaired_18: Option<i128>,
     /// The lots built from the ledger's fills are the ledger's position,
     /// and the operating ledger books fills (`OperatingLedger::bookings`).
     inventory_matches: bool,
@@ -687,40 +704,41 @@ impl Wealth {
     /// price, the lots match the ledger's position and the ledger booked
     /// every fill between them.
     fn change(&self, open: &Self, totals: &Totals, out: &mut Vec<(&'static str, i128)>) {
-        if self.capital_atom_ns != open.capital_atom_ns {
-            out.push(("capital_atom_ns", self.capital_atom_ns - open.capital_atom_ns));
+        let same_period = self.opening_sequence == open.opening_sequence;
+        if same_period && self.capital_atom_ns != open.capital_atom_ns
+            && let Some(change) = self.capital_atom_ns.checked_sub(open.capital_atom_ns)
+        {
+            out.push(("capital_atom_ns", change));
         }
-        if let (Some(now), Some(then)) = (self.cash_18, open.cash_18) {
-            out.push(("trading_cash_change_18", now - then));
+        let delta = |end: Option<i128>, start: Option<i128>| end?.checked_sub(start?);
+        if let Some(change) = delta(self.cash_18, open.cash_18) {
+            out.push(("trading_cash_change_18", change));
         }
-        let wealth = match (self.marked_18, open.marked_18) {
-            (Some(now), Some(then)) => {
-                out.push(("wealth_marked", 1));
-                out.push(("trading_wealth_change_18", now - then));
-                Some(now - then)
-            }
-            _ => {
-                out.push(("wealth_marked", 0));
-                None
-            }
-        };
-        let factor = self.factor;
-        let unpaired = self.unpaired_atoms.zip(open.unpaired_atoms).map(|(now, then)| (now - then) * factor);
+        let wealth = delta(self.marked_18, open.marked_18);
+        out.push(("wealth_marked", i128::from(wealth.is_some())));
+        if let Some(change) = wealth {
+            out.push(("trading_wealth_change_18", change));
+        }
+        let unpaired = delta(self.unpaired_18, open.unpaired_18);
         if let Some(change) = unpaired {
             out.push(("unpaired_mtm_change_18", change));
         }
-        let checked = self.inventory_matches && open.inventory_matches && self.projecting && open.projecting
+        let checked = same_period && self.inventory_matches && open.inventory_matches
+            && self.projecting && open.projecting
             && totals.unpriced_closed_lots == 0 && totals.unresolved_fills == 0
-            && totals.attribution_reanchors == 0;
-        match (wealth, unpaired) {
-            (Some(wealth), Some(unpaired)) if checked => {
-                let e = &totals.economics;
-                let attributed = (totals.paired_spread_atoms + totals.inherited_close_atoms) * factor + unpaired
-                    - e.fees_18 + e.funding_18 + e.other_cash_18;
-                out.push(("attribution_checked", 1));
-                out.push(("attribution_residual_18", wealth - attributed));
-            }
-            _ => out.push(("attribution_checked", 0)),
+            && totals.attribution_reanchors == 0 && totals.booking_read_errors == 0;
+        let residual = || {
+            let e = &totals.economics;
+            let attributed = totals.paired_spread_atoms.checked_add(totals.inherited_close_atoms)?
+                .checked_mul(self.factor)?.checked_add(unpaired?)?.checked_sub(e.fees_18)?
+                .checked_add(e.funding_18)?.checked_add(e.other_cash_18)?;
+            wealth?.checked_sub(attributed)
+        };
+        if checked && let Some(value) = residual() {
+            out.push(("attribution_checked", 1));
+            out.push(("attribution_residual_18", value));
+        } else {
+            out.push(("attribution_checked", 0));
         }
     }
 }
@@ -876,6 +894,9 @@ pub struct OperatingMetrics {
     sequence: u64,
     /// The last booking batch counted (its WAL sequence).
     booked_through: Option<u64>,
+    /// Only fills awaiting a venue flag, keyed to the original WAL batch.
+    pending_roles: BTreeMap<u64, u64>,
+    window_after: Option<u64>,
     /// The position the booked fills make up from the run's start, and its
     /// open lots, oldest first.
     position: i64,
@@ -930,7 +951,9 @@ impl OperatingMetrics {
             valuation: None,
             sequence: state.sequence,
             // Bookings before this process are not this run's.
-            booked_through: state.operating_ledger.bookings.get_max().map(|(sequence, _)| *sequence),
+            booked_through: state.operating_ledger.last_booking_sequence(),
+            pending_roles: BTreeMap::new(),
+            window_after: None,
             position,
             open_lots,
             backlog_since_ns: None,
@@ -1224,23 +1247,30 @@ impl OperatingMetrics {
     fn wealth_of(state: &State, position: i64, open_lots: &VecDeque<Lot>) -> Wealth {
         let contract = &state.config.contract;
         let decimals = contract.money_decimals;
-        let mark = state.official_mark.as_ref().map(|mark| mark.price_atoms);
+        let marked = state.marked_trading_wealth(state.clock_ns);
+        let factor = 10i128.pow(u32::from(mm_core::RESIDUAL_DECIMALS.saturating_sub(decimals)));
         let side = i128::from(position.signum());
-        let unpaired_atoms = mark.and_then(|mark| {
-            open_lots.iter().try_fold(0i128, |sum, lot| {
+        // Mark the net position once at venue precision. Subtract the
+        // signed FIFO cost basis in the same 10^-18 settlement units.
+        let unpaired_18 = marked.as_ref().filter(|value| value.position == position).and_then(|value| {
+            open_lots.iter().try_fold(value.marked_position_18, |sum, lot| {
                 let lots = i64::try_from(lot.lots).ok()?;
-                let change = contract.notional(mark, lots).ok()? - contract.notional(lot.price?, lots).ok()?;
-                sum.checked_add(side * change)
+                let entry = contract.notional(lot.price?, lots).ok()?.checked_mul(factor)?;
+                sum.checked_sub(side.checked_mul(entry)?)
             })
         });
         Wealth {
-            cash_18: state.ledger.exact_trading_cash_ratio(decimals).ok().map(|(cash, _)| cash),
-            marked_18: mark.and_then(|mark| state.ledger.exact_trading_wealth(mark, decimals).ok()),
+            cash_18: (state.ledger.missing_fees() == 0)
+                .then(|| state.ledger.exact_trading_cash_ratio(decimals).ok().map(|v| v.0)).flatten(),
+            marked_18: marked.and_then(|value| value.trading_wealth_18()),
+            opening_sequence: state.operating_opening.as_ref()
+                .and_then(|cut| cut.wal_anchor.as_ref()).map(|anchor| anchor.sequence),
             capital_atom_ns: state.operating_ledger.capital_atom_ns,
-            unpaired_atoms,
+            unpaired_18,
             inventory_matches: position == state.ledger.position,
-            projecting: state.operating_opening.is_some() && state.operating_ledger.closing.is_none(),
-            factor: 10i128.pow(u32::from(mm_core::RESIDUAL_DECIMALS.saturating_sub(decimals))),
+            projecting: state.operating_opening.is_some() && state.operating_ledger.closing.is_none()
+                && state.operating_ledger.first_unprojected_sequence.is_none(),
+            factor,
         }
     }
 
@@ -1305,17 +1335,23 @@ impl OperatingMetrics {
 
     /// Counts the booking batches committed since the last one counted.
     fn book(&mut self, state: &State, latency: &mut Latency) {
-        use std::ops::Bound;
-        let after = self.booked_through.map_or(Bound::Unbounded, Bound::Excluded);
         let mut through = self.booked_through;
         let mut added = Economics::default();
         let mut fills = Vec::new();
-        for (sequence, batch) in state.operating_ledger.bookings.range((after, Bound::Unbounded)) {
-            through = Some(*sequence);
+        let read = state.operating_ledger.visit_bookings_after(self.booked_through, |sequence, batch| {
+            through = Some(sequence);
             for trade in &batch.trades {
                 added.fees_18 = added.fees_18.saturating_add(trade.fee_delta_18);
                 if !trade.newly_booked {
                     added.rebooked_fills += 1;
+                    if trade.maker.is_some()
+                        && let Some(original) = self.pending_roles.remove(&trade.trade_id)
+                    {
+                        self.run.economics.classify(trade.maker, trade.notional_atoms, true);
+                        if self.window_after.is_none_or(|after| original > after) {
+                            self.window.economics.classify(trade.maker, trade.notional_atoms, true);
+                        }
+                    }
                     continue;
                 }
                 fills.push((trade.trade_id, batch.receive_ns));
@@ -1327,13 +1363,10 @@ impl OperatingMetrics {
                 } else {
                     added.sell_notional_atoms = added.sell_notional_atoms.saturating_add(trade.notional_atoms);
                 }
-                let (count, notional) = match trade.maker {
-                    Some(true) => (&mut added.maker_fills, &mut added.maker_notional_atoms),
-                    Some(false) => (&mut added.taker_fills, &mut added.taker_notional_atoms),
-                    None => (&mut added.unflagged_fills, &mut added.unflagged_notional_atoms),
-                };
-                *count += 1;
-                *notional = notional.saturating_add(trade.notional_atoms);
+                if trade.maker.is_none() {
+                    self.pending_roles.insert(trade.trade_id, sequence);
+                }
+                self.each(|totals| totals.economics.classify(trade.maker, trade.notional_atoms, false));
             }
             for booking in &batch.cash {
                 if booking.capital {
@@ -1345,6 +1378,9 @@ impl OperatingMetrics {
                     added.other_cash_18 = added.other_cash_18.saturating_add(booking.amount_18);
                 }
             }
+        });
+        if read.is_err() {
+            self.each(|totals| totals.booking_read_errors += 1);
         }
         if through == self.booked_through {
             return;
@@ -1359,13 +1395,7 @@ impl OperatingMetrics {
         self.each(|totals| {
             let e = &mut totals.economics;
             e.fills += added.fills;
-            e.maker_fills += added.maker_fills;
-            e.taker_fills += added.taker_fills;
-            e.unflagged_fills += added.unflagged_fills;
             e.rebooked_fills += added.rebooked_fills;
-            e.maker_notional_atoms = e.maker_notional_atoms.saturating_add(added.maker_notional_atoms);
-            e.taker_notional_atoms = e.taker_notional_atoms.saturating_add(added.taker_notional_atoms);
-            e.unflagged_notional_atoms = e.unflagged_notional_atoms.saturating_add(added.unflagged_notional_atoms);
             e.buy_notional_atoms = e.buy_notional_atoms.saturating_add(added.buy_notional_atoms);
             e.sell_notional_atoms = e.sell_notional_atoms.saturating_add(added.sell_notional_atoms);
             e.gross_cash_18 = e.gross_cash_18.saturating_add(added.gross_cash_18);
@@ -1894,8 +1924,8 @@ impl OperatingMetrics {
         }
         level("fill_position_lots", i128::from(self.position));
         let wealth = Self::wealth_of(state, self.position, &self.open_lots);
-        if let Some(unpaired) = wealth.unpaired_atoms {
-            levels.push(("unpaired_mtm_atoms", unpaired));
+        if let Some(unpaired) = wealth.unpaired_18 {
+            levels.push(("unpaired_mtm_18", unpaired));
         }
         Now { levels, wealth, resources: Resources::read(log) }
     }
@@ -1980,6 +2010,7 @@ impl OperatingMetrics {
             event = event.value("service_identity_sequence", identity.sequence);
         }
         self.window = Totals::default();
+        self.window_after = self.booked_through;
         self.window_open_ns = self.last_ns;
         self.wealth_window = now.wealth;
         // Lots that no longer make up the ledger's position, or hold a lot
