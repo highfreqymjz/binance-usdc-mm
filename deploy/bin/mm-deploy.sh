@@ -113,9 +113,78 @@ e = json.load(sys.stdin)
 print(e, file=sys.stderr)
 flat = all(type(e.get(k)) is int and e[k] == 0 for k in ("position", "live_orders", "pending_commands"))
 # A closed epoch is verified against its last reconciliation below.
-# Handback still requires a currently confirmed position.
-confirmed = e.get("position_confirmed")
-sys.exit(0 if flat and (confirmed is True or (sys.argv[1] == "closed" and confirmed is False)) else 1)' "$2"
+sys.exit(0 if flat and type(e.get("position_confirmed")) is bool else 1)'
+}
+
+# Confirm exposure at the last connected state. Service teardown always
+# trips private_connection_lost, invalidating position_confirmed. Only a
+# verified, non-trading teardown may separate this cut from the live head.
+# Never truncate the authority WAL. Promote the full chain, including any
+# unclean stop and the takeover halt, and require recovery on restart.
+verify_watchdog_cut() {
+  as_mm python3 -I - "$dir/emergency" "$1" "$bin/exchange-connectors" "$(record_bound)" <<'PYWATCH'
+import collections, hashlib, json, os, pathlib, shutil, stat, subprocess, sys, tempfile
+directory, head, binary, limit = sys.argv[1:]
+source = pathlib.Path(directory)
+seq, digest = head.split()
+args = [binary, "--venue", os.environ["VENUE"], "--environment", "live",
+        "--symbol", os.environ["SYMBOL"], "--maximum-bytes", limit]
+with tempfile.TemporaryDirectory(dir=source, prefix=".verify-") as scratch:
+    prefix = pathlib.Path(scratch) / "core.wal"
+    for item in source.glob("core.wal*"):
+        if not stat.S_ISREG(item.lstat().st_mode):
+            sys.exit("unexpected emergency ledger file")
+        shutil.copyfile(item, prefix.parent / item.name)
+    last = max([prefix, *prefix.parent.glob("core.wal.seg*")],
+               key=lambda p: int(p.suffix[4:]) if p != prefix else 0)
+    suffix = collections.deque(maxlen=3)
+    requested = flat = False
+    with last.open("rb+") as wal:
+        wal.seek(48)
+        while size := wal.read(4):
+            n = int.from_bytes(size, "little")
+            if len(size) != 4 or not 0 < n <= int(limit):
+                sys.exit("invalid emergency frame")
+            start = wal.tell() - 4
+            body = wal.read(n)
+            sha = wal.read(32)
+            if len(body) != n or hashlib.sha256(body).digest() != sha:
+                sys.exit("emergency frame hash mismatch")
+            row = json.loads(body)
+            event = row["payload"]
+            if event == "Restart":
+                requested = flat = False
+            if event == {"Trip":{"reason":"shutdown_requested"}}:
+                requested, flat = True, False
+            if isinstance(event, dict) and "Reconciliation" in event:
+                r = event["Reconciliation"]
+                flat = requested and r["position"] == 0 and r["orders"] == [] and all(
+                    r[k] is True for k in ("complete_orders", "complete_fills", "complete_cash"))
+            suffix.append((start, row, sha.hex()))
+        if not flat or len(suffix) != 3:
+            sys.exit("no complete flat reconciliation during watchdog stop")
+        for i, (_, row, sha) in enumerate(reversed(suffix)):
+            if sha != digest or row["sequence"] != int(seq) - i:
+                sys.exit("watchdog teardown differs from verified head")
+            digest = row["previous_hash"]
+        book, trip, stop = [row["payload"] for _, row, _ in suffix]
+        if (book != {"BookInvalid":{"reason":"service_stopped"}}
+                or trip != {"Trip":{"reason":"private_connection_lost"}}
+                or not isinstance(stop, dict) or list(stop) != ["ServiceStopped"]):
+            sys.exit("unexpected watchdog teardown")
+        wal.truncate(suffix[0][0])
+    def inspect(command):
+        return json.loads(subprocess.check_output(args + [command, "--wal", str(prefix)]))
+    cut = inspect("wal-verify")
+    if (cut["head_sequence"] != int(seq) - 3 or cut["head_sha256"] != digest
+            or cut["torn_tail"] is not None):
+        sys.exit("invalid watchdog connected cut")
+    exposure = inspect("wal-exposure")
+    if exposure["position_confirmed"] is not True or any(
+            exposure[k] != 0 for k in ("position", "live_orders", "pending_commands")):
+        sys.exit("watchdog has not confirmed a flat connected cut")
+    print("verified flat watchdog cut", cut["head_sequence"], digest)
+PYWATCH
 }
 
 handback_fail() {
@@ -223,7 +292,7 @@ handback() {
   # emergency ledger still holds would be unprotected for that time. The
   # watchdog's authorized exit (cancel, reduce-only) is finished first; until
   # then it keeps protecting and the start is refused.
-  verify_exposure "$dir/emergency/core.wal" handback ||
+  verify_exposure "$dir/emergency/core.wal" && verify_watchdog_cut "$identity" ||
     handback_fail "the watchdog ledger still holds inventory, live orders or unresolved commands; it keeps protecting until they are closed"
   head=${identity%% *}
   if [[ ! -f $marker || -e $archive/emergency ]]; then
@@ -473,7 +542,7 @@ retire_ledger() {
      -f $dir/core.wal && ! -L $dir/core.wal ]] || return 3
   local head
   head=$(handback_verify "$dir/core.wal") || return 3
-  verify_exposure "$dir/core.wal" closed || return 3
+  verify_exposure "$dir/core.wal" || return 3
   if [[ $1 == check ]]; then
     retired_head=$head
   else
