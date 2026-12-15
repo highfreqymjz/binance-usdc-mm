@@ -1857,6 +1857,8 @@ impl ProductionLaw<'_> {
             // print through the whole own order and level, the tail of the
             // range) merge in `predict` instead of being enumerated apart.
             let mut event_marks: Vec<JointMark> = Vec::new();
+            let mut unresolved_share = 0.0;
+            let mut identified_share = 0.0;
             for (entry, (_lots, shares, mass)) in resolved.enumerate() {
                 let share = mass / resolved_mass;
                 let tail = tail_entry.filter(|(index, _)| *index == entry).map(|(_, from)| from);
@@ -1871,6 +1873,9 @@ impl ProductionLaw<'_> {
                     }
                     let print_ticks = bbo[resting].checked_add(mark.price_offset_ticks).ok_or("Unknown: print price overflow")?;
                     let next = shifted_ticks(bbo, [mark.bid_change_ticks, mark.ask_change_ticks])?;
+                    // As for shifts, condition on marks feasible at this
+                    // spread, within this exact quantity only.
+                    if next[0] <= 0 || next[1] <= next[0] { continue; }
                     let ordinary = u64::try_from(mark.ordinary_lots.ok_or("Unknown: no ordinary lots of a print")?)
                         .map_err(|_| "negative ordinary lots")?;
                     let before_service = work.held_bytes();
@@ -1950,9 +1955,6 @@ impl ProductionLaw<'_> {
                                 });
                             }
                         }
-                        if next[0] <= 0 || next[1] <= next[0] {
-                            return Err("aligned trade mark crosses the book at this BBO".into());
-                        }
                         // A print at a kept best consumes its external lots: those
                         // ahead of an own order there, then the own order, then
                         // those behind. With no own order a kept best still shows
@@ -1983,15 +1985,38 @@ impl ProductionLaw<'_> {
                 }
                 let marks = &mut event_marks[begin..];
                 let identified: f64 = marks.iter().map(|mark| mark.probability).sum();
+                if marks.is_empty() && stopped.is_some() {
+                    // Never transfer a missing lot class to other sizes.
+                    unresolved_share += share;
+                    continue;
+                }
                 if !(identified > 0.0) {
                     return Err("Unknown: no identified print of this trade quantity carries a mark".into());
                 }
+                identified_share += share;
                 for mark in marks {
                     mark.probability *= share / identified;
                 }
             }
             drop(tail);
             work.release_scratch(tail_bytes);
+            let rate = if unresolved_share > 0.0 {
+                let total = identified_share + unresolved_share;
+                if (total - 1.0).abs() > 64.0 * f64::EPSILON * (cached.entries.len() + 2) as f64 {
+                    return Err("Unknown: feasible print partition does not close".into());
+                }
+                let missing = stopped.as_mut().and_then(|v| v.last_mut())
+                    .ok_or("missing stopped print clock")?;
+                *missing = rate.mul_add(unresolved_share / total, *missing);
+                if identified_share == 0.0 {
+                    out.push(PredictedEvent { rate: 0., marks: event_marks });
+                    continue;
+                }
+                for mark in &mut event_marks { mark.probability /= identified_share; }
+                let kept = rate * (identified_share / total);
+                if kept == 0.0 { return Err("Unknown: feasible print clock underflows".into()); }
+                kept
+            } else { rate };
             normalize(&event_marks)?;
             out.push(PredictedEvent { rate, marks: event_marks });
         }
@@ -3261,7 +3286,7 @@ impl ProductionLaw<'_> {
             .map(|(i, t)| (t.channel, if opening { gaps[i] } else { 0. }));
         // The packet power tables are temporary. The resulting event
         // support alone escapes, and no cache is written by compose.
-        let stopped = crate::control::inventory::with_workspace(work,
+        let mut stopped = crate::control::inventory::with_workspace(work,
             |&(_, retained)| retained,
             |work| {
                 let stopped = packet::compose(state, self.tick_atoms, self.market, labels, out, first_trade, work)?;
@@ -3275,6 +3300,7 @@ impl ProductionLaw<'_> {
         let gap_bytes = crate::control::inventory::vec_heap(&gaps);
         drop(gaps);
         work.release_scratch(gap_bytes);
+        let trade_end = out.len();
         self.shifts(state, out)?;
         if state.core.official_mark_exact_atoms.is_some() {
             let law = self.mark.as_ref().map_err(|reason| unknown(reason))?;
@@ -3299,6 +3325,30 @@ impl ProductionLaw<'_> {
             crate::control::inventory::with_workspace(work, |_| 0, |work| {
                 crate::control::forecast::tilt_fill_marks(state, &mut event.marks, self.fill_tilt, self.tick_atoms, work)
             })?;
+        }
+        // After FIFO, depth and report splitting a representable packet
+        // may have children whose individual intensities round to zero.
+        // Aggregate them into the certified unknown-packet clock with a
+        // fused multiply-add. Other event types have no such certificate.
+        if opening && stopped > 0.0 {
+            for event in &mut out[first_trade..trade_end] {
+                work.charge(event.marks.len())?;
+                let rate = event.rate;
+                if rate >= 1.0 { continue; }
+                let mut lost = 0.0;
+                event.marks.retain(|m| {
+                    if m.probability > 0.0 && m.probability * rate == 0.0 {
+                        lost += m.probability;
+                        false
+                    } else { true }
+                });
+                if lost == 0.0 { continue; }
+                let kept: f64 = event.marks.iter().map(|m| m.probability).sum();
+                if !(kept > 0.0) { return Err("Unknown: no representable print clock".into()); }
+                stopped = rate.mul_add(lost / (kept + lost), stopped);
+                event.rate = rate * (kept / (kept + lost));
+                for m in &mut event.marks { m.probability /= kept; }
+            }
         }
         Ok((first_trade, stopped))
     }
