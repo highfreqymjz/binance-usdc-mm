@@ -124,6 +124,9 @@
 
 学习报告的 `decision_labels` 保留以下证据。
 
+- 价格响应报告的 `markout[side].base_vs_corrected` 只纳入同时具有冻结基础预测和修正预测的成熟标签。两项平方误差总和各除以同一个 `labels`，`mean_squared_error_gain` 已逐标签平均，正值表示修正后误差较低。按手统计时，配对总量 `realized_based`、`base`、`corrected_based` 共用 `filled_lots_based`。分母为零时结果未定义。
+- 每侧 `last_consumed.matured_outcomes` 只追踪最近一次已消费该侧学习结果的命令计划。按决策序号和完整命令集合匹配，分别记录买卖两侧的订单、原代际、改单代际、观察终点、成熟水位、实成交手数及当时可确认的执行现金。空项可能表示未成熟、删失或无该侧标签。已成熟零成交显式记录为零。后续计划覆盖旧记录，不能用这个样本代替全量经营统计或证明学习产生了因果收益。
+- `raw_vs_published` 比较当前标签更新前原始拟合与收缩拟合对线性化响应的误差，独立计数。它不代表冻结预测收益或真实盈亏。`learned_through_ns` 为最近接受的成熟时间，`retained_bytes` 只计重叠队列容量。检查 `overlap_budget_refusals` 和 `numeric_refusals` 后再解释样本覆盖率。
 - `paired_gain_zero_partial_full` 依次对应零成交、部分成交和满额成交。基础损失减修正损失，正值表示修正模型在共同样本上损失较低。成交 Brier 和手数均方误差以 `paired` 为分母，成交量与价格变动乘积均方误差以 `paired_priced` 为分母。分母为零时留空。分组由实现结果确定，不能将单个分组增益外推到所有订单。
 - `cash_known` 和 `net_execution_cash` 对应主订单在成熟时数量可核对、费用已知的样本数及结算货币现金区间总和。两侧各有命令时分别计入各自的主订单。保持的另一侧由订单账本另行核对。未成交的完整窗口现金为零。
 - `two_command_pairs_opened` 与 `two_command_pairs_scored` 分开记录双命令标签建立和配对评分次数。差额包括未成熟与删失。联合损失总和 `two_sided_brier_sum` 和 `two_sided_product_squared_error` 共用 `two_sided_labels`，包含一侧保持的联合标签。

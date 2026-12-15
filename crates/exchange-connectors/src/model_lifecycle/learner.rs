@@ -1147,13 +1147,18 @@ pub(crate) fn reserve_observation<T>(rows: &mut Vec<T>, budget: usize) -> bool {
     rows.try_reserve_exact(additional).is_ok()
 }
 
-fn push_observation<T>(rows: &mut VecDeque<T>, value: T, budget: usize) -> bool {
+fn reserve_queue_slot<T>(rows: &mut VecDeque<T>, budget: usize) -> bool {
     let limit = budget / size_of::<T>();
     if rows.len() >= limit { return false; }
     if rows.len() == rows.capacity() {
         let additional = rows.len().max(1).min(limit - rows.len());
         if rows.try_reserve_exact(additional).is_err() { return false; }
     }
+    true
+}
+
+fn push_observation<T>(rows: &mut VecDeque<T>, value: T, budget: usize) -> bool {
+    if !reserve_queue_slot(rows, budget) { return false; }
     rows.push_back(value);
     true
 }

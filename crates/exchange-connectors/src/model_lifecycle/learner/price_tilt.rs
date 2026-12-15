@@ -19,9 +19,9 @@
 //! with ρ = exp(−η Δt) and ∂η of each (`mm_core::learning::Discounted`).
 //! Dependence: labels whose windows [cut, endpoint] overlap share one
 //! public price path. The covariance of θ̂ is the overlap-kernel sandwich
-//! V = I⁻¹ S I⁻¹ with S = Σ_{k,l: windows overlap} u_k u_lᵀ, u_k = d_k e_k
-//! (Hansen–Hodrick truncated kernel, the overlap given by the actual
-//! windows), so dependence and exposure enter V through the labels
+//! V = I⁻¹ S I⁻¹ with S = Σ w_k w_l K_kl u_k u_lᵀ, u_k = d_k e_k.
+//! K is the normalized overlap of actual windows. Weights advance at
+//! evidence maturity, not at forecast expiry. Dependence enters through the labels
 //! themselves, with no chained blocks that a continuous quote could keep
 //! open. e_k is the recursive residual z_k − d_kᵀθ̂ at the fit formed
 //! before label k (0 before any fit), the streaming form; S is discounted
@@ -131,14 +131,14 @@ impl Statistics {
             (u < 1.0).then(|| u / (1.0 - u))
         };
         let [a, b, c] = Self::values(&self.information);
-        let determinant = a * c - b * b;
+        let ([x, y, z], _, determinant) = scaled_positive([a, b, c])?;
         let inverse = inverse([a, b, c])?.map(f64::abs);
         let sums = gamma(2.0 * additions as f64 + 1.0)?;
-        let d_information = [sums * a, sums * (a * c).sqrt(), sums * c];
+        let d_information = [sums * a, sums * a.sqrt() * c.sqrt(), sums * c];
         let pseudo = self.pseudo_square.value.max(0.0);
-        let d_vector = [sums * (a * pseudo).sqrt(), sums * (c * pseudo).sqrt()];
+        let d_vector = [sums * a.sqrt() * pseudo.sqrt(), sums * c.sqrt() * pseudo.sqrt()];
         let h = Self::values(&self.vector).map(f64::abs);
-        let solved = gamma(2.0)? * (a * c + b * b) / determinant + gamma(3.0)?;
+        let solved = gamma(2.0)? * (x * z + y * y) / determinant + gamma(3.0)?;
         let moved = [
             d_vector[0] + d_information[0] * theta[0].abs() + d_information[1] * theta[1].abs(),
             d_vector[1] + d_information[1] * theta[0].abs() + d_information[2] * theta[1].abs(),
@@ -178,10 +178,23 @@ fn overlap_kernel((from_k, through_k): (u64, u64), (from_l, through_l): (u64, u6
     shared as f64 / ((length_k as f64) * (length_l as f64)).sqrt()
 }
 
-fn inverse([a, b, c]: [f64; 3]) -> Option<[f64; 3]> {
-    let determinant = a * c - b * b;
-    (a > 0.0 && c > 0.0 && determinant > 0.0 && determinant.is_finite())
-        .then(|| [c / determinant, -b / determinant, a / determinant])
+// Power-of-two normalization preserves the significands. Compensate
+// the rounded off-diagonal product before testing positive definiteness.
+fn scaled_positive(matrix: [f64; 3]) -> Option<([f64; 3], f64, f64)> {
+    if !matrix.iter().all(|x| x.is_finite()) { return None; }
+    let largest = matrix.into_iter().map(f64::abs).fold(0.0, f64::max);
+    let scale = f64::from_bits(largest.to_bits() & (0x7ff_u64 << 52)).max(f64::MIN_POSITIVE);
+    let [a, b, c] = matrix.map(|x| x / scale);
+    let bb = b * b;
+    let det = a.mul_add(c, -bb) - b.mul_add(b, -bb);
+    (a > 0.0 && c > 0.0 && det.is_normal() && det > 0.0)
+        .then_some(([a, b, c], scale, det))
+}
+
+fn inverse(matrix: [f64; 3]) -> Option<[f64; 3]> {
+    let ([a, b, c], scale, det) = scaled_positive(matrix)?;
+    let result = [c, -b, a].map(|x| (x / det) / scale);
+    result.iter().all(|x| x.is_finite()).then_some(result)
 }
 
 fn apply([a, b, c]: [f64; 3], [x, y]: [f64; 2]) -> [f64; 2] {
@@ -218,6 +231,33 @@ impl TiltFit {
     const PUBLIC: Self = Self { tilt: [0.0; 2], identified: false, raw: None, residual_variance: None, between_variance: None };
 }
 
+/// Both sums use the same observations. Accumulate the gain label by
+/// label to avoid subtracting two large historical totals in the report.
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairedLoss {
+    labels: u64,
+    reference_squared_error: f64,
+    candidate_squared_error: f64,
+    mean_squared_error_gain: f64,
+}
+
+impl PairedLoss {
+    fn observe(&mut self, reference: f64, candidate: f64) -> bool {
+        let Some(n) = self.labels.checked_add(1) else { return false };
+        let a = reference * reference;
+        let b = candidate * candidate;
+        let gain = (reference - candidate) * (reference + candidate);
+        let average = self.mean_squared_error_gain + (gain - self.mean_squared_error_gain) / n as f64;
+        let x = self.reference_squared_error + a;
+        let y = self.candidate_squared_error + b;
+        if ![x, y, average].iter().all(|v| v.is_finite()) { return false; }
+        *self = Self { labels: n, reference_squared_error: x, candidate_squared_error: y,
+            mean_squared_error_gain: average };
+        true
+    }
+}
+
 /// Fill-conditional markout of one side's matured labels, paired with
 /// their frozen forecasts (the report's data; its format is the execution's): sums of
 /// the realized F·ΔM (lots × ticks), of the corrected (installed law) and
@@ -230,8 +270,10 @@ pub(super) struct Markout {
     filled_lots: u64,
     realized: f64,
     corrected: f64,
-    /// Over the labels with a base forecast (`based`).
-    based: u64,
+    /// Only when both frozen forecasts exist.
+    base_vs_corrected: PairedLoss,
+    filled_lots_based: u64,
+    corrected_based: f64,
     base: f64,
     realized_based: f64,
 }
@@ -246,13 +288,9 @@ pub(super) struct PriceTilt {
     labels_per_side: [u64; 2],
     /// Σ|d_s| over the labels, per side.
     response_abs: [f64; 2],
-    /// Σ (y − m)² under the base and the installed law on the same labels,
-    /// and Σ e² of each label's forward error at the raw and at the
-    /// published fit formed before it.
-    squared_error_base: f64,
-    squared_error_corrected: f64,
-    squared_error_raw: f64,
-    squared_error_published: f64,
+    raw_vs_published: PairedLoss,
+    overlap_budget_refusals: u64,
+    numeric_refusals: u64,
     markout: [Markout; 2],
 }
 
@@ -263,48 +301,56 @@ impl PriceTilt {
     /// base forecast m_base.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn label(
-        &mut self, side: usize, from_ns: u64, through_ns: u64, filled_lots: u64, realized: f64, corrected: f64,
+        &mut self, side: usize, from_ns: u64, through_ns: u64,
+        matured_ns: u64, budget: usize, filled_lots: u64, realized: f64, corrected: f64,
         response: [f64; 2], applied_tilt: [f64; 2], base: Option<f64>,
     ) -> bool {
         let pseudo = realized - corrected + response[0] * applied_tilt[0] + response[1] * applied_tilt[1];
         if side > 1 || !pseudo.is_finite() || response.iter().any(|value| !value.is_finite()) || through_ns < from_ns {
             return false;
         }
-        let rho = self.statistics.discount(through_ns, &mut self.forgetting);
-        // Each retained score carries its label's weight w_l.
-        for held in &mut self.recent {
-            held.score = held.score.map(|value| value * rho);
+        // A zero fill can be proved before its hypothetical price
+        // endpoint. Delayed histories can mature in reverse endpoint order.
+        // Keep overlap on exposure time, learning on actual availability.
+        if matured_ns < from_ns || self.statistics.last_ns.is_some_and(|last| last > matured_ns) {
+            return false;
         }
+        let mut statistics = self.statistics;
+        let mut forgetting = self.forgetting.clone();
+        let rho = statistics.discount(matured_ns, &mut forgetting);
+        let mut comparison = self.raw_vs_published;
         let [dx, dy] = response;
-        let raw = self.statistics.raw();
+        let raw = statistics.raw();
         // Forward errors at the fits formed before this label; η moves by
         // the raw fit's error along its η path (the published fit's error
         // is reported beside it).
         let error = pseudo - raw.map_or(0.0, |theta| dx * theta[0] + dy * theta[1]);
         if let Some(theta) = raw {
-            self.squared_error_raw += error * error;
-            let published = self.fit().tilt;
+            let published = Self::fit_from(&statistics, self.labels_per_side).tilt;
             let published_error = pseudo - (dx * published[0] + dy * published[1]);
-            self.squared_error_published += published_error * published_error;
+            if !comparison.observe(error, published_error) {
+                self.numeric_refusals = self.numeric_refusals.saturating_add(1);
+                return false;
+            }
             // The error carries the rounding of θ̂ and of the prediction's
             // own sum and difference (γ₃ over |z| + |d₀θ₀| + |d₁θ₁|): within
             // that bound it is no evidence that the relation moved, so it
             // gives η no gradient (a stable relation fitted exactly would
             // otherwise move η on ±ε alone). An unbounded rounding (no
             // finite bound) is treated the same way.
-            let significant = self.statistics.raw_rounding(theta, self.labels).is_some_and(|delta| {
+            let significant = statistics.raw_rounding(theta, self.labels).is_some_and(|delta| {
                 let u = 1.5 * f64::EPSILON;
                 let bound = u / (1.0 - u) * (pseudo.abs() + (dx * theta[0]).abs() + (dy * theta[1]).abs())
                     + dx.abs() * delta[0] + dy.abs() * delta[1];
                 error.abs() > bound
             });
-            if let Some(d_theta) = self.statistics.d_raw(theta) {
+            if let Some(d_theta) = statistics.d_raw(theta) {
                 let direction = dx * d_theta[0] + dy * d_theta[1];
                 let loss = |step: f64| {
                     let moved = pseudo - (dx * (theta[0] + step * d_theta[0]) + dy * (theta[1] + step * d_theta[1]));
                     0.5 * moved * moved
                 };
-                self.forgetting.learn(PRICE_MEMBER, through_ns, [
+                forgetting.learn(PRICE_MEMBER, matured_ns, [
                     Some(CandidateLabel {
                         gradient: if significant { -error * direction } else { 0.0 },
                         information: direction * direction,
@@ -319,15 +365,16 @@ impl PriceTilt {
         // every retained label, K_kl = |w_k ∩ w_l| / √(|w_k||w_l|).
         let score = [dx * error, dy * error];
         let mut meat = [score[0] * score[0], score[0] * score[1], score[1] * score[1]];
-        for held in &self.recent {
+        let first = self.recent.partition_point(|held| held.through_ns < from_ns);
+        for held in self.recent.range(first..) {
             let kernel = overlap_kernel((from_ns, through_ns), (held.from_ns, held.through_ns));
             if kernel > 0.0 {
-                meat[0] += 2.0 * kernel * score[0] * held.score[0];
-                meat[1] += kernel * (score[0] * held.score[1] + held.score[0] * score[1]);
-                meat[2] += 2.0 * kernel * score[1] * held.score[1];
+                let prior = held.score.map(|value| value * rho);
+                meat[0] += 2.0 * kernel * score[0] * prior[0];
+                meat[1] += kernel * (score[0] * prior[1] + prior[0] * score[1]);
+                meat[2] += 2.0 * kernel * score[1] * prior[1];
             }
         }
-        let statistics = &mut self.statistics;
         statistics.information[0].add(dx * dx);
         statistics.information[1].add(dx * dy);
         statistics.information[2].add(dy * dy);
@@ -339,36 +386,70 @@ impl PriceTilt {
         for i in 0..3 {
             statistics.meat[i] += meat[i];
         }
-        let position = self.recent.partition_point(|held| held.through_ns <= through_ns);
-        self.recent.insert(position, Recent { from_ns, through_ns, score });
-        self.labels = self.labels.saturating_add(1);
-        self.labels_per_side[side] = self.labels_per_side[side].saturating_add(1);
-        let identifiable = self.statistics.side_count[0].value.min(self.statistics.side_count[1].value);
-        self.forgetting.register(SHARED, PRICE_MEMBER, through_ns, self.statistics.count, identifiable);
-        self.response_abs[0] += dx.abs();
-        self.response_abs[1] += dy.abs();
-        if let Some(base) = base.filter(|base| base.is_finite()) {
-            self.squared_error_base += (realized - base) * (realized - base);
-        }
-        self.squared_error_corrected += (realized - corrected) * (realized - corrected);
-        let markout = &mut self.markout[side];
+        let mut markout = self.markout[side];
         markout.labels = markout.labels.saturating_add(1);
         markout.filled_labels = markout.filled_labels.saturating_add(u64::from(filled_lots > 0));
         markout.filled_lots = markout.filled_lots.saturating_add(filled_lots);
         markout.realized += realized;
         markout.corrected += corrected;
-        if let Some(base) = base.filter(|base| base.is_finite()) {
-            markout.based = markout.based.saturating_add(1);
+        if let Some(base) = base.filter(|x| x.is_finite()) {
+            if !markout.base_vs_corrected.observe(realized - base, realized - corrected) {
+                self.numeric_refusals = self.numeric_refusals.saturating_add(1);
+                return false;
+            }
+            markout.filled_lots_based = markout.filled_lots_based.saturating_add(filled_lots);
             markout.base += base;
+            markout.corrected_based += corrected;
             markout.realized_based += realized;
         }
+        let response_abs = [self.response_abs[0] + dx.abs(), self.response_abs[1] + dy.abs()];
+        let finite = statistics.information.iter().chain(&statistics.vector)
+            .chain(&statistics.side_count).chain([&statistics.count, &statistics.pseudo_square])
+            .all(|v| v.value.is_finite() && v.d_value.is_finite())
+            && statistics.meat.iter().chain(&response_abs).all(|x| x.is_finite())
+            && [markout.realized, markout.corrected, markout.base, markout.corrected_based,
+                markout.realized_based].iter().all(|x| x.is_finite());
+        if !finite {
+            self.numeric_refusals = self.numeric_refusals.saturating_add(1);
+            return false;
+        }
+        // An incomplete overlap matrix would understate uncertainty.
+        // Admit the entire update or leave all learned state unchanged.
+        let retain = score != [0.; 2];
+        if retain && !super::reserve_queue_slot(&mut self.recent, budget) {
+            self.overlap_budget_refusals = self.overlap_budget_refusals.saturating_add(1);
+            return false;
+        }
+        if rho != 1.0 {
+            for held in &mut self.recent {
+                held.score = held.score.map(|value| value * rho);
+            }
+        }
+        if retain {
+            let position = self.recent.partition_point(|held| held.through_ns <= through_ns);
+            self.recent.insert(position, Recent { from_ns, through_ns, score });
+        }
+        self.labels = self.labels.saturating_add(1);
+        self.labels_per_side[side] = self.labels_per_side[side].saturating_add(1);
+        let identifiable = statistics.side_count[0].value.min(statistics.side_count[1].value);
+        forgetting.register(SHARED, PRICE_MEMBER, matured_ns, statistics.count, identifiable);
+        self.statistics = statistics;
+        self.forgetting = forgetting;
+        self.raw_vs_published = comparison;
+        self.response_abs = response_abs;
+        self.markout[side] = markout;
         true
     }
 
     /// Drop the retained windows no later label can overlap: those ending
     /// before `earliest`, the first window start an open label can have.
     pub(super) fn retire_before(&mut self, earliest: u64) {
-        self.recent.retain(|held| held.through_ns >= earliest);
+        while self.recent.front().is_some_and(|held| held.through_ns < earliest) {
+            self.recent.pop_front();
+        }
+        if self.recent.capacity() / 2 > self.recent.len().max(8) {
+            self.recent.shrink_to_fit();
+        }
     }
 
     pub(super) fn labels_per_side(&self) -> [u64; 2] {
@@ -377,10 +458,13 @@ impl PriceTilt {
 
     /// The hierarchical fit (module documentation).
     pub(super) fn fit(&self) -> TiltFit {
-        if self.labels_per_side.contains(&0) {
+        Self::fit_from(&self.statistics, self.labels_per_side)
+    }
+
+    fn fit_from(statistics: &Statistics, labels: [u64; 2]) -> TiltFit {
+        if labels.contains(&0) {
             return TiltFit::PUBLIC;
         }
-        let statistics = &self.statistics;
         let (Some(raw), Some(inverse)) = (statistics.raw(), statistics.inverse()) else {
             return TiltFit::PUBLIC;
         };
@@ -397,9 +481,12 @@ impl PriceTilt {
         }
         fit.residual_variance = Some(values);
         let a = [0, 1].map(|i| vectors[i][0] * raw[0] + vectors[i][1] * raw[1]);
-        let tau2 = between_variance(a, values);
+        let Some(tau2) = between_variance(a, values) else { return fit };
         fit.between_variance = Some(tau2);
-        let shrunk = [0, 1].map(|i| tau2 / (tau2 + values[i]) * a[i]);
+        let shrunk = [0, 1].map(|i| {
+            let scale = tau2.max(values[i]);
+            (tau2 / scale) / (tau2 / scale + values[i] / scale) * a[i]
+        });
         let tilt = [0, 1].map(|j| vectors[0][j] * shrunk[0] + vectors[1][j] * shrunk[1]);
         if tilt.iter().all(|value| value.is_finite()) {
             fit.tilt = tilt;
@@ -418,10 +505,11 @@ impl PriceTilt {
             effective_labels: self.statistics.count.value,
             response_abs: self.response_abs,
             forgetting: self.forgetting.clone(),
-            squared_error_base: self.squared_error_base,
-            squared_error_corrected: self.squared_error_corrected,
-            squared_error_raw: self.squared_error_raw,
-            squared_error_published: self.squared_error_published,
+            raw_vs_published: self.raw_vs_published,
+            overlap_budget_refusals: self.overlap_budget_refusals,
+            numeric_refusals: self.numeric_refusals,
+            retained_bytes: self.recent.capacity().saturating_mul(size_of::<Recent>()),
+            learned_through_ns: self.statistics.last_ns,
             markout: self.markout,
         }
     }
@@ -437,10 +525,11 @@ pub(super) struct PriceTiltStatus {
     effective_labels: f64,
     response_abs: [f64; 2],
     forgetting: ForgettingRate,
-    squared_error_base: f64,
-    squared_error_corrected: f64,
-    squared_error_raw: f64,
-    squared_error_published: f64,
+    raw_vs_published: PairedLoss,
+    overlap_budget_refusals: u64,
+    numeric_refusals: u64,
+    retained_bytes: usize,
+    learned_through_ns: Option<u64>,
     markout: [Markout; 2],
 }
 
@@ -450,19 +539,20 @@ fn symmetric_eigen([a, b, c]: [f64; 3]) -> Option<([f64; 2], [[f64; 2]; 2])> {
     if ![a, b, c].iter().all(|value| value.is_finite()) {
         return None;
     }
-    let mean = 0.5 * (a + c);
-    let radius = (0.25 * (a - c) * (a - c) + b * b).sqrt();
-    let values = [mean - radius, mean + radius];
     if b == 0.0 {
         return Some(if a <= c { ([a, c], [[1.0, 0.0], [0.0, 1.0]]) } else { ([c, a], [[0.0, 1.0], [1.0, 0.0]]) });
     }
-    let vector = |value: f64| {
-        let (x, y) = (b, value - a);
-        let norm = x.hypot(y);
-        [x / norm, y / norm]
-    };
-    let vectors = [vector(values[0]), vector(values[1])];
-    vectors.iter().flatten().all(|value| value.is_finite()).then_some((values, vectors))
+    let ([a, b, c], scale, det) = scaled_positive([a, b, c])?;
+    let half = 0.5 * (a - c);
+    let radius = half.hypot(b);
+    let high = 0.5 * (a + c) + radius;
+    let values = [(det / high) * scale, high * scale];
+    // Form the longer column of A - λ_min I and rotate it by 90°.
+    let (x, y) = if half >= 0.0 { (radius + half, b) } else { (b, radius - half) };
+    let norm = x.hypot(y);
+    if norm == 0.0 { return None; }
+    let (x, y) = (x / norm, y / norm);
+    Some((values, [[-y, x], [x, y]]))
 }
 
 /// τ² ≥ 0 maximizing ℓ(t) = −½Σ_i [ln(t + v_i) + a_i²/(t + v_i)]. For
@@ -471,24 +561,40 @@ fn symmetric_eigen([a, b, c]: [f64; 3]) -> Option<([f64; 2], [[f64; 2]; 2])> {
 /// N(t) = Σ_i (a_i² − v_i − t)(t + v_j)² (j ≠ i); its roots are bracketed
 /// between the stationary points of N (a quadratic) and bisected to the
 /// last representable step.
-pub(super) fn between_variance(a: [f64; 2], v: [f64; 2]) -> f64 {
-    let likelihood = |t: f64| -0.5 * (0..2).map(|i| (t + v[i]).ln() + a[i] * a[i] / (t + v[i])).sum::<f64>();
-    let numerator = |t: f64| (0..2).map(|i| (a[i] * a[i] - v[i] - t) * (t + v[1 - i]) * (t + v[1 - i])).sum::<f64>();
-    let upper = (a[0] * a[0]).max(a[1] * a[1]);
+fn between_variance(a: [f64; 2], v: [f64; 2]) -> Option<f64> {
+    let squares = a.map(|x| x * x);
+    if !squares.iter().all(|x| x.is_finite()) { return None; }
+    let scale = squares[0].max(squares[1]).max(v[0]).max(v[1]);
+    let squares = squares.map(|x| x / scale);
+    let v = v.map(|x| x / scale);
+    if v.iter().any(|x| !x.is_normal()) { return None; }
+    let likelihood = |t: f64| -0.5 * (0..2).map(|i| (t + v[i]).ln() + squares[i] / (t + v[i])).sum::<f64>();
+    // Only the sign is needed. Divide out the common squared scale
+    // to keep both factors representable near the origin.
+    let numerator = |t: f64| {
+        let largest = t + v[0].max(v[1]);
+        (0..2).map(|i| {
+            let weight = (t + v[1-i]) / largest;
+            (squares[i] - v[i] - t) * weight * weight
+        }).sum::<f64>()
+    };
+    let upper = squares[0].max(squares[1]);
     if !(upper.is_finite() && upper > 0.0) {
-        return 0.0;
+        return Some(0.0);
     }
     // N(t) = −2t³ + B t² + C t + D; N′(t) = −6t² + 2Bt + C.
-    let (big_a, big_b) = (a[0] * a[0] - v[0], a[1] * a[1] - v[1]);
+    let (big_a, big_b) = (squares[0] - v[0], squares[1] - v[1]);
     let b = big_a - 2.0 * v[1] + big_b - 2.0 * v[0];
     let c = 2.0 * big_a * v[1] - v[1] * v[1] + 2.0 * big_b * v[0] - v[0] * v[0];
-    let mut points = vec![0.0, upper];
+    let mut points = [0.0, upper, upper, upper];
     let discriminant = 4.0 * b * b + 24.0 * c;
     if discriminant >= 0.0 {
         let root = discriminant.sqrt();
-        for stationary in [(2.0 * b - root) / 12.0, (2.0 * b + root) / 12.0] {
+        let far = (2.0 * b + root.copysign(b)) / 12.0;
+        let near = if far == 0.0 { 0.0 } else { -c / (6.0 * far) };
+        for (slot, stationary) in points[2..].iter_mut().zip([far, near]) {
             if stationary > 0.0 && stationary < upper {
-                points.push(stationary);
+                *slot = stationary;
             }
         }
     }
@@ -512,5 +618,5 @@ pub(super) fn between_variance(a: [f64; 2], v: [f64; 2]) -> f64 {
             best = (value, root);
         }
     }
-    best.1
+    best.0.is_finite().then_some(best.1 * scale)
 }

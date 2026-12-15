@@ -1522,22 +1522,60 @@ struct CommandDelayLawStatus {
 
 use mm_core::control::select::FillForecastMoments as Forecast;
 
-/// Inside the realizable domain of F ∈ {0, …, q}: P ≤ E[F] ≤ qP,
-/// E[F]² ≤ E[F²] ≤ qE[F], to the forecast's rounding and the error
-/// bound e its solve reports per moment (`error`): each side of an
-/// inequality moves by at most e(1 + q), and E[F]² by 2qe + e², so
-/// e(2 + 2q + e) covers every one.
+// Intersect each coordinate with its own domain before combining them.
+// A large second moment cannot buy any slack in a probability.
+fn moment_band(x: f64, error: f64, maximum: f64) -> mm_core::Result<Interval> {
+    if !x.is_finite() || !error.is_finite() || error < 0.0 {
+        return Err("invalid forecast or resolution".into());
+    }
+    let radius = error + 64.0 * f64::EPSILON * (1.0 + x.abs());
+    Interval::new(x - radius, x + radius)?.clamp(0.0, maximum)
+}
+
+fn fill_bands(f: &Forecast, lots: i64) -> mm_core::Result<[Interval; 4]> {
+    if lots <= 0 { return Err("nonpositive order size".into()); }
+    let q = Interval::from_integer(i128::from(lots));
+    Ok([q, moment_band(f.probability, f.error, 1.0)?,
+        moment_band(f.lots, f.error, q.upper)?,
+        moment_band(f.lots_squared, f.error, q.mul(q)?.upper)?])
+}
+
+fn marginal_bounds(f: &Forecast, lots: i64) -> mm_core::Result<bool> {
+    let [q, p, m, s] = fill_bands(f, lots)?;
+    // On positive fills, (F-1)(F-q) <= 0 and (F-k)(F-k-1) >= 0
+    // for every integer k. Select one supporting line without scanning q.
+    let k = if p.upper > 0.0 { (m.lower / p.upper).floor() as i64 } else { 1 };
+    let k = i128::from(k.clamp(1, lots));
+    let lower = m.mul(Interval::from_integer(2*k + 1))?
+        .sub(p.mul(Interval::from_integer(k*(k+1)))?)?;
+    let upper = q.add(Interval::point(1.0))?.mul(m)?.sub(q.mul(p)?)?;
+    Ok(p.lower <= m.upper && m.lower <= q.mul(p)?.upper
+        && m.mul(m)?.lower <= p.mul(s)?.upper
+        && s.lower <= upper.upper && lower.lower <= s.upper)
+}
+
 fn realizable(moments: &Forecast, lots: i64) -> bool {
-    let q = lots as f64;
-    let error = moments.error.max(0.0);
-    let slack = 64.0 * f64::EPSILON * (1.0 + q * q) + error * (2.0 + 2.0 * q + error);
     moments.lot_mark_ticks.is_finite()
-        && moments.lot_mark_sensitivity.is_none_or(|response| response.iter().all(|value| value.is_finite()))
-        && (-slack..=1.0 + slack).contains(&moments.probability)
-        && moments.lots + slack >= moments.probability
-        && moments.lots <= q * moments.probability + slack
-        && moments.lots * moments.lots <= moments.lots_squared + slack
-        && moments.lots_squared <= q * moments.lots + slack
+        && moments.lot_mark_sensitivity.iter().chain(&moments.applied_tilt)
+            .flatten().all(|value| value.is_finite())
+        && marginal_bounds(moments, lots).unwrap_or(false)
+}
+
+fn joint_bounds(
+    joint: &mm_core::control::select::JointFillForecast,
+    first: &Forecast, a: i64, second: &Forecast, b: i64,
+) -> mm_core::Result<bool> {
+    let [qa, pa, ma, sa] = fill_bands(first, a)?;
+    let [qb, pb, mb, sb] = fill_bands(second, b)?;
+    let cap = qa.mul(qb)?;
+    let p = moment_band(joint.probability, joint.error, 1.0)?;
+    let cross = moment_band(joint.lots, joint.error, cap.upper)?;
+    let floor = qa.mul(mb)?.add(qb.mul(ma)?)?.sub(cap)?;
+    Ok(pa.add(pb)?.sub(Interval::point(1.0))?.lower <= p.upper
+        && p.lower <= pa.upper.min(pb.upper)
+        && p.lower.max(floor.lower) <= cross.upper
+        && cross.lower <= cap.mul(p)?.upper.min(qa.mul(mb)?.upper).min(qb.mul(ma)?.upper)
+        && cross.mul(cross)?.lower <= sa.mul(sb)?.upper)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2487,6 +2525,43 @@ struct Consumption {
     first_keep_sequence: Option<u64>,
     intervening_keeps: u64,
     commands: Vec<CommandEvidence>,
+    // Only the most recent consumed decision per side is retained.
+    // A missing entry is never interpreted as a zero fill.
+    matured_outcomes: [Option<ConsumedOutcome>; 2],
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ConsumedOutcome {
+    order_id: u64,
+    generation: Option<u64>,
+    amend_generation: Option<u64>,
+    command_id: Option<u64>,
+    matured_at_sequence: u64,
+    observed_end_ns: u64,
+    filled_lots: i64,
+    execution_cash_at_maturity: Option<Interval>,
+}
+
+impl Consumption {
+    fn record_maturity(&mut self, label: &DecisionLabel, cash: [Option<Interval>; 2], sequence: u64) {
+        if self.decision_sequence != label.decision_sequence || self.commands.len() > 2
+            || label.submission != [0, 1].map(|i| self.commands.get(i).map(|cmd| cmd.id))
+        { return; }
+        let Some(closed) = &label.closed else { return };
+        let side = usize::from(label.side < 0);
+        let mut attach = |index: usize, order_id, generation, amend_generation, command_id, filled_lots| {
+            self.matured_outcomes[index].get_or_insert(ConsumedOutcome {
+                order_id, generation, amend_generation, command_id,
+                matured_at_sequence: sequence, observed_end_ns: closed.observed_ns,
+                filled_lots, execution_cash_at_maturity: cash[index],
+            });
+        };
+        attach(side, label.order_id, label.generation, label.amend_generation,
+            label.command_id, label.filled_lots);
+        if let Some(other) = &label.other {
+            attach(1 - side, other.order_id, other.generation, None, None, other.filled_lots);
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -2605,6 +2680,7 @@ impl SideEvidence {
             sample: self.pending.take().expect("pending sample"),
             decision_sequence: sequence, epochs: record.epochs.clone(), execution_through: through.clone(),
             applied, advantage: record.decision.evaluated[chosen].score,
+            matured_outcomes: [None, None],
             commands: record.plan.commands.iter().map(|c| CommandEvidence {
                 id: c.id, action: c.action.clone(), receipt: None, attempted_ns: None, sent_ns: None, status: None,
             }).collect(),
@@ -2940,6 +3016,11 @@ impl DecisionLabels {
     }
 
     fn mature(&mut self, label: DecisionLabel, cash: [Option<Interval>;2], state: &State, cut: (u64, [u8; 32]), queue_forgetting: &mut Forgetting) {
+        for evidence in &mut self.sides {
+            if let Some(link) = &mut evidence.last_consumed {
+                link.record_maturity(&label, cash, cut.0);
+            }
+        }
         if label.action == LabelAction::Keep
             && !label.endpoint_interrupted
             && let Some(closed) = &label.closed
@@ -3012,6 +3093,7 @@ impl DecisionLabels {
             match (realized, other.lot_mark_ticks, other.lot_mark_sensitivity, other.applied_tilt) {
                 (Some(realized), Some(corrected), Some(response), Some(applied)) => {
                     if self.price.label(usize::from(label.side >= 0), label.decided_ns, label.endpoint_ns,
+                        state.clock_ns, state.calibration_index_budget_bytes() as usize,
                         other_filled as u64, realized, corrected, response, applied, other.base_lot_mark_ticks) {
                         self.sample_price(&label, state, cut, usize::from(label.side >= 0), other_filled as u64, corrected, realized,
                             other.base_lot_mark_ticks, applied, cash[usize::from(label.side >= 0)]);
@@ -3027,7 +3109,7 @@ impl DecisionLabels {
         match (lot_mark, label.corrected.as_ref(), label.corrected.as_ref().and_then(|corrected| corrected.lot_mark_sensitivity.zip(corrected.applied_tilt))) {
             (Some(realized), Some(corrected), Some((response, applied))) => {
                 if self.price.label(usize::from(label.side < 0), label.decided_ns, label.endpoint_ns,
-                    filled as u64, realized, corrected.lot_mark_ticks, response, applied,
+                    state.clock_ns, state.calibration_index_budget_bytes() as usize, filled as u64, realized, corrected.lot_mark_ticks, response, applied,
                     label.base.as_ref().map(|base| base.lot_mark_ticks)) {
                     self.sample_price(&label, state, cut, usize::from(label.side < 0), filled as u64, corrected.lot_mark_ticks, realized,
                         label.base.as_ref().map(|base| base.lot_mark_ticks), applied, cash[usize::from(label.side < 0)]);
@@ -3659,16 +3741,8 @@ impl DecisionLabels {
                 && forecasts[0].endpoint_ns == forecasts[1].endpoint_ns
                 && joint.error.is_finite() && joint.error >= 0. {
                 forecasts[0].corrected.as_ref().zip(forecasts[1].corrected.as_ref()).is_some_and(|(first, second)| {
-                    // Rounding, and the error bounds the solves report: of
-                    // the joint moments and of each side's probability.
-                    let rounding = 64.0 * f64::EPSILON;
-                    let (joint_error, sides_error) = (joint.error.max(0.0), first.error.max(0.0) + second.error.max(0.0));
-                    let maximum_lots = forecasts[0].lots as f64 * forecasts[1].lots as f64;
-                    joint.probability.is_finite() && joint.lots.is_finite()
-                        && joint.probability >= (first.probability + second.probability - 1.0).max(0.0) - rounding - joint_error - sides_error
-                        && joint.probability <= first.probability.min(second.probability) + rounding + joint_error + sides_error
-                        && joint.lots + rounding * (1.0 + maximum_lots) + 2.0 * joint_error >= joint.probability
-                        && joint.lots <= maximum_lots * joint.probability + (rounding + joint_error) * (1.0 + maximum_lots)
+                    joint_bounds(&joint, first, forecasts[0].lots, second, forecasts[1].lots)
+                        .unwrap_or(false)
                 })
             } else {
                 false
@@ -3733,10 +3807,7 @@ impl DecisionLabels {
                 None => (LabelAction::Keep, frozen.generation, None),
             };
             let budget = before.calibration_index_budget_bytes() as usize;
-            let limit = budget / size_of::<DecisionLabel>();
-            if self.labels.len() >= limit || (self.labels.len() == self.labels.capacity()
-                && self.labels.try_reserve_exact(self.labels.len().max(1).min(limit - self.labels.len())).is_err())
-            {
+            if !super::reserve_queue_slot(&mut self.labels, budget) {
                 self.counts.labels_budget_refused = self.counts.labels_budget_refused.saturating_add(1);
                 continue;
             }
