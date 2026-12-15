@@ -671,7 +671,20 @@ pub(crate) fn select(
     }
     // Solve each price pair once. Keep the two coordinates coupled.
     let mut extra = Vec::new();
-    if cut.old.iter().all(Option::is_none) {
+    {
+        // A single posterior mode for the local derivative proposal keeps
+        // its cost independent of FIFO atom count. Admission and ranking
+        // always integrate the entire joint posterior in Cut::integrate.
+        let mut old = [None; 2];
+        for (s, item) in old.iter_mut().enumerate() {
+            if let Some(leg) = cut.old[s] {
+                let &(ahead, _) = cut.queue[s]
+                    .iter()
+                    .max_by(|x, y| x.1.total_cmp(&y.1))
+                    .ok_or("Unknown: empty FIFO posterior")?;
+                *item = Some((leg, ahead));
+            }
+        }
         let bounds = |s: usize, k: usize| -> Option<(Leg, i64)> {
             let mut it = proposals[s]
                 .iter()
@@ -688,8 +701,16 @@ pub(crate) fn select(
                 if b.px(0, i) >= b.px(1, j) {
                     continue;
                 }
-                work.charge(1)?;
-                for [p, q] in cut.q.joint_sizes([x, y], [u, v], cut.e) {
+                if u == x.n && v == y.n {
+                    continue;
+                }
+                work.charge(cut.q.paths())?;
+                for [p, q] in cut.q.joint_sizes([x, y], [u, v], old, cut.e) {
+                    if cut.old[0].is_some_and(|l| l.k == i && l.n == p)
+                        || cut.old[1].is_some_and(|l| l.k == j && l.n == q)
+                    {
+                        continue;
+                    }
                     let pair = [
                         Some(Move::post(Leg { n: p, ..x })),
                         Some(Move::post(Leg { n: q, ..y })),

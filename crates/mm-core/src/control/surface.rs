@@ -1073,14 +1073,25 @@ impl Query<'_> {
     }
     // Local affine continuation of paired wealth around the lower corner.
     // Return lattice neighbours only. Every proposal still needs full repricing.
-    pub fn joint_sizes(&self, legs: [Leg; 2], upper: [i64; 2], e: Economics) -> Vec<[i64; 2]> {
+    pub fn joint_sizes(
+        &self,
+        legs: [Leg; 2],
+        upper: [i64; 2],
+        old: [Option<(Leg, i64)>; 2],
+        e: Economics,
+    ) -> Vec<[i64; 2]> {
         let min = legs.map(|l| l.n);
         let mut h = [[0.; 2]; 2];
         let mut g = [0.; 2];
         let initial = self.initial;
         for (&(row, w), cost) in self.rows.iter().zip(&self.fees) {
-            let value =
-                |l: [Leg; 2]| row.cash(l.map(Action::post), e, cost, &mut Score::default(), 0.);
+            let value = |l: [Leg; 2]| {
+                let actions = array::from_fn(|s| Action {
+                    old: old[s],
+                    ..Action::post(l[s])
+                });
+                row.cash(actions, e, cost, &mut Score::default(), 0.)
+            };
             let Some(base) = value(legs) else {
                 return vec![];
             };
@@ -1093,10 +1104,19 @@ impl Query<'_> {
                     slopes[s] = v - base;
                 }
             }
+            // Gradient and negative Hessian of W * U at the actual
+            // lower corner. Positive cash uses log utility curvature.
+            let cash = base + initial;
+            let (gradient, curvature) = if cash < 0. {
+                (e.wealth - cash, 1.)
+            } else {
+                let ratio = e.wealth / (e.wealth + cash);
+                (e.wealth * ratio, ratio * ratio)
+            };
             for s in 0..2 {
-                g[s] += w * slopes[s] * (e.wealth - base - initial);
+                g[s] += w * slopes[s] * gradient;
                 for t in 0..2 {
-                    h[s][t] += w * slopes[s] * slopes[t]
+                    h[s][t] += w * slopes[s] * slopes[t] * curvature
                 }
             }
         }
