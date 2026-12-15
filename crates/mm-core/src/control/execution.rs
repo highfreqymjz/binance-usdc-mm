@@ -605,14 +605,14 @@ impl ExecutionBelief {
     /// resting side's best price then: the print records p_c
     /// (`ConditionalServiceLaw::allocation_probability` of its condition) for
     /// every own order it reaches, so a later model never re-weighs it.
-    /// Without an ordinary quantity, an exchange time or the resting best the
+    /// Without an installed law, ordinary quantity, exchange time or resting best the
     /// print is no identifiable service node (the total quantity q is market
     /// activity, not V) and the queue belief of the orders it could have
     /// served is dropped. The order's own fill arrives on the private stream
     /// and sets A = 0 there; a print never fills an order here.
     pub fn observe_trade(
         &mut self, aggressor: i8, price_ticks: i64, ordinary_lots: Option<i64>, native_ids: Option<(u64, u64)>,
-        service: &super::model::ConditionalServiceLaw, resting_best_ticks: Option<i64>,
+        service: Option<&super::model::ConditionalServiceLaw>, resting_best_ticks: Option<i64>,
         budget: Option<super::model::QueueFilterBudget>,
     ) -> Result<()> {
         let mut work = FilterWork::of(budget);
@@ -623,7 +623,7 @@ impl ExecutionBelief {
         let allocation = |order: &OrderBelief, lots: i64| -> Option<f64> {
             let best = resting_best_ticks?;
             let side = if order.side > 0 { 0 } else { 1 };
-            Some(service.allocation_probability(super::model::ServiceCondition {
+            Some(service?.allocation_probability(super::model::ServiceCondition {
                 side,
                 distance_ticks: if side == 0 { best - price_ticks } else { price_ticks - best },
                 order_lots: u64::try_from(order.remaining_lots).ok()?,

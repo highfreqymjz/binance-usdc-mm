@@ -7724,15 +7724,15 @@ impl State {
                     self.public_trade_bridge.record(self.sequence, trade);
                 }
                 let units = *self.config.contract.units();
+                let price_ticks = (trade.price % units.tick == 0).then(|| trade.price / units.tick);
                 let ordinary = trade.normal_quantity
                     .filter(|q| q % units.lot == 0)
                     .map(|q| q / units.lot);
-                if let Some(lots) = ordinary
-                    && trade.price % units.tick == 0
+                if let (Some(lots), Some(px)) = (ordinary, price_ticks)
                     && matches!(trade.side, -1 | 1)
                 {
                     self.surface.print(trade.receive_ns, usize::from(trade.side > 0),
-                        trade.price / units.tick, lots);
+                        px, lots);
                 } else {
                     self.surface.interrupt("print");
                 }
@@ -7749,21 +7749,23 @@ impl State {
                 // exchange time puts it in (final design §6). The total
                 // quantity is never taken for them.
                 {
-                    let units = *self.config.contract.units();
-                    if trade.price % units.tick == 0 {
+                    if let Some(px) = price_ticks && ordinary != Some(0) {
                         // The allocation law in force at the print and the
                         // resting side's best then (`ExecutionBelief::observe_trade`).
-                        let structural = crate::control::model::ConditionalServiceLaw::default();
-                        let service = self.model.as_ref().map_or(&structural, |model| &model.execution.service);
+                        let installed = self.model.as_ref().filter(|_| self.model_unavailable.is_none());
+                        let service = installed.map(|model| &model.execution.service);
                         // A newer native touch can precede this print even
                         // when the corresponding depth has not arrived.
                         // Never infer within-millisecond matching order.
-                        let prior_top = self.public_sources.get(crate::input::PublicStream::BookTicker.source())
+                        let precedes_print = self.public_sources.get(crate::input::PublicStream::BookTicker.source())
                             .filter(|top| top.native_sequence.is_some_and(|id| id > self.book.sequence))
                             .and_then(|top| top.last.as_ref()?.transaction_ms)
                             .filter(|&ms| self.execution.print_ms.is_some_and(|print| ms < print)
                                 && self.execution.depth_ms.is_some_and(|depth| depth <= ms))
-                            .and(self.economic_bbo_at(trade.receive_ns)?);
+                            .is_some();
+                        let prior_top = if precedes_print {
+                            self.economic_bbo_at(trade.receive_ns)?
+                        } else { None };
                         let resting_best = if let Some(top) = prior_top {
                             Some(if trade.side > 0 { top.ask } else { top.bid })
                         } else if trade.side > 0 {
@@ -7772,10 +7774,10 @@ impl State {
                             self.book.bids.last_key_value().map(|(price, _)| *price)
                         }.filter(|price| price % units.tick == 0).map(|price| price / units.tick);
                         self.execution.observe_trade(
-                            trade.side, trade.price / units.tick,
+                            trade.side, px,
                             ordinary, trade.trade_ids,
                             service, resting_best,
-                            self.model.as_ref().and_then(|model| model.queue_filter_budget),
+                            installed.and_then(|model| model.queue_filter_budget),
                         )?;
                     }
                 }
