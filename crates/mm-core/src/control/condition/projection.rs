@@ -1,5 +1,5 @@
 //! Continuous marked Hawkes domination at a merged decision root.
-//! See LOCAL_KERNEL, "合并条件单元的现金界". All rates are per second.
+//! See FINAL_SYSTEM_DESIGN §5. All rates are per second.
 use super::{ConditionLeaves, ConditionPartition, Parameters, Result, SolverWork, leaf_multipliers};
 use crate::control::interval::Interval;
 

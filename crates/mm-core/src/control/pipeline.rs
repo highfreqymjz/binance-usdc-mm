@@ -600,7 +600,7 @@ pub(crate) struct StageCut {
     /// the own lots matched and unreported (0 without them), the hidden
     /// answer phase of its command in flight (0 without one), and its
     /// probability. The product is never materialized: `stage` enumerates
-    /// it lazily into its merged law (LOCAL_KERNEL §2.1, §8), so the cut
+    /// it lazily into its merged law (FINAL_SYSTEM_DESIGN §2), so the cut
     /// holds n_b + n_a atoms, not n_b·n_a. Each side's atoms are distinct
     /// with positive mass summing to one up to rounding.
     sides: [SideLaw; 2],

@@ -17,7 +17,7 @@
 - [部署](deploy/README.md) · [运行和恢复](docs/OPERATIONS.md) · [Agent 规则](AGENTS.md)
 - [当前交接与总任务 #406](https://github.com/highfreqymjz/binance-usdc-mm/issues/406) · [实盘生产验收 #408](https://github.com/highfreqymjz/binance-usdc-mm/issues/408) · [工程与 RSI #409](https://github.com/highfreqymjz/binance-usdc-mm/issues/409)
 
-[高频成交额与学习](docs/HFT_VOLUME.md) · [局部数学内核](docs/LOCAL_KERNEL.md)。按主规范 §8 五阶段交付，先恢复和资源，再核与真实消费者、连续学习和目标机，最终获准后验证实际经济结果。
+[高频成交额与学习](docs/HFT_VOLUME.md)。按主规范 §8 验收。
 
 历史设计通过 Git 追溯，不作为生产备选实现。真实账务、授权及未决责任保留。
 
