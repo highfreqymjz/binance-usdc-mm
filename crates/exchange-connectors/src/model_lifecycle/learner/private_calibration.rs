@@ -1728,6 +1728,9 @@ struct DecisionLabel {
     /// The chosen action and its order.
     action: LabelAction,
     command_id: Option<u64>,
+    /// The forecast starts in the full delivery state. Even a label
+    /// attached to a kept order depends on the opposite leg being sent.
+    submission: [Option<u64>; 2],
     order_id: u64,
     #[serde(deserialize_with = "Option::deserialize")]
     generation: Option<u64>,
@@ -1828,6 +1831,9 @@ struct UnplacedFill {
     lots: i64,
 }
 
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum Delivery { Sent, AwaitingEvidence, Incomplete }
+
 impl DecisionLabel {
     fn covers_order(&self, order_id: u64) -> bool {
         self.order_id == order_id || self.other.as_ref().is_some_and(|other| other.order_id == order_id)
@@ -1839,10 +1845,20 @@ impl DecisionLabel {
             || self.other.as_ref().is_some_and(|other| other.order_id == key.id && other.generation == Some(key.generation))
     }
 
-    fn command_sent_by(&self, state: &State, through_ns: u64) -> bool {
-        self.command_id.is_none_or(|id| {
-            state.commands.get(&id).and_then(|intent| intent.sent_ns).is_some_and(|sent| sent <= through_ns)
-        })
+    fn delivery(&self, state: &State, through_ns: u64) -> Delivery {
+        use mm_core::engine::CommandStatus;
+        let mut result = Delivery::Sent;
+        for id in self.submission.iter().flatten() {
+            let Some(intent) = state.commands.get(id) else { return Delivery::Incomplete; };
+            if intent.sent_ns.is_some_and(|sent| sent <= through_ns) { continue; }
+            if intent.sent_ns.is_none() && intent.attempted_ns.is_some_and(|at| at <= through_ns)
+                && matches!(intent.status,CommandStatus::Attempted | CommandStatus::Unknown) {
+                result = Delivery::AwaitingEvidence;
+            } else {
+                return Delivery::Incomplete;
+            }
+        }
+        result
     }
 
     fn command_sent_by_end(&self, state: &State, through_ns: u64) -> bool {
@@ -1850,7 +1866,7 @@ impl DecisionLabel {
             if closed.clock_interrupted {
                 closed.chosen_sent_before_end
             } else {
-                self.command_sent_by(state, through_ns)
+                self.delivery(state, through_ns) == Delivery::Sent
             }
         })
     }
@@ -1973,7 +1989,7 @@ fn competing_write(label: &DecisionLabel, before: &State, after: &State, event: 
     let mut pending = Vec::new();
     let mut unordered = false;
     for id in frozen.into_iter().flatten().copied().chain(frozen.is_none().then_some(live).into_iter().flatten()) {
-        if label.command_id == Some(id) || pending.contains(&id) {
+        if label.submission.contains(&Some(id)) || pending.contains(&id) {
             continue;
         }
         let Some(intent) = after.commands.get(&id).or_else(|| before.commands.get(&id)) else {
@@ -3088,11 +3104,7 @@ impl DecisionLabels {
         let unscored = match (own.map(|intent| intent.status), label.action) {
             (Some(CommandStatus::Rejected), LabelAction::Post) => Some(&mut self.counts.rejected),
             (Some(CommandStatus::Abandoned), _) => Some(&mut self.counts.unanswered),
-            _ if !label.command_sent_by(after, through_ns) && !own.is_some_and(|intent| {
-                intent.sent_ns.is_none()
-                    && intent.attempted_ns.is_some_and(|at| at <= through_ns)
-                    && matches!(intent.status, CommandStatus::Attempted | CommandStatus::Unknown)
-            }) => Some(&mut self.counts.unexecuted_labels),
+            _ if label.delivery(after, through_ns) == Delivery::Incomplete => Some(&mut self.counts.unexecuted_labels),
             _ => match &competing {
                 CompetingWrite::Clear | CompetingWrite::Pending(_) => None,
                 CompetingWrite::Effective(_) => Some(&mut self.counts.truncated_by_own_action),
@@ -3101,7 +3113,8 @@ impl DecisionLabels {
         };
         if let Some(count) = unscored {
             *count = count.saturating_add(1);
-            if let CompetingWrite::Effective(effect_ns) = competing {
+            if let CompetingWrite::Effective(effect_ns) = competing
+                && label.delivery(after, effect_ns[0]) == Delivery::Sent {
                 self.truncate(index, effect_ns, after)?;
             } else {
                 self.censor(index, after)?;
@@ -3356,7 +3369,7 @@ impl DecisionLabels {
                 *index
             }
         };
-        if decision.evaluated.get(chosen).is_none() {
+        if decision.evaluated.get(chosen).is_none() || record.plan.commands.len() > 2 {
             return;
         }
         // The preceding state supplies resting generations only for its own cut.
@@ -3548,6 +3561,7 @@ impl DecisionLabels {
                 version,
                 action,
                 command_id: command.map(|command| command.id),
+                submission: [0,1].map(|i| record.plan.commands.get(i).map(|cmd| cmd.id)),
                 order_id,
                 generation: Some(generation),
                 amend_generation,
@@ -3733,7 +3747,11 @@ impl DecisionLabels {
                 CompetingWrite::Pending(ids) => ids,
                 CompetingWrite::Effective(effect_ns) => {
                     self.counts.truncated_by_own_action = self.counts.truncated_by_own_action.saturating_add(1);
-                    self.truncate(index, effect_ns, after)?;
+                    if self.labels[index].delivery(after,effect_ns[0]) == Delivery::Sent {
+                        self.truncate(index, effect_ns, after)?;
+                    } else {
+                        self.censor(index, after)?;
+                    }
                     continue;
                 }
                 CompetingWrite::Unordered => {
@@ -3742,7 +3760,7 @@ impl DecisionLabels {
                     continue;
                 }
             };
-            let sent_by_end = self.labels[index].command_sent_by(after, observed_ns);
+            let delivery = self.labels[index].delivery(after, observed_ns);
             if self.labels[index].decision_sequence < sequence {
                 let end = if public_event_ns.is_some_and(|ns| ns < self.labels[index].decided_ns) {
                     self.counts.unordered_public_end = self.counts.unordered_public_end.saturating_add(1);
@@ -3810,7 +3828,7 @@ impl DecisionLabels {
                         observed_ns,
                         clock_interrupted: false,
                         competing_commands,
-                        chosen_sent_before_end: sent_by_end,
+                        chosen_sent_before_end: delivery == Delivery::Sent,
                         fills_final: false,
                         needs_history: false,
                         served_lots: served.iter().find(|entry| print && entry.0 == price_atoms && entry.1 == -side)
@@ -3829,17 +3847,7 @@ impl DecisionLabels {
                 index += 1;
                 continue;
             };
-            if !sent_by_end {
-                use mm_core::engine::CommandStatus;
-                let awaiting_send_evidence = label.command_id.and_then(|id| after.commands.get(&id)).is_some_and(|intent| {
-                    intent.sent_ns.is_none()
-                        && intent.attempted_ns.is_some_and(|attempt| attempt <= observed_ns)
-                        && matches!(intent.status, CommandStatus::Attempted | CommandStatus::Unknown)
-                });
-                if awaiting_send_evidence {
-                    index += 1;
-                    continue;
-                }
+            if delivery == Delivery::Incomplete {
                 self.counts.unexecuted_labels = self.counts.unexecuted_labels.saturating_add(1);
                 self.censor(index, after)?;
                 continue;
