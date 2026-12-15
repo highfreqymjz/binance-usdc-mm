@@ -454,6 +454,7 @@ pub(crate) fn try_checkpoint_slot() -> Option<CheckpointSlot> {
 /// I/O holds the slot. Catch-up needs memory but has no fit deadline.
 pub(crate) fn wait_for_slot(
     kind: Kind, stopped: &std::sync::atomic::AtomicBool, deadline: Option<Instant>,
+    mut while_occupied: impl FnMut(),
 ) -> Option<MutexGuard<'static, ()>> {
     let pause = || {
         let interval = resource_pressure::OBSERVATION_INTERVAL;
@@ -474,6 +475,9 @@ pub(crate) fn wait_for_slot(
         };
         let Some(cause) = cause else {
             if let Some(guard) = slot() { break guard; }
+            // Control passes do not require the fit/checkpoint slot.
+            // Give a waiting renewal a turn even before the fit starts.
+            if shortage().is_none() { while_occupied(); }
             pause();
             continue;
         };

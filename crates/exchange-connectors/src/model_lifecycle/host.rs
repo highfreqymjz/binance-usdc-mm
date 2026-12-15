@@ -979,7 +979,11 @@ fn work(
         };
         match job {
             Job::Fit(generation, fit) => {
-                let Some(_slot) = background::wait_for_slot(Kind::PublicFit, &thread.flow.stopped, fit.deadline) else {
+                let flow = Arc::clone(&thread.flow);
+                let Some(_slot) = background::wait_for_slot(
+                    Kind::PublicFit, &flow.stopped, fit.deadline,
+                    || serve_waiting(&jobs, &mut thread, None, &mut deferred),
+                ) else {
                     if thread.flow.stopped.load(Ordering::Acquire) { return; }
                     thread.deliver(Outcome::Fit(generation, Err("public fit expired before admission".into())));
                     continue;
@@ -990,7 +994,7 @@ fn work(
                 // the whole fit: its pass is timed from when it was
                 // requested. The fit's search state stays where it is and
                 // continues after it; its own measured cost excludes it.
-                let fitted = fit.run(&mut || serve_waiting(&jobs, &mut thread, &mut unit, &mut deferred));
+                let fitted = fit.run(&mut || serve_waiting(&jobs, &mut thread, Some(&mut unit), &mut deferred));
                 drop(unit);
                 thread.deliver(Outcome::Fit(generation, fitted));
             }
@@ -1000,9 +1004,12 @@ fn work(
                 // never for the foreground, before and while it runs; a
                 // waiting solve runs between replayed operations.
                 let flow = Arc::clone(&thread.flow);
-                let Some(_slot) = background::wait_for_slot(Kind::PublicCatchUp, &flow.stopped, None) else { return };
+                let Some(_slot) = background::wait_for_slot(
+                    Kind::PublicCatchUp, &flow.stopped, None,
+                    || serve_waiting(&jobs, &mut thread, None, &mut deferred),
+                ) else { return };
                 let mut unit = background::Unit::begin(Kind::PublicCatchUp);
-                let caught = job.run(&flow.stopped, &mut || serve_waiting(&jobs, &mut thread, &mut unit, &mut deferred));
+                let caught = job.run(&flow.stopped, &mut || serve_waiting(&jobs, &mut thread, Some(&mut unit), &mut deferred));
                 drop(unit);
                 thread.deliver(Outcome::CaughtUp(generation, caught));
             }
@@ -1014,12 +1021,17 @@ fn work(
 /// Serve every control solve and status write waiting on the channel,
 /// outside `unit`'s measured cost; keep any other job for after it.
 fn serve_waiting(
-    jobs: &mpsc::Receiver<Job>, thread: &mut LearningThread, unit: &mut background::Unit,
+    jobs: &mpsc::Receiver<Job>, thread: &mut LearningThread, unit: Option<&mut background::Unit>,
     deferred: &mut std::collections::VecDeque<Job>,
 ) {
-    while let Ok(job) = jobs.try_recv() {
+    // An outcome may immediately cause another solve. Bound this turn
+    // so a continuous stream of renewals cannot starve the public fit.
+    if let Ok(job) = jobs.try_recv() {
         match job {
-            Job::Solve(..) | Job::Status => unit.exclude(|| thread.serve(job)),
+            Job::Solve(..) | Job::Status => match unit {
+                Some(unit) => unit.exclude(|| thread.serve(job)),
+                None => thread.serve(job),
+            },
             other => deferred.push_back(other),
         }
     }

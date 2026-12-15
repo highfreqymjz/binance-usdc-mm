@@ -716,6 +716,9 @@ impl Session {
         // The record's journal form was encoded by the worker: the event
         // thread applies it and links it into the chain. The record itself
         // is shared, not copied, by the event, the state and the note.
+        // A worker refusal describes its input state. A binding fault
+        // raised by the current writer still belongs to the current state.
+        let obsolete_worker_error = evaluated_sequence < sequence && evaluated.is_err();
         let result = evaluated.and_then(|evaluated| {
             engine.commit_decision(&evaluated, now_ns)?;
             Ok(std::sync::Arc::clone(evaluated.value()))
@@ -729,8 +732,9 @@ impl Session {
         let result = match result {
             // A deferred record that no longer binds (an order or command
             // changed, or it aged past freshness) is dropped, not a fault.
-            Err(reason) if deferred && (reason.starts_with("decision does not bind")
-                || reason.starts_with("deferred decision")) => {
+            Err(reason) if (deferred && (reason.starts_with("decision does not bind")
+                || reason.starts_with("deferred decision")))
+                || (obsolete_worker_error && reason.starts_with("control snapshot belongs")) => {
                 superseded = true;
                 Err(format!("Unknown: deferred decision superseded: {reason}"))
             }
