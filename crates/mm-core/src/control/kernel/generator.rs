@@ -2095,7 +2095,13 @@ impl RowAssembly {
                         } else {
                             priority.remove(&reach[target - first].key(target));
                         }
-                        if self.first_frontier && (next < added_seeds || incoming.seed_successor)
+                        if self.integrate_depth && eligible {
+                            // Every silent successor still has a marked public
+                            // race, including later phases with nonzero early
+                            // acceptance. Only a public exit ends this chain.
+                            reach[target - first].seed_successor |=
+                                law.silent_depth(&representatives.nodes[target].state());
+                        } else if self.first_frontier && (next < added_seeds || incoming.seed_successor)
                             && state.core.pending.iter().any(Option::is_some)
                         {
                             let to = representatives.nodes[target].state();

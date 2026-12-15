@@ -1112,12 +1112,12 @@ impl LocalScan {
         Self { plans: Vec::new(), selector: Selector::new(), coverage: Coverage::default() }
     }
 
-    pub(super) fn read(mut self, exposure: Exposure, table: &ReleasedTable,
+    pub(super) fn read(mut self, exposure: Exposure, table: &super::publication::OpeningCut,
         now: u64, work: &mut dyn SolverWork) -> Result<Selection> {
         if self.plans.len() != exposure.candidates.len() + 1 || exposure.baseline.is_empty() {
             return Err("Unknown: incomplete local exposure".into());
         }
-        let reader = table.reader(now)?;
+        let reader = |stage: &Staged| table.read(stage, now);
         let staged_count = self.coverage.valued;
         let mut coverage = self.coverage;
         coverage.valued = 0;
@@ -1333,7 +1333,7 @@ impl Selector {
     }
 
     fn read_staged(&mut self, candidate: Candidate, staged: Vec<Staged>,
-        reader: &super::publication::ReleasedReader<'_>, prepaid: bool,
+        read: &impl Fn(&Staged) -> Result<ValueRead>, prepaid: bool,
         work: &mut dyn SolverWork) -> Result<bool> {
         let baseline = candidate.plan.commands.is_empty();
         let before = work.held_bytes();
@@ -1347,7 +1347,7 @@ impl Selector {
         let mut cuts = Vec::with_capacity(staged.len());
         let mut unknown = None;
         for stage in &staged {
-            match score_published(stage, reader) {
+            match score_read(stage, read(stage)) {
                 Ok(value) => cuts.push(value),
                 Err(reason) if reason.starts_with("Unknown") => { unknown.get_or_insert(reason); }
                 Err(reason) => return Err(reason),
@@ -1458,7 +1458,7 @@ pub(crate) fn decide_over_support(
             }
             Err((candidate, staged)) => {
                 let baseline = candidate.plan.commands.is_empty();
-                let valued = selector.read_staged(candidate, staged, &reader, false, work)?;
+                let valued = selector.read_staged(candidate, staged, &|s| reader.read_with_wealth(&s.states, s.error != 0. && !s.support_only), false, work)?;
                 let won = selector.selection.choice.is_some();
                 if won {
                     stop.set(Some(POSITIVE_END));

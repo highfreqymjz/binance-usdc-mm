@@ -28,6 +28,8 @@
 
 mod conditional;
 mod fifo_window;
+#[cfg(test)]
+pub(crate) mod hawkes_witness;
 mod packet;
 
 use std::sync::Arc;
@@ -1903,7 +1905,11 @@ impl ProductionLaw<'_> {
         let ConditionRow::Built { trades, .. } = row else { unreachable!() };
         let bbo = bbo_ticks(state, self.tick_atoms, "a trade's marks")?;
         let projected = projected_ns.is_some();
-        for (index, transition) in trades.iter().enumerate().filter(|(_, transition)| transition.rate > 0.0) {
+        for (index, transition) in trades.iter().enumerate() {
+            if !(transition.rate.is_finite() && transition.rate >= 0.) {
+                return Err("invalid conditional trade intensity".into());
+            }
+            if transition.rate == 0. { continue; }
             let resting = match self.aggressor.get(transition.channel) {
                 Some(1) => 1,
                 Some(-1) => 0,
@@ -1966,10 +1972,10 @@ impl ProductionLaw<'_> {
                         return Err("aligned trade share is not a point".into());
                     }
                     let print_ticks = bbo[resting].checked_add(mark.price_offset_ticks).ok_or("Unknown: print price overflow")?;
-                    let next = shifted_ticks(bbo, [mark.bid_change_ticks, mark.ask_change_ticks])?;
+                    let next = feasible_shift(bbo, [mark.bid_change_ticks, mark.ask_change_ticks])?;
                     // As for shifts, condition on marks feasible at this
                     // spread, within this exact quantity only.
-                    if next[0] <= 0 || next[1] <= next[0] { continue; }
+                    let Some(next) = next else { continue };
                     let ordinary = u64::try_from(mark.ordinary_lots.ok_or("Unknown: no ordinary lots of a print")?)
                         .map_err(|_| "negative ordinary lots")?;
                     let same = projected && ordinary > 0 && state.core.orders[resting]
@@ -2205,8 +2211,7 @@ impl ProductionLaw<'_> {
         let mut marks = Vec::new();
         for &([bid, ask], share) in &law.marks {
             if share == 0.0 { continue; }
-            let mut next = shifted_ticks(bbo, [bid, ask])?;
-            if next[0] <= 0 || next[1] <= next[0] { continue; }
+            let Some(mut next) = feasible_shift(bbo, [bid, ask])? else { continue };
             let mut changes = Vec::new();
             for side in 0..2 {
                 // External withdrawal at a held best consumes all external
@@ -2865,35 +2870,17 @@ fn beyond(side: usize, price: i64, limit: i64) -> bool {
     if side == 0 { price < limit } else { price > limit }
 }
 
-// Summing the conditional packet law over K and all labels leaves
-// the *packet* clock. All feasible external shifts count, including
-// those that become a crossed quote after applying the retained order.
-#[cfg(test)]
-fn opening_clock(best: [i64; 2], shift: &ShiftLaw, trades: impl Iterator<Item=f64>) -> Result<f64> {
-    let mut share = 0.;
-    for &(delta, p) in &shift.marks {
-        if p == 0. { continue; }
-        let after = shifted_ticks(best, delta)?;
-        if after[0] > 0 && after[1] > after[0] { share += p; }
-    }
-    let mut rate = shift.rate * share;
-    if shift.rate > 0. && share > 0. && rate == 0. {
-        return Err("Unknown: opening shift rate underflows".into());
-    }
-    for r in trades {
-        if !(r >= 0. && r.is_finite()) { return Err("invalid opening trade rate".into()); }
-        rate += r;
-    }
-    if !(rate >= 0. && rate.is_finite()) { return Err("invalid opening rate".into()); }
-    Ok(rate)
+fn feasible_shift(bbo: [i64; 2], delta: [i64; 2]) -> Result<Option<[i64; 2]>> {
+    let next = shifted_ticks(bbo, delta)?;
+    Ok((next[0] > 0 && next[1] > next[0]).then_some(next))
 }
 
 #[test]
-fn opening_clock_excludes_only_infeasible_external_shifts() {
-    let shifts = ShiftLaw { rate: 4., marks: vec![([1, 1], 0.25), ([1, 0], 0.25), ([-1, 0], 0.5)] };
-    assert_eq!(opening_clock([1, 2], &shifts, [2., 3.].into_iter()).unwrap(), 6.);
-    assert_eq!(opening_clock([10, 12], &shifts, [2., 3.].into_iter()).unwrap(), 9.);
-    assert!(opening_clock([10, 12], &shifts, [f64::NAN].into_iter()).is_err());
+fn external_shift_feasibility_before_own_orders() {
+    assert_eq!(feasible_shift([1, 2], [1, 1]).unwrap(), Some([2, 3]));
+    assert_eq!(feasible_shift([1, 2], [1, 0]).unwrap(), None);
+    assert_eq!(feasible_shift([1, 2], [-1, 0]).unwrap(), None);
+    assert!(feasible_shift([1, i64::MAX], [0, 1]).is_err());
 }
 
 fn shifted_ticks(bbo: [i64; 2], delta: [i64; 2]) -> Result<[i64; 2]> {
@@ -3838,8 +3825,7 @@ fn projected_public_race_equals_explicit_silent_chain() {
     // Pending, installed, rejected and stopped. Two possible depths and
     // two Mark states per live phase. Compare every uniformized power,
     // including after installation. No sampling.
-    let shift = ShiftLaw { rate: 6., marks: vec![([1, 1], 0.5), ([1, 0], 0.5)] };
-    let stop = opening_clock([10, 11], &shift, [2., 3.].into_iter()).unwrap();
+    let stop = 8.; // two print rates 2 + 3 and feasible shift rate 3
     let mut full = [0_f64; 10];
     let mut reduced = [1_f64, 0., 0., 0.];
     full[0] = 1.;
@@ -3889,7 +3875,7 @@ mod marked_opening_tests {
     use crate::control::kernel::joint_fill::{State, Order};
     use crate::joint::control::OrderKey;
 
-    fn bid(ahead: u64) -> ModelState {
+    pub(super) fn bid(ahead: u64) -> ModelState {
         let order = Order { key: OrderKey { id: 1, generation: 1 }, price_ticks: 100, ahead, remaining: 2 };
         ModelState::normalized(State {
             market: 0, economic_bbo_atoms: Some([100, 101]), touch_lots: [Some(ahead + 3), Some(3)],

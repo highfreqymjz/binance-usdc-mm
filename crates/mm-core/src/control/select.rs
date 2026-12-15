@@ -1287,20 +1287,10 @@ pub(crate) fn optimize_live_quotes(
         // holds a conditional belief over (FIFO position, command phase) is
         // integrated in the staged law S_a instead (max E[Q], not E[max Q]).
         let (support, cuts) = inventory_cuts(inputs, &mut work)?;
-        let cached = super::decide::decide_over_support(&cuts, &decision_law, table, previous_winner, &legal, &mut work);
-        // Only a miss can request a second scan. A proved improvement
-        // always wins immediately. Preserve a legal cached Keep on refusal.
-        let missing = match &cached {
-            Ok(s) => s.choice.is_none() &&
-                (s.coverage.bounded > 0 || s.model_unidentified || s.search_ended.as_deref() == Some(super::decide::UNSUPPORTED_POSTS)
-                    || s.omitted.iter().any(|(_, why)| why.starts_with("Unknown:"))),
-            Err(reason) => reason.starts_with("Unknown: a decision state")
-                || reason.starts_with("Unknown: value of row "),
-        };
-        let mut local_rows = 0;
-        let mut local_failure = None;
-        let mut selection = cached;
-        if missing && !inputs.protective {
+        // Choose by mandate and physical inventory before scoring. A flat
+        // opening never reads cached utilities, including on refusal.
+        let opening = !inputs.protective && inputs.inventory_lots == 0 && support == [0, 0];
+        let (selection, local_rows) = if opening {
             use super::inventory::SolverWork;
             let before = work.refusals();
             let attempt = (|| -> Result<_> {
@@ -1309,25 +1299,21 @@ pub(crate) fn optimize_live_quotes(
                 let mut plans = super::decide::LocalScan::new();
                 let exposure = super::decide::exposure(width, &mut [0; 4], Some(&mut plans), &cuts, &decision_law,
                     previous_winner, &legal, &mut work)?;
-                let local = super::publication::live_support(inputs, model, continuation, cache, &exposure, &mut work)?;
+                let local = super::publication::opening_support(inputs, model, continuation, cache, &exposure, &mut work)?;
                 let scan = plans.read(exposure, &local, inputs.now_ns, &mut work)?;
-                Ok((scan, local.rows.len()))
+                Ok((scan, local.len()))
             })();
-            match attempt {
-                Ok((scan, n)) if scan.choice.is_some() || selection.as_ref().map_or(true, |s| scan.valued_count > s.valued_count) => {
-                    local_rows = n;
-                    selection = Ok(scan);
-                }
-                Ok(_) => local_failure = Some(OmissionCode::UnvaluedModel),
-                Err(reason) => {
-                    let refused = work.refused_since(before);
-                    if refused { work.recovered(); }
-                    if let Err(original) = &selection { return Err(format!("{original}; local support: {reason}")); }
-                    local_failure = Some(if refused { OmissionCode::SearchBudgetEnded } else { OmissionCode::candidate(&reason) });
-                }
-            }
-        }
-        let selection = selection?;
+            attempt.inspect_err(|reason| {
+                let refused = work.refused_since(before);
+                let mut scan = LiveScanCoverage::of(&Default::default(), &inputs.touch, &inputs.touch, refused,
+                    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                scan.peak_reserved_bytes = Some(work.peak_bytes());
+                scan.local_failure = Some(if refused { OmissionCode::SearchBudgetEnded } else { OmissionCode::candidate(reason) });
+                decision.live_scan = Some(scan);
+            })?
+        } else {
+            (super::decide::decide_over_support(&cuts, &decision_law, table, previous_winner, &legal, &mut work)?, 0)
+        };
         let stop_code = selection.search_ended.as_deref().map(|reason| match reason {
             super::decide::POSITIVE_END => OmissionCode::PositiveBoundReached,
             super::decide::UNSUPPORTED_POSTS => OmissionCode::UnvaluedModel,
@@ -1341,7 +1327,6 @@ pub(crate) fn optimize_live_quotes(
         if let Some(scan) = &mut decision.live_scan {
             scan.peak_reserved_bytes = Some(work.peak_bytes());
             scan.local_rows = local_rows;
-            scan.local_failure = local_failure;
         }
         if support != [0, 0] {
             decision.outcome_support = Some(OutcomeSupport {

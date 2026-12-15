@@ -703,7 +703,11 @@ fn trade_transitions(
             let mass = marks.quantity_interval_mass(offset, from, to)?;
             crate::control::inventory::reserve_solver_items::<TradeTransition>(work, trades.len().saturating_add(successors.len()))?;
             for (successor, sum) in successors {
-                trades.push(TradeTransition { channel, offset, quantity: (from, to), rate: sum * mass, successor });
+                let rate = sum * mass;
+                if !rate.is_finite() || rate < 0. || (sum > 0. && mass > 0. && rate == 0.) {
+                    return Err("Unknown: unrepresentable marked channel intensity".into());
+                }
+                trades.push(TradeTransition { channel, offset, quantity: (from, to), rate, successor });
             }
         }
     }

@@ -12,8 +12,8 @@
 
 | 源码 | 已有能力 | 需要改变的部分 |
 |---|---|---|
-| control/select.rs 的 optimize_live_quotes 和 publication.rs 的 live_support | 先读已发布结果，缺证时允许局部重估。局部输入显式使用 first_frontier，prior_rows 与 prior_values 为空，仍执行 SharedOrdinary::build 和 finish | 常规重估不得同步扩大状态图。缓存未命中须记录缺失的责任键、关联风险与失效时间 |
-| publication.rs 的连续日历路径 | finite_tail 有结果时可省去后续网格传播。失败可进入 rolling::solve | 不能将每个行情帧等同于完整求解。分别测缓存命中、局部重估和后台构建的开销 |
+| select.rs 的 optimize_live_quotes 和 publication.rs 的 opening_support | 普通空仓直接按条件事件估值。只从 SharedOrdinary 构造共享行，不执行 finish，不读旧分数 | 用完整订单簿回放分别统计相位数、责任界宽度、预算和拒绝原因 |
+| publication.rs 的后台连续日历路径 | finite_tail 有结果时可省去后续网格传播。失败可进入 rolling::solve | 不能将每个行情帧等同于完整求解。分别测缓存命中、局部重估和后台构建的开销 |
 | flow.rs 的 forecast、engine.rs 的 ask_first | 流动性特征经前瞻评分排序。单独的 QR-Hawkes 条件强度也进入事件律 | 方向排序本身没有给出成交后的现金。用同一批已成熟样本比较加入特征前后的条件现金误差 |
 | select.rs 的 FillForecastMoments、JointFillForecast 及 private_calibration.rs 的 mature | 已有预测量、平方量、量乘价格变化和双侧乘积，存在真实反馈入口 | 预测列和校准量不能替代所有候选的条件后继分布。保留证据来源、支持范围、删失与时间顺序 |
 | kernel/market_events.rs 的 packet_retained、mark_cash_exits 和 boundary_certificate | 同批共同消耗前量，已知成交先入账。未知质量留在边界 | 停止状态仍清除 fifo、no_shift 和 static_print。需要保留对后续释放有证明力的条件，禁止把被抹去的前量当作零 |

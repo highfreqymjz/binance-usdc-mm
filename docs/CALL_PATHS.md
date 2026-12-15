@@ -23,7 +23,7 @@
 - 全簿由 `facts::Book` 维护。深档队列经 `learner/depth_statistics.rs` 累计有效区间时间及价量，发布到 `QueueRemovalEvidence::depth`，供 `depth_rates`、`CandidateDomain::of` 和 `queue_entry` 读取。`learning_window::Assembler` 按深度树、覆盖、代际、自有量上下界缓存一个采样结果。`depth_levels::DepthLevels` 先评分再更新。深度缩短时由 `shorter_depth → shorten → restart_depth_fit` 换窗，拒收帧不会进入原深度的估计。`MarketState::observe_book → flow::Flow` 排列两侧访问次序。
 - `State::release_from_facts → sizing::hints → reference::SideDomain::priority → decide::exposure` 形成联合支持。价格响应和 FIFO 使用同一外部成交标记。单笔包保留驱动组，复合包由 `market_events::packet::compose` 合并需求。
 - `publication::SharedOrdinary → local::finite_tail → absorption::escape` 验证库存尾部。非单调事件和迟报保留在联合算子内。有限时间传播保留真实日历边界。
-- `select::optimize_live_quotes` 在缓存没有正优势且存在缺证时，调用 `publication::live_support`。同一预算内构造当前支持，`LocalScan::read` 直接消费原计划及已生成分支。缓存和局部路径共用 `Selector::read_staged` 与 `delivery_bounds`。局部结果随决策使用，不替换后台模型。紧急保护独立执行。
+- 普通空仓由 `select::optimize_live_quotes → decide::exposure → publication::opening_support → SharedOrdinary::build → opening::Cut::build → LocalScan::read → Selector::read_staged` 直接估值。条件事件经 `opening_race → node_row → RewardEdge` 进入分支效用。失败记录 local_failure 并返回 Unknown，无第二次扫描。持仓和保护由独立的发布表读取路径处理。
 
 
 1. **学习状态**　`model_lifecycle/host.rs` 启动或恢复学习任务。`Learning::observe → LearnerState::observe`，公开流估计和联合拟合见 `public_learner.rs`、`joint` 下的 fitting、hawkes、online 模块。学习检查点与交易日志分开管理。

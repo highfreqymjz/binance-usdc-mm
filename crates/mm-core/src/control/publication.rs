@@ -4,6 +4,8 @@
 //! Calendar settlement jumps and the authorized disposal have separate
 //! operators. Live rankings and permissions are recomputed at each cut.
 
+mod opening;
+pub(crate) use opening::Cut as OpeningCut;
 mod residual;
 mod rolling;
 pub(crate) use rolling::Carry;
@@ -358,6 +360,28 @@ pub(crate) struct ValueRead {
     pub value: Interval,
     /// Oscillation of utility for a staged total-variation error.
     pub span: f64,
+}
+
+impl ValueRead {
+    fn mix(scope: &Arc<()>, mut atoms: Vec<Payoff>, span: f64) -> Result<Self> {
+        let mut total = Interval::point(0.);
+        let mut value = Interval::point(0.);
+        for atom in &atoms {
+            total = total.add(atom.mass)?;
+            value = value.add(atom.utility.mul(atom.mass)?)?;
+        }
+        let value = value.div_positive(total)?;
+        atoms.sort_unstable_by(|a,b| a.row.cmp(&b.row)
+            .then(a.wealth.lower.total_cmp(&b.wealth.lower))
+            .then(a.cash.lower.total_cmp(&b.cash.lower)));
+        for atom in &mut atoms { atom.mass = atom.mass.div_positive(total)?.probability()?; }
+        for i in 0..atoms.len() {
+            let origin = atoms[i].origin;
+            atoms[origin].by_origin = i;
+        }
+        let common = CommonRead { scope: scope.clone(), atoms };
+        Ok(Self { common, value, span })
+    }
 }
 
 impl PublishedValue {
@@ -830,8 +854,6 @@ impl ReleasedMoments {
     /// staged law's unresolved mass.
     fn read_law(&self, scope: &Arc<()>, states: &[Branch], needs_span: bool, window: &TimeWindow,
         project: impl Fn(&ModelState) -> Option<usize>) -> Result<ValueRead> {
-        let mut total = Interval::point(0.0);
-        let mut value = Interval::point(0.0);
         let mut wealths: Option<Interval> = None;
         let mut cash_range = Interval::point(0.0);
         let mut atoms = Vec::with_capacity(states.len());
@@ -851,24 +873,12 @@ impl ReleasedMoments {
             cash_range = cash_range.hull(*cash);
             match self.read_window(moment_row, wealth, window, *cash)? {
                 MomentRead::Value(read, moments) => {
-                    total = total.add(Interval::point(*mass))?;
-                    value = value.add(read.scale(*mass)?)?;
                     atoms.push(Payoff { origin: atoms.len(), by_origin: 0, row, wealth, cash: *cash, second: moments.second,
                         mass: Interval::point(*mass), utility: read });
                 }
                 MomentRead::Unknown(reason) => return Err(reason),
             }
         }
-        let value = value.div_positive(total)?;
-        atoms.sort_unstable_by(|a,b| a.row.cmp(&b.row)
-            .then(a.wealth.lower.total_cmp(&b.wealth.lower))
-            .then(a.cash.lower.total_cmp(&b.cash.lower)));
-        for atom in &mut atoms { atom.mass = atom.mass.div_positive(total)?.probability()?; }
-        for i in 0..atoms.len() {
-            let origin = atoms[i].origin;
-            atoms[origin].by_origin = i;
-        }
-        let common = CommonRead { scope: scope.clone(), atoms };
         // Only a positive unresolved probability needs a cross-row span.
         // An exact staged law depends on its own support alone. Keep an
         // uncomputed bound infinite so it cannot justify any later truncation.
@@ -877,7 +887,7 @@ impl ReleasedMoments {
         } else {
             f64::INFINITY
         };
-        Ok(ValueRead { common, value, span })
+        ValueRead::mix(scope,atoms,span)
     }
 
     fn validate(&self, rows: usize) -> Result<()> {
@@ -3216,12 +3226,12 @@ impl SharedOrdinary {
 
 // Fixed-horizon local evaluation. Never optimize H independently of the
 // installed release. No persistent publication or prior cache is created.
-pub(crate) fn live_support(
+pub(crate) fn opening_support(
     cut: &super::select::ControlInputs<'_>, model: &super::model::Model,
     continuation: &super::snapshot::LocalContinuation,
     cache: &super::kernel::market_events::ConditionCache, exposure: &super::decide::Exposure,
     work: &mut dyn SolverWork,
-) -> Result<ReleasedTable> {
+) -> Result<OpeningCut> {
     let table = continuation.released.as_ref().ok_or("Unknown: missing operating mandate")?;
     let funding = continuation.funding_evidence.as_ref().ok_or("Unknown: missing Funding evidence")?;
     if exposure.baseline.is_empty() || exposure.candidates.is_empty() {
@@ -3268,14 +3278,11 @@ pub(crate) fn live_support(
         bridge_ns, cutoff_ns, funding: &settlements, budget, rolling: table.rolling, reference: &reference,
     };
     reference_wealth(&inputs)?;
-    let mut shared = SharedOrdinary::build(&inputs, work)?;
-    let mut stages = ReleaseStages { expansion_stop: shared.expansion_stop, ..Default::default() };
-    let mut value = shared.finish(&inputs, bridge_ns, work, &mut stages)?;
-    if table.merged_memory_mass.is_some() {
+    let merged = if table.merged_memory_mass.is_some() {
         let proposed = model.market.conditional_exposure.partition.as_ref().unwrap_or(&table.condition_partition);
         let seconds = (((cutoff_ns - cut.now_ns) as f64).next_up() / 1e9).next_up();
-        let counts = super::condition::projection::merged(model, proposed, &cut.memory_h, seconds, work)?;
-        value.enclose_merge(&inputs, &law, counts, work)?;
-    }
-    value.take_table(tick, &cut.touch, &table.condition_partition, table.command_phases.clone(), work)
+        Some(super::condition::projection::merged(model, proposed, &cut.memory_h, seconds, work)?)
+    } else { None };
+    let shared = SharedOrdinary::build(&inputs, work)?;
+    OpeningCut::build(&shared, &inputs, merged, work)
 }
