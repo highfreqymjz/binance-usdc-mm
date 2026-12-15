@@ -418,6 +418,11 @@ impl Flow {
         }
     }
 
+    pub(crate) fn coordinates(&self, book: &Book) -> Option<[f64; FEATURES]> {
+        (!self.suspended && (self.epoch, self.sequence, self.ns)
+            == (book.epoch, book.sequence, book.receive_ns)).then_some(self.features)
+    }
+
     pub(crate) fn ask_first(&self) -> bool {
         !self.suspended && self.forecast().1 < 0.
     }

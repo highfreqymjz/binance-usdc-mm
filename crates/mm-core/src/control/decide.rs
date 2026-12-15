@@ -30,6 +30,13 @@ pub(crate) struct SideCoverage {
 pub(crate) struct Coverage {
     pub reference_lots: i64,
     pub matched_rows: usize,
+    pub no_service: u64,
+    pub mandate_refused: u64,
+    pub unsafe_pair: u64,
+    pub nonpositive_gain: u64,
+    pub uncertain_gain: u64,
+    // Signed utility differences in trillionths, never used for selection.
+    pub best_rejected_pico: Option<[i64; 2]>,
     /// Plans of the covered legal domain: Keep, one-sided, non-crossing pairs.
     pub plans: u64,
     /// Plans the enumeration reached (valued or omitted with a reason).
@@ -713,14 +720,21 @@ pub(crate) fn select(
                 continue;
             };
             if max_service == 0 && cut.old[s].is_none() {
-                stats.uncovered += 1;
+                result.coverage.no_service += 1;
                 continue;
             }
             floor = floor.max(min);
             room = room.min(cap);
             liquidity = liquidity.min(b.depth[s]);
             prices[s].push(leg);
-            limits[s][k] = Some((leg, cap, first));
+            // Above observed service a fresh post has identical path fills.
+            // Amendments must still consider the outstanding generation.
+            let refine_cap = if cut.old[s].is_none() {
+                cap.min(max_service.max(min))
+            } else {
+                cap
+            };
+            limits[s][k] = Some((leg, refine_cap, first));
         }
     }
     // A position or working order supplies a natural size proposal.
@@ -785,6 +799,7 @@ pub(crate) fn select(
     let mut rank = [[f64::NEG_INFINITY; GRID]; 2];
     let mut promising = [[false; GRID]; 2];
     let mut best_leg: [[Option<(Move, f64)>; GRID + 1]; 2] = [[None; GRID + 1]; 2];
+    let mut best_rejected = f64::NEG_INFINITY;
     result.coverage.visited = 1;
     'search: for phase in 0..3 {
         if phase == 1 {
@@ -891,7 +906,7 @@ pub(crate) fn select(
                     }))
             {
                 result.stopped_positive = true;
-                break;
+                break 'search;
             }
             result.coverage.visited += 1;
 
@@ -904,8 +919,12 @@ pub(crate) fn select(
                 s
             });
             let candidate = proposal(c, a, b)?;
-            if !mandate_permits(c, &candidate.plan)
-                || candidate.plan.commands.len() > c.request_headroom as usize
+            if !mandate_permits(c, &candidate.plan) {
+                result.coverage.mandate_refused += 1;
+                result.coverage.refused += 1;
+                continue;
+            }
+            if candidate.plan.commands.len() > c.request_headroom as usize
                 || !quota_admits(c, &candidate.plan, &mut capacity)?
             {
                 result.coverage.quota_refused += 1;
@@ -931,7 +950,7 @@ pub(crate) fn select(
             };
             if let Err(reason) = legal(&candidate, work) {
                 if finish(work, &mut result) {
-                    break;
+                    break 'search;
                 }
                 if work.refused_since(before) {
                     return Err(reason);
@@ -965,6 +984,7 @@ pub(crate) fn select(
                     }
                 }
                 if !safe {
+                    result.coverage.unsafe_pair += 1;
                     result.coverage.refused += 1;
                     continue;
                 }
@@ -973,7 +993,7 @@ pub(crate) fn select(
                 Ok(v) => v,
                 Err(reason) => {
                     if finish(work, &mut result) {
-                        break;
+                        break 'search;
                     }
                     if work.refused_since(before) {
                         return Err(reason);
@@ -987,6 +1007,19 @@ pub(crate) fn select(
                 }
             };
             let Interval { lower, upper } = score;
+            if lower <= 0. {
+                if moments.gain > 0. {
+                    result.coverage.uncertain_gain += 1;
+                } else {
+                    result.coverage.nonpositive_gain += 1;
+                }
+                if lower > best_rejected {
+                    best_rejected = lower;
+                    result.coverage.best_rejected_pico = Some(
+                        [moments.gain, lower].map(|v| (v * 1e12).round() as i64),
+                    );
+                }
+            }
             if let Some(s) = single {
                 singles[s].last_mut().unwrap().1 = lower > 0.;
                 let leg = a[s].unwrap();

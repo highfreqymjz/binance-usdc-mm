@@ -3645,12 +3645,15 @@ impl State {
         } else if fresh && inputs.book.receive_ns > self.surface.current().at {
             let observation = (|| -> Result<_> {
                 let (h, lag, release) = crate::control::decide::timing(&inputs.model)?;
-                let b = crate::control::decide::observation(
+                let mut b = crate::control::decide::observation(
                     &inputs.book, inputs.book.receive_ns, &inputs.model,
                     &Self::decayed_memory(&inputs.model, market, self.clock_ns)?,
                     market.features.as_deref().ok_or("missing market features")?,
                     &inputs.own_displayed,
                 )?;
+                b.flow_features = market.flow.as_ref()
+                    .and_then(|flow| flow.coordinates(&inputs.book))
+                    .ok_or("Unknown: flow does not match book")?;
                 Ok((b, h, lag, release))
             })();
             if let Ok((b, h, lag, release)) = observation {

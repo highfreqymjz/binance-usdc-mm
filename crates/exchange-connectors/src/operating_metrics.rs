@@ -388,6 +388,11 @@ struct Totals {
     scan_prices_valued: u64,
     scan_prices_uncovered: u64,
     scan_quantities_valued: u64,
+    scan_no_service: u64,
+    scan_mandate_refused: u64,
+    scan_unsafe_pair: u64,
+    scan_nonpositive_gain: u64,
+    scan_uncertain_gain: u64,
     /// Direct enumeration cost (final design §6.1): plans of the covered
     /// legal domain, plans reached, plans refused by the gates, and the
     /// enumeration's own time; `scan_elapsed_ns / scan_plans_visited` is
@@ -642,6 +647,11 @@ impl Totals {
         put("scan_prices_valued", i128::from(self.scan_prices_valued));
         put("scan_prices_uncovered", i128::from(self.scan_prices_uncovered));
         put("scan_quantities_valued", i128::from(self.scan_quantities_valued));
+        put("scan_no_service", i128::from(self.scan_no_service));
+        put("scan_mandate_refused", i128::from(self.scan_mandate_refused));
+        put("scan_unsafe_pair", i128::from(self.scan_unsafe_pair));
+        put("scan_nonpositive_gain", i128::from(self.scan_nonpositive_gain));
+        put("scan_uncertain_gain", i128::from(self.scan_uncertain_gain));
         put("scan_plans_domain", i128::from(self.scan_plans_domain));
         put("scan_plans_visited", i128::from(self.scan_plans_visited));
         put("scan_plans_refused", i128::from(self.scan_plans_refused));
@@ -1834,6 +1844,11 @@ impl OperatingMetrics {
             totals.scan_prices_valued += u64::from(scan.prices_valued);
             totals.scan_prices_uncovered += u64::from(scan.prices_uncovered);
             totals.scan_quantities_valued = totals.scan_quantities_valued.saturating_add(scan.quantities_valued);
+            totals.scan_no_service = totals.scan_no_service.saturating_add(scan.no_service);
+            totals.scan_mandate_refused = totals.scan_mandate_refused.saturating_add(scan.mandate_refused);
+            totals.scan_unsafe_pair = totals.scan_unsafe_pair.saturating_add(scan.unsafe_pair);
+            totals.scan_nonpositive_gain = totals.scan_nonpositive_gain.saturating_add(scan.nonpositive_gain);
+            totals.scan_uncertain_gain = totals.scan_uncertain_gain.saturating_add(scan.uncertain_gain);
             totals.scan_plans_domain = totals.scan_plans_domain.saturating_add(scan.plans_domain);
             totals.scan_plans_visited = totals.scan_plans_visited.saturating_add(scan.plans_visited);
             totals.scan_plans_refused = totals.scan_plans_refused.saturating_add(scan.plans_refused);

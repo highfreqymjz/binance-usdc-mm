@@ -1339,6 +1339,13 @@ pub(crate) fn optimize_live_quotes(
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LiveScanCoverage {
+    pub no_service: u64,
+    pub mandate_refused: u64,
+    pub unsafe_pair: u64,
+    pub nonpositive_gain: u64,
+    pub uncertain_gain: u64,
+    /// [point gain, lower endpoint] of the rejection with highest lower endpoint.
+    pub best_rejected_pico: Option<[i64; 2]>,
     pub reference_lots: i64,
     pub peak_reserved_bytes: u64,
     pub local_rows: usize,
@@ -1383,6 +1390,12 @@ impl LiveScanCoverage {
             uncovered: side.uncovered,
         };
         Self {
+            no_service: coverage.no_service,
+            mandate_refused: coverage.mandate_refused,
+            unsafe_pair: coverage.unsafe_pair,
+            nonpositive_gain: coverage.nonpositive_gain,
+            uncertain_gain: coverage.uncertain_gain,
+            best_rejected_pico: coverage.best_rejected_pico,
             reference_lots: coverage.reference_lots,
             peak_reserved_bytes,
             local_rows,

@@ -2,7 +2,7 @@
 //! One decision and its counterfactual share every outcome and terminal book.
 use serde::{Deserialize, Serialize};
 use std::{array, sync::Arc};
-const D: usize = 24;
+const D: usize = 32;
 type X = [f64; D];
 // A bounded empirical support, shared across all prices, quantities and actions.
 // These are storage limits, never minimum observations or trade permissions.
@@ -29,6 +29,7 @@ pub struct BookCut {
     pub imbalance: f64,
     pub pressure: f64,
     pub channels: [f64; 12],
+    pub flow_features: [f64; 11],
 }
 impl BookCut {
     pub fn mid(&self) -> f64 {
@@ -493,32 +494,15 @@ impl Surface {
         let p = b.pressure;
         let r = self.refill;
         let e = self.residual;
-        [
-            1.,
-            (a - z) / (a + z).max(1.),
-            b.imbalance,
-            p,
-            r,
-            e,
-            p * r,
-            p * e,
-            r * e,
-            ((b.price[1] - b.price[0]) as f64).ln_1p(),
-            a.ln_1p(),
-            z.ln_1p(),
-            b.channels[0],
-            b.channels[1],
-            b.channels[2],
-            b.channels[3],
-            b.channels[4],
-            b.channels[5],
-            b.channels[6],
-            b.channels[7],
-            b.channels[8],
-            b.channels[9],
-            b.channels[10],
-            b.channels[11],
-        ]
+        let mut x = [0.; D];
+        x[0] = 1.;
+        x[1..12].copy_from_slice(&b.flow_features);
+        x[12..24].copy_from_slice(&b.channels);
+        x[24..].copy_from_slice(&[
+            p, r, e, p * e, b.flow_features[9] * b.flow_features[10], b.imbalance,
+            ((b.price[1] - b.price[0]) as f64).ln_1p(), (a + z).ln_1p(),
+        ]);
+        x
     }
     pub fn print(&mut self, at: u64, side: usize, price: i64, lots: i64) {
         if side > 1 || at < self.last.at || lots < 0 || price <= 0 {
@@ -553,7 +537,7 @@ impl Surface {
             || release_ns <= lag
             || h.checked_add(release_ns).is_none()
             || b.depth.iter().any(|v| *v <= 0)
-            || b.channels.iter().any(|v| !v.is_finite())
+            || b.channels.iter().chain(&b.flow_features).any(|v| !v.is_finite())
             || !b.pressure.is_finite()
             || !b.imbalance.is_finite()
         {
