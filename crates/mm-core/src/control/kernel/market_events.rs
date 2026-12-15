@@ -244,7 +244,13 @@ impl PriceGrowth {
             })
         };
         let mut command = 0.0_f64;
-        for law in phases {
+        // The reference sends only Post and Cancel. A missing Amend
+        // clock precludes inherited amendments (checked at the state),
+        // but contributes no clock to a path that cannot issue one.
+        for (op, law) in phases.iter().enumerate() {
+            if op == 2 && law.is_err() {
+                continue;
+            }
             let Ok(law) = law else { return Ok(None) };
             if law.phases.iter().any(|p| !valid_rate(p.advance) || p.answer.iter().any(|&r| !valid_rate(r))) {
                 return Ok(None);
@@ -2650,6 +2656,9 @@ impl ProductionLaw<'_> {
         let commands = core.pending.iter().flatten()
             .chain(core.deferred.iter().flatten().map(|intent| &intent.command))
             .chain(core.reduce.iter().map(|reduce| &reduce.command));
+        if self.phases[2].is_err() && commands.clone()
+            .any(|command| matches!(command.kind, CommandKind::Amend { .. }))
+        { return Ok(None); }
         for ticks in core.orders.iter().flatten().map(|order| order.price_ticks)
             .chain(commands.filter_map(|command| command.replacement.map(|order| order.price_ticks)))
             .chain(core.own_level.iter().flatten().map(|level| level.price_ticks))
@@ -3032,7 +3041,7 @@ impl EventLaw for ProductionLaw<'_> {
             || c.pending.iter().all(Option::is_none)
             || c.pending.iter().flatten().any(|p| p.kind != CommandKind::Post || p.replacement.is_none())
             || self.growth.is_none() || self.queue.is_none() || self.touch.is_none()
-            || self.mark.is_err() || self.shift.is_err() || self.phases.iter().any(|law| law.is_err())
+            || self.mark.is_err() || self.shift.is_err() || self.phases[0].is_err() || self.phases[1].is_err()
         { return Ok(false); }
         let Some(ConditionRow::Built { trades, .. }) = self.condition.get(c.market) else { return Ok(false) };
         let mut gap = false;
