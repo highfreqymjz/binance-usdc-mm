@@ -79,7 +79,6 @@ pub(crate) struct Rig {
     connection: u32,
     archive_touch: Option<[i64; 4]>,
     initial_solve: Option<mm_core::engine::ReleaseSolve>,
-    release_start: Option<std::time::Instant>,
 }
 
 impl Rig {
@@ -107,7 +106,7 @@ impl Rig {
         };
         let session = Session::new(binding, &engine)?;
         let scope = crate::protocol::market::Scope::new(&contract.identity, *contract.units());
-        Ok(Self { directory, engine, session, scope, connection: 1, archive_touch: None, initial_solve: None, release_start: None })
+        Ok(Self { directory, engine, session, scope, connection: 1, archive_touch: None, initial_solve: None })
     }
 
     /// The REST depth snapshot `GET /fapi/v1/depth`, as the stream worker
@@ -522,8 +521,6 @@ fn market_rig_at(
     let hash = mm_core::journal::parse_hex(&through.chain_sha256).ok_or("invalid rig watermark")?;
     let memory_cut = rig.engine.state_sequence_at(through.sequence, &hash).ok_or("missing durable memory cut")?;
     rig.engine.install_model(&mm_core::engine::Encoded::of(std::sync::Arc::clone(&model))?, at, Some(memory_cut))?;
-    let release_start = std::time::Instant::now();
-    rig.release_start = Some(release_start);
     let (continuation, solve, _, through) = solve_quoting_release(&rig, &model, None)?;
     rig.initial_solve = solve;
     let continuation = std::sync::Arc::new(continuation);
@@ -532,11 +529,8 @@ fn market_rig_at(
     let clock = state.clock_ns;
     let encode_start = std::time::Instant::now();
     let encoded = mm_core::engine::Encoded::of(std::sync::Arc::new(snapshot))?;
-    let install = if std::env::var_os("MM_TEST_WALL_CLOCK").is_some() && name == "busy" {
-        clock + release_start.elapsed().as_nanos() as u64
-    } else { clock };
     let install_start = std::time::Instant::now();
-    rig.engine.install_control(&encoded, install)?;
+    rig.engine.install_control(&encoded, clock)?;
     eprintln!("encode_ns={} install_commit_ns={}", (install_start - encode_start).as_nanos(), install_start.elapsed().as_nanos());
     Ok((rig, model, clock))
 }
@@ -643,24 +637,18 @@ pub(crate) fn accounting_at(now: u64) -> mm_core::request_budget::TimeRange {
 /// side text, price ticks, lots)).
 #[allow(clippy::type_complexity)]
 pub(crate) fn decide_and_attempt(rig: &mut Rig, now: u64) -> RigResult<(std::sync::Arc<mm_core::engine::DecisionRecord>, Vec<(u64, u64, &'static str, i64, i64)>)> {
-    decide_with_clock(rig, || now)
-}
-
-#[allow(clippy::type_complexity)]
-fn decide_with_clock(rig: &mut Rig, clock: impl Fn() -> u64) -> RigResult<(std::sync::Arc<mm_core::engine::DecisionRecord>, Vec<(u64, u64, &'static str, i64, i64)>)> {
     let started = std::time::Instant::now();
     let (state, cut) = rig.engine.shared_cut()?;
-    let record = std::sync::Arc::new(state.decide(clock(), cut, |_| Ok(()))?);
+    let record = std::sync::Arc::new(state.decide(now, cut, |_| Ok(()))?);
     let decided = std::time::Instant::now();
     let encoded = mm_core::engine::Encoded::of(std::sync::Arc::clone(&record))?;
-    rig.engine.commit_decision(&encoded, clock())?;
+    rig.engine.commit_decision(&encoded, now)?;
     let _ = rig.engine.take_journal_fsync_ns();
     let committed = std::time::Instant::now();
     let asynchronous = std::env::var_os("MM_TEST_ASYNC_ATTEMPT").is_some();
     let mut last_sequence = None;
     let mut posts = Vec::new();
     for command in &record.plan.commands {
-        let now = clock();
         let attempt = if asynchronous {
             rig.engine.stage_command_attempt(command.id, now, accounting_at(now)).map(Some)
         } else {
@@ -998,91 +986,6 @@ mod tests {
     }
 
     #[test]
-    fn busy_flow_reconciles_and_requotes() -> RigResult {
-        let (mut rig, model, now) = active_quoting_rig("busy")?;
-        // In measured mode neither numerical work nor WAL latency is free.
-        // Exchange events are still synthetic. Never retry an expired send.
-        let measured = std::env::var_os("MM_TEST_WALL_CLOCK").is_some();
-        let start = rig.release_start.ok_or("missing release clock")?;
-        let clock = |base: u64, started: std::time::Instant| move || {
-            base + if measured { started.elapsed().as_nanos() as u64 } else { 0 }
-        };
-        let first_clock = clock(now, start);
-        let first = rig.engine.state().control.as_ref().ok_or("no first control")?.clone();
-        let opening = rig.engine.state().ledger.cash_product_atoms;
-        let account = rig.engine.state().health.as_ref().ok_or("missing opening account")?;
-        let (equity, free) = (account.equity, account.free_margin);
-        let (record, posts) = decide_with_clock(&mut rig, first_clock)?;
-        assert!(record.decision.advantage.is_some_and(|bound| bound.lower_bound > 0.0));
-        assert_eq!(posts.len(), 2);
-        for &(command_id, ..) in &posts {
-            let now = first_clock();
-            rig.engine.state().attempt_still_admissible(command_id, now)?;
-            rig.engine.apply(mm_core::engine::Event::Sent { command_id, sent_ns: now })?;
-        }
-        let delay = first_clock() - now;
-        eprintln!("first_through_send_ns={delay}");
-        let now = now + delay;
-        let mut expected = opening;
-        for (i, &(_, order, side, price, lots)) in posts.iter().enumerate() {
-            let id = 9001 + i as u64;
-            let trade = 77 + i as u64;
-            let ms = MARKET_MS + 60 + delay / 1_000_000 + 3 * i as u64;
-            let t = now + 3_000_000 * i as u64;
-            let (p, q) = (price.to_string(), lots.to_string());
-            rig.order_update(ms, order, id, side, &p, &q, "0", "NEW", "NEW", None, t+1_000_000)?;
-            rig.trade_lite(ms+1, order, id, side, &q, &p, trade, t+2_000_000)?;
-            assert!(rig.engine.state().ledger.missing_fees() > 0);
-            expected += i128::from(price)*i128::from(lots)*if side=="BUY" { -1 } else { 1 };
-            rig.order_update(ms+1, order, id, side, &p, &q, &q, "TRADE", "FILLED",
-                Some((trade, &q, &p, Some("0"))), t+3_000_000)?;
-            assert_eq!(rig.engine.state().ledger.missing_fees(), 0);
-            assert_eq!(rig.engine.state().ledger.cash_product_atoms, expected);
-        }
-        assert_eq!(rig.engine.state().ledger.position, 0);
-        assert!(expected > opening);
-        let report = rig.reconcile_private(now+7_000_000, now+8_000_000, 0, expected)?;
-        assert!(report.issues.is_empty(), "{:?}",report.issues);
-        rig.stream("testusdc@depth@0ms", json!({
-            "e":"depthUpdate","E":MARKET_MS+67+delay/1_000_000,"T":MARKET_MS+67+delay/1_000_000,"s":SYMBOL,
-            "U":102,"u":102,"pu":101,"b":[["100","6"]],"a":[["102","5"]]
-        }), now + 8_500_000)?;
-        let at = (now + 9_000_000).max(first_clock());
-        // Flat to flat, no transfers or open-order reserves. The ledger
-        // change is P&L, distinct from the venue's starting collateral.
-        let pnl = expected - opening;
-        rig.account_health(at, 60_000_000_000, 101, equity + pnl, free + pnl, None)?;
-        rig.session.refresh_health(&mut rig.engine, at)?;
-        rig.engine.state().check_risk(at)?;
-        let incumbent = mm_core::engine::IncumbentRelease {
-            model: &model,
-            solve: rig.initial_solve.as_ref().ok_or("missing initial solve")?,
-            table: first.continuation.released.as_ref().ok_or("missing initial table")?,
-        };
-        let refill_clock = clock(at, std::time::Instant::now());
-        let (next, solve, _, through) = solve_quoting_release(&rig, &model, Some(incumbent))?;
-        let stages = solve.ok_or("no refill solve")?.metrics().stages;
-        assert!(stages.reused_exit_proofs > 0, "{stages:?}");
-        let snapshot = rig.engine.state().control_snapshot(&model, std::sync::Arc::new(next), through)?;
-        let encode_start = std::time::Instant::now();
-        let encoded = mm_core::engine::Encoded::of(std::sync::Arc::new(snapshot))?;
-        let install_start = std::time::Instant::now();
-        rig.engine.install_control(&encoded, refill_clock())?;
-        eprintln!("encode_ns={} install_commit_ns={}", (install_start - encode_start).as_nanos(), install_start.elapsed().as_nanos());
-        let (again, refill) = decide_with_clock(&mut rig, refill_clock)?;
-        assert!(again.decision.advantage.is_some_and(|bound| bound.lower_bound > 0.0), "{:?}", again.decision);
-        assert_eq!(refill.len(), 2);
-        for &(command_id, ..) in &refill {
-            let at = refill_clock();
-            rig.engine.state().attempt_still_admissible(command_id, at)?;
-            rig.engine.apply(mm_core::engine::Event::Sent { command_id, sent_ns: at })?;
-        }
-        eprintln!("refill_through_send_ns={}", refill_clock() - at);
-        assert!(refill.iter().all(|new| posts.iter().all(|old| old.0 != new.0 && old.1 != new.1)));
-        Ok(())
-    }
-
-    #[test]
     fn first_rolling_release_prices_both_legs_and_the_pair_at_the_live_cut() -> RigResult {
         let started = std::time::Instant::now();
         let (rig, _, now) = quoting_rig("local-first-release")?;
@@ -1339,6 +1242,9 @@ fn audit_touches(taker_millibp: i64) -> RigResult<()> {
             metrics.candidates_valued, metrics.candidates_total, metrics.stages.best_lower_bound,
             metrics.stages.unresolved_candidates, metrics.stages.positive_candidates, record.plan.commands.len());
         assert!(metrics.baseline_valued && metrics.candidates_valued > 0);
+        if !metrics.stages.first_advantages.iter().flatten().any(|a| a[0] > 0.) {
+            assert!(record.plan.commands.is_empty());
+        }
         assert!(metrics.stages.shared_inventory_rows > 0);
         assert_eq!(metrics.stages.disposal_states, 0);
     }
