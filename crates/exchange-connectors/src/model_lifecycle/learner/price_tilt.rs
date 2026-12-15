@@ -1,11 +1,11 @@
 //! The private conditional price response (final design §3 price, §5.4,
 //! §6.3): the window-level fit of the tilt θ of the joint
-//! trade-mark law (`mm_core::control::forecast::tilt_fill_marks`, within
-//! each external driver, preserving its total probability) against matured
+//! trade-mark law (within each joint execution class in
+//! `Query::tilted`, preserving its total probability) against matured
 //! private labels and their frozen exposure response.
 //!
-//! Label k (one order of one actual decision, its step from the cut to the
-//! first print or touch shift, ΔM to the frozen common endpoint): realized
+//! Label k (one order of one actual decision, ΔM from the cut to the
+//! frozen common endpoint): realized
 //! y_k = F_k·ΔM_k, zero for a matured zero fill (a real zero; interrupted or
 //! immature labels never reach here). Its frozen forecast under the law
 //! the forecast actually applied, tilted at θ⁰_k (recorded with the
@@ -25,7 +25,7 @@
 //! themselves, with no chained blocks that a continuous quote could keep
 //! open. e_k is the recursive residual z_k − d_kᵀθ̂ at the fit formed
 //! before label k (0 before any fit), the streaming form; S is discounted
-//! like I.
+//! with the square of the discount applied to I.
 //!
 //! Hierarchical shrinkage (final design §3): θ ~ N(0, τ² 𝟙) around the
 //! public law, V = U diag(v) Uᵀ, a = Uᵀθ̂: the published tilt is
@@ -107,13 +107,13 @@ impl Statistics {
     }
 
     /// I⁻¹ when I is positive definite.
-    fn inverse(&self) -> Option<[f64; 3]> {
-        inverse(Self::values(&self.information))
-    }
-
-    fn raw(&self) -> Option<[f64; 2]> {
-        let theta = apply(self.inverse()?, Self::values(&self.vector));
-        theta.iter().all(|value| value.is_finite()).then_some(theta)
+    fn solve(&self) -> Option<PriceSolve> {
+        let (scaled, scale, determinant) = scaled_positive(Self::values(&self.information))?;
+        let [a, b, c] = scaled;
+        let inverse = [c, -b, a].map(|x| (x / determinant) / scale);
+        if !inverse.iter().all(|x| x.is_finite()) { return None; }
+        let theta = apply(inverse, Self::values(&self.vector));
+        theta.iter().all(|v| v.is_finite()).then_some(PriceSolve { theta, inverse, scaled, determinant })
     }
 
     /// A first-order bound on |fl(θ̂) − θ̂| per component, θ̂ = I⁻¹h as the
@@ -125,14 +125,14 @@ impl Statistics {
     /// rounding of its determinant, γ₂(I₀₀I₁₁ + I₀₁²)/det, and of its
     /// division, and the product I⁻¹h adds γ₂. Then
     /// |δθ̂| ≤ |I⁻¹|(|δh| + |δI||θ̂|) + (r_det + γ₃)|I⁻¹||h|.
-    fn raw_rounding(&self, theta: [f64; 2], additions: u64) -> Option<[f64; 2]> {
+    fn raw_rounding(&self, solved: PriceSolve, additions: u64) -> Option<[f64; 2]> {
         let gamma = |k: f64| {
             let u = k * f64::EPSILON / 2.0;
             (u < 1.0).then(|| u / (1.0 - u))
         };
-        let [a, b, c] = Self::values(&self.information);
-        let ([x, y, z], _, determinant) = scaled_positive([a, b, c])?;
-        let inverse = inverse([a, b, c])?.map(f64::abs);
+        let [a, _, c] = Self::values(&self.information);
+        let PriceSolve { theta, inverse, scaled: [x, y, z], determinant } = solved;
+        let inverse = inverse.map(f64::abs);
         let sums = gamma(2.0 * additions as f64 + 1.0)?;
         let d_information = [sums * a, sums * a.sqrt() * c.sqrt(), sums * c];
         let pseudo = self.pseudo_square.value.max(0.0);
@@ -150,13 +150,14 @@ impl Statistics {
     }
 
     /// ∂θ̂/∂η = I⁻¹(∂h − ∂I θ̂).
-    fn d_raw(&self, theta: [f64; 2]) -> Option<[f64; 2]> {
+    fn d_raw(&self, solved: PriceSolve) -> Option<[f64; 2]> {
+        let theta = solved.theta;
         let d = self.information.map(|x| x.d_value);
         let moved = [
             self.vector[0].d_value - (d[0] * theta[0] + d[1] * theta[1]),
             self.vector[1].d_value - (d[1] * theta[0] + d[2] * theta[1]),
         ];
-        let direction = apply(self.inverse()?, moved);
+        let direction = apply(solved.inverse, moved);
         direction.iter().all(|value| value.is_finite()).then_some(direction)
     }
 }
@@ -191,10 +192,12 @@ fn scaled_positive(matrix: [f64; 3]) -> Option<([f64; 3], f64, f64)> {
         .then_some(([a, b, c], scale, det))
 }
 
-fn inverse(matrix: [f64; 3]) -> Option<[f64; 3]> {
-    let ([a, b, c], scale, det) = scaled_positive(matrix)?;
-    let result = [c, -b, a].map(|x| (x / det) / scale);
-    result.iter().all(|x| x.is_finite()).then_some(result)
+#[derive(Clone, Copy)]
+struct PriceSolve {
+    theta: [f64; 2],
+    inverse: [f64; 3],
+    scaled: [f64; 3],
+    determinant: f64,
 }
 
 fn apply([a, b, c]: [f64; 3], [x, y]: [f64; 2]) -> [f64; 2] {
@@ -278,9 +281,13 @@ pub(super) struct Markout {
     realized_based: f64,
 }
 
-#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PriceTilt {
+    /// Derived solely from accepted statistics. Never checkpoint a second
+    /// representation of a fit or invalidate it on a refused observation.
+    #[serde(skip)]
+    fitted: std::sync::OnceLock<(Option<PriceSolve>, TiltFit)>,
     statistics: Statistics,
     forgetting: ForgettingRate,
     recent: VecDeque<Recent>,
@@ -320,13 +327,20 @@ impl PriceTilt {
         let rho = statistics.discount(matured_ns, &mut forgetting);
         let mut comparison = self.raw_vs_published;
         let [dx, dy] = response;
-        let raw = statistics.raw();
+        // With unit discount only the derivative changes. The inverse,
+        // raw prediction and published fit are still those of this cut.
+        let (solved, published) = if rho == 1. {
+            self.fitted()
+        } else {
+            Self::solve_fit(&statistics, self.labels_per_side)
+        };
         // Forward errors at the fits formed before this label; η moves by
         // the raw fit's error along its η path (the published fit's error
         // is reported beside it).
-        let error = pseudo - raw.map_or(0.0, |theta| dx * theta[0] + dy * theta[1]);
-        if let Some(theta) = raw {
-            let published = Self::fit_from(&statistics, self.labels_per_side).tilt;
+        let error = pseudo - solved.map_or(0.0, |v| dx * v.theta[0] + dy * v.theta[1]);
+        if let Some(solved) = solved {
+            let theta = solved.theta;
+            let published = published.tilt;
             let published_error = pseudo - (dx * published[0] + dy * published[1]);
             if !comparison.observe(error, published_error) {
                 self.numeric_refusals = self.numeric_refusals.saturating_add(1);
@@ -338,13 +352,13 @@ impl PriceTilt {
             // gives η no gradient (a stable relation fitted exactly would
             // otherwise move η on ±ε alone). An unbounded rounding (no
             // finite bound) is treated the same way.
-            let significant = statistics.raw_rounding(theta, self.labels).is_some_and(|delta| {
+            let significant = statistics.raw_rounding(solved, self.labels).is_some_and(|delta| {
                 let u = 1.5 * f64::EPSILON;
                 let bound = u / (1.0 - u) * (pseudo.abs() + (dx * theta[0]).abs() + (dy * theta[1]).abs())
                     + dx.abs() * delta[0] + dy.abs() * delta[1];
                 error.abs() > bound
             });
-            if let Some(d_theta) = statistics.d_raw(theta) {
+            if let Some(d_theta) = statistics.d_raw(solved) {
                 let direction = dx * d_theta[0] + dy * d_theta[1];
                 let loss = |step: f64| {
                     let moved = pseudo - (dx * (theta[0] + step * d_theta[0]) + dy * (theta[1] + step * d_theta[1]));
@@ -433,6 +447,7 @@ impl PriceTilt {
         self.labels_per_side[side] = self.labels_per_side[side].saturating_add(1);
         let identifiable = statistics.side_count[0].value.min(statistics.side_count[1].value);
         forgetting.register(SHARED, PRICE_MEMBER, matured_ns, statistics.count, identifiable);
+        let _ = self.fitted.take();
         self.statistics = statistics;
         self.forgetting = forgetting;
         self.raw_vs_published = comparison;
@@ -458,16 +473,21 @@ impl PriceTilt {
 
     /// The hierarchical fit (module documentation).
     pub(super) fn fit(&self) -> TiltFit {
-        Self::fit_from(&self.statistics, self.labels_per_side)
+        self.fitted().1
     }
 
-    fn fit_from(statistics: &Statistics, labels: [u64; 2]) -> TiltFit {
-        if labels.contains(&0) {
-            return TiltFit::PUBLIC;
-        }
-        let (Some(raw), Some(inverse)) = (statistics.raw(), statistics.inverse()) else {
-            return TiltFit::PUBLIC;
-        };
+    fn fitted(&self) -> (Option<PriceSolve>, TiltFit) {
+        *self.fitted.get_or_init(|| Self::solve_fit(&self.statistics, self.labels_per_side))
+    }
+
+    fn solve_fit(statistics: &Statistics, labels: [u64; 2]) -> (Option<PriceSolve>, TiltFit) {
+        let Some(solved) = statistics.solve() else { return (None, TiltFit::PUBLIC) };
+        (Some(solved), Self::fit_from(statistics, labels, solved))
+    }
+
+    fn fit_from(statistics: &Statistics, labels: [u64; 2], solved: PriceSolve) -> TiltFit {
+        if labels.contains(&0) { return TiltFit::PUBLIC; }
+        let PriceSolve { theta: raw, inverse, .. } = solved;
         let mut fit = TiltFit { raw: Some(raw), ..TiltFit::PUBLIC };
         let covariance = sandwich(inverse, statistics.meat);
         let Some((values, vectors)) = symmetric_eigen(covariance) else {
@@ -619,4 +639,16 @@ fn between_variance(a: [f64; 2], v: [f64; 2]) -> Option<f64> {
         }
     }
     best.0.is_finite().then_some(best.1 * scale)
+}
+
+#[test]
+fn price_fit_changes_only_after_an_accepted_observation() {
+    let mut prices = PriceTilt::default();
+    assert_eq!(prices.fit(), TiltFit::PUBLIC);
+    assert!(!prices.label(0, 5, 4, 6, 0, 0, 0., 0., [1., 0.], [0.; 2], None));
+    assert!(prices.fitted.get().is_some());
+    assert!(prices.label(0, 5, 6, 6, 0, 0, 0., 0., [1., 0.], [0.; 2], None));
+    assert!(prices.fitted.get().is_none());
+    assert_eq!(prices.labels_per_side(), [1, 0]);
+    assert_eq!(prices.fit(), prices.status().fit);
 }
