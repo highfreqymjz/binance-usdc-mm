@@ -1122,6 +1122,93 @@ fn propagate(
             for &(i, src) in &aliases { to[i] = to[src]; }
         }
         lifts.advance(rows, &current, &mut next, uniform, work)?;
+        // Test a finite remainder on a geometric schedule. For the
+        // current box X, F(X) lies in X plus the outward endpoint defects
+        // below. P is stochastic, so j further steps enlarge each mean
+        // endpoint by at most j*d. The second moment also receives
+        // 2 B/Lambda times each intermediate error, hence j*(j-1).
+        // This bounds every finite Poisson power even without absorption.
+        if k.saturating_add(1).is_power_of_two() && grid.iter().any(|p| p.error.is_none() && p.time.lower > k as f64) {
+            let point = Interval::point;
+            let zero = point(0.);
+            let mut defect = [0_f64; 4];
+            let mut include = |j: usize, x: Interval, y: Interval| -> Result<()> {
+                defect[j] = defect[j].max(point(x.lower).sub(point(y.lower))?.upper)
+                    .max(point(y.upper).sub(point(x.upper))?.upper);
+                Ok(())
+            };
+            work.charge(count)?;
+            for i in 0..count {
+                if fixed[i] { continue; }
+                let mut cash = next[i];
+                let mut side = probability_next.as_ref().map(|col| col[i]);
+                if lifts.source(i) != i {
+                    // Slopes preserve cross-row correlations. Recheck the
+                    // raw row independently before using a box induction.
+                    work.charge(rows[i].marks.len())?;
+                    let mut row = dual[i];
+                    for edge in &rows[i].marks {
+                        if edge.target == i { continue; }
+                        let p = inverse.mul(edge.rate_bounds)?;
+                        let g = probability_current.as_ref().map_or([zero;2], |x| x[edge.target]);
+                        row.fold(edge, p, current[edge.target], g[0])?;
+                        row.maker = row.maker.weighted(p, g[1])?;
+                    }
+                    cash = row.step(i, &current, inverse, probability_current.as_deref().zip(side.as_mut()), &[])?;
+                }
+                include(0, current[i].mean, cash.mean)?;
+                include(1, current[i].second, cash.second)?;
+                if let (Some(prev), Some(y)) = (&probability_current, side) {
+                    for j in 0..2 { include(2+j, prev[i][j], y[j])?; }
+                }
+            }
+            for (position, node) in grid.iter_mut().enumerate() {
+                if node.error.is_some() || node.time.lower <= k as f64 { continue; }
+                let tail = node.high.at(k);
+                let low = node.low.at(k);
+                let mass = Interval::new(
+                    point(low.survival).sub(point(low.survival_error))?.lower.max(0.),
+                    point(tail.survival).add(point(tail.survival_error))?.upper.min(1.),
+                )?;
+                let j = point(tail.m1).add(point(tail.m1_error))?;
+                let jj = point(tail.m2).add(point(tail.m2_error))?;
+                let dm = j.scale(defect[0])?.upper;
+                let ds = j.scale(defect[1])?.add(jj.mul(growth)?.scale(defect[0])?)?.upper;
+                if dm > tolerance.mean.lower || ds > tolerance.second.lower { continue; }
+                let side_error = [j.scale(defect[2])?.upper, j.scale(defect[3])?.upper];
+                if position == last && side_error.iter().any(|&e| e > f64::EPSILON.sqrt()) { continue; }
+                work.charge(count)?;
+                lifts.restore(rows, &node.slopes, &mut node.accumulated)?;
+                if position == last && let Some(sums) = &mut probability_sum {
+                    for &(i, src) in &aliases { sums[i] = sums[src]; }
+                }
+                let extend = |sum: Interval, x: Interval, err: f64| {
+                    sum.weighted(mass, x)?.add(Interval::new(-err, err)?)
+                };
+                for (i, sum) in node.accumulated.iter_mut().enumerate() {
+                    if fixed[i] {
+                        *sum = current[i];
+                    } else {
+                        sum.mean = extend(sum.mean, current[i].mean, dm)?;
+                        sum.second = extend(sum.second, current[i].second, ds)?.max(zero);
+                    }
+                    if position == last && let (Some(sums), Some(x)) = (&mut probability_sum, &probability_current) {
+                        for c in 0..2 {
+                            sums[i][c] = if fixed[i] { x[i][c] } else {
+                                extend(sums[i][c], x[i][c], side_error[c])?.max(zero)
+                            };
+                        }
+                        sums[i][0] = sums[i][0].min(point(1.));
+                    }
+                }
+                let prior = inherited.shifted(point(coupling).mul(node.seconds)?)?;
+                node.error = Some(PoissonMomentError {
+                    mean: point(prior.mean).add(point(dm))?.upper,
+                    second: point(prior.second).add(point(ds))?.upper,
+                });
+                pending -= 1;
+            }
+        }
         if let (Some(from), Some(to)) = (probability_current.as_mut(), probability_next.as_mut()) {
             std::mem::swap(from, to);
         }
@@ -1140,4 +1227,67 @@ fn propagate(
         })
         .collect::<Result<Vec<_>>>()?;
     Ok((grid, probability_sum))
+}
+
+#[cfg(test)]
+#[test]
+fn finite_remainder_preserves_transient_cash_and_indicator() {
+    let p = Interval::point;
+    let row = |marks| RewardRow { settled: false, price: None, flow: p(0.), marks };
+    let edge = |target, change, rate| {
+        let mut e = RewardEdge::new(target);
+        e.absorb(rate, p(change)).unwrap();
+        e.maker = p(rate);
+        e
+    };
+    // A -> B -> C, at independent Exp(200) clocks. Cash is
+    // 0 before A departs, +3 in B and -2 in C.
+    let rows = [row(vec![edge(1,3.,200.)]), row(vec![edge(2,-5.,200.)]), row(vec![])];
+    let mut stages = crate::control::publication::ReleaseStages::default();
+    let mut budget = usize::MAX;
+    let (grid, side) = propagate(&rows, vec![RewardMoments::deterministic(p(0.)).unwrap();3],
+        &[p(0.),p(0.01),p(10.)], RewardMoments { mean:p(1e-9), second:p(1e-8) },
+        PoissonMomentError::default(), Some(&[1.,1.,0.]), &mut stages, &mut budget).unwrap();
+    for ((values,_), t) in grid.iter().zip([0.,0.01,10.]) {
+        let z: f64 = 200. * t;
+        let a = (-z).exp();
+        let b = z * a;
+        let c = 1. - a - b;
+        assert!(values[0].mean.contains(3.*b - 2.*c));
+        assert!(values[0].second.contains(9.*b + 4.*c));
+        assert!(values[0].mean.width() < 1e-7);
+    }
+    let side = side.unwrap();
+    assert!(side[0][0].contains(0.) && side[0][1].contains(2.));
+    assert!(stages.poisson_steps < 100);
+}
+
+#[cfg(test)]
+#[test]
+fn finite_remainder_preserves_recurrent_chain() {
+    let p = Interval::point;
+    // A <-> B, end cash -1 in A and 2 in B. At stationarity
+    // the mean is 1, the second moment is 3 and P(A)=1/3.
+    let row = |target, rate| {
+        let mut e = RewardEdge::new(target);
+        e.absorb(rate, p(0.)).unwrap();
+        RewardRow { settled: false, price: None, flow: p(0.), marks: vec![e] }
+    };
+    let rows = [row(1,200.), row(0,100.)];
+    let end = [-1.,2.].map(|x| RewardMoments::deterministic(p(x)).unwrap()).to_vec();
+    let mut stages = crate::control::publication::ReleaseStages::default();
+    let mut budget = usize::MAX;
+    let (grid, side) = propagate(&rows, end, &[p(0.005),p(10.)],
+        RewardMoments { mean:p(1e-9), second:p(1e-8) }, PoissonMomentError::default(),
+        Some(&[1.,0.]), &mut stages, &mut budget).unwrap();
+    for ((values,_), t) in grid.iter().zip([0.005_f64,10.]) {
+        for (i,r) in values.iter().enumerate() {
+            let a = 1./3. + (f64::from(i==0) - 1./3.) * (-300.*t).exp();
+            assert!(r.mean.contains(2. - 3.*a));
+            assert!(r.second.contains(4. - 3.*a));
+            assert!(r.second.width() < 1e-6);
+        }
+    }
+    assert!(side.unwrap().iter().all(|s| s[0].contains(1./3.)));
+    assert!(stages.poisson_steps < 200);
 }
