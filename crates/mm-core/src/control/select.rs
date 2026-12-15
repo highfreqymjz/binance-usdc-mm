@@ -1206,7 +1206,8 @@ pub(crate) fn optimize_live_quotes(
         let (support, cuts) = inventory_cuts(inputs, &mut work)?;
         let selection = super::decide::decide_over_support(&cuts, &decision_law, table, previous_winner, &legal, true, &mut work)?;
         decision.live_scan = Some(LiveScanCoverage::of(
-            &selection.coverage, selection.search_ended.as_deref().is_some_and(|reason| reason != super::decide::POSITIVE_END),
+            &selection.coverage, selection.search_ended.as_deref().is_some_and(|reason|
+                !matches!(reason, super::decide::POSITIVE_END | super::decide::UNCOVERED_END)),
             u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
         ));
         if support != [0, 0] {
@@ -1217,12 +1218,15 @@ pub(crate) fn optimize_live_quotes(
         }
         let search_ended = selection.search_ended.is_some();
         if let Some(reason) = &selection.search_ended {
-            let code = if reason == super::decide::POSITIVE_END {
-                OmissionCode::PositiveBoundReached
-            } else { OmissionCode::SearchBudgetEnded };
+            let code = match reason.as_str() {
+                super::decide::POSITIVE_END => OmissionCode::PositiveBoundReached,
+                super::decide::UNCOVERED_END => OmissionCode::UnvaluedModel,
+                _ => OmissionCode::SearchBudgetEnded,
+            };
             decision.omissions.push(Omission::text(OmissionSubject::Search, code, reason.clone()));
         }
-        let model_unidentified = selection.model_unidentified;
+        let model_unidentified = selection.model_unidentified
+            || selection.search_ended.as_deref() == Some(super::decide::UNCOVERED_END);
         decision.evaluated_count = Some(selection.valued_count);
         decision.omission_count = Some(selection.omitted_count);
         for (candidate, reason) in selection.omitted {

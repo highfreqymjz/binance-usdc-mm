@@ -750,6 +750,7 @@ struct Dependencies {
     mark_receipt: Option<u64>,
     /// Physical prices and quantities, independent of receipt time.
     touch: Option<[i64; 4]>,
+    last_print: Option<u64>,
     /// The price response's attributed trade evidence.
     impact_evidence: ([u64; 2], u64),
     model_available: bool,
@@ -787,6 +788,7 @@ impl Dependencies {
             }),
             mark_receipt: learning.public.official_mark().receipt_sequence(),
             touch: state.last_ticker.as_ref().map(|b| [b.bid, b.bid_quantity, b.ask, b.ask_quantity]),
+            last_print: state.last_public_trade.as_ref().map(|t| t.receive_ns),
             impact_evidence: learning.public.official_mark().impact_evidence(),
             model_available: state.model_fault.is_none() && state.model_unavailable.is_none()
                 && state.model.is_some(),
@@ -1450,6 +1452,9 @@ impl Driver {
     fn awaiting_holds(&self, awaits: Awaits, state: &State) -> bool {
         match awaits {
             Awaits::MarketLaw => true,
+            Awaits::MarketMemory => state.market.as_ref().is_none_or(|m| m.degraded.is_some())
+                && state.control.is_none() && state.ledger.position == 0
+                && state.active_orders().len() == 0 && state.pending_commands().next().is_none(),
             Awaits::MarketStays => state.model.is_some() && state.model_cuts_verified()
                 && !self.learning.control.has_stays(state),
             Awaits::PriceResponse | Awaits::PriceResponseEvents => {
@@ -1778,6 +1783,12 @@ impl Driver {
                 // A refusal that only a new attributed trade can answer is
                 // not retried on every parameter, wealth or Mark change: each
                 // retry was a full pass reaching the same refusal.
+                Some(last) if awaiting && self.awaiting == Some(Awaits::MarketMemory) =>
+                    (last.reference != reference || last.dependencies.last_print != dependencies.last_print
+                        || last.dependencies.incumbent != dependencies.incumbent
+                        || last.dependencies.model_available != dependencies.model_available
+                        || last.dependencies.impact_evidence != dependencies.impact_evidence)
+                        .then_some("awaited_input"),
                 Some(last) if awaiting && self.awaiting == Some(Awaits::PriceResponseEvents) =>
                     (last.reference != reference || last.dependencies.impact_evidence != dependencies.impact_evidence)
                         .then_some("awaited_input"),

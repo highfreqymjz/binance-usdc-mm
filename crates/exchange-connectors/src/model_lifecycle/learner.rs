@@ -4205,6 +4205,9 @@ pub(super) enum Awaits {
     MarketLaw,
     /// The installed parameters still lack a complete observed interval.
     MarketStays,
+    /// No usable market memory at this cut. A fresh print, an applicable
+    /// model or actual memory recovery can make the next pass useful.
+    MarketMemory,
     /// The public response requires new trade or Mark observations.
     PriceResponse,
     /// A channel's mean price jump has at most one effective event: only a
@@ -5109,12 +5112,16 @@ impl ControlSolver {
         self.last_publication = last_publication.clone();
         self.awaits = if self.model.is_none() && incumbent.is_none() {
             Some(Awaits::MarketLaw)
+        } else if current.last_refusal.as_deref().is_some_and(|reason|
+            reason.starts_with("Unknown: the release lacks covered market memory")) {
+            Some(Awaits::MarketMemory)
         } else if self.model.as_ref().is_some_and(|(m, _)| !m.market.conditional_exposure.complete
             || m.market.conditional_exposure.points.is_empty()) {
             Some(Awaits::MarketStays)
         } else if current.last_refusal.as_deref().is_some_and(|reason|
             reason.starts_with("Unknown: conditional price response:")) {
-            if current.last_refusal.as_deref().is_some_and(|reason| reason.contains("at most one effective event")) {
+            if current.last_refusal.as_deref().is_some_and(|reason| reason.contains("at most one effective event")
+                || reason.contains("trades lack positive attributed price-change evidence")) {
                 Some(Awaits::PriceResponseEvents)
             } else {
                 Some(Awaits::PriceResponse)

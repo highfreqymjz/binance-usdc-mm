@@ -856,7 +856,7 @@ fn visit_staged(
             &mut stage_one)
     };
     if sparse.is_some() && result.is_ok() && !done() && coverage.visited < coverage.plans {
-        stop.set(Some("Unknown: delayed Post tuples outside released support"));
+        stop.set(Some(UNCOVERED_END));
     }
     if let Some(tally) = &tally {
         tally.coverage(&domain, &mut coverage);
@@ -902,6 +902,7 @@ pub(crate) struct Exposure {
 }
 
 pub(crate) const PREFIX_END: &str = "Anytime: complete support prefix staged, remaining plans unvisited";
+pub(crate) const UNCOVERED_END: &str = "Unknown: delayed Post tuples outside released support";
 pub(crate) const POSITIVE_END: &str = "Anytime: positive lower bound, global ranking incomplete";
 
 /// Hints from an installed reader cannot certify the next release. Only
