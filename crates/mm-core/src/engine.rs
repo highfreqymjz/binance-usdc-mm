@@ -3468,7 +3468,11 @@ impl State {
         let widened = refine_frontier && prior_rows.is_some()
             && incumbent.is_some_and(|old| old.table.search_start == search_start);
         let inputs = publication::ReleaseInputs {
-            first_frontier: false,
+            // A fresh law or changed touch must first price the action
+            // and its acceptance frontier before funding deeper expansion.
+            // Refine only the same physical support; every skipped successor
+            // still requires the ordinary calendar boundary certificate.
+            first_frontier: rolling && settlements.is_empty(),
             protective: self.exit_tier() == ExitTier::Reduce,
             prior_values, prior_rows, widened, reprice,
             market_clock_ns,

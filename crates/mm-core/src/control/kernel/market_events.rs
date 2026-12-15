@@ -1933,7 +1933,15 @@ impl ProductionLaw<'_> {
                             // The same demand may move the unoccupied book
                             // but cannot trade through our unfilled remainder.
                             next[resting] = print_ticks;
-                            if next[0] >= next[1] { return Err("Unknown: print crosses retained order".into()); }
+                            if next[0] >= next[1] {
+                                if stopped.is_none() { return Err("Unknown: print crosses retained order".into()); }
+                                // Preserve the full quantity-class mass. Conditioning on
+                                // the surviving service draws would bias queue outcomes.
+                                event_marks.truncate(begin);
+                                work.release_scratch(service_bytes);
+                                unresolved_share += share;
+                                continue 'quantity;
+                            }
                         }
                         let mut changes = Vec::with_capacity(4);
                         // Remove external lots while the old price is
@@ -1987,7 +1995,15 @@ impl ProductionLaw<'_> {
                             && beyond(other, next[other], price) {
                             next[other] = price;
                         }
-                        if next[0] >= next[1] { return Err("Unknown: crossed post-print book".into()); }
+                        if next[0] >= next[1] {
+                            if stopped.is_none() { return Err("Unknown: crossed post-print book".into()); }
+                            // Preserve the full quantity-class mass. Conditioning on
+                            // the surviving service draws would bias queue outcomes.
+                            event_marks.truncate(begin);
+                            work.release_scratch(service_bytes);
+                            unresolved_share += share;
+                            continue 'quantity;
+                        }
                         // A print at a kept best consumes its external lots: those
                         // ahead of an own order there, then the own order, then
                         // those behind. With no own order a kept best still shows
@@ -2063,14 +2079,20 @@ impl ProductionLaw<'_> {
         Ok(())
     }
 
-    fn shifts(&self, state: &ModelState, out: &mut Vec<PredictedEvent>) -> Result<()> {
+    // A withdrawal held by our quote can turn a valid external shift
+    // into a cross. The mark then does not identify whether we traded.
+    // Keep its clock and move it to the same full-commitment boundary
+    // as a packet with unknown FIFO service. Never discard that mass.
+    fn shifts(&self, state: &ModelState, out: &mut Vec<PredictedEvent>, opening: bool) -> Result<f64> {
         let law = self.shift.as_ref().map_err(|reason| unknown(reason))?;
         let bbo = bbo_ticks(state, self.tick_atoms, "a touch shift")?;
         let at_touch = [0, 1].map(|side| state.core.orders[side].is_some_and(|order| order.price_ticks == bbo[side]));
         let held = [0, 1].map(|side| holding_own_level(&state.core, side));
         let mut kept = 0.0;
+        let mut crossed = 0.0;
         let mut marks = Vec::new();
         for &([bid, ask], share) in &law.marks {
+            if share == 0.0 { continue; }
             let mut next = shifted_ticks(bbo, [bid, ask])?;
             if next[0] <= 0 || next[1] <= next[0] { continue; }
             let mut changes = Vec::new();
@@ -2090,7 +2112,11 @@ impl ProductionLaw<'_> {
                     next[side] = price;
                 }
             }
-            if next[0] >= next[1] { return Err("Unknown: public shift crosses a retained order".into()); }
+            if next[0] >= next[1] {
+                if !opening { return Err("Unknown: public shift crosses a retained order".into()); }
+                crossed += share;
+                continue;
+            }
             kept += share;
             changes.push(Change::EconomicBbo(Some(bbo_atoms(next, self.tick_atoms)?)));
             marks.push(JointMark { driver: 0, demand_delta: [0; 2], probability: share, changes,
@@ -2104,7 +2130,11 @@ impl ProductionLaw<'_> {
             normalize(&mut marks)?;
             out.push(PredictedEvent { rate: law.rate * kept, marks });
         }
-        Ok(())
+        let rate = law.rate * crossed;
+        if crossed > 0. && law.rate > 0. && rate == 0. {
+            return Err("Unknown: crossed shift intensity underflows".into());
+        }
+        Ok(rate)
     }
 
     /// Removal of the external queue ahead of an own order without a trade
@@ -3132,7 +3162,10 @@ impl ProductionLaw<'_> {
             // command clocks. Level events check their own local inputs.
             || self.growth.is_none()
         { return Ok(false); }
-        Ok(self.gap_support(state, work)?.missing(state))
+        // Even a completely observed external print can cross a quote
+        // held by our own remainder. The actual race determines whether
+        // any mass stops. A zero exit rate creates no boundary.
+        Ok(resting || self.gap_support(state, work)?.missing(state))
     }
 
     pub(crate) fn opening_race(&self, state: &ModelState, work: &mut dyn SolverWork) -> Result<(super::generator::Prediction, f64)> {
@@ -3346,7 +3379,7 @@ impl ProductionLaw<'_> {
         drop(gaps);
         work.release_scratch(gap_bytes);
         let trade_end = out.len();
-        self.shifts(state, out)?;
+        stopped += self.shifts(state, out, opening)?;
         if state.core.official_mark_exact_atoms.is_some() {
             let law = self.mark.as_ref().map_err(|reason| unknown(reason))?;
             let bbo = state.core.economic_bbo_atoms.ok_or("Unknown: no identified BBO for an Official Mark update")?;

@@ -2136,6 +2136,15 @@ fn ordinary_rows(
 ) -> Result<(JointRows, usize, Option<super::kernel::generator::ExpansionStop>)> {
     let mut rows = super::kernel::generator::RowAssembly::default();
     rows.first_frontier = inputs.first_frontier;
+    if inputs.first_frontier && inputs.widened && !inputs.reprice
+        && let Some(old) = inputs.incumbent
+    {
+        // Grow by at most one previous priced support per refinement.
+        // Never use the count of unpriced successors as a work floor.
+        rows.priced_floor = old.pieces.iter()
+            .map(|p| p.moments.rows.iter().flatten().count())
+            .max().unwrap_or(0).saturating_mul(2);
+    }
     rows.prior_rows = inputs.prior_rows.cloned();
     rows.shared_horizon_ns = (inputs.rolling && inputs.funding.is_empty()
         && inputs.operating_end_ns < inputs.cutoff_ns).then_some(inputs.operating_end_ns - inputs.now_ns);
@@ -2144,7 +2153,7 @@ fn ordinary_rows(
     // Booking can change the event rates. Revisit at least the old
     // *priced* support, never promote its certified exits to seed rows.
     // This is a work floor only, not a new error or admission tolerance.
-    if rows.local_floor.is_some() && !inputs.same_bookings && let Some(old) = inputs.incumbent {
+    if !inputs.first_frontier && rows.local_floor.is_some() && !inputs.same_bookings && let Some(old) = inputs.incumbent {
         rows.priced_floor = old.pieces.iter()
             .map(|p| p.moments.rows.iter().flatten().count()).max().unwrap_or(0);
     }

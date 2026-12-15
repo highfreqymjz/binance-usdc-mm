@@ -1400,16 +1400,18 @@ fn node_row(
         Some(law.opening_race(state, work)?)
     } else { None };
     let predicted = if let Some((known, rate)) = &race {
-        if !rate.is_finite() || *rate <= 0.0 { return Err("Unknown: invalid censored packet rate".into()); }
-        use crate::control::value::reward_moments::RewardEdge;
-        let target = representatives.register(&ModelState { print_exit: true, ..*state }, Some((work, true)))?;
-        row.admit_target(index, target, true, work)?;
-        // The continuation includes the entire unknown jump (including
-        // possible execution). Its cash must not also be charged here.
-        let mut edge = RewardEdge::new(target);
-        edge.absorb(*rate, Interval::point(0.0))?;
-        row.reward_marks.insert(target, edge);
-        row.entries.insert(target, (*rate, 0.0));
+        if !rate.is_finite() || *rate < 0.0 { return Err("Unknown: invalid censored packet rate".into()); }
+        if *rate > 0.0 {
+            use crate::control::value::reward_moments::RewardEdge;
+            let target = representatives.register(&ModelState { print_exit: true, ..*state }, Some((work, true)))?;
+            row.admit_target(index, target, true, work)?;
+            // The continuation includes the entire unknown jump (including
+            // possible execution). Its cash must not also be charged here.
+            let mut edge = RewardEdge::new(target);
+            edge.absorb(*rate, Interval::point(0.0))?;
+            row.reward_marks.insert(target, edge);
+            row.entries.insert(target, (*rate, 0.0));
+        }
         known
     } else {
         if prediction.as_ref().is_none_or(|(key, _)| *key != physical) {
@@ -1825,7 +1827,7 @@ impl RowAssembly {
             // successors (including acceptance). Do not recursively grow
             // their physical future on the event thread. The monetary
             // solver still needs a certified first-exit bound for each leaf.
-            if self.first_frontier && next >= frontier_size && next >= added_seeds {
+            if self.first_frontier && next >= frontier_size.max(self.priced_floor) && next >= added_seeds {
                 self.stop = Some(ExpansionStop::Frontier);
                 break;
             }
