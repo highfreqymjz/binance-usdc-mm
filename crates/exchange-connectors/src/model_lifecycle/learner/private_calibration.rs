@@ -1552,7 +1552,7 @@ enum LabelAction {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum StepEnd {
-    Print(Vec<PrintRange>),
+    Print(std::sync::Arc<Vec<PrintRange>>),
     TouchShift,
     Horizon,
 }
@@ -1649,17 +1649,38 @@ struct PrintRange {
     last: u64,
     price: i64,
     aggressor: i8,
+    ordinary_lots: Option<i64>,
 }
 
 impl StepEnd {
+    fn retained_bytes(&self) -> usize {
+        match self {
+            Self::Print(ranges) => ranges.capacity().saturating_mul(size_of::<PrintRange>()),
+            _ => 0,
+        }
+    }
+
+    fn at(&self, price: i64, aggressor: i8) -> &[PrintRange] {
+        let Self::Print(ranges) = self else { return &[] };
+        let key = (price, aggressor);
+        let lo = ranges.partition_point(|r| (r.price, r.aggressor) < key);
+        let hi = ranges.partition_point(|r| (r.price, r.aggressor) <= key);
+        &ranges[lo..hi]
+    }
+
+    fn served(&self, price: i64, aggressor: i8) -> Option<i64> {
+        self.at(price, aggressor).iter().try_fold(0i64, |held, r|
+            held.checked_add(r.ordinary_lots?))
+    }
+
     fn match_trade(&self, fill: UnplacedFill) -> FillTimeMatch {
         let Some(native_trade_id) = fill.native_trade_id else { return FillTimeMatch::Uncertain };
         match self {
-            Self::Print(ranges) => {
+            Self::Print(_) => {
                 let mut interior = false;
-                for range in ranges.iter().filter(|range| {
-                    range.price == fill.price && -i64::from(range.aggressor) == fill.side
-                }) {
+                let Some(aggressor) = fill.side.checked_neg().and_then(|s| i8::try_from(s).ok())
+                    else { return FillTimeMatch::Uncertain };
+                for range in self.at(fill.price, aggressor) {
                     if native_trade_id == range.first || native_trade_id == range.last {
                         return FillTimeMatch::Inside;
                     }
@@ -1885,11 +1906,31 @@ impl DecisionLabel {
         })
     }
 
+    // The staged forecast includes immediate and delayed rejection.
+    // A proved Post refusal has no fill even without a native order ID.
+    // It does not prove anything about a kept opposite generation.
+    fn refused_post(&self, state: &State) -> bool {
+        use mm_core::engine::{CommandStatus, ReceiptOutcome};
+        if self.action != LabelAction::Post || self.filled_lots != 0 || !self.fills.is_empty() {
+            return false;
+        }
+        let Some(id) = self.command_id else { return false; };
+        let Some(intent) = state.commands.get(&id) else { return false; };
+        intent.status == CommandStatus::Rejected
+            && intent.sent_ns.is_some()
+            && matches!(&intent.command.action, Action::Post {key, ..}
+                if key.id == self.order_id && Some(key.generation) == self.generation)
+            && intent.receipt.as_ref().is_some_and(|receipt| receipt.command_id == id
+                && receipt.outcome == ReceiptOutcome::Rejected && receipt.filled == 0)
+            && state.orders.get(&self.order_id).is_none_or(|order|
+                Some(order.generation) == self.generation && order.order.terminal && order.order.filled == 0)
+    }
+
     fn command_resolved(&self, state: &State) -> bool {
         use mm_core::engine::CommandStatus;
         self.command_id.is_none_or(|id| state.commands.get(&id).is_some_and(|intent| {
             intent.status == CommandStatus::Confirmed
-                || (intent.status == CommandStatus::Rejected && self.action != LabelAction::Post)
+                || (intent.status == CommandStatus::Rejected && (self.action != LabelAction::Post || self.refused_post(state)))
         }))
     }
 
@@ -2249,13 +2290,15 @@ pub(super) struct LabelCounts {
     fill_storage_censored: u64,
     truncated_budget_refused: u64,
     unexecuted_labels: u64,
-    /// The Post was rejected; its venue answer is unknown (abandoned).
+    /// Only unresolved rejection evidence is outside the scored cohort.
     rejected: u64,
+    proved_post_refusals_scored: u64,
     unanswered: u64,
     /// A restart, a clock discontinuity or a public coverage gap.
     interrupted: u64,
     /// The ending print carried no trade ids: its fills are not identifiable.
     unidentified_print: u64,
+    print_storage_censored: u64,
     /// Own executions were received, but no closing print identified
     /// whether they belonged to the exposure.
     unmatched_at_non_print_end: u64,
@@ -2687,7 +2730,7 @@ impl DecisionLabels {
     }
 
     fn label_generations_settled(label: &DecisionLabel, state: &State) -> mm_core::Result<bool> {
-        if Self::settled_generation(
+        if !label.refused_post(state) && Self::settled_generation(
             state, label.order_id, Self::label_execution_generation(label, state),
         )?.is_none() {
             return Ok(false);
@@ -2703,7 +2746,7 @@ impl DecisionLabels {
     }
 
     fn label_generations_unfilled(label: &DecisionLabel, state: &State) -> mm_core::Result<bool> {
-        if !Self::generation_unfilled(
+        if !label.refused_post(state) && !Self::generation_unfilled(
             state, label.order_id, Self::label_execution_generation(label, state),
         )? {
             return Ok(false);
@@ -2727,7 +2770,7 @@ impl DecisionLabels {
             return Ok(false);
         }
         let orders = [
-            Some(label.order_id),
+            (!label.refused_post(state)).then_some(label.order_id),
             label.other.as_ref().map(|other| other.order_id),
         ];
         let budget = state.calibration_index_budget_bytes() as usize;
@@ -2924,6 +2967,9 @@ impl DecisionLabels {
             self.service.observe(condition, filled, ahead, closed.observed_ns, queue_forgetting,
                 control.continuation.inventory_boundary.maximum_solver_work,
                 state.calibration_index_budget_bytes() as usize);
+        }
+        if label.refused_post(state) {
+            self.counts.proved_post_refusals_scored = self.counts.proved_post_refusals_scored.saturating_add(1);
         }
         let filled = label.filled_lots.min(label.lots).max(0);
         let class = if filled == 0 { 0 } else if filled < label.lots { 1 } else { 2 };
@@ -3249,7 +3295,8 @@ impl DecisionLabels {
         }
         let competing = competing_write(label, before, after, event, through_ns);
         let unscored = match (own.map(|intent| intent.status), label.action) {
-            (Some(CommandStatus::Rejected), LabelAction::Post) => Some(&mut self.counts.rejected),
+            (Some(CommandStatus::Rejected), LabelAction::Post) if !label.refused_post(after) =>
+                Some(&mut self.counts.rejected),
             (Some(CommandStatus::Abandoned), _) => Some(&mut self.counts.unanswered),
             _ if label.delivery(after, through_ns) == Delivery::Incomplete => Some(&mut self.counts.unexecuted_labels),
             _ => match &competing {
@@ -3338,6 +3385,13 @@ impl DecisionLabels {
                 // turn an ambiguous booking into a zero-fill label.
                 self.labels[index].closed.as_mut().expect("closed label").fills_final = false;
                 index += 1;
+                continue;
+            }
+            // An authoritative refusal conflicting with a newly placed
+            // execution cannot be scored as either a zero or a fill.
+            if !self.labels[index].command_resolved(state) {
+                self.counts.rejected = self.counts.rejected.saturating_add(1);
+                self.censor(index, state)?;
                 continue;
             }
             let fills_final = ready || recovered;
@@ -3872,34 +3926,33 @@ impl DecisionLabels {
         };
         // The prints of this frame: the ids they cover and ordinary lots
         // by price and aggressor.
+        let facts = frame.map_or(&[][..], |frame| &frame.facts);
+        let print_count = facts.iter().filter(|fact| matches!(fact, Fact::PublicTrade(_))).count();
+        let printed = print_count != 0;
+        // Charge the expanded checkpoint footprint, even though all
+        // in-memory readers of this frame share one sorted vector.
+        let mut remaining = if printed {
+            self.labels.iter().filter_map(|l| l.closed.as_ref())
+                .fold(after.calibration_index_budget_bytes() as usize,
+                    |free, c| free.saturating_sub(c.end.retained_bytes()))
+        } else { 0 };
         let mut print_ranges = Vec::new();
-        let (mut printed, mut identified) = (false, true);
-        let mut print_count = 0usize;
-        let mut served: Vec<(i64, i8, Option<i64>)> = Vec::new();
-        for fact in frame.map_or(&[][..], |frame| &frame.facts) {
-            match fact {
-                Fact::PublicTrade(trade) => {
-                    printed = true;
-                    print_count = print_count.saturating_add(1);
-                    match trade.trade_ids {
-                        Some((first, last)) if first <= last => {
-                            print_ranges.push(PrintRange { first, last, price: trade.price, aggressor: trade.side });
-                        }
-                        _ => identified = false,
-                    }
-                    // A partial lot or an overflowing aggregate is not an
-                    // exact observation of ordinary service. Retain the
-                    // unknown quantity instead of rounding it into a sample.
-                    let lots = trade.normal_quantity.and_then(|quantity| {
-                        (quantity >= 0 && quantity % units.lot == 0).then_some(quantity / units.lot)
-                    });
-                    match served.iter_mut().find(|entry| entry.0 == trade.price && entry.1 == trade.side) {
-                        Some(entry) => entry.2 = entry.2.zip(lots).and_then(|(held, lots)| held.checked_add(lots)),
-                        None => served.push((trade.price, trade.side, lots)),
-                    }
-                }
-                _ => {}
+        let mut refused = print_count > remaining / size_of::<PrintRange>()
+            || print_ranges.try_reserve_exact(print_count).is_err();
+        let mut identified = true;
+        if printed && !refused {
+            for fact in facts {
+                let Fact::PublicTrade(trade) = fact else { continue };
+                let Some((first, last)) = trade.trade_ids.filter(|(first,last)| first <= last)
+                    else { identified = false; break };
+                let ordinary_lots = trade.normal_quantity.and_then(|quantity|
+                    (quantity >= 0 && quantity <= trade.quantity && quantity % units.lot == 0)
+                        .then_some(quantity / units.lot));
+                print_ranges.push(PrintRange {
+                    first, last, price: trade.price, aggressor: trade.side, ordinary_lots,
+                });
             }
+            print_ranges.sort_unstable_by_key(|r| (r.price, r.aggressor, r.first, r.last));
         }
         let public = frame.is_some_and(|frame| !frame.source.starts_with("private/") && !frame.source.ends_with("/transport"));
         let touch_shift = public && before.last_ticker.as_ref().zip(after.last_ticker.as_ref())
@@ -3910,7 +3963,8 @@ impl DecisionLabels {
         // Core reconciles the cumulative terminal quantity against its
         // booked trades. An absent order or abandoned command cannot prove
         // the fill history complete.
-        let print_end = (printed && identified).then_some(StepEnd::Print(print_ranges));
+        let print_end = (printed && identified && !refused)
+            .then(|| StepEnd::Print(std::sync::Arc::new(print_ranges)));
         let mut index = 0;
         while index < self.labels.len() {
             if !self.labels[index].endpoint_interrupted && before.clock_ns < self.labels[index].endpoint_ns && self.labels[index].endpoint_ns <= after.clock_ns {
@@ -3932,7 +3986,8 @@ impl DecisionLabels {
             if let Some(intent) = self.labels[index].command_id.and_then(|id| after.commands.get(&id)) {
                 use mm_core::engine::CommandStatus;
                 let unscored = match (intent.status, self.labels[index].action) {
-                    (CommandStatus::Rejected, LabelAction::Post) => Some(&mut self.counts.rejected),
+                    (CommandStatus::Rejected, LabelAction::Post) if !self.labels[index].refused_post(after) =>
+                        Some(&mut self.counts.rejected),
                     (CommandStatus::Abandoned, _) => Some(&mut self.counts.unanswered),
                     _ => None,
                 };
@@ -3971,8 +4026,19 @@ impl DecisionLabels {
                 } else if public_event_ns.is_some_and(|ns| ns > self.labels[index].endpoint_ns) {
                     Some(StepEnd::Horizon)
                 } else if printed {
+                    if let Some(end) = &print_end {
+                        refused |= remaining < end.retained_bytes();
+                    }
+                    if refused {
+                        self.counts.print_storage_censored = self.counts.print_storage_censored.saturating_add(1);
+                        self.censor(index, after)?;
+                        continue;
+                    }
                     match &print_end {
-                        Some(end) => Some(end.clone()),
+                        Some(end) => {
+                            remaining -= end.retained_bytes();
+                            Some(end.clone())
+                        },
                         None => {
                             self.counts.unidentified_print = self.counts.unidentified_print.saturating_add(1);
                             self.censor(index, after)?;
@@ -3993,14 +4059,14 @@ impl DecisionLabels {
                     let service_condition = |side: i8, price_ticks: i64, lots: i64, kept: bool| {
                         // The production service condition belongs to one
                         // public print, not to a sum of prints in a frame.
-                        if !print || print_count != 1 || served.len() != 1 || !kept { return None; }
+                        if !print || print_count != 1 || !kept { return None; }
                         let previous = before.last_ticker.as_ref()?;
                         let [bid, ask] = [previous.bid, previous.ask];
                         if bid <= 0 || ask <= bid || [bid, ask].iter().any(|price| price % units.tick != 0) {
                             return None;
                         }
                         let price_atoms = price_ticks.checked_mul(units.tick)?;
-                        let ordinary = served.iter().find(|entry| entry.0 == price_atoms && entry.1 == -side)?.2?;
+                        let ordinary = end.at(price_atoms, -side).first()?.ordinary_lots?;
                         let side = usize::from(side < 0);
                         Some(mm_core::control::model::ServiceCondition {
                             side,
@@ -4025,6 +4091,7 @@ impl DecisionLabels {
                     let other_condition = label.other.as_ref().and_then(|other| {
                         service_condition(-side, other.price_ticks?, other.max_lots, other_ahead.is_some())
                     });
+                    let served_lots = end.served(price_atoms, -side);
                     self.labels[index].closed = Some(Closed {
                         end,
                         observed_ns,
@@ -4033,8 +4100,7 @@ impl DecisionLabels {
                         chosen_sent_before_end: delivery == Delivery::Sent,
                         fills_final: false,
                         needs_history: false,
-                        served_lots: served.iter().find(|entry| print && entry.0 == price_atoms && entry.1 == -side)
-                            .map_or(Some(0), |entry| entry.2),
+                        served_lots,
                         service_ahead: main_condition.and(main_ahead),
                         other_service_ahead: other_condition.and(other_ahead),
                         service_condition: main_condition,
@@ -4146,6 +4212,8 @@ impl DecisionLabels {
                 .then(|| side.markout_lot_ticks / side.filled_lots as f64)),
             immature: self.labels.len(),
             placed_identity_bytes: self.labels.iter().fold(0usize, |n,l| n.saturating_add(l.fill_id_bytes())),
+            print_checkpoint_capacity_bytes: self.labels.iter().filter_map(|l| l.closed.as_ref())
+                .fold(0usize, |held, c| held.saturating_add(c.end.retained_bytes())),
             pending_fill_bytes: self.unplaced_fills.capacity().saturating_mul(size_of::<UnplacedFill>()),
             awaiting_step_end: self.labels.iter().filter(|label| label.closed.is_none()).count(),
             awaiting_fill_identity: self.labels.iter()
@@ -4289,6 +4357,7 @@ pub(super) struct DecisionLabelStatus<'a> {
     immature: usize,
     placed_identity_bytes: usize,
     pending_fill_bytes: usize,
+    print_checkpoint_capacity_bytes: usize,
     awaiting_step_end: usize,
     awaiting_fill_identity: usize,
     awaiting_command_effect: usize,

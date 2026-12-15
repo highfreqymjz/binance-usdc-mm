@@ -121,3 +121,7 @@
 - `two_command_pairs_opened` 与 `two_command_pairs_scored` 分开记录双命令标签建立和配对评分次数。差额包括未成熟与删失。联合损失总和 `two_sided_brier_sum` 和 `two_sided_product_squared_error` 共用 `two_sided_labels`，包含一侧保持的联合标签。
 - `bid_ask` 每侧保留一条待关联的价格学习样本和最近一条有命令的关联记录。`origin_tilt`、`fitted` 和 `applied` 分别对应原始预测、样本更新后与后续决策实际采用的参数。记录期间的首次保持水位、保持次数、命令动作、尝试、发送和回执。关联记录可以被更新的样本替换，完整历史以 WAL 为准。
 - `placed_identity_bytes` 与 `pending_fill_bytes` 统计两个成交索引的已分配容量。恢复期间直接在待归属索引中暂存，证据未通过时回退新增部分。`fill_storage_censored` 是存储拒绝后退出评分的标签数。不会因此清除订单、账本或未决责任。
+
+`proved_post_refusals_scored` 单列已提交、回执证实零成交且进入执行预测评分的新单拒绝数。它们属于已发送计划的成交预测分母，未进入 `post_outcomes` 中以确认挂单为分母的成交率。证据不足的拒单及未知发送不作为零成交评分。
+
+同一结束帧只构造一个按价格、主动方向和交易编号排序的成交范围索引。多个标签共享读取。检查点反序列化可能展开共享结构，`print_checkpoint_capacity_bytes` 按各标签独占数组容量求和，仅代表数组负载。容量不足影响的标签记入 `print_storage_censored`。索引中的交易编号区间内部仍不证明唯一归属。
