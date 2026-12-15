@@ -840,8 +840,13 @@ fn run_cli(cli: Cli) -> Result<()> {
             }
             let filter_ns = filter_started.elapsed().as_nanos() as u64;
             let decision_started = std::time::Instant::now();
-            let artifact = state.continuous.clone().ok_or("no installed model after the filter")?;
-            let proposal = artifact.propose_observation(&state, &received, *now_ns);
+            eprintln!("DIAG halted {:?} authority_faults {:?} position {} live_orders {} commands {:?} terminal_reports {} emergency {:?} mandate_exp {:?} artifact_exp {} protective_ttl {:?}",
+                state.halted, state.authority_faults, state.ledger.position,
+                state.orders.values().filter(|o| !o.order.terminal).count(),
+                state.commands.values().map(|i| format!("{:?}", i.status)).collect::<Vec<_>>(),
+                state.terminal_reports.len(), state.safety.emergency_reason,
+                state.config.mandate.expires_ns, state.continuous.as_ref().map_or(0, |a| a.expires_ns), state.protective_cancel_ttl_ns);
+            let proposal = state.observe_continuous(&received, *now_ns);
             let decision_ns = decision_started.elapsed().as_nanos() as u64;
             let stages: Vec<_> = mm_core::joint::qvi::profile::take_stages().into_iter()
                 .map(|(s, t)| serde_json::json!([format!("{s:?}"), t.calls, t.nanoseconds as f64 / 1e9])).collect();
@@ -849,7 +854,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 "replay_ns": replayed_ns, "silence_filter_ns": filter_ns, "decision_ns": decision_ns,
                 "outcome": if proposal.is_ok() { "proposal" } else { "refused" },
                 "reason": proposal.as_ref().err().map(|e| e.to_string()),
-                "proposal": proposal.as_ref().ok().map(|p| format!("{p:?}").chars().take(3000).collect::<String>()),
+                "proposal": proposal.as_ref().ok().map(|p| format!("{p:?}").chars().take(200000).collect::<String>()),
                 "stages": stages}))
         }
         Mode::WalProfile { wal, frames } => {

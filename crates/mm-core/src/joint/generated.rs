@@ -3489,6 +3489,12 @@ pub fn extend_frontier(
     let mut compiled = Vec::with_capacity(frontier.len());
     for &address in frontier {
         let state = states.get(address).ok_or("frontier address outside the catalog")?.clone();
+        // As in `program`: a public FIFO sweep and a terminal report are
+        // parametric jumps, not compiled transitions, so their destinations
+        // must exist as states before the row is used.
+        let mode = addresses.modes.get(address).ok_or("frontier address outside the catalog")?.clone();
+        visit_terminal_targets(g, &mode, |next| addresses.intern(&next).map(|_| ()))?;
+        visit_fifo_fill_targets(&mode, |next| addresses.intern(&next).map(|_| ()))?;
         let row = operator.compile_row(address, &state, |next| {
             let id = addresses.intern(next)?;
             Ok((id, addresses.modes[id].name.clone()))

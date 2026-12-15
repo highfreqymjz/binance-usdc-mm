@@ -93,11 +93,6 @@ pub(super) fn withdraw_unsent_maker(
     }
 }
 
-#[derive(Default)]
-struct ContinuationBudget {
-    reviews: BTreeMap<[u8; 32], qvi::SparseAction<JointPosterior>>,
-}
-
 
 #[derive(Default)]
 struct RootOmissions {
@@ -136,7 +131,6 @@ struct WindowPolicy<'a> {
     forced_review: Option<(&'a str, f64)>,
     track_inventory: bool,
     prefix_checks: Option<RootPrefixChecks>,
-    continuation_budget: std::cell::RefCell<ContinuationBudget>,
     root_omissions: std::cell::RefCell<RootOmissions>,
 }
 
@@ -219,18 +213,9 @@ impl<'a> WindowPolicy<'a> {
         )?;
         let next = ready_attempts(self.artifact, self.runtime, next, |_| {})?;
         let duration = kernel.selected_review_duration(time, remaining, &next, held, review)?;
-        let key = crate::joint::shared::Interner::key(&(duration.to_bits(), held, &next))?;
-        let cached = self.continuation_budget.borrow().reviews.get(&key).cloned();
-        let mut row = if let Some(row) = cached {
-            row
-        } else {
-            let row = kernel.wait_action(&next, held, duration)?;
-            let mut budget = self.continuation_budget.borrow_mut();
-            if budget.reviews.len() < self.window.options.maximum_actions {
-                budget.reviews.insert(key, row.clone());
-            }
-            row
-        };
+        // Rows are not memoized: a row holds every outcome posterior, and on
+        // the b12 window a 256-row memo held 1.4 GB without saving time.
+        let mut row = kernel.wait_action(&next, held, duration)?;
         row.id = id.into();
         // The successor carries command, fill and mark wealth. Price it once
         // at the leaves, including its arithmetic enclosure. Zero here refers
@@ -1674,7 +1659,6 @@ pub(super) fn decision(
         forced_review: None,
         track_inventory: runtime.law.path_risk.is_some(),
         prefix_checks: None,
-        continuation_budget: Default::default(),
         root_omissions: Default::default(),
     };
     policy.prefix_checks = Some(check_root_prefixes(
@@ -1883,7 +1867,6 @@ impl Artifact {
             forced_review,
             track_inventory: true,
             prefix_checks: None,
-            continuation_budget: Default::default(),
             root_omissions: Default::default(),
         };
         let capital = match account {

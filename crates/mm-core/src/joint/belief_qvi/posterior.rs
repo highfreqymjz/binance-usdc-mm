@@ -362,6 +362,11 @@ impl JointBranchMeasure {
             None => "compact".into(),
         };
         let contexts = self.contexts.len() + usize::from(!has_context);
+        let axis_counts: Vec<usize> = {
+            let n = coordinates.iter().next().map_or(0, |c| c.len());
+            (0..n).map(|i| coordinates.iter().map(|c| c[i]).collect::<BTreeSet<_>>().len()).collect()
+        };
+        eprintln!("DIAG capacity axes distinct {:?}", axis_counts);
         let mut message = format!(
             "{}: {stage} distinct posterior branches {} exceed limit {} ctx={contexts} x={} pub={} theta={} cov={} mode={} wealth={} pending_max={pending_max} labels={}",
             qvi::COMPUTE_DEADLINE,

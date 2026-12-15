@@ -1776,8 +1776,16 @@ impl State {
                 .ok_or("continuous value artifact missing")?;
             // Demand recorded before this evaluation belongs to another step.
             artifact.joint.law.take_frontier_demand();
+            let round = std::time::Instant::now();
             let result = evaluate(state, artifact);
             let demand = artifact.joint.law.take_frontier_demand();
+            {
+                let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+                unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+                eprintln!("DIAG frontier round: {:.1} s, ok {}, frontier states {}, demand {:?}, rows {}, peak rss {} MB",
+                    round.elapsed().as_secs_f64(), result.is_ok(), artifact.joint.law.frontier.len(),
+                    &demand[..demand.len().min(12)], artifact.model.modes.len(), usage.ru_maxrss / (1 << 20));
+            }
             if demand.is_empty() {
                 return result;
             }
@@ -1785,6 +1793,23 @@ impl State {
             if next.extend_continuous(&demand).is_err() {
                 // Capacity reached: the refusals already name the states.
                 return result;
+            }
+            // Compile the frontier states this extension appended as well,
+            // until none is new or capacity ends it, before deciding again.
+            let mut known: std::collections::BTreeSet<usize> =
+                artifact.joint.law.frontier.iter().copied().collect();
+            loop {
+                let law = &next.continuous.as_ref().ok_or("extension lost the artifact")?.joint.law;
+                let fresh: Vec<usize> = law.frontier.iter().copied().filter(|m| !known.contains(m)).collect();
+                if fresh.is_empty() || std::env::var_os("MM_DIAG_NOCLOSURE").is_some() {
+                    break;
+                }
+                known.extend(fresh.iter().copied());
+                let mut deeper = next.clone();
+                if deeper.extend_continuous(&fresh).is_err() {
+                    break;
+                }
+                next = deeper;
             }
             extended = Some(next);
         }
