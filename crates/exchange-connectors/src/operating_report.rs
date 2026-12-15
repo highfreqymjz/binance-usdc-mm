@@ -6,6 +6,7 @@
 //! change of position value; each cut's ledger against the venue account
 //! read at that cut; venue-flagged Maker notional, the realized rates per
 //! elapsed second, and what cannot be attributed.
+mod outcomes;
 mod volume;
 use crate::Result;
 use mm_core::joint::controller::Identity;
@@ -15,6 +16,7 @@ use std::path::Path;
 
 #[derive(Serialize)]
 pub struct Report {
+    pub post_outcomes: outcomes::PostOutcomes,
     pub execution_volume: volume::Volume,
     /// WAL deltas in recording order, including late changes to pre-period fills.
     pub execution_changes: Vec<ExecutionChange>,
@@ -403,6 +405,7 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding, evidence: Opt
         (funding_18, other_18, exact),
     )?;
     Ok(Report {
+        post_outcomes: outcomes::summarize(&commands)?,
         execution_volume, execution_changes, venue_net_equity_change_18, venue_minus_ledger_pnl_18,
         booked_notional_rate: booked_notional as f64 / atoms_scale / elapsed,
         identity: closing_state.config.contract.identity.clone(),
