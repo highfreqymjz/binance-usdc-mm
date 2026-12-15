@@ -123,11 +123,12 @@ impl DepthFitGroup {
     /// One level `distance` ticks behind the best on `side` (0 bid, 1 ask)
     /// with `lots` external lots displayed.
     fn observe(&mut self, queue: Option<&mm_core::control::model::QueueRemovalLaw>, side: usize, distance: u64, lots: Option<i64>, budget: usize) {
-        let (Some(queue), Some(lots)) = (queue, lots.and_then(|lots| u64::try_from(lots).ok())) else {
-            self.without_law = self.without_law.saturating_add(1);
-            return;
-        };
-        let Ok(mean) = queue.invariant_level_mean(side, distance) else {
+        let mean = queue.and_then(|q| q.invariant_level_mean(side, distance).ok());
+        self.observe_mean(mean, distance, lots, budget);
+    }
+
+    fn observe_mean(&mut self, mean: Option<f64>, distance: u64, lots: Option<i64>, budget: usize) {
+        let (Some(mean), Some(lots)) = (mean, lots.and_then(|n| u64::try_from(n).ok())) else {
             self.without_law = self.without_law.saturating_add(1);
             return;
         };
@@ -179,7 +180,7 @@ impl DepthLevelFit {
                 let Some(atoms) = price.checked_mul(units.tick) else { break };
                 let Some(raw) = covered_depth_lots(&decided.book, sign, atoms, units.lot) else { break };
                 let lots = external_lots(decided, sign, atoms, raw);
-                self.cuts.observe(Some(queue), index, distance, lots, budget);
+                self.cuts.observe_mean(point.invariant_mean().ok(), distance, lots, budget);
 
             }
         }

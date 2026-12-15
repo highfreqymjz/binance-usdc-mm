@@ -1129,6 +1129,7 @@ pub(crate) fn optimize_live_quotes(
     inputs: &ControlInputs<'_>,
     model: &Model,
     control: &super::snapshot::ControlSnapshot,
+    cache: &super::kernel::market_events::ConditionCache,
     latest_review_ns: u64,
     started: std::time::Instant,
     check_solver_resources: fn(usize) -> Result<()>,
@@ -1309,7 +1310,7 @@ pub(crate) fn optimize_live_quotes(
                 let mut plans = super::decide::LocalScan::new();
                 let exposure = super::decide::exposure(width, &mut [0; 4], Some(&mut plans), &cuts, &decision_law,
                     previous_winner, &legal, &mut work)?;
-                let local = super::publication::live_support(inputs, model, continuation, &exposure, &mut work)?;
+                let local = super::publication::live_support(inputs, model, continuation, cache, &exposure, &mut work)?;
                 let scan = plans.read(exposure, &local, inputs.now_ns, &mut work)?;
                 Ok((scan, local.rows.len()))
             })();

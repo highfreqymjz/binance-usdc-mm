@@ -2071,10 +2071,20 @@ impl RowAssembly {
                             && state.core.pending.iter().any(Option::is_some)
                         {
                             let to = representatives.nodes[target].state();
-                            // Phase changes and answers can be shared by
-                            // multiple paths. Upgrade even an existing key.
-                            reach[target - first].seed_successor |= state.phase != to.phase
-                                || state.core.pending != to.core.pending;
+                            // Follow resolution of both commands, including
+                            // phases with no earlier chance of application.
+                            // Once application has positive rate, later
+                            // ages compete on error/cost with other public
+                            // successors. Their clocks remain in the row.
+                            let answer = state.core.pending != to.core.pending;
+                            let before_application = (0..2).any(|side| {
+                                state.phase[side] != to.phase[side]
+                                    && state.core.pending[side].is_some_and(|cmd|
+                                        law.command_law(cmd.kind).ok()
+                                            .and_then(|l| l.phases.get(usize::from(state.phase[side])))
+                                            .is_some_and(|p| p.answer[0] == 0.))
+                            });
+                            reach[target - first].seed_successor |= answer || before_application;
                         }
                         // Adjoint of the marked backward operator. The
                         // first/second rates already include mark intensity.

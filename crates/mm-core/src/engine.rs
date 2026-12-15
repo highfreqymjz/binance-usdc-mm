@@ -4735,7 +4735,7 @@ impl State {
                 .and_then(|record| record.decision.chosen())
                 .map(|chosen| &chosen.candidate);
             let decision = crate::control::select::optimize_live_quotes(
-                &inputs, model, control, review_ns, started, check_solver_resources, previous_winner,
+                &inputs, model, control, &self.condition_cache, review_ns, started, check_solver_resources, previous_winner,
                 |plan, review_ns, work| {
                     let mut buffers = overlay.borrow_mut();
                     let (overlay, certain) = &mut *buffers;

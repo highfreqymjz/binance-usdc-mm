@@ -645,6 +645,35 @@ pub struct DepthLevelEvidence {
     pub level_seconds: f64,
 }
 
+impl DepthLevelEvidence {
+    fn rates(&self) -> Result<(f64,f64)> {
+        let e = self;
+        if !(e.lot_seconds > 0.0 && e.level_seconds > 0.0) {
+            return Err("Unknown: the displayed level this far behind the best lacks exposure".into());
+        }
+        Ok((e.removed_lots / e.lot_seconds, e.added_lots / e.level_seconds))
+    }
+
+    /// Same identified rate ratio for callers already visiting the level.
+    pub fn invariant_mean(&self) -> Result<f64> {
+        let (removal, addition) = self.rates()?;
+        if !(removal.is_finite() && removal >= 0.0 && addition.is_finite() && addition >= 0.0) {
+            return Err("depth level rates are not rates".into());
+        }
+        if addition == 0.0 {
+            return Ok(0.0);
+        }
+        if removal == 0.0 {
+            return Err("Unknown: lots join the level this far behind the best and none leaves: no invariant law".into());
+        }
+        let mean = addition / removal;
+        if !(mean.is_finite() && mean < (1u64 << 52) as f64) {
+            return Err("Unknown: the invariant depth level law is beyond the lot range".into());
+        }
+        Ok(mean)
+    }
+}
+
 /// Structural entry CDF and censoring at a local decision context.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EntryCohort {
@@ -776,11 +805,7 @@ impl QueueRemovalLaw {
         let levels = self.evidence.depth.get(side).ok_or("invalid depth side")?;
         let i = levels.binary_search_by_key(&distance, |e| e.distance)
             .map_err(|_| "Unknown: no displayed exposure at this depth")?;
-        let e = &levels[i];
-        if !(e.lot_seconds > 0.0 && e.level_seconds > 0.0) {
-            return Err("Unknown: the displayed level this far behind the best lacks exposure".into());
-        }
-        Ok((e.removed_lots / e.lot_seconds, e.added_lots / e.level_seconds))
+        levels[i].rates()
     }
 
     /// The mean α_d/κ_d of the invariant law Poisson(α_d/κ_d) of the level
@@ -793,21 +818,10 @@ impl QueueRemovalLaw {
     /// unfollowed order joins (`market_events::untracked_level`) and the
     /// Learner's check of it against the covered book.
     pub fn invariant_level_mean(&self, side: usize, distance: u64) -> Result<f64> {
-        let (removal, addition) = self.depth_rates(side, distance)?;
-        if !(removal.is_finite() && removal >= 0.0 && addition.is_finite() && addition >= 0.0) {
-            return Err("depth level rates are not rates".into());
-        }
-        if addition == 0.0 {
-            return Ok(0.0);
-        }
-        if removal == 0.0 {
-            return Err("Unknown: lots join the level this far behind the best and none leaves: no invariant law".into());
-        }
-        let mean = addition / removal;
-        if !(mean.is_finite() && mean < (1u64 << 52) as f64) {
-            return Err("Unknown: the invariant depth level law is beyond the lot range".into());
-        }
-        Ok(mean)
+        let levels = self.evidence.depth.get(side).ok_or("invalid depth side")?;
+        let i = levels.binary_search_by_key(&distance, |e| e.distance)
+            .map_err(|_| "Unknown: no displayed exposure at this depth")?;
+        levels[i].invariant_mean()
     }
 
     pub fn validate(&self) -> Result<()> {

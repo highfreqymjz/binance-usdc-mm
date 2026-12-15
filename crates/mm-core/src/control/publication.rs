@@ -3176,7 +3176,8 @@ impl SharedOrdinary {
 // installed release. No persistent publication or prior cache is created.
 pub(crate) fn live_support(
     cut: &super::select::ControlInputs<'_>, model: &super::model::Model,
-    continuation: &super::snapshot::LocalContinuation, exposure: &super::decide::Exposure,
+    continuation: &super::snapshot::LocalContinuation,
+    cache: &super::kernel::market_events::ConditionCache, exposure: &super::decide::Exposure,
     work: &mut dyn SolverWork,
 ) -> Result<ReleasedTable> {
     let table = continuation.released.as_ref().ok_or("Unknown: missing operating mandate")?;
@@ -3206,8 +3207,10 @@ pub(crate) fn live_support(
     if [maker_until, taker_until].into_iter().flatten().any(|t| t < bridge_ns) {
         return Err("Unknown: local horizon exceeds fee validity".into());
     }
+    // Share the verified condition chain and frozen laws. State-specific
+    // predictions, queue facts and cash bounds are still local to this cut.
     let owned = super::kernel::market_events::ProductionLaw::from_model(
-        model, mark, tick, cut.contract.units().lot, &table.condition_partition, None, work)?;
+        model, mark, tick, cut.contract.units().lot, &table.condition_partition, Some(cache), work)?;
     let law = owned.as_law();
     if law.phases != &table.command_phases { return Err("Unknown: command phases changed".into()); }
     let reference = ReferencePolicy {
