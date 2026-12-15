@@ -136,6 +136,14 @@ def verify(root, expected=None, machine=None, production=False):
 
 
 
+def approved_config(release, path):
+    """Use the verified release's record limit before parsing instance data."""
+    limit = json.loads((release / "live.json").read_bytes())["maximum_record_bytes"]
+    if type(limit) is not int or limit <= 0:
+        raise ValueError("invalid release record limit")
+    return controlled_bytes(path, limit, "config")
+
+
 def controlled_bytes(path, maximum, label):
     """Validate permissions and bounded bytes on the same no-follow descriptor."""
     flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK

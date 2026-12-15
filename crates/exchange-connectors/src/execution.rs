@@ -689,18 +689,8 @@ impl WsWriter {
         let due = std::time::Instant::now() >= completion_deadline;
         match &self.sent {
             Some(request) => match self.commands.take(request, due) {
-                Some(event) => {
-                    // The IO thread stamps receipt on the same service clock
-                    // as the handoff. Polling delay is not exchange latency.
-                    use crate::network::command::CommandEvent;
-                    let received = match &event {
-                        CommandEvent::Accepted { receive_ns, .. }
-                        | CommandEvent::ErrorResponse { receive_ns, .. }
-                        | CommandEvent::Throttled { receive_ns, .. } => Some(*receive_ns),
-                        _ => None,
-                    };
-                    Some(crate::command_link::response_of(Some(event)).map(|response| (response, received)))
-                }
+                Some(event) => Some(crate::command_link::timed_response(Some(event))
+                    .map(|(response, received)| (response, Some(received)))),
                 None if due => {
                     Some(crate::command_link::response_of(None).map(|response| (response, None)))
                 }

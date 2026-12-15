@@ -210,6 +210,14 @@ fn read_wave(
             Err(reason) if reason == crate::service::READ_PENDING => waiting = true,
             Err(reason) if crate::driver::budget_refused(&reason) => refused = Some(reason),
             Err(reason) if matches!(query, Query::Order) && reason == crate::service::QUERY_REJECTED => *answer = Some(Err(reason)),
+            Err(reason) if matches!(query, Query::Instruments) => {
+                engine.apply(Event::AuthorityUnavailable {
+                    endpoint: "/fapi/v1/exchangeInfo".into(),
+                    reason: reason.clone(),
+                    now_ns: io.now_ns()?.max(engine.state().clock_ns),
+                })?;
+                return Err(reason);
+            }
             Err(reason) => return Err(reason),
         }
     }
@@ -262,6 +270,9 @@ fn observe_account(
 pub enum Progress {
     Pending,
     Recovered,
+    /// A private order or execution overtook the read wave. No snapshot
+    /// was applied. The previous full proof keeps its original expiry.
+    PrivateActivity,
     AccountChanged,
 }
 #[derive(Clone, Copy, Debug)]
@@ -473,9 +484,17 @@ impl Recovery {
                 reason: "account_refresh_required".into(),
             })?;
         }
-        if result.as_ref().is_err_and(|e| {
-            e == binance_account::SNAPSHOT_CHANGED || e == "account facts expired during recovery"
-        }) {
+        if result.as_ref().is_err_and(|e| e == binance_account::SNAPSHOT_CHANGED) {
+            self.stage = Stage::Done;
+            return Ok(if self.watermarks_before.as_ref().is_some_and(|before|
+                own_activity(engine.state(), before, &account_cursors(engine.state())))
+            {
+                Progress::PrivateActivity
+            } else {
+                Progress::AccountChanged
+            });
+        }
+        if result.as_ref().is_err_and(|e| e == "account facts expired during recovery") {
             self.stage = Stage::Done;
             return Ok(Progress::AccountChanged);
         }
@@ -555,9 +574,15 @@ impl Recovery {
                 // still describe the account. An intervening private event
                 // may change orders or margin with identical position/cash.
                 // Do not clear its refresh latch using a pre-event snapshot.
-                if self.watermarks_before.as_ref() != Some(&account_cursors(engine.state())) {
+                let before_cursors = self.watermarks_before.as_ref().ok_or("pre-read watermarks absent")?;
+                let after_cursors = account_cursors(engine.state());
+                if before_cursors != &after_cursors {
                     self.stage = Stage::Done;
-                    return Ok(Progress::AccountChanged);
+                    return Ok(if own_activity(engine.state(), before_cursors, &after_cursors) {
+                        Progress::PrivateActivity
+                    } else {
+                        Progress::AccountChanged
+                    });
                 }
                 let before = self.account_before.as_ref().ok_or("account before absent")?;
                 let after = self.account_after.as_ref().ok_or("account after absent")?;
@@ -842,7 +867,7 @@ impl Recovery {
                 self.stage = Stage::Done;
                 Ok(Progress::Recovered)
             }
-            Stage::Done => Ok(Progress::Recovered),
+            Stage::Done => Err("full recovery already finished".into()),
             _ => Ok(Progress::Pending),
         }
     }
@@ -891,20 +916,7 @@ impl Recovery {
                 queries.push((Query::ApiTradingStatus, None));
                 queries.push((Query::OrderRateLimit, None));
                 queries.push((Query::FundingInfo, None));
-                let done =
-                    match read_wave(engine, binding, io, &queries, &mut self.proof, false) {
-                        Ok(done) => done,
-                        Err(reason) => {
-                            if self.read_rules {
-                                engine.apply(Event::AuthorityUnavailable {
-                                    endpoint: "/fapi/v1/exchangeInfo".into(),
-                                    reason: reason.clone(),
-                                    now_ns: io.now_ns()?.max(engine.state().clock_ns),
-                                })?;
-                            }
-                            return Err(reason);
-                        }
-                    };
+                let wave = read_wave(engine, binding, io, &queries, &mut self.proof, false);
                 let mode_at = usize::from(self.read_rules);
                 validate_account_controls(binding, &self.proof, mode_at, queries.len() - 3)?;
                 let order_limits_at = queries.len() - 2;
@@ -917,7 +929,7 @@ impl Recovery {
                         &engine.state().requests,
                     )?;
                 }
-                if !done {
+                if !wave? {
                     return Ok(());
                 }
                 let info = answered(&self.proof, queries.len() - 1)?;
@@ -1397,6 +1409,9 @@ pub fn refresh_refusal(
     if age.saturating_add(ms(policy.maximum_cycle_ms)) >= ms(light.full_valid_ms) {
         return Err("the last full reconciliation is too old for a light refresh".into());
     }
+    if state.authority_faults.contains_key("/fapi/v1/exchangeInfo") {
+        return Err("current exchangeInfo authority unavailable".into());
+    }
     let rules = state
         .authority_sources
         .get("/fapi/v1/exchangeInfo")
@@ -1447,6 +1462,23 @@ fn account_cursors(state: &mm_core::engine::State) -> BTreeMap<String, u64> {
     let mut cursors = private_cursors(state);
     cursors.remove("private/transport");
     cursors
+}
+
+/// A normal change invalidates these particular reads, never the need for
+/// an independently verified account. A gap, a new halt, a cursor regression
+/// or a change on another source cannot take this path.
+fn own_activity(
+    state: &mm_core::engine::State,
+    before: &BTreeMap<String, u64>,
+    after: &BTreeMap<String, u64>,
+) -> bool {
+    state.position_confirmed && state.halted.is_empty() && before != after
+        && (state.ledger.missing_fees() == 0
+            || after.get("private/TRADE_LITE") != before.get("private/TRADE_LITE"))
+        && before.iter().all(|(key, old)| after.get(key).is_some_and(|new| new >= old))
+        && after.iter().filter(|(key, n)| before.get(*key) != Some(*n)).all(|(key, _)| {
+            matches!(key.as_str(), "private/ORDER_TRADE_UPDATE" | "private/TRADE_LITE" | "private/ACCOUNT_UPDATE")
+        })
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RefreshProgress {
@@ -1592,12 +1624,15 @@ impl Refresh {
                     (Query::SymbolConfig, None),
                     (Query::ApiTradingStatus, None),
                 ];
-                let done = read_wave(engine, binding, io, &queries, &mut self.answers, true)?;
-                observe_account(binding, &self.answers, &mut self.account)?;
+                let wave = read_wave(engine, binding, io, &queries, &mut self.answers, true);
+                // A transient account/position mismatch or another failed
+                // query must not mask a mode change or trading lock.
                 if let Err(reason) = validate_account_controls(binding, &self.answers, 5, 7) {
                     self.stage = RefreshStage::Done;
                     return Self::escalate(engine, reason);
                 }
+                let done = wave?;
+                observe_account(binding, &self.answers, &mut self.account)?;
                 if !done {
                     return Ok(RefreshProgress::Pending);
                 }
@@ -1646,15 +1681,7 @@ impl Refresh {
                     // TRADE_LITE can precede its fee-bearing report. These
                     // reads already straddle a private change and grant
                     // nothing. A stable retry still must reconcile all fees.
-                    if state.position_confirmed
-                        && state.halted.is_empty()
-                        && (state.ledger.missing_fees() == 0
-                            || after.get("private/TRADE_LITE") != before.get("private/TRADE_LITE"))
-                        && before.keys().all(|key| after.contains_key(key))
-                        && after.iter().filter(|(k, n)| before.get(*k) != Some(*n)).all(|(k, _)| {
-                            matches!(k.as_str(), "private/ORDER_TRADE_UPDATE" | "private/TRADE_LITE" | "private/ACCOUNT_UPDATE")
-                        })
-                    {
+                    if own_activity(state, before, &after) {
                         return Ok(RefreshProgress::Retry);
                     }
                     return Self::escalate(

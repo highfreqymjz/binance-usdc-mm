@@ -109,9 +109,14 @@ impl Clock {
 struct IdentityCheck {
     service: u64,
     command_id: u64,
-    sent_ns: u64,
     lower_ms: u64,
-    answer: std::sync::mpsc::Receiver<Result<crate::rest::Response>>,
+    answer: std::sync::mpsc::Receiver<Result<IdentityAnswer>>,
+}
+
+struct IdentityAnswer {
+    sent_ns: u64,
+    receive_ns: u64,
+    response: crate::rest::Response,
 }
 
 pub struct Driver {
@@ -419,28 +424,36 @@ impl Driver {
                 Err(std::sync::mpsc::TryRecvError::Empty) => { index += 1; continue; }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
             };
-            let IdentityCheck { service, command_id, sent_ns, lower_ms, .. } = self.verifications.remove(index);
-            let response = answer.and_then(|answer| answer.ok());
+            let IdentityCheck { service, command_id, lower_ms, .. } = self.verifications.remove(index);
+            let answer = answer.and_then(|answer| answer.ok());
+            let admitted = engine.state().services.contains_key(&service);
             // A status query owns a service reservation, independent of
             // the original write. Even a late answer can restrict trading.
-            if let Some(raw) = &response {
-                // The admission interval includes a future network timeout.
-                // Bound this observation by the actual collection time.
-                let upper_ms = crate::rest::system_wall_ms()?
-                    .saturating_add(crate::clock_check::uncertainty_ms(engine.state()));
-                crate::execution::record_usage(engine, raw,
-                    TimeRange { lower_ms, upper_ms }, Some(format!("service/{service}")))?;
+            let mut evidence = None;
+            if let Some(IdentityAnswer { sent_ns, receive_ns, response: raw }) = &answer {
+                let payload = serde_json::to_vec(raw).map_err(|error| error.to_string())?;
+                if !admitted || payload.len() > self.maximum_bytes || receive_ns < sent_ns {
+                    crate::execution::record_restrictions(engine, raw)?;
+                } else {
+                    evidence = Some(crate::hash(&payload));
+                    engine.apply(Event::OrderQueryResponse {
+                        command_id, receive_ns: *receive_ns, payload,
+                    })?;
+                    // The admission interval includes a future network timeout.
+                    // Bound this observation by the actual collection time.
+                    let upper_ms = crate::rest::system_wall_ms()?
+                        .saturating_add(crate::clock_check::uncertainty_ms(engine.state()));
+                    crate::execution::record_usage(engine, raw,
+                        TimeRange { lower_ms, upper_ms }, Some(format!("service/{service}")))?;
+                }
                 stepped = true;
             }
-            if !engine.state().services.contains_key(&service) {
+            if !admitted {
                 continue;
             }
-            let evidence = response.as_ref()
-                .map(|response| serde_json::to_vec(response).map(|bytes| crate::hash(&bytes)))
-                .transpose().map_err(|error| error.to_string())?;
             engine.apply(mm_core::engine::Event::ServiceResult { id: service, evidence_hash: evidence.clone() })?;
             stepped = true;
-            if let (Some(response), Some(evidence)) = (response, evidence)
+            if let (Some(IdentityAnswer { response, sent_ns, .. }), Some(evidence)) = (answer, evidence)
                 && let Some(mut receipt) = crate::command_link::identity_receipt(
                     &session.binding, engine.state(), command_id, &response, sent_ns,
                 )
@@ -454,7 +467,7 @@ impl Driver {
                 }
             }
         }
-        if !self.verify_unknown {
+        if !self.verify_unknown || self.command_sending.is_none() || stepped {
             return Ok(stepped);
         }
         // Set by the connection's EpochStarted: it is ready to send.
@@ -519,7 +532,10 @@ impl Driver {
             let waker = self.waker.clone();
             if let Err(reason) = self.identity_workers.dispatch(move || {
                 let answer = match worker_io.send(write) {
-                    Ok(handoff) => crate::command_link::response_of(worker_io.wait(&handoff, until)),
+                    Ok(handoff) => crate::command_link::timed_response(worker_io.wait(&handoff, until))
+                        .map(|(response, receive_ns)| IdentityAnswer {
+                            sent_ns: handoff.sent_ns, receive_ns, response,
+                        }),
                     Err(refused) => Err(format!("identity check not sent: {refused:?}")),
                 };
                 let _ = sender.send(answer);
@@ -529,7 +545,7 @@ impl Driver {
                 return Err(reason);
             }
             self.verifications.push(IdentityCheck {
-                service, command_id, sent_ns: now, lower_ms: time.lower_ms, answer: receiver,
+                service, command_id, lower_ms: time.lower_ms, answer: receiver,
             });
         }
         Ok(stepped)
@@ -665,24 +681,13 @@ impl Driver {
         engine: &mut Engine,
         kind: mm_core::service::Kind,
     ) -> Result<crate::broker::Ticket> {
-        if self.bootstrap_proof.is_none() {
-            return Err("request budget bootstrap not complete".into());
-        }
+        let proof = self.bootstrap_proof.as_ref().ok_or("request budget bootstrap not complete")?;
         if !self.initial_clock_verified && !matches!(kind, Kind::PublicRead | Kind::WsConnect |
             Kind::WsCommandHandshake | Kind::QueryWeighted { weight: 1 }) {
             return Err("initial server clock authority unavailable".into());
         }
         let time = self.accounting_policy(engine.state())?.range(crate::rest::system_wall_ms()?)?;
-        let proof = self
-            .bootstrap_proof
-            .as_ref()
-            .ok_or("bootstrap proof absent")?;
-        if engine.state().requests.budget.needs_exclusive_windows(time, proof.exclusive_since_ms)? {
-            engine.apply(Event::RequestExclusiveWindows {
-                time, exclusive_since_ms: proof.exclusive_since_ms,
-                proof_hash: mm_core::joint::controller::fingerprint(proof)?,
-            })?;
-        }
+        proof.ensure_windows(engine, time)?;
         let now = self.clock.now_ns()?;
         let sample = self.clock.fencing_sample()?;
         let _guard = self.authority.guard(
@@ -1572,26 +1577,7 @@ impl Driver {
             crate::bootstrap::commit(engine, &proof)?;
             self.bootstrap_proof = Some(proof);
         }
-        let proof = self
-            .bootstrap_proof
-            .as_ref()
-            .ok_or("bootstrap proof absent")?;
-        let budget = &engine.state().requests.budget;
-        // Stream workers sample their ranges on their own threads, a little
-        // after this turn's: open the exclusive (necessarily unused) windows
-        // through the lifetime of an admission issued on this turn.
-        let opened = TimeRange {
-            lower_ms: time.lower_ms,
-            upper_ms: time.upper_ms.checked_add(self.config.maximum_admission_ms)
-                .ok_or("exclusive window lookahead overflow")?,
-        };
-        if budget.needs_exclusive_windows(opened, proof.exclusive_since_ms)? {
-            engine.apply(mm_core::engine::Event::RequestExclusiveWindows {
-                time: opened,
-                exclusive_since_ms: proof.exclusive_since_ms,
-                proof_hash: mm_core::joint::controller::fingerprint(proof)?,
-            })?;
-        }
+        self.bootstrap_proof.as_ref().ok_or("bootstrap proof absent")?.ensure_windows(engine, time)?;
         if !self.initial_clock_verified {
             return Ok(None);
         }
@@ -1749,12 +1735,7 @@ impl Driver {
                     term: self.term,
                     clock: &self.clock,
                     maximum_bytes: self.maximum_bytes,
-                    exclusive_since_ms: self
-                        .bootstrap_proof
-                        .as_ref()
-                        .ok_or("bootstrap proof absent")?
-                        .exclusive_since_ms,
-                    proof_hash: mm_core::joint::controller::fingerprint(&self.bootstrap_proof)?,
+                    proof: self.bootstrap_proof.as_ref().ok_or("bootstrap proof absent")?,
                     reads: &mut self.reads,
                     commands: self.command_io.clone(),
                     command_sending: self.command_sending.is_some(),
@@ -1859,7 +1840,21 @@ impl Driver {
                         crate::stage_marks::stamp(crate::stage_marks::Mark::Reconciled);
                         self.note_recovery(engine, crate::runlog::Reason::RecoveryCompleted);
                     }
-                    crate::auto_recovery::Progress::AccountChanged => {
+                    crate::auto_recovery::Progress::PrivateActivity
+                        if !self.full_required
+                            && crate::auto_recovery::refresh_refusal(
+                                engine.state(), session, &self.config.recovery, now,
+                            ).is_ok() =>
+                    {
+                        // A scheduled history check overlapped an ordinary
+                        // execution. No new proof, no change to its expiry,
+                        // and no evidence that the account failed to converge.
+                        self.reads.abandon(engine)?;
+                        self.last_recovery_ns = 0;
+                        self.note_recovery_failed(engine, "private activity during scheduled full recovery");
+                    }
+                    crate::auto_recovery::Progress::PrivateActivity
+                    | crate::auto_recovery::Progress::AccountChanged => {
                         self.reads.abandon(engine)?;
                         // Retried after a growing delay, not at once: a
                         // difference that persists (e.g. an order the venue
@@ -2118,8 +2113,7 @@ pub(crate) fn renewal_lost(engine: &Engine, before: Option<u64>, after: Option<u
 
 pub(crate) struct RecoveryTransport<'a> {
     accounting: mm_core::input::AccountingTimePolicy,
-    exclusive_since_ms: u64,
-    proof_hash: String,
+    proof: &'a crate::bootstrap::Proof,
     client: &'a Client,
     credentials: &'a Credentials,
     authority: &'a Authority,
@@ -2190,11 +2184,7 @@ impl RecoveryTransport<'_> {
         }
         let options = self.options()?;
         if !ws_in_flight {
-            engine.apply(mm_core::engine::Event::RequestExclusiveWindows {
-                time: options.accounting_time,
-                exclusive_since_ms: self.exclusive_since_ms,
-                proof_hash: self.proof_hash.clone(),
-            })?;
+            self.proof.ensure_windows(engine, options.accounting_time)?;
         }
         self.reads.poll_ws(
             engine,
@@ -2247,11 +2237,7 @@ impl RecoveryTransport<'_> {
     ) -> Result<crate::rest::Response> {
         let options = self.options()?;
         if self.reads.needs_admission(wire)? {
-            engine.apply(Event::RequestExclusiveWindows {
-                time: options.accounting_time,
-                exclusive_since_ms: self.exclusive_since_ms,
-                proof_hash: self.proof_hash.clone(),
-            })?;
+            self.proof.ensure_windows(engine, options.accounting_time)?;
         }
         self.reads.poll(engine, binding, wire, private, self.client, self.credentials, options, self.clock, None)
     }

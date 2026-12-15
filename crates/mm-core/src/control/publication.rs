@@ -473,7 +473,8 @@ impl PublishedValue {
 pub struct ReleasedTable {
     /// Diagnostic provenance only. Individual states still have to project.
     pub(crate) valuation_touch: super::market::Touch,
-    /// Resource truncation, distinct from unavailable market evidence.
+    /// Request another exposure pass after truncation or once new
+    /// evidence can repair an entirely graph-blocked set of alternatives.
     pub(crate) expansion_pending: bool,
     /// Maximum integrated excitation certified at a merged root.
     /// Explicit null is reserved for an unmerged partition.
@@ -955,6 +956,17 @@ impl ReleasedTable {
     /// release's cut, when it did not (for the run log and status).
     pub fn exposure_ended(&self) -> Option<&str> {
         self.exposure_ended.as_deref()
+    }
+
+    /// A flat, isolated Keep row cannot price any distinct opening
+    /// state. It is still a valid Keep, but cannot pin a market epoch
+    /// against a ready replacement with its own observed stays.
+    pub fn flat_keep_only(&self) -> bool {
+        let [row] = self.rows.as_slice() else { return false };
+        self.proposal.is_empty() && row.core.inventory == 0
+            && row.core.pending.iter().all(Option::is_none)
+            && row.core.orders.iter().all(Option::is_none)
+            && row.core.unreported.iter().all(Option::is_none)
     }
 
     pub fn needs_expansion(&self) -> bool {
@@ -2069,6 +2081,22 @@ fn ordinary_moment_piece(
     // without rejecting the others.
     let band_boundary = boundary_certificates(inputs, band_rows, funded, start_ns, work)?;
     let (certified, mut refused_dependencies) = certified_rows(band_rows, &band_boundary, start_ns == inputs.now_ns, work)?;
+    // Even if the entire projection is empty, retain the actual
+    // missing law blocking Keep. Its ordinary path has positive
+    // probability over every strictly positive switch horizon.
+    if start_ns == inputs.now_ns && stages.ordinary_missing_rows > 0 {
+        for (state, _) in super::decide::Exposure::weighted(inputs.baseline, &[]) {
+            work.charge(1)?;
+            let root = funded.index(&state).ok_or("baseline row absent from the shared graph")?;
+            if certified[root] { continue; }
+            let dependency = refused_dependencies[root];
+            if let Some(super::kernel::generator::RowStatus::Missing(reason)) = band_rows.status.get(dependency) {
+                stages.first_unvalued_root = Some(root);
+                stages.first_coverage_failure = Some(CoverageFailure::Missing(dependency));
+                return Err(format!("Unknown: baseline row {root} reaches missing ordinary row {dependency}: {reason}"));
+            }
+        }
+    }
     let selected = (0..funded.len())
         .filter(|&row| funded.nodes[row].funding_cursor == cursor && certified[row]);
     // Recheck every row, but do not allocate a second index just to
@@ -2519,7 +2547,7 @@ pub(crate) fn build(
 ) -> Result<PublishedValue> {
     if !(inputs.now_ns < inputs.bridge_ns && inputs.bridge_ns <= inputs.operating_end_ns
         && inputs.operating_end_ns <= inputs.cutoff_ns)
-        || !(inputs.budget.is_finite() && inputs.budget > 0.0) || (inputs.baseline.is_empty() && inputs.candidates.is_empty())
+        || !(inputs.budget.is_finite() && inputs.budget > 0.0) || inputs.baseline.is_empty()
         || inputs.funding.windows(2).any(|pair| pair[0].at_ns > pair[1].at_ns)
     {
         return Err("invalid release inputs".into());
@@ -2604,6 +2632,8 @@ pub(crate) fn build(
         stages.compared_rows = 0;
         stages.changed_rows = 0;
         stages.reserved_for_change = false;
+        stages.first_coverage_failure = None;
+        stages.first_unvalued_root = None;
         let solved = shared.finish(inputs, inputs.now_ns + horizon, work, &mut stages)
             .and_then(|mut value| {
                 if let Some((law, counts)) = projection {
@@ -2657,6 +2687,7 @@ pub(crate) fn build(
             Err(reason) if reason.starts_with("Unknown:") || work.refused_since(refused) => {
                 if work.refused_since(refused) { work.recovered(); }
                 refusal = Some(reason);
+                if matches!(stages.first_coverage_failure, Some(CoverageFailure::Missing(_))) { break; }
             }
             Err(reason) => return Err(reason),
         }
@@ -2858,7 +2889,7 @@ impl SharedOrdinary {
         let capacity = inputs.candidates.len().checked_add(1).ok_or("support count overflow")?;
         reserve_solver_items::<usize>(work, capacity)?;
         let mut support_ends = Vec::with_capacity(capacity);
-        for support in std::iter::once(inputs.baseline).chain(inputs.candidates.iter().map(Vec::as_slice)) {
+        for (index, support) in std::iter::once(inputs.baseline).chain(inputs.candidates.iter().map(Vec::as_slice)).enumerate() {
             let before = representatives.len();
             for (state, weight) in super::decide::Exposure::weighted(support, &[]) {
                 work.charge(1)?;
@@ -2866,9 +2897,25 @@ impl SharedOrdinary {
             }
             if representatives.len() > before {
                 support_ends.push(representatives.len());
+            } else if index == 0 {
+                return Err("Unknown: release baseline has no positive-mass state".into());
             }
         }
         let (rows, reused_rows, expansion_stop) = ordinary_rows(inputs, &mut representatives, inputs.reference, &support_ends, work)?;
+        // A boundary certificate covers a first exit, never a decision
+        // start. H changes neither the baseline's positive support nor
+        // the status of its roots in this immutable graph.
+        for root in 0..support_ends[0] {
+            use super::kernel::generator::RowStatus;
+            work.charge(1)?;
+            match &rows.status[root] {
+                RowStatus::Built => {}
+                RowStatus::Missing(reason) => {
+                    return Err(format!("Unknown: baseline ordinary row {root} lacks its law: {reason}"));
+                }
+                status => return Err(format!("Unknown: baseline ordinary row {root} is {status:?}")),
+            }
+        }
         let generator_bytes = rows.heap_bytes();
         Ok(Self { strip: None, projection: None, representatives: Arc::new(representatives), rows: Arc::new(rows), reused_rows, expansion_stop, generator_bytes })
     }

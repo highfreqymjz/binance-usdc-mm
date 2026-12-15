@@ -8,7 +8,7 @@ use crate::{
 };
 use mm_core::{
     engine::{CheckpointPolicy, Config, Engine, Event},
-    journal::{GroupCommit, TailPolicy, TornTail},
+    journal::{TailPolicy, TornTail},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -313,39 +313,41 @@ pub(crate) struct ClockJump {
 }
 /// Compares successive (monotonic, wall) samples.
 pub(crate) struct ClockWatch {
-    last: Option<(u64, u64)>,
+    last: (u64, u64),
     skew_ns: u64,
     gap_ns: u64,
     /// A jump seen right before a tick, handled at the next turn's start.
     pending: Option<ClockJump>,
 }
 impl ClockWatch {
-    // A sleeping host can stop the monotonic clock while wall time advances.
-    pub(crate) fn new() -> Self {
-        Self {
-            last: None,
-            skew_ns: 2_000_000_000,
-            gap_ns: 10_000_000_000,
+    fn new(config: &ConfigFile, startup_wall_ns: u64) -> Result<Self> {
+        // A divergence spanning a full admission invalidates the sampled
+        // time range. A stalled turn must not outlive account health or fencing.
+        let execution = &config.execution;
+        let gap_ms = execution.recovery.health_ttl_ms.min(execution.lease_ms)
+            .min(config.core.safety_policy.health_ttl_ms);
+        Ok(Self {
+            last: (0, startup_wall_ns),
+            skew_ns: execution.maximum_admission_ms.checked_mul(1_000_000).ok_or("clock skew bound overflow")?,
+            gap_ns: gap_ms.checked_mul(1_000_000).ok_or("clock gap bound overflow")?,
             pending: None,
-        }
+        })
     }
     /// After startup work that is not a turn of the loop: the time it took
     /// is not a stall, a divergence of the two clocks during it still is.
     pub(crate) fn settle(&mut self, mono_ns: u64, wall_ns: u64) {
-        let gap_ns = std::mem::replace(&mut self.gap_ns, u64::MAX);
-        self.pending = self.sample(mono_ns, wall_ns);
-        self.gap_ns = gap_ns;
+        self.pending = self.sample(mono_ns, wall_ns, false);
     }
     pub(crate) fn turn(&mut self, mono_ns: u64, wall_ns: u64) -> Option<ClockJump> {
         self.pending
             .take()
-            .or_else(|| self.sample(mono_ns, wall_ns))
+            .or_else(|| self.sample(mono_ns, wall_ns, true))
     }
     /// Right before the model and driver tick: false when the host slept
     /// (or the process stalled) since the last sample. The tick must then
     /// not run on what was drained before the jump; `turn` returns it next.
     pub(crate) fn before_tick(&mut self, mono_ns: u64, wall_ns: u64) -> bool {
-        match self.sample(mono_ns, wall_ns) {
+        match self.sample(mono_ns, wall_ns, true) {
             Some(jump) => {
                 self.pending = Some(jump);
                 false
@@ -355,13 +357,12 @@ impl ClockWatch {
     }
     /// The jump since the previous sample, if any. Wall time moving back
     /// counts as a divergence too.
-    pub(crate) fn sample(&mut self, mono_ns: u64, wall_ns: u64) -> Option<ClockJump> {
-        let previous = self.last.replace((mono_ns, wall_ns));
-        let (mono, wall) = previous?;
+    fn sample(&mut self, mono_ns: u64, wall_ns: u64, check_stall: bool) -> Option<ClockJump> {
+        let (mono, wall) = std::mem::replace(&mut self.last, (mono_ns, wall_ns));
         let mono_gap_ns = mono_ns.saturating_sub(mono);
         let wall_gap = i128::from(wall_ns) - i128::from(wall);
         let skew = (wall_gap - i128::from(mono_gap_ns)).unsigned_abs();
-        (skew > u128::from(self.skew_ns) || mono_gap_ns > self.gap_ns).then(|| ClockJump {
+        (skew > u128::from(self.skew_ns) || (check_stall && mono_gap_ns > self.gap_ns)).then(|| ClockJump {
             mono_gap_ns,
             wall_gap_ns: i64::try_from(wall_gap).unwrap_or(if wall_gap < 0 {
                 i64::MIN
@@ -373,12 +374,6 @@ impl ClockWatch {
 }
 /// Book invalidation reason after a clock jump.
 pub const CLOCK_JUMP: &str = "clock_jump";
-/// Wall clock in nanoseconds since the epoch (0 before it).
-fn wall_ns() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
-}
 fn absolute_clock_base(previous_ns: u64, wall_time_ns: u64) -> Result<u64> {
     if wall_time_ns == 0 {
         return Err("absolute economic clock is unavailable".into());
@@ -499,22 +494,24 @@ impl IngressBytes {
         budget.used[side] = budget.used[side].saturating_sub(bytes);
     }
 }
-/// Capacity of the broker's request queue: every permit sends at most an
-/// authorization and a completion, and each live permit holds at least one
-/// unit of some request dimension in one of the two windows a short request
-/// can touch, so the venue's own capacities bound the queued messages.
-fn broker_queue_capacity(requests: &mm_core::request_budget::ManagedRequests) -> Result<usize> {
-    let units = requests.budget.limits.values()
-        .try_fold(0u64, |total, limit| total.checked_add(limit.capacity))
-        .and_then(|units| units.checked_mul(2 * 2))
-        .ok_or("request capacity overflow")?;
+/// Only authorizations wait here. Completions have a separate channel.
+/// Count the maximum windows touched by the accounting interval per pool.
+fn broker_queue_capacity(config: &ConfigFile, state: &mm_core::engine::State) -> Result<usize> {
+    let span = crate::clock_check::uncertainty_ms(state).checked_mul(2)
+        .and_then(|v| v.checked_add(config.execution.maximum_admission_ms))
+        .and_then(|v| v.checked_add(config.timeout_ms))
+        .ok_or("request time span overflow")?;
+    let mut units = 0u64;
+    for (name, limit) in &state.requests.budget.limits {
+        if name == "ws-message-local" { continue; }
+        if limit.window_ms == 0 { return Err("zero broker window".into()); }
+        let windows = span.div_ceil(limit.window_ms).checked_add(1).ok_or("window count overflow")?;
+        units = limit.capacity.checked_mul(windows).and_then(|n| units.checked_add(n))
+            .ok_or("request capacity overflow")?;
+    }
+    if units == 0 { return Err("no broker admission capacity".into()); }
     usize::try_from(units).map_err(|_| "request capacity overflow".into())
 }
-/// With execution, the longest account health lifetime
-/// (`execution.recovery.health_ttl_ms`).
-pub const MAXIMUM_EXECUTION_HEALTH_TTL_MS: u64 = 5_000;
-/// Market freshness of a service that can hold orders: account health's
-/// lifetime is bounded, and a released model's market age is bounded.
 /// Deadman renewals, one per `renewal_interval_ms` whether confirmed or
 /// lost, may take at most half of every budget dimension they are charged
 /// to (`command_costs.deadman`): a window of `window_ms` holds up to
@@ -538,7 +535,7 @@ pub fn deadman_request_load(core: &mm_core::engine::Config) -> Result<()> {
         let renewals = crate::binance_request_load::per_window(limit.window_ms, interval)?;
         if cost.saturating_mul(renewals) > limit.capacity / 2 {
             return Err(format!(
-                "deadman renewals every {interval} ms cost up to {} of ws-message-local's {} per \
+                "deadman renewals every {interval} ms cost up to {} of {dimension}'s {} per \
                  {} ms, more than half",
                 cost.saturating_mul(renewals),
                 limit.capacity,
@@ -548,18 +545,21 @@ pub fn deadman_request_load(core: &mm_core::engine::Config) -> Result<()> {
     }
     Ok(())
 }
-pub fn validate_execution_freshness(execution: &crate::driver::Config) -> Result<()> {
-    let health_ttl_ms = execution.recovery.health_ttl_ms;
-    if health_ttl_ms > MAXIMUM_EXECUTION_HEALTH_TTL_MS {
-        return Err(format!(
-            "execution.recovery.health_ttl_ms ({health_ttl_ms}) exceeds \
-             {MAXIMUM_EXECUTION_HEALTH_TTL_MS} ms: it bounds how long account health \
-             stays valid"
-        ));
-    }
-    // Market facts carry their own per-source validity in Core (the Mark's
-    // publication continuity, depth transport health): no shared age.
-    Ok(())
+/// Bind the execution ceiling to the same authorized release as installation.
+/// A modified instance cannot extend its health grant or increase leverage.
+#[derive(Deserialize)]
+struct ReleaseScope {
+    symbol: String,
+    leverage: u32,
+    safety_policy: ReleaseHealth,
+}
+#[derive(Deserialize)]
+struct ReleaseHealth {
+    health_ttl_ms: u64,
+}
+fn release_scope() -> Result<ReleaseScope> {
+    serde_json::from_str(include_str!("../../../deploy/live.json"))
+        .map_err(|error| format!("invalid release scope: {error}"))
 }
 /// Timing of a service that can hold orders, checked before it starts: each
 /// rule names the values that contradict each other.
@@ -613,7 +613,7 @@ pub fn validate_execution_freshness(execution: &crate::driver::Config) -> Result
 ///   message load must fit the message window.
 /// - A connection is silent after one ping interval and one request
 ///   completion bound without a frame (`silence_timeout_ms = p + timeout`).
-pub fn derive_network_timing(config: &mut ConfigFile) -> Result<()> {
+fn derive_network_timing(config: &mut ConfigFile) -> Result<()> {
     let admission = config.execution.maximum_admission_ms;
     config.timeout_ms = config.execution.network_timeout_ms()?;
     let recovery = &config.execution.recovery;
@@ -647,19 +647,22 @@ pub fn derive_network_timing(config: &mut ConfigFile) -> Result<()> {
     let messages = crate::broker::MessageWindow::local_limit(&core.requests)?;
     let b = links as f64 * messages.window_ms as f64 / messages.capacity as f64;
     let share = b.sqrt() / (a.sqrt() + b.sqrt());
-    let ping = ((slack as f64 * share).floor() as u64).clamp(1, slack - 1)
-        .min(recovery.maximum_cycle_ms.saturating_sub(1))
+    // At most floor(capacity / links) rounds fit in a rolling window.
+    // Minimize the convex load on the feasible integer interval by comparing
+    // the two neighbours of the continuous optimum.
+    let rounds = messages.capacity / links;
+    if rounds == 0 { return Err("WebSocket budget cannot probe every link".into()); }
+    let lower = messages.window_ms.div_ceil(rounds);
+    let upper = (slack - 1).min(recovery.maximum_cycle_ms.saturating_sub(1))
         .min(core.safety_policy.health_ttl_ms.saturating_sub(1))
         .min(BINANCE_MAXIMUM_PING_INTERVAL_MS);
-    if ping == 0 {
-        return Err("execution.recovery.maximum_cycle_ms and the feed health leave no ping interval".into());
-    }
-    let pings = messages.window_ms.div_ceil(ping).checked_mul(links).ok_or("ping load overflow")?;
-    if pings > messages.capacity {
-        return Err(format!(
-            "pings every {ping} ms on {links} links take {pings} of ws-message-local's {} per {} ms",
-            messages.capacity, messages.window_ms));
-    }
+    if lower > upper { return Err("no ping interval meets health and message limits".into()); }
+    let target = slack as f64 * share;
+    let left = (target.floor() as u64).clamp(lower, upper);
+    let right = (target.ceil() as u64).clamp(lower, upper);
+    let load = |p| a / (slack - p) as f64 + b / p as f64;
+    let ping = if load(left) <= load(right) { left } else { right };
+    config.execution.recovery.refresh_ms = slack - ping;
     config.ping_interval_ms = ping;
     config.silence_timeout_ms = ping.checked_add(config.timeout_ms).ok_or("silence overflow")?;
     Ok(())
@@ -679,20 +682,9 @@ pub fn derive_network_timing(config: &mut ConfigFile) -> Result<()> {
 /// - full cycles spaced by the shortest period whose load passes every
 ///   request-budget check: the load falls as the spacing grows, so the
 ///   shortest passing spacing is found by bisection.
-pub fn derive_recovery_cadence(config: &mut ConfigFile) -> Result<()> {
-    let ping = config.ping_interval_ms;
-    let admission = config.execution.maximum_admission_ms;
+fn derive_recovery_cadence(config: &mut ConfigFile) -> Result<()> {
+    derive_network_timing(config)?;
     let recovery = &mut config.execution.recovery;
-    let slack = recovery.maximum_cycle_ms.checked_mul(2)
-        .and_then(|cycles| cycles.checked_add(ping))
-        .and_then(|used| used.checked_add(admission.checked_mul(2)?))
-        .and_then(|used| used.checked_add(1))
-        .ok_or("recovery timing overflow")?;
-    recovery.refresh_ms = recovery.health_ttl_ms.checked_sub(slack).filter(|refresh| *refresh > 0)
-        .ok_or_else(|| format!(
-            "execution.recovery.health_ttl_ms ({}) leaves no light refresh period after \
-             2 × maximum_cycle_ms ({}) + ping ({ping}) + 2 × maximum_admission_ms ({admission})",
-            recovery.health_ttl_ms, recovery.maximum_cycle_ms))?;
     let light = &mut recovery.light;
     light.full_refresh_ms = light.full_valid_ms.checked_sub(recovery.health_ttl_ms)
         .filter(|due| *due > 0)
@@ -979,10 +971,11 @@ impl ConfigFile {
     }
 
     fn validate_execution_scope(&self) -> Result<()> {
-        if self.binding.contract.identity.instrument == "SOLUSDC"
-            && self.binding.contract.account_policy.leverage != 5
+        let scope = release_scope()?;
+        if self.binding.contract.identity.instrument != scope.symbol
+            || self.binding.contract.account_policy.leverage != scope.leverage
         {
-            return Err("SOLUSDC live execution requires 5x leverage".into());
+            return Err("instrument or leverage differs from release authorization".into());
         }
         if self.execution.emergency_only
             || self.control_socket.is_none()
@@ -997,21 +990,17 @@ impl ConfigFile {
         self.binding.validate()?;
         self.validate_liveness()?;
         self.validate_venue_rules(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|_| "invalid UTC clock")?
-                .as_millis(),
+            u128::from(crate::rest::system_wall_ms()?),
         )?;
         self.core.requests.budget.validate_throttle()?;
         let (soft, _) = self.core_wal_reserves();
         // The wal_budget halt latches one maximum record before the watermark;
         // without that room the service would start halted.
         let segment = self.core_wal_segment_bytes;
-        if segment <= 84 {
+        if segment <= mm_core::journal::SEGMENT_OVERHEAD {
             return Err("WAL segment size below one record".into());
         }
-        // Reserve the 36-byte record overhead and 48-byte rotation header.
-        if soft > 0 && (self.maximum_record_bytes as u64).saturating_add(36 + 48)
+        if soft > 0 && (self.maximum_record_bytes as u64).saturating_add(mm_core::journal::SEGMENT_OVERHEAD)
             > self.maximum_core_wal_bytes - soft
         {
             return Err("core WAL soft watermark leaves no room for one record".into());
@@ -1046,7 +1035,10 @@ impl ConfigFile {
         if !execution.emergency_only && self.model_lifecycle.is_none() {
             return Err("execution that may quote requires the economic model lifecycle".into());
         }
-        validate_execution_freshness(execution)?;
+        let authorized = release_scope()?.safety_policy.health_ttl_ms;
+        if execution.recovery.health_ttl_ms > authorized.min(self.core.safety_policy.health_ttl_ms) {
+            return Err("recovery health exceeds authorized safety lifetime".into());
+        }
         execution.recovery.validate()?;
         validate_execution_timing(self)?;
         if mm_core::joint::controller::fingerprint(&self.core.contract)?
@@ -1226,7 +1218,7 @@ pub(crate) fn run_claimed(
             engine.apply(Event::VolumeProgress(proposed.cloned()))?;
         }
     }
-    engine.set_group_commit(Some(GroupCommit::default()))?;
+    engine.enable_group_commit();
     // Learning observes every record from here on; the statistics are first
     // formed through the head just committed.
     // An emergency takeover never waits on a statistics rebuild.
@@ -1262,7 +1254,7 @@ pub(crate) fn run_claimed(
     let origin = Instant::now();
     // The economic deadline is absolute Unix time. Restart must count the
     // wall interval spent stopped, while a regressed wall cannot rewind WAL.
-    let startup_wall_ns = wall_ns();
+    let startup_wall_ns = crate::rest::system_wall_ns()?;
     let base_ns = absolute_clock_base(engine.state().clock_ns, startup_wall_ns)?;
     let model_status = match (engine.state().model.as_ref(), &lifecycle) {
         (Some(model), _) => format!(
@@ -1367,7 +1359,7 @@ pub(crate) fn run_claimed(
     // and the driver's startup requests are outside the request budget.
     crate::driver::refuse_while_cooling_down(
         engine.state().requests.budget.blocked_until_ms,
-        wall_ns() / 1_000_000,
+        crate::rest::system_wall_ms()?,
         crate::clock_check::uncertainty_ms(engine.state()),
     )?;
     // A stop file or signal received during startup is taken at every
@@ -1404,7 +1396,7 @@ pub(crate) fn run_claimed(
     startup_interrupted |= startup_stop();
     let public_gate = Arc::new(AtomicBool::new(false));
     let private_gate = Arc::new(AtomicBool::new(false));
-    let (budget_tx, budget_rx) = mpsc::sync_channel(broker_queue_capacity(&engine.state().requests)?);
+    let (budget_tx, budget_rx) = mpsc::sync_channel(broker_queue_capacity(&config, engine.state())?);
     // A full admission queue must never discard a throttle. Each permit
     // produces at most one completion. Drain those before new admissions.
     let (completed_tx, completed_rx) = mpsc::channel();
@@ -1563,9 +1555,8 @@ pub(crate) fn run_claimed(
     let mut maximum_ingress_lag_ns = 0u64;
     let mut last_ingress_lag_ns = None;
     let mut failures = 0u64;
-    let mut shutdown_deadline = None;
+    let mut shutdown = None;
     let mut clean_shutdown = false;
-    let mut shutdown_started_ns = None;
     // Latest public connection whose backlog is dropped across a clock jump.
     let mut shed_public: Option<u32> = None;
     let mut dropped = 0u64;
@@ -1608,14 +1599,12 @@ pub(crate) fn run_claimed(
     }
     // Set once the core WAL reached its safety reserve (PUBLIC_WAL_RESERVE).
     let mut public_stopped = false;
-    let mut clock = ClockWatch::new();
-    // Anchor the first turn to the same wall sample as the reactor epoch.
-    clock.turn(0, startup_wall_ns);
+    let mut clock = ClockWatch::new(&config, startup_wall_ns)?;
     // Journal replay and learning recovery ran since that sample. They are
     // not a stalled loop: only the two clocks diverging during them counts.
     clock.settle(
         u64::try_from(origin.elapsed().as_nanos()).map_err(|_| "service clock overflow")?,
-        wall_ns(),
+        crate::rest::system_wall_ns()?,
     );
     let mut clock_jumps = 0u64;
     // Latest connections a record came from.
@@ -1676,20 +1665,18 @@ pub(crate) fn run_claimed(
                         .into(),
                 );
             }
-            if shutdown_deadline.is_none()
+            if shutdown.is_none()
                 && (startup_interrupted
                     || config.stop_file.exists()
                     || stop_requested.load(Ordering::SeqCst)
                     || duration.is_some_and(|d| origin.elapsed() >= d))
             {
-                shutdown_started_ns = Some(
-                    base_ns
+                let started_ns = base_ns
                         .checked_add(
                             u64::try_from(origin.elapsed().as_nanos())
                                 .map_err(|_| "shutdown clock overflow")?,
                         )
-                        .ok_or("shutdown clock overflow")?,
-                );
+                        .ok_or("shutdown clock overflow")?;
                 begin_stop(&mut engine, &mut session, driver.as_mut())?;
                 // Stopped during startup: nothing was connected or sent, so
                 // there is no exit to wait for; the stop is judged at once
@@ -1699,35 +1686,30 @@ pub(crate) fn run_claimed(
                 // (reduce-only) and exits only once everything is
                 // reconciled; the unit's stop timeout ends a stop that cannot
                 // settle, and the watchdog keeps protecting what is left.
-                let wait = if startup_interrupted {
+                let deadline = if startup_interrupted {
                     eprintln!("stop requested during startup; no connection was opened");
-                    Duration::ZERO
+                    Some(Instant::now())
                 } else if engine.state().ledger.position == 0 {
-                    Duration::from_millis(execution.recovery.maximum_cycle_ms)
+                    Some(Instant::now().checked_add(Duration::from_millis(execution.recovery.maximum_cycle_ms))
+                        .ok_or("shutdown deadline overflow")?)
                 } else {
-                    Duration::from_secs(24 * 60 * 60)
+                    // With inventory the service manager owns the stop deadline.
+                    None
                 };
-                shutdown_deadline = Some(
-                    Instant::now()
-                        .checked_add(wait)
-                        .ok_or("shutdown deadline overflow")?,
-                );
-                eprintln!("shutdown requested at core sequence {}, grace_ms={}",
-                    engine.state().sequence, wait.as_millis());
+                shutdown = Some((started_ns, deadline));
+                eprintln!("shutdown requested at core sequence {}", engine.state().sequence);
             }
-            if let Some(deadline) = shutdown_deadline {
+            if let Some((started_ns, deadline)) = shutdown {
                 clean_shutdown = shutdown_is_clean(
-                    engine.state(),
-                    shutdown_started_ns.unwrap_or(u64::MAX),
-                    driver.as_ref().is_none_or(|d| d.quiescent()),
+                    engine.state(), started_ns, driver.as_ref().is_none_or(|d| d.quiescent()),
                 );
-                if clean_shutdown || Instant::now() >= deadline {
+                if clean_shutdown || deadline.is_some_and(|at| Instant::now() >= at) {
                     break;
                 }
             }
             let mono =
                 u64::try_from(origin.elapsed().as_nanos()).map_err(|_| "service clock overflow")?;
-            if let Some(jump) = clock.turn(mono, wall_ns()) {
+            if let Some(jump) = clock.turn(mono, crate::rest::system_wall_ns()?) {
                 clock_jumps = clock_jumps.saturating_add(1);
                 let authority_minimum_request_ns =
                     base_ns.checked_add(mono).ok_or("clock reset overflow")?;
@@ -2370,7 +2352,7 @@ pub(crate) fn run_claimed(
             // model and the driver must not act on what was read before the
             // jump. The jump is handled at the start of the next turn. The
             // rest of the turn uses this same wall reading.
-            let wall_now = wall_ns();
+            let wall_now = crate::rest::system_wall_ns()?;
             if !clock.before_tick(
                 u64::try_from(origin.elapsed().as_nanos()).map_err(|_| "service clock overflow")?,
                 wall_now,
@@ -2425,7 +2407,7 @@ pub(crate) fn run_claimed(
                             runlog.emit(event);
                         }
             };
-            let serving = shutdown_deadline.is_none()
+            let serving = shutdown.is_none()
                 && !execution.emergency_only;
             // The quiet point of this turn, if it is one: the queue is drained
             // and no stamped frame precedes the ceiling.
@@ -2962,7 +2944,7 @@ pub fn clear_request_cooldown(
     engine.commit_pending()?;
     let wal_seq = engine.wal_sequence();
     let detail = format!("cleared cooldown until {blocked_until_ms} ms: {note}");
-    match crate::runlog::start(&config.runlog, Instant::now(), wall_ns()) {
+    match crate::rest::system_wall_ns().and_then(|now| crate::runlog::start(&config.runlog, Instant::now(), now)) {
         Ok((log, guard)) => {
             log.emit(
                 Log::new(Category::Gate, Reason::RequestCooldownCleared)
@@ -3041,7 +3023,7 @@ pub fn clear_operator_halt(
     })?;
     engine.commit_pending()?;
     let wal_seq = engine.wal_sequence();
-    match crate::runlog::start(&config.runlog, Instant::now(), wall_ns()) {
+    match crate::rest::system_wall_ns().and_then(|now| crate::runlog::start(&config.runlog, Instant::now(), now)) {
         Ok((log, guard)) => {
             log.emit(
                 Log::new(Category::Gate, Reason::OperatorHaltCleared)
@@ -3068,12 +3050,12 @@ pub fn state_dir(config: &ConfigFile) -> PathBuf {
         _ => PathBuf::from("."),
     }
 }
-fn read_bounded_file(path: &Path, maximum_bytes: u64, what: &str) -> Result<Vec<u8>> {
+pub fn read_bounded_file(path: &Path, maximum_bytes: u64, what: &str) -> Result<Vec<u8>> {
     use std::io::Read;
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .map_err(|e| format!("{what}: {e}"))?
-        .take(maximum_bytes + 1)
+        .take(maximum_bytes.checked_add(1).ok_or("file bound overflow")?)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("{what}: {e}"))?;
     if bytes.len() as u64 > maximum_bytes {
@@ -3162,7 +3144,6 @@ pub fn load_approved(
 
 fn parse_config(bytes: &[u8]) -> Result<ConfigFile> {
     let mut config: ConfigFile = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-    derive_network_timing(&mut config)?;
     derive_recovery_cadence(&mut config)?;
     if let Some(policy) = &config.model_lifecycle {
         policy.validate()?;

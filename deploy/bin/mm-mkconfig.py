@@ -21,9 +21,9 @@ class Refused(Exception):
     pass
 
 
-def read_evidence(binary, venue, symbol, directory, query, path, private=False, extra=(), symbol_scoped=True):
+def read_evidence(binary, venue, symbol, directory, bounds, query, path, private=False, extra=(), symbol_scoped=True):
     result = subprocess.run([binary, "--venue", venue, "--environment", "live",
-                             "--symbol", symbol, "query", query, "--state-dir", directory, *extra],
+                             "--symbol", symbol, *bounds, "query", query, "--state-dir", directory, *extra],
                             stdout=subprocess.PIPE, check=False)
     if result.returncode:
         raise Refused(f"{query} query exited with status {result.returncode}")
@@ -40,13 +40,13 @@ def read_evidence(binary, venue, symbol, directory, query, path, private=False, 
     return evidence
 
 
-def read_ws_limits(binary, venue, symbol, directory):
+def read_ws_limits(binary, venue, symbol, directory, bounds):
     """The WebSocket API's own request-weight windows, read at deployment as
     exchangeInfo gives the REST ones: the rateLimits of one unsigned
     session.status on the command endpoint (the runtime calibrates them on
     every answer). No windows read: the configuration is refused."""
     result = subprocess.run([binary, "--venue", venue, "--environment", "live", "--symbol", symbol,
-                             "ws-limits", "--state-dir", directory], stdout=subprocess.PIPE, check=False)
+                             *bounds, "ws-limits", "--state-dir", directory], stdout=subprocess.PIPE, check=False)
     if result.returncode:
         raise Refused(f"ws-limits read exited with status {result.returncode}")
     evidence = json.loads(result.stdout)
@@ -89,7 +89,8 @@ def publish_config(directory, config, binary, venue, symbol):
             os.fchmod(output.fileno(), 0o640)
             os.fsync(output.fileno())
             check = subprocess.run([binary, "--venue", venue, "--environment", "live",
-                                    "--symbol", symbol, "validate-execution", "--config", temp_path], stdout=subprocess.PIPE)
+                                    "--symbol", symbol, "--maximum-bytes", str(os.fstat(output.fileno()).st_size),
+                                    "validate-execution", "--config", temp_path], stdout=subprocess.PIPE)
             if check.returncode:
                 raise Refused("runtime rejected the generated configuration")
             try:
@@ -115,7 +116,7 @@ BINANCE_CAPABILITIES = {"post_only": True, "cancel": True, "amend_loses_priority
                         "reduce_only_limit": True, "reduce_only_market": True}
 
 
-def live_initial_config(policy, args, spec, directory):
+def live_initial_config(policy, args, spec, directory, bounds):
     name = os.path.basename(directory)
     rules = spec["rules"]
     units = rules["units"]
@@ -124,7 +125,7 @@ def live_initial_config(policy, args, spec, directory):
     if rules["symbol"] != args.symbol or not 0 <= spec["liquidation_fee_18"] <= 10**18:
         raise Refused("invalid instrument identity or liquidation fee")
     # The first authenticated read provides the new instance's inception timestamp.
-    read = (args.bin, args.venue, args.symbol, directory)
+    read = (args.bin, args.venue, args.symbol, directory, bounds)
     account_evidence = read_evidence(*read, "account-config", "/fapi/v1/accountConfig", True, symbol_scoped=False)
     account = account_evidence["payload"]
     inception = account_evidence["source"]["requested_at_ms"]
@@ -223,8 +224,10 @@ def prepare_live(args, directory):
     for field in ("minimum_wal_bytes", "core_wal_segment_bytes", "leverage"):
         if type(policy[field]) is not int or policy[field] <= 0:
             raise Refused("invalid live policy field " + field)
-    evidence = read_evidence(args.bin, args.venue, args.symbol, directory, "instruments", "/fapi/v1/exchangeInfo")
-    config = live_initial_config(policy, args, evidence["normalized"], directory)
+    bounds = ("--maximum-bytes", str(policy["maximum_record_bytes"]),
+              "--timeout-ms", str(policy["maximum_cycle_ms"]))
+    evidence = read_evidence(args.bin, args.venue, args.symbol, directory, bounds, "instruments", "/fapi/v1/exchangeInfo")
+    config = live_initial_config(policy, args, evidence["normalized"], directory, bounds)
     for field, filename in (("core_wal", "core.wal"), ("stop_file", "stop"),
                             ("status_socket", "status.sock"), ("control_socket", "control.sock")):
         config[field] = os.path.join(directory, filename)

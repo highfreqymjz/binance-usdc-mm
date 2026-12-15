@@ -4,9 +4,9 @@
 
 值班以[最终设计](FINAL_SYSTEM_DESIGN.md)、[同版验收](IMPLEMENTATION_STATUS.md#生产流水线与证据分级)和已安装发布为准。恢复及历史账务依赖的 WAL 按实际水位保存。
 
-**价值发布切换。** State 229、Model 69、Snapshot 140、公开候选 36、在线统计 14，学习检查点 v33。State 版本不同时部署预检会在停机前拒绝切换，原 WAL 保留。缺少当前合同字段的旧数据拒绝恢复。模型或快照升级仅在本次停机回执匹配、旧程序严格验链、确认空仓且零挂单零在途、无交还及其他停机责任后才切换。切换后复核同一 WAL 头，锁定并删除已退役的主日志、分段及检查点，最后同步目录。保留账户配置和核账身份。旧格式不交给新程序。相同版本继续原 WAL，拒绝降级。状态检查点格式或版本不符、读取不可用时停止恢复，不跳过该文件改读更旧的检查点。同版损坏恢复仍须验证日志链并重建至已提交头。升级前应独立保留成交、核账及授权使用证据，禁止以重建日志重置授权。
+**价值发布切换。** State 229、Model 70、Snapshot 141、公开候选 36、在线统计 14，学习检查点 v34。State 版本不同时部署预检会在停机前拒绝切换，原 WAL 保留。缺少当前合同字段的旧数据拒绝恢复。模型或快照升级仅在本次停机回执匹配、旧程序严格验链、确认空仓且零挂单零在途、无交还及其他停机责任后才切换。切换后复核同一 WAL 头，锁定并删除已退役的主日志、分段及检查点，最后同步目录。保留账户配置和核账身份。旧格式不交给新程序。相同版本继续原 WAL，拒绝降级。状态检查点格式或版本不符、读取不可用时停止恢复，不跳过该文件改读更旧的检查点。同版损坏恢复仍须验证日志链并重建至已提交头。升级前应独立保留成交、核账及授权使用证据，禁止以重建日志重置授权。
 
-**配置格式。** 当前版本需要显式提供 WAL 尾部策略和分段大小、执行模式、启动额度读数、节流参数及完整日志配置。首次安装使用同版 `mm-mkconfig.py`。已有实例缺字段时拒绝加载，保留原账本、授权和未结责任。学习检查点只接受 v33（内部 schema 13）。
+**配置格式。** 当前版本需要显式提供 WAL 尾部策略和分段大小、执行模式、启动额度读数、节流参数及完整日志配置。首次安装使用同版 `mm-mkconfig.py`。已有实例缺字段时拒绝加载，保留原账本、授权和未结责任。学习检查点只接受 v34（内部 schema 14）。
 
 **执行调度配置。** 发布包根目录的 [live.json](../deploy/live.json) 纳入发布清单校验。`mm-deploy.sh start` 仅在首次初始化时通过 `--policy` 传入该文件。已有实例升级前需在原配置的 `execution` 下显式提供 `scheduling`，字段与同版发布策略的 `scheduling` 一致。保留原有身份、历史起点、授权和 WAL，不用首次初始化覆盖旧实例。更新后按新文件摘要核对 Trader 和 Watchdog 的配置。
 
@@ -17,6 +17,12 @@
 | `watchdog_maximum_source_records` | 接管时允许读取的源日志记录上限 |
 
 升级时删除旧版的批量、等待、状态刷新、窗口提前量、续期重试和看门狗轮询字段。行情按连接数、心跳期限和实际帧耗时分配读取时间，主循环按剩余交付时间和本轮记录耗时让出。请求窗口覆盖准入期限，续期服从交易所冷却和计费窗口。看门狗按预检与租约期限唤醒。状态文件与运行日志共用发布周期。状态套接字只接受同版客户端发送的标准请求帧。
+
+**升级时的接口变化。** 启动器传递本次核验的配置长度。直接运行命令时，在子命令前按输入类型传入 `--maximum-bytes`，网络或本地套接字还需 `--timeout-ms`。配置文件使用核验时的字节数，WAL 使用实例的 `maximum_record_bytes`。查询交易所须提供 `--state-dir`，监视须提供 `--interval-ms`。控制命令须提供 `--input`，只接受 Trip 或 TripReduce。读取状态用 `status`。状态计算失败时文件和套接字都报告错误，不能把错误当作空仓证明。
+
+**恢复起点。** 启动、看门狗预检和应急复制只选最新 Core 检查点。文件名序号、内容、校验和或日志衔接失败时拒绝继续，原文件保留供核查。目录没有检查点时才从完整日志开头恢复。学习重建若需要覆盖最早的保留历史，选择目标切面之前或恰好在该切面的最早保留检查点。交还后物理位置变化仍需校验同一条链。观察记录在每轮结束时提交，尚未持久化的累计字节达到单条记录预算时提前同步。应急副本通过链头校验并持久化后才发布。
+
+**停机。** 带仓停机期间继续减仓和核账，外层停止期限由服务管理器执行。手工直接运行时没有该外层停止期限，核账无法完成时进程可能持续等待。无仓位时仍按核账周期限制等待。
 
 **启动与预热。** 核对构建与授权、账户模式、费率、持仓、活动订单及在途命令。桥接深度快照并核验私有回报覆盖。在同一切面恢复 Core 和 Trader 学习状态。事实缺口限制相关动作，独立保护及核账继续运行。
 
@@ -78,7 +84,7 @@ WS API 方法清单（USDⓈ-M，`wss://ws-fapi.binance.com/ws-fapi/v1`）：`or
 | `GET /fapi/v1/rateLimit/order`（1） | 账户 ORDERS 限额 | 完整核账 | 无 | 保留。 |
 | `GET /fapi/v1/fundingInfo`（1）、`GET /fapi/v1/fundingRate`（1–20） | 资金费参数与历史 | 完整核账 | 无 | 保留：历史账务。 |
 | `GET /fapi/v1/allOrders`（5）、`GET /fapi/v1/userTrades`（5）、`GET /fapi/v1/income`（30） | 断流窗口的订单、成交、收入核账 | 完整核账（≥60 s 一次） | 无 | 保留：历史账务与核账。 |
-| `POST`/`PUT /fapi/v1/listenKey`（1） | 私有流创建与续期 | 连接时 + 每 30 分钟 | `userDataStream.start`/`ping` | 保留：低频；私有流生命周期不绑定交易连接。 |
+| `POST`/`PUT /fapi/v1/listenKey`（1） | 私有流创建与续期 | 创建或续期请求起点加上扣除实测建连和静默检测耗时后剩余有效期的一半 | `userDataStream.start`/`ping` | 保留：低频；私有流生命周期不绑定交易连接。 |
 | `POST /fapi/v1/countdownCancelAll`（10） | deadman 续期 | 每个续期间隔 | 无 | 保留：独立保护。 |
 | `DELETE /fapi/v1/allOpenOrders`（1）、`DELETE /fapi/v1/algoOpenOrders`（1） | 停止时清扫 | 停止/保护 | 无 | 保留：独立保护。 |
 | `DELETE /fapi/v1/order`（1，另计 WS 池 1）、`POST /fapi/v1/order` reduceOnly（ORDERS 1） | 保护撤单、处置减仓 | 保护/处置时 | `order.cancel`/`order.place` | 保留：独立保护路径，交易 WS 故障时仍须可用；普通 Post/Amend/Cancel 已只走 ws-fapi。 |
@@ -132,10 +138,12 @@ WS API 方法清单（USDⓈ-M，`wss://ws-fapi.binance.com/ws-fapi/v1`）：`or
 ```sh
 cargo build --locked --release -p exchange-connectors
 BIN=target/release/exchange-connectors
-$BIN --venue binance --environment live --symbol "$SYMBOL" query server-time --state-dir /tmp/mm-check
-$BIN --venue binance --environment live --symbol "$SYMBOL" query instruments --state-dir /tmp/mm-check
-$BIN --venue binance --environment live --symbol "$SYMBOL" query book --state-dir /tmp/mm-check
-$BIN --venue binance --environment live --symbol "$SYMBOL" query mark --state-dir /tmp/mm-check
+MAX_BYTES=$(python3 -c 'import json; print(json.load(open("deploy/live.json"))["maximum_record_bytes"])')
+TIMEOUT_MS=$(python3 -c 'import json; print(json.load(open("deploy/live.json"))["maximum_cycle_ms"])')
+$BIN --venue binance --environment live --symbol "$SYMBOL" --maximum-bytes "$MAX_BYTES" --timeout-ms "$TIMEOUT_MS" query server-time --state-dir /tmp/mm-check
+$BIN --venue binance --environment live --symbol "$SYMBOL" --maximum-bytes "$MAX_BYTES" --timeout-ms "$TIMEOUT_MS" query instruments --state-dir /tmp/mm-check
+$BIN --venue binance --environment live --symbol "$SYMBOL" --maximum-bytes "$MAX_BYTES" --timeout-ms "$TIMEOUT_MS" query book --state-dir /tmp/mm-check
+$BIN --venue binance --environment live --symbol "$SYMBOL" --maximum-bytes "$MAX_BYTES" --timeout-ms "$TIMEOUT_MS" query mark --state-dir /tmp/mm-check
 ```
 
 对实际输出逐项记录：
@@ -186,7 +194,7 @@ watchdog 预检、状态检查和 WAL 分叉使用同一检查点书签读取逻
 
 交还操作须满足（主机脚本不在仓库内，按此核对）：
 
-- 保留实例状态目录下的 `trader-learning-v33.json.gz`，不随旧主 WAL 一起删除或移走。文件缺失时走第 3 种结果。
+- 保留实例状态目录下的 `trader-learning-v34.json.gz`，不随旧主 WAL 一起删除或移走。文件缺失时走第 3 种结果。
 - 提升应急账本时保留旧主账本的 Core 检查点文件（`core.wal.ckpt*`，与提升后的检查点同名规则、同目录）。应急 WAL 尚未回收分叉前缀时，其首条记录紧接检查点 C，Trader 可用 C 的状态做第 1 种连续恢复；这些旧检查点不被 Core 选作恢复起点（有更新的应急检查点），下一次 Core 检查点完成时按保留数清除。
 - 接管后尽早交还。应急进程写满保留数的检查点后会回收更早的 WAL，分叉前缀和应急初期记录随之不可读，只能得到第 2 种结果；缺口内的账务事实仍在 Core 账本和检查点里，只是学习统计无法逐条观察。
 - 启动后核对 `learning.continued_from`、`learning.unobserved`、`learning.history_lost` 与 `execution_law_withheld`，并确认随后写出的学习检查点落在当前账本的切面上（Trader 在第 2、3 种结果后会立即请求一次检查点）。
@@ -216,7 +224,7 @@ watchdog 预检、状态检查和 WAL 分叉使用同一检查点书签读取逻
 
 ```sh
 exchange-connectors --venue binance --environment live --symbol "$SYMBOL" \
-  operating-report --config /var/lib/mm/mm/config.json --checkpoint "$CORE_CHECKPOINT"
+  --maximum-bytes "$(wc -c < /var/lib/mm/mm/config.json | tr -d ' ')" operating-report --config /var/lib/mm/mm/config.json --checkpoint "$CORE_CHECKPOINT"
 ```
 
 

@@ -11,11 +11,12 @@ struct Print {
     last: u64,
     price: i64,
     aggressor: i8,
-    committed: u64,
+    received_ns: u64,
 }
 
 #[derive(Clone, Copy)]
 struct Fill {
+    received_ns: u64,
     id: u64,
     price: i64,
     side: i64,
@@ -73,7 +74,6 @@ impl ReportDelayStatistics {
             self.fills.clear();
             return Ok(());
         }
-        let now = after.clock_ns;
         let trade = match event {
             Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame)
                 if frame.source == source && before.source_sequences.get(source) != after.source_sequences.get(source) =>
@@ -82,17 +82,24 @@ impl ReportDelayStatistics {
             _ => None,
         };
         if let Some(trade) = trade && let Some((first, last)) = trade.trade_ids {
-            let print = Print { first, last, price: trade.price, aggressor: trade.side, committed: now };
+            let print = Print { first, last, price: trade.price, aggressor: trade.side, received_ns: trade.receive_ns };
             let mut paired = 0;
+            let mut immediate = 0;
+            let mut delayed_ns = 0u128;
             self.fills.retain(|fill| {
                 if print.contains(*fill) {
+                    let delay = fill.received_ns.saturating_sub(print.received_ns);
                     paired += 1;
+                    immediate += u64::from(delay == 0);
+                    delayed_ns += u128::from(delay);
                     false
                 } else {
                     fill.id > last
                 }
             });
-            for _ in 0..paired { self.record(0.0); }
+            self.reports += paired;
+            self.immediate += immediate;
+            self.delayed_seconds += delayed_ns as f64 / 1e9;
             // A taker reduction need never rest. A terminal ACK may
             // precede the private fill, so keep an admitted print even
             // after the order leaves the resting index.
@@ -103,12 +110,20 @@ impl ReportDelayStatistics {
                 push_observation(&mut self.prints, print, budget);
             }
         }
+        // Both stream workers use one monotonic origin. Journal apply
+        // times include unequal queueing and may coincide after a stall.
+        // Only timestamped ingress supplies a report clock observation.
+        let received_ns = match event {
+            Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame)
+                if matches!(frame.source.as_str(), "private/ORDER_TRADE_UPDATE" | "private/TRADE_LITE") => frame.receive_ns,
+            _ => return Ok(()),
+        };
         mm_core::learning::for_each_committed_fill(before, event, after, |_, prior, trade, historical| {
             if historical || prior.is_some() { return; }
             let Some(id) = trade.native_trade_id else { return };
-            let fill = Fill { id, price: trade.price, side: trade.side, maker: trade.maker };
+            let fill = Fill { received_ns, id, price: trade.price, side: trade.side, maker: trade.maker };
             if let Some(print) = self.prints.iter().rev().find(|print| print.contains(fill)) {
-                self.record(now.saturating_sub(print.committed) as f64 / 1e9);
+                self.record(received_ns.saturating_sub(print.received_ns) as f64 / 1e9);
             } else if after.last_public_trade.as_ref().and_then(|t| t.trade_ids).is_none_or(|(_, last)| id > last) {
                 if self.fills.len() >= budget / size_of::<Fill>() { self.fills.pop_front(); }
                 push_observation(&mut self.fills, fill, budget);

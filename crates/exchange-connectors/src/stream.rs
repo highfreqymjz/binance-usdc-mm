@@ -19,7 +19,7 @@ use std::{
         Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 /// Asks a stream worker to drop one named connection (`Record::connection`)
 /// and subscribe afresh.
@@ -240,14 +240,8 @@ pub struct Tuning {
     /// book snapshot.
     pub silence_timeout: Duration,
 }
-/// Binance USDⓈ-M: "A single connection is only valid for 24 hours; expect to
-/// be disconnected at the 24 hour mark" (websocket-market-streams and
-/// user-data-streams/Connect). The worker rotates 30 minutes earlier, so the
-/// reconnect and snapshot happen at a moment it chose, not mid-burst.
-pub const BINANCE_CONNECTION_LIFETIME: Duration = Duration::from_secs(23 * 3600 + 30 * 60);
-/// A listen key is valid for 60 minutes after creation or its last keepalive
-/// (user-data-streams/Connect); keep it alive at half that.
-pub const LISTEN_KEY_RENEWAL: Duration = Duration::from_secs(30 * 60);
+/// The venue grants an hour from creation or the last renewal.
+const LISTEN_KEY_VALIDITY: Duration = Duration::from_secs(60 * 60);
 /// The listen key's keepalive for one private session, on a thread of its
 /// own: every `interval` it renews the key (a blocking REST request, kept
 /// off the read loop), through the same broker permits. The first failure
@@ -266,7 +260,7 @@ struct KeepaliveState {
 impl Keepalive {
     fn start(
         client: Client, credentials: &Credentials, key: String, broker: std::sync::Arc<crate::broker::Broker>,
-        interval: Duration,
+        created: Instant, interval: Duration,
     ) -> Result<Self> {
         let credentials = credentials.clone();
         let shared = std::sync::Arc::new((std::sync::Mutex::new(KeepaliveState::default()), std::sync::Condvar::new()));
@@ -276,7 +270,7 @@ impl Keepalive {
             .spawn(move || {
                 crate::model_lifecycle::placement::leave_event_core();
                 let (lock, stopped) = &*worker;
-                let mut due = Instant::now() + interval;
+                let mut due = created + interval;
                 loop {
                     {
                         let mut state = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -288,6 +282,7 @@ impl Keepalive {
                             return;
                         }
                     }
+                    let requested = Instant::now();
                     let renewed = (|| -> Result<()> {
                         let ticket = crate::broker::permit(&broker, mm_core::service::Kind::ListenKey)?;
                         let result = client.binance_listen_key(&credentials, Some(&key), |status, retry, counters| {
@@ -299,7 +294,7 @@ impl Keepalive {
                         lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).failed = Some(reason);
                         return;
                     }
-                    due = Instant::now() + interval;
+                    due = requested + interval;
                 }
             })
             .map_err(|_| "listen-key keepalive could not start")?;
@@ -332,7 +327,7 @@ struct Link {
     depth: bool,
     last_message: Instant,
     last_ping: Instant,
-    probe: Option<(u64, Instant)>,
+    probes: std::collections::VecDeque<(u64, Instant)>,
     pending_since: Option<Instant>,
     messages: crate::broker::MessageWindow,
 }
@@ -358,7 +353,6 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
     {
         return Err("invalid stream tuning".into());
     }
-    let lifetime = BINANCE_CONNECTION_LIFETIME;
     let private = options.private;
     let venue = options.binding.venue;
     options.binding.validate()?;
@@ -390,8 +384,7 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
         };
         let ns = now.max(floor);
         sampled_receive_ns.set(Some(now));
-        receive_wall_ns.set(SystemTime::now().duration_since(UNIX_EPOCH).ok()
-            .and_then(|d| u64::try_from(d.as_nanos()).ok()));
+        receive_wall_ns.set(Some(crate::rest::system_wall_ns()?));
         last_ns.set(ns);
         Ok(ns)
     };
@@ -420,10 +413,7 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
             if options.stop.load(Ordering::Relaxed) || expired() {
                 return Ok(());
             }
-            let _ = poll.poll(
-                &mut gate_events,
-                Some(tuning.control_interval),
-            );
+            network::wait_ready(&mut poll, &mut gate_events, Some(tuning.control_interval))?;
         }
         if expired() || options.stop.load(Ordering::Relaxed) {
             break;
@@ -435,6 +425,7 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
         // The connection ended at its planned rotation.
         let mut rotated = false;
         let session = (|| -> Result<()> {
+            let connected = Instant::now();
             let mut listen_key = None;
             let routes = if private {
                 let ticket =
@@ -485,13 +476,11 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                     depth: path.starts_with("/public/"),
                     last_message: Instant::now(),
                     last_ping: Instant::now(),
-                    probe: None,
+                    probes: Default::default(),
                     pending_since: None,
                     messages: crate::broker::MessageWindow::new(crate::binance_request_load::WS_MESSAGE_LIMIT),
                 });
             }
-            // The venue's lifetime runs from the connect, not the snapshot.
-            let connected = Instant::now();
             if !private {
                 // Sockets established before the REST snapshot: subsequent
                 // reads include the updates buffered since.
@@ -519,6 +508,13 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                 ready_at = Some(Instant::now());
                 emit(attempt, Body::PrivateReady, clock(false)?)?;
             }
+            // Reserve the measured cost of rebuilding every link and snapshot,
+            // plus time to detect a silent socket. Start at the first request.
+            let lead = connected.elapsed().checked_add(tuning.silence_timeout)
+                .ok_or("stream setup duration overflow")?;
+            let lifetime = Duration::from_nanos(network::command::CONNECTION_LIFETIME_NS)
+                .checked_sub(lead).filter(|v| *v > connected.elapsed())
+                .ok_or("stream setup consumed connection lifetime")?;
             // The listen key is kept alive off this read loop (its keepalive
             // is a blocking REST request): stopped when the session ends.
             let keepalive = match &listen_key {
@@ -527,7 +523,9 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                     credentials.as_ref().ok_or("missing credentials")?,
                     key.clone(),
                     std::sync::Arc::clone(&options.broker),
-                    LISTEN_KEY_RENEWAL,
+                    connected,
+                    LISTEN_KEY_VALIDITY.checked_sub(lead).filter(|v| !v.is_zero())
+                        .ok_or("no time to renew listen key")? / 2,
                 )?),
                 None => None,
             };
@@ -551,7 +549,7 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                 } else {
                     wake.saturating_duration_since(now)
                 };
-                let _ = poll.poll(&mut events, Some(read_timeout));
+                network::wait_ready(&mut poll, &mut events, Some(read_timeout))?;
                 if options.restart.requested(attempt) {
                     return Err("protocol recovery requested; fresh subscription required".into());
                 }
@@ -635,15 +633,16 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                                 }
                             }
                             tungstenite::Message::Pong(payload) => {
-                                // Unsolicited, duplicate and superseded pongs still prove
-                                // liveness, but never supply a timing observation.
-                                let round_trip_ns = link.probe
-                                    .filter(|(nonce, _)| payload.as_ref() == nonce.to_be_bytes().as_slice())
-                                    .and_then(|(_, sent)| {
-                                        link.probe = None;
-                                        u64::try_from(link.last_message.saturating_duration_since(sent).as_nanos()).ok()
-                                    })
-                                    .filter(|&ns| ns > 0 && (private || link.batch_receive_time));
+                                // A recovery ping can overtake an ordinary probe.
+                                // Keep each nonce until its own pong or the stream
+                                // silence deadline. Overwriting the last probe
+                                // systematically drops slower round trips.
+                                let round_trip_ns = link.probes.iter()
+                                    .position(|(nonce, _)| payload.as_ref() == nonce.to_be_bytes().as_slice())
+                                    .and_then(|i| link.probes.remove(i))
+                                    .map(|(_, sent)| link.last_message.saturating_duration_since(sent))
+                                    .filter(|elapsed| !elapsed.is_zero() && *elapsed < tuning.silence_timeout)
+                                    .and_then(|elapsed| u64::try_from(elapsed.as_nanos()).ok());
                                 emit(attempt, Body::Heartbeat { private, depth: link.depth, round_trip_ns }, receive_ns)?;
                             }
                             _ => {}
@@ -673,7 +672,14 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                                 let sent = Instant::now();
                                 let nonce = sent.saturating_duration_since(started).as_nanos() as u64;
                                 let result = link.feed.send(tungstenite::Message::Ping(nonce.to_be_bytes().to_vec().into()));
-                                if result.is_ok() { link.probe = Some((nonce, sent)); }
+                                if result.is_ok() && (private || link.batch_receive_time) {
+                                    while link.probes.front().is_some_and(|(_, at)|
+                                        sent.saturating_duration_since(*at) >= tuning.silence_timeout)
+                                    {
+                                        link.probes.pop_front();
+                                    }
+                                    link.probes.push_back((nonce, sent));
+                                }
                                 if result.is_err() {
                                     return Err("websocket ping failed: websocket write incomplete; \
                                         reconnect without replaying mutation".into());
@@ -768,7 +774,7 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                     }
                     return Err(reason);
                 };
-                let until = Instant::now() + delay;
+                let until = Instant::now().checked_add(delay).ok_or("stream retry deadline overflow")?;
                 while Instant::now() < until
                     && !expired()
                     && !options.stop.load(Ordering::Relaxed)

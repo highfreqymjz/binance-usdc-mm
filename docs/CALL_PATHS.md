@@ -6,7 +6,7 @@
 
 - `query instruments` 经 `protocol::metadata::compile` 和 `binance_request_load::parse_limits` 生成合约网格、价格带、清算费和额度窗口。运行时核对规则也经过这些函数。
 - `ws-limits` 和命令回执共用 `parse_ws_rate_limits`。容量与已用量分开处理，缺少计数的窗口不提供额度抵扣。`initial_costs` 和 `validate_capability_costs` 共用请求成本表。
-- `Config::network_timeout_ms` 从准入时间扣除决策预算和交付余量。`derive_network_timing` 与 `derive_recovery_cadence` 再按健康期限和请求额度推导心跳与核账周期。
+- `Config::network_timeout_ms` 从准入时间扣除决策预算和交付余量。`derive_recovery_cadence → derive_network_timing` 根据健康期限、实际路由和可用额度同时求出心跳与轻量核账周期，再求完整核账间隔。
 
 ## 启动与事件
 

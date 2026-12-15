@@ -496,11 +496,11 @@ fn parse_state(header: &Header, mut state: State, body: impl BufRead) -> std::re
 
 /// Read and verify the checkpoint at `path`, whose name must agree with it.
 pub fn load(path: &Path) -> Result<Checkpoint> {
-    load_checked(path).map_err(|refusal| refusal.to_string())
+    load_checked(path).map_err(|refusal| format!("{}: {refusal}", path.display()))
 }
 
 /// As `load`, telling an incompatible checkpoint apart from a damaged one.
-pub fn load_checked(path: &Path) -> std::result::Result<Checkpoint, Refusal> {
+fn load_checked(path: &Path) -> std::result::Result<Checkpoint, Refusal> {
     let invalid = |reason: String| Refusal::Invalid(reason);
     let mut file = File::open(path).map_err(|e| Refusal::Unavailable(err(e)))?;
     let stamp = FileStamp::from_metadata(file.metadata().map_err(|e| Refusal::Unavailable(err(e)))?);

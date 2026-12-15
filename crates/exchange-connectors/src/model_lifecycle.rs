@@ -13,7 +13,7 @@ pub(crate) use evidence_checkpoint::LimitedWriter;
 pub(crate) mod host;
 
 /// Persistent own-evidence format used by the operator's cold switch.
-pub const LEARNING_CHECKPOINT: &str = "trader-learning-v33.json.gz";
+pub const LEARNING_CHECKPOINT: &str = "trader-learning-v34.json.gz";
 pub(crate) mod resource_pressure;
 
 use crate::{
@@ -902,18 +902,14 @@ impl Lifecycle {
                 if engine.state().model_cuts_verified()
                     && engine.state().model_unavailable.is_none()
                     && engine.state().model_fault.is_none()
-                    && (engine.state().applicable_installed_control(now_ns).is_ok()
-                        || snapshot.is_none() && engine.state().control.is_none()
-                            && (!model.market.conditional_exposure.complete
-                                || model.market.conditional_exposure.points.is_empty()))
+                    && (learner::pins_epoch(engine.state(), engine.state().applicable_installed_control(now_ns).ok())
+                        || !model.market.conditional_exposure.complete
+                        || model.market.conditional_exposure.points.is_empty())
                 {
                     self.status.refusal = Some("retaining live market memory until renewal".into());
                     return Ok(());
                 }
-                if engine.state().check_model_retirement(now_ns).is_ok()
-                    && engine.state().active_orders().len() == 0
-                    && engine.state().pending_commands().count() == 0
-                {
+                if engine.state().check_model_retirement(now_ns).is_ok() {
                     match engine.retire_model_for_replacement(model, now_ns) {
                         Ok(_) => {
                             session.clear_model();

@@ -584,7 +584,7 @@ fn restore(config: &Arc<ConfigFile>, head: (u64, [u8; 32])) -> Result<(Learning,
         let authenticated = if anchor == cut {
             true
         } else if let Some((_, file)) = same_cut {
-            let checkpoint = mm_core::checkpoint::load_checked(file).map_err(|e| e.to_string())?;
+            let checkpoint = mm_core::checkpoint::load(file)?;
             if checkpoint.chain_hash()? != expected {
                 return Err("reclaimed learning cut conflicts with the Core checkpoint".into());
             }

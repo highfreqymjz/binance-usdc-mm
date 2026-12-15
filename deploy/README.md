@@ -59,6 +59,14 @@ bash deploy/bin/mm-deploy.sh update  "$TARGET_HOST" "$BUILD_OUTPUT" --toolchain 
 `exchange-connectors status` 提供只读状态查询。以下命令使用实例环境文件中的 `VENUE`、`SYMBOL` 和 `ENVIRONMENT`，以及指向实际实例目录的 `INSTANCE_DIR`。
 将 `INSTANCE_DIR` 设为对应部署实例目录，例如 `/var/lib/mm/mm`。
 
+先从实例配置读取上限。查看器使用核账周期作为请求等待上限，并按日志发布周期刷新。
+
+```sh
+MAX_BYTES=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["maximum_record_bytes"])' "$INSTANCE_DIR/config.json")
+TIMEOUT_MS=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["execution"]["recovery"]["maximum_cycle_ms"])' "$INSTANCE_DIR/config.json")
+INTERVAL_MS=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["runlog"]["maximum_file_age_ms"])' "$INSTANCE_DIR/config.json")
+```
+
 ### 单次状态查询
 
 单次查询，连接实例的只读状态 Socket（`/var/lib/mm/mm/status.sock`），打印核心状态快照并立即退出。查看器**只能读**，不获得任何控制权限。
@@ -66,7 +74,7 @@ bash deploy/bin/mm-deploy.sh update  "$TARGET_HOST" "$BUILD_OUTPUT" --toolchain 
 ```sh
 /opt/mm/current/bin/exchange-connectors \
   --venue "$VENUE" --symbol "$SYMBOL" --environment "$ENVIRONMENT" \
-  status --socket "$INSTANCE_DIR/status.sock"
+  --maximum-bytes "$MAX_BYTES" --timeout-ms "$TIMEOUT_MS" status --socket "$INSTANCE_DIR/status.sock"
 ```
 
 输出包含六个固定区域：
@@ -87,7 +95,7 @@ bash deploy/bin/mm-deploy.sh update  "$TARGET_HOST" "$BUILD_OUTPUT" --toolchain 
 ```sh
 /opt/mm/current/bin/exchange-connectors \
   --venue "$VENUE" --symbol "$SYMBOL" --environment "$ENVIRONMENT" \
-  status --socket "$INSTANCE_DIR/status.sock" --watch --interval-ms 1000
+  --maximum-bytes "$MAX_BYTES" --timeout-ms "$TIMEOUT_MS" status --socket "$INSTANCE_DIR/status.sock" --watch --interval-ms "$INTERVAL_MS"
 ```
 
 序列缺口与不连续时钟分别记录。恢复时核对 WAL 水位和受影响的预测覆盖。核账与保护独立进行。见[运行手册](../docs/OPERATIONS.md)。
@@ -103,7 +111,7 @@ bash deploy/bin/mm-deploy.sh update  "$TARGET_HOST" "$BUILD_OUTPUT" --toolchain 
 ```sh
 /opt/mm/current/bin/exchange-connectors \
   --venue "$VENUE" --symbol "$SYMBOL" --environment "$ENVIRONMENT" \
-  wal-verify --wal "$CORE_WAL"
+  --maximum-bytes "$MAX_BYTES" wal-verify --wal "$CORE_WAL"
 ```
 
 ## 故障诊断

@@ -918,20 +918,27 @@ fn io_loop(
     let session = shared.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).channel.signing.session();
     let (lock, arrived) = shared.as_ref();
     let lock = || lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut events = mio::Events::with_capacity(8);
+    // The interrupt waker remains registered even with no connections.
+    let mut event_slots = 1;
+    let mut events = mio::Events::with_capacity(event_slots);
     let mut next_token = 1usize;
     let mut failures = 0u32;
     // The handshake in progress (its start), and when a retry may start.
     let mut connecting: Option<(u64, Handshake)> = None;
     let mut retry_at: Option<u64> = None;
-    // A failure waits `network::reconnect_delay`; a failure that rules
-    // reconnecting out (compliance, 418) halts the channel (#821 C2: only
-    // those and a revoked key halt).
+    let deadline = |now: u64, delay: std::time::Duration| {
+        let ns = u64::try_from(delay.as_nanos()).map_err(|_| "command retry delay overflow")?;
+        now.checked_add(ns).ok_or("command retry deadline overflow")
+    };
     let back_off = |error: Option<&ConnectError>, now_ns: u64, failures: &mut u32, retry_at: &mut Option<u64>| -> Option<String> {
         match super::reconnect_delay(error, *failures) {
             Some(delay) => {
+                let at = match deadline(now_ns, delay) {
+                    Ok(at) => at,
+                    Err(reason) => return Some(reason.to_owned()),
+                };
                 *failures = failures.saturating_add(1);
-                *retry_at = Some(now_ns.saturating_add(u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX)));
+                *retry_at = Some(at);
                 None
             }
             None => Some(error.map_or_else(|| "reconnecting ruled out".to_owned(), ToString::to_string)),
@@ -979,8 +986,8 @@ fn io_loop(
                         // No network failure. Recheck at the ordinary first
                         // retry interval without growing the outage backoff.
                         let refused_ns = clock.now_ns()?;
-                        retry_at = super::reconnect_delay(None, 0).map(|delay|
-                            refused_ns.saturating_add(u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX)));
+                        let delay = super::reconnect_delay(None, 0).ok_or("no admission retry interval")?;
+                        retry_at = Some(deadline(refused_ns, delay)?);
                     }
                     Err(error) => {
                         if let Some(reason) = back_off(Some(&error), now_ns, &mut failures, &mut retry_at) {
@@ -1041,15 +1048,23 @@ fn io_loop(
         }
         // Wake at the channel's next deadline, the retry time, or a frame.
         let rotation = !halted && connecting.is_none() && retry_at.is_none();
-        let mut next = lock().channel.next_wake(rotation);
+        let (mut next, registered) = {
+            let shared = lock();
+            let channel = &shared.channel;
+            let sockets = channel.draining.len() + usize::from(channel.current.is_some())
+                + usize::from(channel.pending.is_some());
+            (channel.next_wake(rotation), sockets + 1)
+        };
+        if registered > event_slots {
+            event_slots = registered;
+            events = mio::Events::with_capacity(event_slots);
+        }
         if let Some(at) = retry_at {
             next = Some(next.map_or(at, |known| known.min(at)));
         }
         let before_poll = clock.now_ns()?;
         let timeout = next.map(|at| std::time::Duration::from_nanos(at.saturating_sub(before_poll)));
-        if poll.poll(&mut events, timeout).is_err() {
-            continue;
-        }
+        super::wait_ready(&mut poll, &mut events, timeout)?;
         let mut out = Vec::new();
         let mut shared = lock();
         shared.channel.poll(&clock, &mut out)?;

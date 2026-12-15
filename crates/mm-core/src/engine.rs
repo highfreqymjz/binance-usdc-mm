@@ -329,6 +329,7 @@ pub struct IncumbentRelease<'a> {
 
 /// The compatible Model+Value release of one decision (`State::compatible_release`).
 struct CompatibleRelease<'a> {
+    account: ControlAccountCut,
     model: &'a Arc<Model>,
     /// The WAL record that installed `model`.
     model_install: &'a crate::control::model::Watermark,
@@ -3202,6 +3203,10 @@ impl State {
         let contract = &self.config.contract;
         let market = self.market.as_deref().filter(|market| market.degraded.is_none())
             .ok_or("Unknown: the release lacks covered market memory")?;
+        let installed = self.model.as_deref().ok_or("Unknown: release lacks an installed Hawkes memory basis")?;
+        if !std::ptr::eq(installed, model) && !model.market.shares_memory_basis(&installed.market) {
+            return Err("Unknown: release requires reconstructed memory for the proposed Hawkes basis".into());
+        }
         let account = self.control_account_cut(now_ns)?;
         let cut = self.control_inputs_for_model(model, market, now_ns, &account)?;
         let wealth = cut.economic_wealth
@@ -3507,14 +3512,21 @@ impl State {
         stages.template_hits = law.template_hits.load(std::sync::atomic::Ordering::Relaxed);
         stages.exposure_ns = exposure_ns;
         stages.volume_promotion = volume_promotion;
-        stages.next_search = (cursor != [0; 4]).then_some(cursor);
+        // A prefix stop exactly on the last tuple leaves a nonzero
+        // cursor, but no suffix. Advertise only real search work.
+        stages.next_search = (interrupted && cursor != [0; 4]).then_some(cursor);
         let table_started = std::time::Instant::now();
         let command_phases = law.frozen.phases.clone();
         drop(law);
         drop(memo);
         let carry = published.pieces.first_mut().and_then(|p| p.carry.take());
         let mut table = published.take_table(tick, &cut.touch, partition, command_phases, work)?;
-        table.expansion_pending = interrupted || stages.coverage_interrupted;
+        // Completing the enumeration does not complete valuation. If
+        // every alternative lacks a graph law, request a new pass on
+        // fresh evidence. The host suppresses same-source repetitions.
+        let awaiting_graph = candidates_total > 0 && candidates_valued == 0
+            && stages.graph_blocked_candidates == candidates_total;
+        table.expansion_pending = interrupted || stages.coverage_interrupted || awaiting_graph;
         table.search_start = search_start;
         table.proposal = proposal;
         stages.table_ns = u64::try_from(table_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -4625,14 +4637,15 @@ impl State {
         release_solver_scratch: fn(u64),
     ) -> Result<crate::control::select::FillForecastOutcome> {
         let started = std::time::Instant::now();
-        let CompatibleRelease { model, control, .. } = self.compatible_release(decision.now_ns)?;
+        let CompatibleRelease { model, control, account, .. } = self.compatible_release(decision.now_ns)?;
         if model.sha256()? != decision.model_sha256 {
             return Err("the decision's model is not this cut's".into());
         }
         if control.sha256()? != decision.basis_sha256 {
             return Err("the decision's publication is not this cut's".into());
         }
-        let inputs = self.control_inputs(decision.now_ns)?;
+        let market = self.market.as_deref().ok_or("no market state")?;
+        let inputs = self.control_inputs_for_model(model, market, decision.now_ns, &account)?;
         let mut work = crate::control::inventory::ResourceLimitedWork::new(
             control.continuation.inventory_boundary.maximum_solver_work,
             check_solver_resources,
@@ -4663,7 +4676,7 @@ impl State {
             return Err("Unknown: installed model requires WAL cut verification".into());
         }
         let market = self.market.as_ref().ok_or("no market state")?;
-        let account = self.control_account_cut(now_ns)?;
+        let account = release.account;
         let execution_signature = self.execution_signature()?;
         let pending_command_headroom = self.pending_command_headroom();
         let economic_observation = self.economic_observation_with_headroom(pending_command_headroom)?;
@@ -4853,24 +4866,28 @@ impl State {
         let model = self.model.as_ref().ok_or("no installed model")?;
         let model_install = self.model_install.as_ref()
             .ok_or("Unknown: the installed model has no bound installation record")?;
-        let control = self.current_publication(now_ns)?;
+        let (control, account) = self.publication_with_account(now_ns)?;
         if control.model_sha256.as_str() != model.sha256()? {
             return Err("Unknown: the published value release belongs to another model".into());
         }
         if control.authorization_sha256 != self.authorization_identity()? {
             return Err("Unknown: the published value release was solved under another authorization".into());
         }
-        Ok(CompatibleRelease { model, model_install, control })
+        Ok(CompatibleRelease { model, model_install, control, account })
     }
 
     fn current_publication(&self, now_ns: u64) -> Result<&ControlSnapshot> {
+        self.publication_with_account(now_ns).map(|(control, _)| control)
+    }
+
+    fn publication_with_account(&self, now_ns: u64) -> Result<(&ControlSnapshot, ControlAccountCut)> {
         let control = self.control.as_deref().ok_or("Unknown: no published continuation")?;
         if !control.covers(now_ns) {
             return Err("Unknown: local operating publication expired or not yet active".into());
         }
         let model = self.model.as_ref().ok_or("Funding validation lacks an installed model")?;
-        self.check_control_applicability(model, control, now_ns)?;
-        Ok(control)
+        let account = self.applicable_account(model, control, now_ns)?;
+        Ok((control, account))
     }
 
     fn decayed_memory(model: &Model, market: &MarketState, now_ns: u64) -> Result<Vec<Vec<f64>>> {
@@ -4915,13 +4932,18 @@ impl State {
     /// (`check_reachable`), so the release stays installed and serves again
     /// as soon as the portfolio is back inside, while a successor for the
     /// wider domain is built.
-    pub fn check_control_applicability(&self, model: &Model, control: &ControlSnapshot, now_ns: u64) -> Result<()> {
+    fn applicable_account(&self, model: &Model, control: &ControlSnapshot, now_ns: u64) -> Result<ControlAccountCut> {
         self.check_control_memory(model, control, now_ns)?;
         self.check_inventory_funding_current(control, now_ns)?;
         let account = self.control_account_cut(now_ns)?;
         self.check_account_lattice(&account)?;
         account.margin().ok_or("Unknown: continuation requires a reconciled private account")?;
-        Ok(())
+        Ok(account)
+    }
+
+    pub fn check_control_applicability(&self, model: &Model, control: &ControlSnapshot, now_ns: u64) -> Result<()> {
+        let account = self.applicable_account(model, control, now_ns)?;
+        self.check_portfolio_at(&control.continuation, &account)
     }
 
     /// Current obligations have to fit before serving a release. Potential
@@ -4932,6 +4954,12 @@ impl State {
         let account = self.control_account_cut(now_ns)?;
         self.check_account_lattice(&account)?;
         account.margin().ok_or("Unknown: continuation requires a reconciled private account")?;
+        self.check_portfolio_at(continuation, &account)
+    }
+
+    fn check_portfolio_at(
+        &self, continuation: &crate::control::snapshot::LocalContinuation, account: &ControlAccountCut,
+    ) -> Result<()> {
         let lot = self.config.contract.units().lot;
         let (low, high) = account.reachable;
         continuation.check_portfolio(self.ledger.position / lot, [low / lot, high / lot])
@@ -10704,8 +10732,7 @@ impl Engine {
         let (next, hash) = reader.head();
         let mut checkpoints = Vec::with_capacity(candidates.len());
         for (sequence, checkpoint_path) in candidates {
-            let result = crate::checkpoint::load_checked(&checkpoint_path)
-                .map_err(|error| error.to_string())
+            let result = crate::checkpoint::load(&checkpoint_path)
                 .and_then(|checkpoint| {
                     if anchors[&sequence] != Some(checkpoint.chain_hash()?) {
                         return Err(
@@ -10951,25 +10978,14 @@ impl Engine {
     pub fn retained_wal_bytes(&self) -> u64 {
         self.journal.retained_wal_bytes()
     }
-    /// Enable (Some) or disable (None) group commit. While enabled, the
-    /// records `deferrable` admits are not fsynced one by one; they become
-    /// durable with the next durable record, `commit_pending`, or a bound in `group`.
-    /// Off by default: every record is durable when `apply` returns.
-    pub fn set_group_commit(&mut self, group: Option<crate::journal::GroupCommit>) -> Result<()> {
-        if let Some(group) = group {
-            self.journal.set_group_commit(group)?;
-        } else {
-            self.journal.commit()?;
-        }
-        self.group = group.is_some();
-        Ok(())
+    /// The live owner flushes observations on every turn. Offline owners
+    /// remain synchronous. External writes always need durable admission.
+    pub fn enable_group_commit(&mut self) {
+        self.group = true;
     }
     /// Make every accepted record durable.
     pub fn commit_pending(&mut self) -> Result<()> {
         self.journal.commit()
-    }
-    pub fn commit_due(&self) -> bool {
-        self.journal.commit_due()
     }
     /// See `Journal::routine_headroom_exhausted`: public market records may
     /// soon be refused by the core WAL's safety reserve.
@@ -11636,12 +11652,8 @@ impl Engine {
         Ok(())
     }
 
-    fn load_anchor((sequence, path): (u64, PathBuf)) -> Result<(PathBuf, crate::checkpoint::Checkpoint)> {
-        let checkpoint = crate::checkpoint::load(&path)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-        if checkpoint.header.sequence != sequence {
-            return Err(format!("{}: checkpoint sequence differs from filename", path.display()));
-        }
+    fn load_anchor((_, path): (u64, PathBuf)) -> Result<(PathBuf, crate::checkpoint::Checkpoint)> {
+        let checkpoint = crate::checkpoint::load(&path)?;
         Ok((path, checkpoint))
     }
 
@@ -11781,7 +11793,7 @@ impl Engine {
             // the maximum retained history.
             let decoded = decoded_events.ok_or("checkpoint replay needs decoded events")?;
             let candidate = crate::checkpoint::list(path)?.into_iter().rev()
-                .find(|(anchor, _)| *anchor <= sequence)
+                .find(|(anchor, _)| *anchor >= first_retained.saturating_sub(1) && *anchor <= sequence)
                 .ok_or_else(|| format!("causal history unavailable: {}",
                     gap.map_or_else(|| format!("first retained record {first_retained}"), |gap| gap.describe(path))))?;
             let (_, checkpoint) = Self::load_anchor(candidate)?;
@@ -11854,7 +11866,7 @@ impl Engine {
             .find(|(sequence, _)| *sequence == anchor)
             .map(|(_, candidate)| candidate)
             .ok_or("no Core checkpoint at the requested cut")?;
-        let (_, checkpoint) = Self::load_anchor((anchor, candidate))?;
+        let checkpoint = crate::checkpoint::load(&candidate)?;
         let hash = checkpoint.chain_hash()?;
         let bookmark = checkpoint.header.wal_position.ok_or("checkpoint lacks its WAL bookmark")?;
         let state = Arc::new(checkpoint.state);

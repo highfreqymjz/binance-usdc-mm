@@ -57,8 +57,8 @@ pub fn read_ws_rate_limits(timeout: std::time::Duration, max_message: usize) -> 
             // Nothing waiting: a one-off deployment read, not a hot path.
             None => {
                 command::flush(&mut feed)?;
-                poll.poll(&mut events, Some(deadline.saturating_duration_since(std::time::Instant::now())))
-                    .map_err(|e| format!("ws-fapi readiness: {e}"))?;
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                crate::network::wait_ready(&mut poll, &mut events, Some(left))?;
             }
         }
     };
@@ -99,10 +99,23 @@ pub(crate) fn identity_receipt(
 /// reconciliation shows what the venue did.
 pub(crate) const UNKNOWN_PREFIX: &str = "ws-fapi outcome unknown";
 
+/// Acquisition is stamped at the socket on the same clock as handoff.
+/// Waiting for the driver to poll never changes this evidence.
+pub(crate) fn timed_response(event: Option<CommandEvent>) -> crate::Result<(Response, u64)> {
+    let received = match &event {
+        Some(CommandEvent::Accepted { receive_ns, .. }
+            | CommandEvent::ErrorResponse { receive_ns, .. }
+            | CommandEvent::Throttled { receive_ns, .. }) => Some(*receive_ns),
+        _ => None,
+    };
+    let response = response_of(event)?;
+    Ok((response, received.ok_or("command response lacks receive time")?))
+}
+
 /// The answer to a ws-fapi request as the response a REST write would have
 /// produced: an acceptance as status 200 with the order `result`, a stated
 /// refusal or throttle with its status and `{code, msg}`, with the counts
-/// its `rateLimits` report (`counters_of`). Err: no answer the outcome
+/// its `rateLimits` report. Err: no answer the outcome
 /// rules can read (unknown, or the session revoked): the outcome is unknown.
 pub(crate) fn response_of(event: Option<CommandEvent>) -> crate::Result<Response> {
     let mut retry_after_seconds = None;

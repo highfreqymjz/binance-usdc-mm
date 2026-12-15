@@ -529,8 +529,11 @@ pub struct Memory {
 }
 impl Memory {
     pub fn validate(&self, p: &Parameters) -> Result<()> {
-        if !self.time.is_finite() || !self.basis.matches(p) {
-            return Err("invalid memory/time or kernel version".into());
+        if !self.time.is_finite() {
+            return Err("nonfinite Hawkes memory time".into());
+        }
+        if !self.basis.matches(p) {
+            return Err("Hawkes memory basis differs from the supplied decay or marked channels".into());
         }
         Self::validate_coordinates(p, &self.h)
     }
@@ -553,7 +556,7 @@ impl Memory {
     pub fn advance(&mut self, p: &Parameters, time: f64) -> Result<()> {
         self.validate(p)?;
         if !time.is_finite() || time < self.time {
-            return Err("invalid memory/time or kernel version".into());
+            return Err(format!("invalid Hawkes advance from {} to {time} seconds", self.time));
         }
         let dt = time - self.time;
         self.apply_decay(time, p.beta.iter().map(|beta| (-beta * dt).exp()));
@@ -583,14 +586,19 @@ impl Memory {
     /// The checks `from_state(p, 0.0, h)` makes on coordinates bound to the
     /// basis of `p`, without building that basis.
     pub fn validate_coordinates(p: &Parameters, h: &[Vec<f64>]) -> Result<()> {
-        if p.beta.is_empty()
-            || p.beta.iter().any(|b| !b.is_finite() || *b <= 0.0)
-            || h.len() != p.channels.len()
-            || h
-                .iter()
-                .any(|h| h.len() != p.beta.len() || h.iter().any(|v| !v.is_finite() || *v < 0.0))
-        {
-            return Err("invalid memory/time or kernel version".into());
+        if p.beta.is_empty() || p.beta.iter().any(|b| !b.is_finite() || *b <= 0.0) {
+            return Err("invalid Hawkes decay basis".into());
+        }
+        if h.len() != p.channels.len() {
+            return Err("Hawkes memory channel count differs from the fitted law".into());
+        }
+        for (channel, row) in h.iter().enumerate() {
+            if row.len() != p.beta.len() {
+                return Err(format!("Hawkes channel {channel} has the wrong decay dimension"));
+            }
+            if let Some(k) = row.iter().position(|v| !v.is_finite() || *v < 0.0) {
+                return Err(format!("invalid Hawkes coordinate at channel {channel}, decay {k}"));
+            }
         }
         Ok(())
     }

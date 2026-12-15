@@ -67,8 +67,10 @@ try:
     manifest.verify(release, release.name, platform.machine(), production=True)
     if "\n" in str(binary_path) or "\r" in str(binary_path):
         raise ValueError("invalid executable path")
-    print(hashlib.sha256(manifest.controlled_bytes(config_path, 16 * 1024 * 1024, "config")).hexdigest())
+    approved = manifest.approved_config(release, config_path)
+    print(hashlib.sha256(approved).hexdigest())
     print(binary_path)
+    print(len(approved))
 except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
     sys.exit("mm-real-run: " + str(error))
 PY_RELEASE
@@ -78,13 +80,14 @@ then
 fi
 approved_config_sha=$(sed -n 1p <<<"$identity")
 bin=$(sed -n 2p <<<"$identity")
+config_bytes=$(sed -n 3p <<<"$identity")
 
-paths=$(python3 -I - "$config" "$dir" "$VENUE" "$SYMBOL" "$ENVIRONMENT" "$approved_config_sha" <<'PY'
+paths=$(python3 -I - "$config" "$dir" "$VENUE" "$SYMBOL" "$ENVIRONMENT" "$approved_config_sha" "$config_bytes" <<'PY'
 import hashlib, json, os, sys
-path, run, venue, symbol, environment, approved_sha = sys.argv[1:]
+path, run, venue, symbol, environment, approved_sha, expected_size = sys.argv[1:]
 with open(path, "rb") as source:
-    config_bytes = source.read(16 * 1024 * 1024 + 1)
-if len(config_bytes) > 16 * 1024 * 1024 or hashlib.sha256(config_bytes).hexdigest() != approved_sha:
+    config_bytes = source.read(int(expected_size) + 1)
+if len(config_bytes) != int(expected_size) or hashlib.sha256(config_bytes).hexdigest() != approved_sha:
     sys.exit("config bytes changed during start")
 c = json.loads(config_bytes)
 problems = []
@@ -97,12 +100,12 @@ if c.get("runlog") is None:
 lifecycle = c.get("model_lifecycle")
 if not isinstance(lifecycle, dict):
     problems.append("Real requires model_lifecycle")
-mandate = c["core"].get("mandate") or {}
+mandate = c["core"]["mandate"]
 if mandate.get("operating") is None:
     problems.append("Real requires the operating permission in core.mandate")
 for name in ("binding", "core"):
     contract = c[name]["contract"]
-    caps = contract.get("capabilities") or {}
+    caps = contract["capabilities"]
     if not caps or not caps.get("cancel"):
         problems.append(name + ".contract.capabilities.cancel must be true")
     if not caps.get("reduce_only_limit") and not caps.get("reduce_only_market"):
@@ -139,7 +142,7 @@ if [[ -n $invocation && ! $invocation =~ ^[0-9a-f]{32}$ ]]; then
   exit 78
 fi
 set +e
-"$bin" --venue "$VENUE" --environment "$ENVIRONMENT" --symbol "$SYMBOL" \
+"$bin" --maximum-bytes "$config_bytes" --venue "$VENUE" --environment "$ENVIRONMENT" --symbol "$SYMBOL" \
   real --config "$config" --approved-config-sha256 "$approved_config_sha" ${args[@]+"${args[@]}"} >"$report.new"
 rc=$?
 set -e

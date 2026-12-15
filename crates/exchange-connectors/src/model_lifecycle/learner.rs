@@ -85,6 +85,14 @@ pub struct Publication {
     pub encoded_at: std::time::Instant,
 }
 
+/// A settled flat Keep-only table cannot keep the solver and writer
+/// waiting on each other. Nonflat inventory and open execution always
+/// retain their normal retirement and reconciliation rules.
+pub(super) fn pins_epoch(state: &State, installed: Option<&ControlSnapshot>) -> bool {
+    installed.is_some_and(|control| state.ledger.position != 0 ||
+        control.continuation.released.as_ref().is_none_or(|table| !table.flat_keep_only()))
+}
+
 impl Publication {
     /// A queued release can stand in for the installed table only while
     /// its model can switch atomically and the current obligations fit.
@@ -99,13 +107,12 @@ impl Publication {
         }
         state.check_control_publication_order(snapshot, now).ok()?;
         state.check_control_applicability(&self.model, snapshot, now).ok()?;
-        state.check_continuation_obligations(&snapshot.continuation, now).ok()?;
         Some(snapshot)
     }
 }
 
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
-    fingerprint(&("control-learner-v76", policy, binding))
+    fingerprint(&("control-learner-v77", policy, binding))
 }
 
 // ---------------------------------------------------------------- market statistics
@@ -4506,6 +4513,31 @@ impl ControlSolver {
         // Reaching a model's review time asks for a re-read of its evidence
         // (`needs_model` below); it does not withdraw the release in force,
         // which applies for its own H.
+        // The writer will not retire a serving epoch, or an epoch that
+        // still owns unsettled orders. During that interval keep updating
+        // its execution laws and pricing its rows. The public learner
+        // continues tracking the other basis independently. Its stays
+        // are not a live Hawkes memory for this cut.
+        let installed_control = replay_state.and_then(|state| state.applicable_installed_control(state.clock_ns).ok());
+        let pinned = replay_state.and_then(|state| {
+            let installed = state.model.as_ref()?;
+            (state.model_cuts_verified() && state.model_fault.is_none()
+                && state.model_unavailable.is_none()
+                && (pins_epoch(state, installed_control)
+                    || ((incumbent.is_some_and(|fit| !candidate_shares_basis(&installed.market, fit))
+                        || model.as_ref().is_some_and(|(held, _)| !held.market.shares_memory_basis(&installed.market)))
+                        && state.check_model_retirement(state.clock_ns).is_err())))
+                .then_some(installed)
+        });
+        if let Some(installed) = pinned
+            && model.as_ref().is_some_and(|(held, _)| !held.market.shares_memory_basis(&installed.market))
+        {
+            let encoded = Arc::clone(installed).encoded()?;
+            let sha = encoded.sha256();
+            model = Some((encoded, sha));
+            pending_memory_cut = None;
+            execution_evaluated_cut = None;
+        }
         let replacement = replay_state.and_then(|state| state.replacement_market.as_ref());
         let matches_replacement = |market: &MarketLaw| {
             replacement.is_none_or(|expected| expected.covers(market).unwrap_or(false))
@@ -4532,6 +4564,9 @@ impl ControlSolver {
             chain_sha256: mm_core::journal::hex(hash),
         });
         let candidate = incumbent.filter(|candidate| {
+            if pinned.is_some_and(|installed| !candidate_shares_basis(&installed.market, candidate)) {
+                return false;
+            }
             let Some(through) = exposure_through.clone() else { return false };
             if let Some(state) = replay_state
                 && let Some(installed) = state.model.as_deref()
@@ -4744,7 +4779,7 @@ impl ControlSolver {
                 && state.model.as_ref().is_some_and(|installed| installed.market.shares_memory_basis(&held.market))
                 && stats.parameters_sha256.as_ref() == Some(&held.market.parameters_sha256)
                 && (prior.points.is_empty() || !prior.complete || due
-                    || (state.applicable_installed_control(state.clock_ns).is_err() && (rotated || stats.covered_seconds >= 2.0 * prior.covered_seconds)))
+                    || (installed_control.is_none() && (rotated || stats.covered_seconds >= 2.0 * prior.covered_seconds)))
                 // Renewal can reprice the existing law without restamping
                 // unchanged evidence at a newer installation or private cut.
                 && stats.left.as_ref().is_some_and(|left| left.sequence > prior.through.sequence)
@@ -4828,7 +4863,7 @@ impl ControlSolver {
                         // review time bounds nothing here.
                         mm_core::control::inventory::ResourceLimitedWork::budget(
                             state.clock_ns,
-                            match state.applicable_installed_control(state.clock_ns).ok() {
+                            match installed_control {
                                 Some(control) => control.valid_until_ns.saturating_sub(publication_reserve_ns),
                                 None if renewal_lead_ns > 0 => state.clock_ns.saturating_add(renewal_lead_ns),
                                 // No time rule: a span no clock reaches and an
@@ -4944,7 +4979,8 @@ impl ControlSolver {
                 if !state.model_cuts_verified() || !state.control_cuts_verified() {
                     return None;
                 }
-                state.applicable_installed_control(state.clock_ns).ok()
+                installed_control.filter(|control|
+                    state.check_continuation_obligations(&control.continuation, state.clock_ns).is_ok())
             });
             // The bundle in force: that snapshot and the model it was solved
             // for, published or installed, on the candidate's market memory.
@@ -5010,17 +5046,11 @@ impl ControlSolver {
             let still_applicable = authorization.is_some()
                 && last_snapshot.zip(solve_cut.as_ref()).is_some_and(|(reference, (_, _, state))| {
                     let now_ns = state.clock_ns;
-                    // Reuse depends on the release's own applicability, not
-                    // on whether the account evidence is current at this cut:
-                    // a lapse between account reads would otherwise rebuild
-                    // a release that still applies, and a rebuild could not
-                    // value that cut either. Each decision rechecks the
-                    // reconciled wealth before anything is sent.
+                    // Both sources of last_snapshot already checked the
+                    // account and obligations at this immutable cut.
                     reference.model_sha256.as_str() == sha.as_str()
                         && reference.authorization_sha256 == authorization_sha256
                         && reference.covers(now_ns)
-                        && state.check_control_applicability(m, reference, now_ns).is_ok()
-                        && state.check_continuation_obligations(&reference.continuation, now_ns).is_ok()
                         // Expansion requests a successor without retiring the applicable release.
                         && funded.as_ref().is_none_or(|(lattice, gross)| {
                             *gross <= reference.continuation.maximum_gross_lots
@@ -5062,7 +5092,17 @@ impl ControlSolver {
             if !serving && needs_stays {
                 current.last_refusal = Some("Unknown: awaiting covered market stays for installed parameters".into());
             }
-            let continuation = authorization.zip(solve_cut.as_ref()).filter(|_| !serving && !needs_stays).map(|(_, (seq, hash, state))| super::resource_pressure::with_solver_memory(|| {
+            // A replacement with observed stays is a model-only request
+            // until Core retires the old epoch and installs a reconstructed
+            // memory. Never decay the old coordinates with the new betas,
+            // channel scales, feature schema or time origin.
+            let same_epoch = solve_cut.as_ref().is_some_and(|(_, _, state)| state.model.as_ref()
+                .is_some_and(|installed| installed.market.shares_memory_basis(&m.market)));
+            if !same_epoch {
+                snapshot = None;
+                current.last_refusal = Some("Unknown: awaiting installation of the market memory basis".into());
+            }
+            let continuation = authorization.zip(solve_cut.as_ref()).filter(|_| same_epoch && !serving && !needs_stays).map(|(_, (seq, hash, state))| super::resource_pressure::with_solver_memory(|| {
                 let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
                 let funding_predictions = current.funding_forecast_calibration.predictions(state, &through);
                 let elapsed_ns = || u64::try_from(solve_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -5152,12 +5192,11 @@ impl ControlSolver {
                         continuation.valid_until_ns.min(continuation.operating_end_ns)
                     };
                     let incumbent_usable = still_applicable && last_snapshot.is_some_and(|previous| {
-                        previous.model_sha256.as_str() == sha.as_str()
-                            && previous.authorization_sha256 == authorization_sha256
-                            && previous.continuation.matches_solve_inputs(continuation)
-                            && previous.covers(now_ns)
+                        // still_applicable already binds the model, memory,
+                        // authorization and time. Reuse also needs the full
+                        // funding schedule, beyond the live domain check.
+                        previous.continuation.matches_solve_inputs(continuation)
                             && previous.valid_until_ns <= evidence_until_ns
-                            && state.check_control_memory(m, previous, now_ns).is_ok()
                             && state.check_inventory_funding(previous, now_ns).is_ok()
                     });
                     // A new Value release of this model at this cut when the one in force no longer applies or its

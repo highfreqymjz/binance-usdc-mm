@@ -17,11 +17,11 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, mpsc},
-    time::{Duration, Instant},
+    time::Instant,
 };
 const MAGIC_V2: &[u8; 8] = b"BMMWAL02";
 /// Length prefix plus checksum.
-const FRAMING: u64 = 36;
+const FRAMING: u64 = (size_of::<u32>() + size_of::<[u8; 32]>()) as u64;
 #[derive(Debug, Deserialize)]
 pub struct Record {
     pub sequence: u64,
@@ -179,7 +179,9 @@ enum Step<T> {
 }
 /// Continuation segments: magic, first sequence, previous hash.
 const SEGMENT_MAGIC: &[u8; 8] = b"BMMWALS1";
-const SEGMENT_HEADER: u64 = 48;
+const SEGMENT_HEADER: u64 = (MAGIC_V2.len() + size_of::<u64>() + size_of::<[u8; 32]>()) as u64;
+/// One frame in a newly rotated segment, excluding its payload.
+pub const SEGMENT_OVERHEAD: u64 = SEGMENT_HEADER + FRAMING;
 /// Segment `index` of the journal at `path`. Segment 0 is `path` itself.
 pub fn segment_path(path: &Path, index: u64) -> PathBuf {
     if index == 0 {
@@ -775,25 +777,6 @@ impl RecordReader {
         }
     }
 }
-/// Group-commit bounds for grouped appends (see `Durability::Grouped`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GroupCommit {
-    /// Commit once this many records are pending.
-    pub maximum_records: usize,
-    /// Commit once this many frame bytes are pending (bounds memory).
-    pub maximum_bytes: usize,
-    /// Commit once the oldest pending record is this old.
-    pub maximum_age: Duration,
-}
-impl Default for GroupCommit {
-    fn default() -> Self {
-        Self {
-            maximum_records: 1024,
-            maximum_bytes: 4 << 20,
-            maximum_age: Duration::from_millis(5),
-        }
-    }
-}
 pub struct Journal {
     /// The active segment, until the durability worker takes it over
     /// (`Journal::flusher`); from then on the worker alone writes it.
@@ -817,8 +800,6 @@ pub struct Journal {
     /// Complete frames staged and not yet handed to the durability worker.
     pending: Vec<u8>,
     pending_records: usize,
-    pending_since: Option<Instant>,
-    group: GroupCommit,
     /// Commits that wrote and fsynced a pending batch, since open.
     fsyncs: u64,
     /// Durations of those not yet taken by the owner (`take_fsync_ns`).
@@ -850,7 +831,7 @@ pub(crate) enum Durability {
     /// Written and fsynced, with every record before it.
     Synced,
     /// Group commit: durable with the owner's next flush or the next
-    /// synced append; here only once the byte bound of `GroupCommit` is
+    /// synced append; here only once the undurable byte budget is
     /// reached. For observations no external effect follows on its own.
     Grouped,
     /// Handed to the durability worker at once with every record before
@@ -1075,8 +1056,6 @@ impl Journal {
             reserved_bytes: 0,
             pending: Vec::new(),
             pending_records: 0,
-            pending_since: None,
-            group: GroupCommit::default(),
             fsyncs: 0,
             fsync_ns: Vec::new(),
             durable: (next, hash, bytes, active_bytes),
@@ -1206,7 +1185,7 @@ impl Journal {
                 return Err("journal without a path cannot rotate".into());
             }
             // A record larger than the limit gets a segment of its own.
-            if limit <= SEGMENT_HEADER + FRAMING {
+            if limit <= SEGMENT_OVERHEAD {
                 return Err("journal segment size below one record".into());
             }
         }
@@ -1461,27 +1440,11 @@ impl Journal {
         let sequence = self.account(length, hash, resulting_bytes)?;
         match how {
             Durability::Synced => self.commit()?,
-            // The age and record bounds are served by the owner's flush of
-            // each turn (`flush_pending_async`). Synced here, every public
-            // record arriving while a flush ran paid its own fsync on the
-            // event thread. Only the byte bound, which limits what a crash
-            // can lose and the memory held, waits for storage.
-            Durability::Grouped => {
-                if self.pending.len() >= self.group.maximum_bytes {
-                    self.commit()?;
-                }
-            }
+            Durability::Grouped => self.commit_full_batch()?,
             Durability::Submitted => self.submit_pending()?,
             Durability::Staged | Durability::StagedInPlace => {}
         }
         Ok(sequence)
-    }
-    pub fn set_group_commit(&mut self, group: GroupCommit) -> Result<()> {
-        if group.maximum_records == 0 || group.maximum_bytes == 0 {
-            return Err("invalid group commit bounds".into());
-        }
-        self.group = group;
-        Ok(())
     }
     /// Records accepted but not yet durable.
     pub fn pending_records(&self) -> usize {
@@ -1490,14 +1453,13 @@ impl Journal {
                 flusher.inflight.iter().map(|(_, records)| records).sum()
             })
     }
-    /// A `GroupCommit` bound is reached.
-    pub fn commit_due(&self) -> bool {
-        self.pending_records > 0
-            && (self.pending_records >= self.group.maximum_records
-                || self.pending.len() >= self.group.maximum_bytes
-                || self
-                    .pending_since
-                    .is_some_and(|t| t.elapsed() >= self.group.maximum_age))
+    /// Account for already submitted frames too. The pending observation
+    /// batch yields at one record budget, or sooner at the owner's turn end.
+    fn commit_full_batch(&mut self) -> Result<()> {
+        if self.bytes_written.saturating_sub(self.durable.2) >= self.max_record as u64 {
+            self.commit()?;
+        }
+        Ok(())
     }
     /// Make every accepted record durable before returning: hand what is
     /// pending to the durability worker and wait for the fsync that covers
@@ -1556,7 +1518,6 @@ impl Journal {
         }
         let bytes = std::mem::take(&mut self.pending);
         let records = std::mem::take(&mut self.pending_records);
-        self.pending_since = None;
         let cut = (self.next, self.hash, self.bytes_written, self.active_bytes);
         let flusher = self.flusher.as_mut().ok_or("missing journal flush worker")?;
         let sent = flusher.jobs.as_ref().is_some_and(|jobs| jobs.send(FlushJob::Write(bytes)).is_ok());
@@ -1619,7 +1580,6 @@ impl Journal {
         (self.next, self.hash, self.bytes_written, self.active_bytes) = self.durable;
         self.pending.clear();
         self.pending_records = 0;
-        self.pending_since = None;
         if let Some(flusher) = &mut self.flusher {
             flusher.inflight.clear();
         }
@@ -1637,10 +1597,7 @@ impl Journal {
         self.pending.extend_from_slice(body);
         self.pending.extend_from_slice(&hash);
         self.account(body.len(), hash, resulting_bytes)?;
-        if self.commit_due() {
-            self.commit()?;
-        }
-        Ok(())
+        self.commit_full_batch()
     }
 
     /// Whether a record of `length` bytes may join the chain now: the
@@ -1690,7 +1647,6 @@ impl Journal {
     fn account(&mut self, length: usize, hash: [u8; 32], resulting_bytes: u64) -> Result<u64> {
         let sequence = self.next;
         self.pending_records += 1;
-        self.pending_since.get_or_insert_with(Instant::now);
         self.hash = hash;
         self.appended += resulting_bytes - self.bytes_written;
         self.bytes_written = resulting_bytes;

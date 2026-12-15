@@ -270,7 +270,25 @@ pub(super) fn compose(
         }
         mix(conditional, rho * channel_rate / rate)?;
     }
-    let missing = all.remove(&stop).unwrap_or(0.);
+    let mut missing = all.remove(&stop).unwrap_or(0.);
+    if missing > 0.0 {
+        // This opening already admits a bounded stopped packet. Even
+        // individually valid labels can exhaust the spread together.
+        // Check after convolution: a partial displacement may be undone
+        // by a later label. Do not condition away these complete packets
+        // or discard all the other exits from the row.
+        work.charge(all.len())?;
+        all.retain(|impact, probability| {
+            let bid = i128::from(bbo[0]) + i128::from(impact.delta[0]);
+            let ask = i128::from(bbo[1]) + i128::from(impact.delta[1]);
+            if bid > 0 && bid < ask {
+                true
+            } else {
+                missing += *probability;
+                false
+            }
+        });
+    }
     let known = if missing == 0. {
         1.
     } else {

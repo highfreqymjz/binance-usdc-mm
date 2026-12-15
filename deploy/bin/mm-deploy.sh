@@ -82,10 +82,14 @@ as_mm() {
 # and handback.json is durable, so an interruption at any step leaves either
 # the watchdog's ledger intact (it is restarted on any failure) or a
 # finished handback; running start again resumes from the marker.
+record_bound() {
+  python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["maximum_record_bytes"])' "$dir/config.json"
+}
+
 handback_verify() {
   as_mm "$bin/exchange-connectors" --venue "$(as_mm printenv VENUE)" \
       --environment live --symbol "$(as_mm printenv SYMBOL)" \
-      wal-verify --wal "$1" | python3 -I -c '
+      --maximum-bytes "$(record_bound)" wal-verify --wal "$1" | python3 -I -c '
 import json, sys
 report = json.load(sys.stdin)
 head = report["head_sequence"]
@@ -102,7 +106,7 @@ print(head, report["head_sha256"])'
 handback_exposure() {
   sudo -n -u mm "$bin/exchange-connectors" --venue "$(as_mm printenv VENUE)" \
       --environment live --symbol "$(as_mm printenv SYMBOL)" \
-      wal-exposure --wal "$1" | python3 -I -c '
+      --maximum-bytes "$(record_bound)" wal-exposure --wal "$1" | python3 -I -c '
 import json, sys
 e = json.load(sys.stdin)
 print(e, file=sys.stderr)

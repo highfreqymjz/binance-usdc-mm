@@ -991,7 +991,61 @@ fn reuses_opening_reserve(view: &Observable, change: Change, economics: &RowEcon
     Ok(reserve(order.price_ticks, order.lots)? <= reserve(held.price_ticks, seen)?)
 }
 
+/// A touch replenishment can be answered on sending. If rejection
+/// restores the identical state, the deterministic reference retries
+/// with the same law. Sum that geometric series before advancing time.
+fn immediate_replenishment(
+    sent: &State, phase: [u8; 2], side: usize, policy: &dyn ReactivePolicy,
+    law: &super::market_events::ProductionLaw<'_>, work: &mut dyn SolverWork,
+) -> Result<(Option<(State, f64, Interval)>, Interval)> {
+    work.charge(2)?;
+    let command = sent.pending[side].ok_or("missing replenishment command")?;
+    let clock = law.command_law(command.kind)?;
+    let [accept, removed, reject] = clock.immediate;
+    let order = command.replacement.ok_or("missing replenishment limit")?;
+    if removed != 0.0 || reject >= 1.0 || phase[side] != 0
+        || !sent.economic_bbo_atoms.is_some_and(|bbo| order.price_ticks.checked_mul(law.tick_atoms) == Some(bbo[side]))
+    {
+        return Err("Unknown: reactive answer has no finite touch closure".into());
+    }
+    if reject > 0.0 {
+        let mut retry = *sent;
+        retry.apply_change([0; 2], Change::Resolve {
+            side, command: command.id, effect: joint_fill::Effect::Reject,
+        })?;
+        Observable::observe(sent, &mut retry, law.tick_atoms);
+        let action = policy.react(&Observable::of(&ModelState::normalized(retry, phase)))?;
+        let send = Change::Send { side, command };
+        if action.as_slice() != [send] { return Err("Unknown: rejection changes replenishment policy".into()); }
+        retry.apply_change([0; 2], send)?;
+        if retry != *sent { return Err("Unknown: rejection changes replenishment state".into()); }
+    }
+    let survival = Interval::point(1.0).sub(Interval::point(reject))?;
+    let requests = Interval::point(1.0).div_positive(survival)?;
+    if accept == 0.0 {
+        if clock.phases.is_empty() { return Err("Unknown: replenishment has no exit".into()); }
+        return Ok((None, requests));
+    }
+    let mass = if clock.phases.is_empty() { 1.0 } else { accept / (1.0 - reject) };
+    if !(mass > 0.0 && mass <= 1.0) || (mass == 1.0 && !clock.phases.is_empty()) {
+        return Err("Unknown: unresolved replenishment survival".into());
+    }
+    let installation = super::market_events::installation(sent, side, command, law.tick_atoms, None, work)?;
+    let [(changes, probability)] = installation.as_slice() else { return Err("uncertain touch installation".into()) };
+    if *probability != 1.0 { return Err("invalid touch installation mass".into()); }
+    let mut installed = *sent;
+    for &change in changes { installed.apply_change([0; 2], change)?; }
+    Observable::observe(sent, &mut installed, law.tick_atoms);
+    if !policy.react(&Observable::of(&ModelState::normalized(installed, phase)))?.is_empty() {
+        return Err("Unknown: replenishment answer triggers another command".into());
+    }
+    let bounds = if clock.phases.is_empty() { Interval::point(1.0) }
+        else { Interval::point(accept).div_positive(survival)?.probability()? };
+    Ok((Some((installed, mass, bounds)), requests))
+}
+
 /// Apply the wealth-independent part of the mark and the frozen reaction.
+#[allow(clippy::too_many_arguments)]
 fn physical_successor(
     from: &ModelState,
     mark: &JointMark,
@@ -1000,7 +1054,8 @@ fn physical_successor(
     economics: &RowEconomics<'_>,
     counting: Option<Counting>,
     shift: Option<super::joint_fill::PriceShift>,
-) -> Result<PhysicalSuccessor> {
+    work: &mut dyn SolverWork,
+) -> Result<impl Iterator<Item = (PhysicalSuccessor, f64, Interval)> + use<>> {
     let mut next = from.core;
     let mut reward = ValueVector::zero();
     let mut maker = Interval::point(0.0);
@@ -1077,10 +1132,13 @@ fn physical_successor(
     }
     let phase = mark.phase.unwrap_or(from.phase);
     next.market = mark.condition;
+    let mut installed = None;
     if mark.observed && !next.liquidation(economics.pricing.contract)? {
         Observable::observe(&from.core, &mut next, economics.tick_atoms);
         let view = Observable::of(&ModelState::normalized(next, phase));
-        for change in policy.react(&view)? {
+        let reactions = policy.react(&view)?;
+        let single = reactions.len() == 1;
+        for change in reactions {
             if !matches!(change, Change::Send { .. } | Change::Abandon { .. }) {
                 return Err("reference policy may only send or abandon command intents".into());
             }
@@ -1091,10 +1149,17 @@ fn physical_successor(
             // The cut branches on immediate answers separately. Here a
             // reactive answer could itself trigger another send in the
             // same jump, so assigning its mass to phase zero is invalid.
-            if let Change::Send { command, .. } = change
+            if let Change::Send { side, command } = change
                 && law.command_law(command.kind)?.immediate.iter().any(|&mass| mass > 0.0)
             {
-                return Err("Unknown: reactive send requires a simultaneous answer law".into());
+                if !single || command.kind != joint_fill::CommandKind::Post {
+                    return Err("Unknown: reactive send requires a simultaneous answer law".into());
+                }
+                apply(&mut next, change, &mut reward, &mut counted)?;
+                let (answer, requests) = immediate_replenishment(&next, phase, side, policy, law, work)?;
+                installed = answer;
+                reward.resources[REQUESTS] = requests;
+                continue;
             }
             apply(&mut next, change, &mut reward, &mut counted)?;
         }
@@ -1141,9 +1206,18 @@ fn physical_successor(
         })),
         _ => [None; 2],
     };
-    let next = canonical_generations(next, &identity_anchors(counting));
-    let state = PhysicalState::of(&ModelState::normalized_counts(next, phase, counts));
-    Ok(PhysicalSuccessor { state, reward, maker, x_increment })
+    let anchors = identity_anchors(counting);
+    let branch = |core, mass, bounds, reward| {
+        let next = canonical_generations(core, &anchors);
+        let state = PhysicalState::of(&ModelState::normalized_counts(next, phase, counts));
+        (PhysicalSuccessor { state, reward, maker, x_increment }, mass, bounds)
+    };
+    let (pending, bounds) = match installed {
+        Some((_, p, b)) => (1.0 - p, Interval::point(1.0).sub(b)?.probability()?),
+        None => (1.0, Interval::point(1.0)),
+    };
+    let answer = installed.map(|(core, p, b)| branch(core, p, b, reward.clone()));
+    Ok((pending > 0.0).then(|| branch(next, pending, bounds, reward)).into_iter().chain(answer))
 }
 
 fn value_successor(
@@ -1390,66 +1464,70 @@ fn node_row(
                 return Err("Unknown: positive joint mark intensity underflows".into());
             }
             work.charge(mark.changes.len().saturating_add(1))?;
-            let physical = physical_successor(state, mark, law, policy, economics, counting, predicted.shift)?;
-            let mut successor = value_successor(state, physical)?;
-            successor.reward.validate()?;
-            let scored = successor.reward.profit;
-            // The disposal's continuation renames the reached state; the
-            // terminal test reads the state as the mark left it.
-            let actual_target = successor.state;
-            if counting.is_none() {
-                successor.state = policy.continuation_state(successor.state);
-            }
-            let stopped = counting.filter(|counting| counting.stop == StopRule::FirstPrintOrShift && is_public_event(mark));
-            // Only the pre-admitted final slot needs a separate lookup.
-            // Normal successors factor and probe the family just once.
-            let existing = if *final_slot && retain_rewards && policy.wealth_is_final(&actual_target.core) {
-                representatives.index(&successor.state)
-            } else { None };
-            let target = match (stopped, existing) {
-                (Some(counting), _) => stopped_index(successor.state.counts().0, &counting)?,
-                (None, Some(index)) => index,
-                (None, None) if *final_slot && retain_rewards
-                    && policy.wealth_is_final(&actual_target.core)
-                    && policy.wealth_is_final(&successor.state.core) => {
-                    *final_slot = false;
-                    representatives.register(&successor.state, None)?
+            for (physical, mass, bounds) in physical_successor(state, mark, law, policy, economics, counting, predicted.shift, work)? {
+                let flux = flux * mass;
+                if flux == 0.0 { return Err("Unknown: replenishment intensity underflows".into()); }
+                let mut successor = value_successor(state, physical)?;
+                successor.reward.validate()?;
+                let scored = successor.reward.profit;
+                // The disposal's continuation renames the reached state; the
+                // terminal test reads the state as the mark left it.
+                let actual_target = successor.state;
+                if counting.is_none() {
+                    successor.state = policy.continuation_state(successor.state);
                 }
-                (None, None) => {
-                    match representatives.register(&successor.state, Some((work, true))) {
-                        Ok(target) => target,
-                        Err(error) => return Err(error),
+                let stopped = counting.filter(|counting| counting.stop == StopRule::FirstPrintOrShift && is_public_event(mark));
+                // Only the pre-admitted final slot needs a separate lookup.
+                // Normal successors factor and probe the family just once.
+                let existing = if *final_slot && retain_rewards && policy.wealth_is_final(&actual_target.core) {
+                    representatives.index(&successor.state)
+                } else { None };
+                let target = match (stopped, existing) {
+                    (Some(counting), _) => stopped_index(successor.state.counts().0, &counting)?,
+                    (None, Some(index)) => index,
+                    (None, None) if *final_slot && retain_rewards
+                        && policy.wealth_is_final(&actual_target.core)
+                        && policy.wealth_is_final(&successor.state.core) => {
+                        *final_slot = false;
+                        representatives.register(&successor.state, None)?
                     }
+                    (None, None) => {
+                        match representatives.register(&successor.state, Some((work, true))) {
+                            Ok(target) => target,
+                            Err(error) => return Err(error),
+                        }
+                    }
+                };
+                row.admit_target(index, target, retain_rewards, work)?;
+                let weight = Interval::point(rate).scale(mark.probability)?;
+                let weight = if mass == 1.0 { weight } else { weight.mul(bounds)? };
+                if retain_rewards {
+                    use crate::control::value::reward_moments::RewardEdge;
+                    let edge = row.reward_marks.entry(target).or_insert_with(|| RewardEdge::new(target));
+                    edge.absorb_weighted(flux, weight, successor.reward.profit)?;
+                    if successor.maker.lower < 0.0 { return Err("negative Maker notional".into()); }
+                    edge.maker = edge.maker.add(successor.maker.mul(weight)?.max(Interval::point(0.0)))?;
                 }
-            };
-            row.admit_target(index, target, retain_rewards, work)?;
-            let weight = Interval::point(rate).scale(mark.probability)?;
-            if retain_rewards {
-                use crate::control::value::reward_moments::RewardEdge;
-                let edge = row.reward_marks.entry(target).or_insert_with(|| RewardEdge::new(target));
-                edge.absorb_weighted(flux, weight, successor.reward.profit)?;
-                if successor.maker.lower < 0.0 { return Err("negative Maker notional".into()); }
-                edge.maker = edge.maker.add(successor.maker.mul(weight)?.max(Interval::point(0.0)))?;
-            }
-            row.reward = row.reward.add(scored.mul(weight)?)?;
-            row.components = row.components.add(&successor.reward.scale(weight)?)?;
-            if target == index {
-                row.self_increment += flux * successor.x_increment;
-            } else {
-                let entry = row.entries.entry(target).or_insert((0.0, 0.0));
-                entry.0 += flux;
-                entry.1 += flux * successor.x_increment;
-            }
-            if let Some(tilt) = row.tilt.as_deref_mut() {
-                let slope = scratch.slopes[position];
-                for side in 0..2 {
-                    let response = rate * slope[side];
-                    if target == index {
-                        tilt.self_increment[side] += response * successor.x_increment;
-                    } else {
-                        let entry = &mut tilt.entries.entry(target).or_default()[side];
-                        entry.0 += response;
-                        entry.1 += response * successor.x_increment;
+                row.reward = row.reward.add(scored.mul(weight)?)?;
+                row.components = row.components.add(&successor.reward.scale(weight)?)?;
+                if target == index {
+                    row.self_increment += flux * successor.x_increment;
+                } else {
+                    let entry = row.entries.entry(target).or_insert((0.0, 0.0));
+                    entry.0 += flux;
+                    entry.1 += flux * successor.x_increment;
+                }
+                if let Some(tilt) = row.tilt.as_deref_mut() {
+                    let slope = scratch.slopes[position];
+                    for side in 0..2 {
+                        let response = rate * slope[side] * mass;
+                        if target == index {
+                            tilt.self_increment[side] += response * successor.x_increment;
+                        } else {
+                            let entry = &mut tilt.entries.entry(target).or_default()[side];
+                            entry.0 += response;
+                            entry.1 += response * successor.x_increment;
+                        }
                     }
                 }
             }
@@ -1853,7 +1931,22 @@ impl RowAssembly {
                     work.recovered();
                     break;
                 }
-                Err(error) if unknown(&error) => Err(RowStatus::Missing(error)),
+                Err(error) if unknown(&error) => {
+                    // Preserve the state that actually failed. A Post
+                    // awaiting installation and its first working row
+                    // depend on different parts of the execution law.
+                    let c = &state.core;
+                    let reason = format!("{error} [leaf={} q={} pending={:?} phase={:?} working={:?} unreported={:?}]",
+                        c.market, c.inventory, c.pending.map(|p| p.map(|p| shape(p.kind))),
+                        state.phase, c.orders.map(|o| o.is_some()), c.unreported.map(|u| u.is_some()));
+                    if let Err(failure) = work.reserve_memory(reason.capacity()) {
+                        if !retain_rewards || !work.refused_since(refused) { return Err(failure); }
+                        self.stop = work.refusals().since(refused).map(ExpansionStop::from);
+                        work.recovered();
+                        break;
+                    }
+                    Err(RowStatus::Missing(reason))
+                }
                 Err(error) => return Err(error),
             };
             if sample && row.as_ref().is_ok_and(|row| !row.liquidation_exit) {
@@ -2379,11 +2472,6 @@ impl JointRows {
             .saturating_add(vec_heap(&self.components)).saturating_add(vec_heap(&self.status))
             .saturating_add(vec_heap(&self.boundary_value))
             .saturating_add(vec_heap(&self.stopped));
-        for status in &self.status {
-            if let RowStatus::Missing(reason) = status {
-                bytes = bytes.saturating_add(crate::control::inventory::string_heap(reason));
-            }
-        }
         for status in &self.status {
             if let RowStatus::Missing(reason) = status {
                 bytes = bytes.saturating_add(crate::control::inventory::string_heap(reason));

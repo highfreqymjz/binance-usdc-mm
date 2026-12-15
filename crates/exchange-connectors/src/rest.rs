@@ -141,15 +141,14 @@ impl Response {
 pub const BINANCE_RECV_WINDOW_MS: u64 = 5000;
 /// How far ahead of the server a Binance timestamp may be.
 pub const BINANCE_AHEAD_MS: i64 = 1000;
-/// The local wall clock, UTC ms.
+pub(crate) fn system_wall_ns() -> Result<u64> {
+    let elapsed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| "invalid UTC clock")?;
+    u64::try_from(elapsed.as_nanos()).map_err(|_| "UTC clock overflow".into())
+}
+
 pub fn system_wall_ms() -> Result<u64> {
-    u64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| "invalid UTC clock")?
-            .as_millis(),
-    )
-    .map_err(|_| "UTC clock overflow".into())
+    Ok(system_wall_ns()? / 1_000_000)
 }
 /// Bounds on `server - local` clock offset, in ms, from one `GET /fapi/v1/time`
 /// whose local send and receive times were `sent_ms` and `received_ms`: the
