@@ -19,14 +19,14 @@ use serde_json::Value;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
     Place,
-    Amend,
+    Amend { modify_id: u64 },
     Cancel,
 }
 impl Operation {
-    pub fn of(action: &Action) -> Self {
+    pub fn of(action: &Action, command_id: u64) -> Self {
         match action {
             Action::Post { .. } | Action::Reduce { .. } => Self::Place,
-            Action::Amend { .. } => Self::Amend,
+            Action::Amend { .. } => Self::Amend { modify_id: command_id },
             Action::Cancel { .. } => Self::Cancel,
         }
     }
@@ -85,13 +85,13 @@ const BINANCE_ACCOUNT_RESTRICTED: &[i64] = &[-2017, -4109, -4192, -4402];
 /// that the restriction ended and releases it before a fresh reconciliation.
 pub use mm_core::engine::ACCOUNT_RESTRICTED_HALT;
 
-/// The account-restriction code a complete write response carries, if any.
-pub fn account_restriction(response: &Response) -> Option<i64> {
-    if !response.complete {
-        return None;
-    }
-    let body = serde_json::from_slice::<Value>(&response.body).ok()?;
-    body.get("code")?.as_i64().filter(|code| BINANCE_ACCOUNT_RESTRICTED.contains(code))
+/// Restriction code in the already parsed body of a complete response.
+pub(crate) fn account_restriction(body: &Value) -> Option<i64> {
+    body.get("code")?.as_i64().filter(is_account_restricted)
+}
+
+pub(crate) fn is_account_restricted(code: &i64) -> bool {
+    BINANCE_ACCOUNT_RESTRICTED.contains(code)
 }
 
 pub fn classify(binding: &Binding, operation: Operation, response: &Response) -> Verdict {
@@ -116,7 +116,7 @@ fn binance(binding: &Binding, operation: Operation, status: u16, v: &Value, h: S
         let listed = BINANCE_REQUEST_REFUSED.contains(&code)
             || match operation {
                 Operation::Place => BINANCE_NOT_PLACED.contains(&code),
-                Operation::Amend => BINANCE_NOT_AMENDED.contains(&code),
+                Operation::Amend { .. } => BINANCE_NOT_AMENDED.contains(&code),
                 Operation::Cancel => false,
             };
         let throttled = code == BINANCE_THROTTLED && status == 503 && operation == Operation::Place;
@@ -128,6 +128,13 @@ fn binance(binding: &Binding, operation: Operation, status: u16, v: &Value, h: S
     }
     if !(200..300).contains(&status) {
         return Verdict::Unknown(format!("binance http {status}"));
+    }
+    // order.modify echoes the supplied modifyId. The client order id
+    // alone is stable across all generations of the order.
+    if let Operation::Amend { modify_id } = operation
+        && v.get("modifyId").and_then(Value::as_u64) != Some(modify_id)
+    {
+        return Verdict::Unknown("amendment acknowledgement lacks matching modifyId".into());
     }
     let Ok(bytes) = serde_json::to_vec(v) else {
         return Verdict::Unknown("binance order unreadable".into());

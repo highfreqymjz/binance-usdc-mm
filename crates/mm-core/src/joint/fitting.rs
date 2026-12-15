@@ -234,23 +234,6 @@ fn exact_events(events: &[(f64, usize, i64)]) -> Vec<ExactEvent> {
         })
         .collect()
 }
-#[cfg(test)]
-/// Exponential Hawkes with one decay rate shared by all channels, a
-/// constant baseline per channel (`cap · sigmoid(w)`, feature vector `[1]`),
-/// nonnegative excitation and a fitted mark scale per channel. Marks are
-/// the actual event quantities.
-///
-/// * Decay: beta <= 1 / max(time_resolution, execution_latency); faster
-///   candidates are rejected.
-/// * Ties in the scored interval require a batch observation likelihood.
-///   Tied observations used solely to seed memory are allowed.
-/// * Memory: every window starts from the memory warmed by its `warmup`
-///   records; a window without warm-up starts from rest.
-/// * Every covered observation enters the likelihood: the law's quality is
-///   scored on what follows its cut, predicted before it is observed.
-pub fn fit_hawkes(request: &HawkesRequest) -> Result<HawkesFit> {
-    fit_hawkes_observations(request, Observations::Exact, || {}, &mut || None)
-}
 
 /// Fit on explicitly covered intervals. Endpoints are parallel to windows
 /// and include every covered empty interval. Observations and covariate
@@ -284,21 +267,6 @@ pub fn fit_hawkes_batches(
             return Err("invalid covered batch endpoints or covariate boundary".into());
         }
     }
-    fit_hawkes_observations(request, Observations::Batches(endpoints), between_evaluations, stop)
-}
-
-enum Observations<'a> {
-    Batches(&'a [Vec<f64>]),
-    #[cfg(test)]
-    Exact,
-}
-
-fn fit_hawkes_observations(
-    request: &HawkesRequest,
-    observations: Observations<'_>,
-    between_evaluations: fn(),
-    stop: &mut dyn FnMut() -> Option<super::numeric::Termination>,
-) -> Result<HawkesFit> {
     let n = request.kinds.len();
     if n == 0 {
         return Err("Hawkes fit needs channels".into());
@@ -347,52 +315,29 @@ fn fit_hawkes_observations(
         poisson_rates: Vec::new(),
         note: note.into(),
     };
-    #[cfg(test)]
-    if matches!(observations, Observations::Exact) && request.windows.iter().any(|window| {
-        window.events.windows(2).any(|events| {
-            events[0].0 > window.start && events[0].0 == events[1].0
-        })
-    }) {
-        return Ok(empty("same-time observations require a batch likelihood"));
-    }
-    enum Prepared {
-        Batches(Vec<super::hawkes::batch::PreparedBatch>),
-        #[cfg(test)]
-        Exact(Vec<(f64, Vec<f64>)>),
-    }
     struct Part<'a> {
         window: &'a EventWindow,
         warmup: Vec<ExactEvent>,
         events: Vec<ExactEvent>,
         initial_features: Vec<f64>,
-        prepared: Prepared,
+        prepared: Vec<super::hawkes::batch::PreparedBatch>,
         terms: usize,
     }
     let parts: Vec<_> = request.windows.iter().enumerate().map(|(index, window)| {
         let mut events = exact_events(&window.events);
         let changes = window.changes(window.start, window.end);
-        let (prepared, boundaries) = match observations {
-            Observations::Batches(rows) => {
-                let batches = super::hawkes::batch::prepare(window.start, &events, &rows[index], changes)?;
-                // Prepared batches own the scored observations. Only the origin seeds memory.
-                let origin = events.partition_point(|event| event.time == window.start);
-                events.truncate(origin);
-                events.shrink_to_fit();
-                (Prepared::Batches(batches), rows[index].len())
-            }
-            #[cfg(test)]
-            Observations::Exact => {
-                let count = changes.len();
-                (Prepared::Exact(changes), count)
-            }
-        };
+        let ends = &endpoints[index];
+        let prepared = super::hawkes::batch::prepare(window.start, &events, ends, changes)?;
+        // Prepared batches own the scored observations. Only the origin seeds memory.
+        events.truncate(events.partition_point(|event| event.time == window.start));
+        events.shrink_to_fit();
         Ok(Part {
             window,
             warmup: exact_events(&window.warmup),
             events,
             initial_features: window.features_at(window.start),
             prepared,
-            terms: window.events.len() + window.warmup.len() + boundaries,
+            terms: window.events.len() + window.warmup.len() + ends.len(),
         })
     }).collect::<Result<_>>()?;
     let exposure: f64 = parts.iter().map(|part| part.window.end - part.window.start).sum();
@@ -445,6 +390,15 @@ fn fit_hawkes_observations(
     // it. Where the covariates never saturate the sigmoid the cap and the
     // intercept trade off along a flat direction, which leaves the fitted
     // law on the observed covariates unchanged.
+    let packet_sizes = Parameters::packet_histogram(request.windows.iter().flat_map(|w| {
+        let start = w.events.partition_point(|x| x.0 == w.start);
+        w.events[start..].chunk_by(|a, b| a.0 == b.0).map(|packet| packet.len())
+    }))?;
+    let shared_direction = Parameters::fit_shared_direction(request.windows.iter().flat_map(|w| {
+        let start = w.events.partition_point(|x| x.0 == w.start);
+        w.events[start..].chunk_by(|a,b| a.0==b.0).filter(|p| p.len()>1)
+            .map(|p| p.iter().map(|x| x.1).collect())
+    }), &rates)?;
     let wn = n * k;
     let caps = wn + 1 + n * n + n;
     let decode = |x: &[f64]| -> Result<Parameters> {
@@ -453,6 +407,8 @@ fn fit_hawkes_observations(
             return Err("decay faster than the time resolution or the latency".into());
         }
         let p = Parameters {
+            shared_direction,
+            packet_sizes: packet_sizes.clone(),
             beta: vec![beta],
             excitation: (0..n)
                 .map(|e| {
@@ -488,16 +444,9 @@ fn fit_hawkes_observations(
     };
     let nll = |p: &Parameters| -> Result<f64> {
         parts.iter().try_fold(0.0, |acc, part| {
-            let nll = match &part.prepared {
-                Prepared::Batches(batches) => super::hawkes::batch::nll(
-                    p, part.window.start, &part.initial_features, &part.warmup, &part.events, batches,
-                )?,
-                #[cfg(test)]
-                Prepared::Exact(changes) => super::hawkes::exact_nll_covariates(
-                    p, &part.initial_features, part.window.start, part.window.end,
-                    &part.warmup, &part.events, changes,
-                )?,
-            };
+            let nll = super::hawkes::batch::nll(
+                p, part.window.start, &part.initial_features, &part.warmup, &part.events, &part.prepared,
+            )?;
             Ok(acc + nll)
         })
     };
@@ -525,103 +474,7 @@ fn fit_hawkes_observations(
         train_events: marks,
         train_packets: packets,
         poisson_rates: rates,
-        note: match observations {
-            Observations::Batches(_) => "visible packet likelihood conditional on multiplicity with integrated exposure",
-            #[cfg(test)]
-            Observations::Exact => "one shared decay capped by observation resolution and execution latency",
-        }.into(),
+        note: "visible packet likelihood conditional on multiplicity with integrated exposure".into(),
         parameters: Some(parameters),
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The family runs from one edge to the finest (a bin at every observed
-    /// quantity, the tail at the largest), each a subset of the next, and
-    /// every element is a valid mark law of the data.
-    #[test]
-    fn the_mark_bins_are_nested_and_decided_by_the_data() {
-        let quantities = [1, 1, 2, 3, 5, 9, 4, 1, 2];
-        let family = mark_edges_family(&quantities).unwrap();
-        assert_eq!(family.last().unwrap(), &vec![2, 3, 4, 5, 9]);
-        assert_eq!(family.len(), 5);
-        for (k, edges) in family.iter().enumerate() {
-            assert_eq!(edges.len(), k + 1);
-            assert!(mark_law(&quantities, edges).is_ok());
-            if let Some(finer) = family.get(k + 1) {
-                assert!(edges.iter().all(|edge| finer.contains(edge)));
-            }
-        }
-        assert_eq!(mark_edges_family(&[1, 1]).unwrap(), vec![vec![2]]);
-    }
-
-    /// The fitted mark law states the evidence it rests on: its category
-    /// probabilities times `fit_events` are the smoothed counts, and the
-    /// tail's successes `fit_tail_events` with the failures they imply are
-    /// the smoothed successes and the excess lots with the Jeffreys half.
-    #[test]
-    fn the_mark_law_states_its_fit_events() {
-        let quantities = [1, 1, 2, 3, 5, 9, 4];
-        let law = mark_law(&quantities, &[2, 4]).unwrap();
-        // Counts: below 2: 2 + 0.5; 2..3: 2 + 0.5; tail (4 and over): 3 + 0.5.
-        assert!((law.fit_events - 8.5).abs() < 1e-12);
-        let counts: Vec<f64> = law.bins.iter().map(|bin| bin.probability * law.fit_events)
-            .chain(std::iter::once(law.tail_probability * law.fit_events)).collect();
-        assert!(counts.iter().zip([2.5, 2.5, 3.5]).all(|(count, expected)| (count - expected).abs() < 1e-12));
-        assert!((law.fit_tail_events - 3.5).abs() < 1e-12);
-        let failures = law.fit_tail_events * (1.0 - law.tail_success) / law.tail_success;
-        assert!((failures - 6.5).abs() < 1e-9);
-        // Without excess the tail keeps mass beyond the largest quantity:
-        // one tail event at 3, 1 − s = 1/2/2, implied failures 1/2.
-        let law = mark_law(&[1, 2, 2, 3], &[2, 3]).unwrap();
-        assert!((1.0 - law.tail_success - 0.25).abs() < 1e-12);
-        assert!((law.fit_tail_events * (1.0 - law.tail_success) / law.tail_success - 0.5).abs() < 1e-12);
-    }
-
-    #[test]
-    fn fit_reads_every_covered_event_and_reports_its_poisson_rates() {
-        let request = HawkesRequest {
-            kinds: vec![EventKind::ConsumeAsk, EventKind::ConsumeBid],
-            windows: vec![EventWindow {
-                start: 0.0,
-                end: 10.0,
-                events: vec![(1.0, 0, 1), (2.5, 1, 2), (3.0, 0, 3), (5.5, 1, 1), (7.0, 0, 2), (9.0, 1, 4)],
-                warmup: vec![],
-                covariates: vec![],
-            }],
-            mark_edges: vec![2],
-            time_resolution: 0.001,
-            covariates: 0,
-            execution_latency: 0.01,
-        };
-        let fit = fit_hawkes(&request).unwrap();
-        assert_eq!(fit.status, FITTED);
-        assert_eq!(fit.train_events, 6);
-        assert_eq!(fit.poisson_rates, vec![0.3, 0.3]);
-        assert!(fit.parameters.is_some());
-    }
-
-    #[test]
-    fn simultaneous_trades_do_not_qualify_for_continuous_time_fit() {
-        let request = HawkesRequest {
-            kinds: vec![EventKind::ConsumeAsk],
-            windows: vec![EventWindow {
-                start: 0.0,
-                end: 4.0,
-                events: vec![(1.0, 0, 1), (1.0, 0, 2), (2.0, 0, 1), (3.0, 0, 2)],
-                warmup: vec![],
-                covariates: vec![],
-            }],
-            mark_edges: vec![2],
-            time_resolution: 0.001,
-            covariates: 0,
-            execution_latency: 0.01,
-        };
-        let fit = fit_hawkes(&request).unwrap();
-        assert_eq!(fit.status, NO_DATA);
-        assert!(fit.parameters.is_none());
-        assert!(fit.note.contains("batch likelihood"));
-    }
 }

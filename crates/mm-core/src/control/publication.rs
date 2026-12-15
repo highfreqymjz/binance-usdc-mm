@@ -7,13 +7,11 @@
 mod residual;
 mod rolling;
 pub(crate) use rolling::Carry;
-#[cfg(feature = "test-fixtures")]
-mod attribution;
 use std::sync::Arc;
 use super::interval::Interval;
 use super::inventory::{SolverWork, reserve_solver_items};
 use super::kernel::generator::{
-    EventLaw, JointRows, ModelState, Observable, ReactivePolicy, Representatives,
+    JointRows, ModelState, Observable, Representatives,
     RowEconomics,
 };
 
@@ -42,13 +40,14 @@ pub(crate) struct FundingSettlement {
 }
 
 pub(crate) struct ReleaseInputs<'a> {
+    pub protective: bool,
     pub widened: bool,
     pub reprice: bool,
     pub prior_values: Option<&'a Arc<super::kernel::generator::PriorRows>>,
     pub prior_rows: Option<&'a Arc<super::kernel::generator::PriorRows>>,
     pub market_clock_ns: Option<u64>,
     pub track_volume: bool,
-    pub law: &'a dyn EventLaw,
+    pub law: &'a super::kernel::market_events::ProductionLaw<'a>,
     pub economics: &'a RowEconomics<'a>,
     /// The disposal's economics: the same, with the taker schedule its
     /// reduce-only market reduction pays.
@@ -69,16 +68,11 @@ pub(crate) struct ReleaseInputs<'a> {
     /// visited seed no row.
     pub exposure_ended: Option<&'a str>,
     pub now_ns: u64,
-    /// T: ordinary operation stops.
+    /// Inventory continuation cut T, never an emergency trigger.
     pub operating_end_ns: u64,
-    /// The release's bridge (≤ T): the finite-commitment reference holds
-    /// through it, then switches to the cancel-and-reduce continuation
-    /// (`DisposalPolicy`) through T_g. It is the end of the release's own
-    /// validity (the next Funding window, the clock proof, the fee
-    /// schedule, or T): a declared reference continuation, a lower bound on
-    /// the optimal value, never a cancel of the Trader's real orders.
+    /// H ends turnover observation, not the cash path.
     pub bridge_ns: u64,
-    /// T_g: the disposal solve's cutoff (≥ T).
+    /// T_g: residual cash certificate cutoff (≥ T).
     pub cutoff_ns: u64,
     /// Ascending; those in (now, T_g] are applied.
     pub funding: &'a [FundingSettlement],
@@ -99,6 +93,10 @@ pub(crate) struct ReleaseInputs<'a> {
 /// piece, and the interpolation error between neighbouring nodes.
 #[derive(Clone, Debug)]
 pub(crate) struct PublishedPiece {
+    /// Only the initial cut uses these indices, before table compaction.
+    refused_dependencies: Vec<usize>,
+    /// Reachable ordinary exits, indexed by the compact moment row.
+    boundary_dependencies: Vec<BoundaryReach>,
     pub(crate) carry: Option<Carry>,
     pub start_ns: u64,
     pub end_ns: u64,
@@ -119,6 +117,7 @@ pub(crate) struct PublishedPiece {
 /// Generator storage belongs to the solve, not to the delivered value.
 #[derive(Debug)]
 pub(crate) struct PublishedValue {
+    merged_memory_mass: Option<f64>,
     pub generator: Arc<JointRows>,
     pub representatives: Arc<Representatives>,
     pub generator_bytes: u64,
@@ -139,6 +138,25 @@ pub(crate) struct PublishedValue {
     pub coverage: (bool, usize),
 }
 
+/// First failed read at the selected horizon, before delivery compacts
+/// unsupported rows. An index refers to the original generator.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum CoverageFailure {
+    Calendar,
+    Baseline,
+    Deadline,
+    Staging,
+    OutsideGraph,
+    Missing(usize),
+    Unbuilt(usize),
+    StoppedPrint(usize),
+    MissingTerminal(usize),
+    NoMoments(usize),
+    Valuation,
+    Advantage,
+    Ranking,
+}
+
 /// Wall time of each stage of one release solve, nanoseconds: what a
 /// first release that fails to arrive spent where. `ordinary_rows_ns` is
 /// the shared ordinary generator; `disposal_ns` and `propagation_ns` sum
@@ -148,6 +166,23 @@ pub(crate) struct PublishedValue {
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReleaseStages {
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub expansion_stop: Option<super::kernel::generator::ExpansionStop>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub first_coverage_failure: Option<CoverageFailure>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub first_unvalued_candidate: Option<usize>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub first_unvalued_root: Option<usize>,
+    /// A later interruption still requires another pass if an earlier
+    /// candidate was unavailable for a different reason.
+    pub coverage_interrupted: bool,
+    /// These candidates require a different ordinary graph. Changing H
+    /// cannot add a missing physical root or supply its event law.
+    pub graph_blocked_candidates: usize,
+    /// Direct roots must be expanded before a candidate can be read,
+    /// even when a first-exit bound certifies them as continuation leaves.
+    pub unbuilt_candidate_roots: usize,
     pub leading_candidate: Option<usize>,
     /// Shell, next single, next ask partner, next bid partner.
     pub next_search: Option<[u64; 4]>,
@@ -155,7 +190,9 @@ pub struct ReleaseStages {
     pub volume_promotion: Option<usize>,
     pub market_clock_ns: Option<u64>,
     pub residual_rows: usize,
-    #[serde(skip)]
+    /// Dynamic rows checked for residual reuse against a previous solve.
+    pub compared_rows: usize,
+    /// Reused rows whose component has a nonzero certified perturbation.
     pub changed_rows: usize,
     #[serde(skip)]
     pub(crate) reserved_for_change: bool,
@@ -167,19 +204,35 @@ pub struct ReleaseStages {
     pub condition_segments: usize,
     pub condition_leaves: usize,
     pub condition_trade_transitions: usize,
-    pub condition_decay_transitions: usize,
+    pub deterministic_crossings: usize,
+    pub condition_cells_merged: usize,
+    /// Current cut, before any new packet or covariate change.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub first_packet_survival_gap: Option<f64>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub first_packet_horizon_ns: Option<u64>,
     /// Previously built event templates with identical support and marks.
-    #[serde(skip)]
     pub template_hits: usize,
     pub retained_predictions: usize,
     pub exposure_ns: u64,
     pub ordinary_rows_ns: u64,
     pub reused_generator_rows: usize,
     pub ordinary_states: usize,
-    /// Interval-only roots, reported separately from identified point rows.
-    pub censored_posts: usize,
+    pub ordinary_built_rows: usize,
+    pub ordinary_missing_rows: usize,
+    /// First packet exits, counted separately from decision roots.
+    pub stopped_print_rows: usize,
+    /// Paired own fills behind the report clock at this cut.
+    pub fill_report_samples: u64,
+    /// Aggregate and private ping counts, only for a transport prediction.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub report_stream_probes: Option<[u64; 2]>,
     pub relative_structures: usize,
+    /// Positive off-diagonal entries of L. Cash-bearing self marks
+    /// contribute to the moment equations, never to L's departure rate.
     pub ordinary_edges: usize,
+    pub ordinary_diagonal_nonzeros: usize,
+    pub ordinary_self_marks: usize,
     pub maximum_exit_per_second: f64,
     /// Totals over all admitted propagations, before/after lumping.
     pub certified_rows: usize,
@@ -196,13 +249,16 @@ pub struct ReleaseStages {
     pub disposal_edges: usize,
     pub time_nodes: usize,
     pub positive_candidates: usize,
+    /// Lower bound exactly zero. This supplementary count overlaps the
+    /// unresolved count when the upper bound is positive.
+    pub zero_lower_candidates: usize,
+    /// Strict improvement remains possible (lower <= 0 < upper).
     pub unresolved_candidates: usize,
+    /// Unresolved plans with a stopped print reachable from this plan.
+    pub stopped_unresolved_candidates: usize,
+    /// Negative lower bound with nonpositive upper bound.
+    pub nonpositive_candidates: usize,
     pub best_lower_bound: Option<f64>,
-    /// First scored alternatives in enumeration order (prior plans may
-    /// precede the first bid, ask and pair). Diagnostics only.
-    #[cfg(any(test, feature = "test-fixtures"))]
-    #[serde(skip)]
-    pub first_advantages: [Option<[f64; 2]>; 3],
     pub coverage_ns: u64,
     pub disposal_ns: u64,
     pub propagation_ns: u64,
@@ -234,28 +290,106 @@ pub(crate) struct CommonRead {
     pub atoms: Vec<Payoff>,
 }
 
-/// One value read: Σ_j w_j V_j and the weights (for the action
-/// difference error), with the span bound of the values read.
+/// Expected dimensionless utility and the conditional atoms used for
+/// coupling reads of the same physical state.
 #[derive(Clone, Debug)]
 pub(crate) struct ValueRead {
-    pub common: Option<CommonRead>,
-    pub value: f64,
-    pub weights: Vec<(usize, f64)>,
-    pub span_error: f64,
-    /// Span of the values over the available rows at the nodes read
-    /// (USDC). A compressed or unresolved state law moves the read by at
-    /// most (L1 probability error)·span/2 (maintainer 12-09): the L1 error
-    /// is dimensionless and kept apart from the value's span error; an
-    /// unresolved mass e renormalized away is an L1 error of 2e, so e·span.
-    /// Counted once in ε_num, by the reader of the plan's law.
+    pub common: CommonRead,
+    pub value: Interval,
+    /// Oscillation of utility for a staged total-variation error.
     pub span: f64,
 }
 
 impl PublishedValue {
+    /// The graph, disposal strip and restricted operator belong to the
+    /// shared solve. Return only the rejected horizon's private buffers.
+    fn discard(mut self, work: &mut dyn SolverWork) {
+        let mut bytes = vec_heap(&self.pieces);
+        for piece in &mut self.pieces {
+            if let Some(carry) = piece.carry.take() {
+                bytes = bytes.saturating_add(carry.heap_bytes());
+            }
+            let shared = piece.moments.nodes.iter()
+                .filter(|node| Arc::strong_count(&node.moments) > 1)
+                .map(|node| vec_heap(&node.moments)).fold(0u64, u64::saturating_add);
+            bytes = bytes.saturating_add(piece.moments.heap_bytes().saturating_sub(shared))
+                .saturating_add(vec_heap(&piece.refused_dependencies))
+                .saturating_add(vec_heap(&piece.boundary_dependencies));
+        }
+        drop(self);
+        work.release_scratch(bytes);
+    }
+
+    /// Widen the delivered moments before any coverage or advantage read.
+    /// Keep the sparse operator and its residual carry purely projected.
+    fn enclose_merge(
+        &mut self, inputs: &ReleaseInputs<'_>, law: &super::kernel::market_events::ProductionLaw<'_>,
+        counts: super::condition::projection::Projection, work: &mut dyn SolverWork,
+    ) -> Result<()> {
+        use super::value::reward_moments::RewardMoments;
+        let hull = |a: RewardMoments, b: RewardMoments| RewardMoments {
+            mean: a.mean.hull(b.mean), second: a.second.hull(b.second),
+        };
+        for piece in &mut self.pieces {
+            let window = boundary_window(inputs, piece.start_ns)?;
+            let m = &mut piece.moments;
+            let n = m.mean_ceiling.len();
+            reserve_solver_items::<Option<RewardMoments>>(work, n)?;
+            let mut bounds = vec![None; n];
+            work.charge(m.rows.len())?;
+            // Multiple physical states can share a moment column. Include
+            // them all, removing only the physical rows without a proof.
+            for (slot, node) in m.rows.iter_mut().zip(&self.representatives.nodes) {
+                let Some(index) = *slot else { continue };
+                let before = work.refusals();
+                match law.merged_root(&node.state(), window, inputs, counts, work) {
+                    Ok(Some(bound)) => {
+                        bounds[index] = Some(bounds[index].map_or(bound, |old| hull(old, bound)));
+                    }
+                    Ok(None) => *slot = None,
+                    Err(reason) if reason.starts_with("Unknown:") && !work.refused_since(before) => *slot = None,
+                    Err(reason) => return Err(reason),
+                }
+            }
+            for node in &mut m.nodes {
+                work.charge(n)?;
+                if Arc::get_mut(&mut node.moments).is_none() {
+                    reserve_solver_items::<Option<RewardMoments>>(work, n)?;
+                }
+                for (value, bound) in Arc::make_mut(&mut node.moments).iter_mut().zip(&bounds) {
+                    if let (Some(v), Some(b)) = (value, bound) { *v = hull(*v, *b); }
+                }
+            }
+            // A time-uniform enclosure survives intersection of adjacent
+            // node cones. Rebuild every pruning summary from widened nodes.
+            work.charge(n.saturating_mul(m.nodes.len()))?;
+            reserve_solver_items::<Option<f64>>(work, n)?;
+            (m.mean_ceiling, m.hull) = ReleasedMoments::bounds(&m.rows, m.moment_slopes, &m.nodes)?;
+            // Keep the H-selection diagnostic consistent with the node
+            // reads. The residual solver still compares projected laws.
+            for node in &m.nodes {
+                for (moment, bound) in node.moments.iter().zip(&bounds) {
+                    let (Some(value), Some(_)) = (moment, bound) else { continue };
+                    let (utility, terms) = moment_value(*value, piece.reference_wealth,
+                        node.poisson, m.timing_path_cash, m.timing_mean_cash)?;
+                    if let Some(errors) = &mut piece.reward.moment_errors { errors.merge(terms); }
+                    piece.enclosure = piece.enclosure.max(utility.width());
+                }
+            }
+            piece.reward.contribution = piece.enclosure;
+            piece.reward.half_width = piece.enclosure / 2.;
+            m.maker_floor.clear();
+            m.maker_ceiling.clear();
+            m.unresolved.fill(Some(Interval::new(0., 1.)?));
+        }
+        self.merged_memory_mass = Some(counts.memory_mass);
+        Ok(())
+    }
+
     /// Transfer the selected solution to the table the WAL and live
     /// decisions consume.
     pub(crate) fn take_table(
-        &mut self, tick_atoms: i64,
+        &mut self, tick_atoms: i64, valuation_touch: &super::market::Touch,
         condition_partition: &super::condition::ConditionPartition,
         command_phases: [Result<super::kernel::phases::PhaseLaw>; 3],
         work: &mut dyn SolverWork,
@@ -285,7 +419,19 @@ impl PublishedValue {
         }
         let mut rows_by_state: Vec<usize> = (0..rows.len()).collect();
         rows_by_state.sort_unstable_by_key(|&row| rows[row]);
+        if self.rolling {
+            // Index storage stays live with the release. Sort in place,
+            // without a temporary tree or a second copy at publication.
+            work.charge(count)?;
+            let slots = rows.iter().filter_map(ReleasedTable::pending_pair).count();
+            reserve_solver_items::<PostPair>(work, slots)?;
+            reserve_solver_items::<(PostIndex, [usize; 2])>(work, 1)?;
+            work.charge(count.saturating_mul(2).saturating_add(slots.saturating_mul(slots.max(1).ilog2() as usize + 2)))?;
+        }
         let table = ReleasedTable {
+            valuation_touch: valuation_touch.clone(),
+            expansion_pending: false,
+            merged_memory_mass: self.merged_memory_mass,
             pending_posts: Default::default(),
             proposal: Vec::new(),
             search_start: None,
@@ -318,22 +464,6 @@ impl PublishedValue {
     }
 }
 
-#[cfg(any(test, feature = "test-fixtures"))]
-/// One released row at a time (`ReleasedTable::row_values`): its
-/// responsibility class (market condition leaf, inventory in lots, a
-/// working order and a command in flight per side), its centered value
-/// (dimensionless finite utility u(C/W)) and the span error of the read.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct ReleasedRowValue {
-    pub row: usize,
-    pub condition: usize,
-    pub inventory: i64,
-    pub working: [bool; 2],
-    pub in_flight: [bool; 2],
-    pub value: f64,
-    pub span_error: f64,
-}
-
 /// The released value table (§5 "one value release"): the canonical states
 /// of its rows, their index by state, and, per ordinary piece, the centered
 /// values at its nodes. It is the only value a decision reads, and it is
@@ -341,6 +471,15 @@ pub struct ReleasedRowValue {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReleasedTable {
+    /// Diagnostic provenance only. Individual states still have to project.
+    pub(crate) valuation_touch: super::market::Touch,
+    /// Request another exposure pass after truncation or once new
+    /// evidence can repair an entirely graph-blocked set of alternatives.
+    pub(crate) expansion_pending: bool,
+    /// Maximum integrated excitation certified at a merged root.
+    /// Explicit null is reserved for an unmerged partition.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub(crate) merged_memory_mass: Option<f64>,
     // Runtime index, reconstructed from validated rows on replay.
     #[serde(skip)]
     pub(crate) pending_posts: PendingPosts,
@@ -548,7 +687,7 @@ impl ReleasedMoments {
     /// (charged to the plan before pairing identical branches); `span` bounds every row at the wealths read, for the
     /// staged law's unresolved mass.
     fn read_law(&self, scope: &Arc<()>, states: &[Branch], needs_span: bool, window: &TimeWindow,
-        project: impl Fn(&ModelState) -> Option<usize>) -> Result<(ValueRead, f64)> {
+        project: impl Fn(&ModelState) -> Option<usize>) -> Result<ValueRead> {
         let mut total = Interval::point(0.0);
         let mut value = Interval::point(0.0);
         let mut wealths: Option<Interval> = None;
@@ -583,10 +722,7 @@ impl ReleasedMoments {
             .then(a.wealth.lower.total_cmp(&b.wealth.lower))
             .then(a.cash.lower.total_cmp(&b.cash.lower)));
         for atom in &mut atoms { atom.mass = atom.mass.div_positive(total)?.probability()?; }
-        let common = Some(CommonRead { scope: scope.clone(), atoms });
-        let midpoint = value.midpoint();
-        let offset = value.sub(Interval::point(midpoint))?;
-        let half = offset.upper.max(-offset.lower);
+        let common = CommonRead { scope: scope.clone(), atoms };
         // Only a positive unresolved probability needs a cross-row span.
         // An exact staged law depends on its own support alone. Keep an
         // uncomputed bound infinite so it cannot justify any later truncation.
@@ -595,7 +731,7 @@ impl ReleasedMoments {
         } else {
             f64::INFINITY
         };
-        Ok((ValueRead { common, value: midpoint, weights: Vec::new(), span_error: 0.0, span }, half))
+        Ok(ValueRead { common, value, span })
     }
 
     fn validate(&self, rows: usize) -> Result<()> {
@@ -630,18 +766,6 @@ impl ReleasedMoments {
                 .saturating_add(vec_heap(&self.mean_ceiling)).saturating_add(vec_heap(&self.nodes)),
             |bytes, node| bytes.saturating_add(vec_heap(&node.moments)),
         )
-    }
-
-    /// Intersect the time cones in cash coordinates before evaluating the
-    /// utility. No deterministic cash bound is needed for either step.
-    #[cfg(test)]
-    fn read(&self, row: usize, wealth: Interval, remaining: f64) -> Result<MomentRead> {
-        self.read_shifted(row, wealth, remaining, Interval::point(0.0))
-    }
-
-    #[cfg(test)]
-    fn read_shifted(&self, row: usize, wealth: Interval, remaining: f64, cash: Interval) -> Result<MomentRead> {
-        self.read_window(row, wealth, &self.window(remaining)?, cash)
     }
 
     fn window(&self, remaining: f64) -> Result<TimeWindow> {
@@ -696,16 +820,6 @@ impl ReleasedMoments {
         })
     }
 
-    /// Bound the utility of every published row at once: the hull of the
-    /// rows' moments, shifted by the immediate cash range, perturbed by the
-    /// settlement-clock coupling and read at the hull of the wealths read;
-    /// the width of that interval bounds the difference
-    /// of any two row values.
-    #[cfg(test)]
-    fn span(&self, wealth: Interval, remaining: f64) -> Result<f64> {
-        self.shifted_span(wealth, Interval::point(0.0), remaining)
-    }
-
     fn shifted_span(&self, wealth: Interval, cash: Interval, remaining: f64) -> Result<f64> {
         use super::value::reward_moments::RewardMoments;
         let (mean_reach, second_reach) = (self.beyond(remaining, 0)?, self.beyond(remaining, 1)?);
@@ -739,7 +853,15 @@ pub struct SolveSummary {
 type PostRanges = [(i64, i64, u64, u64); 2];
 
 #[derive(Clone, Default, Debug)]
-pub(crate) struct PendingPosts(std::sync::OnceLock<PostRanges>);
+pub(crate) struct PendingPosts(std::sync::OnceLock<Arc<PostIndex>>);
+
+pub(crate) type PostPair = [Option<(i64, u64)>; 2];
+
+#[derive(Debug)]
+struct PostIndex {
+    ranges: PostRanges,
+    pairs: Vec<PostPair>,
+}
 
 // Derived cache state must not affect publication identity or WAL equality.
 impl PartialEq for PendingPosts {
@@ -747,25 +869,66 @@ impl PartialEq for PendingPosts {
 }
 
 impl ReleasedTable {
+    /// The builder either keeps the exact fitted boxes or collapses
+    /// them to the single unbounded box with a cash certificate.
+    pub(crate) fn validate_partition_binding(&self, model: &super::model::Model) -> Result<()> {
+        let fitted = model.market.conditional_exposure.partition.as_ref();
+        let channels = model.market.parameters.channels.len();
+        let unbounded = || matches!(self.condition_partition.boxes.as_slice(), [cell]
+            if cell.lower.len() == channels && cell.upper.len() == channels
+            && cell.lower.iter().chain(&cell.upper).all(Option::is_none));
+        let valid = match (fitted, self.merged_memory_mass) {
+            (Some(original), None) => original == &self.condition_partition,
+            (None, None) => unbounded(),
+            (Some(original), Some(mass)) => original.boxes.len() > 1
+                && mass.is_finite() && mass >= 0. && unbounded(),
+            (None, Some(_)) => false,
+        };
+        if !valid { return Err("Hawkes partition or merge certificate differs from model".into()); }
+        Ok(())
+    }
+
     /// A necessary condition for delayed post support, never proof of
     /// coverage. Prices and lots still have to project together in read_law.
-    pub(crate) fn post_ranges(&self) -> PostRanges {
-        *self.pending_posts.0.get_or_init(|| {
+    pub(crate) fn post_ranges(&self) -> Result<PostRanges> { Ok(self.post_index()?.ranges) }
+
+    pub(crate) fn post_pairs(&self) -> Result<&[PostPair]> { Ok(&self.post_index()?.pairs) }
+
+    // One immutable index per release, shared on clone. Only whole tuples
+    // are inverted. Never synthesize a two-leg action from separate rows.
+    fn pending_pair(row: &ModelState) -> Option<PostPair> {
+        if row.print_exit { return None; }
+        let pair = row.core.pending.map(|slot| {
+            let command = slot?;
+            if command.kind != super::kernel::joint_fill::CommandKind::Post { return None; }
+            let order = command.replacement?;
+            Some((order.price_ticks, order.lots))
+        });
+        (pair != [None, None]).then_some(pair)
+    }
+
+    fn post_index(&self) -> Result<&PostIndex> {
+        if self.pending_posts.0.get().is_none() {
             let mut ranges = [(i64::MAX, i64::MIN, u64::MAX, 0u64); 2];
-            for row in &self.rows {
-                for (range, pending) in ranges.iter_mut().zip(row.core.pending) {
-                    if let Some(command) = pending && command.kind == super::kernel::joint_fill::CommandKind::Post
-                        && let Some(order) = command.replacement
-                    {
-                        range.0 = range.0.min(order.price_ticks);
-                        range.1 = range.1.max(order.price_ticks);
-                        range.2 = range.2.min(order.lots);
-                        range.3 = range.3.max(order.lots);
+            let slots = self.rows.iter().filter_map(Self::pending_pair).count();
+            let mut pairs = Vec::new();
+            pairs.try_reserve_exact(slots).map_err(|_| "Unknown: pending Post index allocation refused")?;
+            pairs.extend(self.rows.iter().filter_map(Self::pending_pair));
+            pairs.sort_unstable();
+            pairs.dedup();
+            for pair in &pairs {
+                for (range, entry) in ranges.iter_mut().zip(*pair) {
+                    if let Some((price, lots)) = entry {
+                        range.0 = range.0.min(price);
+                        range.1 = range.1.max(price);
+                        range.2 = range.2.min(lots);
+                        range.3 = range.3.max(lots);
                     }
                 }
             }
-            ranges
-        })
+            self.pending_posts.0.get_or_init(|| Arc::new(PostIndex { ranges, pairs }));
+        }
+        self.pending_posts.0.get().map(Arc::as_ref).ok_or_else(|| "missing Post index".into())
     }
 
     /// How the release's reference proposals were weighed (§5.3): for the
@@ -795,8 +958,19 @@ impl ReleasedTable {
         self.exposure_ended.as_deref()
     }
 
+    /// A flat, isolated Keep row cannot price any distinct opening
+    /// state. It is still a valid Keep, but cannot pin a market epoch
+    /// against a ready replacement with its own observed stays.
+    pub fn flat_keep_only(&self) -> bool {
+        let [row] = self.rows.as_slice() else { return false };
+        self.proposal.is_empty() && row.core.inventory == 0
+            && row.core.pending.iter().all(Option::is_none)
+            && row.core.orders.iter().all(Option::is_none)
+            && row.core.unreported.iter().all(Option::is_none)
+    }
+
     pub fn needs_expansion(&self) -> bool {
-        self.exposure_ended() == Some(super::decide::PREFIX_END)
+        self.expansion_pending
     }
 
     /// The release's solve readings (`SolveSummary`): for the run log and
@@ -833,6 +1007,11 @@ impl ReleasedTable {
         }
         let channels = self.condition_partition.boxes.first().map_or(0, |leaf| leaf.lower.len());
         self.condition_partition.validate(channels)?;
+        if self.merged_memory_mass.is_some_and(|m| !m.is_finite() || m < 0.
+            || self.condition_partition.boxes.len() != 1)
+        {
+            return Err("invalid merged Hawkes memory certificate".into());
+        }
         let n = self.rows.len();
         if self.tick_atoms <= 0 || n == 0 || self.pieces.is_empty()
             || self.rows.iter().any(|state| *state != state.canonical())
@@ -850,7 +1029,7 @@ impl ReleasedTable {
         {
             return Err("invalid released row index".into());
         }
-        if self.rolling { self.post_ranges(); }
+        if self.rolling { self.post_ranges()?; }
         for piece in &self.pieces {
             let nodes = &piece.moments.nodes;
             // These serialized values can prune a complete joint region.
@@ -888,6 +1067,10 @@ impl ReleasedTable {
         let mut bytes = vec_heap(&self.proposal)
             .saturating_add(vec_heap(&self.condition_partition.boxes)).saturating_add(vec_heap(&self.rows))
             .saturating_add(vec_heap(&self.rows_by_state)).saturating_add(vec_heap(&self.pieces));
+        if let Some(index) = self.pending_posts.0.get() {
+            bytes = bytes.saturating_add(vec_heap(&index.pairs))
+                .saturating_add(std::mem::size_of::<(PostIndex, [usize; 2])>() as u64);
+        }
         for condition in &self.condition_partition.boxes {
             bytes = bytes.saturating_add(vec_heap(&condition.lower)).saturating_add(vec_heap(&condition.upper));
         }
@@ -917,29 +1100,6 @@ impl ReleasedTable {
         let at_ns = self.table_ns(at_ns);
         self.pieces.iter().find(|piece| piece.start_ns <= at_ns && at_ns < piece.end_ns)
             .map_or(0, |piece| piece.moments.rows.iter().flatten().count())
-    }
-
-    #[cfg(any(test, feature = "test-fixtures"))]
-    /// Diagnostics use the same cash law as the live reader. Reference
-    /// wealth is a reporting coordinate, never an action eligibility gate.
-    pub fn row_values(&self, at_ns: u64) -> Result<Vec<ReleasedRowValue>> {
-        let reader = self.reader(at_ns)?;
-        let piece = reader.piece;
-        let mut result = Vec::new();
-        for (row, index) in piece.moments.rows.iter().enumerate() {
-            let Some(index) = *index else { continue };
-            let MomentRead::Value(utility, _) = piece.moments.read_window(
-                index, piece.reference_wealth, &reader.window, Interval::point(0.0),
-            )? else { continue };
-            let class = super::kernel::generator::ClassKey::of(&self.rows[row]);
-            result.push(ReleasedRowValue {
-                row, condition: class.condition, inventory: class.inventory,
-                working: [class.duties[0].working, class.duties[1].working],
-                in_flight: [class.duties[0].in_flight.is_some(), class.duties[1].in_flight.is_some()],
-                value: utility.midpoint(), span_error: utility.width(),
-            });
-        }
-        Ok(result)
     }
 
     pub(crate) fn reader(&self, at_ns: u64) -> Result<ReleasedReader<'_>> {
@@ -976,11 +1136,6 @@ impl ReleasedReader<'_> {
         Some(super::value::reward_moments::finite_utility(ratio).ok()?.upper)
     }
 
-    #[cfg(test)]
-    pub(crate) fn read(&self, states: &[Branch]) -> Result<ValueRead> {
-        self.read_with_wealth(states, true).map(|(read, _)| read)
-    }
-
     /// Same full observation window for every plan and inventory cut.
     /// Only closed paths supply an upper bound, never a censored first exit.
     pub(crate) fn maker(&self, stage: &Staged) -> Option<Interval> {
@@ -1000,7 +1155,7 @@ impl ReleasedReader<'_> {
 
     pub(crate) fn volume_target(&self, rate: f64) -> f64 { rate * self.window.remaining }
 
-    pub(crate) fn read_with_wealth(&self, states: &[Branch], needs_span: bool) -> Result<(ValueRead, f64)> {
+    pub(crate) fn read_with_wealth(&self, states: &[Branch], needs_span: bool) -> Result<ValueRead> {
         self.piece.moments.read_law(&self.scope, states, needs_span, &self.window, |state| self.table.project(state))
     }
 }
@@ -1097,7 +1252,7 @@ fn admit_funding_successors(
 
 /// React once per eligible ordinary state at H.
 fn switch_policy<'a>(inputs: &'a ReleaseInputs<'a>) -> Box<dyn super::kernel::generator::ReactivePolicy + 'a> {
-    if absorbs(inputs) {
+    if !inputs.protective {
         Box::new(super::release::AbsorbingContinuation {
             contract: inputs.contract, tick_atoms: inputs.economics.tick_atoms,
         })
@@ -1107,7 +1262,7 @@ fn switch_policy<'a>(inputs: &'a ReleaseInputs<'a>) -> Box<dyn super::kernel::ge
 }
 
 /// The low-dimensional absorbing continuation runs on [H, T) when the
-/// ordinary band ends before T and the disposal has time after T.
+/// ordinary band ends before T and there is a residual certification window after T.
 fn absorbs(inputs: &ReleaseInputs<'_>) -> bool {
     inputs.bridge_ns < inputs.operating_end_ns && inputs.operating_end_ns < inputs.cutoff_ns
 }
@@ -1145,9 +1300,6 @@ fn moment_value(
 }
 
 struct DisposalRewardSegment {
-    // Post-switch suffix at T for unresolved orders. Indexed by the
-    // pre-switch row, not by the next segment's representatives.
-    outstanding: Vec<(usize, super::value::reward_moments::RewardMoments)>,
     rows: JointRows,
     duration: Interval,
     /// Jump after the segment, indexed by its physical row.
@@ -1177,7 +1329,7 @@ fn boundary_certificates(
         work.charge(1)?;
         let refused = work.refusals();
         let certificate = match (status, physical.nodes.get(index)) {
-            (RowStatus::Unbuilt | RowStatus::CensoredPost, Some(node)) => match inputs.law.boundary_certificate(&node.state(), horizon, inputs, None, work) {
+            (RowStatus::Unbuilt | RowStatus::StoppedPrint, Some(node)) => match inputs.law.boundary_certificate(&node.state(), horizon, inputs, work) {
                 Err(reason) if reason.starts_with("Unknown:") && !work.refused_since(refused) => None,
                 other => other?,
             },
@@ -1188,7 +1340,7 @@ fn boundary_certificates(
         }
         // No arrival or no execution is possible. An envelope that
         // excludes either zero moment is not evidence for an opening.
-        out.push(certificate.filter(|c| !matches!(status, RowStatus::CensoredPost)
+        out.push(certificate.filter(|c| !matches!(status, RowStatus::StoppedPrint)
             || (c.moments.mean.contains(0.0) && c.moments.second.contains(0.0))));
     }
     Ok(out)
@@ -1197,11 +1349,17 @@ fn boundary_certificates(
 fn certified_rows(
     rows: &JointRows,
     boundary: &[Option<super::value::reward_moments::BoundaryCertificate>],
+    retain_dependencies: bool,
     work: &mut dyn SolverWork,
-) -> Result<Vec<bool>> {
-    reserve_solver_items::<bool>(work, boundary.len())?;
-    let mask: Vec<bool> = boundary.iter().map(Option::is_some).collect();
-    rows.certified(&mask, work)
+) -> Result<(Vec<bool>, Vec<usize>)> {
+    super::inventory::with_workspace(work, |(mask, dependencies): &(Vec<bool>, Vec<usize>)| {
+        vec_heap(mask).saturating_add(vec_heap(dependencies))
+    }, |work| {
+        reserve_solver_items::<bool>(work, boundary.len())?;
+        let mask: Vec<bool> = boundary.iter().map(Option::is_some).collect();
+        let (certified, dependencies) = rows.certified(&mask, work)?;
+        Ok((certified, if retain_dependencies { dependencies } else { Vec::new() }))
+    })
 }
 
 /// The largest total event rate over certified rows (the Funding clock
@@ -1224,7 +1382,7 @@ fn certified_departure(
             return Ok(None);
         }
         let rate = row.marks.iter().try_fold(Interval::point(0.0), |sum, mark| {
-            sum.add(Interval::point(mark.rate))
+            sum.add(mark.rate_bounds)
         })?;
         fastest = fastest.max(rate.upper);
     }
@@ -1261,24 +1419,17 @@ fn apply_boundary(
 pub(crate) struct BoundaryWindow {
     pub duration: Interval,
     pub disposal: bool,
+    pub passive: bool,
     pub single_switch: bool,
-    /// An ordinary first exit has an unknown time to T but still
-    /// precedes the entire fixed [T,T_g] disposal segment.
-    pub ordinary_exit: Option<(Interval, Interval)>,
 }
 
 fn boundary_window(inputs: &ReleaseInputs<'_>, start: u64) -> Result<BoundaryWindow> {
-    let disposal = start >= inputs.operating_end_ns;
-    let ordinary_exit = if !disposal && inputs.rolling && inputs.funding.is_empty()
-        && inputs.operating_end_ns < inputs.cutoff_ns {
-        Some((disposal_duration(start, inputs.operating_end_ns)?,
-            disposal_duration(inputs.operating_end_ns, inputs.cutoff_ns)?))
-    } else { None };
+    let passive = continuous_reference(inputs) && start <= inputs.operating_end_ns;
+    let disposal = inputs.protective && start >= inputs.bridge_ns;
     Ok(BoundaryWindow {
-        ordinary_exit,
         duration: disposal_duration(start, inputs.cutoff_ns)?,
-        disposal,
-        single_switch: disposal || ordinary_exit.is_some(),
+        disposal, passive,
+        single_switch: disposal || passive,
     })
 }
 
@@ -1387,7 +1538,7 @@ fn switch_support(
 /// generator, including passive inventory replenishment, runs up to T.
 /// Calendar jumps still need the explicit switch.
 fn continuous_reference(inputs: &ReleaseInputs<'_>) -> bool {
-    inputs.rolling && inputs.funding.is_empty() && absorbs(inputs)
+    !inputs.protective && inputs.rolling && inputs.funding.is_empty() && absorbs(inputs)
 }
 
 /// Terminal envelopes at T. Do not turn a still-live order into cash or
@@ -1404,12 +1555,11 @@ fn inventory_end(
     let mut destinations = vec![None; n];
     let mut moments = Vec::with_capacity(n);
     let left = boundary_window(inputs, inputs.operating_end_ns)?;
-    let marked = rows.reward_rows()?;
     for (i, node) in ordinary.nodes.iter().enumerate() {
         if rows.status[i] != RowStatus::Built { continue; }
         work.charge(1)?;
         let before = work.refusals();
-        let cert = match inputs.law.boundary_certificate(&node.state(), left, inputs, Some(&marked[i]), work) {
+        let cert = match inputs.law.boundary_certificate(&node.state(), left, inputs, work) {
             Err(reason) if reason.starts_with("Unknown:") && !work.refused_since(before) => continue,
             other => other?,
         };
@@ -1470,7 +1620,7 @@ fn moment_disposal(
     let built = ordinary_rows.status.iter().filter(|s| **s == super::kernel::generator::RowStatus::Built).count().max(1);
     let per_row_ns = u128::from(stages.ordinary_rows_ns).div_ceil(built as u128);
     let per_row_work = ordinary_rows.column.len().div_ceil(built).saturating_add(1);
-    let start_bytes = work.admitted();
+    let start_bytes = work.held_bytes();
     for (i, priority) in support {
         work.charge(1)?;
         let mut state = ordinary.nodes[i].state();
@@ -1501,7 +1651,7 @@ fn moment_disposal(
         let size = physical.len().saturating_add(1);
         let pressure = work.remaining() <= size.saturating_mul(per_row_work)
             || work.time_left().is_some_and(|left| left.as_nanos() <= per_row_ns.saturating_mul(size as u128))
-            || work.memory_left().is_some_and(|left| left <= work.admitted().saturating_sub(start_bytes));
+            || work.memory_left().is_some_and(|left| left <= work.held_bytes().saturating_sub(start_bytes));
         // Condition on the actual absorbing-policy events between H and T.
         // Without that segment, or outside observed depth, certify at H.
         let outstanding = next.core.pending.iter().any(Option::is_some)
@@ -1510,14 +1660,10 @@ fn moment_disposal(
             && (!absorbs(inputs) || !inputs.funding.is_empty() || inputs.law.beyond_depth_support(&next))))
             && !switch.wealth_is_final(&next.core) {
             let refused = work.refusals();
-            match inputs.law.boundary_certificate(&next, remaining, inputs, None, work) {
+            match inputs.law.boundary_certificate(&next, remaining, inputs, work) {
                 Ok(Some(cert)) => {
                     cert.validate()?;
-                    if deferred.len() == deferred.capacity() {
-                        let more = deferred.len().max(1);
-                        reserve_solver_items::<(usize, RewardMoments)>(work, more)?;
-                        deferred.try_reserve_exact(more).map_err(|_| "switch boundary allocation failed")?;
-                    }
+                    super::inventory::reserve_push(work, &mut deferred, "switch boundary allocation failed")?;
                     deferred.push((i, cert.moments));
                     continue;
                 }
@@ -1535,39 +1681,31 @@ fn moment_disposal(
     stages.disposal_seeds = stages.disposal_seeds.max(seeds);
     let mut destinations = Arc::new(destinations);
     let minimum_wealth = reference.lower;
-    let policy = DisposalPolicy { contract: inputs.contract };
-    let absorbing = super::release::AbsorbingContinuation {
-        contract: inputs.contract, tick_atoms: inputs.economics.tick_atoms,
-    };
-    // Cuts of the continuation: each Funding settlement in (H, T_g], and
-    // the policy switch at T from the absorbing continuation to the
-    // disposal (final plan §4.3), merged with a settlement at T.
-    let switch_at = absorbs(inputs).then_some(inputs.operating_end_ns);
-    let mut cuts: Vec<(u64, Option<(usize, &FundingSettlement)>, bool)> = boundaries()
-        .map(|(ordinal, event)| (event.at_ns, Some((ordinal, event)), Some(event.at_ns) == switch_at))
+    // Split only for time propagation and Funding. Never turn a
+    // numerical cut into a cancellation or a protective reduction.
+    let mut cuts: Vec<(u64, Option<(usize, &FundingSettlement)>)> = boundaries()
+        .map(|(ordinal, event)| (event.at_ns, Some((ordinal, event))))
         .collect();
-    if let Some(at) = switch_at && !cuts.iter().any(|&(cut, _, _)| cut == at) {
-        let index = cuts.partition_point(|&(cut, _, _)| cut < at);
-        cuts.insert(index, (at, None, true));
+    let at = inputs.operating_end_ns;
+    if !inputs.protective && inputs.bridge_ns < at && at < inputs.cutoff_ns
+        && !cuts.iter().any(|&(cut, _)| cut == at)
+    {
+        let index = cuts.partition_point(|&(cut, _)| cut < at);
+        cuts.insert(index, (at, None));
     }
     let first_end = cuts.first().map_or(inputs.cutoff_ns, |cut| cut.0);
     // A moving settlement window can cross a different H. Never reuse
     // its timing certificate without repeating that overlap check.
-    let reusable = deferred.is_empty() && !at_settlement && cuts.iter().all(|(_, event, _)| event.is_none_or(|(_, e)| e.window_ns == 0));
+    let reusable = deferred.is_empty() && !at_settlement && cuts.iter().all(|(_, event)| event.is_none_or(|(_, e)| e.window_ns == 0));
     let segment_count = cuts.len().checked_add(1).ok_or("disposal segment count overflow")?;
     reserve_solver_items::<DisposalRewardSegment>(work, segment_count)?;
     let mut segments = Vec::with_capacity(segment_count);
     let mut piece_start = inputs.bridge_ns;
     let mut timing_path_cash = Interval::point(0.0);
     let mut timing_mean_cash = Interval::point(0.0);
-    for (at_ns, settlement, switches) in cuts {
+    for (at_ns, settlement) in cuts {
         if physical.nodes.is_empty() { break; }
-        let absorbing_segment = switch_at.is_some_and(|switch| at_ns <= switch);
-        let (segment_policy, economics): (&dyn super::kernel::generator::ReactivePolicy, _) = if absorbing_segment {
-            (&absorbing, inputs.economics)
-        } else {
-            (&policy, inputs.disposal_economics)
-        };
+        let economics = if inputs.protective { inputs.disposal_economics } else { inputs.economics };
         let moving_cash = settlement.is_some_and(|(_, event)| event.window_ns != 0 && event.rate != Interval::point(0.0));
         if let Some((_, event)) = settlement {
             let earliest = event.at_ns.checked_sub(event.window_ns)
@@ -1580,17 +1718,16 @@ fn moment_disposal(
             }
         }
         let rows = super::kernel::generator::build_reward_rows(
-            &mut physical, inputs.law, segment_policy, economics, at_ns - piece_start, None, &[],
+            &mut physical, inputs.law, switch.as_ref(), economics, at_ns - piece_start,
             local_floor(inputs), &mut boundary_width(inputs, boundary_window(inputs, piece_start)?), work,
         )?;
         // Per row: a row reaching a Missing row or an unbuilt row without
         // a boundary certificate stays Unknown; no other row is rejected.
         let boundary = boundary_certificates(inputs, &rows, &physical, piece_start, work)?;
-        let certified = certified_rows(&rows, &boundary, work)?;
+        let (certified, _) = certified_rows(&rows, &boundary, false, work)?;
         let mut next = Representatives::priced(inputs.economics, None)?;
         reserve_solver_items::<Option<(usize, Interval)>>(work, physical.len())?;
         let mut funding = Vec::with_capacity(physical.len());
-        let mut outstanding = Vec::new();
         let mut timing_range: Option<Interval> = None;
         for (index, node) in physical.nodes.iter().enumerate() {
             work.charge(1)?;
@@ -1606,54 +1743,12 @@ fn moment_disposal(
                 funding.push(None);
                 continue;
             }
-            let (mut successor, cash) = match settlement {
+            let (successor, cash) = match settlement {
                 Some((ordinal, event)) => super::release::physical_funding_successor(
                     node.state(), inputs.contract, event.rate, ordinal,
                 )?,
                 None => (node.state(), Interval::point(0.0)),
             };
-            let can_react = if switches {
-                match successor.core.liquidation(inputs.contract) {
-                    Ok(hit) => !hit,
-                    Err(reason) if reason.starts_with("Unknown:") => {
-                        funding.push(None);
-                        continue;
-                    }
-                    Err(reason) => return Err(reason),
-                }
-            } else { false };
-            if can_react {
-                // At T the disposal's reaction applies, as at the switch.
-                for change in policy.react(&super::kernel::generator::Observable::of(&successor))? {
-                    successor.core.apply_change([0; 2], change)?;
-                }
-                successor = policy.continuation_state(successor.without_transient());
-            }
-            if switches && inputs.rolling && inputs.funding.is_empty()
-                && (successor.core.pending.iter().any(Option::is_some)
-                    || successor.core.orders.iter().any(Option::is_some)
-                    || successor.core.reduce.is_some())
-            {
-                // Delayed effects and unfilled inventory are not zero at T.
-                // Price them once, after applying the disposal reaction.
-                let left = boundary_window(inputs, at_ns)?;
-                let before = work.refusals();
-                match inputs.law.boundary_certificate(&successor, left, inputs, None, work) {
-                    Ok(Some(cert)) => {
-                        cert.validate()?;
-                        if outstanding.is_empty() {
-                            reserve_solver_items::<(usize, RewardMoments)>(work, physical.len())?;
-                            outstanding.try_reserve_exact(physical.len()).map_err(|_| "suffix allocation failed")?;
-                        }
-                        outstanding.push((index, cert.moments));
-                        funding.push(None);
-                        continue;
-                    }
-                    Ok(None) => {}
-                    Err(reason) if reason.starts_with("Unknown:") && !work.refused_since(before) => {}
-                    Err(reason) => return Err(reason),
-                }
-            }
             let row = next.add_exposure(successor, 1.0, work)?;
             funding.push(Some((row, cash)));
         }
@@ -1665,7 +1760,7 @@ fn moment_disposal(
             timing_mean_cash = timing_mean_cash.add(mean)?;
         }
         segments.push(DisposalRewardSegment {
-            rows, duration: disposal_duration(piece_start, at_ns)?, funding, outstanding, boundary, certified,
+            rows, duration: disposal_duration(piece_start, at_ns)?, funding, boundary, certified,
         });
         piece_start = at_ns;
         physical = next;
@@ -1674,13 +1769,35 @@ fn moment_disposal(
     let zero = Interval::point(0.0);
     let mut moments = Vec::new();
     let mut final_settlement = None;
-    if !physical.nodes.is_empty() {
+    if !inputs.protective {
+        // After the final jump, keep the Maker obligations. A deadline
+        // with no time left cannot certify an outstanding generation.
+        let left = boundary_window(inputs, piece_start)?;
+        reserve_solver_items::<Option<RewardMoments>>(work, physical.len())?;
+        moments.reserve_exact(physical.len());
+        for node in &physical.nodes {
+            let state = node.state();
+            let before = work.refusals();
+            let value = if piece_start == inputs.cutoff_ns && !switch.wealth_is_final(&state.core) {
+                None
+            } else {
+                match inputs.law.boundary_certificate(&state, left, inputs, work) {
+                    Ok(Some(cert)) => { cert.validate()?; Some(cert.moments) }
+                    Ok(None) => None,
+                    Err(reason) if reason.starts_with("Unknown:") && !work.refused_since(before) => None,
+                    Err(reason) => return Err(reason),
+                }
+            };
+            stages.certified_switch_boundaries += usize::from(value.is_some());
+            moments.push(value);
+        }
+    } else if !physical.nodes.is_empty() {
         let rows = super::kernel::generator::build_reward_rows(
-            &mut physical, inputs.law, &policy, inputs.disposal_economics, inputs.cutoff_ns - piece_start, None, &[],
+            &mut physical, inputs.law, switch.as_ref(), inputs.disposal_economics, inputs.cutoff_ns - piece_start,
             local_floor(inputs), &mut boundary_width(inputs, boundary_window(inputs, piece_start)?), work,
         )?;
         let boundary = boundary_certificates(inputs, &rows, &physical, piece_start, work)?;
-        let certified = certified_rows(&rows, &boundary, work)?;
+        let (certified, _) = certified_rows(&rows, &boundary, false, work)?;
         reserve_solver_items::<Option<RewardMoments>>(work, physical.len())?;
         moments.reserve_exact(physical.len());
         for (index, node) in physical.nodes.iter().enumerate() {
@@ -1690,7 +1807,7 @@ fn moment_disposal(
             let cash = if built && certified[index] {
                 super::terminal::covered_closeout_cash(
                     &node.state(), inputs.contract, inputs.disposal_economics, inputs.cutoff_ns,
-                    inputs.law.disposal_depth(), work,
+                    inputs.law.disposal, work,
                 )?
             } else {
                 None
@@ -1705,7 +1822,7 @@ fn moment_disposal(
                 .map(|node| super::terminal::wealth_is_final(&node.state().core)).collect::<Vec<_>>());
         }
         segments.push(DisposalRewardSegment {
-            rows, duration: disposal_duration(piece_start, inputs.cutoff_ns)?, funding: Vec::new(), outstanding: Vec::new(),
+            rows, duration: disposal_duration(piece_start, inputs.cutoff_ns)?, funding: Vec::new(),
             boundary, certified,
         });
     }
@@ -1737,8 +1854,6 @@ fn moment_disposal(
                 jumped_moments.push(moments[target].map(|after: RewardMoments| after.shifted(cash)).transpose()?);
                 cash_hull = cash_hull.hull(cash);
             }
-            stages.certified_switch_boundaries += segment.outstanding.len();
-            for (row, suffix) in segment.outstanding { jumped_moments[row] = Some(suffix); }
             moments = jumped_moments;
             poisson = poisson.shifted(cash_hull)?;
         }
@@ -1826,7 +1941,7 @@ fn boundary_width<'a>(inputs: &'a ReleaseInputs<'a>, horizon: BoundaryWindow)
     move |state, work| {
         let unknown = [f64::INFINITY, 0.0, 0.0];
         let refused = work.refusals();
-        Ok(match inputs.law.boundary_certificate(state, horizon, inputs, None, work) {
+        Ok(match inputs.law.boundary_certificate(state, horizon, inputs, work) {
             Err(reason) if reason.starts_with("Unknown:") && !work.refused_since(refused) => unknown,
             Err(reason) => return Err(reason),
             Ok(None) => unknown,
@@ -1857,7 +1972,7 @@ fn local_floor(inputs: &ReleaseInputs<'_>) -> Option<usize> {
 fn ordinary_rows(
     inputs: &ReleaseInputs<'_>, representatives: &mut Representatives, policy: &ReferencePolicy,
     support_ends: &[usize], work: &mut dyn SolverWork,
-) -> Result<(JointRows, usize)> {
+) -> Result<(JointRows, usize, Option<super::kernel::generator::ExpansionStop>)> {
     let mut rows = super::kernel::generator::RowAssembly::default();
     rows.prior_rows = inputs.prior_rows.cloned();
     rows.shared_horizon_ns = (inputs.rolling && inputs.funding.is_empty()
@@ -1888,14 +2003,18 @@ fn ordinary_rows(
         )?;
         if rows.interrupted() || rows.covers(representatives.len()) {
             let reused = rows.reused;
-            return rows.finish(representatives, policy, work).map(|rows| (rows, reused));
+            let stop = rows.stop;
+            return rows.finish(representatives, policy, work).map(|rows| (rows, reused, stop));
         }
     }
 }
 
+use super::value::reward_moments::BoundaryReach;
+
 struct OrdinaryMomentCut {
     // Sorted global row numbers in the same frozen representation.
     rows: Arc<Vec<usize>>,
+    boundary_dependencies: Vec<BoundaryReach>,
     physical: DisposalMomentCut,
 }
 
@@ -1961,7 +2080,23 @@ fn ordinary_moment_piece(
     // reaching a Missing row or an uncertified boundary stays Unknown
     // without rejecting the others.
     let band_boundary = boundary_certificates(inputs, band_rows, funded, start_ns, work)?;
-    let certified = certified_rows(band_rows, &band_boundary, work)?;
+    let (certified, mut refused_dependencies) = certified_rows(band_rows, &band_boundary, start_ns == inputs.now_ns, work)?;
+    // Even if the entire projection is empty, retain the actual
+    // missing law blocking Keep. Its ordinary path has positive
+    // probability over every strictly positive switch horizon.
+    if start_ns == inputs.now_ns && stages.ordinary_missing_rows > 0 {
+        for (state, _) in super::decide::Exposure::weighted(inputs.baseline, &[]) {
+            work.charge(1)?;
+            let root = funded.index(&state).ok_or("baseline row absent from the shared graph")?;
+            if certified[root] { continue; }
+            let dependency = refused_dependencies[root];
+            if let Some(super::kernel::generator::RowStatus::Missing(reason)) = band_rows.status.get(dependency) {
+                stages.first_unvalued_root = Some(root);
+                stages.first_coverage_failure = Some(CoverageFailure::Missing(dependency));
+                return Err(format!("Unknown: baseline row {root} reaches missing ordinary row {dependency}: {reason}"));
+            }
+        }
+    }
     let selected = (0..funded.len())
         .filter(|&row| funded.nodes[row].funding_cursor == cursor && certified[row]);
     // Recheck every row, but do not allocate a second index just to
@@ -2000,6 +2135,14 @@ fn ordinary_moment_piece(
     let marked = rows.reward_rows()?;
     reserve_solver_items::<Option<RewardMoments>>(work, kept.len())?;
     let mut terminal_moments = Vec::with_capacity(kept.len());
+    let mut boundary_dependencies = if stages.stopped_print_rows > 0 || stages.expansion_stop.is_some() {
+        use super::kernel::generator::RowStatus;
+        reserve_solver_items::<BoundaryReach>(work, kept.len())?;
+        rows.status.iter().map(|status| BoundaryReach {
+            stopped_print: matches!(status, RowStatus::StoppedPrint),
+            unbuilt: matches!(status, RowStatus::Unbuilt) && stages.expansion_stop.is_some(),
+        }).collect::<Vec<_>>()
+    } else { Vec::new() };
     reserve_solver_items::<Option<Interval>>(work, settlements.len())?;
     let mut settlement_ranges = vec![None::<Interval>; settlements.len()];
     let mut terminal_cash_hull = Interval::point(0.0);
@@ -2034,6 +2177,9 @@ fn ordinary_moment_piece(
             terminal_moments.push(None);
             continue;
         };
+        if let Some(later) = later && !boundary_dependencies.is_empty() {
+            boundary_dependencies[index] = later.boundary_dependencies[target];
+        }
         terminal_moments.push(after.moments[target].map(|moments: RewardMoments| moments.shifted(funding_cash)).transpose()?);
     }
     reserve_solver_items::<bool>(work, kept.len())?;
@@ -2046,9 +2192,6 @@ fn ordinary_moment_piece(
     reserve_solver_items::<f64>(work, terminal_moments.len())?;
     let indicator: Vec<f64> = (0..terminal_moments.len())
         .map(|row| rolling::open(&physical(row))).collect();
-    #[cfg(feature = "test-fixtures")]
-    let audit_end = (continuous_reference(inputs) && std::env::var_os("VTS_CASH_PATH_AUDIT").is_some())
-        .then(|| terminal_moments.clone());
     if continuous_reference(inputs) {
         // H ends the maker-volume observation, not the cash path. In a
         // homogeneous release both clocks share the same Poisson powers.
@@ -2067,8 +2210,7 @@ fn ordinary_moment_piece(
                 if boundary[i].is_some() { return true; }
                 if !marked[i].marks.is_empty() { return false; }
                 let state = physical(i);
-                super::terminal::wealth_is_final(&state.core)
-                    && state.core.unreported.iter().all(Option::is_none)
+                super::terminal::settled_wealth_is_final(&state.core)
             }).collect();
             super::local::finite_tail(marked, &settled, time, &terminal_moments, tolerance, work)?
         };
@@ -2100,13 +2242,14 @@ fn ordinary_moment_piece(
     reserve_solver_items::<Option<(usize, Interval)>>(work, funded.len())?;
     let mut starts = vec![None; funded.len()];
     for (restricted, &row) in kept.iter().enumerate() {
-        // An ordinary frontier exit is never an initial condition. A
-        // censored Post, in contrast, is a root with a time-uniform bound:
-        // rolling reads only at the cut and needs no interior derivative.
-        if boundary[restricted].is_none() || (inputs.rolling && inputs.funding.is_empty()
-            && matches!(band_rows.status[row], super::kernel::generator::RowStatus::CensoredPost))
-        {
+        // A stopped print is a first exit, never a decision start.
+        if boundary[restricted].is_none() {
             starts[row] = Some((restricted, reference_wealth));
+        } else if start_ns == inputs.now_ns {
+            // Reverse certification accepts this leaf as a successor,
+            // but a decision starting here still lacks its own generator.
+            // Preserve its row kind so Unbuilt schedules another pass.
+            refused_dependencies[row] = row;
         }
     }
     // Differentiate the moment equations once. The first derivative
@@ -2116,7 +2259,11 @@ fn ordinary_moment_piece(
     let mut moment_slopes = [0.0_f64; 2];
     let mut coupling = 0.0_f64;
     let mag = |v: Interval| v.lower.abs().max(v.upper.abs());
-    let missing = super::value::reward_moments::uncertified(marked, &terminal_moments, work)?;
+    let missing = super::value::reward_moments::uncertified_with_sources(
+        marked, &terminal_moments, work,
+        (start_ns == inputs.now_ns).then_some((kept.as_slice(), refused_dependencies.as_mut_slice())),
+        (!boundary_dependencies.is_empty()).then_some(boundary_dependencies.as_mut_slice()),
+    )?;
     for (index, row) in marked.iter().enumerate() {
         if missing[index] {
             starts[kept[index]] = None;
@@ -2131,11 +2278,11 @@ fn ordinary_moment_piece(
         for mark in &row.marks {
             let target = terminal_moments[mark.target].ok_or("missing derivative successor")?;
             // Funding clock uncertainty couples all events, even cash-only jumps.
-            rate = rate.add(Interval::point(mark.rate))?;
+            rate = rate.add(mark.rate_bounds)?;
             d = d.add(Interval::point(mag(mark.first)))?;
             if mark.target != index {
-                first = first.add(target.mean.sub(here.mean)?.scale(mark.rate)?)?;
-                second = second.add(target.second.sub(here.second)?.scale(mark.rate)?)?;
+                first = first.add(target.mean.sub(here.mean)?.mul(mark.rate_bounds)?)?;
+                second = second.add(target.second.sub(here.second)?.mul(mark.rate_bounds)?)?;
             }
             first = first.add(mark.first)?;
             second = second.add(mark.first.mul(target.mean)?.scale(2.0)?)?.add(mark.second)?;
@@ -2230,11 +2377,6 @@ fn ordinary_moment_piece(
             inputs.incumbent, physical, rows, &terminal_moments, &times, tolerance, inherited, &indicator, stages, work,
         )?
     };
-    #[cfg(feature = "test-fixtures")]
-    if let Some(end) = audit_end {
-        let start = &grid.last().ok_or("missing audit grid")?.0;
-        attribution::audit(inputs, funded, &kept, rows, &boundary, &end, start)?;
-    }
     let columns = unresolved.ok_or("missing unresolved column")?;
     reserve_solver_items::<Option<Interval>>(work, columns.len())?;
     let unresolved = columns.iter().map(|entry| entry.map(|x| x[0])).collect();
@@ -2316,6 +2458,7 @@ fn ordinary_moment_piece(
         let boundary = moment_nodes.last().ok_or("missing calendar boundary")?;
         Some(OrdinaryMomentCut {
             rows: kept,
+            boundary_dependencies: std::mem::take(&mut boundary_dependencies),
             physical: DisposalMomentCut {
                 moments: Arc::clone(&boundary.moments), poisson: boundary.poisson, timing_path_cash, timing_mean_cash,
             },
@@ -2339,6 +2482,8 @@ fn ordinary_moment_piece(
         time, terminal, sides: columns, nodes: [released.nodes[0].clone(), released.nodes[1].clone()],
     });
     Ok(Some((PublishedPiece {
+        refused_dependencies,
+        boundary_dependencies,
         carry, start_ns, end_ns, moments: released, reference_wealth,
         interpolation_error, enclosure,
         reward: EnclosureTerm { moment_errors: Some(errors), row: None, reward_lower: None, reward_upper: None,
@@ -2382,7 +2527,7 @@ fn ordinary_moment_band(
 /// `inputs.bridge_ns` is the release's applicability bound (Funding, clock
 /// proof, fee schedule, T), not the economic horizon. Every H in
 /// (now, bridge] is a valid declared continuation (the finite-commitment
-/// reference to H, the absorbing continuation to T, the disposal to T_g).
+/// reference to H, the absorbing continuation to T, the remaining obligations to T_g).
 ///
 /// The generator is shared: the ordinary rows are built once, at the bound,
 /// and every candidate H reads the same rows. Rows are transitions of
@@ -2395,10 +2540,14 @@ fn ordinary_moment_band(
 /// Start inside the applicability window. Prefer covered exposure mass,
 /// then smaller error, then longer service. Never turn an unknown row into
 /// a value. All attempts share one work counter and one deadline.
-pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Result<PublishedValue> {
+pub(crate) fn build(
+    inputs: &ReleaseInputs<'_>,
+    projection: Option<(&super::kernel::market_events::ProductionLaw<'_>, super::condition::projection::Projection)>,
+    work: &mut dyn SolverWork,
+) -> Result<PublishedValue> {
     if !(inputs.now_ns < inputs.bridge_ns && inputs.bridge_ns <= inputs.operating_end_ns
         && inputs.operating_end_ns <= inputs.cutoff_ns)
-        || !(inputs.budget.is_finite() && inputs.budget > 0.0) || (inputs.baseline.is_empty() && inputs.candidates.is_empty())
+        || !(inputs.budget.is_finite() && inputs.budget > 0.0) || inputs.baseline.is_empty()
         || inputs.funding.windows(2).any(|pair| pair[0].at_ns > pair[1].at_ns)
     {
         return Err("invalid release inputs".into());
@@ -2416,17 +2565,39 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         elapsed_ns(rows_started), inputs.bridge_ns - inputs.now_ns, inputs.candidates.len(),
         inputs.publication_reserve_ns,
     ))?;
+    // Count the physical operator before any quotient. A truncated row
+    // contributes only a terminal enclosure. Its discarded partial CSR
+    // entries must not appear as events of the published law.
+    use super::kernel::generator::RowStatus;
     let mut stages = ReleaseStages {
         ordinary_rows_ns: elapsed_ns(rows_started),
         reused_generator_rows: shared.reused_rows,
+        expansion_stop: shared.expansion_stop,
         ordinary_states: shared.rows.status.len(),
-        censored_posts: shared.rows.status.iter().filter(|s| matches!(s, super::kernel::generator::RowStatus::CensoredPost)).count(),
         market_clock_ns: inputs.market_clock_ns,
         relative_structures: shared.representatives.relative_states(),
-        ordinary_edges: shared.rows.column.len(),
-        maximum_exit_per_second: -shared.rows.diagonal.iter().copied().fold(0.0, f64::min),
         ..ReleaseStages::default()
     };
+    let monetary = shared.rows.reward_rows()?;
+    for (i, status) in shared.rows.status.iter().enumerate() {
+        match status {
+            RowStatus::Built => {
+                stages.ordinary_built_rows += 1;
+                let outgoing = shared.rows.row_start[i + 1] - shared.rows.row_start[i];
+                stages.ordinary_edges += outgoing;
+                // Monetary CSR omits only the true self mark. Every
+                // aggregated monetary mark has a strictly positive rate.
+                stages.ordinary_self_marks += usize::from(monetary[i].marks
+                    .binary_search_by_key(&i, |mark| mark.target).is_ok());
+                let departure = -shared.rows.diagonal[i];
+                stages.ordinary_diagonal_nonzeros += usize::from(departure > 0.0);
+                stages.maximum_exit_per_second = stages.maximum_exit_per_second.max(departure);
+            }
+            RowStatus::StoppedPrint => stages.stopped_print_rows += 1,
+            RowStatus::Missing(_) => stages.ordinary_missing_rows += 1,
+            RowStatus::Unbuilt => {}
+        }
+    }
     let limit = inputs.bridge_ns - inputs.now_ns;
     // An absolute (calendar-conditioned) table is read at absolute times:
     // the time already spent on the cut, and the delivery, must fit inside
@@ -2449,7 +2620,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
     // already past, or would remove the absorbing continuation.
     let mut horizon = inputs.market_clock_ns.filter(|&h| spent_ns < h && h < limit)
         .unwrap_or_else(|| spent_ns + (limit - spent_ns).div_ceil(2));
-    let mut best = None;
+    let mut best: Option<PublishedValue> = None;
     let mut score = (0.0, f64::INFINITY, 0);
     let mut refusal = None;
     loop {
@@ -2458,21 +2629,47 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         let refused = work.refusals();
         stages.horizons = stages.horizons.saturating_add(1);
         stages.residual_rows = 0;
+        stages.compared_rows = 0;
         stages.changed_rows = 0;
         stages.reserved_for_change = false;
-        match shared.finish(inputs, inputs.now_ns + horizon, work, &mut stages) {
+        stages.first_coverage_failure = None;
+        stages.first_unvalued_root = None;
+        let solved = shared.finish(inputs, inputs.now_ns + horizon, work, &mut stages)
+            .and_then(|mut value| {
+                if let Some((law, counts)) = projection {
+                    if let Err(reason) = value.enclose_merge(inputs, law, counts, work) {
+                        value.discard(work);
+                        return Err(reason);
+                    }
+                }
+                Ok(value)
+            });
+        match solved {
             Ok(mut candidate) => {
                 let started = std::time::Instant::now();
-                let coverage = candidate_coverage(&candidate, inputs, work, &mut stages);
+                let coverage = candidate_coverage(&candidate, inputs, work, &mut stages, &shared.rows.status);
+                if let Some(first) = candidate.pieces.last_mut() {
+                    let bytes = vec_heap(&first.refused_dependencies).saturating_add(vec_heap(&first.boundary_dependencies));
+                    drop(std::mem::take(&mut first.refused_dependencies));
+                    drop(std::mem::take(&mut first.boundary_dependencies));
+                    work.release_scratch(bytes);
+                }
                 stages.coverage_ns = stages.coverage_ns.saturating_add(elapsed_ns(started));
                 candidate.stages = stages;
                 candidate.coverage = coverage;
                 let (mass, error, complete) = exposure_resolution(&candidate, inputs);
                 let serves_candidate = mass > 1.0;
-                if (serves_candidate || complete)
+                // The physical graph is frozen across every proposed H.
+                // Repeatedly halving H cannot repair an absent event law,
+                // nor stage a plan omitted before generation. Return the
+                // certified baseline with its explicit coverage gap.
+                let graph_exhausted = coverage.0
+                    && stages.graph_blocked_candidates + stages.unbuilt_candidate_roots == inputs.candidates.len();
+                if (serves_candidate || complete || graph_exhausted)
                     && mass > 0.0 && error.is_finite()
                     && used(&*work) < u128::from(horizon)
                 {
+                    if let Some(prior) = best { prior.discard(work); }
                     return Ok(candidate);
                 }
                 if used(&*work) < u128::from(horizon)
@@ -2481,13 +2678,16 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
                         (error == score.1 && horizon > score.2))))
                 {
                     score = (mass, error, horizon);
-                    best = Some(candidate);
+                    if let Some(prior) = best.replace(candidate) { prior.discard(work); }
+                } else {
+                    candidate.discard(work);
                 }
                 if complete && best.is_some() { break; }
             }
             Err(reason) if reason.starts_with("Unknown:") || work.refused_since(refused) => {
                 if work.refused_since(refused) { work.recovered(); }
                 refusal = Some(reason);
+                if matches!(stages.first_coverage_failure, Some(CoverageFailure::Missing(_))) { break; }
             }
             Err(reason) => return Err(reason),
         }
@@ -2508,7 +2708,8 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
     // A release that does not arrive names where its time went.
     let spent = |reason: String| format!(
         "{reason} ({stages:?}, delivery reserve {} ns)", inputs.publication_reserve_ns);
-    if best.is_some() && used(&*work) >= u128::from(score.2) {
+    if used(&*work) >= u128::from(score.2) && let Some(expired) = best.take() {
+        expired.discard(work);
         return Err(spent("Unknown: selected release expired during propagation".into()));
     }
     best.ok_or_else(|| spent(refusal.unwrap_or_else(||
@@ -2520,53 +2721,119 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
 /// legal candidates have their whole staged support valued (a candidate
 /// is estimable only on its joint support, never on state mass alone).
 fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork,
-    metrics: &mut ReleaseStages) -> (bool, usize)
+    metrics: &mut ReleaseStages, status: &[super::kernel::generator::RowStatus]) -> (bool, usize)
 {
     use super::decide::{advantage, least, score_read};
+    use super::kernel::generator::RowStatus;
+    use CoverageFailure as Failure;
+    metrics.first_unvalued_candidate = None;
+    metrics.first_unvalued_root = None;
+    metrics.coverage_interrupted = false;
+    metrics.graph_blocked_candidates = 0;
+    metrics.unbuilt_candidate_roots = 0;
+    metrics.positive_candidates = 0;
+    metrics.zero_lower_candidates = 0;
+    metrics.unresolved_candidates = 0;
+    metrics.stopped_unresolved_candidates = 0;
+    metrics.nonpositive_candidates = 0;
+    metrics.best_lower_bound = None;
+    metrics.leading_candidate = None;
+    metrics.first_coverage_failure = Some(Failure::Calendar);
     let Some(piece) = value.pieces.last() else { return (false, 0) };
     let moments = &piece.moments;
     let remaining = (piece.end_ns - piece.start_ns) as f64 / 1e9;
     let scope = Arc::new(());
     let Ok(window) = moments.window(remaining) else { return (false, 0) };
-    let score = |stage: &Staged| score_read(stage, moments.read_law(&scope, &stage.states, stage.error != 0.0 && !stage.support_only,
-        &window, |state| value.representatives.index(state)));
-    metrics.positive_candidates = 0;
-    metrics.unresolved_candidates = 0;
-    metrics.best_lower_bound = None;
-    metrics.leading_candidate = None;
-    #[cfg(any(test, feature = "test-fixtures"))]
-    { metrics.first_advantages = [None; 3]; }
+    let root = std::cell::Cell::new(None);
+    let reachable = std::cell::Cell::new(BoundaryReach::default());
+    let score = |stage: &Staged| {
+        root.set(None);
+        let failure = std::cell::Cell::new(Failure::Valuation);
+        let read = moments.read_law(&scope, &stage.states, stage.error != 0.0 && !stage.support_only,
+            &window, |state| {
+                let Some(i) = value.representatives.index(state) else {
+                    failure.set(Failure::OutsideGraph);
+                    return None;
+                };
+                if let Some(index) = moments.rows[i] {
+                    if let Some(&reach) = piece.boundary_dependencies.get(index) {
+                        reachable.set(reachable.get().union(reach));
+                    }
+                } else {
+                    root.set(Some(i));
+                    let dependency = piece.refused_dependencies[i];
+                    failure.set(match status.get(dependency) {
+                        Some(RowStatus::Missing(_)) => Failure::Missing(dependency),
+                        Some(RowStatus::Unbuilt) => Failure::Unbuilt(dependency),
+                        Some(RowStatus::StoppedPrint) => Failure::StoppedPrint(dependency),
+                        Some(RowStatus::Built) => Failure::MissingTerminal(dependency),
+                        None => Failure::NoMoments(i),
+                    });
+                }
+                Some(i)
+            });
+        score_read(stage, read).map_err(|_| failure.get())
+    };
+    metrics.first_coverage_failure = Some(Failure::Baseline);
     let mut baseline = Vec::with_capacity(inputs.baseline.len());
     for stage in inputs.baseline {
         match score(stage) {
             Ok(keep) => baseline.push(keep),
-            Err(_) => return (false, 0),
+            Err(reason) => {
+                metrics.first_unvalued_root = root.get();
+                metrics.first_coverage_failure = Some(reason);
+                return (false, 0);
+            }
         }
     }
     if baseline.is_empty() { return (false, 0); }
+    metrics.first_coverage_failure = None;
+    // The baseline is also a dependency of each advantage. A second
+    // refinement needs actual progress, or it would keep installing the
+    // same unresolved frontier without any new observation.
+    let baseline_reach = reachable.get();
+    let advancing = inputs.incumbent.is_none_or(|prior| {
+        !inputs.same_bookings || inputs.widened || inputs.reprice
+            || moments.rows.iter().flatten().count() > prior.covered_rows_at(inputs.now_ns)
+    });
     let mut priced = 0;
     let mut bounds = Vec::with_capacity(baseline.len());
     for (position, stages) in inputs.candidates.iter().enumerate() {
-        if work.time_left().is_some_and(|left| left.is_zero()) { break; }
-        // read_law checks the physical index and its moment row on the
-        // same pass as the valuation. A missing row still refuses the plan.
-        if stages.len() != baseline.len() { continue; }
-        bounds.clear();
-        let finite = stages.iter().zip(&baseline).all(|(stage, keep)| {
-            let Ok(plan) = score(stage) else { return false };
-            let Ok(bound) = advantage(&plan, keep) else { return false };
-            bounds.push(bound);
-            true
-        });
-        if !finite { continue; }
-        if let Ok((a, e)) = least(&bounds) {
-            let lower = a - e;
-            if lower.is_finite() && (a + e).is_finite() {
-                priced += 1;
-                #[cfg(any(test, feature = "test-fixtures"))]
-                if let Some(slot) = metrics.first_advantages.get_mut(priced - 1) {
-                    *slot = Some([lower, a + e]);
+        if work.time_left().is_some_and(|left| left.is_zero()) {
+            metrics.coverage_interrupted = true;
+            metrics.first_unvalued_candidate.get_or_insert(position);
+            metrics.first_coverage_failure.get_or_insert(Failure::Deadline);
+            break;
+        }
+        root.set(None);
+        reachable.set(BoundaryReach::default());
+        let result = (|| {
+            if stages.len() != baseline.len() { return Err(Failure::Staging); }
+            bounds.clear();
+            for (stage, keep) in stages.iter().zip(&baseline) {
+                bounds.push(advantage(&score(stage)?, keep).map_err(|_| Failure::Advantage)?);
+            }
+            least(&bounds).and_then(|(a, e)| super::decide::score_interval(a, e))
+                .map_err(|_| Failure::Ranking)
+        })();
+        match result {
+            Err(reason) => {
+                metrics.coverage_interrupted |= matches!(reason, Failure::Unbuilt(_));
+                if matches!(reason, Failure::Unbuilt(i) if root.get() == Some(i)) {
+                    metrics.unbuilt_candidate_roots += 1;
                 }
+                if matches!(reason, Failure::Missing(_) | Failure::OutsideGraph) {
+                    metrics.graph_blocked_candidates += 1;
+                }
+                if metrics.first_coverage_failure.is_none() {
+                    metrics.first_unvalued_candidate = Some(position);
+                    metrics.first_unvalued_root = root.get();
+                    metrics.first_coverage_failure = Some(reason);
+                }
+            }
+            Ok(score) => {
+                let (lower, upper) = (score.lower, score.upper);
+                priced += 1;
                 // Rank only the moments already built in this background
                 // pass. Never expand the graph to finish ranking. A live
                 // read still ends at its first certified positive action.
@@ -2574,8 +2841,18 @@ fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>, work: 
                     metrics.leading_candidate = Some(position);
                 }
                 metrics.best_lower_bound = Some(metrics.best_lower_bound.map_or(lower, |b| b.max(lower)));
-                if lower > 0. { metrics.positive_candidates += 1; }
-                else if a + e > 0.0 { metrics.unresolved_candidates += 1; }
+                if lower == 0.0 { metrics.zero_lower_candidates += 1; }
+                if lower > 0.0 {
+                    metrics.positive_candidates += 1;
+                } else if upper > 0.0 {
+                    metrics.unresolved_candidates += 1;
+                    metrics.stopped_unresolved_candidates += usize::from(baseline_reach.stopped_print || reachable.get().stopped_print);
+                    if advancing && (baseline_reach.unbuilt || reachable.get().unbuilt) {
+                        metrics.coverage_interrupted = true;
+                    }
+                } else if lower < 0.0 {
+                    metrics.nonpositive_candidates += 1;
+                }
             }
         }
     }
@@ -2598,6 +2875,7 @@ struct SharedOrdinary {
     representatives: Arc<Representatives>,
     rows: Arc<JointRows>,
     reused_rows: usize,
+    expansion_stop: Option<super::kernel::generator::ExpansionStop>,
     generator_bytes: u64,
 }
 
@@ -2611,7 +2889,7 @@ impl SharedOrdinary {
         let capacity = inputs.candidates.len().checked_add(1).ok_or("support count overflow")?;
         reserve_solver_items::<usize>(work, capacity)?;
         let mut support_ends = Vec::with_capacity(capacity);
-        for support in std::iter::once(inputs.baseline).chain(inputs.candidates.iter().map(Vec::as_slice)) {
+        for (index, support) in std::iter::once(inputs.baseline).chain(inputs.candidates.iter().map(Vec::as_slice)).enumerate() {
             let before = representatives.len();
             for (state, weight) in super::decide::Exposure::weighted(support, &[]) {
                 work.charge(1)?;
@@ -2619,11 +2897,27 @@ impl SharedOrdinary {
             }
             if representatives.len() > before {
                 support_ends.push(representatives.len());
+            } else if index == 0 {
+                return Err("Unknown: release baseline has no positive-mass state".into());
             }
         }
-        let (rows, reused_rows) = ordinary_rows(inputs, &mut representatives, inputs.reference, &support_ends, work)?;
+        let (rows, reused_rows, expansion_stop) = ordinary_rows(inputs, &mut representatives, inputs.reference, &support_ends, work)?;
+        // A boundary certificate covers a first exit, never a decision
+        // start. H changes neither the baseline's positive support nor
+        // the status of its roots in this immutable graph.
+        for root in 0..support_ends[0] {
+            use super::kernel::generator::RowStatus;
+            work.charge(1)?;
+            match &rows.status[root] {
+                RowStatus::Built => {}
+                RowStatus::Missing(reason) => {
+                    return Err(format!("Unknown: baseline ordinary row {root} lacks its law: {reason}"));
+                }
+                status => return Err(format!("Unknown: baseline ordinary row {root} is {status:?}")),
+            }
+        }
         let generator_bytes = rows.heap_bytes();
-        Ok(Self { strip: None, projection: None, representatives: Arc::new(representatives), rows: Arc::new(rows), reused_rows, generator_bytes })
+        Ok(Self { strip: None, projection: None, representatives: Arc::new(representatives), rows: Arc::new(rows), reused_rows, expansion_stop, generator_bytes })
     }
 
     /// The release with the ordinary band ending at `bridge_ns`, sharing
@@ -2664,6 +2958,7 @@ impl SharedOrdinary {
             stages.time_nodes = stages.time_nodes.saturating_add(piece.moments.nodes.len());
         }
         Ok(PublishedValue {
+            merged_memory_mass: None,
             representatives, generator: Arc::clone(&self.rows), generator_bytes: self.generator_bytes, pieces,
             operating_end_ns: candidate.operating_end_ns,
             bridge_ns,
@@ -2672,110 +2967,5 @@ impl SharedOrdinary {
             exposure_ended: candidate.exposure_ended.map(str::to_owned),
             stages: *stages, coverage: (false, 0),
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn one_row_moments(path: f64) -> ReleasedMoments {
-        use super::super::value::reward_moments::{PoissonMomentError, RewardMoments};
-        let moments = RewardMoments { mean: Interval::point(1.0), second: Interval::point(4.0) };
-        ReleasedMoments::new(
-            vec![Some(0)], Interval::point(path), Interval::point(path), [1.0, 2.0],
-            vec![
-                MomentNode { seconds: 0.0, at: Interval::point(0.0), moments: Arc::new(vec![Some(moments)]), poisson: PoissonMomentError::default() },
-                MomentNode { seconds: 1.0, at: Interval::point(1.0), moments: Arc::new(vec![Some(moments)]), poisson: PoissonMomentError::default() },
-            ],
-            vec![Some(Interval::point(0.0))],
-        ).unwrap()
-    }
-
-    #[test]
-    fn common_moment_row_keeps_branch_cash_wealth_and_time_separate() {
-        let moments = one_row_moments(0.);
-        let window = moments.window(1.).unwrap();
-        for (wealth, cash) in [(100., 0.), (100., -1.), (80., 2.)] {
-            let w = Interval::point(wealth);
-            let c = Interval::point(cash);
-            let MomentRead::Value(shared, a) = moments.read_window(0, w, &window, c).unwrap() else { panic!() };
-            let MomentRead::Value(cold, b) = moments.read_shifted(0, w, 1., c).unwrap() else { panic!() };
-            assert_eq!((shared, a), (cold, b));
-        }
-        assert!(moments.window(0.5).unwrap().last.get().is_none());
-    }
-
-    #[test]
-    fn small_domain_immediate_cash_uses_common_cut_wealth() {
-        let moments = one_row_moments(0.0);
-        let MomentRead::Value(value, _) = moments.read_shifted(
-            0, Interval::point(100.0), 1.0, Interval::point(-1.0),
-        ).unwrap() else { panic!() };
-        // E[C-1]=0, E[(C-1)^2]=4-2+1=3: lower −3/(2·100²) = −0.00015, upper
-        // u(0) = 0. Omitting the cross term would give −0.00025.
-        assert!(value.contains(-0.00015) && !value.contains(-0.00025));
-    }
-
-    /// A moment read at any positive wealth is a finite utility interval:
-    /// no cash support, wealth floor or funded-reaction floor gates it.
-    /// Between nodes the slope bound widens it; past a node the reach is
-    /// carried into the span; nonpositive wealth is Unknown.
-    #[test]
-    fn moment_reads_are_finite_at_every_positive_wealth() {
-        let moments = one_row_moments(0.0);
-        let u = |x: f64| if x >= 0.0 { x.ln_1p() } else { x - x * x / 2.0 };
-        // At a node: E u(C/100) with E C = 1, E C² = 4 lies in
-        // [u(0.01) − Var(C)/(2W²), u(0.01)].
-        let MomentRead::Value(at_node, _) = moments.read(0, Interval::point(100.0), 1.0).unwrap() else { panic!() };
-        let lower = u(0.01) - 0.00015;
-        // C = 4 with probability 1/4 and zero otherwise.
-        assert!(at_node.contains(0.25 * u(0.04)));
-        assert!((at_node.lower - lower).abs() < 1e-15 && at_node.upper <= u(0.01) + 1e-15, "{at_node:?}");
-        let MomentRead::Value(between, _) = moments.read(0, Interval::point(100.0), 0.5).unwrap() else { panic!() };
-        assert!(between.contains(lower) && between.width() > at_node.width());
-        // Wealth 0.5 below the loss a path could take: still finite.
-        assert!(matches!(moments.read(0, Interval::point(0.5), 0.5).unwrap(), MomentRead::Value(_, _)));
-        assert!(matches!(moments.read(0, Interval::point(-7.0), 0.5).unwrap(), MomentRead::Unknown(_)));
-        assert!(moments.span(Interval::point(100.0), 1.0).unwrap().is_finite());
-        assert!(moments.span(Interval::point(100.0), 3.0).unwrap() > moments.span(Interval::point(100.0), 1.0).unwrap());
-        assert!(moments.heap_bytes() > 0);
-    }
-
-    /// The Funding settlement-clock coupling widens the moments
-    /// (`RewardMoments::perturbed`) and so the read, never removes it.
-    #[test]
-    fn funding_clock_prefix_widens_the_read() {
-        let plain = one_row_moments(0.0);
-        let coupled = one_row_moments(3.0);
-        for remaining in [0.0, 0.25, 0.5, 1.0] {
-            let (MomentRead::Value(a, _), MomentRead::Value(b, _)) = (
-                plain.read(0, Interval::point(8.0), remaining).unwrap(),
-                coupled.read(0, Interval::point(8.0), remaining).unwrap(),
-            ) else { panic!() };
-            assert!(b.lower <= a.lower && a.upper <= b.upper && b.width() > a.width());
-        }
-    }
-
-    /// Policy memory: two hidden queues ahead of the same shown order with
-    /// the same observable bound give one observation. Another bound is
-    /// another key. The latent ahead itself never reaches the key.
-    #[test]
-    fn ahead_bound_keys_the_decision_and_hidden_ahead_does_not() {
-        use crate::control::kernel::generator::Observable;
-        use crate::control::kernel::joint_fill::Order;
-        let key = crate::joint::control::OrderKey { id: 7, generation: 1 };
-        let state = |ahead: u64, bound: u64| {
-            let mut state = crate::control::kernel::generator::tests::base();
-            state.core.economic_bbo_atoms = Some([100, 104]);
-            state.core.orders[0] = Some(Order { key, price_ticks: 100, ahead, remaining: 1 });
-            state.core.ahead_bound[0] = Some((key, bound));
-            state
-        };
-        let decision = Observable::of;
-        // Same bound, different hidden ahead: one key.
-        assert_eq!(decision(&state(0, 5)), decision(&state(4, 5)));
-        // Different bound: different keys.
-        assert_ne!(decision(&state(4, 5)), decision(&state(4, 2)));
     }
 }

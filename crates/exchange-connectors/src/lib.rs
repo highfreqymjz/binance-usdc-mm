@@ -1,12 +1,11 @@
-//! Venue adapters around the single mm-core. No strategy or account defaults.
-//!
-//! The configured `Venue` selects the production Binance `ExecutionAdapter`.
+//! Binance USD-M connector for mm-core.
 /// The git commit this binary was built from (`build.rs`).
 pub const SOURCE_COMMIT: &str = env!("MM_SOURCE_COMMIT");
 /// The tree had no changes or untracked files when it was built.
 pub const SOURCE_CLEAN: bool = matches!(env!("MM_SOURCE_CLEAN").as_bytes(), b"true");
-pub mod adapter;
-pub mod adapters;
+#[cfg(not(target_os = "linux"))]
+compile_error!("The trading runtime requires a Linux target.");
+
 pub mod auth;
 pub mod execution;
 pub mod fees;
@@ -18,21 +17,10 @@ pub mod private;
 pub mod rest;
 pub mod runlog;
 pub mod stage_marks;
-pub use adapter::ExecutionAdapter;
 pub mod protocol;
 pub use mm_core::rules::{LimitRules, PriceBand};
 pub use mm_core::{Result, Units, atoms, wide_atoms};
 
-/// Shared erased-serde Json trait, used to compare serde_json values across
-/// modules without tying them to a concrete type.
-pub trait Json {
-    fn json(&self) -> serde_json::Value;
-}
-impl<T: serde::Serialize> Json for T {
-    fn json(&self) -> serde_json::Value {
-        serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
-    }
-}
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -53,11 +41,6 @@ impl Environment {
     }
 }
 impl Venue {
-    pub(crate) fn execution_adapter(self) -> &'static dyn ExecutionAdapter {
-        match self {
-            Self::Binance => &adapters::binance::BinanceAdapter,
-        }
-    }
     pub fn name(self) -> &'static str {
         "binance"
     }
@@ -87,20 +70,8 @@ impl Venue {
     /// The private (user data) connection. Binance carries the listen key in
     /// the path of the `/private` route.
     /// <https://developers.binance.com/docs/derivatives/usds-margined-futures/user-data-streams/Connect>
-    pub fn private_websocket_route(
-        self,
-        listen_key: Option<&str>,
-    ) -> Result<(&'static str, String)> {
-        let key = listen_key.ok_or("missing Binance listen key")?;
-        if !key.is_empty()
-            && key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            Ok((self.websocket_host(), format!("/private/ws/{key}")))
-        } else {
-            Err("invalid Binance listen key".into())
-        }
+    pub(crate) fn private_websocket_route(self, key: &str) -> (&'static str, String) {
+        (self.websocket_host(), format!("/private/ws/{key}"))
     }
     fn websocket_host(self) -> &'static str {
         "fstream.binance.com"
@@ -177,6 +148,13 @@ pub mod operating_report;
 /// economics of the running Trader, per window (#408).
 pub mod operating_metrics;
 mod learning_window;
-#[cfg(test)]
-mod engine_rig;
 mod wake;
+
+/// Give each active producer one chance, then yield if another average
+/// item would consume the rest of this turn. Recompute on every handoff.
+fn batch_due(start: std::time::Instant, completed: usize, budget: std::time::Duration) -> bool {
+    if completed == 0 { return false; }
+    let elapsed = start.elapsed();
+    let remaining = budget.saturating_sub(elapsed);
+    elapsed.as_nanos() >= remaining.as_nanos().saturating_mul(completed as u128)
+}

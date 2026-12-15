@@ -1,0 +1,34 @@
+{
+  "symbol": "SOLUSDC",
+  "leverage": 5,
+  "command_key": "hmac",
+  "maximum_record_bytes": 33554432,
+  "core_wal_segment_bytes": 134217728,
+  "minimum_wal_bytes": 1073741824,
+  "throttle_margin_ms": 5000,
+  "safety_policy": {
+    "provenance": "live-first-install",
+    "health_ttl_ms": 5000,
+    "countdown_ms": 30000,
+    "delivery_budget_ms": 1000
+  },
+  "lease_ms": 6000,
+  "maximum_admission_ms": 350,
+  "maximum_cycle_ms": 950,
+  "full_valid_ms": 900000,
+  "scheduling": {
+    "decision_ms": 5,
+    "delivery_margin_ms": 100,
+    "maximum_unconverged_cycles": 8,
+    "maximum_recovery_backoff_ms": 60000,
+    "watchdog_maximum_source_records": 1000000
+  },
+  "runlog": {
+    "maximum_file_bytes": 67108864,
+    "maximum_file_age_ms": 1000,
+    "maximum_total_bytes": 134217728,
+    "debug_window_ms": 60000,
+    "queue_capacity": 4096,
+    "latency_window_ms": 10000
+  }
+}

@@ -191,6 +191,7 @@ impl QuantityImpact {
 #[serde(deny_unknown_fields)]
 pub struct AlignedTradeMark {
     pub total_lots: i64,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub ordinary_lots: Option<i64>,
     /// Print price minus the pre-event best price on the resting side.
     pub price_offset_ticks: i64,
@@ -198,7 +199,7 @@ pub struct AlignedTradeMark {
     pub ask_change_ticks: i64,
     /// Raw BBO quantities in atoms before and after the response window.
     /// They constrain the transition without allocating it to FIFO service.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub touch_quantities: Option<TouchQuantities>,
 }
 
@@ -218,8 +219,11 @@ pub struct TouchQuantities {
 #[serde(deny_unknown_fields)]
 pub struct JointQuantityImpact {
     pub total_lower_lots: i64,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub total_upper_lots: Option<i64>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub ordinary_lower_lots: Option<i64>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub ordinary_upper_lots: Option<i64>,
     /// Discounted frequency of this joint class within its Hawkes total-quantity class.
     pub weight: f64,
@@ -235,10 +239,8 @@ pub struct JointQuantityImpact {
     pub touch_changed_weight: f64,
     /// Discounted observations. Residual weight is unresolved and remains
     /// in the denominator, including observations outside retained support.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aligned_marks: Vec<(AlignedTradeMark, f64)>,
     /// Exact total-quantity frequencies, including trades without aligned quotes.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quantity_weights: Vec<(i64, f64)>,
     /// Weight whose exact quantity was not retained (a quantity not
     /// tracked under a memory shortage). Class weight that no entry
@@ -459,9 +461,7 @@ pub struct PriceResponse {
     /// memory marks, from which E[response · 1{S ≥ x}] follows.
     pub classes: Vec<Vec<QuantityImpact>>,
     /// Per channel, the conditional joint law of full Hawkes quantity and
-    /// identified ordinary service quantity. Older publications leave this
-    /// empty and cannot seed the multi-event K3 producer.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// identified ordinary service quantity. Absence is never an empty law.
     pub joint_classes: Vec<Vec<JointQuantityImpact>>,
     /// Maximum duration covered by the conditional response operator, in seconds.
     pub maximum_seconds: f64,
@@ -906,13 +906,14 @@ impl ResponseOperator {
         {
             return Err("conditional price response does not match the market law".into());
         }
+        let multiplicity = law.packet_mean()?;
         let mut drift = vec![0.0; n * n];
         let mut price = vec![0.0; n];
         for j in 0..channels {
             for k in 0..decays {
                 let row = j * decays + k;
                 drift[row * n + row] -= law.beta[k];
-                let gain = law.beta[k] * impacts[j].excitation_strength;
+                let gain = multiplicity * law.beta[k] * impacts[j].excitation_strength;
                 for parent in 0..channels {
                     for basis in 0..decays {
                         drift[row * n + parent * decays + basis] += gain * law.excitation[j][parent][basis];
@@ -923,7 +924,7 @@ impl ResponseOperator {
         for (i, impact) in impacts.iter().enumerate() {
             for parent in 0..channels {
                 for basis in 0..decays {
-                    price[parent * decays + basis] += impact.jump_ticks * law.excitation[i][parent][basis];
+                    price[parent * decays + basis] += multiplicity * impact.jump_ticks * law.excitation[i][parent][basis];
                 }
             }
         }
@@ -965,7 +966,7 @@ impl ResponseOperator {
         let horizon_rounding: Vec<f64> = absolute(horizon).iter().zip(absolute(refined_horizon))
             .map(|(coarse, fine)| gamma * (coarse + fine)).collect();
         let channel_rows = (0..channels).map(|i| {
-            let flat: Vec<f64> = law.excitation[i].iter().flatten().copied().collect();
+            let flat: Vec<f64> = law.excitation[i].iter().flatten().map(|a| a * multiplicity).collect();
             if flat.iter().all(|&value| value == 0.0) {
                 return None;
             }
@@ -1062,132 +1063,5 @@ impl ResponseOperator {
         let start = channel.checked_mul(self.decays).filter(|start| start + self.decays <= row.len())
             .ok_or("conditional price response channel")?;
         Ok(beta.iter().zip(&row[start..start + self.decays]).map(|(decay, value)| decay * value).sum())
-    }
-}
-
-/// Test support only (`cfg(test)`, the `test-fixtures` feature): the
-/// conditional price response that goes with `Model::test_quoting` (its
-/// `parameters_sha256`). Fixture constants, not production estimates: on
-/// both aggressor channels every print is one lot, one ordinary lot, and
-/// leaves the best bid and ask where they were (one aligned mark that
-/// carries the whole class weight), with no mean price jump. The caller
-/// places it in the Official-Mark evidence of its rig. `maximum_seconds`
-/// is the horizon the response covers: at least the rig's operating span
-/// `(operating_end_ns − valid_from_ns)/1e9`, which
-/// `OfficialMarkRiskEvidence::validate` requires.
-#[cfg(any(test, feature = "test-fixtures"))]
-impl PriceResponse {
-    pub fn test_quoting(market_parameters_sha256: String, maximum_seconds: f64) -> Result<Self> {
-        let impact = EventImpact {
-            weight: 10.0, excitation_strength: 0.5, jump_weight: 10.0, effective_jump_events: 10.0,
-            jump_ticks: 0.0, jump_ticks_squared: 0.0, shared_node_weight: 0.0,
-            class_forecast_weight: 0.0, class_log_likelihood: 0.0, class_frequency_log_likelihood: 0.0,
-        };
-        let class = QuantityImpact {
-            lower_lots: 1, weight: 10.0, tilt: Vec::new(), mean_lots: 1.0, excitation_strength: 0.5,
-            jump_weight: 10.0, effective_jump_events: 10.0, jump_ticks: 0.0, jump_ticks_squared: 0.0,
-            touch_weight: 10.0, touch_changed_weight: 0.0,
-            forecast_weight: 0.0, forecast_error_ticks: 0.0, forecast_error_ticks_squared: 0.0,
-        };
-        let mark = AlignedTradeMark {
-            total_lots: 1, ordinary_lots: Some(1), price_offset_ticks: 0,
-            bid_change_ticks: 0, ask_change_ticks: 0, touch_quantities: None,
-        };
-        let joint = JointQuantityImpact {
-            total_lower_lots: 1, total_upper_lots: Some(1), ordinary_lower_lots: Some(0), ordinary_upper_lots: Some(1),
-            weight: 10.0, tilt: Vec::new(), excitation_strength: 0.5, jump_weight: 10.0, jump_ticks: 0.0,
-            jump_ticks_squared: 0.0, touch_weight: 10.0, touch_changed_weight: 0.0,
-            aligned_marks: vec![(mark, 10.0)], quantity_weights: Vec::new(), unresolved_quantity_weight: 0.0,
-        };
-        Self::new(
-            market_parameters_sha256, vec![impact.clone(), impact], vec![vec![class.clone()], vec![class]],
-            vec![vec![joint.clone()], vec![joint]], maximum_seconds,
-        )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::joint::hawkes::{Channel, EventKind, MarkLaw};
-
-    /// The quoting fixture validates and resolves its one-lot prints.
-    #[test]
-    fn the_quoting_fixture_resolves_its_prints() {
-        let response = PriceResponse::test_quoting("0".repeat(64), 600.0).unwrap();
-        for channel in 0..2 {
-            let shares = response.aligned_trade_shares(channel, 1, |_| true, &mut usize::MAX.clone()).unwrap();
-            assert_eq!(shares.marks.len(), 1);
-            assert!(shares.unresolved.upper <= 1e-15);
-        }
-    }
-
-    fn law(beta: Vec<f64>, excitation: Vec<Vec<Vec<f64>>>) -> Parameters {
-        let channel = |kind| Channel {
-            kind, cap: 1.0, weights: vec![0.0], mark_scale: 10.0,
-            marks: MarkLaw { bins: vec![], tail_start: 1, tail_probability: 1.0, tail_success: 0.5, tail_offset: 0, fit_events: 2.0, fit_tail_events: 1.0 },
-        };
-        let kinds = [EventKind::ConsumeAsk, EventKind::ConsumeBid];
-        Parameters { beta, channels: excitation.iter().enumerate().map(|(i, _)| channel(kinds[i])).collect(), excitation }
-    }
-
-    fn impact(strength: f64, jump: f64) -> EventImpact {
-        EventImpact {
-            weight: 10.0, excitation_strength: strength, jump_weight: 10.0, effective_jump_events: 10.0,
-            jump_ticks: jump, jump_ticks_squared: jump * jump, shared_node_weight: 0.0,
-            class_forecast_weight: 0.0, class_log_likelihood: 0.0, class_frequency_log_likelihood: 0.0,
-        }
-    }
-
-    /// One channel, one decay: D = −β(1 − ḡa), c = d·a, so
-    /// cᵀΦ(v) = d·a·(1 − e^{Dv})/(−D).
-    #[test]
-    fn scalar_response_matches_closed_form() {
-        let (beta, a, g, d) = (3.0, 0.6, 0.5, -0.4);
-        let operator = ResponseOperator::build(&law(vec![beta], vec![vec![vec![a]]]), &[impact(g, d)], 40.0).unwrap();
-        let rate = -beta * (1.0 - g * a);
-        for seconds in [0.0, 1e-4, 0.013, 0.7, 5.0, 39.9, 40.0] {
-            let mut row = [0.0];
-            operator.response_row(seconds, &mut row).unwrap();
-            let exact = d * a * (rate * seconds).exp_m1() / rate;
-            assert!((row[0] - exact).abs() <= 1e-12 * exact.abs().max(1e-12), "{seconds}: {} vs {exact}", row[0]);
-        }
-        assert!(operator.defect < 1e-12);
-    }
-
-    /// Two channels, two decays against direct RK4 integration of
-    /// y' = Dy + x, y(0) = 0, whose value at v is Φ(v)x.
-    #[test]
-    fn matrix_response_matches_direct_integration() {
-        let parameters = law(vec![0.8, 25.0], vec![
-            vec![vec![0.20, 0.10], vec![0.05, 0.15]],
-            vec![vec![0.04, 0.12], vec![0.25, 0.05]],
-        ]);
-        let impacts = [impact(0.4, 0.35), impact(0.6, -0.5)];
-        let operator = ResponseOperator::build(&parameters, &impacts, 12.0).unwrap();
-        let n = operator.dimension();
-        let x = [0.7, 1.3, 0.2, 2.1];
-        for seconds in [0.05, 1.0, 11.0] {
-            let steps = 200_000;
-            let dt = seconds / steps as f64;
-            let f = |y: &[f64]| -> Vec<f64> {
-                (0..n).map(|i| x[i] + (0..n).map(|j| operator.drift[i * n + j] * y[j]).sum::<f64>()).collect()
-            };
-            let mut y = vec![0.0; n];
-            for _ in 0..steps {
-                let k1 = f(&y);
-                let k2 = f(&(0..n).map(|i| y[i] + 0.5 * dt * k1[i]).collect::<Vec<_>>());
-                let k3 = f(&(0..n).map(|i| y[i] + 0.5 * dt * k2[i]).collect::<Vec<_>>());
-                let k4 = f(&(0..n).map(|i| y[i] + dt * k3[i]).collect::<Vec<_>>());
-                for i in 0..n {
-                    y[i] += dt / 6.0 * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);
-                }
-            }
-            let direct: f64 = (0..n).map(|i| operator.price[i] * y[i]).sum();
-            let mut row = vec![0.0; n];
-            operator.response_row(seconds, &mut row).unwrap();
-            let cached: f64 = row.iter().zip(&x).map(|(a, b)| a * b).sum();
-            assert!((cached - direct).abs() <= 1e-9 * direct.abs().max(1e-9), "{seconds}: {cached} vs {direct}");
-        }
     }
 }

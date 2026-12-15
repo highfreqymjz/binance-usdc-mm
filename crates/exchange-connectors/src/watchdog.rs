@@ -6,7 +6,7 @@ use crate::{
     daemon::{ConfigFile, Report},
     driver::Clock,
 };
-use mm_core::{engine::Engine, fencing::Authority, handoff::MonotonicClock};
+use mm_core::{engine::Engine, fencing::Authority};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -27,10 +27,7 @@ pub fn configuration_hash(config: &ConfigFile) -> Result<String> {
 fn executable_hash() -> Result<String> {
     // On Linux current_exe can name an unlinked old image after replacement;
     // /proc/self/exe continues to identify the actual running image.
-    #[cfg(target_os = "linux")]
     let path = PathBuf::from("/proc/self/exe");
-    #[cfg(not(target_os = "linux"))]
-    let path = std::env::current_exe().map_err(|e| e.to_string())?;
     let file = File::open(path).map_err(|e| e.to_string())?;
     let metadata = file.metadata().map_err(|e| e.to_string())?;
     if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAXIMUM_EXECUTABLE_BYTES {
@@ -380,45 +377,25 @@ pub struct Outcome {
     pub report: Option<Report>,
 }
 pub fn run(
-    config: ConfigFile,
+    mut config: ConfigFile,
     emergency_wal: PathBuf,
-    maximum_source_records: usize,
     duration: Option<Duration>,
 ) -> Result<Outcome> {
     // Before the wait for the primary's lease: a SIGTERM or SIGINT while
     // waiting ends the watchdog without a takeover (`signals`).
     crate::signals::install()?;
-    run_until(
-        config,
-        emergency_wal,
-        maximum_source_records,
-        duration,
-        crate::signals::requested(),
-    )
-}
-/// `run`, stopped while it waits for the primary's lease by `stop` (the
-/// flag the signal handler sets). Once the lease is
-/// taken the takeover runs as the service, whose production entry reads the
-/// handler's flag itself.
-fn run_until(
-    mut config: ConfigFile,
-    emergency_wal: PathBuf,
-    maximum_source_records: usize,
-    duration: Option<Duration>,
-    stop: &std::sync::atomic::AtomicBool,
-) -> Result<Outcome> {
+    let stop = crate::signals::requested();
     config.validate()?;
     let configuration_hash = configuration_hash(&config)?;
-    if maximum_source_records == 0
-        || emergency_wal == config.core_wal
-    {
+    let maximum_source_records = config.execution.scheduling.watchdog_maximum_source_records;
+    if emergency_wal == config.core_wal {
         return Err("watchdog requires bounded independent emergency storage".into());
     }
     let emergency_stop_file = emergency_wal.with_extension("stop");
     if emergency_stop_file.try_exists().map_err(|e| format!("inspect emergency stop file: {e}"))? {
         return Err("remove existing stop file before starting service".into());
     }
-    let credentials = crate::auth::Credentials::from_env(config.binding.venue)?;
+    let credentials = crate::auth::Credentials::from_env()?;
     let primary_execution = &config.execution;
     if primary_execution.emergency_only {
         return Err("watchdog requires the primary configuration".into());
@@ -468,7 +445,7 @@ fn run_until(
         .lease_ms
         .checked_mul(1_000_000)
         .ok_or("lease overflow")?;
-    let mut clock = Clock {
+    let clock = Clock {
         origin: Instant::now(),
         base_ns: 0,
         epoch: execution.clock_epoch.clone(),
@@ -492,6 +469,9 @@ fn run_until(
     // repeated lease heartbeats. A single bounded worker rechecks at lease/3;
     // its proof expires one lease after the check started, not after completion.
     readiness.invalidate();
+    let preflight_interval_ns = lease_ns / 3;
+    let poll_interval = Duration::from_nanos(preflight_interval_ns)
+        .min(Duration::from_millis(execution.scheduling.delivery_margin_ms));
     let term = loop {
         if duration.is_some_and(|d| started.elapsed() >= d)
             || stop.load(std::sync::atomic::Ordering::SeqCst)
@@ -503,6 +483,8 @@ fn run_until(
                 report: None,
             });
         }
+        let turn = Instant::now();
+        let mut wait = poll_interval;
         let sample = clock.fencing_sample()?;
         if let Some(worker) = &preflight_worker {
             match worker.result.try_recv() {
@@ -536,9 +518,12 @@ fn run_until(
                 preflight_pending = true;
                 next_preflight_ns = sample
                     .lower_ns
-                    .checked_add((lease_ns / 3).max(1))
+                    .checked_add(preflight_interval_ns)
                     .ok_or("watchdog preflight interval overflow")?;
             }
+        }
+        if preflight_worker.is_some() && !preflight_pending {
+            wait = wait.min(Duration::from_nanos(next_preflight_ns.saturating_sub(sample.lower_ns)));
         }
         if preflight.is_some_and(|proof| sample.upper_ns >= proof.valid_until_ns) {
             preflight = None;
@@ -562,7 +547,9 @@ fn run_until(
                 {
                     readiness.publish(&lease, &sample, proof)?;
                 }
-                if sample.lower_ns >= lease.valid_until_ns {
+                if sample.lower_ns < lease.valid_until_ns {
+                    wait = wait.min(Duration::from_nanos(lease.valid_until_ns - sample.lower_ns));
+                } else {
                     match authority.acquire(&owner, &sample, lease_ns) {
                         Ok(next) => break next.term,
                         Err(error) if error.starts_with("authority currently held") => {}
@@ -573,7 +560,7 @@ fn run_until(
             Err(error) if error.starts_with("authority currently held") => {}
             Err(error) => return Err(error),
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(wait.saturating_sub(turn.elapsed()));
     };
     readiness.invalidate();
     drop(preflight_worker);
@@ -594,7 +581,7 @@ fn run_until(
             maximum_source_records,
             config.wal_tail_policy,
             || {
-                if last_renew.elapsed().as_nanos() >= u128::from(lease_ns / 3) {
+                if last_renew.elapsed().as_nanos() >= u128::from(preflight_interval_ns) {
                     authority.renew(&owner, term, &clock.fencing_sample()?, lease_ns)?;
                     last_renew = Instant::now();
                 }

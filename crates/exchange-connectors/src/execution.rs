@@ -10,7 +10,6 @@ use mm_core::{
     contracts::Contract,
     engine::{CommandStatus, Engine, Event, Receipt, ReceiptOutcome, State},
     fencing::Authority,
-    handoff::{self, MonotonicClock},
     joint::{
         control::{Action, Command},
         controller::fingerprint,
@@ -84,8 +83,8 @@ impl Binding {
     }
     pub fn bind_engine(&self, engine: &mut Engine) -> Result<()> {
         self.check_state(engine.state())?;
-        let fingerprint = self.adapter_fingerprint()?;
-        if engine.state().adapter_binding.as_ref() != Some(&fingerprint) {
+        if engine.state().adapter_binding.is_none() {
+            let fingerprint = self.adapter_fingerprint()?;
             engine.apply(Event::BindAdapter { fingerprint })?;
         }
         Ok(())
@@ -120,11 +119,12 @@ pub enum Wire {
     Rest(WireRequest),
 }
 
-/// Pure preparation is reviewable offline. It grants no network authority.
-pub fn prepare(binding: &Binding, state: &State, command: &Command) -> Result<Wire> {
+/// Encode only the durable intent borrowed from the bound engine.
+fn prepare(binding: &Binding, state: &State, intent: &mm_core::engine::Intent) -> Result<Wire> {
+    let command = &intent.command;
     use crate::network::command::WsMethod;
     let mut params = command_parameters(binding, state, command)?;
-    let ordinary = state.commands.get(&command.id).is_some_and(mm_core::engine::Intent::is_ordinary);
+    let ordinary = intent.is_ordinary();
     let rest = |path: &str, method: &str, parameters| Wire::Rest(WireRequest {
         method: method.into(), path: path.into(), parameters,
     });
@@ -144,21 +144,8 @@ pub fn prepare(binding: &Binding, state: &State, command: &Command) -> Result<Wi
 }
 
 /// The parameters of a durable command, named as both transports name them.
-/// Crate-visible for the protocol counterexamples (the same order on either
-/// transport).
-pub(crate) fn command_parameters(binding: &Binding, state: &State, command: &Command) -> Result<BTreeMap<String, String>> {
-    binding.check_state(state)?;
-    let intent = state
-        .commands
-        .get(&command.id)
-        .ok_or("command not durable")?;
-    if fingerprint(&intent.command)? != fingerprint(command)? {
-        return Err("changed durable command".into());
-    }
-    if let Action::Post { side, price, lots, .. } = &command.action {
-        if !matches!(side, -1 | 1) {
-            return Err("invalid wire side".into());
-        }
+fn command_parameters(binding: &Binding, state: &State, command: &Command) -> Result<BTreeMap<String, String>> {
+    if let Action::Post { price, lots, .. } = &command.action {
         let units = binding.contract.units();
         binding.contract.limits.check(
             price.checked_mul(units.tick).ok_or("wire price overflow")?,
@@ -203,7 +190,7 @@ pub(crate) fn command_parameters(binding: &Binding, state: &State, command: &Com
             p.insert("newClientOrderId".into(), binding.client_id(key.id)?);
             p.insert("type".into(), "LIMIT".into());
             p.insert("timeInForce".into(), "GTX".into());
-            order_fields(&mut p, binding, *side, qty(*lots)?, Some(price(*limit)?));
+            order_fields(&mut p, binding, *side, qty(*lots)?, Some(price(*limit)?))?;
         }
         Action::Amend {
             key,
@@ -224,7 +211,7 @@ pub(crate) fn command_parameters(binding: &Binding, state: &State, command: &Com
                 i8::try_from(order.order.side).map_err(|_| "invalid side")?,
                 qty(*total_lots)?,
                 Some(price(*limit)?),
-            );
+            )?;
         }
         Action::Reduce { side, lots, limit } => {
             if (limit.is_some() && !caps.reduce_only_limit)
@@ -251,7 +238,7 @@ pub(crate) fn command_parameters(binding: &Binding, state: &State, command: &Com
                 *side,
                 qty(*lots)?,
                 limit.map(price).transpose()?,
-            );
+            )?;
         }
     }
     Ok(p)
@@ -262,12 +249,13 @@ fn order_fields(
     side: i8,
     qty: String,
     price: Option<String>,
-) {
+) -> Result<()> {
     p.insert(
         "side".into(),
         match side {
             1 => "BUY",
-            _ => "SELL",
+            -1 => "SELL",
+            _ => return Err("invalid wire side".into()),
         }
         .into(),
     );
@@ -276,6 +264,7 @@ fn order_fields(
     if let Some(price) = price {
         p.insert("price".into(), price);
     }
+    Ok(())
 }
 pub struct DispatchOptions<'a> {
     pub accounting_time: TimeRange,
@@ -286,6 +275,40 @@ pub struct DispatchOptions<'a> {
     pub term: u64,
     pub timestamp_ms: u64,
 }
+/// Late or unusable evidence can impose restrictions. It cannot settle
+/// a throttle, attest account health or offset a reserved request.
+pub(crate) fn record_restrictions(engine: &mut Engine, response: &Response) -> Result<()> {
+    let (_, throttle, restriction) = response.usage();
+    if throttle.is_none() && restriction.is_none() { return Ok(()); }
+    let upper_server_ms = crate::rest::system_wall_ms()?
+        .saturating_add(crate::clock_check::uncertainty_ms(engine.state()));
+    apply_restrictions(engine, throttle, restriction, upper_server_ms)
+}
+
+pub(crate) fn restrict_account(engine: &mut Engine) -> Result<()> {
+    if !engine.state().halted.contains(crate::outcome::ACCOUNT_RESTRICTED_HALT) {
+        engine.apply(Event::Trip { reason: crate::outcome::ACCOUNT_RESTRICTED_HALT.into() })?;
+        engine.commit_pending()?;
+    }
+    Ok(())
+}
+
+fn apply_restrictions(engine: &mut Engine, throttle: Option<crate::rest::Throttle>,
+    restriction: Option<i64>, upper_server_ms: u64) -> Result<()> {
+    if restriction.is_some() {
+        restrict_account(engine)?;
+    }
+    if let Some(throttle) = throttle {
+        engine.apply(Event::RequestThrottled {
+            upper_server_ms,
+            retry_after_ms: throttle.retry_after_ms,
+            ban: throttle.ban,
+        })?;
+        engine.commit_pending()?;
+    }
+    Ok(())
+}
+
 /// What a response says about the venue's request limits, booked before
 /// anything else: a rate-limit answer blocks every further request until its
 /// cooldown ends, and reported usage counters (Binance `X-MBX-*` headers)
@@ -298,14 +321,14 @@ pub(crate) fn record_usage(
     time: TimeRange,
     request: Option<String>,
 ) -> Result<()> {
-    if let Some(throttle) = response.throttle() {
-        engine.apply(Event::RequestThrottled {
-            upper_server_ms: time.upper_ms,
-            retry_after_ms: throttle.retry_after_ms,
-            ban: throttle.ban,
-        })?;
-        engine.commit_pending()?;
-    } else if (200..300).contains(&response.status) {
+    let (accepted, throttle, restriction) = response.usage();
+    apply_restrictions(engine, throttle, restriction, time.upper_ms)?;
+    if !time.upper_ms.checked_sub(time.lower_ms)
+        .is_some_and(|span| span <= mm_core::request_budget::MAXIMUM_ACCOUNTING_RANGE_MS)
+    {
+        return Ok(());
+    }
+    if accepted {
         settle_throttle(engine, time.lower_ms)?;
     }
     let limits = &engine.state().requests.budget.limits;
@@ -313,7 +336,9 @@ pub(crate) fn record_usage(
         .counters
         .iter()
         .filter(|(name, _)| {
-            limits.get(*name).map(|l| l.window_ms) == crate::rest::counter_window_ms(name)
+            limits.get(*name).is_some_and(|limit| {
+                crate::rest::counter_window_ms(name) == Some(limit.window_ms)
+            })
         })
         .map(|(name, used)| (name.clone(), *used))
         .collect();
@@ -350,15 +375,6 @@ pub(crate) fn settle(
     evidence_hash: &str,
     receive_ns: Option<u64>,
 ) -> Option<String> {
-    use crate::outcome::account_restriction;
-    // The account itself is restricted: no write can succeed, so the
-    // account's trading health ends here, beside the command's own
-    // (unknown) outcome; only a complete reconciliation clears it.
-    if let Some(code) = account_restriction(response) {
-        if let Err(reason) = engine.apply(Event::Trip { reason: crate::outcome::ACCOUNT_RESTRICTED_HALT.into() }) {
-            return Some(format!("binance account restricted ({code}); halt not recorded: {reason}"));
-        }
-    }
     let state = engine.state();
     state.commands.get(&id)?;
     receipt_of(binding, state, id, response, evidence_hash)
@@ -378,7 +394,7 @@ pub(crate) fn receipt_of(
 ) -> Result<Receipt> {
     use crate::outcome::{Operation, Verdict, classify};
     let action = &state.commands.get(&id).ok_or("unknown command")?.command.action;
-    match classify(binding, Operation::of(action), response) {
+    match classify(binding, Operation::of(action, id), response) {
         Verdict::NotExecuted(rule) => Ok(refusal(id, evidence_hash.into(), Some(rule))),
         // An immediate order is only complete with its executions and final
         // state; the acknowledgement alone would leave it looking live.
@@ -386,7 +402,7 @@ pub(crate) fn receipt_of(
             Err("reduce acknowledgement awaits execution evidence".into())
         }
         Verdict::Accepted(order) => {
-            crate::reconcile::receipt(binding, state, id, &order, state.clock_ns).map(|mut r| {
+            crate::reconcile::write_receipt(binding, state, id, &order).map(|mut r| {
                 r.evidence = evidence_hash.into();
                 r
             })
@@ -528,16 +544,17 @@ enum Writer {
 
 /// The state of an ordinary ws-fapi write (`Writer::Ws`).
 struct WsWriter {
-    commands: std::sync::Arc<dyn crate::command_link::CommandSender>,
+    commands: std::sync::Arc<crate::network::command::CommandIo>,
     authority: Authority,
     owner: String,
     term: u64,
     watchdog: Option<crate::watchdog::Readiness>,
     increasing: bool,
-    clock: Box<dyn MonotonicClock + Send>,
+    clock: crate::driver::Clock,
     before: u64,
     maximum_admission_ns: u64,
     timeout_ns: u64,
+    completion_deadline_ns: u64,
     command_id: u64,
     attempt: Option<u64>,
     method: crate::network::command::WsMethod,
@@ -621,9 +638,9 @@ impl WsWriter {
                         attempt: self.attempt.ok_or("ws-fapi write without its Attempt")?,
                         method: self.method,
                         params: std::mem::take(&mut self.params),
-                        deadline_ns: limit_deadline,
+                        deadline_ns: limit_deadline.min(self.completion_deadline_ns),
                     };
-                    let sent = self.commands.send_validated(write, &mut || {
+                    let sent = self.commands.send_validated(write, || {
                         let handoff_now = self.clock.now_ns()?;
                         let handoff_sample = self.clock.fencing_sample()?;
                         if !final_window(
@@ -671,13 +688,10 @@ impl WsWriter {
         }
         let due = std::time::Instant::now() >= completion_deadline;
         match &self.sent {
-            Some(request) => match self.commands.take(request) {
-                Some(event) => {
-                    let received = self.clock.now_ns().ok();
-                    Some(crate::command_link::response_of(Some(event)).map(|response| (response, received)))
-                }
+            Some(request) => match self.commands.take(request, due) {
+                Some(event) => Some(crate::command_link::timed_response(Some(event))
+                    .map(|(response, received)| (response, Some(received)))),
                 None if due => {
-                    self.commands.abandon(request);
                     Some(crate::command_link::response_of(None).map(|response| (response, None)))
                 }
                 None => None,
@@ -714,6 +728,7 @@ pub struct AsyncDispatch {
     finished: bool,
     timeout_ns: u64,
     completion_deadline: std::time::Instant,
+    completion_deadline_ns: u64,
     durable_attempt: Option<u64>,
     cancel: bool,
     attempt_ns: u64,
@@ -723,337 +738,293 @@ pub struct AsyncDispatch {
 }
 impl AsyncDispatch {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn start<C: MonotonicClock + Clone + Send + 'static>(
+    pub(crate) fn start(
         engine: &mut Engine,
         binding: &Binding,
         id: u64,
         client: &Client,
         credentials: &Credentials,
         options: DispatchOptions<'_>,
-        clock: &mut C,
+        clock: &crate::driver::Clock,
         authority_path: std::path::PathBuf,
         watchdog: Option<crate::watchdog::Readiness>,
         paused: bool,
         waker: Option<crate::wake::Waker>,
-        commands: Option<&std::sync::Arc<dyn crate::command_link::CommandSender>>,
+        commands: Option<&std::sync::Arc<crate::network::command::CommandIo>>,
     ) -> Result<Self> {
-        #[cfg(feature = "live-orders")]
-        {
-            Self::start_live(
-                engine,
-                binding,
-                id,
-                client,
-                credentials,
-                options,
-                clock,
-                authority_path,
-                watchdog,
-                paused,
-                waker,
-                commands,
-            )
-        }
         #[cfg(not(feature = "live-orders"))]
         {
-            let _ = (
-                engine,
-                binding,
-                id,
-                client,
-                credentials,
-                options,
-                clock,
-                authority_path,
-                watchdog,
-                paused,
-                waker,
-                commands,
-            );
+            let _ = (engine, binding, id, client, credentials, options, clock,
+                authority_path, watchdog, paused, waker, commands);
             Err("live order transport is disabled in this build".into())
         }
-    }
-
-    #[cfg(feature = "live-orders")]
-    #[allow(clippy::too_many_arguments)]
-    fn start_live<C: MonotonicClock + Clone + Send + 'static>(
-        engine: &mut Engine,
-        binding: &Binding,
-        id: u64,
-        client: &Client,
-        credentials: &Credentials,
-        options: DispatchOptions<'_>,
-        clock: &mut C,
-        authority_path: std::path::PathBuf,
-        watchdog: Option<crate::watchdog::Readiness>,
-        paused: bool,
-        waker: Option<crate::wake::Waker>,
-        commands: Option<&std::sync::Arc<dyn crate::command_link::CommandSender>>,
-    ) -> Result<Self> {
-        binding.check_state(engine.state())?;
-        if client.venue != binding.venue || client.environment != binding.environment {
-            return Err("transport environment mismatch".into());
-        }
-        let timeout_ns =
-            u64::try_from(client.timeout().as_nanos()).map_err(|_| "timeout overflow")?;
-        let timeout_ms =
-            u64::try_from(client.timeout().as_millis()).map_err(|_| "timeout overflow")?;
-        if options.maximum_admission_ns < timeout_ns
-            || options.maximum_response_bytes == 0
-            || options.timestamp_ms < options.accounting_time.lower_ms
-            || options
-                .timestamp_ms
-                .checked_add(options.maximum_admission_ns.div_ceil(1_000_000))
-                .and_then(|time| time.checked_add(timeout_ms))
-                .is_none_or(|t| t > options.accounting_time.upper_ms)
+        #[cfg(feature = "live-orders")]
         {
-            return Err("asynchronous write outside admitted resource bounds".into());
-        }
-        binding.bind_engine(engine)?;
-        let command = &engine
-            .state()
-            .commands
-            .get(&id)
-            .ok_or("missing durable command")?
-            .command;
-        let wire = binding.venue.execution_adapter().prepare(binding, engine.state(), command)?;
-        // An ordinary command has one path, the command connection: without
-        // one it is not admitted at all (nothing staged, nothing sent).
-        let commands = match &wire {
-            Wire::Ws { .. } => Some(std::sync::Arc::clone(
-                commands.ok_or("ordinary command connection unavailable: no ws-fapi command channel")?,
-            )),
-            Wire::Rest(_) => None,
-        };
-        let ws = matches!(wire, Wire::Ws { .. });
-        let increasing = matches!(command.action, Action::Post { .. } | Action::Amend { .. });
-        let cancel = matches!(command.action, Action::Cancel { .. });
-        if increasing && watchdog.is_none() {
-            return Err(crate::watchdog::WATCHDOG_UNAVAILABLE.into());
-        }
-        let deadline = write_deadline(engine.state(), id)?;
-        let before = clock.now_ns()?;
-        let attempted = std::time::Instant::now();
-        let completion_deadline = std::time::Instant::now()
-            .checked_add(std::time::Duration::from_nanos(
-                options
-                    .maximum_admission_ns
-                    .checked_add(timeout_ns)
-                    .ok_or("asynchronous completion deadline overflow")?,
-            ))
-            .ok_or("asynchronous completion deadline overflow")?;
-        if !write_fits(deadline, before, options.maximum_admission_ns, timeout_ns) {
-            return Err(WRITE_NOT_COVERED.into());
-        }
-        // Fail before admission if authority cannot cover the complete request.
-        let sample = clock.fencing_sample()?;
-        let guard = options.authority.guard(
-            options.owner,
-            options.term,
-            &sample,
-            options.maximum_admission_ns,
-        )?;
-        if increasing {
-            watchdog
-                .as_ref()
-                .ok_or(crate::watchdog::WATCHDOG_UNAVAILABLE)?
-                .check(&guard.lease, &sample, options.maximum_admission_ns)?;
-        }
-        drop(guard);
-        // The Attempt's WAL sequence: the identity its ws-fapi write carries.
-        let mut attempt_sequence = None;
-        let durable_attempt = if increasing {
-            let sequence = engine.stage_command_attempt(id, before, options.accounting_time)?;
-            attempt_sequence = Some(sequence);
-            Some(sequence)
-        } else if cancel {
-            if !engine.state().safety_sendable(id, before) {
-                return Err(WRITE_NOT_COVERED.into());
+            if client.venue != binding.venue || client.environment != binding.environment {
+                return Err("transport environment mismatch".into());
             }
-            let sequence = engine.stage_cancel_attempt(id, before, options.accounting_time)?;
-            attempt_sequence = Some(sequence);
-            Some(sequence)
-        } else {
-            engine.take_command(id, before, options.accounting_time)?;
-            None
-        };
-        // Writes start paused until their Attempt record is durable and the
-        // reactor revalidates, including protective/economic cancels.
-        let revalidated: Result<()> = (|| {
-            let after = clock.now_ns()?;
-            if after < before || after.saturating_sub(before) > options.maximum_admission_ns {
-                return Err("durable admission exceeded its time bound".into());
-            }
-            engine.state().attempt_still_admissible(id, after)?;
-            let refreshed_deadline = write_deadline(engine.state(), id)?;
-            if after
-                .checked_add(timeout_ns)
-                .is_none_or(|t| t >= refreshed_deadline)
+            let timeout_ns =
+                u64::try_from(client.timeout().as_nanos()).map_err(|_| "timeout overflow")?;
+            let timeout_ms =
+                u64::try_from(client.timeout().as_millis()).map_err(|_| "timeout overflow")?;
+            if options.maximum_admission_ns < timeout_ns
+                || options.maximum_response_bytes == 0
+                || options.timestamp_ms < options.accounting_time.lower_ms
+                || options
+                    .timestamp_ms
+                    .checked_add(options.maximum_admission_ns.div_ceil(1_000_000))
+                    .and_then(|time| time.checked_add(timeout_ms))
+                    .is_none_or(|t| t > options.accounting_time.upper_ms)
             {
+                return Err("asynchronous write outside admitted resource bounds".into());
+            }
+            binding.bind_engine(engine)?;
+            let intent = engine.state().commands.get(&id).ok_or("missing durable command")?;
+            if intent.command.id != id {
+                return Err("durable command identity mismatch".into());
+            }
+            let command = &intent.command;
+            let wire = prepare(binding, engine.state(), intent)?;
+            // An ordinary command has one path, the command connection: without
+            // one it is not admitted at all (nothing staged, nothing sent).
+            let commands = match &wire {
+                Wire::Ws { .. } => Some(std::sync::Arc::clone(
+                    commands.ok_or("ordinary command connection unavailable: no ws-fapi command channel")?,
+                )),
+                Wire::Rest(_) => None,
+            };
+            let ws = matches!(wire, Wire::Ws { .. });
+            let increasing = matches!(command.action, Action::Post { .. } | Action::Amend { .. });
+            let cancel = matches!(command.action, Action::Cancel { .. });
+            if increasing && watchdog.is_none() {
+                return Err(crate::watchdog::WATCHDOG_UNAVAILABLE.into());
+            }
+            let deadline = write_deadline(engine.state(), id)?;
+            let before = clock.now_ns()?;
+            let attempted = clock.origin.checked_add(std::time::Duration::from_nanos(
+                before.checked_sub(clock.base_ns).ok_or("attempt predates service clock")?,
+            )).ok_or("asynchronous attempt time overflow")?;
+            let window_ns = options.maximum_admission_ns.checked_add(timeout_ns)
+                .ok_or("asynchronous completion window overflow")?;
+            let completion_deadline_ns = before.checked_add(window_ns)
+                .ok_or("asynchronous completion deadline overflow")?;
+            let completion_deadline = attempted.checked_add(std::time::Duration::from_nanos(window_ns))
+                .ok_or("asynchronous completion deadline overflow")?;
+            if !write_fits(deadline, before, options.maximum_admission_ns, timeout_ns) {
                 return Err(WRITE_NOT_COVERED.into());
             }
-            Ok(())
-        })();
-        if let Err(reason) = revalidated {
-            engine.apply(Event::Receipt(refusal(id, format!("not-sent:{reason}"), None)))?;
-            return Err(WRITE_NOT_COVERED.into());
-        }
-        let handoff = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
-            if paused || durable_attempt.is_some() { WRITE_PAUSED } else { WRITE_PERMITTED },
-        ));
-        let live_deadline = std::sync::Arc::new(std::sync::Mutex::new(deadline));
-        let sent_ns = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        // A ws-fapi write the transport refused to send (`NotSent`): nothing
-        // left the process for it, although its socket handoff had started.
-        let not_sent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let maximum_response_bytes = options.maximum_response_bytes;
-        let writer = match wire {
-            // The ordinary command: handed to the one long-lived command
-            // connection from this (the service) thread when its permit is
-            // given, under the same final checks; no thread of its own.
-            Wire::Ws { method, params } => Writer::Ws(std::sync::Mutex::new(WsWriter {
-                commands: commands.ok_or("ws-fapi write without its command channel")?,
-                authority: options.authority.clone(),
-                owner: options.owner.to_owned(),
-                term: options.term,
-                watchdog,
-                increasing,
-                clock: Box::new(clock.clone()),
-                before,
-                maximum_admission_ns: options.maximum_admission_ns,
-                timeout_ns,
-                command_id: id,
-                attempt: attempt_sequence,
-                method,
-                params,
-                sent: None,
-                result: None,
-            })),
-            // A protective REST write: its blocking HTTP request runs on a
-            // worker of its own, off the service thread.
-            Wire::Rest(request) => {
-                let client = client.clone();
-                let credentials = Credentials::new(credentials.key.clone(), credentials.secret.clone())?;
-                let mut worker_clock = clock.clone();
-                let owner = options.owner.to_owned();
-                let term = options.term;
-                let maximum_admission_ns = options.maximum_admission_ns;
-                let timestamp_ms = options.timestamp_ms;
-                let worker_handoff = handoff.clone();
-                let worker_deadline = live_deadline.clone();
-                let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-                let worker_waker = waker.clone();
-                let worker_sent = sent_ns.clone();
-                let spawned = std::thread::Builder::new()
-                    .name("order-write".into())
-                    .spawn(move || {
-                        crate::model_lifecycle::placement::leave_event_core();
-                        let result = (|| loop {
-                            use std::sync::atomic::Ordering;
-                            let after = worker_clock.now_ns()?;
-                            if after < before
-                                || after.saturating_sub(before) > maximum_admission_ns
-                                || after.checked_add(timeout_ns).is_none_or(|t| t >= deadline)
-                            {
-                                return Err("asynchronous write permit expired".into());
-                            }
-                            match worker_handoff.load(Ordering::Acquire) {
-                                WRITE_PAUSED => {
-                                    // Never wait holding the authority lease. An unpark
-                                    // racing this park leaves a token for it.
-                                    std::thread::park_timeout(completion_deadline.saturating_duration_since(std::time::Instant::now()));
-                                    continue;
-                                }
-                                WRITE_PERMITTED => (),
-                                _ => return Err("asynchronous write revoked".into()),
-                            }
-                            let authority =
-                                Authority::open(&authority_path, maximum_response_bytes.max(4096))?;
-                            let sample = worker_clock.fencing_sample()?;
-                            let guard = authority.guard(&owner, term, &sample, timeout_ns)?;
-                            let protector_deadline = if increasing {
-                                watchdog
-                                    .as_ref()
-                                    .ok_or(crate::watchdog::WATCHDOG_UNAVAILABLE)?
-                                    .check(&guard.lease, &sample, timeout_ns)?
-                            } else {
-                                u64::MAX
-                            };
-                            let limit = worker_deadline.lock().map_err(|_| "dispatch gate poisoned")?;
-                            let final_now = worker_clock.now_ns()?;
-                            let final_sample = worker_clock.fencing_sample()?;
-                            if !final_window(before, maximum_admission_ns, timeout_ns, *limit, final_now, &sample, &final_sample, &guard.lease, protector_deadline) {
-                                return Err("asynchronous final write window expired".into());
-                            }
-                            // The successful state transition is the start of the
-                            // socket attempt. Cancellation cannot win afterward.
-                            match worker_handoff.compare_exchange(WRITE_PERMITTED, WRITE_STARTED, Ordering::AcqRel, Ordering::Acquire) {
-                                Ok(_) => {
-                                    drop(limit);
-                                    // The moment the write leaves for its socket is
-                                    // a fact of the command (`Event::Sent`): stored
-                                    // first, then the wake, so the service thread
-                                    // commits it on its next turn.
-                                    worker_sent.store(final_now, Ordering::Release);
-                                    if let Some(waker) = &waker { waker.wake(); }
-                                    return client.request(
-                                        &request.method,
-                                        &request.path,
-                                        &request.parameters,
-                                        Some(&credentials),
-                                        timestamp_ms,
-                                    );
-                                }
-                                Err(WRITE_PAUSED) => continue,
-                                Err(_) => return Err("asynchronous write revoked".into()),
-                            }
-                        })();
-                        let result = result.map(|response| (response, worker_clock.now_ns().ok()));
-                        let _ = sender.send(result);
-                        // The response (or the refusal) is applied on the service
-                        // thread's next turn: start that turn now.
-                        if let Some(waker) = &worker_waker { waker.wake(); }
-                    });
-                let Ok(worker) = spawned else {
-                    // `spawn` returns an error only when the closure was not started,
-                    // so there is no socket attempt to reconcile. Persist that exact
-                    // local no-send fact before surfacing the infrastructure failure.
-                    engine.apply(Event::Receipt(refusal(
-                        id,
-                        "not-sent: order worker could not start".into(),
-                        None,
-                    )))?;
-                    return Err("order worker could not start; command durably recorded not-sent".into());
-                };
-                Writer::Thread { worker: worker.thread().clone(), receiver }
+            // Fail before admission if authority cannot cover the complete request.
+            let sample = clock.fencing_sample()?;
+            let guard = options.authority.guard(
+                options.owner,
+                options.term,
+                &sample,
+                options.maximum_admission_ns,
+            )?;
+            if increasing {
+                watchdog
+                    .as_ref()
+                    .ok_or(crate::watchdog::WATCHDOG_UNAVAILABLE)?
+                    .check(&guard.lease, &sample, options.maximum_admission_ns)?;
             }
-        };
-        let dispatch = Self {
-            id,
-            decision_ingress_ns: None,
-            binding: binding.clone(),
-            accounting_time: options.accounting_time,
-            maximum_response_bytes,
-            handoff,
-            writer,
-            sent_ns,
-            not_sent,
-            ws,
-            sent_recorded: false,
-            deadline: live_deadline,
-            finished: false,
-            timeout_ns,
-            completion_deadline,
-            durable_attempt,
-            cancel,
-            attempt_ns: before,
-            attempted,
-            durable_wait_ns: None,
-            response_ns: None,
-        };
-        // A write permitted from its admission goes now.
-        dispatch.send_permitted();
-        Ok(dispatch)
+            drop(guard);
+            // The Attempt's WAL sequence: the identity its ws-fapi write carries.
+            let mut attempt_sequence = None;
+            let durable_attempt = if increasing {
+                let sequence = engine.stage_command_attempt(id, before, options.accounting_time)?;
+                attempt_sequence = Some(sequence);
+                Some(sequence)
+            } else if cancel {
+                if !engine.state().safety_sendable(id, before) {
+                    return Err(WRITE_NOT_COVERED.into());
+                }
+                let sequence = engine.stage_cancel_attempt(id, before, options.accounting_time)?;
+                attempt_sequence = Some(sequence);
+                Some(sequence)
+            } else {
+                engine.take_command(id, before, options.accounting_time)?;
+                None
+            };
+            // Writes start paused until their Attempt record is durable and the
+            // reactor revalidates, including protective/economic cancels.
+            let revalidated: Result<()> = (|| {
+                let after = clock.now_ns()?;
+                if after < before || after.saturating_sub(before) > options.maximum_admission_ns {
+                    return Err("durable admission exceeded its time bound".into());
+                }
+                engine.state().attempt_still_admissible(id, after)?;
+                let refreshed_deadline = write_deadline(engine.state(), id)?;
+                if after
+                    .checked_add(timeout_ns)
+                    .is_none_or(|t| t >= refreshed_deadline)
+                {
+                    return Err(WRITE_NOT_COVERED.into());
+                }
+                Ok(())
+            })();
+            if let Err(reason) = revalidated {
+                engine.apply(Event::Receipt(refusal(id, format!("not-sent:{reason}"), None)))?;
+                return Err(WRITE_NOT_COVERED.into());
+            }
+            let handoff = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
+                if paused || durable_attempt.is_some() { WRITE_PAUSED } else { WRITE_PERMITTED },
+            ));
+            let live_deadline = std::sync::Arc::new(std::sync::Mutex::new(deadline));
+            let sent_ns = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            // A ws-fapi write the transport refused to send (`NotSent`): nothing
+            // left the process for it, although its socket handoff had started.
+            let not_sent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let maximum_response_bytes = options.maximum_response_bytes;
+            let writer = match wire {
+                // The ordinary command: handed to the one long-lived command
+                // connection from this (the service) thread when its permit is
+                // given, under the same final checks; no thread of its own.
+                Wire::Ws { method, params } => Writer::Ws(std::sync::Mutex::new(WsWriter {
+                    commands: commands.ok_or("ws-fapi write without its command channel")?,
+                    authority: options.authority.clone(),
+                    owner: options.owner.to_owned(),
+                    term: options.term,
+                    watchdog,
+                    increasing,
+                    clock: clock.clone(),
+                    before,
+                    maximum_admission_ns: options.maximum_admission_ns,
+                    timeout_ns,
+                    completion_deadline_ns,
+                    command_id: id,
+                    attempt: attempt_sequence,
+                    method,
+                    params,
+                    sent: None,
+                    result: None,
+                })),
+                // A protective REST write: its blocking HTTP request runs on a
+                // worker of its own, off the service thread.
+                Wire::Rest(request) => {
+                    let client = client.clone();
+                    let credentials = credentials.clone();
+                    let worker_clock = clock.clone();
+                    let owner = options.owner.to_owned();
+                    let term = options.term;
+                    let maximum_admission_ns = options.maximum_admission_ns;
+                    let timestamp_ms = options.timestamp_ms;
+                    let worker_handoff = handoff.clone();
+                    let worker_deadline = live_deadline.clone();
+                    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+                    let worker_waker = waker.clone();
+                    let worker_sent = sent_ns.clone();
+                    let spawned = std::thread::Builder::new()
+                        .name("order-write".into())
+                        .spawn(move || {
+                            crate::model_lifecycle::placement::leave_event_core();
+                            let result = (|| loop {
+                                use std::sync::atomic::Ordering;
+                                let after = worker_clock.now_ns()?;
+                                if after < before
+                                    || after.saturating_sub(before) > maximum_admission_ns
+                                    || after.checked_add(timeout_ns).is_none_or(|t| t >= deadline)
+                                {
+                                    return Err("asynchronous write permit expired".into());
+                                }
+                                match worker_handoff.load(Ordering::Acquire) {
+                                    WRITE_PAUSED => {
+                                        // Never wait holding the authority lease. An unpark
+                                        // racing this park leaves a token for it.
+                                        std::thread::park_timeout(completion_deadline.saturating_duration_since(std::time::Instant::now()));
+                                        continue;
+                                    }
+                                    WRITE_PERMITTED => (),
+                                    _ => return Err("asynchronous write revoked".into()),
+                                }
+                                let authority =
+                                    Authority::open(&authority_path, maximum_response_bytes.max(4096))?;
+                                let sample = worker_clock.fencing_sample()?;
+                                let guard = authority.guard(&owner, term, &sample, timeout_ns)?;
+                                let protector_deadline = if increasing {
+                                    watchdog
+                                        .as_ref()
+                                        .ok_or(crate::watchdog::WATCHDOG_UNAVAILABLE)?
+                                        .check(&guard.lease, &sample, timeout_ns)?
+                                } else {
+                                    u64::MAX
+                                };
+                                let limit = worker_deadline.lock().map_err(|_| "dispatch gate poisoned")?;
+                                let final_now = worker_clock.now_ns()?;
+                                let final_sample = worker_clock.fencing_sample()?;
+                                if !final_window(before, maximum_admission_ns, timeout_ns, *limit, final_now, &sample, &final_sample, &guard.lease, protector_deadline) {
+                                    return Err("asynchronous final write window expired".into());
+                                }
+                                // The successful state transition is the start of the
+                                // socket attempt. Cancellation cannot win afterward.
+                                match worker_handoff.compare_exchange(WRITE_PERMITTED, WRITE_STARTED, Ordering::AcqRel, Ordering::Acquire) {
+                                    Ok(_) => {
+                                        drop(limit);
+                                        // The moment the write leaves for its socket is
+                                        // a fact of the command (`Event::Sent`): stored
+                                        // first, then the wake, so the service thread
+                                        // commits it on its next turn.
+                                        worker_sent.store(final_now, Ordering::Release);
+                                        if let Some(waker) = &waker { waker.wake(); }
+                                        return client.request(
+                                            &request.method,
+                                            &request.path,
+                                            &request.parameters,
+                                            Some(&credentials),
+                                            timestamp_ms,
+                                        );
+                                    }
+                                    Err(WRITE_PAUSED) => continue,
+                                    Err(_) => return Err("asynchronous write revoked".into()),
+                                }
+                            })();
+                            let result = result.map(|response| (response, worker_clock.now_ns().ok()));
+                            let _ = sender.send(result);
+                            // The response (or the refusal) is applied on the service
+                            // thread's next turn: start that turn now.
+                            if let Some(waker) = &worker_waker { waker.wake(); }
+                        });
+                    let Ok(worker) = spawned else {
+                        // `spawn` returns an error only when the closure was not started,
+                        // so there is no socket attempt to reconcile. Persist that exact
+                        // local no-send fact before surfacing the infrastructure failure.
+                        engine.apply(Event::Receipt(refusal(
+                            id,
+                            "not-sent: order worker could not start".into(),
+                            None,
+                        )))?;
+                        return Err("order worker could not start; command durably recorded not-sent".into());
+                    };
+                    Writer::Thread { worker: worker.thread().clone(), receiver }
+                }
+            };
+            let dispatch = Self {
+                id,
+                decision_ingress_ns: None,
+                binding: binding.clone(),
+                accounting_time: options.accounting_time,
+                maximum_response_bytes,
+                handoff,
+                writer,
+                sent_ns,
+                not_sent,
+                ws,
+                sent_recorded: false,
+                deadline: live_deadline,
+                finished: false,
+                timeout_ns,
+                completion_deadline,
+                completion_deadline_ns,
+                durable_attempt,
+                cancel,
+                attempt_ns: before,
+                attempted,
+                durable_wait_ns: None,
+                response_ns: None,
+            };
+            // A write permitted from its admission goes now.
+            dispatch.send_permitted();
+            Ok(dispatch)
+        }
     }
 
     /// The local times of this write so far (`SendTrace`).
@@ -1170,10 +1141,7 @@ impl AsyncDispatch {
         }
         revoked
     }
-    pub fn is_finished(&self) -> bool {
-        self.finished
-    }
-    pub fn poll(&mut self, engine: &mut Engine) -> Result<Option<handoff::Outcome>> {
+    pub(crate) fn poll(&mut self, engine: &mut Engine) -> Result<Option<DispatchOutcome>> {
         if self.finished {
             return Ok(None);
         }
@@ -1208,7 +1176,12 @@ impl AsyncDispatch {
         let result = match polled {
             Ok(result) => result,
             Err(std::sync::mpsc::TryRecvError::Empty) => {
-                if std::time::Instant::now() < self.completion_deadline {
+                // WsWriter owns expiry and retires its own waiter. If
+                // record_sent crossed the deadline, poll it again instead
+                // of reporting a stalled thread and leaking that waiter.
+                if matches!(&self.writer, Writer::Ws(_))
+                    || std::time::Instant::now() < self.completion_deadline
+                {
                     return Ok(None);
                 }
                 // A lost/stalled worker must not suspend protection forever.
@@ -1229,7 +1202,7 @@ impl AsyncDispatch {
             }
         };
         self.finished = true;
-        let mut response = None;
+        let mut response_hash = None;
         let uncertainty = match result {
             Ok((raw, receive_ns)) => {
                 self.response_ns = receive_ns;
@@ -1240,10 +1213,20 @@ impl AsyncDispatch {
                     // counters or a command receipt derive facts from it.
                     engine.apply(Event::TransportResponse {
                         command_id: self.id,
-                        payload: payload.clone(),
+                        payload,
                     })?;
-                    record_usage(engine, &raw, self.accounting_time, Some(format!("core/{}", self.id)))?;
-                    let uncertainty = if std::time::Instant::now() >= self.completion_deadline {
+                    // The receive stamp and the attempt share the service
+                    // clock. Poll latency and WAL work say nothing about
+                    // whether a venue answer met its deadline.
+                    let sent_ns = self.sent_ns.load(std::sync::atomic::Ordering::Acquire);
+                    let late = receive_ns.is_none_or(|at|
+                        sent_ns == 0 || at < sent_ns || at >= self.completion_deadline_ns);
+                    if late {
+                        record_restrictions(engine, &raw)?;
+                    } else {
+                        record_usage(engine, &raw, self.accounting_time, Some(format!("core/{}", self.id)))?;
+                    }
+                    let uncertainty = if late {
                         Some("order response arrived outside bounded completion window".into())
                     } else if !raw.complete {
                         Some("incomplete order response requires reconciliation".into())
@@ -1252,12 +1235,10 @@ impl AsyncDispatch {
                     } else {
                         Some("order write requires private/query reconciliation".into())
                     };
-                    response = Some(handoff::Response {
-                        evidence_hash,
-                        payload,
-                    });
+                    response_hash = Some(evidence_hash);
                     uncertainty
                 } else {
+                    record_restrictions(engine, &raw)?;
                     Some("order response outside bounded evidence contract".into())
                 }
             }
@@ -1297,15 +1278,23 @@ impl AsyncDispatch {
                 command_id: self.id,
             })?;
         }
-        Ok(Some(handoff::Outcome {
+        Ok(Some(DispatchOutcome {
             command_id: self.id,
             sent: self.handoff.load(std::sync::atomic::Ordering::Acquire) == WRITE_STARTED
                 && !self.not_sent.load(std::sync::atomic::Ordering::Acquire),
-            response,
+            response_hash,
             uncertainty,
         }))
     }
 }
+/// The WAL owns the response bytes. The log only needs the receipt binding.
+pub(crate) struct DispatchOutcome {
+    pub command_id: u64,
+    pub sent: bool,
+    pub response_hash: Option<String>,
+    pub uncertainty: Option<String>,
+}
+
 impl Drop for AsyncDispatch {
     fn drop(&mut self) {
         self.cancel_unsent();

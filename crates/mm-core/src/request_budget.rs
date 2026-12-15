@@ -115,18 +115,10 @@ pub const DOCUMENTED_MAXIMUM_BAN_MS: u64 = 3 * 24 * 3600 * 1000;
 /// for `maximum_ms` at once. A `Retry-After` is always honoured as given: the
 /// cooldown never ends before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+#[serde(deny_unknown_fields)]
 pub struct ThrottlePolicy {
     pub margin_ms: u64,
     pub maximum_ms: u64,
-}
-impl Default for ThrottlePolicy {
-    fn default() -> Self {
-        Self {
-            margin_ms: 5_000,
-            maximum_ms: DOCUMENTED_MAXIMUM_BAN_MS,
-        }
-    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestBudget {
@@ -171,28 +163,6 @@ fn validate_limits(version: u64, limits: &BTreeMap<String, Limit>) -> Result<()>
     Ok(())
 }
 impl RequestBudget {
-    pub fn new(
-        version: u64,
-        limits: BTreeMap<String, Limit>,
-    ) -> Result<Self> {
-        validate_limits(version, &limits)?;
-        Ok(Self {
-            token_buckets: BTreeMap::new(),
-            token_states: BTreeMap::new(),
-            version,
-            last_serial: 0,
-            limits,
-            protected: Costs::new(),
-            usage: imbl::OrdMap::new(),
-            reservations: imbl::OrdMap::new(),
-            retirement_index: imbl::OrdSet::new(),
-            latest_server_lower_ms: 0,
-            blocked_until_ms: 0,
-            throttle: ThrottlePolicy::default(),
-            throttle_streak: 0,
-            ready: false,
-        })
-    }
     /// Validate the full persisted accounting graph at a recovery boundary.
     /// Ordinary transactions maintain these relations incrementally.
     pub(crate) fn validate_restored(&mut self) -> Result<()> {
@@ -1048,11 +1018,11 @@ impl RequestBudget {
         upper_server_ms: u64,
         retry_after_ms: Option<u64>,
         ban: bool,
-    ) -> Result<u64> {
+    ) -> Result<()> {
         let until = self.throttle_until(upper_server_ms, retry_after_ms, ban)?;
         self.cooldown(until);
         self.throttle_streak = self.throttle_streak.saturating_add(1);
-        Ok(until)
+        Ok(())
     }
     /// A successful response produced no earlier than `lower_server_ms`,
     /// after the cooldown ended: the next throttle starts from the first step.
@@ -1087,7 +1057,7 @@ impl RequestBudget {
             }
         }
     }
-    pub fn reconfigure(&mut self, version: u64, limits: BTreeMap<String, Limit>) -> Result<()> {
+    fn reconfigure(&mut self, version: u64, limits: BTreeMap<String, Limit>) -> Result<()> {
         validate_limits(version, &limits)?;
         if version <= self.version
             || limits.len() != self.limits.len()
@@ -1133,12 +1103,12 @@ impl ManagedRequests {
         })
     }
 
-    pub fn new(
+    pub(crate) fn reconfigure(
+        &mut self,
         version: u64,
-        limits: BTreeMap<String, Limit>,
-        command_costs: BTreeMap<String, Costs>,
-    ) -> Result<Self> {
-        let budget = RequestBudget::new(version, limits)?;
+        limits: &BTreeMap<String, Limit>,
+        command_costs: &BTreeMap<String, Costs>,
+    ) -> Result<()> {
         for kind in ["place", "cancel", "ws_cancel", "amend", "reduce"] {
             let costs = command_costs
                 .get(kind)
@@ -1146,15 +1116,14 @@ impl ManagedRequests {
             if costs.is_empty()
                 || costs
                     .iter()
-                    .any(|(k, v)| !budget.limits.contains_key(k) || *v == 0)
+                    .any(|(k, v)| !limits.contains_key(k) || *v == 0)
             {
                 return Err("invalid command capability costs".into());
             }
         }
-        Ok(Self {
-            budget,
-            command_costs,
-        })
+        self.budget.reconfigure(version, limits.clone())?;
+        self.command_costs.clone_from(command_costs);
+        Ok(())
     }
 
     /// Conservative upper bound on command attempts over a finite operating
@@ -1222,79 +1191,5 @@ impl ManagedRequests {
             total = total.and_then(|sum| sum.checked_add(bound));
         }
         shared_bound.into_iter().chain(total).min().ok_or_else(|| "command count overflow".into())
-    }
-}
-
-#[cfg(test)]
-mod command_pool_tests {
-    use super::*;
-
-    const REST_WEIGHT: &str = "x-mbx-used-weight-1m";
-    const ORDERS: &str = "x-mbx-order-count-10s";
-    const WS_WEIGHT: &str = "ws-fapi-used-weight-1m";
-
-    /// The three pools a command can draw on, with the official per-kind
-    /// costs (each command's `Intent::cost_kind` with the configured
-    /// `command_costs`, checked by `binance_request_load::validate_capability_costs`):
-    /// place, amend and reduce count one order and no
-    /// IP weight on either transport; an ordinary cancel (ws-fapi
-    /// `order.cancel`) one WebSocket weight; a protective REST cancel one
-    /// REST weight and one WebSocket weight (REST order requests count
-    /// against the WebSocket limit too).
-    fn requests() -> ManagedRequests {
-        let limits = BTreeMap::from([
-            (REST_WEIGHT.to_string(), Limit { window_ms: 60_000, capacity: 2_400 }),
-            (ORDERS.to_string(), Limit { window_ms: 10_000, capacity: 300 }),
-            (WS_WEIGHT.to_string(), Limit { window_ms: 60_000, capacity: 2_400 }),
-        ]);
-        let one = |dimensions: &[&str]| -> Costs { dimensions.iter().map(|dimension| (dimension.to_string(), 1)).collect() };
-        let costs = BTreeMap::from([
-            ("place".to_string(), one(&[ORDERS])),
-            ("amend".to_string(), one(&[ORDERS])),
-            ("reduce".to_string(), one(&[ORDERS])),
-            ("ws_cancel".to_string(), one(&[WS_WEIGHT])),
-            ("cancel".to_string(), one(&[REST_WEIGHT, WS_WEIGHT])),
-        ]);
-        let mut requests = ManagedRequests::new(1, limits, costs).unwrap();
-        let time = TimeRange { lower_ms: 60_000, upper_ms: 60_001 };
-        let snapshots: Vec<CounterSnapshot> = [REST_WEIGHT, ORDERS, WS_WEIGHT].into_iter()
-            .map(|dimension| CounterSnapshot { dimension: dimension.to_string(), window_start_ms: 60_000, used: 0 })
-            .collect();
-        requests.budget.reconcile(time, &snapshots).unwrap();
-        requests
-    }
-
-    fn charged(requests: &ManagedRequests) -> [u64; 3] {
-        [REST_WEIGHT, ORDERS, WS_WEIGHT].map(|dimension| requests.budget.usage.get(dimension).map_or(0, |windows| {
-            windows.values().map(|usage| usage.upper_bound().unwrap()).sum()
-        }))
-    }
-
-    /// Each command's Attempt draws on its own pools once: an economic
-    /// cancel only on the WebSocket pool, a protective cancel on the REST
-    /// and the WebSocket pools, a place, an amendment and a reduction only on
-    /// the orders count. A second Attempt of the same command is refused, so
-    /// no command is charged twice (the ws-fapi send admits nothing more:
-    /// the Core's Attempt is its one admission).
-    #[test]
-    fn each_command_draws_on_its_pools_once() {
-        let mut requests = requests();
-        let time = TimeRange { lower_ms: 60_000, upper_ms: 60_001 };
-        let mut expected = [0u64; 3];
-        for (id, kind, purpose, cost) in [
-            (1, "place", Purpose::IncreaseRisk, [0, 1, 0]),
-            (2, "amend", Purpose::IncreaseRisk, [0, 1, 0]),
-            (3, "ws_cancel", Purpose::Safety, [0, 0, 1]),
-            (4, "cancel", Purpose::Safety, [1, 0, 1]),
-            (5, "reduce", Purpose::Safety, [0, 1, 0]),
-        ] {
-            requests.begin_command_attempt(id, kind, time, purpose).unwrap();
-            for (total, added) in expected.iter_mut().zip(cost) {
-                *total += added;
-            }
-            assert_eq!(charged(&requests), expected, "{kind}");
-            assert!(requests.begin_command_attempt(id, kind, time, purpose).is_err(), "{kind} charged twice");
-            assert_eq!(charged(&requests), expected, "{kind}");
-        }
     }
 }

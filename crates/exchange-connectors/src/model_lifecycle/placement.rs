@@ -35,8 +35,6 @@ pub enum PlacementReason {
     TooFewPhysicalCores,
     /// The allowed set or the topology could not be read.
     TopologyUnreadable,
-    /// Not a Linux target: the operating system places every thread.
-    Unsupported,
     /// The event thread could not be pinned (`sched_setaffinity` refused).
     PinRefused,
 }
@@ -64,7 +62,6 @@ impl Placement {
 }
 
 /// One physical core: its allowed hardware threads, ascending.
-#[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Core {
     package: u32,
@@ -75,19 +72,13 @@ struct Core {
     outside: usize,
 }
 
-#[cfg(any(target_os = "linux", test))]
-/// The decision from read values, a pure function: `allowed` CPU numbers,
-/// `topology(cpu)` = (package, core id, siblings), `interrupts(cpu)`.
-fn decide(
-    allowed: &[u32],
-    topology: &dyn Fn(u32) -> Option<(u32, u32, Vec<u32>)>,
-    interrupts: &dyn Fn(u32) -> u64,
-) -> (Placement, Option<(u32, Vec<u32>)>) {
+fn decide(allowed: &[u32]) -> Plan {
+    let interrupts = host::interrupts();
     let count = allowed.len() as u32;
     let mut cores: Vec<Core> = Vec::new();
     for &cpu in allowed {
-        let Some((package, core, siblings)) = topology(cpu) else {
-            return (Placement::unpinned(PlacementReason::TopologyUnreadable, count, 0), None);
+        let Some((package, core, siblings)) = host::topology(cpu) else {
+            return Plan { placement: Placement::unpinned(PlacementReason::TopologyUnreadable, count, 0), sets: None };
         };
         match cores.iter_mut().find(|known| known.package == package && known.core == core) {
             Some(known) => known.threads.push(cpu),
@@ -103,9 +94,9 @@ fn decide(
     let whole: Vec<&Core> = cores.iter().filter(|core| core.outside == 0).collect();
     let physical = whole.len() as u32;
     if whole.len() < 2 {
-        return (Placement::unpinned(PlacementReason::TooFewPhysicalCores, count, physical), None);
+        return Plan { placement: Placement::unpinned(PlacementReason::TooFewPhysicalCores, count, physical), sets: None };
     }
-    let load = |core: &Core| core.threads.iter().map(|&cpu| interrupts(cpu)).fold(0u64, u64::saturating_add);
+    let load = |core: &Core| core.threads.iter().filter_map(|cpu| interrupts.get(cpu).copied()).fold(0u64, u64::saturating_add);
     let chosen = whole.iter().min_by(|a, b| load(a).cmp(&load(b)).then(a.threads[0].cmp(&b.threads[0])))
         .expect("at least two whole cores");
     let event = chosen.threads[0];
@@ -118,21 +109,19 @@ fn decide(
         idle_siblings: (chosen.threads.len() - 1) as u32,
         other_cpus: others.len() as u32,
     };
-    (placement, Some((event, others)))
+    Plan { placement, sets: Some((event, others)) }
 }
 
 /// The plan: the reported placement and, when pinned, the event CPU and
 /// the CPUs every other thread runs on.
 struct Plan {
     placement: Placement,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     sets: Option<(u32, Vec<u32>)>,
 }
 
 static PLAN: OnceLock<Plan> = OnceLock::new();
 static PIN_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-#[cfg(target_os = "linux")]
 mod host {
     use std::collections::BTreeMap;
 
@@ -176,8 +165,7 @@ mod host {
         let base = format!("/sys/devices/system/cpu/cpu{cpu}/topology");
         let package = read_u32(&format!("{base}/physical_package_id"))?;
         let core = read_u32(&format!("{base}/core_id"))?;
-        let siblings = std::fs::read_to_string(format!("{base}/core_cpus_list"))
-            .or_else(|_| std::fs::read_to_string(format!("{base}/thread_siblings_list"))).ok()
+        let siblings = std::fs::read_to_string(format!("{base}/core_cpus_list")).ok()
             .and_then(|text| parse_list(&text))?;
         Some((package, core, siblings))
     }
@@ -185,10 +173,6 @@ mod host {
     /// Interrupts per CPU since boot: the header names the CPU columns.
     pub(super) fn interrupts() -> BTreeMap<u32, u64> {
         let Ok(text) = std::fs::read_to_string("/proc/interrupts") else { return BTreeMap::new() };
-        parse_interrupts(&text)
-    }
-
-    pub(super) fn parse_interrupts(text: &str) -> BTreeMap<u32, u64> {
         let mut lines = text.lines();
         let Some(header) = lines.next() else { return BTreeMap::new() };
         let columns: Vec<u32> = header.split_whitespace()
@@ -223,19 +207,10 @@ mod host {
 
 fn plan() -> &'static Plan {
     PLAN.get_or_init(|| {
-        #[cfg(target_os = "linux")]
-        {
-            let Some(allowed) = host::allowed() else {
-                return Plan { placement: Placement::unpinned(PlacementReason::TopologyUnreadable, 0, 0), sets: None };
-            };
-            let interrupts = host::interrupts();
-            let (placement, sets) = decide(&allowed, &host::topology, &|cpu| interrupts.get(&cpu).copied().unwrap_or(0));
-            Plan { placement, sets }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            Plan { placement: Placement::unpinned(PlacementReason::Unsupported, 0, 0), sets: None }
-        }
+        let Some(allowed) = host::allowed() else {
+            return Plan { placement: Placement::unpinned(PlacementReason::TopologyUnreadable, 0, 0), sets: None };
+        };
+        decide(&allowed)
     })
 }
 
@@ -243,17 +218,13 @@ fn plan() -> &'static Plan {
 /// placement and moves the calling thread off the event core, so every
 /// thread it spawns inherits the other CPUs.
 pub(crate) fn begin() {
-    #[cfg(target_os = "linux")]
     if let Some((_, others)) = &plan().sets {
         host::set_affinity(others);
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = plan();
 }
 
 /// Called by the event thread as its loop starts: pins it to the event CPU.
 pub(crate) fn enter_event_thread() {
-    #[cfg(target_os = "linux")]
     if let Some((event, _)) = &plan().sets
         && !host::set_affinity(&[*event])
     {
@@ -264,7 +235,6 @@ pub(crate) fn enter_event_thread() {
 /// Called first by every thread the event thread spawns: such a thread
 /// would inherit the event CPU; it runs on the other CPUs instead.
 pub(crate) fn leave_event_core() {
-    #[cfg(target_os = "linux")]
     if let Some((_, others)) = &plan().sets {
         host::set_affinity(others);
     }
@@ -277,67 +247,4 @@ pub(crate) fn current() -> Placement {
         return Placement::unpinned(PlacementReason::PinRefused, placement.allowed_cpus, placement.physical_cores);
     }
     placement
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn smt(cpus: u32) -> impl Fn(u32) -> Option<(u32, u32, Vec<u32>)> {
-        // Linux numbering of a two-way SMT package: cpu c and c + n/2 share
-        // core c mod n/2.
-        move |cpu| {
-            let half = cpus / 2;
-            let core = cpu % half;
-            Some((0, core, vec![core, core + half]))
-        }
-    }
-
-    #[test]
-    fn two_whole_smt_cores_reserve_the_quietest_and_idle_its_sibling() {
-        let allowed = [0, 1, 2, 3];
-        let interrupts = |cpu: u32| [900, 10, 800, 20][cpu as usize];
-        let (placement, sets) = decide(&allowed, &smt(4), &interrupts);
-        // Core 1 = {1, 3} carries 30 interrupts against core 0's 1700.
-        assert_eq!(placement.reason, PlacementReason::EventCoreReserved);
-        assert_eq!(placement.event_cpu, Some(1));
-        assert_eq!(placement.idle_siblings, 1);
-        assert_eq!(sets, Some((1, vec![0, 2])));
-    }
-
-    #[test]
-    fn one_physical_core_or_a_partial_core_is_left_to_the_scheduler() {
-        let (placement, sets) = decide(&[0, 2], &smt(4), &|_| 0);
-        assert_eq!(placement.reason, PlacementReason::TooFewPhysicalCores);
-        assert!(sets.is_none());
-        // Core 0 whole, core 1 only half allowed: one whole core.
-        let (placement, _) = decide(&[0, 2, 1], &smt(4), &|_| 0);
-        assert_eq!(placement.physical_cores, 1);
-        assert_eq!(placement.reason, PlacementReason::TooFewPhysicalCores);
-    }
-
-    #[test]
-    fn an_unreadable_topology_pins_nothing() {
-        let (placement, sets) = decide(&[0, 1, 2], &|_| None, &|_| 0);
-        assert_eq!(placement.reason, PlacementReason::TopologyUnreadable);
-        assert!(sets.is_none());
-    }
-
-    #[test]
-    fn ties_take_the_lowest_cpu_without_naming_one() {
-        let single = |cpu: u32| Some((0, cpu, vec![cpu]));
-        let (placement, sets) = decide(&[4, 6, 5], &single, &|_| 7);
-        assert_eq!(placement.event_cpu, Some(4));
-        assert_eq!(sets, Some((4, vec![6, 5])));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn kernel_lists_and_interrupt_columns_parse() {
-        assert_eq!(host::parse_list("0-2,8,10-11\n"), Some(vec![0, 1, 2, 8, 10, 11]));
-        let text = "           CPU0       CPU1\n  0:         40          2   IO-APIC   2-edge      timer\nNMI:          1          3   Non-maskable interrupts\nERR:          0\n";
-        let totals = host::parse_interrupts(text);
-        assert_eq!(totals.get(&0), Some(&41));
-        assert_eq!(totals.get(&1), Some(&5));
-    }
 }

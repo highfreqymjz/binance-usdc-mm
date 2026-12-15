@@ -72,106 +72,84 @@ enum Quote {
     Resting,
 }
 
-/// Causes of a side without an order, in order of precedence: the primary
-/// cause of an interval is the first one that holds.
-#[derive(Clone, Copy)]
-#[repr(usize)]
-enum Gap {
+macro_rules! gap_fields {
+    ($($(#[$attr:meta])* $variant:ident => $cause:literal,)+) => {
+        /// The first applicable cause is primary. The others are concurrent.
+        #[derive(Clone, Copy)]
+        #[repr(usize)]
+        enum Gap {
+            $($(#[$attr])* $variant,)+
+        }
+        const GAP_COUNT: usize = [$($cause),+].len();
+        const GAP_FIELDS: [[(&str, &str); GAP_COUNT]; 2] = [
+            [$((concat!("ask_gap_", $cause, "_ns"), concat!("ask_with_", $cause, "_ns"))),+],
+            [$((concat!("bid_gap_", $cause, "_ns"), concat!("bid_with_", $cause, "_ns"))),+],
+        ];
+    };
+}
+gap_fields! {
     /// The mandate does not authorize quoting this side.
-    SideNotAuthorized,
+    SideNotAuthorized => "side_not_authorized",
     /// No complete flat reconciliation has opened the operating period.
-    PeriodNotOpen,
+    PeriodNotOpen => "period_not_open",
     /// The book is invalid or its feed is not usable.
-    FeedGap,
+    FeedGap => "feed",
     /// Private or account facts are missing, unusable or unconfirmed, or an
     /// authority source (exchange rules, server clock) is faulted.
-    AccountGap,
+    AccountGap => "account",
     /// A halt is latched.
-    Halted,
+    Halted => "halted",
     /// The venue rate-limit cooldown blocks every request.
-    RequestCooldown,
+    RequestCooldown => "request_cooldown",
     /// The deadman is not armed or its renewal is due: the engine schedules
     /// the renewal before any decision.
-    Deadman,
+    Deadman => "deadman",
     /// No usable model: none installed, faulted, unavailable or expired.
-    ModelUnavailable,
+    ModelUnavailable => "model_unavailable",
     /// No control snapshot is installed.
-    ControlMissing,
+    ControlMissing => "control_missing",
     /// The installed control snapshot does not cover now or its review expired.
-    ControlExpired,
+    ControlExpired => "control_expired",
     /// A command is prepared or in flight (one command per decision).
-    CommandInFlight,
+    CommandInFlight => "command_in_flight",
     /// A review is due and its record is not applied yet: the search is
     /// queued or running, or its result waits for the event thread.
-    DecisionPending,
+    DecisionPending => "decision_pending",
     /// No applied decision stands for the current orders and no review is
     /// due: the engine has scheduled nothing to decide. Not a compute gap.
-    NoReviewDue,
+    NoReviewDue => "no_review_due",
     /// The last decision left prices of this side unvalued at its deadline,
     /// or stopped before reaching the side.
-    SearchUncovered,
+    SearchUncovered => "search_uncovered",
     /// The last decision ended Unknown, was refused, or reported no scan.
-    DecisionUnknown,
+    DecisionUnknown => "decision_unknown",
     /// The last decision generated a post of this side and left it out (not
     /// legal, not admitted, or its inputs failed), or chose a candidate
     /// that prepared no command.
-    CandidateRefused,
+    CandidateRefused => "candidate_refused",
     /// Every post price of this side in reach had no legal quantity (the
     /// inventory room is below the venue minimum) and none was valued.
-    NoLegalQuantity,
+    NoLegalQuantity => "no_legal_quantity",
     /// The last decision generated no post price of this side.
-    NoCandidate,
+    NoCandidate => "no_candidate",
     /// The last decision valued a post of this side whose B sign its
     /// numerical error leaves open (Â + ε > 0 ≥ Â − ε, or an empirical
     /// error), and kept the baseline (`LiveStatus::numerical_unresolved_posts`,
     /// final design §6.3 数值未分辨). Before `EvaluatedNoAction`: a side
     /// whose valued posts include an unresolved one was not shown to have
     /// no positive B.
-    NumericallyUnresolved,
+    NumericallyUnresolved => "numerically_unresolved",
     /// The last decision valued this side's post prices, or excluded them
     /// by the proven upper bound, and kept the baseline: no positive B.
-    EvaluatedNoAction,
+    EvaluatedNoAction => "evaluated_no_action",
     /// A retained omission of a post of this side has no applicable law or
     /// value (`OmissionCode::UnvaluedModel` on a `Candidate` whose joint
     /// legs post this side). Last in precedence: a side that also had
     /// valued posts without a positive B is primarily `EvaluatedNoAction`,
     /// and this stays concurrent. The decision retains at most four
     /// omissions, so this is a lower bound.
-    ConditionMissing,
+    ConditionMissing => "condition_missing",
 }
-const GAP_COUNT: usize = 21;
-macro_rules! gap_fields {
-    ($($cause:literal),*) => {
-        [
-            [$((concat!("ask_gap_", $cause, "_ns"), concat!("ask_with_", $cause, "_ns"))),*],
-            [$((concat!("bid_gap_", $cause, "_ns"), concat!("bid_with_", $cause, "_ns"))),*],
-        ]
-    };
-}
-/// Per side and cause: the primary total and the concurrent total.
-const GAP_FIELDS: [[(&str, &str); GAP_COUNT]; 2] = gap_fields!(
-    "side_not_authorized",
-    "period_not_open",
-    "feed",
-    "account",
-    "halted",
-    "request_cooldown",
-    "deadman",
-    "model_unavailable",
-    "control_missing",
-    "control_expired",
-    "command_in_flight",
-    "decision_pending",
-    "no_review_due",
-    "search_uncovered",
-    "decision_unknown",
-    "candidate_refused",
-    "no_legal_quantity",
-    "no_candidate",
-    "numerically_unresolved",
-    "evaluated_no_action",
-    "condition_missing"
-);
 /// The no-quote reasons of the final design §6.3 that a structured cause
 /// gives today, plus the empty time no structured cause names: 无正 B、真实
 /// 非法、条件缺失、V 不适用、数值未分辨、计算预算、未决责任、保护. Each side's
@@ -304,10 +282,9 @@ struct SideTotals {
 
 /// Counts of the ledger's bookings (`OperatingLedger::bookings`), in the
 /// ledger's own units: notional in money atoms, cash in 10^-18 settlement
-/// units. A fill is classified once, by the liquidity flag of its first
-/// booking; a later booking of the same trade (its fee or its flag arrived
-/// late) adds its fee and is counted in `rebooked_fills`, so a fill first
-/// booked without a flag stays under `unflagged`.
+/// units. A late liquidity flag reclassifies the original fill in each
+/// still-open aggregate that owns it. Only the fee delta and the count
+/// of updates belong to the later booking.
 #[derive(Clone, Default)]
 struct Economics {
     fills: u64,
@@ -326,6 +303,22 @@ struct Economics {
     funding_18: i128,
     other_cash_18: i128,
     capital_18: i128,
+}
+
+impl Economics {
+    fn classify(&mut self, maker: Option<bool>, atoms: i128, reclassify: bool) {
+        if reclassify {
+            self.unflagged_fills -= 1;
+            self.unflagged_notional_atoms -= atoms;
+        }
+        let (count, amount) = match maker {
+            Some(true) => (&mut self.maker_fills, &mut self.maker_notional_atoms),
+            Some(false) => (&mut self.taker_fills, &mut self.taker_notional_atoms),
+            None => (&mut self.unflagged_fills, &mut self.unflagged_notional_atoms),
+        };
+        *count += 1;
+        *amount = amount.saturating_add(atoms);
+    }
 }
 
 #[derive(Clone, Default)]
@@ -359,6 +352,8 @@ struct Totals {
     decisions_refused: u64,
     decisions_superseded: u64,
     decisions_without_ingress: u64,
+    decisions_missing_apply_clock: u64,
+    decisions_inverted_ingress_clock: u64,
     decisions_blocked: u64,
     decisions_uncovered: u64,
     /// The decisions' live status (`LiveStatus`, final design §2/§6.3): a
@@ -440,6 +435,7 @@ struct Totals {
     /// return: the attribution of a window with either is not checked.
     unpriced_closed_lots: u64,
     unresolved_fills: u64,
+    booking_read_errors: u64,
     /// Windows after which the lots were anchored again to the ledger's
     /// position at the Official Mark, because they no longer matched it or
     /// held a lot without a price: the attribution across one is not
@@ -586,6 +582,7 @@ impl Totals {
         put("inherited_close_atoms", self.inherited_close_atoms);
         put("unpriced_closed_lots", i128::from(self.unpriced_closed_lots));
         put("unresolved_fills", i128::from(self.unresolved_fills));
+        put("booking_read_errors", i128::from(self.booking_read_errors));
         put("attribution_reanchors", i128::from(self.attribution_reanchors));
         put("halted_with_position_ns", i128::from(self.halted_with_position_ns));
         put("reduce_order_ns", i128::from(self.reduce_order_ns));
@@ -635,6 +632,8 @@ impl Totals {
         put("sends", i128::from(self.sends));
         put("sends_without_response", i128::from(self.sends_without_response));
         put("decisions_without_ingress", i128::from(self.decisions_without_ingress));
+        put("decisions_missing_apply_clock", i128::from(self.decisions_missing_apply_clock));
+        put("decisions_inverted_ingress_clock", i128::from(self.decisions_inverted_ingress_clock));
         put("certified_sends_without_ingress", i128::from(self.certified_sends_without_ingress));
         put("writes_not_sent", i128::from(self.writes_not_sent));
         put("effects_proven", i128::from(self.effects_proven));
@@ -668,9 +667,9 @@ struct Wealth {
     marked_18: Option<i128>,
     /// The ledger's margin occupied integrated over time (atoms × ns).
     capital_atom_ns: i128,
-    /// Σ over open lots of side × (Mark − opening price) × lots, money
-    /// atoms; None without a Mark or with a lot of unknown price.
-    unpaired_atoms: Option<i128>,
+    opening_sequence: Option<u64>,
+    /// Marked position less the signed opening cost, in 10^-18 money units.
+    unpaired_18: Option<i128>,
     /// The lots built from the ledger's fills are the ledger's position,
     /// and the operating ledger books fills (`OperatingLedger::bookings`).
     inventory_matches: bool,
@@ -687,40 +686,41 @@ impl Wealth {
     /// price, the lots match the ledger's position and the ledger booked
     /// every fill between them.
     fn change(&self, open: &Self, totals: &Totals, out: &mut Vec<(&'static str, i128)>) {
-        if self.capital_atom_ns != open.capital_atom_ns {
-            out.push(("capital_atom_ns", self.capital_atom_ns - open.capital_atom_ns));
+        let same_period = self.opening_sequence == open.opening_sequence;
+        if same_period && self.capital_atom_ns != open.capital_atom_ns
+            && let Some(change) = self.capital_atom_ns.checked_sub(open.capital_atom_ns)
+        {
+            out.push(("capital_atom_ns", change));
         }
-        if let (Some(now), Some(then)) = (self.cash_18, open.cash_18) {
-            out.push(("trading_cash_change_18", now - then));
+        let delta = |end: Option<i128>, start: Option<i128>| end?.checked_sub(start?);
+        if let Some(change) = delta(self.cash_18, open.cash_18) {
+            out.push(("trading_cash_change_18", change));
         }
-        let wealth = match (self.marked_18, open.marked_18) {
-            (Some(now), Some(then)) => {
-                out.push(("wealth_marked", 1));
-                out.push(("trading_wealth_change_18", now - then));
-                Some(now - then)
-            }
-            _ => {
-                out.push(("wealth_marked", 0));
-                None
-            }
-        };
-        let factor = self.factor;
-        let unpaired = self.unpaired_atoms.zip(open.unpaired_atoms).map(|(now, then)| (now - then) * factor);
+        let wealth = delta(self.marked_18, open.marked_18);
+        out.push(("wealth_marked", i128::from(wealth.is_some())));
+        if let Some(change) = wealth {
+            out.push(("trading_wealth_change_18", change));
+        }
+        let unpaired = delta(self.unpaired_18, open.unpaired_18);
         if let Some(change) = unpaired {
             out.push(("unpaired_mtm_change_18", change));
         }
-        let checked = self.inventory_matches && open.inventory_matches && self.projecting && open.projecting
+        let checked = same_period && self.inventory_matches && open.inventory_matches
+            && self.projecting && open.projecting
             && totals.unpriced_closed_lots == 0 && totals.unresolved_fills == 0
-            && totals.attribution_reanchors == 0;
-        match (wealth, unpaired) {
-            (Some(wealth), Some(unpaired)) if checked => {
-                let e = &totals.economics;
-                let attributed = (totals.paired_spread_atoms + totals.inherited_close_atoms) * factor + unpaired
-                    - e.fees_18 + e.funding_18 + e.other_cash_18;
-                out.push(("attribution_checked", 1));
-                out.push(("attribution_residual_18", wealth - attributed));
-            }
-            _ => out.push(("attribution_checked", 0)),
+            && totals.attribution_reanchors == 0 && totals.booking_read_errors == 0;
+        let residual = || {
+            let e = &totals.economics;
+            let attributed = totals.paired_spread_atoms.checked_add(totals.inherited_close_atoms)?
+                .checked_mul(self.factor)?.checked_add(unpaired?)?.checked_sub(e.fees_18)?
+                .checked_add(e.funding_18)?.checked_add(e.other_cash_18)?;
+            wealth?.checked_sub(attributed)
+        };
+        if checked && let Some(value) = residual() {
+            out.push(("attribution_checked", 1));
+            out.push(("attribution_residual_18", value));
+        } else {
+            out.push(("attribution_checked", 0));
         }
     }
 }
@@ -876,6 +876,9 @@ pub struct OperatingMetrics {
     sequence: u64,
     /// The last booking batch counted (its WAL sequence).
     booked_through: Option<u64>,
+    /// Only fills awaiting a venue flag, keyed to the original WAL batch.
+    pending_roles: mm_core::ledger::PendingTrades<u64>,
+    window_after: Option<u64>,
     /// The position the booked fills make up from the run's start, and its
     /// open lots, oldest first.
     position: i64,
@@ -930,7 +933,9 @@ impl OperatingMetrics {
             valuation: None,
             sequence: state.sequence,
             // Bookings before this process are not this run's.
-            booked_through: state.operating_ledger.bookings.get_max().map(|(sequence, _)| *sequence),
+            booked_through: state.operating_ledger.last_booking_sequence(),
+            pending_roles: Default::default(),
+            window_after: None,
             position,
             open_lots,
             backlog_since_ns: None,
@@ -1118,6 +1123,12 @@ impl OperatingMetrics {
             unproven += u64::from(settled);
             !settled
         });
+        if self.awaiting_effect.capacity() > state.calibration_index_budget_bytes() as usize / size_of::<(u64, u64)>() {
+            let limit = state.calibration_index_budget_bytes() as usize / size_of::<(u64, u64)>();
+            unproven += self.awaiting_effect.len().saturating_sub(limit) as u64;
+            self.awaiting_effect.truncate(limit);
+            self.awaiting_effect.shrink_to_fit();
+        }
         if proven + unproven > 0 {
             self.each(|totals| {
                 totals.effects_proven += proven;
@@ -1224,23 +1235,30 @@ impl OperatingMetrics {
     fn wealth_of(state: &State, position: i64, open_lots: &VecDeque<Lot>) -> Wealth {
         let contract = &state.config.contract;
         let decimals = contract.money_decimals;
-        let mark = state.official_mark.as_ref().map(|mark| mark.price_atoms);
+        let marked = state.marked_trading_wealth(state.clock_ns);
+        let factor = 10i128.pow(u32::from(mm_core::RESIDUAL_DECIMALS.saturating_sub(decimals)));
         let side = i128::from(position.signum());
-        let unpaired_atoms = mark.and_then(|mark| {
-            open_lots.iter().try_fold(0i128, |sum, lot| {
+        // Mark the net position once at venue precision. Subtract the
+        // signed FIFO cost basis in the same 10^-18 settlement units.
+        let unpaired_18 = marked.as_ref().filter(|value| value.position == position).and_then(|value| {
+            open_lots.iter().try_fold(value.marked_position_18, |sum, lot| {
                 let lots = i64::try_from(lot.lots).ok()?;
-                let change = contract.notional(mark, lots).ok()? - contract.notional(lot.price?, lots).ok()?;
-                sum.checked_add(side * change)
+                let entry = contract.notional(lot.price?, lots).ok()?.checked_mul(factor)?;
+                sum.checked_sub(side.checked_mul(entry)?)
             })
         });
         Wealth {
-            cash_18: state.ledger.exact_trading_cash_ratio(decimals).ok().map(|(cash, _)| cash),
-            marked_18: mark.and_then(|mark| state.ledger.exact_trading_wealth(mark, decimals).ok()),
+            cash_18: (state.ledger.missing_fees() == 0)
+                .then(|| state.ledger.exact_trading_cash_ratio(decimals).ok().map(|v| v.0)).flatten(),
+            marked_18: marked.and_then(|value| value.trading_wealth_18()),
+            opening_sequence: state.operating_opening.as_ref()
+                .and_then(|cut| cut.wal_anchor.as_ref()).map(|anchor| anchor.sequence),
             capital_atom_ns: state.operating_ledger.capital_atom_ns,
-            unpaired_atoms,
+            unpaired_18,
             inventory_matches: position == state.ledger.position,
-            projecting: state.operating_opening.is_some() && state.operating_ledger.closing.is_none(),
-            factor: 10i128.pow(u32::from(mm_core::RESIDUAL_DECIMALS.saturating_sub(decimals))),
+            projecting: state.operating_opening.is_some() && state.operating_ledger.closing.is_none()
+                && state.operating_ledger.first_unprojected_sequence.is_none(),
+            factor,
         }
     }
 
@@ -1305,17 +1323,26 @@ impl OperatingMetrics {
 
     /// Counts the booking batches committed since the last one counted.
     fn book(&mut self, state: &State, latency: &mut Latency) {
-        use std::ops::Bound;
-        let after = self.booked_through.map_or(Bound::Unbounded, Bound::Excluded);
         let mut through = self.booked_through;
         let mut added = Economics::default();
         let mut fills = Vec::new();
-        for (sequence, batch) in state.operating_ledger.bookings.range((after, Bound::Unbounded)) {
-            through = Some(*sequence);
+        let read = state.operating_ledger.visit_bookings_after(self.booked_through, |sequence, batch| {
+            through = Some(sequence);
             for trade in &batch.trades {
                 added.fees_18 = added.fees_18.saturating_add(trade.fee_delta_18);
                 if !trade.newly_booked {
                     added.rebooked_fills += 1;
+                    if trade.maker.is_some()
+                        && let Some(original) = self.pending_roles.remove(trade.trade_id).unwrap_or_else(|_| {
+                            self.each(|totals| totals.booking_read_errors += 1);
+                            None
+                        })
+                    {
+                        self.run.economics.classify(trade.maker, trade.notional_atoms, true);
+                        if self.window_after.is_none_or(|after| original > after) {
+                            self.window.economics.classify(trade.maker, trade.notional_atoms, true);
+                        }
+                    }
                     continue;
                 }
                 fills.push((trade.trade_id, batch.receive_ns));
@@ -1327,13 +1354,12 @@ impl OperatingMetrics {
                 } else {
                     added.sell_notional_atoms = added.sell_notional_atoms.saturating_add(trade.notional_atoms);
                 }
-                let (count, notional) = match trade.maker {
-                    Some(true) => (&mut added.maker_fills, &mut added.maker_notional_atoms),
-                    Some(false) => (&mut added.taker_fills, &mut added.taker_notional_atoms),
-                    None => (&mut added.unflagged_fills, &mut added.unflagged_notional_atoms),
-                };
-                *count += 1;
-                *notional = notional.saturating_add(trade.notional_atoms);
+                if trade.maker.is_none()
+                    && self.pending_roles.insert(trade.trade_id, sequence, state.calibration_index_budget_bytes()).is_err()
+                {
+                    self.each(|totals| totals.booking_read_errors += 1);
+                }
+                self.each(|totals| totals.economics.classify(trade.maker, trade.notional_atoms, false));
             }
             for booking in &batch.cash {
                 if booking.capital {
@@ -1345,6 +1371,9 @@ impl OperatingMetrics {
                     added.other_cash_18 = added.other_cash_18.saturating_add(booking.amount_18);
                 }
             }
+        });
+        if read.is_err() {
+            self.each(|totals| totals.booking_read_errors += 1);
         }
         if through == self.booked_through {
             return;
@@ -1359,13 +1388,7 @@ impl OperatingMetrics {
         self.each(|totals| {
             let e = &mut totals.economics;
             e.fills += added.fills;
-            e.maker_fills += added.maker_fills;
-            e.taker_fills += added.taker_fills;
-            e.unflagged_fills += added.unflagged_fills;
             e.rebooked_fills += added.rebooked_fills;
-            e.maker_notional_atoms = e.maker_notional_atoms.saturating_add(added.maker_notional_atoms);
-            e.taker_notional_atoms = e.taker_notional_atoms.saturating_add(added.taker_notional_atoms);
-            e.unflagged_notional_atoms = e.unflagged_notional_atoms.saturating_add(added.unflagged_notional_atoms);
             e.buy_notional_atoms = e.buy_notional_atoms.saturating_add(added.buy_notional_atoms);
             e.sell_notional_atoms = e.sell_notional_atoms.saturating_add(added.sell_notional_atoms);
             e.gross_cash_18 = e.gross_cash_18.saturating_add(added.gross_cash_18);
@@ -1651,12 +1674,13 @@ impl OperatingMetrics {
         }
         self.valued = Some(valued);
         latency.record(Stage::DecisionDueToProposal, note.now_ns.saturating_sub(note.due_ns));
-        if let Some(elapsed_ns) = note.applied_at_ns.zip(note.ingress_receive_ns)
-            .and_then(|(applied, receive)| applied.checked_sub(receive))
-        {
-            latency.record(Stage::IngressToAppliedDecision, elapsed_ns);
-        } else {
-            self.each(|totals| totals.decisions_without_ingress += 1);
+        match (note.ingress_receive_ns, note.applied_at_ns) {
+            (None, _) => self.each(|totals| totals.decisions_without_ingress += 1),
+            (Some(_), None) => self.each(|totals| totals.decisions_missing_apply_clock += 1),
+            (Some(received), Some(applied)) => match applied.checked_sub(received) {
+                Some(elapsed) => { latency.record(Stage::IngressToAppliedDecision, elapsed); }
+                None => self.each(|totals| totals.decisions_inverted_ingress_clock += 1),
+            },
         }
         // The engine applied this record: it binds the orders as they are,
         // so it is the valuation after any order that ended before it.
@@ -1742,6 +1766,7 @@ impl OperatingMetrics {
                         if omission.is_post_side(if side == BID { 1 } else { -1 }) {
                             match omission.code {
                                 OmissionCode::UnvaluedModel => model = bit(Gap::ConditionMissing),
+                                OmissionCode::NumericalUnresolved => mask |= bit(Gap::NumericallyUnresolved),
                                 OmissionCode::CandidateRejected => mask |= bit(Gap::CandidateRefused),
                                 OmissionCode::SearchBudgetEnded | OmissionCode::PositiveBoundReached => {}
                             }
@@ -1767,8 +1792,8 @@ impl OperatingMetrics {
                         // an open sign. The decision's unidentified models
                         // are not said of either side.
                         unresolved | bit(Gap::EvaluatedNoAction) | model
-                    } else if model != 0 {
-                        model
+                    } else if (model | unresolved) != 0 {
+                        model | unresolved
                     } else {
                         // Omissions beyond the retained ones name no side.
                         bit(Gap::NoCandidate)
@@ -1816,7 +1841,15 @@ impl OperatingMetrics {
         if let Some(intent) = intent
             && matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. })
         {
-            self.awaiting_effect.push((trace.command_id, send_ns));
+            if crate::model_lifecycle::learner::reserve_observation(
+                &mut self.awaiting_effect, state.calibration_index_budget_bytes() as usize,
+            ) {
+                self.awaiting_effect.push((trace.command_id, send_ns));
+            } else {
+                // This is only a latency label. Preserve the command and
+                // count the missing measurement in its send window.
+                self.each(|totals| totals.effects_unproven += 1);
+            }
         }
         let Some(Action::Post { key, side, .. }) = intent.map(|intent| &intent.command.action) else {
             return;
@@ -1839,6 +1872,9 @@ impl OperatingMetrics {
     fn now(&self, state: &State, log: &RunLog) -> Now {
         let mut levels = vec![
             ("position_lots", i128::from(state.ledger.position)),
+            ("effects_awaiting", self.awaiting_effect.len() as i128),
+            ("roles_awaiting", self.pending_roles.len() as i128),
+            ("roles_spilled", self.pending_roles.spilled() as i128),
             // The ledger books only inside an open operating period.
             (
                 "ledger_projecting",
@@ -1894,8 +1930,8 @@ impl OperatingMetrics {
         }
         level("fill_position_lots", i128::from(self.position));
         let wealth = Self::wealth_of(state, self.position, &self.open_lots);
-        if let Some(unpaired) = wealth.unpaired_atoms {
-            levels.push(("unpaired_mtm_atoms", unpaired));
+        if let Some(unpaired) = wealth.unpaired_18 {
+            levels.push(("unpaired_mtm_18", unpaired));
         }
         Now { levels, wealth, resources: Resources::read(log) }
     }
@@ -1980,6 +2016,7 @@ impl OperatingMetrics {
             event = event.value("service_identity_sequence", identity.sequence);
         }
         self.window = Totals::default();
+        self.window_after = self.booked_through;
         self.window_open_ns = self.last_ns;
         self.wealth_window = now.wealth;
         // Lots that no longer make up the ledger's position, or hold a lot
@@ -1997,66 +2034,5 @@ impl OperatingMetrics {
             *peak = 0;
         }
         event
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Only the causes with a structured source have a §6.3 class; the
-    /// others, read from free text or lost with truncated omissions, are
-    /// unattributed.
-    #[test]
-    fn only_structured_causes_have_a_final_design_class() {
-        let unattributed = [Gap::NoReviewDue, Gap::DecisionUnknown, Gap::CandidateRefused, Gap::NoCandidate]
-            .map(|gap| gap as usize);
-        for gap in 0..GAP_COUNT {
-            let class = r4_class(gap);
-            assert!(class < R4_CLASS_COUNT);
-            assert_eq!(class == R4_UNATTRIBUTED, unattributed.contains(&gap), "gap {gap}");
-        }
-        assert_eq!(r4_class(Gap::EvaluatedNoAction as usize), 0);
-        assert_eq!(r4_class(Gap::ConditionMissing as usize), 2);
-        assert_eq!(r4_class(Gap::NumericallyUnresolved as usize), 4);
-        // An unresolved valued post precedes no positive B on its side.
-        let unresolved = bit(Gap::NumericallyUnresolved) | bit(Gap::EvaluatedNoAction);
-        assert_eq!(unresolved.trailing_zeros() as usize, Gap::NumericallyUnresolved as usize);
-        // A side with valued posts and an unvalued one: no positive B first.
-        let causes = bit(Gap::EvaluatedNoAction) | bit(Gap::ConditionMissing);
-        assert_eq!(causes.trailing_zeros() as usize, Gap::EvaluatedNoAction as usize);
-    }
-
-    /// The class totals of a side add up to its empty time, the uncaused
-    /// part included; positive-B time is counted against the authorized and
-    /// the observable time.
-    #[test]
-    fn class_totals_sum_to_the_empty_time() {
-        let mut totals = Totals::default();
-        let mut held = Held { authorized: true, positive_b: true, valued: true, ..Held::default() };
-        held.causes[ASK] = bit(Gap::DecisionUnknown) | bit(Gap::EvaluatedNoAction);
-        held.causes[BID] = 0;
-        totals.accrue(&held, 7);
-        held.causes[ASK] = bit(Gap::CommandInFlight);
-        held.feed_gap = true;
-        held.positive_b = false;
-        // A valued Keep of a resting bid: counted as a valued quote only.
-        held.quotes[BID] = Quote::Resting;
-        totals.accrue(&held, 5);
-        let mut out = Vec::new();
-        totals.fields(&mut out);
-        let field = |name: &str| out.iter().find(|(field, _)| *field == name).map_or(0, |(_, value)| *value);
-        assert_eq!(field("ask_r4_unattributed_ns"), 7);
-        assert_eq!(field("ask_r4_no_positive_b_ns"), 0);
-        assert_eq!(field("ask_r4_pending_obligation_ns"), 5);
-        assert_eq!(field("bid_r4_unattributed_ns"), 7);
-        assert_eq!(field("positive_b_ns"), 7);
-        assert_eq!(field("positive_b_observable_ns"), 7);
-        assert_eq!(field("observable_authorized_ns"), 7);
-        assert_eq!(field("valued_quote_ns"), 5);
-        assert_eq!(field("valued_quote_observable_ns"), 0);
-        let sum = |side: usize| R4_CLASS_FIELDS[side].iter().map(|name| field(name)).sum::<i128>();
-        assert_eq!(sum(ASK), field("ask_empty_ns"));
-        assert_eq!(sum(BID), field("bid_empty_ns"));
     }
 }

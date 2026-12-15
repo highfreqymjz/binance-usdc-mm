@@ -223,7 +223,7 @@ impl Safety {
     pub fn renewal_needed_at(&self, clock_ms: u64) -> bool {
         self.renewal_due_at(clock_ms) || !self.armed_at(clock_ms)
     }
-    pub fn request_renewal(&mut self, rules: u64) -> Result<u64> {
+    pub fn request_renewal(&mut self, rules: u64) -> Result<()> {
         if !self.healthy(rules) {
             return Err("unhealthy process cannot renew deadman".into());
         }
@@ -243,7 +243,7 @@ impl Safety {
             requested_at_ms: self.clock_ms,
             confirmed_at_ms: None,
         });
-        Ok(self.renewal_generation)
+        Ok(())
     }
     pub fn confirm_renewal(&mut self, generation: u64, countdown_ms: u64) -> Result<()> {
         let r = self.renewal.as_mut().ok_or("unsolicited deadman ACK")?;

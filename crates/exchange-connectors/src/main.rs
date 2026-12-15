@@ -5,11 +5,10 @@ use exchange_connectors::{
     rest::{Client, Query},
 };
 use serde::Serialize;
-use std::os::unix::net::UnixStream;
 use std::{
     io::Write,
     path::PathBuf,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 #[derive(Parser)]
 #[command(about = "Binance USD-M service and operator commands")]
@@ -20,10 +19,10 @@ struct Cli {
     environment: Environment,
     #[arg(long)]
     symbol: String,
-    #[arg(long, default_value_t = 10000)]
-    timeout_ms: u64,
-    #[arg(long, default_value_t = 4194304)]
-    maximum_bytes: usize,
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    timeout_ms: Option<u64>,
+    #[arg(long)]
+    maximum_bytes: Option<usize>,
     #[command(subcommand)]
     command: Mode,
 }
@@ -54,8 +53,6 @@ enum Mode {
         approved_config_sha256: String,
         #[arg(long)]
         emergency_wal: PathBuf,
-        #[arg(long, default_value_t = 1000000)]
-        maximum_source_records: usize,
         /// Incomplete final record of the primary core WAL: refuse, or fork without it.
         #[arg(long, value_enum)]
         tail_policy: Option<TailPolicy>,
@@ -67,7 +64,7 @@ enum Mode {
         #[arg(long)]
         socket: PathBuf,
         #[arg(long)]
-        input: Option<PathBuf>,
+        input: PathBuf,
     },
     /// Read-only status query: connect the instance status socket, print the
     /// latest published core status snapshot and exit. The viewer never gains
@@ -87,8 +84,8 @@ enum Mode {
         /// The same instance's public-learner.json, for saved recovery evidence.
         #[arg(long, requires_all = ["socket", "watch"])]
         learner_status: Option<PathBuf>,
-        #[arg(long, default_value_t = 1000)]
-        interval_ms: u64,
+        #[arg(long, requires = "watch", value_parser = clap::value_parser!(u64).range(1..))]
+        interval_ms: Option<u64>,
     },
     /// Real Run: the single-writer public/private evidence and execution
     /// service until stop-file.
@@ -111,7 +108,7 @@ enum Mode {
     /// generator. Sends no key material.
     WsLimits {
         /// Directory checked for, and receiving, compliance_halt.json.
-        #[arg(long, default_value = ".")]
+        #[arg(long)]
         state_dir: std::path::PathBuf,
     },
     /// Public discovery or authenticated read. Secrets come only from environment variables.
@@ -130,7 +127,7 @@ enum Mode {
         #[arg(long)]
         end_time_ms: Option<u64>,
         /// Directory checked for, and receiving, compliance_halt.json.
-        #[arg(long, default_value = ".")]
+        #[arg(long)]
         state_dir: PathBuf,
     },
     /// Release a reviewed halt offline under its specific clearance conditions.
@@ -215,16 +212,6 @@ enum HaltRelease {
     },
 }
 
-fn now_ms() -> Result<u64> {
-    u64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| "system clock before epoch")?
-            .as_millis(),
-    )
-    .map_err(|_| "system clock overflow".into())
-}
-
 fn write_json_line(out: &mut impl Write, value: &impl Serialize) -> Result<()> {
     serde_json::to_writer(&mut *out, value).map_err(|e| e.to_string())?;
     out.write_all(b"\n").map_err(|e| e.to_string())
@@ -253,6 +240,43 @@ fn run() -> Result<()> {
     let cli = Cli::parse();
     run_cli(cli)
 }
+impl Cli {
+    fn timeout(&self) -> Result<Duration> {
+        self.timeout_ms.map(Duration::from_millis).ok_or_else(|| "--timeout-ms required for socket I/O".into())
+    }
+
+    fn byte_limit(&self) -> Result<usize> {
+        self.maximum_bytes.filter(|n| *n > 0 && *n < usize::MAX)
+            .ok_or_else(|| "a positive, bounded --maximum-bytes is required".into())
+    }
+
+    fn check_identity(&self, config: &exchange_connectors::daemon::ConfigFile) -> Result<()> {
+        if config.binding.venue != self.venue || config.binding.environment != self.environment
+            || config.binding.contract.identity.instrument != self.symbol
+        {
+            return Err("CLI/config identity mismatch".into());
+        }
+        Ok(())
+    }
+
+    fn load_config(&self, path: &std::path::Path) -> Result<exchange_connectors::daemon::ConfigFile> {
+        let config = exchange_connectors::daemon::load(path, self.byte_limit()?)?;
+        self.check_identity(&config)?;
+        Ok(config)
+    }
+
+    fn approved(
+        &self, path: &std::path::Path, digest: &str, tail: Option<TailPolicy>, role: &str,
+    ) -> Result<exchange_connectors::daemon::ConfigFile> {
+        let mut config = exchange_connectors::daemon::load_approved(path, self.byte_limit()?, digest)?;
+        self.check_identity(&config).map_err(|reason| format!("{role} {reason}"))?;
+        if let Some(policy) = tail {
+            config.wal_tail_policy = policy.into();
+        }
+        Ok(config)
+    }
+}
+
 fn run_cli(cli: Cli) -> Result<()> {
     exchange_connectors::validate_symbol(&cli.symbol)?;
     match &cli.command {
@@ -260,31 +284,16 @@ fn run_cli(cli: Cli) -> Result<()> {
             config,
             approved_config_sha256,
             emergency_wal,
-            maximum_source_records,
             tail_policy,
             seconds,
         } => {
-            let mut config = exchange_connectors::daemon::load_approved(
-                config,
-                cli.maximum_bytes,
-                approved_config_sha256,
-            )?;
-            if let Some(policy) = tail_policy {
-                config.wal_tail_policy = (*policy).into();
-            }
-            if config.binding.venue != cli.venue
-                || config.binding.environment != cli.environment
-                || config.binding.contract.identity.instrument != cli.symbol
-            {
-                return Err("watchdog CLI/config identity mismatch".into());
-            }
+            let config = cli.approved(config, approved_config_sha256, *tail_policy, "watchdog")?;
             // The watchdog later runs on emergency WALs elsewhere; the halt
             // file belongs to the primary state directory.
             exchange_connectors::network::arm(&exchange_connectors::daemon::state_dir(&config))?;
             let result = exchange_connectors::watchdog::run(
                 config,
                 emergency_wal.clone(),
-                *maximum_source_records,
                 seconds.map(Duration::from_secs),
             )?;
             write_json(&mut std::io::stdout().lock(), &result)
@@ -294,25 +303,8 @@ fn run_cli(cli: Cli) -> Result<()> {
             watch: false,
             ..
         } => {
-            let value = read_status_socket(socket, cli.maximum_bytes)?;
-            if value.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
-                if let Some(status) = value.get("status") {
-                    write_json(&mut std::io::stdout().lock(), status)?;
-                } else {
-                    write_json(&mut std::io::stdout().lock(), &value)?;
-                }
-            } else {
-                let error = value
-                    .get("error")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown");
-                let stale = value
-                    .get("stale")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                return Err(format!("status not available (stale={stale}): {error}").into());
-            }
-            Ok(())
+            let status = exchange_connectors::status_server::read(socket, cli.byte_limit()?, cli.timeout()?)?;
+            write_json(&mut std::io::stdout().lock(), &status)
         }
         Mode::Status {
             socket: Some(socket),
@@ -322,8 +314,10 @@ fn run_cli(cli: Cli) -> Result<()> {
             ..
         } => {
             use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+            let timeout = cli.timeout()?;
+            let maximum = cli.byte_limit()?;
 
-            let interval = Duration::from_millis((*interval_ms).max(1));
+            let interval = Duration::from_millis(interval_ms.ok_or("--watch requires --interval-ms")?);
             let (commands, input) = sync_channel(1);
             std::thread::spawn(move || {
                 for line in std::io::stdin().lines() {
@@ -339,29 +333,15 @@ fn run_cli(cli: Cli) -> Result<()> {
                 }
             });
             loop {
-                match read_status_socket(socket, cli.maximum_bytes) {
-                    Ok(mut value) => {
-                        let published = value.get_mut("status").map(serde_json::Value::take);
-                        let status = published
-                            .ok_or_else(|| {
-                                value
-                                    .get("error")
-                                    .and_then(serde_json::Value::as_str)
-                                    .unwrap_or("snapshot missing")
-                                    .to_owned()
-                            })
-                            .and_then(|published| {
-                                serde_json::from_value::<mm_core::status::Status>(published)
-                                    .map_err(|reason| reason.to_string())
-                            });
-                        match status {
-                            Ok(status) => {
-                                print_monitor_panel(&status);
-                                if let Some(path) = &learner_status {
-                                    print_learner_recovery(path);
-                                }
+                match exchange_connectors::status_server::read(socket, maximum, timeout).and_then(|value| {
+                    serde_json::from_value::<mm_core::status::Status>(value).map_err(|reason| reason.to_string())
+                }) {
+                    Ok(status) => {
+                        print_monitor_panel(&status);
+                        if let Some(path) = &learner_status {
+                            if let Err(reason) = print_learner_recovery(path, maximum) {
+                                eprintln!("learner status: {reason}");
                             }
-                            Err(reason) => eprintln!("status: {reason}"),
                         }
                     }
                     Err(reason) => eprintln!("status: {reason}"),
@@ -379,22 +359,13 @@ fn run_cli(cli: Cli) -> Result<()> {
             Ok(())
         }
         Mode::Control { socket, input } => {
-            use std::io::Read;
-            let request = if let Some(input) = input {
-                let mut bytes = Vec::new();
-                std::fs::File::open(input)
-                    .map_err(|e| e.to_string())?
-                    .take(cli.maximum_bytes as u64 + 1)
-                    .read_to_end(&mut bytes)
-                    .map_err(|e| e.to_string())?;
-                if bytes.len() > cli.maximum_bytes {
-                    return Err("control input exceeds byte bound".into());
-                }
-                serde_json::from_slice(&bytes).map_err(|e| e.to_string())?
-            } else {
-                exchange_connectors::control::Request::Status
-            };
-            let reply = exchange_connectors::control::request(socket, &request, cli.maximum_bytes)?;
+            let bytes = exchange_connectors::daemon::read_bounded_file(
+                input, cli.byte_limit()? as u64, "control request",
+            )?;
+            let request = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            let reply = exchange_connectors::control::request(
+                socket, &request, cli.byte_limit()?, cli.timeout()?,
+            )?;
             write_json(&mut std::io::stdout().lock(), &reply)
         }
         Mode::Real {
@@ -404,20 +375,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             tail_policy,
             seconds,
         } => {
-            let mut config = exchange_connectors::daemon::load_approved(
-                config,
-                cli.maximum_bytes,
-                approved_config_sha256,
-            )?;
-            if let Some(policy) = tail_policy {
-                config.wal_tail_policy = (*policy).into();
-            }
-            if config.binding.venue != cli.venue
-                || config.binding.environment != cli.environment
-                || config.binding.contract.identity.instrument != cli.symbol
-            {
-                return Err("service CLI/config identity mismatch".into());
-            }
+            let config = cli.approved(config, approved_config_sha256, *tail_policy, "service")?;
             let report = exchange_connectors::daemon::run(
                 config,
                 *resume,
@@ -436,33 +394,44 @@ fn run_cli(cli: Cli) -> Result<()> {
                 .as_ref()
                 .ok_or("status requires --socket or --state-dir")?;
             let path = state_dir.join("status.json");
-            let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let bytes = exchange_connectors::daemon::read_bounded_file(&path, cli.byte_limit()? as u64, "status")?;
             let status: serde_json::Value =
                 serde_json::from_slice(&bytes).map_err(|_| "invalid status.json")?;
+            if status.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
+                return Err(status["error"].as_str().ok_or("status error missing")?.to_owned());
+            }
             write_json(&mut std::io::stdout().lock(), &status)?;
             if !*watch {
                 break Ok(());
             }
-            std::thread::sleep(Duration::from_millis((*interval_ms).max(1)));
+            std::thread::sleep(Duration::from_millis(interval_ms.ok_or("--watch requires --interval-ms")?));
         },
         Mode::WsLimits { state_dir } => {
+            use exchange_connectors::binance_request_load as load;
             exchange_connectors::network::arm(state_dir)?;
-            let requested_ms = now_ms()?;
+            let requested_ms = exchange_connectors::rest::system_wall_ms()?;
             let answer = exchange_connectors::command_link::read_ws_rate_limits(
-                Duration::from_millis(cli.timeout_ms), cli.maximum_bytes,
+                cli.timeout()?, cli.byte_limit()?,
             )?;
+            let windows = load::parse_ws_rate_limits(&answer["rateLimits"])?;
+            let limits: std::collections::BTreeMap<_, _> = windows.iter()
+                .filter(|(key, _)| key.starts_with(load::WS_WEIGHT_PREFIX))
+                .map(|(key, (limit, _))| (key.clone(), limit.clone())).collect();
+            if limits.is_empty() {
+                return Err("WebSocket API answer has no REQUEST_WEIGHT window".into());
+            }
             write_json(
                 &mut std::io::stdout().lock(),
                 &serde_json::json!({
                     "schema": "mm-ws-limits-v1",
                     "venue": cli.venue, "environment": cli.environment,
                     "status": answer["status"], "rate_limits": answer["rateLimits"],
-                    "counters": exchange_connectors::binance_request_load::parse_ws_rate_limits(&answer["rateLimits"])?
-                        .into_iter().map(|(dimension, (_, used))| (dimension, used))
-                        .collect::<std::collections::BTreeMap<_, _>>(),
-                    // This read's own cost in the WebSocket API weight pool.
-                    "weight_spent": {"handshake": 5, "session.status": 2},
-                    "requested_at_ms": requested_ms, "received_at_ms": now_ms()?,
+                    "counters": load::ws_counters(&windows),
+                    "command_costs": load::initial_costs(&limits),
+                    "limits": limits,
+                    "weight_spent": {"handshake": load::WS_HANDSHAKE.ip_weight,
+                                     "session.status": load::WS_SESSION_STATUS.ip_weight},
+                    "requested_at_ms": requested_ms, "received_at_ms": exchange_connectors::rest::system_wall_ms()?,
                 }),
             )
         }
@@ -481,35 +450,20 @@ fn run_cli(cli: Cli) -> Result<()> {
             let client = Client::new(
                 cli.venue,
                 cli.environment,
-                Duration::from_millis(cli.timeout_ms),
-                cli.maximum_bytes,
+                cli.timeout()?,
+                cli.byte_limit()?,
             )?;
             // Preserve the exact unsigned request identity with the response;
             // credentials and signatures must never enter this evidence.
-            let (wire, private) = client.query_wire_with_time_range(
-                *query,
-                &cli.symbol,
-                client_id.as_deref(),
-                *start_time_ms,
-                *end_time_ms,
+            let prepared = Client::prepare_query(
+                *query, &cli.symbol, client_id.as_deref(), *start_time_ms, *end_time_ms,
             )?;
-            let credentials = if private {
-                Some(Credentials::from_env(cli.venue)?)
-            } else {
-                None
-            };
-            let requested_ms = now_ms()?;
+            let private = prepared.authenticated();
+            let credentials = private.then(Credentials::from_env).transpose()?;
+            let requested_ms = exchange_connectors::rest::system_wall_ms()?;
             let started = Instant::now();
-            let r = client.query_with_time_range(
-                *query,
-                &cli.symbol,
-                credentials.as_ref(),
-                requested_ms,
-                client_id.as_deref(),
-                *start_time_ms,
-                *end_time_ms,
-            )?;
-            let received_ms = now_ms()?;
+            let (wire, r) = client.query(prepared, credentials.as_ref(), requested_ms)?;
+            let received_ms = exchange_connectors::rest::system_wall_ms()?;
             let elapsed_ns = u64::try_from(started.elapsed().as_nanos())
                 .map_err(|_| "query elapsed time overflow")?;
             let body_sha256 = exchange_connectors::hash(&r.body);
@@ -520,6 +474,25 @@ fn run_cli(cli: Cli) -> Result<()> {
                 && payload["result"] != "error"
                 && !payload["code"].as_i64().is_some_and(|code| code < 0);
             let normalized = match (accepted, query, money_decimals) {
+                (true, Query::Instruments, _) => {
+                    use exchange_connectors::binance_request_load as load;
+                    let spec = exchange_connectors::protocol::metadata::compile(&payload, &cli.symbol, 1)?;
+                    if spec.status != "TRADING" {
+                        return Err("instrument is not trading".into());
+                    }
+                    let mut limits = load::parse_limits(&payload)?;
+                    // USD-M connection attempts per IP and inbound messages per socket.
+                    // Sharing one message window across links covers each individual socket.
+                    limits.insert("ws-connect-local".into(), load::WS_CONNECT_LIMIT);
+                    limits.insert("ws-message-local".into(), load::WS_MESSAGE_LIMIT);
+                    Some(serde_json::json!({
+                        "rules": spec.rules, "market_rules": spec.market_rules,
+                        "settlement_currency": spec.margin_asset, "price_band": spec.percent_price,
+                        "liquidation_fee_18": spec.liquidation_fee_18,
+                        "limits": limits, "command_costs": load::initial_costs(&limits),
+                        "maximum_ban_ms": mm_core::request_budget::DOCUMENTED_MAXIMUM_BAN_MS,
+                    }))
+                }
                 (true, Query::Commission, _) => {
                     let (maker, taker) =
                         exchange_connectors::fees::commission_for_symbol(&cli.symbol, &r.body)?;
@@ -570,13 +543,7 @@ fn run_cli(cli: Cli) -> Result<()> {
         Mode::ClearHalt {
             command: HaltRelease::RequestCooldown { config, blocked_until_ms, note },
         } => {
-            let config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
-            if config.binding.venue != cli.venue
-                || config.binding.environment != cli.environment
-                || config.binding.contract.identity.instrument != cli.symbol
-            {
-                return Err("CLI/config identity mismatch".into());
-            }
+            let config = cli.load_config(config)?;
             let cleared = exchange_connectors::daemon::clear_request_cooldown(
                 &config,
                 *blocked_until_ms,
@@ -587,13 +554,7 @@ fn run_cli(cli: Cli) -> Result<()> {
         Mode::ClearHalt {
             command: HaltRelease::Operator { config, halt, confirm_halt, note },
         } => {
-            let config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
-            if config.binding.venue != cli.venue
-                || config.binding.environment != cli.environment
-                || config.binding.contract.identity.instrument != cli.symbol
-            {
-                return Err("CLI/config identity mismatch".into());
-            }
+            let config = cli.load_config(config)?;
             let cleared = exchange_connectors::daemon::clear_operator_halt(
                 &config,
                 halt,
@@ -613,7 +574,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             Ok(())
         }
         Mode::WalVerify { wal } => {
-            let report = mm_core::engine::Engine::verify_offline(wal, cli.maximum_bytes)?;
+            let report = mm_core::engine::Engine::verify_offline(wal, cli.byte_limit()?)?;
             if report.instrument != cli.symbol {
                 return Err("WAL identity mismatch".into());
             }
@@ -627,7 +588,7 @@ fn run_cli(cli: Cli) -> Result<()> {
         }
         Mode::WalExposure { wal } => {
             let state = mm_core::engine::Engine::inspect_state(
-                wal, cli.maximum_bytes, mm_core::journal::TailPolicy::Strict,
+                wal, cli.byte_limit()?, mm_core::journal::TailPolicy::Strict,
             )?;
             if state.config.contract.identity.instrument != cli.symbol {
                 return Err("WAL identity mismatch".into());
@@ -640,89 +601,38 @@ fn run_cli(cli: Cli) -> Result<()> {
             }))
         }
         Mode::OperatingReport { config, checkpoint, volume_evidence } => {
-            let config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
-            if config.binding.venue != cli.venue
-                || config.binding.environment != cli.environment
-                || config.binding.contract.identity.instrument != cli.symbol
-            {
-                return Err("operating report CLI/config identity mismatch".into());
-            }
-            let evidence = volume_evidence.as_ref().map(|path| -> Result<Vec<u8>> {
-                use std::io::Read;
-                let mut bytes = Vec::new();
-                std::fs::File::open(path).map_err(|e| e.to_string())?
-                    .take((cli.maximum_bytes as u64).saturating_add(1))
-                    .read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-                if bytes.len() > cli.maximum_bytes { return Err("volume evidence exceeds input limit".into()); }
-                Ok(bytes)
+            let config = cli.load_config(config)?;
+            let evidence = volume_evidence.as_ref().map(|path| {
+                exchange_connectors::daemon::read_bounded_file(
+                    path, config.maximum_record_bytes as u64, "volume evidence",
+                )
             }).transpose()?;
-            let report = exchange_connectors::operating_report::run_with_evidence(
+            let report = exchange_connectors::operating_report::run(
                 checkpoint, &config.binding, evidence.as_deref(),
             )?;
             write_json(&mut std::io::stdout().lock(), &report)
         }
         Mode::ValidateExecution { config } => {
-            let config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
-            if config.binding.venue != cli.venue
-                || config.binding.environment != cli.environment
-                || config.binding.contract.identity.instrument != cli.symbol
-            {
-                return Err("execution validation CLI/config identity mismatch".into());
-            }
+            let config = cli.load_config(config)?;
             config.validate_execution_start()
         }
     }
 }
-fn print_learner_recovery(path: &std::path::Path) {
-    use std::io::Read;
-    let snapshot = std::fs::File::open(path)
-        .ok()
-        .and_then(|file| serde_json::from_reader::<_, serde_json::Value>(file.take(4 << 20)).ok());
-    let field = |key: &str| snapshot.as_ref()?.get("recovery")?.get(key);
-    let loaded = field("checkpoint_loaded").and_then(|v| v.as_bool());
-    println!(
-        "Public learner recovery (saved snapshot): {}",
-        match loaded {
-            Some(true) => "checkpoint loaded",
-            Some(false) => "cold start",
-            None => "Unknown",
+fn print_learner_recovery(path: &std::path::Path, maximum: usize) -> Result<()> {
+    let bytes = exchange_connectors::daemon::read_bounded_file(path, maximum as u64, "learner status")?;
+    let snapshot: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let recovery = snapshot.get("recovery").ok_or("missing learner recovery")?;
+    let loaded = recovery["checkpoint_loaded"].as_bool().ok_or("missing learner checkpoint state")?;
+    if loaded {
+        println!("Public learner recovery (saved snapshot): checkpoint loaded");
+        for key in ["wal_sequence", "window_records", "incumbent_parameters_sha256"] {
+            let value = recovery.get(key).ok_or_else(|| format!("missing recovery field {key}"))?;
+            println!("  {key}: {value}");
         }
-    );
-    if loaded == Some(true) {
-        for key in [
-            "wal_sequence",
-            "window_records",
-            "incumbent_parameters_sha256",
-        ] {
-            let value = field(key).filter(|v| !v.is_null()).map(ToString::to_string);
-            println!("  {key}: {}", value.as_deref().unwrap_or("Unknown"));
-        }
+    } else {
+        println!("Public learner recovery (saved snapshot): cold start");
     }
-}
-
-fn read_status_socket(socket: &std::path::Path, maximum_bytes: usize) -> Result<serde_json::Value> {
-    use std::io::{BufRead, Read};
-
-    let mut stream =
-        UnixStream::connect(socket).map_err(|e| format!("status socket connect: {e}"))?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(2)))
-        .map_err(|e| e.to_string())?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .map_err(|e| e.to_string())?;
-    stream
-        .write_all(b"{\"kind\":\"get_status\"}\n")
-        .map_err(|e| e.to_string())?;
-    let mut reply = Vec::new();
-    std::io::BufReader::new(stream)
-        .take((maximum_bytes as u64).saturating_add(1))
-        .read_until(b'\n', &mut reply)
-        .map_err(|e| e.to_string())?;
-    if reply.len() > maximum_bytes {
-        return Err("status response exceeds byte bound".into());
-    }
-    serde_json::from_slice(&reply).map_err(|e| format!("invalid status response: {e}"))
+    Ok(())
 }
 
 fn print_monitor_panel(status: &mm_core::status::Status) {

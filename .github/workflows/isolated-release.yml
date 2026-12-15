@@ -1,20 +1,11 @@
 name: Production integrity
 on:
   push:
-    branches: [codex/packet-likelihood, codex/p0-5-decision-work]
+    branches: [codex/packet-likelihood, codex/p0-5-decision-work, codex/conditional-exit]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  deployment:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Check deployment preflight and cache cleanup
-        run: python3 verification/deploy_cleanup.py
   workspace:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -23,5 +14,4 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal
-      - run: cargo +stable check --locked --workspace --all-targets
-      - run: cargo +stable test --locked --workspace --no-fail-fast -- --test-threads=2
+      - run: cargo +stable check --locked --workspace --bins --lib

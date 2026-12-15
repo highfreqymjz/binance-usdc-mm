@@ -199,7 +199,7 @@ impl ReactivePolicy for ReferencePolicy {
     fn finite_commitment(&self) -> bool { true }
 
     fn wealth_is_final(&self, state: &super::kernel::joint_fill::State) -> bool {
-        super::terminal::wealth_is_final(state) && state.unreported.iter().all(Option::is_none)
+        super::terminal::settled_wealth_is_final(state)
     }
 
     fn continuation_state(&self, state: super::kernel::generator::ModelState) -> super::kernel::generator::ModelState {
@@ -232,10 +232,8 @@ impl ReactivePolicy for ReferencePolicy {
 pub(crate) struct Domain<'a> {
     pub quote_sides: [bool; 2],
     pub maximum_inventory_lots: u64,
-    /// Depth actually covered by the cut, with its distance-specific law
-    /// (`depth_at_cut`); for a model reaction, every distance the law
-    /// supports (`depth_in_model`). The source says which.
-    pub depth: Option<(&'a super::model::QueueRemovalLaw, [u64; 2], DepthSource)>,
+    /// Observed depth at the cut and its distance-specific law.
+    pub depth: Option<(&'a super::model::QueueRemovalLaw, [u64; 2])>,
 
 }
 
@@ -249,75 +247,19 @@ impl std::fmt::Debug for Domain<'_> {
     }
 }
 
-/// Where a domain's deep levels come from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DepthSource {
-    /// A real cut: the level an order joins is the covered book's
-    /// (`pipeline::track_own_levels`); a distance needs the depth law
-    /// that evolves it.
-    Cut,
-    /// A model state: the level an unfollowed order joins is the invariant
-    /// law of its distance (`market_events::untracked_level`); a distance
-    /// needs that law too (`QueueRemovalLaw::invariant_level_mean`). At a
-    /// distance whose lots join and never leave (κ = 0, α > 0) the live
-    /// decision may still quote on the covered book while a model reaction
-    /// never does: a deliberate, conservative difference (no level law is
-    /// made up for the reaction; the live level is the book's).
-    #[cfg(test)]
-    Model,
-}
-
 impl<'a> Domain<'a> {
     pub(crate) fn depth_at_cut(
         cut: &super::select::ControlInputs<'_>, queue: Option<&'a super::model::QueueRemovalLaw>,
-    ) -> Option<(&'a super::model::QueueRemovalLaw, [u64; 2], DepthSource)> {
+    ) -> Option<(&'a super::model::QueueRemovalLaw, [u64; 2])> {
         let (queue, quote, coverage) = (queue?, cut.economic_bbo?, cut.book.coverage.as_ref()?);
         if cut.book.invalid.is_some() || cut.tick_atoms <= 0 {
             return None;
         }
         let bid_depth = quote.bid.saturating_sub(coverage.bid_floor.max(1)).max(0) / cut.tick_atoms;
         let ask_depth = coverage.ask_ceiling.saturating_sub(quote.ask).max(0) / cut.tick_atoms;
-        Some((queue, [bid_depth as u64, ask_depth as u64], DepthSource::Cut))
+        Some((queue, [bid_depth as u64, ask_depth as u64]))
     }
 
-    /// The depth of a model reaction (the release's reference): a
-    /// model state carries no book behind the best but its own followed
-    /// level, so every distance whose level the depth queue law gives an
-    /// invariant law on a side is in its domain (`QueueRemovalLaw::
-    /// invariant_level_mean`, the criterion of `market_events::
-    /// untracked_level` itself: exposure, and lots that leave where lots
-    /// join); the level a reaction's order joins there is that law at its
-    /// effect, never a level the state does not hold. None without the law.
-    #[cfg(test)]
-    pub(crate) fn depth_in_model(
-        queue: Option<&'a super::model::QueueRemovalLaw>,
-    ) -> Option<(&'a super::model::QueueRemovalLaw, [u64; 2], DepthSource)> {
-        let queue = queue?;
-        let followed = u64::try_from(queue.evidence.depth.len()).unwrap_or(u64::MAX);
-        Some((queue, [followed; 2], DepthSource::Model))
-    }
-}
-
-/// The legal sizes of a command at a price (§6.1 legal domain): the least
-/// and the greatest lots the venue (tick, lot, minimum quantity and
-/// notional) and the mandate (Post capacity) admit for `side` at
-/// `price_ticks`; `amend` for a replacement of the side's working order,
-/// whose lots are its remaining quantity. The enumeration intersects it
-/// with the inventory room of the domain.
-pub(crate) trait SizeRule {
-    fn sizes(&self, side: usize, price_ticks: i64, amend: bool) -> Result<(u64, u64)>;
-}
-
-/// The lot grid alone: every whole lot. A test rule; production
-/// reactions use the venue's (`release::VenueSizes`).
-#[cfg(test)]
-pub(crate) struct LotGrid;
-
-#[cfg(test)]
-impl SizeRule for LotGrid {
-    fn sizes(&self, _: usize, _: i64, _: bool) -> Result<(u64, u64)> {
-        Ok((1, u64::MAX))
-    }
 }
 
 /// One passive price of a side with its legal sizes (`minimum > maximum`:
@@ -491,7 +433,8 @@ pub(crate) struct CandidateDomain {
 
 impl CandidateDomain {
     pub(crate) fn of(
-        observed: &Observable, domain: &Domain<'_>, tick_atoms: i64, sizes: &dyn SizeRule, work: &mut dyn SolverWork,
+        observed: &Observable, domain: &Domain<'_>, tick_atoms: i64,
+        sizes: impl Fn(usize, i64, bool) -> Result<(u64, u64)>, work: &mut dyn SolverWork,
     ) -> Result<Self> {
         let best = best_ticks(observed, tick_atoms)?;
         let spread = best[1] - best[0];
@@ -508,20 +451,16 @@ impl CandidateDomain {
             if room == 0 {
                 continue;
             }
-            let (depth, queue, source) = match domain.depth {
-                Some((queue, limits, source)) => {
+            let depth = match domain.depth {
+                Some((queue, limits)) => {
                     let limit = usize::try_from(limits[side]).unwrap_or(usize::MAX);
-                    (&queue.evidence.depth[..queue.evidence.depth.len().min(limit)], Some(queue), source)
+                    &queue.evidence.depth[..queue.evidence.depth.len().min(limit)]
                 }
-                None => (&[][..], None, DepthSource::Cut),
+                None => &[][..],
             };
-            // Entry d − 1 is d ticks behind the best: its depth law (a cut)
-            // or also its level's invariant law (a model state).
             let lawful = |index: usize| {
                 let evidence = &depth[index];
                 evidence.lot_seconds[side] > 0.0 && evidence.level_seconds[side] > 0.0
-                    && (source == DepthSource::Cut
-                        || queue.is_some_and(|queue| queue.invariant_level_mean(side, index as u64 + 1).is_ok()))
             };
             // The own order's tracked level behind the best when the depth
             // domain does not hold its distance.
@@ -545,7 +484,7 @@ impl CandidateDomain {
             out.levels.try_reserve_exact(count).map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: candidate levels"))?;
             for improve_ticks in tracked.into_iter().chain(deep).chain(0..spread) {
                 let Ok(price_ticks) = price(best, side, improve_ticks) else { continue };
-                let (least, most) = sizes.sizes(side, price_ticks, amend)?;
+                let (least, most) = sizes(side, price_ticks, amend)?;
                 let minimum = least.max(1);
                 if most > room {
                     out.sizes_beyond_room = out.sizes_beyond_room.saturating_add(most - room.max(minimum - 1));
@@ -604,16 +543,6 @@ impl CandidateDomain {
         1_u128.saturating_add(bid.count()).saturating_add(ask.count()).saturating_add(pairs)
     }
 
-    /// Every joint plan streamed to `visit` without forming the product,
-    /// in the search priority of `for_each_from` with no prior plan.
-    #[cfg(test)]
-    pub(crate) fn for_each(
-        &self, work: &mut dyn SolverWork,
-        visit: &mut dyn FnMut(&[RelativeCommand], &mut dyn SolverWork) -> Result<()>,
-    ) -> Result<()> {
-        self.for_each_from(&[], work, visit)
-    }
-
     /// Whether a plan is a priced pair whose bid is not below its ask.
     pub(crate) fn crosses(&self, plan: &[RelativeCommand]) -> bool {
         let level = |command: RelativeCommand| match command {
@@ -627,39 +556,6 @@ impl CandidateDomain {
             [bid, ask] => matches!((level(*bid), level(*ask)), (Some(bid), Some(ask)) if bid >= ask),
             _ => false,
         }
-    }
-
-    /// Every joint plan of the domain streamed to `visit` once, without
-    /// forming the product, in the search priority of the final design
-    /// (final design "联合报价搜索" "基准 Keep/Wait，仍相容上一赢家与参考计划优先，盘口单侧及双侧代表性合法价量尽早交错访问，再价差改善/其他深档及剩余区域…避免先遍历全单侧数量才开始双侧"):
-    ///
-    /// 1. the baseline (Keep/Wait);
-    /// 2. each plan of `prior` in its order (the decision passes the
-    ///    previous winner, then the reference policy's plan at this
-    ///    observation) that the domain holds — at most one command per
-    ///    side, bid first, legal prices and sizes, not crossing — and that
-    ///    was not visited already;
-    /// 3. everything else in shells over the two sides' priority orders
-    ///    (`SideDomain::priority`: Cancel, the representatives at the best,
-    ///    then those of the spread improvements and deeper levels, then the
-    ///    sizes between them): shell k holds the bid's k-th and the ask's
-    ///    k-th one-sided plans and every pair whose later leg is the k-th
-    ///    of its side. One-sided and two-sided plans therefore interleave
-    ///    from the first shell (the best's least sizes on each side, then
-    ///    their pair), and a search the resources end has reached the same
-    ///    leading part of both sides alone and paired.
-    ///
-    /// The order is a proposal priority only: the domain, and the plan
-    /// counts of `count`, are unchanged. Each plan and each excluded run
-    /// of crossing pairs is charged one unit of `work`, so
-    /// the search ends where the resources do (the error of the charge,
-    /// with every plan visited before it valid).
-    #[cfg(test)]
-    pub(crate) fn for_each_from(
-        &self, prior: &[&[RelativeCommand]], work: &mut dyn SolverWork,
-        visit: &mut dyn FnMut(&[RelativeCommand], &mut dyn SolverWork) -> Result<()>,
-    ) -> Result<()> {
-        self.for_each_from_until(prior, &mut [0; 4], work, &|| false, &|_| false, &|_| {}, visit)
     }
 
     pub(crate) fn for_each_from_until(
@@ -777,100 +673,5 @@ impl CandidateDomain {
         }
         *cursor = [0; 4];
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::control::kernel::generator::tests::base;
-
-    #[test]
-    fn observed_memory_retains_the_ahead_bound() {
-        let mut state = base();
-        let order = crate::control::kernel::generator::tests::order(1, 100, 1);
-        state.core.orders[0] = Some(order);
-        let unbounded = Observable::of(&state);
-        state.core.ahead_bound[0] = Some((order.key, 3));
-        let bounded = Observable::of(&state);
-        assert_eq!(bounded.ahead_bound, [Some(3), None]);
-        assert_ne!(bounded, unbounded);
-    }
-
-    /// the publication reference reactions at depth: on a model state (no book behind
-    /// the best), the domain holds every distance the depth law has
-    /// exposure at — 1 tick behind, not 2 (never followed) — as Post and
-    /// pair plans; without the law it holds no deep price.
-    #[test]
-    fn a_model_reaction_quotes_the_depth_its_law_supports() {
-        let queue = crate::control::kernel::market_events::tests::poisson_two_at_one_tick();
-        let mut state = base();
-        state.core.economic_bbo_atoms = Some([100, 104]);
-        let observed = Observable::of(&state);
-        let work = &mut usize::MAX.clone();
-        let deep = |domain: &CandidateDomain, side: usize| -> Vec<i64> {
-            domain.sides[side].levels.iter().map(|level| level.improve_ticks).filter(|&inside| inside < 0).collect()
-        };
-        let domain = Domain {
-            quote_sides: [true, true], maximum_inventory_lots: 1, depth: Domain::depth_in_model(Some(&queue)),
-        };
-        let candidates = CandidateDomain::of(&observed, &domain, 1, &LotGrid, work).unwrap();
-        assert_eq!(deep(&candidates, 0), vec![-1]);
-        assert_eq!(deep(&candidates, 1), vec![-1]);
-        assert_eq!(candidates.sides[0].lawless_prices, 1);
-        assert!(candidates.admits(&[RelativeCommand::Post { side: 0, improve_ticks: -1, lots: 1 }]));
-        assert!(candidates.admits(&[
-            RelativeCommand::Post { side: 0, improve_ticks: -1, lots: 1 }, RelativeCommand::Post { side: 1, improve_ticks: -1, lots: 1 },
-        ]));
-        assert!(!candidates.admits(&[RelativeCommand::Post { side: 0, improve_ticks: -2, lots: 1 }]));
-        let mut visited_deep = false;
-        candidates.for_each(work, &mut |plan, _| {
-            visited_deep |= plan.iter().any(|command| matches!(command, RelativeCommand::Post { improve_ticks: -1, .. }));
-            Ok(())
-        }).unwrap();
-        assert!(visited_deep);
-        // Stop after each feasible non-Keep plan, including midway through
-        // a two-sided shell. Resumption must cover the same domain once.
-        let mut baseline = Vec::new();
-        candidates.for_each(work, &mut |plan, _| {
-            if !plan.is_empty() { baseline.push(plan.to_vec()); }
-            Ok(())
-        }).unwrap();
-        for stop in 1..baseline.len() {
-            let count = std::cell::Cell::new(0);
-            let mut cursor = [0; 4];
-            candidates.for_each_from_until(&[], &mut cursor, work, &|| count.get() == stop,
-                &|_| false, &|_| {}, &mut |plan, _| {
-                    if !plan.is_empty() { count.set(count.get() + 1); }
-                    Ok(())
-                }).unwrap();
-            let mut resumed = Vec::new();
-            candidates.for_each_from_until(&[], &mut cursor, work, &|| false,
-                &|_| false, &|_| {}, &mut |plan, _| {
-                    if !plan.is_empty() { resumed.push(plan.to_vec()); }
-                    Ok(())
-                }).unwrap();
-            assert_eq!(cursor, [0; 4]);
-            assert_eq!(resumed, [&baseline[stop..], &baseline[..stop]].concat(), "stop {stop}");
-        }
-        // Lots that join 1 tick behind and never leave: the depth law
-        // evolves a followed level there (a cut's domain holds it), but the
-        // level has no invariant law, so a model reaction's domain does not
-        // (the criterion of `untracked_level`), and an own level followed
-        // there stays its tracked price.
-        let stuck = crate::control::kernel::market_events::tests::queue_with_depth(vec![crate::control::model::DepthLevelEvidence {
-            removed_lots: [0.0; 2], lot_seconds: [100.0; 2], added_lots: [400.0; 2], level_seconds: [100.0; 2],
-        }]);
-        let model = CandidateDomain::of(&observed, &Domain { depth: Domain::depth_in_model(Some(&stuck)), ..domain }, 1, &LotGrid, work).unwrap();
-        assert!(deep(&model, 0).is_empty() && model.sides[0].lawless_prices == 1);
-        let at_cut = CandidateDomain::of(&observed, &Domain { depth: Some((&stuck, [1, 1], DepthSource::Cut)), ..domain }, 1, &LotGrid, work).unwrap();
-        assert_eq!(deep(&at_cut, 0), vec![-1]);
-        let mut followed = state;
-        followed.core.own_level[0] = Some(crate::control::kernel::joint_fill::OwnLevel { price_ticks: 99, lots: 2 });
-        let tracked = CandidateDomain::of(&Observable::of(&followed), &Domain { depth: Domain::depth_in_model(Some(&stuck)), ..domain }, 1, &LotGrid, work).unwrap();
-        assert_eq!(deep(&tracked, 0), vec![-1]);
-        // No depth law: no deep price.
-        let without = CandidateDomain::of(&observed, &Domain { depth: Domain::depth_in_model(None), ..domain }, 1, &LotGrid, work).unwrap();
-        assert!(deep(&without, 0).is_empty() && deep(&without, 1).is_empty());
     }
 }

@@ -67,7 +67,16 @@ pub fn orders(binding: &Binding, rows: &[Value]) -> Result<Vec<Order>> {
             &serde_json::to_vec(row).map_err(|e| e.to_string())?,
         )?;
         for order in parsed {
-            out.insert(order.exchange_order_id.clone(), order);
+            // Overlapping history pages may repeat the same evidence.
+            // Conflicting versions require a fresh cut, never last-write-wins.
+            match out.entry(order.exchange_order_id.clone()) {
+                std::collections::btree_map::Entry::Vacant(entry) => { entry.insert(order); }
+                std::collections::btree_map::Entry::Occupied(entry) => {
+                    if entry.get().evidence_hash != order.evidence_hash {
+                        return Err("conflicting order history across pages".into());
+                    }
+                }
+            }
         }
     }
     Ok(out.into_values().collect())
@@ -138,10 +147,10 @@ pub fn cash(binding: &Binding, rows: &[Value]) -> Result<Vec<Fact>> {
     for row in rows {
         let kind = row["incomeType"].as_str().ok_or("missing cash type")?;
         let class = binance_income_class(kind).ok_or(format!("unsupported income type:{kind}"))?;
-        if row["asset"].as_str() != Some(&binding.contract.identity.settlement_currency) {
+        if row["asset"].as_str().ok_or("missing cash asset")? != binding.contract.identity.settlement_currency {
             continue;
         }
-        let symbol = row["symbol"].as_str().unwrap_or("");
+        let symbol = row["symbol"].as_str().ok_or("missing cash symbol")?;
         let ours = symbol.is_empty() || symbol == binding.contract.identity.instrument;
         match class {
             IncomeClass::FromTrades | IncomeClass::ContractCash if !ours => {

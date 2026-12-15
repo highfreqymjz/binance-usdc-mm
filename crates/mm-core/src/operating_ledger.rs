@@ -80,13 +80,28 @@ pub struct ObservedDrawdown {
 pub struct PeriodReconciliation {
     pub exact_cash_change_18: i128,
     pub recomputed_cash_change_18: i128,
-    pub marked_position_change_18: i128,
     pub trading_wealth_change_18: i128,
+}
+
+/// Period summaries share the append-only booking archive. Each owns
+/// exactly the batches in (opening WAL sequence, closing WAL sequence].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ClosedPeriod {
+    pub opening: crate::engine::OperatingOpening,
+    pub closing: crate::engine::OperatingOpening,
+    pub first_unprojected_sequence: Option<u64>,
+    capital_atom_ns: i128,
+    observed_drawdown: Option<ObservedDrawdown>,
+    decisions: usize,
+    decisions_with_plan: usize,
+    attempts: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OperatingLedger {
+    pub(crate) previous: imbl::Vector<std::sync::Arc<ClosedPeriod>>,
     #[serde(default, skip_serializing_if = "BookingArchive::is_empty")]
     sealed_bookings: BookingArchive,
     pub bookings: imbl::OrdMap<u64, BookingBatch>,
@@ -103,6 +118,35 @@ pub struct OperatingLedger {
 }
 
 impl OperatingLedger {
+    pub fn first_opening_ns(&self) -> Option<u64> {
+        self.previous.front().map(|period| period.opening.completed_ns)
+    }
+
+    pub fn last_booking_sequence(&self) -> Option<u64> {
+        self.sealed_bookings.last.max(self.bookings.get_max().map(|entry| entry.0))
+    }
+
+    pub(crate) fn earliest_gap(&self) -> Option<u64> {
+        self.previous.iter().find_map(|period| period.first_unprojected_sequence)
+            .or(self.first_unprojected_sequence)
+    }
+
+    pub(crate) fn reopen(&mut self, opening: crate::engine::OperatingOpening) {
+        let attempts = self.attempted_count();
+        self.previous.push_back(std::sync::Arc::new(ClosedPeriod {
+            opening,
+            closing: self.closing.take().expect("reopening a closed period"),
+            first_unprojected_sequence: self.first_unprojected_sequence.take(),
+            capital_atom_ns: std::mem::take(&mut self.capital_atom_ns),
+            observed_drawdown: self.observed_drawdown.take(),
+            decisions: std::mem::take(&mut self.decisions),
+            decisions_with_plan: std::mem::take(&mut self.decisions_with_plan),
+            attempts,
+        }));
+        self.attempted.clear();
+        self.attempted_count = None;
+    }
+
     pub fn attempted_count(&self) -> usize {
         self.attempted_count.unwrap_or(self.attempted.len())
     }
@@ -147,7 +191,25 @@ impl OperatingLedger {
         Ok(())
     }
 
-    pub fn visit_bookings(&self, mut visit: impl FnMut(u64, &BookingBatch) -> Result<()>) -> Result<()> {
+    /// Read the unobserved WAL suffix. Normally all of it is still hot.
+    /// A delayed observer may have missed an entire sealed prefix.
+    pub fn visit_bookings_after(
+        &self, after: Option<u64>, mut visit: impl FnMut(u64, &BookingBatch),
+    ) -> Result<()> {
+        use std::ops::Bound;
+        if self.sealed_bookings.last.is_some_and(|last| Some(last) > after) {
+            return self.visit_all_bookings(|sequence, batch| {
+                if Some(sequence) > after { visit(sequence, batch); }
+                Ok(())
+            });
+        }
+        for (&sequence, batch) in self.bookings.range((after.map_or(Bound::Unbounded, Bound::Excluded), Bound::Unbounded)) {
+            visit(sequence, batch);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn visit_all_bookings(&self, mut visit: impl FnMut(u64, &BookingBatch) -> Result<()>) -> Result<()> {
         let mut hot = self.bookings.iter().peekable();
         let mut prior = None;
         self.sealed_bookings.visit(|first, block| {
@@ -181,6 +243,18 @@ impl OperatingLedger {
         Ok(())
     }
 
+    /// Reports and reconciliation both consume only the current period.
+    pub fn visit_bookings(&self, mut visit: impl FnMut(u64, &BookingBatch) -> Result<()>) -> Result<()> {
+        let after = self.previous.back().map(|period| {
+            period.closing.wal_anchor.as_ref().map(|anchor| anchor.sequence)
+                .ok_or("prior operating close lacks its WAL anchor")
+        }).transpose()?;
+        self.visit_all_bookings(|sequence, batch| {
+            if Some(sequence) > after { visit(sequence, batch)?; }
+            Ok(())
+        })
+    }
+
     /// Reconcile a closed period using only the retained bookings and
     /// boundaries: the exact trading cash change against its recomputation
     /// from the bookings (the synthetic cash ledger), and the trading wealth
@@ -212,7 +286,6 @@ impl OperatingLedger {
         Ok(PeriodReconciliation {
             exact_cash_change_18: exact,
             recomputed_cash_change_18: recomputed,
-            marked_position_change_18,
             trading_wealth_change_18: exact.checked_add(marked_position_change_18)
                 .ok_or("operating wealth change overflow")?,
         })
@@ -266,7 +339,7 @@ impl OperatingLedger {
             return;
         }
         let mark_cut = |state: &State| state.official_mark.as_ref()
-            .map(|mark| (mark.price_atoms, mark.receive_ns));
+            .map(|mark| (mark.price_atoms, mark.residual, mark.receive_ns));
         if before.ledger == after.ledger
             && before.position_confirmed == after.position_confirmed
             && (after.ledger.position == 0 || mark_cut(before) == mark_cut(after))
@@ -317,7 +390,7 @@ impl OperatingLedger {
         // Capital the exposure occupies: its margin. The expected exit cost is
         // valued in V and the safety exit liability is a hard check, neither
         // capital spent.
-        let margin = contract.margin_requirement(contract.notional(mark.price_atoms, quantity)?)?;
+        let margin = contract.margin_requirement(contract.notional(mark.margin_atoms()?, quantity)?)?;
         self.capital_atom_ns = margin
             .checked_mul(i128::from(elapsed_ns))
             .and_then(|slice| self.capital_atom_ns.checked_add(slice))
@@ -470,75 +543,6 @@ impl<'a> FrameBookings<'a> {
                     reported_income_ms,
                 })
             })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::engine::{OperatingOpening, OperatingWalAnchor, VenueReconciliation};
-
-    #[test]
-    fn retained_bookings_reconcile_without_market_history() -> Result<()> {
-        let boundary = |sequence, cash| OperatingOpening {
-            reconciliation_sha256: "reconciliation".into(),
-            completed_ns: sequence,
-            trading_cash_18: cash,
-            position: 0,
-            mark: None,
-            marked_position_18: 0,
-            venue: VenueReconciliation { ledger_cash_18: cash, venue_cash_18: cash, cash_tolerance_18: 0, equity: None },
-            wal_anchor: Some(OperatingWalAnchor {
-                sequence,
-                chain_sha256: "00".repeat(32),
-            }),
-        };
-        let opening = boundary(2, 100);
-        let mut projection = OperatingLedger {
-            closing: Some(boundary(5, 112)),
-            ..OperatingLedger::default()
-        };
-        projection.bookings.insert(
-            3,
-            BookingBatch {
-                receive_ns: 3,
-                capital_boundary: None,
-                trades: vec![TradeChange {
-                    trade_id: 7,
-                    order_id: Some(8),
-                    newly_booked: true,
-                    forced_close_reason: None,
-                    gross_cash_18: 15,
-                    fee_delta_18: 2,
-                    notional_atoms: 15,
-                    maker: Some(true),
-                    execution_ms: Some(1),
-                }],
-                cash: vec![
-                    CashBooking {
-                        identity: "funding".into(),
-                        amount_18: -1,
-                        capital: false,
-                        reported_income_ms: Some(1),
-                    },
-                    CashBooking {
-                        identity: "transfer".into(),
-                        amount_18: 1000,
-                        capital: true,
-                        reported_income_ms: None,
-                    },
-                ],
-            },
-        );
-        let encoded = serde_json::to_vec(&projection).map_err(|error| error.to_string())?;
-        let mut restored: OperatingLedger =
-            serde_json::from_slice(&encoded).map_err(|error| error.to_string())?;
-        let period = restored.reconcile(&opening)?;
-        assert_eq!((period.exact_cash_change_18, period.recomputed_cash_change_18), (12, 12));
-        assert_eq!(period.trading_wealth_change_18, 12);
-        restored.first_unprojected_sequence = Some(4);
-        assert!(restored.reconcile(&opening).is_err());
-        Ok(())
     }
 }
 

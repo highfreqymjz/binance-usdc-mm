@@ -353,13 +353,14 @@ impl PublicTrade {
             && self.normal_quantity.is_none_or(|quantity| (0..=self.quantity).contains(&quantity))
     }
 
-    pub(crate) fn native_range(&self) -> Result<(u64, u64)> {
+    pub(crate) fn validate_native_range(&self) -> Result<()> {
         self.trade_ids
             .filter(|(first, last)| {
                 first <= last
                     && self.valid_amount()
                     && matches!(self.side, -1 | 1)
             })
+            .map(|_| ())
             .ok_or_else(|| "invalid canonical aggregate trade payload".into())
     }
 }
@@ -568,7 +569,11 @@ impl SweepPrefix {
     /// Remove favourable levels from loss, but include every level in
     /// the fee price ceiling. A short exit can buy above the current Mark.
     pub(crate) fn adverse_product(&self, side: i8, reference: i64, quantity: i64) -> Result<(i128, i64)> {
-        if reference <= 0 || ![-1, 1].contains(&side) || quantity <= 0 || quantity > self.maximum_quantity {
+        // A positive sub-atom Mark can have a zero lower endpoint.
+        // For a buy to cover, this charges the entire sweep as loss.
+        if reference < 0 || (reference == 0 && side != 1)
+            || ![-1, 1].contains(&side) || quantity <= 0 || quantity > self.maximum_quantity
+        {
             return Err("invalid sweep reference or quantity".into());
         }
         let index = self.levels.partition_point(|level| level.cumulative_quantity < quantity);
@@ -798,22 +803,19 @@ impl Book {
     /// own quantity at every old/new price. The result retains any unfilled
     /// quantity and only describes this book cut.
     pub(crate) fn sweep_prefix(
-        &self, side: i8, quantity: i64, limit: Option<i64>, own: &BTreeMap<(i64, i64), i128>,
+        &self, side: i8, quantity: i64, own: &BTreeMap<(i64, i64), i128>,
     ) -> Result<SweepPrefix> {
         if self.invalid.is_some() || ![-1, 1].contains(&side) || quantity <= 0
-            || limit.is_some_and(|price| price <= 0)
         {
             return Err("invalid sweep request/book".into());
         }
         let c = self.coverage.as_ref().ok_or("missing sweep coverage")?;
         if side > 0 {
-            let ceiling = limit.map_or(c.ask_ceiling, |price| price.min(c.ask_ceiling));
             Self::sweep_prefix_levels(side, quantity,
-                self.asks.iter().take_while(|(price, _)| **price <= ceiling), own)
+                self.asks.iter().take_while(|(price, _)| **price <= c.ask_ceiling), own)
         } else {
-            let floor = limit.map_or(c.bid_floor, |price| price.max(c.bid_floor));
             Self::sweep_prefix_levels(side, quantity,
-                self.bids.iter().rev().take_while(|(price, _)| **price >= floor), own)
+                self.bids.iter().rev().take_while(|(price, _)| **price >= c.bid_floor), own)
         }
     }
 

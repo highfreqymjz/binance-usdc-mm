@@ -9,7 +9,7 @@ use std::{
     path::Path,
 };
 
-const SCHEMA: u32 = 7;
+const SCHEMA: u32 = 14;
 
 // Limits apply to the serialized stream, independently of the service RSS limit.
 const MAX_COMPRESSED: u64 = 256 << 20;
@@ -18,13 +18,13 @@ const MAX_COMPRESSED: u64 = 256 << 20;
 const MAX_PLAIN: u64 = 2 << 30;
 const STREAM_BUFFER: usize = 1 << 16;
 
-pub(super) struct LimitedWriter<W> {
+pub(crate) struct LimitedWriter<W> {
     writer: W,
     remaining: u64,
 }
 
 impl<W> LimitedWriter<W> {
-    pub(super) fn new(writer: W, remaining: u64) -> Self {
+    pub(crate) fn new(writer: W, remaining: u64) -> Self {
         Self { writer, remaining }
     }
 }
@@ -32,7 +32,7 @@ impl<W> LimitedWriter<W> {
 impl<W: Write> Write for LimitedWriter<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if bytes.len() as u64 > self.remaining {
-            return Err(io::Error::other("learner output exceeds byte capacity"));
+            return Err(io::Error::other("output exceeds byte capacity"));
         }
         let written = self.writer.write(bytes)?;
         self.remaining -= written as u64;

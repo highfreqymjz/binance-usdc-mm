@@ -8,11 +8,12 @@ pub mod public_learner;
 pub(crate) mod background;
 pub(crate) mod placement;
 mod evidence_checkpoint;
+pub(crate) use evidence_checkpoint::LimitedWriter;
 
 pub(crate) mod host;
 
 /// Persistent own-evidence format used by the operator's cold switch.
-pub const LEARNING_CHECKPOINT: &str = "trader-learning-v24.json.gz";
+pub const LEARNING_CHECKPOINT: &str = "trader-learning-v34.json.gz";
 pub(crate) mod resource_pressure;
 
 use crate::{
@@ -295,7 +296,6 @@ impl StatusWriter {
         std::thread::Builder::new()
             .name("lifecycle-status".into())
             .spawn(move || {
-                #[cfg(target_os = "linux")]
                 lower_priority();
                 while woken.recv().is_ok() {
                     let latest = pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
@@ -340,7 +340,6 @@ fn sync_directory(directory: &Path) -> Result<()> {
         .map_err(|e| format!("{}: {e}", directory.display()))
 }
 
-#[cfg(target_os = "linux")]
 pub(crate) fn lower_priority() {
     placement::leave_event_core();
     unsafe {
@@ -633,7 +632,7 @@ impl Lifecycle {
                 }
                 // Changes in what background work waits for and in what the
                 // fast path is served by, for the run log.
-                while let Some(detail) = learning.take_background_note() {
+                for detail in learning.take_background_notes() {
                     notes.push(Note { phase: self.status.phase, detail, model_sha256: None, values: Vec::new() });
                 }
                 // Statistics that stopped, were formed again or could not be
@@ -796,6 +795,7 @@ impl Lifecycle {
                     let published_snapshot = snapshot.as_ref().filter(|snapshot| {
                         snapshot.model_sha256.as_str() == model_sha256.as_str()
                             && engine.state().check_control_publication_order(snapshot, now_ns).is_ok()
+                            && engine.state().check_control_memory(model, snapshot, now_ns).is_ok()
                     });
                     // A release that restates the installed economic law at a
                     // later evidence cut, with no control snapshot to attach,
@@ -902,18 +902,14 @@ impl Lifecycle {
                 if engine.state().model_cuts_verified()
                     && engine.state().model_unavailable.is_none()
                     && engine.state().model_fault.is_none()
-                    && (engine.state().applicable_installed_control(now_ns).is_ok()
-                        || snapshot.is_none() && engine.state().control.is_none()
-                            && (!model.market.conditional_exposure.complete
-                                || model.market.conditional_exposure.points.is_empty()))
+                    && (learner::pins_epoch(engine.state(), engine.state().applicable_installed_control(now_ns).ok())
+                        || !model.market.conditional_exposure.complete
+                        || model.market.conditional_exposure.points.is_empty())
                 {
                     self.status.refusal = Some("retaining live market memory until renewal".into());
                     return Ok(());
                 }
-                if engine.state().check_model_retirement(now_ns).is_ok()
-                    && engine.state().active_orders().len() == 0
-                    && engine.state().pending_commands().count() == 0
-                {
+                if engine.state().check_model_retirement(now_ns).is_ok() {
                     match engine.retire_model_for_replacement(model, now_ns) {
                         Ok(_) => {
                             session.clear_model();

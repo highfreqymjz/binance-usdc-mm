@@ -14,13 +14,12 @@ use crate::{
 };
 use std::{
     cell::Cell,
-    collections::VecDeque,
     sync::{
         Arc,
         Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 /// Asks a stream worker to drop one named connection (`Record::connection`)
 /// and subscribe afresh.
@@ -116,7 +115,7 @@ pub enum Body {
     /// The private subscription is established.
     PrivateReady,
     /// A pong: the connection is alive.
-    Heartbeat { private: bool, depth: bool },
+    Heartbeat { private: bool, depth: bool, round_trip_ns: Option<u64> },
     /// The connection ended, for `reason`.
     Ended { private: bool, reason: String },
 }
@@ -224,13 +223,15 @@ pub struct Options {
     /// (0: none in flight). The service never claims no-message silence at
     /// or after an in-flight stamp, so a frame stamped before a silence
     /// claim cannot arrive after it.
-    pub inflight: Option<Arc<AtomicU64>>,
+    pub inflight: Arc<AtomicU64>,
     /// Immediate ping requests (see `PingNow`).
     pub ping_now: Option<PingNow>,
 }
 /// Liveness and read-loop bounds of one stream worker.
 #[derive(Clone, Copy, Debug)]
 pub struct Tuning {
+    /// Stop and gate checks while no socket can signal readiness.
+    pub control_interval: Duration,
     /// Interval between client WebSocket pings.
     pub ping_interval: Duration,
     /// A connection is dead only after this long without any inbound frame
@@ -238,70 +239,9 @@ pub struct Tuning {
     /// It also bounds how long a public connection may wait for its first
     /// book snapshot.
     pub silence_timeout: Duration,
-    /// Frames read per wake-up before timers and the stop flag are re-checked.
-    pub read_batch: usize,
-    /// Planned end of every connection, ahead of Binance USD-M's own limit;
-    /// `None` uses `BINANCE_CONNECTION_LIFETIME`.
-    pub connection_lifetime: Option<Duration>,
-    /// A connection that was ready (snapshot or private subscription in hand)
-    /// for at least this long clears the count of consecutive unstable
-    /// connections that `Options::reconnects` bounds.
-    pub reconnect_reset_after: Duration,
-    /// Interval between Binance listen-key keepalives; at most
-    /// `LISTEN_KEY_RENEWAL` (the service always uses that default; a
-    /// shorter interval only renews more often).
-    pub listen_key_renewal: Duration,
 }
-/// Default `Tuning::reconnect_reset_after`.
-pub const DEFAULT_RECONNECT_RESET_AFTER: Duration = Duration::from_secs(300);
-impl Default for Tuning {
-    fn default() -> Self {
-        Self {
-            ping_interval: Duration::from_secs(15),
-            silence_timeout: Duration::from_secs(45),
-            read_batch: 256,
-            connection_lifetime: None,
-            reconnect_reset_after: DEFAULT_RECONNECT_RESET_AFTER,
-            listen_key_renewal: LISTEN_KEY_RENEWAL,
-        }
-    }
-}
-/// Time source of a stream worker: liveness, lifetime, stability and
-/// back-off are measured on it. Socket readiness waits stay real.
-pub trait Clock: Sync {
-    fn now(&self) -> Instant;
-    /// Actual reception wall clock; absent when the source did not capture it.
-    fn wall_time_ns(&self) -> Option<u64> {
-        None
-    }
-    /// Waits about `duration` (the worker re-checks its stop flag between
-    /// waits of at most 100 ms).
-    fn wait(&self, duration: Duration);
-}
-/// The process's monotonic clock.
-pub struct SystemClock;
-impl Clock for SystemClock {
-    fn wall_time_ns(&self) -> Option<u64> {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .and_then(|d| u64::try_from(d.as_nanos()).ok())
-    }
-    fn now(&self) -> Instant {
-        Instant::now()
-    }
-    fn wait(&self, duration: Duration) {
-        std::thread::sleep(duration);
-    }
-}
-/// Binance USDⓈ-M: "A single connection is only valid for 24 hours; expect to
-/// be disconnected at the 24 hour mark" (websocket-market-streams and
-/// user-data-streams/Connect). The worker rotates 30 minutes earlier, so the
-/// reconnect and snapshot happen at a moment it chose, not mid-burst.
-pub const BINANCE_CONNECTION_LIFETIME: Duration = Duration::from_secs(23 * 3600 + 30 * 60);
-/// A listen key is valid for 60 minutes after creation or its last keepalive
-/// (user-data-streams/Connect); keep it alive at half that.
-pub const LISTEN_KEY_RENEWAL: Duration = Duration::from_secs(30 * 60);
+/// The venue grants an hour from creation or the last renewal.
+const LISTEN_KEY_VALIDITY: Duration = Duration::from_secs(60 * 60);
 /// The listen key's keepalive for one private session, on a thread of its
 /// own: every `interval` it renews the key (a blocking REST request, kept
 /// off the read loop), through the same broker permits. The first failure
@@ -320,9 +260,9 @@ struct KeepaliveState {
 impl Keepalive {
     fn start(
         client: Client, credentials: &Credentials, key: String, broker: std::sync::Arc<crate::broker::Broker>,
-        interval: Duration,
+        created: Instant, interval: Duration,
     ) -> Result<Self> {
-        let credentials = Credentials::new(credentials.key.clone(), credentials.secret.clone())?;
+        let credentials = credentials.clone();
         let shared = std::sync::Arc::new((std::sync::Mutex::new(KeepaliveState::default()), std::sync::Condvar::new()));
         let worker = std::sync::Arc::clone(&shared);
         std::thread::Builder::new()
@@ -330,7 +270,7 @@ impl Keepalive {
             .spawn(move || {
                 crate::model_lifecycle::placement::leave_event_core();
                 let (lock, stopped) = &*worker;
-                let mut due = Instant::now() + interval;
+                let mut due = created + interval;
                 loop {
                     {
                         let mut state = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -342,12 +282,11 @@ impl Keepalive {
                             return;
                         }
                     }
+                    let requested = Instant::now();
                     let renewed = (|| -> Result<()> {
                         let ticket = crate::broker::permit(&broker, mm_core::service::Kind::ListenKey)?;
                         let result = client.binance_listen_key(&credentials, Some(&key), |status, retry, counters| {
-                            if let Some(permit) = ticket {
-                                permit.finish_counted(status == 200, Some(status), retry, counters);
-                            }
+                            ticket.finish_counted(status == 200, Some(status), retry, counters);
                         });
                         result.map(|_| ())
                     })();
@@ -355,7 +294,7 @@ impl Keepalive {
                         lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).failed = Some(reason);
                         return;
                     }
-                    due = Instant::now() + interval;
+                    due = requested + interval;
                 }
             })
             .map_err(|_| "listen-key keepalive could not start")?;
@@ -381,30 +320,6 @@ pub const BINANCE_CONNECTION_LIFETIME_REASON: &str = "planned Binance connection
 /// Binance USDⓈ-M WebSocket Market Streams, Connect: at most ten
 /// client messages per second on one connection. These feed URLs carry
 /// subscriptions in the path, leaving client ping/pong as normal writes.
-const BINANCE_STREAM_MESSAGES_PER_SECOND: usize = 10;
-
-#[derive(Default)]
-struct StreamMessageWindow {
-    admitted: VecDeque<Instant>,
-}
-
-impl StreamMessageWindow {
-    fn admit(&mut self, now: Instant, answering_ping: bool) -> Result<()> {
-        while self.admitted.front().is_some_and(|sent| {
-            now.saturating_duration_since(*sent) >= Duration::from_secs(1)
-        }) {
-            self.admitted.pop_front();
-        }
-        // Leave room for a server ping before sending an optional probe.
-        let limit = BINANCE_STREAM_MESSAGES_PER_SECOND - usize::from(!answering_ping);
-        if self.admitted.len() >= limit {
-            return Err("Binance stream connection message window full".into());
-        }
-        self.admitted.push_back(now);
-        Ok(())
-    }
-}
-
 /// One WebSocket of a worker session and its liveness clocks.
 struct Link {
     feed: network::Feed,
@@ -412,23 +327,15 @@ struct Link {
     depth: bool,
     last_message: Instant,
     last_ping: Instant,
+    probes: std::collections::VecDeque<(u64, Instant)>,
     pending_since: Option<Instant>,
-    messages: StreamMessageWindow,
-}
-fn now_ms() -> Result<u64> {
-    u64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| "invalid UTC clock")?
-            .as_millis(),
-    )
-    .map_err(|_| "UTC clock overflow".into())
+    messages: crate::broker::MessageWindow,
 }
 /// The production session: the venue's REST client (depth snapshots and
 /// Binance listen keys), the account credentials from the environment for
 /// a private session, and the direct WebSocket dialer. The only place a
 /// stream session reads credentials.
-pub fn run(options: Options, callback: impl FnMut(Record) -> Result<()>) -> Result<()> {
+pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> Result<()> {
     let tuning = options.tuning;
     let client = Client::new(
         options.binding.venue,
@@ -437,81 +344,23 @@ pub fn run(options: Options, callback: impl FnMut(Record) -> Result<()>) -> Resu
         options.maximum_bytes,
     )?;
     let credentials = if options.private {
-        Some(Credentials::from_env(options.binding.venue)?)
+        Some(Credentials::from_env()?)
     } else {
         None
     };
-    run_with_clock(
-        options,
-        tuning,
-        &SystemClock,
-        client,
-        credentials,
-        network::connect,
-        public_depth,
-        callback,
-    )
-}
-fn public_depth(client: &Client, symbol: &str) -> Result<crate::rest::Response> {
-    client.query(Query::Book, symbol, None, now_ms()?, None)
-}
-/// One stream worker on an injectable clock, with the session's REST client
-/// (depth snapshots, Binance listen keys) and, for a private session, its
-/// credentials. Neither is built or read here.
-///
-/// Connections are numbered from 0 and the number only grows: it names the
-/// connection in every record and in `Restart` requests. Reconnection is
-/// bounded by the venue's connection limit through the request budget, not by
-/// a configured count; the consecutive unstable connections lengthen the
-/// failure back-off. A connection ends unstable unless it was ready for at
-/// least `Tuning::reconnect_reset_after`, which clears the count. A planned rotation of a ready connection, and a resubscription
-/// after an ingress overload (`Options::overload`), neither add to the count
-/// nor clear it; a rotation also reconnects at once, without failure
-/// back-off.
-#[allow(clippy::too_many_arguments)]
-pub fn run_with_clock(
-    options: Options,
-    tuning: Tuning,
-    time: &dyn Clock,
-    client: Client,
-    credentials: Option<Credentials>,
-    mut dial: impl FnMut(
-        &str,
-        &str,
-        Duration,
-        usize,
-    ) -> std::result::Result<network::Feed, network::ConnectError>,
-    mut snapshot: impl FnMut(&Client, &str) -> Result<crate::rest::Response>,
-    mut callback: impl FnMut(Record) -> Result<()>,
-) -> Result<()> {
-    if tuning.ping_interval.is_zero()
+    if tuning.control_interval.is_zero() || tuning.ping_interval.is_zero()
         || tuning.silence_timeout.is_zero()
-        || tuning.read_batch == 0
-        || tuning.connection_lifetime.is_some_and(|l| l.is_zero())
-        || tuning.reconnect_reset_after.is_zero()
-        || tuning.listen_key_renewal.is_zero()
-        || tuning.listen_key_renewal > LISTEN_KEY_RENEWAL
     {
         return Err("invalid stream tuning".into());
     }
-    let lifetime = tuning
-        .connection_lifetime
-        .unwrap_or(BINANCE_CONNECTION_LIFETIME);
     let private = options.private;
     let venue = options.binding.venue;
-    if client.venue != venue || client.environment != options.binding.environment {
-        return Err("stream client does not match the session venue".into());
-    }
     options.binding.validate()?;
     let symbol = options.binding.contract.identity.instrument.as_str();
     let scope = Scope::new(
         &options.binding.contract.identity,
         *options.binding.contract.units(),
     );
-    if private != credentials.is_some() {
-        return Err("a private session, and only a private session, takes credentials".into());
-    }
-    let deadline = options.duration.unwrap_or(Duration::MAX);
     let started = options.origin;
     let cli = &options;
     let last_ns = Cell::new(0u64);
@@ -523,7 +372,7 @@ pub fn run_with_clock(
         let now = cli
             .base_ns
             .checked_add(
-                u64::try_from(time.now().saturating_duration_since(started).as_nanos())
+                u64::try_from(Instant::now().saturating_duration_since(started).as_nanos())
                     .map_err(|_| "stream clock overflow")?,
             )
             .ok_or("stream clock overflow")?;
@@ -535,7 +384,7 @@ pub fn run_with_clock(
         };
         let ns = now.max(floor);
         sampled_receive_ns.set(Some(now));
-        receive_wall_ns.set(time.wall_time_ns());
+        receive_wall_ns.set(Some(crate::rest::system_wall_ns()?));
         last_ns.set(ns);
         Ok(ns)
     };
@@ -548,7 +397,7 @@ pub fn run_with_clock(
             body,
         })
     };
-    let elapsed = || time.now().saturating_duration_since(started);
+    let expired = || options.duration.is_some_and(|duration| started.elapsed() >= duration);
     let mut poll = mio::Poll::new().map_err(|e| e.to_string())?;
     if let Some(ping_now) = &options.ping_now {
         ping_now.bind(&poll)?;
@@ -561,15 +410,12 @@ pub fn run_with_clock(
         // fixed-interval busy sleep. The gate AtomicBool cannot be registered with
         // mio, so we poll with a bounded timeout and re-check.
         while !options.gate.load(Ordering::Relaxed) {
-            if options.stop.load(Ordering::Relaxed) || elapsed() >= deadline {
+            if options.stop.load(Ordering::Relaxed) || expired() {
                 return Ok(());
             }
-            let _ = poll.poll(
-                &mut gate_events,
-                Some(Duration::from_millis(50)),
-            );
+            network::wait_ready(&mut poll, &mut gate_events, Some(tuning.control_interval))?;
         }
-        if elapsed() >= deadline || options.stop.load(Ordering::Relaxed) {
+        if expired() || options.stop.load(Ordering::Relaxed) {
             break;
         }
         // Typed cause of this attempt's failure, when it decides the retry policy.
@@ -579,20 +425,19 @@ pub fn run_with_clock(
         // The connection ended at its planned rotation.
         let mut rotated = false;
         let session = (|| -> Result<()> {
+            let connected = Instant::now();
             let mut listen_key = None;
             let routes = if private {
                 let ticket =
                     crate::broker::permit(&options.broker, mm_core::service::Kind::ListenKey)?;
                 let key = client.binance_listen_key(credentials.as_ref().ok_or("missing credentials")?, None,
                     |status, retry_after_seconds, counters| {
-                        if let Some(permit) = ticket {
-                            permit.finish_counted(status == 200, Some(status), retry_after_seconds, counters);
-                        }
+                        ticket.finish_counted(status == 200, Some(status), retry_after_seconds, counters);
                         if matches!(status, 418 | 429) {
                             failure = Some(network::ConnectError::Throttled { status, retry_after_seconds });
                         }
                     })?;
-                let route = venue.private_websocket_route(Some(&key))?;
+                let route = venue.private_websocket_route(&key);
                 listen_key = Some(key);
                 vec![route]
             } else {
@@ -604,15 +449,14 @@ pub fn run_with_clock(
             for (index, (host, path)) in routes.iter().enumerate() {
                 let ticket =
                     crate::broker::permit(&options.broker, mm_core::service::Kind::WsConnect)?;
-                let result = dial(
+                let result = network::connect(
                     host,
                     path,
                     Duration::from_millis(cli.timeout_ms),
                     cli.maximum_bytes,
                 );
                 let throttle = result.as_ref().err().and_then(|e| e.throttle());
-                crate::broker::finish(
-                    ticket,
+                ticket.finish(
                     result.is_ok(),
                     throttle.map(|t| t.0),
                     throttle.and_then(|t| t.1),
@@ -630,25 +474,22 @@ pub fn run_with_clock(
                     feed,
                     batch_receive_time: !private && path.contains("@aggTrade"),
                     depth: path.starts_with("/public/"),
-                    last_message: time.now(),
-                    last_ping: time.now(),
+                    last_message: Instant::now(),
+                    last_ping: Instant::now(),
+                    probes: Default::default(),
                     pending_since: None,
-                    messages: StreamMessageWindow::default(),
+                    messages: crate::broker::MessageWindow::new(crate::binance_request_load::WS_MESSAGE_LIMIT),
                 });
             }
-            // The venue's lifetime runs from the connect, not the snapshot.
-            let connected = time.now();
             if !private {
                 // Sockets established before the REST snapshot: subsequent
                 // reads include the updates buffered since.
                 let ticket =
                     crate::broker::permit(&options.broker, mm_core::service::Kind::PublicRead)?;
-                let result = snapshot(&client, symbol);
-                let snapshot = result?;
-                if let Some(permit) = ticket {
-                    permit.finish_counted(snapshot.complete, Some(snapshot.status),
+                let book = Client::prepare_query(Query::Book, symbol, None, None, None)?;
+                let (_, snapshot) = client.query(book, None, crate::rest::system_wall_ms()?)?;
+                ticket.finish_counted(snapshot.complete, Some(snapshot.status),
                         snapshot.retry_after_seconds, snapshot.counters.clone());
-                }
                 if matches!(snapshot.status, 418 | 429) {
                     failure = Some(network::ConnectError::Throttled {
                         status: snapshot.status,
@@ -658,15 +499,22 @@ pub fn run_with_clock(
                 if snapshot.status != 200 || !snapshot.complete {
                     return Err("Binance snapshot unavailable".into());
                 }
-                ready_at = Some(time.now());
+                ready_at = Some(Instant::now());
                 // The snapshot is decoded here like any public frame.
                 let frame = scope.snapshot(&snapshot.body)?;
                 emit(attempt, Body::Public(Box::new(frame)), clock(false)?)?;
             }
             if private {
-                ready_at = Some(time.now());
+                ready_at = Some(Instant::now());
                 emit(attempt, Body::PrivateReady, clock(false)?)?;
             }
+            // Reserve the measured cost of rebuilding every link and snapshot,
+            // plus time to detect a silent socket. Start at the first request.
+            let lead = connected.elapsed().checked_add(tuning.silence_timeout)
+                .ok_or("stream setup duration overflow")?;
+            let lifetime = Duration::from_nanos(network::command::CONNECTION_LIFETIME_NS)
+                .checked_sub(lead).filter(|v| *v > connected.elapsed())
+                .ok_or("stream setup consumed connection lifetime")?;
             // The listen key is kept alive off this read loop (its keepalive
             // is a blocking REST request): stopped when the session ends.
             let keepalive = match &listen_key {
@@ -675,17 +523,21 @@ pub fn run_with_clock(
                     credentials.as_ref().ok_or("missing credentials")?,
                     key.clone(),
                     std::sync::Arc::clone(&options.broker),
-                    tuning.listen_key_renewal,
+                    connected,
+                    LISTEN_KEY_VALIDITY.checked_sub(lead).filter(|v| !v.is_zero())
+                        .ok_or("no time to renew listen key")? / 2,
                 )?),
                 None => None,
             };
             // The handshake may already have buffered frames that no readiness
             // event will announce: the first pass must not wait.
             let mut backlog = true;
+            let connections = u32::try_from(links.len()).map_err(|_| "too many stream links")?;
+            if connections == 0 { return Err("stream has no links".into()); }
             let registered = links.len() + usize::from(options.ping_now.is_some());
-            let mut events = mio::Events::with_capacity(registered.max(1));
-            while elapsed() < deadline && !options.stop.load(Ordering::Relaxed) {
-                let now = time.now();
+            let mut events = mio::Events::with_capacity(registered);
+            while !expired() && !options.stop.load(Ordering::Relaxed) {
+                let now = Instant::now();
                 let mut wake = connected + lifetime;
                 for link in &links {
                     wake = wake
@@ -695,17 +547,15 @@ pub fn run_with_clock(
                 let read_timeout = if backlog {
                     Duration::ZERO
                 } else {
-                    wake.checked_duration_since(now)
-                        .unwrap_or(Duration::from_millis(50))
-                        .max(Duration::from_millis(10))
+                    wake.saturating_duration_since(now)
                 };
-                let _ = poll.poll(&mut events, Some(read_timeout));
+                network::wait_ready(&mut poll, &mut events, Some(read_timeout))?;
                 if options.restart.requested(attempt) {
                     return Err("protocol recovery requested; fresh subscription required".into());
                 }
                 // The venue ends every connection at its lifetime; end it first,
                 // at a moment of our choosing, and resubscribe from a snapshot.
-                if time.now().saturating_duration_since(connected) >= lifetime {
+                if Instant::now().saturating_duration_since(connected) >= lifetime {
                     rotated = true;
                     return Err(BINANCE_CONNECTION_LIFETIME_REASON.into());
                 }
@@ -718,17 +568,17 @@ pub fn run_with_clock(
                 // Each socket is edge-triggered: read until WouldBlock, or the
                 // rest of a burst waits for an unrelated later event.
                 backlog = false;
+                let share = wake.saturating_duration_since(Instant::now())
+                    .min(tuning.control_interval) / connections;
                 for link in &mut links {
                     let feed = &mut link.feed;
+                    let started = Instant::now();
                     let mut read = 0usize;
                     loop {
-                        if read == tuning.read_batch {
+                        options.inflight.store(0, Ordering::SeqCst);
+                        if crate::batch_due(started, read, share) {
                             backlog = true;
                             break;
-                        }
-                        // The previous frame (if any) was already handed off.
-                        if let Some(inflight) = &options.inflight {
-                            inflight.store(0, Ordering::SeqCst);
                         }
                         let message = match feed.read() {
                             Ok(message) => message,
@@ -736,23 +586,20 @@ pub fn run_with_clock(
                             Err(_) => return Err("websocket read failed".into()),
                         };
                         let receive_ns = clock(link.batch_receive_time)?;
-                        if let Some(inflight) = &options.inflight {
-                            inflight.store(receive_ns.max(1), Ordering::SeqCst);
-                        }
+                        options.inflight.store(receive_ns.max(1), Ordering::SeqCst);
                         read += 1;
-                        link.last_message = time.now();
+                        link.last_message = Instant::now();
                         match message {
                             // The one decode of a frame: from its bytes to the
                             // typed frame the service commits.
                             tungstenite::Message::Text(raw) if private => {
-                                use protocol::private::{Event, event_text};
-                                let evidence = match event_text(raw.as_str())
-                                    .and_then(|text| Ok((Event::parse(text)?, text)))
-                                {
-                                    Ok((Event::ListenKeyExpired, _)) => {
+                                use protocol::private::Event;
+                                let text = raw.as_str();
+                                let evidence = match serde_json::from_str::<Event<'_>>(text) {
+                                    Ok(Event::ListenKeyExpired) => {
                                         return Err("subscription expired".into());
                                     }
-                                    Ok((event, text)) => private::decode(
+                                    Ok(event) => private::decode(
                                         &options.binding,
                                         &event,
                                         text,
@@ -777,29 +624,34 @@ pub fn run_with_clock(
                             tungstenite::Message::Ping(_) => {
                                 // tungstenite queued the pong while reading;
                                 // write it now (Binance: within 10 minutes).
-                                link.messages.admit(time.now(), true)?;
-                                let ticket = crate::broker::permit(
-                                    &options.broker,
-                                    mm_core::service::Kind::WsMessage,
-                                )?;
+                                options.broker.message(&mut link.messages, false)?;
                                 let result = feed.flush();
-                                crate::broker::finish(ticket, result.is_ok(), None, None);
                                 if let Err(e) = result
                                     && !network::pending(&e)
                                 {
                                     return Err("pong write failed".into());
                                 }
                             }
-                            tungstenite::Message::Pong(_) => {
-                                emit(attempt, Body::Heartbeat { private, depth: link.depth }, receive_ns)?;
+                            tungstenite::Message::Pong(payload) => {
+                                // A recovery ping can overtake an ordinary probe.
+                                // Keep each nonce until its own pong or the stream
+                                // silence deadline. Overwriting the last probe
+                                // systematically drops slower round trips.
+                                let round_trip_ns = link.probes.iter()
+                                    .position(|(nonce, _)| payload.as_ref() == nonce.to_be_bytes().as_slice())
+                                    .and_then(|i| link.probes.remove(i))
+                                    .map(|(_, sent)| link.last_message.saturating_duration_since(sent))
+                                    .filter(|elapsed| !elapsed.is_zero() && *elapsed < tuning.silence_timeout)
+                                    .and_then(|elapsed| u64::try_from(elapsed.as_nanos()).ok());
+                                emit(attempt, Body::Heartbeat { private, depth: link.depth, round_trip_ns }, receive_ns)?;
                             }
                             _ => {}
                         }
                     }
                 }
-                let now = time.now();
+                let now = Instant::now();
                 for link in &mut links {
-                    if now.saturating_duration_since(link.last_message) > tuning.silence_timeout {
+                    if now.saturating_duration_since(link.last_message) >= tuning.silence_timeout {
                         return Err("websocket heartbeat timeout".into());
                     }
                 }
@@ -809,19 +661,25 @@ pub fn run_with_clock(
                 let ping_now = options.ping_now.as_ref().is_some_and(PingNow::take);
                 for link in &mut links {
                     if ping_now
-                        || now.saturating_duration_since(link.last_ping) > tuning.ping_interval
+                        || now.saturating_duration_since(link.last_ping) >= tuning.ping_interval
                     {
                         // A ping the writer did not admit in time was never
                         // sent: skip it and try again next interval. The
                         // silence timeout still ends a dead connection. On
                         // Tokyo Live one slow WAL fsync dropped both streams.
-                        let ticket = link.messages.admit(time.now(), false).and_then(|()| {
-                            crate::broker::permit(&options.broker, mm_core::service::Kind::WsMessage)
-                        });
-                        match ticket {
-                            Ok(ticket) => {
-                                let result = link.feed.send(tungstenite::Message::Ping(Vec::new().into()));
-                                crate::broker::finish(ticket, result.is_ok(), None, None);
+                        match options.broker.message(&mut link.messages, true) {
+                            Ok(()) => {
+                                let sent = Instant::now();
+                                let nonce = sent.saturating_duration_since(started).as_nanos() as u64;
+                                let result = link.feed.send(tungstenite::Message::Ping(nonce.to_be_bytes().to_vec().into()));
+                                if result.is_ok() && (private || link.batch_receive_time) {
+                                    while link.probes.front().is_some_and(|(_, at)|
+                                        sent.saturating_duration_since(*at) >= tuning.silence_timeout)
+                                    {
+                                        link.probes.pop_front();
+                                    }
+                                    link.probes.push_back((nonce, sent));
+                                }
                                 if result.is_err() {
                                     return Err("websocket ping failed: websocket write incomplete; \
                                         reconnect without replaying mutation".into());
@@ -829,19 +687,19 @@ pub fn run_with_clock(
                             }
                             Err(e) => eprintln!("websocket ping skipped: {e}"),
                         }
-                        link.last_ping = time.now();
+                        link.last_ping = Instant::now();
                     }
                     match link.feed.flush() {
                         Ok(()) => {
                             link.pending_since = None;
                         }
                         Err(e) if network::pending(&e) => {
-                            link.pending_since.get_or_insert_with(|| time.now());
+                            link.pending_since.get_or_insert_with(Instant::now);
                         }
                         Err(_) => return Err("websocket flush failed".into()),
                     }
                     if let Some(since) = link.pending_since
-                        && time.now().saturating_duration_since(since)
+                        && Instant::now().saturating_duration_since(since)
                             >= Duration::from_millis(options.timeout_ms)
                     {
                         return Err("pending socket write deadline exceeded".into());
@@ -853,9 +711,7 @@ pub fn run_with_clock(
         })();
         // A frame read when the connection ended is never handed over; its
         // stamp must not hold the service's receive order or silence back.
-        if let Some(inflight) = &options.inflight {
-            inflight.store(0, Ordering::SeqCst);
-        }
+        options.inflight.store(0, Ordering::SeqCst);
         match session {
             Ok(()) => return Ok(()),
             Err(reason) => {
@@ -871,9 +727,9 @@ pub fn run_with_clock(
                 if network::halt_notice().is_some() {
                     return Err(reason);
                 }
-                let ended = time.now();
+                let ended = Instant::now();
                 let stable = ready_at.is_some_and(|ready| {
-                    ended.saturating_duration_since(ready) >= tuning.reconnect_reset_after
+                    ended.saturating_duration_since(ready) >= Duration::from_millis(crate::binance_request_load::WS_CONNECT_LIMIT.window_ms)
                 });
                 // Bounded by the request budget of the snapshot instead.
                 let overloaded = options.overload.requested(attempt);
@@ -902,10 +758,10 @@ pub fn run_with_clock(
                     // Resubscribe once the service has declared this
                     // connection's gap: its queued records are applied.
                     while !options.declared.requested(ended_attempt)
-                        && elapsed() < deadline
+                        && !expired()
                         && !options.stop.load(Ordering::Relaxed)
                     {
-                        time.wait(Duration::from_millis(100));
+                        std::thread::sleep(tuning.control_interval);
                     }
                     continue;
                 }
@@ -918,15 +774,15 @@ pub fn run_with_clock(
                     }
                     return Err(reason);
                 };
-                let until = time.now() + delay;
-                while time.now() < until
-                    && elapsed() < deadline
+                let until = Instant::now().checked_add(delay).ok_or("stream retry deadline overflow")?;
+                while Instant::now() < until
+                    && !expired()
                     && !options.stop.load(Ordering::Relaxed)
                 {
-                    time.wait(
+                    std::thread::sleep(
                         until
-                            .saturating_duration_since(time.now())
-                            .min(Duration::from_millis(100)),
+                            .saturating_duration_since(Instant::now())
+                            .min(tuning.control_interval),
                     );
                 }
             }

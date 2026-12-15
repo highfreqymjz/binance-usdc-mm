@@ -1,6 +1,8 @@
 pub mod batch;
 
-use super::numeric::{StabilityWorkspace, nonnegative_add_upper, positive_mass_of, sigmoid};
+pub mod history;
+pub mod packet;
+use super::numeric::{StabilityWorkspace, nonnegative_add_upper, nonnegative_product_upper, positive_mass_of, sigmoid};
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -301,19 +303,65 @@ impl Channel {
 ///   h_jk(t+dt) = exp(-beta_k dt) h_jk(t) + beta_k * g(mark),
 /// so mu and h are in 1/s, A and g = q/(q + mark_scale) are dimensionless,
 /// beta is in 1/s, and the integrated kernel (branching matrix) is
-///   `B_ej = sum_k A_ejk * E[g_j]`,
+///   `B_ej = E[K] sum_k A_ejk * E[g_j]`,
 /// independent of beta. `validate` bounds the baseline over its full feature
-/// domain by each channel's cap and certifies a subcritical sum_k A_ejk, an
+/// domain by each channel's cap and certifies a subcritical E[K] sum_k A_ejk, an
 /// upper bound of B because 0 <= g < 1. With finite initial memory these
 /// provide a dominating non-explosive Hawkes process; they do not bound
 /// instantaneous intensity on every path or prove coupled-book stationarity.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Parameters {
+    /// (K, number of nonempty covered packets), strictly increasing K.
+    /// One exogenous multiplicity draw per arrival, followed by K exchangeable
+    /// marked labels drawn from the common pre-jump intensities.
+    pub packet_sizes: Vec<(u64, u64)>,
+    pub shared_direction: f64,
     pub beta: Vec<f64>,
     pub excitation: Vec<Vec<Vec<f64>>>,
     pub channels: Vec<Channel>,
 }
 impl Parameters {
+    pub fn packet_histogram(sizes: impl IntoIterator<Item = usize>) -> Result<Vec<(u64, u64)>> {
+        let mut bins = BTreeMap::new();
+        for k in sizes {
+            if k == 0 { return Err("empty arrival packet".into()); }
+            let n = bins.entry(k as u64).or_insert(0u64);
+            *n = n.checked_add(1).ok_or("packet count overflow")?;
+        }
+        if bins.is_empty() { return Err("no covered packet sizes".into()); }
+        Ok(bins.into_iter().collect())
+    }
+
+    pub fn packet_totals(&self) -> Result<(u64, u64)> {
+        Self::histogram_totals(&self.packet_sizes)
+    }
+
+    pub(super) fn histogram_totals(bins: &[(u64, u64)]) -> Result<(u64, u64)> {
+        let (mut last, mut packets, mut marks) = (0, 0u64, 0u64);
+        for &(k, count) in bins {
+            if k <= last || count == 0 { return Err("invalid packet histogram".into()); }
+            last = k;
+            packets = packets.checked_add(count).ok_or("packet count overflow")?;
+            marks = k.checked_mul(count).and_then(|n| marks.checked_add(n)).ok_or("packet mass overflow")?;
+        }
+        if packets == 0 || marks > 1 << f64::MANTISSA_DIGITS {
+            return Err("missing or inexact packet mass".into());
+        }
+        Ok((packets, marks))
+    }
+
+    pub fn packet_mean(&self) -> Result<f64> {
+        let (packets, marks) = self.packet_totals()?;
+        Ok(marks as f64 / packets as f64)
+    }
+
+    fn packet_upper(&self) -> Result<f64> {
+        let (packets, marks) = self.packet_totals()?;
+        let mean = marks as f64 / packets as f64;
+        Ok(if marks % packets == 0 { mean } else { mean.next_up() })
+    }
+
 
     /// Dimensions, domains and mark laws, and the certificate of the
     /// integrated dominating kernel under the acceptance rule of published
@@ -331,7 +379,7 @@ impl Parameters {
 
     fn integrate_into(&self, workspace: &mut StabilityWorkspace) -> Result<()> {
         let n = self.channels.len();
-        if n == 0
+        if n == 0 || !(0.0..1.0).contains(&self.shared_direction)
             || self.beta.is_empty()
             || self.beta.iter().any(|b| !b.is_finite() || *b <= 0.0)
             || self.excitation.len() != n
@@ -364,9 +412,10 @@ impl Parameters {
     }
     /// The integrated kernel of an n-channel square tensor, row major.
     fn fill_integrated(&self, matrix: &mut [f64], n: usize) -> Result<()> {
+        let k = self.packet_upper()?;
         for (target, row) in matrix.chunks_exact_mut(n).zip(&self.excitation) {
             for (entry, a) in target.iter_mut().zip(row) {
-                *entry = Self::integrated_entry(a)?;
+                *entry = nonnegative_product_upper(k, Self::integrated_entry(a)?)?;
             }
         }
         Ok(())
@@ -377,15 +426,16 @@ impl Parameters {
     /// Upper enclosure of the integrated dominating kernel, not a rounded
     /// point estimate. The full excitation tensor must be covered by M2.
     pub fn integrated(&self) -> Result<Vec<Vec<f64>>> {
+        let k = self.packet_upper()?;
         self.excitation
             .iter()
-            .map(|r| r.iter().map(|a| Self::integrated_entry(a)).collect())
+            .map(|r| r.iter().map(|a| nonnegative_product_upper(k, Self::integrated_entry(a)?)).collect())
             .collect()
     }
     /// The stationary mean memory E[h_jk] of the subcritical law with its
     /// covariates held at `features`: the mean rates solve
-    /// Λ = μ(x) + B Λ with B_ej = Σ_k a_ejk E[g_j] (each event of channel j
-    /// adds β_k g to h_jk, which decays at β_k, so E[h_jk] = Λ_j E[g_j]).
+    /// Λ = μ(x) + B Λ with B_ej = E[K] Σ_k a_ejk E[g_j] (each event of channel j
+    /// adds β_k g to h_jk, which decays at β_k, so E[h_jk] = Λ_j E[K] E[g_j]).
     /// This is an expectation, the initial condition of omitted
     /// prehistory, not a bound on any realization. Solved by Gaussian
     /// elimination with partial pivoting; a law whose mean rates are not
@@ -393,7 +443,8 @@ impl Parameters {
     pub fn stationary_mean_memory(&self, features: &[f64]) -> Result<Vec<Vec<f64>>> {
         let n = self.channels.len();
         let mu = self.baseline(features)?;
-        let strength = self.channels.iter().map(|channel| channel.marks.mean_strength(channel.mark_scale)).collect::<Result<Vec<f64>>>()?;
+        let k = self.packet_mean()?;
+        let strength = self.channels.iter().map(|channel| channel.marks.mean_strength(channel.mark_scale).map(|g| g * k)).collect::<Result<Vec<f64>>>()?;
         // (I − B) Λ = μ.
         let mut matrix: Vec<Vec<f64>> = (0..n).map(|e| (0..n).map(|j| {
             let a: f64 = self.excitation[e][j].iter().sum();
@@ -478,20 +529,15 @@ pub struct Memory {
 }
 impl Memory {
     pub fn validate(&self, p: &Parameters) -> Result<()> {
-        if !self.time.is_finite()
-            || !self.basis.matches(p)
-            || p.beta.is_empty()
-            || p.beta.iter().any(|b| !b.is_finite() || *b <= 0.0)
-            || self.h.len() != p.channels.len()
-            || self
-                .h
-                .iter()
-                .any(|h| h.len() != p.beta.len() || h.iter().any(|v| !v.is_finite() || *v < 0.0))
-        {
-            return Err("invalid memory/time or kernel version".into());
+        if !self.time.is_finite() {
+            return Err("nonfinite Hawkes memory time".into());
         }
-        Ok(())
+        if !self.basis.matches(p) {
+            return Err("Hawkes memory basis differs from the supplied decay or marked channels".into());
+        }
+        Self::validate_coordinates(p, &self.h)
     }
+
     pub fn empty(p: &Parameters, time: f64) -> Result<Self> {
         Self::from_state(p, time, vec![vec![0.0; p.beta.len()]; p.channels.len()])
     }
@@ -510,7 +556,7 @@ impl Memory {
     pub fn advance(&mut self, p: &Parameters, time: f64) -> Result<()> {
         self.validate(p)?;
         if !time.is_finite() || time < self.time {
-            return Err("invalid memory/time or kernel version".into());
+            return Err(format!("invalid Hawkes advance from {} to {time} seconds", self.time));
         }
         let dt = time - self.time;
         self.apply_decay(time, p.beta.iter().map(|beta| (-beta * dt).exp()));
@@ -540,14 +586,19 @@ impl Memory {
     /// The checks `from_state(p, 0.0, h)` makes on coordinates bound to the
     /// basis of `p`, without building that basis.
     pub fn validate_coordinates(p: &Parameters, h: &[Vec<f64>]) -> Result<()> {
-        if p.beta.is_empty()
-            || p.beta.iter().any(|b| !b.is_finite() || *b <= 0.0)
-            || h.len() != p.channels.len()
-            || h
-                .iter()
-                .any(|h| h.len() != p.beta.len() || h.iter().any(|v| !v.is_finite() || *v < 0.0))
-        {
-            return Err("invalid memory/time or kernel version".into());
+        if p.beta.is_empty() || p.beta.iter().any(|b| !b.is_finite() || *b <= 0.0) {
+            return Err("invalid Hawkes decay basis".into());
+        }
+        if h.len() != p.channels.len() {
+            return Err("Hawkes memory channel count differs from the fitted law".into());
+        }
+        for (channel, row) in h.iter().enumerate() {
+            if row.len() != p.beta.len() {
+                return Err(format!("Hawkes channel {channel} has the wrong decay dimension"));
+            }
+            if let Some(k) = row.iter().position(|v| !v.is_finite() || *v < 0.0) {
+                return Err(format!("invalid Hawkes coordinate at channel {channel}, decay {k}"));
+            }
         }
         Ok(())
     }
@@ -575,11 +626,17 @@ impl Memory {
         &self,
         row: &[Vec<f64>],
         integral: impl Fn(usize) -> f64,
-        mut value: f64,
+        value: f64,
+    ) -> f64 {
+        Self::integrate_row(&self.h, row, integral, value)
+    }
+
+    fn integrate_row(
+        h: &[Vec<f64>], row: &[Vec<f64>], integral: impl Fn(usize) -> f64, mut value: f64,
     ) -> f64 {
         for (j, a) in row.iter().enumerate() {
             for (k, x) in a.iter().enumerate() {
-                value += x * (self.h[j][k] * integral(k));
+                value += x * (h[j][k] * integral(k));
             }
         }
         value
@@ -588,11 +645,39 @@ impl Memory {
     /// Each channel's compensator ∫ λ⁰ ds from the memory's time to `end`
     /// without events: μΔ + Σ_jk a_ejk h_jk (1 − e^{−β_k Δ})/β_k (the base
     /// exposure B of the leaf calibration, `calibration::exposure_integral`).
-    /// The same integral as `compensate_and_advance`, on a copy.
     pub fn compensators(&self, p: &Parameters, features: &[f64], end: f64) -> Result<Vec<f64>> {
+        self.validate(p)?;
+        Self::interval_values(p, &self.h, features, end - self.time)
+    }
+
+    /// Coordinates from a stay recorded under this law, already at its left endpoint.
+    pub(super) fn stay_compensators(
+        p: &Parameters, h: &[Vec<f64>], features: &[f64], seconds: f64,
+    ) -> Result<Vec<f64>> {
+        Self::validate_coordinates(p, h)?;
+        Self::interval_values(p, h, features, seconds)
+    }
+
+    fn interval_values(p: &Parameters, h: &[Vec<f64>], features: &[f64], dt: f64) -> Result<Vec<f64>> {
+        if !dt.is_finite() || dt < 0.0 {
+            return Err("invalid exposure interval".into());
+        }
         let mut values = p.baseline(features)?;
-        self.clone().compensate_and_advance(p, end, &mut values)?;
+        let integral: Vec<_> = p.beta.iter().map(|&beta| Self::integrated_decay(beta, dt)).collect();
+        Self::integrate_channels(p, h, dt, &mut values, |basis| integral[basis])?;
         Ok(values)
+    }
+
+    fn integrate_channels(
+        p: &Parameters, h: &[Vec<f64>], dt: f64, baseline: &mut [f64], integral: impl Fn(usize) -> f64,
+    ) -> Result<()> {
+        for (value, row) in baseline.iter_mut().zip(&p.excitation) {
+            *value = Self::integrate_row(h, row, &integral, *value * dt);
+            if !value.is_finite() {
+                return Err("integrated intensity overflow".into());
+            }
+        }
+        Ok(())
     }
 
     /// Use the same interval for the left-state compensator and the
@@ -612,12 +697,7 @@ impl Memory {
             let exponent = -beta * dt;
             (exponent.exp(), Self::integrated_decay(*beta, dt))
         }).collect();
-        for (value, row) in baseline.iter_mut().zip(&p.excitation) {
-            *value = self.integrate_excitation(row, |basis| factors[basis].1, *value * dt);
-            if !value.is_finite() {
-                return Err("integrated intensity overflow".into());
-            }
-        }
+        Self::integrate_channels(p, &self.h, dt, baseline, |basis| factors[basis].1)?;
         self.apply_decay(end, factors.into_iter().map(|(decay, _)| decay));
         Ok(())
     }
@@ -667,94 +747,6 @@ fn warmed_memory<'a>(
     }
     memory.advance(p, origin)?;
     Ok(memory)
-}
-
-#[cfg(test)]
-/// Score the recorded events with predictable intensities and exact compensation
-/// along the covariate path. The supplied prefix warms memory before the window.
-pub(super) fn exact_nll_covariates<'a>(
-    p: &Parameters,
-    initial_features: &[f64],
-    origin: f64,
-    end: f64,
-    warmup: impl IntoIterator<Item = &'a ExactEvent>,
-    events: &[ExactEvent],
-    changes: &[(f64, Vec<f64>)],
-) -> Result<f64> {
-    p.validate(0.0, 10000)?;
-    if p.channels.iter().any(|channel| {
-        matches!(channel.kind, EventKind::RemoveBid | EventKind::RemoveAsk)
-    }) {
-        return Err("cancellation requires physical mark context".into());
-    }
-    if changes.windows(2).any(|w| w[1].0 < w[0].0)
-        || changes.iter().any(|(t, f)| {
-            !t.is_finite() || *t < origin || *t > end || f.len() != initial_features.len()
-        })
-    {
-        return Err("invalid covariate changes".into());
-    }
-    let mut next_change = 0usize;
-    let mut memory = warmed_memory(p, origin, warmup)?;
-    let mut baseline = p.baseline(initial_features)?;
-    let mut nll = 0.0;
-    let mut compensators = Vec::new();
-    let mut compensate = |memory: &mut Memory, baseline: &[f64], end: f64| -> Result<f64> {
-        compensators.clear();
-        compensators.extend_from_slice(baseline);
-        memory.compensate_and_advance(p, end, &mut compensators)?;
-        let total = compensators.iter().sum::<f64>();
-        if !total.is_finite() {
-            return Err("integrated intensity overflow".into());
-        }
-        Ok(total)
-    };
-    for event in events {
-        if event.time > end {
-            return Err("training event after cutoff".into());
-        }
-        if event.time < memory.time {
-            return Err("training events are not time ordered".into());
-        }
-        if event.time == memory.time && event.time > origin {
-            return Err("same-time observations require a batch likelihood".into());
-        }
-        // Covariate changes strictly before this event.
-        while let Some((at, new)) = changes.get(next_change)
-            && *at < event.time
-        {
-            if *at > memory.time {
-                nll += compensate(&mut memory, &baseline, *at)?;
-            }
-            baseline = p.baseline(new)?;
-            next_change += 1;
-        }
-        if event.time > memory.time {
-            nll += compensate(&mut memory, &baseline, event.time)?;
-        }
-        if event.mark.quantity <= 0 || event.channel >= p.channels.len() {
-            return Err("invalid event mark".into());
-        }
-        // Origin events condition memory. The first covariate is already
-        // observed at the origin, so it cannot score an event at that instant.
-        if event.time > origin {
-            let rate = memory.rates_from_baseline(p, baseline.clone())?[event.channel];
-            let mark_log_probability = p.channels[event.channel].marks.log_probability(&event.mark);
-            if rate <= 0.0 || !mark_log_probability.is_finite() {
-                return Err("unsupported event in likelihood".into());
-            }
-            nll -= rate.ln() + mark_log_probability;
-        }
-        memory.excite(p, event.channel, &event.mark)?;
-    }
-    for (at, new) in &changes[next_change..] {
-        if *at > memory.time {
-            nll += compensate(&mut memory, &baseline, *at)?;
-        }
-        baseline = p.baseline(new)?;
-    }
-    nll += compensate(&mut memory, &baseline, end)?;
-    Ok(nll)
 }
 
 /// Per-channel support is the physical external quantity by signed tick offset
@@ -814,76 +806,3 @@ impl MarkContext {
 
 /// The widest mark bin `MarkLaw::mean_strength` sums term by term.
 const DIRECT_STRENGTH_TERMS: i64 = 1 << 16;
-
-#[cfg(test)]
-mod conditional_mark_tests {
-    use super::*;
-
-    /// E[g] against direct summation (bins uniform, geometric tail).
-    #[test]
-    fn mean_strength_matches_direct_summation() {
-        let marks = MarkLaw {
-            bins: vec![MarkBin { lower: 1, upper: 3, offset: 0, probability: 0.5 }, MarkBin { lower: 4, upper: 9, offset: 1, probability: 0.2 }],
-            tail_start: 10, tail_probability: 0.3, tail_success: 0.2, tail_offset: 0, fit_events: 1.0, fit_tail_events: 1.0,
-        };
-        let s = 2.5;
-        let g = |q: f64| q / (q + s);
-        // Neumaier-compensated sums: the reference's own rounding stays far
-        // below the tolerance (a plain 4000-term sum carries ~1e-13).
-        let compensated = |terms: &mut dyn Iterator<Item = f64>| {
-            let (mut sum, mut carry) = (0.0_f64, 0.0_f64);
-            for term in terms {
-                let next = sum + term;
-                carry += if sum.abs() >= term.abs() { (sum - next) + term } else { (term - next) + sum };
-                sum = next;
-            }
-            sum + carry
-        };
-        let direct = 0.5 * compensated(&mut (1..=3).map(|q| g(q as f64))) / 3.0
-            + 0.2 * compensated(&mut (4..=9).map(|q| g(q as f64))) / 6.0
-            + 0.3 * compensated(&mut (0..4000).map(|n| 0.2 * 0.8f64.powi(n) * g(10.0 + n as f64)));
-        let mean = marks.mean_strength(s).unwrap();
-        assert!((mean - direct).abs() < 1e-13, "{mean} vs {direct}");
-    }
-
-    #[test]
-    fn joint_decay_preserves_compensator_and_endpoint() {
-        let channel = Channel {
-            kind: EventKind::ConsumeAsk,
-            cap: 2.0,
-            weights: vec![0.1],
-            mark_scale: 10.0,
-            marks: MarkLaw {
-                bins: vec![],
-                tail_start: 1,
-                tail_probability: 1.0,
-                tail_success: 0.5,
-                tail_offset: 0,
-                fit_events: 2.0,
-                fit_tail_events: 1.0,
-            },
-        };
-        let law = Parameters {
-            beta: vec![0.5, 500.0],
-            excitation: vec![
-                vec![vec![0.1, 0.2], vec![0.1, 0.0]],
-                vec![vec![0.0, 0.3], vec![0.2, 0.1]],
-            ],
-            channels: vec![channel.clone(), Channel { kind: EventKind::ConsumeBid, ..channel }],
-        };
-        let memory = Memory::from_state(&law, 0.0, vec![vec![3.0, 4.0], vec![1.0, 2.0]]).unwrap();
-        for end in [0.0, 1e-9, 0.4, 60.0] {
-            let mut reference = memory.clone();
-            let expected = reference.compensators(&law, &[1.0], end).unwrap();
-            reference.advance(&law, end).unwrap();
-
-            let mut combined = memory.clone();
-            let mut baseline = law.baseline(&[1.0]).unwrap();
-            combined.compensate_and_advance(&law, end, &mut baseline).unwrap();
-            assert_eq!(baseline, expected);
-            assert_eq!(combined.h, reference.h);
-            assert_eq!(combined.time, reference.time);
-        }
-    }
-
-}

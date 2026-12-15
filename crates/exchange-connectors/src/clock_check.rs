@@ -69,15 +69,26 @@ pub(crate) fn uncertainty_ms(state: &mm_core::engine::State) -> u64 {
 }
 
 /// One server-time response and the local wall times around it.
-pub(crate) struct Measured {
-    pub response: Response,
-    pub sent_ms: u64,
-    pub received_ms: u64,
-    pub request_started_ns: u64,
-    pub receive_ns: u64,
+struct Measured {
+    response: Response,
+    sent_ms: u64,
+    received_ms: u64,
+    request_started_ns: u64,
+    receive_ns: u64,
     /// Local UTC wall time sampled after receive_ns. This is a conservative
     /// paired upper anchor for mapping an absolute economic deadline.
-    pub anchor_wall_ns: u64,
+    anchor_wall_ns: u64,
+}
+
+fn measure(client: &crate::rest::Client, clock: &crate::driver::Clock) -> Result<Measured> {
+    let request_started_ns = clock.now_ns()?;
+    let (response, sent_ms, received_ms) = client.binance_server_time()?;
+    let receive_ns = clock.now_ns()?;
+    // Sample UTC after monotonic receipt so a pause can only widen the bound.
+    let anchor_wall_ns = crate::rest::system_wall_ms()?
+        .checked_mul(1_000_000)
+        .ok_or("clock anchor wall overflow")?;
+    Ok(Measured { response, sent_ms, received_ms, request_started_ns, receive_ns, anchor_wall_ns })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,9 +120,7 @@ pub(crate) struct ClockCheck {
     tripped: bool,
 }
 impl ClockCheck {
-    /// No measurement is due until `request_now`: a new driver calls it to
-    /// acquire its initial clock proof immediately; each accepted proof
-    /// schedules the next before it expires.
+    /// The initial proof is due immediately. Refresh each proof before expiry.
     pub(crate) fn new(timeout_ms: u64, admission_ms: u64, now: Instant) -> Result<Self> {
         if timeout_ms == 0 || admission_ms < timeout_ms {
             return Err(
@@ -132,9 +141,6 @@ impl ClockCheck {
     pub(crate) fn tripped(&self) -> bool {
         self.tripped
     }
-    pub(crate) fn request_now(&mut self, now: Instant) {
-        self.next_due = now;
-    }
     fn schedule_before_expiry(&mut self, sampled: Instant, now_ns: u64, valid_until_ns: u64) -> Result<()> {
         let remaining = Duration::from_nanos(valid_until_ns.saturating_sub(now_ns));
         let dispatch = remaining.saturating_sub(self.admission).saturating_sub(self.timeout);
@@ -148,14 +154,15 @@ impl ClockCheck {
     /// hold at `wall_ms` (venue time within the calibrated uncertainty of
     /// it). A proof that expired unreplaced latches the halt. `admit` books
     /// the request in the request budget and returns its expiring ticket;
-    /// `send` runs on its own thread.
+    /// the measurement runs on its own thread.
     pub(crate) fn start(
         &mut self,
         engine: &mut Engine,
         now: Instant,
         wall_ms: u64,
         admit: impl FnOnce(&mut Engine) -> Result<crate::broker::Ticket>,
-        send: impl FnOnce() -> Result<Measured> + Send + 'static,
+        client: &crate::rest::Client,
+        clock: &crate::driver::Clock,
     ) -> Result<Option<Outcome>> {
         if !self.tripped && self.proof_expires.is_some_and(|expires| now >= expires) {
             return self.trip(engine,
@@ -188,9 +195,7 @@ impl ClockCheck {
                     .map(Some);
             }
         };
-        // ServiceAttempt may evolve to grouped bookkeeping; the producer
-        // cannot start until its reservation and prior facts are durable.
-        engine.commit_pending()?;
+        // Driver::admit_stream commits the attempt before issuing the ticket.
         let permit_deadline = now
             .checked_add(self.admission)
             .ok_or("clock permit overflow")?
@@ -199,6 +204,8 @@ impl ClockCheck {
         let deadline = permit_deadline
             .checked_add(self.timeout)
             .ok_or("clock completion overflow")?;
+        let client = client.clone();
+        let clock = clock.clone();
         let (tx, rx) = mpsc::sync_channel(1);
         let spawned = std::thread::Builder::new()
             .name("clock-check".into())
@@ -207,7 +214,7 @@ impl ClockCheck {
                 let result = if Instant::now() >= permit_deadline {
                     Err("clock request permit expired before dispatch".into())
                 } else {
-                    send()
+                    measure(&client, &clock)
                 };
                 let _ = tx.send(result);
             });
@@ -256,7 +263,7 @@ impl ClockCheck {
     pub(crate) fn poll(
         &mut self,
         engine: &mut Engine,
-        now: impl FnOnce() -> Result<u64>,
+        clock: &crate::driver::Clock,
     ) -> Result<Option<Outcome>> {
         let Some(pending) = &mut self.inflight else {
             return Ok(None);
@@ -317,7 +324,7 @@ impl ClockCheck {
         // Sample after dequeuing and durability: sampling before try_recv can
         // race a new arrival and falsely label its genuine receipt as future.
         let sampled = Instant::now();
-        let now_ns = now()?;
+        let now_ns = clock.now_ns()?;
         let offset = crate::rest::binance_clock_offset(measured.sent_ms, measured.received_ms, &response.body);
         let calibration = offset.as_ref().ok()
             .filter(|offset| crate::rest::check_binance_clock(**offset).is_ok())
@@ -348,13 +355,18 @@ impl ClockCheck {
                 (measured.sent_ms.checked_sub(uncertainty), measured.received_ms.checked_add(uncertainty))
             }
         };
-        if let (Some(lower_ms), Some(upper_ms)) = (lower_ms, upper_ms) && lower_ms <= upper_ms {
+        if !pending.retired && sampled < pending.deadline
+            && let (Some(lower_ms), Some(upper_ms)) = (lower_ms, upper_ms)
+            && lower_ms <= upper_ms
+        {
             crate::execution::record_usage(
                 engine,
                 response,
                 mm_core::request_budget::TimeRange { lower_ms, upper_ms },
                 Some(format!("service/{id}")),
             )?;
+        } else {
+            crate::execution::record_restrictions(engine, response)?;
         }
         if engine.state().services.contains_key(&id) {
             engine.apply(Event::ServiceResult {

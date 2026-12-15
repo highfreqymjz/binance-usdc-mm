@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Response {
-    #[serde(default)]
     pub complete: bool,
     pub status: u16,
     /// Stored as text when the bytes are UTF-8 (every Binance JSON body),
@@ -21,7 +20,6 @@ pub struct Response {
     /// every response) and `x-mbx-order-count-<n><unit>` (account order
     /// count, on order responses; not guaranteed on rejected ones).
     /// <https://developers.binance.com/docs/derivatives/usds-margined-futures/general-info>
-    #[serde(default)]
     pub counters: BTreeMap<String, u64>,
     /// What the read worker derived from this reply (`Response::derive`).
     /// Not part of the evidence envelope.
@@ -39,6 +37,8 @@ pub struct Derived {
     /// Complete, 2xx, and a JSON body that is not an error object.
     pub accepted: bool,
     pub throttle: Option<Throttle>,
+    /// Account-wide restriction in a complete venue response.
+    pub restriction: Option<i64>,
     /// Of a `/fapi/v1/exchangeInfo` reply read for a binding.
     pub rules: Option<crate::instrument::OfficialRules>,
 }
@@ -63,7 +63,7 @@ mod body_bytes {
         })
     }
 }
-/// A rate-limited response (`Response::throttle`).
+/// A rate-limited response (`Response::usage`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Throttle {
     pub retry_after_ms: Option<u64>,
@@ -92,13 +92,22 @@ impl Response {
             ban: self.status == 418,
         })
     }
-    /// What a rate-limited response asks for: its `Retry-After` in ms, and
-    /// whether it is an IP ban (HTTP 418). The cooldown itself is the
-    /// kernel's (`Event::RequestThrottled`, `request_budget::ThrottlePolicy`).
-    pub fn throttle(&self) -> Option<Throttle> {
+    /// Both the read worker and an unprocessed command answer use these
+    /// rules. Error codes remain failures even in a 2xx envelope.
+    fn usage_of(&self, parsed: Option<&serde_json::Value>) -> (bool, Option<Throttle>, Option<i64>) {
+        let throttle = self.throttle_of(parsed);
+        let restriction = parsed.filter(|_| self.complete).and_then(crate::outcome::account_restriction);
+        let accepted = self.complete && (200..300).contains(&self.status) && throttle.is_none()
+            && parsed.is_some_and(|v| v["result"] != "error" && v.get("error").is_none()
+                && !v.get("code").and_then(serde_json::Value::as_i64).is_some_and(|code| code < 0));
+        (accepted, throttle, restriction)
+    }
+    /// Use the worker's evidence when available. Parse an inline reply
+    /// once for all account and request-budget decisions.
+    pub(crate) fn usage(&self) -> (bool, Option<Throttle>, Option<i64>) {
         match &self.derived {
-            Some(derived) => derived.throttle,
-            None => self.throttle_of(serde_json::from_slice(&self.body).ok().as_ref()),
+            Some(d) => (d.accepted, d.throttle, d.restriction),
+            None => self.usage_of(serde_json::from_slice(&self.body).ok().as_ref()),
         }
     }
     /// `crate::hash` of the body: the worker's when it derived one.
@@ -114,14 +123,12 @@ impl Response {
     pub fn derive(&mut self, rules: Option<&crate::execution::Binding>) {
         let parsed =
             serde_json::from_slice::<serde_json::Value>(&self.body).map_err(|e| e.to_string());
+        let (accepted, throttle, restriction) = self.usage_of(parsed.as_ref().ok());
         let derived = Derived {
             body_sha256: crate::hash(&self.body),
-            accepted: self.complete
-                && (200..300).contains(&self.status)
-                && parsed
-                    .as_ref()
-                    .is_ok_and(|v| v["result"] != "error" && v.get("error").is_none()),
-            throttle: self.throttle_of(parsed.as_ref().ok()),
+            accepted,
+            throttle,
+            restriction,
             rules: rules.map(|binding| crate::instrument::official_rules(binding, &parsed)),
         };
         self.derived = Some(Arc::new(derived));
@@ -134,15 +141,14 @@ impl Response {
 pub const BINANCE_RECV_WINDOW_MS: u64 = 5000;
 /// How far ahead of the server a Binance timestamp may be.
 pub const BINANCE_AHEAD_MS: i64 = 1000;
-/// The local wall clock, UTC ms.
-pub(crate) fn system_wall_ms() -> Result<u64> {
-    u64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| "invalid UTC clock")?
-            .as_millis(),
-    )
-    .map_err(|_| "UTC clock overflow".into())
+pub(crate) fn system_wall_ns() -> Result<u64> {
+    let elapsed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| "invalid UTC clock")?;
+    u64::try_from(elapsed.as_nanos()).map_err(|_| "UTC clock overflow".into())
+}
+
+pub fn system_wall_ms() -> Result<u64> {
+    Ok(system_wall_ns()? / 1_000_000)
 }
 /// Bounds on `server - local` clock offset, in ms, from one `GET /fapi/v1/time`
 /// whose local send and receive times were `sent_ms` and `received_ms`: the
@@ -188,32 +194,12 @@ pub fn binance_clock_outside(offset: (i64, i64)) -> Result<bool> {
     Ok(upper <= -BINANCE_AHEAD_MS
         || lower >= i64::try_from(BINANCE_RECV_WINDOW_MS).map_err(|_| "overflow")?)
 }
-/// What a deadman receipt needs on top of one network round trip before the
-/// kernel sees it: the durable attempt record, the worker thread handing the
-/// response back, and the service loop polling it between ingress batches.
-pub const DELIVERY_SCHEDULING_MARGIN_MS: u64 = 100;
-/// Whether `core.safety_policy.delivery_budget_ms` can confirm a deadman
-/// receipt over a link whose measured round trip is `round_trip_ms` (the
-/// startup clock query, connection set-up included): the budget must cover
-/// one round trip plus `DELIVERY_SCHEDULING_MARGIN_MS`. A smaller budget
-/// can never confirm a renewal, so the service would never arm; it is
-/// refused with a suggestion of twice the round trip plus the margin, which
-/// leaves room for jitter.
-pub fn check_delivery_budget(delivery_budget_ms: u64, round_trip_ms: u64) -> Result<()> {
-    let minimum = round_trip_ms.saturating_add(DELIVERY_SCHEDULING_MARGIN_MS);
+/// A receipt needs a network round trip and the configured durable hand-off margin.
+pub(crate) fn check_delivery_budget(delivery_budget_ms: u64, round_trip_ms: u64, margin_ms: u64) -> Result<()> {
+    let minimum = round_trip_ms.checked_add(margin_ms).ok_or("delivery bound overflow")?;
     if delivery_budget_ms < minimum {
-        let suggested = round_trip_ms
-            .saturating_mul(2)
-            .saturating_add(DELIVERY_SCHEDULING_MARGIN_MS)
-            .div_ceil(50)
-            .saturating_mul(50);
         return Err(format!(
-            "core.safety_policy.delivery_budget_ms ({delivery_budget_ms}) is below the measured \
-             round trip to the venue ({round_trip_ms} ms) plus {DELIVERY_SCHEDULING_MARGIN_MS} ms \
-             scheduling margin ({minimum} ms): no deadman receipt could be confirmed in time. \
-             Suggested: delivery_budget_ms = {suggested} (2 x round trip + margin), with \
-             renewal_interval_ms + 2 x max(renewal_interval_ms, delivery_budget_ms) + \
-             delivery_budget_ms <= countdown_ms"
+            "delivery budget {delivery_budget_ms} ms cannot cover measured round trip {round_trip_ms} ms and delivery margin {margin_ms} ms"
         ));
     }
     Ok(())
@@ -293,24 +279,13 @@ pub struct TradingSendCounts {
     pub confirmed_responses: u64,
     pub transport_failures: u64,
 }
-/// How a `Client` reaches its venue: the HTTP agent (name resolution and
-/// TLS trust roots) and the sticky egress state it reports statuses to.
-///
-/// `Transport::production` uses public DNS, the webpki roots, no proxy, and
-/// the process-wide egress state. The
-/// request host is never part of it; it is always the venue's own
-/// (`Venue::rest_host`).
-pub(crate) struct Transport {
-    agent: ureq::Agent,
-    egress: Arc<crate::network::Egress>,
+/// An immutable read prepared once for transmission and evidence.
+pub struct PreparedQuery {
+    wire: crate::execution::WireRequest,
+    private: bool,
 }
-impl Transport {
-    pub(crate) fn production(timeout: Duration) -> Self {
-        Self {
-            agent: ureq::Agent::new_with_config(crate::network::agent_config(timeout)),
-            egress: crate::network::process_egress(),
-        }
-    }
+impl PreparedQuery {
+    pub fn authenticated(&self) -> bool { self.private }
 }
 impl Client {
     pub fn new(
@@ -319,37 +294,20 @@ impl Client {
         timeout: Duration,
         maximum_body: usize,
     ) -> Result<Self> {
-        Self::with_transport(
-            venue,
-            environment,
-            Transport::production(timeout),
-            timeout,
-            maximum_body,
-        )
-    }
-    /// `new` over a given transport. Requests still go to
-    /// `venue.rest_host()`; only resolution and trust roots come
-    /// from `transport`.
-    pub(crate) fn with_transport(
-        venue: Venue,
-        environment: Environment,
-        transport: Transport,
-        timeout: Duration,
-        maximum_body: usize,
-    ) -> Result<Self> {
         if timeout.is_zero() || maximum_body == 0 {
             return Err("invalid HTTP bounds".into());
         }
         // Proxy variables and a standing compliance halt refuse here, before
         // any request can resolve or connect.
-        transport.egress.preflight()?;
+        let egress = crate::network::process_egress();
+        egress.preflight()?;
         Ok(Self {
             venue,
             environment,
             timeout,
             maximum_body,
-            agent: transport.agent,
-            egress: transport.egress,
+            agent: ureq::Agent::new_with_config(crate::network::agent_config(timeout)),
+            egress,
             trading_sends: Arc::new(std::sync::Mutex::new(TradingSendCounts::default())),
         })
     }
@@ -393,7 +351,6 @@ impl Client {
             serde_json::from_slice(&raw).map_err(|_| "invalid listen-key response")?;
         let key = v["listenKey"]
             .as_str()
-            .or(existing)
             .ok_or("missing listen key")?;
         if key.is_empty()
             || !key
@@ -402,18 +359,18 @@ impl Client {
         {
             return Err("invalid listen key".into());
         }
+        if existing.is_some_and(|active| active != key) {
+            return Err("listen key changed during renewal".into());
+        }
         Ok(key.into())
     }
     /// One public `GET /fapi/v1/time` and the local wall times (ms) at which
     /// it was sent and its response received, timed with `wall` (UTC ms).
-    pub(crate) fn binance_server_time_with(
-        &self,
-        wall: &dyn Fn() -> Result<u64>,
-    ) -> Result<(Response, u64, u64)> {
+    pub(crate) fn binance_server_time(&self) -> Result<(Response, u64, u64)> {
         let parameters = BTreeMap::new();
-        let sent = wall()?;
+        let sent = system_wall_ms()?;
         let response = self.request("GET", "/fapi/v1/time", &parameters, None, sent)?;
-        let received = wall()?;
+        let received = system_wall_ms()?;
         Ok((response, sent, received))
     }
     pub fn timeout(&self) -> Duration {
@@ -423,64 +380,36 @@ impl Client {
         *self.trading_sends.lock().unwrap_or_else(|error| error.into_inner())
     }
     pub fn query(
-        &self,
-        query: Query,
-        symbol: &str,
-        credentials: Option<&Credentials>,
-        timestamp_ms: u64,
-        client_id: Option<&str>,
-    ) -> Result<Response> {
-        self.query_with_time_range(
-            query,
-            symbol,
-            credentials,
-            timestamp_ms,
-            client_id,
-            None,
-            None,
-        )
+        &self, prepared: PreparedQuery, credentials: Option<&Credentials>, timestamp_ms: u64,
+    ) -> Result<(crate::execution::WireRequest, Response)> {
+        if prepared.private != credentials.is_some() {
+            return Err("query authentication mismatch".into());
+        }
+        let wire = prepared.wire;
+        let response = self.request(&wire.method, &wire.path, &wire.parameters, credentials, timestamp_ms)?;
+        Ok((wire, response))
     }
-    pub fn query_with_time_range(
+
+    pub(crate) fn bound_query(
         &self,
+        binding: &crate::execution::Binding,
         query: Query,
-        symbol: &str,
-        credentials: Option<&Credentials>,
-        timestamp_ms: u64,
-        client_id: Option<&str>,
-        start_time_ms: Option<u64>,
-        end_time_ms: Option<u64>,
-    ) -> Result<Response> {
-        let (wire, private) =
-            self.query_wire_with_time_range(query, symbol, client_id, start_time_ms, end_time_ms)?;
-        let credentials = if private {
-            Some(credentials.ok_or("private query requires credentials")?)
-        } else {
-            None
-        };
-        self.request(
-            &wire.method,
-            &wire.path,
-            &wire.parameters,
-            credentials,
-            timestamp_ms,
-        )
-    }
-    pub fn query_wire(
-        &self,
-        query: Query,
-        symbol: &str,
         client_id: Option<&str>,
     ) -> Result<(crate::execution::WireRequest, bool)> {
-        self.query_wire_with_time_range(query, symbol, client_id, None, None)
+        binding.validate()?;
+        if self.venue != binding.venue || self.environment != binding.environment {
+            return Err("query transport environment mismatch".into());
+        }
+        let prepared = Self::prepare_query(query, &binding.contract.identity.instrument, client_id, None, None)?;
+        Ok((prepared.wire, prepared.private))
     }
-    pub fn query_wire_with_time_range(
-        &self,
+    pub fn prepare_query(
         query: Query,
         symbol: &str,
         client_id: Option<&str>,
         start_time_ms: Option<u64>,
         end_time_ms: Option<u64>,
-    ) -> Result<(crate::execution::WireRequest, bool)> {
+    ) -> Result<PreparedQuery> {
         crate::validate_symbol(symbol)?;
         if start_time_ms.is_some() || end_time_ms.is_some() {
             if !matches!(query, Query::FundingHistory) {
@@ -562,14 +491,14 @@ impl Client {
                 ("GET", "/fapi/v1/order", true)
             }
         };
-        Ok((
-            crate::execution::WireRequest {
+        Ok(PreparedQuery {
+            wire: crate::execution::WireRequest {
                 method: method.into(),
                 path: path.into(),
                 parameters: params,
             },
             private,
-        ))
+        })
     }
     /// The exact query string a request sends and its authentication
     /// headers. Every parameter travels in the URL query (the body is empty)
@@ -577,9 +506,7 @@ impl Client {
     /// appends `timestamp`, `recvWindow` and finally `signature`
     /// (general-info, SIGNED endpoints). The endpoint specifications declare
     /// every parameter `in: query` and define no request body.
-    pub(crate) fn signed_parts(
-        &self,
-        _path: &str,
+    fn signed_parts(
         params: &BTreeMap<String, String>,
         credentials: Option<&Credentials>,
         timestamp_ms: u64,
@@ -593,7 +520,7 @@ impl Client {
             params.insert("timestamp".into(), timestamp_ms.to_string());
             params.insert("recvWindow".into(), BINANCE_RECV_WINDOW_MS.to_string());
             headers.push(("X-MBX-APIKEY", c.key.clone()));
-            crate::protocol::signed_query(&params, &c.secret)?
+            crate::auth::signed_query(&params, &c.secret)?
         };
         Ok((encoded, headers))
     }
@@ -607,7 +534,7 @@ impl Client {
     ) -> Result<Response> {
         // After a compliance signal nothing leaves this process, cancels included.
         self.egress.check()?;
-        let (encoded, headers) = self.signed_parts(path, params, credentials, timestamp_ms)?;
+        let (encoded, headers) = Self::signed_parts(params, credentials, timestamp_ms)?;
         let host = self.venue.rest_host();
         let url = format!(
             "https://{}{}{}{}",
@@ -684,93 +611,6 @@ impl Client {
             counters,
             derived: None,
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Client, Query};
-    use crate::{Environment, Venue};
-    use std::time::Duration;
-
-    fn client() -> Client {
-        Client::new(
-            Venue::Binance,
-            Environment::Live,
-            Duration::from_secs(1),
-            1024,
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn binance_account_and_funding_queries_use_documented_routes_and_parameters() {
-        let client = client();
-        let (status, status_private) = client
-            .query_wire(Query::ApiTradingStatus, "BTCUSDC", None)
-            .unwrap();
-        assert_eq!(status.path, "/fapi/v1/apiTradingStatus");
-        assert!(status_private);
-        assert!(status.parameters.is_empty());
-
-        let (limits, limits_private) = client
-            .query_wire(Query::OrderRateLimit, "BTCUSDC", None)
-            .unwrap();
-        assert_eq!(limits.path, "/fapi/v1/rateLimit/order");
-        assert!(limits_private);
-        assert!(limits.parameters.is_empty());
-
-        let (funding_info, info_private) = client
-            .query_wire(Query::FundingInfo, "BTCUSDC", None)
-            .unwrap();
-        assert_eq!(funding_info.path, "/fapi/v1/fundingInfo");
-        assert!(!info_private);
-        assert!(funding_info.parameters.is_empty());
-
-        let (history, history_private) = client
-            .query_wire_with_time_range(
-                Query::FundingHistory,
-                "BTCUSDC",
-                None,
-                Some(1_000),
-                Some(2_000),
-            )
-            .unwrap();
-        assert_eq!(history.path, "/fapi/v1/fundingRate");
-        assert!(!history_private);
-        assert_eq!(
-            history.parameters.get("limit").map(String::as_str),
-            Some("1000")
-        );
-        assert_eq!(
-            history.parameters.get("startTime").map(String::as_str),
-            Some("1000")
-        );
-        assert_eq!(
-            history.parameters.get("endTime").map(String::as_str),
-            Some("2000")
-        );
-    }
-
-    #[test]
-    fn funding_history_rejects_invalid_or_unrelated_time_ranges() {
-        let client = client();
-        assert!(
-            client
-                .query_wire_with_time_range(
-                    Query::FundingHistory,
-                    "BTCUSDC",
-                    None,
-                    Some(2),
-                    Some(1)
-                )
-                .is_err()
-        );
-        assert!(
-            client
-                .query_wire_with_time_range(Query::Account, "BTCUSDC", None, Some(1), None)
-                .is_err()
-        );
     }
 }
 

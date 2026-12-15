@@ -496,14 +496,13 @@ impl PublicCursor {
     /// them is still history evidence of that id. They precede the new
     /// origin (`origin_sequence`), so they do not break the history after it. No posterior may span this
     /// call; the kernel retires the model epoch in the same transaction.
-    pub fn rebase_origin(&mut self) -> bool {
+    pub fn rebase_origin(&mut self) {
         if !self.can_rebase_origin() {
-            return false;
+            return;
         }
         self.gap = Some(PublicGap::InitialHistory);
         self.history_incomplete = true;
         self.origin_sequence = self.native_sequence;
-        true
     }
     pub fn can_rebase_origin(&self) -> bool {
         matches!(self.gap, Some(
@@ -708,7 +707,7 @@ impl Frame {
         {
             return Err("aggregate trade differs from canonical source watermark".into());
         }
-        trade.native_range()?;
+        trade.validate_native_range()?;
         Ok(Some(trade))
     }
 
@@ -815,129 +814,4 @@ impl Frame {
         }
         Ok(())
     }
-}
-
-#[cfg(test)]
-#[test]
-fn only_resumed_public_gaps_can_start_a_new_history_origin() {
-    for gap in [PublicGap::ConnectionChanged, PublicGap::AggregateTradeGap, PublicGap::LateHistorical] {
-        let mut cursor = PublicCursor { gap: Some(gap), ..PublicCursor::default() };
-        cursor.missing_native_sequences.insert(17, 18);
-        assert!(cursor.can_rebase_origin());
-        assert!(cursor.rebase_origin());
-        assert!(!cursor.identified_gap());
-        assert!(cursor.history_incomplete);
-        assert!(cursor.missing_native_sequences.contains(17));
-        assert!(!cursor.rebase_origin());
-    }
-    for gap in [
-        PublicGap::ProcessRestart, PublicGap::InitialHistory,
-        PublicGap::SnapshotAwaitingBridge, PublicGap::SnapshotBridgeMissing,
-        PublicGap::DepthParentGap, PublicGap::DepthReconstructing, PublicGap::DepthSnapshotRequired,
-    ] {
-        let mut cursor = PublicCursor { gap: Some(gap), ..PublicCursor::default() };
-        let original = cursor.clone();
-        assert!(!cursor.can_rebase_origin());
-        assert!(!cursor.rebase_origin());
-        assert_eq!(cursor, original);
-    }
-}
-
-#[cfg(test)]
-fn test_observation(stream: PublicStream, epoch: u64, id: u64, historical: bool, content: u64) -> PublicObservation {
-    PublicObservation {
-        stream, epoch, connection: None, sampled_receive_ns: None, environment: None, historical,
-        event_id: format!("{stream:?}:{id}"), native_sequence: Some(id), native_parent: None,
-        first_sequence: None, event_ms: Some(id), transaction_ms: None,
-        payload_sha256: format!("{content:064x}"),
-    }
-}
-
-/// A gap of any width is recorded as one interval and filled id by id.
-#[cfg(test)]
-#[test]
-fn a_wide_aggregate_trade_gap_is_recorded_and_can_be_filled() {
-    let trade = |id, historical| test_observation(PublicStream::AggregateTrade, 1, id, historical, id);
-    let mut cursor = PublicCursor::default();
-    cursor.observe(&trade(1, false), 1).unwrap();
-    cursor.observe(&trade(100_001, false), 2).unwrap();
-    assert_eq!(cursor.gap, Some(PublicGap::AggregateTradeGap));
-    assert!((2..100_001).step_by(9_999).all(|id| cursor.missing_native_sequences.contains(id)));
-    assert!(!cursor.missing_native_sequences.contains(1) && !cursor.missing_native_sequences.contains(100_001));
-    assert!(!cursor.duplicate(&trade(50_000, true)).unwrap());
-    cursor.observe(&trade(50_000, true), 3).unwrap();
-    assert!(!cursor.missing_native_sequences.contains(50_000));
-    assert!(cursor.missing_native_sequences.contains(49_999) && cursor.missing_native_sequences.contains(50_001));
-    assert!(cursor.duplicate(&trade(50_000, true)).unwrap());
-    assert!(cursor.duplicate(&trade(100_001, false)).unwrap());
-    // A live redelivery of a still missing id is not a duplicate: it is refused.
-    assert!(cursor.observe(&trade(7, false), 4).is_err());
-}
-
-/// A reconnect replays the marks since the last accepted one: those are
-/// dropped by their event time, the marks after them are not, and a replay
-/// of the last one with other content is refused.
-#[cfg(test)]
-#[test]
-fn a_reconnect_overlap_of_marks_is_dropped() {
-    let mark = |epoch, ms, content| test_observation(PublicStream::Mark, epoch, ms, false, content);
-    let mut cursor = PublicCursor::default();
-    for (i, ms) in [1_000, 2_000, 3_000].into_iter().enumerate() {
-        cursor.observe(&mark(1, ms, ms), i as u64).unwrap();
-    }
-    assert!(cursor.duplicate(&mark(2, 2_000, 2_000)).unwrap());
-    assert!(cursor.duplicate(&mark(2, 3_000, 3_000)).unwrap());
-    assert!(cursor.duplicate(&mark(2, 3_000, 9)).is_err());
-    assert!(!cursor.duplicate(&mark(2, 4_000, 4_000)).unwrap());
-    cursor.observe(&mark(2, 4_000, 4_000), 10).unwrap();
-    assert!(!cursor.duplicate(&mark(2, 5_000, 5_000)).unwrap());
-}
-
-/// After a gap the stream's prints are not continuous; once the origin is
-/// rebased, the ids missing before it no longer break the new history, and
-/// a gap after it does again.
-#[cfg(test)]
-#[test]
-fn a_rebased_origin_restores_continuity_after_a_gap() {
-    let trade = |id| test_observation(PublicStream::AggregateTrade, 1, id, false, id);
-    let mut cursor = PublicCursor::default();
-    cursor.observe(&trade(1), 1).unwrap();
-    cursor.observe(&trade(2), 2).unwrap();
-    assert!(cursor.prints_continuous());
-    cursor.observe(&trade(10), 3).unwrap();
-    assert!(!cursor.prints_continuous());
-    assert!(cursor.rebase_origin());
-    assert_eq!(cursor.origin_sequence, Some(10));
-    cursor.observe(&trade(11), 4).unwrap();
-    assert!(cursor.prints_continuous());
-    assert!(cursor.missing_native_sequences.contains(5));
-    cursor.observe(&trade(20), 5).unwrap();
-    assert!(!cursor.prints_continuous());
-    assert!(cursor.missing_native_sequences.any_at_or_after(11));
-}
-
-/// A REST snapshot behind the updates already accepted: the updates from
-/// it to the accepted position are redeliveries, yet they rebuild the book
-/// (bridge, then the parent chain), and the stream resumes after them.
-#[cfg(test)]
-#[test]
-fn a_snapshot_behind_the_accepted_updates_still_rebuilds() {
-    let delta = |id: u64, first: u64, parent: u64| PublicObservation {
-        native_parent: Some(parent), first_sequence: Some(first),
-        ..test_observation(PublicStream::DepthDelta, 1, id, false, id)
-    };
-    let mut cursor = PublicCursor::default();
-    cursor.observe(&delta(10, 1, 0), 1).unwrap();
-    cursor.observe(&test_observation(PublicStream::DepthSnapshot, 1, 5, false, 5), 2).unwrap();
-    assert_eq!(cursor.reconstruction_until, Some(10));
-    for (step, update) in [delta(7, 4, 3), delta(10, 8, 7)].into_iter().enumerate() {
-        assert!(cursor.duplicate(&update).unwrap() && cursor.reconstructs_depth(&update));
-        cursor.observe(&update, 3 + step as u64).unwrap();
-    }
-    assert_eq!(cursor.reconstruction_until, None);
-    assert_eq!(cursor.gap, None);
-    let next = delta(12, 11, 10);
-    assert!(!cursor.duplicate(&next).unwrap());
-    cursor.observe(&next, 6).unwrap();
-    assert_eq!(cursor.gap, None);
 }

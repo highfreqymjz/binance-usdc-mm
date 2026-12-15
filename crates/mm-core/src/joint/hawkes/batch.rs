@@ -35,6 +35,9 @@ impl Forecast<'_> {
         if size > 0 {
             if !total.is_finite() || total <= 0. { return Err("invalid packet rate".into()); }
             ll -= (size - 1) as f64 * total.ln();
+            let same = counts.keys().next().map(|x| x.0)
+                .filter(|i| counts.keys().all(|m| m.0 == *i)).and_then(|i| self.rates.get(i).copied());
+            ll += super::packet::adjustment(law.shared_direction, size as u64, same, total).0;
             for n in 2..=size { ll += (n as f64).ln(); }
         }
         for (&(channel, quantity, offset), &count) in counts {

@@ -9,43 +9,78 @@ use crate::{
 use mm_core::{
     engine::{Engine, Event, Work},
     fencing::{Authority, ClockSample},
-    handoff::MonotonicClock,
     request_budget::TimeRange,
     service::Kind,
 };
 use serde::{Deserialize, Serialize};
 use std::{
     path::PathBuf,
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::Instant,
 };
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub bootstrap: crate::bootstrap::Policy,
     pub recovery: crate::auto_recovery::Policy,
-    #[serde(default)]
     pub emergency_only: bool,
     pub authority: PathBuf,
     pub owner: String,
     pub clock_epoch: String,
     pub lease_ms: u64,
     pub maximum_admission_ms: u64,
+    pub scheduling: Scheduling,
 }
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Scheduling {
+    pub decision_ms: u64,
+    pub delivery_margin_ms: u64,
+    pub maximum_unconverged_cycles: u32,
+    pub maximum_recovery_backoff_ms: u64,
+    pub watchdog_maximum_source_records: usize,
+}
+
+impl Scheduling {
+    pub(crate) fn control_ms(&self) -> u64 {
+        self.decision_ms.min(self.delivery_margin_ms)
+    }
+}
+
+impl Config {
+    pub(crate) fn network_timeout_ms(&self) -> Result<u64> {
+        let s = &self.scheduling;
+        if [s.decision_ms, s.delivery_margin_ms, s.maximum_recovery_backoff_ms].contains(&0)
+            || s.maximum_unconverged_cycles == 0
+            || s.watchdog_maximum_source_records == 0
+        {
+            return Err("execution.scheduling bounds must be positive".into());
+        }
+        if self.lease_ms == 0 {
+            return Err("lease must be positive".into());
+        }
+        self.maximum_admission_ms.checked_sub(s.decision_ms)
+            .and_then(|left| left.checked_sub(s.delivery_margin_ms))
+            .filter(|timeout| *timeout > 0)
+            .ok_or_else(|| "admission leaves no network time after decision and delivery".into())
+    }
+}
+
 #[derive(Clone)]
 pub struct Clock {
     pub origin: Instant,
     pub base_ns: u64,
     pub epoch: String,
 }
-impl MonotonicClock for Clock {
-    fn now_ns(&mut self) -> Result<u64> {
+impl Clock {
+    pub(crate) fn now_ns(&self) -> Result<u64> {
         self.base_ns
             .checked_add(
                 u64::try_from(self.origin.elapsed().as_nanos()).map_err(|_| "clock overflow")?,
             )
             .ok_or("clock overflow".into())
     }
-    fn fencing_sample(&mut self) -> Result<ClockSample> {
+    pub(crate) fn fencing_sample(&self) -> Result<ClockSample> {
         let mut ts = std::mem::MaybeUninit::<libc::timespec>::uninit();
         // CLOCK_MONOTONIC shares an origin across local processes and is not
         // advanced or rolled back by NTP/wall-clock corrections.
@@ -71,6 +106,19 @@ impl MonotonicClock for Clock {
         })
     }
 }
+struct IdentityCheck {
+    service: u64,
+    command_id: u64,
+    lower_ms: u64,
+    answer: std::sync::mpsc::Receiver<Result<IdentityAnswer>>,
+}
+
+struct IdentityAnswer {
+    sent_ns: u64,
+    receive_ns: u64,
+    response: crate::rest::Response,
+}
+
 pub struct Driver {
     bootstrap_proof: Option<crate::bootstrap::Proof>,
     recovery: Option<crate::auto_recovery::Recovery>,
@@ -128,8 +176,6 @@ pub struct Driver {
     /// only path of a post, an amendment or an economic cancel. None until
     /// the daemon connects it; ordinary commands are not admitted without
     /// it. Protection never uses it.
-    commands: Option<std::sync::Arc<dyn crate::command_link::CommandSender>>,
-    /// Its IO owner, for the session events the run log records.
     command_io: Option<std::sync::Arc<crate::network::command::CommandIo>>,
     /// A new command connection is ready: the ordinary commands whose
     /// outcome is unknown are checked by identity (`order.status`) before
@@ -137,18 +183,16 @@ pub struct Driver {
     verify_unknown: bool,
     /// The epoch of the command connection that is sending, from its
     /// session events: a light refresh's account reads go by it
-    /// (`auto_recovery::Io::account_read`), by REST while there is none.
+    /// (`driver::RecoveryTransport::account_read`), and stop when the connection is unavailable.
     command_sending: Option<u64>,
     /// The counts the command connection's own answers reported (its
     /// `session.logon`), booked on the next turn that has its accounting
     /// time, as every command answer is (`execution::record_usage`).
-    session_counters: Vec<([Option<u64>; 2], std::collections::BTreeMap<String, u64>)>,
+    session_counters: Vec<([u64; 2], std::collections::BTreeMap<String, u64>)>,
     /// Why there is no ordinary command connection (its key or its start
     /// failed): ordinary commands are not admitted, protection runs as ever.
     command_unavailable: Option<String>,
-    /// Identity checks in flight: (service id, command id, when it was
-    /// sent, answer).
-    verifications: Vec<(u64, u64, u64, std::sync::mpsc::Receiver<Result<crate::rest::Response>>)>,
+    verifications: Vec<IdentityCheck>,
     identity_workers: crate::service::TaskPool,
     clock: Clock,
     last_renew: Instant,
@@ -160,34 +204,6 @@ pub struct Driver {
     clock_check: Option<crate::clock_check::ClockCheck>,
     initial_clock_verified: bool,
     delivery_budget_ms: u64,
-    /// Times the periodic clock measurements.
-    probe: ClockProbe,
-}
-/// Local wall clock (UTC ms) that times the venue clock measurements: the
-/// send and receive times around each Binance `GET /fapi/v1/time`. Outside
-/// `ClockProbe::system` is the only constructor.
-#[derive(Clone)]
-pub(crate) struct ClockProbe {
-    wall_ms: std::sync::Arc<dyn Fn() -> Result<u64> + Send + Sync>,
-}
-impl ClockProbe {
-    pub(crate) fn system() -> Self {
-        Self {
-            wall_ms: std::sync::Arc::new(crate::rest::system_wall_ms),
-        }
-    }
-    pub(crate) fn wall_ms(&self) -> Result<u64> {
-        (self.wall_ms)()
-    }
-}
-/// What the driver reaches the venue with, built by its caller: the REST
-/// client, the account
-/// credentials, and the wall clock that times clock measurements. The
-/// driver itself reads no environment variable and opens no client.
-pub(crate) struct Link {
-    pub client: Client,
-    pub credentials: Credentials,
-    pub probe: ClockProbe,
 }
 /// One journaled step of the protection round (the Driver's safe exit,
 /// after T or on a latched halt): the Core's next bounded exit plan
@@ -195,8 +211,7 @@ pub(crate) struct Link {
 /// reduce-only order sized by `disposal_available`), committed as a
 /// `SafeExit` whose commands expire after three admission windows. None
 /// when the Core has no step or its plan sends nothing, or when the Core
-/// refuses the step. Its commands take the Core's next command ids. The one
-/// implementation the Driver and the Core rig use.
+/// refuses the step. Its commands take the Core's next command ids.
 pub(crate) struct ExitStep {
     pub(crate) exit: mm_core::engine::SafeExit,
     pub(crate) commands: usize,
@@ -242,11 +257,10 @@ impl Driver {
         maximum_bytes: usize,
         delivery_budget_ms: u64,
         claimed: Option<u64>,
-        link: Link,
     ) -> Result<Self> {
         if config.owner.is_empty()
             || config.clock_epoch.is_empty()
-            || config.maximum_admission_ms < timeout_ms
+            || config.network_timeout_ms()? != timeout_ms
             || config.lease_ms
                 <= config
                     .maximum_admission_ms
@@ -255,41 +269,22 @@ impl Driver {
         {
             return Err("invalid driver lease/write bounds".into());
         }
-        // The admission bound is split by responsibility
-        // (`daemon::network_timeout_ms`): network, durable record and
-        // hand-off, and the decision. A live decision on the event thread may
-        // spend only the decision share, within the lease renewal third; a
-        // split leaving it nothing is refused, never run with a zero budget.
-        let decision_ms = config.maximum_admission_ms.checked_sub(timeout_ms)
-            .and_then(|rest| rest.checked_sub(crate::rest::DELIVERY_SCHEDULING_MARGIN_MS))
-            .filter(|decision| *decision > 0)
-            .ok_or("execution.maximum_admission_ms leaves no decision share after the \
-                    network timeout and the durable/hand-off share")?;
-        let ceiling = decision_ms.min(config.lease_ms / 3).saturating_mul(1_000_000);
+        let ceiling = config.scheduling.decision_ms.checked_mul(1_000_000)
+            .ok_or("decision budget overflow")?;
         mm_core::control::select::EVENT_THREAD_COMPUTE_BUDGET_NS.with(|budget| budget.set(ceiling));
         crate::model_lifecycle::resource_pressure::set_application_ceiling(ceiling);
-        let Link {
-            client,
-            credentials,
-            probe,
-        } = link;
-        // The lease and admission bounds above assume this client's timeout.
-        if client.venue != binding.venue
-            || client.environment != binding.environment
-            || client.timeout() != std::time::Duration::from_millis(timeout_ms)
-        {
-            return Err("driver client does not match the binding and timeout".into());
-        }
+        let client = Client::new(
+            binding.venue, binding.environment, std::time::Duration::from_millis(timeout_ms), maximum_bytes,
+        )?;
+        let credentials = Credentials::from_env()?;
         // Startup has no network side channel. The first server clock read
         // uses the same durable admission/raw/proof path as periodic checks.
-        let mut check = crate::clock_check::ClockCheck::new(
+        let clock_check = Some(crate::clock_check::ClockCheck::new(
             timeout_ms,
             config.maximum_admission_ms,
             Instant::now(),
-        )?;
-        check.request_now(Instant::now());
-        let clock_check = Some(check);
-        let mut clock = Clock {
+        )?);
+        let clock = Clock {
             origin,
             base_ns,
             epoch: config.clock_epoch.clone(),
@@ -348,7 +343,6 @@ impl Driver {
             backoff: RecoveryBackoff::default(),
             reads: crate::service::AsyncReads::with_capacity(RECOVERY_READS_IN_FLIGHT),
             protection: crate::service::AsyncReads::default(),
-            commands: None,
             command_io: None,
             verify_unknown: false,
             command_sending: None,
@@ -379,7 +373,6 @@ impl Driver {
             clock_check,
             initial_clock_verified: false,
             delivery_budget_ms,
-            probe,
         })
     }
     pub fn set_runlog(&mut self, runlog: crate::runlog::RunLog) {
@@ -405,13 +398,17 @@ impl Driver {
         // The session answers' counts, by the path every answer takes.
         for (services, counters) in std::mem::take(&mut self.session_counters) {
             let used: std::collections::BTreeMap<_, _> = counters.into_iter()
-                .filter(|(name, _)| engine.state().requests.budget.limits.contains_key(name)).collect();
+                .filter(|(name, _)| engine.state().requests.budget.limits.get(name)
+                    .is_some_and(|limit| crate::rest::counter_window_ms(name) == Some(limit.window_ms))).collect();
+            if used.is_empty() { continue; }
+            let upper_ms = crate::rest::system_wall_ms()?
+                .saturating_add(crate::clock_check::uncertainty_ms(engine.state()));
             // The same inclusive session counter can cover both setup
             // requests. Reconcile by exact durable id, never by a pseudo-id.
-            for id in services.into_iter().flatten() {
+            for id in services {
                 let request = format!("service/{id}");
                 let Some(reservation) = engine.state().requests.budget.reservations.get(&request) else { continue };
-                let range = TimeRange { lower_ms: reservation.interval.lower_ms, upper_ms: time.upper_ms };
+                let range = TimeRange { lower_ms: reservation.interval.lower_ms, upper_ms };
                 if range.upper_ms < range.lower_ms || range.upper_ms - range.lower_ms > mm_core::request_budget::MAXIMUM_ACCOUNTING_RANGE_MS {
                     continue;
                 }
@@ -422,19 +419,41 @@ impl Driver {
         // Answers first.
         let mut index = 0;
         while index < self.verifications.len() {
-            let answer = match self.verifications[index].3.try_recv() {
+            let answer = match self.verifications[index].answer.try_recv() {
                 Ok(answer) => Some(answer),
                 Err(std::sync::mpsc::TryRecvError::Empty) => { index += 1; continue; }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
             };
-            let (service, command_id, sent_ns, _) = self.verifications.remove(index);
-            let response = answer.and_then(|answer| answer.ok());
-            let evidence = response.as_ref()
-                .map(|response| serde_json::to_vec(response).map(|bytes| crate::hash(&bytes)))
-                .transpose().map_err(|error| error.to_string())?;
+            let IdentityCheck { service, command_id, lower_ms, .. } = self.verifications.remove(index);
+            let answer = answer.and_then(|answer| answer.ok());
+            let admitted = engine.state().services.contains_key(&service);
+            // A status query owns a service reservation, independent of
+            // the original write. Even a late answer can restrict trading.
+            let mut evidence = None;
+            if let Some(IdentityAnswer { sent_ns, receive_ns, response: raw }) = &answer {
+                let payload = serde_json::to_vec(raw).map_err(|error| error.to_string())?;
+                if !admitted || payload.len() > self.maximum_bytes || receive_ns < sent_ns {
+                    crate::execution::record_restrictions(engine, raw)?;
+                } else {
+                    evidence = Some(crate::hash(&payload));
+                    engine.apply(Event::OrderQueryResponse {
+                        command_id, receive_ns: *receive_ns, payload,
+                    })?;
+                    // The admission interval includes a future network timeout.
+                    // Bound this observation by the actual collection time.
+                    let upper_ms = crate::rest::system_wall_ms()?
+                        .saturating_add(crate::clock_check::uncertainty_ms(engine.state()));
+                    crate::execution::record_usage(engine, raw,
+                        TimeRange { lower_ms, upper_ms }, Some(format!("service/{service}")))?;
+                }
+                stepped = true;
+            }
+            if !admitted {
+                continue;
+            }
             engine.apply(mm_core::engine::Event::ServiceResult { id: service, evidence_hash: evidence.clone() })?;
             stepped = true;
-            if let (Some(response), Some(evidence)) = (response, evidence)
+            if let (Some(IdentityAnswer { response, sent_ns, .. }), Some(evidence)) = (answer, evidence)
                 && let Some(mut receipt) = crate::command_link::identity_receipt(
                     &session.binding, engine.state(), command_id, &response, sent_ns,
                 )
@@ -448,7 +467,7 @@ impl Driver {
                 }
             }
         }
-        if !self.verify_unknown {
+        if !self.verify_unknown || self.command_sending.is_none() || stepped {
             return Ok(stepped);
         }
         // Set by the connection's EpochStarted: it is ready to send.
@@ -456,7 +475,7 @@ impl Driver {
         self.verify_unknown = false;
         let unknown: Vec<u64> = engine.state().commands.iter()
             .filter(|(id, intent)| intent.status == mm_core::engine::CommandStatus::Unknown && intent.is_ordinary()
-                && !self.verifications.iter().any(|(_, command, _, _)| command == *id))
+                && !self.verifications.iter().any(|check| check.command_id == **id))
             .map(|(id, _)| *id)
             .collect();
         for command_id in unknown {
@@ -491,30 +510,43 @@ impl Driver {
             let guard = self.authority.guard(&self.config.owner, self.term, &sample, timeout_ns)?;
             let service = engine.state().last_service_id.checked_add(1).ok_or("service id overflow")?;
             let request_hash = mm_core::joint::controller::fingerprint(&("order.status", &params))?;
-            engine.apply(mm_core::engine::Event::ServiceAttempt(mm_core::service::Attempt {
-                id: service, kind: mm_core::service::Kind::WsOrderStatus, request_hash, now_ns: now, accounting_time: time,
-            }))?;
-            stepped = true;
-            // A read cannot change venue state: the lease is not held over
-            // the network wait (as `service::AsyncReads`).
-            drop(guard);
             let until = std::time::Instant::now().checked_add(self.client.timeout()).ok_or("identity check deadline overflow")?;
             let write = CommandWrite {
                 command_id, attempt: service, method: WsMethod::Status, params,
                 deadline_ns: now.checked_add(timeout_ns).ok_or("identity check deadline overflow")?,
             };
+            if let Err(reason) = engine.apply(mm_core::engine::Event::ServiceAttempt(mm_core::service::Attempt {
+                id: service, kind: mm_core::service::Kind::WsOrderStatus, request_hash, now_ns: now, accounting_time: time,
+            })) {
+                // A reconnect can coincide with a throttle. Leave the
+                // remaining unknowns to reconciliation without resending.
+                if budget_refused(&reason) { return Ok(stepped); }
+                return Err(reason);
+            }
+            stepped = true;
+            // A read cannot change venue state: the lease is not held over
+            // the network wait (as `service::AsyncReads`).
+            drop(guard);
             let (sender, receiver) = std::sync::mpsc::sync_channel(1);
             let worker_io = std::sync::Arc::clone(&io);
             let waker = self.waker.clone();
-            self.identity_workers.dispatch(move || {
+            if let Err(reason) = self.identity_workers.dispatch(move || {
                 let answer = match worker_io.send(write) {
-                    Ok(handoff) => crate::command_link::response_of(worker_io.wait(&handoff, until)),
+                    Ok(handoff) => crate::command_link::timed_response(worker_io.wait(&handoff, until))
+                        .map(|(response, receive_ns)| IdentityAnswer {
+                            sent_ns: handoff.sent_ns, receive_ns, response,
+                        }),
                     Err(refused) => Err(format!("identity check not sent: {refused:?}")),
                 };
                 let _ = sender.send(answer);
                 if let Some(waker) = &waker { waker.wake(); }
-            }, self.verifications.len() + 1)?;
-            self.verifications.push((service, command_id, now, receiver));
+            }, self.verifications.len() + 1) {
+                engine.apply(mm_core::engine::Event::ServiceResult { id: service, evidence_hash: None })?;
+                return Err(reason);
+            }
+            self.verifications.push(IdentityCheck {
+                service, command_id, lower_ms: time.lower_ms, answer: receiver,
+            });
         }
         Ok(stepped)
     }
@@ -538,12 +570,8 @@ impl Driver {
     /// driver's monotonic clock (`write_deadline`).
     pub(crate) fn start_command_connection(
         &mut self, signing: crate::network::command::Signing, policy: crate::network::command::ConnectPolicy,
-        waker: crate::wake::Waker, setup_budget: crate::network::command::SetupBudget,
+        waker: crate::wake::Waker, broker: std::sync::Arc<crate::broker::Broker>,
     ) -> Result<()> {
-        let (origin, base_ns) = (self.clock.origin, self.clock.base_ns);
-        let now: std::sync::Arc<dyn Fn() -> u64 + Send + Sync> = std::sync::Arc::new(move || {
-            base_ns.saturating_add(u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX))
-        });
         // The run: the authority term this driver writes under and this
         // process's start (wall nanoseconds), so request ids never repeat
         // across restarts under one term.
@@ -553,20 +581,19 @@ impl Driver {
         self.runlog.emit(crate::runlog::Event::new(crate::runlog::Category::Connection, crate::runlog::Reason::CommandConnectionReady)
             .detail(&format!("command connection run {run}")));
         let io = std::sync::Arc::new(crate::network::command::CommandIo::start(
-            signing, &run, policy, now, waker, setup_budget,
+            signing, &run, policy, self.clock.clone(), waker, broker,
         )?);
-        self.commands = Some(io.clone());
         self.command_io = Some(io);
         Ok(())
     }
 
     /// The command connection's session events into the run log; a new
     /// sending epoch starts the identity checks of unknown commands.
-    fn note_command_session(&mut self) {
+    fn note_command_session(&mut self, engine: &mut Engine) -> Result<()> {
         use crate::network::command::CommandEvent;
         use crate::runlog::{Category, Event, Reason};
-        let Some(io) = &self.command_io else { return };
-        while let Some(event) = io.take_session_event() {
+        let Some(io) = &self.command_io else { return Ok(()) };
+        while let Some(mut event) = io.take_session_event() {
             let reason = match &event {
                 CommandEvent::EpochStarted { epoch, .. } => {
                     self.verify_unknown = true;
@@ -585,9 +612,13 @@ impl Driver {
                     Reason::CommandAuthRevoked
                 }
                 CommandEvent::SetupRefused { .. } => Reason::CommandSetupRefused,
-                CommandEvent::SessionAnswered { rate_limits, services, .. } => {
-                    match crate::command_link::counters_of(rate_limits) {
-                        Ok(counters) => self.session_counters.push((*services, counters)),
+                CommandEvent::SessionAnswered { rate_limits, services, code, .. } => {
+                    // The logon permit already reports any throttle to the broker.
+                    if code.as_ref().is_some_and(crate::outcome::is_account_restricted) {
+                        crate::execution::restrict_account(engine)?;
+                    }
+                    match rate_limits {
+                        Ok(windows) => self.session_counters.push((*services, crate::binance_request_load::ws_counters(windows))),
                         Err(reason) => self.runlog.emit(Event::new(Category::Connection, Reason::CommandSessionAnswered)
                             .detail(&format!("unreadable rateLimits: {reason}"))),
                     }
@@ -595,43 +626,28 @@ impl Driver {
                 }
                 _ => Reason::CommandLateAnswer,
             };
-            self.runlog.emit(Event::new(Category::Connection, reason).detail(&format!("{event:?}")));
+            let detail = match &event {
+                CommandEvent::Accepted { request_id, receive_ns, .. } =>
+                    format!("late result request_id={request_id} receive_ns={receive_ns}"),
+                _ => format!("{event:?}"),
+            };
+            self.runlog.emit(Event::new(Category::Connection, reason).detail(&detail));
+            // The original waiter saw Unknown or timed out. A later
+            // answer cannot settle an order or release request capacity.
+            // Its account-wide restrictions still precede the next send.
+            if let CommandEvent::ErrorResponse { rate_limits, .. } | CommandEvent::Throttled { rate_limits, .. } = &mut event {
+                *rate_limits = Ok(std::collections::BTreeMap::new());
+                let raw = crate::command_link::response_of(Some(event))?;
+                crate::execution::record_restrictions(engine, &raw)?;
+            }
         }
+        Ok(())
     }
     fn note_recovery(&mut self, engine: &Engine, reason: crate::runlog::Reason) {
-        use crate::runlog::{Category, Event};
-        let service = engine.state().last_service_id;
-        let mut event = Event::new(Category::Recovery, reason).wal_seq(engine.wal_sequence());
-        if reason == crate::runlog::Reason::RecoveryStarted {
-            self.recovery_round = Some((Instant::now(), service));
-        } else if let Some((started, first)) = self.recovery_round.take() {
-            event = event
-                .value(
-                    "duration_ns",
-                    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                )
-                .value("requests", service.saturating_sub(first));
-        } else {
-            return;
-        }
-        self.runlog.emit(event);
+        self.log_cycle(engine, reason, false, None);
     }
-    /// A recovery cycle given up on a failed or late read.
     fn note_recovery_failed(&mut self, engine: &Engine, reason: &str) {
-        use crate::runlog::{Category, Event, Reason};
-        let service = engine.state().last_service_id;
-        let mut event = Event::new(Category::Recovery, Reason::RecoveryAbandoned)
-            .wal_seq(engine.wal_sequence())
-            .detail(reason);
-        if let Some((started, first)) = self.recovery_round.take() {
-            event = event
-                .value(
-                    "duration_ns",
-                    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                )
-                .value("requests", service.saturating_sub(first));
-        }
-        self.runlog.emit(event);
+        self.log_cycle(engine, crate::runlog::Reason::RecoveryAbandoned, false, Some(reason));
     }
     fn note_renewal_lost(&self, engine: &Engine, reason: &str) {
         use crate::runlog::{Category, Event, Reason};
@@ -661,47 +677,17 @@ impl Driver {
         self.runlog.fault(Reason::EmergencyPlanPrepared, residual, engine.state());
     }
     pub fn admit_stream(
-        &mut self,
+        &self,
         engine: &mut Engine,
         kind: mm_core::service::Kind,
     ) -> Result<crate::broker::Ticket> {
-        if self.bootstrap_proof.is_none() {
-            return Err("request budget bootstrap not complete".into());
-        }
+        let proof = self.bootstrap_proof.as_ref().ok_or("request budget bootstrap not complete")?;
         if !self.initial_clock_verified && !matches!(kind, Kind::PublicRead | Kind::WsConnect |
-            Kind::WsMessage | Kind::WsCommandHandshake | Kind::QueryWeighted { weight: 1 }) {
+            Kind::WsCommandHandshake | Kind::QueryWeighted { weight: 1 }) {
             return Err("initial server clock authority unavailable".into());
         }
-        let io = RecoveryTransport {
-            uncertainty_ms: crate::clock_check::uncertainty_ms(engine.state()),
-            client: &self.client,
-            credentials: &self.credentials,
-            authority: &self.authority,
-            config: &self.config,
-            term: self.term,
-            clock: &mut self.clock,
-            maximum_bytes: self.maximum_bytes,
-            exclusive_since_ms: self
-                .bootstrap_proof
-                .as_ref()
-                .map_or(u64::MAX, |p| p.exclusive_since_ms),
-            proof_hash: mm_core::joint::controller::fingerprint(&self.bootstrap_proof)?,
-            reads: None,
-            commands: None,
-            command_sending: false,
-        };
-        let options = io.options()?;
-        let time = options.accounting_time;
-        let proof = self
-            .bootstrap_proof
-            .as_ref()
-            .ok_or("bootstrap proof absent")?;
-        if engine.state().requests.budget.needs_exclusive_windows(time, proof.exclusive_since_ms)? {
-            engine.apply(Event::RequestExclusiveWindows {
-                time, exclusive_since_ms: proof.exclusive_since_ms,
-                proof_hash: mm_core::joint::controller::fingerprint(proof)?,
-            })?;
-        }
+        let time = self.accounting_policy(engine.state())?.range(crate::rest::system_wall_ms()?)?;
+        proof.ensure_windows(engine, time)?;
         let now = self.clock.now_ns()?;
         let sample = self.clock.fencing_sample()?;
         let _guard = self.authority.guard(
@@ -767,13 +753,7 @@ impl Driver {
         let Some(status) = status else {
             return Ok(());
         };
-        let now = u64::try_from(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|_| "invalid UTC")?
-                .as_millis(),
-        )
-        .map_err(|_| "UTC overflow")?;
+        let now = crate::rest::system_wall_ms()?;
         // The venue's clock is within its calibrated uncertainty of ours.
         let uncertainty = crate::clock_check::uncertainty_ms(engine.state());
         if matches!(status, 418 | 429) {
@@ -818,11 +798,8 @@ impl Driver {
         let Some(mut check) = self.clock_check.take() else {
             return Ok(());
         };
-        let client = self.client.clone();
-        let probe = self.probe.clone();
-        let mut request_clock = self.clock.clone();
         let result = check
-            .poll(engine, || self.clock.now_ns())
+            .poll(engine, &self.clock)
             .and_then(|done| match done {
                 Some(outcome) => Ok(Some(outcome)),
                 None if allow_start => check.start(
@@ -830,26 +807,8 @@ impl Driver {
                     now,
                     wall_ms,
                     |engine| self.admit_stream(engine, Kind::QueryWeighted { weight: 1 }),
-                    move || {
-                        let request_started_ns = request_clock.now_ns()?;
-                        let (response, sent_ms, received_ms) =
-                            client.binance_server_time_with(&|| probe.wall_ms())?;
-                        let receive_ns = request_clock.now_ns()?;
-                        // Sample UTC after the monotonic receipt: an arbitrary
-                        // scheduler pause may widen, never understate, the T bound.
-                        let anchor_wall_ns = probe
-                            .wall_ms()?
-                            .checked_mul(1_000_000)
-                            .ok_or("clock anchor wall overflow")?;
-                        Ok(crate::clock_check::Measured {
-                            response,
-                            sent_ms,
-                            received_ms,
-                            request_started_ns,
-                            receive_ns,
-                            anchor_wall_ns,
-                        })
-                    },
+                    &self.client,
+                    &self.clock,
                 ),
                 None => Ok(None),
             });
@@ -861,7 +820,7 @@ impl Driver {
                     .checked_sub(*lower)
                     .and_then(|v| u64::try_from(v).ok())
                     .ok_or("clock round trip overflow")?;
-                crate::rest::check_delivery_budget(self.delivery_budget_ms, round_trip)?;
+                crate::rest::check_delivery_budget(self.delivery_budget_ms, round_trip, self.config.scheduling.delivery_margin_ms)?;
                 self.initial_clock_verified = true;
             }
             Ok(outcome)
@@ -947,38 +906,29 @@ impl Driver {
     /// are run again (`AsyncDispatch::recheck`). A write that still passes
     /// goes on; one that fails is revoked, nothing is sent, and its refusal
     /// (`not-sent`) reaches the kernel at the next poll, after which the
-    /// model decides again. A record alone never revokes a write. Returns
-    /// whether the write was revoked.
-    pub fn revalidate_pending(&mut self, engine: &mut Engine, session: &Session) -> Result<bool> {
+    /// model decides again. A record alone never revokes a write.
+    pub fn revalidate_pending(&mut self, engine: &mut Engine, session: &Session) -> Result<()> {
         let Some(task) = self.dispatch.as_mut().filter(|task| task.unsent()) else {
-            return Ok(false);
+            return Ok(());
         };
         if !task.await_attempt(engine)? {
-            return Ok(false);
+            return Ok(());
         }
         let now = self.clock.now_ns()?;
         if !task.is_cancel() && !self.protection.write_pending() {
             session.refresh_health(engine, now)?;
         }
-        let Some(task) = &self.dispatch else {
-            return Ok(false);
-        };
-        match task.recheck(engine.state(), now) {
-            Ok(()) => Ok(false),
-            Err(reason) => {
-                // The async sender and this cancellation race at one atomic
-                // handoff point. Report revocation only if this thread won it.
-                let revoked = task.cancel_unsent();
-                if revoked {
-                    use crate::runlog::{Category, Event, Reason};
-                    self.runlog.emit(Event::new(Category::Command, Reason::CommandRevokedAfterAttempt)
-                        .command(task.command_id())
-                        .state_sequence(engine.state().sequence)
-                        .detail(&reason));
-                }
-                Ok(revoked)
-            }
+        // The worker and revocation race at the atomic socket handoff.
+        if let Err(reason) = task.recheck(engine.state(), now)
+            && task.cancel_unsent()
+        {
+            use crate::runlog::{Category, Event, Reason};
+            self.runlog.emit(Event::new(Category::Command, Reason::CommandRevokedAfterAttempt)
+                .command(task.command_id())
+                .state_sequence(engine.state().sequence)
+                .detail(&reason));
         }
+        Ok(())
     }
     pub fn invalidate_pending(&mut self) {
         if let Some(task) = &self.dispatch {
@@ -1028,14 +978,7 @@ impl Driver {
     /// Journals the derived protective command or bound disposal flow. A
     /// refused step (e.g. command capacity held by UNKNOWN intents) is left
     /// for recovery to unblock; it must not stop the service mid-exit.
-    fn plan_exit(&mut self, engine: &mut Engine, now: u64, bound_only: bool) -> Result<bool> {
-        if bound_only {
-            // At T the exit plan is derived (its errors surface) but not
-            // journaled: the protection round journals it.
-            let id = engine.state().next_command_id()?;
-            engine.state().exit_plan(now, id)?;
-            return Ok(false);
-        }
+    fn plan_exit(&mut self, engine: &mut Engine, now: u64) -> Result<bool> {
         let admission_ns = self.config.maximum_admission_ms
             .checked_mul(1_000_000).ok_or("admission overflow")?;
         let Some(step) = journal_exit_step(engine, now, admission_ns)? else {
@@ -1044,6 +987,9 @@ impl Driver {
         self.note_emergency(engine, step.commands, step.exit.tier, step.exit.residual_reason.as_deref());
         Ok(true)
     }
+    fn route_ready(&self, intent: &mm_core::engine::Intent) -> bool {
+        !intent.is_ordinary() || (self.command_io.is_some() && self.command_sending.is_some())
+    }
     fn safe_exit(
         &mut self,
         engine: &mut Engine,
@@ -1051,50 +997,19 @@ impl Driver {
         now: u64,
         time: TimeRange,
         timestamp: u64,
-    ) -> Result<Option<crate::session::Step>> {
+    ) -> Result<bool> {
         let prepared = engine
             .state()
             .pending_commands()
-            .find(|(id, _)| engine.state().safety_sendable(*id, now))
+            .find(|(id, intent)| self.route_ready(intent) && engine.state().safety_sendable(*id, now))
             .map(|(id, _)| id);
         if let Some(command_id) = prepared {
-            let options = DispatchOptions {
-                accounting_time: time,
-                maximum_admission_ns: self
-                    .config
-                    .maximum_admission_ms
-                    .checked_mul(1_000_000)
-                    .ok_or("admission overflow")?,
-                maximum_response_bytes: self.maximum_bytes,
-                authority: &self.authority,
-                owner: &self.config.owner,
-                term: self.term,
-                timestamp_ms: timestamp,
-            };
-            match crate::execution::AsyncDispatch::start(
-                engine,
-                &session.binding,
-                command_id,
-                &self.client,
-                &self.credentials,
-                options,
-                &mut self.clock,
-                self.config.authority.clone(),
-                self.watchdog.clone(),
-                self.dispatch_paused,
-                self.waker.clone(),
-                None,
-            ) {
-                Ok(mut dispatch) => {
-                    dispatch.bind_decision_ingress(session.take_command_receive_ns(command_id));
-                    self.hold.bind(&dispatch);
-                    self.dispatch = Some(dispatch);
-                    return Ok(Some(crate::session::Step::Progress));
-                }
+            match self.start_dispatch(engine, session, command_id, time, timestamp) {
+                Ok(()) => return Ok(true),
                 Err(reason) if budget_refused(&reason) || reason == crate::execution::WRITE_NOT_COVERED => {
                     // The intent may expire while ingress or accounting catches
                     // up. Continue serving recovery and the expiry path.
-                    return Ok(None);
+                    return Ok(false);
                 }
                 Err(reason) => return Err(reason),
             }
@@ -1108,11 +1023,9 @@ impl Driver {
             ) && now >= intent.expires_ns
         }) {
             engine.apply(mm_core::engine::Event::ExpireUnsent { now_ns: now })?;
-            return Ok(Some(crate::session::Step::Progress));
+            return Ok(true);
         }
-        Ok(self
-            .plan_exit(engine, now, false)?
-            .then_some(crate::session::Step::Progress))
+        self.plan_exit(engine, now)
     }
     /// Whether a due deadman renewal may be sent now: admitted at `now`, it
     /// completes within `maximum_admission_ms`, before any health deadline
@@ -1258,19 +1171,16 @@ impl Driver {
             self.note_recovery_failed(engine, detail);
         }
     }
-    /// A light refresh's runlog record: the recovery reasons, marked
-    /// `light` = 1.
-    fn note_refresh(
-        &mut self,
-        engine: &Engine,
-        reason: crate::runlog::Reason,
-        detail: Option<&str>,
-    ) {
+    fn note_refresh(&mut self, engine: &Engine, reason: crate::runlog::Reason, detail: Option<&str>) {
+        self.log_cycle(engine, reason, true, detail);
+    }
+    fn log_cycle(&mut self, engine: &Engine, reason: crate::runlog::Reason, light: bool, detail: Option<&str>) {
         use crate::runlog::{Category, Event};
         let service = engine.state().last_service_id;
-        let mut event = Event::new(Category::Recovery, reason)
-            .wal_seq(engine.wal_sequence())
-            .value("light", 1u64);
+        let mut event = Event::new(Category::Recovery, reason).wal_seq(engine.wal_sequence());
+        if light {
+            event = event.value("light", 1u64);
+        }
         if reason == crate::runlog::Reason::RecoveryStarted {
             self.recovery_round = Some((Instant::now(), service));
         } else if let Some((started, first)) = self.recovery_round.take() {
@@ -1280,6 +1190,8 @@ impl Driver {
                     u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
                 )
                 .value("requests", service.saturating_sub(first));
+        } else if !light && detail.is_none() {
+            return;
         }
         if let Some(detail) = detail {
             event = event.detail(detail);
@@ -1289,15 +1201,36 @@ impl Driver {
     pub fn mutation_inflight(&self) -> bool {
         self.dispatch.is_some() || self.protection.write_pending()
     }
-    /// Read-only diagnostics for the same possible windows as admission.
-    /// A reset estimate is a server timestamp, never a grant of credit.
-    pub(crate) fn request_waits(&self, state: &mm_core::engine::State, message_wait_ms: Option<u64>) -> Result<Vec<serde_json::Value>> {
-        let budget = &state.requests.budget;
-        let policy = mm_core::input::AccountingTimePolicy {
+    fn start_dispatch(
+        &mut self, engine: &mut Engine, session: &Session, command_id: u64,
+        time: TimeRange, timestamp: u64,
+    ) -> Result<()> {
+        let options = self.config.dispatch_options(&self.authority, self.term, self.maximum_bytes, time, timestamp)?;
+        let mut dispatch = crate::execution::AsyncDispatch::start(
+            engine, &session.binding, command_id, &self.client, &self.credentials, options,
+            &self.clock, self.config.authority.clone(), self.watchdog.clone(),
+            self.dispatch_paused, self.waker.clone(),
+            // A safety-priority cancel can still be an economic order.cancel.
+            // The durable intent alone selects the wire and its request pool.
+            self.command_io.as_ref(),
+        )?;
+        dispatch.bind_decision_ingress(session.take_command_receive_ns(command_id));
+        self.hold.bind(&dispatch);
+        self.dispatch = Some(dispatch);
+        Ok(())
+    }
+    fn accounting_policy(&self, state: &mm_core::engine::State) -> Result<mm_core::input::AccountingTimePolicy> {
+        Ok(mm_core::input::AccountingTimePolicy {
             uncertainty_ms: crate::clock_check::uncertainty_ms(state),
             admission_ms: self.config.maximum_admission_ms,
             timeout_ms: u64::try_from(self.client.timeout().as_millis()).map_err(|_| "timeout overflow")?,
-        };
+        })
+    }
+    /// Read-only diagnostics for the same possible windows as admission.
+    /// A reset estimate is a server timestamp, never a grant of credit.
+    pub(crate) fn request_waits(&self, state: &mm_core::engine::State, message_wait_ms: u64) -> Result<Vec<serde_json::Value>> {
+        let budget = &state.requests.budget;
+        let policy = self.accounting_policy(state)?;
         let time = policy.range(crate::rest::system_wall_ms()?)?;
         let mut waits = Vec::new();
         if time.lower_ms < budget.blocked_until_ms {
@@ -1305,7 +1238,8 @@ impl Driver {
                 "until_server_ms": budget.blocked_until_ms, "remaining_ms": budget.blocked_until_ms - time.lower_ms}));
         }
         for (pool, limit) in &budget.limits {
-            if pool == "ws-message-local" && let Some(delay) = message_wait_ms {
+            if pool == "ws-message-local" {
+                let delay = message_wait_ms;
                 if delay > 0 {
                     waits.push(serde_json::json!({"pool": pool, "operation": "ws_message",
                         "reason": "rolling message capacity", "remaining_ms": delay,
@@ -1441,7 +1375,7 @@ impl Driver {
         kind: Kind,
         time: TimeRange,
         timestamp: u64,
-    ) -> Result<crate::session::Step> {
+    ) -> Result<()> {
         let countdown = engine.state().config.safety_policy.countdown_ms;
         let wire = match kind {
             Kind::Deadman => crate::service::deadman_request(&session.binding, countdown)?,
@@ -1458,19 +1392,7 @@ impl Driver {
             clock: self.clock.clone(),
             watchdog: if kind == Kind::Deadman { self.watchdog.clone() } else { None },
         };
-        let options = DispatchOptions {
-            accounting_time: time,
-            maximum_admission_ns: self
-                .config
-                .maximum_admission_ms
-                .checked_mul(1_000_000)
-                .ok_or("admission overflow")?,
-            maximum_response_bytes: self.maximum_bytes,
-            authority: &self.authority,
-            owner: &self.config.owner,
-            term: self.term,
-            timestamp_ms: timestamp,
-        };
+        let options = self.config.dispatch_options(&self.authority, self.term, self.maximum_bytes, time, timestamp)?;
         let before = self.protection.completed_id();
         match self.protection.poll(
             engine,
@@ -1480,7 +1402,7 @@ impl Driver {
             &self.client,
             &self.credentials,
             options,
-            &mut self.clock,
+            &self.clock,
             Some(proof),
         ) {
             Ok(response) => {
@@ -1527,12 +1449,27 @@ impl Driver {
             }
             Err(reason) if reason == crate::service::READ_PENDING => {}
             Err(reason) if budget_refused(&reason) => {
-                let retry = self.clock.now_ns()?.checked_add(RENEWAL_RETRY_NS)
-                    .ok_or("protective service retry overflow")?;
                 if kind != Kind::Deadman {
-                    return Ok(crate::session::Step::NeedsEvidence(Work::WaitUntil { at_ns: retry }));
+                    return Ok(());
                 }
-                self.renewal_deferred_until_ns = retry;
+                // Recheck at the earliest charged window boundary or delivery
+                // deadline. A venue cooldown cannot be shortened by either.
+                let requests = &engine.state().requests;
+                let budget = &requests.budget;
+                let costs = kind.costs(requests)?;
+                let mut delay = self.config.scheduling.delivery_margin_ms;
+                for (pool, cost) in &costs {
+                    if *cost == 0 { continue; }
+                    let limit = budget.limits.get(pool).ok_or("deadman limit absent")?;
+                    let offset = time.lower_ms.checked_rem(limit.window_ms)
+                        .ok_or("invalid deadman request window")?;
+                    delay = delay.min(limit.window_ms - offset);
+                }
+                let retry_ns = delay.max(budget.blocked_until_ms.saturating_sub(time.lower_ms))
+                    .checked_mul(1_000_000)
+                    .ok_or("renewal retry duration overflow")?;
+                self.renewal_deferred_until_ns = self.clock.now_ns()?.checked_add(retry_ns)
+                    .ok_or("protective service retry overflow")?;
                 self.note_renewal_lost(engine, &reason);
             }
             Err(reason) if kind == Kind::Deadman
@@ -1542,39 +1479,21 @@ impl Driver {
             }
             Err(reason) => return Err(reason),
         }
-        Ok(crate::session::Step::Progress)
+        Ok(())
     }
-    pub fn tick(
-        &mut self,
-        engine: &mut Engine,
-        session: &mut Session,
-    ) -> Result<crate::session::Step> {
-        self.begin_mutation_turn();
-        let result = self.tick_with_ingress(engine, session, true).and_then(|step| {
-            self.release_cancel(engine, session)?;
-            if self.unsent_dispatch() {
-                self.revalidate_pending(engine, session)?;
-            }
-            Ok(step)
-        });
-        if result.is_err() {
-            self.invalidate_pending();
-        }
-        self.finish_mutation_turn();
-        result
-    }
-    pub fn tick_with_ingress(
+    pub(crate) fn tick_with_ingress(
         &mut self,
         engine: &mut Engine,
         session: &mut Session,
         allow_new_risk: bool,
-    ) -> Result<crate::session::Step> {
-        self.note_command_session();
+    ) -> Result<Option<crate::execution::DispatchOutcome>> {
         if !self.hold_bound {
             let hold = self.hold.clone();
             engine.set_before_fact(std::sync::Arc::new(move || hold.hold()));
             self.hold_bound = true;
         }
+        self.note_command_session(engine)?;
+        self.reads.collect_abandoned(engine)?;
         let protection_ready = self.protect_requests(engine)?;
         if self.dispatch.is_none()
             && !self.protection.write_pending()
@@ -1596,13 +1515,7 @@ impl Driver {
             self.lease_until_ns = lease.valid_until_ns;
             self.last_renew = Instant::now();
         }
-        let timestamp = u64::try_from(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|_| "invalid server clock")?
-                .as_millis(),
-        )
-        .map_err(|_| "server time overflow")?;
+        let timestamp = crate::rest::system_wall_ms()?;
         // A bounded worker owns the sending lock while its HTTP request is
         // in flight. It must not also suspend canonical timeout, clock-result
         // or health processing. Only starting another authority-bound request
@@ -1617,6 +1530,11 @@ impl Driver {
         )?;
         let now = self.clock.now_ns()?;
         for id in engine.state().expired_attempts(now) {
+            // The active writer may already hold a timely answer. Its
+            // bounded poll below owns both completion and timeout.
+            if self.dispatch.as_ref().is_some_and(|task| task.command_id() == id) {
+                continue;
+            }
             engine.apply(mm_core::engine::Event::Timeout { command_id: id })?;
         }
         if mutation_inflight {
@@ -1646,16 +1564,11 @@ impl Driver {
             if let Some(outcome) = task.poll(engine)? {
                 self.send_trace = Some(task.trace());
                 self.dispatch = None;
-                return Ok(crate::session::Step::Sent(outcome));
+                return Ok(Some(outcome));
             }
-            return Ok(crate::session::Step::Progress);
+            return Ok(None);
         }
-        let accounting_policy = mm_core::input::AccountingTimePolicy {
-            uncertainty_ms: crate::clock_check::uncertainty_ms(engine.state()),
-            admission_ms: self.config.maximum_admission_ms,
-            timeout_ms: u64::try_from(self.client.timeout().as_millis())
-                .map_err(|_| "write timeout overflow")?,
-        };
+        let accounting_policy = self.accounting_policy(engine.state())?;
         let time = accounting_policy.range(timestamp)?;
         if self.bootstrap_proof.is_none() {
             let proof = crate::bootstrap::prepare(
@@ -1664,49 +1577,14 @@ impl Driver {
             crate::bootstrap::commit(engine, &proof)?;
             self.bootstrap_proof = Some(proof);
         }
-        let proof = self
-            .bootstrap_proof
-            .as_ref()
-            .ok_or("bootstrap proof absent")?;
-        let budget = &engine.state().requests.budget;
-        // Stream workers sample their ranges on their own threads, a little
-        // after this turn's: open the exclusive (necessarily unused) windows
-        // ahead too, or a later range finds no baseline for its window.
-        let opened = TimeRange {
-            lower_ms: time.lower_ms,
-            upper_ms: time.upper_ms.checked_add(EXCLUSIVE_WINDOW_LOOKAHEAD_MS)
-                .ok_or("exclusive window lookahead overflow")?,
-        };
-        if budget.needs_exclusive_windows(opened, proof.exclusive_since_ms)? {
-            engine.apply(mm_core::engine::Event::RequestExclusiveWindows {
-                time: opened,
-                exclusive_since_ms: proof.exclusive_since_ms,
-                proof_hash: mm_core::joint::controller::fingerprint(proof)?,
-            })?;
-        }
+        self.bootstrap_proof.as_ref().ok_or("bootstrap proof absent")?.ensure_windows(engine, time)?;
         if !self.initial_clock_verified {
-            return Ok(crate::session::Step::NeedsEvidence(
-                mm_core::engine::Work::WaitUntil {
-                    at_ns: self
-                        .clock
-                        .now_ns()?
-                        .checked_add(100_000_000)
-                        .ok_or("clock overflow")?,
-                },
-            ));
+            return Ok(None);
         }
         if time.lower_ms < engine.state().requests.budget.blocked_until_ms
             && !self.protection.write_pending()
         {
-            return Ok(crate::session::Step::NeedsEvidence(
-                mm_core::engine::Work::WaitUntil {
-                    at_ns: self
-                        .clock
-                        .now_ns()?
-                        .checked_add(100_000_000)
-                        .ok_or("clock overflow")?,
-                },
-            ));
+            return Ok(None);
         }
         if engine.state().requests.budget.has_retirable_requests(time)? {
             engine.apply(mm_core::engine::Event::RetireRequests { time })?;
@@ -1766,8 +1644,8 @@ impl Driver {
                 }
                 Work::CancelAllVenue { algo }
                     if cfg!(feature = "live-orders")
-                        && !engine.state().pending_commands().any(|(id, _)| {
-                            engine.state().safety_sendable(id, now)
+                        && !engine.state().pending_commands().any(|(id, intent)| {
+                            self.route_ready(intent) && engine.state().safety_sendable(id, now)
                         }) =>
                 {
                     Some(if algo { Kind::CancelAllAlgoOrders } else { Kind::CancelAllOrders })
@@ -1776,16 +1654,16 @@ impl Driver {
             }
         };
         if let Some(kind) = protective_write {
-            return self.poll_protection(engine, session, kind, time, timestamp);
+            self.poll_protection(engine, session, kind, time, timestamp)?;
+            return Ok(None);
         }
         // Safe exit outranks recovery: a prepared cancel/reduce is sent, and
         // the kernel's next emergency step is journaled, before account reads.
-        if let Some(step) = self.safe_exit(engine, session, now, time, timestamp)?
-        {
-            return Ok(step);
+        if self.safe_exit(engine, session, now, time, timestamp)? {
+            return Ok(None);
         }
         if self.verify_identities(engine, session, now, time, timestamp)? {
-            return Ok(crate::session::Step::Progress);
+            return Ok(None);
         }
         if let Some(required_after) = engine.state().reduce_reconciliation_required_after()
             && (self.refresh.is_some() || self.recovery.as_ref().is_some_and(|cycle| {
@@ -1814,6 +1692,7 @@ impl Driver {
             // (shutdown/takeover) must not cause an endless recovery loop after
             // a successful account check and starve the safety continuation.
             let due = engine.state().health.is_none()
+                || session.account_update_pending()
                 || now.saturating_sub(self.last_recovery_ns) >= interval;
             if self.recovery.is_none() && self.refresh.is_none() {
                 match self.next_cycle(engine, session, now, due)? {
@@ -1848,21 +1727,16 @@ impl Driver {
             }
             if self.recovery.is_some() || self.refresh.is_some() {
                 let mut io = RecoveryTransport {
-                    uncertainty_ms: crate::clock_check::uncertainty_ms(engine.state()),
+                    accounting: self.accounting_policy(engine.state())?,
                     client: &self.client,
                     credentials: &self.credentials,
                     authority: &self.authority,
                     config: &self.config,
                     term: self.term,
-                    clock: &mut self.clock,
+                    clock: &self.clock,
                     maximum_bytes: self.maximum_bytes,
-                    exclusive_since_ms: self
-                        .bootstrap_proof
-                        .as_ref()
-                        .ok_or("bootstrap proof absent")?
-                        .exclusive_since_ms,
-                    proof_hash: mm_core::joint::controller::fingerprint(&self.bootstrap_proof)?,
-                    reads: Some(&mut self.reads),
+                    proof: self.bootstrap_proof.as_ref().ok_or("bootstrap proof absent")?,
+                    reads: &mut self.reads,
                     commands: self.command_io.clone(),
                     command_sending: self.command_sending.is_some(),
                 };
@@ -1874,9 +1748,7 @@ impl Driver {
                                 || budget_refused(&reason) =>
                         {
                             self.refresh = Some(refresh);
-                            return Ok(crate::session::Step::NeedsEvidence(
-                                mm_core::engine::Work::Reconcile,
-                            ));
+                            return Ok(None);
                         }
                         Err(reason) if recovery_cycle_failed(&reason) => {
                             // Nothing was renewed; the next light refresh
@@ -1887,7 +1759,7 @@ impl Driver {
                                 crate::runlog::Reason::RecoveryAbandoned,
                                 Some(&reason),
                             );
-                            return Ok(crate::session::Step::Progress);
+                            return Ok(None);
                         }
                         Err(reason) => return Err(reason),
                     };
@@ -1896,6 +1768,9 @@ impl Driver {
                             self.refresh = Some(refresh)
                         }
                         crate::auto_recovery::RefreshProgress::Retry => {
+                            // The account pair can disagree while other
+                            // requests from this wave are still in flight.
+                            self.reads.abandon(engine)?;
                             self.note_refresh(engine, crate::runlog::Reason::RecoveryAbandoned,
                                 Some("account activity during light refresh; retry on fresh reads"));
                         }
@@ -1909,6 +1784,7 @@ impl Driver {
                             );
                         }
                         crate::auto_recovery::RefreshProgress::Escalate(reason) => {
+                            self.reads.abandon(engine)?;
                             self.full_required = true;
                             self.last_recovery_ns = 0;
                             self.note_refresh(
@@ -1918,7 +1794,7 @@ impl Driver {
                             );
                         }
                     }
-                    return Ok(crate::session::Step::Progress);
+                    return Ok(None);
                 }
                 let mut recovery = self.recovery.take().ok_or("recovery absent")?;
                 let progress = match recovery.step(engine, session, &mut io) {
@@ -1927,9 +1803,7 @@ impl Driver {
                         if reason == crate::service::READ_PENDING || budget_refused(&reason) =>
                     {
                         self.recovery = Some(recovery);
-                        return Ok(crate::session::Step::NeedsEvidence(
-                            mm_core::engine::Work::Reconcile,
-                        ));
+                        return Ok(None);
                     }
                     Err(reason) if recovery_cycle_failed(&reason) => {
                         // The cycle's reads are incomplete: nothing of it was
@@ -1943,14 +1817,14 @@ impl Driver {
                         // full cycle is required is as it was before.
                         self.reads.abandon(engine)?;
                         self.last_recovery_ns = 0;
-                        let limit = self.backoff.changed(now, self.config.recovery.refresh_ms)?;
+                        let limit = self.backoff.changed(now, &self.config)?;
                         self.note_recovery_failed(engine, &reason);
                         if limit && !engine.state().halted.contains(RECOVERY_NOT_CONVERGING_HALT) {
                             engine.apply(mm_core::engine::Event::Trip {
                                 reason: RECOVERY_NOT_CONVERGING_HALT.into(),
                             })?;
                         }
-                        return Ok(crate::session::Step::Progress);
+                        return Ok(None);
                     }
                     Err(reason) => return Err(reason),
                 };
@@ -1966,14 +1840,29 @@ impl Driver {
                         crate::stage_marks::stamp(crate::stage_marks::Mark::Reconciled);
                         self.note_recovery(engine, crate::runlog::Reason::RecoveryCompleted);
                     }
-                    crate::auto_recovery::Progress::AccountChanged => {
+                    crate::auto_recovery::Progress::PrivateActivity
+                        if !self.full_required
+                            && crate::auto_recovery::refresh_refusal(
+                                engine.state(), session, &self.config.recovery, now,
+                            ).is_ok() =>
+                    {
+                        // A scheduled history check overlapped an ordinary
+                        // execution. No new proof, no change to its expiry,
+                        // and no evidence that the account failed to converge.
+                        self.reads.abandon(engine)?;
+                        self.last_recovery_ns = 0;
+                        self.note_recovery_failed(engine, "private activity during scheduled full recovery");
+                    }
+                    crate::auto_recovery::Progress::PrivateActivity
+                    | crate::auto_recovery::Progress::AccountChanged => {
+                        self.reads.abandon(engine)?;
                         // Retried after a growing delay, not at once: a
                         // difference that persists (e.g. an order the venue
                         // closed without a record recovery can read) would
                         // otherwise rerun every cycle without pause.
                         self.last_recovery_ns = 0;
                         self.full_required = true;
-                        let limit = self.backoff.changed(now, self.config.recovery.refresh_ms)?;
+                        let limit = self.backoff.changed(now, &self.config)?;
                         self.note_recovery(engine, crate::runlog::Reason::RecoveryAccountChanged);
                         if limit && !engine.state().halted.contains(RECOVERY_NOT_CONVERGING_HALT) {
                             engine.apply(mm_core::engine::Event::Trip {
@@ -1982,7 +1871,7 @@ impl Driver {
                         }
                     }
                 }
-                return Ok(crate::session::Step::Progress);
+                return Ok(None);
             }
         }
         if self.config.emergency_only
@@ -2000,7 +1889,7 @@ impl Driver {
         let safety_command = engine
             .state()
             .pending_commands()
-            .find(|(id, _)| engine.state().safety_sendable(*id, now))
+            .find(|(id, intent)| self.route_ready(intent) && engine.state().safety_sendable(*id, now))
             .map(|(id, _)| id);
         let id = engine.state().next_command_id()?;
         let work = safety_command.map_or_else(
@@ -2009,6 +1898,9 @@ impl Driver {
         )?;
         match work {
             mm_core::engine::Work::Submit { command_id } => {
+                if engine.state().commands.get(&command_id).is_some_and(|intent| !self.route_ready(intent)) {
+                    return Ok(None);
+                }
                 let increases_risk = engine.state().commands.get(&command_id).is_some_and(|i| {
                     matches!(
                         i.command.action,
@@ -2018,13 +1910,7 @@ impl Driver {
                 });
                 let (timestamp, time) = if increases_risk {
                     let send_clock_ns = self.clock.now_ns()?;
-                    let timestamp = u64::try_from(
-                        SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .map_err(|_| "invalid server clock")?
-                            .as_millis(),
-                    )
-                    .map_err(|_| "server time overflow")?;
+                    let timestamp = crate::rest::system_wall_ms()?;
                     let time = accounting_policy.range(timestamp)?;
                     let state = engine.state();
                     let endpoint = "/fapi/v1/time";
@@ -2038,65 +1924,30 @@ impl Driver {
                             });
                     if !allow_new_risk || !watchdog_ready || !protection_ready || !clock_covers_send
                     {
-                        return Ok(crate::session::Step::NeedsEvidence(
-                            mm_core::engine::Work::WaitUntil { at_ns: now },
-                        ));
+                        return Ok(None);
                     }
                     (timestamp, time)
                 } else {
                     (timestamp, time)
                 };
-                let options = DispatchOptions {
-                    accounting_time: time,
-                    maximum_admission_ns: self
-                        .config
-                        .maximum_admission_ms
-                        .checked_mul(1_000_000)
-                        .ok_or("admission overflow")?,
-                    maximum_response_bytes: self.maximum_bytes,
-                    authority: &self.authority,
-                    owner: &self.config.owner,
-                    term: self.term,
-                    timestamp_ms: timestamp,
-                };
-                match crate::execution::AsyncDispatch::start(
-                    engine,
-                    &session.binding,
-                    command_id,
-                    &self.client,
-                    &self.credentials,
-                    options,
-                    &mut self.clock,
-                    self.config.authority.clone(),
-                    self.watchdog.clone(),
-                    self.dispatch_paused,
-                    self.waker.clone(),
-                self.commands.as_ref(),
-                ) {
-                    Ok(mut dispatch) => {
-                        dispatch.bind_decision_ingress(session.take_command_receive_ns(command_id));
-                        self.hold.bind(&dispatch);
-                        self.dispatch = Some(dispatch);
-                    }
-                    Err(reason) if !increases_risk && budget_refused(&reason) => {
-                        return Ok(crate::session::Step::NeedsEvidence(
-                            mm_core::engine::Work::WaitUntil { at_ns: now.saturating_add(WRITE_DEFER_NS) },
-                        ));
+                match self.start_dispatch(engine, session, command_id, time, timestamp) {
+                    Ok(()) => {}
+                    // Shared usage can change between selection and Attempt.
+                    // Only an unadmitted command can wait for a fresh check.
+                    Err(reason) if budget_refused(&reason)
+                        && engine.state().commands.get(&command_id).is_some_and(|intent|
+                            intent.status == mm_core::engine::CommandStatus::Prepared) => {
+                        return Ok(None);
                     }
                     Err(reason) => {
-                        return defer_uncovered_write(reason).map(|wait| {
-                            // Nothing was admitted or sent. The account
-                            // health a quote rests on is about to expire:
-                            // refresh it now rather than wait out the
-                            // interval, then the quote may go.
-                            self.last_recovery_ns = 0;
-                            crate::session::Step::NeedsEvidence(mm_core::engine::Work::WaitUntil {
-                                at_ns: now.saturating_add(wait),
-                            })
-                        });
+                        if reason != crate::execution::WRITE_NOT_COVERED {
+                            return Err(reason);
+                        }
+                        // Refresh expiring health before another dispatch.
+                        self.last_recovery_ns = 0;
                     }
                 }
-                Ok(crate::session::Step::Progress)
+                Ok(None)
             }
             mm_core::engine::Work::ProtectiveCancel { plan, expires_ns } => {
                 engine.apply(mm_core::engine::Event::Prepare {
@@ -2104,11 +1955,11 @@ impl Driver {
                     now_ns: now,
                     expires_ns,
                 })?;
-                Ok(crate::session::Step::Progress)
+                Ok(None)
             }
             mm_core::engine::Work::ExpireUnsent { at_ns } => {
                 engine.apply(mm_core::engine::Event::ExpireUnsent { now_ns: at_ns })?;
-                Ok(crate::session::Step::Progress)
+                Ok(None)
             }
             mm_core::engine::Work::Withdraw { command_id } => {
                 use crate::runlog::{Category, Event, Reason};
@@ -2122,46 +1973,28 @@ impl Driver {
                     .wal_seq(sequence)
                     .state_sequence(state.sequence)
                     .detail(reason));
-                Ok(crate::session::Step::Progress)
+                Ok(None)
             }
             mm_core::engine::Work::Emergency { plan, .. } if !plan.commands.is_empty() => {
-                self.plan_exit(engine, now, false)?;
-                Ok(crate::session::Step::Progress)
+                self.plan_exit(engine, now)?;
+                Ok(None)
             }
-            other => Ok(crate::session::Step::NeedsEvidence(other)),
+            _ => Ok(None),
         }
     }
 }
 
-/// A quote write `AsyncDispatch::start` refused because it could not
-/// complete before its intent or account health deadlines
-/// (`execution::WRITE_NOT_COVERED`) is deferred, not a fatal stop: nothing
-/// was admitted or sent, which is the safe direction. Returns the pause
-/// before the scheduler is asked again; any other refusal stays an error.
-pub(crate) fn defer_uncovered_write(reason: String) -> Result<u64> {
-    if reason == crate::execution::WRITE_NOT_COVERED {
-        Ok(WRITE_DEFER_NS)
-    } else {
-        Err(reason)
-    }
-}
 /// Independent recovery reads in flight at once (`AsyncReads`); each is
 /// still admitted by the request budget on its own. A wave's reads are
 /// independent by construction, so the largest wave goes out together: the
-/// light refresh's reads (`LIGHT_QUERIES_PER_REFRESH`); a full cycle's proof
+/// light refresh's reads (`Work::Light`); a full cycle's proof
 /// wave (rules, account and symbol configuration, commission, trading
 /// status, order rate limits, Funding info) is smaller. A lower bound split
 /// waves into sequential round trips, and the full cycle ran past
 /// `maximum_cycle_ms` on every attempt (Tokyo, 2026-12-03: eleven steps
 /// about 80 ms apart, 964–1039 ms).
 pub(crate) const RECOVERY_READS_IN_FLIGHT: usize =
-    crate::auto_recovery::LIGHT_QUERIES_PER_REFRESH as usize;
-/// How far past a turn's accounting range its exclusive windows are opened.
-const EXCLUSIVE_WINDOW_LOOKAHEAD_MS: u64 = 2_000;
-/// Pause before a quote write that did not fit its deadlines is retried.
-const WRITE_DEFER_NS: u64 = 10_000_000;
-/// Pause before a renewal the request budget refused is tried again.
-const RENEWAL_RETRY_NS: u64 = 100_000_000;
+    crate::binance_request_load::reads(crate::binance_request_load::Work::Light).len();
 /// The request budget refused a request before anything was recorded:
 /// shared capacity or tokens exhausted, a throttle cooldown, a counter
 /// update past the capacity.
@@ -2203,45 +2036,37 @@ enum Cycle {
     Full,
     Light,
 }
-/// Halt latched once `MAXIMUM_UNCONVERGED_CYCLES` recovery cycles in a row
+/// Halt latched when the configured number of consecutive recovery cycles
 /// ended in `AccountChanged`: the account could not be verified for that
 /// long. Like any halt it stops new risk and the kernel's exit cancels
 /// resting orders; recovery keeps retrying at the capped delay, and the
 /// first clean reconciliation clears it (`Session::reconcile_clears`).
 pub const RECOVERY_NOT_CONVERGING_HALT: &str = "recovery_not_converging";
-/// Consecutive `AccountChanged` cycles before `RECOVERY_NOT_CONVERGING_HALT`.
-/// With the delay doubling from `refresh_ms` this is about 255 refresh
-/// periods (about 100 s at 400 ms) without one clean reconciliation.
-pub const MAXIMUM_UNCONVERGED_CYCLES: u32 = 8;
-/// Longest delay between two recovery cycles after `AccountChanged`.
-pub const MAXIMUM_RECOVERY_BACKOFF_MS: u64 = 60_000;
-/// Delay before the next recovery cycle after cycles that ended in
-/// `AccountChanged`: `refresh_ms`, doubled per further consecutive one, at
-/// most `MAXIMUM_RECOVERY_BACKOFF_MS`. A recovered cycle resets it.
+/// Each consecutive account change doubles the delay up to the configured cap.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(crate) struct RecoveryBackoff {
+struct RecoveryBackoff {
     consecutive: u32,
     not_before_ns: u64,
 }
 impl RecoveryBackoff {
-    pub(crate) fn ready(&self, now_ns: u64) -> bool {
+    fn ready(&self, now_ns: u64) -> bool {
         now_ns >= self.not_before_ns
     }
-    pub(crate) fn recovered(&mut self) {
+    fn recovered(&mut self) {
         *self = Self::default();
     }
     /// Records one more `AccountChanged` at `now_ns`; true once the count
-    /// reaches `MAXIMUM_UNCONVERGED_CYCLES`.
-    pub(crate) fn changed(&mut self, now_ns: u64, refresh_ms: u64) -> Result<bool> {
+    /// reaches the configured halt threshold.
+    fn changed(&mut self, now_ns: u64, config: &Config) -> Result<bool> {
         self.consecutive = self.consecutive.saturating_add(1);
-        let doublings = self.consecutive.saturating_sub(1).min(32);
-        let delay_ms = refresh_ms
+        let doublings = (self.consecutive - 1).min(u64::BITS - 1);
+        let delay_ms = config.recovery.refresh_ms
             .saturating_mul(1u64 << doublings)
-            .min(MAXIMUM_RECOVERY_BACKOFF_MS);
+            .min(config.scheduling.maximum_recovery_backoff_ms);
         self.not_before_ns = now_ns
             .checked_add(delay_ms.checked_mul(1_000_000).ok_or("backoff overflow")?)
             .ok_or("backoff overflow")?;
-        Ok(self.consecutive >= MAXIMUM_UNCONVERGED_CYCLES)
+        Ok(self.consecutive >= config.scheduling.maximum_unconverged_cycles)
     }
 }
 
@@ -2286,68 +2111,60 @@ pub(crate) fn renewal_lost(engine: &Engine, before: Option<u64>, after: Option<u
     })
 }
 
-struct RecoveryTransport<'a> {
-    /// The calibrated venue clock uncertainty when this transport was made
-    /// (`clock_check::uncertainty_ms`).
-    uncertainty_ms: u64,
-    exclusive_since_ms: u64,
-    proof_hash: String,
+pub(crate) struct RecoveryTransport<'a> {
+    accounting: mm_core::input::AccountingTimePolicy,
+    proof: &'a crate::bootstrap::Proof,
     client: &'a Client,
     credentials: &'a Credentials,
     authority: &'a Authority,
     config: &'a Config,
     term: u64,
-    clock: &'a mut Clock,
+    clock: &'a Clock,
     maximum_bytes: usize,
-    reads: Option<&'a mut crate::service::AsyncReads>,
+    reads: &'a mut crate::service::AsyncReads,
     /// The ordinary command connection's IO owner, if any, and whether a
     /// connection of it is sending (`Driver::command_sending`).
     commands: Option<std::sync::Arc<crate::network::command::CommandIo>>,
     command_sending: bool,
 }
-impl RecoveryTransport<'_> {
-    fn options(&self) -> Result<DispatchOptions<'_>> {
-        let timestamp = u64::try_from(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|_| "invalid UTC time")?
-                .as_millis(),
-        )
-        .map_err(|_| "UTC overflow")?;
+impl<'a> RecoveryTransport<'a> {
+    fn options(&self) -> Result<DispatchOptions<'a>> {
+        let timestamp = crate::rest::system_wall_ms()?;
+        self.config.dispatch_options(self.authority, self.term, self.maximum_bytes, self.accounting.range(timestamp)?, timestamp)
+    }
+}
+impl Config {
+    fn dispatch_options<'a>(
+        &'a self, authority: &'a Authority, term: u64, maximum_response_bytes: usize,
+        accounting_time: TimeRange, timestamp_ms: u64,
+    ) -> Result<DispatchOptions<'a>> {
         Ok(DispatchOptions {
-            accounting_time: mm_core::input::AccountingTimePolicy {
-                uncertainty_ms: self.uncertainty_ms,
-                admission_ms: self.config.maximum_admission_ms,
-                timeout_ms: u64::try_from(self.client.timeout().as_millis())
-                    .map_err(|_| "recovery timeout overflow")?,
-            }.range(timestamp)?,
-            maximum_admission_ns: self
-                .config
-                .maximum_admission_ms
-                .checked_mul(1_000_000)
-                .ok_or("admission overflow")?,
-            maximum_response_bytes: self.maximum_bytes,
-            authority: self.authority,
-            owner: &self.config.owner,
-            term: self.term,
-            timestamp_ms: timestamp,
+            accounting_time,
+            maximum_admission_ns: self.maximum_admission_ms.checked_mul(1_000_000).ok_or("admission overflow")?,
+            maximum_response_bytes,
+            authority,
+            owner: &self.owner,
+            term,
+            timestamp_ms,
         })
     }
 }
-impl crate::auto_recovery::Io for RecoveryTransport<'_> {
-    fn now_ns(&mut self) -> Result<u64> {
+impl RecoveryTransport<'_> {
+    pub(crate) fn now_ns(&mut self) -> Result<u64> {
         self.clock.now_ns()
     }
-    /// `v2/account.status` / `v2/account.position` on the command connection
-    /// while one is sending; the REST read otherwise. A read in flight is
-    /// followed on the route it took, whatever the connection does since.
-    fn account_read(
+    /// Emergency supervision has an independent REST route. Ordinary light
+    /// reads stay on ws-fapi, including while a previous answer is pending.
+    pub(crate) fn account_read(
         &mut self,
         engine: &mut Engine,
         binding: &Binding,
         query: crate::rest::Query,
     ) -> Result<crate::rest::Response> {
         use crate::network::command::WsMethod;
+        if self.config.emergency_only {
+            return self.query(engine, binding, query, None);
+        }
         let (method, params) = match query {
             crate::rest::Query::Account => (WsMethod::AccountStatus, std::collections::BTreeMap::new()),
             // The same symbol scope as the REST read (`rest::Client::query_wire`).
@@ -2360,169 +2177,69 @@ impl crate::auto_recovery::Io for RecoveryTransport<'_> {
             ),
             _ => return Err("not an account snapshot read".into()),
         };
-        let Some(io) = self.commands.clone() else {
-            return self.query(engine, binding, query, None);
-        };
-        let reads = self.reads.as_ref().ok_or("async reader absent")?;
-        let ws_in_flight = reads.ws_in_flight(method, &params)?;
-        let adapter = binding.venue.execution_adapter();
-        let (wire, _) = adapter.query_request(binding, self.client, query, None)?;
-        let rest_in_flight = !reads.needs_admission(&wire)?;
-        if rest_in_flight || (!ws_in_flight && !self.command_sending) {
-            return self.query(engine, binding, query, None);
+        let io = self.commands.as_ref().ok_or(crate::service::WS_READ_FAILED)?;
+        let ws_in_flight = self.reads.ws_in_flight(method, &params)?;
+        if !ws_in_flight && !self.command_sending {
+            return Err(crate::service::WS_READ_FAILED.into());
         }
         let options = self.options()?;
         if !ws_in_flight {
-            engine.apply(mm_core::engine::Event::RequestExclusiveWindows {
-                time: options.accounting_time,
-                exclusive_since_ms: self.exclusive_since_ms,
-                proof_hash: self.proof_hash.clone(),
-            })?;
+            self.proof.ensure_windows(engine, options.accounting_time)?;
         }
-        let options = DispatchOptions {
-            accounting_time: options.accounting_time,
-            maximum_admission_ns: options.maximum_admission_ns,
-            maximum_response_bytes: options.maximum_response_bytes,
-            authority: self.authority,
-            owner: &self.config.owner,
-            term: self.term,
-            timestamp_ms: options.timestamp_ms,
-        };
-        self.reads.as_mut().ok_or("async reader absent")?.poll_ws(
+        self.reads.poll_ws(
             engine,
             binding,
             method,
             params,
-            &io,
+            io,
             self.client.timeout(),
             options,
             self.clock,
         )
     }
-    fn query(
+    pub(crate) fn query(
         &mut self,
         engine: &mut Engine,
         binding: &Binding,
         query: crate::rest::Query,
         client_id: Option<&str>,
     ) -> Result<crate::rest::Response> {
-        let options = self.options()?;
-        let adapter = binding.venue.execution_adapter();
-        let (wire, private) = adapter.query_request(binding, self.client, query, client_id)?;
-        if self
-            .reads
-            .as_ref()
-            .map_or(Ok(true), |reads| reads.needs_admission(&wire))?
-        {
-            engine.apply(mm_core::engine::Event::RequestExclusiveWindows {
-                time: options.accounting_time,
-                exclusive_since_ms: self.exclusive_since_ms,
-                proof_hash: self.proof_hash.clone(),
-            })?;
-        }
-        // Options borrow only immutable fields; the clock is an independent field.
-        let options = DispatchOptions {
-            accounting_time: options.accounting_time,
-            maximum_admission_ns: options.maximum_admission_ns,
-            maximum_response_bytes: options.maximum_response_bytes,
-            authority: self.authority,
-            owner: &self.config.owner,
-            term: self.term,
-            timestamp_ms: options.timestamp_ms,
-        };
-        self.reads.as_mut().ok_or("async reader absent")?.poll(
-            engine,
-            binding,
-            &wire,
-            private,
-            self.client,
-            self.credentials,
-            options,
-            self.clock,
-            None,
-        )
+        let (wire, private) = self.client.bound_query(binding, query, client_id)?;
+        self.poll_read(engine, binding, &wire, private)
     }
-    fn page(
+    pub(crate) fn page(
         &mut self,
         engine: &mut Engine,
         binding: &Binding,
         pager: &mut crate::binance_history::Pager,
     ) -> Result<Vec<serde_json::Value>> {
-        let options = self.options()?;
-        let wire = pager.request()?;
-        if self
-            .reads
-            .as_ref()
-            .map_or(Ok(true), |reads| reads.needs_admission(&wire))?
-        {
-            engine.apply(mm_core::engine::Event::RequestExclusiveWindows {
-                time: options.accounting_time,
-                exclusive_since_ms: self.exclusive_since_ms,
-                proof_hash: self.proof_hash.clone(),
-            })?;
-        }
-        let options = DispatchOptions {
-            accounting_time: options.accounting_time,
-            maximum_admission_ns: options.maximum_admission_ns,
-            maximum_response_bytes: options.maximum_response_bytes,
-            authority: self.authority,
-            owner: &self.config.owner,
-            term: self.term,
-            timestamp_ms: options.timestamp_ms,
-        };
-        let response = self.reads.as_mut().ok_or("async reader absent")?.poll(
-            engine,
-            binding,
-            &wire,
-            true,
-            self.client,
-            self.credentials,
-            options,
-            self.clock,
-            None,
-        )?;
+        let response = self.poll_read(engine, binding, &pager.request()?, true)?;
         pager.accept(&response)
     }
-    fn funding_page(
+    pub(crate) fn funding_page(
         &mut self,
         engine: &mut Engine,
         binding: &Binding,
         pager: &mut crate::binance_history::FundingPager,
     ) -> Result<()> {
-        let options = self.options()?;
-        let wire = pager.request()?;
-        if self
-            .reads
-            .as_ref()
-            .map_or(Ok(true), |reads| reads.needs_admission(&wire))?
-        {
-            engine.apply(mm_core::engine::Event::RequestExclusiveWindows {
-                time: options.accounting_time,
-                exclusive_since_ms: self.exclusive_since_ms,
-                proof_hash: self.proof_hash.clone(),
-            })?;
-        }
-        let options = DispatchOptions {
-            accounting_time: options.accounting_time,
-            maximum_admission_ns: options.maximum_admission_ns,
-            maximum_response_bytes: options.maximum_response_bytes,
-            authority: self.authority,
-            owner: &self.config.owner,
-            term: self.term,
-            timestamp_ms: options.timestamp_ms,
-        };
-        let response = self.reads.as_mut().ok_or("async reader absent")?.poll(
-            engine,
-            binding,
-            &wire,
-            false,
-            self.client,
-            self.credentials,
-            options,
-            self.clock,
-            None,
-        )?;
+        let response = self.poll_read(engine, binding, &pager.request()?, false)?;
         pager.accept(&response).map(|_| ())
+    }
+}
+
+impl RecoveryTransport<'_> {
+    fn poll_read(
+        &mut self,
+        engine: &mut Engine,
+        binding: &Binding,
+        wire: &crate::execution::WireRequest,
+        private: bool,
+    ) -> Result<crate::rest::Response> {
+        let options = self.options()?;
+        if self.reads.needs_admission(wire)? {
+            self.proof.ensure_windows(engine, options.accounting_time)?;
+        }
+        self.reads.poll(engine, binding, wire, private, self.client, self.credentials, options, self.clock, None)
     }
 }
 

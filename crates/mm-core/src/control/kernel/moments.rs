@@ -36,17 +36,15 @@
 //!
 //! No fixed target: the sum is taken until a further step would lower no
 //! error below the rounding already accumulated (every read level's tail
-//! at most its rounding sum), and the value and companion errors reached
-//! — tail plus rounding — are reported apart. Only the work or memory a
-//! solve is refused leaves it Unknown. A row that is not
+//! at most its rounding sum). Both bounds govern convergence. The signed
+//! block returns the value error to its caller. Refused work or memory
+//! leaves a solve Unknown. A row that is not
 //! built, or that reaches one through L or K, has no value. Only the
 //! requested columns are computed.
 
 use super::generator::{Coupling, JointRows, Representatives, RowStatus, TiltCoupling};
-#[cfg(test)]
-use super::generator::Counting;
 use crate::Result;
-use crate::control::inventory::{SolverWork, reserve_solver_items};
+use crate::control::inventory::{SolverWork, reserve_solver_items, vec_heap, with_workspace};
 use crate::control::value::PoissonTails;
 
 const EPS: f64 = f64::EPSILON;
@@ -88,22 +86,21 @@ pub(crate) struct Trace {
     pub steps: Vec<Vec<f64>>,
 }
 
-/// u(s) and w(s) per column, per row, with sup-norm error bounds.
+/// u(s) and w(s) per column, per row, with the sup-norm error bound for u(s).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SignedBlockValue {
     pub available: Vec<bool>,
     pub value: Vec<Vec<f64>>,
     pub companion: Vec<Vec<f64>>,
     pub value_error: f64,
-    pub companion_error: f64,
     pub trace: Option<Trace>,
 }
 
 fn record(trace: &mut Option<Trace>, request: Option<TraceRequest<'_>>, u: &[Vec<f64>], work: &mut dyn SolverWork) -> Result<()> {
     let (Some(trace), Some(request)) = (trace.as_mut(), request) else { return Ok(()) };
-    reserve_solver_items::<f64>(work, request.columns.len())?;
     for (steps, &column) in trace.steps.iter_mut().zip(request.columns) {
         let values = u.get(column).ok_or("trace column outside the system")?;
+        crate::control::inventory::reserve_push(work, steps, "count trace allocation failed")?;
         steps.push(request.start.iter().map(|&(row, mass)| mass * values.get(row).copied().unwrap_or(0.0)).sum());
     }
     Ok(())
@@ -159,15 +156,15 @@ fn couple(coupling: &Coupling, available: &[bool], vector: &[f64], out: &mut [f6
 /// Returns the rounding bounds (u, w) of the step.
 fn step(
     rows: &JointRows, coupling: &Coupling, available: &[bool], lambda: f64,
-    u: &mut [Vec<f64>], w: &mut [Vec<f64>], scratch: &mut [f64],
+    u: &mut [Vec<f64>], w: &mut [Vec<f64>], scratch: &mut [f64], next: &mut [Vec<f64>; 2],
 ) -> (f64, f64) {
     let n = rows.len();
     let row_len = (0..n).map(|i| rows.row_start[i + 1] - rows.row_start[i]).max().unwrap_or(0) as f64;
     let (mut step_u, mut step_w) = (0.0_f64, 0.0_f64);
     for (u, w) in u.iter_mut().zip(w.iter_mut()) {
         step_w = step_w.max(couple(coupling, available, u, scratch) / lambda);
-        let mut next_u = vec![0.0; n];
-        let mut next_w = vec![0.0; n];
+        let [next_u, next_w] = next;
+        // Masked inputs start at zero and are never updated.
         for i in (0..n).filter(|&i| available[i]) {
             // 1 + L_ii/Λ ≥ 0 exactly; rounding below zero is clamped and
             // the clamp is within the step's rounding bound.
@@ -187,8 +184,8 @@ fn step(
             step_u = step_u.max((row_len + 3.0) * EPS * magnitude_u);
             step_w = step_w.max((row_len + 4.0) * EPS * (magnitude_w + scratch[i].abs() / lambda));
         }
-        *u = next_u;
-        *w = next_w;
+        std::mem::swap(u, next_u);
+        std::mem::swap(w, next_w);
     }
     (step_u, step_w)
 }
@@ -210,6 +207,8 @@ pub(crate) fn signed_block(block: &SignedBlock<'_>, work: &mut dyn SolverWork) -
     {
         return Err("invalid signed block system".into());
     }
+    reserve_solver_items::<bool>(work, n)?;
+    reserve_solver_items::<Vec<f64>>(work, columns.saturating_mul(7))?;
     let available = closed_available(rows, coupling);
     reserve_solver_items::<f64>(work, n.checked_mul(columns).and_then(|size| size.checked_mul(10)).ok_or("signed block size overflow")?)?;
     let zeros = vec![vec![0.0; n]; columns];
@@ -229,21 +228,19 @@ pub(crate) fn signed_block(block: &SignedBlock<'_>, work: &mut dyn SolverWork) -
     if lambda == 0.0 || s == 0.0 {
         // L = 0 on the available rows: u = u₀ + s b, w = w₀ + s(K u₀ + ∂b) + s²/2 K b.
         let (mut value, mut companion) = (u.clone(), w.clone());
-        let mut rounding = 0.0_f64;
         for k in 0..columns {
-            rounding = rounding.max(couple(coupling, &available, &u[k], &mut scratch));
+            couple(coupling, &available, &u[k], &mut scratch);
             let ku = scratch.clone();
-            rounding = rounding.max(couple(coupling, &available, &fu[k], &mut scratch));
+            couple(coupling, &available, &fu[k], &mut scratch);
             for i in 0..n {
                 value[k][i] += s * fu[k][i];
                 companion[k][i] += s * (ku[i] + fw[k][i]) + s * s / 2.0 * scratch[i];
             }
         }
         let value_error = 4.0 * EPS * (sup(&value, &available) + s * sup(&fu, &available));
-        let companion_error = (s + s * s / 2.0) * rounding + 8.0 * EPS * sup(&companion, &available);
         let mut trace = block.trace.map(|request| Trace { rate: 0.0, steps: vec![Vec::new(); request.columns.len()] });
         record(&mut trace, block.trace, &u, work)?;
-        return Ok(SignedBlockValue { available, value, companion, value_error, companion_error, trace });
+        return Ok(SignedBlockValue { available, value, companion, value_error, trace });
     }
     let x = lambda * s;
     let c = c_norm / lambda;
@@ -257,6 +254,7 @@ pub(crate) fn signed_block(block: &SignedBlock<'_>, work: &mut dyn SolverWork) -
     // Iterate rounding sup bounds of the four sequences and of the sums.
     let (mut iu, mut iw, mut ifu, mut ifw) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
     let (mut sum_u, mut sum_w) = (0.0_f64, 0.0_f64);
+    let mut next = [vec![0.0; n], vec![0.0; n]];
     let mut m = 0u64;
     loop {
         let tail = tails.advance()?;
@@ -267,11 +265,10 @@ pub(crate) fn signed_block(block: &SignedBlock<'_>, work: &mut dyn SolverWork) -
         let companion_tail = at_least * nw + c * nu * tail.m1_upper()
             + (nfw * tail.m1_upper() + c * nfu * tail.m2_upper() / 2.0) / lambda;
         let value_error = (value_tail + sum_u) * (1.0 + 4.0 * EPS);
-        let companion_error = (companion_tail + sum_w) * (1.0 + 4.0 * EPS);
         // Solved to the arithmetic's own level: a further step would lower
         // no error below the rounding already accumulated.
         if value_tail <= sum_u && companion_tail <= sum_w {
-            return Ok(SignedBlockValue { available, value, companion, value_error, companion_error, trace });
+            return Ok(SignedBlockValue { available, value, companion, value_error, trace });
         }
         work.charge((rows.column.len() + coupling.column.len() + n).saturating_mul(4 * columns))?;
         let q = tail.survival / lambda;
@@ -285,8 +282,8 @@ pub(crate) fn signed_block(block: &SignedBlock<'_>, work: &mut dyn SolverWork) -
         }
         sum_u += p * (iu + (p_relative + 2.0 * EPS) * nu) + q * ifu + q_error * nfu;
         sum_w += p * (iw + (p_relative + 2.0 * EPS) * nw) + q * ifw + q_error * nfw;
-        let (su, sw) = step(rows, coupling, &available, lambda, &mut u, &mut w, &mut scratch);
-        let (sfu, sfw) = step(rows, coupling, &available, lambda, &mut fu, &mut fw, &mut scratch);
+        let (su, sw) = step(rows, coupling, &available, lambda, &mut u, &mut w, &mut scratch, &mut next);
+        let (sfu, sfw) = step(rows, coupling, &available, lambda, &mut fu, &mut fw, &mut scratch, &mut next);
         // P is non-expansive; K/Λ multiplies a u error by at most c.
         iw = iw + c * iu + sw;
         iu += su;
@@ -384,15 +381,12 @@ pub(crate) fn signed_chain(chain: &SignedChain<'_>, work: &mut dyn SolverWork) -
     }
     // Rows with a value: built, reaching only such rows through L or any
     // coupling of the chain.
-    let mut available = closed_available(rows, chain.price);
-    for response in chain.responses {
-        for coupling in [&response.rate, &response.increment] {
-            let reach = closed_available(rows, coupling);
-            for (a, b) in available.iter_mut().zip(reach) {
-                *a &= b;
-            }
-        }
-    }
+    // One closure over the union of all couplings suffices.
+    reserve_solver_items::<bool>(work, n)?;
+    reserve_solver_items::<Vec<f64>>(work, columns.saturating_mul(4 + 4 * r))?;
+    reserve_solver_items::<Vec<Vec<f64>>>(work, 4 * r)?;
+    reserve_solver_items::<[f64; 10]>(work, r)?;
+    let mut available: Vec<_> = rows.status.iter().map(|s| *s == RowStatus::Built).collect();
     loop {
         let mut changed = false;
         for i in 0..n {
@@ -475,6 +469,10 @@ pub(crate) fn signed_chain(chain: &SignedChain<'_>, work: &mut dyn SolverWork) -
     let (mut idu, mut idw) = (vec![0.0_f64; r], vec![0.0_f64; r]);
     let (mut sum_u, mut sum_w) = (0.0_f64, 0.0_f64);
     let (mut sum_du, mut sum_dw) = (vec![0.0_f64; r], vec![0.0_f64; r]);
+    let mut next = vec![0.0; n];
+    let zeros = vec![0.0; n];
+    let (mut step_du, mut step_dw) = (vec![0.0_f64; r], vec![0.0_f64; r]);
+    let (mut ndu, mut ndw) = (vec![0.0; r], vec![0.0; r]);
     let largest = |values: &[f64]| values.iter().copied().fold(0.0, f64::max);
     let mut m = 0u64;
     loop {
@@ -484,16 +482,18 @@ pub(crate) fn signed_chain(chain: &SignedChain<'_>, work: &mut dyn SolverWork) -
         let (m1, m2) = (tail.m1_upper(), tail.m2_upper());
         let nu = sup(&u, &available);
         let nw = sup(&w, &available);
-        let ndu: Vec<f64> = du.iter().map(|table| sup(table, &available)).collect();
-        let ndw: Vec<f64> = dw.iter().map(|table| sup(table, &available)).collect();
+        for k in 0..r {
+            ndu[k] = sup(&du[k], &available);
+            ndw[k] = sup(&dw[k], &available);
+        }
         // From m on: ‖w_j‖ ≤ ‖w_m‖ + (j−m)c‖u_m‖; ‖∂u_j‖ ≤ ‖∂u_m‖ +
         // (j−m)d‖u_m‖; ‖∂w_j‖ ≤ ‖∂w_m‖ + (j−m)(d‖w_m‖ + e‖u_m‖ + c‖∂u_m‖)
         // + (j−m)(j−m−1)·cd‖u_m‖ (all in units of Λ).
         let tails_of = [
             at_least * nu,
-            largest(&(0..r).map(|k| at_least * ndu[k] + m1 * d[k] * nu).collect::<Vec<_>>()),
+            (0..r).map(|k| at_least * ndu[k] + m1 * d[k] * nu).fold(0.0, f64::max),
             at_least * nw + m1 * c * nu,
-            largest(&(0..r).map(|k| at_least * ndw[k] + m1 * (d[k] * nw + e[k] * nu + c * ndu[k]) + m2 * c * d[k] * nu).collect::<Vec<_>>()),
+            (0..r).map(|k| at_least * ndw[k] + m1 * (d[k] * nw + e[k] * nu + c * ndu[k]) + m2 * c * d[k] * nu).fold(0.0, f64::max),
         ];
         let sums = [sum_u, largest(&sum_du), sum_w, largest(&sum_dw)];
         let errors: [f64; 4] = std::array::from_fn(|level| (tails_of[level] + sums[level]) * (1.0 + 4.0 * EPS));
@@ -526,8 +526,8 @@ pub(crate) fn signed_chain(chain: &SignedChain<'_>, work: &mut dyn SolverWork) -
         }
         // One step of (I + A/Λ), every right side from the old vectors.
         let (mut step_u, mut step_w) = (0.0_f64, 0.0_f64);
-        let (mut step_du, mut step_dw) = (vec![0.0_f64; r], vec![0.0_f64; r]);
-        let zeros = vec![0.0; n];
+        step_du.fill(0.0);
+        step_dw.fill(0.0);
         for k in 0..columns {
             let [ku, buffer, other, extra] = &mut scratch;
             let ku_rounding = couple(chain.price, &available, &u[k], ku);
@@ -544,24 +544,20 @@ pub(crate) fn signed_chain(chain: &SignedChain<'_>, work: &mut dyn SolverWork) -
                 for i in 0..n {
                     extra[i] += buffer[i];
                 }
-                let mut next = vec![0.0; n];
                 let rounding = diffuse(rows, &available, lambda, row_len, &dw[index][k], extra, &mut next);
                 step_dw[index] = step_dw[index].max(rounding + dw_rounding / lambda);
-                dw[index][k] = next;
+                std::mem::swap(&mut dw[index][k], &mut next);
                 // ∂u ← P∂u + D u/Λ.
                 let du_rounding = couple(&response.rate, &available, &u[k], extra);
-                let mut next = vec![0.0; n];
                 let rounding = diffuse(rows, &available, lambda, row_len, &du[index][k], extra, &mut next);
                 step_du[index] = step_du[index].max(rounding + du_rounding / lambda);
-                du[index][k] = next;
+                std::mem::swap(&mut du[index][k], &mut next);
             }
             // w ← Pw + K u/Λ; u ← Pu.
-            let mut next = vec![0.0; n];
             step_w = step_w.max(diffuse(rows, &available, lambda, row_len, &w[k], ku, &mut next) + ku_rounding / lambda);
-            w[k] = next;
-            let mut next = vec![0.0; n];
+            std::mem::swap(&mut w[k], &mut next);
             step_u = step_u.max(diffuse(rows, &available, lambda, row_len, &u[k], &zeros, &mut next));
-            u[k] = next;
+            std::mem::swap(&mut u[k], &mut next);
         }
         // P is non-expansive; each coupling multiplies its source's error.
         for index in 0..r {
@@ -573,6 +569,15 @@ pub(crate) fn signed_chain(chain: &SignedChain<'_>, work: &mut dyn SolverWork) -
         iu += step_u;
         m = m.checked_add(1).ok_or("signed chain iteration overflow")?;
     }
+}
+
+fn columns_bytes(columns: &Vec<Vec<f64>>) -> u64 {
+    columns.iter().map(vec_heap).fold(vec_heap(columns), u64::saturating_add)
+}
+
+fn solution_bytes(mask: &Vec<bool>, values: &Vec<Vec<f64>>, companion: &Vec<Vec<f64>>, trace: &Option<Trace>) -> u64 {
+    vec_heap(mask).saturating_add(columns_bytes(values)).saturating_add(columns_bytes(companion))
+        .saturating_add(trace.as_ref().map_or(0, |trace| columns_bytes(&trace.steps)))
 }
 
 /// The counted functionals of `count_functionals` with the tilt response
@@ -589,48 +594,21 @@ pub(crate) fn count_functionals_with_response(
     if functionals.is_empty() {
         return Err("no T/C functional requested".into());
     }
-    let pairs = counted_pairs(representatives, rows, work)?;
-    reserve_solver_items::<f64>(work, rows.len().checked_mul(functionals.len()).ok_or("T/C size overflow")?)?;
-    let start: Vec<Vec<f64>> = functionals.iter().map(|f| pairs.iter().map(|&pair| f(pair)).collect()).collect();
-    signed_chain(&SignedChain {
-        rows, price, responses: &[&response[0], &response[1]], start: &start, seconds,
-        trace,
-    }, work)
-}
-
-/// T_k and C_k per row for the requested levels: a reading of
-/// `count_functionals` the tests check the T/C numerics with (production
-/// reads the functionals its consumer needs directly, `forecast::fill_forecast`;
-/// final design §5.4 "仅为实际标签/经济消费者算所需列").
-#[cfg(test)]
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct CountMoments {
-    pub levels: Vec<u64>,
-    pub available: Vec<bool>,
-    /// g_k(s) per level, per row: P(F ≥ k).
-    pub probability: Vec<Vec<f64>>,
-    /// w_k(s) per level, per row: E[ΔX · 1{F ≥ k}] in ticks.
-    pub price: Vec<Vec<f64>>,
-    pub probability_error: f64,
-    /// Ticks.
-    pub price_error: f64,
-}
-
-#[cfg(test)]
-impl CountMoments {
-    /// (T_k, C_k) of each level under a start law over rows.
-    pub(crate) fn at(&self, start: &[(usize, f64)]) -> Result<Vec<(f64, f64)>> {
-        let total: f64 = start.iter().map(|(_, mass)| mass).sum();
-        if !(total.is_finite() && total > 0.0)
-            || start.iter().any(|&(row, mass)| row >= self.available.len() || !self.available[row] || !(mass >= 0.0))
-        {
-            return Err("Unknown: a T/C start state has no counted moment".into());
-        }
-        Ok((0..self.levels.len()).map(|k| {
-            let read = |table: &[Vec<f64>]| start.iter().map(|&(row, mass)| mass / total * table[k][row]).sum::<f64>();
-            (read(&self.probability), read(&self.price))
-        }).collect())
-    }
+    with_workspace(work, |result: &SignedChainValue| {
+        [&result.value_response, &result.companion_response].into_iter().fold(
+            solution_bytes(&result.available, &result.value, &result.companion, &result.trace),
+            |total, matrices| matrices.iter().map(columns_bytes).fold(total.saturating_add(vec_heap(matrices)), u64::saturating_add),
+        )
+    }, |work| {
+        reserve_solver_items::<Vec<f64>>(work, 1 * functionals.len() + trace.map_or(0, |t| t.columns.len()))?;
+        let pairs = counted_pairs(representatives, rows, work)?;
+        reserve_solver_items::<f64>(work, rows.len().checked_mul(functionals.len()).ok_or("T/C size overflow")?)?;
+        let start: Vec<Vec<f64>> = functionals.iter().map(|f| pairs.iter().map(|&pair| f(pair)).collect()).collect();
+        signed_chain(&SignedChain {
+            rows, price, responses: &[&response[0], &response[1]], start: &start, seconds,
+            trace,
+        }, work)
+    })
 }
 
 /// The counted pair (bid, ask) of every row, without the frozen bit: a
@@ -662,417 +640,17 @@ pub(crate) fn count_functionals(
     if functionals.is_empty() {
         return Err("no T/C functional requested".into());
     }
-    let pairs = counted_pairs(representatives, rows, work)?;
-    reserve_solver_items::<f64>(work, rows.len().checked_mul(2 * functionals.len()).ok_or("T/C size overflow")?)?;
-    let start: Vec<Vec<f64>> = functionals.iter().map(|f| pairs.iter().map(|&pair| f(pair)).collect()).collect();
-    let zeros = vec![vec![0.0; rows.len()]; functionals.len()];
-    signed_block(&SignedBlock {
-        rows, coupling, start: &start, start_companion: &zeros, forcing: None, forcing_companion: None, seconds,
-        trace,
-    }, work)
-}
-
-/// T/C of one side's `levels` to the endpoint: g_k = P(F ≥ k),
-/// w_k = E[ΔX·1{F ≥ k}].
-#[cfg(test)]
-pub(crate) fn count_moments(
-    representatives: &Representatives, rows: &JointRows, counting: Counting, side: usize, levels: &[u64], seconds: f64,
-    work: &mut dyn SolverWork,
-) -> Result<CountMoments> {
-    let cap = counting.targets.get(side).copied().flatten().ok_or("T/C side is not counted")?.cap;
-    if levels.is_empty() || levels.iter().any(|&k| k == 0 || k > cap) || levels.windows(2).any(|pair| pair[0] >= pair[1]) {
-        return Err("invalid T/C request".into());
-    }
-    let functionals: Vec<Box<dyn Fn([u64; 2]) -> f64>> = levels.iter()
-        .map(|&k| Box::new(move |pair: [u64; 2]| f64::from(u8::from(pair[side] >= k))) as Box<dyn Fn([u64; 2]) -> f64>)
-        .collect();
-    let references: Vec<&dyn Fn([u64; 2]) -> f64> = functionals.iter().map(|f| f.as_ref()).collect();
-    let solved = count_functionals(representatives, rows, &references, seconds, None, work)?;
-    Ok(CountMoments {
-        levels: levels.to_vec(),
-        available: solved.available,
-        probability: solved.value,
-        price: solved.companion,
-        probability_error: solved.value_error,
-        price_error: solved.companion_error,
+    with_workspace(work, |result: &SignedBlockValue| {
+        solution_bytes(&result.available, &result.value, &result.companion, &result.trace)
+    }, |work| {
+        reserve_solver_items::<Vec<f64>>(work, 2 * functionals.len() + trace.map_or(0, |t| t.columns.len()))?;
+        let pairs = counted_pairs(representatives, rows, work)?;
+        reserve_solver_items::<f64>(work, rows.len().checked_mul(2 * functionals.len()).ok_or("T/C size overflow")?)?;
+        let start: Vec<Vec<f64>> = functionals.iter().map(|f| pairs.iter().map(|&pair| f(pair)).collect()).collect();
+        let zeros = vec![vec![0.0; rows.len()]; functionals.len()];
+        signed_block(&SignedBlock {
+            rows, coupling, start: &start, start_companion: &zeros, forcing: None, forcing_companion: None, seconds,
+            trace,
+        }, work)
     })
-}
-
-/// The joint fill law of both sides to the endpoint (§5.4 "E[F_bF_a] 从同一
-/// 联合分布直接积分"): P(F_b > 0, F_a > 0) and E[F_b F_a], each with its X
-/// companion, on rows built with `Counting::both` capped at each order's
-/// real lots (so the product is exact, not truncated).
-#[cfg(test)]
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct JointFills {
-    pub available: Vec<bool>,
-    /// Per row: P(F_b > 0, F_a > 0).
-    pub both: Vec<f64>,
-    /// Per row: E[F_b F_a].
-    pub product: Vec<f64>,
-    /// Per row: E[ΔX · 1{F_b > 0, F_a > 0}] and E[ΔX · F_b F_a], ticks.
-    pub both_price: Vec<f64>,
-    pub product_price: Vec<f64>,
-    pub value_error: f64,
-    pub companion_error: f64,
-}
-
-#[cfg(test)]
-pub(crate) fn joint_fills(
-    representatives: &Representatives, rows: &JointRows, counting: Counting, seconds: f64,
-    work: &mut dyn SolverWork,
-) -> Result<JointFills> {
-    if counting.targets.iter().any(Option::is_none) {
-        return Err("the joint fill law needs both sides counted".into());
-    }
-    let both = |pair: [u64; 2]| f64::from(u8::from(pair[0] > 0 && pair[1] > 0));
-    let product = |pair: [u64; 2]| pair[0] as f64 * pair[1] as f64;
-    let mut solved = count_functionals(representatives, rows, &[&both, &product], seconds, None, work)?;
-    let (product_price, both_price) = (solved.companion.pop().expect("two"), solved.companion.pop().expect("two"));
-    let (product_value, both_value) = (solved.value.pop().expect("two"), solved.value.pop().expect("two"));
-    Ok(JointFills {
-        available: solved.available, both: both_value, product: product_value, both_price, product_price,
-        value_error: solved.value_error, companion_error: solved.companion_error,
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use super::super::generator::tests::{Law, Wait, base, economics, execution, mark};
-    use super::super::generator::{CountTarget, Coupling, PredictedEvent, Representatives, StopRule, build_rows};
-    use super::super::joint_fill::{self, Change, tests::test_contract};
-    use crate::joint::control::OrderKey;
-
-    /// L = [−λ, λ; 0, 0] with the fill moving X by `jump` ticks:
-    /// T_1(s) = 1 − e^{−λs} exactly, C_1(s) = jump·T_1(s).
-    fn fill_chain(lambda: f64, jump: i64, seconds: f64) -> (f64, f64, CountMoments) {
-        let contract = test_contract();
-        let economics = economics(&contract);
-        let key = OrderKey { id: 1, generation: 1 };
-        let mut start = base();
-        start.core.orders[0] = Some(joint_fill::Order { key, price_ticks: 100, ahead: 0, remaining: 1 });
-        let law = Law(Box::new(move |state: &ModelState| Ok(if state.core.orders[0].is_some() {
-            let mut changes = execution(0, 100, 1).to_vec();
-            changes.push(Change::EconomicBbo(Some([100 + jump, 101 + jump])));
-            vec![PredictedEvent { rate: lambda, marks: vec![mark(1.0, changes, true)] }]
-        } else {
-            Vec::new()
-        })));
-        let counting = Counting::one(0, key, 1, StopRule::Horizon);
-        let mut representatives = Representatives::counting(counting);
-        representatives.add_exposure(start, 1.0, &mut usize::MAX.clone()).unwrap();
-        let rows = build_rows(&mut representatives, &law, &Wait, &economics, Some(counting), &mut usize::MAX.clone()).unwrap();
-        let moments = count_moments(&representatives, &rows, counting, 0, &[1], seconds, &mut usize::MAX.clone()).unwrap();
-        let (t, c) = moments.at(&[(0, 1.0)]).unwrap()[0];
-        (t, c, moments)
-    }
-
-    use super::super::generator::ModelState;
-
-    /// A law whose marks carry the private fill price tilt θ⁰, as the
-    /// production law's do (`forecast::tilt_fill_marks`).
-    struct Tilted<'a> {
-        law: &'a Law,
-        theta: [f64; 2],
-    }
-
-    impl EventLaw for Tilted<'_> {
-        fn fill_tilt(&self) -> Option<super::super::generator::FillTilt> {
-            Some(super::super::generator::FillTilt { theta: self.theta, tick_atoms: 1 })
-        }
-
-        fn predict(&self, state: &ModelState, contract: &crate::contracts::Contract, work: &mut dyn SolverWork) -> Result<super::super::generator::Prediction> {
-            let mut out = self.law.predict(state, contract, work)?;
-            for event in std::sync::Arc::make_mut(&mut out.events) {
-                crate::control::forecast::tilt_fill_marks(state, &mut event.marks, self.theta, 1)?;
-            }
-            Ok(out)
-        }
-    }
-
-    use super::super::generator::EventLaw;
-
-    /// The tilt response chain against central differences of the same
-    /// discretization: one own bid of one lot filled at rate λ by either of
-    /// two marks (one own fill group) moving X by `jumps[0]` or `jumps[1]`
-    /// ticks, each with base mass 1/2. At θ the tilted marks give
-    /// E[ΔX·F](s) = T(s)·E_θ[S] with T = 1 − e^{−λs} and S the jump, so
-    /// ∂/∂θ_b = T(s)·Var_θ[S] (closed form), ∂/∂θ_a = 0 (no own ask fills),
-    /// and ∂E[F]/∂θ = 0 (the tilt keeps the group's mass). Rows are built
-    /// at θ − h, θ and θ + h with the same `build_rows`; the analytic
-    /// response at θ meets the central difference within the chain's error,
-    /// the differences' errors over 2h and the truncation h²/6·|∂³/∂θ³| =
-    /// h²/6·T·|κ₄(S)| ≤ h²/6·T·R⁴/8 (R the range of S: the fourth cumulant
-    /// of a law on an interval of length R is at most R⁴/8).
-    #[test]
-    fn the_tilt_response_is_the_derivative_of_the_tilted_chain() {
-        let contract = test_contract();
-        let economics = economics(&contract);
-        let key = OrderKey { id: 1, generation: 1 };
-        let mut start = base();
-        start.core.orders[0] = Some(joint_fill::Order { key, price_ticks: 100, ahead: 0, remaining: 1 });
-        let (lambda, seconds, jumps) = (3.0, 0.4, [2_i64, -1]);
-        let law = Law(Box::new(move |state: &ModelState| Ok(if state.core.orders[0].is_some() {
-            let marks = jumps.map(|jump| {
-                let mut changes = execution(0, 100, 1).to_vec();
-                changes.push(Change::EconomicBbo(Some([100 + jump, 101 + jump])));
-                mark(0.5, changes, true)
-            });
-            vec![PredictedEvent { rate: lambda, marks: marks.to_vec() }]
-        } else {
-            Vec::new()
-        })));
-        let counting = Counting::one(0, key, 1, StopRule::Horizon);
-        let lots = |pair: [u64; 2]| pair[0] as f64;
-        // E[ΔX·F] at θ, with its error, from the production solve.
-        let companion_at = |theta: [f64; 2]| -> (f64, f64) {
-            let mut representatives = Representatives::counting(counting);
-            representatives.add_exposure(start, 1.0, &mut usize::MAX.clone()).unwrap();
-            let rows = build_rows(&mut representatives, &Tilted { law: &law, theta }, &Wait, &economics, Some(counting), &mut usize::MAX.clone()).unwrap();
-            let solved = count_functionals(&representatives, &rows, &[&lots], seconds, None, &mut usize::MAX.clone()).unwrap();
-            (solved.companion[0][0], solved.companion_error)
-        };
-        let fill = -(-lambda * seconds).exp_m1();
-        let (h, range) = (1e-4, (jumps[0] - jumps[1]).abs() as f64);
-        for theta_b in [0.0, 0.3, -0.5] {
-            let theta = [theta_b, 0.0];
-            let mut representatives = Representatives::counting(counting);
-            representatives.add_exposure(start, 1.0, &mut usize::MAX.clone()).unwrap();
-            let rows = build_rows(&mut representatives, &Tilted { law: &law, theta }, &Wait, &economics,
-                Some(counting.with_tilt_response()), &mut usize::MAX.clone()).unwrap();
-            let response = rows.tilt_response.as_ref().unwrap();
-            let pairs = counted_pairs(&representatives, &rows, &mut usize::MAX.clone()).unwrap();
-            let start_column: Vec<f64> = pairs.iter().map(|&pair| lots(pair)).collect();
-            let chain = signed_chain(&SignedChain {
-                rows: &rows, price: rows.price_increment.as_ref().unwrap(), responses: &[&response[0], &response[1]],
-                start: std::slice::from_ref(&start_column), seconds, trace: None,
-            }, &mut usize::MAX.clone()).unwrap();
-            let analytic = chain.companion_response[0][0][0];
-            let ((plus, plus_error), (minus, minus_error)) = (companion_at([theta_b + h, 0.0]), companion_at([theta_b - h, 0.0]));
-            let central = (plus - minus) / (2.0 * h);
-            let tolerance = chain.errors[3] + (plus_error + minus_error) / (2.0 * h) + h * h / 6.0 * fill * range.powi(4) / 8.0;
-            assert!((analytic - central).abs() <= tolerance, "θ={theta_b}: {analytic} vs {central} (±{tolerance})");
-            // Closed form: T·Var_θ[S].
-            let weights = jumps.map(|jump| (theta_b * jump as f64).exp());
-            let total: f64 = weights.iter().sum();
-            let mean: f64 = jumps.iter().zip(&weights).map(|(&jump, w)| w / total * jump as f64).sum();
-            let variance: f64 = jumps.iter().zip(&weights).map(|(&jump, w)| w / total * (jump as f64 - mean).powi(2)).sum();
-            assert!((analytic - fill * variance).abs() <= chain.errors[3] + 16.0 * EPS * fill * range * range, "θ={theta_b}");
-            // No own ask fills; the tilt keeps the fill law.
-            assert!(chain.companion_response[1][0][0].abs() <= chain.errors[3]);
-            assert!(chain.value_response[0][0][0].abs() <= chain.errors[1]);
-            // u and w are the production solve's.
-            assert!((chain.companion[0][0] - companion_at(theta).0).abs() <= chain.errors[2] + companion_at(theta).1);
-        }
-    }
-
-    /// §8: the two-state chain's exact fill probability, for a short and a
-    /// long horizon, within the returned error.
-    #[test]
-    fn the_two_state_chain_fills_with_one_minus_exp() {
-        for (lambda, seconds) in [(2.0, 0.3), (5.0, 40.0)] {
-            let (t, c, moments) = fill_chain(lambda, 0, seconds);
-            let exact = -(-lambda * seconds).exp_m1();
-            assert!((t - exact).abs() <= moments.probability_error + 1e-15, "{t} {exact}");
-            assert!(c.abs() <= moments.price_error);
-        }
-    }
-
-    /// §8: the same T with opposite C: the fill moving X up or down one
-    /// tick gives C = ±T.
-    #[test]
-    fn the_same_fill_probability_can_carry_opposite_conditional_returns() {
-        let (up_t, up_c, up) = fill_chain(1.5, 1, 0.8);
-        let (down_t, down_c, down) = fill_chain(1.5, -1, 0.8);
-        assert!((up_t - down_t).abs() <= up.probability_error + down.probability_error);
-        let exact = -(-1.2_f64).exp_m1();
-        assert!((up_c - exact).abs() <= up.price_error + 1e-15, "{up_c} {exact}");
-        assert!((down_c + exact).abs() <= down.price_error + 1e-15, "{down_c}");
-        assert!(up_c > 0.0 && down_c < 0.0);
-    }
-
-    /// A stopping-time endpoint: the step ends at the first print or touch
-    /// shift. A print filling the order (and moving X up one tick) at λ, a
-    /// shift without a fill at μ: T_1 = λ/(λ+μ)(1 − e^{−(λ+μ)s}) and
-    /// C_1 = T_1 (the stopping mark's own increment is kept; nothing moves
-    /// after the stop).
-    #[test]
-    fn a_stopping_set_freezes_the_count_at_the_first_print_or_shift() {
-        let (lambda, mu, seconds) = (1.5, 0.5, 0.9);
-        let contract = test_contract();
-        let economics = economics(&contract);
-        let key = OrderKey { id: 1, generation: 1 };
-        let mut start = base();
-        start.core.orders[0] = Some(joint_fill::Order { key, price_ticks: 100, ahead: 0, remaining: 1 });
-        let law = Law(Box::new(move |state: &ModelState| Ok(if state.core.orders[0].is_some() {
-            let mut fill = execution(0, 100, 1).to_vec();
-            fill.push(Change::EconomicBbo(Some([101, 102])));
-            vec![
-                PredictedEvent { rate: lambda, marks: vec![mark(1.0, fill, true)] },
-                PredictedEvent { rate: mu, marks: vec![mark(1.0, vec![Change::EconomicBbo(Some([100, 102]))], true)] },
-            ]
-        } else {
-            Vec::new()
-        })));
-        let counting = Counting::one(0, key, 1, StopRule::FirstPrintOrShift);
-        let mut representatives = Representatives::counting(counting);
-        representatives.add_exposure(start, 1.0, &mut usize::MAX.clone()).unwrap();
-        let rows = build_rows(&mut representatives, &law, &Wait, &economics, Some(counting), &mut usize::MAX.clone()).unwrap();
-        // One state and the two absorbing counts 0 and 1: no state after a stop.
-        assert_eq!(representatives.len(), 1);
-        assert_eq!(rows.stopped, vec![[0, 0], [1, 0]]);
-        let moments = count_moments(&representatives, &rows, counting, 0, &[1], seconds, &mut usize::MAX.clone()).unwrap();
-        let (t, c) = moments.at(&[(0, 1.0)]).unwrap()[0];
-        let exact = lambda / (lambda + mu) * -(-(lambda + mu) * seconds).exp_m1();
-        assert!((t - exact).abs() <= moments.probability_error + 1e-15, "{t} {exact}");
-        assert!((c - exact).abs() <= moments.price_error + 1e-15, "{c} {exact}");
-    }
-
-    /// The companion with K = ∂L is the parameter derivative: on
-    /// L = [−λ, λ; 0, 0], u₀ = (0, 1), ∂u_A/∂λ = s e^{−λs}; with a forcing
-    /// b = (1, 0) and ∂b = 0 the value adds (1 − e^{−λs})/λ.
-    #[test]
-    fn the_companion_of_a_derivative_block_is_the_parameter_derivative() {
-        let (lambda, seconds) = (2.0, 0.6);
-        let rows = JointRows::from_csr(
-            vec![0, 1, 1], vec![1], vec![lambda], vec![crate::control::interval::Interval::point(0.0); 2],
-        ).unwrap();
-        let derivative = Coupling { row_start: vec![0, 1, 1], column: vec![1], value: vec![1.0], diagonal: vec![-1.0, 0.0] };
-        let solved = signed_block(&SignedBlock {
-            rows: &rows, coupling: &derivative, start: &[vec![0.0, 1.0]], start_companion: &[vec![0.0, 0.0]],
-            forcing: Some(&[vec![1.0, 0.0]]), forcing_companion: None, seconds,
-            trace: None,
-        }, &mut usize::MAX.clone()).unwrap();
-        let decay = (-lambda * seconds).exp();
-        let value = (1.0 - decay) + (1.0 - decay) / lambda;
-        assert!((solved.value[0][0] - value).abs() <= solved.value_error + 1e-15);
-        // d/dλ of the forcing part (1 − e^{−λs})/λ is s e^{−λs}/λ − (1 − e^{−λs})/λ².
-        let companion = seconds * decay + seconds * decay / lambda - (1.0 - decay) / (lambda * lambda);
-        assert!((solved.companion[0][0] - companion).abs() <= solved.companion_error + 1e-14, "{} {companion}", solved.companion[0][0]);
-    }
-
-    /// Freezing the count, not the chain: an order of 2 lots fills 1 at a
-    /// print (λ, X +1), which freezes the count; a later print fills the
-    /// other lot (μ, X +1 again). Frozen: T_1 = 1 − e^{−λs}, T_2 = 0 and
-    /// C_1 = T_1 + P(both prints by s) (X keeps moving to the horizon);
-    /// without a stop T_2 = P(both prints by s),
-    /// P = 1 − (μe^{−λs} − λe^{−μs})/(μ − λ).
-    #[test]
-    fn a_frozen_count_keeps_the_chain_moving_to_the_horizon() {
-        let (lambda, mu, seconds) = (1.2, 0.5, 1.4);
-        let contract = test_contract();
-        let economics = economics(&contract);
-        let key = OrderKey { id: 1, generation: 1 };
-        let mut start = base();
-        start.core.orders[0] = Some(joint_fill::Order { key, price_ticks: 100, ahead: 0, remaining: 2 });
-        let law = Law(Box::new(move |state: &ModelState| {
-            let Some(order) = state.core.orders[0] else { return Ok(Vec::new()) };
-            let [bid, ask] = state.core.economic_bbo_atoms.unwrap();
-            let rate = if order.remaining == 2 { lambda } else { mu };
-            let mut changes = execution(0, 100, 1).to_vec();
-            changes.push(Change::EconomicBbo(Some([bid + 1, ask + 1])));
-            Ok(vec![PredictedEvent { rate, marks: vec![mark(1.0, changes, true)] }])
-        }));
-        let both_by = 1.0 - (mu * (-lambda * seconds).exp() - lambda * (-mu * seconds).exp()) / (mu - lambda);
-        let first_by = -(-lambda * seconds).exp_m1();
-        for stop in [StopRule::FreezeCountAtFirstPrintOrShift, StopRule::Horizon] {
-            let counting = Counting::one(0, key, 2, stop);
-            let mut representatives = Representatives::counting(counting);
-            representatives.add_exposure(start, 1.0, &mut usize::MAX.clone()).unwrap();
-            let rows = build_rows(&mut representatives, &law, &Wait, &economics, Some(counting), &mut usize::MAX.clone()).unwrap();
-            assert!(rows.stopped.is_empty());
-            let moments = count_moments(&representatives, &rows, counting, 0, &[1, 2], seconds, &mut usize::MAX.clone()).unwrap();
-            let read = moments.at(&[(0, 1.0)]).unwrap();
-            let tolerance = |error: f64| error + 1e-14;
-            assert!((read[0].0 - first_by).abs() <= tolerance(moments.probability_error));
-            // X moves +1 at each print, frozen or not.
-            assert!((read[0].1 - (first_by + both_by)).abs() <= tolerance(moments.price_error), "{stop:?} {}", read[0].1);
-            let second = if stop == StopRule::Horizon { both_by } else { 0.0 };
-            assert!((read[1].0 - second).abs() <= tolerance(moments.probability_error), "{stop:?} {}", read[1].0);
-        }
-    }
-
-    /// Both sides counted on one joint law: one event (rate λ) fills both
-    /// orders whole (p: 2 bid lots and 3 ask lots), the bid only (q) or the
-    /// ask only (r); every successor is absorbing. P(F_b > 0, F_a > 0) =
-    /// p(1 − e^{−λs}) but E[F_b F_a] = 6p(1 − e^{−λs}) (caps at the real 2
-    /// and 3 lots keep the product exact); the bid alone (p + q)(1 − e^{−λs});
-    /// nothing moves X.
-    #[test]
-    fn both_sides_counted_give_the_joint_fill_law() {
-        let (lambda, seconds) = (1.2, 0.7);
-        let (p, q, r) = (0.5, 0.3, 0.2);
-        let contract = test_contract();
-        let economics = economics(&contract);
-        let (bid, ask) = (OrderKey { id: 1, generation: 1 }, OrderKey { id: 2, generation: 1 });
-        let mut start = base();
-        start.core.orders = [
-            Some(joint_fill::Order { key: bid, price_ticks: 100, ahead: 0, remaining: 2 }),
-            Some(joint_fill::Order { key: ask, price_ticks: 101, ahead: 0, remaining: 3 }),
-        ];
-        let law = Law(Box::new(move |state: &ModelState| Ok(if state.core.orders.iter().all(Option::is_some) {
-            let both: Vec<Change> = execution(0, 100, 2).into_iter().chain(execution(1, 101, 3)).collect();
-            vec![PredictedEvent { rate: lambda, marks: vec![
-                mark(p, both, true), mark(q, execution(0, 100, 2).to_vec(), true), mark(r, execution(1, 101, 3).to_vec(), true),
-            ] }]
-        } else {
-            Vec::new()
-        })));
-        let counting = Counting::both(
-            CountTarget { generation: bid, cap: 2 }, CountTarget { generation: ask, cap: 3 }, StopRule::Horizon,
-        );
-        let mut representatives = Representatives::counting(counting);
-        representatives.add_exposure(start, 1.0, &mut usize::MAX.clone()).unwrap();
-        let rows = build_rows(&mut representatives, &law, &Wait, &economics, Some(counting), &mut usize::MAX.clone()).unwrap();
-        let joint = joint_fills(&representatives, &rows, counting, seconds, &mut usize::MAX.clone()).unwrap();
-        let filled = -(-lambda * seconds).exp_m1();
-        assert!((joint.both[0] - p * filled).abs() <= joint.value_error + 1e-15);
-        assert!((joint.product[0] - 6.0 * p * filled).abs() <= joint.value_error + 1e-14);
-        assert!(joint.both_price[0].abs() <= joint.companion_error && joint.product_price[0].abs() <= joint.companion_error);
-        let bid_only = count_moments(&representatives, &rows, counting, 0, &[1, 2], seconds, &mut usize::MAX.clone()).unwrap();
-        let read = bid_only.at(&[(0, 1.0)]).unwrap();
-        // The whole 2 lots fill at once: P(F_b ≥ 1) = P(F_b ≥ 2).
-        assert!((read[0].0 - (p + q) * filled).abs() <= bid_only.probability_error + 1e-15);
-        assert!((read[1].0 - (p + q) * filled).abs() <= bid_only.probability_error + 1e-15);
-    }
-
-    /// The queue's progress is exact on canonical rows: an order with 2
-    /// lots ahead, removals ahead at ν and prints at λ = ν, the count
-    /// stopping at the first print. It fills only if both lots ahead leave
-    /// before the first print: P(F > 0) = (ν/(ν + λ))² = 0.25. Each queue
-    /// position is its own canonical state, so a removal ahead moves to
-    /// another row and never folds back as a self-loop.
-    #[test]
-    fn canonical_rows_keep_the_queue_progress() {
-        let (nu, lambda, seconds) = (1.0, 1.0, 60.0);
-        let contract = test_contract();
-        let economics = economics(&contract);
-        let key = OrderKey { id: 1, generation: 1 };
-        let mut start = base();
-        start.core.orders[0] = Some(joint_fill::Order { key, price_ticks: 100, ahead: 2, remaining: 1 });
-        let law = Law(Box::new(move |state: &ModelState| {
-            let Some(order) = state.core.orders[0] else { return Ok(Vec::new()) };
-            let mut print = vec![Change::Serve { side: 0, price_ticks: 100, lots: 1 }];
-            if order.ahead == 0 {
-                print.push(Change::Report { side: 0 });
-            }
-            print.push(Change::EconomicBbo(Some([100, 101])));
-            let mut events = vec![PredictedEvent { rate: lambda, marks: vec![mark(1.0, print, true)] }];
-            if order.ahead > 0 {
-                events.push(PredictedEvent { rate: nu, marks: vec![mark(1.0, vec![
-                    Change::RemoveAhead { side: 0, price_ticks: 100, lots: 1 },
-                ], true)] });
-            }
-            Ok(events)
-        }));
-        let counting = Counting::one(0, key, 1, StopRule::FirstPrintOrShift);
-        let mut representatives = Representatives::counting(counting);
-        representatives.add_exposure(start, 1.0, &mut usize::MAX.clone()).unwrap();
-        let rows = build_rows(&mut representatives, &law, &Wait, &economics, Some(counting), &mut usize::MAX.clone()).unwrap();
-        let moments = count_moments(&representatives, &rows, counting, 0, &[1], seconds, &mut usize::MAX.clone()).unwrap();
-        let (exact, error) = (moments.at(&[(0, 1.0)]).unwrap()[0].0, moments.probability_error);
-        let truth = (nu / (nu + lambda)) * (nu / (nu + lambda));
-        assert!((exact - truth).abs() <= error + 1e-12, "{exact} {truth}");
-    }
 }

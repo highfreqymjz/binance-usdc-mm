@@ -7,7 +7,6 @@ use crate::{
 };
 use mm_core::{
     engine::{Engine, Event},
-    handoff::MonotonicClock,
     joint::controller::fingerprint,
     service::{Attempt, Kind},
 };
@@ -22,12 +21,19 @@ pub const QUERY_LATE: &str = "query response exceeded its bounded completion dea
 /// either way, the cycle is retried like a failed REST transport.
 pub const WS_READ_FAILED: &str = "ws-fapi account read failed";
 
+struct ChannelTiming {
+    sent_ns: u64,
+    receive_ns: u64,
+    timeout_ns: u64,
+}
+
 /// A worker's reply, with everything that takes a whole pass over it done
 /// on the worker: the evidence envelope and its journal payload, the body's
 /// parse and hash, and what the reply's consumers take from the parse
 /// (`Response::derive`). The event thread commits the record and compares.
 pub(crate) struct Answer {
     response: Response,
+    channel_timing: Option<ChannelTiming>,
     record: Result<(u64, mm_core::engine::Encoded<str>)>,
 }
 impl Answer {
@@ -48,7 +54,7 @@ impl Answer {
                 Ok((id, mm_core::engine::Encoded::<str>::of(raw.into())?))
             });
         response.derive(rules);
-        Self { response, record }
+        Self { response, record, channel_timing: None }
     }
 }
 fn persist_response(
@@ -311,7 +317,7 @@ impl AsyncReads {
         client: &Client,
         credentials: &Credentials,
         options: DispatchOptions<'_>,
-        clock: &mut impl MonotonicClock,
+        clock: &crate::driver::Clock,
         write: Option<WriteAuthority>,
     ) -> Result<Response> {
         let request_hash = fingerprint(wire)?;
@@ -323,22 +329,13 @@ impl AsyncReads {
             if client.venue != binding.venue || client.environment != binding.environment {
                 return Err("service transport environment mismatch".into());
             }
-            let timeout_ns =
-                u64::try_from(client.timeout().as_nanos()).map_err(|_| "read timeout overflow")?;
-            let timeout_ms =
-                u64::try_from(client.timeout().as_millis()).map_err(|_| "timeout overflow")?;
-            if timeout_ns > options.maximum_admission_ns
-                || options.timestamp_ms < options.accounting_time.lower_ms
-                || options
-                    .timestamp_ms
-                    .checked_add(options.maximum_admission_ns.div_ceil(1_000_000))
-                    .and_then(|time| time.checked_add(timeout_ms))
-                    .is_none_or(|t| t > options.accounting_time.upper_ms)
-            {
-                return Err("service read outside admitted bounds".into());
-            }
+            let timeout_ns = read_timeout_ns(&options, client.timeout())?;
             let now = clock.now_ns()?;
             let admitted_at = std::time::Instant::now();
+            let deadline = admitted_at.checked_add(std::time::Duration::from_nanos(options.maximum_admission_ns))
+                .ok_or("read deadline overflow")?;
+            let completion_deadline = deadline.checked_add(std::time::Duration::from_nanos(timeout_ns))
+                .ok_or("service completion deadline overflow")?;
             let guard = options.authority.guard(
                 options.owner,
                 options.term,
@@ -385,25 +382,13 @@ impl AsyncReads {
                 accounting_time: options.accounting_time,
             }))?;
             let client = client.clone();
-            let credentials = if private {
-                Some(Credentials::new(
-                    credentials.key.clone(),
-                    credentials.secret.clone(),
-                )?)
-            } else {
-                None
-            };
+            let credentials = private.then(|| credentials.clone());
             // The whole market's rules are checked against the binding by
             // the worker that reads them (`instrument::OfficialRules`).
             let rules = (wire.path == "/fapi/v1/exchangeInfo").then(|| binding.clone());
             let maximum_response_bytes = options.maximum_response_bytes;
             let wire = wire.clone();
             let timestamp = options.timestamp_ms;
-            let deadline = admitted_at
-                .checked_add(std::time::Duration::from_nanos(
-                    options.maximum_admission_ns,
-                ))
-                .ok_or("read deadline overflow")?;
             let (sender, receiver) = std::sync::mpsc::sync_channel(1);
             let permit = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
             let worker_permit = permit.clone();
@@ -415,7 +400,7 @@ impl AsyncReads {
                     if std::time::Instant::now() >= deadline {
                         Err("read admission expired".into())
                     } else {
-                        let _guard = if let Some(mut proof) = write {
+                        let _guard = if let Some(proof) = write {
                             let authority = mm_core::fencing::Authority::open(
                                 &proof.path,
                                 proof.maximum_bytes,
@@ -495,22 +480,24 @@ impl AsyncReads {
             if !kind.reads_only() {
                 engine.commit_pending()?;
             }
-            std::thread::Builder::new()
+            if std::thread::Builder::new()
                 .name("recovery-read".into())
                 .spawn(move || {
                     crate::model_lifecycle::placement::leave_event_core();
                     worker()
                 })
-                .map_err(|_| "unable to start recovery read worker")?;
+                .is_err()
+            {
+                engine.apply(Event::ServiceResult { id, evidence_hash: None })?;
+                return Err("unable to start recovery read worker".into());
+            }
             self.pending.push(PendingRead {
                 abandoned: false,
                 kind,
                 id,
                 request_hash,
                 accounting_time: options.accounting_time,
-                completion_deadline: deadline
-                    .checked_add(std::time::Duration::from_nanos(timeout_ns))
-                    .ok_or("service completion deadline overflow")?,
+                completion_deadline,
                 receiver,
                 permit,
             });
@@ -538,7 +525,7 @@ impl AsyncReads {
         io: &std::sync::Arc<crate::network::command::CommandIo>,
         timeout: std::time::Duration,
         options: DispatchOptions<'_>,
-        clock: &mut impl MonotonicClock,
+        clock: &crate::driver::Clock,
     ) -> Result<Response> {
         use crate::network::command::{CommandWrite, WsMethod};
         if !matches!(method, WsMethod::AccountStatus | WsMethod::AccountPosition) {
@@ -549,18 +536,7 @@ impl AsyncReads {
             return Ok(response);
         }
         binding.bind_engine(engine)?;
-        let timeout_ns = u64::try_from(timeout.as_nanos()).map_err(|_| "read timeout overflow")?;
-        let timeout_ms = u64::try_from(timeout.as_millis()).map_err(|_| "timeout overflow")?;
-        if timeout_ns > options.maximum_admission_ns
-            || options.timestamp_ms < options.accounting_time.lower_ms
-            || options
-                .timestamp_ms
-                .checked_add(options.maximum_admission_ns.div_ceil(1_000_000))
-                .and_then(|time| time.checked_add(timeout_ms))
-                .is_none_or(|t| t > options.accounting_time.upper_ms)
-        {
-            return Err("service read outside admitted bounds".into());
-        }
+        let timeout_ns = read_timeout_ns(&options, timeout)?;
         let now = clock.now_ns()?;
         let admitted_at = std::time::Instant::now();
         // The authority of every venue read: a process taken over sends
@@ -569,14 +545,6 @@ impl AsyncReads {
         let guard = options.authority.guard(options.owner, options.term, &clock.fencing_sample()?, timeout_ns)?;
         let id = engine.state().last_service_id.checked_add(1).ok_or("service id overflow")?;
         let kind = Kind::WsAccountRead;
-        engine.apply(Event::ServiceAttempt(Attempt {
-            id,
-            kind,
-            request_hash: request_hash.clone(),
-            now_ns: now,
-            accounting_time: options.accounting_time,
-        }))?;
-        drop(guard);
         let deadline = admitted_at
             .checked_add(std::time::Duration::from_nanos(options.maximum_admission_ns))
             .ok_or("read deadline overflow")?;
@@ -590,6 +558,14 @@ impl AsyncReads {
             params,
             deadline_ns: now.checked_add(timeout_ns).ok_or("read deadline overflow")?,
         };
+        engine.apply(Event::ServiceAttempt(Attempt {
+            id,
+            kind,
+            request_hash: request_hash.clone(),
+            now_ns: now,
+            accounting_time: options.accounting_time,
+        }))?;
+        drop(guard);
         let maximum_response_bytes = options.maximum_response_bytes;
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         let permit = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
@@ -609,14 +585,32 @@ impl AsyncReads {
                 let handoff = worker_io
                     .send(write)
                     .map_err(|refused| format!("{WS_READ_FAILED}: not sent: {refused:?}"))?;
-                crate::command_link::response_of(worker_io.wait(&handoff, completion_deadline))
+                let event = worker_io.wait(&handoff, completion_deadline);
+                let timing = match &event {
+                    Some(crate::network::command::CommandEvent::Accepted {
+                        epoch, request_id, receive_ns, after_unknown: false, ..
+                    }) if *epoch == handoff.epoch && request_id == &handoff.request_id
+                        && handoff.sent_ns >= now && *receive_ns > handoff.sent_ns
+                        && *receive_ns - now < timeout_ns =>
+                        Some(ChannelTiming { sent_ns: handoff.sent_ns, receive_ns: *receive_ns, timeout_ns }),
+                    _ => None,
+                };
+                crate::command_link::response_of(event)
+                    .map(|response| (response, timing))
                     .map_err(|reason| format!("{WS_READ_FAILED}: {reason}"))
             })();
             let arrived = std::time::Instant::now();
-            let answer = result.map(|response: Response| Answer::prepare(id, response, maximum_response_bytes, None));
+            let answer = result.map(|(response, timing)| {
+                let mut answer = Answer::prepare(id, response, maximum_response_bytes, None);
+                answer.channel_timing = timing;
+                answer
+            });
             let _ = sender.send((answer, arrived));
         };
-        self.dispatch_ws(worker)?;
+        if let Err(reason) = self.dispatch_ws(worker) {
+            engine.apply(Event::ServiceResult { id, evidence_hash: None })?;
+            return Err(reason);
+        }
         self.pending.push(PendingRead {
             abandoned: false,
             kind,
@@ -630,16 +624,9 @@ impl AsyncReads {
         Err(READ_PENDING.into())
     }
 
-    /// The read `request_hash` names, when one is in flight: its answer
-    /// (committed, its counts booked, its service result recorded), or
-    /// `READ_PENDING`. Ok(None): none is in flight and a new one may start.
-    fn settle(
-        &mut self,
-        engine: &mut Engine,
-        request_hash: &str,
-        options: &DispatchOptions<'_>,
-        clock: &mut impl MonotonicClock,
-    ) -> Result<Option<Response>> {
+    /// A discarded wave may still report a throttle or account lock.
+    /// Collect it even if no new recovery cycle is due yet.
+    pub(crate) fn collect_abandoned(&mut self, engine: &mut Engine) -> Result<bool> {
         // An abandoned read keeps its slot until its worker has ended.
         let mut ended = false;
         let mut index = 0;
@@ -654,13 +641,29 @@ impl AsyncReads {
                     index += 1;
                     continue;
                 }
-                Ok((Ok(answer), _)) => persist_response(engine, pending.kind, answer.record)?,
+                Ok((Ok(answer), _)) => {
+                    crate::execution::record_restrictions(engine, &answer.response)?;
+                    persist_response(engine, pending.kind, answer.record)?;
+                }
                 Ok((Err(_), _)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
             }
             self.pending.remove(index);
             ended = true;
         }
-        if ended || self.pending.iter().any(|p| p.abandoned) {
+        Ok(ended)
+    }
+
+    /// The read `request_hash` names, when one is in flight: its answer
+    /// (committed, its counts booked, its service result recorded), or
+    /// `READ_PENDING`. Ok(None): none is in flight and a new one may start.
+    fn settle(
+        &mut self,
+        engine: &mut Engine,
+        request_hash: &str,
+        options: &DispatchOptions<'_>,
+        clock: &crate::driver::Clock,
+    ) -> Result<Option<Response>> {
+        if self.collect_abandoned(engine)? || self.pending.iter().any(|p| p.abandoned) {
             return Err(READ_PENDING.into());
         }
         let slot = self
@@ -712,12 +715,29 @@ impl AsyncReads {
             let pending = self.pending.remove(slot);
             self.completed_id = Some(pending.id);
             match result {
-                Ok(Answer { response, record }) => {
+                Ok(Answer { response, record, channel_timing }) => {
+                    if record.is_err() {
+                        crate::execution::record_restrictions(engine, &response)?;
+                    }
                     persist_response(engine, pending.kind, record)?;
-                    if !engine.state().services.contains_key(&pending.id) {
+                    let retired = !engine.state().services.contains_key(&pending.id);
+                    let complete = response.derived.as_ref().is_some_and(|d| d.accepted);
+                    // A successful WS account read has its own correlated
+                    // transport timestamp. Never substitute worker wakeup
+                    // time for missing or out-of-window venue evidence.
+                    let late = if pending.kind == Kind::WsAccountRead && complete {
+                        channel_timing.is_none()
+                    } else {
+                        arrived >= pending.completion_deadline
+                    };
+                    if retired || late {
+                        crate::execution::record_restrictions(engine, &response)?;
+                    }
+                    if retired {
+                        if pending.kind.is_query() { return Err(QUERY_LATE.into()); }
                         return Err("service response arrived after its reservation retired".into());
                     }
-                    if arrived >= pending.completion_deadline {
+                    if late {
                         engine.apply(Event::ServiceResult {
                             id: pending.id,
                             evidence_hash: None,
@@ -747,8 +767,15 @@ impl AsyncReads {
                         pending.accounting_time,
                         Some(format!("service/{}", pending.id)),
                     )?;
-                    let complete = response.derived.as_ref().is_some_and(|d| d.accepted);
-                    if pending.kind.is_query() || !complete {
+                    if complete && let Some(timing) = channel_timing {
+                        engine.apply(Event::WsAccountAnswered {
+                            id: pending.id,
+                            evidence_hash: response.body_sha256(),
+                            sent_ns: timing.sent_ns,
+                            receive_ns: timing.receive_ns,
+                            timeout_ns: timing.timeout_ns,
+                        })?;
+                    } else if pending.kind.is_query() || !complete {
                         engine.apply(Event::ServiceResult {
                             id: pending.id,
                             evidence_hash: complete.then(|| response.body_sha256()),
@@ -773,4 +800,20 @@ impl AsyncReads {
             Ok(None)
         }
     }
+}
+
+fn read_timeout_ns(options: &DispatchOptions<'_>, timeout: std::time::Duration) -> Result<u64> {
+    let timeout_ns = u64::try_from(timeout.as_nanos()).map_err(|_| "read timeout overflow")?;
+    let timeout_ms = u64::try_from(timeout.as_millis()).map_err(|_| "timeout overflow")?;
+    if timeout_ns > options.maximum_admission_ns
+        || options.timestamp_ms < options.accounting_time.lower_ms
+        || options
+            .timestamp_ms
+            .checked_add(options.maximum_admission_ns.div_ceil(1_000_000))
+            .and_then(|time| time.checked_add(timeout_ms))
+            .is_none_or(|t| t > options.accounting_time.upper_ms)
+    {
+        return Err("service read outside admitted bounds".into());
+    }
+    Ok(timeout_ns)
 }

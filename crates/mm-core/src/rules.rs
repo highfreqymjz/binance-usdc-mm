@@ -114,17 +114,23 @@ impl PriceBand {
     /// The venue's inclusive price-atom bounds around `mark` (a buy at or
     /// below `mark × up`, a sell at or above `mark × down`), rounded towards
     /// the permitted side. Exact integers; an overflow is an error.
-    pub(crate) fn quote_bounds(&self, mark: i64) -> super::Result<[i128; 2]> {
+    pub(crate) fn quote_bounds(&self, mark: &crate::facts::OfficialMark) -> super::Result<[i128; 2]> {
         self.validate()?;
-        if mark <= 0 {
+        if !mark.valid() {
             return Err("invalid price band check".into());
         }
         let scale = 10i128.pow(u32::from(self.multiplier_decimals));
-        let numerator = |multiplier: i64| {
-            i128::from(mark).checked_mul(i128::from(multiplier)).ok_or("price band overflow")
+        // Split before multiplying. The integer and signed sub-atom
+        // products each fit i64 × i64, even at 18 decimal places.
+        let bound = |multiplier: i64, ceil: bool| {
+            let multiplier = i128::from(multiplier);
+            let (fraction, unit) = mark.residual.map_or((0, 1), |r| {
+                (i128::from(r.numerator) * multiplier, 10i128.pow(u32::from(r.scale)))
+            });
+            let whole = i128::from(mark.price_atoms) * multiplier + fraction.div_euclid(unit);
+            let remainder = whole % scale != 0 || fraction.rem_euclid(unit) != 0;
+            whole / scale + i128::from(ceil && remainder)
         };
-        let ask = numerator(self.multiplier_down)?;
-        let bid = numerator(self.multiplier_up)?;
-        Ok([ask / scale + i128::from(ask % scale != 0), bid / scale])
+        Ok([bound(self.multiplier_down, true), bound(self.multiplier_up, false)])
     }
 }

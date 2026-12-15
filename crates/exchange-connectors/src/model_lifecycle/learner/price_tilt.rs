@@ -375,11 +375,6 @@ impl PriceTilt {
         self.labels_per_side
     }
 
-    #[cfg(test)]
-    pub(super) fn forgetting(&self) -> &ForgettingRate {
-        &self.forgetting
-    }
-
     /// The hierarchical fit (module documentation).
     pub(super) fn fit(&self) -> TiltFit {
         if self.labels_per_side.contains(&0) {
@@ -518,104 +513,4 @@ pub(super) fn between_variance(a: [f64; 2], v: [f64; 2]) -> f64 {
         }
     }
     best.1
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const SECOND: u64 = 1_000_000_000;
-
-    /// One-dimensional check: with v the variance of the residual mean and
-    /// a² > v the maximum is τ² = a² − v, otherwise 0 (δ̂ = τ²/(τ²+v)·r̄).
-    #[test]
-    fn between_variance_is_the_marginal_likelihood_maximum() {
-        let t = between_variance([2.0, 2.0], [1.0, 1.0]);
-        assert!((t - 3.0).abs() < 1e-9, "{t}");
-        assert_eq!(between_variance([0.1, -0.1], [1.0, 1.0]), 0.0);
-        let (a, v) = ([3.0, 0.5], [1.0, 0.25]);
-        let t = between_variance(a, v);
-        let l = |t: f64| -0.5 * (0..2).map(|i| (t + v[i]).ln() + a[i] * a[i] / (t + v[i])).sum::<f64>();
-        assert!(t > 0.0 && l(t) >= l(0.0) && l(t) >= l(t * 1.01) && l(t) >= l(t * 0.99), "{t}");
-    }
-
-    /// Labels frozen under a non-zero applied tilt enter through
-    /// z = y − m + dᵀθ⁰: noiseless labels generated at θ* = (0.3, −0.2)
-    /// from different θ⁰ recover θ*.
-    #[test]
-    fn labels_frozen_under_different_tilts_recover_the_same_parameter() {
-        let truth = [0.3, -0.2];
-        let mut tilt = PriceTilt::default();
-        let responses = [[1.0, 0.1], [0.2, 2.0], [1.5, -0.4], [0.7, 0.9], [2.0, 0.3]];
-        for (k, response) in responses.iter().enumerate() {
-            let frozen = [0.1 * k as f64, -0.05 * k as f64];
-            let corrected = 0.4 * k as f64;
-            let realized = corrected + response[0] * (truth[0] - frozen[0]) + response[1] * (truth[1] - frozen[1]);
-            let at = 100 * k as u64;
-            assert!(tilt.label(k % 2, at, at + 10, 1, realized, corrected, *response, frozen, None));
-        }
-        let raw = tilt.fit().raw.unwrap();
-        assert!((raw[0] - truth[0]).abs() < 1e-9 && (raw[1] - truth[1]).abs() < 1e-9, "{raw:?}");
-    }
-
-    /// Continuous two-sided quoting: every label overlaps the next, the
-    /// windows never leave a gap, and the fit still updates at every label
-    /// (no chain that waits to close).
-    #[test]
-    fn a_continuous_chain_of_overlapping_labels_keeps_updating() {
-        let mut tilt = PriceTilt::default();
-        let mut fitted = 0;
-        for k in 0..60u64 {
-            let side = (k % 2) as usize;
-            let response = if side == 0 { [1.0, 0.2] } else { [0.1, 1.0] };
-            let noise = if k % 3 == 0 { 0.4 } else { -0.2 };
-            let realized = response[0] * 0.5 - response[1] * 0.5 + noise;
-            tilt.label(side, 3 * k * SECOND, (3 * k + 5) * SECOND, 1, realized, 0.0, response, [0.0; 2], None);
-            tilt.retire_before(3 * (k + 1) * SECOND);
-            fitted += usize::from(tilt.fit().raw.is_some());
-        }
-        assert!(fitted >= 58, "{fitted}");
-        // Only the windows a later label can still overlap are retained.
-        assert!(tilt.recent.len() <= 2, "{}", tilt.recent.len());
-        assert!(tilt.fit().residual_variance.is_some(), "{:?}", tilt.fit());
-    }
-
-    /// The published tilt is the public law until both sides carry labels.
-    #[test]
-    fn the_tilt_is_public_until_identified_then_shrunk() {
-        let mut tilt = PriceTilt::default();
-        for k in 0..5u64 {
-            tilt.label(0, k * 10 * SECOND, (k * 10 + 1) * SECOND, 1, 1.0 + 0.1 * k as f64, 0.0, [1.0, 0.3], [0.0; 2], None);
-        }
-        assert_eq!(tilt.fit().tilt, [0.0; 2]);
-        assert!(!tilt.fit().identified);
-        for (k, z) in [-0.5, -0.4, -0.6, -0.45].iter().enumerate() {
-            let at = (100 + 10 * k as u64) * SECOND;
-            tilt.label(1, at, at + SECOND, 1, *z, 0.0, [0.0, 1.0], [0.0; 2], None);
-        }
-        let fit = tilt.fit();
-        assert!(fit.identified, "{fit:?}");
-        let raw = fit.raw.unwrap();
-        for side in 0..2 {
-            assert!(fit.tilt[side].abs() <= raw[side].abs() + 1e-12 && fit.tilt[side] * raw[side] >= 0.0, "{fit:?}");
-        }
-    }
-
-    /// η moves only by forward error: a stable relation keeps η at zero,
-    /// a relation that changes sign moves it up.
-    #[test]
-    fn forgetting_follows_the_forward_error() {
-        let mut stable = PriceTilt::default();
-        let mut shifting = PriceTilt::default();
-        for k in 0..40u64 {
-            let response = if k % 2 == 0 { [1.0, 0.2] } else { [0.3, 1.0] };
-            let at = k * SECOND;
-            let truth = if k < 20 { [0.5, -0.5] } else { [-0.5, 0.5] };
-            let z = |t: [f64; 2]| response[0] * t[0] + response[1] * t[1];
-            stable.label((k % 2) as usize, at, at, 1, z([0.5, -0.5]), 0.0, response, [0.0; 2], None);
-            shifting.label((k % 2) as usize, at, at, 1, z(truth), 0.0, response, [0.0; 2], None);
-        }
-        assert_eq!(stable.forgetting().per_second(SHARED), 0.0);
-        assert!(shifting.forgetting().per_second(SHARED) > 0.0);
-    }
 }

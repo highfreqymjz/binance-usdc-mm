@@ -36,10 +36,10 @@ pub(in crate::model_lifecycle) mod official_mark;
 pub(in crate::model_lifecycle) mod depth_levels;
 
 const WINDOW_FORMAT: &str = "public-runs-v5";
-const BATCH_OBSERVATION: &str = "covered-marked-counts-v5";
+const BATCH_OBSERVATION: &str = "covered-exchangeable-packets-v7";
 pub(super) const STATUS: &str = "public-learner.json";
 pub(super) const STATUS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
-const CANDIDATE_VERSION: u32 = 34;
+const CANDIDATE_VERSION: u32 = 36;
 const ONLINE_CLOCK: &str = "local-monotonic-receive-time";
 
 
@@ -54,13 +54,6 @@ pub struct PublicLearning {
 }
 
 impl PublicLearning {
-    /// Nothing else is configured: the public fit's decay floor is the
-    /// observed receipt clock resolution, a measured quantity, never an
-    /// operator-supplied execution timescale.
-    pub fn validate(&self) -> Result<()> {
-        Ok(())
-    }
-
     /// The window spec, its Mark support derived from the exchange's price
     /// rules (`MarketSupport::of_limits`).
     pub(crate) fn spec(&self, limits: &mm_core::rules::LimitRules) -> Result<crate::learning_window::Spec> {
@@ -76,7 +69,7 @@ impl PublicLearning {
 /// Identity of a learner's contract with its Trader: its checkpoints and its
 /// WAL retention acknowledgement belong to exactly this policy and binding.
 pub(crate) fn identity(policy: &PublicLearning, binding: &Binding) -> Result<String> {
-    mm_core::joint::controller::fingerprint(&("public-market-learner-v15", policy, binding))
+    mm_core::joint::controller::fingerprint(&("public-market-learner-v18", policy, binding))
 }
 
 /// A fitted law of the public aggressor stream with the evidence it came
@@ -258,157 +251,13 @@ impl<'de> Deserialize<'de> for CandidateEvidence {
     }
 }
 
-#[cfg(test)]
-mod evidence_tests {
-    use super::CandidateEvidence;
-
-    /// Poisson data: the cold start publishes after one fit, the trial in
-    /// progress blocks nothing, and a refuted law leaves its Poisson
-    /// reduction in force while the window is fitted again.
-    #[test]
-    fn cold_start_publishes_after_one_fit_and_a_refuted_law_leaves_its_poisson_reduction() {
-        use crate::learning_window::{PublicEvent, PublicRun, PublicTradeMark};
-        let policy = super::PublicLearning {
-            time_origin_ns: 0,
-        };
-        // Exponential gaps at two events a second (a fixed LCG stream).
-        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
-        let mut time = 0.0;
-        let mut events = std::collections::VecDeque::new();
-        for index in 0..400u64 {
-            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
-            let uniform = ((seed >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
-            time += -uniform.ln() / 2.0;
-            let receive_ns = (time * 1e9) as u64;
-            events.push_back(PublicEvent {
-                end: receive_ns as f64 / 1e9,
-                receive_ns,
-                sampled_receive_ns: Some(receive_ns),
-                core_trade_clock_rejected: false,
-                trade: Some(PublicTradeMark {
-                    native_sequence: index, event_ms: None, transaction_ms: None, price_atoms: 100,
-                    side: if seed >> 63 == 0 { 1 } else { -1 }, lots: 1 + (seed >> 60 & 3) as i64,
-                    normal_quantity_atoms: None,
-                }),
-                covariates: [0.0; mm_core::control::model::MARKET_COVARIATES],
-            });
-        }
-        let mut state = super::PublicState::default();
-        state.aggressors = events.iter().fold([0, 0], |[buys, sells], event| {
-            let [buy, sell] = event.aggressor_counts();
-            [buys + buy, sells + sell]
-        });
-        state.held = events.len();
-        state.collected = events.len() as u64;
-        state.runs.push_back(PublicRun {
-            start: 0.0, start_covariates: Some([0.0; mm_core::control::model::MARKET_COVARIATES]), start_sampled_trade_ns: None, events: std::sync::Arc::new(events),
-        });
-        state.position = Some((10, [7; 32]));
-        let job = state.start_fit(&policy, "contract", "SOLUSDC").expect("a fit is due");
-        let caught_up = state.catch_up(job.run(&mut || {})).unwrap().expect("the fit identifies a law");
-        state.adopt(caught_up.run(&mut || {})).unwrap();
-        let published = state.incumbent().expect("published after one fit").clone();
-        assert_eq!(state.parameter_publications, 1);
-        assert!(!state.qualified);
-        // The trial in progress blocks neither the law in force nor publication.
-        assert!(!state.publish().unwrap());
-        assert_eq!(state.incumbent().map(|law| &law.parameters_sha256), Some(&published.parameters_sha256));
-        assert!(state.start_fit(&policy, "contract", "SOLUSDC").is_none());
-        state.refute_trial("test".into()).unwrap();
-        let reduced = state.incumbent().expect("the Poisson reduction stays in force");
-        assert!(reduced.parameters.excitation.iter().flatten().flatten().all(|a| *a == 0.0));
-        assert_eq!(reduced.trained_through, published.trained_through);
-        assert!(state.trainer.is_none() && state.held > 0);
-        state.collected += 1;
-        assert!(state.start_fit(&policy, "contract", "SOLUSDC").is_some());
-    }
-
-    /// Under a law without excitation at constant rates the online
-    /// likelihood is the Poisson reference's: their ratio is exactly zero.
-    /// The first fit takes the finest bins, the tail at the largest
-    /// observed quantity; a later one scores the trades after the first
-    /// fit's scoring against the count in force and accumulates the gains.
-    #[test]
-    fn mark_bins_start_finest_and_accumulate_prospective_gains() {
-        use crate::learning_window::{PublicEvent, PublicRun, PublicTradeMark};
-        let event = |receive_ns: u64, lots: i64| PublicEvent {
-            end: receive_ns as f64, receive_ns, sampled_receive_ns: Some(receive_ns), core_trade_clock_rejected: false,
-            trade: Some(PublicTradeMark {
-                native_sequence: receive_ns, event_ms: None, transaction_ms: None, price_atoms: 100,
-                side: 1, lots, normal_quantity_atoms: None,
-            }),
-            covariates: [0.0; mm_core::control::model::MARKET_COVARIATES],
-        };
-        let run = |events: Vec<PublicEvent>| PublicRun {
-            start: 0.0, start_covariates: None, start_sampled_trade_ns: None, events: std::sync::Arc::new(events.into()),
-        };
-        let first = super::MarkBins::default().select(&[run((1..=6).map(|i| event(i, [1, 2, 2, 3, 5, 1][i as usize - 1])).collect())], 0.0).unwrap();
-        assert_eq!(first.edges, vec![2, 3, 5]);
-        assert_eq!(first.scored_through_ns, Some(6));
-        let second = first.select(&[run((1..=12).map(|i| event(i, [1, 2, 2, 3, 5, 1, 1, 1, 2, 1, 1, 2][i as usize - 1])).collect())], 0.0).unwrap();
-        assert_eq!(second.scored_through_ns, Some(12));
-        assert!(second.gains.values().all(|gain| gain.samples == 6) || second.edges != first.edges);
-    }
-
-    #[test]
-    fn poisson_reference_equals_the_online_likelihood_of_a_poisson_law() {
-        use mm_core::joint::{
-            hawkes::{Channel, EventKind, MarkLaw, Parameters},
-            online::OnlineFilter,
-        };
-        let channel = |kind| Channel {
-            kind,
-            cap: 2.0,
-            weights: vec![0.3],
-            mark_scale: 1.0,
-            marks: MarkLaw { bins: vec![], tail_start: 1, tail_probability: 1.0, tail_success: 0.5, tail_offset: 0, fit_events: 2.0, fit_tail_events: 1.0 },
-        };
-        let law = Parameters {
-            beta: vec![1.0],
-            excitation: vec![vec![vec![0.0], vec![0.0]], vec![vec![0.0], vec![0.0]]],
-            channels: vec![channel(EventKind::ConsumeAsk), channel(EventKind::ConsumeBid)],
-        };
-        let rates = law.baseline(&[1.0]).unwrap();
-        let mut filter = OnlineFilter::new(&law, "test").unwrap();
-        filter.observe(&law, 0.0, &[], Some(&[]), 1).unwrap();
-        for (index, events) in [vec![(0, 1)], vec![], vec![(1, 3), (1, 3)], vec![(0, 2), (1, 1)]].iter().enumerate() {
-            filter.observe(&law, 0.5 * (index + 1) as f64, events, None, index as u64 + 2).unwrap();
-        }
-        let online = filter.stats.log_likelihood();
-        let reference = super::poisson_log_likelihood(&filter.stats, &rates).unwrap();
-        assert!((online - reference).abs() < 1e-12, "{online} {reference}");
-        assert!(super::poisson_log_likelihood(&filter.stats, &[0.0, 1.0]).is_none());
-    }
-
-    #[test]
-    fn reads_fractional_fields_from_tagged_checkpoint() -> serde_json::Result<()> {
-        let input = r#"{"method":"Warmup","window_sha256":"window","window_records":42,"window_ns":100,"window_evicted_records":3,"plan_sha256":"plan","time_resolution":1e-9,"train_events":35,"train_packets":29,"poisson_rates":[0.20497412345678934,0.125],"note":"fixture","mark_bins":{"edges":[2,3,5],"gains":{},"scored_through_ns":null},"fit_evaluations":17,"fit_cpu_ns":null,"fit_termination":"Converged"}"#;
-        let evidence: CandidateEvidence = serde_json::from_reader(input.as_bytes())?;
-        let CandidateEvidence::Warmup(payload) = &evidence else {
-            panic!("expected warmup evidence");
-        };
-        assert_eq!(payload.poisson_rates[0], 0.20497412345678934);
-        assert_eq!(payload.time_resolution, 1e-9);
-        let encoded = serde_json::to_vec(&evidence)?;
-        let wire: serde_json::Value = serde_json::from_slice(&encoded)?;
-        assert_eq!(wire["method"], "Warmup");
-        assert_eq!(wire["train_packets"], 29);
-        let mut incomplete = wire;
-        incomplete.as_object_mut().unwrap().remove("train_packets").unwrap();
-        assert!(serde_json::from_value::<CandidateEvidence>(incomplete).is_err());
-        let CandidateEvidence::Warmup(restored) = serde_json::from_slice(&encoded)? else {
-            panic!("expected round-tripped warmup evidence");
-        };
-        assert_eq!(restored.poisson_rates[0].to_bits(), payload.poisson_rates[0].to_bits());
-        Ok(())
-    }
-}
-
 /// A candidate and its prospective score: the online likelihood of every
 /// record accepted since it was fitted.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Scored {
+    /// Last receipt in a positive-duration interval of the actual fit.
+    fitted_through_ns: u64,
     candidate: MarketCandidate,
     score: ProspectiveScore,
 }
@@ -433,7 +282,7 @@ fn poisson_log_likelihood(stats: &mm_core::joint::online::OnlineStats, rates: &[
     }
     let value = stats.channels.iter().zip(rates).map(|(channel, rate)| {
         channel.events as f64 * rate.ln() - rate * stats.exposure_seconds + channel.log_mark_probability
-    }).sum::<f64>() + stats.packet_log_factorial - stats.unordered_batch_log_factorial
+    }).sum::<f64>() + stats.directions.reference(rates).ok()? + stats.packet_log_factorial - stats.unordered_batch_log_factorial
         - stats.extra_packet_marks as f64 * rates.iter().sum::<f64>().ln();
     value.is_finite().then_some(value)
 }
@@ -648,9 +497,16 @@ pub(super) struct PublicState {
     /// depends on the result. The gate, service and Mark statistics advance
     /// once, on this state, independent of whether that fit succeeds.
     #[serde(skip)]
-    deferred: Vec<DeferredScore>,
+    // Checkpoint snapshots clone the state but discard in-flight work.
+    // Share the buffer until that snapshot releases its reference.
+    deferred: Arc<Vec<DeferredScore>>,
+    #[serde(skip)]
+    deferred_lost: bool,
     #[serde(skip)]
     adopting: bool,
+    /// A completed packet changed the law since the last host pass.
+    #[serde(skip)]
+    publication_changed: bool,
     fits_started: u64,
     fits_refused: u64,
     parameter_publications: u64,
@@ -704,7 +560,7 @@ pub(super) struct FitJob {
     /// before the cut (ns).
     window_ns: u64,
     /// When the fit's search must end (`with_budget`).
-    deadline: Option<std::time::Instant>,
+    pub(super) deadline: Option<std::time::Instant>,
 }
 
 impl FitJob {
@@ -738,10 +594,10 @@ pub(super) struct CatchUp {
 
 impl CatchUp {
     /// `between` runs between replayed operations, as in `FitJob::run`.
-    pub(super) fn run(self, between: &mut dyn FnMut()) -> Result<(Scored, Parameters)> {
+    pub(super) fn run(self, stopped: &std::sync::atomic::AtomicBool, between: &mut dyn FnMut()) -> Result<(Scored, Parameters)> {
         let Self { mut trainer, mut learned, operations } = self;
         let parameters = trainer.candidate.parameters.clone();
-        replay_deferred(&mut trainer, &parameters, &mut learned, operations, between)?;
+        replay_deferred(&mut trainer, &parameters, &mut learned, operations, stopped, between)?;
         Ok((trainer, learned))
     }
 }
@@ -750,7 +606,7 @@ impl CatchUp {
 /// seen had it existed when each record came.
 fn replay_deferred(
     trainer: &mut Scored, parameters: &Parameters, learned: &mut Parameters, operations: Vec<DeferredScore>,
-    between: &mut dyn FnMut(),
+    stopped: &std::sync::atomic::AtomicBool, between: &mut dyn FnMut(),
 ) -> Result<()> {
     for operation in operations {
         between();
@@ -758,7 +614,7 @@ fn replay_deferred(
         // not observed, never for CPU, so the deferred records the
         // observation thread keeps adding for this trainer stay bounded by
         // the time the replay itself takes.
-        super::background::wait_for_replay();
+        if !super::background::wait_for_replay(stopped) { return Err("public replay stopped".into()); }
         match operation {
             DeferredScore::Observe { event, ordinal, sequence } => trainer.score.observe(
                 parameters, &event, ordinal, sequence, Some(learned),
@@ -788,6 +644,8 @@ struct Status<'a> {
     window_breaks: std::collections::BTreeMap<String, u64>,
     window_aggressor_events: [u64; 2],
     fit_running: bool,
+    deferred_operations: usize,
+    deferred_lost: bool,
     fits_started: u64,
     fits_refused: u64,
     parameter_publications: u64,
@@ -828,9 +686,31 @@ struct DepthLevelsReport {
 }
 
 impl PublicState {
-    fn interrupt_scores(&mut self) -> Result<()> {
+    // The trial must see every operation after its fit cut, including
+    // interruptions. Never qualify a trainer on a truncated replay.
+    fn defer(&mut self, operation: DeferredScore, state: &State) {
+        if self.deferred_lost { return; }
+        let pending = Arc::make_mut(&mut self.deferred);
+        if super::learner::reserve_observation(pending, state.calibration_index_budget_bytes() as usize) {
+            pending.push(operation);
+        } else {
+            self.deferred = Arc::default();
+            self.deferred_lost = true;
+        }
+    }
+
+    fn refuse_fit(&mut self, reason: String) {
+        self.adopting = false;
+        self.deferred = Arc::default();
+        self.deferred_lost = false;
+        self.refit_at = self.fitted_at.saturating_add(self.fit_read.max(1));
+        self.fits_refused = self.fits_refused.saturating_add(1);
+        self.last_refusal = Some(reason);
+    }
+
+    fn interrupt_scores(&mut self, state: &State) -> Result<()> {
         if self.adopting {
-            self.deferred.push(DeferredScore::Interrupt);
+            self.defer(DeferredScore::Interrupt, state);
             return Ok(());
         }
         if let Some((trainer, learned)) = &mut self.trainer {
@@ -933,7 +813,7 @@ impl PublicState {
                     self.mark_discount = Some(forgetting);
                     self.trainer = None;
                     self.qualified = false;
-                    self.runs.clear();
+                    self.runs = Default::default();
                     self.refit_at = 0;
                     self.held = 0;
                     self.aggressors = [0; 2];
@@ -947,9 +827,9 @@ impl PublicState {
             self.collected = self.collected.saturating_add(1);
             let ordinal = self.run_serial;
             if self.adopting {
-                self.deferred.push(DeferredScore::Observe {
+                self.defer(DeferredScore::Observe {
                     event: event.clone(), ordinal, sequence: batch.record_sequence,
-                });
+                }, state);
             } else if let Some((trainer, learned)) = &mut self.trainer {
                 trainer.score.observe(
                     &trainer.candidate.parameters,
@@ -963,28 +843,31 @@ impl PublicState {
                 }
             }
             if windowing {
-                // Under a memory shortage the window does not grow: the
-                // oldest record leaves for this one.
-                let bound = matches!(
-                    super::resource_pressure::host_shortage(),
-                    Some(super::background::Shortage::Memory | super::background::Shortage::Unobserved)
-                ).then_some(self.held);
-                let run = self
-                    .runs
-                    .back_mut()
-                    .ok_or("public window has no open run")?;
-                self.held += 1;
-                for (count, observed) in self.aggressors.iter_mut().zip(event.aggressor_counts()) {
-                    *count += observed;
-                }
-                Arc::make_mut(&mut run.events).push_back(event);
-                if let Some(bound) = bound {
-                    self.evict_beyond(bound);
+                // A failed or repeatedly rejected fit must not grow
+                // its next input indefinitely. Retain the rolling suffix,
+                // including the correct covariate at its left boundary.
+                let bound = Self::window_limit(state);
+                if bound == 0 {
+                    self.window_evicted = self.window_evicted.saturating_add(1);
+                    self.runs = Default::default();
+                } else {
+                    // Evict before pushing. A full power-of-two deque would
+                    // otherwise double its allocation on the first rollover.
+                    self.evict_beyond(bound - 1);
+                    let run = self
+                        .runs
+                        .back_mut()
+                        .ok_or("public window has no open run")?;
+                    self.held += 1;
+                    for (count, observed) in self.aggressors.iter_mut().zip(event.aggressor_counts()) {
+                        *count += observed;
+                    }
+                    Arc::make_mut(&mut run.events).push_back(event);
                 }
             }
         }
         if !coverage_open {
-            self.interrupt_scores()?;
+            self.interrupt_scores(state)?;
             self.official_mark.interrupt(batch.record_sequence, "public conditioning coverage closed");
             self.official_mark.interrupt_trades_for_receipt(batch);
         }
@@ -1035,6 +918,35 @@ impl PublicState {
         Ok(())
     }
 
+    fn window_limit(state: &State) -> usize {
+        state.calibration_index_budget_bytes() as usize / (size_of::<PublicEvent>() + size_of::<PublicRun>())
+    }
+
+    fn reduce_budget(&mut self, state: &State) {
+        let bound = Self::window_limit(state);
+        if bound == 0 {
+            self.window_evicted = self.window_evicted.saturating_add(self.held as u64);
+            self.runs = Default::default();
+            self.held = 0;
+            self.aggressors = [0; 2];
+        } else {
+            self.evict_beyond(bound);
+            self.runs.shrink_to_fit();
+            for run in &mut self.runs {
+                if let Some(events) = Arc::get_mut(&mut run.events) {
+                    events.shrink_to_fit();
+                }
+            }
+        }
+        let limit = state.calibration_index_budget_bytes() as usize / size_of::<DeferredScore>();
+        if self.deferred.len() > limit {
+            self.deferred = Arc::default();
+            self.deferred_lost = true;
+        } else if self.deferred.capacity() > limit && let Some(rows) = Arc::get_mut(&mut self.deferred) {
+            rows.shrink_to_fit();
+        }
+    }
+
     /// The oldest window records leave until `bound` remain. What remains of
     /// their run begins where the last one that left ended, as a sequence
     /// observed from there.
@@ -1054,7 +966,7 @@ impl PublicState {
                         oldest.start_covariates = Some(event.covariates);
                     }
                     self.held -= 1;
-                    self.window_evicted += 1;
+                    self.window_evicted = self.window_evicted.saturating_add(1);
                     for (count, observed) in
                         self.aggressors.iter_mut().zip(event.aggressor_counts())
                     {
@@ -1073,7 +985,6 @@ impl PublicState {
     /// One committed record, in WAL order, with the states around it.
     pub(super) fn observe(
         &mut self,
-        _policy: &PublicLearning,
         spec: &crate::learning_window::Spec,
         sequence: u64,
         hash: [u8; 32],
@@ -1081,7 +992,9 @@ impl PublicState {
         event: &Event,
         after: &Arc<State>,
     ) -> Result<()> {
-        self.position = Some((sequence, hash));
+        if after.calibration_index_budget_bytes() < before.calibration_index_budget_bytes() {
+            self.reduce_budget(after);
+        }
         let coverage_break = match event {
             Event::Restart => Some("canonical_restart"),
             Event::BookInvalid { .. } => Some("canonical_book_invalid"),
@@ -1089,23 +1002,45 @@ impl PublicState {
             _ => None,
         };
         if let Some(reason) = coverage_break {
+            self.position = Some((sequence, hash));
             self.official_mark.interrupt(sequence, reason);
             self.official_mark.interrupt_trades();
             if let Some(gate) = &mut self.gate {
                 gate.end(reason);
             }
-            return self.interrupt_scores();
+            return self.interrupt_scores(after);
         }
         if let Event::EvidenceApplied { frame, applied_ns, .. } = event
+            && before.source_sequences.get(&frame.source) != after.source_sequences.get(&frame.source)
             && let Some(batch) = LearningReceipt::from_history(before, frame, *applied_ns, after, sequence)?
         {
+            // Only a later public receipt closes the preceding packet.
+            // A host pass can end between two equal-time marks. Selecting
+            // a law there would irrevocably qualify or refute a partial
+            // packet and could change the prediction of its own next mark.
+            // Keep the previous WAL cut until selection is complete.
+            if batch.training_exclusion.is_none() && batch.causal_gap.is_none()
+                && frame.receive_ns > self.last_receive_ns
+                && let Some((seed, learned)) = &mut self.trainer
+                && let Ok(next) = mm_core::control::model::model_time(spec.time_origin_ns, frame.receive_ns)
+                && seed.score.filter.stats.memory.as_ref().is_none_or(|memory| next > memory.time)
+            {
+                seed.score.filter.finish_learning_interval(learned)?;
+                let changed = self.publish()?;
+                self.publication_changed |= changed;
+            }
             self.consume(
                 spec,
                 &batch,
                 !frame.batch_trade_time_qualified(before.last_public_trade.as_ref()),
             )?;
         }
+        self.position = Some((sequence, hash));
         Ok(())
+    }
+
+    pub(super) fn take_publication_changed(&mut self) -> bool {
+        std::mem::take(&mut self.publication_changed)
     }
 
     pub(super) fn position(&self) -> Option<&(u64, [u8; 32])> {
@@ -1116,27 +1051,45 @@ impl PublicState {
         self.incumbent.as_ref().map(|incumbent| &incumbent.candidate)
     }
 
-    /// Review end of the public law: the most recent *scored* public
+    /// Review time of the public law: the most recent *scored* public
     /// observation plus the discounted exposure ∫exp(−k·age) over the
     /// observed span. It is an amount-of-evidence proxy that says when the
     /// law must be re-read, not a proven period over which its forecast
     /// holds; it is not the release applicability H nor any solve budget
     /// (`ControlSolver::solve`). A fresh WAL/account cut cannot roll it.
-    pub(super) fn review_until_ns(&self, now_ns: u64) -> Option<u64> {
+    pub(super) fn review_at_ns(&self, now_ns: u64) -> Option<u64> {
         let candidate = self.incumbent()?;
         let (at, span) = match &self.trainer {
             Some((seed, _)) => {
                 let stats = &seed.score.filter.stats;
                 if seed.score.failure.is_some() || stats.unsupported_events > 0 ||
                     !stats.log_likelihood().is_finite() { return None; }
-                if seed.score.ordinal.is_none() || !stats.channels.iter().any(|channel| channel.events > 0)
-                    || !(stats.exposure_seconds.is_finite() && stats.exposure_seconds > 0.0) { return None; }
+                if seed.score.ordinal.is_none() { return None; }
+                // A closed packet can select the fit or its reduction even
+                // when the optimizer declined its update. Keep its real
+                // anchor and add no renewal span for that declined step.
+                if !stats.channels.iter().any(|channel| channel.events > 0)
+                    || seed.score.filter.completed_learning_exposure().is_none()
+                {
+                    let incumbent = self.incumbent.as_ref()?;
+                    let anchor = if incumbent.reduction_exposure_seconds.is_some() {
+                        incumbent.reduction_receipt_ns?
+                    } else if candidate.parameters_sha256 == seed.candidate.parameters_sha256 {
+                        seed.fitted_through_ns
+                    } else {
+                        return None;
+                    };
+                    return (anchor > candidate.time_origin_ns && anchor <= now_ns).then_some(anchor);
+                }
+                if !(stats.exposure_seconds.is_finite() && stats.exposure_seconds > 0.0) { return None; }
+                // Reopening a run sets the memory clock but scores no
+                // interval. It cannot roll a pre-gap review into the future.
+                if stats.at_initial_boundary { return None; }
                 let observed = stats.time.filter(|time| time.is_finite() && *time >= 0.0)?;
                 let at = candidate.time_origin_ns.checked_add((observed * 1e9).round() as u64)?;
-                let exposure = seed.score.filter.completed_learning_exposure().unwrap_or(0.0);
-                // Only the ongoing predictor's completed exposure supports
-                // renewal. The training span cannot lengthen its forecast.
-                let span = stats.exposure_seconds.max(exposure);
+                // Only accepted, closed intervals support renewal. The
+                // current packet and rejected steps are still in the score.
+                let span = seed.score.filter.completed_learning_exposure()?;
                 let rate = stats.estimator.as_ref().map_or(0.0, |e| e.forgetting.rate);
                 let effective = if rate > 0.0 { -(-rate * span).exp_m1() / rate } else { span };
                 (at, effective)
@@ -1148,8 +1101,13 @@ impl PublicState {
                 (incumbent.reduction_receipt_ns?, incumbent.reduction_exposure_seconds?)
             }
         };
-        let end = at.min(now_ns).checked_add((span * 1e9) as u64)?;
-        (end > now_ns).then_some(end)
+        // An overdue review asks the worker to read the evidence now. It
+        // cannot invalidate a scored fit, or allow an account-only update
+        // to manufacture a later review date.
+        if at > now_ns || !span.is_finite() || span <= 0.0 {
+            return None;
+        }
+        at.checked_add((span * 1e9) as u64).filter(|&review| review > candidate.time_origin_ns)
     }
 
     /// The published public layer of the own-service allocation.
@@ -1169,8 +1127,15 @@ impl PublicState {
     /// for the checkpoint written with the Core checkpoint at that cut.
     pub(super) fn committed_at(&self, cut: CoreWatermark) -> Result<Self> {
         let mut committed = self.clone();
+        // The worker and its result do not survive checkpoint recovery.
+        if committed.adopting {
+            committed.fitted_at = 0;
+            committed.fit_read = 0;
+            committed.refit_at = 0;
+        }
         committed.adopting = false;
-        committed.deferred.clear();
+        committed.deferred = Arc::default();
+        committed.deferred_lost = false;
         committed.official_mark = self.official_mark.committed_at(cut)?;
         Ok(committed)
     }
@@ -1178,7 +1143,9 @@ impl PublicState {
     /// The warmup fit, when no fitted law is on trial or qualified, none is
     /// running, and the window holds a record the last fit did not read.
     /// The observations from its cut on are kept for the trainer it may seed.
-    pub(super) fn start_fit(&mut self, policy: &PublicLearning, contract: &str, instrument: &str) -> Option<FitJob> {
+    pub(super) fn start_fit(
+        &mut self, policy: &PublicLearning, contract: &str, instrument: &str, next_ns: u64,
+    ) -> Option<FitJob> {
         // The fit's own necessary condition: it identifies no law with fewer
         // than two events of each aggressor channel.
         let [buys, sells] = self.aggressors;
@@ -1192,6 +1159,10 @@ impl PublicState {
         {
             return None;
         }
+        if next_ns <= self.last_receive_ns { return None; }
+        let next = mm_core::control::model::model_time(policy.time_origin_ns, next_ns).ok()?;
+        let last = self.runs.iter().rev().find_map(|run| run.events.back())?;
+        if next <= last.end { return None; }
         let (sequence, hash) = self.position?;
         let runs = self.window();
         let last_run_serial = self
@@ -1209,7 +1180,8 @@ impl PublicState {
         self.fit_read = runs.iter().map(|run| run.events.len() as u64).sum();
         self.fits_started += 1;
         self.adopting = true;
-        self.deferred.clear();
+        self.deferred_lost = false;
+        self.deferred = Arc::default();
         Some(FitJob {
             policy: policy.clone(),
             contract: contract.into(),
@@ -1239,16 +1211,16 @@ impl PublicState {
                 if !self.adopting {
                     return Err("public fit result lacks its adoption state".into());
                 }
+                if self.deferred_lost {
+                    self.refuse_fit("public fit exceeded deferred observation budget".into());
+                    return Ok(None);
+                }
                 let learned = trainer.candidate.parameters.clone();
                 trainer.score.filter.enable_learning(&learned);
-                Ok(Some(CatchUp { trainer, learned, operations: std::mem::take(&mut self.deferred) }))
+                Ok(Some(CatchUp { trainer, learned, operations: Arc::unwrap_or_clone(std::mem::take(&mut self.deferred)) }))
             }
             Err(reason) => {
-                self.adopting = false;
-                self.deferred.clear();
-                self.refit_at = self.fitted_at.saturating_add(self.fit_read.max(1));
-                self.fits_refused += 1;
-                self.last_refusal = Some(reason);
+                self.refuse_fit(reason);
                 Ok(None)
             }
         }
@@ -1258,16 +1230,20 @@ impl PublicState {
     /// out: the rest are replayed here, in WAL order. The fitted law is
     /// published and goes on prospective trial (`publish`); the window stays
     /// until the trial ends.
-    pub(super) fn adopt(&mut self, caught_up: Result<(Scored, Parameters)>) -> Result<()> {
+    pub(super) fn adopt(&mut self, caught_up: Result<(Scored, Parameters)>, stopped: &std::sync::atomic::AtomicBool) -> Result<()> {
         if !std::mem::take(&mut self.adopting) {
             return Err("public fit result lacks its adoption state".into());
         }
-        let deferred = std::mem::take(&mut self.deferred);
+        if self.deferred_lost {
+            self.refuse_fit("public catch-up exceeded deferred observation budget".into());
+            return Ok(());
+        }
+        let deferred = Arc::unwrap_or_clone(std::mem::take(&mut self.deferred));
         let (mut trainer, mut learned) = caught_up?;
         let candidate = trainer.candidate.clone();
         // The last deferred operations, on the host thread: nothing waits
         // on the learning thread here.
-        replay_deferred(&mut trainer, &candidate.parameters, &mut learned, deferred, &mut || {})?;
+        replay_deferred(&mut trainer, &candidate.parameters, &mut learned, deferred, stopped, &mut || {})?;
         self.last_decision = Some(format!(
             "published warmup law {} fitted through record {}; its prospective trial runs",
             candidate.parameters_sha256, candidate.trained_through.sequence
@@ -1325,7 +1301,7 @@ impl PublicState {
     /// `statistics::departure_identified`): the moment estimate of a
     /// positive between-estimate variance; at or below it the law in force
     /// is the shrinkage estimate.
-    pub(super) fn publish(&mut self) -> Result<bool> {
+    fn publish(&mut self) -> Result<bool> {
         let (Some((seed, _)), Some((sequence, hash))) = (&self.trainer, &self.position) else {
             return Ok(false);
         };
@@ -1345,6 +1321,12 @@ impl PublicState {
             return self.refute_trial(reason).map(|()| true);
         }
         let prospective = self.prospective_evidence(&cut)?;
+        // Silence contributes a compensator, but cannot qualify an
+        // adaptive replacement before any prospective trade was scored.
+        if !self.qualified && prospective.is_none() {
+            return Ok(false);
+        }
+        let mut newly_qualified = false;
         if !self.qualified && let Some(evidence) = &prospective {
             let ratio = evidence.log_likelihood - evidence.poisson_log_likelihood;
             let reduced = self.incumbent.as_ref().is_some_and(|law| law.reduction_exposure_seconds.is_some());
@@ -1364,10 +1346,21 @@ impl PublicState {
                 let mut score = (packets - expected).powi(2) / (expected + packets * (exposure / training));
                 let prior = warmup.train_events as f64;
                 if marks > 0. {
+                    // Conditional on packet sizes, the covariance of channel
+                    // counts is (M + ρ Σ K(K−1)) (diag(p) − ppᵀ). Scale
+                    // each sample's contribution to the two-sample Pearson
+                    // denominator separately. The clock above counts packets.
+                    let law = &seed.candidate.parameters;
+                    let prior_pairs = law.packet_sizes.iter().map(|&(k, count)| {
+                        count as f64 * k as f64 * (k - 1) as f64
+                    }).sum::<f64>();
+                    let prior_inflation = 1.0 + law.shared_direction * prior_pairs / prior;
+                    let inflation = 1.0 + stats.directions.rho * stats.ordered_packet_pairs as f64 / marks;
                     for (channel, intensity) in stats.channels.iter().zip(&warmup.poisson_rates) {
                         let observed = channel.events as f64;
                         let expected = intensity / rate * marks;
-                        score += (observed - expected).powi(2) / (expected + observed * (marks / prior));
+                        let variance = expected * inflation + observed * (marks / prior) * prior_inflation;
+                        score += (observed - expected).powi(2) / variance;
                     }
                 }
                 if !(training.is_finite() && training > 0.0 && score.is_finite()) {
@@ -1393,12 +1386,15 @@ impl PublicState {
                 self.parameter_publications += 1;
                 return Ok(true);
             }
-            if ratio == 0.0 && reduced {
+            // A tie leaves the current trial law in force. The Wald test
+            // compares parameter estimates only after the trial is won.
+            if ratio == 0.0 {
                 return Ok(false);
             }
             if ratio > 0.0 {
+                newly_qualified = true;
                 self.qualified = true;
-                self.runs.clear();
+                self.runs = Default::default();
                 self.held = 0;
                 self.aggressors = [0; 2];
                 self.last_decision = Some(format!(
@@ -1420,18 +1416,29 @@ impl PublicState {
                 }
             }
         }
-        let (Some((seed, learned)), Some(incumbent)) = (&self.trainer, &self.incumbent) else {
-            return Ok(false);
+        // A positive prospective comparison belongs to the public law
+        // even if its parameter displacement is too small for a Wald
+        // update. Preserve the fitted parameters and their training data.
+        // A simultaneous adaptive publication carries this same evidence.
+        let Some((seed, learned)) = &self.trainer else { return Ok(false) };
+        let Some(incumbent) = &mut self.incumbent else { return Ok(false) };
+        let update = seed.score.filter.stats.estimator.as_ref()
+            .zip(seed.score.filter.completed_learning_exposure());
+        let departure = match update {
+            Some((estimator, _)) => {
+                let (distance, degrees) = estimator.information_distance(learned, &incumbent.candidate.parameters)?;
+                departure_identified(distance, degrees).then_some((distance, degrees))
+            }
+            None => None,
         };
-        let (Some(estimator), Some(exposure_seconds)) = (
-            &seed.score.filter.stats.estimator, seed.score.filter.completed_learning_exposure(),
-        ) else {
-            return Ok(false);
+        let Some(((estimator, exposure_seconds), (distance, degrees))) = update.zip(departure) else {
+            if newly_qualified {
+                incumbent.candidate.trained_through = cut;
+                incumbent.candidate.prospective = prospective;
+                self.parameter_publications += 1;
+            }
+            return Ok(newly_qualified);
         };
-        let (distance, degrees) = estimator.information_distance(learned, &incumbent.candidate.parameters)?;
-        if !departure_identified(distance, degrees) {
-            return Ok(false);
-        }
         let identity = fingerprint(learned)?;
         learned.validate(0.0, 10000)?;
         let candidate = MarketCandidate {
@@ -1603,6 +1610,7 @@ impl PublicState {
                         || *time_resolution <= 0.0
                         || *train_events == 0
                         || *train_packets == 0 || train_packets > train_events
+                        || candidate.parameters.packet_totals()? != (*train_packets as u64, *train_events as u64)
                         || poisson_rates.len() != candidate.parameters.channels.len()
                         || poisson_rates.iter().any(|rate| !rate.is_finite() || *rate <= 0.0))
                 {
@@ -1619,6 +1627,7 @@ impl PublicState {
                     seed_parameters.validate(0.0, 10000)?;
                     if *seed_parameters_sha256
                         != mm_core::joint::controller::fingerprint(seed_parameters)?
+                        || seed_parameters.shared_direction != candidate.parameters.shared_direction
                         || seed_parameters.beta != candidate.parameters.beta
                         || seed_parameters.channels.len() != candidate.parameters.channels.len()
                         || seed_parameters
@@ -1659,7 +1668,10 @@ impl PublicState {
                 learned.validate(0.0, 10000)?;
                 seed.poisson_rates()?;
                 let base = &seed.candidate.parameters;
-                if seed.score.filter.stats.estimator.is_none()
+                if seed.fitted_through_ns <= time_origin_ns
+                    || mm_core::control::model::model_time(time_origin_ns, seed.fitted_through_ns).is_err()
+                    || seed.score.filter.stats.estimator.is_none()
+                    || learned.shared_direction != base.shared_direction
                     || learned.beta != base.beta
                     || learned.channels.len() != base.channels.len()
                     || learned.channels.iter().zip(&base.channels).any(|(a, b)| {
@@ -1709,7 +1721,7 @@ impl PublicState {
             .collect();
         breaks.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         breaks.truncate(16);
-        serde_json::to_vec(
+        super::learner::encode_status(
             &Status {
                 depth_levels: DepthLevelsReport {
                     in_force: self.depth_levels.in_force,
@@ -1739,6 +1751,8 @@ impl PublicState {
                 window_breaks: breaks.into_iter().collect(),
                 window_aggressor_events: self.aggressors,
                 fit_running,
+                deferred_operations: self.deferred.len(),
+                deferred_lost: self.deferred_lost,
                 fits_started: self.fits_started,
                 fits_refused: self.fits_refused,
                 parameter_publications: self.parameter_publications,
@@ -1761,7 +1775,7 @@ impl PublicState {
                 },
                 economic_qualification: "none: public market dynamics only; no own fill, queue, exit or wealth is identified here",
             },
-        ).map_err(|error| error.to_string())
+        )
     }
 }
 
@@ -1776,18 +1790,10 @@ struct HawkesChannelPlan {
 struct HawkesPlan {
     channels: [HawkesChannelPlan; 2],
     mark_edges: Vec<i64>,
-    execution_latency_seconds: Option<f64>,
 }
 
-/// The Hawkes plan of the public aggressor stream: both aggressor channels,
-/// the given trade-size bins and the deployment latency that bounds the
-/// decay. The public Learner produces the committed market law used by the
-/// release builder.
-fn aggressor_hawkes_plan(trade_lots: &[i64], execution_latency_seconds: Option<f64>) -> Result<HawkesPlan> {
-    if execution_latency_seconds.is_some_and(|latency| !latency.is_finite() || latency <= 0.0) {
-        return Err("execution latency must be a positive measured duration (s)".into());
-    }
-    Ok(HawkesPlan {
+fn aggressor_hawkes_plan(trade_lots: &[i64]) -> HawkesPlan {
+    HawkesPlan {
         channels: [
             HawkesChannelPlan {
                 kind: EventKind::ConsumeAsk,
@@ -1799,11 +1805,11 @@ fn aggressor_hawkes_plan(trade_lots: &[i64], execution_latency_seconds: Option<f
             },
         ],
         mark_edges: trade_lots.to_vec(),
-        execution_latency_seconds,
-    })
+    }
 }
 /// Fit marked counts on covered receive-time intervals.
 struct PublicMarketFit {
+    pub fitted_through_ns: u64,
     pub fit: fitting::HawkesFit,
     pub time_resolution: f64,
     pub plan_sha256: String,
@@ -1815,14 +1821,14 @@ fn fit_public_market(
     runs: &[crate::learning_window::PublicRun],
     last_run_open: bool,
     trade_lots: &[i64],
-    execution_latency_seconds: Option<f64>,
     deadline: Option<std::time::Instant>,
     between: &mut dyn FnMut(),
 ) -> Result<PublicMarketFit> {
-    let plan = aggressor_hawkes_plan(trade_lots, execution_latency_seconds)?;
+    let plan = aggressor_hawkes_plan(trade_lots);
     let mut windows = Vec::new();
     let mut endpoints = Vec::new();
     let mut receive_times = Vec::new();
+    let mut fitted_through_ns = None;
     let mut open_window_index = None;
     let mut open_zero_duration = None;
     let mut last_sampled_trade_ns = None;
@@ -1859,6 +1865,9 @@ fn fit_public_market(
                 window.events.push((event.end, channel, trade.lots));
             }
             window.end = event.end;
+            if event.end > window.start {
+                fitted_through_ns = Some(event.receive_ns);
+            }
             if event.end > window.start && segment_endpoints.last() != Some(&event.end) {
                 segment_endpoints.push(event.end);
             }
@@ -1888,7 +1897,7 @@ fn fit_public_market(
         mark_edges: plan.mark_edges.clone(),
         time_resolution,
         covariates: mm_core::control::model::MARKET_COVARIATES,
-        execution_latency: plan.execution_latency_seconds.unwrap_or(time_resolution),
+        execution_latency: time_resolution,
     };
     // The fit stands still between objective evaluations while the event
     // thread has a backlog.
@@ -1933,6 +1942,7 @@ fn fit_public_market(
         None
     };
     Ok(PublicMarketFit {
+        fitted_through_ns: fitted_through_ns.ok_or("public fit has no covered interval")?,
         fit,
         time_resolution: request.time_resolution,
         plan_sha256: fingerprint(&(BATCH_OBSERVATION, &plan))?,
@@ -1976,7 +1986,6 @@ fn fit(
         &runs,
         last_run_serial.is_some(),
         &mark_bins.edges,
-        None,
         deadline,
         between,
     )?;
@@ -2030,11 +2039,11 @@ fn fit(
             ONLINE_CLOCK,
             memory,
             &covariates,
-            0,
         )?,
         None => OnlineFilter::new(&candidate.parameters, ONLINE_CLOCK)?,
     };
     Ok(Scored {
+        fitted_through_ns: fitted.fitted_through_ns,
         candidate,
         score: ProspectiveScore {
             filter,

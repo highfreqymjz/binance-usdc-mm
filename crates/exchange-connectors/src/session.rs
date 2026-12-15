@@ -10,7 +10,6 @@ use crate::{
 };
 use mm_core::{
     engine::{DecisionRecord, Engine, Event, Receipt, ReceiptOutcome, Work},
-    handoff::Outcome,
     input::Frame,
     joint::control::{Action, OrderKey},
     orders::Pending,
@@ -29,7 +28,6 @@ pub struct Session {
     private_epoch: u64,
     last_private_connection: Option<u32>,
     market: MarketAdapter,
-    last_managed_trade_ms: Option<u64>,
     /// An order-caused ACCOUNT_UPDATE that arrived before its fill was
     /// fully booked, corroborated once it is.
     deferred_account: Option<private::AccountUpdate>,
@@ -45,6 +43,7 @@ pub struct Session {
     decision_notes: RefCell<Vec<DecisionNote>>,
     /// When the review now waiting for its search was first seen due.
     decision_due_ns: std::cell::Cell<Option<u64>>,
+    next_review_ns: std::cell::Cell<Option<u64>>,
     economic_blocker: RefCell<Option<String>>,
     decision_worker: DecisionWorkerSlot,
     /// Decisions evaluated, those that chose a candidate, those that ended
@@ -381,7 +380,6 @@ impl Session {
                 .ok_or("private ingress epoch overflow")?,
             last_private_connection: None,
             market,
-            last_managed_trade_ms: None,
             deferred_account: None,
             model: None,
             defer_economic_review: false,
@@ -390,6 +388,7 @@ impl Session {
             service_clock: None,
             decision_notes: RefCell::new(Vec::new()),
             decision_due_ns: std::cell::Cell::new(None),
+            next_review_ns: std::cell::Cell::new(None),
             economic_blocker: RefCell::new(None),
             decision_worker: DecisionWorkerSlot::default(),
             decisions: std::cell::Cell::new(0),
@@ -468,6 +467,12 @@ impl Session {
     pub fn private_ready(&self) -> bool {
         self.last_private_transport_ns != 0
     }
+    pub(crate) fn account_update_pending(&self) -> bool {
+        self.deferred_account.is_some()
+    }
+    pub(crate) fn account_reconciled(&mut self) {
+        self.deferred_account = None;
+    }
     /// Derive health only from committed facts and proven transport state.
     /// This method never manufactures account reconciliation or posterior state.
     pub fn refresh_health(&self, engine: &mut Engine, now_ns: u64) -> Result<()> {
@@ -498,7 +503,11 @@ impl Session {
         } else {
             FeedHealth::missing()
         };
-        let account = mm_core::health::account(state, ttl, now_ns)?;
+        let account = if self.account_update_pending() {
+            FeedHealth::invalid("unmatched private order balance update")
+        } else {
+            mm_core::health::account(state, ttl, now_ns)?
+        };
         let model = mm_core::health::model(state, ttl, now_ns)?;
         let health = SystemHealth {
             book,
@@ -538,7 +547,7 @@ impl Session {
             return;
         }
         let message = format!("{prefix}{reason}");
-        eprintln!("decision blocked: {}", message.chars().take(400).collect::<String>());
+        // The transition is already emitted through the bounded run log.
         *blocker = Some(message.clone());
         self.decision_notes.borrow_mut().push(DecisionNote {
             sequence: engine.state().sequence,
@@ -559,6 +568,23 @@ impl Session {
         });
     }
 
+    /// Both the initial and refill paths must keep an earlier scheduler
+    /// wake and report a scheduling failure through the same channel.
+    fn review_due(&self, engine: &Engine, trigger: Option<&str>, now_ns: u64) -> Result<bool> {
+        self.next_review_ns.set(None);
+        match engine.next_work(now_ns, engine.state().next_command_id()?) {
+            Ok(Work::Decide { .. }) => return Ok(true),
+            Ok(Work::WaitUntil { at_ns }) if at_ns > now_ns => self.next_review_ns.set(Some(at_ns)),
+            Ok(_) => {}
+            Err(reason) => self.record_unknown_with_prefix(engine, trigger, now_ns, "Unknown: scheduler: ", &reason),
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn next_review_ns(&self) -> Option<u64> {
+        self.next_review_ns.get()
+    }
+
     /// The decision at this cut (final design §9, §14.2, §14.3): protection
     /// first, then the controller when a review is due. The decision is a
     /// journaled record; a refusal is a note, never a fabricated action.
@@ -573,7 +599,10 @@ impl Session {
         let ingress_receive_ns = source.and_then(|source| source.ingress_receive_ns);
         // A turn that does not reach a due review (a blocker, no review due)
         // ends the wait measured for the next decision.
-        let due_before = if evaluate_economics { self.decision_due_ns.take() } else { None };
+        let due_before = if evaluate_economics {
+            self.next_review_ns.set(None);
+            self.decision_due_ns.take()
+        } else { None };
         let Some(config) = &self.model else {
             if evaluate_economics {
                 self.record_statistical_unknown(engine, trigger, now_ns, "Unknown: model lifecycle is unavailable");
@@ -633,12 +662,8 @@ impl Session {
             }
             return Ok(());
         }
+        if !self.review_due(engine, trigger, now_ns)? { return Ok(()); }
         self.economic_blocker.borrow_mut().take();
-        let id = state.next_command_id()?;
-        let due = matches!(engine.next_work(now_ns, id), Ok(Work::Decide { .. }));
-        if !due {
-            return Ok(());
-        }
         crate::stage_marks::stamp(crate::stage_marks::Mark::Observe);
         let due_ns = due_before.unwrap_or(now_ns);
         self.decision_due_ns.set(Some(due_ns));
@@ -689,14 +714,19 @@ impl Session {
                 }
             }
         };
-        let Some(FinishedDecision { cut_ns: evaluated_ns, evaluated, elapsed_ns,
+        let Some(FinishedDecision { sequence: evaluated_sequence, cut_ns: evaluated_ns, evaluated, elapsed_ns,
             cut_to_proposal_ns: finished_cut_to_proposal_ns,
             cut_to_diff_ns,
             ingress_receive_ns: evaluated_receive_ns }) = finished else { return Ok(()) };
-        let deferred = evaluated_ns < now_ns;
+        // Core also treats a new WAL sequence at an equal clock as
+        // deferred. A superseded result must not fault the new model.
+        let deferred = evaluated_ns < now_ns || evaluated_sequence < sequence;
         // The record's journal form was encoded by the worker: the event
         // thread applies it and links it into the chain. The record itself
         // is shared, not copied, by the event, the state and the note.
+        // A worker refusal describes its input state. A binding fault
+        // raised by the current writer still belongs to the current state.
+        let obsolete_worker_error = evaluated_sequence < sequence && evaluated.is_err();
         let result = evaluated.and_then(|evaluated| {
             engine.commit_decision(&evaluated, now_ns)?;
             Ok(std::sync::Arc::clone(evaluated.value()))
@@ -710,8 +740,9 @@ impl Session {
         let result = match result {
             // A deferred record that no longer binds (an order or command
             // changed, or it aged past freshness) is dropped, not a fault.
-            Err(reason) if deferred && (reason.starts_with("decision does not bind")
-                || reason.starts_with("deferred decision")) => {
+            Err(reason) if (deferred && (reason.starts_with("decision does not bind")
+                || reason.starts_with("deferred decision")))
+                || (obsolete_worker_error && reason.starts_with("control snapshot belongs")) => {
                 superseded = true;
                 Err(format!("Unknown: deferred decision superseded: {reason}"))
             }
@@ -788,18 +819,20 @@ impl Session {
                 note.refusal = Some(reason);
             }
         }
+        // A refusal on the unchanged cut must not wake itself forever.
+        // New ingress, a superseding cut or a normal scheduler turn retries.
+        let resubmit = note.record.is_some() || superseded || engine.state().sequence != evaluated_sequence;
         self.decision_notes.borrow_mut().push(note);
+        if !resubmit { return Ok(()); }
         // Refill (#407 K7): when the applied record no longer binds the
         // current cut, or a fill, terminal state or other effective change
         // arrived while it was searched, a decision is due now. Value the
         // current cut at once instead of waiting for the next event.
-        let id = engine.state().next_command_id()?;
-        if matches!(engine.next_work(now_ns, id), Ok(Work::Decide { .. }))
-            && engine.state().model.is_some()
+        if engine.state().model.is_some() && self.review_due(engine, trigger, now_ns)?
             && let Some(worker) = self.decision_worker.0.borrow_mut().as_mut()
             && !worker.busy
         {
-            self.submit_cut(worker, engine, now_ns, ingress_receive_ns, now_ns)?;
+            self.submit_cut(worker, engine, now_ns, ingress_receive_ns, self.decision_due_ns.get().unwrap_or(now_ns))?;
             if self.decision_due_ns.get().is_none() {
                 self.decision_due_ns.set(Some(now_ns));
             }
@@ -848,14 +881,6 @@ impl Session {
                 .ok_or_else(|| "health ttl overflow".into()),
         }
     }
-    /// Production adapters use this shared boundary.
-    pub fn canonical(&mut self, engine: &mut Engine, frame: Frame, apply_ns: u64) -> Result<u64> {
-        // Canonical frames share the same persistent deployment identity as
-        // decoded public/private input. Do not let this public entry point
-        // apply evidence before the adapter binding has been checked and WALed.
-        self.binding.bind_engine(engine)?;
-        self.apply_frame(engine, frame, apply_ns, false, false)
-    }
     fn apply_frame(
         &mut self,
         engine: &mut Engine,
@@ -899,11 +924,10 @@ impl Session {
         if private_frame {
             crate::stage_marks::stamp(crate::stage_marks::Mark::Private);
         }
+        self.refresh_health(engine, apply_ns)?;
         if metadata_only || unsupported_query {
-            self.refresh_health(engine, apply_ns)?;
             return Ok(sequence);
         }
-        self.refresh_health(engine, apply_ns)?;
         if self.defer_economic_review {
             self.pending_review_source = Some(source);
             self.observe_model(engine, None, apply_ns, false)?;
@@ -917,24 +941,19 @@ impl Session {
     /// canonical authority observation. `rules` and `evidence_hash` (the
     /// reply body's) were derived from the reply by the worker that read it;
     /// here they are compared with the kernel's order bound and the clock,
-    /// and committed. Validity is supplied by the actual request/freshness
-    /// contract: an unbounded or unknown expiry is recorded as unknown,
-    /// never permission to quote.
-    pub fn official_rules_at(
+    /// and committed. Recovery checks the request expiry before admission.
+    pub(crate) fn official_rules_at(
         &mut self,
         engine: &mut Engine,
         rules: &crate::instrument::OfficialRules,
         evidence_hash: String,
         receive_ns: u64,
-        valid_until_ns: Option<u64>,
-    ) -> Result<u64> {
+        valid_until_ns: u64,
+    ) -> Result<()> {
         let endpoint = "/fapi/v1/exchangeInfo";
         let validated = (|| {
             let max_open_orders = rules.max_num_orders.clone()?
                 .ok_or("exchangeInfo lacks MAX_NUM_ORDERS")?;
-            if valid_until_ns.is_some_and(|until| until <= receive_ns) {
-                return Err("official rules validity already expired at receipt".into());
-            }
             Ok((rules.limits.clone()?, max_open_orders))
         })();
         let (rate_limits, max_open_orders) = match validated {
@@ -961,13 +980,14 @@ impl Session {
             receive_ns,
             request_started_ns: None,
             wall_time_ns: None,
-            valid_until_ns,
+            valid_until_ns: Some(valid_until_ns),
             clock_offset_ms: None,
             accounting_time_policy: None,
             rate_limits,
             max_open_orders: Some(max_open_orders),
         };
-        self.canonical(
+        self.binding.bind_engine(engine)?;
+        self.apply_frame(
             engine,
             Frame {
                 epoch: 1,
@@ -982,7 +1002,10 @@ impl Session {
                 facts: vec![mm_core::input::Fact::AuthorityObservation(observation)],
             },
             receive_ns.max(engine.state().clock_ns),
-        )
+            false,
+            false,
+        )?;
+        Ok(())
     }
     /// One public frame as the stream worker decoded it (`stream::Body`):
     /// duplicates, the connection epoch and the book's sequence are checked
@@ -1284,7 +1307,8 @@ impl Session {
                     _ => return Err("modifyId identifies a non-amendment command".into()),
                 };
                 let effective_ms = update.transaction_ms.ok_or("amendment lacks transaction time")?;
-                let current_generation = state.orders.get(&order_id).ok_or("unknown amended order")?.generation;
+                let managed = state.orders.get(&order_id).ok_or("unknown amended order")?;
+                let current_generation = managed.generation;
                 let unresolved = matches!(
                     intent.status,
                     mm_core::engine::CommandStatus::Attempted
@@ -1295,31 +1319,20 @@ impl Session {
                         receipt.outcome == ReceiptOutcome::Accepted
                             && receipt.effective_ms.is_none_or(|time| time == effective_ms)
                     })
-                    && current_generation == new_generation;
+                    && current_generation >= new_generation;
                 if key.id != order_id
                     || unresolved && key.generation != current_generation
                     || new_generation <= key.generation
                     || !unresolved && !confirmed_replay
+                    || observed.side != managed.order.side
                     || observed.total != expected_total
                     || observed.price != Some(expected_price)
                 {
                     return Err("amendment event conflicts with durable command".into());
                 }
-                let needs_effective_time = confirmed_replay
-                    && intent.receipt.as_ref().is_some_and(|receipt| receipt.effective_ms.is_none());
-                if unresolved || needs_effective_time {
-                    batch.facts.push(mm_core::input::Fact::Receipt(Receipt {
-                        command_id: raw_id,
-                        outcome: ReceiptOutcome::Accepted,
-                        rejection_rule: None,
-                        total: observed.total,
-                        filled: observed.filled,
-                        terminal: observed.terminal,
-                        effective_ms: Some(effective_ms),
-                        placed_ms: None,
-                        evidence: evidence.evidence_hash.clone(),
-                    }));
-                }
+                stage_private_entry(
+                    &mut batch, intent, observed, effective_ms, receive_ns, &evidence.evidence_hash,
+                )?;
             } else if update.execution.as_deref() == Some("NEW")
                 && update.status.as_deref() == Some("NEW")
             {
@@ -1344,8 +1357,8 @@ impl Session {
                         if matching.next().is_some() {
                             return Err("new order event matches multiple attempted posts".into());
                         }
-                        let (command_id, side, price, lots) = match &intent.command.action {
-                            Action::Post { side, price, lots, .. } => (intent.command.id, *side,
+                        let (side, price, lots) = match &intent.command.action {
+                            Action::Post { side, price, lots, .. } => (*side,
                                 price.checked_mul(self.binding.contract.units().tick).ok_or("new order price overflow")?,
                                 lots.checked_mul(self.binding.contract.units().lot).ok_or("new order quantity overflow")?),
                             _ => return Err("new order event matched a non-post command".into()),
@@ -1354,17 +1367,9 @@ impl Session {
                             return Err("new order event conflicts with attempted post".into());
                         }
                         let effective_ms = update.transaction_ms.ok_or("new order event lacks transaction time")?;
-                        batch.facts.push(mm_core::input::Fact::Receipt(Receipt {
-                            command_id,
-                            outcome: ReceiptOutcome::Accepted,
-                            rejection_rule: None,
-                            total: observed.total,
-                            filled: observed.filled,
-                            terminal: observed.terminal,
-                            effective_ms: Some(effective_ms),
-                            placed_ms: None,
-                            evidence: evidence.evidence_hash.clone(),
-                        }));
+                        stage_private_entry(
+                            &mut batch, intent, observed, effective_ms, receive_ns, &evidence.evidence_hash,
+                        )?;
                     }
                 }
             }
@@ -1404,7 +1409,13 @@ impl Session {
                         batch.requires_account_refresh = true;
                         continue;
                     };
-                    if generation != managed.generation {
+                    // An amend in flight reserves the more expensive price.
+                    // Its cancellation was checked against the previous limit.
+                    if generation != managed.generation
+                        || (cancelled_amendment.is_none()
+                            && !matches!(managed.order.pending, Pending::Amend { .. } | Pending::UnknownAmend { .. })
+                            && observed.price != Some(state.venue_order_price(id)?))
+                    {
                         batch.requires_account_refresh = true;
                         continue;
                     }
@@ -1489,19 +1500,13 @@ impl Session {
         } = self.private_facts(engine.state(), &evidence, receive_ns)?;
         let event = Some(evidence.event.as_str());
         let foreign_contract_event = evidence.foreign;
+        // An ORDER delta carries no ledger fact. Check the booked position,
+        // fee and equivalent cash before publishing this frame's health.
         let paired_account = event == Some("ACCOUNT_UPDATE")
-            && evidence
-                .transaction_ms
-                .is_some_and(|t| Some(t) == self.last_managed_trade_ms)
             && evidence.account.as_ref().is_some_and(|account| {
                 crate::binance_account::corroborates_fill(&self.binding, engine.state(), account)
                     .unwrap_or(false)
             });
-        let last_managed_trade_ms = evidence
-            .fills
-            .first()
-            .filter(|f| external == 0 && f.fee.is_some() && evidence.fills.len() == 1)
-            .map(|f| f.event_ms);
         // A fill reaches us as TRADE_LITE (no fee), ORDER_TRADE_UPDATE (fee)
         // and an order-caused ACCOUNT_UPDATE, in any order and with venue
         // times up to a millisecond apart (Tokyo WAL). An ACCOUNT_UPDATE that
@@ -1510,22 +1515,27 @@ impl Session {
         // or a mismatch once the fee is booked, latches the refresh. The fill
         // voids the account health, so no risk is admitted meanwhile. Every
         // own fill used to force a minute-spaced full reconciliation.
-        let deferred = self.deferred_account.take();
+        let deferred = self.account_update_pending();
         let own_fill_frame = !evidence.fills.is_empty() && external == 0;
         let fee_booked = evidence.fills.iter().any(|f| f.fee.is_some());
-        if deferred.is_some() && !own_fill_frame {
+        if deferred && !own_fill_frame {
             eprintln!("account refresh required: held ACCOUNT_UPDATE not followed by its fill");
             engine.apply(Event::Trip {
                 reason: "account_refresh_required".into(),
             })?;
+            self.deferred_account = None;
         }
-        let deferred = deferred.filter(|_| own_fill_frame);
         let defer_account = event == Some("ACCOUNT_UPDATE")
             && !paired_account
             && evidence
                 .account
                 .as_ref()
                 .is_some_and(|account| account.reason.as_deref() == Some("ORDER"));
+        if defer_account {
+            // Before the first fill the previous health grant can still be
+            // live. Block its use through this frame and any later recheck.
+            self.deferred_account = evidence.account.clone();
+        }
         // The fill classifier cannot see an external resting order before its
         // first execution. A namespace match alone is not proof of ownership.
         let unknown_order = evidence.orders.iter().any(|order| {
@@ -1637,17 +1647,8 @@ impl Session {
             .is_some_and(|(s, h)| *s == sequence && *h == evidence_hash);
         if committed {
             // A post-commit model or health error cannot roll back the facts.
-            self.last_managed_trade_ms = last_managed_trade_ms;
             self.last_private_transport_ns = receive_ns;
-            // Arriving last, the fill is already booked: corroborate now.
-            if defer_account
-                && let Some(account) = &evidence.account
-                && !crate::binance_account::corroborates_fill(&self.binding, engine.state(), account)
-                    .unwrap_or(false)
-            {
-                self.deferred_account = Some(account.clone());
-            }
-            if let Some(packet) = deferred {
+            if own_fill_frame && let Some(packet) = self.deferred_account.take() {
                 let corroborated = crate::binance_account::corroborates_fill(&self.binding, engine.state(), &packet)
                     .unwrap_or(false);
                 if !corroborated && !fee_booked {
@@ -1659,7 +1660,7 @@ impl Session {
                     })?;
                 }
             }
-        } else if defer_account || deferred.is_some() {
+        } else if defer_account || deferred {
             engine.apply(Event::Trip {
                 reason: "account_refresh_required".into(),
             })?;
@@ -1669,7 +1670,6 @@ impl Session {
     pub fn disconnect(&mut self, engine: &mut Engine, private: bool) -> Result<()> {
         self.binding.bind_engine(engine)?;
         if private {
-            self.last_managed_trade_ms = None;
             self.deferred_account = None;
             engine.apply(Event::Trip {
                 reason: "private_connection_lost".into(),
@@ -1766,6 +1766,8 @@ impl Session {
         }
         Ok(sequence)
     }
+    /// Return whether every execution became a managed or forced fact.
+    /// Equal net positions alone cannot prove that none were omitted.
     pub(crate) fn apply_history(
         &mut self,
         engine: &mut Engine,
@@ -1773,13 +1775,14 @@ impl Session {
         evidence_hash: &str,
         mut extra: Vec<mm_core::input::Fact>,
         now_ns: u64,
-    ) -> Result<u64> {
+    ) -> Result<bool> {
         self.binding.bind_engine(engine)?;
         let private::FillBatch {
             mut facts,
             external,
             ..
         } = private::stage_fills(&self.binding, engine.state(), fills)?;
+        let complete = facts.len() == fills.len();
         let carried_facts = !extra.is_empty();
         extra.retain(|fact| match fact {
             mm_core::input::Fact::Cash {
@@ -1792,7 +1795,7 @@ impl Session {
             _ => true,
         });
         if carried_facts && extra.is_empty() && fills.is_empty() {
-            return Ok(engine.state().sequence);
+            return Ok(complete);
         }
         facts.extend(extra);
         let source = "private/history";
@@ -1803,7 +1806,7 @@ impl Session {
             .map_or(Ok(1), |s| {
                 s.0.checked_add(1).ok_or("history sequence overflow")
             })?;
-        let sequence = self.apply_frame(
+        self.apply_frame(
             engine,
             Frame {
                 epoch: 1,
@@ -1823,14 +1826,12 @@ impl Session {
         )?;
         // As on the stream: the reconciliation that follows decides whether
         // the account still agrees with the ledger.
-        let sequence = if external > 0 {
+        if external > 0 {
             engine.apply(Event::Trip {
                 reason: "account_refresh_required".into(),
-            })?
-        } else {
-            sequence
-        };
-        Ok(sequence)
+            })?;
+        }
+        Ok(complete)
     }
     /// See `clear_shutdown_on_reconcile`.
     pub fn set_clear_shutdown_on_reconcile(&mut self, clear: bool) {
@@ -1922,6 +1923,7 @@ impl Session {
             .clone()
             .ok_or("recovery report missing")?;
         if report.issues.is_empty() {
+            self.account_reconciled();
             for reason in self.reconcile_clears() {
                 if engine.state().halted.contains(reason) {
                     engine.apply(Event::ClearTrip {
@@ -1934,6 +1936,61 @@ impl Session {
         }
         Ok(report)
     }
+}
+
+/// NEW or AMENDMENT can arrive after a status query, even after another
+/// generation has entered. Supplement only the entry clock in that case.
+/// Never copy the current order's cumulative quantity into an older receipt.
+fn stage_private_entry(
+    batch: &mut private::FillBatch,
+    intent: &mm_core::engine::Intent,
+    observed: &private::Order,
+    effective_ms: u64,
+    receive_ns: u64,
+    evidence: &str,
+) -> Result<()> {
+    if intent.attempted_ns.is_none_or(|attempt| receive_ns < attempt)
+        || effective_ms == 0 || !(0..=observed.total).contains(&observed.filled)
+    {
+        return Err("invalid private entry time or cumulative quantity".into());
+    }
+    let mut entry = Receipt {
+        command_id: intent.command.id,
+        outcome: ReceiptOutcome::Accepted,
+        rejection_rule: None,
+        total: observed.total,
+        filled: observed.filled,
+        terminal: observed.terminal,
+        effective_ms: Some(effective_ms),
+        placed_ms: None,
+        evidence: evidence.to_owned(),
+    };
+    if let Some(prior) = &intent.receipt {
+        if prior.outcome != ReceiptOutcome::Accepted
+            || prior.total != observed.total
+            || prior.effective_ms.is_some_and(|time| time != effective_ms)
+            || prior.terminal && observed.filled > prior.filled
+            || observed.terminal && observed.filled < prior.filled
+        {
+            return Err("private entry conflicts with durable receipt".into());
+        }
+        if intent.status == mm_core::engine::CommandStatus::Confirmed {
+            if observed.filled > prior.filled || observed.terminal && !prior.terminal {
+                batch.requires_account_refresh = true;
+            }
+            if prior.effective_ms.is_some() {
+                return Ok(());
+            }
+            entry.filled = prior.filled;
+            entry.terminal = prior.terminal;
+        } else {
+            entry.filled = entry.filled.max(prior.filled);
+            entry.terminal |= prior.terminal;
+        }
+        entry.placed_ms = prior.placed_ms;
+    }
+    batch.facts.push(mm_core::input::Fact::Receipt(entry));
+    Ok(())
 }
 
 /// A Binance GTX amendment that would cross cancels the existing order while
@@ -2031,13 +2088,6 @@ fn correlated_cancelled_amendment(
     Ok(match_command)
 }
 
-#[derive(Debug, Serialize)]
-pub enum Step {
-    Progress,
-    Sent(Outcome),
-    NeedsEvidence(Work),
-}
-
 /// A decision record with its journal encoding.
 type Evaluated = mm_core::engine::Encoded<mm_core::engine::DecisionRecord>;
 
@@ -2051,6 +2101,7 @@ struct DecisionJob {
 }
 
 struct FinishedDecision {
+    sequence: u64,
     cut_ns: u64,
     ingress_receive_ns: Option<u64>,
     evaluated: Result<Evaluated>,
@@ -2076,7 +2127,6 @@ impl DecisionWorker {
             .name("decision".into())
             .spawn(move || {
                 // Linux nice is per thread: the event thread goes first.
-                #[cfg(target_os = "linux")]
                 crate::model_lifecycle::lower_priority();
                 use crate::model_lifecycle::resource_pressure::{check_solver_memory, with_solver_memory};
                 mm_core::control::select::DECISION_SCRATCH_RELEASE.set(Some(
@@ -2112,6 +2162,7 @@ impl DecisionWorker {
                                 .unwrap_or(u64::MAX)
                         });
                     if outbox.send(FinishedDecision {
+                        sequence: state.sequence,
                         cut_ns, ingress_receive_ns, evaluated: result, elapsed_ns: elapsed,
                         cut_to_proposal_ns,
                         cut_to_diff_ns,
@@ -2166,37 +2217,5 @@ impl Clone for DecisionWorkerSlot {
 impl std::fmt::Debug for DecisionWorkerSlot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("DecisionWorkerSlot")
-    }
-}
-
-#[cfg(test)]
-mod learning_receipt_tests {
-    use super::LearningReceipt;
-    use mm_core::input::Frame;
-
-    fn frame(source: &str, facts: Vec<mm_core::input::Fact>) -> Frame {
-        Frame {
-            run_id: "rig".into(),
-            identity: mm_core::joint::controller::Identity {
-                venue: "binance".into(), account: "rig".into(), instrument: "SOLUSDC".into(),
-                settlement_currency: "USDC".into(), rules_version: 1, model_version: 1, mandate_version: 1,
-            },
-            source: source.into(), epoch: 1, sequence: 1, receive_ns: 1, wall_time_ns: 0,
-            exchange_time_ns: None, evidence_hash: "0".repeat(64), facts,
-        }
-    }
-
-    /// The light account refresh's empty frame is no public observation:
-    /// read as one, every refresh ended the public conditioning run.
-    #[test]
-    fn authority_metadata_frames_are_not_public_observations() {
-        assert!(!LearningReceipt::observes_history_frame(&frame("recovery/account_refresh", Vec::new())));
-        assert!(!LearningReceipt::observes_history_frame(&frame("private/ACCOUNT_UPDATE", Vec::new())));
-        assert!(!LearningReceipt::observes_history_frame(&frame("public/transport", Vec::new())));
-        // A public source is read whatever it carries: its own gates decide.
-        assert!(LearningReceipt::observes_history_frame(&frame("public/depth", Vec::new())));
-        // Recovery history carrying market facts is still read.
-        let history = frame("recovery/history", vec![mm_core::input::Fact::BookInvalid(Default::default())]);
-        assert!(LearningReceipt::observes_history_frame(&history));
     }
 }

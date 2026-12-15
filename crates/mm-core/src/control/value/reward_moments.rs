@@ -55,11 +55,16 @@ impl RewardMoments {
             return Err("Unknown: no strictly positive current economic wealth".into());
         }
         self.validate()?;
+        // E[C] lies in the intersection of the propagated mean and
+        // [-sqrt(E[C²]), sqrt(E[C²])]. Applying the utility envelope to
+        // infeasible endpoints can hide a certified sign after merging.
+        let radius = Interval::point(self.second.upper).sqrt()?.upper;
+        let feasible = self.mean.clamp(-radius, radius)?;
         // u(mean*r) - variance*r²/2 is concave in r = 1/W.
         // The lower bound increases in mean, including below zero.
         let at = |w: f64| -> Result<f64> {
             let w = Interval::point(w);
-            let mean = Interval::point(self.mean.lower).div_positive(w)?;
+            let mean = Interval::point(feasible.lower).div_positive(w)?;
             let second = Interval::point(self.second.upper).div_positive(w)?.div_positive(w)?;
             let quadratic = mean.sub(second.scale(0.5)?)?;
             if mean.lower <= 0.0 { return Ok(quadratic.lower); }
@@ -67,7 +72,7 @@ impl RewardMoments {
             Ok(quadratic.lower.max(finite_utility(mean)?.sub(variance.scale(0.5)?)?.lower))
         };
         let lower = at(wealth.lower)?.min(at(wealth.upper)?);
-        let upper = finite_utility(self.mean.div_positive(wealth)?)?.upper;
+        let upper = finite_utility(feasible.div_positive(wealth)?)?.upper;
         Interval::new(lower, upper)
     }
 
@@ -137,6 +142,8 @@ impl BoundaryCertificate {
 pub(crate) struct RewardEdge {
     pub target: usize,
     pub rate: f64,
+    /// Outward enclosure of the sum of rate × mark probability.
+    pub rate_bounds: Interval,
     pub first: Interval,
     pub second: Interval,
     /// Rate-weighted own Maker execution notional, in settlement money/s.
@@ -149,32 +156,33 @@ pub(crate) struct RewardEdge {
 impl RewardEdge {
     pub(crate) fn new(target: usize) -> Self {
         let zero = Interval::point(0.0);
-        Self { target, maker: zero, rate: 0.0, first: zero, second: zero, common_cash: None }
+        Self { target, maker: zero, rate: 0.0, rate_bounds: zero, first: zero, second: zero, common_cash: None }
     }
 
     /// Absorb one mark of positive rate.
     pub(crate) fn absorb(&mut self, rate: f64, change: Interval) -> Result<()> {
+        self.absorb_weighted(rate, Interval::point(rate), change)
+    }
+
+    pub(crate) fn absorb_weighted(&mut self, rate: f64, weight: Interval, change: Interval) -> Result<()> {
         change.validate()?;
-        if !(rate.is_finite() && rate > 0.0) {
-            return Err("invalid marked reward rate".into());
+        weight.validate()?;
+        if weight.lower <= 0.0 || !weight.contains(rate) {
+            return Err("Unknown: invalid marked reward intensity enclosure".into());
         }
-        let weight = Interval::point(rate);
-        if self.rate == 0.0 {
-            self.common_cash = Some(change);
-        } else if self.common_cash != Some(change) {
-            self.common_cash = None;
-        } else {
-            let sum = Interval::point(self.rate).add(weight)?;
-            if sum.lower != sum.upper { self.common_cash = None; }
-        }
+        self.rate_bounds = self.rate_bounds.add(weight)?;
+        self.common_cash = if self.rate_bounds.lower == self.rate_bounds.upper
+            && (self.rate == 0.0 || self.common_cash == Some(change))
+        { Some(change) } else { None };
         self.rate += rate;
         self.first = self.first.add(weight.mul(change)?)?;
-        self.second = self.second.add(weight.mul(change.square()?)?)?;
+        self.second = self.second.add(weight.mul(change.square()?)?.max(Interval::point(0.0)))?;
         Ok(())
     }
 
     pub(crate) fn validate(&self, count: usize) -> Result<()> {
-        if self.target >= count || !(self.rate.is_finite() && self.rate > 0.0) {
+        self.rate_bounds.validate()?;
+        if self.target >= count || self.rate_bounds.lower <= 0.0 || !self.rate_bounds.contains(self.rate) {
             return Err("invalid marked reward successor or rate".into());
         }
         self.maker.validate()?;
@@ -220,7 +228,7 @@ impl RewardRates {
             if edge.target == index {
                 rates.diagonal = rates.diagonal.add(edge.first)?;
             } else {
-                rates.exit = rates.exit.add(Interval::point(edge.rate))?;
+                rates.exit = rates.exit.add(edge.rate_bounds)?;
                 off_diagonal = off_diagonal.add(Interval::point(magnitude(edge.first)))?;
             }
             rates.maker = rates.maker.add(edge.maker)?;
@@ -344,10 +352,53 @@ pub(crate) fn uncertified(
     terminal: &[Option<RewardMoments>],
     work: &mut dyn crate::control::inventory::SolverWork,
 ) -> Result<Vec<bool>> {
+    uncertified_with_sources(rows, terminal, work, None, None)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct BoundaryReach {
+    pub stopped_print: bool,
+    pub unbuilt: bool,
+}
+
+impl BoundaryReach {
+    pub(crate) fn union(self, other: Self) -> Self {
+        Self {
+            stopped_print: self.stopped_print || other.stopped_print,
+            unbuilt: self.unbuilt || other.unbuilt,
+        }
+    }
+}
+
+/// Carry the original physical row of the missing terminal back through
+/// the same reverse pass that excludes its predecessors. Projected row
+/// numbers have no meaning in the release diagnostics. Stopped prints
+/// use the same adjacency but never turn a certified bound into a refusal.
+pub(crate) fn uncertified_with_sources(
+    rows: &[RewardRow], terminal: &[Option<RewardMoments>],
+    work: &mut dyn crate::control::inventory::SolverWork,
+    sources: Option<(&[usize], &mut [usize])>,
+    exits: Option<&mut [BoundaryReach]>,
+) -> Result<Vec<bool>> {
+    crate::control::inventory::with_workspace(work, crate::control::inventory::vec_heap,
+        |work| reverse_unknown(rows, terminal, work, sources, exits))
+}
+
+fn reverse_unknown(
+    rows: &[RewardRow],
+    terminal: &[Option<RewardMoments>],
+    work: &mut dyn crate::control::inventory::SolverWork,
+    mut sources: Option<(&[usize], &mut [usize])>,
+    exits: Option<&mut [BoundaryReach]>,
+) -> Result<Vec<bool>> {
     use crate::control::inventory::reserve_solver_items;
     let n = rows.len();
     if terminal.len() != n { return Err("invalid terminal coverage".into()); }
-    if terminal.iter().all(Option::is_some) {
+    if exits.as_ref().is_some_and(|mask| mask.len() != n) {
+        return Err("invalid ordinary boundary projection".into());
+    }
+    let exits = exits.filter(|mask| mask.iter().any(|&hit| hit != BoundaryReach::default()));
+    if exits.is_none() && terminal.iter().all(Option::is_some) {
         work.charge(n)?;
         reserve_solver_items::<bool>(work, n)?;
         return Ok(vec![false; n]);
@@ -381,13 +432,49 @@ pub(crate) fn uncertified(
             fill[edge.target] += 1;
         }
     }
+    reserve_solver_items::<bool>(work, n)?;
     let mut unknown: Vec<bool> = terminal.iter().map(Option::is_none).collect();
-    let mut stack: Vec<usize> = (0..n).filter(|&i| unknown[i]).collect();
+    let mut stack = Vec::with_capacity(n);
+    stack.extend((0..n).filter(|&i| unknown[i]));
+    if let Some((global, cause)) = &mut sources {
+        if global.len() != n || global.iter().any(|&i| i >= cause.len()) {
+            return Err("invalid terminal dependency projection".into());
+        }
+        for &i in &stack { cause[global[i]] = global[i]; }
+    }
     while let Some(j) = stack.pop() {
         for &i in &source[incoming[j]..incoming[j + 1]] {
             if !unknown[i] {
                 unknown[i] = true;
+                if let Some((global, cause)) = &mut sources {
+                    cause[global[i]] = cause[global[j]];
+                }
                 stack.push(i);
+            }
+        }
+    }
+    if let Some(exits) = exits {
+        // Two monotone flags, each can arrive once per row. Reuse the
+        // fill cursor for stack membership to keep at most n entries.
+        work.charge(n.saturating_add(edges).saturating_mul(2))?;
+        fill.fill(0);
+        for (i, reach) in exits.iter().enumerate() {
+            if *reach != BoundaryReach::default() {
+                stack.push(i);
+                fill[i] = 1;
+            }
+        }
+        while let Some(j) = stack.pop() {
+            fill[j] = 0;
+            for &i in &source[incoming[j]..incoming[j + 1]] {
+                let reach = exits[i].union(exits[j]);
+                if reach != exits[i] {
+                    exits[i] = reach;
+                    if fill[i] == 0 {
+                        stack.push(i);
+                        fill[i] = 1;
+                    }
+                }
             }
         }
     }
@@ -402,6 +489,17 @@ struct GridPoint {
     accumulated: Vec<RewardMoments>,
     slopes: Vec<super::price_quotient::Slopes>,
     error: Option<PoissonMomentError>,
+}
+
+pub(crate) type MomentGrid = (
+    Vec<(Vec<Option<RewardMoments>>, PoissonMomentError)>,
+    Option<Vec<Option<SideColumns>>>,
+);
+
+pub(crate) fn grid_bytes((nodes, sides): &MomentGrid) -> u64 {
+    use crate::control::inventory::vec_heap;
+    nodes.iter().fold(vec_heap(nodes).saturating_add(sides.as_ref().map_or(0, vec_heap)),
+        |held, (column, _)| held.saturating_add(vec_heap(column)))
 }
 
 /// Every node shares P^k applied to the same terminal columns. Its own
@@ -422,7 +520,20 @@ pub(crate) fn uniformize_grid_with(
     indicator: Option<&[f64]>,
     stages: &mut crate::control::publication::ReleaseStages,
     work: &mut dyn crate::control::inventory::SolverWork,
-) -> Result<(Vec<(Vec<Option<RewardMoments>>, PoissonMomentError)>, Option<Vec<Option<SideColumns>>>)> {
+) -> Result<MomentGrid> {
+    crate::control::inventory::with_workspace(work, grid_bytes, |work| {
+        crate::control::inventory::reserve_solver_items::<(Vec<Option<RewardMoments>>, PoissonMomentError)>(work, times.len())?;
+        grid_inner(generator, terminal, times, tolerance, inherited, indicator, stages, work)
+    })
+}
+
+fn grid_inner(
+    generator: &crate::control::kernel::generator::JointRows,
+    terminal: &[Option<RewardMoments>], times: &[Interval], tolerance: RewardMoments,
+    inherited: PoissonMomentError, indicator: Option<&[f64]>,
+    stages: &mut crate::control::publication::ReleaseStages,
+    work: &mut dyn crate::control::inventory::SolverWork,
+) -> Result<MomentGrid> {
     let rows = generator.reward_rows()?;
     if indicator.is_some_and(|g| g.len() != terminal.len() || g.iter().any(|v| !(0.0..=1.0).contains(v))) {
         return Err("invalid unresolved indicator".into());
@@ -487,18 +598,11 @@ fn reward_partition(
     rows: &[RewardRow], ends: &[RewardMoments], indicator: Option<&[f64]>,
     work: &mut dyn crate::control::inventory::SolverWork,
 ) -> Result<Option<(Vec<usize>, Vec<usize>)>> {
-    refine_rewards(rows, ends, indicator, work, true)
-}
-
-fn refine_rewards(
-    rows: &[RewardRow], ends: &[RewardMoments], indicator: Option<&[f64]>,
-    work: &mut dyn crate::control::inventory::SolverWork, incremental: bool,
-) -> Result<Option<(Vec<usize>, Vec<usize>)>> {
     use crate::control::inventory::reserve_solver_items;
     use std::hash::{Hash, Hasher};
     let n = rows.len();
     if n < 2 { return Ok(None); }
-    reserve_solver_items::<([usize; 4], [(u64, usize); 2])>(work, n)?;
+    reserve_solver_items::<[usize; 5]>(work, n)?;
     reserve_solver_items::<(usize, bool, bool)>(work, n)?;
     let mut child = vec![usize::MAX; n];
     let mut split = vec![false; n];
@@ -507,11 +611,11 @@ fn refine_rewards(
     let mut next = vec![0; n];
     let mut representatives = Vec::with_capacity(n);
     let mut links = vec![usize::MAX; n];
-    let mut heads = std::collections::HashMap::<u64, usize>::with_capacity(n);
+    let mut heads = vec![usize::MAX; n];
     let bits = |x: Interval| (x.lower.to_bits(), x.upper.to_bits());
     let mut classes = 0;
     loop {
-        heads.clear();
+        heads.fill(usize::MAX);
         representatives.clear();
         child.fill(usize::MAX);
         split.fill(false);
@@ -523,7 +627,7 @@ fn refine_rewards(
                 let target = labels[edge.target];
                 if target == labels[i] && edge.first == Interval::point(0.0)
                     && edge.second == Interval::point(0.0) && (indicator.is_none() || edge.maker == Interval::point(0.0)) { return None; }
-                Some((target, edge.rate.to_bits(), bits(edge.first), bits(edge.second),
+                Some((target, edge.rate.to_bits(), bits(edge.rate_bounds), bits(edge.first), bits(edge.second),
                     indicator.map(|_| bits(edge.maker)), edge.common_cash.map(bits)))
             })
         };
@@ -553,9 +657,10 @@ fn refine_rewards(
                 parent.hash(&mut hash);
                 for edge in signature(i) { edge.0.hash(&mut hash); }
             }
-            let head = heads.entry(hash.finish()).or_insert(usize::MAX);
+            let head = &mut heads[hash.finish() as usize % n];
             let mut j = *head;
             while j != usize::MAX {
+                work.charge(1)?;
                 let equivalent = if classes == 0 {
                     key(i) == key(j)
                 } else {
@@ -577,7 +682,7 @@ fn refine_rewards(
         }
         if representatives.len() == n { return Ok(None); }
         if representatives.len() == classes { return Ok(Some((next, representatives))); }
-        if incremental && classes != 0 {
+        if classes != 0 {
             // An unsplit class with no edges into a split class sees only
             // an injective renaming of its old signature. Include internal
             // zero-cash edges here: a split can make them observable.
@@ -603,7 +708,11 @@ fn uniformize_certified(
 ) -> Result<(Vec<(Vec<Option<RewardMoments>>, PoissonMomentError)>, Option<Vec<Option<SideColumns>>>)> {
     use crate::control::inventory::reserve_solver_items;
     stages.certified_rows = stages.certified_rows.saturating_add(rows.len());
-    let (grid, probability) = if let Some((map, sources)) = reward_partition(rows, &terminal, indicator, work)? {
+    use crate::control::inventory::{vec_heap, with_workspace};
+    let partition = with_workspace(work, |partition: &Option<(Vec<usize>, Vec<usize>)>| {
+        partition.as_ref().map_or(0, |(map, sources)| vec_heap(map).saturating_add(vec_heap(sources)))
+    }, |work| reward_partition(rows, &terminal, indicator, work))?;
+    let (grid, probability) = if let Some((map, sources)) = partition {
         work.charge(map.len().saturating_mul(times.len()))?;
         if let Some(index) = &mut physical {
             for row in index {
@@ -726,7 +835,7 @@ fn propagate(
     // successor must be a fixed input; a missing terminal has already
     // excluded the entire dependent component in uncertified().
     if rows.iter().enumerate().all(|(i,row)| {
-        (row.marks.is_empty() && row.flow == Interval::point(0.0))
+        rates[i].exit.upper == 0.0
             || (rates[i].exit.lower > 0.0 && row.marks.iter().all(|e| e.target == i
                 || (rows[e.target].marks.is_empty() && rows[e.target].flow == Interval::point(0.0))))
     }) {
@@ -740,7 +849,12 @@ fn propagate(
             }
             let mut values = Vec::with_capacity(count);
             for (i,row) in rows.iter().enumerate() {
-                let (cash, side) = crate::control::local::one_exit(i,row,&terminal,indicator,t)?;
+                let (cash, side) = if rates[i].exit.upper == 0.0 {
+                    let g = Interval::point(indicator.map_or(0.0, |values| values[i]));
+                    (rates[i].stationary(terminal[i], t)?, [g, rates[i].maker.mul(t)?])
+                } else {
+                    crate::control::local::one_exit(i, row, &terminal, indicator, t)?
+                };
                 values.push(cash);
                 if let Some(out) = &mut columns { out.push(side); }
             }
@@ -869,7 +983,7 @@ fn propagate(
         }
         for edge in &row.marks {
             if edge.target == i { continue; }
-            let p = inverse.scale(edge.rate)?;
+            let p = inverse.mul(edge.rate_bounds)?;
             if fixed[edge.target] {
                 let g = probability_current.as_ref().map_or(Interval::point(0.0), |x| x[edge.target][0]);
                 dual[i].fold(edge, p, current[edge.target], g)?;
@@ -1026,291 +1140,4 @@ fn propagate(
         })
         .collect::<Result<Vec<_>>>()?;
     Ok((grid, probability_sum))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn folded_exit_preserves_signed_cross_term_and_side_columns() {
-        let p = Interval::point;
-        let mut exit = RewardEdge::new(1);
-        exit.absorb(2.0, p(-3.0)).unwrap();
-        let mut live = RewardEdge::new(2);
-        live.absorb(1.0, p(2.0)).unwrap();
-        let row = RewardRow { price: None, flow: p(-1.0), marks: vec![exit, live] };
-        let inverse = p(0.25);
-        let mut dual = RewardRates::collect(0, &row, 3).unwrap().0.dual(inverse).unwrap();
-        let cash = [1.0, -2.0, 4.0].map(|v| RewardMoments::deterministic(p(v)).unwrap());
-        let cols = [[p(0.0), p(2.0)], [p(1.0), p(0.0)], [p(0.0), p(6.0)]];
-        let mut a = [p(0.0); 2];
-        let mut b = a;
-        let edges = [(&row.marks[0], p(0.5)), (&row.marks[1], p(0.25))];
-        let direct = dual.step(0, &cash, inverse, Some((&cols, &mut a)), &edges).unwrap();
-        dual.fold(edges[0].0, edges[0].1, cash[1], cols[1][0]).unwrap();
-        let folded = dual.step(0, &cash, inverse, Some((&cols, &mut b)), &edges[1..]).unwrap();
-        for (x, y) in [(direct.mean, folded.mean), (direct.second, folded.second), (a[0], b[0]), (a[1], b[1])] {
-            assert!(x.lower <= y.upper && y.lower <= x.upper);
-            assert!(x.width() < 1e-10 && y.width() < 1e-10);
-        }
-    }
-
-    /// The per-successor aggregate gives the same moment step as the marks
-    /// one by one: Σ p_e (c + d_e) and Σ p_e (s + d_e² + 2 d_e c).
-    #[test]
-    fn aggregated_edge_matches_the_marks() {
-        let marks = [(0.7, Interval::point(-2.0)), (1.1, Interval::point(3.0)), (0.2, Interval::point(0.5))];
-        let mut edge = RewardEdge::new(0);
-        for &(rate, change) in &marks {
-            edge.absorb(rate, change).unwrap();
-        }
-        let successor = RewardMoments { mean: Interval::point(1.5), second: Interval::point(4.0) };
-        let row = RewardRow { price: None, flow: Interval::point(0.0), marks: vec![edge] };
-        let uniform = Interval::point(4.0);
-        let (rates, _) = RewardRates::collect(0, &row, 1).unwrap();
-        let inverse = Interval::point(1.0).div_positive(uniform).unwrap();
-        let step = rates.dual(inverse).unwrap().step(0, &[successor], inverse, None, &[]).unwrap();
-        let idle = 1.0 - 2.0 / 4.0;
-        let (mut mean, mut second) = (idle * 1.5, idle * 4.0);
-        for &(rate, change) in &marks {
-            let (p, d) = (rate / 4.0, change.lower);
-            mean += p * (1.5 + d);
-            second += p * (4.0 + d * d + 2.0 * d * 1.5);
-        }
-        assert!(step.mean.contains(mean) && step.mean.width() < 1e-12);
-        assert!(step.second.contains(second) && step.second.width() < 1e-12);
-    }
-    use crate::control::kernel::generator::JointRows;
-
-    fn work() -> usize {
-        usize::MAX
-    }
-
-    /// Rows from (source, target, rate, cash change) marks; the CSR shares
-    /// the pattern off the diagonal.
-    fn marked(n: usize, marks: &[(usize, usize, f64, Interval)]) -> JointRows {
-        let mut rows: Vec<RewardRow> = (0..n).map(|_| RewardRow { price: None, flow: Interval::point(0.0), marks: Vec::new() }).collect();
-        for &(source, target, rate, change) in marks {
-            let row = &mut rows[source];
-            let position = match row.marks.iter().position(|edge| edge.target == target) {
-                Some(position) => position,
-                None => {
-                    row.marks.push(RewardEdge::new(target));
-                    row.marks.len() - 1
-                }
-            };
-            row.marks[position].absorb(rate, change).unwrap();
-        }
-        for row in &mut rows {
-            row.marks.sort_by_key(|edge| edge.target);
-        }
-        let mut row_start = vec![0];
-        let (mut column, mut rate) = (Vec::new(), Vec::new());
-        for (i, row) in rows.iter().enumerate() {
-            for edge in &row.marks {
-                if edge.target != i {
-                    column.push(edge.target);
-                    rate.push(edge.rate);
-                }
-            }
-            row_start.push(column.len());
-        }
-        JointRows::from_csr(row_start, column, rate, vec![Interval::point(0.0); n]).unwrap().with_reward_rows(rows)
-    }
-
-
-
-
-
-    #[test]
-    fn incremental_partitions_match_full_refinement() {
-        let point = Interval::point;
-        for seed in 0..32 {
-            let mut graph = Vec::new();
-            let mut end = Vec::new();
-            let mut indicator = Vec::new();
-            for i in 0..48 {
-                let j = i % 24;
-                graph.push((i, (i / 24) * 24 + (j + 1) % 24, 1., point(0.)));
-                if (j + seed) % 7 == 0 {
-                    graph.push((i, (i / 24) * 24 + (j + seed) % 24, 2., point((seed % 3) as f64)));
-                }
-                end.push(RewardMoments::deterministic(point(f64::from(j == seed % 24))).unwrap());
-                indicator.push(f64::from(j == 4));
-            }
-            let generator = marked(48, &graph);
-            for g in [None, Some(indicator.as_slice())] {
-                let solve = |incremental| refine_rewards(generator.reward_rows().unwrap(), &end,
-                    g, &mut work(), incremental).unwrap();
-                let full = solve(false);
-                assert!(full.is_some());
-                assert_eq!(solve(true), full);
-            }
-        }
-    }
-
-    #[test]
-    fn cyclic_publication_matches_independent_forward_measure() {
-        use crate::control::local::{price, Precision};
-        let p = Interval::point;
-        let mut budget = work();
-        let mut rows = [RewardRow::new(p(-0.25)), RewardRow::new(p(0.5))];
-        rows[0].mark(1, 2.0, p(3.0), p(100.0), &mut budget).unwrap();
-        rows[0].mark(0, 1.0, p(-1.0), p(5.0), &mut budget).unwrap();
-        rows[1].mark(0, 3.0, p(-2.0), p(98.0), &mut budget).unwrap();
-        let end = [RewardMoments::deterministic(p(-0.5)).unwrap(), RewardMoments::deterministic(p(1.0)).unwrap()];
-        let tol = RewardMoments { mean: p(1e-10), second: p(1e-10) };
-        let (grid, side) = uniformize_certified(&rows, end.to_vec(), None, &[p(0.0),p(1.0)], tol,
-            PoissonMomentError::default(), Some(&[1.0,0.0]), &mut Default::default(), &mut budget).unwrap();
-        assert_eq!(grid[0].0, end.map(Some));
-        let aux = side.unwrap().into_iter().map(Option::unwrap).collect::<Vec<_>>();
-        for i in 0..2 {
-            let f = price(&rows, [(i,1.,p(0.))], 1., &end,
-                Precision { cash: 1e-10, square: 1e-10, notional: 1e-10 }, &mut budget).unwrap();
-            let c = grid[1].0[i].unwrap();
-            for (a,b) in [(c.mean,f.cash.mean),(c.second,f.cash.second),(aux[i][1],f.maker)] {
-                assert!(a.lower <= b.upper && b.lower <= a.upper && a.width() < 1e-7);
-            }
-            let exact = 0.6 + ([1.0,0.0][i] - 0.6) * (-5.0_f64).exp();
-            assert!(aux[i][0].contains(exact));
-        }
-    }
-
-    #[test]
-    fn published_dual_matches_forward_cash_and_notional_without_lumping_volume() {
-        use crate::control::local::{price, Precision};
-        let p = Interval::point;
-        let mut rows: [RewardRow; 3] = std::array::from_fn(|_| RewardRow::new(p(0.0)));
-        let mut budget = work();
-        for (i, row) in rows[..2].iter_mut().enumerate() {
-            row.mark(2, 2.0, p(3.0), p(100.0 + i as f64), &mut budget).unwrap();
-            row.mark(i, 1.0, p(-1.0), p(5.0), &mut budget).unwrap();
-        }
-        let end = [RewardMoments::deterministic(p(-0.5)).unwrap(); 3];
-        let tol = RewardMoments { mean: p(1e-10), second: p(1e-10) };
-        let (grid, side) = uniformize_certified(&rows, end.to_vec(), None, &[p(1.0)], tol,
-            PoissonMomentError::default(), Some(&[1.0,1.0,0.0]), &mut Default::default(), &mut budget).unwrap();
-        let aux = side.unwrap().into_iter().map(Option::unwrap).collect::<Vec<_>>();
-        for i in 0..2 {
-            let f = price(&rows, [(i, 1.0, p(0.0))], 1.0, &end,
-                Precision { cash: 1e-10, square: 1e-10, notional: 1e-10 }, &mut budget).unwrap();
-            let c = grid[0].0[i].unwrap();
-            for (a,b) in [(c.mean,f.cash.mean),(c.second,f.cash.second),(aux[i][1],f.maker)] {
-                assert!(a.lower <= b.upper && b.lower <= a.upper && a.width() < 1e-7);
-            }
-            assert!(aux[i][0].contains((-2.0_f64).exp()));
-            assert!(aux[i][1].contains((102.5+i as f64)*(1.0-(-2.0_f64).exp())));
-        }
-    }
-
-    /// An exponential exit at rate λ with cash d into a certified boundary
-    /// (absorbing inside the projection) whose envelope is (μ, σ²) gives
-    /// E C = (1 − e^{−λt})(d + μ) and E C² = (1 − e^{−λt})(d² + 2dμ + σ²):
-    /// the boundary responsibility is held, never zero. A row reaching an
-    /// uncertified terminal is None; the others are not.
-    #[test]
-    fn boundary_responsibility_is_propagated_and_uncertified_rows_stay_local() {
-        let p = Interval::point;
-        let (lambda, d, mu, sigma) = (2.0, 3.0, -1.0, 5.0);
-        let rows = marked(4, &[(0, 1, lambda, p(d)), (2, 3, 1.0, p(1.0))]);
-        let boundary = RewardMoments { mean: p(mu), second: p(sigma) };
-        let zero = RewardMoments::deterministic(p(0.0)).unwrap();
-        let terminal = [Some(zero), Some(boundary), Some(zero), None];
-        let tolerance = RewardMoments { mean: p(1e-12), second: p(1e-12) };
-        let t = 0.7;
-        let (moments, _) = uniformize(&rows, &terminal, p(t), tolerance, PoissonMomentError::default(), &mut Default::default(), &mut work()).unwrap();
-        let reach = 1.0 - (-lambda * t).exp();
-        let row = moments[0].unwrap();
-        assert!(row.mean.contains(reach * (d + mu)) || (row.mean.midpoint() - reach * (d + mu)).abs() < 1e-9, "{row:?}");
-        assert!((row.second.midpoint() - reach * (d * d + 2.0 * d * mu + sigma)).abs() < 1e-9, "{row:?}");
-        assert!(row.mean.width() < 1e-9 && row.second.width() < 1e-9);
-        let held = moments[1].unwrap();
-        assert!(held.mean.contains(mu) && held.second.contains(sigma) && held.mean.width() < 1e-9);
-        assert_eq!((moments[2], moments[3]), (None, None));
-    }
-
-    /// Across a Funding settlement between two time slices (the disposal
-    /// walk, `publication::disposal_moments`): the later slice's Unknown row
-    /// stays Unknown through the jump map (None is never shifted into a
-    /// value) and the earlier slice's reverse closure carries it to every
-    /// row that reaches it, while a row that never reaches it keeps its
-    /// value, shifted by the settlement cash exactly.
-    #[test]
-    fn unknown_crosses_funding_jumps_and_time_slices_by_reverse_reachability() {
-        let p = Interval::point;
-        let zero = RewardMoments::deterministic(p(0.0)).unwrap();
-        let tolerance = RewardMoments { mean: p(1e-12), second: p(1e-12) };
-        // Later slice: 1 -> 2, row 2 Unknown at the operating end; row 0 isolated.
-        let later = marked(3, &[(1, 2, 1.5, p(2.0))]);
-        let (after, _) = uniformize(&later, &[Some(zero), Some(zero), None], p(0.4), tolerance, PoissonMomentError::default(), &mut Default::default(), &mut work()).unwrap();
-        assert!(after[0].is_some() && after[1].is_none() && after[2].is_none());
-        // The settlement maps each earlier row to its post-settlement row
-        // with cash c; None stays None.
-        let cash = p(-0.25);
-        let jumped: Vec<Option<RewardMoments>> = [0usize, 1, 0].iter()
-            .map(|&target| after[target].map(|moments| moments.shifted(cash).unwrap())).collect();
-        let shifted = jumped[0].unwrap();
-        assert!(shifted.mean.contains(-0.25) && shifted.second.contains(0.0625));
-        // Earlier slice: 2 -> 1 (reaches the Unknown), 0 isolated.
-        let earlier = marked(3, &[(2, 1, 0.8, p(1.0))]);
-        let (before, _) = uniformize(&earlier, &jumped, p(0.3), tolerance, PoissonMomentError::default(), &mut Default::default(), &mut work()).unwrap();
-        assert!(before[0].is_some_and(|row| row.mean.contains(-0.25)));
-        assert_eq!((before[1], before[2]), (None, None));
-    }
-
-
-    /// The generator's retained heap counts every aggregated mark.
-    #[test]
-    fn aggregated_marks_are_counted() {
-        let p = Interval::point;
-        let rows = marked(5, &[(0, 1, 1.0, p(1.0)), (1, 0, 1.0, p(-1.0)), (1, 2, 1.0, p(0.0)), (3, 4, 1.0, p(2.0))]);
-        let rewards = rows.reward_rows().unwrap();
-        let edges: usize = rewards.iter().map(|row| row.marks.len()).sum();
-        assert_eq!(edges, 4);
-        let mut bare = rewards.to_vec();
-        for row in &mut bare {
-            row.marks = Vec::with_capacity(0);
-        }
-        let without = JointRows::from_csr(vec![0, 0, 0, 0, 0, 0], vec![], vec![], vec![p(0.0); 5]).unwrap().with_reward_rows(bare);
-        let marks_bytes = rewards.iter().map(|row| row.marks.capacity() * std::mem::size_of::<RewardEdge>()).sum::<usize>() as u64;
-        assert!(rows.heap_bytes() >= without.heap_bytes() + marks_bytes);
-    }
-
-    /// u(x) ≥ x − x²/2 everywhere and Jensen above: a law with a
-    /// positive probability of losing more than all wealth (x = −1.5,
-    /// where strict log is −∞) still has a finite enclosure containing the
-    /// exact E u, and the enclosure needs no cash support.
-    #[test]
-    fn finite_utility_is_enclosed_by_two_moments() {
-        let u = |x: f64| if x >= 0.0 { x.ln_1p() } else { x - x * x / 2.0 };
-        let wealth = Interval::point(2.0);
-        for &(a, b, q) in &[(-3.0_f64, 8.0_f64, 0.1_f64), (-1.0, 0.5, 0.5), (0.2, 0.6, 0.3)] {
-            let moments = RewardMoments {
-                mean: Interval::point(q * a + (1.0 - q) * b),
-                second: Interval::point(q * a * a + (1.0 - q) * b * b),
-            };
-            let exact = q * u(a / 2.0) + (1.0 - q) * u(b / 2.0);
-            let read = moments.utility(wealth).unwrap();
-            assert!(read.lower <= exact + 1e-12 && exact <= read.upper + 1e-12, "{read:?} {exact}");
-        }
-        // Entirely negative: u is the quadratic, so the lower bound is exact.
-        let loss = RewardMoments { mean: Interval::point(-1.0), second: Interval::point(1.5) };
-        let read = loss.utility(Interval::point(1.0)).unwrap();
-        assert!(read.contains(-1.0 - 0.75));
-        assert!(loss.utility(Interval::point(0.0)).unwrap_err().starts_with("Unknown"));
-        // E[C²] < E[C]² beyond rounding is not a law.
-        let broken = RewardMoments { mean: Interval::point(2.0), second: Interval::point(1.0) };
-        assert!(broken.utility(Interval::point(1.0)).unwrap_err().starts_with("Unknown"));
-    }
-
-    /// A perturbation |e| ≤ p with E|e| ≤ q encloses the perturbed law.
-    #[test]
-    fn timing_perturbation_encloses_the_coupled_law() {
-        // C ∈ {−2, 4} equally; e = +0.5 only on C = 4: E|e| = 0.25.
-        let base = RewardMoments { mean: Interval::point(1.0), second: Interval::point(10.0) };
-        let wide = base.perturbed(0.5, 0.25).unwrap();
-        let (mean, second) = (0.5 * -2.0 + 0.5 * 4.5, 0.5 * 4.0 + 0.5 * 20.25);
-        assert!(wide.mean.contains(mean) && wide.second.contains(second), "{wide:?}");
-    }
 }

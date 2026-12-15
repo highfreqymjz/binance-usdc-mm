@@ -172,6 +172,9 @@ pub struct Volume {
     application_estimate_usd: Option<f64>,
     official_minus_estimate_usd: Option<f64>,
     gap_usd: Option<f64>,
+    /// Local execution estimate only, independent of venue approval.
+    target_window_complete: bool,
+    target_status: &'static str,
     required_usd_per_calendar_second: Option<f64>,
     required_usd_per_effective_second: Option<f64>,
     necessary_solusdc_participation: Option<f64>,
@@ -233,9 +236,10 @@ pub(super) fn build(
     let day = end / DAY;
     let week = day.saturating_sub((day + 3) % 7) * DAY;
     let start = end.saturating_sub(WINDOW);
-    let target = ev
-        .and_then(|e| e.target_ns)
-        .unwrap_or(open.saturating_add(WINDOW));
+    let target = match ev.and_then(|e| e.target_ns) {
+        Some(at) => at,
+        None => open.checked_add(WINDOW).ok_or("volume checkpoint overflow")?,
+    };
     let retain = target.saturating_sub(WINDOW);
     let remaining = target.saturating_sub(end).min(WINDOW) as f64 / BILLION;
     if let Some(e) = ev {
@@ -270,6 +274,7 @@ pub(super) fn build(
         .ok_or("volume scale overflow")?;
     let fee_scale = 10_i128.pow(mm_core::RESIDUAL_DECIMALS.into()) / scale;
     let mut receipt_checks = Vec::new();
+    let mut rolling_dispute = false;
     let mut retained_dispute = false;
     let mut ids = std::collections::BTreeSet::new();
     for receipt in ev.into_iter().flat_map(|e| &e.receipts) {
@@ -327,12 +332,10 @@ pub(super) fn build(
             _ => None,
         };
         if quote_minus_booked_18.is_some_and(|delta| delta != 0)
-            && trade
-                .execution_ms
-                .and_then(|ms| ms.checked_mul(1_000_000))
-                .is_some_and(|ns| (retain..end.min(target)).contains(&ns))
+            && let Some(ns) = trade.execution_ms.and_then(|ms| ms.checked_mul(1_000_000))
         {
-            retained_dispute = true;
+            rolling_dispute |= (start..end).contains(&ns);
+            retained_dispute |= (retain..end.min(target)).contains(&ns);
         }
         receipt_checks.push(ReceiptCheck {
             trade_id: receipt.trade_id,
@@ -396,7 +399,7 @@ pub(super) fn build(
         && undated.fills == 0
         && end >= WINDOW;
     let known = dollars(&rolling);
-    let estimate = (complete && rolling.unconverted_atoms == 0).then_some(known);
+    let estimate = (complete && !rolling_dispute && rolling.unconverted_atoms == 0).then_some(known);
     let target_units = mm_core::operating_ledger::VOLUME_TARGET_USD
         .checked_mul(scale)
         .and_then(|v| v.checked_mul(1_000_000_000))
@@ -445,10 +448,30 @@ pub(super) fn build(
     }) {
         missing_evidence.push("commission_in_other_asset");
     }
-    let maximum_gap_on_known_usd = (target >= end && !retained_dispute).then(|| {
+    // Retained trades are already limited to [target - WINDOW, min(end,
+    // target)). A late report must not silently drop a missed checkpoint
+    // or use today's shorter history to certify yesterday's window.
+    // A future checkpoint can have a shorter history requirement than
+    // today's rolling estimate. Only its retained executions contribute.
+    let target_window_complete = target >= WINDOW && undated.fills == 0
+        && ev.and_then(|e| e.history_from_ns).is_some_and(|from| from <= retain);
+    if !target_window_complete {
+        missing_evidence.push("incomplete_target_history");
+    }
+    if retained.unconverted_atoms != 0 {
+        missing_evidence.push("missing_target_fx");
+    }
+    let maximum_gap_on_known_usd = (!retained_dispute).then(|| {
         (target_units - retained.converted_atom_usd_nanos).max(0) as f64 / scale as f64 / BILLION
     });
-    let gap = maximum_gap_on_known_usd.filter(|_| complete && retained.unconverted_atoms == 0);
+    let gap = maximum_gap_on_known_usd.filter(|_| target_window_complete && retained.unconverted_atoms == 0);
+    let target_status = match gap {
+        None => "unknown",
+        Some(0.) => "covered",
+        Some(_) if target <= end => "missed",
+        Some(_) if ev.and_then(|e| e.remaining_effective_seconds) == Some(0.) => "no_effective_time",
+        Some(_) => "open",
+    };
     let required = |seconds: f64| {
         let gap = gap?;
         if gap == 0. {
@@ -463,7 +486,10 @@ pub(super) fn build(
         .iter()
         .find(|r| r.from_ns <= end && end < r.until_ns)
         .filter(|_| {
+            // Scheduling still needs full rolling evidence. A known
+            // checkpoint gap alone cannot authorize volume priority.
             complete
+                && ev.and_then(|e| e.remaining_effective_seconds) != Some(0.)
                 && state.ledger.position == 0
                 && gap.is_some_and(|g| g > 0.)
                 && later.fills == 0
@@ -520,13 +546,15 @@ pub(super) fn build(
             .zip(estimate)
             .map(|(a, b)| a - b),
         gap_usd: gap,
+        target_window_complete,
+        target_status,
         required_usd_per_calendar_second: required(remaining),
         required_usd_per_effective_second: ev
             .and_then(|e| e.remaining_effective_seconds)
             .and_then(required),
         necessary_solusdc_participation: ev
             .and_then(|e| e.solusdc_market_30d_usd)
-            .map(|v| TARGET_USD / v),
+            .map(|v| TARGET_USD / v).filter(|ratio| ratio.is_finite()),
         weekly_share_all: share(ev.and_then(|e| e.all.as_ref()))?,
         weekly_share_excluding_btc_eth: share(ev.and_then(|e| e.excluding_btc_eth.as_ref()))?,
         evidence,

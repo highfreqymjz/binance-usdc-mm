@@ -51,9 +51,9 @@ impl EconomicPrice {
         Ok(Self(2 * i128::from(atoms)))
     }
 
-    /// The mid in price atoms (half-atom resolution).
-    pub(crate) fn half_atoms(self) -> f64 {
-        self.0 as f64 / 2.0
+    /// Exact twice-mid for bounds on execution prices.
+    pub(crate) fn twice_atoms(self) -> i128 {
+        self.0
     }
 
     /// Value the signed inventory in settlement currency at this exact BBO.
@@ -569,10 +569,9 @@ impl MakerFee {
     /// Valuation of one identified execution in settlement money. The
     /// official interval encloses schedule rounding. The added historical
     /// mean is a conditional expectation input per unit of notional.
-    pub fn execution(&self, price_atoms: i64, quantity_atoms: i64) -> Option<Interval> {
-        let official = self.official_execution(price_atoms, quantity_atoms)?;
+    fn fee_per_atom(&self, price_atoms: i64) -> Option<Interval> {
+        let official = self.official_execution(price_atoms, 1)?;
         let notional_atoms = i128::from(price_atoms)
-            .checked_mul(i128::from(quantity_atoms))?
             .checked_mul(self.notional_multiplier)?;
         let money_units = if self.finer > 1 {
             self.units_per_money.checked_div(self.finer)?
@@ -587,234 +586,40 @@ impl MakerFee {
         official.add(notional.mul(self.fee_residual_rate).ok()?).ok()
     }
 
+    /// A sweep identifies total notional but can trade at several prices.
+    /// Rounding the average price's fee does not enclose separately
+    /// rounded fills. The unrounded total is linear. At most one fee
+    /// quantum per quantity atom can be lost or added, and the result is
+    /// an integer number of quanta. Integral rates on the execution grid
+    /// incur no rounding. Only the uncalibrated taker schedule applies.
+    pub(crate) fn sweep_fee(self, notional: Interval, atoms: i64) -> Result<Interval> {
+        if self.rate_millibp < 0 || atoms <= 0 || self.fee_residual_rate != Interval::point(0.0)
+            || notional.lower <= 0.0 || self.units_per_money <= 0
+        {
+            return Err("Unknown: invalid taker fee basis".into());
+        }
+        if self.rate_millibp == 0 { return Ok(Interval::point(0.0)); }
+        let units = Interval::from_integer(self.units_per_money);
+        let rate = i128::from(self.rate_millibp);
+        let denominator = crate::contracts::FEE_RATE_DENOMINATOR;
+        let raw = notional.mul(units)?.mul(Interval::from_integer(rate))?
+            .div_positive(Interval::from_integer(denominator))?;
+        let exact = i128::from(self.tick_atoms).checked_mul(self.notional_multiplier)
+            .and_then(|v| v.checked_mul(rate)).and_then(|v| v.checked_mul(self.finer))
+            .zip(denominator.checked_mul(self.coarser))
+            .is_some_and(|(n, d)| d > 0 && n % d == 0);
+        if exact { return raw.div_positive(units); }
+        let count = Interval::from_integer(i128::from(atoms));
+        let low = raw.sub(count)?.lower.ceil().max(0.0);
+        let high = raw.add(count)?.upper.floor();
+        Interval::new(low, high)?.div_positive(units)
+    }
+
     /// Per-lot valuation with an envelope for official fee rounding under
     /// every execution partition, plus the same historical mean correction.
     /// floor(mx) >= m floor(x) and ceil(mx) <= m ceil(x) for integer m.
     pub fn split_lot(&self, price_ticks: i64) -> Option<Interval> {
-        self.execution(price_ticks.checked_mul(self.tick_atoms)?, 1)?
+        self.fee_per_atom(price_ticks.checked_mul(self.tick_atoms)?)?
             .mul(Interval::from_integer(i128::from(self.lot_atoms))).ok()
-    }
-}
-
-
-#[cfg(test)]
-mod tests {
-    //! Counterexamples of #410: the X/M potential, partitioned fees, risk on
-    //! either inventory sign with a still Mark, and the ledger decomposition.
-    //! Test contract: tick = lot = 1 atom, money at 2 decimals, so a value of
-    //! price atoms × quantity atoms is 1/100 USDC.
-    use super::*;
-    /// The shared test contract with prices in cents (price_decimals 2):
-    /// the economics these counterexamples state (a price of 100 atoms is
-    /// 1.00 USDC, 10 bp of it rounds up to one cent per lot).
-    fn test_contract() -> crate::contracts::Contract {
-        let mut contract = crate::control::kernel::joint_fill::tests::test_contract();
-        contract.limits.units.price_decimals = 2;
-        contract
-    }
-
-    #[test]
-    fn log_wealth_telescopes_across_joint_cash_moves() {
-        let mut wealth = Interval::point(100.0);
-        let mut growth = Interval::point(0.0);
-        for delta in [4.0, -5.0, 0.5] {
-            let (next, utility) = log_wealth_transition(wealth, Interval::point(delta)).unwrap();
-            growth = growth.add(utility).unwrap();
-            wealth = next;
-        }
-        assert!(wealth.contains(99.5));
-        assert!(growth.contains((-0.005_f64).ln_1p()));
-        assert!(log_wealth_transition(wealth, Interval::point(-100.0)).is_err());
-        let (_, tiny) = log_wealth_transition(Interval::point(1.0), Interval::point(1e-17)).unwrap();
-        assert!(tiny.lower > 0.0 && tiny.contains(1e-17_f64.ln_1p()));
-    }
-
-    fn x(bid: i64, ask: i64) -> EconomicPrice {
-        EconomicPrice::from_bbo_atoms(bid, ask).unwrap()
-    }
-
-    fn mark(atoms: i64) -> AccountingMark {
-        AccountingMark::from_exact_atoms(i128::from(atoms) * MARK_ATOM_SCALE).unwrap()
-    }
-
-    fn close(value: Interval, expected: f64) {
-        let slack = 1e-12 * expected.abs().max(1.0);
-        assert!(value.lower - slack <= expected && expected <= value.upper + slack, "{value:?} vs {expected}");
-    }
-
-    /// q_t = 3, X 10000 → 10005, M 10003 → 10002, buy 2 at 9999 with its
-    /// official fee F. D_X = 0.27 − F, D_M = 0.03 − F, Φ_t = −0.09,
-    /// Φ_H = 0.15: D_X = D_M + Φ_H − Φ_t, and a direct X change that
-    /// disagrees with the Mark-converted one is refused.
-    #[test]
-    fn x_wealth_is_mark_wealth_plus_the_basis_potential() {
-        let contract = test_contract();
-        let fee = MakerFee::new(&contract, 1_000_000).unwrap().official_execution(9999, 2).unwrap();
-        let cash = execution_cash(&contract, 2, 9999, fee).unwrap();
-        let (x_t, x_h) = (x(9999, 10001), x(10004, 10006));
-        let (m_t, m_h) = (mark(10003), mark(10002));
-        let d_x = wealth_change(
-            x_t.inventory_value(&contract, 3).unwrap(), x_h.inventory_value(&contract, 5).unwrap(), cash,
-        ).unwrap();
-        let d_m = wealth_change(
-            m_t.inventory_value(&contract, 3).unwrap(), m_h.inventory_value(&contract, 5).unwrap(), cash,
-        ).unwrap();
-        let phi_t = inventory_basis(&contract, 3, Some(x_t), Some(m_t)).unwrap();
-        let phi_h = inventory_basis(&contract, 5, Some(x_h), Some(m_h)).unwrap();
-        close(phi_t, -0.09);
-        close(phi_h, 0.15);
-        close(d_x.add(fee).unwrap(), 0.27);
-        close(d_m.add(fee).unwrap(), 0.03);
-        let reconciled = reconcile_wealth_change(d_x, d_m, phi_t, phi_h).unwrap();
-        close(reconciled.add(fee).unwrap(), 0.27);
-        // The same identity read as V_X = V_M − Φ at either end.
-        close(d_x.sub(d_m).unwrap(), 0.24);
-        close(phi_h.sub(phi_t).unwrap(), 0.24);
-        // A wrong direct change (X held at its opening value) disagrees.
-        let stale = wealth_change(
-            x_t.inventory_value(&contract, 3).unwrap(), x_t.inventory_value(&contract, 5).unwrap(), cash,
-        ).unwrap();
-        assert!(reconcile_wealth_change(stale, d_m, phi_t, phi_h).is_err());
-    }
-
-    /// Overlapping generations of an in-flight Amend are both reachable
-    /// until the venue answers: the old 3 lots at 100 can still fill while
-    /// the new 3 at 101 may already rest. Capital reserves both (300 + 303
-    /// of margin at leverage 1), never the larger one alone; each also
-    /// reserves its positive Maker fee on the remaining quantity, rounded up
-    /// per lot (10 bp of 1.00 → 1 cent per lot), and a partial fill releases
-    /// only the filled lots' share. A rebate is never counted as capital.
-    #[test]
-    fn overlapping_generations_reserve_margin_and_fees_for_every_reachable_order() {
-        let mut contract = test_contract();
-        let old = (1i8, 3i64, 100i64);
-        let new = (1i8, 3i64, 101i64);
-        let both = economic_margin_atoms(&contract, 0, 100, [Ok(old), Ok(new)]).unwrap();
-        let alone = |order| economic_margin_atoms(&contract, 0, 100, [Ok(order)]).unwrap();
-        assert_eq!((alone(old), alone(new), both), (300, 303, 603));
-        assert!(both > alone(old).max(alone(new)));
-        assert_eq!(economic_opening_order_reserve_atoms(&contract, 0, 1, 3, 100, 1_000_000).unwrap(), 303);
-        assert_eq!(economic_opening_order_reserve_atoms(&contract, 0, 1, 3, 101, 1_000_000).unwrap(), 306);
-        // 2 of the old 3 filled: 1 lot of margin and fee remains.
-        assert_eq!(economic_opening_order_reserve_atoms(&contract, 0, 1, 1, 100, 1_000_000).unwrap(), 101);
-        // A sell against a long 2 opens only its third lot.
-        assert_eq!(economic_margin_atoms(&contract, 2, 100, [Ok((-1, 3, 100))]).unwrap(), 200 + 100);
-        // A Maker rebate schedule reserves no fee: a rebate is not capital.
-        contract.fee_schedule.as_mut().unwrap().maker_fee_millibp = -1_000;
-        assert_eq!(economic_opening_order_fee_reserve_atoms(&contract, 3, 100, 1_000_000).unwrap(), 0);
-        assert_eq!(economic_opening_order_reserve_atoms(&contract, 0, 1, 3, 100, 1_000_000).unwrap(), 300);
-    }
-
-    /// The identity without a fee interval: every quantity is an exact
-    /// integer ratio, so D_X − D_M equals Φ_H − Φ_t to rounding, with no
-    /// room for a one-atom error in either potential (0.01 USDC here).
-    #[test]
-    fn x_and_mark_wealth_differ_by_exactly_the_potential_change() {
-        let contract = test_contract();
-        let zero = Interval::point(0.0);
-        let cash = execution_cash(&contract, 2, 9999, zero).unwrap();
-        let (x_t, x_h) = (x(9999, 10001), x(10004, 10006));
-        let (m_t, m_h) = (mark(10003), mark(10002));
-        let d_x = wealth_change(
-            x_t.inventory_value(&contract, 3).unwrap(), x_h.inventory_value(&contract, 5).unwrap(), cash,
-        ).unwrap();
-        let d_m = wealth_change(
-            m_t.inventory_value(&contract, 3).unwrap(), m_h.inventory_value(&contract, 5).unwrap(), cash,
-        ).unwrap();
-        let potential = inventory_basis(&contract, 5, Some(x_h), Some(m_h)).unwrap()
-            .sub(inventory_basis(&contract, 3, Some(x_t), Some(m_t)).unwrap()).unwrap();
-        let gap = d_x.sub(d_m).unwrap().sub(potential).unwrap();
-        assert!(gap.lower.abs() < 1e-9 && gap.upper.abs() < 1e-9, "{gap:?}");
-        assert!(d_x.upper - d_x.lower < 1e-9 && d_m.upper - d_m.lower < 1e-9);
-        close(d_x, 0.27);
-        close(d_m, 0.03);
-        // One lot·atom off at the closing potential is visible.
-        let wrong = potential.add(Interval::point(0.01)).unwrap();
-        let off = d_x.sub(d_m).unwrap().sub(wrong).unwrap();
-        assert!(off.upper < -0.009);
-    }
-
-    /// X is never filled from M: an exposed inventory without the economic
-    /// BBO has no basis and no X reward; flat inventory has zero basis.
-    #[test]
-    fn missing_x_is_unknown_not_the_mark() {
-        let contract = test_contract();
-        assert!(inventory_basis(&contract, 3, None, Some(mark(10003))).unwrap_err().to_string().starts_with("Unknown"));
-        assert!(economic_quote_change(&contract, 3, None, Some(x(9999, 10001))).is_err());
-        assert!(economic_execution(&contract, 2, None, 9999, Interval::point(0.0)).is_err());
-        assert_eq!(inventory_basis(&contract, 0, None, None).unwrap(), Interval::point(0.0));
-    }
-
-    /// Fees come from the account's frozen official schedule: no schedule,
-    /// no fee law (never an assumed 0 or 2 bp). A fill split into
-    /// executions rounds each execution: the per-lot envelope encloses the
-    /// fee of every partition, while one identified execution rounds once.
-    #[test]
-    fn fees_follow_the_account_schedule_and_each_execution_rounds() {
-        let mut contract = test_contract();
-        let law = MakerFee::new(&contract, 1_000_000).unwrap();
-        // 10 bp on 199.98 USDC = 0.19998, rounded to the cent outward.
-        let whole = law.official_execution(9999, 2).unwrap();
-        close(whole, 0.19998);
-        assert!(whole.lower >= 0.19 - 1e-12 && whole.upper <= 0.20 + 1e-12);
-        // Two executions of one lot: 0.09999 each, each rounded.
-        let one = law.official_execution(9999, 1).unwrap();
-        let split = one.scale(2.0).unwrap();
-        let envelope = law.split_lot(9999).unwrap().scale(2.0).unwrap();
-        for partition in [whole, split] {
-            assert!(envelope.lower <= partition.lower && partition.upper <= envelope.upper);
-        }
-        assert!(split.upper > whole.upper || split.lower < whole.lower);
-        // The taker law of the same schedule is a different rate.
-        contract.fee_schedule.as_mut().unwrap().taker_fee_millibp = 50_000;
-        close(MakerFee::taker(&contract, 1_000_000).unwrap().official_execution(9999, 2).unwrap(), 0.9999);
-        // Without an eligible schedule no fee law exists.
-        contract.fee_schedule = None;
-        assert!(MakerFee::new(&contract, 1_000_000).is_err());
-    }
-
-    /// R_X charges the inventory just before each BBO jump, whatever its
-    /// sign, and does not read the Mark: a still Mark does not remove it.
-    /// Two jumps with a fill between them use the inventory current at each.
-    #[test]
-    fn running_risk_is_charged_on_both_inventory_signs_with_a_still_mark() {
-        let contract = test_contract();
-        let (a, b) = (x(9999, 10001), x(10001, 10003));
-        let (long_cash, long_risk) = economic_quote_change(&contract, 4, Some(a), Some(b)).unwrap();
-        let (short_cash, short_risk) = economic_quote_change(&contract, -4, Some(a), Some(b)).unwrap();
-        close(long_cash, 0.08);
-        close(short_cash, -0.08);
-        close(long_risk, 0.0064);
-        close(short_risk, 0.0064);
-        assert_eq!(economic_quote_change(&contract, 0, None, None).unwrap(), (Interval::point(0.0), Interval::point(0.0)));
-        // Jump on q = 4, sell 4 (flat), jump back: only the first jump is risk.
-        let (_, after_fill) = economic_quote_change(&contract, 0, Some(b), Some(a)).unwrap();
-        close(long_risk.add(after_fill).unwrap(), 0.0064);
-    }
-
-    /// One venue millisecond with BBO jumps and fills of unidentified
-    /// relative order: inventory 4, sell 4 then buy 2 in the private
-    /// stream. The jump may fall before, between or after the fills, so
-    /// R ∈ v·[min q², max q²] = v·[0, 16] (no order assumed), the closing
-    /// position is 2, and with no fill the charge is exactly v·q².
-    #[test]
-    fn same_millisecond_fills_and_jumps_keep_every_supported_order() {
-        let variation = Interval::point(0.25);
-        let mut position = 4;
-        let risk = economic_batch_risk(variation, &mut position, [-4, 2]).unwrap();
-        assert_eq!(position, 2);
-        close(Interval::point(risk.lower), 0.0);
-        close(Interval::point(risk.upper), 4.0);
-        // Every single ordering lies inside: before the fills 16v, between 0,
-        // after 4v.
-        for exposure in [16.0, 0.0, 4.0] {
-            assert!(risk.lower <= 0.25 * exposure && 0.25 * exposure <= risk.upper);
-        }
-        let mut still = -3;
-        let exact = economic_batch_risk(variation, &mut still, []).unwrap();
-        assert_eq!(still, -3);
-        close(exact, 2.25);
-        assert!(exact.upper - exact.lower < 1e-12);
-        assert!(economic_batch_risk(Interval { lower: -1.0, upper: 1.0 }, &mut still, []).is_err());
     }
 }

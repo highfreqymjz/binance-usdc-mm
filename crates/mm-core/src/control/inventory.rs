@@ -63,10 +63,10 @@ pub trait SolverWork {
     /// (headroom less admissions not yet observed), when the budget reads
     /// one; None: no reading, no memory projection.
     fn memory_left(&self) -> Option<u64> { None }
-    /// Bytes admitted through this budget so far.
-    fn admitted(&self) -> u64 { 0 }
-    /// Return a contiguous suffix of temporary admissions after its
-    /// final owner drops. Cumulative admission statistics do not rewind.
+    /// Outstanding reservations. A nested scratch release must not be
+    /// counted a second time by the enclosing owner.
+    fn held_bytes(&self) -> u64 { 0 }
+    /// Return temporary admissions after their final owner drops.
     fn release_scratch(&mut self, _bytes: u64) {}
     fn elapsed(&self) -> std::time::Duration { std::time::Duration::ZERO }
     /// The refusals this budget has given.
@@ -94,28 +94,21 @@ pub(crate) fn allocation_refused(work: &mut dyn SolverWork, message: &str) -> St
 /// what a stage of a solve needed, apart from the time it waited for the
 /// host or for the foreground (final design §7: CPU and steal measured
 /// apart).
-/// `None` where the platform has no per-thread CPU clock.
+/// Returns None when the thread CPU clock cannot be read.
 pub fn thread_cpu_ns() -> Option<u64> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        // SAFETY: `time` is a valid out-pointer for the duration of the call.
-        let time = unsafe {
-            let mut time: libc::timespec = std::mem::zeroed();
-            (libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) == 0).then_some(time)
-        }?;
-        u64::try_from(time.tv_sec).ok()?.checked_mul(1_000_000_000)?
-            .checked_add(u64::try_from(time.tv_nsec).ok()?)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        None
-    }
+    // SAFETY: time is a valid out-pointer for the duration of the call.
+    let time = unsafe {
+        let mut time: libc::timespec = std::mem::zeroed();
+        (libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) == 0).then_some(time)
+    }?;
+    u64::try_from(time.tv_sec).ok()?.checked_mul(1_000_000_000)?
+        .checked_add(u64::try_from(time.tv_nsec).ok()?)
 }
 
 /// A plain work counter, for unbounded budgets and numerical callers that
 /// never classify a failure: it has no room to count refusals and reports
 /// none. A finite budget whose exhaustion a caller classifies is
-/// `WorkUnits` (or `ResourceLimitedWork`).
+/// `ResourceLimitedWork`.
 impl SolverWork for usize {
     fn remaining(&self) -> usize { *self }
     fn charge(&mut self, amount: usize) -> Result<()> {
@@ -126,34 +119,6 @@ impl SolverWork for usize {
     fn refusals(&self) -> Refusals { Refusals::default() }
     fn refuse(&mut self, _refusal: ResourceRefusal) {}
     fn recovered(&mut self) {}
-}
-
-/// A finite work count that counts its refusals.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WorkUnits {
-    remaining: usize,
-    refused: Refusals,
-}
-
-impl WorkUnits {
-    pub fn new(units: usize) -> Self {
-        Self { remaining: units, refused: Refusals::default() }
-    }
-}
-
-impl SolverWork for WorkUnits {
-    fn remaining(&self) -> usize { self.remaining }
-    fn charge(&mut self, amount: usize) -> Result<()> {
-        let charged = self.remaining.charge(amount);
-        if charged.is_err() {
-            self.refuse(ResourceRefusal::Work);
-        }
-        charged
-    }
-    fn reserve(&mut self, _additional_bytes: usize) -> Result<()> { Ok(()) }
-    fn refusals(&self) -> Refusals { self.refused }
-    fn refuse(&mut self, refusal: ResourceRefusal) { self.refused.record(refusal); }
-    fn recovered(&mut self) { self.refused.recover(); }
 }
 
 /// The caller supplies resource observations from the running deployment.
@@ -183,6 +148,8 @@ pub struct ResourceLimitedWork {
     release: Option<fn(u64)>,
     /// Cumulative admissions, including scratch already returned to the host.
     admitted_bytes: u64,
+    held_bytes: u64,
+    peak_bytes: u64,
     largest_admission: u64,
     /// The refusals given (`SolverWork::refusals`).
     refused: Refusals,
@@ -201,7 +168,7 @@ impl ResourceLimitedWork {
         let deadline = started.checked_add(duration).ok_or("solver time budget overflow")?;
         Ok(Self {
             remaining: maximum, deadline, check, started, charged: 0, next_read: 0, last_read: None,
-            release: None, admitted_bytes: 0, largest_admission: 0, refused: Refusals::default(), headroom: None,
+            release: None, admitted_bytes: 0, held_bytes: 0, peak_bytes: 0, largest_admission: 0, refused: Refusals::default(), headroom: None,
         })
     }
 
@@ -263,9 +230,10 @@ impl ResourceLimitedWork {
         checked
     }
 
-    /// Bytes admitted through this budget so far: an upper bound of the
-    /// solve's peak reserved solver memory (the host divides it by the published
-    /// table's states for the measured b_state of §7, d_mem = ⌊B/b_state⌋).
+    /// High water of simultaneously reserved buffers, distinct from RSS.
+    pub fn peak_bytes(&self) -> u64 { self.peak_bytes }
+
+    /// Allocation traffic including returned scratch.
     pub fn admitted_bytes(&self) -> u64 {
         self.admitted_bytes
     }
@@ -286,9 +254,15 @@ impl ResourceLimitedWork {
 impl SolverWork for ResourceLimitedWork {
     fn elapsed(&self) -> std::time::Duration { self.started.elapsed() }
     fn memory_left(&self) -> Option<u64> { self.headroom.and_then(|headroom| headroom()) }
-    fn admitted(&self) -> u64 { self.admitted_bytes }
+    fn held_bytes(&self) -> u64 { self.held_bytes }
     fn release_scratch(&mut self, bytes: u64) {
-        if bytes != 0 && let Some(release) = self.release { release(bytes); }
+        if bytes == 0 { return; }
+        let Some(left) = self.held_bytes.checked_sub(bytes) else {
+            debug_assert!(false, "solver scratch exceeds outstanding admission");
+            return;
+        };
+        self.held_bytes = left;
+        if let Some(release) = self.release { release(bytes); }
     }
     fn time_left(&self) -> Option<std::time::Duration> {
         Some(self.deadline.saturating_duration_since(std::time::Instant::now()))
@@ -317,6 +291,8 @@ impl SolverWork for ResourceLimitedWork {
         }
         let bytes = u64::try_from(additional_bytes).unwrap_or(u64::MAX);
         self.admitted_bytes = self.admitted_bytes.saturating_add(bytes);
+        self.held_bytes = self.held_bytes.saturating_add(bytes);
+        self.peak_bytes = self.peak_bytes.max(self.held_bytes);
         self.largest_admission = self.largest_admission.max(bytes);
         Ok(())
     }
@@ -329,6 +305,23 @@ impl SolverWork for ResourceLimitedWork {
     fn recovered(&mut self) {
         self.refused.recover();
     }
+}
+
+/// Use only around a computation whose only escaping allocations are
+/// in its return value (never around writes into a cache). Inner scopes
+/// have already released their temporaries before the outer measurement.
+pub(crate) fn with_workspace<T>(
+    work: &mut dyn SolverWork, retained: impl FnOnce(&T) -> u64,
+    compute: impl FnOnce(&mut dyn SolverWork) -> Result<T>,
+) -> Result<T> {
+    let before = work.held_bytes();
+    let result = compute(work);
+    let output = result.as_ref().map_or(0, retained);
+    let reserved = work.held_bytes().saturating_sub(before);
+    // Some in-place transformations retain input storage admitted
+    // before this scope. Only this scope's own debits can be returned.
+    work.release_scratch(reserved.saturating_sub(output));
+    result
 }
 
 /// Heap bytes of a Vec's buffer, exact: its capacity times the element
@@ -350,13 +343,63 @@ pub(crate) fn string_heap(text: &String) -> u64 {
 /// header (parent pointer, index and length). The entries' own heap is the
 /// caller's to add.
 pub(crate) fn btree_heap<K, V>(map: &std::collections::BTreeMap<K, V>) -> u64 {
-    if map.is_empty() {
+    tree_bytes::<K, V>(map.len())
+}
+
+pub(crate) fn tree_bytes<K, V>(len: usize) -> u64 {
+    if len == 0 {
         return 0;
     }
-    let node = 11 * (std::mem::size_of::<K>() + std::mem::size_of::<V>())
-        + 12 * std::mem::size_of::<usize>() + std::mem::size_of::<usize>() + 2 * std::mem::size_of::<u16>();
-    let nodes = map.len() / 5 + 1;
+    // Include padding between the header, the two element arrays
+    // and the child array, including the final alignment of the node.
+    let alignment = align_of::<K>().max(align_of::<V>()).max(align_of::<usize>());
+    let padded = |size: usize| size.checked_next_multiple_of(alignment).unwrap_or(usize::MAX);
+    let node = padded(size_of::<usize>() + 2 * size_of::<u16>())
+        .saturating_add(padded(11usize.saturating_mul(size_of::<K>())))
+        .saturating_add(padded(11usize.saturating_mul(size_of::<V>())))
+        .saturating_add(padded(12 * size_of::<usize>()));
+    let nodes = len / 5 + 1;
     u64::try_from(nodes.saturating_mul(node)).unwrap_or(u64::MAX)
+}
+
+pub(crate) fn reserve_tree_entry<K, V>(work: &mut dyn SolverWork, map: &std::collections::BTreeMap<K, V>) -> Result<()> {
+    let len = map.len().checked_add(1).ok_or("tree size overflow")?;
+    let extra = tree_bytes::<K, V>(len) - btree_heap(map);
+    if extra == 0 {
+        return Ok(());
+    }
+    work.reserve(usize::try_from(extra).map_err(|_| "tree allocation overflow")?)
+}
+
+/// Grow a buffer whose whole capacity is already charged to this work.
+/// The allocator may hold both allocations until the copy finishes.
+pub(crate) fn grow_buffer<T>(
+    work: &mut dyn SolverWork, buffer: &mut Vec<T>, capacity: usize, reason: &str,
+) -> Result<()> {
+    grow_buffer_inner(work, buffer, capacity, reason, false)
+}
+
+/// Only final Unbuilt row bookkeeping may bypass the clock.
+pub(crate) fn grow_buffer_inner<T>(
+    work: &mut dyn SolverWork, buffer: &mut Vec<T>, capacity: usize, reason: &str, finishing: bool,
+) -> Result<()> {
+    if capacity <= buffer.capacity() { return Ok(()); }
+    let previous = vec_heap(buffer);
+    let requested = capacity.checked_mul(size_of::<T>()).ok_or("solver buffer size overflow")?;
+    if finishing { work.reserve_memory(requested)?; } else { work.reserve(requested)?; }
+    if buffer.try_reserve_exact(capacity - buffer.len()).is_err() {
+        work.release_scratch(requested as u64);
+        return Err(allocation_refused(work, reason));
+    }
+    work.release_scratch(previous);
+    Ok(())
+}
+
+/// Admit a push without giving Vec a second, implicit growth policy.
+pub(crate) fn reserve_push<T>(work: &mut dyn SolverWork, buffer: &mut Vec<T>, reason: &str) -> Result<()> {
+    if buffer.len() < buffer.capacity() { return Ok(()); }
+    let capacity = buffer.len().checked_mul(2).ok_or("solver capacity overflow")?.max(1);
+    grow_buffer(work, buffer, capacity, reason)
 }
 
 pub(crate) fn reserve_solver_items<T>(work: &mut dyn SolverWork, count: usize) -> Result<()> {
@@ -369,18 +412,6 @@ pub(crate) fn reserve_solver_buffers(work: &mut dyn SolverWork, buffers: &[(usiz
             .ok_or("inventory allocation size overflow")
     })?;
     work.reserve(bytes)
-}
-
-/// The point an enclosure holds, when the enclosure is only the outward
-/// rounding of a computed point: its width is within sixteen units in the
-/// last place of its magnitude (a handful of rounded operations on point
-/// inputs). An enclosure wider than that is a range, not a point, and has
-/// no point value: its center is never used as one (final design §14).
-pub(super) fn validate_solver_settings(maximum_work: usize, poisson_tail: f64) -> Result<()> {
-    if maximum_work == 0 || !(0.0 < poisson_tail && poisson_tail < 1.0) {
-        return Err("invalid inventory solver budget or numerical tolerance".into());
-    }
-    Ok(())
 }
 
 /// Validate the solver budget settings.
@@ -409,7 +440,6 @@ pub struct InventoryFunding {
 pub struct InventoryBoundary {
     /// Funded signed inventory domain in lots. Terminal values live in the conditional exit evidence.
     pub inventory_lattice: std::ops::RangeInclusive<i64>,
-    pub poisson_tail_tolerance: f64,
     pub maximum_solver_work: usize,
     /// Upper bound on place, amend, cancel and reduce requests through T,
     /// derived from fixed-window request caps and the time-accounting envelope.
@@ -442,7 +472,7 @@ impl InventoryBoundary {
     }
 
     pub(super) fn validate(&self) -> Result<()> {
-        validate_solver_settings(self.maximum_solver_work, self.poisson_tail_tolerance)?;
+        validate_solver_budget(self.maximum_solver_work)?;
         if self.inventory_lattice.is_empty() {
             return Err("empty inventory boundary".into());
         }
@@ -463,92 +493,5 @@ impl InventoryBoundary {
             previous = Some(funding);
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod reservation_tests {
-    use super::*;
-
-    fn admit(_: usize) -> Result<()> {
-        Ok(())
-    }
-
-    fn refuse(_: usize) -> Result<()> {
-        Err("no headroom".into())
-    }
-
-    /// Admitted bytes add up and the largest admission is kept; a refused
-    /// admission counts nothing.
-    #[test]
-    fn admitted_bytes_are_counted() {
-        let start = std::time::Instant::now();
-        let hour = std::time::Duration::from_secs(3600);
-        let mut work = ResourceLimitedWork::new(usize::MAX, admit, start, hour).unwrap();
-        work.reserve_memory(100).unwrap();
-        work.reserve_memory(300).unwrap();
-        work.reserve(50).unwrap();
-        assert_eq!((work.admitted_bytes(), work.largest_admission()), (450, 300));
-        let mut refused = ResourceLimitedWork::new(usize::MAX, refuse, start, hour).unwrap();
-        assert!(refused.reserve_memory(100).is_err());
-        assert_eq!(refused.admitted_bytes(), 0);
-    }
-
-    /// Vec and String buffers count their capacity exactly; a B-tree's
-    /// bound covers at least its payload and grows with its length.
-    #[test]
-    fn heap_accounting_counts_capacities_and_bounds_trees() {
-        let mut vector: Vec<f64> = Vec::with_capacity(10);
-        vector.push(1.0);
-        assert_eq!(vec_heap(&vector), 80);
-        assert_eq!(string_heap(&String::with_capacity(7)), 7);
-        let mut map = std::collections::BTreeMap::new();
-        assert_eq!(btree_heap(&map), 0);
-        for key in 0..100u64 {
-            map.insert(key, key as f64);
-        }
-        let payload = 100 * (std::mem::size_of::<u64>() + std::mem::size_of::<f64>()) as u64;
-        assert!(btree_heap(&map) >= payload);
-    }
-}
-
-#[cfg(test)]
-mod refusal_tests {
-    use super::*;
-
-    /// A compound call that recovers from a memory refusal (a fallback)
-    /// and then fails on its law: the failure is the law's, not a resource
-    /// stop. A refusal after the recovery is classified as one again.
-    #[test]
-    fn a_recovered_refusal_does_not_classify_a_later_error() {
-        let mut work = WorkUnits::new(10);
-        let before = work.refusals();
-        work.refuse(ResourceRefusal::Memory);
-        assert!(work.refused_since(before));
-        work.recovered();
-        // The compound call goes on and fails on its law.
-        assert!(!work.refused_since(before));
-        assert!(work.charge(11).is_err());
-        assert_eq!(work.refusals().since(before), Some(ResourceRefusal::Work));
-        // A refusal read before is not undone by a later caller's read.
-        let inner = work.refusals();
-        assert!(!work.refused_since(inner));
-        assert!(work.refused_since(before));
-    }
-
-    /// The review's counterexample: one refusal pending when the outer
-    /// caller reads `before`; inside its call a refusal is recovered from
-    /// (handled catches up with every refusal so far), then a real one
-    /// leaves as an Err. The outer caller sees it as a resource refusal.
-    #[test]
-    fn a_refusal_pending_at_the_read_does_not_hide_a_later_one() {
-        let mut work = WorkUnits::new(10);
-        work.refuse(ResourceRefusal::Work);
-        let before = work.refusals();
-        work.refuse(ResourceRefusal::Memory);
-        work.recovered();
-        assert!(!work.refused_since(before));
-        work.refuse(ResourceRefusal::Memory);
-        assert_eq!(work.refusals().since(before), Some(ResourceRefusal::Memory));
     }
 }

@@ -7,7 +7,6 @@
 //! <https://developers.binance.com/docs/derivatives/usds-margined-futures/user-data-streams>
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
-use serde_json::value::RawValue;
 use std::{borrow::Cow, fmt};
 
 /// A string, borrowed from the frame unless it has an escape.
@@ -357,31 +356,12 @@ pub enum Event<'a> {
     #[serde(other)]
     Unknown,
 }
-/// `{"stream", "data"}` around an event; a bare event has no `data`.
-#[derive(Deserialize)]
-struct Wrapper<'a> {
-    #[serde(borrow, default)]
-    data: Option<&'a RawValue>,
-}
 #[derive(Deserialize)]
 struct Named<'a> {
     #[serde(borrow, rename = "e")]
     event: Text<'a>,
 }
-/// The text of the event of a frame: under `data` when the connection wraps
-/// it, else the frame itself.
-pub fn event_text(raw: &str) -> Result<&str, serde_json::Error> {
-    Ok(serde_json::from_str::<Wrapper<'_>>(raw)?
-        .data
-        .map_or(raw, RawValue::get))
-}
-impl<'a> Event<'a> {
-    /// The typed event of `text` (`event_text`).
-    pub fn parse(text: &'a str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str(text)
-    }
-}
-/// The type `e` of an event `Event::parse` read as `Unknown`.
+/// Extract the type of an unknown private event.
 pub fn unknown_type(text: &str) -> Option<String> {
     serde_json::from_str::<Named<'_>>(text)
         .ok()

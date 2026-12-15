@@ -4,7 +4,25 @@
 
 值班以[最终设计](FINAL_SYSTEM_DESIGN.md)、[同版验收](IMPLEMENTATION_STATUS.md#生产流水线与证据分级)和已安装发布为准。恢复及历史账务依赖的 WAL 按实际水位保存。
 
-**价值发布切换。** 方案 C 使用 model schema 64、snapshot schema 133 和公开学习候选 34。模型的空集合、零残差与可空证据必须显式写出。旧模型、缺字段的发布表和版本不符的学习候选均拒绝读取，不从旧候选自动重拟合。只读取当前格式，旧快照不能原地续用。升级前必须核清未结责任，确认有可恢复的权威账务切面。旧 WAL 中内嵌的旧控制表不能直接按新格式重放，保留原件和对应版本的恢复工具。旧价值区间和动作排名不可用于新决策。保留真实 WAL、未结责任和相容学习状态，按新合同重新生成价值发布。核对基准及同一切面的候选是否可读，分别记录未覆盖、Unknown、实际资金拒绝和无正优势。经营报告的已实现对数增长只用于核账分析。
+**价值发布切换。** State 229、Model 70、Snapshot 141、公开候选 36、在线统计 14，学习检查点 v34。State 版本不同时部署预检会在停机前拒绝切换，原 WAL 保留。缺少当前合同字段的旧数据拒绝恢复。模型或快照升级仅在本次停机回执匹配、旧程序严格验链、确认空仓且零挂单零在途、无交还及其他停机责任后才切换。切换后复核同一 WAL 头，锁定并删除已退役的主日志、分段及检查点，最后同步目录。保留账户配置和核账身份。旧格式不交给新程序。相同版本继续原 WAL，拒绝降级。状态检查点格式或版本不符、读取不可用时停止恢复，不跳过该文件改读更旧的检查点。同版损坏恢复仍须验证日志链并重建至已提交头。升级前应独立保留成交、核账及授权使用证据，禁止以重建日志重置授权。
+
+**配置格式。** 当前版本需要显式提供 WAL 尾部策略和分段大小、执行模式、启动额度读数、节流参数及完整日志配置。首次安装使用同版 `mm-mkconfig.py`。已有实例缺字段时拒绝加载，保留原账本、授权和未结责任。学习检查点只接受 v34（内部 schema 14）。
+
+**执行调度配置。** 首次安装由发布包的 [live.json](../deploy/live.json) 和交易所读数生成配置。已有实例使用 `mm-deploy.sh update`。部署脚本在停机前用目标版本的 `validate-execution` 离线校验候选配置，记录原文件与候选文件的 SHA-256。切换前复核原文件，切换后由同版脚本再次核验两份摘要。需要修改时，仅在 Trader 和 Watchdog 均停止后原子替换。旧配置若完全没有 `execution.scheduling`，部署脚本从已核验的发布策略导入整段。已有该段则保留仍有效的实例值，删除已退役字段。缺少部分必需字段、出现未知字段或摘要改变都会中止。配置转换不访问交易所，不改账户、授权、历史起点或 WAL。
+
+| 字段 | 用途 |
+| --- | --- |
+| `decision_ms`、`delivery_margin_ms` | 从准入期限中预留决策、持久化及交付时间 |
+| `maximum_unconverged_cycles`、`maximum_recovery_backoff_ms` | 账户快照持续不一致时的停机阈值和退避上限 |
+| `watchdog_maximum_source_records` | 接管时允许读取的源日志记录上限 |
+
+部署脚本自动删除旧版的批量、等待、状态刷新、窗口提前量、续期重试和看门狗轮询字段。行情按连接数、心跳期限和实际帧耗时分配读取时间，主循环按剩余交付时间和本轮记录耗时让出。请求窗口覆盖准入期限，续期服从交易所冷却和计费窗口。看门狗按预检与租约期限唤醒。状态文件与运行日志共用发布周期。状态套接字只接受同版客户端发送的标准请求帧。
+
+**升级时的接口变化。** 启动器传递本次核验的配置长度。直接运行命令时，在子命令前按输入类型传入 `--maximum-bytes`，网络或本地套接字还需 `--timeout-ms`。配置文件使用核验时的字节数，WAL 使用实例的 `maximum_record_bytes`。查询交易所须提供 `--state-dir`，监视须提供 `--interval-ms`。控制命令须提供 `--input`，只接受 Trip 或 TripReduce。读取状态用 `status`。状态计算失败时文件和套接字都报告错误，不能把错误当作空仓证明。
+
+**恢复起点。** 启动、看门狗预检和应急复制只选最新 Core 检查点。文件名序号、内容、校验和或日志衔接失败时拒绝继续，原文件保留供核查。目录没有检查点时才从完整日志开头恢复。学习重建若需要覆盖最早的保留历史，选择目标切面之前或恰好在该切面的最早保留检查点。交还后物理位置变化仍需校验同一条链。观察记录在每轮结束时提交，尚未持久化的累计字节达到单条记录预算时提前同步。应急副本通过链头校验并持久化后才发布。
+
+**停机。** 带仓停机期间继续减仓和核账，外层停止期限由服务管理器执行。手工直接运行时没有该外层停止期限，核账无法完成时进程可能持续等待。无仓位时仍按核账周期限制等待。
 
 **启动与预热。** 核对构建与授权、账户模式、费率、持仓、活动订单及在途命令。桥接深度快照并核验私有回报覆盖。在同一切面恢复 Core 和 Trader 学习状态。事实缺口限制相关动作，独立保护及核账继续运行。
 
@@ -49,7 +67,7 @@ WS API 方法清单（USDⓈ-M，`wss://ws-fapi.binance.com/ws-fapi/v1`）：`or
 
 | REST 端点（权重） | 用途 | 频率 | WS 等价（权重） | 决定与理由 |
 |---|---|---|---|---|
-| `GET /fapi/v3/account`（5） | 轻刷新账户快照：钱包、权益、可用保证金、外部仓位检查 | 每 2 s（轻刷新）；完整核账前后各 1 次 | `v2/account.status`（5，WS 池）：字段同 V3（按代码实际读取的字段逐项核对的结论，不是官方声明）（顶层合计、`assets` 含 `walletBalance`/`marginBalance`/`availableBalance`、`positions` 含 `symbol`/`positionSide`/`positionAmt`） | **轻刷新迁移到 WS**：频繁且语义等价。走普通命令连接 `CommandIo`，`Kind::WsAccountRead` 经 Core 预算准入（`ws_account_read`=WS 池 5，`validate_capability_costs` 校验下限），授权围栏与记账窗口检查同 `order.status` 查证；应答 `result` 作为证据体入 WAL，`rateLimits` 记到 WS 池。无发送中的命令连接时轻刷新仍读 REST（读请求不改变交易所状态，不因连接缺失放弃健康续期；REST 负载检查按此最坏情况保留这两项）。完整核账保持 REST，不依赖交易连接。 |
+| `GET /fapi/v3/account`（5） | 轻刷新账户快照：钱包、权益、可用保证金、外部仓位检查 | 每 2 s（轻刷新）；完整核账前后各 1 次 | `v2/account.status`（5，WS 池）：字段同 V3（按代码实际读取的字段逐项核对的结论，不是官方声明）（顶层合计、`assets` 含 `walletBalance`/`marginBalance`/`availableBalance`、`positions` 含 `symbol`/`positionSide`/`positionAmt`） | **轻刷新迁移到 WS**：频繁且语义等价。走普通命令连接 `CommandIo`，`Kind::WsAccountRead` 经 Core 预算准入（`ws_account_read`=WS 池 5，`validate_capability_costs` 校验下限），授权围栏与记账窗口检查同 `order.status` 查证；应答 `result` 作为证据体入 WAL，`rateLimits` 记到 WS 池。普通轻刷新在命令连接不可用时不改走 REST，不续期，已发送的请求仍按原通道结算。应急保护独立使用 REST。完整核账保持 REST，不依赖交易连接。 |
 | `GET /fapi/v3/positionRisk`（5，带 symbol） | 轻刷新仓位、持仓模式核验 | 同上 | `v2/account.position`（5）：字段同 V3（按代码实际读取的字段逐项核对的结论，不是官方声明） positionRisk，同样只返回有仓位或挂单的合约 | **同上迁移**（带同一 `symbol`）。 |
 | `GET /fapi/v1/openOrders`（1，带 symbol） | 轻刷新/完整核账的挂单快照 | 每 2 s + 完整核账 | 无（WS 只有按单 `order.status`） | 保留：无等价方法；实时订单事实来自 `ORDER_TRADE_UPDATE`。 |
 | `GET /fapi/v1/openAlgoOrders`（1） | 外部条件单核验 | 每 2 s + 完整核账 | 无 | 保留：无等价方法。 |
@@ -66,7 +84,7 @@ WS API 方法清单（USDⓈ-M，`wss://ws-fapi.binance.com/ws-fapi/v1`）：`or
 | `GET /fapi/v1/rateLimit/order`（1） | 账户 ORDERS 限额 | 完整核账 | 无 | 保留。 |
 | `GET /fapi/v1/fundingInfo`（1）、`GET /fapi/v1/fundingRate`（1–20） | 资金费参数与历史 | 完整核账 | 无 | 保留：历史账务。 |
 | `GET /fapi/v1/allOrders`（5）、`GET /fapi/v1/userTrades`（5）、`GET /fapi/v1/income`（30） | 断流窗口的订单、成交、收入核账 | 完整核账（≥60 s 一次） | 无 | 保留：历史账务与核账。 |
-| `POST`/`PUT /fapi/v1/listenKey`（1） | 私有流创建与续期 | 连接时 + 每 30 分钟 | `userDataStream.start`/`ping` | 保留：低频；私有流生命周期不绑定交易连接。 |
+| `POST`/`PUT /fapi/v1/listenKey`（1） | 私有流创建与续期 | 创建或续期请求起点加上扣除实测建连和静默检测耗时后剩余有效期的一半 | `userDataStream.start`/`ping` | 保留：低频；私有流生命周期不绑定交易连接。 |
 | `POST /fapi/v1/countdownCancelAll`（10） | deadman 续期 | 每个续期间隔 | 无 | 保留：独立保护。 |
 | `DELETE /fapi/v1/allOpenOrders`（1）、`DELETE /fapi/v1/algoOpenOrders`（1） | 停止时清扫 | 停止/保护 | 无 | 保留：独立保护。 |
 | `DELETE /fapi/v1/order`（1，另计 WS 池 1）、`POST /fapi/v1/order` reduceOnly（ORDERS 1） | 保护撤单、处置减仓 | 保护/处置时 | `order.cancel`/`order.place` | 保留：独立保护路径，交易 WS 故障时仍须可用；普通 Post/Amend/Cancel 已只走 ws-fapi。 |
@@ -74,7 +92,7 @@ WS API 方法清单（USDⓈ-M，`wss://ws-fapi.binance.com/ws-fapi/v1`）：`or
 
 `order.modify` 的 `modifyId`：官方 Modify-Order 页（WS 与参数表）列出可选参数 `modifyId`（INT64，“User-defined modification identifier, returned as-is”，不校验唯一性），故普通改单继续发送 `modifyId`=命令 id。
 
-Ed25519：`command_key=ed25519` 时命令连接每条连接先 `session.logon`（权重 2），之后命令不再带 `apiKey`/`signature`，仍带 `timestamp`/`recvWindow`；选择规则写在 `mm-mkconfig.py`：已有获授权的 Ed25519 密钥则优先，没有才用 `hmac`，工具不新建、不变更、不读取密钥。
+首次配置从发布策略的 `command_key` 明确选择 `hmac` 或 `ed25519`，不自动切换密钥类型。选用 Ed25519 时，每条命令连接先执行 `session.logon`，之后命令保留 `timestamp` 和 `recvWindow`，省去逐条签名。
 
 文档 URL（2026-12-09 查阅）：
 - 通用信息、限额池、`session.logon`：https://developers.binance.com/docs/derivatives/usds-margined-futures/websocket-api-general-info
@@ -120,10 +138,12 @@ Ed25519：`command_key=ed25519` 时命令连接每条连接先 `session.logon`�
 ```sh
 cargo build --locked --release -p exchange-connectors
 BIN=target/release/exchange-connectors
-$BIN --venue binance --environment live --symbol "$SYMBOL" query server-time --state-dir /tmp/mm-check
-$BIN --venue binance --environment live --symbol "$SYMBOL" query instruments --state-dir /tmp/mm-check
-$BIN --venue binance --environment live --symbol "$SYMBOL" query book --state-dir /tmp/mm-check
-$BIN --venue binance --environment live --symbol "$SYMBOL" query mark --state-dir /tmp/mm-check
+MAX_BYTES=$(python3 -c 'import json; print(json.load(open("deploy/live.json"))["maximum_record_bytes"])')
+TIMEOUT_MS=$(python3 -c 'import json; print(json.load(open("deploy/live.json"))["maximum_cycle_ms"])')
+$BIN --venue binance --environment live --symbol "$SYMBOL" --maximum-bytes "$MAX_BYTES" --timeout-ms "$TIMEOUT_MS" query server-time --state-dir /tmp/mm-check
+$BIN --venue binance --environment live --symbol "$SYMBOL" --maximum-bytes "$MAX_BYTES" --timeout-ms "$TIMEOUT_MS" query instruments --state-dir /tmp/mm-check
+$BIN --venue binance --environment live --symbol "$SYMBOL" --maximum-bytes "$MAX_BYTES" --timeout-ms "$TIMEOUT_MS" query book --state-dir /tmp/mm-check
+$BIN --venue binance --environment live --symbol "$SYMBOL" --maximum-bytes "$MAX_BYTES" --timeout-ms "$TIMEOUT_MS" query mark --state-dir /tmp/mm-check
 ```
 
 对实际输出逐项记录：
@@ -166,15 +186,15 @@ watchdog 预检、状态检查和 WAL 分叉使用同一检查点书签读取逻
 
 **接管与交还后的学习状态。** Watchdog 分叉应急账本时从主账本最新 Core 检查点 C 之后开始（应急 WAL 首条记录为 C+1，并在分叉头 H 写一份自己的 Core 检查点）；应急进程不学习、不写学习检查点，并按自己的检查点保留数回收应急 WAL。交还把应急账本提升为主 WAL 后，Trader 启动时按以下顺序恢复学习状态，并在生命周期状态的 `learning` 段写明结果：
 
-1. 连续恢复：账本上仍有学习检查点同切面 L 的 Core 检查点，且 L 之后的记录都在。统计从 L 逐条观察到账本头，包括应急期间的成交、撤单、费用与两次 `Restart`。`continued_from = L`，`unobserved` 为空。
-2. 带缺口续接：L 之后的记录或 L 处的 Core 状态已不在账本上。统计从 L 的检查点接到账本上最早的、晚于 L 的 Core 检查点 G，再逐条观察到账本头。`unobserved = {after: L, through: G, saved_cut_authenticated, reason}`；保留的 WAL 仍含 L+1 这条记录时（交还后它常是账本首条记录），用它携带的前驱链哈希认证 L（`saved_cut_authenticated = true`），否则该检查点只凭部署身份和与 Core 已验证切面、计数不矛盾被接受（`false`）。账本在 L 处另有一条链（L 处的 Core 检查点或 L+1 记录的前驱哈希与学习检查点不符）时不续接，落入第 3 种结果。L+1..G 的记录不进入统计，L 时仍未成熟的标签按重启处理：未到期 markout 记为 unavailable，在途命令、未终结订单曝光、队列代际、未平库存片段和未结束经营窗口均按中断删失，不记零成交、拒单或确认延迟。
-3. 没有可续接的学习检查点（文件缺失、身份或版本不符、内容与 Core 已验证切面矛盾）：从账本保留的 WAL 重建，重建也失败才在账本头空起步。WAL 从第一条记录起完整保留时（新实例、新 WAL）重建含全部历史，不算丢失；WAL 已有回收或空起步时 `history_lost` 写明原因，这份统计及其后写出的学习检查点带 `statistics_began_without_history` 标记。此时 `control-learner.json` 的 `execution_law_withheld` 列出统计少于已安装模型执行证据的计数，已安装且切面已验证的模型在原地切换（市场记忆基不变）时沿用其执行律，直到统计不少于它；模型需退役重装或没有已安装模型时，按现有统计在当前切面如实出律。
+1. 连续恢复：账本上仍有学习检查点同切面 L 的 Core 检查点或能从更早状态重建至 L，且 L 之后的记录都在。统计从 L 逐条观察到账本头，包括应急期间的成交、撤单、费用与两次 `Restart`。`continued_from = L`，`unobserved` 为空。
+2. 带缺口续接：L 之后的记录或 L 处的 Core 状态已不在账本上。统计从 L 的检查点接到账本上最早的、晚于 L 的 Core 检查点 G，再逐条观察到账本头。`unobserved = {after: L, through: G, saved_cut_authenticated, reason}`；必须通过同切面 Core 检查点、WAL 前驱哈希或已验证模型切面认证 L。缺少链证明或发现冲突时拒绝恢复。L+1..G 的记录不进入统计，L 时仍未成熟的标签按重启处理：未到期 markout 记为 unavailable，在途命令、未终结订单曝光、队列代际、未平库存片段和未结束经营窗口均按中断删失，不记零成交、拒单或确认延迟。
+3. 仅在学习检查点缺失且没有旧版文件时从保留的 WAL 重建。读盘、验链、重放或观察失败时停止本次恢复。WAL 从第一条记录起完整保留时（新实例、新 WAL）重建含全部历史，不算丢失；WAL 已有回收时 `history_lost` 写明原因，这份统计及其后写出的学习检查点带 `statistics_began_without_history` 标记。此时 `control-learner.json` 的 `execution_law_withheld` 列出统计少于已安装模型执行证据的计数，已安装且切面已验证的模型在原地切换（市场记忆基不变）时沿用其执行律，直到统计不少于它；模型需退役重装或没有已安装模型时，按现有统计在当前切面如实出律。
 
-学习检查点不做跨版本兼容：其他版本的检查点被拒读并走第 3 种结果；四个命令结果计数不落盘，每次成形后由 Core 保留的命令重数。
+学习检查点不做跨版本兼容：其他版本的检查点被拒读并停止恢复；四个命令结果计数不落盘，每次成形后由 Core 保留的命令重数。
 
 交还操作须满足（主机脚本不在仓库内，按此核对）：
 
-- 保留实例状态目录下的 `trader-learning-v24.json.gz`，不随旧主 WAL 一起删除或移走。文件缺失时走第 3 种结果。
+- 保留实例状态目录下的 `trader-learning-v34.json.gz`，不随旧主 WAL 一起删除或移走。文件缺失时走第 3 种结果。
 - 提升应急账本时保留旧主账本的 Core 检查点文件（`core.wal.ckpt*`，与提升后的检查点同名规则、同目录）。应急 WAL 尚未回收分叉前缀时，其首条记录紧接检查点 C，Trader 可用 C 的状态做第 1 种连续恢复；这些旧检查点不被 Core 选作恢复起点（有更新的应急检查点），下一次 Core 检查点完成时按保留数清除。
 - 接管后尽早交还。应急进程写满保留数的检查点后会回收更早的 WAL，分叉前缀和应急初期记录随之不可读，只能得到第 2 种结果；缺口内的账务事实仍在 Core 账本和检查点里，只是学习统计无法逐条观察。
 - 启动后核对 `learning.continued_from`、`learning.unobserved`、`learning.history_lost` 与 `execution_law_withheld`，并确认随后写出的学习检查点落在当前账本的切面上（Trader 在第 2、3 种结果后会立即请求一次检查点）。
@@ -196,7 +216,7 @@ watchdog 预检、状态检查和 WAL 分叉使用同一检查点书签读取逻
 | `bash deploy/bin/mm-deploy.sh stop HOST` | 撤单、reduce-only 清仓至零、核账后停机。仅本次 systemd 调用的可信 receipt、干净且平仓且无接管才停 Watchdog，否则保持保护；已停止/失败且 Watchdog 正在接管的实例按现有 switch/handback 规则处理。 |
 | `bash deploy/bin/mm-deploy.sh restart HOST` | stop 后 start。 |
 | `bash deploy/bin/mm-deploy.sh status HOST` | 当前发布、服务、内存与最近停机报告。 |
-| `bash deploy/bin/mm-deploy.sh update HOST OUT_DIR --toolchain VERSION` | 从干净源码构建、上传并校验，先在目标机预装，再比较新旧持久版本。Core 状态格式不匹配时在停机前退出。模型或快照版本变化时，在原平仓、核账和交还之后由新二进制严格重放最终 WAL。重放失败或无法确认零敞口时不切换、不删缓存，保留原账本并单独迁移。切换后按新程序声明的文件名清除过期学习缓存和临时文件，模型或统计版本改变时重学。保留 env、WAL 与账务，不自动新建账本。操作结束清理本次已校验的上传目录。 |
+| `bash deploy/bin/mm-deploy.sh update HOST OUT_DIR --toolchain VERSION` | 从干净源码构建、上传并校验，在目标机预装后核对持久格式，并在停机前用目标程序校验已有实例的配置。Core 状态格式不匹配时在停机前退出。模型或快照升级仅在本次停机回执匹配、旧程序严格验链、确认空仓且零挂单零在途、无交还及其他停机责任后才切换。切换后复核同一 WAL 头，锁定并删除已退役的主日志、分段及检查点，最后同步目录。保留账户配置和核账身份。旧格式不交给新程序。相同版本继续原 WAL，拒绝降级。按新程序声明的文件名清理过期学习缓存。 |
 
 人工解除停机统一用 `clear-halt`：`compliance --state-dir DIR --sha256 SHA256` 封存复核过的合规文件；`request-cooldown --config CONFIG --blocked-until-ms MS --note NOTE` 在停机且持有 WAL 写锁时解除匹配的冷却；`operator --config CONFIG --halt REASON --confirm-halt REASON --note NOTE` 仅解除 `external_algo_order` 或 `margin_call`，解除后重新核账。
 
@@ -204,7 +224,7 @@ watchdog 预检、状态检查和 WAL 分叉使用同一检查点书签读取逻
 
 ```sh
 exchange-connectors --venue binance --environment live --symbol "$SYMBOL" \
-  operating-report --config /var/lib/mm/mm/config.json --checkpoint "$CORE_CHECKPOINT"
+  --maximum-bytes "$(wc -c < /var/lib/mm/mm/config.json | tr -d ' ')" operating-report --config /var/lib/mm/mm/config.json --checkpoint "$CORE_CHECKPOINT"
 ```
 
 
@@ -220,7 +240,7 @@ exchange-connectors --venue binance --environment live --symbol "$SYMBOL" \
 |`as_of_ns`、`week_start_ns`|关账时间、所在周周一 UTC 零点，均为 Unix 纳秒|
 |`fx`|按起点排序且不重叠的数组，每段含 `from_ns`、`until_ns`、正整数 `usd_nanos_per_unit` 和 `source`。每单位结算币对应的美元纳元。无证据传空数组|
 |`receipts`|可选。按账本 `trade_id` 唯一的数组，每项含 `source`，可附 `native_trade_id`、字符串 `quote_qty`、字符串 `commission` 和 `commission_asset`。佣金和币种成对出现|
-|`history_from_ns`、`target_ns`、`remaining_effective_seconds`|可选。外部核对确认完整的历史起点、目标时刻、目标窗口剩余可交易秒数。默认目标为开账加 30 日|
+|`history_from_ns`、`target_ns`、`remaining_effective_seconds`|可选。外部核对确认完整的历史起点、目标时刻、目标窗口剩余可交易秒数。默认目标为同一账本首次经营开账加 30 日，重新开账不修改期限|
 |`official_30d_usd`、`solusdc_market_30d_usd`|可选。同期官方资格金额和市场成交额，单位美元|
 |`all`、`excluding_btc_eth`|可选。各含本周 `eligible_maker_usd` 和 `venue_maker_usd`，缺少官方分母时省略该组|
 |`application_ns`、`approval_ns`、`grace_start_ns`、`grace_end_ns`、`fee_effective_ns`、`fee_generation`、`first_receipt`|可选。分别记录申请、批准、宽限起止、费率生效及版本和首笔回执标识。生效时刻的成交归新段|
@@ -233,6 +253,17 @@ exchange-connectors --venue binance --environment live --symbol "$SYMBOL" \
 
 ### 交接验收与问题定位
 当前 #903 修复正常 handback 路径租约等待，#902 允许有已验证 checkpoint 的 retention；不是所有恢复分支已验收。中断/失败重试时应急 WAL 可能增长，必须重新核实 head 与 checkpoint 的连接；所有分支检查旧 writer lease 和唯一发送者。Core/快照格式不兼容时不得归档尚未安全结清的接管责任。无人工删除应急 WAL。具体剩余任务见 #408。
+
+### 持续运行时的容量与日志
+
+- 求解器扩容时先预留整个新缓冲区，成功后归还旧容量。采样期间仍在使用的额度会带入下一次宿主读数。工作区归还额度后，分配器可能仍保留内存，跨轮缓存也可能继续驻留。联合查看进程 RSS、宿主可用内存和求解拒绝原因。不能从单次额度下降推断 RSS 已下降。
+- 观察线程落后时，联合查看 `queue_capacity`、`queue_overflows`、`reading_wal`、`backlog_records` 和 `backlog_lag_ns`。队列按记录数限制，单条记录持有的共享状态大小会变化。回放只能读到已持久化的位置，未追平时还要核对 WAL 持久化进度及最近成功写入的学习检查点。资源恢复后会重审待求解请求。恢复中断的公共拟合仍需等接收时间和模型时间都推进，确认此前的同一时刻记录已经收齐。
+- 公共拟合窗口按 Core 已记录的单索引预算保留最近的观测。检查 `window_records`、`window_evicted_records` 和 `window_aggressor_events`。拟合或追赶期间用 `deferred_operations` 查看尚待处理的记录数。若 `deferred_lost` 为真，这次拟合无法连续评分，完成时会拒绝采用并记录原因。已有模型仍按原有适用条件使用。
+
+- 运行日志的 `maximum_file_bytes` 至少为 1024 字节，`maximum_total_bytes` 至少比它多 2048 字节。摘要单段上限为单文件上限与剩余额度一半的较小值。诊断对象超过 16 KiB 时仅保留关联序号和 `diagnostic_oversize` 标志。完整行超过段上限仍会丢弃。目录读写失败后按维护周期重试，核对丢弃和持久化错误计数。同一目录中的写入进程使用目录锁串行检查额度并创建分段。文件名中的 `-cap` 后缀标明该段预留字节数。活跃文件以段上限计费，关闭后按实际长度计费。共用目录的进程应使用相同总额度。
+- 日志写入数在缓冲区刷新成功后更新。写入或刷新失败时，未获确认的整批记录计入丢弃数，部分记录可能已经到达文件。丢弃通知在写入恢复后重试。清理时仅删除已取得独占锁并重新确认长度为零的空段。刷新成功不保证断电持久性。
+- 学习状态中的 `status_errors` 累计公共与控制学习状态的编码、投递或写入错误。两类状态各限 1 MiB，失败时旧文件可能仍在，需核对其中的 WAL 位置。`dropped_background_notes` 记录后台说明队列丢弃量。检查 `touch_budget_interruptions`、`labels_budget_refused`、`truncated_budget_refused` 和 `traces_refused`，区分容量不足、标签尚未成熟与真实零成交。交易命令的效果时延缺证计入 `effects_unproven`。
+- 运行窗口用 `roles_awaiting` 和 `roles_spilled` 查看等待成交角色更正的总数和文件索引条数。学习状态对应手续费的指标为 `fees_awaiting` 和 `fees_spilled`。文件索引分批迁移，旧快照释放后才能回收旧段。未结身份持续增加仍需磁盘空间。核对 `booking_read_errors` 和磁盘余量，避免将缺证窗口当作完整统计。
 
 日常诊断先核实实际运行 SHA，查看现有 status、model_lifecycle.json、control-learner.json、public-learner.json、runlog、journal；按 request_waits→各 feed/clock→账户/保护→public scorer exposure→release stages/last_refusal→control installs→baseline/candidate coverage→decisions→Desired/Attempt/Effect→Fill/refill/labels 追查首个失败。系统活着或模型不断安装不能证明可发单；无正 B 与 Unknown、未覆盖、非法分开。过载先查处理吞吐、积压时间和真实 stage 成本，不只重启或扩大队列。所有性能/经营研究、冷升级和反馈记录按 [实施状态](IMPLEMENTATION_STATUS.md) 与 [RSI §6.4](FINAL_SYSTEM_DESIGN.md)。
 

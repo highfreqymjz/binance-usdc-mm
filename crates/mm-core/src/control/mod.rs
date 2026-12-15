@@ -14,7 +14,7 @@
 //! | §1 signature | Rust item | Owner |
 //! |---|---|---|
 //! | `CoreCut → (MarketCondition, QueueBelief, Obligations, LegalDomain)` | `select::ControlInputs` (the committed cut) → `pipeline::StageCut` (`obligations`: `kernel::joint_fill::State` from `pipeline::core_cut_state`, whose `market` is the condition leaf of `condition::ConditionLeaves` via `pipeline::cut_condition`; `belief`: the weighted joint support, over `Order::ahead` and `ModelState::phase`, of the Core's FIFO `execution::QueueBelief` of each working order and the answer-phase posterior of each command in flight given no answer by its age (`kernel::phases::PhaseLaw::unanswered_posterior`), shared by every plan) and `reference::Domain` (legal domain: quote sides, gross inventory, covered depth) | the integration / the learner / the select |
-//! | `predict(condition, event) → rate + joint_mark_law + successor_rule` | `kernel::generator::EventLaw::predict` → `PredictedEvent { rate, marks }`; production law `kernel::market_events::ProductionLaw::from_model` | the generator (primitives) |
+//! | `predict(condition, event) → rate + joint_mark_law + successor_rule` | `kernel::market_events::ProductionLaw::predict` → `PredictedEvent { rate, marks }`; production law `kernel::market_events::ProductionLaw::from_model` | the generator (primitives) |
 //! | `stage(cut, legal_plan) → post_decision_belief_with_cash` | `pipeline::StageCut::stage` → `pipeline::Staged { states, error }` | the integration |
 //! | `project(post_decision_belief, release) → sparse weights + applicability` | `kernel::generator::Representatives::project` → `Projection`; read by `publication::ReleasedReader::read` | the generator / the publication |
 //! | `build_rows(exposure_weighted_leaves, policy, model) → sparse L, reward b` | `kernel::generator::build_rows` → `JointRows` (CSR) | the generator |
@@ -45,9 +45,8 @@
 //! total-variation distance, ½ of the L1 distance between the law used and
 //! the conditional law it stands for, in probability units; it becomes an
 //! economic error only when multiplied by the span of the values it weights
-//! (USDC): ½‖p̃ − p‖₁ · span(V), which enters ε_num (`decide`). A value error
-//! (`span_error` of the release) is already in USDC. The number of
-//! probability atoms is never fixed: the conversion is what bounds it.
+//! (dimensionless utility). The reader carries both utility endpoints
+//! through subtraction. A staged law contributes TV × span(V) once.
 //!
 //! # Epochs (§6.2)
 //!

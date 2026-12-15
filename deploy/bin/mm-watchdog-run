@@ -54,8 +54,10 @@ try:
     manifest.verify(release, release.name, platform.machine(), production=True)
     if "\n" in str(binary_path) or "\r" in str(binary_path):
         raise ValueError("invalid executable path")
-    print(hashlib.sha256(manifest.controlled_bytes(config_path, 16 * 1024 * 1024, "config")).hexdigest())
+    approved = manifest.approved_config(release, config_path)
+    print(hashlib.sha256(approved).hexdigest())
     print(binary_path)
+    print(len(approved))
 except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
     sys.exit("mm-watchdog-run: " + str(error))
 PY_RELEASE
@@ -65,6 +67,7 @@ then
 fi
 approved_config_sha=$(sed -n 1p <<<"$identity")
 bin=$(sed -n 2p <<<"$identity")
+config_bytes=$(sed -n 3p <<<"$identity")
 
 # The Rust watchdog owns creation/resume of this pair. Empty pre-created
 # files falsely select resume and break the initial fork/recovery contract.
@@ -84,7 +87,7 @@ fi
 if [[ -n ${TAIL_POLICY:-} ]]; then args+=(--tail-policy "$TAIL_POLICY"); fi
 
 set +e
-"$bin" --venue "$VENUE" --environment "$ENVIRONMENT" --symbol "$SYMBOL" \
+"$bin" --maximum-bytes "$config_bytes" --venue "$VENUE" --environment "$ENVIRONMENT" --symbol "$SYMBOL" \
   watchdog --config "$config" --approved-config-sha256 "$approved_config_sha" \
   --emergency-wal "$core_wal" \
   ${args[@]+"${args[@]}"} >"$dir/watchdog-report.new" &

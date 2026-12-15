@@ -29,46 +29,22 @@ use std::{
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub directory: PathBuf,
-    #[serde(default = "d_file_bytes")]
     pub maximum_file_bytes: u64,
-    #[serde(default = "d_file_age")]
     pub maximum_file_age_ms: u64,
     /// Retention for event and fault diagnostics.
-    #[serde(default = "d_window")]
     pub debug_window_ms: u64,
-    #[serde(default = "d_total_bytes")]
     pub maximum_total_bytes: u64,
-    #[serde(default = "d_queue")]
     pub queue_capacity: usize,
-    #[serde(default = "d_latency")]
     pub latency_window_ms: u64,
-}
-fn d_file_bytes() -> u64 {
-    64 << 20
-}
-fn d_file_age() -> u64 {
-    1_000
-}
-fn d_total_bytes() -> u64 {
-    128 << 20
-}
-fn d_queue() -> usize {
-    4096
-}
-fn d_window() -> u64 {
-    60_000
-}
-fn d_latency() -> u64 {
-    10_000
 }
 impl Config {
     pub fn validate(&self) -> crate::Result<()> {
         if self.directory.as_os_str().is_empty()
             // Oversized diagnostics are dropped rather than exceeding this cap.
             || self.maximum_file_bytes < 1024
-            || self.maximum_total_bytes < self.maximum_file_bytes
+            || self.maximum_total_bytes.saturating_sub(self.maximum_file_bytes) < 2 * 1024
             || self.maximum_file_age_ms == 0
-            || !(30_000..=60_000).contains(&self.debug_window_ms)
+            || self.debug_window_ms < self.maximum_file_age_ms
             || self.queue_capacity == 0
             || self.latency_window_ms == 0
         {
@@ -224,7 +200,6 @@ pub enum Reason {
     CoreCheckpoint,
     CoreCheckpointFailed,
     ResumeCheckpoint,
-    CheckpointRejected,
     /// A decision record committed at a cut (chosen, baseline or Unknown).
     DecisionTaken,
     /// A decision evaluation refused before a record was committed.
@@ -234,7 +209,6 @@ pub enum Reason {
     StopExitTimedOut,
     StopExitFailed,
     // Added with checkpoint hygiene.
-    CheckpointQuarantined,
     CheckpointTemporaryRemoved,
     // Added with the clean-stop handling of a resume.
     ResumeAfterCleanStop,
@@ -473,7 +447,7 @@ pub fn redact(text: &str) -> String {
 
 /// One run log record. Fields are few and fixed; numbers are integers.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct Entry {
+pub struct Entry<D = serde_json::Value> {
     pub seq: u64,
     /// Same clock domain as WAL receive_ns/clock_ns (service base + monotonic).
     pub mono_ns: u64,
@@ -502,7 +476,7 @@ pub struct Entry {
     /// (its dimensions are named by the venue); arbitrary log detail
     /// remains redacted and short.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub diagnostic: Option<serde_json::Value>,
+    pub diagnostic: Option<D>,
 }
 
 /// Builder for an event; `detail` is always redacted.
@@ -592,8 +566,29 @@ impl Event {
     }
 }
 
+// Keep only the bounded wire representation in the queue, never the
+// original tree (which can own arbitrarily large spare capacities).
+type QueuedEntry = Entry<Box<serde_json::value::RawValue>>;
+
+fn bounded_diagnostic(value: serde_json::Value, shared: &Shared, state: Option<u64>, wal: Option<u64>)
+    -> Option<Box<serde_json::value::RawValue>>
+{
+    let mut bytes = Vec::new();
+    let writer = crate::model_lifecycle::LimitedWriter::new(&mut bytes, 16 * 1024);
+    if serde_json::to_writer(writer, &value).is_ok()
+        && let Ok(json) = String::from_utf8(bytes)
+        && let Ok(raw) = serde_json::value::RawValue::from_string(json)
+    {
+        return Some(raw);
+    }
+    shared.truncated_diagnostics.fetch_add(1, Ordering::Relaxed);
+    serde_json::value::to_raw_value(&serde_json::json!({
+        "state_sequence": state, "wal_seq": wal, "diagnostic_oversize": true,
+    })).ok()
+}
+
 enum Message {
-    Entry(Box<Entry>),
+    Entry(Box<QueuedEntry>),
     Close,
 }
 /// State shared by emitters and the writer. It holds no sender, so the
@@ -682,7 +677,8 @@ impl RunLog {
                 .collect(),
             detail: event.detail,
             hash: event.hash,
-            diagnostic: event.diagnostic,
+            diagnostic: event.diagnostic.and_then(|value|
+                bounded_diagnostic(value, shared, event.state_sequence, event.wal_seq)),
         };
         match tx.try_send(Message::Entry(Box::new(entry))) {
             Ok(()) => {}
@@ -749,18 +745,19 @@ pub struct Stats {
     pub write_errors: u64,
     pub files: u64,
 }
-/// Owns the writer thread. `finish` waits a bounded time for the final flush.
+/// `finish` waits a bounded time for the writer to close its files.
 pub struct Guard {
     shared: Arc<Shared>,
     tx: SyncSender<Message>,
     done: mpsc::Receiver<Stats>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    flush_window: Duration,
 }
 impl Guard {
     /// Closes the log after queued records. Bounded: a stuck disk cannot hold
     /// up process exit; the writer thread is then detached.
-    pub fn finish(mut self, wait: Duration) -> Option<Stats> {
-        let deadline = Instant::now() + wait;
+    pub fn finish(self) -> Option<Stats> {
+        // One publication window to drain the queue, another to close the files.
+        let deadline = Instant::now().checked_add(self.flush_window)?.checked_add(self.flush_window)?;
         loop {
             match self.tx.try_send(Message::Close) {
                 Ok(()) | Err(TrySendError::Disconnected(_)) => break,
@@ -783,15 +780,6 @@ impl Guard {
             self.shared
                 .persistence_errors
                 .fetch_add(1, Ordering::Relaxed);
-        }
-        if stats.is_some()
-            && let Some(thread) = self.thread.take()
-            && thread.join().is_err()
-        {
-            self.shared
-                .persistence_errors
-                .fetch_add(1, Ordering::Relaxed);
-            return None;
         }
         stats
     }
@@ -816,12 +804,14 @@ pub fn start(
     });
     let (done_tx, done) = mpsc::sync_channel(1);
     let mut writer = Writer::new(config.clone(), shared.clone());
-    let thread = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("runlog".into())
         .spawn(move || {
             crate::model_lifecycle::placement::leave_event_core();
             writer.run(rx);
-            let _ = done_tx.send(writer.stats.clone());
+            let stats = writer.stats.clone();
+            drop(writer);
+            let _ = done_tx.send(stats);
         })
         .map_err(|e| e.to_string())?;
     Ok((
@@ -832,7 +822,7 @@ pub fn start(
             shared,
             tx,
             done,
-            thread: Some(thread),
+            flush_window: Duration::from_millis(config.maximum_file_age_ms),
         },
     ))
 }
@@ -855,10 +845,15 @@ struct Writer {
     summary: Option<SummarySegment>,
     summary_index: u64,
     last_dropped: u64,
+    pending_debug: u64,
+    pending_summary: u64,
+    pending_notice: bool,
     stats: Stats,
     prefix: String,
     summary_prefix: String,
     shared: Arc<Shared>,
+    debug_failed: bool,
+    summary_failed: bool,
     last_maintenance: Instant,
 }
 impl Writer {
@@ -873,10 +868,15 @@ impl Writer {
             summary: None,
             summary_index: 0,
             last_dropped: 0,
+            pending_debug: 0,
+            pending_summary: 0,
+            pending_notice: false,
             stats: Stats::default(),
             prefix,
             summary_prefix,
             shared,
+            debug_failed: false,
+            summary_failed: false,
             last_maintenance: Instant::now(),
         }
     }
@@ -884,17 +884,17 @@ impl Writer {
     fn reserve_floor(&self) -> u64 {
         self.config.maximum_total_bytes - self.config.maximum_file_bytes
     }
-    /// A summary segment closes at half the retained budget (and at each UTC
-    /// day): deleting the oldest segment then always leaves at least half
-    /// of the budget's history, never an empty class.
+    /// Keep room for two summary segments alongside a full debug file.
     fn summary_segment_bytes(&self) -> u64 {
-        self.reserve_floor() / 2
+        self.config.maximum_file_bytes.min(self.reserve_floor() / 2)
     }
     fn run(&mut self, rx: mpsc::Receiver<Message>) {
-        self.prune();
+        drop(self.prune(0));
+        let age = Duration::from_millis(self.config.maximum_file_age_ms);
         let mut open = true;
         while open {
-            let first = match rx.recv_timeout(Duration::from_millis(200)) {
+            let until_maintenance = age.saturating_sub(self.last_maintenance.elapsed());
+            let first = match rx.recv_timeout(until_maintenance) {
                 Ok(message) => Some(message),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -908,19 +908,7 @@ impl Writer {
                 .take(self.config.queue_capacity)
             {
                 match message {
-                    Message::Entry(mut entry) => {
-                        if entry.diagnostic.as_ref().is_some_and(|value| {
-                            serde_json::to_vec(value).map_or(true, |wire| wire.len() > 16 * 1024)
-                        }) {
-                            self.shared.truncated_diagnostics.fetch_add(1, Ordering::Relaxed);
-                            entry.diagnostic = Some(serde_json::json!({
-                                "state_sequence": entry.state_sequence,
-                                "wal_seq": entry.wal_seq,
-                                "diagnostic_oversize": true,
-                            }));
-                        }
-                        self.write_entry(&entry);
-                    }
+                    Message::Entry(entry) => self.write_entry(&entry),
                     Message::Close => open = false,
                 }
                 if !open {
@@ -929,22 +917,24 @@ impl Writer {
             }
             self.note_drops();
             self.flush();
-            if !open || self.last_maintenance.elapsed() >= Duration::from_secs(1) {
+            if !open || self.last_maintenance.elapsed() >= age {
                 self.last_maintenance = Instant::now();
+                self.debug_failed = false;
+                self.summary_failed = false;
                 if self
                     .file
                     .as_ref()
-                    .is_some_and(|(_, _, _, opened)| opened.elapsed() >= Duration::from_secs(1))
+                    .is_some_and(|(_, _, _, opened)| opened.elapsed() >= age)
                 {
                     self.file = None;
                 }
-                self.prune();
+                drop(self.prune(0));
             }
         }
     }
     fn note_drops(&mut self) {
         let dropped = self.shared.dropped.load(Ordering::Relaxed);
-        if dropped > self.last_dropped {
+        if !self.debug_failed && dropped > self.last_dropped {
             let entry = Entry {
                 seq: self.shared.seq.fetch_add(1, Ordering::Relaxed),
                 mono_ns: self.shared.mono_ns(),
@@ -969,12 +959,23 @@ impl Writer {
                 hash: None,
                 diagnostic: None,
             };
-            self.last_dropped = dropped;
             self.write_entry(&entry);
+            if self.pending_notice {
+                self.flush();
+                if !self.debug_failed {
+                    self.last_dropped = dropped;
+                }
+            }
         }
     }
-    fn write_entry(&mut self, entry: &Entry) {
+    fn drop_entry(&self, entry: &QueuedEntry) {
+        if entry.reason != Reason::RunlogDropped {
+            self.shared.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    fn write_entry(&mut self, entry: &QueuedEntry) {
         let Ok(line) = serde_json::to_string(entry) else {
+            self.drop_entry(entry);
             self.write_failure();
             return;
         };
@@ -984,38 +985,42 @@ impl Writer {
             return;
         }
         if bytes > self.config.maximum_file_bytes {
-            self.shared.dropped.fetch_add(1, Ordering::Relaxed);
+            self.drop_entry(entry);
             return;
         }
         let rotate = self.file.as_ref().is_some_and(|(_, _, size, opened)| {
             size.saturating_add(bytes) > self.config.maximum_file_bytes
                 || opened.elapsed()
-                    >= Duration::from_millis(self.config.maximum_file_age_ms.min(1_000))
+                    >= Duration::from_millis(self.config.maximum_file_age_ms)
         });
         if rotate {
             self.flush();
             self.file = None;
         }
-        if self.file.is_none() {
+        // A full or unavailable directory must not trigger a directory
+        // scan for every queued line. Retry each class at maintenance.
+        if self.file.is_none() && !self.debug_failed {
             self.open();
+            self.debug_failed = self.file.is_none();
         }
         let Some((file, _, size, _)) = &mut self.file else {
-            self.write_failure();
+            self.drop_entry(entry);
             return;
         };
         if file.write_all(line.as_bytes()).is_ok() && file.write_all(b"\n").is_ok() {
             *size = size.saturating_add(bytes);
-            self.stats.written += 1;
+            self.pending_debug += 1;
+            self.pending_notice |= entry.reason == Reason::RunlogDropped;
         } else {
-            self.write_failure();
-            self.file = None;
+            self.drop_entry(entry);
+            self.fail_segment(false);
         }
     }
     /// A record of the summary class, into the current summary segment.
-    fn write_summary(&mut self, entry: &Entry, line: &str, bytes: u64) {
+    fn write_summary(&mut self, entry: &QueuedEntry, line: &str, bytes: u64) {
         let limit = self.summary_segment_bytes();
         if bytes > limit {
-            self.shared.dropped.fetch_add(1, Ordering::Relaxed);
+            self.drop_entry(entry);
             if entry.category == Category::Fault {
                 self.write_failure();
             }
@@ -1028,19 +1033,20 @@ impl Writer {
             self.flush();
             self.summary = None;
         }
-        if self.summary.is_none() {
+        if self.summary.is_none() && !self.summary_failed {
             self.open_summary(day);
+            self.summary_failed = self.summary.is_none();
         }
         let Some(segment) = &mut self.summary else {
-            self.write_failure();
+            self.drop_entry(entry);
             return;
         };
         if segment.file.write_all(line.as_bytes()).is_ok() && segment.file.write_all(b"\n").is_ok() {
             segment.bytes = segment.bytes.saturating_add(bytes);
-            self.stats.written += 1;
+            self.pending_summary += 1;
         } else {
-            self.write_failure();
-            self.summary = None;
+            self.drop_entry(entry);
+            self.fail_segment(true);
         }
     }
     fn create(&mut self, path: &std::path::Path) -> Option<std::io::BufWriter<std::fs::File>> {
@@ -1051,98 +1057,147 @@ impl Writer {
             .mode(0o600)
             .open(path)
         {
-            Ok(file) => {
+            Ok(file) if file.try_lock().is_ok() => {
                 self.stats.files += 1;
                 Some(std::io::BufWriter::new(file))
             }
-            Err(_) => {
-                self.write_failure();
-                None
-            }
+            _ => None,
         }
     }
     fn open(&mut self) {
-        if !self.prune() {
-            self.shared.dropped.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
+        let Some(_directory) = self.prune(self.config.maximum_file_bytes) else { return };
         let path = self
             .config
             .directory
-            .join(format!("{}{:06}.ndjson", self.prefix, self.file_index));
+            .join(format!("{}{:020}-cap{}.ndjson", self.prefix, self.file_index, self.config.maximum_file_bytes));
         self.file_index += 1;
         if let Some(file) = self.create(&path) {
             self.file = Some((file, path, 0, Instant::now()));
+        } else {
+            self.write_failure();
         }
     }
     fn open_summary(&mut self, day: u64) {
-        // The class is bounded by deleting its oldest segments; a directory
-        // still over the budget costs debug records (`open`), not these.
-        self.prune();
+        let Some(_directory) = self.prune(self.summary_segment_bytes()) else { return };
         let path = self
             .config
             .directory
-            .join(format!("{}{:06}.ndjson", self.summary_prefix, self.summary_index));
+            .join(format!("{}{:020}-cap{}.ndjson", self.summary_prefix, self.summary_index, self.summary_segment_bytes()));
         self.summary_index += 1;
         if let Some(file) = self.create(&path) {
             self.summary = Some(SummarySegment { file, path, bytes: 0, day });
+        } else {
+            self.write_failure();
         }
     }
-    fn flush(&mut self) {
-        if let Some((file, _, _, _)) = &mut self.file
-            && file.flush().is_err()
-        {
-            self.write_failure();
-            self.file = None;
-        }
-        if let Some(segment) = &mut self.summary
-            && segment.file.flush().is_err()
-        {
-            self.write_failure();
+    // A successful write into BufWriter does not confirm that its batch
+    // reached the file. Count unconfirmed rows on either write or flush
+    // failure, excluding the retryable loss notice itself.
+    fn fail_segment(&mut self, summary: bool) {
+        let lost = if summary {
+            self.summary_failed = true;
             self.summary = None;
+            std::mem::take(&mut self.pending_summary)
+        } else {
+            self.debug_failed = true;
+            self.file = None;
+            std::mem::take(&mut self.pending_debug) - u64::from(std::mem::take(&mut self.pending_notice))
+        };
+        self.shared.dropped.fetch_add(lost, Ordering::Relaxed);
+        self.write_failure();
+    }
+
+    fn flush(&mut self) {
+        if let Some((file, _, _, _)) = &mut self.file {
+            if file.flush().is_err() {
+                self.fail_segment(false);
+            } else {
+                self.stats.written += std::mem::take(&mut self.pending_debug);
+                self.pending_notice = false;
+            }
+        }
+        if let Some(segment) = &mut self.summary {
+            if segment.file.flush().is_err() {
+                self.fail_segment(true);
+            } else {
+                self.stats.written += std::mem::take(&mut self.pending_summary);
+            }
         }
     }
-    /// Debug segments rotate at most each second and expire after the
-    /// configured trailing window (one segment of granularity). Summary
-    /// segments do not expire by age. Over the byte budget the oldest
-    /// summary segments go first, then unexpired debug segments: the debug
-    /// class is small and bounded by its window, so the pressure is the
-    /// summary class reaching the budget, and the trailing debug window
-    /// stays whole.
-    fn prune(&mut self) -> bool {
+    /// Serialize directory accounting through creation and acquisition
+    /// of the segment lock. Only the writer thread waits here. Existing
+    /// writers can continue appending up to the cap in their filenames.
+    fn prune(&mut self, opening: u64) -> Option<std::fs::File> {
+        self.flush();
+        let directory = std::fs::File::open(&self.config.directory)
+            .and_then(|dir| { dir.lock()?; Ok(dir) })
+            .inspect_err(|_| self.write_failure()).ok()?;
         let current = self.file.as_ref().map(|(_, p, _, _)| p.clone());
         let current_summary = self.summary.as_ref().map(|segment| segment.path.clone());
         let Ok(dir) = std::fs::read_dir(&self.config.directory) else {
             self.write_failure();
-            return false;
+            return None;
         };
-        let age = Duration::from_millis(self.config.maximum_file_age_ms.min(1_000));
+        let reserve_floor = self.config.maximum_total_bytes.checked_sub(opening)?;
+        let mut incomplete = false;
         // name, path, bytes, summary, removable, expired
         let mut files: Vec<(String, PathBuf, u64, bool, bool, bool)> = dir
-            .filter_map(|e| e.ok())
             .filter_map(|e| {
+                let e = e.inspect_err(|_| incomplete = true).ok()?;
                 let name = e.file_name().into_string().ok()?;
                 if !name.starts_with("runlog-") || !name.ends_with(".ndjson") {
                     return None;
                 }
-                let meta = e.metadata().ok()?;
+                let meta = match e.metadata() {
+                    Ok(meta) if meta.is_file() => meta,
+                    Ok(_) => return None,
+                    Err(error) => {
+                        if error.kind() != std::io::ErrorKind::NotFound { incomplete = true; }
+                        return None;
+                    }
+                };
                 let path = e.path();
-                if name.starts_with(SUMMARY_PREFIX) {
-                    let removable = Some(&path) != current_summary.as_ref();
-                    return Some((name, path, meta.len(), true, removable, false));
+                let summary = name.starts_with(SUMMARY_PREFIX);
+                let own = current_summary.as_ref() == Some(&path) || current.as_ref() == Some(&path);
+                let cap = if summary { self.summary_segment_bytes() } else { self.config.maximum_file_bytes };
+                if own { return Some((name, path, cap.max(meta.len()), summary, false, false)); }
+                let mut len = meta.len();
+                // A different process may have buffered bytes or may
+                // close between stat and the lock probe. Re-read the
+                // closed size under the lock in the latter case.
+                if len == 0 || (opening != 0 && !name.starts_with(&self.prefix) && !name.starts_with(&self.summary_prefix)) {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW)
+                        .open(&path).inspect_err(|_| incomplete = true).ok()?;
+                    match file.try_lock() {
+                        Ok(()) => {
+                            len = file.metadata().inspect_err(|_| incomplete = true).ok()?.len();
+                            // Abandoned empty segments never consume the byte quota.
+                            if len == 0 {
+                                if std::fs::remove_file(&path).is_err() { incomplete = true; }
+                                return None;
+                            }
+                        }
+                        Err(std::fs::TryLockError::WouldBlock) => {
+                            let other_cap = name.strip_suffix(".ndjson")?.rsplit_once("-cap")
+                                .and_then(|(_, value)| value.parse::<u64>().ok()).unwrap_or(cap);
+                            return Some((name, path, len.max(other_cap), summary, false, false));
+                        }
+                        Err(_) => { incomplete = true; return None; }
+                    }
                 }
-                let own = name.starts_with(&self.prefix);
-                let elapsed = meta.modified().ok().and_then(|m| m.elapsed().ok());
-                let stale = elapsed.is_some_and(|e| e >= age);
-                let expired = elapsed
-                    .is_some_and(|e| e >= Duration::from_millis(self.config.debug_window_ms));
-                let removable = (own || stale) && Some(&path) != current.as_ref();
-                Some((name, path, meta.len(), false, removable, expired))
+                let expired = !summary && meta.modified().ok().and_then(|m| m.elapsed().ok())
+                    .is_some_and(|age| age >= Duration::from_millis(self.config.debug_window_ms));
+                Some((name, path, len, summary, true, expired))
             })
             .collect();
         // Names order each class by start time and segment index.
         files.sort();
-        let reserve_floor = self.reserve_floor();
+        if incomplete { self.write_failure(); return None; }
+        // If active segments alone exclude the opening, pruning
+        // historical summaries cannot make it possible.
+        let active = files.iter().filter(|f| !f.4).fold(0u64, |sum, f| sum.saturating_add(f.2));
+        if active > reserve_floor { self.write_failure(); return None; }
         let mut total = files.iter().fold(0u64, |sum, f| sum.saturating_add(f.2));
         let passes: [fn(bool, bool) -> bool; 3] = [
             |summary, expired| !summary && expired,
@@ -1154,14 +1209,31 @@ impl Writer {
                 if !*removable || !selects(*summary, *expired) || (pass > 0 && total <= reserve_floor) {
                     continue;
                 }
-                if std::fs::remove_file(&*path).is_ok() {
-                    total = total.saturating_sub(*len);
-                    *removable = false;
-                    *len = 0;
+                // A second writer can share this directory. Hold the
+                // lease through unlink, even for an old summary segment.
+                let removed = std::fs::File::open(&*path).and_then(|file| {
+                    match file.try_lock() {
+                        Ok(()) => std::fs::remove_file(&*path).map(|_| true),
+                        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+                        Err(std::fs::TryLockError::Error(error)) => Err(error),
+                    }
+                });
+                match removed {
+                    Ok(false) => continue,
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                        self.write_failure();
+                        continue;
+                    }
+                    _ => {
+                        total = total.saturating_sub(*len);
+                        *removable = false;
+                        *len = 0;
+                    }
                 }
             }
         }
-        total <= reserve_floor
+        if total > reserve_floor && opening > 0 { self.write_failure(); }
+        (total <= reserve_floor).then_some(directory)
     }
     fn write_failure(&mut self) {
         self.stats.write_errors += 1;
@@ -1228,128 +1300,6 @@ impl Histogram {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Stage {
-    /// Receive → the record decoded and about to be applied: the wait in
-    /// the ingress queue and its one typed decode.
-    IngressLag,
-    /// The session's application of a decoded record (no decoding).
-    SessionApply,
-    DriverTick,
-    /// One write and fsync of the Core journal by its durability worker.
-    WalCommit,
-    /// Receive → each full-chain mark (`stage_marks::Mark`).
-    ReceiveToDecode,
-    ReceiveToBook,
-    ReceiveToObserve,
-    ReceiveToDecide,
-    ReceiveToPlan,
-    ReceiveToAdmit,
-    ReceiveToPrivate,
-    ReceiveToReconciled,
-    /// The decision and command chain, an order's life and the refill
-    /// (`Reason::Latency*` of the same names), timed per decision, command,
-    /// order and refill.
-    DecisionDueToProposal,
-    DecisionCutToProposal,
-    DecisionCompute,
-    DecisionToAttempt,
-    AttemptToDurable,
-    AttemptToSend,
-    /// Send to answer of a ws-fapi write (the ordinary command connection).
-    SendToAckWs,
-    SendToFirstFill,
-    SendToFilled,
-    SendToCancelled,
-    RefillToValuation,
-    RefillToSend,
-    RefillToResting,
-    DriverGap,
-    BacklogRecovery,
-    Holding,
-    ChangeToRevaluation,
-    LeaseMargin,
-    DecisionCutToSend,
-    IngressToAppliedDecision,
-    IngressToSend,
-    /// One model lifecycle tick on the event thread (installation,
-    /// publication intake, status), every tick.
-    LifecycleTick,
-    /// Applying one record less its queue filter expansion (the rest of the
-    /// event that shares the application budget with it; #819 QueueFilterBudget).
-    ApplyBesidesQueueFilter,
-    /// Send to answer of a REST write (protection, disposal).
-    SendToAckRest,
-    /// Send → exchange-proven effect of a Post or Amendment (bounds).
-    SendToEffectLower,
-    SendToEffectUpper,
-    /// Exchange event time of a private record → its local receipt (bounds).
-    PrivateEventToReceiveLower,
-    PrivateEventToReceiveUpper,
-    DecisionCutToDiff,
-}
-impl Stage {
-    // Exhaustive at compile time: new stages cannot be silently recorded as
-    // IngressLag. Keep indices aligned with STAGES and its Reason labels.
-    fn index(self) -> usize {
-        match self {
-            Self::IngressLag => 0,
-            Self::SessionApply => 1,
-            Self::DriverTick => 2,
-            Self::WalCommit => 3,
-            Self::ReceiveToDecode => 4,
-            Self::ReceiveToBook => 5,
-            Self::ReceiveToObserve => 6,
-            Self::ReceiveToDecide => 7,
-            Self::ReceiveToPlan => 8,
-            Self::ReceiveToAdmit => 9,
-            Self::ReceiveToPrivate => 10,
-            Self::ReceiveToReconciled => 11,
-            Self::DecisionDueToProposal => 12,
-            Self::DecisionCutToProposal => 13,
-            Self::DecisionCompute => 14,
-            Self::DecisionToAttempt => 15,
-            Self::AttemptToDurable => 16,
-            Self::AttemptToSend => 17,
-            Self::SendToAckWs => 18,
-            Self::SendToFirstFill => 19,
-            Self::SendToFilled => 20,
-            Self::SendToCancelled => 21,
-            Self::RefillToValuation => 22,
-            Self::RefillToSend => 23,
-            Self::RefillToResting => 24,
-            Self::DriverGap => 25,
-            Self::BacklogRecovery => 26,
-            Self::Holding => 27,
-            Self::ChangeToRevaluation => 28,
-            Self::LeaseMargin => 29,
-            Self::DecisionCutToSend => 30,
-            Self::IngressToAppliedDecision => 31,
-            Self::IngressToSend => 32,
-            Self::LifecycleTick => 33,
-            Self::ApplyBesidesQueueFilter => 34,
-            Self::SendToAckRest => 35,
-            Self::SendToEffectLower => 36,
-            Self::SendToEffectUpper => 37,
-            Self::PrivateEventToReceiveLower => 38,
-            Self::PrivateEventToReceiveUpper => 39,
-            Self::DecisionCutToDiff => 40,
-        }
-    }
-    /// The latency window of a full-chain mark.
-    pub fn of_mark(mark: crate::stage_marks::Mark) -> Self {
-        match mark {
-            crate::stage_marks::Mark::Decode => Stage::ReceiveToDecode,
-            crate::stage_marks::Mark::Book => Stage::ReceiveToBook,
-            crate::stage_marks::Mark::Observe => Stage::ReceiveToObserve,
-            crate::stage_marks::Mark::Decide => Stage::ReceiveToDecide,
-            crate::stage_marks::Mark::Plan => Stage::ReceiveToPlan,
-            crate::stage_marks::Mark::Admit => Stage::ReceiveToAdmit,
-            crate::stage_marks::Mark::Private => Stage::ReceiveToPrivate,
-            crate::stage_marks::Mark::Reconciled => Stage::ReceiveToReconciled,
-        }
-    }
-}
 /// A segment the operating window reports (#408) and its field names there.
 struct Segment {
     name: &'static str,
@@ -1371,50 +1321,92 @@ macro_rules! segment {
         })
     };
 }
-/// Every stage, its per-stage record and its operating-window segment.
-const STAGES: [(Stage, Reason, Option<Segment>); 41] = [
-    (Stage::IngressLag, Reason::LatencyIngressLag, segment!("receive_to_apply")),
-    (Stage::SessionApply, Reason::LatencySessionApply, segment!("apply")),
-    (Stage::DriverTick, Reason::LatencyDriverTick, segment!("driver_tick")),
-    (Stage::WalCommit, Reason::LatencyWalCommit, segment!("wal_commit")),
-    (Stage::ReceiveToDecode, Reason::LatencyReceiveToDecode, None),
-    (Stage::ReceiveToBook, Reason::LatencyReceiveToBook, segment!("receive_to_commit")),
-    (Stage::ReceiveToObserve, Reason::LatencyReceiveToObserve, None),
-    (Stage::ReceiveToDecide, Reason::LatencyReceiveToDecide, segment!("receive_to_decision")),
-    (Stage::ReceiveToPlan, Reason::LatencyReceiveToPlan, None),
-    (Stage::ReceiveToAdmit, Reason::LatencyReceiveToAdmit, None),
-    (Stage::ReceiveToPrivate, Reason::LatencyReceiveToPrivate, None),
-    (Stage::ReceiveToReconciled, Reason::LatencyReceiveToReconciled, None),
-    (Stage::DecisionDueToProposal, Reason::LatencyDecisionDueToProposal, segment!("decision_due_to_proposal")),
-    (Stage::DecisionCutToProposal, Reason::LatencyDecisionCutToProposal, segment!("decision_cut_to_proposal")),
-    (Stage::DecisionCompute, Reason::LatencyDecisionCompute, segment!("decision_compute")),
-    (Stage::DecisionToAttempt, Reason::LatencyDecisionToAttempt, segment!("decision_to_attempt")),
-    (Stage::AttemptToDurable, Reason::LatencyAttemptToDurable, segment!("attempt_to_durable")),
-    (Stage::AttemptToSend, Reason::LatencyAttemptToSend, segment!("attempt_to_send")),
-    (Stage::SendToAckWs, Reason::LatencySendToAckWs, segment!("send_to_ack_ws")),
-    (Stage::SendToFirstFill, Reason::LatencySendToFirstFill, segment!("send_to_first_fill")),
-    (Stage::SendToFilled, Reason::LatencySendToFilled, segment!("send_to_filled")),
-    (Stage::SendToCancelled, Reason::LatencySendToCancelled, segment!("send_to_cancelled")),
-    (Stage::RefillToValuation, Reason::LatencyRefillToValuation, segment!("refill_to_valuation")),
-    (Stage::RefillToSend, Reason::LatencyRefillToSend, segment!("refill_to_send")),
-    (Stage::RefillToResting, Reason::LatencyRefillToResting, segment!("refill_to_resting")),
-    (Stage::DriverGap, Reason::LatencyDriverGap, segment!("driver_gap")),
-    (Stage::BacklogRecovery, Reason::LatencyBacklogRecovery, segment!("backlog_recovery")),
-    (Stage::Holding, Reason::HoldingTime, segment!("holding")),
-    (Stage::ChangeToRevaluation, Reason::LatencyChangeToRevaluation, segment!("change_to_revaluation")),
-    (Stage::LeaseMargin, Reason::LeaseMarginAtRenewal, segment!("lease_margin")),
-    (Stage::DecisionCutToSend, Reason::LatencyDecisionCutToSend, segment!("decision_cut_to_send")),
-    (Stage::IngressToAppliedDecision, Reason::LatencyIngressToAppliedDecision, segment!("ingress_to_applied_decision")),
-    (Stage::IngressToSend, Reason::LatencyIngressToSend, segment!("ingress_to_send")),
-    (Stage::LifecycleTick, Reason::LatencyLifecycleTick, segment!("lifecycle_tick")),
-    (Stage::ApplyBesidesQueueFilter, Reason::LatencyApplyBesidesQueueFilter, segment!("apply_besides_queue_filter")),
-    (Stage::SendToAckRest, Reason::LatencySendToAckRest, segment!("send_to_ack_rest")),
-    (Stage::SendToEffectLower, Reason::LatencySendToEffectLower, segment!("send_to_effect_lower")),
-    (Stage::SendToEffectUpper, Reason::LatencySendToEffectUpper, segment!("send_to_effect_upper")),
-    (Stage::PrivateEventToReceiveLower, Reason::LatencyPrivateEventToReceiveLower, segment!("private_event_to_receive_lower")),
-    (Stage::PrivateEventToReceiveUpper, Reason::LatencyPrivateEventToReceiveUpper, segment!("private_event_to_receive_upper")),
-    (Stage::DecisionCutToDiff, Reason::LatencyDecisionCutToDiff, segment!("decision_cut_to_diff")),
-];
+// Enum order is the histogram index and the reporting order.
+macro_rules! latency_stages {
+    ($($(#[$attr:meta])* $stage:ident => $reason:ident, $segment:expr,)+) => {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub enum Stage {
+            $($(#[$attr])* $stage,)+
+        }
+        const STAGES: &[(Stage, Reason, Option<Segment>)] = &[
+            $((Stage::$stage, Reason::$reason, $segment),)+
+        ];
+    };
+}
+latency_stages! {
+    /// Receive → the record decoded and about to be applied: the wait in
+    /// the ingress queue and its one typed decode.
+    IngressLag => LatencyIngressLag, segment!("receive_to_apply"),
+    /// The session's application of a decoded record (no decoding).
+    SessionApply => LatencySessionApply, segment!("apply"),
+    DriverTick => LatencyDriverTick, segment!("driver_tick"),
+    /// One write and fsync of the Core journal by its durability worker.
+    WalCommit => LatencyWalCommit, segment!("wal_commit"),
+    /// Receive → each full-chain mark (`stage_marks::Mark`).
+    ReceiveToDecode => LatencyReceiveToDecode, None,
+    ReceiveToBook => LatencyReceiveToBook, segment!("receive_to_commit"),
+    ReceiveToObserve => LatencyReceiveToObserve, None,
+    ReceiveToDecide => LatencyReceiveToDecide, segment!("receive_to_decision"),
+    ReceiveToPlan => LatencyReceiveToPlan, None,
+    ReceiveToAdmit => LatencyReceiveToAdmit, None,
+    ReceiveToPrivate => LatencyReceiveToPrivate, None,
+    ReceiveToReconciled => LatencyReceiveToReconciled, None,
+    /// The decision and command chain, an order's life and the refill
+    /// (`Reason::Latency*` of the same names), timed per decision, command,
+    /// order and refill.
+    DecisionDueToProposal => LatencyDecisionDueToProposal, segment!("decision_due_to_proposal"),
+    DecisionCutToProposal => LatencyDecisionCutToProposal, segment!("decision_cut_to_proposal"),
+    DecisionCompute => LatencyDecisionCompute, segment!("decision_compute"),
+    DecisionToAttempt => LatencyDecisionToAttempt, segment!("decision_to_attempt"),
+    AttemptToDurable => LatencyAttemptToDurable, segment!("attempt_to_durable"),
+    AttemptToSend => LatencyAttemptToSend, segment!("attempt_to_send"),
+    /// Send to answer of a ws-fapi write (the ordinary command connection).
+    SendToAckWs => LatencySendToAckWs, segment!("send_to_ack_ws"),
+    SendToFirstFill => LatencySendToFirstFill, segment!("send_to_first_fill"),
+    SendToFilled => LatencySendToFilled, segment!("send_to_filled"),
+    SendToCancelled => LatencySendToCancelled, segment!("send_to_cancelled"),
+    RefillToValuation => LatencyRefillToValuation, segment!("refill_to_valuation"),
+    RefillToSend => LatencyRefillToSend, segment!("refill_to_send"),
+    RefillToResting => LatencyRefillToResting, segment!("refill_to_resting"),
+    DriverGap => LatencyDriverGap, segment!("driver_gap"),
+    BacklogRecovery => LatencyBacklogRecovery, segment!("backlog_recovery"),
+    Holding => HoldingTime, segment!("holding"),
+    ChangeToRevaluation => LatencyChangeToRevaluation, segment!("change_to_revaluation"),
+    LeaseMargin => LeaseMarginAtRenewal, segment!("lease_margin"),
+    DecisionCutToSend => LatencyDecisionCutToSend, segment!("decision_cut_to_send"),
+    IngressToAppliedDecision => LatencyIngressToAppliedDecision, segment!("ingress_to_applied_decision"),
+    IngressToSend => LatencyIngressToSend, segment!("ingress_to_send"),
+    /// One model lifecycle tick on the event thread (installation,
+    /// publication intake, status), every tick.
+    LifecycleTick => LatencyLifecycleTick, segment!("lifecycle_tick"),
+    /// Applying one record less its queue filter expansion (the rest of the
+    /// event that shares the application budget with it; #819 QueueFilterBudget).
+    ApplyBesidesQueueFilter => LatencyApplyBesidesQueueFilter, segment!("apply_besides_queue_filter"),
+    /// Send to answer of a REST write (protection, disposal).
+    SendToAckRest => LatencySendToAckRest, segment!("send_to_ack_rest"),
+    /// Send → exchange-proven effect of a Post or Amendment (bounds).
+    SendToEffectLower => LatencySendToEffectLower, segment!("send_to_effect_lower"),
+    SendToEffectUpper => LatencySendToEffectUpper, segment!("send_to_effect_upper"),
+    /// Exchange event time of a private record → its local receipt (bounds).
+    PrivateEventToReceiveLower => LatencyPrivateEventToReceiveLower, segment!("private_event_to_receive_lower"),
+    PrivateEventToReceiveUpper => LatencyPrivateEventToReceiveUpper, segment!("private_event_to_receive_upper"),
+    DecisionCutToDiff => LatencyDecisionCutToDiff, segment!("decision_cut_to_diff"),
+}
+impl Stage {
+    /// The latency window of a full-chain mark.
+    pub fn of_mark(mark: crate::stage_marks::Mark) -> Self {
+        match mark {
+            crate::stage_marks::Mark::Decode => Stage::ReceiveToDecode,
+            crate::stage_marks::Mark::Book => Stage::ReceiveToBook,
+            crate::stage_marks::Mark::Observe => Stage::ReceiveToObserve,
+            crate::stage_marks::Mark::Decide => Stage::ReceiveToDecide,
+            crate::stage_marks::Mark::Plan => Stage::ReceiveToPlan,
+            crate::stage_marks::Mark::Admit => Stage::ReceiveToAdmit,
+            crate::stage_marks::Mark::Private => Stage::ReceiveToPrivate,
+            crate::stage_marks::Mark::Reconciled => Stage::ReceiveToReconciled,
+        }
+    }
+}
 
 /// Mean wall time available per applied record in the last active
 /// window. Count all applied records, even before FIFO CPU calibration.
@@ -1445,21 +1437,13 @@ struct Batches {
 
 /// Process-wide resident-memory high-water mark normalized to bytes.
 pub(crate) fn peak_rss_bytes() -> Option<u64> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
-        // getrusage initializes the complete record on successful return.
-        if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
-            return None;
-        }
-        let peak = u64::try_from(unsafe { usage.assume_init() }.ru_maxrss).ok()?;
-        #[cfg(target_os = "linux")]
-        return peak.checked_mul(1024);
-        #[cfg(target_os = "macos")]
-        return Some(peak);
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // getrusage initializes the complete record on successful return.
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
+        return None;
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    None
+    let peak = u64::try_from(unsafe { usage.assume_init() }.ru_maxrss).ok()?;
+    peak.checked_mul(1024)
 }
 
 /// One reading of the resource counters, cumulative, made by the host
@@ -1580,7 +1564,7 @@ impl Latency {
         b.max = b.max.max(records);
     }
     pub fn record(&mut self, stage: Stage, ns: u64) {
-        let i = stage.index();
+        let i = stage as usize;
         self.stages[i].record(ns);
     }
     pub fn record_since(&mut self, stage: Stage, since: Instant) {
@@ -1615,18 +1599,18 @@ impl Latency {
     /// measurements, #408) completed with the window's segments and counts.
     pub fn flush(&mut self, log: &RunLog, operating: Option<Event>) {
         let mut operating = operating;
-        let applied = self.stages[Stage::SessionApply.index()].count;
+        let applied = self.stages[Stage::SessionApply as usize].count;
         if applied != 0 {
             let interval = self.started.elapsed().as_nanos() / u128::from(applied);
             APPLICATION_INTERVAL_NS.store(u64::try_from(interval).unwrap_or(u64::MAX).saturating_add(1),
                 std::sync::atomic::Ordering::Release);
         }
-        for (i, (_, reason, segment)) in STAGES.iter().enumerate() {
+        for (i, (stage, reason, segment)) in STAGES.iter().enumerate() {
             let h = std::mem::take(&mut self.stages[i]);
             if h.count == 0 {
                 continue;
             }
-            if matches!(STAGES[i].0, Stage::ApplyBesidesQueueFilter) {
+            if matches!(stage, Stage::ApplyBesidesQueueFilter) {
                 APPLY_BESIDES_QUEUE_FILTER_P99.store(h.quantile(990).saturating_add(1), std::sync::atomic::Ordering::Release);
             }
             if let (Some(segment), Some(event)) = (segment, operating.as_mut()) {
@@ -1743,14 +1727,14 @@ fn gate_of(state: &mm_core::engine::State, now_ns: u64) -> (Reason, Option<&str>
     (Reason::GateOpen, None)
 }
 impl Watch {
-    pub fn observe(&mut self, log: &RunLog, state: &mm_core::engine::State, now_ns: u64) {
+    pub fn observe(&mut self, log: &RunLog, state: &mm_core::engine::State, now_ns: u64, interval: Duration) {
         if !log.enabled() {
             return;
         }
         // Event-driven, plus a slow re-check for time-based expiry.
         let due = self
             .last_check
-            .is_none_or(|t| t.elapsed() >= Duration::from_millis(100));
+            .is_none_or(|t| t.elapsed() >= interval);
         if self.started && state.sequence == self.sequence && !due {
             return;
         }
@@ -1871,15 +1855,12 @@ impl Watch {
 /// Opens the run log, or returns a disabled one. A run log that cannot start
 /// must not stop the service, so the error only goes to stderr.
 pub fn open(
-    config: Option<&Config>,
+    config: &Config,
     origin: Instant,
     base_ns: u64,
     config_hash: &str,
     values: &[(&'static str, i128)],
 ) -> (RunLog, Option<Guard>) {
-    let Some(config) = config else {
-        return (RunLog::disabled(), None);
-    };
     match start(config, origin, base_ns) {
         Ok((log, guard)) => {
             let mut event = Event::new(Category::Process, Reason::ProcessStart)
@@ -1923,7 +1904,7 @@ pub fn exit(
         log.fault(reason, detail, state);
     }
     if let Some(guard) = guard {
-        if guard.finish(Duration::from_secs(2)).is_none() {
+        if guard.finish().is_none() {
             eprintln!("run log final flush is unverified");
         }
     }
@@ -1963,15 +1944,12 @@ impl Connections {
 }
 
 /// Logs completed transport outcomes and rejected or unknown commands.
-pub fn note_step(log: &RunLog, step: &crate::session::Step, state: &mm_core::engine::State) {
+pub(crate) fn note_dispatch(log: &RunLog, outcome: &crate::execution::DispatchOutcome, state: &mm_core::engine::State) {
     use mm_core::engine::CommandStatus as S;
-    let crate::session::Step::Sent(outcome) = step else {
-        return;
-    };
     let intent = state.commands.get(&outcome.command_id);
-    let ack = outcome.response.as_ref().is_some_and(|response| {
+    let ack = outcome.response_hash.as_deref().is_some_and(|hash| {
         intent.and_then(|intent| intent.receipt.as_ref()).is_some_and(|receipt| {
-            receipt.outcome.confirms_command() && receipt.evidence == response.evidence_hash
+            receipt.outcome.confirms_command() && receipt.evidence == hash
         })
     });
     log.emit(Event::new(Category::Command, Reason::CommandDispatchFinished)

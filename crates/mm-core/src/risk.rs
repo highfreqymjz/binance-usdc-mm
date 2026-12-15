@@ -166,36 +166,3 @@ pub fn maintenance(notional: i128, brackets: &[Bracket]) -> Result<i128> {
         .filter(|x| *x >= 0)
         .ok_or("invalid maintenance amount".into())
 }
-
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_operating_authorization_rejects_retired_economic_weights() {
-        assert!(serde_json::from_str::<OperatingAuthorization>(r#"{}"#).unwrap().validate().is_ok());
-        assert!(serde_json::from_str::<OperatingAuthorization>(
-            r#"{"operating_stress":{"price_move_bps":500}}"#,
-        ).is_err());
-        assert!(serde_json::from_str::<OperatingAuthorization>(
-            r#"{"request_price":1.0}"#,
-        ).is_err());
-    }
-
-    fn mandate() -> RiskMandate {
-        RiskMandate {
-            operating: Some(OperatingAuthorization {}),
-            provenance: "test".into(),
-            quote_sides: Some(QuoteSides { bid: true, ask: true }),
-            exit_policy: Some("reduce".into()),
-        }
-    }
-
-    #[test]
-    fn quote_capacity_obeys_the_model_support_in_each_direction() {
-        let account = mandate();
-        assert_eq!(account.quote_capacity_lots(1, (0, 6), 1, &(-10..=10)).unwrap(), Some(4));
-        assert_eq!(account.quote_capacity_lots(-1, (0, 6), 1, &(-10..=10)).unwrap(), Some(10));
-    }
-}

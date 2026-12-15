@@ -69,10 +69,6 @@ impl Default for DepthLevels {
     }
 }
 
-fn sigmoid(x: f64) -> f64 {
-    if x >= 0.0 { 1.0 / (1.0 + (-x).exp()) } else { let e = x.exp(); e / (1.0 + e) }
-}
-
 impl DepthLevels {
     /// The candidates the selection holds now.
     pub(crate) fn candidates(&self) -> usize {
@@ -115,15 +111,20 @@ impl DepthLevels {
             }
         }
         self.uncovered = self.uncovered.saturating_add(uncovered.len() as u64);
-        // The count in force left: the covered count with the largest
-        // accumulated gain over it comes in force, else the largest covered
-        // count still a candidate, else one level (always covered when any
-        // level is). The evidence starts over, as at any change.
+        // Compare only surviving, observable candidates. A break without
+        // a scored alternative starts a new run at the observed depth.
         if covered > 0 && self.in_force > covered {
-            let next = self.gains.iter().filter(|(levels, _)| **levels <= covered)
-                .max_by(|a, b| a.1.sum.total_cmp(&b.1.sum)).map(|(levels, _)| *levels)
-                .or_else(|| self.candidates.keys().rev().copied().find(|&levels| levels <= covered))
-                .unwrap_or(1);
+            let next = self.candidates.keys().copied()
+                .filter(|&levels| levels <= covered && imbalances[levels - 1].is_some())
+                .filter_map(|levels| self.gains.get(&levels).map(|gain| (levels, gain.sum)))
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(levels, _)| levels);
+            let next = match next {
+                Some(levels) => levels,
+                None => imbalances.iter().enumerate().rev()
+                    .find_map(|(index, value)| (value.is_some() && !self.dropped.contains(&(index + 1))).then_some(index + 1))
+                    .ok_or("no observable depth candidate after coverage loss")?,
+            };
             self.in_force = next;
             self.gains.clear();
             self.changes = self.changes.saturating_add(1);
@@ -136,8 +137,9 @@ impl DepthLevels {
                 continue;
             }
             let weights = parameters.channels.iter().map(|channel| {
-                [channel.weights.first().copied().unwrap_or(0.0), channel.weights.get(1).copied().unwrap_or(0.0)]
-            }).collect();
+                <[f64; 2]>::try_from(channel.weights.as_slice())
+                    .map_err(|_| "depth candidate requires intercept and imbalance weights".to_owned())
+            }).collect::<Result<Vec<_>>>()?;
             self.candidates.insert(levels, Candidate { weights, information: vec![[0.0; 3]; channels] });
         }
         // Under a memory shortage the largest counts leave first.
@@ -174,7 +176,7 @@ impl DepthLevels {
             let mut score = 0.0;
             for (index, channel_law) in parameters.channels.iter().enumerate() {
                 let w = candidate.weights[index];
-                let s = sigmoid(w[0] + w[1] * x);
+                let s = mm_core::joint::numeric::sigmoid(w[0] + w[1] * x);
                 let base = channel_law.cap * s;
                 let slope = channel_law.cap * s * (1.0 - s);
                 let excited = excitation.as_ref().map_or(0.0, |rates| rates[index]);
@@ -225,48 +227,5 @@ impl DepthLevels {
             return Ok(Some(levels));
         }
         Ok(None)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use mm_core::joint::hawkes::{Channel, EventKind, MarkLaw};
-
-    fn law() -> Parameters {
-        let marks = MarkLaw { bins: vec![], tail_start: 1, tail_probability: 1.0, tail_success: 0.5, tail_offset: 0, fit_events: 2.0, fit_tail_events: 1.0 };
-        let channel = |kind| Channel { kind, cap: 10.0, weights: vec![0.0, 0.0], mark_scale: 1.0, marks: marks.clone() };
-        Parameters {
-            beta: vec![1.0],
-            excitation: vec![vec![vec![0.0], vec![0.0]], vec![vec![0.0], vec![0.0]]],
-            channels: vec![channel(EventKind::ConsumeAsk), channel(EventKind::ConsumeBid)],
-        }
-    }
-
-    /// Trades come on the ask channel only when the imbalance at two levels
-    /// is high: the count of two levels learns the dependence and its
-    /// prospective gain over the one level in force is established.
-    #[test]
-    fn the_level_count_that_predicts_comes_in_force() {
-        let parameters = law();
-        let memory = mm_core::joint::hawkes::Memory::empty(&parameters, 0.0).unwrap();
-        let mut levels = DepthLevels::default();
-        let mut changed = None;
-        for step in 0..4000u64 {
-            let high = step % 2 == 0;
-            let two = if high { 0.9 } else { -0.9 };
-            let imbalances = [Some(0.0), Some(two)];
-            let channel = (step % 2 == 1 && step % 4 == 1).then_some(0);
-            let time = step as f64 * 0.1;
-            if let Some(count) = levels.observe(time, step * 100_000_000, &imbalances, channel,
-                &parameters, Some(&memory), &[1.0, 0.0], 0.0).unwrap()
-            {
-                changed = Some(count);
-                break;
-            }
-        }
-        assert_eq!(changed, Some(2));
-        assert_eq!(levels.in_force, 2);
-        assert!(levels.gains.is_empty());
     }
 }

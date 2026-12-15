@@ -9,7 +9,7 @@ use rustls::{ClientConfig, ClientConnection, StreamOwned};
 use serde::{Deserialize, Serialize};
 use std::{
     io::{self, Read, Write},
-    net::{SocketAddr, TcpStream as BlockingTcp, ToSocketAddrs},
+    net::{TcpStream as BlockingTcp, ToSocketAddrs},
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError},
     time::{Duration, Instant},
@@ -106,28 +106,6 @@ pub fn connect(
         .recv_timeout(left)
         .map_err(|_| ConnectError::Transport("DNS deadline expired".into()))?
         .map_err(ConnectError::Transport)?;
-    connect_addresses(
-        &egress,
-        host,
-        path,
-        addresses,
-        config,
-        (started, timeout),
-        max_message,
-    )
-}
-/// Tries resolved addresses in order under one deadline. Split from `connect`
-/// so the halt path can be exercised against loopback.
-fn connect_addresses(
-    egress: &Egress,
-    host: &str,
-    path: &str,
-    addresses: Vec<SocketAddr>,
-    config: Arc<ClientConfig>,
-    (started, timeout): (Instant, Duration),
-    max_message: usize,
-) -> std::result::Result<Feed, ConnectError> {
-    let expired = || ConnectError::Transport("connection deadline expired".into());
     let mut last = ConnectError::Transport("no DNS addresses".into());
     for addr in addresses {
         // A halt tripped elsewhere in the process stops the address walk too.
@@ -216,6 +194,19 @@ fn connect_at(
     feed.get_mut().sock = Socket::Polling(TcpStream::from_std(tcp));
     Ok(feed)
 }
+/// Interrupted waits must recheck the original deadline, never restart its budget.
+pub(crate) fn wait_ready(poll: &mut Poll, events: &mut mio::Events, timeout: Option<Duration>) -> Result<()> {
+    let start = std::time::Instant::now();
+    loop {
+        let left = timeout.map(|budget| budget.saturating_sub(start.elapsed()));
+        match poll.poll(events, left) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(format!("socket readiness: {error}")),
+        }
+    }
+}
+
 pub fn register(poll: &Poll, feed: &mut Feed, token: Token) -> Result<()> {
     let Socket::Polling(socket) = &mut feed.get_mut().sock else {
         return Err("blocking reactor socket".into());
@@ -326,27 +317,22 @@ impl From<ConnectError> for String {
     }
 }
 
-const THROTTLE_FLOOR_SECONDS: u64 = 60;
-const THROTTLE_CEILING_SECONDS: u64 = 3600;
-/// Wait before the next stream attempt; `None` means stop reconnecting.
-/// 451/403 and local refusals never retry. 418 is an IP ban: stop. 429 waits
-/// for Retry-After, at least a minute, and gives up if asked to wait over an hour.
+/// The broker still admits every retry against the live, shared budget.
+/// A throttle without a usable venue deadline cannot authorize a retry.
 pub fn reconnect_delay(failure: Option<&ConnectError>, attempt: u32) -> Option<Duration> {
     match failure {
-        Some(ConnectError::Compliance { .. } | ConnectError::Refused(_)) => None,
-        Some(ConnectError::Throttled { status: 418, .. }) => None,
-        Some(ConnectError::Throttled {
-            retry_after_seconds,
-            ..
-        }) => {
-            let wait = retry_after_seconds
-                .unwrap_or(THROTTLE_FLOOR_SECONDS)
-                .max(THROTTLE_FLOOR_SECONDS);
-            (wait <= THROTTLE_CEILING_SECONDS).then(|| Duration::from_secs(wait))
+        Some(ConnectError::Throttled { status: 429, retry_after_seconds: Some(seconds) }) => {
+            let wait = Duration::from_secs(*seconds);
+            if wait.is_zero() || u64::try_from(wait.as_nanos()).is_err() { return None; }
+            Some(wait)
         }
-        Some(ConnectError::Transport(_)) | None => Some(Duration::from_millis(
-            (250u64.saturating_mul(1u64 << attempt.min(6))).min(10000),
-        )),
+        Some(ConnectError::Compliance { .. } | ConnectError::Refused(_) | ConnectError::Throttled { .. }) => None,
+        Some(ConnectError::Transport(_)) | None => {
+            let limit = crate::binance_request_load::WS_CONNECT_LIMIT;
+            let spacing = limit.window_ms.div_ceil(limit.capacity);
+            let wait = spacing.saturating_mul(2u64.saturating_pow(attempt)).min(limit.window_ms);
+            Some(Duration::from_millis(wait))
+        }
     }
 }
 
@@ -472,7 +458,7 @@ pub fn halt_notice() -> Option<String> {
 }
 /// Exit status of a process whose stream worker stopped on a venue throttle
 /// it does not wait out in-process (HTTP 418, or a 429 whose `Retry-After`
-/// is past the in-process ceiling): EX_TEMPFAIL. The systemd units list it in
+/// is missing or unusable): EX_TEMPFAIL. The systemd units list it in
 /// `RestartPreventExitStatus`, because an automatic restart would connect
 /// again before the venue's limit has lifted.
 pub const THROTTLE_STOP_EXIT: i32 = 75;

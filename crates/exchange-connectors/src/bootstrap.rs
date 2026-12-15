@@ -12,7 +12,6 @@ use std::collections::BTreeSet;
 pub struct Policy {
     pub exclusive_scopes: Vec<String>,
     // A restart can have no provisioning reads. Missing evidence grants no credit.
-    #[serde(default)]
     pub readings: Vec<Reading>,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -29,6 +28,21 @@ pub struct Proof {
     pub exclusive_since_ms: u64,
     pub upper_counters: Vec<CounterSnapshot>,
 }
+impl Proof {
+    /// The accounting range already includes clock uncertainty, admission
+    /// and network time. Open only the windows touched by this request.
+    pub(crate) fn ensure_windows(&self, engine: &mut Engine, time: TimeRange) -> Result<()> {
+        if engine.state().requests.budget.needs_exclusive_windows(time, self.exclusive_since_ms)? {
+            engine.apply(Event::RequestExclusiveWindows {
+                time,
+                exclusive_since_ms: self.exclusive_since_ms,
+                proof_hash: mm_core::joint::controller::fingerprint(self)?,
+            })?;
+        }
+        Ok(())
+    }
+}
+
 pub fn prepare(
     engine: &Engine,
     policy: &Policy,

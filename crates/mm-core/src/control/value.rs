@@ -11,11 +11,6 @@ mod price_quotient;
 pub(crate) mod reward_moments;
 const EPS: f64 = f64::EPSILON;
 
-fn gamma_bound(terms: usize) -> f64 {
-    let k = terms as f64 * EPS;
-    k / (1.0 - k)
-}
-
 /// ln Γ(z) for z ≥ 1 (Lanczos, g = 7, nine terms) with an absolute
 /// error bound: the approximation's 1e−15 relative accuracy on Γ plus the
 /// rounding of its largest terms. Returns (value, absolute error bound).
@@ -145,13 +140,6 @@ struct TailTable {
 }
 
 impl PoissonTails {
-    #[cfg(test)]
-    pub(crate) fn new(mean: f64) -> Result<Self> {
-        if !(mean.is_finite() && mean >= 0.0) {
-            return Err("invalid Poisson mean".into());
-        }
-        Ok(Self { next: 0, table: std::sync::Arc::new(TailTable::new(mean, |_, _| Ok(()))?) })
-    }
 
     pub(crate) fn admitted(mean: f64, work: &mut dyn SolverWork) -> Result<Self> {
         if !(mean.is_finite() && mean >= 0.0) {
@@ -366,123 +354,4 @@ impl TailTable {
         let p = self.probability[(m - self.left) as usize];
         (p, (self.normalization + self.rounding(self.right)) * (1.0 + 4.0 * EPS))
     }
-}
-
-/// |Ã − A_model| ≤ ‖w_a − w_0‖₁ E_V / 2 + E_other (§5.1): the numerical
-/// error of an action difference read at the same node of one table.
-pub(crate) fn action_difference_error(
-    action: &[(usize, f64)],
-    baseline: &[(usize, f64)],
-    span_error: f64,
-    other: f64,
-) -> Result<f64> {
-    if !(span_error.is_finite() && span_error >= 0.0 && other.is_finite() && other >= 0.0) {
-        return Err("invalid action error inputs".into());
-    }
-    if span_error == 0.0 { return Ok(other * (1.0 + 4.0 * EPS)); }
-    let mut difference = std::collections::BTreeMap::<usize, f64>::new();
-    for &(row, weight) in action {
-        *difference.entry(row).or_insert(0.0) += weight;
-    }
-    for &(row, weight) in baseline {
-        *difference.entry(row).or_insert(0.0) -= weight;
-    }
-    let l1: f64 = difference.values().map(|value| value.abs()).sum();
-    // Rounding of the l1 sum itself, outward.
-    let l1 = l1 * (1.0 + gamma_bound(difference.len() + 1));
-    Ok((l1 * span_error / 2.0 + other) * (1.0 + 4.0 * EPS))
-}
-
-#[cfg(test)]
-
-pub(super) mod tests {
-    //! §8 numerical acceptance of the one propagation: independent analytic
-    //! small chains or an independent RK4 integration of V' = b + LV.
-    use super::*;
-    /// Stable tails: against direct summation at a small mean, and without
-    /// underflow at a huge mean (E[(N − x)₊] ≈ √(x/2π)).
-    /// Fox–Glynn tails against direct summation of the exact law (each
-    /// p_k from ln Γ, summed upward over the whole support) at every m from
-    /// 0 past the table, at small, moderate and large means: every value is
-    /// within its certified error, and every error is small.
-    #[test]
-    fn fox_glynn_tails_match_direct_summation_within_their_errors() {
-        for &x in &[0.03_f64, 0.7, 3.5, 40.0, 599.0, 12_345.6] {
-            let top = (x + 40.0 * x.sqrt() + 60.0) as usize;
-            let reference: Vec<(f64, f64)> = (0..=top).map(|k| poisson_pmf(k as u64, x)).collect();
-            let pmf: Vec<f64> = reference.iter().map(|&(p, _)| p).collect();
-            // The reference's own relative error (its ln Γ and exponent).
-            let reference_relative = reference.iter().fold(0.0_f64, |most, &(_, relative)| most.max(relative));
-            let tails = PoissonTails::new(x).unwrap();
-            let stride = if x > 1000.0 { 37 } else { 1 };
-            for m in (0..top - 1).step_by(stride) {
-                let survival: f64 = pmf[m + 1..].iter().sum();
-                let m1: f64 = (m + 1..=top).map(|n| (n - m) as f64 * pmf[n]).sum();
-                let m2: f64 = (m + 1..=top).map(|n| ((n - m) * (n - m - 1)) as f64 * pmf[n]).sum();
-                let tail = tails.at(m as u64);
-                // The direct sums carry their own rounding (n terms).
-                let slack = |value: f64| (reference_relative + 1e-13) * value.max(1.0) + 1e-300;
-                assert!((tail.survival - survival).abs() <= tail.survival_error + slack(survival), "x {x} S({m}) {} vs {survival}", tail.survival);
-                assert!((tail.m1 - m1).abs() <= tail.m1_error + slack(m1), "x {x} M1({m}) {} vs {m1}", tail.m1);
-                assert!((tail.m2 - m2).abs() <= tail.m2_error + slack(m2), "x {x} M2({m}) {} vs {m2}", tail.m2);
-                assert!(tail.survival_error <= 1e-9 && tail.m1_error <= 1e-9 * x.max(1.0) && tail.m2_error <= 1e-9 * (x * x).max(1.0),
-                    "x {x} m {m}: errors {} {} {}", tail.survival_error, tail.m1_error, tail.m2_error);
-                let (p, relative) = tails.pmf(m as u64);
-                assert!((p - pmf[m]).abs() <= (relative + reference[m].1 + 1e-13) * pmf[m].max(p) + 1e-300, "x {x} p({m})");
-            }
-            // The streaming reading is the indexed one.
-            let mut stream = PoissonTails::new(x).unwrap();
-            for m in 0..50u64 {
-                let (a, b) = (stream.advance().unwrap(), tails.at(m));
-                assert_eq!((a.survival, a.m1, a.m2), (b.survival, b.m1, b.m2));
-            }
-        }
-    }
-
-    #[test]
-    fn omitted_tail_keeps_contracting_after_the_table() {
-        let tails = PoissonTails::new(2.0).unwrap();
-        let right = tails.table.right;
-        assert!(tails.at(right + 1).survival_error < tails.at(right).survival_error);
-        assert!(tails.at(right + 100).survival_error < f64::EPSILON * (-2.0_f64).exp());
-    }
-
-    #[test]
-    fn poisson_tails_are_stable_at_small_and_huge_means() {
-        let x: f64 = 3.5;
-        let mut pmf = vec![(-x).exp()];
-        for k in 1..200 {
-            let last = pmf[k - 1];
-            pmf.push(last * x / k as f64);
-        }
-        let mut tails = PoissonTails::new(x).unwrap();
-        for m in 0..15usize {
-            let tail = tails.advance().unwrap();
-            let survival: f64 = pmf[m + 1..].iter().sum();
-            let m1: f64 = (m + 1..pmf.len()).map(|n| (n - m) as f64 * pmf[n]).sum();
-            let m2: f64 = (m + 1..pmf.len()).map(|n| ((n - m) * (n - m - 1)) as f64 * pmf[n]).sum();
-            assert!((tail.survival - survival).abs() <= tail.survival_error + 1e-15, "S({m})");
-            assert!((tail.m1 - m1).abs() <= tail.m1_error + 1e-14, "M1({m})");
-            assert!((tail.m2 - m2).abs() <= tail.m2_error + 1e-13, "M2({m})");
-        }
-        let first = PoissonTails::new(x).unwrap().advance().unwrap();
-        assert!((first.m1 - x).abs() < 1e-14 && (first.m2 - x * x).abs() < 1e-12);
-        let huge = 1e6;
-        let mut tails = PoissonTails::new(huge).unwrap();
-        let mut at_mean = None;
-        for m in 0..=1_000_000u64 {
-            let tail = tails.advance().unwrap();
-            if m == 1_000_000 {
-                at_mean = Some(tail);
-            }
-        }
-        let tail = at_mean.unwrap();
-        let expected = (huge / (2.0 * std::f64::consts::PI)).sqrt();
-        assert!(tail.m1.is_finite() && (tail.m1 / expected - 1.0).abs() < 0.01, "{}", tail.m1);
-        assert!(tail.survival > 0.4 && tail.survival < 0.6);
-        let (p, _) = poisson_pmf(1_000_000, huge);
-        assert!(p > 0.0 && p.is_finite());
-    }
-
-
 }

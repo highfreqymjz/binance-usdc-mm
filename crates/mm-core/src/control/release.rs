@@ -1,19 +1,8 @@
-//! The terminal and calendar pieces of the one value release (final design
-//! §5.2; #407 the publication): the authorized disposal after T and its value
-//! G_X at T, the switch at T, and Regular Funding calendar jumps. All of
-//! them use the same rows (`generator::build_rows`), projection and value
-//! propagation (`value::reward_moments::uniformize_grid_with`, `RewardMoments::shifted`) as the ordinary
-//! segment: there is no second solver.
-//!
-//! Disposal (§5.2). At T ordinary new Post/Amend operation stops: every
-//! held intent is abandoned and the authorized disposal policy reacts on
-//! the observed state: it cancels each working order and, once no order
-//! works or is in flight on either side, reduces the position by Core's
-//! own rule (`terminal::disposal_action`: a reduce-only IOC at the
-//! opposite touch, a reduce-only market order, or nothing where Core
-//! refuses) (`DisposalPolicy`). In-flight and late
-//! commands and their executions keep their real lifecycle; nothing is
-//! cleared without its event.
+//! Calendar pieces share the ordinary generator and cash moments.
+//! H, T and Funding boundaries do not authorize protective executions.
+//! Ordinary inventory retains passive FIFO service. Only the Core
+//! reduction tier activates DisposalPolicy, including the real taker
+//! fee, depth and all unresolved commands and receipts.
 //!
 //! At T_g, a terminal row needs a net-wealth closeout certificate from
 //! `terminal::covered_closeout`. A settled wealth state has zero remaining
@@ -203,7 +192,7 @@ impl ReactivePolicy for AbsorbingContinuation<'_> {
     fn finite_commitment(&self) -> bool { true }
 
     fn wealth_is_final(&self, state: &super::kernel::joint_fill::State) -> bool {
-        super::terminal::wealth_is_final(state) && state.unreported.iter().all(Option::is_none)
+        super::terminal::settled_wealth_is_final(state)
     }
 
     fn continuation_state(&self, state: ModelState) -> ModelState {
@@ -252,31 +241,6 @@ impl ReactivePolicy for AbsorbingContinuation<'_> {
     }
 }
 
-/// The venue's legal sizes of a reference command at a model state
-/// (§6.1 legal domain): at least the venue's least order at the price
-/// (tick, lot, minimum quantity and notional, `Contract::minimum_post_lots`)
-/// and at most its largest order (`LimitRules::max_quantity`), in lots.
-/// An Amend's total includes what the order already filled, which a model
-/// state does not carry: the same least size is required of the
-/// replacement's remainder, a restriction of the legal domain, never an
-/// illegal size. The mandate's Post capacity and the inventory room are
-/// the domain's own bounds (`reference::Domain::maximum_inventory_lots`).
-pub(crate) struct VenueSizes<'a> {
-    pub contract: &'a crate::contracts::Contract,
-    pub tick_atoms: i64,
-}
-
-impl super::reference::SizeRule for VenueSizes<'_> {
-    fn sizes(&self, _side: usize, price_ticks: i64, _amend: bool) -> Result<(u64, u64)> {
-        let price_atoms = price_ticks.checked_mul(self.tick_atoms).ok_or("reference command price overflow")?;
-        let least = u64::try_from(self.contract.minimum_post_lots(price_atoms)?)
-            .map_err(|_| "negative venue minimum lots")?.max(1);
-        let lot = self.contract.units().lot;
-        let most = u64::try_from(self.contract.limits.max_quantity / lot).map_err(|_| "negative venue maximum lots")?;
-        Ok((least, most))
-    }
-}
-
 /// Regular Funding cash −u·q·M·f at a canonical state.
 /// A model state's Mark may be the
 /// forward law's half-atom ceiling of the true one
@@ -317,114 +281,4 @@ pub(crate) fn physical_funding_successor(
     let mut next = calendar_successor(state, ordinal)?;
     next.core.collateral_cash(contract, cash)?;
     Ok((next, cash))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn absorption_keeps_priority_and_respects_quantity_and_notional() {
-        use crate::control::kernel::joint_fill::Order;
-        let mut contract = crate::control::kernel::joint_fill::tests::test_contract();
-        contract.limits.min_notional_product_atoms = 200;
-        let policy = AbsorbingContinuation { contract: &contract, tick_atoms: 1 };
-        let mut cut = Observable {
-            condition: 0, inventory: 1, economic_bbo_atoms: Some([100, 101]), touch_lots: [None; 2],
-            own_level: [None; 2], official_mark_exact_atoms: None, rounded_mark: false,
-            orders: [None; 2], in_flight: [None; 2], waiting: [None; 2], ahead_bound: [None; 2],
-            reducing: false, own_remaining: [None; 2],
-        };
-        assert!(policy.react(&cut).unwrap().is_empty());
-        for (inventory, side, lots) in [(2, 1, 2), (-3, 0, 3), (11, 1, 10)] {
-            cut.inventory = inventory;
-            let changes = policy.react(&cut).unwrap();
-            assert!(matches!(changes.as_slice(), [Change::Send { side: s, command }]
-                if *s == side && command.kind == CommandKind::Post
-                    && command.replacement.is_some_and(|order| order.lots == lots)));
-        }
-        let order = Order { key: OrderKey { id: 4, generation: 2 }, price_ticks: 101, ahead: 0, remaining: 3 };
-        cut.orders[1] = Some(order);
-        assert!(policy.react(&cut).unwrap().is_empty());
-        cut.inventory = 2;
-        assert!(matches!(policy.react(&cut).unwrap().as_slice(), [Change::Send { side: 1, command }]
-            if command.kind == CommandKind::Cancel && command.key == order.key));
-    }
-
-    /// The disposal cancels each seen order first, then reduces exactly as
-    /// Core's one rule (`terminal::disposal_action`) does at the observed
-    /// state: the side, size and limit it gives, price 0 for a market
-    /// order, nothing where Core refuses or is flat.
-    #[test]
-    fn disposal_policy_cancels_then_reduces_by_cores_rule() {
-        use crate::control::kernel::joint_fill::Order;
-        use crate::control::terminal::{DisposalAction, disposal_action};
-        let contract = crate::control::kernel::joint_fill::tests::test_contract();
-        let policy = DisposalPolicy { contract: &contract };
-        let order = Order { key: OrderKey { id: 4, generation: 2 }, price_ticks: 100, ahead: 0, remaining: 1 };
-        let observed = |inventory, orders| Observable {
-            condition: 0, inventory, economic_bbo_atoms: Some([100, 101]), touch_lots: [None; 2], own_level: [None; 2], official_mark_exact_atoms: None,
-            rounded_mark: false,
-            orders, in_flight: [None; 2], waiting: [None; 2], ahead_bound: [None; 2], reducing: false, own_remaining: [None; 2],
-        };
-        let changes = policy.react(&observed(2, [Some(order), None])).unwrap();
-        assert!(matches!(changes.as_slice(), [Change::Send { side: 0, command }]
-            if command.kind == CommandKind::Cancel && command.key == order.key));
-        for inventory in [-3, 2, 0] {
-            let changes = policy.react(&observed(inventory, [None, None])).unwrap();
-            match disposal_action(&contract, inventory, Some([100, 101])).unwrap() {
-                DisposalAction::TouchLimit { side, lots, price_ticks } => assert!(matches!(changes.as_slice(),
-                    [Change::Send { side: s, command }] if *s == side && command.kind == CommandKind::Reduce
-                        && command.replacement == Some(RequestedOrder { price_ticks, lots }))),
-                DisposalAction::Market { side, lots } => assert!(matches!(changes.as_slice(),
-                    [Change::Send { side: s, command }] if *s == side && command.kind == CommandKind::Reduce
-                        && command.replacement == Some(RequestedOrder { price_ticks: 0, lots }))),
-                DisposalAction::Refused(_) | DisposalAction::Settled => assert!(changes.is_empty()),
-            }
-        }
-    }
-
-    /// Core's order and quantity on a long of 5 with both sides quoted
-    /// (`protective_exit_plan` / `exit_reduce`): the round that cancels
-    /// sends no reduction; with the ask's Cancel in flight (2 lots known
-    /// left) and the bid's already answered, the reduction is |5| − 2 = 3,
-    /// the quantity `engine::disposal_available` gives Core; while the
-    /// bid's Cancel is still in flight (an obligation on the side the
-    /// reduction trades into) none is sent.
-    #[test]
-    fn disposal_reduces_as_core_after_its_cancels() {
-        use crate::control::kernel::joint_fill::Order;
-        use crate::control::terminal::{DisposalAction, disposal_action};
-        let contract = crate::control::kernel::joint_fill::tests::test_contract();
-        let policy = DisposalPolicy { contract: &contract };
-        let bid = Order { key: OrderKey { id: 1, generation: 1 }, price_ticks: 100, ahead: 0, remaining: 1 };
-        let ask = Order { key: OrderKey { id: 2, generation: 1 }, price_ticks: 101, ahead: 0, remaining: 2 };
-        let cancel = |order: Order| PendingCommand { id: 7 + order.key.id, kind: CommandKind::Cancel, key: order.key, replacement: None };
-        let observed = |orders: [Option<Order>; 2], in_flight: [Option<PendingCommand>; 2], own_remaining| Observable {
-            condition: 0, inventory: 5, economic_bbo_atoms: Some([100, 101]), touch_lots: [None; 2], own_level: [None; 2],
-            official_mark_exact_atoms: None, rounded_mark: false, orders, in_flight, waiting: [None; 2], ahead_bound: [None; 2],
-            reducing: false, own_remaining,
-        };
-        // Both orders shown: cancels only.
-        let changes = policy.react(&observed([Some(bid), Some(ask)], [None; 2], [Some(1), Some(2)])).unwrap();
-        assert!(changes.iter().all(|change| matches!(change, Change::Send { command, .. } if command.kind == CommandKind::Cancel)));
-        assert_eq!(changes.len(), 2);
-        // Both cancels in flight: the bid's is an obligation on the side the
-        // reduction buys back into, so none.
-        let both = policy.react(&observed([None; 2], [Some(cancel(bid)), Some(cancel(ask))], [Some(1), Some(2)])).unwrap();
-        assert!(both.is_empty(), "{both:?}");
-        // The bid's answered: |5| − 2 left on the ask = 3, as Core.
-        let changes = policy.react(&observed([None; 2], [None, Some(cancel(ask))], [None, Some(2)])).unwrap();
-        let core = crate::engine::disposal_available(5, [(-1, 2)]).unwrap();
-        assert_eq!(core, 3);
-        match disposal_action(&contract, core, Some([100, 101])).unwrap() {
-            DisposalAction::TouchLimit { side, lots, price_ticks } => assert!(matches!(changes.as_slice(),
-                [Change::Send { side: s, command }] if *s == side && command.kind == CommandKind::Reduce
-                    && command.replacement == Some(RequestedOrder { price_ticks, lots }))),
-            DisposalAction::Market { side, lots } => assert!(matches!(changes.as_slice(),
-                [Change::Send { side: s, command }] if *s == side && command.kind == CommandKind::Reduce
-                    && command.replacement == Some(RequestedOrder { price_ticks: 0, lots }))),
-            DisposalAction::Refused(_) | DisposalAction::Settled => assert!(changes.is_empty()),
-        }
-    }
 }

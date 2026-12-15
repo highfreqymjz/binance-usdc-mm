@@ -12,7 +12,7 @@ import struct
 import sys
 
 REQUIRED = {
-    "bin/exchange-connectors", "abi.json", "build-provenance.json",
+    "bin/exchange-connectors", "live.json", "abi.json", "build-provenance.json",
     *("bin/" + name for name in (
         "mm-real-run",
         "mm-real-stop", "mm-watchdog-run", "mm-watchdog-stop",
@@ -134,6 +134,14 @@ def verify(root, expected=None, machine=None, production=False):
             raise ValueError(f"release entry is not executable: {name}")
     return identity
 
+
+
+def approved_config(release, path):
+    """Use the verified release's record limit before parsing instance data."""
+    limit = json.loads((release / "live.json").read_bytes())["maximum_record_bytes"]
+    if type(limit) is not int or limit <= 0:
+        raise ValueError("invalid release record limit")
+    return controlled_bytes(path, limit, "config")
 
 
 def controlled_bytes(path, maximum, label):

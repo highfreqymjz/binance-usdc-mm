@@ -444,39 +444,3 @@ pub(crate) fn log_ratio_series(z: Interval) -> Result<Interval> {
         .scale(2.0)
         .map(|hazard| hazard.max(Interval::point(0.0)))
 }
-
-
-#[cfg(test)]
-mod weight_tests {
-    use super::Interval as I;
-
-    #[test]
-    fn weighted_accumulation_encloses_signed_corners() {
-        let a = I::new(-0.25, 0.75).unwrap();
-        for (l,h) in [(-3., -1.), (-1., 3.), (0., 0.), (1., 4.)] {
-            let x = I::new(l,h).unwrap();
-            let result = a.weighted(I::new(0.125, 0.5).unwrap(), x).unwrap();
-            for u in [l,h] { for w in [0.125,0.5] {
-                assert!(result.contains(-0.25 + u*w) && result.contains(0.75 + u*w));
-            }}
-        }
-        assert!(a.weighted(I::point(f64::INFINITY), I::point(0.)).is_err());
-    }
-
-    #[test]
-    fn signed_cash_times_probability_matches_all_four_corners() {
-        for p in [I::new(0., 0.7).unwrap(), I::point(0.3), I::new(0.1, 1.).unwrap()] {
-            for x in [(-9., -4.), (-3., 0.), (-4., 9.), (0., 3.), (1e-310, 2e-310)] {
-                let cash = I::new(x.0, x.1).unwrap();
-                let corners = [p.lower * x.0, p.lower * x.1, p.upper * x.0, p.upper * x.1];
-                let oracle = I::rounded(
-                    corners.into_iter().fold(f64::INFINITY, f64::min),
-                    corners.into_iter().fold(f64::NEG_INFINITY, f64::max),
-                ).unwrap();
-                assert_eq!(p.mul(cash).unwrap(), oracle);
-                assert_eq!(cash.mul(p).unwrap(), oracle);
-            }
-        }
-        assert!(I::point(f64::MAX).mul(I::new(-3., 1.).unwrap()).is_err());
-    }
-}

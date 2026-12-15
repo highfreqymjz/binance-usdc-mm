@@ -46,6 +46,9 @@ use std::sync::Arc;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ModelState {
+    /// Absorbing exit at a public packet with no identified successor.
+    /// The other coordinates are its *left* limit, never a new live state.
+    pub print_exit: bool,
     pub core: State,
     pub phase: [u8; 2],
     pub funding_cursor: usize,
@@ -55,17 +58,18 @@ pub(crate) struct ModelState {
 /// between calendar segments and does not change the event prediction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct PhysicalState {
+    print_exit: bool,
     core: State,
     phase: [u8; 2],
 }
 
 impl PhysicalState {
     fn of(state: &ModelState) -> Self {
-        Self { core: state.core, phase: state.phase }
+        Self { print_exit: state.print_exit, core: state.core, phase: state.phase }
     }
 
     fn prediction_state(self) -> ModelState {
-        ModelState { core: self.core, phase: self.phase, funding_cursor: 0 }
+        ModelState { print_exit: self.print_exit, core: self.core, phase: self.phase, funding_cursor: 0 }
     }
 }
 
@@ -75,19 +79,15 @@ impl ModelState {
     /// key.
     fn physical_state(self, anchors: &[OrderKey]) -> PhysicalState {
         PhysicalState {
+            print_exit: self.print_exit,
             core: canonical_generations(self.core, anchors),
             phase: self.phase,
         }
     }
 
-    /// Strip the coordinates that are not state axes. With a counting
-    /// extension the counted fills of the target generation stay.
-    pub(crate) fn normalized(core: State, phase: [u8; 2], counted: Option<(usize, u64)>) -> Self {
-        let mut counts = [None; 2];
-        if let Some((side, count)) = counted {
-            counts[side] = Some(count);
-        }
-        Self::normalized_counts(core, phase, counts)
+    /// Strip clocks and fill counts for an uncounted state.
+    pub(crate) fn normalized(core: State, phase: [u8; 2]) -> Self {
+        Self::normalized_counts(core, phase, [None; 2])
     }
 
     /// `normalized` with the counted fills of each side (`Counting`): a
@@ -96,13 +96,14 @@ impl ModelState {
         core.time = 0;
         core.fills = counts.map(|count| count.unwrap_or(0));
         core.sent_ns = [None; 2];
-        Self { core, phase, funding_cursor: 0 }
+        Self { print_exit: false, core, phase, funding_cursor: 0 }
     }
 
     /// Remove transient clocks and forecast counts, keeping the Funding cursor.
     pub(crate) fn without_transient(self) -> Self {
-        let mut normalized = Self::normalized(self.core, self.phase, None);
+        let mut normalized = Self::normalized(self.core, self.phase);
         normalized.funding_cursor = self.funding_cursor;
+        normalized.print_exit = self.print_exit;
         normalized
     }
 
@@ -110,7 +111,7 @@ impl ModelState {
     /// counting anchors (`canonical_generations`): the form a canonical
     /// representation and a release table index it by.
     pub(crate) fn canonical(&self) -> Self {
-        Self { core: canonical_generations(self.core, &identity_anchors(None)), phase: self.phase, funding_cursor: self.funding_cursor }
+        Self { print_exit: self.print_exit, core: canonical_generations(self.core, &identity_anchors(None)), phase: self.phase, funding_cursor: self.funding_cursor }
     }
 
     /// The counted fills of each side without the frozen bit, and whether
@@ -352,7 +353,8 @@ impl Observable {
     ///   external quantity at the price bounds them); a level it cannot see
     ///   leaves the bound as it was;
     /// - while a command on the order is in flight the Trader cannot tell
-    ///   whether the order still works, so the bound is kept unchanged; a
+    ///   whether the order still works, so only a private fill report
+    ///   can lower that generation's bound to zero; a
     ///   side with no order it sees, or another generation, has no bound
     ///   of the old one.
     /// It reads no latent coordinate: queue positions, command phases,
@@ -365,8 +367,8 @@ impl Observable {
     /// so at the cut (`pipeline::core_cut_state`) its bound is converted by
     /// subtracting the order's own displayed remainder.
     pub(crate) fn observe(before: &State, core: &mut State, tick_atoms: i64) {
-        let seen_before = Self::of(&ModelState::normalized(*before, [0; 2], None)).orders;
-        let view = Self::of(&ModelState::normalized(*core, [0; 2], None));
+        let seen_before = Self::of(&ModelState::normalized(*before, [0; 2])).orders;
+        let view = Self::of(&ModelState::normalized(*core, [0; 2]));
         // The known remainder: a shown order's; under a Cancel or Amend in
         // flight, the last one less the fills reported since (every fill
         // waits unreported until its report, `Change::Report`, or the
@@ -376,9 +378,15 @@ impl Observable {
                 Some(order) => Some((order.key, order.remaining)),
                 None => core.seen_remaining[side].filter(|(key, _)| core.pending[side]
                     .is_some_and(|command| command.key.id == key.id)).map(|(key, lots)| {
+                        // An immediate Report can clear both the previous
+                        // backlog and a new Serve in this very packet.
+                        // With no report, the new fill cancels exactly
+                        // against the increase in the hidden backlog.
                         let unreported = |state: &State| state.unreported[side]
                             .filter(|unreported| unreported.view.key.id == key.id).map_or(0, |unreported| unreported.lots);
-                        (key, lots.saturating_sub(unreported(before).saturating_sub(unreported(core))))
+                        let executed = core.fills[side].saturating_sub(before.fills[side]);
+                        let reported = unreported(before).saturating_add(executed).saturating_sub(unreported(core));
+                        (key, lots.saturating_sub(reported))
                     }),
             };
         }
@@ -386,7 +394,11 @@ impl Observable {
             let Some(order) = view.orders[side] else {
                 let in_flight_on_bound = core.pending[side].zip(core.ahead_bound[side])
                     .is_some_and(|(command, (key, _))| command.key.id == key.id);
-                if !in_flight_on_bound {
+                if let Some(((key, now), (previous, then))) = core.seen_remaining[side].zip(before.seen_remaining[side])
+                    && key == previous && now < then
+                {
+                    core.ahead_bound[side] = Some((key, 0));
+                } else if !in_flight_on_bound {
                     core.ahead_bound[side] = None;
                 }
                 continue;
@@ -446,53 +458,6 @@ pub(crate) struct Prediction {
     pub hawkes: Option<(usize, Arc<[f64]>)>,
     pub events: std::sync::Arc<Vec<PredictedEvent>>,
     pub shift: Option<super::joint_fill::PriceShift>,
-}
-
-/// The prediction interface (final design §1 `predict`): every event
-/// channel at a representative state with its rate, joint mark law and
-/// successor rule. An Err that starts with "Unknown" marks the row as
-/// unavailable; it does not stop the other rows.
-pub(crate) trait EventLaw {
-    /// A successor outside the estimable depth domain. Only eligible
-    /// for first exit when a separate, queue-independent cash envelope
-    /// exists. Direct decision seeds always need their own event law.
-    fn beyond_depth_support(&self, _state: &ModelState) -> bool { false }
-
-    /// Before any exposure becomes executable the whole remaining cash
-    /// can sometimes be enclosed without identifying a point trade law.
-    fn censored_post(&self, _state: &ModelState, _work: &mut dyn SolverWork) -> Result<bool> { Ok(false) }
-
-    fn predict(&self, state: &ModelState, contract: &crate::contracts::Contract, work: &mut dyn SolverWork) -> Result<Prediction>;
-    fn disposal_depth(&self) -> Option<&super::super::model::DisposalDepthLaw> {
-        None
-    }
-    /// The private fill price tilt this law's marks already carry
-    /// (`forecast::tilt_fill_marks`): the point a tilt response is taken
-    /// at. None: the marks carry none (θ⁰ = 0).
-    fn fill_tilt(&self) -> Option<FillTilt> {
-        None
-    }
-    /// The ETFSP boundary certificate of an unbuilt physical state over
-    /// every remaining time in [0, `horizon`] seconds
-    /// (`reward_moments::BoundaryCertificate`). None: the state has no
-    /// certified continuation, and every row reaching it stays Unknown.
-    /// Only at the actual policy switch is the duration fixed and the
-    /// preceding built physical row available for the first-event race.
-    fn boundary_certificate(
-        &self, _state: &ModelState, _window: crate::control::publication::BoundaryWindow,
-        _release: &crate::control::publication::ReleaseInputs<'_>,
-        _at_switch: Option<&crate::control::value::reward_moments::RewardRow>, _work: &mut dyn SolverWork,
-    ) -> Result<Option<crate::control::value::reward_moments::BoundaryCertificate>> {
-        Ok(None)
-    }
-}
-
-/// A law's private fill price tilt θ⁰ (own bids, own asks; 1/(lot·tick))
-/// and the tick (atoms) its statistic S = f·ΔM is counted in.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct FillTilt {
-    pub theta: [f64; 2],
-    pub tick_atoms: i64,
 }
 
 /// The frozen reference policy: after an observed event, the command
@@ -611,7 +576,7 @@ impl Node {
             self.back.state_in_units(self.shape.core, self.lot_unit)
                 .expect("immutable price anchor verified before admission")
         };
-        ModelState { core, phase: self.shape.phase, funding_cursor: self.funding_cursor }
+        ModelState { print_exit: self.shape.print_exit, core, phase: self.shape.phase, funding_cursor: self.funding_cursor }
     }
 
     pub(crate) fn counts(&self) -> [u64; 2] { self.shape.core.fills }
@@ -659,11 +624,6 @@ impl Representatives {
             ..Self::default() })
     }
 
-    #[cfg(test)]
-    pub(crate) fn counting(counting: Counting) -> Self {
-        Self { anchors: identity_anchors(Some(counting)), ..Self::default() }
-    }
-
     /// Factor the canonical successor BEFORE any heap allocation. A
     /// noninvertible translation (e.g. a limit reduction landing on the
     /// market sentinel) is represented absolutely. Zero offset always
@@ -680,7 +640,7 @@ impl Representatives {
         if back.state_in_units(core, self.lot_unit).ok() != Some(physical.core) {
             return (physical, 0);
         }
-        (PhysicalState { core, phase: physical.phase }, ticks)
+        (PhysicalState { core, ..physical }, ticks)
     }
 
     pub(crate) fn index(&self, state: &ModelState) -> Option<usize> {
@@ -809,10 +769,6 @@ impl Counting {
 /// The stopping set of a counting extension.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StopRule {
-    /// Only the horizon ends the count (a reference the tests compare the
-    /// production stopping rules against).
-    #[cfg(test)]
-    Horizon,
     /// The first public print or public touch move ends it, or the horizon
     /// if earlier. A public event carries its economic BBO (a print always
     /// does, unchanged or not; a shift moves it); a mark that resolves an
@@ -828,18 +784,10 @@ pub(crate) enum StopRule {
     FreezeCountAtFirstPrintOrShift,
 }
 
-impl StopRule {
-    fn stops(self, mark: &JointMark) -> bool {
-        match self {
-            #[cfg(test)]
-            Self::Horizon => false,
-            Self::FirstPrintOrShift | Self::FreezeCountAtFirstPrintOrShift => {
-                let own = mark.changes.iter().any(|change| matches!(change,
-                    Change::Resolve { .. } | Change::Receipt { .. } | Change::Reduction { .. }));
-                !own && mark.changes.iter().any(|change| matches!(change, Change::EconomicBbo(_)))
-            }
-        }
-    }
+fn is_public_event(mark: &JointMark) -> bool {
+    let own = mark.changes.iter().any(|change| matches!(change,
+        Change::Resolve { .. } | Change::Receipt { .. } | Change::Reduction { .. }));
+    !own && mark.changes.iter().any(|change| matches!(change, Change::EconomicBbo(_)))
 }
 
 /// Targets at or above this index name the absorbing stopped row of the
@@ -917,9 +865,8 @@ pub(crate) enum RowStatus {
     /// The event law or a successor could not be read; the row is absent
     /// and every value depending on it is unavailable.
     Missing(String),
-    /// A flat delayed Post with incomplete public mark attribution. Not a
-    /// point law. Its full-time cash interval must include nonexecution.
-    CensoredPost,
+    /// First unresolved print before a delayed Post takes effect.
+    StoppedPrint,
     /// The work budget stopped before this row was built.
     Unbuilt,
 }
@@ -1044,15 +991,71 @@ fn reuses_opening_reserve(view: &Observable, change: Change, economics: &RowEcon
     Ok(reserve(order.price_ticks, order.lots)? <= reserve(held.price_ticks, seen)?)
 }
 
+/// A touch replenishment can be answered on sending. If rejection
+/// restores the identical state, the deterministic reference retries
+/// with the same law. Sum that geometric series before advancing time.
+fn immediate_replenishment(
+    sent: &State, phase: [u8; 2], side: usize, policy: &dyn ReactivePolicy,
+    law: &super::market_events::ProductionLaw<'_>, work: &mut dyn SolverWork,
+) -> Result<(Option<(State, f64, Interval)>, Interval)> {
+    work.charge(2)?;
+    let command = sent.pending[side].ok_or("missing replenishment command")?;
+    let clock = law.command_law(command.kind)?;
+    let [accept, removed, reject] = clock.immediate;
+    let order = command.replacement.ok_or("missing replenishment limit")?;
+    if removed != 0.0 || reject >= 1.0 || phase[side] != 0
+        || !sent.economic_bbo_atoms.is_some_and(|bbo| order.price_ticks.checked_mul(law.tick_atoms) == Some(bbo[side]))
+    {
+        return Err("Unknown: reactive answer has no finite touch closure".into());
+    }
+    if reject > 0.0 {
+        let mut retry = *sent;
+        retry.apply_change([0; 2], Change::Resolve {
+            side, command: command.id, effect: joint_fill::Effect::Reject,
+        })?;
+        Observable::observe(sent, &mut retry, law.tick_atoms);
+        let action = policy.react(&Observable::of(&ModelState::normalized(retry, phase)))?;
+        let send = Change::Send { side, command };
+        if action.as_slice() != [send] { return Err("Unknown: rejection changes replenishment policy".into()); }
+        retry.apply_change([0; 2], send)?;
+        if retry != *sent { return Err("Unknown: rejection changes replenishment state".into()); }
+    }
+    let survival = Interval::point(1.0).sub(Interval::point(reject))?;
+    let requests = Interval::point(1.0).div_positive(survival)?;
+    if accept == 0.0 {
+        if clock.phases.is_empty() { return Err("Unknown: replenishment has no exit".into()); }
+        return Ok((None, requests));
+    }
+    let mass = if clock.phases.is_empty() { 1.0 } else { accept / (1.0 - reject) };
+    if !(mass > 0.0 && mass <= 1.0) || (mass == 1.0 && !clock.phases.is_empty()) {
+        return Err("Unknown: unresolved replenishment survival".into());
+    }
+    let installation = super::market_events::installation(sent, side, command, law.tick_atoms, None, work)?;
+    let [(changes, probability)] = installation.as_slice() else { return Err("uncertain touch installation".into()) };
+    if *probability != 1.0 { return Err("invalid touch installation mass".into()); }
+    let mut installed = *sent;
+    for &change in changes { installed.apply_change([0; 2], change)?; }
+    Observable::observe(sent, &mut installed, law.tick_atoms);
+    if !policy.react(&Observable::of(&ModelState::normalized(installed, phase)))?.is_empty() {
+        return Err("Unknown: replenishment answer triggers another command".into());
+    }
+    let bounds = if clock.phases.is_empty() { Interval::point(1.0) }
+        else { Interval::point(accept).div_positive(survival)?.probability()? };
+    Ok((Some((installed, mass, bounds)), requests))
+}
+
 /// Apply the wealth-independent part of the mark and the frozen reaction.
+#[allow(clippy::too_many_arguments)]
 fn physical_successor(
     from: &ModelState,
     mark: &JointMark,
+    law: &super::market_events::ProductionLaw<'_>,
     policy: &dyn ReactivePolicy,
     economics: &RowEconomics<'_>,
     counting: Option<Counting>,
     shift: Option<super::joint_fill::PriceShift>,
-) -> Result<PhysicalSuccessor> {
+    work: &mut dyn SolverWork,
+) -> Result<impl Iterator<Item = (PhysicalSuccessor, f64, Interval)> + use<>> {
     let mut next = from.core;
     let mut reward = ValueVector::zero();
     let mut maker = Interval::point(0.0);
@@ -1129,14 +1132,33 @@ fn physical_successor(
     }
     let phase = mark.phase.unwrap_or(from.phase);
     next.market = mark.condition;
+    let mut installed = None;
     if mark.observed && !next.liquidation(economics.pricing.contract)? {
         Observable::observe(&from.core, &mut next, economics.tick_atoms);
-        let view = Observable::of(&ModelState::normalized(next, phase, None));
-        for change in policy.react(&view)? {
+        let view = Observable::of(&ModelState::normalized(next, phase));
+        let reactions = policy.react(&view)?;
+        let single = reactions.len() == 1;
+        for change in reactions {
             if !matches!(change, Change::Send { .. } | Change::Abandon { .. }) {
                 return Err("reference policy may only send or abandon command intents".into());
             }
             if policy.finite_commitment() && !reuses_opening_reserve(&view, change, economics)? {
+                continue;
+            }
+            // Phase zero is conditional on still being unanswered.
+            // The cut branches on immediate answers separately. Here a
+            // reactive answer could itself trigger another send in the
+            // same jump, so assigning its mass to phase zero is invalid.
+            if let Change::Send { side, command } = change
+                && law.command_law(command.kind)?.immediate.iter().any(|&mass| mass > 0.0)
+            {
+                if !single || command.kind != joint_fill::CommandKind::Post {
+                    return Err("Unknown: reactive send requires a simultaneous answer law".into());
+                }
+                apply(&mut next, change, &mut reward, &mut counted)?;
+                let (answer, requests) = immediate_replenishment(&next, phase, side, policy, law, work)?;
+                installed = answer;
+                reward.resources[REQUESTS] = requests;
                 continue;
             }
             apply(&mut next, change, &mut reward, &mut counted)?;
@@ -1177,47 +1199,33 @@ fn physical_successor(
         (None, None) => 0.0,
         _ => return Err("Unknown: a mark changes whether X is identified".into()),
     };
-    let freezes = counting.is_some_and(|counting| counting.stop == StopRule::FreezeCountAtFirstPrintOrShift && counting.stop.stops(mark));
+    let freezes = counting.is_some_and(|counting| counting.stop == StopRule::FreezeCountAtFirstPrintOrShift && is_public_event(mark));
     let counts = match (counting, counted) {
         (Some(counting), Some(counts)) => [0, 1].map(|side| counting.targets[side].map(|_| {
             counts[side] | if frozen || freezes { COUNT_FROZEN } else { 0 }
         })),
         _ => [None; 2],
     };
-    let next = canonical_generations(next, &identity_anchors(counting));
-    let state = PhysicalState::of(&ModelState::normalized_counts(next, phase, counts));
-    Ok(PhysicalSuccessor { state, reward, maker, x_increment })
-}
-
-#[cfg(test)]
-fn apply_mark(
-    from: &ModelState,
-    mark: &JointMark,
-    policy: &dyn ReactivePolicy,
-    economics: &RowEconomics<'_>,
-    counting: Option<Counting>,
-) -> Result<Successor> {
-    let physical = physical_successor(from, mark, policy, economics, counting, None)?;
-    value_successor(from, physical)
+    let anchors = identity_anchors(counting);
+    let branch = |core, mass, bounds, reward| {
+        let next = canonical_generations(core, &anchors);
+        let state = PhysicalState::of(&ModelState::normalized_counts(next, phase, counts));
+        (PhysicalSuccessor { state, reward, maker, x_increment }, mass, bounds)
+    };
+    let (pending, bounds) = match installed {
+        Some((_, p, b)) => (1.0 - p, Interval::point(1.0).sub(b)?.probability()?),
+        None => (1.0, Interval::point(1.0)),
+    };
+    let answer = installed.map(|(core, p, b)| branch(core, p, b, reward.clone()));
+    Ok((pending > 0.0).then(|| branch(next, pending, bounds, reward)).into_iter().chain(answer))
 }
 
 fn value_successor(
     from: &ModelState,
     PhysicalSuccessor { state: physical, reward, maker, x_increment }: PhysicalSuccessor,
 ) -> Result<Successor> {
-    let state = ModelState { core: physical.core, phase: physical.phase, funding_cursor: from.funding_cursor };
+    let state = ModelState { print_exit: false, core: physical.core, phase: physical.phase, funding_cursor: from.funding_cursor };
     Ok(Successor { state, reward, maker, x_increment })
-}
-
-/// The successor of one mark under a reaction policy and its reward, as
-/// the rows apply it (no counting extension): what a policy improvement
-/// scores per candidate reaction.
-#[cfg(test)]
-pub(crate) fn mark_successor(
-    from: &ModelState, mark: &JointMark, policy: &dyn ReactivePolicy, economics: &RowEconomics<'_>,
-) -> Result<(ModelState, ValueVector)> {
-    let successor = apply_mark(from, mark, policy, economics, None)?;
-    Ok((successor.state, successor.reward))
 }
 
 fn unknown(error: &str) -> bool {
@@ -1238,7 +1246,7 @@ fn response_error(error: impl std::fmt::Display) -> String {
 #[derive(Clone, Debug)]
 struct NodeRow {
     packed: Option<(Arc<Vec<crate::control::value::reward_moments::RewardEdge>>, i64)>,
-    truncated: bool,
+    liquidation_exit: bool,
     /// Marked cash aggregated per successor as generated (`RewardEdge`).
     reward_marks: BTreeMap<usize, crate::control::value::reward_moments::RewardEdge>,
     cash_flow: Interval,
@@ -1253,32 +1261,60 @@ struct NodeRow {
 }
 
 impl NodeRow {
+    /// One accumulator per distinct successor, including monetary
+    /// self-marks. Marks that share a target only add to its moments.
+    fn admit_target(&self, source: usize, target: usize, monetary: bool, work: &mut dyn SolverWork) -> Result<()> {
+        use crate::control::inventory::reserve_tree_entry;
+        use crate::control::value::reward_moments::RewardEdge;
+        if monetary && !self.reward_marks.contains_key(&target) {
+            reserve_tree_entry(work, &self.reward_marks)?;
+            // The packed mark survives the temporary aggregation trees.
+            work.reserve_memory(std::mem::size_of::<RewardEdge>())?;
+        }
+        if target != source && !self.entries.contains_key(&target) {
+            reserve_tree_entry(work, &self.entries)?;
+            let mut bytes = std::mem::size_of::<(usize, f64)>();
+            if !monetary {
+                bytes += std::mem::size_of::<(usize, f64)>();
+                if let Some(tilt) = self.tilt.as_deref() {
+                    reserve_tree_entry(work, &tilt.entries)?;
+                    bytes += 4 * std::mem::size_of::<(usize, f64)>();
+                }
+            }
+            work.reserve_memory(bytes)?;
+        }
+        Ok(())
+    }
+
     /// The scratch trees last for one expansion only. A stencil is
     /// shared iff translation maps its entire marked support bijectively
     /// onto this actual row with identical R,D,S and cash evidence. The
     /// current flow, totals and resource vector remain anchor-specific.
-    fn pack(&mut self, index: usize, states: &Representatives, built: &[BuiltRow]) {
+    fn pack(&mut self, index: usize, states: &Representatives, built: &[BuiltRow], work: &mut dyn SolverWork) {
         let here = &states.nodes[index];
         let template = (|| {
-            if self.truncated || here.family == index || self.reward_marks.is_empty() { return None; }
+            if self.liquidation_exit || here.family == index || self.reward_marks.is_empty() { return None; }
             let base = built.get(here.family)?.as_ref().ok()?;
             let (marks, shift) = base.packed.as_ref()?;
-            if base.truncated || *shift != 0 || marks.len() != self.reward_marks.len() { return None; }
+            if base.liquidation_exit || *shift != 0 || marks.len() != self.reward_marks.len() { return None; }
             let offset = here.back.ticks.checked_sub(states.nodes[here.family].back.ticks)?;
             if states.translated_target(here.family, offset)? != index { return None; }
             for mark in marks.iter() {
                 let target = states.translated_target(mark.target, offset)?;
                 let actual = self.reward_marks.get(&target)?;
-                if actual.rate != mark.rate || actual.first != mark.first
+                if actual.rate != mark.rate || actual.rate_bounds != mark.rate_bounds || actual.first != mark.first
                     || actual.second != mark.second || actual.maker != mark.maker || actual.common_cash != mark.common_cash {
                     return None;
                 }
             }
             Some((Arc::clone(marks), offset))
         })();
-        self.entries.clear();
+        let scratch = crate::control::inventory::btree_heap(&self.entries)
+            .saturating_add(crate::control::inventory::btree_heap(&self.reward_marks));
+        self.entries = BTreeMap::new();
         let marks = std::mem::take(&mut self.reward_marks);
         self.packed = Some(template.unwrap_or_else(|| (Arc::new(marks.into_values().collect()), 0)));
+        work.release_scratch(scratch);
     }
 
     fn take_marks(&mut self, states: &Representatives)
@@ -1299,7 +1335,7 @@ impl NodeRow {
     fn empty() -> Self {
         Self {
             packed: None,
-            truncated: false,
+            liquidation_exit: false,
             reward_marks: BTreeMap::new(),
             cash_flow: Interval::point(0.0),
             entries: BTreeMap::new(),
@@ -1326,7 +1362,7 @@ fn node_row(
     representatives: &mut Representatives,
     index: usize,
     state: &ModelState,
-    law: &dyn EventLaw,
+    law: &super::market_events::ProductionLaw<'_>,
     policy: &dyn ReactivePolicy,
     economics: &RowEconomics<'_>,
     counting: Option<Counting>,
@@ -1347,18 +1383,35 @@ fn node_row(
         // First entry into liquidation is an exit from the ordinary law.
         // Its incoming rate and cash stay on the predecessor. The venue
         // settlement certificate is evaluated by boundary_certificates.
-        row.truncated = true;
+        row.liquidation_exit = true;
         return Ok(row);
     }
     // The law reads the physical state alone (the Funding cursor moves
     // only at calendar boundaries): one prediction serves every cursor.
     let physical = PhysicalState::of(state);
-    if prediction.as_ref().is_none_or(|(key, _)| *key != physical) {
-        *prediction = None;
-        let row = law.predict(&physical.prediction_state(), economics.pricing.contract, work)?;
-        *prediction = Some((physical, row));
-    }
-    let (_, predicted) = prediction.as_ref().ok_or("missing physical prediction")?;
+    let race = if retain_rewards && counting.is_none() && law.censored_post(state, work)? {
+        Some(law.opening_race(state, work)?)
+    } else { None };
+    let predicted = if let Some((known, rate)) = &race {
+        if !rate.is_finite() || *rate <= 0.0 { return Err("Unknown: invalid censored packet rate".into()); }
+        use crate::control::value::reward_moments::RewardEdge;
+        let target = representatives.register(&ModelState { print_exit: true, ..*state }, Some((work, true)))?;
+        row.admit_target(index, target, true, work)?;
+        // The continuation includes the entire unknown jump (including
+        // possible execution). Its cash must not also be charged here.
+        let mut edge = RewardEdge::new(target);
+        edge.absorb(*rate, Interval::point(0.0))?;
+        row.reward_marks.insert(target, edge);
+        row.entries.insert(target, (*rate, 0.0));
+        known
+    } else {
+        if prediction.as_ref().is_none_or(|(key, _)| *key != physical) {
+            *prediction = None;
+            let row = law.predict(&physical.prediction_state(), economics.pricing.contract, work)?;
+            *prediction = Some((physical, row));
+        }
+        &prediction.as_ref().ok_or("missing physical prediction")?.1
+    };
     let events = &predicted.events;
     {
         // The running capital time of the state's actual orders and its
@@ -1376,33 +1429,18 @@ fn node_row(
     let respond = counting.is_some_and(|counting| counting.tilt_response);
     if respond {
         // The statistic is counted in the tick the law tilted with.
-        if let Some(tilt) = law.fill_tilt()
-            && tilt.tick_atoms != economics.tick_atoms
-        {
+        if law.tick_atoms != economics.tick_atoms {
             return Err(response_error("the law's fill price tilt is in another tick"));
         }
         scratch.admit(events.iter().map(|event| event.marks.len()).max().unwrap_or(0), work)?;
         row.tilt = Some(Box::default());
     }
-    // Work and memory are admitted per mark below so a refusal preserves
-    // the completed row prefix.
-    // A unique mark can occupy both the ordered accumulator and final CSR.
-    let entry_bytes = 2 * std::mem::size_of::<(usize, (f64, f64))>();
-    let tilt_bytes = if respond { 5 * std::mem::size_of::<(usize, f64)>() } else { 0 };
-    let stopped_bytes = if counting.is_some_and(|counting| counting.stop == StopRule::FirstPrintOrShift) {
-        std::mem::size_of::<Option<Interval>>()
-    } else {
-        0
-    };
-    'event_pass: for (position, event) in events.iter().enumerate() {
+    // The caller owns recovery. A refused mark invalidates this whole
+    // row, including its partial CSR, resource totals and cash moments.
+    for (position, event) in events.iter().enumerate() {
         let rate = predicted.hawkes.as_ref().and_then(|(first, rates)|
             rates.get(position.checked_sub(*first)?)).copied().unwrap_or(event.rate);
-        let refused = work.refusals();
-        if let Err(error) = work.charge(event.marks.len().saturating_add(1)) {
-            if !work.refused_since(refused) { return Err(error); }
-            row.truncated = true;
-            break 'event_pass;
-        }
+        work.charge(event.marks.len().saturating_add(1))?;
         if !(rate.is_finite() && rate >= 0.0) {
             return Err("invalid predicted event rate".into());
         }
@@ -1425,81 +1463,71 @@ fn node_row(
             if flux == 0.0 {
                 return Err("Unknown: positive joint mark intensity underflows".into());
             }
-            let refused = work.refusals();
-            if let Err(error) = work.charge(mark.changes.len().saturating_add(1)) {
-                if !work.refused_since(refused) { return Err(error); }
-                row.truncated = true;
-                break 'event_pass;
-            }
-            let physical = physical_successor(state, mark, policy, economics, counting, predicted.shift)?;
-            let mut successor = value_successor(state, physical)?;
-            successor.reward.validate()?;
-            let scored = successor.reward.profit;
-            // The disposal's continuation renames the reached state; the
-            // terminal test reads the state as the mark left it.
-            let actual_target = successor.state;
-            if counting.is_none() {
-                successor.state = policy.continuation_state(successor.state);
-            }
-            let entry_bytes = entry_bytes + tilt_bytes + stopped_bytes;
-            let refused = work.refusals();
-            if let Err(error) = work.reserve_memory(entry_bytes) {
-                if !work.refused_since(refused) { return Err(error); }
-                work.recovered();
-                row.truncated = true;
-                break 'event_pass;
-            }
-            let stopped = counting.filter(|counting| counting.stop == StopRule::FirstPrintOrShift && counting.stop.stops(mark));
-            // Only the pre-admitted final slot needs a separate lookup.
-            // Normal successors factor and probe the family just once.
-            let existing = if *final_slot && retain_rewards && policy.wealth_is_final(&actual_target.core) {
-                representatives.index(&successor.state)
-            } else { None };
-            let target = match (stopped, existing) {
-                (Some(counting), _) => stopped_index(successor.state.counts().0, &counting)?,
-                (None, Some(index)) => index,
-                (None, None) if *final_slot && retain_rewards
-                    && policy.wealth_is_final(&actual_target.core)
-                    && policy.wealth_is_final(&successor.state.core) => {
-                    *final_slot = false;
-                    representatives.register(&successor.state, None)?
+            work.charge(mark.changes.len().saturating_add(1))?;
+            for (physical, mass, bounds) in physical_successor(state, mark, law, policy, economics, counting, predicted.shift, work)? {
+                let flux = flux * mass;
+                if flux == 0.0 { return Err("Unknown: replenishment intensity underflows".into()); }
+                let mut successor = value_successor(state, physical)?;
+                successor.reward.validate()?;
+                let scored = successor.reward.profit;
+                // The disposal's continuation renames the reached state; the
+                // terminal test reads the state as the mark left it.
+                let actual_target = successor.state;
+                if counting.is_none() {
+                    successor.state = policy.continuation_state(successor.state);
                 }
-                (None, None) => {
-                    match representatives.register(&successor.state, Some((work, true))) {
-                        Ok(target) => target,
-                        Err(error) => return Err(error),
+                let stopped = counting.filter(|counting| counting.stop == StopRule::FirstPrintOrShift && is_public_event(mark));
+                // Only the pre-admitted final slot needs a separate lookup.
+                // Normal successors factor and probe the family just once.
+                let existing = if *final_slot && retain_rewards && policy.wealth_is_final(&actual_target.core) {
+                    representatives.index(&successor.state)
+                } else { None };
+                let target = match (stopped, existing) {
+                    (Some(counting), _) => stopped_index(successor.state.counts().0, &counting)?,
+                    (None, Some(index)) => index,
+                    (None, None) if *final_slot && retain_rewards
+                        && policy.wealth_is_final(&actual_target.core)
+                        && policy.wealth_is_final(&successor.state.core) => {
+                        *final_slot = false;
+                        representatives.register(&successor.state, None)?
                     }
+                    (None, None) => {
+                        match representatives.register(&successor.state, Some((work, true))) {
+                            Ok(target) => target,
+                            Err(error) => return Err(error),
+                        }
+                    }
+                };
+                row.admit_target(index, target, retain_rewards, work)?;
+                let weight = Interval::point(rate).scale(mark.probability)?;
+                let weight = if mass == 1.0 { weight } else { weight.mul(bounds)? };
+                if retain_rewards {
+                    use crate::control::value::reward_moments::RewardEdge;
+                    let edge = row.reward_marks.entry(target).or_insert_with(|| RewardEdge::new(target));
+                    edge.absorb_weighted(flux, weight, successor.reward.profit)?;
+                    if successor.maker.lower < 0.0 { return Err("negative Maker notional".into()); }
+                    edge.maker = edge.maker.add(successor.maker.mul(weight)?.max(Interval::point(0.0)))?;
                 }
-            };
-            if retain_rewards && flux > 0.0 {
-                use crate::control::value::reward_moments::RewardEdge;
-                if !row.reward_marks.contains_key(&target) {
-                    // One aggregate per successor, entry and node counted.
-                    work.reserve_memory(std::mem::size_of::<(usize, RewardEdge)>().saturating_mul(2))?;
+                row.reward = row.reward.add(scored.mul(weight)?)?;
+                row.components = row.components.add(&successor.reward.scale(weight)?)?;
+                if target == index {
+                    row.self_increment += flux * successor.x_increment;
+                } else {
+                    let entry = row.entries.entry(target).or_insert((0.0, 0.0));
+                    entry.0 += flux;
+                    entry.1 += flux * successor.x_increment;
                 }
-                let edge = row.reward_marks.entry(target).or_insert_with(|| RewardEdge::new(target));
-                edge.absorb(flux, successor.reward.profit)?;
-                edge.maker = edge.maker.add(successor.maker.scale(flux)?)?;
-            }
-            row.reward = row.reward.add(scored.scale(flux)?)?;
-            row.components = row.components.add(&successor.reward.scale(Interval::point(flux))?)?;
-            if target == index {
-                row.self_increment += flux * successor.x_increment;
-            } else {
-                let entry = row.entries.entry(target).or_insert((0.0, 0.0));
-                entry.0 += flux;
-                entry.1 += flux * successor.x_increment;
-            }
-            if let Some(tilt) = row.tilt.as_deref_mut() {
-                let slope = scratch.slopes[position];
-                for side in 0..2 {
-                    let response = rate * slope[side];
-                    if target == index {
-                        tilt.self_increment[side] += response * successor.x_increment;
-                    } else {
-                        let entry = &mut tilt.entries.entry(target).or_default()[side];
-                        entry.0 += response;
-                        entry.1 += response * successor.x_increment;
+                if let Some(tilt) = row.tilt.as_deref_mut() {
+                    let slope = scratch.slopes[position];
+                    for side in 0..2 {
+                        let response = rate * slope[side] * mass;
+                        if target == index {
+                            tilt.self_increment[side] += response * successor.x_increment;
+                        } else {
+                            let entry = &mut tilt.entries.entry(target).or_default()[side];
+                            entry.0 += response;
+                            entry.1 += response * successor.x_increment;
+                        }
                     }
                 }
             }
@@ -1518,7 +1546,7 @@ fn node_row(
 /// (`JointRows::stopped`).
 pub(crate) fn build_rows(
     representatives: &mut Representatives,
-    law: &dyn EventLaw,
+    law: &super::market_events::ProductionLaw<'_>,
     policy: &dyn ReactivePolicy,
     economics: &RowEconomics<'_>,
     counting: Option<Counting>,
@@ -1534,20 +1562,17 @@ pub(crate) fn build_rows(
 /// or reuse a working reservation, never assume a new wallet deposit.
 pub(crate) fn build_reward_rows(
     representatives: &mut Representatives,
-    law: &dyn EventLaw,
+    law: &super::market_events::ProductionLaw<'_>,
     policy: &dyn ReactivePolicy,
     economics: &RowEconomics<'_>,
     horizon_ns: u64,
-    disposal_horizon_ns: Option<u64>,
-    support_ends: &[usize],
     local_floor: Option<usize>,
     boundary_width: BoundaryWidth<'_>,
     work: &mut dyn SolverWork,
 ) -> Result<JointRows> {
     let mut rows = RowAssembly::default();
     rows.local_floor = local_floor;
-    rows.expand_reward(representatives, law, policy, economics, horizon_ns, disposal_horizon_ns,
-        support_ends, boundary_width, work)?;
+    rows.expand_reward(representatives, law, policy, economics, horizon_ns, None, &[], boundary_width, work)?;
     rows.finish(representatives, policy, work)
 }
 
@@ -1592,7 +1617,6 @@ impl PriorRows {
     fn restore(&self, from: &ModelState, index: usize, current: &mut Representatives,
         work: &mut dyn SolverWork,
     ) -> Result<Option<NodeRow>> {
-        use crate::control::value::reward_moments::RewardEdge;
         let Some(i) = self.representatives.index(from) else { return Ok(None) };
         if self.rows.status[i] != RowStatus::Built || self.representatives.nodes[i].state() != *from {
             return Ok(None);
@@ -1605,10 +1629,9 @@ impl PriorRows {
         row.reward = self.rows.reward[i];
         row.cash_flow = prior.flow;
         for mut edge in prior.marks.iter().copied() {
-            work.reserve_memory(2 * std::mem::size_of::<(usize, RewardEdge)>()
-                + 2 * std::mem::size_of::<(usize, (f64, f64))>())?;
             let state = self.representatives.nodes[edge.target].state();
             let j = current.register(&state, Some((work, true)))?;
+            row.admit_target(index, j, true, work)?;
             edge.target = j;
             // The ordinary operator never consumes the X/tilt blocks.
             if j != index { row.entries.insert(j, (edge.rate, 0.0)); }
@@ -1620,11 +1643,34 @@ impl PriorRows {
     }
 }
 
+/// Why the ordinary graph stopped expanding, independently of whether
+/// the remaining rows later received boundary certificates.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum ExpansionStop {
+    Frontier,
+    ProjectedWork,
+    ProjectedTime,
+    ProjectedMemory,
+    RefusedWork,
+    RefusedMemory,
+}
+
+impl From<crate::control::inventory::ResourceRefusal> for ExpansionStop {
+    fn from(reason: crate::control::inventory::ResourceRefusal) -> Self {
+        use crate::control::inventory::ResourceRefusal;
+        match reason {
+            ResourceRefusal::Memory => Self::RefusedMemory,
+            ResourceRefusal::Work => Self::RefusedWork,
+        }
+    }
+}
+
 /// One frozen policy on an append-only representation. Canonical row
 /// numbers never change, so new Funding cursors and other policies only
 /// extend the suffix. Pack CSR once after closure or interruption.
 #[derive(Default)]
 pub(crate) struct RowAssembly {
+    pub(crate) stop: Option<ExpansionStop>,
     pub(crate) prior_rows: Option<Arc<PriorRows>>,
     pub(crate) reused: usize,
     built: Vec<BuiltRow>,
@@ -1642,6 +1688,12 @@ pub(crate) struct RowAssembly {
 }
 
 impl RowAssembly {
+    fn admit_rows(rows: &mut Vec<BuiltRow>, count: usize, finishing: bool, work: &mut dyn SolverWork) -> Result<()> {
+        if count <= rows.capacity() { return Ok(()); }
+        let target = if finishing { count } else { count.max(rows.capacity().saturating_mul(2)) };
+        crate::control::inventory::grow_buffer_inner(work, rows, target, "generator row allocation", finishing)
+    }
+
     pub(crate) fn interrupted(&self) -> bool {
         self.interrupted
     }
@@ -1651,7 +1703,7 @@ impl RowAssembly {
     }
 
     pub(crate) fn expand_reward(
-        &mut self, representatives: &mut Representatives, law: &dyn EventLaw,
+        &mut self, representatives: &mut Representatives, law: &super::market_events::ProductionLaw<'_>,
         policy: &dyn ReactivePolicy, economics: &RowEconomics<'_>, horizon_ns: u64,
         disposal_horizon_ns: Option<u64>, support_ends: &[usize],
         boundary_width: BoundaryWidth<'_>, work: &mut dyn SolverWork,
@@ -1663,7 +1715,7 @@ impl RowAssembly {
     fn expand(
         &mut self,
         representatives: &mut Representatives,
-        law: &dyn EventLaw,
+        law: &super::market_events::ProductionLaw<'_>,
         policy: &dyn ReactivePolicy,
         economics: &RowEconomics<'_>,
         counting: Option<Counting>,
@@ -1693,7 +1745,7 @@ impl RowAssembly {
         self.counting = counting;
         self.retain_rewards = retain_rewards;
         reserve_solver_items::<usize>(work, added_seeds)?;
-        reserve_solver_items::<BuiltRow>(work, added_seeds)?;
+        Self::admit_rows(&mut self.built, seeds, false, work)?;
         let mut order: Vec<_> = (first..seeds).collect();
         // Ordinary exposure rows already form contiguous groups in first
         // use order (Keep, compatible previous plan, then domain order).
@@ -1729,18 +1781,26 @@ impl RowAssembly {
         // Work for the reverse graph, SCC bounds, sparse propagation and
         // publication must still fit after each expansion. Measure the cost
         // of the actual rows here, not a machine-specific state limit.
-        let started = std::time::Instant::now();
-        let initial_work = work.remaining();
-        let initial_bytes = work.admitted();
+        let initial_bytes = work.held_bytes();
         let mut fastest = self.fastest;
         let mut edges = self.edges;
+        // An absorbing Keep needs no prediction and consumes no event
+        // work. Its elapsed setup time cannot estimate the cost of a
+        // Post row. Start extrapolating after the first nonterminal
+        // support has had a chance to pass actual resource admission.
+        self.stop = None;
+        let mut priced_rows = 0usize;
+        let mut sampling_start = std::time::Instant::now();
+        let mut sampling_work = work.remaining();
         let mut next = 0;
-        let mut priority = std::collections::BTreeSet::<(u8, u64, std::cmp::Reverse<usize>)>::new();
+        type Priority = (u8, u64, std::cmp::Reverse<usize>);
+        let mut priority = std::collections::BTreeSet::<Priority>::new();
+        let mut priority_bytes = 0u64;
         // Per state: reach mass, own boundary width ΔV (negative: not yet
         // certified), and the estimated cost ĉ of building its row.
         let mut reach = Vec::<Frontier>::new();
         if retain_rewards {
-            reserve_solver_items::<Frontier>(work, added_seeds)?;
+            crate::control::inventory::grow_buffer(work, &mut reach, added_seeds, "generator frontier")?;
             reach.extend(representatives.nodes[first..].iter().map(|node| Frontier { seed_successor: false, p: node.exposure, first: 0.0, second: 0.0, width: [0.0;3], cost: 1.0 }));
         }
         let mut local_floor = self.local_floor;
@@ -1765,9 +1825,10 @@ impl RowAssembly {
                         && f64::from_bits(key) * reach[index - first].cost
                             <= budget / frontier_size as f64))
             {
+                self.stop = Some(ExpansionStop::Frontier);
                 break;
             }
-            if retain_rewards && next > 0 {
+            if retain_rewards && priced_rows > 0 {
                 let size = representatives.nodes.len();
                 let sparse = size.saturating_add(edges);
                 let certification = sparse.saturating_mul(2).saturating_mul(2);
@@ -1779,8 +1840,8 @@ impl RowAssembly {
                 let propagation = sparse.saturating_add(size).saturating_mul(steps.max(1));
                 let publication = size.saturating_mul(2);
                 let finish = certification.saturating_add(propagation).saturating_add(publication);
-                let spent = initial_work.saturating_sub(work.remaining());
-                let next_row = spent.div_ceil(next).max(1);
+                let spent = sampling_work.saturating_sub(work.remaining());
+                let next_row = spent.div_ceil(priced_rows).max(1);
                 // A rolling terminal reads one certificate per built row.
                 // It never constructs a second disposal generator.
                 let disposal = if self.shared_horizon_ns.is_some() { next } else { disposal_horizon.map_or(0, |duration| {
@@ -1806,14 +1867,20 @@ impl RowAssembly {
                 // these rows were admitted. The projection only orders
                 // work; every later buffer still faces real admission, and
                 // a refusal there is Unknown, never an overrun.
-                let expansion_bytes = work.admitted().saturating_sub(initial_bytes);
-                if work.remaining() <= required || work.time_left().is_some_and(|left| {
-                    let elapsed = started.elapsed().as_nanos();
-                    let projected = elapsed.saturating_mul(required as u128) / spent.max(1) as u128;
-                    left.as_nanos() <= projected
-                }) || work.memory_left().is_some_and(|left| left <= expansion_bytes) {
-                    break;
-                }
+                let expansion_bytes = work.held_bytes().saturating_sub(initial_bytes);
+                self.stop = if work.remaining() <= required {
+                    Some(ExpansionStop::ProjectedWork)
+                } else if work.time_left().is_some_and(|left| {
+                    let elapsed = sampling_start.elapsed().as_nanos();
+                    spent > 0 && left.as_nanos() <= elapsed.saturating_mul(required as u128) / spent as u128
+                }) {
+                    Some(ExpansionStop::ProjectedTime)
+                } else if work.memory_left().is_some_and(|left| left <= expansion_bytes) {
+                    Some(ExpansionStop::ProjectedMemory)
+                } else {
+                    None
+                };
+                if self.stop.is_some() { break; }
             }
             let index = if let Some(&seed) = order.get(next) {
                 seed
@@ -1822,21 +1889,28 @@ impl RowAssembly {
                 index
             } else { next };
             let refused = work.refusals();
+            if !retain_rewards { Self::admit_rows(built, index + 1, false, work)?; }
             if let Err(reason) = work.reserve_memory(std::mem::size_of::<NodeRow>()) {
-                if retain_rewards && work.refused_since(refused) { work.recovered(); break; }
+                if retain_rewards && work.refused_since(refused) {
+                    self.stop = work.refusals().since(refused).map(ExpansionStop::from);
+                    work.recovered();
+                    break;
+                }
                 return Err(reason);
             }
             let state = representatives.nodes[index].state();
-            // A censored root has no point generator and is never reused as
-            // one. The rolling reader must independently certify all the
-            // cash moments for every duration including the zero-fill case.
-            if retain_rewards && counting.is_none() && self.shared_horizon_ns.is_some()
-                && index < seeds && law.censored_post(&state, work)?
-            {
-                built[index] = Err(RowStatus::CensoredPost);
+            if state.print_exit {
+                work.release_scratch(size_of::<NodeRow>() as u64);
+                if !retain_rewards || counting.is_some() { return Err("stopped print in point prediction".into()); }
+                built[index] = Err(RowStatus::StoppedPrint);
                 reach[index - first].p = -1.0;
                 next += 1;
                 continue;
+            }
+            let sample = retain_rewards && !policy.wealth_is_final(&state.core);
+            if sample && priced_rows == 0 {
+                sampling_start = std::time::Instant::now();
+                sampling_work = work.remaining();
             }
             let restored = match &self.prior_rows {
                 Some(cache) if retain_rewards && counting.is_none() =>
@@ -1848,21 +1922,49 @@ impl RowAssembly {
                 Ok(None) => node_row(representatives, index, &state, law, policy, economics, counting, work, &mut prediction, &mut scratch, &mut final_slot, retain_rewards),
                 Err(error) => Err(error),
             };
+            if result.is_err() { work.release_scratch(size_of::<NodeRow>() as u64); }
             let row = match result {
                 Ok(row) => Ok(row),
-                Err(_) if work.refused_since(refused) => {
+                Err(error) if work.refused_since(refused) => {
+                    if !retain_rewards { return Err(error); }
+                    self.stop = work.refusals().since(refused).map(ExpansionStop::from);
                     work.recovered();
                     break;
                 }
-                Err(error) if unknown(&error) => Err(RowStatus::Missing(error)),
+                Err(error) if unknown(&error) => {
+                    // Preserve the state that actually failed. A Post
+                    // awaiting installation and its first working row
+                    // depend on different parts of the execution law.
+                    let c = &state.core;
+                    let reason = format!("{error} [leaf={} q={} pending={:?} phase={:?} working={:?} unreported={:?}]",
+                        c.market, c.inventory, c.pending.map(|p| p.map(|p| shape(p.kind))),
+                        state.phase, c.orders.map(|o| o.is_some()), c.unreported.map(|u| u.is_some()));
+                    if let Err(failure) = work.reserve_memory(reason.capacity()) {
+                        if !retain_rewards || !work.refused_since(refused) { return Err(failure); }
+                        self.stop = work.refusals().since(refused).map(ExpansionStop::from);
+                        work.recovered();
+                        break;
+                    }
+                    Err(RowStatus::Missing(reason))
+                }
                 Err(error) => return Err(error),
             };
-            let truncated = row.as_ref().is_ok_and(|row| row.truncated)
-                && !state.core.liquidation(economics.pricing.contract)?;
-            if retain_rewards {
+            if sample && row.as_ref().is_ok_and(|row| !row.liquidation_exit) {
+                priced_rows += 1;
+            }
+            // Once node_row succeeds, all departures and their cash are
+            // known. A refusal while ranking the successors must stop
+            // exploration without discarding this completed source row.
+            let scheduled = (|| -> Result<()> {
+                if !retain_rewards { return Ok(()); }
                 let added = representatives.nodes.len() - first - reach.len();
                 if added > 0 {
-                    reserve_solver_items::<(Frontier, (u8, u64, usize), BuiltRow)>(work, added)?;
+                    Self::admit_rows(built, representatives.nodes.len(), false, work)?;
+                    let count = representatives.nodes.len() - first;
+                    if count > reach.capacity() {
+                        let target = count.max(reach.capacity().saturating_mul(2));
+                        crate::control::inventory::grow_buffer(work, &mut reach, target, "generator frontier")?;
+                    }
                     reach.resize(representatives.nodes.len() - first, Frontier { seed_successor: false, p: 0.0, first: 0.0, second: 0.0, width: [-1.0;3], cost: 1.0 });
                     built.resize_with(representatives.nodes.len(), || Err(RowStatus::Unbuilt));
                 }
@@ -1903,6 +2005,12 @@ impl RowAssembly {
                                 // finish recognizes the certified empty terminal.
                                 continue;
                             }
+                            let successor = representatives.nodes[target].state();
+                            if successor.print_exit {
+                                built[target] = Err(RowStatus::StoppedPrint);
+                                reach[target - first].p = -1.0;
+                                continue;
+                            }
                             let width = match boundary_width.as_mut() {
                                 Some(width) => width(&representatives.nodes[target].state(), work)?,
                                 None => [f64::INFINITY, 0.0, 0.0],
@@ -1913,7 +2021,7 @@ impl RowAssembly {
                             // all its incoming transitions intact. Each
                             // calendar piece must recertify the suffix.
                             if local_floor.is_some() && width[0].is_finite()
-                                && law.beyond_depth_support(&representatives.nodes[target].state())
+                                && (law.beyond_depth_support(&successor) || law.sparse_frontier(&successor, work)?)
                             {
                                 reach[target - first].p = -1.0;
                                 continue;
@@ -1950,13 +2058,24 @@ impl RowAssembly {
                         next_reach.first += factor * (u * rate + p * d);
                         next_reach.second += factor * (v * rate + 2.0 * u * d + p * s);
                         reach[target - first].cost = reach[target - first].cost.min(cost);
+                        let bytes = crate::control::inventory::tree_bytes::<Priority, ()>(priority.len() + 1);
+                        if bytes > priority_bytes {
+                            work.reserve((bytes - priority_bytes) as usize)?;
+                            priority_bytes = bytes;
+                        }
                         priority.insert(reach[target - first].key(target));
                     }
                 }
+                Ok(())
+            })();
+            if let Err(error) = scheduled {
+                let Some(reason) = work.refusals().since(refused) else { return Err(error) };
+                self.stop = Some(ExpansionStop::from(reason));
+                work.recovered();
             }
             let row = row.map(|mut completed| {
                 if retain_rewards {
-                    completed.pack(index, representatives, built);
+                    completed.pack(index, representatives, built, work);
                 }
                 Box::new(completed)
             });
@@ -1965,15 +2084,17 @@ impl RowAssembly {
             } else {
                 built.push(row);
             }
+            if self.stop.is_some() { break; }
             next += 1;
-            if truncated {
-                break;
-            }
         }
         let nodes = representatives.nodes.len();
-        if retain_rewards && nodes > built.len() {
-            reserve_solver_items::<BuiltRow>(work, nodes - built.len())?;
-        }
+        // Search buffers die before the final Unbuilt suffix is admitted.
+        let temporary = priority_bytes.saturating_add(scratch.heap_bytes())
+            .saturating_add(crate::control::inventory::vec_heap(&reach))
+            .saturating_add(crate::control::inventory::vec_heap(&order));
+        drop((priority, scratch, reach, order));
+        work.release_scratch(temporary);
+        Self::admit_rows(built, nodes, true, work)?;
         built.resize_with(nodes, || Err(RowStatus::Unbuilt));
         self.fastest = fastest;
         self.edges = edges;
@@ -1983,10 +2104,10 @@ impl RowAssembly {
         if retain_rewards {
             self.interrupted = built[first..].iter().zip(&representatives.nodes[first..]).any(|(row, node)| {
                 let unfinished = match row {
-                    Ok(row) => row.truncated,
+                    Ok(row) => row.liquidation_exit,
                     Err(status) => matches!(status, RowStatus::Unbuilt),
                 };
-                unfinished && !policy.wealth_is_final(&node.state().core)
+                unfinished && !node.shape.print_exit && !policy.wealth_is_final(&node.state().core)
                     && !matches!(node.state().core.liquidation(economics.pricing.contract), Ok(true))
             });
         }
@@ -2001,14 +2122,25 @@ impl RowAssembly {
         if nodes > built.len() {
             // Another policy or the calendar appended rows just as the work
             // limit stopped expansion. Preserve their ETFSP obligations.
-            reserve_solver_items::<BuiltRow>(work, nodes - built.len())?;
+            Self::admit_rows(&mut built, nodes, true, work)?;
         }
         built.resize_with(nodes, || Err(RowStatus::Unbuilt));
         // Absorbing stopped rows, by counted value.
         let codes: Vec<usize> = if counting.is_some_and(|c| c.stop == StopRule::FirstPrintOrShift) {
-            built.iter().flatten()
-                .flat_map(|row| row.entries.range(STOPPED..).map(|(&target, _)| target))
-                .collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+            let mut codes = BTreeMap::<usize, ()>::new();
+            for row in built.iter().flatten() {
+                for (&target, _) in row.entries.range(STOPPED..) {
+                    if !codes.contains_key(&target) {
+                        crate::control::inventory::reserve_tree_entry(work, &codes)?;
+                        codes.insert(target, ());
+                    }
+                }
+            }
+            reserve_solver_items::<(usize, [u64; 2], Option<Interval>)>(work, codes.len())?;
+            let bytes = crate::control::inventory::btree_heap(&codes);
+            let sorted = codes.into_keys().collect();
+            work.release_scratch(bytes);
+            sorted
         } else {
             Vec::new()
         };
@@ -2047,7 +2179,7 @@ impl RowAssembly {
         let absorbing = (0..rows.stopped.len()).map(|_| Ok(Box::new(NodeRow::empty())));
         for row in built.into_iter().chain(absorbing) {
             let (mut row, status) = match row {
-                Ok(row) if row.truncated => (*row, RowStatus::Unbuilt),
+                Ok(row) if row.liquidation_exit => (*row, RowStatus::Unbuilt),
                 Ok(row) => (*row, RowStatus::Built),
                 Err(status) => (NodeRow::empty(), status),
             };
@@ -2133,7 +2265,13 @@ impl RowAssembly {
         }
         if counting.is_none() {
             for (index, node) in representatives.nodes.iter().enumerate() {
-                if matches!(rows.status[index], RowStatus::Unbuilt) && policy.wealth_is_final(&node.state().core) {
+                if !matches!(rows.status[index], RowStatus::Unbuilt) { continue; }
+                // A policy can stop before visiting a print registered by
+                // another policy, a calendar map, or its last source row.
+                // Keep the stopped-packet zero-moment check in every case.
+                if node.shape.print_exit {
+                    rows.status[index] = RowStatus::StoppedPrint;
+                } else if policy.wealth_is_final(&node.state().core) {
                     if retain_rewards && rows.row_start[index] == rows.row_start[index + 1]
                         && rows.reward_rows.as_ref().is_some_and(|reward| reward[index].marks.is_empty())
                     {
@@ -2179,13 +2317,21 @@ impl JointRows {
     /// boundary: no finite continuation is attributed to it. A row
     /// reaching an uncertified row stays Unknown without rejecting any
     /// other row. Reverse reachability, O(rows + entries).
-    pub(crate) fn certified(&self, boundary: &[bool], work: &mut dyn SolverWork) -> Result<Vec<bool>> {
+    /// The second column identifies one reachable uncertified dependency
+    /// per refused root. Reuse the reverse-graph fill cursor for it.
+    pub(crate) fn certified(&self, boundary: &[bool], work: &mut dyn SolverWork) -> Result<(Vec<bool>, Vec<usize>)> {
+        crate::control::inventory::with_workspace(work, |(mask, cause): &(Vec<bool>, Vec<usize>)| {
+            crate::control::inventory::vec_heap(mask).saturating_add(crate::control::inventory::vec_heap(cause))
+        }, |work| self.reverse_certification(boundary, work))
+    }
+
+    fn reverse_certification(&self, boundary: &[bool], work: &mut dyn SolverWork) -> Result<(Vec<bool>, Vec<usize>)> {
         let n = self.len();
         if boundary.len() != n {
             return Err("boundary certificate mask does not match the rows".into());
         }
         work.charge(n.saturating_add(self.column.len()))?;
-        reserve_solver_items::<usize>(work, n.saturating_mul(2).saturating_add(self.column.len()))?;
+        reserve_solver_items::<usize>(work, n.saturating_mul(3).saturating_add(2).saturating_add(self.column.len()))?;
         let mut incoming = vec![0usize; n + 1];
         for &target in &self.column {
             incoming[target + 1] += 1;
@@ -2202,27 +2348,33 @@ impl JointRows {
                 fill[target] += 1;
             }
         }
+        reserve_solver_items::<bool>(work, n)?;
+        fill.truncate(n);
+        fill.fill(usize::MAX);
         let mut certified = vec![true; n];
-        let mut stack: Vec<usize> = (0..n).filter(|&i| match self.status[i] {
+        let mut stack = Vec::with_capacity(n);
+        stack.extend((0..n).filter(|&i| match self.status[i] {
             RowStatus::Built => false,
-            RowStatus::Unbuilt | RowStatus::CensoredPost => !boundary[i],
+            RowStatus::Unbuilt | RowStatus::StoppedPrint => !boundary[i],
             RowStatus::Missing(_) => true,
-        }).collect();
+        }));
         for &i in &stack {
+            fill[i] = i;
             certified[i] = false;
         }
         // A certified boundary is a leaf: its (truncated) entries are
         // covered by its certificate, not read.
-        let leaf = |i: usize| matches!(self.status[i], RowStatus::Unbuilt | RowStatus::CensoredPost) && boundary[i];
+        let leaf = |i: usize| matches!(self.status[i], RowStatus::Unbuilt | RowStatus::StoppedPrint) && boundary[i];
         while let Some(j) = stack.pop() {
             for &i in &source[incoming[j]..incoming[j + 1]] {
                 if certified[i] && !leaf(i) {
                     certified[i] = false;
+                    fill[i] = fill[j];
                     stack.push(i);
                 }
             }
         }
-        Ok(certified)
+        Ok((certified, fill))
     }
 
     /// The rows `keep` (ascending, closed: every successor of a kept row
@@ -2232,18 +2384,24 @@ impl JointRows {
     /// Funding cursor without rebuilding it. Work and memory are admitted
     /// first; a counting extension's couplings are not restricted.
     pub(crate) fn restrict(&self, keep: &[usize], work: &mut dyn SolverWork) -> Result<Self> {
+        crate::control::inventory::with_workspace(work, Self::heap_bytes, |work| self.restrict_rows(keep, work))
+    }
+
+    fn restrict_rows(&self, keep: &[usize], work: &mut dyn SolverWork) -> Result<Self> {
         let n = self.len();
         if keep.windows(2).any(|pair| pair[0] >= pair[1]) || keep.last().is_some_and(|&last| last >= n)
             || self.price_increment.is_some() || self.tilt_response.is_some() || !self.stopped.is_empty()
         {
             return Err("invalid generator restriction".into());
         }
+        reserve_solver_items::<Option<usize>>(work, n)?;
+        reserve_solver_items::<usize>(work, keep.len().saturating_add(1))?;
         let mut position = vec![None; n];
         for (k, &row) in keep.iter().enumerate() {
             position[row] = Some(k);
         }
         let entries: usize = keep.iter().map(|&row| self.row_start[row + 1] - self.row_start[row]).sum();
-        work.charge(entries.saturating_add(keep.len()))?;
+        work.charge(n.saturating_add(entries).saturating_add(keep.len()))?;
         reserve_solver_items::<(usize, f64)>(work, entries)?;
         reserve_solver_items::<(f64, Interval, ValueVector, RowStatus, Option<Interval>)>(work, keep.len())?;
         let mut out = JointRows {
@@ -2277,6 +2435,9 @@ impl JointRows {
             out.diagonal.push(if built { self.diagonal[row] } else { 0.0 });
             out.reward.push(self.reward[row]);
             out.components.push(self.components[row].clone());
+            if let RowStatus::Missing(reason) = &self.status[row] {
+                work.reserve(reason.len())?;
+            }
             out.status.push(self.status[row].clone());
             out.boundary_value.push(self.boundary_value[row]);
         }
@@ -2285,6 +2446,8 @@ impl JointRows {
             let mut restricted = Vec::with_capacity(keep.len());
             for &row in keep {
                 let source = &rewards[row];
+                work.charge(source.marks.len())?;
+                reserve_solver_items::<crate::control::value::reward_moments::RewardEdge>(work, source.marks.len())?;
                 let mut marks = Vec::with_capacity(source.marks.len());
                 for mark in &source.marks {
                     let mut mark = mark.clone();
@@ -2309,6 +2472,11 @@ impl JointRows {
             .saturating_add(vec_heap(&self.components)).saturating_add(vec_heap(&self.status))
             .saturating_add(vec_heap(&self.boundary_value))
             .saturating_add(vec_heap(&self.stopped));
+        for status in &self.status {
+            if let RowStatus::Missing(reason) = status {
+                bytes = bytes.saturating_add(crate::control::inventory::string_heap(reason));
+            }
+        }
         if let Some(rewards) = &self.reward_rows {
             bytes = bytes.saturating_add(vec_heap(rewards));
             for row in rewards {
@@ -2328,43 +2496,6 @@ impl JointRows {
             }
         }
         bytes
-    }
-
-    /// Rows from CSR off-diagonal rates and scored rewards: the diagonal is
-    /// minus each row's departure (rows sum to zero), every row is built,
-    /// no components, price increment or stopped rows. The generator
-    /// structure is validated (nonnegative finite off-diagonal entries,
-    /// distinct sorted columns, no stored diagonal). The tests' constructor
-    /// of small known generators.
-    #[cfg(test)]
-    pub(crate) fn from_csr(row_start: Vec<usize>, column: Vec<usize>, rate: Vec<f64>, reward: Vec<Interval>) -> Result<Self> {
-        let n = reward.len();
-        if row_start.len() != n + 1 || row_start.first() != Some(&0) || row_start.windows(2).any(|pair| pair[0] > pair[1])
-            || row_start.last() != Some(&column.len()) || column.len() != rate.len()
-        {
-            return Err("generator CSR shape".into());
-        }
-        let diagonal = (0..n).map(|i| -rate[row_start[i]..row_start[i + 1]].iter().sum::<f64>()).collect();
-        let rows = Self {
-            reward_rows: None,
-            row_start, column, rate, diagonal, reward,
-            components: vec![ValueVector::zero(); n],
-            price_increment: None,
-            status: vec![RowStatus::Built; n],
-            boundary_value: vec![None; n],
-            stopped: Vec::new(),
-            tilt_response: None,
-        };
-        rows.validate()?;
-        Ok(rows)
-    }
-
-    /// Attach marked monetary rows to a CSR fixture (tests of the moment
-    /// and support recursions).
-    #[cfg(test)]
-    pub(crate) fn with_reward_rows(mut self, rewards: Vec<crate::control::value::reward_moments::RewardRow>) -> Self {
-        self.reward_rows = Some(rewards);
-        self
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -2430,783 +2561,5 @@ impl JointRows {
             return Err("generator stopped rows are not distinct counts".into());
         }
         Ok(())
-    }
-}
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-
-    /// ETFSP per-row certification: an unbuilt row certifies the rows
-    /// reaching it only with a boundary certificate; a Missing row never
-    /// does; rows not reaching either are certified regardless. A kept
-    /// boundary row is an empty leaf of the restriction (its truncated
-    /// entries stop at the projection's edge).
-    #[test]
-    fn certification_is_per_row_and_boundaries_are_leaves() {
-        // 0 → 1 → 2 (unbuilt, truncated entry to 4); 3 → 4 (missing); 5 alone.
-        let mut rows = JointRows::from_csr(
-            vec![0, 1, 2, 3, 4, 4, 4], vec![1, 2, 4, 4], vec![1.0, 2.0, 0.5, 1.0],
-            vec![Interval::point(0.0); 6],
-        ).unwrap();
-        rows.status[2] = RowStatus::Unbuilt;
-        rows.status[4] = RowStatus::Missing("law".into());
-        let mut work = usize::MAX;
-        let none = rows.certified(&[false; 6], &mut work).unwrap();
-        assert_eq!(none, vec![false, false, false, false, false, true]);
-        let mut mask = [false; 6];
-        mask[2] = true;
-        // A mask on the Missing row is ignored: no finite continuation.
-        mask[4] = true;
-        let some = rows.certified(&mask, &mut work).unwrap();
-        assert_eq!(some, vec![true, true, true, false, false, true]);
-        let kept = rows.restrict(&[0, 1, 2], &mut work).unwrap();
-        assert_eq!(kept.row_start, vec![0, 1, 2, 2]);
-        assert_eq!(kept.diagonal[2], 0.0);
-        assert_eq!(kept.status[2], RowStatus::Unbuilt);
-    }
-
-    /// The aggregated reward rows are part of the generator's heap.
-    #[test]
-    fn reward_aggregates_are_counted_in_heap_bytes() {
-        use crate::control::value::reward_moments::{RewardEdge, RewardRow};
-        let mut rows = JointRows::from_csr(vec![0, 1, 1], vec![1], vec![1.0], vec![Interval::point(0.0); 2]).unwrap();
-        let before = rows.heap_bytes();
-        let mut edge = RewardEdge::new(1);
-        edge.absorb(1.0, Interval::point(2.0)).unwrap();
-        let marks = vec![edge; 8];
-        let edges = crate::control::inventory::vec_heap(&marks);
-        rows.reward_rows = Some(vec![RewardRow { price: None, flow: Interval::point(0.0), marks }, RewardRow { price: None, flow: Interval::point(0.0), marks: Vec::new() }]);
-        let table = crate::control::inventory::vec_heap(rows.reward_rows.as_ref().unwrap());
-        assert_eq!(rows.heap_bytes(), before + table + edges);
-    }
-    use joint_fill::tests::test_contract;
-
-    pub(crate) fn base() -> ModelState {
-        let mark = crate::facts::OfficialMark::from_venue(100, 0, 0, 1).unwrap();
-        let core = State {
-            market: 0,
-            economic_bbo_atoms: Some([100, 101]),
-            touch_lots: [None; 2],
-            own_level: [None; 2],
-            official_mark_exact_atoms: Some(mark.exact_atoms().unwrap()),
-            rounded_mark: false,
-            isolated_basis: None,
-            time: 0,
-            orders: [None; 2],
-            pending: [None; 2],
-            deferred: [None; 2],
-            awaiting_receipt: [None; 2],
-            sent_ns: [None; 2],
-            unreported: [None; 2],
-            ahead_bound: [None; 2],
-            seen_remaining: [None; 2],
-            fills: [0; 2],
-            inventory: 0,
-            reduce: None,
-        };
-        ModelState::normalized(core, [0; 2], None)
-    }
-
-    /// The forward Mark law's whole-atom bases (`mark_risk::quantized_basis`)
-    /// leave the margin's Mark as it is, at either parity of the BBO sum and
-    /// for bases on and between atoms of either sign.
-    #[test]
-    fn quantized_bases_keep_the_margin() {
-        let scale = 10_i128.pow(u32::from(crate::facts::MARK_EXACT_SCALE));
-        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
-        let mut next = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
-        for trial in 0..4000 {
-            let bid = 1000 + (next() % 7) as i64;
-            let bbo = [bid, bid + 1 + (next() % 4) as i64];
-            let mid = i128::from(bbo[0] + bbo[1]) * scale;
-            // An exact Mark within ten atoms of the mid, on and between atoms.
-            let offsets = [0, 1, scale / 2, scale - 1, scale / 2 + 1, scale / 3];
-            let sign = if trial % 2 == 0 { 1 } else { -1 };
-            let mark = mid / 2 + sign * ((i128::from((next() % 10) as u8)) * scale + offsets[trial % offsets.len()]);
-            let raw = 2 * mark - mid;
-            let quantized = crate::control::mark_risk::quantized_basis(raw).unwrap();
-            assert_eq!(quantized.rem_euclid(scale), 0);
-            assert!(quantized >= raw && quantized - raw < scale);
-            let at = |exact: i128| {
-                let mut state = base();
-                state.core.economic_bbo_atoms = Some(bbo);
-                state.core.official_mark_exact_atoms = Some(exact);
-                state
-            };
-            assert_eq!((mid + quantized) % 2, 0);
-            let (exact, forward) = (at(mark), at((mid + quantized) / 2));
-            assert_eq!(margin_mark_atoms(&exact.core).unwrap(), margin_mark_atoms(&forward.core).unwrap(), "trial {trial}");
-        }
-    }
-
-    pub(crate) fn order(id: u64, price_ticks: i64, remaining: u64) -> joint_fill::Order {
-        joint_fill::Order { key: OrderKey { id, generation: 1 }, price_ticks, ahead: 0, remaining }
-    }
-
-    pub(crate) struct Wait;
-    impl ReactivePolicy for Wait {
-        fn react(&self, _: &Observable) -> Result<Vec<Change>> {
-            Ok(Vec::new())
-        }
-    }
-
-    pub(crate) struct Law(pub(crate) Box<dyn Fn(&ModelState) -> Result<Vec<PredictedEvent>>>);
-    impl EventLaw for Law {
-        fn predict(&self, state: &ModelState, _contract: &crate::contracts::Contract, _: &mut dyn SolverWork) -> Result<Prediction> {
-            Ok(Prediction { hawkes: None, events: std::sync::Arc::new((self.0)(state)?), shift: None })
-        }
-    }
-
-    pub(crate) fn mark(probability: f64, changes: Vec<Change>, observed: bool) -> JointMark {
-        JointMark { probability, changes, condition: 0, phase: None, observed }
-    }
-
-    /// Service of a working order with nothing ahead, reported at once.
-    pub(crate) fn execution(side: usize, price_ticks: i64, lots: u64) -> [Change; 2] {
-        [Change::Serve { side, price_ticks, lots }, Change::Report { side }]
-    }
-
-    pub(crate) fn economics(contract: &crate::contracts::Contract) -> RowEconomics<'static> {
-        // Leaked for the test's lifetime only.
-        let contract: &'static crate::contracts::Contract = Box::leak(Box::new(contract.clone()));
-        RowEconomics {
-            pricing: EventPricing {
-                contract, maker_fee: crate::control::reward::MakerFee::new(contract, 1_000_000).unwrap(), taker_fee: None,
-            },
-            tick_atoms: 1,
-            segment_ns: 1_000_000,
-        }
-    }
-
-    #[test]
-    fn reused_marked_rows_equal_cold_rows_after_a_permutation() {
-        let pricing = economics(&test_contract());
-        let mut from = base();
-        from.core.orders[0] = Some(order(1, 100, 1));
-        let law = Law(Box::new(|state| Ok(if state.core.orders[0].is_some() {
-            vec![PredictedEvent {
-                rate: 2.0,
-                marks: vec![mark(0.5, execution(0, 100, 1).to_vec(), true),
-                    mark(0.5, vec![], false)],
-            }]
-        } else { Vec::new() })));
-        let mut work = usize::MAX;
-        let mut old = Representatives::default();
-        old.add_exposure(from, 1.0, &mut work).unwrap();
-        let rows = build_reward_rows(&mut old, &law, &Wait, &pricing, 1_000_000_000,
-            None, &[], None, &mut |_, _| Ok([f64::INFINITY, 0., 0.]), &mut work).unwrap();
-        let mut cache = PriorRows {
-            carry: None,
-            identity: String::new(), representatives: Arc::new(old), rows: Arc::new(rows),
-        };
-        let mut current = Representatives::default();
-        let target = cache.representatives.nodes[1].state();
-        current.admit(&target, &mut work).unwrap();
-        let index = current.admit(&from, &mut work).unwrap();
-        assert_ne!(index, 0);
-        let warm = cache.restore(&from, index, &mut current, &mut work).unwrap().unwrap();
-        let cold = node_row(&mut current, index, &from, &law, &Wait, &pricing, None, &mut work,
-            &mut None, &mut Default::default(), &mut false, true).unwrap();
-        assert_eq!((warm.cash_flow, warm.reward), (cold.cash_flow, cold.reward));
-        assert_eq!(warm.reward_marks.len(), cold.reward_marks.len());
-        assert!(warm.reward_marks[&0].maker.lower > 0.0);
-        for (j, a) in warm.reward_marks {
-            let b = cold.reward_marks[&j];
-            assert_eq!((a.target, a.rate, a.first, a.second, a.maker, a.common_cash),
-                (b.target, b.rate, b.first, b.second, b.maker, b.common_cash));
-        }
-        for status in [RowStatus::Unbuilt, RowStatus::Missing("no evidence".into())] {
-            Arc::make_mut(&mut cache.rows).status[0] = status;
-            assert!(cache.restore(&from, index, &mut current, &mut work).unwrap().is_none());
-        }
-    }
-
-    /// Two committed one-lot orders, independent prints at 1/s, one
-    /// second. No refill. Cancel leftovers at the cut and cross one tick
-    /// from mid to flatten any inventory, paying the taker fee as well.
-    #[test]
-    fn finite_commitment_preserves_a_profitable_round_trip() {
-        let growth = full_cut_growth(3, 1.0, 0);
-        let p = 1.0 - (-1.0_f64).exp();
-        // u(x) = log(1+x) for x ≥ 0, x − x²/2 for x < 0.
-        let u = |x: f64| if x >= 0.0 { x.ln_1p() } else { x - x * x / 2.0 };
-        let worst = p*p * u(1.79_f64 / 10_000.0) + 2.0*p*(1.0-p) * u(-0.22_f64 / 10_000.0);
-        assert!(worst > 0.0 && growth.lower > 0.0 && growth.upper >= worst);
-    }
-
-    #[test]
-    fn small_domain_full_cut_ranking() {
-        // Full-cut uniformization at bae226995809bd611571121720a93e4278711147.
-        // Mask bits are bid/ask. Instant cancel and touch liquidation at T.
-        for (seconds, q, ranking, bounds) in [
-            (1.0, 0, [3,0,1,2], [6.175071293793069e-5,0.0,-1.2642537602805275e-5,-1.3906918105258541e-5]),
-            (0.125, 1, [3,2,1,0], [3.1196086012659564e-5,2.3383351407864277e-5,9.165871225084044e-6,0.0]),
-            (0.125, -1, [3,1,2,0], [3.0403378214098522e-5,2.261826007569025e-5,8.165759596930942e-6,0.0]),
-        ] {
-            let keep = full_cut_growth(0, seconds, q);
-            let mut scores = vec![(0, Interval::point(0.0))];
-            for mask in 1..=3 {
-                let value = full_cut_growth(mask, seconds, q);
-                scores.push((mask, value.sub(keep).unwrap()));
-            }
-            scores.sort_by(|a,b| b.1.lower.total_cmp(&a.1.lower));
-            for ((mask, score), (expected, bound)) in scores.into_iter().zip(ranking.into_iter().zip(bounds)) {
-                assert_eq!(mask, expected);
-                assert!((score.lower - bound).abs() <= score.upper - score.lower);
-            }
-        }
-    }
-
-    fn full_cut_growth(mask: u8, seconds: f64, inventory: i64) -> Interval {
-        use crate::control::value::reward_moments::{RewardMoments, uniformize};
-        let contract = joint_fill::tests::test_contract();
-        let mut economics = economics(&contract);
-        economics.pricing.taker_fee = Some(crate::control::reward::MakerFee::taker(&contract, 1_000_000).unwrap());
-        let policy = crate::control::reference::ReferencePolicy { tick_atoms: 1, ..Default::default() };
-        let mut point = base();
-        point.core.economic_bbo_atoms = Some([100, 102]);
-        point.core.inventory = inventory;
-        point.core.orders = [(mask & 1 != 0).then(|| order(1, 100, 1)),
-            (mask & 2 != 0).then(|| order(2, 102, 1))];
-        let law = Law(Box::new(|state| Ok(state.core.orders.iter().enumerate()
-            .filter_map(|(side, order)| order.map(|order| PredictedEvent {
-                rate: 1.0, marks: vec![mark(1.0, execution(side, order.price_ticks, 1).to_vec(), true)],
-            })).collect())));
-        let mut work = usize::MAX;
-        let mut states = Representatives::default();
-        let start = states.add_exposure(point, 1.0, &mut work).unwrap();
-        let rows = build_reward_rows(&mut states, &law, &policy, &economics, (seconds * 1e9) as u64, None, &[], None, &mut |_: &ModelState, _: &mut dyn SolverWork| Ok([f64::INFINITY, 0.0, 0.0]), &mut work).unwrap();
-        let mut terminal = Vec::new();
-        for node in &states.nodes {
-            let q = node.state().core.inventory;
-            let exit = if q == 0 { Interval::point(0.0) } else {
-                economics.pricing.taker_reduction(price(&node.state().core).unwrap(),
-                    usize::from(q > 0), q.unsigned_abs(), Interval::point(1.0)).unwrap().0
-            };
-            terminal.push(Some(RewardMoments::deterministic(exit).unwrap()));
-        }
-        let tolerance = RewardMoments { mean: Interval::point(1e-10), second: Interval::point(1e-10) };
-        let (moments, _) = uniformize(&rows, &terminal, Interval::point(seconds), tolerance,
-            Default::default(), &mut Default::default(), &mut work).unwrap();
-        moments[start].unwrap().utility(Interval::point(10_000.0)).unwrap()
-    }
-
-    pub(crate) fn successor_mass(rows: &JointRows, from: usize, to: usize) -> f64 {
-        (rows.row_start[from]..rows.row_start[from + 1])
-            .find(|&entry| rows.column[entry] == to).map_or(0.0, |entry| rows.rate[entry])
-    }
-
-    /// §8: two joint laws of (K_b, K_a) ∈ {0,1,2}² with the same uniform
-    /// marginals and E[K_b K_a] = 1 but different E[min(1,K_b) min(1,K_a)]
-    /// (17/36 and 15/36). The rows keep the joint law of the one event.
-    #[test]
-    fn one_public_event_acts_on_both_sides_with_its_joint_law() {
-        let contract = test_contract();
-        let economics = economics(&contract);
-        let mut start = base();
-        start.core.orders = [Some(order(1, 100, 1)), Some(order(2, 101, 1))];
-        let truncated = |sign: f64| -> f64 {
-            let a = [1.0, -2.0, 1.0];
-            let b = [1.0, -1.0, 0.0];
-            let law = move |kb: usize, ka: usize| 1.0 / 9.0 + sign * a[kb] * b[ka] / 36.0;
-            let marks = (0..3).flat_map(|kb| (0..3).map(move |ka| (kb, ka))).map(|(kb, ka)| {
-                let mut changes = Vec::new();
-                if kb > 0 {
-                    changes.extend(execution(0, 100, 1));
-                }
-                if ka > 0 {
-                    changes.extend(execution(1, 101, 1));
-                }
-                mark(law(kb, ka), changes, true)
-            }).collect::<Vec<_>>();
-            let law = Law(Box::new(move |state: &ModelState| Ok(if state.core.orders == start.core.orders {
-                vec![PredictedEvent { rate: 1.0, marks: marks.clone() }]
-            } else {
-                Vec::new()
-            })));
-            let mut representatives = Representatives::default();
-            representatives.add_exposure(start, 1.0, &mut usize::MAX.clone()).unwrap();
-        let rows = build_rows(&mut representatives, &law, &Wait, &economics, None, &mut usize::MAX.clone()).unwrap();
-            // Both sides filled once: the flat successor with no orders.
-            let both = representatives.nodes.iter().position(|node| node.state().core.orders == [None; 2]).unwrap();
-            successor_mass(&rows, 0, both)
-        };
-        let plus = truncated(1.0);
-        let minus = truncated(-1.0);
-        assert!((plus - 17.0 / 36.0).abs() < 1e-12, "{plus}");
-        assert!((minus - 15.0 / 36.0).abs() < 1e-12, "{minus}");
-    }
-
-    struct Refill;
-    impl ReactivePolicy for Refill {
-        fn react(&self, observed: &Observable) -> Result<Vec<Change>> {
-            Ok(if observed.orders[0].is_none() && observed.in_flight[0].is_none() && observed.inventory == 1 {
-                vec![Change::Send { side: 0, command: joint_fill::PendingCommand {
-                    id: 9,
-                    kind: joint_fill::CommandKind::Post,
-                    key: OrderKey { id: 3, generation: 1 },
-                    replacement: Some(joint_fill::RequestedOrder { price_ticks: 99, lots: 1 }),
-                } }]
-            } else {
-                Vec::new()
-            })
-        }
-    }
-
-    /// The policy reacts only to observed events: an observed fill report
-    /// refills (one request priced on the row), an unobserved one does not;
-    /// rows sum to zero and a row whose law is Unknown is marked, not zero.
-    #[test]
-    fn the_reference_policy_reacts_only_to_observed_events() {
-        let contract = test_contract();
-        let economics = economics(&contract);
-        let mut start = base();
-        start.core.orders[0] = Some(order(1, 100, 1));
-        for observed in [true, false] {
-            let law = Law(Box::new(move |state: &ModelState| {
-                if state.core.pending[0].is_some() {
-                    return Err("Unknown: no command law in this test".into());
-                }
-                Ok(if state.core.orders[0].is_some() && state.core.inventory == 0 {
-                    vec![PredictedEvent { rate: 2.0, marks: vec![mark(1.0, execution(0, 100, 1).to_vec(), observed)] }]
-                } else {
-                    Vec::new()
-                })
-            }));
-            let mut representatives = Representatives::default();
-            representatives.add_exposure(start, 1.0, &mut usize::MAX.clone()).unwrap();
-        let rows = build_rows(&mut representatives, &law, &Refill, &economics, None, &mut usize::MAX.clone()).unwrap();
-            let refilled = representatives.nodes.iter().any(|node| node.state().core.pending[0].is_some());
-            assert_eq!(refilled, observed);
-            assert_eq!(rows.components[0].resources[REQUESTS].upper, if observed { 2.0 } else { 0.0 });
-            if observed {
-                let pending = representatives.nodes.iter().position(|node| node.state().core.pending[0].is_some()).unwrap();
-                assert!(matches!(rows.status[pending], RowStatus::Missing(_)));
-                assert_eq!(rows.diagonal[pending], 0.0);
-            }
-            rows.validate().unwrap();
-        }
-    }
-
-    fn poisson_at_least(mean: f64, k: u64) -> f64 {
-        let mut term = (-mean).exp();
-        let mut below = 0.0;
-        for n in 0..k {
-            below += term;
-            term *= mean / (n + 1) as f64;
-        }
-        1.0 - below
-    }
-
-    /// §8: a queue belief mixing A = 0 and A = 20 equally, Poisson(5)
-    /// service: the first lot fills with ½(1 − e⁻⁵) + ½P(V ≥ 21) ≈ .4966,
-    /// not the .0137 of the mean A = 10: the two positions are two rows.
-    #[test]
-    fn a_mixed_queue_belief_is_not_read_at_its_mean() {
-        let contract = test_contract();
-        let economics = economics(&contract);
-        let law = Law(Box::new(|state: &ModelState| Ok(match state.core.orders[0] {
-            Some(working) => {
-                let fill = poisson_at_least(5.0, working.ahead + 1);
-                vec![PredictedEvent { rate: 1.0, marks: vec![
-                    // Service through the queue ahead to the first lot.
-                    mark(fill, vec![
-                        Change::Serve { side: 0, price_ticks: 100, lots: working.ahead + 1 }, Change::Report { side: 0 },
-                    ], true),
-                    mark(1.0 - fill, Vec::new(), false),
-                ] }]
-            }
-            None => Vec::new(),
-        })));
-        let mut representatives = Representatives::default();
-        for ahead in [0, 20] {
-            let mut state = base();
-            state.core.orders[0] = Some(joint_fill::Order { ahead, ..order(1, 100, 1) });
-            representatives.add_exposure(state, 0.5, &mut usize::MAX.clone()).unwrap();
-        }
-        let rows = build_rows(&mut representatives, &law, &Wait, &economics, None, &mut usize::MAX.clone()).unwrap();
-        // Each queue position is its own row; the belief is the equal
-        // mixture over the two, read as such.
-        assert_eq!(representatives.len(), 3);
-        let filled = representatives.nodes.iter().position(|node| node.state().core.inventory == 1).unwrap();
-        let rate = 0.5 * successor_mass(&rows, 0, filled) + 0.5 * successor_mass(&rows, 1, filled);
-        let exact = 0.5 * poisson_at_least(5.0, 1) + 0.5 * poisson_at_least(5.0, 21);
-        assert!((rate - exact).abs() < 1e-15, "{rate} {exact}");
-        assert!((rate - 0.4966).abs() < 5e-5);
-        assert!((poisson_at_least(5.0, 11) - 0.0137).abs() < 5e-5);
-    }
-
-    /// Observation equivalence: an applied effect awaiting its receipt and
-    /// a fitted command phase are latent; the view is the same.
-    #[test]
-    fn latent_effects_and_phases_are_not_observed() {
-        let mut posted = base();
-        posted.core.pending[0] = Some(joint_fill::PendingCommand {
-            id: 9,
-            kind: joint_fill::CommandKind::Post,
-            key: OrderKey { id: 3, generation: 1 },
-            replacement: Some(joint_fill::RequestedOrder { price_ticks: 99, lots: 1 }),
-        });
-        let mut effected = posted;
-        effected.phase = [2, 0];
-        // The effect applied, its receipt pending (as a cut carries it).
-        effected.core.orders[0] = Some(joint_fill::Order { key: OrderKey { id: 3, generation: 1 }, price_ticks: 99, ahead: 4, remaining: 1 });
-        effected.core.awaiting_receipt[0] = Some(joint_fill::AwaitingReceipt {
-            outcome: joint_fill::CommandOutcome::Installed, outcome_support_ns: [0; 2],
-        });
-        assert!(effected.core.orders[0].is_some() && effected.core.awaiting_receipt[0].is_some());
-        assert_eq!(Observable::of(&posted), Observable::of(&effected));
-        // A Cancel or an Amend in flight: before its receipt the order still
-        // resting and the order already removed or replaced look the same.
-        let resting = joint_fill::Order { key: OrderKey { id: 5, generation: 1 }, price_ticks: 99, ahead: 2, remaining: 3 };
-        for (kind, replacement, after) in [
-            (joint_fill::CommandKind::Cancel, None, None),
-            (
-                joint_fill::CommandKind::Amend { previous_generation: 1 },
-                Some(joint_fill::RequestedOrder { price_ticks: 98, lots: 3 }),
-                Some(joint_fill::Order { key: OrderKey { id: 5, generation: 2 }, price_ticks: 98, ahead: 7, remaining: 3 }),
-            ),
-        ] {
-            let mut sent = base();
-            sent.core.orders[0] = Some(resting);
-            sent.core.pending[0] = Some(joint_fill::PendingCommand {
-                id: 11, kind, key: OrderKey { id: 5, generation: if after.is_some() { 2 } else { 1 } }, replacement,
-            });
-            let mut taken = sent;
-            taken.phase = [1, 0];
-            taken.core.orders[0] = after;
-            taken.core.awaiting_receipt[0] = Some(joint_fill::AwaitingReceipt {
-                outcome: if after.is_some() { joint_fill::CommandOutcome::Installed } else { joint_fill::CommandOutcome::Removed },
-                outcome_support_ns: [0; 2],
-            });
-            assert_eq!(Observable::of(&sent), Observable::of(&taken));
-        }
-    }
-
-    /// A partial fill keeps the rest of the order working, moves the
-    /// inventory and prices the filled lot against X at the Maker fee:
-    /// the row's profit is the rate times the execution economics.
-    #[test]
-    fn a_partial_fill_keeps_the_rest_working_and_prices_the_filled_lots() {
-        let contract = test_contract();
-        let economics = economics(&contract);
-        let mut start = base();
-        start.core.orders[0] = Some(order(1, 100, 2));
-        let law = Law(Box::new(|state: &ModelState| Ok(match state.core.orders[0] {
-            Some(working) if working.remaining == 2 => {
-                vec![PredictedEvent { rate: 3.0, marks: vec![mark(1.0, execution(0, 100, 1).to_vec(), true)] }]
-            }
-            _ => Vec::new(),
-        })));
-        let mut representatives = Representatives::default();
-        representatives.add_exposure(start, 1.0, &mut usize::MAX.clone()).unwrap();
-        let rows = build_rows(&mut representatives, &law, &Wait, &economics, None, &mut usize::MAX.clone()).unwrap();
-        // One own lot at 100, regardless of the two-lot original size.
-        let mut work = 1_000_000usize;
-        let marked = build_reward_rows(&mut representatives, &law, &Wait, &economics,
-            1_000_000_000, None, &[], None, &mut |_, _| Ok([f64::INFINITY, 0.0, 0.0]), &mut work).unwrap();
-        let graph = marked.reward_rows().unwrap();
-        let zero = Interval::point(0.0);
-        use crate::control::local::{Cash, Precision, price as price_segment};
-        let end = vec![Cash::deterministic(zero).unwrap(); graph.len()];
-        let out = price_segment(graph, [(0, 1.0, zero)], 1.0, &end,
-            Precision { cash: 1e-9, square: 1e-9, notional: 1e-9 }, &mut work).unwrap();
-        assert!(out.maker.contains(100.0 * (1.0 - (-3.0_f64).exp())));
-        assert!(out.maker.upper - out.maker.lower < 1e-7);
-        let after = representatives.nodes.iter().position(|node| node.state().core.inventory == 1).unwrap();
-        let successor = representatives.nodes[after].state();
-        assert_eq!(successor.core.orders[0].map(|working| working.remaining), Some(1));
-        assert_eq!(successor_mass(&rows, 0, after), 3.0);
-        let fill = joint_fill::Fill { side: 0, key: OrderKey { id: 1, generation: 1 }, price_ticks: 100, lots: 1 };
-        let (profit, _) = economics.pricing.maker_execution(price(&start.core).unwrap(), fill).unwrap();
-        let expected = profit.scale(3.0).unwrap();
-        let row_profit = rows.components[0].profit;
-        assert!((row_profit.midpoint() - expected.midpoint()).abs() <= 1e-12 * expected.midpoint().abs().max(1.0));
-        assert_eq!(rows.components[0].resources[REQUESTS].upper, 0.0);
-    }
-
-    #[test]
-    fn a_joint_fill_and_price_move_value_the_fill_at_the_closing_bbo() {
-        let contract = test_contract();
-        let economics = economics(&contract);
-        let mut start = base();
-        start.core.inventory = 1;
-        start.core.economic_bbo_atoms = Some([100, 102]);
-        start.core.orders[0] = Some(order(1, 100, 2));
-        let mut changes = execution(0, 100, 1).to_vec();
-        changes.push(Change::EconomicBbo(Some([102, 104])));
-        let outcome = apply_mark(&start, &mark(1.0, changes, true), &Wait, &economics, None).unwrap();
-        assert_eq!(outcome.state.core.inventory, 2);
-        let fill = joint_fill::Fill { side: 0, key: OrderKey { id: 1, generation: 1 }, price_ticks: 100, lots: 1 };
-        let initial = price(&start.core).unwrap();
-        let final_price = price(&outcome.state.core).unwrap();
-        let (execution, _) = economics.pricing.maker_execution(final_price, fill).unwrap();
-        let (inventory, _) = crate::control::reward::economic_quote_change(
-            &contract, economics.pricing.quantity_atoms(1_i64).unwrap(), initial, final_price,
-        ).unwrap();
-        assert!((outcome.reward.profit.midpoint() - execution.add(inventory).unwrap().midpoint()).abs() < 1e-12);
-    }
-
-    /// A mark law whose probabilities do not sum to one is refused, not
-    /// renormalized or completed with a self-loop.
-    #[test]
-    fn an_unnormalized_mark_law_is_refused() {
-        let contract = test_contract();
-        let economics = economics(&contract);
-        let law = Law(Box::new(|_: &ModelState| Ok(vec![PredictedEvent {
-            rate: 1.0, marks: vec![mark(0.9, vec![Change::EconomicBbo(Some([101, 102]))], true)],
-        }])));
-        let mut representatives = Representatives::default();
-        representatives.add_exposure(base(), 1.0, &mut usize::MAX.clone()).unwrap();
-        let error = build_rows(&mut representatives, &law, &Wait, &economics, None, &mut usize::MAX.clone()).unwrap_err();
-        assert!(error.contains("normalized"), "{error}");
-    }
-
-    /// The policy memory is the running minimum of the external lots the
-    /// Trader sees at its order's price: it falls with what is displayed,
-    /// never rises, ignores the latent queue position, keeps its value
-    /// while a command on the order is in flight, and restarts for another
-    /// generation. Two latent states with the same observations (different
-    /// true lots ahead) keep the same memory and the same view.
-    #[test]
-    fn policy_memory_moves_only_with_observations() {
-        let order = joint_fill::Order { key: OrderKey { id: 7, generation: 1 }, price_ticks: 100, ahead: 3, remaining: 2 };
-        let mut state = base();
-        state.core.orders[0] = Some(order);
-        state.core.touch_lots = [Some(9), None];
-        let mut other = state;
-        other.core.orders[0] = Some(joint_fill::Order { ahead: 8, ..order });
-        for core in [&mut state.core, &mut other.core] {
-            let before = *core;
-            Observable::observe(&before, core, 1);
-        }
-        assert_eq!(state.core.ahead_bound[0], Some((order.key, 9)));
-        assert_eq!(Observable::of(&state), Observable::of(&other));
-        // Displayed lots fall to 5, then rise to 12: the bound is 5.
-        state.core.touch_lots[0] = Some(5);
-        Observable::observe(&state.core.clone(), &mut state.core, 1);
-        state.core.touch_lots[0] = Some(12);
-        Observable::observe(&state.core.clone(), &mut state.core, 1);
-        assert_eq!(Observable::of(&state).ahead_bound[0], Some(5));
-        // Own unreported fills of 2 at the level: the Trader computes 12 − 2.
-        state.core.touch_lots[0] = Some(4);
-        state.core.unreported[0] = Some(joint_fill::Unreported { view: order, lots: 2, netted: [0; 2] });
-        Observable::observe(&state.core.clone(), &mut state.core, 1);
-        assert_eq!(state.core.ahead_bound[0], Some((order.key, 2)));
-        state.core.unreported[0] = None;
-        // A cancel in flight: the order is hidden, the bound is kept.
-        state.core.pending[0] = Some(joint_fill::PendingCommand {
-            id: 3, kind: joint_fill::CommandKind::Cancel, key: order.key, replacement: None,
-        });
-        state.core.touch_lots[0] = Some(1);
-        Observable::observe(&state.core.clone(), &mut state.core, 1);
-        assert_eq!(state.core.ahead_bound[0], Some((order.key, 2)));
-        assert_eq!(Observable::of(&state).ahead_bound[0], None);
-        // Another generation seen working: its own bound from what is shown.
-        state.core.pending[0] = None;
-        state.core.orders[0] = Some(joint_fill::Order { key: OrderKey { id: 7, generation: 2 }, ..order });
-        state.core.touch_lots[0] = Some(6);
-        Observable::observe(&state.core.clone(), &mut state.core, 1);
-        assert_eq!(state.core.ahead_bound[0], Some((OrderKey { id: 7, generation: 2 }, 6)));
-        // A fill of it reported (the remainder seen falls 2 → 1): reached,
-        // the bound is 0 whatever is displayed after.
-        let before = state.core;
-        state.core.orders[0] = Some(joint_fill::Order { key: OrderKey { id: 7, generation: 2 }, remaining: 1, ..order });
-        state.core.touch_lots[0] = Some(6);
-        Observable::observe(&before, &mut state.core, 1);
-        assert_eq!(state.core.ahead_bound[0], Some((OrderKey { id: 7, generation: 2 }, 0)));
-        state.core.touch_lots[0] = Some(9);
-        Observable::observe(&state.core.clone(), &mut state.core, 1);
-        assert_eq!(Observable::of(&state).ahead_bound[0], Some(0));
-    }
-
-    struct EarlyCancel;
-    impl ReactivePolicy for EarlyCancel {
-        fn react(&self, observed: &Observable) -> Result<Vec<Change>> {
-            if observed.orders[0].is_some() {
-                return Err("the policy saw an order whose effect is not reported".into());
-            }
-            Ok(Vec::new())
-        }
-    }
-
-    /// A physical effect without its receipt does not let the reference
-    /// policy act early: after an observed public event the policy sees the
-    /// command still in flight and no order, never the installed one.
-    #[test]
-    fn an_unreported_effect_triggers_no_early_reaction() {
-        let contract = test_contract();
-        let economics = economics(&contract);
-        let mut effected = base();
-        let key = OrderKey { id: 3, generation: 1 };
-        effected.core.pending[0] = Some(joint_fill::PendingCommand {
-            id: 9, kind: joint_fill::CommandKind::Post, key,
-            replacement: Some(joint_fill::RequestedOrder { price_ticks: 99, lots: 1 }),
-        });
-        effected.core.orders[0] = Some(joint_fill::Order { key, price_ticks: 99, ahead: 4, remaining: 1 });
-        effected.core.awaiting_receipt[0] = Some(joint_fill::AwaitingReceipt {
-            outcome: joint_fill::CommandOutcome::Installed, outcome_support_ns: [0; 2],
-        });
-        let law = Law(Box::new(|state: &ModelState| Ok(if state.core.economic_bbo_atoms == Some([100, 101]) {
-            vec![PredictedEvent { rate: 1.0, marks: vec![mark(1.0, vec![Change::EconomicBbo(Some([101, 102]))], true)] }]
-        } else {
-            Vec::new()
-        })));
-        let mut representatives = Representatives::default();
-        representatives.add_exposure(effected, 1.0, &mut usize::MAX.clone()).unwrap();
-        let rows = build_rows(&mut representatives, &law, &EarlyCancel, &economics, None, &mut usize::MAX.clone()).unwrap();
-        assert_eq!(rows.components[0].resources[REQUESTS].upper, 0.0);
-        assert!(representatives.nodes.iter().all(|node| node.state().core.pending[0].is_some_and(|command| command.id == 9)));
-    }
-
-    /// The one constructor of row economics: the usable schedule's Maker
-    /// fee, no taker for ordinary rows, the taker fee for the disposal, and
-    /// the schedule's usable-until instant (None without expiry; its expiry
-    /// in ns otherwise). Outside the schedule's window there is no
-    /// economics at all.
-    #[test]
-    fn row_economics_come_from_the_usable_schedule() {
-        let mut contract = test_contract();
-        let model = crate::control::model::Model::test_minimal(
-            "ab".repeat(32), "TEST", 0, u64::MAX, crate::control::model::Watermark { sequence: 1, chain_sha256: "cd".repeat(32) },
-        ).unwrap();
-        let (ordinary, until) = RowEconomics::ordinary(&contract, &model, 1, 2_000_000).unwrap();
-        assert!(ordinary.pricing.taker_fee.is_none() && until.is_none() && ordinary.segment_ns == 2_000_000);
-        let (disposal, _) = RowEconomics::disposal(&contract, &model, 1, 2_000_000).unwrap();
-        assert!(disposal.pricing.taker_fee.is_some());
-        assert_eq!(disposal.pricing.maker_fee, ordinary.pricing.maker_fee);
-        contract.fee_schedule.as_mut().unwrap().expires_ms = Some(5);
-        let (_, until) = RowEconomics::ordinary(&contract, &model, 1, 2_000_000).unwrap();
-        assert_eq!(until, Some(5_000_000));
-        assert!(RowEconomics::ordinary(&contract, &model, 1, 5_000_000).is_err());
-    }
-
-    /// The reduction's size, limit and unreported execution are state
-    /// coordinates: long 15 with a sell of 10 whose Cancel is in flight and
-    /// a Reduce of 5, against long 15 with a sell of 5 and a Reduce of 10,
-    /// both after the old sell filled 5 (position 10), are different
-    /// canonical states; a market and a touch-limit reduction are different
-    /// classes; an executed reduction is another class.
-    #[test]
-    fn the_reduction_slot_is_resolved_by_size_limit_and_execution() {
-        let reducing = |order_lots: u64, reduce_lots: u64, price_ticks: i64| -> ModelState {
-            let mut state = base();
-            state.core.inventory = 10;
-            let key = OrderKey { id: 4, generation: 1 };
-            state.core.orders[1] = (order_lots > 5).then_some(joint_fill::Order { key, price_ticks: 101, ahead: 0, remaining: order_lots - 5 });
-            state.core.pending[1] = Some(joint_fill::PendingCommand { id: 5, kind: joint_fill::CommandKind::Cancel, key, replacement: None });
-            state.core.reduce = Some(joint_fill::InFlightReduce {
-                side: 1,
-                command: joint_fill::PendingCommand {
-                    id: 6, kind: joint_fill::CommandKind::Reduce, key: OrderKey { id: 6, generation: 0 },
-                    replacement: Some(joint_fill::RequestedOrder { price_ticks, lots: reduce_lots }),
-                },
-                phase: 0,
-                executed: None,
-            });
-            state
-        };
-        let (small, large) = (reducing(10, 5, 100), reducing(5, 10, 100));
-        assert_ne!(small.canonical(), large.canonical());
-        let mut representatives = Representatives::default();
-        let rows = [small, large].map(|state| representatives.add_exposure(state, 1.0, &mut usize::MAX.clone()).unwrap());
-        assert_ne!(rows[0], rows[1]);
-        let market = reducing(5, 10, 0);
-        assert_ne!(ClassKey::of(&market), ClassKey::of(&large));
-        let mut executed = large;
-        executed.core.reduce = executed.core.reduce.map(|reduce| joint_fill::InFlightReduce { executed: Some(7), ..reduce });
-        assert_ne!(ClassKey::of(&executed), ClassKey::of(&large));
-    }
-
-    /// The observable ahead bound is a coordinate of the state, not of the
-    /// class: two states differing only in its value share the class and
-    /// are two canonical rows.
-    #[test]
-    fn the_ahead_bound_is_a_state_coordinate() {
-        let mut low = base();
-        let working = order(1, 100, 1);
-        low.core.orders[0] = Some(working);
-        low.core.ahead_bound[0] = Some((working.key, 2));
-        let mut high = low;
-        high.core.ahead_bound[0] = Some((working.key, 9));
-        assert_eq!(ClassKey::of(&low), ClassKey::of(&high));
-        let mut representatives = Representatives::default();
-        representatives.add_exposure(low, 1.0, &mut usize::MAX.clone()).unwrap();
-        representatives.add_exposure(high, 1.0, &mut usize::MAX.clone()).unwrap();
-        assert_eq!(representatives.len(), 2);
-        // Another generation's memory is no bound of this order, and a
-        // working order without a bound is another class than one whose
-        // bound is 0 (it is at the head as far as the Trader knows).
-        let mut stale = low;
-        stale.core.ahead_bound[0] = Some((OrderKey { id: 1, generation: 2 }, 0));
-        let mut head = low;
-        head.core.ahead_bound[0] = Some((working.key, 0));
-        assert_ne!(ClassKey::of(&stale), ClassKey::of(&head));
-        assert!(ClassKey::of(&head).duties[0].bounded && !ClassKey::of(&stale).duties[0].bounded);
-    }
-
-    /// The stopping set is public: a print or a touch shift stops the
-    /// count; an own order's effect that moves the best does not.
-    #[test]
-    fn an_own_effect_is_not_a_public_touch_move() {
-        let stop = StopRule::FirstPrintOrShift;
-        assert!(stop.stops(&mark(1.0, vec![Change::EconomicBbo(Some([101, 102]))], true)));
-        assert!(stop.stops(&mark(1.0, vec![
-            Change::Serve { side: 0, price_ticks: 100, lots: 1 }, Change::EconomicBbo(Some([100, 101])),
-        ], true)));
-        assert!(!stop.stops(&mark(1.0, vec![
-            Change::EconomicBbo(Some([100, 101])),
-            Change::Resolve { side: 0, command: 9, effect: joint_fill::Effect::Cancel },
-        ], true)));
-        assert!(!StopRule::Horizon.stops(&mark(1.0, vec![Change::EconomicBbo(Some([101, 102]))], true)));
-    }
-
-    /// A fill during an Amend in flight nets the new requested size
-    /// physically at once, but the Trader learns it only from the report:
-    /// until then its view is unchanged (the requested size it sent, the
-    /// position before), and after the report it sees the netted size.
-    #[test]
-    fn an_amend_sent_after_a_hidden_fill_cannot_reopen_the_filled_lot() {
-        let mut state = base();
-        let key = OrderKey { id: 1, generation: 1 };
-        state.core.orders[0] = Some(joint_fill::Order { key, price_ticks: 100, ahead: 0, remaining: 3 });
-        state.core.apply_change([0; 2], Change::Serve { side: 0, price_ticks: 100, lots: 1 }).unwrap();
-        let command = joint_fill::PendingCommand {
-            id: 7, kind: joint_fill::CommandKind::Amend { previous_generation: 1 },
-            key: OrderKey { generation: 2, ..key },
-            replacement: Some(joint_fill::RequestedOrder { price_ticks: 99, lots: 3 }),
-        };
-        state.core.apply_change([0; 2], Change::Send { side: 0, command }).unwrap();
-        assert_eq!(state.core.committed_lots().unwrap()[0], 2);
-        assert_eq!(Observable::of(&state).in_flight[0].unwrap().replacement.unwrap().lots, 3);
-        state.core.apply_change([0; 2], Change::Report { side: 0 }).unwrap();
-        assert_eq!(Observable::of(&state).in_flight[0].unwrap().replacement.unwrap().lots, 2);
-    }
-
-    #[test]
-    fn a_fill_under_an_amend_in_flight_is_unseen_until_its_report() {
-        let mut state = base();
-        let old = joint_fill::Order { key: OrderKey { id: 1, generation: 1 }, price_ticks: 100, ahead: 0, remaining: 3 };
-        state.core.orders[0] = Some(old);
-        state.core.pending[0] = Some(joint_fill::PendingCommand {
-            id: 7,
-            kind: joint_fill::CommandKind::Amend { previous_generation: 1 },
-            key: OrderKey { id: 1, generation: 2 },
-            replacement: Some(joint_fill::RequestedOrder { price_ticks: 100, lots: 3 }),
-        });
-        let before = Observable::of(&state);
-        let fill = state.core.apply_change([0; 2], Change::Serve { side: 0, price_ticks: 100, lots: 1 }).unwrap().unwrap();
-        assert_eq!(fill.lots, 1);
-        assert_eq!(state.core.pending[0].unwrap().replacement.unwrap().lots, 2);
-        assert_eq!(Observable::of(&state), before);
-        state.core.apply_change([0; 2], Change::Report { side: 0 }).unwrap();
-        let after = Observable::of(&state);
-        assert_eq!(after.in_flight[0].unwrap().replacement.unwrap().lots, 2);
-        assert_eq!(after.inventory, before.inventory + 1);
     }
 }
