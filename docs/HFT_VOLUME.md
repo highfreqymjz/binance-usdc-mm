@@ -156,3 +156,7 @@
 ### 触价移动观测
 
 `touch_depth_retained` 按买、卖两侧分别给出改善、退让窗口的有效样本数。`touch_depth_expired` 累计正常滚动或预算收缩淘汰的观测，`touch_depth_budget_refusals` 记录缺少可用容量而未接纳的移动，`touch_depth_censored` 按侧记录挂量归属不清的移动。预算按四个窗口的观测、不同手数及其频数、发布概率项计算元素容量，持久化树节点和并发快照额外占用内存。比较不同时段时应同时查看窗口长度和淘汰量。
+
+### 深档队列观测
+
+`covered_depth_ticks` 记录有移除律的最远距离，中间可能缺档。`lawless` 在有深度统计范围的候选侧计入覆盖内缺少正手数暴露的距离。`depth_level_fit` 的 `cuts` 和 `entries` 按真实距离键统计，缺失距离不能按零误差解读。`depth_window_budget_interruptions` 记录学习窗口容量中断和受影响侧的重建，诊断表的 `budget_refusals` 记录因容量无法保留的距离统计。迟报撤回限于每侧保留的上一可追溯窗口。

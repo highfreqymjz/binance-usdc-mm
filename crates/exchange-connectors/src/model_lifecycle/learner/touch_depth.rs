@@ -82,8 +82,7 @@ impl DepthWindow {
 /// between own and external quantity (`State::own_display_ambiguous`: an
 /// order in flight or an unresolved amendment may or may not show there;
 /// such a level is censored, its lots are no external depth). External lots are the level less
-/// the own displayed quantity there, in whole lots rounded up (a displayed
-/// remainder below one lot still holds the level and is ahead of a joiner). Every eligible move enters
+/// the own displayed quantity there, in exact contract lots. Every eligible move enters
 /// the window once, regardless of its size or frequency.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -151,7 +150,9 @@ impl TouchDepthStatistics {
         }
         let level = |owner: i64, (&price, &quantity): (&i64, &i64)| -> mm_core::Result<(i64, bool, bool, u64)> {
             let own_atoms = own.get(&(owner, price)).copied().unwrap_or(0);
-            let external = ((i128::from(quantity) - own_atoms).max(0) + i128::from(lot) - 1) / i128::from(lot);
+            let external = (i128::from(quantity) - own_atoms).max(0);
+            if external % i128::from(lot) != 0 { return Err("off-grid touch quantity".into()); }
+            let external = external / i128::from(lot);
             let certainly_own = certain.get(&(owner, price)).copied().unwrap_or(0) > 0;
             let ambiguous = after.own_display_ambiguous(owner, price)?;
             Ok((price, certainly_own, ambiguous, u64::try_from(external).unwrap_or(u64::MAX)))

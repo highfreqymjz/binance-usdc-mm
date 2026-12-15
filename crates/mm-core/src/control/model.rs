@@ -10,7 +10,7 @@ pub use service::{ConditionalServiceLaw, PUBLIC_FIFO_ALLOCATION, PublicServiceCe
 pub(crate) use service::service_distribution;
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 72;
+pub const MODEL_SCHEMA_VERSION: u32 = 73;
 
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -606,12 +606,9 @@ pub struct QueueRemovalEvidence {
     /// was followed: the addition rate of the visible level, lots/s.
     pub added_lots: [f64; 2],
     pub level_seconds: [f64; 2],
-    /// The displayed levels behind the best, by distance: entry d − 1 is
-    /// the level d ticks behind the best bid (0) and ask (1), with the
-    /// same external removals, lot-seconds, net additions and followed
-    /// seconds as the best level's (`DepthLevelEvidence`). As deep as the
-    /// covered book was observed; a distance never followed is Unknown.
-    pub depth: Vec<DepthLevelEvidence>,
+    /// Positive-exposure distances in increasing order, per side.
+    /// Missing ticks carry no identified removal law.
+    pub depth: [Vec<DepthLevelEvidence>; 2],
     /// Own resting generations whose label matured: those a fill reached
     /// and those that ended unreached (left-censored).
     pub reached_generations: u64,
@@ -641,10 +638,11 @@ pub struct QueueRemovalEvidence {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DepthLevelEvidence {
-    pub removed_lots: [f64; 2],
-    pub lot_seconds: [f64; 2],
-    pub added_lots: [f64; 2],
-    pub level_seconds: [f64; 2],
+    pub distance: u64,
+    pub removed_lots: f64,
+    pub lot_seconds: f64,
+    pub added_lots: f64,
+    pub level_seconds: f64,
 }
 
 /// Structural entry CDF and censoring at a local decision context.
@@ -775,15 +773,14 @@ impl QueueRemovalLaw {
     /// rate, 1/s. Unknown for a distance never followed: no removal law
     /// without displayed lot-seconds, no addition law without seconds.
     pub fn depth_rates(&self, side: usize, distance: u64) -> Result<(f64, f64)> {
-        let index = usize::try_from(distance).ok().and_then(|distance| distance.checked_sub(1))
-            .ok_or("a depth level is behind the best")?;
-        let evidence = self.evidence.depth.get(index)
-            .ok_or("Unknown: no displayed level was followed this far behind the best")?;
-        let (lot_seconds, seconds) = (evidence.lot_seconds[side], evidence.level_seconds[side]);
-        if !(lot_seconds > 0.0 && seconds > 0.0) {
+        let levels = self.evidence.depth.get(side).ok_or("invalid depth side")?;
+        let i = levels.binary_search_by_key(&distance, |e| e.distance)
+            .map_err(|_| "Unknown: no displayed exposure at this depth")?;
+        let e = &levels[i];
+        if !(e.lot_seconds > 0.0 && e.level_seconds > 0.0) {
             return Err("Unknown: the displayed level this far behind the best lacks exposure".into());
         }
-        Ok((evidence.removed_lots[side] / lot_seconds, evidence.added_lots[side] / seconds))
+        Ok((e.removed_lots / e.lot_seconds, e.added_lots / e.level_seconds))
     }
 
     /// The mean α_d/κ_d of the invariant law Poisson(α_d/κ_d) of the level
@@ -837,9 +834,12 @@ impl QueueRemovalLaw {
             || !evidence.odds_score.is_finite()
             || evidence.lot_seconds.iter().any(|exposure| *exposure <= 0.0)
             || evidence.level_seconds.iter().any(|exposure| *exposure <= 0.0)
-            || evidence.depth.iter().any(|level| level.removed_lots.iter().chain(&level.lot_seconds)
-                .chain(&level.added_lots).chain(&level.level_seconds)
-                .any(|value| !(value.is_finite() && *value >= 0.0)))
+            || evidence.depth.iter().any(|levels| {
+                levels.windows(2).any(|pair| pair[0].distance >= pair[1].distance)
+                    || levels.iter().any(|e| e.distance == 0 || e.lot_seconds <= 0.0 || e.level_seconds <= 0.0
+                        || [e.removed_lots, e.added_lots, e.lot_seconds, e.level_seconds].iter()
+                            .any(|v| !v.is_finite() || *v < 0.0))
+            })
         {
             return Err("invalid queue removal law".into());
         }
@@ -1665,11 +1665,30 @@ impl ExecutionLaw {
         Ok(())
     }
 
+    // Compare actual generator rates, not the raw exposure counters.
+    fn same_level_rates(&self, other: &Self) -> bool {
+        let (a,b) = match (&self.queue_removal, &other.queue_removal) {
+            (None,None) => return true,
+            (Some(a),Some(b)) => (a,b),
+            _ => return false,
+        };
+        let (x,y) = (&a.evidence,&b.evidence);
+        a.ahead_odds == b.ahead_odds && a.per_lot_second == b.per_lot_second
+            && (0..2).all(|side| {
+                x.added_lots[side] / x.level_seconds[side] == y.added_lots[side] / y.level_seconds[side]
+                    && x.depth[side].len() == y.depth[side].len()
+                    && x.depth[side].iter().zip(&y.depth[side]).all(|(l,r)| {
+                        l.distance == r.distance
+                            && l.removed_lots / l.lot_seconds == r.removed_lots / r.lot_seconds
+                            && l.added_lots / l.level_seconds == r.added_lots / r.level_seconds
+                    })
+            })
+    }
+
     /// Keep a validated law installed when fresh evidence leaves its execution
     /// parameters and applicability unchanged.
     pub fn same_execution_parameters(&self, other: &Self) -> bool {
-        self.queue_removal.as_ref().map(|law| (law.per_lot_second, law.ahead_odds))
-            == other.queue_removal.as_ref().map(|law| (law.per_lot_second, law.ahead_odds))
+        self.same_level_rates(other)
             && self.same_command_parameters(other)
             && self.evidence.touch_shifts == other.evidence.touch_shifts
             && self.evidence.touch_shift_up == other.evidence.touch_shift_up

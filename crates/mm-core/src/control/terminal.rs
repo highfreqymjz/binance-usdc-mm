@@ -118,9 +118,9 @@ pub(super) fn covered_closeout_cash(
 
     let x = super::reward::EconomicPrice::from_bbo_atoms(bid, ask)?;
     let cost_ticks = if let Some(limit) = limit {
-        // BookTicker depth is rounded up to lots; one less than the
-        // rounded quantity is covered even when the depth was fractional.
-        if core.touch_lots[opposite].is_none_or(|depth| depth.saturating_sub(1) < lots)
+        // The canonical book and every modeled level change are in
+        // whole lots. An exact match exhausts the touch and covers all.
+        if core.touch_lots[opposite].is_none_or(|depth| depth < lots)
             || (side == 0 && limit < touch / tick) || (side == 1 && limit > touch / tick)
         {
             return Ok(None);

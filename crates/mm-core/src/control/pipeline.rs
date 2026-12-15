@@ -220,31 +220,12 @@ pub(crate) fn core_cut_state<'a>(cut: &'a ControlInputs<'_>) -> Result<(joint_fi
         }
     }
 
-    // External displayed lots at each best level: the public level less
-    // the own resting quantity displayed there, whole lots rounded up as
-    // the touch depth law counts them (None without coverage). Only the
-    // quantity confirmed on the book is subtracted: the effect of a command
-    // in flight (a placement, cancel or amendment unanswered) is
-    // represented by its phase law (final design §4.3).
+    // Tick coordinates come from the economic BBO. Quantities come
+    // exclusively from the covered, lot-aligned canonical depth.
     let touch_lots = match cut.economic_bbo {
-        Some(quote) if cut.lot_atoms > 0 && cut.book.invalid.is_none() => {
-            [(1_i8, quote.bid), (-1_i8, quote.ask)].map(|(sign, price)| {
-                let coverage = cut.book.coverage.as_ref()?;
-                let level = if sign > 0 {
-                    (price >= coverage.bid_floor).then(|| cut.book.bids.get(&price).copied().unwrap_or(0))?
-                } else {
-                    (price <= coverage.ask_ceiling).then(|| cut.book.asks.get(&price).copied().unwrap_or(0))?
-                };
-                let own_lots: i64 = cut.orders.iter()
-                    .filter(|order| order.resting && order.side == sign && order.price_ticks.checked_mul(cut.tick_atoms) == Some(price))
-                    .map(|order| order.remaining_lots.max(0))
-                    .sum();
-                let external = i128::from(level) - i128::from(own_lots) * i128::from(cut.lot_atoms);
-                let lot = i128::from(cut.lot_atoms);
-                u64::try_from((external.max(0) + lot - 1) / lot).ok()
-            })
-        }
-        _ => [None; 2],
+        Some(quote) => [(1_i8, quote.bid), (-1_i8, quote.ask)]
+            .map(|(sign, price)| external_lots(cut, sign, price)),
+        None => [None; 2],
     };
     let mut initial = joint_fill::State {
         market: 0,
@@ -345,9 +326,21 @@ pub(crate) fn core_cut_state<'a>(cut: &'a ControlInputs<'_>) -> Result<(joint_fi
 }
 
 
+/// Both best and resting levels use the same source and units. Only
+/// confirmed resting lots are subtracted here. In-flight writes are
+/// represented by their own command phases.
+fn external_lots(cut: &ControlInputs<'_>, sign: i8, price_atoms: i64) -> Option<u64> {
+    if cut.tick_atoms <= 0 || price_atoms <= 0 || price_atoms % cut.tick_atoms != 0 { return None; }
+    let level = super::execution::covered_depth_lots(cut.book, sign, price_atoms, cut.lot_atoms)?;
+    let own = cut.orders.iter()
+        .filter(|o| o.resting && o.side == sign && o.price_ticks == price_atoms / cut.tick_atoms)
+        .try_fold(0i128, |sum, o| sum.checked_add(i128::from(o.remaining_lots.max(0))))?;
+    u64::try_from((i128::from(level) - own).max(0)).ok()
+}
+
 /// The displayed level at each side's own price behind the best
 /// (`State::own_level_price`): the covered public level there less the own
-/// resting quantity displayed at it, whole lots rounded up as at the best
+/// resting quantity displayed at it, in whole lots as at the best
 /// (untracked outside the covered book). A side already tracked at its own
 /// price keeps its level.
 fn track_own_levels(cut: &ControlInputs<'_>, initial: &mut joint_fill::State) -> Result<()> {
@@ -365,14 +358,7 @@ fn track_own_levels(cut: &ControlInputs<'_>, initial: &mut joint_fill::State) ->
             if !behind {
                 continue;
             }
-            let level = if sign > 0 { cut.book.bids.get(&price) } else { cut.book.asks.get(&price) }.copied().unwrap_or(0);
-            let own_lots: i64 = cut.orders.iter()
-                .filter(|order| order.resting && order.side == sign && order.price_ticks == price_ticks)
-                .map(|order| order.remaining_lots.max(0))
-                .sum();
-            let external = i128::from(level) - i128::from(own_lots) * i128::from(cut.lot_atoms);
-            let lot = i128::from(cut.lot_atoms);
-            let lots = u64::try_from((external.max(0) + lot - 1) / lot).map_err(|_| "own level overflow")?;
+            let lots = external_lots(cut, sign, price).ok_or("Unknown: own level lacks aligned depth")?;
             initial.own_level[side] = Some(joint_fill::OwnLevel { price_ticks, lots });
         }
     }

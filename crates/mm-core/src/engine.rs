@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 231;
+pub const STATE_VERSION: u32 = 232;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -10273,6 +10273,7 @@ impl Replay {
         let hash = checkpoint.chain_hash()?;
         let sequence = checkpoint.header.sequence;
         checkpoint.state.requests.budget.validate_restored()?;
+        checkpoint.state.book.validate_restored(checkpoint.state.config.contract.units())?;
         // Runtime lookup indexes are deliberately absent from serialization.
         // Rebuild and verify them once before any restored value is queried.
         checkpoint.state.pending_command_index();

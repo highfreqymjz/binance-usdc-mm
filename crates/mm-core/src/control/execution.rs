@@ -2115,7 +2115,7 @@ pub fn covered_depth_lots(
     price_atoms: i64,
     lot: i64,
 ) -> Option<i64> {
-    if book.invalid.is_some() {
+    if book.invalid.is_some() || lot <= 0 || lot != book.units.lot || !matches!(side, -1 | 1) {
         return None;
     }
     let coverage = book.coverage.as_ref()?;
@@ -2130,5 +2130,5 @@ pub fn covered_depth_lots(
         }
         book.asks.get(&price_atoms).copied().unwrap_or(0)
     };
-    Some(level / lot)
+    (level >= 0 && level % lot == 0).then_some(level / lot)
 }

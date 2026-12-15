@@ -558,7 +558,6 @@ impl FromIterator<(i64, i64)> for Levels {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Book {
     pub units: Units,
-    snapshot_side_levels: [usize; 2],
     pub epoch: u64,
     pub sequence: u64,
     pub receive_ns: u64,
@@ -628,7 +627,6 @@ impl Book {
         units.validate()?;
         Ok(Self {
             units,
-            snapshot_side_levels: [0; 2],
             epoch: 0,
             sequence: 0,
             receive_ns: 0,
@@ -672,13 +670,31 @@ impl Book {
             .ok_or("missing continuous book coverage")?;
         if c.bid_floor <= 0
             || c.ask_ceiling <= c.bid_floor
-            || *bid < c.bid_floor
-            || *ask > c.ask_ceiling
+            || c.bid_floor % self.units.tick != 0 || c.ask_ceiling % self.units.tick != 0
+            || self.bids.first_key_value().is_none_or(|(price, _)| *price < c.bid_floor)
+            || self.asks.last_key_value().is_none_or(|(price, _)| *price > c.ask_ceiling)
         {
             return Err("best prices outside known coverage".into());
         }
         Ok(())
     }
+    pub(crate) fn validate_restored(&self, units: &Units) -> Result<()> {
+        units.validate()?;
+        if self.units.tick != units.tick || self.units.lot != units.lot
+            || self.units.price_decimals != units.price_decimals
+            || self.units.quantity_decimals != units.quantity_decimals
+        {
+            return Err("restored book contract grid mismatch".into());
+        }
+        if self.epoch == 0 && self.sequence == 0 && self.invalid.is_some()
+            && self.bids.is_empty() && self.asks.is_empty() && self.coverage.is_none()
+        { return Ok(()); }
+        if self.epoch == 0 || self.sequence == 0
+            || self.bids.iter().chain(self.asks.iter()).any(|(&p, &q)| p % units.tick != 0 || q % units.lot != 0)
+        { return Err("restored book has invalid watermark or grid".into()); }
+        self.validate_state()
+    }
+
     pub fn snapshot(&mut self, snapshot: &Snapshot) -> Result<()> {
         if snapshot.epoch <= self.epoch
             || snapshot.sequence == 0
@@ -694,7 +710,6 @@ impl Book {
         next.invalid = None;
         Self::apply_levels(&self.units, &mut next.bids, &snapshot.bids, |_| true)?;
         Self::apply_levels(&self.units, &mut next.asks, &snapshot.asks, |_| true)?;
-        next.snapshot_side_levels = [next.bids.len(), next.asks.len()];
         next.validate_state()?;
         *self = next;
         Ok(())
@@ -726,22 +741,9 @@ impl Book {
         Self::apply_levels(&self.units, &mut self.bids, &delta.bids, |p| p >= floor)?;
         Self::apply_levels(&self.units, &mut self.asks, &delta.asks, |p| p <= ceiling)?;
         self.validate_state()?;
-        // A delta cannot widen a partial snapshot. Keep the best known
-        // prefix and move each boundary inward when its edge disappears.
-        while self.bids.len() > self.snapshot_side_levels[0] {
-            let price = *self.bids.first_key_value().ok_or("empty bid coverage")?.0;
-            self.bids.remove(&price);
-        }
-        while self.asks.len() > self.snapshot_side_levels[1] {
-            let price = *self.asks.last_key_value().ok_or("empty ask coverage")?.0;
-            self.asks.remove(&price);
-        }
-        let bid_floor = floor.max(*self.bids.first_key_value().ok_or("empty bid coverage")?.0);
-        let ask_ceiling = ceiling.min(*self.asks.last_key_value().ok_or("empty ask coverage")?.0);
-        if bid_floor >= ask_ceiling {
-            return Err("delta leaves empty or crossed canonical book".into());
-        }
-        self.coverage = Some(Coverage { bid_floor, ask_ceiling });
+        // The snapshot certifies an interval of prices, not a quota
+        // of occupied levels. Deleting its edge proves an empty price.
+        // Keep that price covered so it can reappear on a later delta.
         self.sequence = delta.sequence;
         self.receive_ns = delta.receive_ns;
         Ok(())

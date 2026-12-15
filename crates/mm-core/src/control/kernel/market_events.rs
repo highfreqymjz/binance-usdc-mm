@@ -1354,14 +1354,12 @@ impl ProductionLaw<'_> {
 ///   best, and, when that best improved past the limit and the order is
 ///   larger than it, at the one next non-empty level behind it, whose lots
 ///   are drawn once from the touch depth law of a best that moves back
-///   (`TouchDepthLaw::after`, worsened) and whose cost is an enclosure
+///   (`TouchDepthLaw::conditioned`, worsened) and whose cost is an enclosure
 ///   between one tick past the best and the limit — one mark per filled
 ///   lot count (branches merged by filled lots, the cost an interval). The filled lots leave the tracked opposite best; a best it
 ///   empties moves away by the completion of the levels (deeper levels are
-///   not state coordinates, as for a sweep). Depth basis: the model's displayed lots
-///   are whole lots rounded up from the bookTicker quantity, Core's are the
-///   covered depth book in atoms, so the model may overstate a touch fill
-///   by less than one lot.
+///   not state coordinates, as for a sweep). Displayed lots are measured
+///   on the contract grid from covered L2, including the new-best law.
 ///
 /// The taker fee is charged once, by the row's taker reduction economics
 /// (`EventPricing::taker_reduction`), never here. An executed reduction
@@ -2645,7 +2643,7 @@ impl ProductionLaw<'_> {
                 let law = self.touch.ok_or("Unknown: no touch depth law for a new best level")?;
                 let improved = if side == 0 { after[side] > before[side] } else { after[side] < before[side] };
                 // A best without the own order shows at least one external
-                // lot (whole lots rounded up): only an own order there holds
+                // lot: only an own order there holds
                 // a level of no external lots.
                 let minimum = next.orders[side].filter(|order| order.price_ticks == after[side]).map_or(1, |order| order.ahead);
                 let (levels, total) = law.conditioned(side, improved, minimum, work)?;

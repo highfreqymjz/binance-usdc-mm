@@ -208,8 +208,7 @@ impl MarketAdapter {
         match event.content {
             Content::Snapshot { bids, asks } => {
                 // The snapshot is known depth down to its deepest bid and up
-                // to its deepest ask, as the book recomputes after every
-                // delta. Its best prices are not the bound: a first delta
+                // to its deepest ask for this whole continuous epoch. Its best prices are not the bound: a first delta
                 // that removes the best bid or ask must not invalidate the
                 // book.
                 let (Some(bid_floor), Some(ask_ceiling)) = (

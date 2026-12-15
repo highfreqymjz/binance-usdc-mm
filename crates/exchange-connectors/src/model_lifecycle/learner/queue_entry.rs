@@ -80,8 +80,8 @@ pub(super) struct EntryFeedback {
 /// best (own resting lots there excluded) are compared with λ_d of the
 /// model in force, per distance (`DepthFitGroup`), in two groups reported
 /// apart:
-/// - `cuts`: at every decision cut, every distance behind the best on both
-///   sides, up to the model's followed depth, that the covered book
+/// - `cuts`: at every decision cut, each identified distance on both
+///   sides behind the external best that the covered book
 ///   covers, whether or not an order goes there: the level the hypothesis
 ///   is about, sampled at the Trader's decision instants (its committed
 ///   relevant events);
@@ -98,7 +98,7 @@ pub(super) struct DepthLevelFit {
     entries: DepthFitGroup,
 }
 
-/// Per distance (entry d − 1: d ticks behind the best, both sides) the
+/// Per distance (key d: d ticks behind the best, both sides) the
 /// scored levels, Σ(k − λ) (bias), Pearson's Σ(k − λ)²/λ (≈ levels under
 /// the law; much larger: over-dispersed or dependent), the log score
 /// Σ ln p_λ(k) and the levels impossible under it (k > 0 at λ = 0); levels
@@ -106,7 +106,8 @@ pub(super) struct DepthLevelFit {
 /// apart.
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct DepthFitGroup {
-    distances: Vec<DepthLevelFitCell>,
+    distances: std::collections::BTreeMap<u64, DepthLevelFitCell>,
+    budget_refusals: u64,
     without_law: u64,
 }
 
@@ -122,20 +123,22 @@ struct DepthLevelFitCell {
 impl DepthFitGroup {
     /// One level `distance` ticks behind the best on `side` (0 bid, 1 ask)
     /// with `lots` external lots displayed.
-    fn observe(&mut self, queue: Option<&mm_core::control::model::QueueRemovalLaw>, side: usize, distance: u64, lots: Option<i64>) {
+    fn observe(&mut self, queue: Option<&mm_core::control::model::QueueRemovalLaw>, side: usize, distance: u64, lots: Option<i64>, budget: usize) {
         let (Some(queue), Some(lots)) = (queue, lots.and_then(|lots| u64::try_from(lots).ok())) else {
             self.without_law = self.without_law.saturating_add(1);
             return;
         };
-        let (Ok(mean), Ok(index)) = (queue.invariant_level_mean(side, distance), usize::try_from(distance - 1)) else {
+        let Ok(mean) = queue.invariant_level_mean(side, distance) else {
             self.without_law = self.without_law.saturating_add(1);
             return;
         };
-        if self.distances.len() <= index {
-            // The model's followed depth bounds the distances.
-            self.distances.resize_with(index + 1, DepthLevelFitCell::default);
+        if self.distances.len() >= budget / size_of::<(u64, DepthLevelFitCell)>()
+            && !self.distances.contains_key(&distance)
+        {
+            self.budget_refusals = self.budget_refusals.saturating_add(1);
+            return;
         }
-        let cell = &mut self.distances[index];
+        let cell = self.distances.entry(distance).or_default();
         cell.levels = cell.levels.saturating_add(1);
         let k = lots as f64;
         cell.residual += k - mean;
@@ -152,36 +155,38 @@ impl DepthFitGroup {
 }
 
 impl DepthLevelFit {
-    /// Every covered level behind the best of a decision cut, up to the
-    /// model's followed depth on each side (`cuts`). A price outside the
+    /// Every identified distance behind the best at a decision cut
+    /// on each side (`cuts`). A price outside the
     /// covered book ends its side; without an external touch, a model or a
     /// depth law nothing is scored.
     fn observe_cut(&mut self, decided: &State) {
         let Some(queue) = decided.model.as_deref().and_then(|model| model.execution.queue_removal.as_ref()) else { return };
         let Ok(touch) = decided.external_touch() else { return };
         let units = decided.config.contract.units();
-        let followed = u64::try_from(queue.evidence.depth.len()).unwrap_or(u64::MAX);
+        let budget = decided.calibration_index_budget_bytes() as usize;
         for (index, sign) in [(0_usize, 1_i8), (1, -1)] {
             let best = if sign > 0 { touch.bid_ticks } else { touch.ask_ticks };
-            for distance in 1..=followed {
+            for point in &queue.evidence.depth[index] {
+                let distance = point.distance;
                 let Some(price) = i64::try_from(distance).ok()
                     .and_then(|distance| if sign > 0 { best.checked_sub(distance) } else { best.checked_add(distance) })
                     .filter(|price| *price > 0)
                 else { break };
-                let Some(raw) = price.checked_mul(units.tick)
-                    .and_then(|atoms| covered_depth_lots(&decided.book, sign, atoms, units.lot))
-                else { break };
-                let own: i64 = decided.execution.orders.values()
-                    .filter(|order| order.resting && order.side == sign && order.price_ticks == price)
-                    .map(|order| order.remaining_lots).sum();
-                self.cuts.observe(Some(queue), index, distance, Some((raw - own).max(0)));
+                let Some(atoms) = price.checked_mul(units.tick) else { break };
+                let Some(raw) = covered_depth_lots(&decided.book, sign, atoms, units.lot) else { break };
+                if decided.own_display_ambiguous(i64::from(sign), atoms).unwrap_or(true) { continue; }
+                let Ok(own) = decided.own_displayed_certain() else { continue };
+                let own = own.get(&(i64::from(sign), atoms)).copied().unwrap_or(0) / i128::from(units.lot);
+                let lots = i64::try_from(i128::from(raw) - own).ok();
+                self.cuts.observe(Some(queue), index, distance, lots, budget);
+
             }
         }
     }
 
     /// The level of a Post or Amend decided behind the best (`entries`).
-    fn observe_entry(&mut self, queue: Option<&mm_core::control::model::QueueRemovalLaw>, side: usize, distance: u64, lots: Option<i64>) {
-        self.entries.observe(queue, side, distance, lots);
+    fn observe_entry(&mut self, queue: Option<&mm_core::control::model::QueueRemovalLaw>, side: usize, distance: u64, lots: Option<i64>, budget: usize) {
+        self.entries.observe(queue, side, distance, lots, budget);
     }
 }
 
@@ -260,6 +265,17 @@ impl Entry {
 }
 
 impl EntryFeedback {
+    pub(super) fn trim_depth_fit(&mut self, budget: usize) {
+        let limit = budget / size_of::<(u64, DepthLevelFitCell)>();
+        let fit = &mut self.depth_level_fit;
+        for group in [&mut fit.cuts, &mut fit.entries] {
+            while group.distances.len() > limit {
+                group.distances.pop_last();
+                group.budget_refusals = group.budget_refusals.saturating_add(1);
+            }
+        }
+    }
+
     pub(super) fn interrupt(&mut self) {
         let interrupted = std::mem::take(&mut self.open);
         self.interrupted = self.interrupted.saturating_add(interrupted.len() as u64);
@@ -658,7 +674,7 @@ impl EntryFeedback {
                     .and_then(|delta| delta.checked_mul(i64::from(side)));
                 if let Some(behind) = offset.filter(|&offset| offset < 0) {
                     let queue = before.model.as_deref().and_then(|model| model.execution.queue_removal.as_ref());
-                    self.depth_level_fit.observe_entry(queue, usize::from(side < 0), behind.unsigned_abs(), depth);
+                    self.depth_level_fit.observe_entry(queue, usize::from(side < 0), behind.unsigned_abs(), depth, after.calibration_index_budget_bytes() as usize);
                 }
                 self.open.push(Entry {
                     amend: matches!(command.action, Action::Amend { .. }), offset, counted: false, bridge: None,

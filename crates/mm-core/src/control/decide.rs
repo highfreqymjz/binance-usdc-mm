@@ -165,7 +165,7 @@ pub(crate) struct SideCoverage {
     pub lawless: u32,
     /// Sizes the venue and mandate admit above the inventory room.
     pub sizes_beyond_room: u64,
-    /// Ticks behind the best through which the side's depth has a law:
+    /// Deepest distance with a law, in ticks. Intermediate distances may be missing:
     /// deeper legal prices are outside the covered domain.
     pub covered_depth_ticks: u64,
 }

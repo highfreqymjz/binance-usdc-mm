@@ -461,17 +461,13 @@ impl CandidateDomain {
             if room == 0 {
                 continue;
             }
-            let depth = match domain.depth {
-                Some((queue, limits)) => {
-                    let limit = usize::try_from(limits[side]).unwrap_or(usize::MAX);
-                    &queue.evidence.depth[..queue.evidence.depth.len().min(limit)]
-                }
-                None => &[][..],
-            };
-            let lawful = |index: usize| {
-                let evidence = &depth[index];
-                evidence.lot_seconds[side] > 0.0 && evidence.level_seconds[side] > 0.0
-            };
+            if let Some((queue, limits)) = domain.depth {
+                let levels = &queue.evidence.depth[side];
+                let count = levels.partition_point(|e| e.distance <= limits[side]);
+                out.covered_depth_ticks = levels[..count].last().map_or(0, |e| e.distance);
+                let horizon = limits[side];
+                out.lawless_prices = u32::try_from(horizon.saturating_sub(count as u64)).unwrap_or(u32::MAX);
+            }
             // Only an existing deep order can retain its queue. A depth
             // removal rate alone gives neither an entry distribution nor
             // evidence for an improved-price post. Never build the price
@@ -480,8 +476,6 @@ impl CandidateDomain {
                 observed.orders[side].is_some_and(|o| o.price_ticks == level.price_ticks))
                 .map(|level| if side == 0 { level.price_ticks - best[0] } else { best[1] - level.price_ticks })
                 .filter(|&ticks| ticks < 0);
-            out.lawless_prices = u32::try_from((0..depth.len()).filter(|&i| !lawful(i)).count()).unwrap_or(u32::MAX);
-            out.covered_depth_ticks = (0..depth.len()).rposition(lawful).map_or(0, |index| index as u64 + 1);
             let count = 1 + usize::from(tracked.is_some());
             super::inventory::reserve_solver_items::<Level>(work, count)?;
             out.levels.try_reserve_exact(count).map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: candidate levels"))?;
