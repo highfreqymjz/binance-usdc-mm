@@ -11,6 +11,12 @@ pub const DEPTH: usize = 8;
 // Distinct legal anchors depend on the observed spread. Each window
 // matches that spread exactly, preserving relative tick offsets.
 pub const GRID: usize = 6;
+/// One source of truth for both live quote prices and the published
+/// off-touch queue diagnostics. Positive ticks improve the quote.
+pub fn passive_offsets(spread: i64) -> [i64; GRID] {
+    let spread = spread.max(1);
+    [0, -1, 1, spread / 2, spread - 1, -spread]
+}
 fn sign(s: usize) -> i64 {
     if s == 0 { 1 } else { -1 }
 }
@@ -30,7 +36,7 @@ impl BookCut {
     }
     pub fn px(&self, s: usize, k: usize) -> i64 {
         let spread = self.price[1].saturating_sub(self.price[0]).max(1);
-        let offset = [0, -1, 1, spread / 2, spread - 1, -spread][k];
+        let offset = passive_offsets(spread)[k];
         self.price[s].saturating_add(sign(s) * offset)
     }
     fn ahead(&self, s: usize, p: i64) -> Option<i64> {

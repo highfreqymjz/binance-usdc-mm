@@ -160,7 +160,7 @@ impl DepthFitGroup {
 }
 
 impl DepthLevelFit {
-    /// Every identified distance behind the best at a decision cut
+    /// Every published passive retreat distance behind the best at a decision cut
     /// on each side (`cuts`). A price outside the
     /// covered book ends its side; without an external touch, a model or a
     /// depth law nothing is scored.

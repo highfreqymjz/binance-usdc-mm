@@ -2301,6 +2301,7 @@ impl ExecutionStatistics {
     fn law(
         &self,
         market: &MarketStatistics,
+        spread: Option<i64>,
         through: Watermark,
         fee_schedule: Option<mm_core::control::reward::MakerFeeScheduleIdentity>,
     ) -> Result<ExecutionLaw> {
@@ -2317,7 +2318,7 @@ impl ExecutionStatistics {
                     lot_seconds: removal.lot_seconds,
                     added_lots: removal.added_lots,
                     level_seconds: removal.level_seconds,
-                    depth: market.depth_levels.published(),
+                    depth: market.depth_levels.published(spread),
                     reached_generations: self.queue_removal.reached_generations,
                     unreached_generations: self.queue_removal.unreached_generations,
                     informative_generations: self.queue_removal.informative_generations,
@@ -4632,7 +4633,8 @@ impl QuotePublisher {
                 &state.config.contract,
                 state.clock_ns,
             ).ok().map(|fee| fee.schedule_identity());
-            let refreshed = current.execution.law(&current.statistics, through.clone(), fee_schedule)
+            let spread = state.external_touch().ok().and_then(|t| t.ask_ticks.checked_sub(t.bid_ticks));
+            let refreshed = current.execution.law(&current.statistics, spread, through.clone(), fee_schedule)
                 .and_then(|mut law| {
                     law.disposal_depth = current.exit_depth.published();
                     law.touch_depth = current.touch_depth.published();

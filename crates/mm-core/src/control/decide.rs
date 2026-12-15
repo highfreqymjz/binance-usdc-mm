@@ -316,8 +316,11 @@ fn prepare<'a>(surface: &'a Surface, c: &ControlInputs<'_>, m: &Model) -> Result
     {
         return Err("Unknown: accounting boundary".into());
     }
-    if !c.aligned_depth || c.now_ns.saturating_add(h + release) >= c.funding_review_limit_ns {
-        return Err("Unknown: depth or funding horizon".into());
+    if !c.aligned_depth {
+        return Err("Unknown: full depth not aligned with touch and prints".into());
+    }
+    if c.now_ns.saturating_add(h + release) >= c.funding_review_limit_ns {
+        return Err("Unknown: execution and release reach funding or clock boundary".into());
     }
     let mut b = surface.current();
     (b.pressure, b.channels) = pressure(

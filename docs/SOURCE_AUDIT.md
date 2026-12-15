@@ -9,4 +9,4 @@
 | #410 资本 | control/reward.rs、State::control_inputs_for_model、State::check_live_plan 及发送时账户复验 |
 | #411 退役与隔离 | control/publication.rs 绑定当前参数和时钟，snapshot.rs 与 engine.rs 校验代际。旧报价生成器、局部续算、递归估值与行情实验入口均不参与生产 |
 
-本索引记录本次源码核查范围。没有取得线上运行和真实收益证据。
+本索引记录本次源码核查范围。首次线上运行与恢复证据见实施状态，真实收益未验收。

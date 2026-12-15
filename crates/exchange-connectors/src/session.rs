@@ -703,6 +703,15 @@ impl Session {
                 Some(worker) => worker,
                 None => worker.insert(DecisionWorker::start(self.waker.clone(), self.service_clock)?),
             };
+            // A scheduler turn can submit at a service timestamp newer
+            // than the last committed fact. An urgent private review at
+            // State::clock_ns may then precede that cut. Leave its result
+            // in the single-slot channel until the writer catches up.
+            // Never advance the writer or change the worker timestamp.
+            if let Some(at) = worker.submitted_ns.filter(|at| *at > now_ns) {
+                self.next_review_ns.set(Some(at));
+                return Ok(());
+            }
             // A result that finished while no review was due can wait here
             // past its cut's review (the per-source validity of the facts it
             // read); it can no longer bind, so drop it and value the current
@@ -732,7 +741,7 @@ impl Session {
                 }
                 Some(finished) => Some(finished),
                 None => {
-                    if !worker.busy {
+                    if worker.submitted_ns.is_none() {
                         self.submit_cut(worker, engine, now_ns, ingress_receive_ns, due_ns)?;
                     }
                     None
@@ -855,7 +864,7 @@ impl Session {
         // current cut at once instead of waiting for the next event.
         if engine.state().model.is_some() && self.review_due(engine, trigger, now_ns)?
             && let Some(worker) = self.decision_worker.0.borrow_mut().as_mut()
-            && !worker.busy
+            && worker.submitted_ns.is_none()
         {
             self.submit_cut(worker, engine, now_ns, ingress_receive_ns, self.decision_due_ns.get().unwrap_or(now_ns))?;
             if self.decision_due_ns.get().is_none() {
@@ -2138,7 +2147,7 @@ struct FinishedDecision {
 struct DecisionWorker {
     jobs: std::sync::mpsc::Sender<DecisionJob>,
     results: std::sync::mpsc::Receiver<FinishedDecision>,
-    busy: bool,
+    submitted_ns: Option<u64>,
 }
 
 impl DecisionWorker {
@@ -2207,7 +2216,7 @@ impl DecisionWorker {
                 }
             })
             .map_err(|error| format!("decision worker: {error}"))?;
-        Ok(Self { jobs, results, busy: false })
+        Ok(Self { jobs, results, submitted_ns: None })
     }
 
     fn submit(
@@ -2220,14 +2229,14 @@ impl DecisionWorker {
         let cut_available_at = clock.and_then(|clock| clock.instant_at_ns(cut_ns));
         self.jobs.send(DecisionJob { state, core_cut, cut_ns, ingress_receive_ns, cut_available_at })
             .map_err(|_| "decision worker stopped")?;
-        self.busy = true;
+        self.submitted_ns = Some(cut_ns);
         Ok(())
     }
 
     fn poll(&mut self) -> Result<Option<FinishedDecision>> {
         match self.results.try_recv() {
             Ok(finished) => {
-                self.busy = false;
+                self.submitted_ns = None;
                 Ok(Some(finished))
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),

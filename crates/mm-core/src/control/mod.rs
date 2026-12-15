@@ -1,5 +1,6 @@
 //! Shared conditional execution and single economic selector.
 pub(crate) mod surface;
+pub use surface::passive_offsets;
 pub mod condition;
 pub(crate) mod decide;
 pub(crate) mod forecast;

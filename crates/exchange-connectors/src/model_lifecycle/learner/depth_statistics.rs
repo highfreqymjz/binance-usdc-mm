@@ -345,12 +345,16 @@ impl Side {
         boundary.is_none()
     }
 
-    fn published(&self) -> Vec<DepthLevelEvidence> {
+    fn published(&self, distances: &[u64]) -> Vec<DepthLevelEvidence> {
+        // Preserve every prefix delta, including distances omitted from
+        // the publication. The full statistics remain in the checkpoint.
+        let Some(&last) = distances.last() else { return Vec::new() };
         let mut elapsed = 0i128;
         self.cells
-            .iter()
+            .range(..=last)
             .filter_map(|(&distance, cell)| {
                 elapsed += cell.delta_ns;
+                if distance == 0 || !distances.contains(&distance) { return None; }
                 let ns = elapsed - cell.excluded_ns as i128;
                 (cell.lot_ns != 0 && ns > 0).then(|| DepthLevelEvidence {
                     distance,
@@ -574,8 +578,13 @@ impl DepthLevelStatistics {
         }
     }
 
-    pub(super) fn published(&self) -> [Vec<DepthLevelEvidence>; 2] {
-        self.sides.each_ref().map(Side::published)
+    pub(super) fn published(&self, spread: Option<i64>) -> [Vec<DepthLevelEvidence>; 2] {
+        let Some(spread) = spread.filter(|s| *s > 0) else { return Default::default() };
+        let mut distances = mm_core::control::passive_offsets(spread).map(|d| {
+            if d < 0 { d.unsigned_abs() } else { 0 }
+        });
+        distances.sort_unstable();
+        self.sides.each_ref().map(|side| side.published(&distances))
     }
 
     pub(super) fn forget(&mut self) {

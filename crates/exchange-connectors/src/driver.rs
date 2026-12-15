@@ -1058,7 +1058,15 @@ impl Driver {
             .system_health
             .as_ref()
             .is_none_or(|h| h.risk_usable(now));
-        if feeds && deadman_write_fits(health, now, admission_ns)? {
+        // The account snapshot may outlive the safety evidence (for
+        // example after a model fault). Preflight the same interlock as
+        // DeadmanRequested through the entire admission window. A missing
+        // proof requires a health refresh, never an attempted renewal.
+        let end = now.checked_add(admission_ns).ok_or("renewal admission overflow")?;
+        let mut safety = engine.state().safety.clone();
+        safety.tick(end / 1_000_000)?;
+        if feeds && safety.healthy(engine.state().config.contract.identity.rules_version)
+            && deadman_write_fits(health, now, admission_ns)? {
             return Ok(true);
         }
         let observed = health.map(|h| h.observed_ns);
@@ -1071,7 +1079,7 @@ impl Driver {
                     crate::runlog::Reason::DeadmanRenewalLost,
                 )
                 .wal_seq(engine.wal_sequence())
-                .detail("renewal skipped: health expires within maximum_admission_ms; refreshing"),
+                .detail("renewal skipped: health or safety proof missing within admission window; refreshing"),
             );
         }
         Ok(false)
