@@ -139,7 +139,6 @@ impl Contract {
     }
     /// Startup gate for any deployment that may hold orders or inventory:
     /// it must be able to cancel and to send at least one reduce-only form.
-    /// Offline replay and observation-only configurations do not call this.
     pub fn validate_safe_exit(&self) -> Result<()> {
         self.validate()?;
         if !self.capabilities.cancel {

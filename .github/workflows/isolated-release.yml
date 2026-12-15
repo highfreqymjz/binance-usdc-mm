@@ -1,7 +1,5 @@
 name: Production integrity
 on:
-  push:
-    branches: [codex/packet-likelihood, codex/p0-5-decision-work, codex/conditional-exit]
   workflow_dispatch:
 permissions:
   contents: read
