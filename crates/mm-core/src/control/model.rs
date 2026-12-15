@@ -10,7 +10,7 @@ pub use service::{ConditionalServiceLaw, PUBLIC_FIFO_ALLOCATION, PublicServiceCe
 
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 75;
+pub const MODEL_SCHEMA_VERSION: u32 = 76;
 
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +75,7 @@ pub struct MarketQualification {
     pub exposure_seconds: f64,
     /// Likelihood of the sequence of predictable online parameters.
     pub log_likelihood: f64,
+    pub poisson_log_likelihood: f64,
     pub scored_through: Watermark,
 }
 
@@ -398,6 +399,7 @@ impl MarketLaw {
                 || !q.exposure_seconds.is_finite()
                 || q.exposure_seconds <= 0.0
                 || !q.log_likelihood.is_finite()
+                || !q.poisson_log_likelihood.is_finite()
                 || q.events == 0
             {
                 return Err("invalid market qualification".into());
@@ -685,6 +687,11 @@ impl FeeResidualLaw {
 
     pub fn validate(&self) -> Result<()> {
         self.observed_mean_rate.validate()?;
+        if (self.observations == 0) != self.schedule.is_none()
+            || self.schedule.is_some_and(|identity| identity.version == 0)
+        {
+            return Err("fee residual observations and schedule identity disagree".into());
+        }
         if self.observations == 0 && self.observed_mean_rate != Interval::point(0.0) {
             return Err("fee residual exists without booked-fee observations".into());
         }
@@ -731,33 +738,8 @@ impl FillPriceResidualLaw {
 }
 
 impl QueueRemovalLaw {
-    /// The rate at which one lot ahead of an own order on `side` (+1 a
-    /// bid, −1 an ask) leaves without a trade, 1/s, with `ahead` external
-    /// lots ahead among `level` others displayed at its price. The base
-    /// rate κ is per displayed lot, so the level loses κL per second; a lot
-    /// ahead leaves at ω times the rate r of one behind, κL = r(ωa + L − a),
-    /// and so at ωκL/(ωa + L − a): the lots ahead never leave faster than
-    /// the whole level. κ at ω = 1, or with nothing behind (L = a).
-    /// The level `distance` ticks behind the best on `side` (0 bid, 1
-    /// ask): its removal rate per displayed external lot and its addition
-    /// rate, 1/s. Unknown for a distance never followed: no removal law
-    /// without displayed lot-seconds, no addition law without seconds.
-    pub fn depth_rates(&self, side: usize, distance: u64) -> Result<(f64, f64)> {
-        let levels = self.evidence.depth.get(side).ok_or("invalid depth side")?;
-        let i = levels.binary_search_by_key(&distance, |e| e.distance)
-            .map_err(|_| "Unknown: no displayed exposure at this depth")?;
-        levels[i].rates()
-    }
-
-    /// The mean α_d/κ_d of the invariant law Poisson(α_d/κ_d) of the level
-    /// `distance` ticks behind the best on `side`, under its depth law at
-    /// that frozen distance (`depth_rates`: lots join at α_d, each leaves at
-    /// κ_d, an immigration–death chain); 0 without additions. Unknown where
-    /// the distance has no depth law, its lots join and never leave (no
-    /// invariant law), or the mean is beyond the exact lot range of f64.
-    /// Used for the level an
-    /// unfollowed order joins (`market_events::untracked_level`) and the
-    /// Learner's check of it against the covered book.
+    /// Mean α/κ of the invariant queue at this side and distance.
+    /// Missing exposure or a nonstationary level leaves the estimate unknown.
     pub fn invariant_level_mean(&self, side: usize, distance: u64) -> Result<f64> {
         let levels = self.evidence.depth.get(side).ok_or("invalid depth side")?;
         let i = levels.binary_search_by_key(&distance, |e| e.distance)
@@ -1886,11 +1868,6 @@ impl Model {
     pub fn validate(&self) -> Result<()> {
         if self.schema_version != MODEL_SCHEMA_VERSION || !is_sha256(&self.contract_sha256) {
             return Err("unsupported model schema or contract identity".into());
-        }
-        if self.execution.fee_residual.observations > 0
-            && self.execution.fee_residual.schedule.is_none()
-        {
-            return Err("booked-fee observations lack their official schedule identity".into());
         }
         self.market.validate()?;
         self.execution.validate()?;

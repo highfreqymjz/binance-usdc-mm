@@ -1,12 +1,7 @@
 //! Economic ledger quantities for one event step (final design §2, §8).
 //!
-//! `ValueVector` carries self-financing cash/profit, risk diagnostics and
-//! resource usage. Economic rows carry the cash of the complete wealth
-//! transition; values read it through the finite utility u(C/W) at the
-//! current real wealth (FINAL_SYSTEM_DESIGN §2). Risk and resource
-//! coordinates remain available for
-//! diagnostics and legal-domain accounting, never as additive economic
-//! penalties.
+//! Cash enters terminal wealth once. Request limits and capital usage
+//! are accounted for by the request ledger and operating statistics.
 //!
 //! Order of events. A step is accumulated in the order its events happen:
 //! each BBO price move charges risk on the inventory immediately before
@@ -18,19 +13,6 @@ use crate::{
     facts::{MARK_EXACT_SCALE, OfficialMark},
 };
 use serde::{Deserialize, Serialize};
-
-/// Resource dimensions of `ValueVector::resources`, in order.
-///
-/// `venue_requests`: a diagnostic count of ordinary Post, Amend and Cancel
-/// attempts. Request admission and protective reserves use the request ledger.
-///
-/// `capital_money_seconds`: position margin, working opening-order margin,
-/// and the remaining positive fee liability reserved for those orders,
-/// integrated over the modeled inventory and order path.
-pub const RESOURCE_COUNT: usize = 2;
-pub const REQUESTS: usize = 0;
-pub const CAPITAL_SECONDS: usize = 1;
-pub type ResourceVector = [Interval; RESOURCE_COUNT];
 
 /// Economic price X in twice native price atoms, so a half tick is exact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -217,11 +199,16 @@ pub fn log_wealth_transition(wealth: Interval, change: Interval) -> Result<(Inte
             // logs so the same starting wealth appears in both terms.
             let at = |w: f64, d: f64| -> Result<Interval> {
                 let w = Interval::point(w);
-                w.add(Interval::point(d))?.ln_positive()?.sub(w.ln_positive()?)
+                w.add(Interval::point(d))?.ln()?.sub(w.ln()?)
             };
             let lower_w = if change.lower < 0.0 { wealth.lower } else { wealth.upper };
             let upper_w = if change.upper < 0.0 { wealth.upper } else { wealth.lower };
-            Interval::new(at(lower_w, change.lower)?.lower, at(upper_w, change.upper)?.upper)?
+            let lower = at(lower_w, change.lower)?;
+            if lower_w == upper_w && change.lower == change.upper {
+                lower
+            } else {
+                Interval::new(lower.lower, at(upper_w, change.upper)?.upper)?
+            }
         }
     };
     Ok((successor, growth))
@@ -266,85 +253,13 @@ pub(crate) fn economic_margin_atoms(
     Ok(margin)
 }
 
-
-
-
-
-
-
-/// Enclosures for economic profit (money) and request count and capital-time
-/// in their own units. Risk is not a separate
-/// component: the value is a utility of terminal wealth, so the variation of
-/// wealth is already priced there (no running-risk penalty or coefficient).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ValueVector {
-    pub profit: Interval,
-    pub resources: ResourceVector,
-}
-impl ValueVector {
-    pub fn zero() -> Self {
-        let zero = Interval::point(0.0);
-        Self {
-            profit: zero,
-            resources: [zero; RESOURCE_COUNT],
-        }
-    }
-    pub fn validate(&self) -> Result<()> {
-        self.profit.validate()?;
-        for resource in &self.resources {
-            resource.validate()?;
-        }
-        Ok(())
-    }
-    /// Every operand interval is validated by the interval operation itself.
-    fn combine(&self, other: &Self, op: fn(Interval, Interval) -> Result<Interval>) -> Result<Self> {
-        Ok(Self {
-            profit: op(self.profit, other.profit)?,
-            resources: [
-                op(self.resources[REQUESTS], other.resources[REQUESTS])?,
-                op(self.resources[CAPITAL_SECONDS], other.resources[CAPITAL_SECONDS])?,
-            ],
-        })
-    }
-    pub fn add(&self, other: &Self) -> Result<Self> {
-        self.combine(other, Interval::add)
-    }
-    pub fn sub(&self, other: &Self) -> Result<Self> {
-        self.combine(other, Interval::sub)
-    }
-    /// `Interval::mul` validates each component and the factor.
-    pub fn scale(&self, factor: Interval) -> Result<Self> {
-        Ok(Self {
-            profit: self.profit.mul(factor)?,
-            resources: [
-                self.resources[REQUESTS].mul(factor)?,
-                self.resources[CAPITAL_SECONDS].mul(factor)?,
-            ],
-        })
-    }
-    /// The componentwise hull of two enclosures.
-    pub fn hull(&self, other: &Self) -> Result<Self> {
-        self.validate()?;
-        other.validate()?;
-        Ok(Self {
-            profit: self.profit.hull(other.profit),
-            resources: [
-                self.resources[REQUESTS].hull(other.resources[REQUESTS]),
-                self.resources[CAPITAL_SECONDS].hull(other.resources[CAPITAL_SECONDS]),
-            ],
-        })
-    }
-}
-
 /// Version and arithmetic identity of the official fee schedule frozen by a
 /// forecast. Empirical fee residuals are applicable only to this schedule
 /// version and contract unit mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MakerFeeScheduleIdentity {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version: Option<u64>,
+    pub version: u64,
     pub rate_millibp: i64,
     pub notional_multiplier: i128,
     pub tick_atoms: i64,
@@ -357,8 +272,7 @@ pub struct MakerFeeScheduleIdentity {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MakerFee {
-    #[serde(deserialize_with = "Option::deserialize")]
-    schedule_version: Option<u64>,
+    schedule_version: u64,
     rate_millibp: i64,
     notional_multiplier: i128,
     tick_atoms: i64,
@@ -374,42 +288,15 @@ pub struct MakerFee {
 }
 
 impl MakerFee {
-    #[cfg(test)]
-    pub(crate) fn exact_zero(self) -> bool {
-        self.rate_millibp == 0 && self.fee_residual_rate == Interval::point(0.0)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn absolute_fee_per_atom(self, maximum_price: i64, notional: Interval) -> Result<Interval> {
-        let official = self.official_execution(maximum_price, 1).ok_or("Unknown: uncovered execution fee")?;
-        let residual = self.fee_residual_rate;
-        Interval::point(official.lower.abs().max(official.upper.abs()))
-            .add(notional.scale(residual.lower.abs().max(residual.upper.abs()))?)
-    }
-    /// Upper bound in integer settlement atoms, including separate rounding
-    /// on each possible partial fill. For a protective sweep the interval
-    /// evaluator also allows one full fee quantum per quantity atom.
-    #[cfg(test)]
-    pub(crate) fn collateral_debit(self, price: i64, unit: Interval, money: Interval,
-        volume: i128, sweep: bool) -> Option<i128>
-    {
-        if volume < 0 { return None; }
-        if volume == 0 || self.exact_zero() { return Some(0); }
-        let mut fee = self.absolute_fee_per_atom(price, unit).ok()?;
-        if sweep {
-            let quantum = Interval::point(1.).div_positive(Interval::from_integer(self.units_per_money)).ok()?;
-            fee = fee.add(quantum).ok()?;
-        }
-        let debit = fee.mul(money).ok()?.upper.ceil();
-        if !(debit >= 0. && debit < i128::MAX as f64) { return None; }
-        (debit as i128).checked_mul(volume)
-    }
-
     /// The fee law of the account's schedule usable at `now_ns`.
     pub fn new(contract: &crate::contracts::Contract, now_ns: u64) -> Result<Self> {
         let fees = contract.fee_schedule.as_ref()
             .filter(|fees| fees.usable_at(now_ns / 1_000_000))
             .ok_or("no eligible official fee schedule")?;
+        Self::from_schedule(contract, fees, fees.maker_fee_millibp)
+    }
+
+    fn from_schedule(contract: &Contract, fees: &crate::contracts::FeeSchedule, rate_millibp: i64) -> Result<Self> {
         let units = contract.units();
         let scale = fees.rounding_scale;
         let finer = 10_i128.checked_pow(u32::from(scale.saturating_sub(contract.money_decimals)))
@@ -417,9 +304,9 @@ impl MakerFee {
         let coarser = 10_i128.checked_pow(u32::from(contract.money_decimals.saturating_sub(scale)))
             .ok_or("fee scale overflow")?;
         Ok(Self {
-            schedule_version: Some(fees.version),
-            rate_millibp: fees.maker_fee_millibp,
-            notional_multiplier: contract.notional(1, 1)?,
+            schedule_version: fees.version,
+            rate_millibp,
+            notional_multiplier: contract.notional_multiplier()?,
             tick_atoms: units.tick,
             lot_atoms: units.lot,
             finer, coarser,
@@ -438,18 +325,7 @@ impl MakerFee {
         if fees.taker_fee_millibp < 0 {
             return Err("terminal protective taker execution cannot receive a fee rebate".into());
         }
-        let mut law = Self::new(contract, now_ns)?;
-        law.rate_millibp = fees.taker_fee_millibp;
-        Ok(law)
-    }
-
-    /// Attach the released private calibration to the current official
-    /// schedule. The empirical interval is a valuation input, not a fee
-    /// authorization or an exchange-side fee change.
-    pub fn with_fee_residual_rate(mut self, rate: Interval) -> Result<Self> {
-        rate.validate()?;
-        self.fee_residual_rate = rate;
-        Ok(self)
+        Self::from_schedule(contract, fees, fees.taker_fee_millibp)
     }
 
     pub fn schedule_identity(self) -> MakerFeeScheduleIdentity {
@@ -466,22 +342,26 @@ impl MakerFee {
     }
 
     /// Apply calibration measured under the official schedule frozen here.
-    pub fn with_fee_residual_law(self, law: &super::model::FeeResidualLaw) -> Result<Self> {
+    pub fn with_fee_residual_law(mut self, law: &super::model::FeeResidualLaw) -> Result<Self> {
         law.validate()?;
-        if law.observations == 0
-            || (self.schedule_version.is_some() && law.schedule == Some(self.schedule_identity())) {
-            self.with_fee_residual_rate(law.observed_mean_rate)
-        } else {
-            Ok(self)
+        if law.observations != 0 && law.schedule != Some(self.schedule_identity()) {
+            return Err("fee residual belongs to a different schedule or unit mapping".into());
         }
+        self.fee_residual_rate = law.observed_mean_rate;
+        Ok(self)
     }
 
     /// The current official schedule's fee for an identified trade in
     /// settlement money, without the private empirical correction.
     pub fn official_execution(&self, price_atoms: i64, quantity_atoms: i64) -> Option<Interval> {
         if price_atoms <= 0 || quantity_atoms < 0 { return None; }
-        let numerator = i128::from(price_atoms).checked_mul(i128::from(quantity_atoms))?
-            .checked_mul(self.notional_multiplier)?.checked_mul(i128::from(self.rate_millibp))?
+        let notional_atoms = i128::from(price_atoms).checked_mul(i128::from(quantity_atoms))?
+            .checked_mul(self.notional_multiplier)?;
+        self.official_notional(notional_atoms)
+    }
+
+    fn official_notional(&self, notional_atoms: i128) -> Option<Interval> {
+        let numerator = notional_atoms.checked_mul(i128::from(self.rate_millibp))?
             .checked_mul(self.finer)?;
         let denominator = crate::contracts::FEE_RATE_DENOMINATOR.checked_mul(self.coarser)?;
         if denominator <= 0 || self.units_per_money <= 0 { return None; }
@@ -497,9 +377,10 @@ impl MakerFee {
     /// official interval encloses schedule rounding. The added historical
     /// mean is a conditional expectation input per unit of notional.
     fn fee_per_atom(&self, price_atoms: i64) -> Option<Interval> {
-        let official = self.official_execution(price_atoms, 1)?;
-        let notional_atoms = i128::from(price_atoms)
-            .checked_mul(self.notional_multiplier)?;
+        if price_atoms <= 0 { return None; }
+        let notional_atoms = i128::from(price_atoms).checked_mul(self.notional_multiplier)?;
+        let official = self.official_notional(notional_atoms)?;
+        if self.fee_residual_rate == Interval::point(0.) { return Some(official); }
         let money_units = if self.finer > 1 {
             self.units_per_money.checked_div(self.finer)?
         } else {
@@ -513,36 +394,6 @@ impl MakerFee {
         official.add(notional.mul(self.fee_residual_rate).ok()?).ok()
     }
 
-    /// A sweep identifies total notional but can trade at several prices.
-    /// Rounding the average price's fee does not enclose separately
-    /// rounded fills. The unrounded total is linear. At most one fee
-    /// quantum per quantity atom can be lost or added, and the result is
-    /// an integer number of quanta. Integral rates on the execution grid
-    /// incur no rounding. Only the uncalibrated taker schedule applies.
-    #[cfg(test)]
-    pub(crate) fn sweep_fee(self, notional: Interval, atoms: i64) -> Result<Interval> {
-        if self.rate_millibp < 0 || atoms <= 0 || self.fee_residual_rate != Interval::point(0.0)
-            || notional.lower <= 0.0 || self.units_per_money <= 0
-        {
-            return Err("Unknown: invalid taker fee basis".into());
-        }
-        if self.rate_millibp == 0 { return Ok(Interval::point(0.0)); }
-        let units = Interval::from_integer(self.units_per_money);
-        let rate = i128::from(self.rate_millibp);
-        let denominator = crate::contracts::FEE_RATE_DENOMINATOR;
-        let raw = notional.mul(units)?.mul(Interval::from_integer(rate))?
-            .div_positive(Interval::from_integer(denominator))?;
-        let exact = i128::from(self.tick_atoms).checked_mul(self.notional_multiplier)
-            .and_then(|v| v.checked_mul(rate)).and_then(|v| v.checked_mul(self.finer))
-            .zip(denominator.checked_mul(self.coarser))
-            .is_some_and(|(n, d)| d > 0 && n % d == 0);
-        if exact { return raw.div_positive(units); }
-        let count = Interval::from_integer(i128::from(atoms));
-        let low = raw.sub(count)?.lower.ceil().max(0.0);
-        let high = raw.add(count)?.upper.floor();
-        Interval::new(low, high)?.div_positive(units)
-    }
-
     /// Per-lot valuation with an envelope for official fee rounding under
     /// every execution partition, plus the same historical mean correction.
     /// floor(mx) >= m floor(x) and ceil(mx) <= m ceil(x) for integer m.
@@ -553,31 +404,52 @@ impl MakerFee {
 }
 
 #[test]
-fn collateral_debit_encloses_every_split_at_the_fee_lattice() {
-    let money = Interval::point(100_000_000.);
-    for (finer,coarser) in [(1,100),(1,1),(100,1)] {
-        for rate in [-1000,0,1700,5000] {
+fn per_lot_valuation_covers_every_two_fill_partition() {
+    for (finer, coarser) in [(1, 100), (1, 1), (100, 1)] {
+        for rate in [-1000, 0, 1700, 5000] {
             let fee = MakerFee {
-                schedule_version: None, rate_millibp:rate, notional_multiplier:1,
-                tick_atoms:1, lot_atoms:1, finer, coarser, units_per_money:100_000_000*finer/coarser,
-                fee_residual_rate:Interval::point(0.),
+                schedule_version: 1, rate_millibp: rate, notional_multiplier: 1,
+                tick_atoms: 1, lot_atoms: 12, finer, coarser, units_per_money: 100_000_000 * finer / coarser,
+                fee_residual_rate: Interval::point(0.),
             };
             let price = 103_497;
-            let unit = Interval::from_integer(price.into()).div_positive(money).unwrap();
-            for sweep in [false,true] {
-                if sweep && rate < 0 { continue; }
-                let debit = fee.collateral_debit(price,unit,money,12,sweep).unwrap();
-                let cost = |n:i64| {
-                    if n == 0 { return 0; }
-                    let amount = if sweep {
-                        fee.sweep_fee(unit.scale(n as f64).unwrap(),n).unwrap()
-                    } else { fee.split_lot(price).unwrap().scale(n as f64).unwrap() };
-                    amount.mul(money).unwrap().upper.ceil().max(0.) as i128
-                };
-                for k in 0..=12 { assert!(cost(k)+cost(12-k)<=debit); }
-                if rate == 0 { assert_eq!(debit,0); }
-                else { assert!(fee.collateral_debit(price,unit,money,i128::MAX,sweep).is_none()); }
+            let lot = fee.split_lot(price).unwrap();
+            for k in 0..=12 {
+                let a = fee.official_execution(price, k).unwrap();
+                let b = fee.official_execution(price, 12 - k).unwrap();
+                let sum = a.add(b).unwrap();
+                assert!(lot.lower <= sum.lower && sum.upper <= lot.upper);
             }
+            if rate == 0 { assert_eq!(lot, Interval::point(0.)); }
+            assert!(fee.official_execution(i64::MAX, -1).is_none());
+            if rate != 0 {
+                assert!(fee.official_execution(i64::MAX, i64::MAX).is_none());
+            }
+            let corrected = MakerFee { fee_residual_rate: Interval::point(0.125), ..fee };
+            let notional = Interval::from_integer(i128::from(price))
+                .div_positive(Interval::from_integer(100_000_000)).unwrap();
+            let expected = fee.official_execution(price, 1).unwrap()
+                .add(notional.mul(corrected.fee_residual_rate).unwrap()).unwrap();
+            assert_eq!(corrected.fee_per_atom(price), Some(expected));
         }
     }
+}
+
+#[test]
+fn fee_calibration_requires_the_frozen_identity() {
+    use super::model::FeeResidualLaw;
+    let fee = MakerFee {
+        schedule_version: 2, rate_millibp: -100, notional_multiplier: 1,
+        tick_atoms: 1, lot_atoms: 1, finer: 1, coarser: 1, units_per_money: 100_000_000,
+        fee_residual_rate: Interval::point(0.0),
+    };
+    let mut law = FeeResidualLaw { observations: 1, ..FeeResidualLaw::ZERO };
+    assert!(fee.with_fee_residual_law(&law).is_err());
+    law.schedule = Some(fee.schedule_identity());
+    assert_eq!(fee.with_fee_residual_law(&law).unwrap(), fee);
+    law.schedule.as_mut().unwrap().version = 1;
+    assert!(fee.with_fee_residual_law(&law).is_err());
+    let mut old = serde_json::to_value(fee.schedule_identity()).unwrap();
+    old.as_object_mut().unwrap().remove("version");
+    assert!(serde_json::from_value::<MakerFeeScheduleIdentity>(old).is_err());
 }

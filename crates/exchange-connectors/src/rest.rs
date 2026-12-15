@@ -59,7 +59,8 @@ mod body_bytes {
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
         Ok(match Body::deserialize(deserializer)? {
             Body::Text(text) => text.into_bytes(),
-            Body::Bytes(bytes) => bytes,
+            Body::Bytes(bytes) if std::str::from_utf8(&bytes).is_err() => bytes,
+            Body::Bytes(_) => return Err(serde::de::Error::custom("UTF-8 responses require text encoding")),
         })
     }
 }
@@ -94,7 +95,7 @@ impl Response {
     }
     /// Both the read worker and an unprocessed command answer use these
     /// rules. Error codes remain failures even in a 2xx envelope.
-    fn usage_of(&self, parsed: Option<&serde_json::Value>) -> (bool, Option<Throttle>, Option<i64>) {
+    pub(crate) fn usage_of(&self, parsed: Option<&serde_json::Value>) -> (bool, Option<Throttle>, Option<i64>) {
         let throttle = self.throttle_of(parsed);
         let restriction = parsed.filter(|_| self.complete).and_then(crate::outcome::account_restriction);
         let accepted = self.complete && (200..300).contains(&self.status) && throttle.is_none()
@@ -638,4 +639,24 @@ fn rate_headers(headers: &ureq::http::HeaderMap) -> (Option<u64>, BTreeMap<Strin
         }
     }
     (retry_after_seconds, counters)
+}
+
+
+#[cfg(test)]
+mod response_encoding_tests {
+    use super::Response;
+
+    #[test]
+    fn reject_noncanonical_text_bytes_and_preserve_binary_evidence() {
+        let mut record = serde_json::json!({
+            "complete": true, "status": 200, "body": [123, 125],
+            "retry_after_seconds": null, "counters": {}
+        });
+        assert!(serde_json::from_value::<Response>(record.clone()).is_err());
+        for body in [serde_json::json!("{}"), serde_json::json!([255, 0])] {
+            record["body"] = body;
+            let response: Response = serde_json::from_value(record.clone()).unwrap();
+            assert_eq!(serde_json::to_value(response).unwrap(), record);
+        }
+    }
 }

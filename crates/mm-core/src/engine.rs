@@ -48,7 +48,10 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 240;
+pub const STATE_VERSION: u32 = 241;
+mod diagnostics;
+mod market_evidence;
+pub use market_evidence::DepthEvidence;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -1540,6 +1543,9 @@ pub struct State {
     pub reduce_halts: BTreeSet<String>,
     /// Position, receipt time and action of the most recent disputed reduction.
     last_reduce_refusal: Option<(i64, u64, Action)>,
+    // Independent high-water marks for non-RPI (or unclassified) prints.
+    // An unrelated later print must not clear an earlier side's uncertainty.
+    service_through_ms: [Option<u64>; 2],
     pub(crate) surface: crate::control::surface::Surface,
 }
 /// The release and approved configuration a service run declared at start.
@@ -2077,6 +2083,8 @@ impl State {
 
 
     fn interrupt_observation(&mut self, reason: &str) -> Result<()> {
+        self.surface.interrupt(if reason.contains("time discontinuity") { "clock" }
+            else if reason.contains("connection") { "disconnect" } else { "gap" });
         if self.model.is_some() && self.market.is_some() && self.model_unavailable.is_none() {
             self.apply_inner(&Event::ModelUnavailable {
                 reason: reason.into(),
@@ -2185,6 +2193,7 @@ impl State {
             position_confirmed: false,
             reduce_halts: BTreeSet::new(),
             last_reduce_refusal: None,
+            service_through_ms: [None; 2],
             surface: Default::default(),
         })
     }
@@ -2286,6 +2295,30 @@ impl State {
         }
         Ok(health)
     }
+    /// A pending request still needs valid health but already owns the
+    /// in-flight slot. A new attempt must also be able to claim that slot.
+    /// This check never advances the authoritative clock or generation.
+    pub fn renewal_health_deadline(&self, now: u64, admission_ns: u64, pending: bool) -> Result<Option<u64>> {
+        let end = now.checked_add(admission_ns).ok_or("renewal admission overflow")?;
+        let Ok(health) = self.healthy(end) else { return Ok(None) };
+        if now < health.observed_ns { return Ok(None); }
+        let Some(feeds) = &self.system_health else { return Ok(None) };
+        let deadline = [
+            health.valid_until_ns, health.public_valid_until_ns, health.private_valid_until_ns,
+            health.transport_valid_until_ns, feeds.book.valid_until_ns.unwrap_or(0),
+            feeds.private.valid_until_ns.unwrap_or(0), feeds.account.valid_until_ns.unwrap_or(0),
+        ].into_iter().min().ok_or("empty health deadlines")?;
+        if end >= deadline { return Ok(None); }
+        let mut safety = self.safety.clone();
+        let rules = self.config.contract.identity.rules_version;
+        safety.tick(now / 1_000_000)?;
+        if !safety.healthy(rules) || (!pending && safety.renewal_in_flight()) {
+            return Ok(None);
+        }
+        safety.tick(end / 1_000_000)?;
+        Ok(safety.healthy(rules).then_some(deadline))
+    }
+
     fn healthy(&self, now: u64) -> Result<&AccountHealth> {
         if !self.halted.is_empty() {
             return Err("core risk halt active".into());
@@ -3610,7 +3643,7 @@ impl State {
             self.market.is_some() && self.model_unavailable.is_none()
         }) else {
             if self.market_inputs.take().is_some() || self.surface.current().at != 0 {
-                self.surface.reset();
+                self.surface.interrupt("model");
             }
             return Ok(());
         };
@@ -3641,19 +3674,22 @@ impl State {
             last.book.epoch != inputs.book.epoch || last.book.sequence != inputs.book.sequence
         });
         if market.degraded.is_some() || inputs.own_displayed != inputs.certain {
-            self.surface.reset();
+            self.surface.interrupt(if inputs.book.invalid.is_some() { "book" }
+                else if inputs.gap { "gap" } else if market.degraded.is_some() { "features" }
+                else { "ambiguous" });
         } else if fresh && inputs.book.receive_ns > self.surface.current().at {
-            let observation = (|| -> Result<_> {
-                let (h, lag, release) = crate::control::decide::timing(&inputs.model)?;
+            let observation = (|| -> std::result::Result<_, &'static str> {
+                let (h, lag, release) = crate::control::decide::timing(&inputs.model).map_err(|_| "timing")?;
+                let memory = Self::decayed_memory(&inputs.model, market, self.clock_ns).map_err(|_| "features")?;
                 let mut b = crate::control::decide::observation(
                     &inputs.book, inputs.book.receive_ns, &inputs.model,
-                    &Self::decayed_memory(&inputs.model, market, self.clock_ns)?,
-                    market.features.as_deref().ok_or("missing market features")?,
+                    &memory,
+                    market.features.as_deref().ok_or("features")?,
                     &inputs.own_displayed,
-                )?;
+                ).map_err(|_| "observation")?;
                 b.flow_features = market.flow.as_ref()
                     .and_then(|flow| flow.coordinates(&inputs.book))
-                    .ok_or("Unknown: flow does not match book")?;
+                    .ok_or("flow")?;
                 Ok((b, h, lag, release))
             })();
             if let Ok((b, h, lag, release)) = observation {
@@ -3666,12 +3702,12 @@ impl State {
                     let own = inputs.own_displayed.get(&(direction, price)).copied().unwrap_or(0);
                     Some(i128::from(levels.get(&price).copied().unwrap_or(0)) > own)
                 });
-            } else {
-                self.surface.reset();
+            } else if let Err(reason) = observation {
+                self.surface.interrupt(reason);
             }
         } else if fresh {
             // A second update at the same timestamp cannot reuse old depth.
-            self.surface.reset();
+            self.surface.interrupt("clock");
         }
         self.market_inputs = Some(inputs);
         Ok(())
@@ -3841,33 +3877,6 @@ impl State {
         ]
     }
 
-    /// The two public book streams share Binance update IDs. Prints have
-    /// their own namespace: compare only transaction times, never IDs or
-    /// arrival order. A late history repair must not move the live print cut.
-    fn queue_depth_scope(&self, ticker: &crate::facts::Ticker) -> (bool, [bool; 2]) {
-        use crate::input::PublicStream;
-        let unknown = (false, [false; 2]);
-        let Some(depth) = self.public_sources.get(PublicStream::DepthDelta.source()) else { return unknown };
-        let Some(top) = self.public_sources.get(PublicStream::BookTicker.source()) else { return unknown };
-        let Some(depth_ms) = depth.last.as_ref().and_then(|o| o.transaction_ms) else { return unknown };
-        let Some(top_ms) = top.last.as_ref().and_then(|o| o.transaction_ms) else { return unknown };
-        let Some(id) = top.native_sequence else { return unknown };
-        if !self.has_current_depth_coverage() || top.identified_gap()
-            || top.last_receive_ns != ticker.receive_ns || top.epoch != depth.epoch
-            || depth.native_sequence != Some(self.book.sequence)
-        {
-            return unknown;
-        }
-        let print_ms = match self.public_sources.get(PublicStream::AggregateTrade.source()) {
-            Some(prints) if prints.prints_continuous() && self.execution.print_ms.is_some()
-                && prints.native_sequence == self.last_public_trade.as_ref().map(|trade| trade.trade_id)
-                => self.execution.print_ms,
-            None if self.last_public_trade.is_none() => None,
-            _ => return unknown,
-        };
-        covered_ranks((self.book.sequence, depth_ms), (id, top_ms), print_ms, self.matching_sides(ticker))
-    }
-
     /// Exclusive depth deadline from the connection carrying the book.
     pub fn current_depth_until_ns(&self, now_ns: u64) -> Option<u64> {
         if !self.has_current_depth_coverage() || self.book.receive_ns > now_ns {
@@ -3940,16 +3949,16 @@ impl State {
     }
     fn cut_features(
         &self, model: &Model, market: &MarketState,
-        economic_bbo: Option<&crate::facts::Ticker>, aligned_depth: bool,
+        economic_bbo: Option<&crate::facts::Ticker>, scope: DepthEvidence,
     ) -> Result<Option<Vec<f64>>> {
-        // A single-level feature can be measured directly at the faster
-        // touch if both bounds of own display agree. Never fill deeper
-        // ranks with the previous batch, even when the socket is alive.
-        let features = if aligned_depth {
+        // Each feature runs on its own observation clock. A multi-level
+        // imbalance stays at its measured L2 cut. It cannot supply any
+        // current rank, executable size or exit coverage.
+        let features = if scope.book_matches() {
             market.features.clone()
         } else {
             let own = self.own_displayed_index()?;
-            model.market.features.iter().map(|feature| match feature {
+            model.market.features.iter().enumerate().map(|(i, feature)| match feature {
                 crate::control::model::MarketFeature::Intercept => Some(1.0),
                 crate::control::model::MarketFeature::DepthImbalance { levels: 1 } => {
                     let ticker = economic_bbo?;
@@ -3964,6 +3973,8 @@ impl State {
                     let ask = external(-1, ticker.ask, ticker.ask_quantity)?;
                     Some((bid - ask) as f64 / (bid + ask) as f64)
                 }
+                crate::control::model::MarketFeature::DepthImbalance { levels }
+                    if *levels > 1 && scope.usable() => market.features.as_ref()?.get(i).copied(),
                 _ => None,
             }).collect::<Option<Vec<_>>>()
         };
@@ -4054,9 +4065,11 @@ impl State {
         let next_command_id = self.next_command_id()?;
         let next_order_id = self.next_order_id()?;
         let economic_bbo = self.economic_bbo_at(now_ns)?;
-        let (aligned_depth, _) = economic_bbo.map(|ticker| self.queue_depth_scope(ticker))
-            .unwrap_or_default();
-        let features = self.cut_features(model, market, economic_bbo, aligned_depth)?;
+        let scope = self.depth_evidence_at(now_ns, economic_bbo);
+        let aligned_depth = scope.full();
+        let aligned_touch = scope.touch();
+        let depth_refusal = (!scope.usable()).then(|| scope.reason());
+        let features = self.cut_features(model, market, economic_bbo, scope)?;
         let economic_wealth = account.funded_account.as_ref().map(|_| {
             self.economic_equity_at_account(economic_bbo)
                 .and_then(crate::control::reward::positive_wealth)
@@ -4074,7 +4087,10 @@ impl State {
             inventory_lots,
             touch,
             economic_bbo,
+            depth_class: scope.class() as u8,
             aligned_depth,
+            aligned_touch,
+            depth_refusal,
             book: &self.book,
             contract,
             tick_atoms: units.tick,
@@ -4176,6 +4192,7 @@ impl State {
                         crate::control::select::RequestWindow { costs: costs(&state.dimension), state }
                     }).collect()).map_err(|reason| reason.to_string())
             },
+            earliest_funding_ns,
             funding_review_limit_ns,
             next_order_id,
             next_command_id,
@@ -5351,40 +5368,16 @@ impl State {
         if obligations.iter().any(|(_, order)| order.side != side
             && order.prices.iter().any(|own| if side > 0 { price >= own } else { price <= own }))
         { return Err("quote crosses a reachable opposite own order".into()); }
-        let (bid, ask) = self.passive_touch_atoms(now_ns)?;
-        if (side > 0 && price >= ask) || (side < 0 && price <= bid) {
+        let ticker = self.economic_bbo_at(now_ns)?.ok_or("Unknown: missing current Maker BBO")?;
+        let scope = self.depth_evidence_at(now_ns, Some(ticker));
+        let index = usize::from(side < 0);
+        if (side > 0 && price >= ticker.ask) || (side < 0 && price <= ticker.bid) {
             return Err("post-only quote at or through opposite touch".into());
+        }
+        if !scope.permits(index, price, [ticker.bid, ticker.ask]) {
+            return Err(format!("Unknown: Maker price lacks queue evidence ({})", scope.reason()).into());
         }
         Ok(())
-    }
-
-    fn passive_touch_atoms(&self, now_ns: u64) -> Result<(i64, i64)> {
-        if self.book.invalid.is_some() {
-            return Err("passive quote requires valid canonical book".into());
-        }
-        let depth_bid = *self
-            .book
-            .bids
-            .last_key_value()
-            .ok_or("missing canonical bid")?
-            .0;
-        let depth_ask = *self
-            .book
-            .asks
-            .first_key_value()
-            .ok_or("missing canonical ask")?
-            .0;
-        // Also runs at final Maker validation. A later local receipt is
-        // insufficient to establish which exchange update it contains.
-        let ticker = self.economic_bbo_at(now_ns)?.ok_or("Unknown: missing current Maker BBO")?;
-        if !self.queue_depth_scope(ticker).0 {
-            return Err("Unknown: Maker depth does not cover the current BBO and trade cut".into());
-        }
-        let (bid, ask) = (depth_bid, depth_ask);
-        if bid <= 0 || bid >= ask {
-            return Err("post-only quote at or through opposite touch".into());
-        }
-        Ok((bid, ask))
     }
 
     fn current_book_ticker(&self, now_ns: u64) -> Result<Option<&crate::facts::Ticker>> {
@@ -5939,7 +5932,7 @@ impl State {
         }
         let result = crate::joint::controller::fingerprint(&(
             (self.book.epoch, self.book.sequence, self.book.receive_ns, &self.book.invalid),
-            (&self.last_ticker, &self.last_public_trade),
+            (&self.last_ticker, &self.last_public_trade, self.service_through_ms),
             (&self.official_mark, &self.reference_price, &self.funding_forecast),
             (&self.health, self.position_confirmed, self.ledger.position, self.ledger.cash_product_atoms),
             pending_command_headroom,
@@ -7718,7 +7711,14 @@ impl State {
                     self.surface.print(trade.receive_ns, usize::from(trade.side > 0),
                         trade.price / units.tick, lots);
                 } else {
-                    self.surface.reset();
+                    self.surface.interrupt("print");
+                }
+                if ordinary != Some(0) && let Some(ms) = self.execution.print_ms {
+                    for (side, through) in self.service_through_ms.iter_mut().enumerate() {
+                        if !matches!(trade.side, -1 | 1) || side == usize::from(trade.side > 0) {
+                            *through = (*through).max(Some(ms));
+                        }
+                    }
                 }
                 self.last_public_trade = Some(trade.clone());
                 // Its ordinary (non-RPI) lots serve the same-price queue
@@ -7790,7 +7790,7 @@ impl State {
             }
             Event::BookSnapshot(snapshot) => {
                 self.clock(snapshot.receive_ns)?;
-                self.surface.reset();
+                self.surface.interrupt("book");
                 self.book.snapshot(snapshot)?;
                 self.health = None;
                 self.safety.health = None;
@@ -11875,33 +11875,6 @@ fn renewal_work(safety: &crate::safety::Safety) -> Result<Work> {
     })
 }
 
-/// (Native update ID, exchange transaction ms) for the two book feeds.
-/// A newer BBO can confirm an unchanged touch for a conditional queue
-/// read. It never advances the depth, FIFO history or deep coverage.
-fn covered_ranks(
-    (depth_id, depth_ms): (u64, u64), (top_id, top_ms): (u64, u64),
-    print_ms: Option<u64>, same: [bool; 2],
-) -> (bool, [bool; 2]) {
-    if print_ms.is_none_or(|ms| ms <= depth_ms) {
-        if top_id > depth_id && top_ms >= depth_ms { return (false, same); }
-        if top_id <= depth_id && top_ms <= depth_ms && same == [true; 2] { return (true, same); }
-    }
-    (false, [false; 2])
-}
-
-#[cfg(test)]
-#[test]
-fn depth_scope_respects_exchange_sequence_and_independent_print_time() {
-    let both = [true; 2];
-    let bid = [true, false];
-    let unknown = (false, [false; 2]);
-    assert_eq!(covered_ranks((8, 20), (7, 19), None, both), (true, both));
-    assert_eq!(covered_ranks((8, 20), (9, 21), Some(20), bid), (false, bid));
-    assert_eq!(covered_ranks((8, 20), (8, 20), Some(20), bid), unknown);
-    assert_eq!(covered_ranks((8, 20), (9, 19), Some(19), both), unknown);
-    assert_eq!(covered_ranks((8, 20), (8, 20), Some(21), both), unknown);
-    assert_eq!(covered_ranks((9, 21), (8, 20), Some(21), both), (true, both));
-}
 impl Engine {
     /// Fork the verified source prefix after fencing the former writer.
     /// RepairTorn reports and omits an incomplete final record. The source

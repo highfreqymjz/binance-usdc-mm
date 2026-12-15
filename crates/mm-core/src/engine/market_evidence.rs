@@ -1,0 +1,131 @@
+//! Exchange update IDs order the book feeds. Aggregate trades have a
+//! different ID space and invalidate only the side they could have served.
+use super::State;
+use crate::input::PublicStream;
+
+#[derive(Clone, Copy, Debug)]
+pub struct DepthEvidence {
+    reason: &'static str,
+    usable: bool,
+    book_matches: bool,
+    touch: [bool; 2],
+    pending: [bool; 2],
+}
+
+impl DepthEvidence {
+    pub fn reason(self) -> &'static str { self.reason }
+    pub fn usable(self) -> bool { self.usable }
+    pub fn book_matches(self) -> bool { self.book_matches }
+    pub fn touch(self) -> [bool; 2] { self.touch }
+    pub fn full(self) -> bool { self.book_matches && self.pending == [false; 2] }
+    pub fn class(self) -> usize {
+        if !self.usable { return 0; }
+        1 + usize::from(!self.book_matches) + 2 * usize::from(self.pending != [false; 2])
+    }
+    pub(super) fn permits(self, side: usize, price: i64, top: [i64; 2]) -> bool {
+        self.full() || self.usable && ((top[0] < price && price < top[1])
+            || (self.touch[side] && price == top[side]))
+    }
+
+    fn resolve(
+        (depth_id, depth_ms): (u64, u64), (id, top_ms): (u64, u64),
+        service: [Option<u64>; 2], same: [bool; 2],
+    ) -> Result<Self, &'static str> {
+        let ahead = id > depth_id;
+        if ahead && top_ms < depth_ms { return Err("Unknown: depth ticker time regression"); }
+        if !ahead && top_ms > depth_ms { return Err("Unknown: depth behind ticker time"); }
+        if !ahead && same != [true; 2] { return Err("Unknown: depth touch mismatch"); }
+        let pending = service.map(|ms| ms.is_some_and(|ms| ms > depth_ms));
+        let touch = std::array::from_fn(|s| same[s] && !pending[s]);
+        let reason = match (ahead, pending != [false; 2]) {
+            (false, false) => "aligned",
+            (true, false) => "Unknown: depth behind ticker sequence",
+            (false, true) => "Unknown: depth behind print",
+            (true, true) => "Unknown: depth behind ticker and print",
+        };
+        Ok(Self { reason, usable: true, book_matches: !ahead, touch, pending })
+    }
+}
+
+impl State {
+    pub fn depth_evidence(&self, now: u64) -> DepthEvidence {
+        self.depth_evidence_at(now, self.economic_bbo_at(now).ok().flatten())
+    }
+
+    pub(super) fn depth_evidence_at(&self, now: u64, ticker: Option<&crate::facts::Ticker>) -> DepthEvidence {
+        self.checked_depth_evidence(now, ticker).unwrap_or_else(|reason| DepthEvidence {
+            reason, usable: false, book_matches: false, touch: [false; 2], pending: [false; 2],
+        })
+    }
+
+    fn checked_depth_evidence(&self, now: u64, ticker: Option<&crate::facts::Ticker>) -> Result<DepthEvidence, &'static str> {
+        let depth = self.public_sources.get(PublicStream::DepthDelta.source())
+            .ok_or("Unknown: depth source absent")?;
+        let top = self.public_sources.get(PublicStream::BookTicker.source())
+            .ok_or("Unknown: depth ticker source absent")?;
+        let depth_ms = depth.last.as_ref().and_then(|o| o.transaction_ms)
+            .ok_or("Unknown: depth transaction time absent")?;
+        let top_ms = top.last.as_ref().and_then(|o| o.transaction_ms)
+            .ok_or("Unknown: depth ticker time absent")?;
+        let id = top.native_sequence.ok_or("Unknown: depth ticker sequence absent")?;
+        if !self.has_current_depth_coverage() { return Err("Unknown: depth coverage incomplete"); }
+        if self.current_depth_until_ns(now).is_none() { return Err("Unknown: depth transport unavailable"); }
+        if top.identified_gap() { return Err("Unknown: depth ticker gap"); }
+        if top.epoch != depth.epoch { return Err("Unknown: depth epoch mismatch"); }
+        if depth.native_sequence != Some(self.book.sequence) { return Err("Unknown: depth sequence mismatch"); }
+        let ticker = ticker
+            .ok_or("Unknown: depth has no current consistent ticker")?;
+        let tick = self.config.contract.units().tick;
+        if tick <= 0 || ticker.bid % tick != 0 || ticker.ask % tick != 0
+            || (ticker.ask - ticker.bid) / tick > self.config.contract.limits.quote_spread_ceiling_ticks()
+        {
+            return Err("Unknown: depth ticker outside contract support");
+        }
+        if top.last_receive_ns != ticker.receive_ns { return Err("Unknown: depth ticker cut mismatch"); }
+        match self.public_sources.get(PublicStream::AggregateTrade.source()) {
+            Some(prints) if prints.prints_continuous() && self.execution.print_ms.is_some()
+                && prints.native_sequence == self.last_public_trade.as_ref().map(|trade| trade.trade_id) => {}
+            None if self.last_public_trade.is_none() => {}
+            _ => return Err("Unknown: depth print continuity missing"),
+        }
+        DepthEvidence::resolve((self.book.sequence, depth_ms), (id, top_ms),
+            self.service_through_ms, self.matching_sides(ticker))
+    }
+
+    pub fn surface_metrics(&self, out: &mut Vec<(&'static str, i128)>) {
+        self.surface.metrics(out);
+        out.push(("surface_storage_bytes", crate::control::surface::STORAGE_BYTES as i128));
+    }
+
+    pub fn scale_metrics(&self) -> serde_json::Value { self.surface.scale_metrics() }
+
+    pub fn depth_diagnostics(&self, now: u64) -> serde_json::Value {
+        let evidence = self.depth_evidence(now);
+        let cursor = |stream: PublicStream| self.public_sources.get(stream.source()).map(|c| {
+            (c.epoch, c.native_sequence, c.last.as_ref().and_then(|o| o.transaction_ms), c.last_receive_ns)
+        });
+        serde_json::json!({
+            "cursor_fields": ["epoch", "native_id", "transaction_ms", "receive_ns"],
+            "ticker": cursor(PublicStream::BookTicker), "depth": cursor(PublicStream::DepthDelta),
+            "trade": cursor(PublicStream::AggregateTrade), "live_trade_ms": self.execution.print_ms,
+            "service_ms_bid_ask": self.service_through_ms, "queue_bid_ask": evidence.touch(),
+            "inside": evidence.usable(), "full": evidence.full(), "reason": evidence.reason()
+        })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn rank_requires_matching_side_and_unserved_cut() {
+    let resolve = DepthEvidence::resolve;
+    let both = [true; 2];
+    assert!(resolve((8, 20), (7, 19), [None, Some(20)], both).unwrap().full());
+    assert!(resolve((8, 20), (9, 19), [None; 2], both).is_err());
+    assert!(resolve((8, 20), (8, 20), [None; 2], [true, false]).is_err());
+    let partial = resolve((8, 20), (9, 21), [None, Some(22)], both).unwrap();
+    assert!(partial.permits(0, 10, [10, 13]));
+    assert!(!partial.permits(1, 13, [10, 13]));
+    assert!(!partial.permits(0, 9, [10, 13]));
+    assert!(partial.permits(1, 12, [10, 13]));
+    assert_eq!(resolve((8, 20), (8, 20), [Some(21), Some(22)], both).unwrap().touch(), [false; 2]);
+}

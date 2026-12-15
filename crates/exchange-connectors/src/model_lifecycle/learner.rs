@@ -87,11 +87,16 @@ pub struct Publication {
     pub encoded_at: std::time::Instant,
 }
 
-/// A settled flat Keep-only table cannot keep the solver and writer
-/// waiting on each other. Nonflat inventory and open execution always
-/// retain their normal retirement and reconciliation rules.
+/// A verified, quotable continuation stays in service even when flat.
+/// A settled flat Keep-only table must not pin an unusable basis.
+/// Open execution retains the retirement and reconciliation checks.
 pub(super) fn pins_epoch(state: &State, installed: Option<&ControlSnapshot>) -> bool {
-    installed.is_some() && (state.ledger.position != 0 || state.active_orders().next().is_some() || state.pending_commands().next().is_some())
+    installed.is_some_and(|control| {
+        (state.control_cuts_verified() && control.continuation.maximum_gross_lots > 0)
+            || state.ledger.position != 0
+            || state.active_orders().next().is_some()
+            || state.pending_commands().next().is_some()
+    })
 }
 
 impl Publication {
@@ -3794,6 +3799,7 @@ fn market_law(
         events: p.events,
         exposure_seconds: p.exposure_seconds,
         log_likelihood: p.log_likelihood,
+        poisson_log_likelihood: p.poisson_log_likelihood,
         scored_through: Watermark {
             sequence: p.scored_through.sequence,
             chain_sha256: p.scored_through.chain_hash.clone(),

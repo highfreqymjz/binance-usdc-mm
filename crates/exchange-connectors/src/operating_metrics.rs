@@ -324,6 +324,19 @@ impl Economics {
 
 #[derive(Clone, Default)]
 struct Totals {
+    frames: [u64; 7],
+    proposals_ready: u64,
+    decisions_applied: u64,
+    committed_commands: u64,
+    attempts_finished: [u64; 5],
+    handoffs: [u64; 5],
+    responses: [u64; 5],
+    depth_reason_ns: BTreeMap<&'static str, u64>,
+    depth_ns: [u64; 5],
+    scans: [u64; 31],
+    depth_scans: [u64; 5],
+    peak_weight_ppm: u64,
+    latest_scan: Option<mm_core::control::select::ScanEvidence>,
     elapsed_ns: u64,
     authorized_ns: u64,
     /// Authorized time with the book feed and the private/account facts
@@ -350,6 +363,13 @@ struct Totals {
     decisions_candidate: u64,
     decisions_baseline: u64,
     decisions_unknown: u64,
+    unknown_ticker_ahead: u64,
+    unknown_depth_other: u64,
+    unknown_settlement: u64,
+    unknown_clock_proof: u64,
+    unknown_path: u64,
+    unknown_other: u64,
+
     decisions_refused: u64,
     decisions_superseded: u64,
     decisions_without_ingress: u64,
@@ -389,6 +409,15 @@ struct Totals {
     scan_prices_uncovered: u64,
     scan_quantities_valued: u64,
     scan_no_service: u64,
+    scan_pair_quantities_domain: u64,
+    scan_pair_quantities_valued: u64,
+    scan_pair_nonpositive_leg: u64,
+    scan_pair_positive_blocked: u64,
+    scan_pair_crossed: u64,
+    scan_terminal_unavailable: u64,
+    scan_score_unavailable: u64,
+    scan_legal_refused: u64,
+    scan_positive_gain: u64,
     scan_mandate_refused: u64,
     scan_unsafe_pair: u64,
     scan_nonpositive_gain: u64,
@@ -554,6 +583,45 @@ impl Totals {
                 out.push((name, value));
             }
         };
+        for (name, count) in ["depth_snapshot_frames", "depth_delta_frames", "agg_trade_frames",
+            "ticker_frames", "mark_frames", "public_decode_errors", "private_frames"].into_iter().zip(self.frames) {
+            put(name, count.into());
+        }
+        for (name, ns) in ["depth_unknown_ns", "depth_aligned_ns", "depth_ticker_lead_ns",
+            "depth_service_lead_ns", "depth_both_lead_ns"].into_iter().zip(self.depth_ns) {
+            put(name, ns.into());
+        }
+        for (name, value) in ["depth_unavailable_scans", "depth_aligned_scans",
+            "depth_ticker_lead_scans", "depth_service_lead_scans", "depth_both_lead_scans"]
+            .into_iter().zip(self.depth_scans) {
+            put(name, value.into());
+        }
+        for (name, value) in ["partial_depth_scans", "exit_uncovered", "matched_paths_sum",
+            "ess_milli_sum", "scans_with_matches", "excluded_horizon", "excluded_release",
+            "excluded_lag", "excluded_spread", "missing_post", "missing_cancel", "missing_amend",
+            "post_time_unknown", "cancel_time_unknown", "amend_time_unknown",
+            "post_outcome_unknown", "cancel_outcome_unknown", "amend_outcome_unknown",
+            "depth_omitted_bid", "depth_omitted_ask", "pair_leaders_bid", "pair_leaders_ask",
+            "pair_blocked_bid", "pair_blocked_ask", "single_illegal", "single_unknown",
+            "single_nonpositive", "single_uncertain", "scans_with_economics", "scans_with_fills", "weighted_paths_sum"]
+            .into_iter().zip(self.scans) {
+            put(name, value.into());
+        }
+        put("scan_peak_weight_ppm", self.peak_weight_ppm.into());
+        put("proposals_ready", self.proposals_ready.into());
+        put("decisions_applied", self.decisions_applied.into());
+        put("committed_commands", self.committed_commands.into());
+        for (i, [attempt, sent, response]) in [
+            ["post_attempt_finished", "post_sent", "post_response"],
+            ["cancel_attempt_finished", "cancel_sent", "cancel_response"],
+            ["amend_attempt_finished", "amend_sent", "amend_response"],
+            ["reduce_attempt_finished", "reduce_sent", "reduce_response"],
+            ["unattributed_attempt_finished", "unattributed_sent", "unattributed_response"],
+        ].into_iter().enumerate() {
+            put(attempt, self.attempts_finished[i].into());
+            put(sent, self.handoffs[i].into());
+            put(response, self.responses[i].into());
+        }
         put("unauthorized_ns", i128::from(self.elapsed_ns - self.authorized_ns));
         put("observable_authorized_ns", i128::from(self.observable_authorized_ns));
         put("positive_b_ns", i128::from(self.positive_b_ns));
@@ -617,6 +685,13 @@ impl Totals {
         put("decisions_candidate", i128::from(self.decisions_candidate));
         put("decisions_baseline", i128::from(self.decisions_baseline));
         put("decisions_unknown", i128::from(self.decisions_unknown));
+        put("unknown_ticker_ahead", i128::from(self.unknown_ticker_ahead));
+        put("unknown_depth_other", i128::from(self.unknown_depth_other));
+        put("unknown_settlement", i128::from(self.unknown_settlement));
+        put("unknown_clock_proof", i128::from(self.unknown_clock_proof));
+        put("unknown_path", i128::from(self.unknown_path));
+        put("unknown_other", i128::from(self.unknown_other));
+
         put("decisions_refused", i128::from(self.decisions_refused));
         put("decisions_superseded", i128::from(self.decisions_superseded));
         put("decisions_blocked", i128::from(self.decisions_blocked));
@@ -648,6 +723,15 @@ impl Totals {
         put("scan_prices_uncovered", i128::from(self.scan_prices_uncovered));
         put("scan_quantities_valued", i128::from(self.scan_quantities_valued));
         put("scan_no_service", i128::from(self.scan_no_service));
+        put("scan_pair_quantities_domain", i128::from(self.scan_pair_quantities_domain));
+        put("scan_pair_quantities_valued", i128::from(self.scan_pair_quantities_valued));
+        put("scan_pair_nonpositive_leg", i128::from(self.scan_pair_nonpositive_leg));
+        put("scan_pair_positive_blocked", i128::from(self.scan_pair_positive_blocked));
+        put("scan_pair_crossed", i128::from(self.scan_pair_crossed));
+        put("scan_terminal_unavailable", i128::from(self.scan_terminal_unavailable));
+        put("scan_score_unavailable", i128::from(self.scan_score_unavailable));
+        put("scan_legal_refused", i128::from(self.scan_legal_refused));
+        put("scan_positive_gain", i128::from(self.scan_positive_gain));
         put("scan_mandate_refused", i128::from(self.scan_mandate_refused));
         put("scan_unsafe_pair", i128::from(self.scan_unsafe_pair));
         put("scan_nonpositive_gain", i128::from(self.scan_nonpositive_gain));
@@ -872,6 +956,12 @@ struct Valuation {
 /// The current window and the run so far, for the status snapshot.
 #[derive(Debug, Clone, Serialize)]
 pub struct OperatingStatus {
+    pub installed_market: serde_json::Value,
+    pub depth_evidence: serde_json::Value,
+    pub window_depth_unknown_ns: BTreeMap<&'static str, u64>,
+    pub run_depth_unknown_ns: BTreeMap<&'static str, u64>,
+    pub feature_calibration: serde_json::Value,
+    pub latest_scan: Option<mm_core::control::select::ScanEvidence>,
     pub window_inventory_release: Option<InventoryRelease>,
     pub run_inventory_release: Option<InventoryRelease>,
     /// Totals of the current window so far, by the field names of the
@@ -908,6 +998,9 @@ struct Valued {
 pub struct OperatingMetrics {
     last_print: Option<u64>,
     last_ns: u64,
+    depth_since_ns: u64,
+    depth_class: usize,
+    depth_reason: &'static str,
     held: Held,
     window: Totals,
     run: Totals,
@@ -974,6 +1067,9 @@ impl OperatingMetrics {
         let mut metrics = Self {
             last_print: state.last_public_trade.as_ref().map(|p| p.trade_id),
             last_ns: now_ns,
+            depth_since_ns: now_ns,
+            depth_class: state.depth_evidence(now_ns).class(),
+            depth_reason: state.depth_evidence(now_ns).reason(),
             held: Held::default(),
             window: Totals::default(),
             run: Totals::default(),
@@ -1015,6 +1111,37 @@ impl OperatingMetrics {
         metrics
     }
 
+    /// Account for intermediate alignment changes inside a bounded drain.
+    pub fn note_depth(&mut self, state: &State, now_ns: u64) {
+        let dt = now_ns.saturating_sub(self.depth_since_ns);
+        let previous = self.depth_class;
+        let reason = self.depth_reason;
+        self.each(|t| {
+            t.depth_ns[previous] += dt;
+            if previous == 0 && dt > 0 {
+                *t.depth_reason_ns.entry(reason).or_default() += dt;
+            }
+        });
+        self.depth_since_ns = self.depth_since_ns.max(now_ns);
+        let current = state.depth_evidence(self.depth_since_ns);
+        self.depth_class = current.class();
+        self.depth_reason = current.reason();
+    }
+
+    /// Count dequeued wire frames before Core acceptance or deduplication.
+    pub fn note_frame(&mut self, body: &crate::stream::Body) {
+        use mm_core::input::PublicStream::*;
+        let i = match body {
+            crate::stream::Body::Public(frame) => match frame.event.as_ref().map(|e| e.source.stream) {
+                Ok(DepthSnapshot) => 0, Ok(DepthDelta) => 1, Ok(AggregateTrade) => 2,
+                Ok(BookTicker) => 3, Ok(Mark) => 4, Err(_) => 5,
+            },
+            crate::stream::Body::Private(_) => 6,
+            _ => return,
+        };
+        self.each(|t| t.frames[i] += 1);
+    }
+
     fn each(&mut self, mut add: impl FnMut(&mut Totals)) {
         add(&mut self.window);
         add(&mut self.run);
@@ -1034,6 +1161,7 @@ impl OperatingMetrics {
         ingress: Option<(bool, u64)>,
         latency: &mut Latency,
     ) {
+        self.note_depth(state, now_ns);
         let dt = now_ns.saturating_sub(self.last_ns);
         self.last_ns = self.last_ns.max(now_ns);
         let now_ns = self.last_ns;
@@ -1732,6 +1860,13 @@ impl OperatingMetrics {
     /// the refill's valuation and what an empty side is attributed to until
     /// the orders, the commands or the gates change.
     pub fn note_decision(&mut self, note: &DecisionNote, latency: &mut Latency) {
+        self.each(|totals| {
+            totals.proposals_ready += u64::from(note.cut_to_proposal_ns.is_some());
+            if note.applied_at_ns.is_some() && !note.superseded && let Some(record) = &note.record {
+                totals.decisions_applied += 1;
+                totals.committed_commands += record.plan.commands.len() as u64;
+            }
+        });
         if note.elapsed_ns > 0 {
             latency.record(Stage::DecisionCompute, note.elapsed_ns);
         }
@@ -1813,15 +1948,53 @@ impl OperatingMetrics {
             }
         }
         let decision = &record.decision;
-        let scan = decision.live_scan.unwrap_or_default();
+        let empty_scan = Default::default();
+        let scan = decision.live_scan.as_ref().unwrap_or(&empty_scan);
         let omitted = decision.omitted_count() as u64;
         let sends = matches!(decision.choice, Choice::Candidate(_)) && !record.plan.commands.is_empty();
         self.each(|totals| {
             totals.decisions += 1;
+            if decision.live_scan.is_some() {
+                let e = scan.evidence;
+                totals.latest_scan = Some(e);
+                let [h, r, l, spread] = e.match_excluded;
+                let [post, cancel, amend] = e.operation_missing;
+                let [pt, ct, at] = e.timing_missing.map(u64::from);
+                let [po, co, ao] = e.outcome_missing.map(u64::from);
+                let sum = |[a, b]: [u64; 2]| a.saturating_add(b);
+                if let Some(count) = totals.depth_scans.get_mut(usize::from(e.depth_class)) {
+                    *count = count.saturating_add(1);
+                }
+                let values: [u64; 31] = [
+                    matches!(e.depth_class, 2..=4).into(), e.exit_uncovered, e.matched, e.effective_milli,
+                    (e.matched > 0).into(), h, r, l, spread, post, cancel, amend, pt, ct, at, po, co, ao,
+                    e.depth_omitted[0], e.depth_omitted[1], e.pair_leaders[0], e.pair_leaders[1],
+                    e.pair_blocked[0], e.pair_blocked[1], sum(e.single_illegal), sum(e.single_unknown),
+                    sum(e.single_nonpositive), sum(e.single_uncertain),
+                    e.economics.is_some().into(), e.fills_ppm.is_some().into(), e.weighted_paths,
+                ];
+                for (total, value) in totals.scans.iter_mut().zip(values) {
+                    *total = total.saturating_add(value);
+                }
+                totals.peak_weight_ppm = totals.peak_weight_ppm.max(e.max_weight_ppm);
+            }
             match decision.choice {
                 Choice::Candidate(_) => totals.decisions_candidate += 1,
                 Choice::Baseline => totals.decisions_baseline += 1,
-                Choice::Unknown(_) => totals.decisions_unknown += 1,
+                Choice::Unknown(ref reason) => {
+                    totals.decisions_unknown += 1;
+                    let cause = match reason.as_str() {
+                        "Unknown: depth behind ticker time" =>
+                            &mut totals.unknown_ticker_ahead,
+                        "Unknown: execution crosses funding settlement" => &mut totals.unknown_settlement,
+                        "Unknown: execution exceeds exchange clock proof" => &mut totals.unknown_clock_proof,
+                        r if r.starts_with("Unknown: path ") => &mut totals.unknown_path,
+                        r if r.starts_with("Unknown: depth ") || r.starts_with("Unknown: surface ") =>
+                            &mut totals.unknown_depth_other,
+                        _ => &mut totals.unknown_other,
+                    };
+                    *cause += 1;
+                }
             }
             totals.decisions_uncovered += u64::from(scan.prices_uncovered > 0);
             totals.decision_peak_reserved_bytes = totals.decision_peak_reserved_bytes.max(scan.peak_reserved_bytes);
@@ -1845,6 +2018,15 @@ impl OperatingMetrics {
             totals.scan_prices_uncovered += u64::from(scan.prices_uncovered);
             totals.scan_quantities_valued = totals.scan_quantities_valued.saturating_add(scan.quantities_valued);
             totals.scan_no_service = totals.scan_no_service.saturating_add(scan.no_service);
+            totals.scan_pair_quantities_domain = totals.scan_pair_quantities_domain.saturating_add(scan.pair_quantities_domain);
+            totals.scan_pair_quantities_valued = totals.scan_pair_quantities_valued.saturating_add(scan.pair_quantities_valued);
+            totals.scan_pair_nonpositive_leg = totals.scan_pair_nonpositive_leg.saturating_add(scan.pair_nonpositive_leg);
+            totals.scan_pair_positive_blocked = totals.scan_pair_positive_blocked.saturating_add(scan.pair_positive_blocked);
+            totals.scan_pair_crossed = totals.scan_pair_crossed.saturating_add(scan.pair_crossed);
+            totals.scan_terminal_unavailable = totals.scan_terminal_unavailable.saturating_add(scan.terminal_unavailable);
+            totals.scan_score_unavailable = totals.scan_score_unavailable.saturating_add(scan.score_unavailable);
+            totals.scan_legal_refused = totals.scan_legal_refused.saturating_add(scan.legal_refused);
+            totals.scan_positive_gain = totals.scan_positive_gain.saturating_add(scan.positive_gain);
             totals.scan_mandate_refused = totals.scan_mandate_refused.saturating_add(scan.mandate_refused);
             totals.scan_unsafe_pair = totals.scan_unsafe_pair.saturating_add(scan.unsafe_pair);
             totals.scan_nonpositive_gain = totals.scan_nonpositive_gain.saturating_add(scan.nonpositive_gain);
@@ -1930,6 +2112,20 @@ impl OperatingMetrics {
     /// The local times of an order write that just finished.
     pub fn note_send(&mut self, trace: &SendTrace, state: &State, latency: &mut Latency) {
         let intent = state.commands.get(&trace.command_id);
+        let operation = match intent.map(|i| &i.command.action) {
+            Some(Action::Post { .. }) => 0,
+            Some(Action::Cancel { .. }) => 1,
+            Some(Action::Amend { .. }) => 2,
+            Some(Action::Reduce { .. }) => 3,
+            None => 4,
+        };
+        // A completed write trace can lack a socket handoff. A response
+        // can be a refusal. Only private evidence establishes effect.
+        self.each(|totals| {
+            totals.attempts_finished[operation] += 1;
+            totals.handoffs[operation] += u64::from(trace.send_ns.is_some());
+            totals.responses[operation] += u64::from(trace.response_ns.is_some());
+        });
         if let Some(intent) = intent {
             latency.record(Stage::DecisionToAttempt, trace.attempt_ns.saturating_sub(intent.created_ns));
         }
@@ -2056,6 +2252,7 @@ impl OperatingMetrics {
         if let Some(unpaired) = wealth.unpaired_18 {
             levels.push(("unpaired_mtm_18", unpaired));
         }
+        state.surface_metrics(&mut levels);
         if let Some(market) = &state.market { market.flow_metrics(&mut levels); }
         let required_atoms_per_second = state.config.volume_progress.as_ref()
             .and_then(|v| v.required_rate(state, self.last_ns))
@@ -2108,6 +2305,12 @@ impl OperatingMetrics {
     pub fn status(&self, state: &State, latency: &Latency, log: &RunLog) -> OperatingStatus {
         let now = self.now(state, log);
         OperatingStatus {
+            installed_market: state.hawkes_diagnostics(self.last_ns),
+            depth_evidence: state.depth_diagnostics(self.last_ns),
+            window_depth_unknown_ns: self.window.depth_reason_ns.clone(),
+            run_depth_unknown_ns: self.run.depth_reason_ns.clone(),
+            feature_calibration: state.scale_metrics(),
+            latest_scan: self.run.latest_scan,
             window_inventory_release: self.release_window.clone()
                 .and_then(|clock| clock.finish(self.last_ns, state.ledger.position).ok()),
             run_inventory_release: self.release_run.clone()
@@ -2127,6 +2330,17 @@ impl OperatingMetrics {
     /// Ends the window: its record (`Latency::flush` adds the window's
     /// latency segments and emits it) and a new window from now.
     pub fn close_window(&mut self, state: &State, log: &RunLog) -> Event {
+        // Separate payloads retain independent runlog size bounds.
+        for (reason, value) in [
+            (Reason::InstalledMarket, state.hawkes_diagnostics(self.last_ns)),
+            (Reason::FeatureCalibration, state.scale_metrics()),
+            (Reason::MarketEvidence, serde_json::json!({
+                "unknown_ns_by_reason": self.window.depth_reason_ns,
+                "depth": state.depth_diagnostics(self.last_ns), "last_scan": self.window.latest_scan,
+            })),
+        ] {
+            log.emit(Event::new(Category::Operating, reason).state_sequence(state.sequence).diagnostic(value));
+        }
         let mut event = Event::new(Category::Operating, Reason::OperatingWindow)
             .state_sequence(state.sequence);
         let now = self.now(state, log);

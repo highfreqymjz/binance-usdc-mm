@@ -18,7 +18,8 @@ use serde::Serialize;
 use std::cell::RefCell;
 #[derive(Clone)]
 pub struct Session {
-    pub binding: Binding,
+    binding: Binding,
+    adapter_fingerprint: String,
     last_private_transport_ns: u64,
     last_public_transport_ns: u64,
     last_depth_transport_ns: u64,
@@ -351,12 +352,16 @@ impl Session {
     /// Create the Binance-to-Core session boundary. Model support belongs to
     /// the installed release and is validated when that release is configured.
     pub fn new(binding: Binding, engine: &Engine) -> Result<Self> {
+        // The daemon binds the engine before opening its streams.
         binding.check_state(engine.state())?;
+        let adapter_fingerprint = engine.state().adapter_binding.clone()
+            .ok_or("session requires a bound engine")?;
         crate::model_lifecycle::resource_pressure::start_observer();
         let identity = binding.contract.identity.clone();
         let market = MarketAdapter::new(binding.venue, identity.clone(), engine.state())?;
         Ok(Self {
             binding,
+            adapter_fingerprint,
             last_private_transport_ns: 0,
             last_public_transport_ns: 0,
             last_depth_transport_ns: 0,
@@ -407,6 +412,20 @@ impl Session {
             private_ping: None,
             waker: None,
         })
+    }
+    pub(crate) fn binding(&self) -> &Binding {
+        &self.binding
+    }
+    // Neither the session binding nor its namespace can change in place.
+    // Still reject a different engine before consuming any of its facts.
+    fn check_engine(&self, engine: &Engine) -> Result<()> {
+        let state = engine.state();
+        if state.adapter_binding.as_ref() != Some(&self.adapter_fingerprint)
+            || state.config.contract != self.binding.contract
+        {
+            return Err("session/engine binding mismatch".into());
+        }
+        Ok(())
     }
     pub(crate) fn bind_private_ping(&mut self, ping: crate::stream::PingNow) {
         self.private_ping = Some(ping);
@@ -480,7 +499,7 @@ impl Session {
     /// Derive health only from committed facts and proven transport state.
     /// This method never manufactures account reconciliation or posterior state.
     pub fn refresh_health(&self, engine: &mut Engine, now_ns: u64) -> Result<()> {
-        self.binding.bind_engine(engine)?;
+        self.check_engine(engine)?;
         use mm_core::health::{FeedHealth, SystemHealth};
         let state = engine.state();
         let ttl = state
@@ -1023,7 +1042,7 @@ impl Session {
             rate_limits,
             max_open_orders: Some(max_open_orders),
         };
-        self.binding.bind_engine(engine)?;
+        self.check_engine(engine)?;
         self.apply_frame(
             engine,
             Frame {
@@ -1061,7 +1080,7 @@ impl Session {
         if sampled_receive_ns.is_some_and(|sampled| sampled > receive_ns) {
             return Err("sampled public receive time exceeds the ordered receipt time".into());
         }
-        self.binding.bind_engine(engine)?;
+        self.check_engine(engine)?;
         if let Some(connection) = connection {
             if self
                 .last_public_connection
@@ -1266,7 +1285,7 @@ impl Session {
         wall_time_ns: Option<u64>,
         connection: Option<u32>,
     ) -> Result<u64> {
-        self.binding.check_state(engine.state())?;
+        self.check_engine(engine)?;
         if let Some(connection) = connection {
             if self
                 .last_private_connection
@@ -1520,7 +1539,6 @@ impl Session {
         apply_ns: u64,
         wall_time_ns: Option<u64>,
     ) -> Result<u64> {
-        self.binding.bind_engine(engine)?;
         let evidence = evidence?;
         // The name of an unknown event is the venue's own text: it is
         // logged, never a key of the journal's source table.
@@ -1704,7 +1722,7 @@ impl Session {
         result
     }
     pub fn disconnect(&mut self, engine: &mut Engine, private: bool) -> Result<()> {
-        self.binding.bind_engine(engine)?;
+        self.check_engine(engine)?;
         if private {
             self.deferred_account = None;
             engine.apply(Event::Trip {
@@ -1719,7 +1737,7 @@ impl Session {
     /// The public connection's evidence ends here: the book is invalid until
     /// a fresh snapshot, for `reason`.
     pub fn disconnect_public(&mut self, engine: &mut Engine, reason: &str) -> Result<()> {
-        self.binding.bind_engine(engine)?;
+        self.check_engine(engine)?;
         engine.apply(Event::BookInvalid {
             reason: reason.into(),
         })?;
@@ -1751,7 +1769,7 @@ impl Session {
         now_ns: u64,
         apply_ns: u64,
     ) -> Result<u64> {
-        self.binding.bind_engine(engine)?;
+        self.check_engine(engine)?;
         let source = if private {
             "private/transport"
         } else if depth {
@@ -1812,7 +1830,7 @@ impl Session {
         mut extra: Vec<mm_core::input::Fact>,
         now_ns: u64,
     ) -> Result<bool> {
-        self.binding.bind_engine(engine)?;
+        self.check_engine(engine)?;
         let private::FillBatch {
             mut facts,
             external,
@@ -1887,7 +1905,7 @@ impl Session {
         reason: &str,
         now_ns: u64,
     ) -> Result<bool> {
-        self.binding.bind_engine(engine)?;
+        self.check_engine(engine)?;
         if self.fee_schedule_expired.is_some() {
             return Ok(false);
         }
@@ -1914,10 +1932,10 @@ impl Session {
         self.clear_watchdog_halt_on_reconcile = clear;
     }
     /// Halts a complete reconciliation clears.
-    pub(crate) fn reconcile_clears(&self) -> Vec<&'static str> {
+    pub(crate) fn reconcile_clears(&self) -> impl Iterator<Item = &'static str> {
         // Account restrictions can persist after a successful reconcile and
         // are released through the explicit operator halt-clear path.
-        let mut halts = vec![
+        [
             "private_evidence_invalid",
             "private_stream_gap",
             // A delta before its snapshot: a complete reconciliation covers
@@ -1932,17 +1950,10 @@ impl Session {
             // Latched after too many unconverged cycles; a clean one is the
             // convergence it waited for.
             crate::driver::RECOVERY_NOT_CONVERGING_HALT,
-        ];
-        if self.clear_shutdown_on_reconcile {
-            halts.push(mm_core::engine::SHUTDOWN_HALT);
-        }
-        if self.clear_clock_halt_on_reconcile {
-            halts.push(crate::clock_check::SERVER_CLOCK_HALT);
-        }
-        if self.clear_watchdog_halt_on_reconcile {
-            halts.push("watchdog_unavailable");
-        }
-        halts
+        ].into_iter()
+            .chain(self.clear_shutdown_on_reconcile.then_some(mm_core::engine::SHUTDOWN_HALT))
+            .chain(self.clear_clock_halt_on_reconcile.then_some(crate::clock_check::SERVER_CLOCK_HALT))
+            .chain(self.clear_watchdog_halt_on_reconcile.then_some("watchdog_unavailable"))
     }
     pub fn recover(
         &mut self,
@@ -1951,7 +1962,6 @@ impl Session {
         orders: &[crate::private::Order],
     ) -> Result<mm_core::recovery::Report> {
         let snapshot = crate::reconcile::snapshot(&self.binding, engine.state(), coverage, orders)?;
-        self.binding.bind_engine(engine)?;
         engine.apply(Event::Reconciliation(Box::new(snapshot)))?;
         let report = engine
             .state()

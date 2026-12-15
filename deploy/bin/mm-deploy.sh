@@ -5,6 +5,7 @@
 #   bash mm-deploy.sh stop    HOST
 #   bash mm-deploy.sh restart HOST
 #   bash mm-deploy.sh status  HOST
+#   bash mm-deploy.sh audit-handoff HOST STAGED_RELEASE_SHA256
 #   bash mm-deploy.sh update  HOST OUT_DIR --toolchain VERSION [cross-build options]
 #
 # One fixed instance ("mm"): one Trader (mm-real@mm) and its independent
@@ -22,7 +23,7 @@
 # status   release, services, memory and the last stop report.
 set -euo pipefail
 usage() {
-  sed -n '4,8p' "${BASH_SOURCE[0]}" | sed 's/^# *//' >&2
+  sed -n '4,9p' "${BASH_SOURCE[0]}" | sed 's/^# *//' >&2
   exit 64
 }
 (( $# >= 2 )) || usage
@@ -499,9 +500,123 @@ stage_release() {
   fi
 }
 
+# Offline, read-only evidence inspection. No promotion, ledger conversion,
+# service control or permission to use a different state format.
+audit_handoff() {
+  local release=$1 source target old new primary emergency report
+  [[ $release =~ ^[0-9a-f]{64}$ ]] || return 64
+  source=$(realpath -e /opt/mm/current)
+  target=/opt/mm/releases/$release
+  [[ $source =~ ^/opt/mm/releases/[0-9a-f]{64}$ && $target == "$(realpath -e "$target")" ]] || return 3
+  for unit in "$real" "$watchdog"; do
+    [[ $(systemctl show "$unit" -p ActiveState --value) =~ ^(inactive|failed)$ &&
+       $(systemctl show "$unit" -p MainPID --value) == 0 ]] || {
+      echo "writer still active; keep protecting; audit requires a stopped cut" >&2
+      return 3
+    }
+  done
+  [[ ! -e $dir/handback.pending && ! -e $dir/compliance_halt.json &&
+     -f $dir/emergency/core.wal && -f $dir/core.wal ]] || return 3
+  for path in "$source" "$target"; do
+    python3 -I "$source/bin/mm-release-manifest.py" "$path" --expected "$(basename "$path")" \
+      --machine "$(uname -m)" --production >/dev/null
+  done
+  old=$(versions "$source/bin/exchange-connectors")
+  new=$(versions "$target/bin/exchange-connectors")
+  check_instance "$target/bin"
+  primary=$(handback_verify "$dir/core.wal")
+  emergency=$(handback_verify "$dir/emergency/core.wal")
+  verify_exposure "$dir/core.wal"
+  verify_exposure "$dir/emergency/core.wal"
+  verify_watchdog_cut "$emergency"
+  verify_instance
+  report=$(as_mm python3 -I - "$dir" "$primary" "$emergency" "$old" "$new" "$checked_config" \
+    "$(basename "$source")" "$release" <<'PYAUDIT'
+import gzip, hashlib, json, pathlib, re, stat, sys, time
+root, primary, emergency, old, new, config_hash, source, target = sys.argv[1:]
+root = pathlib.Path(root)
+old, new = json.loads(old), json.loads(new)
+def check(ok, error):
+    if not ok:
+        sys.exit(error)
+def regular(path):
+    check(stat.S_ISREG(path.lstat().st_mode), "unexpected evidence file type")
+    return path
+def read(path):
+    return json.loads(regular(path).read_bytes())
+def digest(path):
+    h = hashlib.sha256()
+    with regular(path).open("rb") as stream:
+        for part in iter(lambda: stream.read(65536), b""):
+            h.update(part)
+    return h.hexdigest()
+config = read(root / "config.json")
+check(digest(root / "config.json") == config_hash, "config changed")
+execution = config["execution"]
+authority = read(pathlib.Path(execution["authority"]))
+lease = authority["lease"]
+check(hashlib.sha256(json.dumps(lease, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+      == authority["hash"] and lease["epoch"] == execution["clock_epoch"]
+      and lease["last_lower_ns"] <= lease["valid_until_ns"] <= time.monotonic_ns(),
+      "writer lease not expired or identity mismatch")
+for folder in (root, root / "emergency"):
+    status = read(folder / "status.json")
+    check(all(type(status[k]) is int and status[k] == 0 for k in
+          ("position", "active_orders", "pending_commands", "unknown_commands", "missing_fees", "consumed_loss"))
+          and status["recovery_issues"] == [], "unresolved exposure, accounting or mandate consumption")
+for versions in (old, new):
+    check(re.fullmatch(r"trader-learning-v[0-9]+\.json\.gz", versions["learning_checkpoint"]),
+          "invalid checkpoint identity")
+path = regular(root / old["learning_checkpoint"])
+check(path.stat().st_size <= 256 << 20, "unbounded checkpoint")
+with gzip.open(path, "rb") as raw:
+    # The checkpoint writer emits the watermark before the learner state.
+    # Check the gzip trailer without retaining either learner in memory.
+    header = raw.read(65536)
+    match = re.match(rb'^\{"schema":(\d+),"binding":"([0-9a-f]+)","progress":\{"sequence":(\d+),"chain_hash":"([0-9a-f]{64})",', header)
+    check(match, "checkpoint header not identified")
+    size = len(header)
+    while chunk := raw.read(65536):
+        size += len(chunk)
+        check(size <= 2 << 30, "unbounded decoded checkpoint")
+cut = int(match[3])
+check(0 < cut <= int(primary.split()[0]), "learning cut outside primary chain")
+# Verify the learning cut against a retained original record. A pruned
+# watermark needs independent archive evidence, never assume it matches.
+def at_cut():
+    for segment in [root / "core.wal", *sorted(root.glob("core.wal.seg*"))]:
+        with regular(segment).open("rb") as stream:
+            stream.seek(48)
+            while length := stream.read(4):
+                n = int.from_bytes(length, "little")
+                check(len(length) == 4 and 0 < n <= config["maximum_record_bytes"], "invalid frame")
+                body, sha = stream.read(n), stream.read(32)
+                check(len(body) == n and hashlib.sha256(body).digest() == sha, "frame hash mismatch")
+                if sha.hex() == match[4].decode():
+                    return json.loads(body)["sequence"] == cut
+    return False
+check(at_cut(), "checkpoint chain anchor unavailable")
+print(json.dumps(dict(source=source, target=target, source_formats=old, target_formats=new,
+      primary=primary, emergency=emergency, config_sha256=config_hash,
+      authority_term=lease["term"], learning_sequence=cut, learning_schema=int(match[1]),
+      learning_sha256=digest(path), same_format=old == new, activation_authorized=False)))
+PYAUDIT
+  ) || return 3
+  [[ $(handback_verify "$dir/core.wal") == "$primary" &&
+     $(handback_verify "$dir/emergency/core.wal") == "$emergency" ]] || return 3
+  verify_instance || return 3
+  [[ $(realpath -e /opt/mm/current) == "$source" ]] || return 3
+  for unit in "$real" "$watchdog"; do
+    [[ $(systemctl show "$unit" -p ActiveState --value) =~ ^(inactive|failed)$ &&
+       $(systemctl show "$unit" -p MainPID --value) == 0 ]] || return 3
+  done
+  printf '%s\n' "$report"
+}
+
 operation=$1
 shift
 case $operation in
+  audit-handoff) audit_handoff "$1" ;;
   start) do_start ;;
   stop) do_stop ;;
   restart)
@@ -530,6 +645,9 @@ server() {
 }
 
 case $operation in
+  audit-handoff)
+    (( $# == 1 )) && [[ $1 =~ ^[0-9a-f]{64}$ ]] || usage
+    server audit-handoff "$1" ;;
   start|stop|restart|status)
     (( $# == 0 )) || usage
     server "$operation"

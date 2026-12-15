@@ -62,19 +62,14 @@ pub fn fills(
 pub fn orders(binding: &Binding, rows: &[Value]) -> Result<Vec<Order>> {
     let mut out = std::collections::BTreeMap::new();
     for row in rows {
-        let parsed = crate::reconcile::order_status(
-            binding,
-            &serde_json::to_vec(row).map_err(|e| e.to_string())?,
-        )?;
-        for order in parsed {
-            // Overlapping history pages may repeat the same evidence.
-            // Conflicting versions require a fresh cut, never last-write-wins.
-            match out.entry(order.exchange_order_id.clone()) {
-                std::collections::btree_map::Entry::Vacant(entry) => { entry.insert(order); }
-                std::collections::btree_map::Entry::Occupied(entry) => {
-                    if entry.get().evidence_hash != order.evidence_hash {
-                        return Err("conflicting order history across pages".into());
-                    }
+        let evidence = hash(&serde_json::to_vec(row).map_err(|e| e.to_string())?);
+        let order = crate::reconcile::order_row(binding, row, evidence)?;
+        // Overlapping pages may repeat evidence, never overwrite a conflict.
+        match out.entry(order.exchange_order_id.clone()) {
+            std::collections::btree_map::Entry::Vacant(entry) => { entry.insert(order); }
+            std::collections::btree_map::Entry::Occupied(entry) => {
+                if entry.get().evidence_hash != order.evidence_hash {
+                    return Err("conflicting order history across pages".into());
                 }
             }
         }

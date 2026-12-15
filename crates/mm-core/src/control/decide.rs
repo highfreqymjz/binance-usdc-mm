@@ -1,4 +1,5 @@
 use super::interval::Interval;
+use super::select::ScanEvidence;
 use super::inventory::SolverWork;
 use super::select::{Candidate, CandidateKind, ControlInputs, JointLeg};
 use crate::Result;
@@ -28,8 +29,16 @@ pub(crate) struct SideCoverage {
 /// counts"). Plan counts saturate at u64::MAX.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Coverage {
+    pub candidates: Vec<[i64; 5]>,
     pub reference_lots: i64,
     pub matched_rows: usize,
+    pub pair_nonpositive_leg: u64,
+    pub pair_positive_blocked: u64,
+    pub pair_crossed: u64,
+    pub terminal_unavailable: u64,
+    pub score_unavailable: u64,
+    pub legal_refused: u64,
+    pub positive_gain: u64,
     pub no_service: u64,
     pub mandate_refused: u64,
     pub unsafe_pair: u64,
@@ -37,6 +46,8 @@ pub(crate) struct Coverage {
     pub uncertain_gain: u64,
     // Signed utility differences in trillionths, never used for selection.
     pub best_rejected_pico: Option<[i64; 2]>,
+    pub rejected_index: Option<usize>,
+    pub rejected_opening_nano: Option<[i64; 5]>,
     /// Plans of the covered legal domain: Keep, one-sided, non-crossing pairs.
     pub plans: u64,
     /// Plans the enumeration reached (valued or omitted with a reason).
@@ -137,25 +148,28 @@ use super::{
     },
     surface::{Action as Move, BookCut, Economics, GRID, KeepValue, Leg, Query, Score, Surface},
 };
+fn median_answer(points: &[super::model::ConfirmationLatencyPoint]) -> Option<f64> {
+    let total = points.last()?.point;
+    if !total.is_finite() || total <= 0. { return None; }
+    points.iter().find(|p| p.point >= total * 0.5)
+        .map(|p| p.seconds).filter(|seconds| seconds.is_finite() && *seconds > 0.)
+}
+
 pub(crate) fn timing(model: &Model) -> Result<(u64, u64, u64)> {
-    // Round observed latency and memory half-life to dyadic ns buckets to
-    // allow neighboring calibrations to share the same frozen time boundary.
-    let law = model
-        .execution
-        .confirmation_latency
-        .as_ref()
-        .ok_or("Unknown: no latency observations")?;
-    let lag = law
-        .answered
-        .iter()
-        .filter_map(|points| {
-            let total = points.last()?.point;
-            points
-                .iter()
-                .find(|p| p.point >= total * 0.5)
-                .map(|p| p.seconds)
-        })
-        .reduce(f64::max)
+    observed_timing(model, &mut [false; 3])
+}
+
+fn observed_timing(model: &Model, missing: &mut [bool; 3]) -> Result<(u64, u64, u64)> {
+    // Share the same median observations with operation eligibility.
+    let law = model.execution.confirmation_latency.as_ref();
+    let medians: [Option<f64>; 3] = std::array::from_fn(|i| {
+        law.and_then(|clock| median_answer(&clock.answered[i]))
+    });
+    *missing = medians.map(|v| v.is_none());
+    if law.is_none() {
+        return Err("Unknown: no latency observations".into());
+    }
+    let lag = medians.into_iter().flatten().reduce(f64::max)
         .ok_or("Unknown: no command times")?;
     let (beta, slow) = model
         .market
@@ -199,14 +213,14 @@ fn pressure(m: &Model, memory: &[Vec<f64>], features: &[f64]) -> Result<(f64, [f
             MarkDown => 9,
         };
         channels[index] += r;
+        let amount = r * channel.mark_scale;
         if index < 2 {
-            channels[10 + index] += r * channel.mark_scale
+            channels[10 + index] += amount
         }
         let direction = match channel.kind {
             ConsumeBid | RemoveBid | AddAsk | ReferenceDown | MarkDown => -1.,
             ConsumeAsk | RemoveAsk | AddBid | ReferenceUp | MarkUp => 1.,
         };
-        let amount = r * channel.mark_scale;
         imbalance += direction * amount;
         flow += amount;
     }
@@ -281,7 +295,7 @@ pub(crate) fn observation(
 struct Cut<'a> {
     horizon: u64,
     lag: u64,
-    release: u64,
+    timed: [bool; 3],
     outcomes: [(Option<f64>, Option<f64>); 3],
     tilt: [f64; 2],
     post_shift: [f64; 2],
@@ -297,19 +311,43 @@ fn prepare<'a>(
     c: &ControlInputs<'_>,
     m: &Model,
     valuation: Option<&mut dyn SolverWork>,
+    evidence: &mut ScanEvidence,
 ) -> Result<Cut<'a>> {
-    let (h, l, release) = timing(m)?;
+    let clock = m.execution.confirmation_latency.as_ref();
+    for i in 0..3 {
+        evidence.outcome_missing[i] = clock.is_none_or(|law| {
+            law.basis[i].rejection_share.is_none() || (i == 2 && law.basis[i].termination_share.is_none())
+        });
+        if let Some(law) = clock {
+            evidence.channel_samples[i] = law.basis[i].channel_samples;
+            evidence.own_samples[i] = law.basis[i].own_samples;
+        }
+    }
+    let (h, l, release) = observed_timing(m, &mut evidence.timing_missing)?;
     if c.official_mark.price_atoms <= 0
         || c.official_mark.receive_ns > c.now_ns
         || c.isolated_basis.is_some_and(|[lo, hi]| lo > hi)
     {
         return Err("Unknown: accounting boundary".into());
     }
-    if !c.aligned_depth {
-        return Err("Unknown: full depth not aligned with touch and prints".into());
+    // A native top may only narrow public support when its update
+    // follows a continuous depth cut. Final Maker checks still require
+    // the independently validated depth and execution evidence.
+    if let Some(reason) = c.depth_refusal {
+        return Err(reason.into());
     }
-    if c.now_ns.saturating_add(h + release) >= c.funding_review_limit_ns {
-        return Err("Unknown: execution and release reach funding or clock boundary".into());
+    let top = c.economic_bbo.ok_or("Unknown: depth has no current consistent ticker")?;
+    let end = c.now_ns.checked_add(h).and_then(|t| t.checked_add(release))
+        .ok_or("Unknown: execution horizon overflows clock")?;
+    if end >= c.earliest_funding_ns {
+        return Err("Unknown: execution crosses funding settlement".into());
+    }
+    if end >= c.funding_review_limit_ns {
+        return Err("Unknown: execution exceeds exchange clock proof".into());
+    }
+    if end >= super::publication::fee_schedule_until(c.contract, c.now_ns)?.unwrap_or(u64::MAX)
+    {
+        return Err("Unknown: fee schedule changes within execution horizon".into());
     }
     let mut b = surface.current();
     (b.pressure, b.channels) = pressure(
@@ -317,12 +355,53 @@ fn prepare<'a>(
         &c.memory_h,
         c.features.as_deref().ok_or("Unknown: features")?,
     )?;
-    if b.price != [c.touch.bid_ticks, c.touch.ask_ticks] || b.at != c.book.receive_ns {
-        return Err("Unknown: surface and book disagree".into());
+    if b.at == 0 {
+        return Err("Unknown: surface lacks active depth cut".into());
     }
-    let mut q = surface
-        .window(b, h, l, release)
-        .ok_or("Unknown: insufficient paired support")?;
+    if b.at != c.book.receive_ns {
+        return Err("Unknown: surface depth timestamp mismatch".into());
+    }
+    if b.price != [c.touch.bid_ticks, c.touch.ask_ticks] {
+        return Err("Unknown: surface depth price mismatch".into());
+    }
+    if !c.aligned_depth {
+        // Keep Flow and multi-level imbalance at their observation watermarks.
+        // Replace executable prices and sizes atomically. Never carry stale
+        // deep capacity into the initial inventory sweep.
+        for (s, (price, size)) in [(top.bid, top.bid_quantity), (top.ask, top.ask_quantity)]
+            .into_iter().enumerate()
+        {
+            if c.tick_atoms <= 0 || c.lot_atoms <= 0 || price <= 0 || size <= 0
+                || price % c.tick_atoms != 0 || size % c.lot_atoms != 0
+            {
+                return Err("Unknown: native touch off contract lattice".into());
+            }
+            let ticks = price / c.tick_atoms;
+            let external = c.orders.iter().filter(|o| o.resting && usize::from(o.side < 0) == s
+                && o.price_ticks == ticks && o.remaining_lots > 0)
+                .try_fold(size / c.lot_atoms, |lots, o| lots.checked_sub(o.remaining_lots))
+                .filter(|&lots| lots > 0).ok_or("Unknown: no external quantity at native touch")?;
+            b.price[s] = ticks;
+            b.depth[s] = external;
+            b.levels[s].fill((0, 0));
+            // A native observation can condition the path distribution
+            // without proving that this quantity is still executable.
+            // The starting sweep reads levels, never the conditioning size.
+            if c.aligned_touch[s] {
+                b.levels[s][0] = (ticks, external);
+            }
+        }
+    }
+    let mut exclusions = [0; 4];
+    let window = surface.window(b, h, l, release, &mut exclusions);
+    evidence.match_excluded = exclusions.map(|count| count as u64);
+    // One matched path is evidence of coverage even when variance
+    // cannot be estimated. Weighted support is reported separately.
+    evidence.matched = surface.len().saturating_sub(exclusions.iter().sum()) as u64;
+    let mut q = window?;
+    evidence.weighted_paths = q.paths() as u64;
+    evidence.effective_milli = (q.effective_paths() * 1e3).round() as u64;
+    evidence.max_weight_ppm = (q.max_weight() * 1e6).round() as u64;
     let maker =
         MakerFee::new(c.contract, c.now_ns)?.with_fee_residual_law(&m.execution.fee_residual)?;
     let e = Economics {
@@ -340,6 +419,12 @@ fn prepare<'a>(
         let k = (0..GRID)
             .find(|&k| b.px(s, k) == o.price_ticks)
             .ok_or("Unknown: working price outside evidence")?;
+        if !c.aligned_depth && !(c.aligned_touch[s] && o.price_ticks == b.price[s])
+            && !o.queue_track.as_ref().is_some_and(|track| track.reached)
+        {
+            evidence.depth_omitted[s] += 1;
+            return Err("Unknown: existing FIFO lacks aligned level".into());
+        }
         old[s] = Some(Leg {
             k,
             n: o.remaining_lots,
@@ -368,7 +453,10 @@ fn prepare<'a>(
         .ok_or("Unknown: command law")?;
     let baseline = if let Some(work) = valuation {
         q.price_fees(e, maker, MakerFee::taker(c.contract, c.now_ns)?)
-            .ok_or("Unknown: fee lattice or starting depth")?;
+            .ok_or_else(|| {
+                if e.inventory != 0 { evidence.exit_uncovered += 1; }
+                "Unknown: fee lattice or starting depth"
+            })?;
         // Both dimensions are bounded by SUPPORT before allocation.
         let n = queue[0].len() * queue[1].len() * q.paths();
         work.reserve(n * std::mem::size_of::<KeepValue>())?;
@@ -386,7 +474,7 @@ fn prepare<'a>(
         baseline,
         horizon: h,
         lag: l,
-        release,
+        timed: evidence.timing_missing.map(|missing| !missing),
         outcomes: std::array::from_fn(|i| {
             (law.basis[i].rejection_share, law.basis[i].termination_share)
         }),
@@ -424,6 +512,11 @@ impl Cut<'_> {
             } else {
                 0
             };
+            // The common market horizon may use any measured command clock;
+            // executing an operation requires its own published clock.
+            if !self.timed[i] {
+                return Err("Unknown: operation has no response clock".into());
+            }
             let (r, t) = self.outcomes[i];
             let reject = r.ok_or("Unknown: command rejection share")?;
             let stop = if i == 2 {
@@ -460,6 +553,16 @@ impl Cut<'_> {
                             continue;
                         }
                         let a = [bid, ask];
+                        // A fully rejected action is exactly Keep on every
+                        // path. Its paired difference and error are zero.
+                        // Preserve its probability (no renormalization).
+                        // Forecasts and turnover of existing orders still
+                        // need the actual path. A flat no-op has neither.
+                        if baseline.is_some() && a == [None, None]
+                            && self.old == [None, None] && self.e.inventory == 0
+                        {
+                            continue;
+                        }
                         if work.time_left().is_some_and(|t| t.is_zero()) {
                             work.refuse(super::inventory::ResourceRefusal::Work);
                             return Err("Unknown: conditional execution deadline".into());
@@ -479,11 +582,17 @@ impl Cut<'_> {
                                 self.tilt,
                                 self.post_shift,
                                 baseline,
-                            )
-                            .ok_or("Unknown: terminal depth or moments")?;
+                            )?;
                         let w = p0 * p1 * p * r;
                         if baseline.is_some() {
+                            result.entry_spread += w * score.entry_spread;
                             result.maker_notional += w * score.maker_notional;
+                            result.raw_cash += w * score.raw_cash;
+                            result.fees_paid += w * score.fees_paid;
+                            result.release_cost += w * score.release_cost;
+                            result.net_cash += w * score.net_cash;
+                            result.joint += w * score.joint;
+                            for side in 0..2 { result.fills[side] += w * score.fills[side]; }
                             conditional += p * r * score.gain;
                             result.gain += w * score.gain;
                             result.error += w * score.error;
@@ -615,6 +724,15 @@ fn charge_refinement(
         }
     })
 }
+fn record_moments(evidence: &mut ScanEvidence, score: &Score) {
+    let values = [score.raw_cash, score.fees_paid, score.release_cost, score.net_cash, score.error];
+    evidence.economics = values.iter().all(|v| v.is_finite() && (v * 1e12).abs() < i64::MAX as f64)
+        .then(|| values.map(|v| (v * 1e12).round() as i64));
+    let probabilities = [score.fills[0], score.fills[1], score.joint];
+    evidence.fills_ppm = probabilities.iter().all(|p| p.is_finite() && (0.0..=1.0).contains(p))
+        .then(|| probabilities.map(|v| (v * 1e6).round() as u64));
+}
+
 pub(crate) fn select(
     surface: &Surface,
     c: &ControlInputs<'_>,
@@ -622,11 +740,13 @@ pub(crate) fn select(
     keep: Candidate,
     legal: impl Fn(&Candidate, &mut dyn SolverWork) -> Result<()>,
     work: &mut dyn SolverWork,
-) -> Result<Selection> {
+    evidence: &mut ScanEvidence,
+    result: &mut Selection,
+) -> Result<()> {
     work.reserve(super::surface::SCRATCH_BYTES)?;
-    let cut = prepare(surface, c, m, Some(work))?;
+    let cut = prepare(surface, c, m, Some(work), evidence)?;
     let b = cut.q.b;
-    let mut result = Selection {
+    *result = Selection {
         valued: vec![Valued {
             candidate: keep,
             score: Interval::point(0.),
@@ -634,6 +754,7 @@ pub(crate) fn select(
         valued_count: 1,
         ..Default::default()
     };
+    result.coverage.matched_rows = cut.q.paths();
     // Freeze one common lot coordinate across both sides. Each price
     // still owns its exchange minimum, capacity and first-lot economics.
     let mut limits = [[None; GRID]; 2];
@@ -698,6 +819,15 @@ pub(crate) fn select(
                 continue;
             }
             stats.prices += 1;
+            // Improving inside the spread has a known empty public queue.
+            // At the native touch require that side's own rank evidence.
+            let inside = price > b.price[0] && price < b.price[1];
+            if !c.aligned_depth && !inside && !(price == b.price[s] && c.aligned_touch[s])
+            {
+                evidence.depth_omitted[s] += 1;
+                stats.uncovered += 1;
+                continue;
+            }
             let min = c
                 .contract
                 .minimum_post_lots(price.checked_mul(c.tick_atoms).ok_or("price overflow")?)?;
@@ -751,7 +881,6 @@ pub(crate) fn select(
         .max(c.inventory_lots.saturating_abs());
     let reference = anchor.max(floor).min(room).min(liquidity.max(floor));
     result.coverage.reference_lots = if prices.iter().all(Vec::is_empty) { 0 } else { reference };
-    result.coverage.matched_rows = cut.q.paths();
     let unchanged = |s: usize, l: Leg| cut.old[s].is_some_and(|o| o.k == l.k && o.n == l.n);
     // Each price is queried at the common size and its own legal floor.
     // If a common lot is infeasible on one side, retain its minimum.
@@ -787,15 +916,17 @@ pub(crate) fn select(
         } else {
             0
         };
+    // Reserve at the predeclared family bound. No path or posterior is
+    // copied into a decision. One fixed-width record per proposal.
+    work.reserve(count * std::mem::size_of::<[i64; 5]>())?;
+    result.coverage.candidates.try_reserve_exact(count).map_err(|_| {
+        work.refuse(super::inventory::ResourceRefusal::Memory);
+        "Unknown: proposal diagnostics workspace"
+    })?;
     result.coverage.plans = 1;
     result.coverage.valued = 1;
     let mut seen = [[false; GRID]; 2];
-    if c.now_ns.saturating_add(cut.horizon + cut.release)
-        >= super::publication::fee_schedule_until(c.contract, c.now_ns)?.unwrap_or(u64::MAX)
-    {
-        return Err("Unknown: fee schedule changes within execution horizon".into());
-    }
-    let mut singles: [Vec<(Move, bool)>; 2] = [Vec::new(), Vec::new()];
+    let mut singles: [Vec<(Move, Option<bool>)>; 2] = [Vec::new(), Vec::new()];
     let mut volume: f64 = 0.;
     let mut capacity = [None; 3];
     let mut rank = [[f64::NEG_INFINITY; GRID]; 2];
@@ -818,7 +949,7 @@ pub(crate) fn select(
                     if cap == leg.n {
                         continue;
                     }
-                    if let Err(reason) = charge_refinement(work, &mut result, cut.q.paths()) {
+                    if let Err(reason) = charge_refinement(work, result, cut.q.paths()) {
                         if result.stopped_positive {
                             break 'search;
                         }
@@ -854,16 +985,27 @@ pub(crate) fn select(
                 leaders[s].extend(best_leg[s].iter().flatten().copied());
                 leaders[s].sort_by(|x, y| y.1.total_cmp(&x.1));
             }
+            evidence.pair_leaders = leaders.each_ref().map(|legs| legs.len() as u64);
             let mut leading = None;
-            for &(bid, _) in &leaders[0] {
-                for &(ask, _) in &leaders[1] {
+            // Keep execution-eligible pairs ahead of interaction diagnostics.
+            // Stable, bounded ordering never lets a diagnostic consume the
+            // budget in front of a known eligible pair.
+            let mut interactions = Vec::new();
+            for &(bid, bid_lower) in &leaders[0] {
+                for &(ask, ask_lower) in &leaders[1] {
                     if let (Some(x), Some(y)) = (bid.new, ask.new) {
                         if b.px(0, x.k) >= b.px(1, y.k) {
+                            result.coverage.pair_crossed += 1;
                             continue;
                         }
                         leading.get_or_insert([x, y]);
                     }
-                    candidates.push([Some(bid), Some(ask)]);
+                    let pair = [Some(bid), Some(ask)];
+                    if bid_lower > 0. && ask_lower > 0. {
+                        candidates.push(pair);
+                    } else {
+                        interactions.push(pair);
+                    }
                 }
             }
             if let Some(legs) = leading {
@@ -871,7 +1013,7 @@ pub(crate) fn select(
                 let min = bounds.map(|v| v.0);
                 let max = bounds.map(|v| v.1);
                 if min.map(|l| l.n) != max {
-                    if let Err(reason) = charge_refinement(work, &mut result, cut.q.paths()) {
+                    if let Err(reason) = charge_refinement(work, result, cut.q.paths()) {
                         if result.stopped_positive {
                             break 'search;
                         }
@@ -896,6 +1038,7 @@ pub(crate) fn select(
                     }
                 }
             }
+            candidates.extend(interactions);
             result.coverage.pairs = candidates.len() as u64;
         }
         result.coverage.plans += candidates.len() as u64;
@@ -913,15 +1056,25 @@ pub(crate) fn select(
             result.coverage.visited += 1;
 
             let a = [bid, ask];
+            let [[bk, bn], [ak, an]] = a.map(|leg| match leg {
+                None => [-1, 0],
+                Some(m) => m.new.map_or([0, 0], |l| [l.k as i64 + 1, l.n]),
+            });
+            let index = result.coverage.candidates.len();
+            // Zero marks interrupted work. Positive is an economic
+            // result, never an indication that an order was sent.
+            result.coverage.candidates.push([bk, bn, ak, an, 0]);
             // Individual proposals precede every pair. A failed or unidentified
             // single cannot become admissible by retrying it on the same cut.
             let single = (bid.is_some() != ask.is_some()).then(|| {
                 let s = usize::from(bid.is_none());
-                singles[s].push((a[s].unwrap(), false));
+                singles[s].push((a[s].unwrap(), None));
                 s
             });
             let candidate = proposal(c, a, b)?;
             if !mandate_permits(c, &candidate.plan) {
+                result.coverage.candidates[index][4] = 1;
+                if let Some(s) = single { evidence.single_illegal[s] += 1; }
                 result.coverage.mandate_refused += 1;
                 result.coverage.refused += 1;
                 continue;
@@ -929,6 +1082,8 @@ pub(crate) fn select(
             if candidate.plan.commands.len() > c.request_headroom as usize
                 || !quota_admits(c, &candidate.plan, &mut capacity)?
             {
+                result.coverage.candidates[index][4] = 2;
+                if let Some(s) = single { evidence.single_illegal[s] += 1; }
                 result.coverage.quota_refused += 1;
                 result.coverage.refused += 1;
                 continue;
@@ -951,15 +1106,21 @@ pub(crate) fn select(
                 }
             };
             if let Err(reason) = legal(&candidate, work) {
-                if finish(work, &mut result) {
+                if finish(work, result) {
                     break 'search;
                 }
                 if work.refused_since(before) {
                     return Err(reason);
                 }
+                result.coverage.candidates[index][4] = 3;
+                result.coverage.legal_refused += 1;
+                if let Some(s) = single { evidence.single_illegal[s] += 1; }
                 result.coverage.refused += 1;
                 continue;
             }
+            // Safety and identifiability precede joint valuation. Economic
+            // eligibility for sequential dispatch is checked after valuation.
+            let mut independently_positive = true;
             if bid.is_some() && ask.is_some() {
                 let mut safe = true;
                 for s in 0..2 {
@@ -974,26 +1135,31 @@ pub(crate) fn select(
                             || plan.plan.commands.len() > c.request_headroom as usize
                             || !quota_admits(c, &plan.plan, &mut capacity)?
                         {
-                            singles[s].push((leg, false));
+                            singles[s].push((leg, None));
+                            evidence.pair_blocked[s] += 1;
                             safe = false;
                             break;
                         }
                         let ok = match legal(&plan, work).and_then(|_| cut.score(one, count, work))
                         {
-                            Ok((interval, _)) => interval.lower > 0.,
-                            Err(_) if finish(work, &mut result) => break 'search,
+                            Ok((interval, _)) => Some(interval.lower > 0.),
+                            Err(_) if finish(work, result) => break 'search,
                             Err(reason) if work.refused_since(before) => return Err(reason),
-                            Err(_) => false,
+                            Err(_) => None,
                         };
                         singles[s].push((leg, ok));
                         ok
                     };
-                    if !ok {
+                    let Some(positive) = ok else {
+                        evidence.pair_blocked[s] += 1;
                         safe = false;
                         break;
-                    }
+                    };
+                    if !positive { evidence.pair_blocked[s] += 1; }
+                    independently_positive &= positive;
                 }
                 if !safe {
+                    result.coverage.candidates[index][4] = 4;
                     result.coverage.unsafe_pair += 1;
                     result.coverage.refused += 1;
                     continue;
@@ -1002,13 +1168,29 @@ pub(crate) fn select(
             let (score, moments) = match cut.score(a, count, work) {
                 Ok(v) => v,
                 Err(reason) => {
-                    if finish(work, &mut result) {
+                    if finish(work, result) {
                         break 'search;
                     }
                     if work.refused_since(before) {
                         return Err(reason);
                     }
+                    if let Some(s) = single { evidence.single_unknown[s] += 1; }
+                    for (s, leg) in a.into_iter().enumerate() {
+                        let Some(leg) = leg else { continue };
+                        let op = if leg.new.is_none() { 1 } else if cut.old[s].is_some() { 2 } else { 0 };
+                        if evidence.timing_missing[op] || evidence.outcome_missing[op] {
+                            evidence.operation_missing[op] += 1;
+                        }
+                    }
                     result.model_unidentified = true;
+                    if reason.contains("terminal cash or depth") {
+                        result.coverage.candidates[index][4] = 5;
+                        evidence.exit_uncovered += 1;
+                        result.coverage.terminal_unavailable += 1;
+                    } else {
+                        result.coverage.candidates[index][4] = 6;
+                        result.coverage.score_unavailable += 1;
+                    }
                     result.omitted_count += 1;
                     if result.omitted.is_empty() {
                         result.omitted.push((candidate, reason))
@@ -1017,28 +1199,49 @@ pub(crate) fn select(
                 }
             };
             let Interval { lower, upper } = score;
-            if lower <= 0. {
+            if lower > 0. {
+                result.coverage.candidates[index][4] = 9;
+                result.coverage.positive_gain += 1;
+            } else {
                 if moments.gain > 0. {
+                    result.coverage.candidates[index][4] = 8;
+                    if let Some(s) = single { evidence.single_uncertain[s] += 1; }
                     result.coverage.uncertain_gain += 1;
                 } else {
+                    result.coverage.candidates[index][4] = 7;
+                    if let Some(s) = single { evidence.single_nonpositive[s] += 1; }
                     result.coverage.nonpositive_gain += 1;
                 }
                 if lower > best_rejected {
                     best_rejected = lower;
+                    result.coverage.rejected_index = Some(index);
+                    if cut.e.inventory == 0 && cut.old == [None, None] {
+                        let scaled = [
+                            moments.fills[0] + moments.fills[1] - moments.joint,
+                            moments.entry_spread,
+                            moments.raw_cash - moments.entry_spread,
+                            -moments.fees_paid,
+                            -moments.release_cost,
+                        ].map(|v| (v * 1e9).round());
+                        result.coverage.rejected_opening_nano = scaled.iter()
+                            .all(|v| v.abs() < i64::MAX as f64)
+                            .then(|| scaled.map(|v| v as i64));
+                    }
+                    if result.choice.is_none() { record_moments(evidence, &moments); }
                     result.coverage.best_rejected_pico = Some(
                         [moments.gain, lower].map(|v| (v * 1e12).round() as i64),
                     );
                 }
             }
             if let Some(s) = single {
-                singles[s].last_mut().unwrap().1 = lower > 0.;
+                singles[s].last_mut().unwrap().1 = Some(lower > 0.);
                 let leg = a[s].unwrap();
                 let k = leg.new.map_or(GRID, |l| l.k);
                 if k < GRID && phase == 0 {
                     rank[s][k] = rank[s][k].max(lower);
                     promising[s][k] |= moments.gain > 0.;
                 }
-                if lower > 0. && best_leg[s][k].is_none_or(|(_, v)| lower > v) {
+                if best_leg[s][k].is_none_or(|(_, v)| lower > v) {
                     best_leg[s][k] = Some((leg, lower));
                 }
             }
@@ -1061,6 +1264,15 @@ pub(crate) fn select(
             if lower <= 0. && upper > 0. {
                 result.numerical_unresolved = true
             }
+            if !independently_positive {
+                if lower > 0. { result.coverage.candidates[index][4] = 10; }
+                result.coverage.pair_nonpositive_leg += 1;
+                result.coverage.pair_positive_blocked += u64::from(lower > 0.);
+                // A joint counterfactual cannot fund the first non-atomic
+                // send. Neither change the winner nor certify a global rank.
+                result.runner_up_upper = result.runner_up_upper.max(upper);
+                continue;
+            }
             let turnover = moments.maker_notional;
             let v = Valued { candidate, score };
             let best = result.valued.last().unwrap().score.lower;
@@ -1073,6 +1285,7 @@ pub(crate) fn select(
                     && turnover > volume)
             {
                 volume = turnover;
+                record_moments(evidence, &moments);
                 result.diagnostics = [
                     turnover,
                     moments.waiting,
@@ -1101,7 +1314,7 @@ pub(crate) fn select(
     if result.coverage.sides.iter().any(|s| s.uncovered > 0) {
         result.model_unidentified = true
     }
-    Ok(result)
+    Ok(())
 }
 pub(crate) fn forecasts(
     surface: &Surface,
@@ -1112,7 +1325,7 @@ pub(crate) fn forecasts(
     work: &mut dyn SolverWork,
 ) -> Result<FillForecastOutcome> {
     work.reserve(super::surface::SCRATCH_BYTES)?;
-    let mut cut = prepare(surface, c, m, None)?;
+    let mut cut = prepare(surface, c, m, None, &mut ScanEvidence::default())?;
     let mut a = [None, None];
     if let Some(chosen) = d.chosen() {
         for cmd in &chosen.candidate.plan.commands {

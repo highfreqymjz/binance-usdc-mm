@@ -4,7 +4,7 @@
 //! finite state, so the point-process likelihood of the stream accumulates
 //! exactly as it arrives: each event adds the log of its channel's
 //! intensity, each covered interval adds each channel's compensator
-//! ∫λ dt. The optional projected estimator updates baseline and excitation
+//! ∫λ dt. The projected estimator updates baseline and excitation
 //! parameters from the same predictable memory and updates mark probabilities
 //! on fixed support. Changes in decay, mark support, covariates or model
 //! structure require a new calibration,
@@ -303,11 +303,11 @@ impl ProjectedNaturalGradient {
     /// single pseudo-observation of it. No event is counted twice (§3): the
     /// fit reads the window up to its cut, and its estimator starts on a
     /// filter built at that cut (`OnlineFilter::from_observed_state` with
-    /// the cut's memory; `enable_learning` on that filter), so the online
+    /// the cut's memory), so the online
     /// counts are the intervals after the cut only — the operations the
     /// public Learner deferred from the cut on and replays. A later fit
     /// starts a new estimator from its own batch law the same way.
-    pub fn new(parameters: &Parameters) -> Self {
+    fn new(parameters: &Parameters, stability_weights: Vec<f64>) -> Self {
         let information_factors = Self::dimensions(parameters)
             .map(|n| {
                 let mut factor = vec![0.0; n * n];
@@ -338,9 +338,7 @@ impl ProjectedNaturalGradient {
             accepted_exposure: 0.0,
             deferred_decay: 0.0,
             observed_sizes: parameters.packet_sizes.clone(),
-            stability_weights: parameters.integrated()
-                .and_then(|matrix| super::numeric::stability_certificate(&matrix, 0., 10000))
-                .map(|(_, w)| w).unwrap_or_default(),
+            stability_weights,
             information_factors,
             mark_category_mass,
             mark_tail_success_mass,
@@ -1437,8 +1435,7 @@ pub struct OnlineStats {
     pub left_rates: Vec<f64>,
     /// Events at the initial boundary seed memory without contributing a score.
     pub at_initial_boundary: bool,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub estimator: Option<ProjectedNaturalGradient>,
+    pub estimator: ProjectedNaturalGradient,
     /// Log multiplicity correction for unordered marks sharing one observed
     /// endpoint. The correction is accumulated incrementally so separately
     /// delivered records at the same endpoint have the same batch law.
@@ -1568,7 +1565,7 @@ impl OnlineFilter {
         Ok(filter)
     }
     pub fn new(parameters: &Parameters, clock: &str) -> Result<Self> {
-        parameters.validate(0.0, 10000)?;
+        let stability_weights = parameters.certified_weights(0.0, 10000)?;
         Ok(Self {
             stats: OnlineStats {
                 version: ONLINE_STATS_VERSION,
@@ -1585,7 +1582,7 @@ impl OnlineFilter {
                 features: Vec::new(),
                 left_rates: Vec::new(),
                 at_initial_boundary: false,
-                estimator: None,
+                estimator: ProjectedNaturalGradient::new(parameters, stability_weights),
                 unordered_batch_log_factorial: 0.0,
                 directions: super::hawkes::packet::DirectionScore::new(parameters),
                 packet_log_factorial: 0.,
@@ -1645,20 +1642,17 @@ impl OnlineFilter {
                     .into(),
             );
         }
-        if stats
-            .estimator
-            .as_ref()
-            .is_some_and(|estimator| !estimator.valid_for(law)
-                || estimator.accepted_exposure > stats.exposure_seconds
-                || estimator.deferred_decay > stats.exposure_seconds
-                || law.validate_online(&estimator.stability_weights, &mut StabilityWorkspace::default()).is_err())
+        let estimator = &stats.estimator;
+        if !estimator.valid_for(law)
+            || estimator.accepted_exposure > stats.exposure_seconds
+            || estimator.deferred_decay > stats.exposure_seconds
+            || law.validate_online(&estimator.stability_weights, &mut StabilityWorkspace::default()).is_err()
         {
             return Err("invalid online estimator checkpoint".into());
         }
         if let Some(group) = &self.pending_learning {
             group.start_memory.validate(law)?;
-            if stats.estimator.is_none()
-                || !group.end.is_finite()
+            if !group.end.is_finite()
                 || group.end <= group.start_memory.time
                 || self.stats.memory.as_ref().map(|memory| memory.time) != Some(group.end)
                 || group.counts.len() != law.channels.len()
@@ -1697,18 +1691,10 @@ impl OnlineFilter {
         }
         Ok(())
     }
-    /// Start the online estimator at `parameters`, which must be a law the
-    /// batch fit formed (or its Poisson reduction), never one the online
-    /// estimator wrote back: its prior holds the law's own evidence as
-    /// undiscounted masses (`ProjectedNaturalGradient::new`), so a learned
-    /// law's discounted data would become a prior that is never forgotten.
-    pub fn enable_learning(&mut self, parameters: &Parameters) {
-        self.stats.estimator = Some(ProjectedNaturalGradient::new(parameters));
-    }
     /// Covered exposure of the intervals already applied to the estimator.
     /// The latest reception time can still accumulate more observations.
     pub fn completed_learning_exposure(&self) -> Option<f64> {
-        let estimator = self.stats.estimator.as_ref()?;
+        let estimator = &self.stats.estimator;
         if estimator.updates == 0 || self.stats.unsupported_events != 0 {
             return None;
         }
@@ -1721,7 +1707,7 @@ impl OnlineFilter {
     /// leave the interval pending and return an error.
     pub fn finish_learning_interval(&mut self, parameters: &mut Parameters) -> Result<()> {
         if let Some(group) = &self.pending_learning {
-            let estimator = self.stats.estimator.as_ref().ok_or("missing online estimator")?;
+            let estimator = &self.stats.estimator;
             let mut staged = match self.workspace.staged.take() {
                 Some(mut staged) => {
                     staged.assign(estimator);
@@ -1741,9 +1727,9 @@ impl OnlineFilter {
                 &mut self.workspace.step,
             );
             match stepped {
-                Ok(true) => self.workspace.staged = self.stats.estimator.replace(staged),
+                Ok(true) => self.workspace.staged = Some(std::mem::replace(&mut self.stats.estimator, staged)),
                 Ok(false) => {
-                    let retained = self.stats.estimator.as_mut().ok_or("missing estimator")?;
+                    let retained = &mut self.stats.estimator;
                     retained.observed_sizes.clone_from(&staged.observed_sizes);
                     retained.deferred_decay = staged.deferred_decay;
                     retained.forgetting.forward_log_likelihood = staged.forgetting.forward_log_likelihood;

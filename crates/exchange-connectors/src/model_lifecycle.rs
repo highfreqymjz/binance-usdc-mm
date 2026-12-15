@@ -754,7 +754,11 @@ impl Lifecycle {
                     let published_snapshot = snapshot.as_ref().filter(|snapshot| {
                         snapshot.model_sha256.as_str() == model_sha256.as_str()
                             && engine.state().check_control_publication_order(snapshot, now_ns).is_ok()
-                            && engine.state().check_control_memory(model, snapshot, now_ns).is_ok()
+                            && if installed_control.is_some() {
+                                engine.state().check_control_applicability(model, snapshot, now_ns).is_ok()
+                            } else {
+                                engine.state().check_control_memory(model, snapshot, now_ns).is_ok()
+                            }
                     });
                     // A release that restates the installed economic law at a
                     // later evidence cut, with no control snapshot to attach,
@@ -844,6 +848,8 @@ impl Lifecycle {
                                     let mut values = control_install_values(
                                         switch_ns, &commit, control.as_ref().map(|(encoded, _)| encoded), now_ns,
                                     );
+                                    // Reuse the exact journal encoding. No serialization on the event thread.
+                                    values.push(("model_encoded_bytes", published_model.json().len() as i128));
                                     values.push(("publication_encoding_ns", i128::from(publication.encoding_ns)));
                                     values.push(("publication_delivery_ns", i128::from(u64::try_from(switch_started.saturating_duration_since(publication.encoded_at).as_nanos()).unwrap_or(u64::MAX))));
                                     values

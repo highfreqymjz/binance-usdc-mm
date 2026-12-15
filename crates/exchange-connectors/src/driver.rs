@@ -134,7 +134,6 @@ pub struct Driver {
     /// Start of the last full cycle: full cycles start at most once per
     /// `full_spacing_ms`.
     last_full_started_ns: Option<u64>,
-    /// When a full cycle last proved the instrument rules.
     /// Start of the last light refresh: light refreshes start at most once
     /// per `refresh_ms`, even when health is cleared in between.
     last_light_started_ns: Option<u64>,
@@ -468,7 +467,7 @@ impl Driver {
             stepped = true;
             if let (Some(IdentityAnswer { response, sent_ns, .. }), Some(evidence)) = (answer, evidence)
                 && let Some(mut receipt) = crate::command_link::identity_receipt(
-                    &session.binding, engine.state(), command_id, &response, sent_ns,
+                    session.binding(), engine.state(), command_id, &response, sent_ns,
                 )
             {
                 receipt.evidence = evidence;
@@ -500,8 +499,8 @@ impl Driver {
                 mm_core::joint::control::Action::Reduce { .. } => continue,
             };
             let params = std::collections::BTreeMap::from([
-                ("symbol".to_string(), session.binding.contract.identity.instrument.clone()),
-                ("origClientOrderId".to_string(), session.binding.client_id(order_id)?),
+                ("symbol".to_string(), session.binding().contract.identity.instrument.clone()),
+                ("origClientOrderId".to_string(), session.binding().client_id(order_id)?),
             ]);
             // The bounds and the authority of every venue read (as
             // `service::AsyncReads::poll`): the read completes inside its
@@ -1048,22 +1047,7 @@ impl Driver {
             .checked_mul(1_000_000)
             .ok_or("write bound overflow")?;
         let health = engine.state().health.as_ref();
-        // The kernel refuses a renewal request while its feeds are not
-        // usable for risk; that is a skipped renewal, not a fatal stop.
-        let feeds = engine
-            .state()
-            .system_health
-            .as_ref()
-            .is_none_or(|h| h.risk_usable(now));
-        // The account snapshot may outlive the safety evidence (for
-        // example after a model fault). Preflight the same interlock as
-        // DeadmanRequested through the entire admission window. A missing
-        // proof requires a health refresh, never an attempted renewal.
-        let end = now.checked_add(admission_ns).ok_or("renewal admission overflow")?;
-        let mut safety = engine.state().safety.clone();
-        safety.tick(end / 1_000_000)?;
-        if feeds && safety.healthy(engine.state().config.contract.identity.rules_version)
-            && deadman_write_fits(health, now, admission_ns)? {
+        if engine.state().renewal_health_deadline(now, admission_ns, false)?.is_some() {
             return Ok(true);
         }
         let observed = health.map(|h| h.observed_ns);
@@ -1101,41 +1085,28 @@ impl Driver {
             .last_full_started_ns
             .is_none_or(|started| now.saturating_sub(started) >= spacing)
             && self.backoff.ready(now);
-        if !self.full_required
-            && crate::auto_recovery::refresh_refusal(
-                engine.state(),
-                session,
-                &self.config.recovery,
-                now,
-            )
-            .is_ok()
-        {
-            // Rules may become invalid between scheduled full cycles.
-            // The same evidence check chooses the read when the cycle starts.
-            if full_ready
-                && (crate::auto_recovery::full_refresh_due(engine.state(), &self.config.recovery, now)
-                    || self.rules_due(engine, now)?)
-            {
-                return Ok(Some(Cycle::Full));
-            }
-            // At most one per `refresh_ms` (the request budget is sized on
-            // it), whatever cleared health in between.
-            let refresh = self
-                .config
-                .recovery
-                .refresh_ms
-                .checked_mul(1_000_000)
-                .ok_or("refresh interval overflow")?;
-            let spaced = self
-                .last_light_started_ns
-                .is_none_or(|started| now.saturating_sub(started) >= refresh);
-            return Ok((due && spaced).then_some(Cycle::Light));
+        if !full_ready && (!due || self.full_required) {
+            return Ok(None);
         }
-        Ok(full_ready.then_some(Cycle::Full))
+        let read_rules = full_ready && self.rules_due(engine, now)?;
+        if self.full_required || read_rules
+            || (full_ready && crate::auto_recovery::full_refresh_due(engine.state(), &self.config.recovery, now))
+        {
+            return Ok(full_ready.then_some(Cycle::Full { read_rules }));
+        }
+        if crate::auto_recovery::refresh_refusal(engine.state(), session, &self.config.recovery, now).is_err() {
+            return Ok(full_ready.then_some(Cycle::Full { read_rules }));
+        }
+        if !due {
+            return Ok(None);
+        }
+        let refresh = self.config.recovery.refresh_ms.checked_mul(1_000_000)
+            .ok_or("refresh interval overflow")?;
+        let spaced = self.last_light_started_ns
+            .is_none_or(|started| now.saturating_sub(started) >= refresh);
+        Ok(spaced.then_some(Cycle::Light))
     }
-    /// Skip only when the
-    /// current canonical observation remains valid through the next scheduled
-    /// full cycle and its bounded reads.
+    /// Reuse exchangeInfo only if it covers the next scheduled full cycle and its reads.
     fn rules_due(&self, engine: &Engine, now: u64) -> Result<bool> {
         let endpoint = "/fapi/v1/exchangeInfo";
         if engine.state().authority_faults.contains_key(endpoint) {
@@ -1260,7 +1231,7 @@ impl Driver {
         } else { None };
         let options = self.config.dispatch_options(&self.authority, self.term, self.maximum_bytes, time, timestamp)?;
         let mut dispatch = crate::execution::AsyncDispatch::start(
-            engine, &session.binding, command_id, &self.client, &self.credentials, options,
+            engine, session.binding(), command_id, &self.client, &self.credentials, options,
             &self.clock, self.config.authority.clone(), self.watchdog.clone(),
             self.dispatch_paused, self.waker.clone(),
             // A safety-priority cancel can still be an economic order.cancel.
@@ -1431,9 +1402,9 @@ impl Driver {
     ) -> Result<()> {
         let countdown = engine.state().config.safety_policy.countdown_ms;
         let wire = match kind {
-            Kind::Deadman => crate::service::deadman_request(&session.binding, countdown)?,
-            Kind::CancelAllOrders => crate::service::sweep_request(&session.binding, false)?,
-            Kind::CancelAllAlgoOrders => crate::service::sweep_request(&session.binding, true)?,
+            Kind::Deadman => crate::service::deadman_request(session.binding(), countdown)?,
+            Kind::CancelAllOrders => crate::service::sweep_request(session.binding(), false)?,
+            Kind::CancelAllAlgoOrders => crate::service::sweep_request(session.binding(), true)?,
             _ => return Err("invalid protective service task".into()),
         };
         let proof = crate::service::WriteAuthority {
@@ -1449,7 +1420,7 @@ impl Driver {
         let before = self.protection.completed_id();
         match self.protection.poll(
             engine,
-            &session.binding,
+            session.binding(),
             &wire,
             true,
             &self.client,
@@ -1464,7 +1435,7 @@ impl Driver {
                     return Err("protective response does not match its durable attempt".into());
                 }
                 let validation = if kind == Kind::Deadman {
-                    crate::service::validate_deadman_response(&session.binding, countdown, &response)
+                    crate::service::validate_deadman_response(session.binding(), countdown, &response)
                 } else {
                     crate::service::validate_sweep_response(&response)
                 };
@@ -1499,6 +1470,12 @@ impl Driver {
                     }
                     self.note_renewal_lost(engine, &reason);
                 }
+            }
+            Err(reason) if kind == Kind::Deadman && reason == crate::service::RENEWAL_PROOF_EXPIRED => {
+                // The transport clock advanced after scheduling, before
+                // ServiceAttempt. There is no attempt or answer to settle.
+                self.last_recovery_ns = 0;
+                self.note_renewal_lost(engine, &reason);
             }
             Err(reason) if reason == crate::service::READ_PENDING => {}
             Err(reason) if budget_refused(&reason) => {
@@ -1595,18 +1572,12 @@ impl Driver {
         }
         if self.protection.pending_write_kind() == Some(Kind::Deadman)
             && (self.config.emergency_only
-                || !engine.state().halted.is_empty()
-                || !deadman_write_fits(
-                    engine.state().health.as_ref(),
+                || engine.state().renewal_health_deadline(
                     now,
                     u64::try_from(self.client.timeout().as_nanos())
                         .map_err(|_| "deadman timeout overflow")?,
-                )?
-                || engine
-                    .state()
-                    .system_health
-                    .as_ref()
-                    .is_some_and(|health| !health.risk_usable(now)))
+                    true,
+                )?.is_none())
         {
             self.protection.cancel_unsent();
         }
@@ -1716,8 +1687,7 @@ impl Driver {
                     Some(Kind::Deadman)
                 }
                 Work::CancelAllVenue { algo }
-                    if cfg!(feature = "live-orders")
-                        && !engine.state().pending_commands().any(|(id, intent)| {
+                    if !engine.state().pending_commands().any(|(id, intent)| {
                             self.route_ready(intent) && engine.state().safety_sendable(id, now)
                         }) =>
                 {
@@ -1769,17 +1739,14 @@ impl Driver {
                 || now.saturating_sub(self.last_recovery_ns) >= interval;
             if self.recovery.is_none() && self.refresh.is_none() {
                 match self.next_cycle(engine, session, now, due)? {
-                    Some(Cycle::Full) => {
-                        let mut recovery = crate::auto_recovery::Recovery::new(
+                    Some(Cycle::Full { read_rules }) => {
+                        self.recovery = Some(crate::auto_recovery::Recovery::new(
                             session,
                             self.config.recovery.clone(),
                             now,
                             timestamp,
-                        )?;
-                        if !self.rules_due(engine, now)? {
-                            recovery = recovery.without_rules();
-                        }
-                        self.recovery = Some(recovery);
+                            read_rules,
+                        )?);
                         self.last_full_started_ns = Some(now);
                         self.note_recovery(engine, crate::runlog::Reason::RecoveryStarted);
                     }
@@ -2110,7 +2077,7 @@ pub const STOP_ABANDONED: &str = "service stopping";
 /// The kind of recovery cycle `Driver::next_cycle` starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Cycle {
-    Full,
+    Full { read_rules: bool },
     Light,
 }
 /// Halt latched when the configured number of consecutive recovery cycles
@@ -2145,29 +2112,6 @@ impl RecoveryBackoff {
             .ok_or("backoff overflow")?;
         Ok(self.consecutive >= config.scheduling.maximum_unconverged_cycles)
     }
-}
-
-/// Whether a deadman write admitted at `now_ns` and bounded by
-/// `maximum_admission_ns` ends before every deadline of `health`: account,
-/// public and private transport, strategy. No health: it does not.
-pub(crate) fn deadman_write_fits(
-    health: Option<&mm_core::engine::AccountHealth>,
-    now_ns: u64,
-    maximum_admission_ns: u64,
-) -> Result<bool> {
-    let deadline = now_ns
-        .checked_add(maximum_admission_ns)
-        .ok_or("write deadline overflow")?;
-    Ok(health.is_some_and(|h| {
-        [
-            h.valid_until_ns,
-            h.public_valid_until_ns,
-            h.private_valid_until_ns,
-            h.transport_valid_until_ns,
-        ]
-        .iter()
-        .all(|t| deadline < *t)
-    }))
 }
 
 /// A deadman renewal that completed in this poll (`after` differs from

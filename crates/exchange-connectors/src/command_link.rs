@@ -89,9 +89,8 @@ pub(crate) fn identity_receipt(
     // order.status describes the order at query time. A Post or Amend
     // may already have filled or expired by then. The immediate write
     // classifier requires a live ACK and would discard such evidence.
-    let orders = crate::reconcile::order_status(binding, &response.body).ok()?;
-    let [order] = orders.as_slice() else { return None };
-    crate::reconcile::receipt(binding, state, command_id, order, query_started_ns).ok()
+    let order = crate::reconcile::order_status(binding, response).ok()?;
+    crate::reconcile::receipt(binding, state, command_id, &order, query_started_ns).ok()
 }
 
 /// Why a written request has no booked answer: the Core keeps its command

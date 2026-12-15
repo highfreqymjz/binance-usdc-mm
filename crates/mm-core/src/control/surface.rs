@@ -1,5 +1,6 @@
 //! Conditional execution surface. Quantities are lots, prices ticks and time ns.
 //! One decision and its counterfactual share every outcome and terminal book.
+mod scale;
 use serde::{Deserialize, Serialize};
 use std::{array, sync::Arc};
 const D: usize = 32;
@@ -7,6 +8,11 @@ type X = [f64; D];
 // A bounded empirical support, shared across all prices, quantities and actions.
 // These are storage limits, never minimum observations or trade permissions.
 pub const SUPPORT: usize = 256;
+// Split the storage budget between coverage across time and within
+// one holding + release interval. No sample count is a trading threshold.
+const ORIGINS: usize = SUPPORT.isqrt();
+pub const STORAGE_BYTES: usize = (SUPPORT + ORIGINS) * std::mem::size_of::<Sample>()
+    + std::mem::size_of::<scale::Scale>() + 2 * std::mem::size_of::<Expert>();
 pub const DEPTH: usize = 8;
 // Distinct legal anchors depend on the observed spread. Each window
 // matches that spread exactly, preserving relative tick offsets.
@@ -60,17 +66,19 @@ impl BookCut {
         }
         None
     }
-    fn sweep(&self, s: usize, mut q: f64, tick: f64, fees: &Fees) -> Option<f64> {
+    fn sweep(&self, s: usize, mut q: f64, tick: f64, fees: &Fees) -> Option<(f64, f64)> {
         let mut c = 0.;
+        let mut paid = 0.;
         for (i, &(p, size)) in self.levels[s].iter().enumerate() {
             if p <= 0 || size <= 0 {
                 break;
             }
             let f = q.min(size as f64);
             c += f * ((self.mid() - p as f64) * sign(s) as f64 * tick + fees.exit[s][i]);
+            paid += f * fees.exit[s][i];
             q -= f;
             if q <= 0. {
-                return Some(c);
+                return Some((c, paid));
             }
         }
         None
@@ -161,6 +169,8 @@ impl ExitPath {
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct Sample {
+    #[serde(default)]
+    frozen: scale::Frozen,
     exits: [ExitPath; 2],
     start: BookCut,
     end: BookCut,
@@ -400,7 +410,15 @@ pub struct Surface {
     flow: [f64; 2],
     refill: f64,
     residual: f64,
-    active: Option<Arc<Sample>>,
+    active: Arc<Vec<Sample>>,
+    #[serde(default)]
+    scale: Arc<scale::Scale>,
+    started: u64,
+    skipped_capacity: u64,
+    skipped_spacing: u64,
+    interrupted: [u64; INTERRUPTS.len()],
+    resets: [u64; INTERRUPTS.len()],
+    last_window: [u64; 3],
     samples: imbl::Vector<Arc<Sample>>,
     experts: [Arc<Expert>; 2],
     pub matured: u64,
@@ -474,15 +492,84 @@ fn touch_table(m: [f64; 4], h: [f64; 2], known: [bool; 2]) -> Option<[f64; 4]> {
     Some(cell(lo + (hi - lo) * 0.5))
 }
 
+// Index order is persisted in the checkpoint.
+const INTERRUPTS: [&str; 13] = [
+    "model", "gap", "book", "timing", "observation", "features", "flow",
+    "ambiguous", "clock", "print", "disconnect", "ladder", "other",
+];
+// Endpoints and offsets define the label. Different spreads or clocks
+// cannot be pooled without reconstructing their actual counterfactual.
+fn mismatch(row: &Sample, b: &BookCut, h: u64, lag: u64, release: u64) -> Option<usize> {
+    [row.h != h, row.release_ns != release, row.lag != lag,
+        row.start.price[1] - row.start.price[0] != b.price[1] - b.price[0]]
+        .iter().position(|different| *different)
+}
+
 impl Surface {
+    pub fn metrics(&self, out: &mut Vec<(&'static str, i128)>) {
+        out.extend([
+            ("surface_started", i128::from(self.started)),
+            ("surface_active", self.active.len() as i128),
+            ("surface_matured", i128::from(self.matured)),
+            ("surface_dropped", i128::from(self.dropped)),
+            ("surface_skipped_capacity", i128::from(self.skipped_capacity)),
+            ("surface_skipped_spacing", i128::from(self.skipped_spacing)),
+            ("surface_retained", self.len() as i128),
+        ]);
+        for (i, (reset, drop)) in [
+            ("surface_reset_model", "surface_dropped_model"),
+            ("surface_reset_gap", "surface_dropped_gap"),
+            ("surface_reset_book", "surface_dropped_book"),
+            ("surface_reset_timing", "surface_dropped_timing"),
+            ("surface_reset_observation", "surface_dropped_observation"),
+            ("surface_reset_features", "surface_dropped_features"),
+            ("surface_reset_flow", "surface_dropped_flow"),
+            ("surface_reset_ambiguous", "surface_dropped_ambiguous"),
+            ("surface_reset_clock", "surface_dropped_clock"),
+            ("surface_reset_print", "surface_dropped_print"),
+            ("surface_reset_disconnect", "surface_dropped_disconnect"),
+            ("surface_reset_ladder", "surface_dropped_ladder"),
+            ("surface_reset_other", "surface_dropped_other"),
+        ].into_iter().enumerate() {
+            out.push((reset, i128::from(self.resets[i])));
+            out.push((drop, i128::from(self.interrupted[i])));
+        }
+        let [h, lag, release] = self.last_window;
+        if self.last.at == 0 { return; }
+        let mut exclusions = [0; 4];
+        let query = self.window(self.last, h, lag, release, &mut exclusions);
+        for (key, count) in ["surface_skip_h", "surface_skip_release", "surface_skip_lag", "surface_skip_spread"]
+            .into_iter().zip(exclusions)
+        {
+            out.push((key, count as i128));
+        }
+        out.push(("surface_matching", (self.len() - exclusions.iter().sum::<usize>()) as i128));
+        // Observation-time support. The live scan reports its own reweighted support.
+        if let Ok(q) = query {
+            out.extend([
+                ("surface_weighted_paths", q.paths() as i128),
+                ("surface_ess_milli", (q.effective_paths() * 1e3).round() as i128),
+                ("surface_max_weight_ppm", (q.max_weight() * 1e6).round() as i128),
+                ("surface_theo_microticks", (q.theo * 1e6).round() as i128),
+            ]);
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.samples.len()
     }
 
     pub fn reset(&mut self) {
-        self.dropped = self
-            .dropped
-            .saturating_add(u64::from(self.active.take().is_some()));
+        self.interrupt("other")
+    }
+    pub fn interrupt(&mut self, cause: &str) {
+        let i = INTERRUPTS.iter().position(|&v| v == cause).unwrap_or(INTERRUPTS.len() - 1);
+        self.resets[i] = self.resets[i].saturating_add(1);
+        let dropped = self.active.len() as u64;
+        self.interrupted[i] = self.interrupted[i].saturating_add(dropped);
+        self.dropped = self.dropped.saturating_add(dropped);
+        self.active = Arc::default();
+        self.last_window = [0; 3];
         self.last = BookCut::default();
         self.flow = [0.; 2];
         self.refill = 0.;
@@ -506,7 +593,7 @@ impl Surface {
     }
     pub fn print(&mut self, at: u64, side: usize, price: i64, lots: i64) {
         if side > 1 || at < self.last.at || lots < 0 || price <= 0 {
-            self.reset();
+            self.interrupt(if at < self.last.at { "clock" } else { "print" });
             return;
         }
         if lots == 0 {
@@ -515,8 +602,7 @@ impl Surface {
         if price == self.last.price[side] {
             self.flow[side] += lots as f64
         }
-        if let Some(item) = &mut self.active {
-            let a = Arc::make_mut(item);
+        for a in Arc::make_mut(&mut self.active) {
             a.advance(at, &self.last);
             a.print(at, side, price, lots as f64)
         }
@@ -529,20 +615,20 @@ impl Surface {
         release_ns: u64,
         present: impl Fn(usize, i64) -> Option<bool>,
     ) {
-        if b.at == 0
-            || b.at < self.last.at
-            || b.price[0] <= 0
-            || b.price[1] <= b.price[0]
-            || h <= lag
-            || release_ns <= lag
-            || h.checked_add(release_ns).is_none()
-            || b.depth.iter().any(|v| *v <= 0)
-            || b.channels.iter().chain(&b.flow_features).any(|v| !v.is_finite())
-            || !b.pressure.is_finite()
-            || !b.imbalance.is_finite()
-        {
-            self.reset();
-            return;
+        if b.at == 0 || b.at <= self.last.at {
+            return self.interrupt("clock");
+        }
+        if b.price[0] <= 0 || b.price[1] <= b.price[0] || b.depth.iter().any(|v| *v <= 0) {
+            return self.interrupt("ladder");
+        }
+        if h <= lag || release_ns <= lag || h.checked_add(release_ns).is_none() {
+            return self.interrupt("timing");
+        }
+        if b.flow_features.iter().any(|v| !v.is_finite()) {
+            return self.interrupt("flow");
+        }
+        if b.channels.iter().any(|v| !v.is_finite()) || !b.pressure.is_finite() || !b.imbalance.is_finite() {
+            return self.interrupt("features");
         }
         if self.last.at != 0 {
             let mut refill = 0.;
@@ -556,12 +642,16 @@ impl Surface {
             self.refill = refill.tanh();
         }
         self.flow = [0.; 2];
-        if let Some(item) = &mut self.active {
-            let a = Arc::make_mut(item);
+        // All frozen starts consume the same book and prints. Retain only
+        // compressed level statistics, never a copy of the event stream.
+        let mut active = std::mem::take(&mut self.active);
+        let starts = Arc::make_mut(&mut active);
+        starts.retain_mut(|a| {
             a.advance(b.at, &self.last);
             a.depth(b.at, &present);
             if a.last.at != 0 {
-                let row = self.active.take().unwrap();
+                let row = Arc::new(*a);
+                Arc::make_mut(&mut self.scale).learn(&row);
                 self.residual =
                     (row.end.mid() - row.start.mid() - row.prediction.iter().sum::<f64>() * 0.5)
                         .tanh();
@@ -580,12 +670,21 @@ impl Surface {
                 }
                 self.samples.push_back(row);
                 self.matured = self.matured.saturating_add(1);
+                return false;
             }
-        }
-        self.last = b;
-        if self.active.is_none() {
+            true
+        });
+        let spacing = (h + release_ns).div_ceil(ORIGINS as u64);
+        if starts.len() >= ORIGINS {
+            self.skipped_capacity = self.skipped_capacity.saturating_add(1);
+        } else if starts.last().is_some_and(|a| {
+            (a.h, a.lag, a.release_ns) == (h, lag, release_ns) && b.at - a.start.at < spacing
+        }) {
+            self.skipped_spacing = self.skipped_spacing.saturating_add(1);
+        } else {
             let x = self.x(&b);
             let mut sample = Sample {
+                frozen: self.scale.freeze(&x, &b, &self.last, h, lag, release_ns, &self.experts, &self.samples),
                 exits: Default::default(),
                 start: b,
                 end: Default::default(),
@@ -602,10 +701,14 @@ impl Surface {
             };
             sample.depth(b.at, &present);
             sample.advance(b.at, &b);
-            self.active = Some(Arc::new(sample));
+            starts.push(sample);
+            self.started = self.started.saturating_add(1);
         }
+        self.active = active;
+        self.last_window = [h, lag, release_ns];
+        self.last = b;
     }
-    pub fn window(&self, b: BookCut, h: u64, lag: u64, release_ns: u64) -> Option<Query<'_>> {
+    pub fn window(&self, b: BookCut, h: u64, lag: u64, release_ns: u64, excluded: &mut [usize; 4]) -> Result<Query<'_>, &'static str> {
         let x = self.x(&b);
         let mut rows = Vec::with_capacity(self.len());
         let mut total = 0.;
@@ -614,32 +717,41 @@ impl Surface {
             |f: &dyn Fn(&Expert) -> f64| w * f(&self.experts[0]) + (1. - w) * f(&self.experts[1]);
         let theo = mix(&|e| dot(&x, &e.beta));
         let hazard: [f64; 2] = array::from_fn(|s| mix(&|e| e.probability(s, &x)));
+        *excluded = [0; 4];
+        let mut minimum = f64::INFINITY;
+        let mut invalid_distance = false;
         for row in &self.samples {
-            if row.h != h
-                || row.release_ns != release_ns
-                || row.lag != lag
-                || row.start.price[1] - row.start.price[0] != b.price[1] - b.price[0]
-            {
+            if let Some(i) = mismatch(row, &b, h, lag, release_ns) {
+                excluded[i] += 1;
                 continue;
             }
-            let distance = x
-                .iter()
-                .zip(row.x)
-                .map(|(a, b)| (a - b).powi(2))
-                .sum::<f64>();
-            let weight = (-0.5 * distance).exp();
-            if weight == 0. {
+            // Finish counting exclusions even if a matched distance is invalid.
+            if invalid_distance { continue; }
+            let distance = self.scale.distance(&x, &row.x);
+            if !distance.is_finite() || distance < 0. {
+                invalid_distance = true;
                 continue;
             }
-            total += weight;
-            rows.push((row.as_ref(), weight));
+            minimum = minimum.min(distance);
+            rows.push((row.as_ref(), distance));
         }
+        if invalid_distance { return Err("Unknown: path kernel mass or projection"); }
+        if self.len() < 2 { return Err("Unknown: path sample immature"); }
+        if rows.len() + excluded[3] < 2 { return Err("Unknown: path horizon mismatch"); }
+        if rows.len() < 2 { return Err("Unknown: path spread mismatch"); }
+        // Subtract the minimum distance before exponentiating. This
+        // preserves ratios even when every unshifted weight underflows.
+        for (_, value) in &mut rows {
+            *value = (-0.5 * (*value - minimum)).exp();
+            total += *value;
+        }
+        rows.retain(|(_, weight)| *weight > 0.);
         if !(2..=SUPPORT).contains(&rows.len())
             || !total.is_finite()
             || total <= 0.
             || !theo.is_finite()
         {
-            return None;
+            return Err("Unknown: path kernel mass or projection");
         }
         for (_, v) in &mut rows {
             *v /= total
@@ -657,7 +769,7 @@ impl Surface {
                 *ok &= !r.leg[s][0].outside;
             }
         }
-        let fitted = touch_table(mass, hazard, known)?;
+        let fitted = touch_table(mass, hazard, known).ok_or("Unknown: path touch calibration")?;
         for (r, w) in &mut rows {
             let g = group(r);
             *w = (*w / mass[g]) * fitted[g];
@@ -665,7 +777,7 @@ impl Surface {
         rows.retain(|(_, w)| *w > 0.);
         let norm = rows.iter().map(|v| v.1).sum::<f64>();
         if rows.len() < 2 || !norm.is_finite() || norm <= 0. {
-            return None;
+            return Err("Unknown: path calibrated support");
         }
         let mut hazard = [0.; 2];
         for (r, w) in &mut rows {
@@ -674,7 +786,7 @@ impl Surface {
                 *h += *w * f64::from(r.leg[s][0].first.is_some());
             }
         }
-        Some(Query {
+        Ok(Query {
             fees: Vec::new(),
             initial: 0.,
             b,
@@ -693,7 +805,7 @@ pub const SCRATCH_BYTES: usize = SUPPORT * (256 + std::mem::size_of::<Fees>())
     + GRID
         * GRID
         * 8
-        * (std::mem::size_of::<[Option<Action>; 2]>() + 2 * std::mem::size_of::<(Action, bool)>());
+        * (std::mem::size_of::<[Option<Action>; 2]>() + 2 * std::mem::size_of::<(Action, Option<bool>)>());
 pub struct Query<'a> {
     fees: Vec<Fees>,
     initial: f64,
@@ -717,7 +829,15 @@ pub struct Economics {
 }
 #[derive(Default, Clone, Copy, Debug)]
 pub struct Score {
+    /// Entry spread before fees. Gross less spread is markout when flat.
+    pub entry_spread: f64,
     pub gain: f64,
+    /// Cash in the same units as Economics::wealth, including the
+    /// initial immediate-exit benchmark credit in raw and net.
+    pub raw_cash: f64,
+    pub fees_paid: f64,
+    pub release_cost: f64,
+    pub net_cash: f64,
     pub maker_notional: f64,
     pub error: f64,
     pub cumulative: [[f64; 2]; 2],
@@ -814,10 +934,14 @@ impl Sample {
         let m = self.end.mid() - self.start.mid();
         let mut q = e.inventory as f64;
         let mut c = q * m * e.tick;
+        let mut paid = 0.;
         for (s, (v, entry, cost)) in fills.into_iter().enumerate() {
             c += (v * m - entry) * sign(s) as f64 * e.tick - cost;
+            paid += cost;
             q += sign(s) as f64 * v;
         }
+        let gross = c + paid;
+        let mut occupancy = None;
         if q != 0. {
             let s = usize::from(q > 0.);
             let l = self.release[s];
@@ -829,21 +953,37 @@ impl Sample {
             let side = q.signum();
             c += side * out * (self.end.price[s] as f64 - self.end.mid()) * e.tick
                 - out * fees.maker[s];
-            if let Some((score, w)) = diagnostic {
-                let (wait, area) = self.exits[s].exposure(q.abs(), self.release_ns);
+            paid += out * fees.maker[s];
+            if diagnostic.is_some() {
+                occupancy = Some((self.exits[s].exposure(q.abs(), self.release_ns), rest));
+            }
+            if rest > 0. {
+                let (sweep, taker_fee) = self.last.sweep(1 - s, rest, e.tick, fees)?;
+                c += rest * side * (self.last.mid() - self.end.mid()) * e.tick - sweep;
+                paid += taker_fee;
+            }
+        }
+        if let Some((score, w)) = diagnostic {
+            score.raw_cash += w * gross;
+            score.fees_paid += w * paid;
+            score.release_cost += w * (gross - paid - c);
+            score.net_cash += w * c;
+            if let Some(((wait, area), rest)) = occupancy {
                 score.waiting += w * wait;
                 score.exposure += w * area;
                 score.remaining += w * rest;
-            }
-            if rest > 0. {
-                c += rest * side * (self.last.mid() - self.end.mid()) * e.tick
-                    - self.last.sweep(1 - s, rest, e.tick, fees)?;
             }
         }
         c.is_finite().then_some(c)
     }
 }
 impl Query<'_> {
+    pub fn effective_paths(&self) -> f64 {
+        self.rows.iter().map(|(_, w)| w * w).sum::<f64>().recip()
+    }
+    pub fn max_weight(&self) -> f64 {
+        self.rows.iter().fold(0_f64, |v, &(_, w)| v.max(w))
+    }
     pub fn paths(&self) -> usize {
         self.rows.len()
     }
@@ -886,7 +1026,7 @@ impl Query<'_> {
                 e.inventory.unsigned_abs() as f64,
                 e.tick,
                 &costs(&self.b, &self.b, &self.b)?,
-            )?;
+            )?.0;
         }
         self.fees.try_reserve_exact(self.rows.len()).ok()?;
         for (row, _) in &self.rows {
@@ -904,7 +1044,7 @@ impl Query<'_> {
         // Only valuation needs cash. Each FIFO pair owns its own slice
         // of unweighted Keep utilities for the lifetime of this cut.
         baseline: Option<&[KeepValue]>,
-    ) -> Option<Score> {
+    ) -> Result<Score, &'static str> {
         if !(e.wealth > 0.
             && e.tick > 0.
             && baseline.is_none_or(|k| k.len() == self.rows.len() && self.fees.len() == k.len())
@@ -916,13 +1056,14 @@ impl Query<'_> {
                     .any(|l| l.k >= GRID || l.n <= 0)
             })
         {
-            return None;
+            return Err("Unknown: invalid valuation inputs");
         }
         let keep = a.map(|p| Action {
             change: false,
             new: None,
             ..p
         });
+        let opening = e.inventory == 0 && a.iter().all(|leg| leg.old.is_none());
         let mut result = Score::default();
         let mut var = 0.;
         let mut sq = 0.;
@@ -939,7 +1080,7 @@ impl Query<'_> {
                 a[s].new.is_some_and(|n| row.leg[s][n.k].outside)
                     || a[s].old.is_some_and(|(n, _)| row.leg[s][n.k].outside)
             }) {
-                return None;
+                return Err("Unknown: entry queue coverage");
             }
             let fills = row.fills(a);
             let v = fills.map(|f| f.0);
@@ -947,7 +1088,7 @@ impl Query<'_> {
             let f = v.map(|n| n * (row.end.mid() - row.start.mid()));
             let logit = f[0] * tilt[0] + f[1] * tilt[1];
             if !logit.is_finite() {
-                return None;
+                return Err("Unknown: nonfinite price tilt");
             }
             high[group] = high[group].max(logit);
             mass[group] += base;
@@ -969,7 +1110,7 @@ impl Query<'_> {
             }
             let z = mass.iter().sum::<f64>();
             if !z.is_finite() || z <= 0. {
-                return None;
+                return Err("Unknown: invalid calibrated mass");
             }
             for m in &mut mass {
                 *m /= z;
@@ -979,14 +1120,17 @@ impl Query<'_> {
             *l = base * (*l - high[*g]).exp();
             norm[*g] += *l;
         }
-        let width = (self.rows.len() as f64).sqrt().floor() as usize;
+        // Matched rows share one horizon and mature in origin order.
+        // Cluster by elapsed holding + release time, not event count.
+        // A single occupied block cannot identify sampling uncertainty.
         let mut blocks = [(0., 0.); SUPPORT];
-        let mut second = 0.;
+        let mut block = 0;
+        let mut block_start = self.rows.first().ok_or("Unknown: empty path support")?.0.start.at;
         let mid = self.b.mid();
         for (idx, (&(row, _), &(g, fills, weight))) in self.rows.iter().zip(&data).enumerate() {
             let w = (weight / norm[g]) * mass[g];
             if !w.is_finite() || w < 0. {
-                return None;
+                return Err("Unknown: invalid conditional path weight");
             }
             let v = fills.map(|f| f.0);
             let Some(cache) = baseline else {
@@ -1006,23 +1150,35 @@ impl Query<'_> {
                 result.cross += w * v[0] * v[1];
                 continue;
             };
+            for i in 0..2 {
+                result.fills[i] += w * f64::from(v[i] > 0.);
+            }
+            result.joint += w * f64::from(g == 3);
             result.maker_notional += w * maker_notional(fills, mid, e.tick);
             let fees = &self.fees[idx];
-            let c = row.cash(fills, e, fees, Some((&mut result, w)))? + initial;
+            let c = row.cash(fills, e, fees, Some((&mut result, w)))
+                .ok_or("Unknown: candidate terminal cash or depth")? + initial;
             let k = (*cache[idx].get_or_init(|| {
                 row.cash(row.fills(keep), e, fees, None)
                     .map(|cash| utility(cash + initial, e.wealth))
-            }))?;
+            })).ok_or("Unknown: Keep terminal cash or depth")?;
             if !k.is_finite() {
-                return None;
+                return Err("Unknown: nonfinite Keep utility");
+            }
+            if opening && g != 0 {
+                result.entry_spread += w * (fills[1].1 - fills[0].1) * e.tick;
             }
             let diff = utility(c, e.wealth) - k;
-            blocks[idx / width].0 += w;
-            blocks[idx / width].1 += w * diff;
+            if row.start.at.checked_sub(block_start).ok_or("Unknown: path clock regression")?
+                >= row.h.checked_add(row.release_ns).ok_or("Unknown: path horizon overflow")? {
+                block += 1;
+                block_start = row.start.at;
+            }
+            blocks[block].0 += w;
+            blocks[block].1 += w * diff;
             result.gain += w * diff;
             var += w * diff * diff;
             sq += w * w;
-            second += w * c * c;
         }
         if baseline.is_none() {
             for g in 0..4 {
@@ -1045,18 +1201,20 @@ impl Query<'_> {
                 .chain([&result.cross, &result.joint])
                 .any(|v| !v.is_finite())
             {
-                return None;
+                return Err("Unknown: nonfinite forecast moments");
             }
-            return Some(result);
+            return Ok(result);
         }
-        if sq >= 1. || !var.is_finite() || !second.is_finite() {
-            return None;
+        if sq >= 1. || !var.is_finite() {
+            return Err("Unknown: insufficient effective paths or nonfinite moments");
         }
         // Only occupied blocks contribute to either sum.
-        let blocks = &blocks[..self.rows.len().div_ceil(width)];
+        result.raw_cash += initial;
+        result.net_cash += initial;
+        let blocks = &blocks[..=block];
         let b2 = blocks.iter().map(|(p, _)| p * p).sum::<f64>();
-        if b2 >= 1. {
-            return None;
+        if block == 0 || b2 >= 1. {
+            return Err("Unknown: insufficient effective blocks");
         }
         let clustered = blocks
             .iter()
@@ -1066,9 +1224,9 @@ impl Query<'_> {
         let independent = (var - result.gain.powi(2)).max(0.) * sq / (1. - sq);
         result.error = (clustered.max(independent) * 2. * (2. * trials.max(1) as f64).ln()).sqrt();
         if !result.error.is_finite() || !result.gain.is_finite() {
-            return None;
+            return Err("Unknown: nonfinite utility moments");
         }
-        Some(result)
+        Ok(result)
     }
     pub fn reference(&self, s: usize, fee: f64, e: Economics) -> Option<f64> {
         // Conditional marginal release and curvature are proposal terms.
@@ -1339,17 +1497,17 @@ mod tests {
         b.levels[1][0] = (101, 2);
         let mut surface = Surface::default();
         surface.observe(b, 8, 2, 8, |_, _| Some(true));
-        let mut row = **surface.active.as_ref().unwrap();
+        let mut row = surface.active[0];
         row.advance(3, &b);
         row.print(4, 0, 99, 3.);
         row.advance(17, &b);
         row
     }
 
-    fn query(row: &Sample) -> Query<'_> {
+    fn query<'a>(row: &'a Sample, next: &'a Sample) -> Query<'a> {
         Query {
             b: row.start,
-            rows: vec![(row, 0.5), (row, 0.5)],
+            rows: vec![(row, 0.5), (next, 0.5)],
             fees: vec![Fees::default(), Fees::default()],
             initial: 0.,
             theo: 0.,
@@ -1371,7 +1529,9 @@ mod tests {
     #[test]
     fn cached_keep_prices_actual_rank_and_matches_fresh_comparison() {
         let row = sample();
-        let q = query(&row);
+        let mut next = row;
+        next.start.at += row.h + row.release_ns;
+        let q = query(&row, &next);
         for ahead in [0, 2, 3] {
             let keep = Action {
                 old: Some((LEG, ahead)),
@@ -1408,15 +1568,67 @@ mod tests {
     fn observable_fill_survives_unknown_exit_but_cannot_authorize_risk() {
         let mut row = sample();
         row.last.levels[0] = [(0, 0); DEPTH];
-        let mut q = query(&row);
+        let mut next = row;
+        next.start.at += row.h + row.release_ns;
+        let mut q = query(&row, &next);
         let a = [Action::post(LEG), Action::default()];
         let cache = [KeepValue::new(), KeepValue::new()];
-        assert!(q.tilted(a, E, 1, [0.; 2], [0.; 2], Some(&cache)).is_none());
+        assert!(q.tilted(a, E, 1, [0.; 2], [0.; 2], Some(&cache)).is_err());
         q.fees.clear();
         let forecast = q.tilted(a, E, 1, [0.; 2], [0.; 2], None).unwrap();
         assert_eq!(forecast.fills, [1., 0.]);
         assert_eq!(forecast.lots, [1., 0.]);
         assert_eq!(forecast.cumulative[0], [0., 1.]);
+    }
+
+    #[test]
+    fn overlapping_origins_share_prints_and_interrupt_once() {
+        let mut surface = Surface::default();
+        let mut b = sample().start;
+        for at in [1, 2] {
+            b.at = at;
+            surface.observe(b, 8, 2, 8, |_, _| Some(true));
+        }
+        assert_eq!(surface.active.len(), 2);
+        surface.print(5, 0, 99, 3);
+        assert_eq!(surface.active[0].leg[0][0].first, Some(4));
+        assert_eq!(surface.active[1].leg[0][0].first, Some(3));
+        b.at = 17;
+        surface.observe(b, 8, 2, 8, |_, _| Some(true));
+        assert_eq!(surface.matured, 1);
+        let mut excluded = [0; 4];
+        let _ = surface.window(b, 9, 2, 8, &mut excluded);
+        assert_eq!(excluded, [1, 0, 0, 0]);
+        surface.interrupt("gap");
+        surface.interrupt("clock");
+        assert_eq!(surface.started, surface.matured + surface.dropped);
+        assert_eq!(surface.dropped, 2);
+        let mut out = Vec::new();
+        surface.metrics(&mut out);
+        assert!(out.contains(&("surface_dropped_gap", 2)));
+        assert!(out.contains(&("surface_dropped_clock", 0)));
+    }
+
+    #[test]
+    fn effective_support_is_not_independent_time_support() {
+        let row = sample();
+        let mut next = row;
+        next.start.at += 1;
+        let q = query(&row, &next);
+        assert_eq!(q.effective_paths(), 2.);
+        assert_eq!(q.max_weight(), 0.5);
+        let actions = [Action::post(LEG), Action::default()];
+        let cache = [KeepValue::new(), KeepValue::new()];
+        let refusal = q.tilted(actions, E, 1, [0.; 2], [0.; 2], Some(&cache)).unwrap_err();
+        assert_eq!(refusal, "Unknown: insufficient effective blocks");
+        let mut later = row;
+        later.start.at += row.h + row.release_ns;
+        let q = query(&row, &later);
+        let score = q.tilted(actions, E, 1, [0.; 2], [0.; 2], Some(&cache)).unwrap();
+        assert_eq!(score.fills, [1., 0.]);
+        assert_eq!(score.joint, 0.);
+        assert_eq!(score.fees_paid, LEG.fee);
+        assert_eq!(score.raw_cash - score.fees_paid - score.release_cost, score.net_cash);
     }
 
     #[test]

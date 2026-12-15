@@ -507,10 +507,14 @@ impl Parameters {
     /// integrated dominating kernel under the acceptance rule of published
     /// laws (`StabilityWorkspace::certify`).
     pub fn validate(&self, margin: f64, iterations: usize) -> Result<()> {
+        self.certified_weights(margin, iterations).map(drop)
+    }
+
+    pub(super) fn certified_weights(&self, margin: f64, iterations: usize) -> Result<Vec<f64>> {
         let mut workspace = StabilityWorkspace::default();
         self.integrate_into(&mut workspace)?;
         workspace.certify(margin, iterations)?;
-        Ok(())
+        Ok(workspace.into_witness())
     }
     pub(super) fn validate_online(&self, weights: &[f64], workspace: &mut StabilityWorkspace) -> Result<()> {
         self.integrate_into(workspace)?;
@@ -742,7 +746,7 @@ impl Memory {
         }
         Ok(())
     }
-    fn excited_rates(p: &Parameters, h: &[Vec<f64>], mut out: Vec<f64>) -> Result<Vec<f64>> {
+    pub(crate) fn excited_rates(p: &Parameters, h: &[Vec<f64>], mut out: Vec<f64>) -> Result<Vec<f64>> {
         if out.len() != p.channels.len() {
             return Err("baseline channel dimension differs from the intensity law".into());
         }
@@ -780,32 +784,6 @@ impl Memory {
             }
         }
         value
-    }
-
-    /// Each channel's compensator ∫ λ⁰ ds from the memory's time to `end`
-    /// without events: μΔ + Σ_jk a_ejk h_jk (1 − e^{−β_k Δ})/β_k (the base
-    /// exposure B of the leaf calibration, `calibration::exposure_integral`).
-    pub fn compensators(&self, p: &Parameters, features: &[f64], end: f64) -> Result<Vec<f64>> {
-        self.validate(p)?;
-        Self::interval_values(p, &self.h, features, end - self.time)
-    }
-
-    /// Coordinates from a stay recorded under this law, already at its left endpoint.
-    pub(super) fn stay_compensators(
-        p: &Parameters, h: &[Vec<f64>], features: &[f64], seconds: f64,
-    ) -> Result<Vec<f64>> {
-        Self::validate_coordinates(p, h)?;
-        Self::interval_values(p, h, features, seconds)
-    }
-
-    fn interval_values(p: &Parameters, h: &[Vec<f64>], features: &[f64], dt: f64) -> Result<Vec<f64>> {
-        if !dt.is_finite() || dt < 0.0 {
-            return Err("invalid exposure interval".into());
-        }
-        let mut values = p.baseline(features)?;
-        let integral: Vec<_> = p.beta.iter().map(|&beta| Self::integrated_decay(beta, dt)).collect();
-        Self::integrate_channels(p, h, dt, &mut values, |basis| integral[basis])?;
-        Ok(values)
     }
 
     fn integrate_channels(

@@ -234,6 +234,7 @@ impl Default for AsyncReads {
         Self::with_capacity(1)
     }
 }
+pub(crate) const RENEWAL_PROOF_EXPIRED: &str = "deadman health expired before admission";
 pub(crate) const READ_PENDING: &str = "recovery read pending";
 /// The request identity of a command-connection read: its method and
 /// parameters (the channel adds the timestamp and the signature).
@@ -355,22 +356,8 @@ impl AsyncReads {
                 }
             };
             let health_deadline = if kind == Kind::Deadman {
-                let health = engine
-                    .state()
-                    .health
-                    .as_ref()
-                    .ok_or("deadman health unavailable")?;
-                Some(
-                    [
-                        health.valid_until_ns,
-                        health.public_valid_until_ns,
-                        health.private_valid_until_ns,
-                        health.transport_valid_until_ns,
-                    ]
-                    .into_iter()
-                    .min()
-                    .ok_or("deadman health deadline absent")?,
-                )
+                Some(engine.state().renewal_health_deadline(now, options.maximum_admission_ns, false)?
+                    .ok_or(RENEWAL_PROOF_EXPIRED)?)
             } else {
                 None
             };
