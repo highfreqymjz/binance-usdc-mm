@@ -116,7 +116,7 @@ pub enum Body {
     /// The private subscription is established.
     PrivateReady,
     /// A pong: the connection is alive.
-    Heartbeat { private: bool, depth: bool },
+    Heartbeat { private: bool, depth: bool, round_trip_ns: Option<u64> },
     /// The connection ended, for `reason`.
     Ended { private: bool, reason: String },
 }
@@ -233,7 +233,6 @@ pub struct Options {
 pub struct Tuning {
     /// Stop and gate checks while no socket can signal readiness.
     pub control_interval: Duration,
-    pub read_batch: usize,
     /// Interval between client WebSocket pings.
     pub ping_interval: Duration,
     /// A connection is dead only after this long without any inbound frame
@@ -360,6 +359,7 @@ struct Link {
     depth: bool,
     last_message: Instant,
     last_ping: Instant,
+    probe: Option<(u64, Instant)>,
     pending_since: Option<Instant>,
     messages: StreamMessageWindow,
 }
@@ -380,7 +380,7 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
     } else {
         None
     };
-    if tuning.read_batch == 0 || tuning.control_interval.is_zero() || tuning.ping_interval.is_zero()
+    if tuning.control_interval.is_zero() || tuning.ping_interval.is_zero()
         || tuning.silence_timeout.is_zero()
     {
         return Err("invalid stream tuning".into());
@@ -515,6 +515,7 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                     depth: path.starts_with("/public/"),
                     last_message: Instant::now(),
                     last_ping: Instant::now(),
+                    probe: None,
                     pending_since: None,
                     messages: StreamMessageWindow::default(),
                 });
@@ -565,8 +566,10 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
             // The handshake may already have buffered frames that no readiness
             // event will announce: the first pass must not wait.
             let mut backlog = true;
+            let connections = u32::try_from(links.len()).map_err(|_| "too many stream links")?;
+            if connections == 0 { return Err("stream has no links".into()); }
             let registered = links.len() + usize::from(options.ping_now.is_some());
-            let mut events = mio::Events::with_capacity(registered.max(1));
+            let mut events = mio::Events::with_capacity(registered);
             while !expired() && !options.stop.load(Ordering::Relaxed) {
                 let now = Instant::now();
                 let mut wake = connected + lifetime;
@@ -599,16 +602,18 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                 // Each socket is edge-triggered: read until WouldBlock, or the
                 // rest of a burst waits for an unrelated later event.
                 backlog = false;
+                let share = wake.saturating_duration_since(Instant::now())
+                    .min(tuning.control_interval) / connections;
                 for link in &mut links {
                     let feed = &mut link.feed;
+                    let started = Instant::now();
                     let mut read = 0usize;
                     loop {
-                        if read == tuning.read_batch {
+                        options.inflight.store(0, Ordering::SeqCst);
+                        if crate::batch_due(started, read, share) {
                             backlog = true;
                             break;
                         }
-                        // The previous frame (if any) was already handed off.
-                        options.inflight.store(0, Ordering::SeqCst);
                         let message = match feed.read() {
                             Ok(message) => message,
                             Err(e) if network::pending(&e) => break,
@@ -666,8 +671,17 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                                     return Err("pong write failed".into());
                                 }
                             }
-                            tungstenite::Message::Pong(_) => {
-                                emit(attempt, Body::Heartbeat { private, depth: link.depth }, receive_ns)?;
+                            tungstenite::Message::Pong(payload) => {
+                                // Unsolicited, duplicate and superseded pongs still prove
+                                // liveness, but never supply a timing observation.
+                                let round_trip_ns = link.probe
+                                    .filter(|(nonce, _)| payload.as_ref() == nonce.to_be_bytes().as_slice())
+                                    .and_then(|(_, sent)| {
+                                        link.probe = None;
+                                        u64::try_from(link.last_message.saturating_duration_since(sent).as_nanos()).ok()
+                                    })
+                                    .filter(|&ns| ns > 0 && (private || link.batch_receive_time));
+                                emit(attempt, Body::Heartbeat { private, depth: link.depth, round_trip_ns }, receive_ns)?;
                             }
                             _ => {}
                         }
@@ -696,7 +710,10 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                         });
                         match ticket {
                             Ok(ticket) => {
-                                let result = link.feed.send(tungstenite::Message::Ping(Vec::new().into()));
+                                let sent = Instant::now();
+                                let nonce = sent.saturating_duration_since(started).as_nanos() as u64;
+                                let result = link.feed.send(tungstenite::Message::Ping(nonce.to_be_bytes().to_vec().into()));
+                                if result.is_ok() { link.probe = Some((nonce, sent)); }
                                 crate::broker::finish(ticket, result.is_ok(), None, None);
                                 if result.is_err() {
                                     return Err("websocket ping failed: websocket write incomplete; \

@@ -36,34 +36,28 @@ pub struct Config {
 pub struct Scheduling {
     pub decision_ms: u64,
     pub delivery_margin_ms: u64,
-    pub maximum_drain_ms: u64,
-    pub idle_park_ms: u64,
-    pub status_interval_ms: u64,
-    pub exclusive_window_lookahead_ms: u64,
-    pub renewal_retry_ms: u64,
     pub maximum_unconverged_cycles: u32,
     pub maximum_recovery_backoff_ms: u64,
-    pub stream_read_batch: usize,
-    pub watchdog_poll_ms: u64,
     pub watchdog_maximum_source_records: usize,
+}
+
+impl Scheduling {
+    pub(crate) fn control_ms(&self) -> u64 {
+        self.decision_ms.min(self.delivery_margin_ms)
+    }
 }
 
 impl Config {
     pub(crate) fn network_timeout_ms(&self) -> Result<u64> {
         let s = &self.scheduling;
-        if [s.decision_ms, s.delivery_margin_ms, s.maximum_drain_ms, s.idle_park_ms,
-            s.status_interval_ms, s.exclusive_window_lookahead_ms, s.renewal_retry_ms,
-            s.maximum_recovery_backoff_ms, s.watchdog_poll_ms].contains(&0)
-            || s.maximum_unconverged_cycles == 0 || s.stream_read_batch == 0
+        if [s.decision_ms, s.delivery_margin_ms, s.maximum_recovery_backoff_ms].contains(&0)
+            || s.maximum_unconverged_cycles == 0
             || s.watchdog_maximum_source_records == 0
         {
             return Err("execution.scheduling bounds must be positive".into());
         }
-        if s.watchdog_poll_ms >= self.lease_ms {
-            return Err("watchdog poll interval must be shorter than the lease".into());
-        }
-        if s.maximum_drain_ms > s.delivery_margin_ms || s.idle_park_ms > s.delivery_margin_ms {
-            return Err("drain and idle intervals must fit the delivery margin".into());
+        if self.lease_ms == 0 {
+            return Err("lease must be positive".into());
         }
         self.maximum_admission_ms.checked_sub(s.decision_ms)
             .and_then(|left| left.checked_sub(s.delivery_margin_ms))
@@ -1452,7 +1446,21 @@ impl Driver {
                 if kind != Kind::Deadman {
                     return Ok(());
                 }
-                let retry_ns = self.config.scheduling.renewal_retry_ms.checked_mul(1_000_000)
+                // Recheck at the earliest charged window boundary or delivery
+                // deadline. A venue cooldown cannot be shortened by either.
+                let requests = &engine.state().requests;
+                let budget = &requests.budget;
+                let costs = kind.costs(requests)?;
+                let mut delay = self.config.scheduling.delivery_margin_ms;
+                for (pool, cost) in &costs {
+                    if *cost == 0 { continue; }
+                    let limit = budget.limits.get(pool).ok_or("deadman limit absent")?;
+                    let offset = time.lower_ms.checked_rem(limit.window_ms)
+                        .ok_or("invalid deadman request window")?;
+                    delay = delay.min(limit.window_ms - offset);
+                }
+                let retry_ns = delay.max(budget.blocked_until_ms.saturating_sub(time.lower_ms))
+                    .checked_mul(1_000_000)
                     .ok_or("renewal retry duration overflow")?;
                 self.renewal_deferred_until_ns = self.clock.now_ns()?.checked_add(retry_ns)
                     .ok_or("protective service retry overflow")?;
@@ -1515,6 +1523,11 @@ impl Driver {
         )?;
         let now = self.clock.now_ns()?;
         for id in engine.state().expired_attempts(now) {
+            // The active writer may already hold a timely answer. Its
+            // bounded poll below owns both completion and timeout.
+            if self.dispatch.as_ref().is_some_and(|task| task.command_id() == id) {
+                continue;
+            }
             engine.apply(mm_core::engine::Event::Timeout { command_id: id })?;
         }
         if mutation_inflight {
@@ -1564,10 +1577,10 @@ impl Driver {
         let budget = &engine.state().requests.budget;
         // Stream workers sample their ranges on their own threads, a little
         // after this turn's: open the exclusive (necessarily unused) windows
-        // ahead too, or a later range finds no baseline for its window.
+        // through the lifetime of an admission issued on this turn.
         let opened = TimeRange {
             lower_ms: time.lower_ms,
-            upper_ms: time.upper_ms.checked_add(self.config.scheduling.exclusive_window_lookahead_ms)
+            upper_ms: time.upper_ms.checked_add(self.config.maximum_admission_ms)
                 .ok_or("exclusive window lookahead overflow")?,
         };
         if budget.needs_exclusive_windows(opened, proof.exclusive_since_ms)? {

@@ -19,7 +19,7 @@ use mm_core::{
     Result as CoreResult,
     status::{self, Status},
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::{
     io::{Read, Write},
     os::unix::{fs::PermissionsExt, net::UnixListener},
@@ -66,7 +66,7 @@ pub(crate) struct RuntimeStatus {
     pub public_redeliveries: std::collections::BTreeMap<mm_core::input::PublicStream, crate::market::Redeliveries>,
     /// Quote coverage, gap attribution, latency segments, resources and
     /// booked economics of the current window and of the run (#408).
-    /// Rebuilt at most once per `FILE_INTERVAL`.
+    /// Rebuilt at most once per the log publication interval.
     pub operating: Arc<crate::operating_metrics::OperatingStatus>,
 }
 
@@ -76,11 +76,13 @@ pub struct StatusServer {
     listener: UnixListener,
     path: PathBuf,
     snapshot: Shared,
+    timeout: Duration,
+    poll_interval: Duration,
 }
 impl StatusServer {
     /// Bind `path` (unlinking any stale file first), set `0o600` permissions,
     /// and make the socket nonblocking.
-    pub fn bind(path: &Path, snapshot: Shared) -> Result<Self> {
+    pub fn bind(path: &Path, snapshot: Shared, timeout: Duration, poll_interval: Duration) -> Result<Self> {
         if path.exists() {
             let _ = std::fs::remove_file(path);
         }
@@ -94,6 +96,8 @@ impl StatusServer {
             listener,
             path: path.to_owned(),
             snapshot,
+            timeout,
+            poll_interval,
         })
     }
     /// Accept one connection, read a single newline-terminated request,
@@ -107,60 +111,45 @@ impl StatusServer {
             Err(e) => return Err(e.to_string()),
         };
         stream
-            .set_read_timeout(Some(Duration::from_millis(50)))
+            .set_read_timeout(Some(self.timeout))
             .map_err(|e| e.to_string())?;
         stream
-            .set_write_timeout(Some(Duration::from_millis(50)))
+            .set_write_timeout(Some(self.timeout))
             .map_err(|e| e.to_string())?;
-        let mut bytes = Vec::new();
-        let mut b = [0u8; 1];
-        while bytes.len() <= 65_536 {
-            match stream.read(&mut b) {
-                Ok(0) => break,
-                Ok(_) => {
-                    if b[0] == b'\n' {
-                        break;
-                    }
-                    bytes.push(b[0]);
-                }
-                Err(_) => return Err("status input incomplete or timed out".into()),
-            }
+        let mut bytes = [0; STATUS_REQUEST.len()];
+        stream.read_exact(&mut bytes).map_err(|e| format!("status input: {e}"))?;
+        if &bytes != STATUS_REQUEST {
+            return Err("invalid status request".into());
         }
-        let request: Request =
-            serde_json::from_slice(&bytes).map_err(|e| format!("invalid status request: {e}"))?;
-        let response = self.handle(&request);
+        let response = self.handle();
         let mut out = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
         out.push(b'\n');
         let _ = stream.write_all(&out);
         Ok(true)
     }
     /// Only `GetStatus` is permitted. There is no control command type.
-    fn handle(&self, request: &Request) -> serde_json::Value {
-        match request {
-            Request::GetStatus => {
-                // Only the pointer is copied under the lock.
-                let snapshot = self.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-                match snapshot {
-                    Some(s) => {
-                        let stale_ms = u64::try_from(s.published_at.elapsed().as_millis())
-                            .unwrap_or(u64::MAX);
-                        let mut status = s.status.clone();
-                        status.stale_ms = Some(stale_ms);
-                        serde_json::json!({
-                            "ok": true,
-                            "published_ns": s.published_ns,
-                            "stale_ms": stale_ms,
-                            "status": status,
-                            "runtime": s.runtime,
-                        })
-                    }
-                    None => serde_json::json!({
-                        "ok": false,
-                        "error": "snapshot_not_ready",
-                        "stale": true,
-                    }),
-                }
+    fn handle(&self) -> serde_json::Value {
+        // Only the pointer is copied under the lock.
+        let snapshot = self.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        match snapshot {
+            Some(s) => {
+                let stale_ms = u64::try_from(s.published_at.elapsed().as_millis())
+                    .unwrap_or(u64::MAX);
+                let mut status = s.status.clone();
+                status.stale_ms = Some(stale_ms);
+                serde_json::json!({
+                    "ok": true,
+                    "published_ns": s.published_ns,
+                    "stale_ms": stale_ms,
+                    "status": status,
+                    "runtime": s.runtime,
+                })
             }
+            None => serde_json::json!({
+                "ok": false,
+                "error": "snapshot_not_ready",
+                "stale": true,
+            }),
         }
     }
 }
@@ -169,12 +158,8 @@ impl Drop for StatusServer {
         let _ = std::fs::remove_file(&self.path);
     }
 }
-/// The only request type the status socket accepts.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
-pub enum Request {
-    GetStatus,
-}
+/// The client and server share the only legal wire frame.
+pub const STATUS_REQUEST: &[u8] = b"{\"kind\":\"get_status\"}\n";
 /// Publish a freshly computed core status snapshot into the shared unit.
 pub(crate) fn publish(
     snapshot: &Shared,
@@ -262,10 +247,8 @@ pub(crate) fn publish(
         }
     }
 }
-/// Shortest interval between two `status.json` writes.
-pub(crate) const FILE_INTERVAL: Duration = Duration::from_secs(1);
 /// Spawn the thread that writes `status.json` from the latest published
-/// snapshot, at most once per `FILE_INTERVAL` and only when a newer one was
+/// snapshot, at most once per the log publication interval and only when a newer one was
 /// published. The pretty JSON encoding (about 200 KB) and the temporary
 /// file and rename ran on the event thread before; here a failure or a slow
 /// disk delays only this diagnostic file. The file holds the core status as
@@ -274,6 +257,7 @@ pub(crate) fn spawn_file_writer(
     snapshot: Shared,
     path: PathBuf,
     stop: Arc<AtomicBool>,
+    interval: Duration,
 ) -> std::io::Result<thread::JoinHandle<()>> {
     thread::Builder::new().name("status-file".into()).spawn(move || {
         crate::model_lifecycle::lower_priority();
@@ -289,7 +273,7 @@ pub(crate) fn spawn_file_writer(
                 );
                 let _ = write_status_file(&path, &latest.status, &latest.runtime);
             }
-            thread::sleep(FILE_INTERVAL);
+            thread::sleep(interval);
         }
     })
 }
@@ -317,7 +301,7 @@ pub fn spawn_worker(
             crate::model_lifecycle::placement::leave_event_core();
             while !stop.load(Ordering::Relaxed) {
                 let _ = server.poll_once();
-                thread::sleep(Duration::from_millis(5));
+                thread::sleep(server.poll_interval);
             }
             Ok(())
         },

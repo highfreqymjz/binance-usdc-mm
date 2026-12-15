@@ -149,3 +149,12 @@ pub mod operating_report;
 pub mod operating_metrics;
 mod learning_window;
 mod wake;
+
+/// Give each active producer one chance, then yield if another average
+/// item would consume the rest of this turn. Recompute on every handoff.
+fn batch_due(start: std::time::Instant, completed: usize, budget: std::time::Duration) -> bool {
+    if completed == 0 { return false; }
+    let elapsed = start.elapsed();
+    let remaining = budget.saturating_sub(elapsed);
+    elapsed.as_nanos() >= remaining.as_nanos().saturating_mul(completed as u128)
+}

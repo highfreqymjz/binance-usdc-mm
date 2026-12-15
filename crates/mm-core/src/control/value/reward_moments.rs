@@ -352,19 +352,21 @@ pub(crate) fn uncertified(
     terminal: &[Option<RewardMoments>],
     work: &mut dyn crate::control::inventory::SolverWork,
 ) -> Result<Vec<bool>> {
-    uncertified_with_sources(rows, terminal, work, None)
+    uncertified_with_sources(rows, terminal, work, None, None)
 }
 
 /// Carry the original physical row of the missing terminal back through
 /// the same reverse pass that excludes its predecessors. Projected row
-/// numbers have no meaning in the release diagnostics.
+/// numbers have no meaning in the release diagnostics. Stopped prints
+/// use the same adjacency but never turn a certified bound into a refusal.
 pub(crate) fn uncertified_with_sources(
     rows: &[RewardRow], terminal: &[Option<RewardMoments>],
     work: &mut dyn crate::control::inventory::SolverWork,
     sources: Option<(&[usize], &mut [usize])>,
+    stopped: Option<&mut [bool]>,
 ) -> Result<Vec<bool>> {
     crate::control::inventory::with_workspace(work, crate::control::inventory::vec_heap,
-        |work| reverse_unknown(rows, terminal, work, sources))
+        |work| reverse_unknown(rows, terminal, work, sources, stopped))
 }
 
 fn reverse_unknown(
@@ -372,11 +374,16 @@ fn reverse_unknown(
     terminal: &[Option<RewardMoments>],
     work: &mut dyn crate::control::inventory::SolverWork,
     mut sources: Option<(&[usize], &mut [usize])>,
+    stopped: Option<&mut [bool]>,
 ) -> Result<Vec<bool>> {
     use crate::control::inventory::reserve_solver_items;
     let n = rows.len();
     if terminal.len() != n { return Err("invalid terminal coverage".into()); }
-    if terminal.iter().all(Option::is_some) {
+    if stopped.as_ref().is_some_and(|mask| mask.len() != n) {
+        return Err("invalid stopped print projection".into());
+    }
+    let stopped = stopped.filter(|mask| mask.iter().any(|&hit| hit));
+    if stopped.is_none() && terminal.iter().all(Option::is_some) {
         work.charge(n)?;
         reserve_solver_items::<bool>(work, n)?;
         return Ok(vec![false; n]);
@@ -428,6 +435,18 @@ fn reverse_unknown(
                     cause[global[i]] = cause[global[j]];
                 }
                 stack.push(i);
+            }
+        }
+    }
+    if let Some(stopped) = stopped {
+        work.charge(n.saturating_add(edges))?;
+        stack.extend((0..n).filter(|&i| stopped[i]));
+        while let Some(j) = stack.pop() {
+            for &i in &source[incoming[j]..incoming[j + 1]] {
+                if !stopped[i] {
+                    stopped[i] = true;
+                    stack.push(i);
+                }
             }
         }
     }

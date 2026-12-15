@@ -295,7 +295,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             watch: false,
             ..
         } => {
-            let status = read_status_socket(socket, cli.maximum_bytes)?;
+            let status = read_status_socket(socket, cli.maximum_bytes, Duration::from_millis(cli.timeout_ms))?;
             write_json(&mut std::io::stdout().lock(), &status)
         }
         Mode::Status {
@@ -323,7 +323,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 }
             });
             loop {
-                match read_status_socket(socket, cli.maximum_bytes).and_then(|value| {
+                match read_status_socket(socket, cli.maximum_bytes, Duration::from_millis(cli.timeout_ms)).and_then(|value| {
                     serde_json::from_value::<mm_core::status::Status>(value).map_err(|reason| reason.to_string())
                 }) {
                     Ok(status) => {
@@ -643,19 +643,19 @@ fn print_learner_recovery(path: &std::path::Path) {
     }
 }
 
-fn read_status_socket(socket: &std::path::Path, maximum_bytes: usize) -> Result<serde_json::Value> {
+fn read_status_socket(socket: &std::path::Path, maximum_bytes: usize, timeout: Duration) -> Result<serde_json::Value> {
     use std::io::{BufRead, Read};
 
     let mut stream =
         UnixStream::connect(socket).map_err(|e| format!("status socket connect: {e}"))?;
     stream
-        .set_write_timeout(Some(Duration::from_secs(2)))
+        .set_write_timeout(Some(timeout))
         .map_err(|e| e.to_string())?;
     stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_read_timeout(Some(timeout))
         .map_err(|e| e.to_string())?;
     stream
-        .write_all(b"{\"kind\":\"get_status\"}\n")
+        .write_all(exchange_connectors::status_server::STATUS_REQUEST)
         .map_err(|e| e.to_string())?;
     let mut reply = Vec::new();
     std::io::BufReader::new(stream)

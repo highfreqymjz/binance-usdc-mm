@@ -10,7 +10,7 @@ pub use service::{ConditionalServiceLaw, PUBLIC_FIFO_ALLOCATION, PublicServiceCe
 pub(crate) use service::service_distribution;
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 68;
+pub const MODEL_SCHEMA_VERSION: u32 = 69;
 
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -888,45 +888,70 @@ pub struct ExecutionLaw {
     #[serde(deserialize_with = "Option::deserialize")]
     pub touch_depth: Option<TouchDepthLaw>,
     /// The delay of an own fill's private report after the public print
-    /// that filled it. None (Unknown) before any own fill was paired.
+    /// that filled it. Unknown until there is evidence for either clock.
     #[serde(deserialize_with = "Option::deserialize")]
     pub report_delay: Option<ReportDelayLaw>,
     pub evidence: ExecutionEvidence,
 }
 
-/// The private report clock of own fills (final design §3, late reports),
-/// measured on the Core clock from the committed public print that holds
-/// the own trade to the committed private fill: the share of reports at or
-/// before their print (`immediate`) and, for the others, an exponential
-/// clock of the same mean delay (`delayed_seconds` over the delayed
-/// reports; the declared clock approximation, as for the Mark clock).
+/// Delay from the public print to observing the own fill (§3). Before
+/// pairing any own fills, model the two ingress times as independent
+/// exponential clocks with symmetric transport (mean = measured RTT / 2)
+/// and a common emission time. This identifies a transport prediction,
+/// not private processing time or an observed fill. A paired law uses
+/// only the actual mass at zero and mean positive delay.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ReportDelayLaw {
-    pub reports: u64,
-    pub immediate: u64,
-    pub delayed_seconds: f64,
+pub enum ReportDelayLaw {
+    StreamRace {
+        aggregate_probes: u64,
+        private_probes: u64,
+        aggregate_rtt_ns: f64,
+        private_rtt_ns: f64,
+    },
+    Paired { reports: u64, immediate: u64, delayed_seconds: f64 },
 }
 
 impl ReportDelayLaw {
     pub fn validate(&self) -> Result<()> {
-        if self.reports == 0 || self.immediate > self.reports
-            || !(self.delayed_seconds.is_finite() && self.delayed_seconds >= 0.0)
-            || ((self.immediate < self.reports) != (self.delayed_seconds > 0.0))
-        {
+        let valid = match *self {
+            Self::StreamRace { aggregate_probes, private_probes, aggregate_rtt_ns, private_rtt_ns } =>
+                aggregate_probes > 0 && private_probes > 0
+                    && [aggregate_rtt_ns, private_rtt_ns].into_iter()
+                        .all(|ns| (1.0..=u64::MAX as f64).contains(&ns)),
+            Self::Paired { reports, immediate, delayed_seconds } =>
+                reports > 0 && immediate <= reports
+                    && delayed_seconds.is_finite() && delayed_seconds >= 0.0
+                    && ((immediate < reports) == (delayed_seconds > 0.0)),
+        };
+        if !valid || self.rate().is_some_and(|rate| !rate.is_finite() || rate <= 0.0) {
             return Err("invalid fill report delay law".into());
         }
         Ok(())
     }
 
-    pub fn immediate_share(&self) -> f64 {
-        self.immediate as f64 / self.reports as f64
+    pub fn reports(&self) -> u64 {
+        match *self {
+            Self::StreamRace { .. } => 0,
+            Self::Paired { reports, .. } => reports,
+        }
     }
 
-    /// Reports per second of a delayed report; None when every report
-    /// came with its print.
+    pub fn immediate_share(&self) -> f64 {
+        match *self {
+            Self::StreamRace { aggregate_rtt_ns: a, private_rtt_ns: p, .. } => a / (a + p),
+            Self::Paired { reports, immediate, .. } => immediate as f64 / reports as f64,
+        }
+    }
+
+    /// Conditional on the public print arriving first, memorylessness
+    /// leaves the private clock unchanged. Rates are in inverse seconds.
     pub fn rate(&self) -> Option<f64> {
-        (self.immediate < self.reports).then(|| (self.reports - self.immediate) as f64 / self.delayed_seconds)
+        match *self {
+            Self::StreamRace { private_rtt_ns, .. } => Some(2e9 / private_rtt_ns),
+            Self::Paired { reports, immediate, delayed_seconds } =>
+                (immediate < reports).then(|| (reports - immediate) as f64 / delayed_seconds),
+        }
     }
 }
 
@@ -1610,6 +1635,9 @@ impl ExecutionLaw {
         }
         if let Some(latency) = &self.confirmation_latency {
             latency.validate()?;
+        }
+        if let Some(delay) = &self.report_delay {
+            delay.validate()?;
         }
         self.fee_residual.validate()?;
         self.price_residual.validate()?;

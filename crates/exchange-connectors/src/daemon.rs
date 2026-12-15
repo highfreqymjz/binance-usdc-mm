@@ -390,12 +390,17 @@ fn absolute_clock_base(previous_ns: u64, wall_time_ns: u64) -> Result<u64> {
     ))
 }
 
-fn checkpoint_policy() -> CheckpointPolicy {
+fn checkpoint_policy(config: &ConfigFile) -> CheckpointPolicy {
+    // Cover one segment across the retained cuts. The next checkpoint and
+    // its temporary file also need room before the previous cut is retired.
+    let retained = 2;
+    let every_bytes = config.core_wal_segment_bytes / retained as u64;
     CheckpointPolicy {
-        every_records: 200_000,
-        every_bytes: 64 << 20,
-        retained: 2,
-        maximum_bytes: 16 << 20,
+        every_records: (Engine::APPENDED_CUTS as u64)
+            .min(config.execution.scheduling.watchdog_maximum_source_records as u64),
+        every_bytes,
+        retained,
+        maximum_bytes: (every_bytes / (retained as u64 + 2)).min(mm_core::checkpoint::MAXIMUM_BYTES),
     }
 }
 /// A public connection whose next record cannot be queued is overloaded: that
@@ -906,8 +911,7 @@ impl ConfigFile {
     /// The stream worker's liveness bounds from this configuration.
     pub fn stream_tuning(&self) -> stream::Tuning {
         stream::Tuning {
-            control_interval: Duration::from_millis(self.execution.scheduling.idle_park_ms),
-            read_batch: self.execution.scheduling.stream_read_batch,
+            control_interval: Duration::from_millis(self.execution.scheduling.control_ms()),
             ping_interval: Duration::from_millis(self.ping_interval_ms),
             silence_timeout: Duration::from_millis(self.silence_timeout_ms),
         }
@@ -1016,7 +1020,7 @@ impl ConfigFile {
         {
             return Err("core WAL soft watermark leaves no room for one record".into());
         }
-        let policy = checkpoint_policy();
+        let policy = checkpoint_policy(self);
         policy.validate()?;
         // Segment zero, the oldest retained cut and the active segment.
         let resident = (policy.retained as u64)
@@ -1146,9 +1150,10 @@ pub(crate) fn run_claimed(
     crate::model_lifecycle::placement::begin();
     let execution = &config.execution;
     let schedule = &execution.scheduling;
-    let maximum_drain = Duration::from_millis(schedule.maximum_drain_ms);
-    let idle_park = Duration::from_millis(schedule.idle_park_ms);
-    let status_interval = Duration::from_millis(schedule.status_interval_ms);
+    let delivery = Duration::from_millis(schedule.delivery_margin_ms);
+    let idle_park = Duration::from_millis(schedule.control_ms());
+    let file_interval = Duration::from_millis(config.runlog.maximum_file_age_ms);
+    let status_interval = file_interval.min(delivery);
     let watchdog_configuration_hash = crate::watchdog::configuration_hash(&config)?;
     // A resumed WAL's deployment binding is part of its persisted identity.
     // Inspect it read-only before recovery can repair a torn tail, quarantine
@@ -1199,7 +1204,7 @@ pub(crate) fn run_claimed(
         )?
     };
     engine.set_journal_segment_bytes(Some(config.core_wal_segment_bytes))?;
-    engine.set_checkpoint_policy(Some(checkpoint_policy()))?;
+    engine.set_checkpoint_policy(Some(checkpoint_policy(&config)))?;
     engine.fit_journal_to_disk(config.maximum_core_wal_bytes)?;
     config.binding.bind_engine(&mut engine)?;
     // What this run is, before anything it decides or books (final design
@@ -1330,21 +1335,10 @@ pub(crate) fn run_claimed(
         std::sync::Arc<std::sync::Mutex<Option<mm_core::engine::CheckpointArchives>>>,
     )> = None;
     if let Some(origin) = &resumed_from {
-        for reason in &origin.rejected {
-            runlog.emit(Log::new(Category::Wal, Reason::CheckpointRejected).detail(reason));
-            eprintln!("core checkpoint rejected: {reason}");
-        }
-        for path in &origin.quarantined {
-            runlog.emit(
-                Log::new(Category::Wal, Reason::CheckpointQuarantined)
-                    .detail(&path.file_name().unwrap_or_default().to_string_lossy()),
-            );
-        }
         log_removed_temporaries(&runlog, &origin.removed_temporaries);
         let mut event = Log::new(Category::Wal, Reason::ResumeCheckpoint)
             .wal_seq(engine.wal_sequence())
-            .value("replayed", origin.replayed)
-            .value("rejected", origin.rejected.len() as u64);
+            .value("replayed", origin.replayed);
         if let Some(checkpoint) = origin.checkpoint {
             event = event.value("checkpoint", checkpoint);
         }
@@ -1361,11 +1355,11 @@ pub(crate) fn run_claimed(
     let status_socket = config
         .status_socket
         .as_ref()
-        .map(|p| crate::status_server::StatusServer::bind(p, status_shared.clone()))
+        .map(|p| crate::status_server::StatusServer::bind(p, status_shared.clone(), status_interval, idle_park))
         .transpose()?;
     let status_stop = Arc::new(AtomicBool::new(false));
     let _status_file = crate::status_server::spawn_file_writer(
-        status_shared.clone(), status_path, status_stop.clone(),
+        status_shared.clone(), status_path, status_stop.clone(), file_interval,
     )
     .map_err(|e| format!("status file thread: {e}"))?;
     let _status_worker = status_socket
@@ -1793,7 +1787,9 @@ pub(crate) fn run_claimed(
             }
             // Bounded by the drain time like ingress, not by a record count.
             let serving = Instant::now();
-            while serving.elapsed() < maximum_drain {
+            // Broker and ingress share one deadline. Reserve ingress its
+            // share even when the broker is continuously busy.
+            while serving.elapsed() < delivery / 2 {
                 if driver.as_ref().is_some_and(|d| d.mutation_inflight()) {
                     break;
                 }
@@ -1867,7 +1863,7 @@ pub(crate) fn run_claimed(
                     command_connection_unavailable: driver.as_ref()
                         .and_then(|driver| driver.command_unavailable().map(str::to_owned)),
                     operating: match &operating_status {
-                        Some((at, status)) if at.elapsed() < crate::status_server::FILE_INTERVAL => status.clone(),
+                        Some((at, status)) if at.elapsed() < file_interval => status.clone(),
                         _ => {
                             let status = Arc::new(operating.status(engine.state(), &latency, &runlog));
                             operating_status = Some((Instant::now(), status.clone()));
@@ -1893,6 +1889,7 @@ pub(crate) fn run_claimed(
             // A batch is also bounded in time: the turn's clock sample, the
             // driver tick and the deadlines must not wait for a full batch of
             // slow records, and a long drain would read as a stalled process.
+            let maximum_drain = delivery.saturating_sub(serving.elapsed());
             let draining = Instant::now();
             let mut drain_cut = false;
             loop {
@@ -1923,17 +1920,9 @@ pub(crate) fn run_claimed(
                         }
                     }
                 }
-                if drained > 0 {
-                    let elapsed = draining.elapsed();
-                    // Use this turn's mean cost only to yield early.
-                    // It is not a guarantee about the next record.
-                    let observed_per_record = elapsed / drained as u32;
-                    if elapsed >= maximum_drain
-                        || observed_per_record >= maximum_drain.saturating_sub(elapsed)
-                    {
-                        drain_cut = true;
-                        break;
-                    }
+                if crate::batch_due(draining, drained, maximum_drain) {
+                    drain_cut = true;
+                    break;
                 }
                 // Overloads first: they decide what the next record is worth.
                 if overload_private.latest().is_some() {
@@ -2072,9 +2061,14 @@ pub(crate) fn run_claimed(
                             stream::Body::PrivateReady => session
                                 .transport_at(&mut engine, true, false, record.receive_ns, now)
                                 .map(|_| ()),
-                            stream::Body::Heartbeat { private, depth } => session
+                            stream::Body::Heartbeat { private, depth, round_trip_ns } => session
                                 .transport_at(&mut engine, private, depth, record.receive_ns, now)
-                                .map(|_| ()),
+                                .and_then(|_| {
+                                    if let Some(ns) = round_trip_ns {
+                                        engine.apply(mm_core::engine::Event::StreamRoundTrip { private, ns })?;
+                                    }
+                                    Ok(())
+                                }),
                             stream::Body::Ended { private, .. } => {
                                 session.disconnect(&mut engine, private)
                             }

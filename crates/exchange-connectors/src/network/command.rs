@@ -511,9 +511,10 @@ impl CommandChannel {
 
     /// Read every connection, answer pings, report answers, deadlines and
     /// ended connections. Events are appended to `out` in arrival order.
-    pub(crate) fn poll(&mut self, now_ns: u64, out: &mut Vec<CommandEvent>) {
+    fn poll(&mut self, clock: &crate::driver::Clock, out: &mut Vec<CommandEvent>) -> crate::Result<()> {
+        let now_ns = clock.now_ns()?;
         if let Some(mut pending) = self.pending.take() {
-            match self.read(&mut pending, now_ns) {
+            match self.read(&mut pending, clock) {
                 Ok(()) if self.revoked => self.end(pending, now_ns, "session revoked during logon".into(), UnknownCause::EpochEnded),
                 Ok(()) if pending.logon.is_none() => self.ready(pending, now_ns),
                 Ok(()) => match Self::alive(&pending, now_ns, None) {
@@ -527,7 +528,7 @@ impl CommandChannel {
             // Readiness and the timer can wake the same poll. An answer
             // first observed at or past its deadline is already late.
             self.expire(&mut current, now_ns);
-            match self.read(&mut current, now_ns).and_then(|()| Self::alive(&current, now_ns, self.orders_limit)) {
+            match self.read(&mut current, clock).and_then(|()| Self::alive(&current, now_ns, self.orders_limit)) {
                 Ok(()) => self.current = Some((current, setup_ns)),
                 Err(reason) => self.end(current, now_ns, reason, UnknownCause::Disconnected),
             }
@@ -535,7 +536,7 @@ impl CommandChannel {
         let draining = std::mem::take(&mut self.draining);
         for mut connection in draining {
             self.expire(&mut connection, now_ns);
-            match self.read(&mut connection, now_ns).and_then(|()| Self::alive(&connection, now_ns, None)) {
+            match self.read(&mut connection, clock).and_then(|()| Self::alive(&connection, now_ns, None)) {
                 Ok(()) => {
                     // Done once every request is answered or past its deadline.
                     if connection.in_flight.values().all(|request| request.reported) {
@@ -548,6 +549,7 @@ impl CommandChannel {
             }
         }
         out.extend(self.events.drain(..));
+        Ok(())
     }
 
     /// Report requests past their deadline once; keep them for a late answer.
@@ -581,7 +583,7 @@ impl CommandChannel {
 
     /// Read what one connection has waiting, then flush what its socket
     /// buffered (a command frame that would have blocked, automatic pongs).
-    fn read(&mut self, connection: &mut Connection, now_ns: u64) -> std::result::Result<(), String> {
+    fn read(&mut self, connection: &mut Connection, clock: &crate::driver::Clock) -> std::result::Result<(), String> {
         loop {
             match receive(&mut connection.transport)? {
                 None => break,
@@ -592,9 +594,9 @@ impl CommandChannel {
                         connection.aborted = true;
                         return Err(reason);
                     }
-                    connection.last_ping_ns = now_ns;
+                    connection.last_ping_ns = clock.now_ns()?;
                 }
-                Some(Incoming::Text(text)) => self.answer(connection, &text, now_ns)?,
+                Some(Incoming::Text(text)) => self.answer(connection, &text, clock.now_ns()?)?,
             }
         }
         flush(&mut connection.transport)
@@ -604,7 +606,12 @@ impl CommandChannel {
     fn answer(&mut self, connection: &mut Connection, text: &str, now_ns: u64) -> crate::Result<()> {
         let response: Value = serde_json::from_str(text).map_err(|_| "invalid command response JSON")?;
         let status = response.get("status").and_then(Value::as_u64).and_then(|s| u16::try_from(s).ok());
-        let rate_limits = crate::binance_request_load::parse_ws_rate_limits(&response["rateLimits"]);
+        // rateLimits is optional on individual answers. Its absence gives
+        // no counter credit but cannot erase a correlated order result.
+        let rate_limits = match response.get("rateLimits") {
+            Some(rows) => crate::binance_request_load::parse_ws_rate_limits(rows),
+            None => Ok(BTreeMap::new()),
+        };
         let result = response.get("result").filter(|value| !value.is_null());
         let error = response.get("error").filter(|value| !value.is_null())
             .or_else(|| result.filter(|value| value.get("code").and_then(Value::as_i64).is_some_and(|code| code < 0)));
@@ -639,7 +646,16 @@ impl CommandChannel {
             return Ok(());
         }
         let Some(epoch) = connection.epoch else { return Ok(()) };
-        let Some(request) = connection.in_flight.remove(&id) else { return Ok(()) };
+        let Some(mut request) = connection.in_flight.remove(&id) else { return Ok(()) };
+        // A batch of readable frames can span several request deadlines.
+        // Preserve a late answer for restrictions, after notifying its waiter.
+        if !request.reported && now_ns >= request.deadline_ns {
+            request.reported = true;
+            self.events.push_back(CommandEvent::Unknown {
+                epoch, request_id: id.clone(), command_id: request.command_id,
+                attempt: request.attempt, cause: UnknownCause::DeadlinePassed,
+            });
+        }
         let (request_id, command_id, attempt, after_unknown) = (id, request.command_id, request.attempt, request.reported);
         if let Ok(windows) = &rate_limits
             && let Some(limit) = windows.iter().filter(|(name, _)| name.starts_with("x-mbx-order-count-"))
@@ -1051,7 +1067,7 @@ fn io_loop(
         }
         let mut out = Vec::new();
         let mut shared = lock();
-        shared.channel.poll(clock.now_ns()?, &mut out);
+        shared.channel.poll(&clock, &mut out)?;
         if out.is_empty() {
             continue;
         }

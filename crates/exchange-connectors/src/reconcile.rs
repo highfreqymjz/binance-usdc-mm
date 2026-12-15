@@ -79,7 +79,19 @@ pub fn receipt(
     if query_started_ns < attempted_ns {
         return Err("receipt query predates durable command attempt".into());
     }
-    matched_receipt(binding, state, command_id, order)
+    matched_receipt(binding, state, command_id, order, ReceiptSource::OrderState)
+}
+
+/// The transport matched this acknowledgement to an exact request and
+/// attempt. An amendment also echoed that command's modifyId.
+pub(crate) fn write_receipt(
+    binding: &Binding,
+    state: &State,
+    command_id: u64,
+    order: &Order,
+) -> Result<Receipt> {
+    binding.check_state(state)?;
+    matched_receipt(binding, state, command_id, order, ReceiptSource::Write)
 }
 
 /// A terminal private notification is identified by the managed client order
@@ -103,7 +115,13 @@ pub fn private_terminal_receipt(
     {
         return Err("private terminal lacks causal command identity".into());
     }
-    matched_receipt(binding, state, command_id, order)
+    matched_receipt(binding, state, command_id, order, ReceiptSource::OrderState)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReceiptSource {
+    Write,
+    OrderState,
 }
 
 fn matched_receipt(
@@ -111,9 +129,10 @@ fn matched_receipt(
     state: &State,
     command_id: u64,
     order: &Order,
+    source: ReceiptSource,
 ) -> Result<Receipt> {
     let intent = state.commands.get(&command_id).ok_or("unknown command")?;
-    if !matches!(
+    if intent.attempted_ns.is_none() || !matches!(
         intent.status,
         CommandStatus::Attempted | CommandStatus::Unknown
     ) {
@@ -145,7 +164,11 @@ fn matched_receipt(
         || order.symbol != binding.contract.identity.instrument
         || order.side != managed.order.side
         || total.checked_mul(binding.contract.units().lot) != Some(order.total)
-        || order.filled < managed.order.filled
+        // A private execution may overtake the live write ACK. Keep the
+        // reported quantity on the receipt. Core retains the larger booked
+        // cumulative amount without inventing another execution.
+        || order.filled < managed.order.filled && (order.terminal || source != ReceiptSource::Write)
+        || managed.order.filled > order.total
         || order.filled > order.total
         || order.filled < 0
         || (terminal && !order.terminal)
@@ -161,6 +184,7 @@ fn matched_receipt(
     if let Action::Amend {
         price, total_lots, ..
     } = intent.command.action
+        && source == ReceiptSource::OrderState
         && intent.previous_price == price.checked_mul(binding.contract.units().tick)
         && managed.order.total
             == total_lots

@@ -402,7 +402,7 @@ pub(crate) fn receipt_of(
             Err("reduce acknowledgement awaits execution evidence".into())
         }
         Verdict::Accepted(order) => {
-            crate::reconcile::receipt(binding, state, id, &order, state.clock_ns).map(|mut r| {
+            crate::reconcile::write_receipt(binding, state, id, &order).map(|mut r| {
                 r.evidence = evidence_hash.into();
                 r
             })
@@ -554,6 +554,7 @@ struct WsWriter {
     before: u64,
     maximum_admission_ns: u64,
     timeout_ns: u64,
+    completion_deadline_ns: u64,
     command_id: u64,
     attempt: Option<u64>,
     method: crate::network::command::WsMethod,
@@ -637,7 +638,7 @@ impl WsWriter {
                         attempt: self.attempt.ok_or("ws-fapi write without its Attempt")?,
                         method: self.method,
                         params: std::mem::take(&mut self.params),
-                        deadline_ns: limit_deadline,
+                        deadline_ns: limit_deadline.min(self.completion_deadline_ns),
                     };
                     let sent = self.commands.send_validated(write, || {
                         let handoff_now = self.clock.now_ns()?;
@@ -737,6 +738,7 @@ pub struct AsyncDispatch {
     finished: bool,
     timeout_ns: u64,
     completion_deadline: std::time::Instant,
+    completion_deadline_ns: u64,
     durable_attempt: Option<u64>,
     cancel: bool,
     attempt_ns: u64,
@@ -809,14 +811,14 @@ impl AsyncDispatch {
             }
             let deadline = write_deadline(engine.state(), id)?;
             let before = clock.now_ns()?;
-            let attempted = std::time::Instant::now();
-            let completion_deadline = std::time::Instant::now()
-                .checked_add(std::time::Duration::from_nanos(
-                    options
-                        .maximum_admission_ns
-                        .checked_add(timeout_ns)
-                        .ok_or("asynchronous completion deadline overflow")?,
-                ))
+            let attempted = clock.origin.checked_add(std::time::Duration::from_nanos(
+                before.checked_sub(clock.base_ns).ok_or("attempt predates service clock")?,
+            )).ok_or("asynchronous attempt time overflow")?;
+            let window_ns = options.maximum_admission_ns.checked_add(timeout_ns)
+                .ok_or("asynchronous completion window overflow")?;
+            let completion_deadline_ns = before.checked_add(window_ns)
+                .ok_or("asynchronous completion deadline overflow")?;
+            let completion_deadline = attempted.checked_add(std::time::Duration::from_nanos(window_ns))
                 .ok_or("asynchronous completion deadline overflow")?;
             if !write_fits(deadline, before, options.maximum_admission_ns, timeout_ns) {
                 return Err(WRITE_NOT_COVERED.into());
@@ -898,6 +900,7 @@ impl AsyncDispatch {
                     before,
                     maximum_admission_ns: options.maximum_admission_ns,
                     timeout_ns,
+                    completion_deadline_ns,
                     command_id: id,
                     attempt: attempt_sequence,
                     method,
@@ -1020,6 +1023,7 @@ impl AsyncDispatch {
                 finished: false,
                 timeout_ns,
                 completion_deadline,
+                completion_deadline_ns,
                 durable_attempt,
                 cancel,
                 attempt_ns: before,
@@ -1224,7 +1228,12 @@ impl AsyncDispatch {
                         command_id: self.id,
                         payload,
                     })?;
-                    let late = std::time::Instant::now() >= self.completion_deadline;
+                    // The receive stamp and the attempt share the service
+                    // clock. Poll latency and WAL work say nothing about
+                    // whether a venue answer met its deadline.
+                    let sent_ns = self.sent_ns.load(std::sync::atomic::Ordering::Acquire);
+                    let late = receive_ns.is_none_or(|at|
+                        sent_ns == 0 || at < sent_ns || at >= self.completion_deadline_ns);
                     if late {
                         record_restrictions(engine, &raw)?;
                     } else {

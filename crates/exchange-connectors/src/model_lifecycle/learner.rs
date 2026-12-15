@@ -1994,7 +1994,7 @@ pub(super) struct ExecutionInputs {
     service_revision: u64,
     disposal_depth_revision: u64,
     touch_depth_revision: u64,
-    report_delay_revision: u64,
+    report_delay_revision: [u64; 3],
     depth_levels_revision: u64,
     best_level_evidence: [[u64; 2]; 4],
     /// Matured window labels of the fill price tilt, per side.
@@ -2325,7 +2325,7 @@ impl ExecutionStatistics {
             service_revision: self.labels.service_revision(),
             disposal_depth_revision: 0,
             touch_depth_revision: 0,
-            report_delay_revision: 0,
+            report_delay_revision: [0; 3],
             depth_levels_revision: 0,
             best_level_evidence: [[0; 2]; 4],
             price_residual_labels: self.labels.price_residual_law().labels,
@@ -2354,7 +2354,7 @@ impl ExecutionStatistics {
     }
 
     fn missing_from(&self, law: &ExecutionLaw, compare_service: bool, reports: u64) -> Option<String> {
-        if law.report_delay.as_ref().is_some_and(|delay| delay.reports > reports) {
+        if law.report_delay.as_ref().is_some_and(|delay| delay.reports() > reports) {
             return Some("fill report clock holds fewer paired live executions than the law in force".into());
         }
         if compare_service && law.service.rows.iter().any(|installed| {
@@ -2401,7 +2401,7 @@ impl ExecutionStatistics {
         compare_service: bool,
     ) {
         if let Some(old) = &installed.report_delay
-            && refreshed.report_delay.as_ref().is_none_or(|fresh| fresh.reports < old.reports)
+            && refreshed.report_delay.as_ref().is_none_or(|fresh| fresh.reports() < old.reports())
         {
             refreshed.report_delay = Some(old.clone());
         }
@@ -3864,7 +3864,7 @@ impl LearnerState {
             return Ok(());
         }
         match self.execution.missing_from(&installed.execution,
-            installed.schema_version == mm_core::control::model::MODEL_SCHEMA_VERSION, self.report_delay.revision()) {
+            installed.schema_version == mm_core::control::model::MODEL_SCHEMA_VERSION, self.report_delay.reports()) {
             Some(missing) => Err(format!(
                 "learning checkpoint holds less own-order evidence than the installed model ({missing})"
             )),
@@ -4771,7 +4771,7 @@ impl ControlSolver {
         let public_service = public_layer(base_public, public_service)?;
         let withheld = market.zip(current.position.as_ref()).and_then(|(market, (_, _, state))| {
             let installed = installed_law_in_force(state, market)?;
-            Some((installed.clone(), current.execution.missing_from(installed, true, current.report_delay.revision())?))
+            Some((installed.clone(), current.execution.missing_from(installed, true, current.report_delay.reports())?))
         });
         if let Some(market) = market
             && let Some(review_at_ns) = if refreshed_public_fit {
@@ -4788,15 +4788,15 @@ impl ControlSolver {
                 state.clock_ns,
             ).ok().map(|fee| fee.schedule_identity());
             let refreshed = current.execution.law(&current.statistics, through.clone(), fee_schedule)
-                .map(|mut law| {
+                .and_then(|mut law| {
                     law.disposal_depth = current.exit_depth.published();
                     law.touch_depth = current.touch_depth.published();
-                    law.report_delay = current.report_delay.published();
+                    law.report_delay = current.report_delay.published()?;
                     // The public FIFO service layer the private rows are
                     // the exceptions to (`ConditionalServiceLaw::public`),
                     // read with the Official Mark snapshot of this job.
                     law.service.public = Some(public_service.clone());
-                    law
+                    Ok(law)
                 });
             // The command laws' phase counts, chosen against the law in
             // force on the commands matured since, within the background

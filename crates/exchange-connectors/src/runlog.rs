@@ -200,7 +200,6 @@ pub enum Reason {
     CoreCheckpoint,
     CoreCheckpointFailed,
     ResumeCheckpoint,
-    CheckpointRejected,
     /// A decision record committed at a cut (chosen, baseline or Unknown).
     DecisionTaken,
     /// A decision evaluation refused before a record was committed.
@@ -210,7 +209,6 @@ pub enum Reason {
     StopExitTimedOut,
     StopExitFailed,
     // Added with checkpoint hygiene.
-    CheckpointQuarantined,
     CheckpointTemporaryRemoved,
     // Added with the clean-stop handling of a resume.
     ResumeAfterCleanStop,

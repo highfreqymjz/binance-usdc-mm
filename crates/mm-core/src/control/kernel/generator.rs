@@ -353,7 +353,8 @@ impl Observable {
     ///   external quantity at the price bounds them); a level it cannot see
     ///   leaves the bound as it was;
     /// - while a command on the order is in flight the Trader cannot tell
-    ///   whether the order still works, so the bound is kept unchanged; a
+    ///   whether the order still works, so only a private fill report
+    ///   can lower that generation's bound to zero; a
     ///   side with no order it sees, or another generation, has no bound
     ///   of the old one.
     /// It reads no latent coordinate: queue positions, command phases,
@@ -377,9 +378,15 @@ impl Observable {
                 Some(order) => Some((order.key, order.remaining)),
                 None => core.seen_remaining[side].filter(|(key, _)| core.pending[side]
                     .is_some_and(|command| command.key.id == key.id)).map(|(key, lots)| {
+                        // An immediate Report can clear both the previous
+                        // backlog and a new Serve in this very packet.
+                        // With no report, the new fill cancels exactly
+                        // against the increase in the hidden backlog.
                         let unreported = |state: &State| state.unreported[side]
                             .filter(|unreported| unreported.view.key.id == key.id).map_or(0, |unreported| unreported.lots);
-                        (key, lots.saturating_sub(unreported(before).saturating_sub(unreported(core))))
+                        let executed = core.fills[side].saturating_sub(before.fills[side]);
+                        let reported = unreported(before).saturating_add(executed).saturating_sub(unreported(core));
+                        (key, lots.saturating_sub(reported))
                     }),
             };
         }
@@ -387,7 +394,11 @@ impl Observable {
             let Some(order) = view.orders[side] else {
                 let in_flight_on_bound = core.pending[side].zip(core.ahead_bound[side])
                     .is_some_and(|(command, (key, _))| command.key.id == key.id);
-                if !in_flight_on_bound {
+                if let Some(((key, now), (previous, then))) = core.seen_remaining[side].zip(before.seen_remaining[side])
+                    && key == previous && now < then
+                {
+                    core.ahead_bound[side] = Some((key, 0));
+                } else if !in_flight_on_bound {
                     core.ahead_bound[side] = None;
                 }
                 continue;
@@ -1297,11 +1308,7 @@ fn node_row(
     let race = if retain_rewards && counting.is_none() && law.censored_post(state, work)? {
         Some(law.opening_race(state, work)?)
     } else { None };
-    let predicted = if let Some((known, 0.0)) = &race {
-        // A missing report clock only matters for executable packets.
-        // Here the FIFO queue absorbs every identified print.
-        known
-    } else if let Some((known, rate)) = &race {
+    let predicted = if let Some((known, rate)) = &race {
         if !rate.is_finite() || *rate <= 0.0 { return Err("Unknown: invalid censored packet rate".into()); }
         use crate::control::value::reward_moments::RewardEdge;
         let target = representatives.register(&ModelState { print_exit: true, ..*state }, Some((work, true)))?;

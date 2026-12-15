@@ -388,7 +388,6 @@ pub fn run(
     config.validate()?;
     let configuration_hash = configuration_hash(&config)?;
     let maximum_source_records = config.execution.scheduling.watchdog_maximum_source_records;
-    let poll_interval = Duration::from_millis(config.execution.scheduling.watchdog_poll_ms);
     if emergency_wal == config.core_wal {
         return Err("watchdog requires bounded independent emergency storage".into());
     }
@@ -470,6 +469,9 @@ pub fn run(
     // repeated lease heartbeats. A single bounded worker rechecks at lease/3;
     // its proof expires one lease after the check started, not after completion.
     readiness.invalidate();
+    let preflight_interval_ns = lease_ns / 3;
+    let poll_interval = Duration::from_nanos(preflight_interval_ns)
+        .min(Duration::from_millis(execution.scheduling.delivery_margin_ms));
     let term = loop {
         if duration.is_some_and(|d| started.elapsed() >= d)
             || stop.load(std::sync::atomic::Ordering::SeqCst)
@@ -481,6 +483,8 @@ pub fn run(
                 report: None,
             });
         }
+        let turn = Instant::now();
+        let mut wait = poll_interval;
         let sample = clock.fencing_sample()?;
         if let Some(worker) = &preflight_worker {
             match worker.result.try_recv() {
@@ -514,9 +518,12 @@ pub fn run(
                 preflight_pending = true;
                 next_preflight_ns = sample
                     .lower_ns
-                    .checked_add((lease_ns / 3).max(1))
+                    .checked_add(preflight_interval_ns)
                     .ok_or("watchdog preflight interval overflow")?;
             }
+        }
+        if preflight_worker.is_some() && !preflight_pending {
+            wait = wait.min(Duration::from_nanos(next_preflight_ns.saturating_sub(sample.lower_ns)));
         }
         if preflight.is_some_and(|proof| sample.upper_ns >= proof.valid_until_ns) {
             preflight = None;
@@ -540,7 +547,9 @@ pub fn run(
                 {
                     readiness.publish(&lease, &sample, proof)?;
                 }
-                if sample.lower_ns >= lease.valid_until_ns {
+                if sample.lower_ns < lease.valid_until_ns {
+                    wait = wait.min(Duration::from_nanos(lease.valid_until_ns - sample.lower_ns));
+                } else {
                     match authority.acquire(&owner, &sample, lease_ns) {
                         Ok(next) => break next.term,
                         Err(error) if error.starts_with("authority currently held") => {}
@@ -551,7 +560,7 @@ pub fn run(
             Err(error) if error.starts_with("authority currently held") => {}
             Err(error) => return Err(error),
         }
-        std::thread::sleep(poll_interval);
+        std::thread::sleep(wait.saturating_sub(turn.elapsed()));
     };
     readiness.invalidate();
     drop(preflight_worker);
@@ -572,7 +581,7 @@ pub fn run(
             maximum_source_records,
             config.wal_tail_policy,
             || {
-                if last_renew.elapsed().as_nanos() >= u128::from(lease_ns / 3) {
+                if last_renew.elapsed().as_nanos() >= u128::from(preflight_interval_ns) {
                     authority.renew(&owner, term, &clock.fencing_sample()?, lease_ns)?;
                     last_renew = Instant::now();
                 }

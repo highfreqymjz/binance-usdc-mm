@@ -34,6 +34,8 @@ impl Print {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ReportDelayStatistics {
+    probes: [u64; 2],
+    mean_rtt_ns: [f64; 2],
     reports: u64,
     immediate: u64,
     delayed_seconds: f64,
@@ -45,6 +47,14 @@ pub(super) struct ReportDelayStatistics {
 
 impl ReportDelayStatistics {
     pub(super) fn observe(&mut self, before: &State, after: &State, event: &Event) -> Result<()> {
+        if let Event::StreamRoundTrip { private, ns } = event {
+            if self.reports == 0 {
+                let i = usize::from(*private);
+                self.probes[i] = self.probes[i].checked_add(1).ok_or("stream probe count overflow")?;
+                self.mean_rtt_ns[i] += (*ns as f64 - self.mean_rtt_ns[i]) / self.probes[i] as f64;
+            }
+            return Ok(());
+        }
         let source = mm_core::input::PublicStream::AggregateTrade.source();
         let budget = after.calibration_index_budget_bytes() as usize;
         if budget < before.calibration_index_budget_bytes() as usize {
@@ -115,12 +125,25 @@ impl ReportDelayStatistics {
         }
     }
 
-    pub(super) fn published(&self) -> Option<mm_core::control::model::ReportDelayLaw> {
-        let law = mm_core::control::model::ReportDelayLaw {
-            reports: self.reports, immediate: self.immediate, delayed_seconds: self.delayed_seconds,
+    pub(super) fn published(&self) -> Result<Option<mm_core::control::model::ReportDelayLaw>> {
+        use mm_core::control::model::ReportDelayLaw;
+        let law = if self.reports > 0 {
+            ReportDelayLaw::Paired {
+                reports: self.reports, immediate: self.immediate, delayed_seconds: self.delayed_seconds,
+            }
+        } else {
+            let [aggregate_probes, private_probes] = self.probes;
+            if aggregate_probes == 0 || private_probes == 0 { return Ok(None); }
+            let [aggregate_rtt_ns, private_rtt_ns] = self.mean_rtt_ns;
+            ReportDelayLaw::StreamRace { aggregate_probes, private_probes, aggregate_rtt_ns, private_rtt_ns }
         };
-        law.validate().ok().map(|()| law)
+        law.validate()?;
+        Ok(Some(law))
     }
 
-    pub(super) fn revision(&self) -> u64 { self.reports }
+    pub(super) fn reports(&self) -> u64 { self.reports }
+
+    pub(super) fn revision(&self) -> [u64; 3] {
+        [self.reports, self.probes[0], self.probes[1]]
+    }
 }

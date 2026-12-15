@@ -13,11 +13,10 @@
 | 字段 | 用途 |
 | --- | --- |
 | `decision_ms`、`delivery_margin_ms` | 从准入期限中预留决策、持久化及交付时间 |
-| `maximum_drain_ms`、`idle_park_ms`、`status_interval_ms` | 队列处理、空闲等待和状态发布间隔 |
-| `exclusive_window_lookahead_ms`、`renewal_retry_ms` | 独占请求窗口提前量、续期准入被拒后的重试间隔 |
 | `maximum_unconverged_cycles`、`maximum_recovery_backoff_ms` | 账户快照持续不一致时的停机阈值和退避上限 |
-| `stream_read_batch` | 每个流连接一次连续读取的上限 |
-| `watchdog_poll_ms`、`watchdog_maximum_source_records` | 看门狗轮询间隔和源日志记录上限，原 `--maximum-source-records` 参数已移除 |
+| `watchdog_maximum_source_records` | 接管时允许读取的源日志记录上限 |
+
+升级时删除旧版的批量、等待、状态刷新、窗口提前量、续期重试和看门狗轮询字段。行情按连接数、心跳期限和实际帧耗时分配读取时间，主循环按剩余交付时间和本轮记录耗时让出。请求窗口覆盖准入期限，续期服从交易所冷却和计费窗口。看门狗按预检与租约期限唤醒。状态文件与运行日志共用发布周期。状态套接字只接受同版客户端发送的标准请求帧。
 
 **启动与预热。** 核对构建与授权、账户模式、费率、持仓、活动订单及在途命令。桥接深度快照并核验私有回报覆盖。在同一切面恢复 Core 和 Trader 学习状态。事实缺口限制相关动作，独立保护及核账继续运行。
 

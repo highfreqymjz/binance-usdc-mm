@@ -1140,22 +1140,22 @@ impl EventPricing<'_> {
             let working = state.orders[side_index]
                 .map(|order| reserve(order.price_ticks, order.remaining))
                 .transpose()?.unwrap_or(0);
-            // A reduce-only market reduction can only shrink the position:
-            // it reserves no opening capital.
+            // An amendment whose old generation filled out before its
+            // answer cannot install a new order (installation). Its
+            // receipt is outstanding, but no quantity can still execute.
             let pending = state.pending[side_index]
-                .filter(|command| state.awaiting_receipt[side_index].is_none() && command.kind != CommandKind::Reduce)
+                .filter(|command| state.awaiting_receipt[side_index].is_none() && match command.kind {
+                    CommandKind::Post => true,
+                    CommandKind::Amend { .. } => command.matches_working(state.orders[side_index]),
+                    CommandKind::Cancel | CommandKind::Reduce => false,
+                })
                 .and_then(|command| command.replacement.map(|order| (command, order)))
                 .map(|(command, order)| reserve(order.price_ticks, order.lots)
                     .map(|amount| (command, amount)))
                 .transpose()?;
             let occupied = match pending {
-                Some((command, replacement)) if matches!(command.kind,
-                    CommandKind::Amend { previous_generation }
-                        if state.orders[side_index].is_some_and(|order| {
-                            order.key.id == command.key.id
-                                && order.key.generation == previous_generation
-                        })
-                ) => working.max(replacement),
+                Some((command, replacement)) if matches!(command.kind, CommandKind::Amend { .. }) =>
+                    working.max(replacement),
                 Some((_, replacement)) => working.checked_add(replacement)
                     .ok_or("joint in-flight order capital overflow")?,
                 None => working,

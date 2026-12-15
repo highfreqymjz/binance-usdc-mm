@@ -95,6 +95,8 @@ pub(crate) struct ReleaseInputs<'a> {
 pub(crate) struct PublishedPiece {
     /// Only the initial cut uses these indices, before table compaction.
     refused_dependencies: Vec<usize>,
+    /// Reachable stopped prints, indexed by the compact moment row.
+    stopped_dependencies: Vec<bool>,
     pub(crate) carry: Option<Carry>,
     pub start_ns: u64,
     pub end_ns: u64,
@@ -178,6 +180,9 @@ pub struct ReleaseStages {
     /// These candidates require a different ordinary graph. Changing H
     /// cannot add a missing physical root or supply its event law.
     pub graph_blocked_candidates: usize,
+    /// Direct roots must be expanded before a candidate can be read,
+    /// even when a first-exit bound certifies them as continuation leaves.
+    pub unbuilt_candidate_roots: usize,
     pub leading_candidate: Option<usize>,
     /// Shell, next single, next ask partner, next bid partner.
     pub next_search: Option<[u64; 4]>,
@@ -213,12 +218,18 @@ pub struct ReleaseStages {
     pub ordinary_rows_ns: u64,
     pub reused_generator_rows: usize,
     pub ordinary_states: usize,
+    pub ordinary_built_rows: usize,
+    pub ordinary_missing_rows: usize,
     /// First packet exits, counted separately from decision roots.
     pub stopped_print_rows: usize,
     /// Paired own fills behind the report clock at this cut.
     pub fill_report_samples: u64,
     pub relative_structures: usize,
+    /// Positive off-diagonal entries of L. Cash-bearing self marks
+    /// contribute to the moment equations, never to L's departure rate.
     pub ordinary_edges: usize,
+    pub ordinary_diagonal_nonzeros: usize,
+    pub ordinary_self_marks: usize,
     pub maximum_exit_per_second: f64,
     /// Totals over all admitted propagations, before/after lumping.
     pub certified_rows: usize,
@@ -235,7 +246,14 @@ pub struct ReleaseStages {
     pub disposal_edges: usize,
     pub time_nodes: usize,
     pub positive_candidates: usize,
+    /// Lower bound exactly zero. These remain ineligible for submission.
+    pub zero_lower_candidates: usize,
+    /// Strict straddles only (lower < 0 < upper).
     pub unresolved_candidates: usize,
+    /// Strict straddles with a stopped print reachable from this plan.
+    pub stopped_unresolved_candidates: usize,
+    /// Negative lower bound with nonpositive upper bound.
+    pub nonpositive_candidates: usize,
     pub best_lower_bound: Option<f64>,
     pub coverage_ns: u64,
     pub disposal_ns: u64,
@@ -291,7 +309,8 @@ impl PublishedValue {
                 .filter(|node| Arc::strong_count(&node.moments) > 1)
                 .map(|node| vec_heap(&node.moments)).fold(0u64, u64::saturating_add);
             bytes = bytes.saturating_add(piece.moments.heap_bytes().saturating_sub(shared))
-                .saturating_add(vec_heap(&piece.refused_dependencies));
+                .saturating_add(vec_heap(&piece.refused_dependencies))
+                .saturating_add(vec_heap(&piece.stopped_dependencies));
         }
         drop(self);
         work.release_scratch(bytes);
@@ -1977,6 +1996,7 @@ fn ordinary_rows(
 struct OrdinaryMomentCut {
     // Sorted global row numbers in the same frozen representation.
     rows: Arc<Vec<usize>>,
+    stopped_dependencies: Vec<bool>,
     physical: DisposalMomentCut,
 }
 
@@ -2081,6 +2101,11 @@ fn ordinary_moment_piece(
     let marked = rows.reward_rows()?;
     reserve_solver_items::<Option<RewardMoments>>(work, kept.len())?;
     let mut terminal_moments = Vec::with_capacity(kept.len());
+    let mut stopped_dependencies = if stages.stopped_print_rows > 0 {
+        reserve_solver_items::<bool>(work, kept.len())?;
+        rows.status.iter().map(|status| matches!(status, super::kernel::generator::RowStatus::StoppedPrint))
+            .collect::<Vec<_>>()
+    } else { Vec::new() };
     reserve_solver_items::<Option<Interval>>(work, settlements.len())?;
     let mut settlement_ranges = vec![None::<Interval>; settlements.len()];
     let mut terminal_cash_hull = Interval::point(0.0);
@@ -2115,6 +2140,9 @@ fn ordinary_moment_piece(
             terminal_moments.push(None);
             continue;
         };
+        if let Some(later) = later && !stopped_dependencies.is_empty() {
+            stopped_dependencies[index] = later.stopped_dependencies[target];
+        }
         terminal_moments.push(after.moments[target].map(|moments: RewardMoments| moments.shifted(funding_cash)).transpose()?);
     }
     reserve_solver_items::<bool>(work, kept.len())?;
@@ -2180,6 +2208,11 @@ fn ordinary_moment_piece(
         // A stopped print is a first exit, never a decision start.
         if boundary[restricted].is_none() {
             starts[row] = Some((restricted, reference_wealth));
+        } else if start_ns == inputs.now_ns {
+            // Reverse certification accepts this leaf as a successor,
+            // but a decision starting here still lacks its own generator.
+            // Preserve its row kind so Unbuilt schedules another pass.
+            refused_dependencies[row] = row;
         }
     }
     // Differentiate the moment equations once. The first derivative
@@ -2192,6 +2225,7 @@ fn ordinary_moment_piece(
     let missing = super::value::reward_moments::uncertified_with_sources(
         marked, &terminal_moments, work,
         (start_ns == inputs.now_ns).then_some((kept.as_slice(), refused_dependencies.as_mut_slice())),
+        (!stopped_dependencies.is_empty()).then_some(stopped_dependencies.as_mut_slice()),
     )?;
     for (index, row) in marked.iter().enumerate() {
         if missing[index] {
@@ -2387,6 +2421,7 @@ fn ordinary_moment_piece(
         let boundary = moment_nodes.last().ok_or("missing calendar boundary")?;
         Some(OrdinaryMomentCut {
             rows: kept,
+            stopped_dependencies: std::mem::take(&mut stopped_dependencies),
             physical: DisposalMomentCut {
                 moments: Arc::clone(&boundary.moments), poisson: boundary.poisson, timing_path_cash, timing_mean_cash,
             },
@@ -2411,6 +2446,7 @@ fn ordinary_moment_piece(
     });
     Ok(Some((PublishedPiece {
         refused_dependencies,
+        stopped_dependencies,
         carry, start_ns, end_ns, moments: released, reference_wealth,
         interpolation_error, enclosure,
         reward: EnclosureTerm { moment_errors: Some(errors), row: None, reward_lower: None, reward_upper: None,
@@ -2492,18 +2528,39 @@ pub(crate) fn build(
         elapsed_ns(rows_started), inputs.bridge_ns - inputs.now_ns, inputs.candidates.len(),
         inputs.publication_reserve_ns,
     ))?;
+    // Count the physical operator before any quotient. A truncated row
+    // contributes only a terminal enclosure. Its discarded partial CSR
+    // entries must not appear as events of the published law.
+    use super::kernel::generator::RowStatus;
     let mut stages = ReleaseStages {
         ordinary_rows_ns: elapsed_ns(rows_started),
         reused_generator_rows: shared.reused_rows,
         expansion_stop: shared.expansion_stop,
         ordinary_states: shared.rows.status.len(),
-        stopped_print_rows: shared.rows.status.iter().filter(|s| matches!(s, super::kernel::generator::RowStatus::StoppedPrint)).count(),
         market_clock_ns: inputs.market_clock_ns,
         relative_structures: shared.representatives.relative_states(),
-        ordinary_edges: shared.rows.column.len(),
-        maximum_exit_per_second: -shared.rows.diagonal.iter().copied().fold(0.0, f64::min),
         ..ReleaseStages::default()
     };
+    let monetary = shared.rows.reward_rows()?;
+    for (i, status) in shared.rows.status.iter().enumerate() {
+        match status {
+            RowStatus::Built => {
+                stages.ordinary_built_rows += 1;
+                let outgoing = shared.rows.row_start[i + 1] - shared.rows.row_start[i];
+                stages.ordinary_edges += outgoing;
+                // Monetary CSR omits only the true self mark. Every
+                // aggregated monetary mark has a strictly positive rate.
+                stages.ordinary_self_marks += monetary[i].marks.len().checked_sub(outgoing)
+                    .ok_or("monetary generator and sparse transitions differ")?;
+                let departure = -shared.rows.diagonal[i];
+                stages.ordinary_diagonal_nonzeros += usize::from(departure > 0.0);
+                stages.maximum_exit_per_second = stages.maximum_exit_per_second.max(departure);
+            }
+            RowStatus::StoppedPrint => stages.stopped_print_rows += 1,
+            RowStatus::Missing(_) => stages.ordinary_missing_rows += 1,
+            RowStatus::Unbuilt => {}
+        }
+    }
     let limit = inputs.bridge_ns - inputs.now_ns;
     // An absolute (calendar-conditioned) table is read at absolute times:
     // the time already spent on the cut, and the delivery, must fit inside
@@ -2553,8 +2610,9 @@ pub(crate) fn build(
                 let started = std::time::Instant::now();
                 let coverage = candidate_coverage(&candidate, inputs, work, &mut stages, &shared.rows.status);
                 if let Some(first) = candidate.pieces.last_mut() {
-                    let bytes = vec_heap(&first.refused_dependencies);
+                    let bytes = vec_heap(&first.refused_dependencies).saturating_add(vec_heap(&first.stopped_dependencies));
                     drop(std::mem::take(&mut first.refused_dependencies));
+                    drop(std::mem::take(&mut first.stopped_dependencies));
                     work.release_scratch(bytes);
                 }
                 stages.coverage_ns = stages.coverage_ns.saturating_add(elapsed_ns(started));
@@ -2567,7 +2625,7 @@ pub(crate) fn build(
                 // nor stage a plan omitted before generation. Return the
                 // certified baseline with its explicit coverage gap.
                 let graph_exhausted = coverage.0
-                    && stages.graph_blocked_candidates == inputs.candidates.len();
+                    && stages.graph_blocked_candidates + stages.unbuilt_candidate_roots == inputs.candidates.len();
                 if (serves_candidate || complete || graph_exhausted)
                     && mass > 0.0 && error.is_finite()
                     && used(&*work) < u128::from(horizon)
@@ -2632,6 +2690,14 @@ fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>, work: 
     metrics.first_unvalued_root = None;
     metrics.coverage_interrupted = false;
     metrics.graph_blocked_candidates = 0;
+    metrics.unbuilt_candidate_roots = 0;
+    metrics.positive_candidates = 0;
+    metrics.zero_lower_candidates = 0;
+    metrics.unresolved_candidates = 0;
+    metrics.stopped_unresolved_candidates = 0;
+    metrics.nonpositive_candidates = 0;
+    metrics.best_lower_bound = None;
+    metrics.leading_candidate = None;
     metrics.first_coverage_failure = Some(Failure::Calendar);
     let Some(piece) = value.pieces.last() else { return (false, 0) };
     let moments = &piece.moments;
@@ -2639,6 +2705,7 @@ fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>, work: 
     let scope = Arc::new(());
     let Ok(window) = moments.window(remaining) else { return (false, 0) };
     let root = std::cell::Cell::new(None);
+    let stopped = std::cell::Cell::new(false);
     let score = |stage: &Staged| {
         root.set(None);
         let failure = std::cell::Cell::new(Failure::Valuation);
@@ -2648,7 +2715,11 @@ fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>, work: 
                     failure.set(Failure::OutsideGraph);
                     return None;
                 };
-                if moments.rows[i].is_none() {
+                if let Some(index) = moments.rows[i] {
+                    if piece.stopped_dependencies.get(index) == Some(&true) {
+                        stopped.set(true);
+                    }
+                } else {
                     root.set(Some(i));
                     let dependency = piece.refused_dependencies[i];
                     failure.set(match status.get(dependency) {
@@ -2664,10 +2735,6 @@ fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>, work: 
         score_read(stage, read).map_err(|_| failure.get())
     };
     metrics.first_coverage_failure = Some(Failure::Baseline);
-    metrics.positive_candidates = 0;
-    metrics.unresolved_candidates = 0;
-    metrics.best_lower_bound = None;
-    metrics.leading_candidate = None;
     let mut baseline = Vec::with_capacity(inputs.baseline.len());
     for stage in inputs.baseline {
         match score(stage) {
@@ -2691,6 +2758,7 @@ fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>, work: 
             break;
         }
         root.set(None);
+        stopped.set(false);
         let result = (|| {
             if stages.len() != baseline.len() { return Err(Failure::Staging); }
             bounds.clear();
@@ -2703,6 +2771,9 @@ fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>, work: 
         match result {
             Err(reason) => {
                 metrics.coverage_interrupted |= matches!(reason, Failure::Unbuilt(_));
+                if matches!(reason, Failure::Unbuilt(i) if root.get() == Some(i)) {
+                    metrics.unbuilt_candidate_roots += 1;
+                }
                 if matches!(reason, Failure::Missing(_) | Failure::OutsideGraph) {
                     metrics.graph_blocked_candidates += 1;
                 }
@@ -2722,8 +2793,16 @@ fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>, work: 
                     metrics.leading_candidate = Some(position);
                 }
                 metrics.best_lower_bound = Some(metrics.best_lower_bound.map_or(lower, |b| b.max(lower)));
-                if lower > 0. { metrics.positive_candidates += 1; }
-                else if upper > 0.0 { metrics.unresolved_candidates += 1; }
+                if lower > 0.0 {
+                    metrics.positive_candidates += 1;
+                } else if lower == 0.0 {
+                    metrics.zero_lower_candidates += 1;
+                } else if upper > 0.0 {
+                    metrics.unresolved_candidates += 1;
+                    metrics.stopped_unresolved_candidates += usize::from(stopped.get());
+                } else {
+                    metrics.nonpositive_candidates += 1;
+                }
             }
         }
     }

@@ -2,7 +2,7 @@
 //! command from elapsed time or a generic order-not-found response.
 use crate::{
     Result,
-    engine::{CommandStatus, State},
+    engine::{CommandStatus, Intent, State},
     joint::control::Action,
     orders::Pending,
 };
@@ -110,6 +110,37 @@ pub struct Report {
     pub completed_ns: u64,
     pub issues: Vec<String>,
 }
+fn never_attempted(intent: &Intent) -> bool {
+    matches!(intent.status, CommandStatus::Prepared | CommandStatus::Waiting)
+        && intent.request_serial.is_none() && intent.attempted_ns.is_none()
+        && intent.sent_ns.is_none() && intent.receipt.is_none() && intent.resolved_evidence.is_none()
+}
+
+/// Preparation reserves the larger price of an amendment and marks the
+/// target pending before any request exists. In this interval the exchange
+/// must still report the old generation, old price and old total.
+fn prepared_target_price(state: &State, id: u64) -> Option<i64> {
+    let order = state.orders.get(&id)?;
+    let mut prepared = state.pending_commands_for_order(id)
+        .filter(|(_, intent)| intent.status == CommandStatus::Prepared);
+    let (_, intent) = prepared.next()?;
+    if prepared.next().is_some() || !never_attempted(intent) || order.order.terminal {
+        return None;
+    }
+    match (&intent.command.action, order.order.pending) {
+        (Action::Cancel { key }, Pending::Cancel)
+            if key.id == id && key.generation == order.generation => Some(order.price),
+        (Action::Amend { key, price, total_lots, .. }, Pending::Amend { new_total })
+            if key.id == id && key.generation == order.generation => {
+                let units = state.config.contract.units();
+                let old = intent.previous_price?;
+                (old > 0 && old.max(price.checked_mul(units.tick)?) == order.price
+                    && total_lots.checked_mul(units.lot)? == new_total).then_some(old)
+            }
+        _ => None,
+    }
+}
+
 pub fn reconcile(state: &State, snapshot: &Snapshot) -> Result<Report> {
     if snapshot.identity != state.config.contract.identity
         || snapshot.completed_ns < snapshot.started_ns
@@ -146,7 +177,7 @@ pub fn reconcile(state: &State, snapshot: &Snapshot) -> Result<Report> {
     for (source, watermark) in &snapshot.private_watermarks {
         // A snapshot cursor is a requirement, not proof that this writer has
         // received the corresponding private evidence (including fresh starts).
-        if state
+        if !source.starts_with("private/") || source == "private/history" || *watermark == 0 || state
             .source_sequences
             .get(source)
             .is_none_or(|(seen, _)| seen < watermark)
@@ -154,7 +185,7 @@ pub fn reconcile(state: &State, snapshot: &Snapshot) -> Result<Report> {
             issues.push(format!("private_overlap:{source}"));
         }
     }
-    if snapshot.private_watermarks.is_empty() {
+    if !snapshot.private_watermarks.contains_key("private/transport") {
         issues.push("missing_private_overlap".into());
     }
     if snapshot.position != state.ledger.position {
@@ -182,16 +213,20 @@ pub fn reconcile(state: &State, snapshot: &Snapshot) -> Result<Report> {
             issues.push(format!("external_order:{}", fact.id));
             continue;
         };
+        let prepared_price = match order.order.pending {
+            Pending::Amend { .. } | Pending::Cancel => prepared_target_price(state, fact.id),
+            _ => None,
+        };
         if order.generation != fact.generation
             || order.order.side != fact.side
-            || state.venue_order_price(fact.id)? != fact.price_atoms
+            || prepared_price.unwrap_or(state.venue_order_price(fact.id)?) != fact.price_atoms
             || order.order.total != fact.total
             || order.order.filled != fact.filled
             || order.order.terminal != fact.terminal
         {
             issues.push(format!("order_difference:{}", fact.id));
         }
-        if order.order.pending != Pending::None {
+        if order.order.pending != Pending::None && prepared_price.is_none() {
             issues.push(format!("command_uncertainty:{}", fact.id));
         }
     }
@@ -205,12 +240,7 @@ pub fn reconcile(state: &State, snapshot: &Snapshot) -> Result<Report> {
             let reduce = state.commands.get(&id)
                 .filter(|intent| matches!(&intent.command.action, Action::Reduce { .. }));
             let mut placements = posts.chain(reduce).peekable();
-            placements.peek().is_some() && placements.all(|intent| {
-                matches!(
-                    intent.status,
-                    CommandStatus::Prepared | CommandStatus::Waiting
-                ) && intent.request_serial.is_none()
-            })
+            placements.peek().is_some() && placements.all(never_attempted)
         } else {
             false
         };

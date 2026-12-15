@@ -702,25 +702,6 @@ pub fn temporaries(journal: &Path) -> Result<Vec<PathBuf>> {
     Ok(found)
 }
 
-/// Quarantine a checkpoint resume refused: rename it to `<name>.rejected`
-/// (`.rejected.<n>` when that exists), so later resumes do not try it again
-/// and an operator can still inspect it. Returns the new name.
-pub fn quarantine(checkpoint: &Path) -> Result<PathBuf> {
-    let mut base = checkpoint.to_path_buf().into_os_string();
-    base.push(".rejected");
-    let mut target = PathBuf::from(&base);
-    let mut n = 0u32;
-    while target.symlink_metadata().is_ok() {
-        n = n.checked_add(1).ok_or("too many quarantined checkpoints")?;
-        let mut name = base.clone();
-        name.push(format!(".{n}"));
-        target = PathBuf::from(name);
-    }
-    std::fs::rename(checkpoint, &target).map_err(err)?;
-    sync_directory(directory(checkpoint))?;
-    Ok(target)
-}
-
 /// Quarantined checkpoints of `journal` and their sizes.
 pub fn quarantined(journal: &Path) -> Result<Vec<(PathBuf, u64)>> {
     let prefix = prefix(journal)?;
