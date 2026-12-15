@@ -118,7 +118,7 @@ impl Publication {
 }
 
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
-    fingerprint(&("control-learner-v80", policy, binding))
+    fingerprint(&("control-learner", policy, binding))
 }
 
 // ---------------------------------------------------------------- market statistics

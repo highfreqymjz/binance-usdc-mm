@@ -132,11 +132,13 @@ enum Mode {
         #[arg(long)]
         checkpoint: PathBuf,
     },
-    /// The persistent-format versions this binary reads and writes (Core
-    /// state/WAL, control snapshot, model, online statistics), offline: the
-    /// deployment entry compares them with an instance's to tell a
-    /// same-format update from a refused format change.
-    Versions,
+    /// Inspect a recovery cut offline using the live ledger and learning readers.
+    RecoveryCheck {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        wal: PathBuf,
+    },
     /// Validate a complete execution config offline without requesting credentials.
     ValidateExecution {
         #[arg(long)]
@@ -528,15 +530,11 @@ fn run_cli(cli: Cli) -> Result<()> {
             )?;
             write_json(&mut std::io::stdout().lock(), &cleared)
         }
-        Mode::Versions => {
-            write_json(&mut std::io::stdout().lock(), &serde_json::json!({
-                "state": mm_core::engine::STATE_VERSION,
-                "snapshot": mm_core::control::snapshot::SNAPSHOT_SCHEMA_VERSION,
-                "model": mm_core::control::model::MODEL_SCHEMA_VERSION,
-                "online_stats": mm_core::joint::online::ONLINE_STATS_VERSION,
-                "learning_checkpoint": exchange_connectors::model_lifecycle::LEARNING_CHECKPOINT,
-            }))?;
-            Ok(())
+        Mode::RecoveryCheck { config, wal } => {
+            let report = exchange_connectors::model_lifecycle::check_recovery(
+                cli.load_config(config)?, wal,
+            )?;
+            write_json(&mut std::io::stdout().lock(), &report)
         }
         Mode::WalVerify { wal } => {
             let report = mm_core::engine::Engine::verify_offline(wal, cli.byte_limit()?)?;

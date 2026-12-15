@@ -59,7 +59,6 @@ use std::{
 };
 
 use super::LEARNING_CHECKPOINT as CHECKPOINT;
-const CHECKPOINT_PREFIX: &str = "trader-learning-v";
 
 /// What learning costs: the observation thread's work on the records, and
 /// how far it is behind the commit path.
@@ -489,7 +488,7 @@ fn read_saved(config: &ConfigFile) -> Result<Option<Saved>> {
     let directory = crate::daemon::state_dir(config);
 
     super::evidence_checkpoint::read_state::<Saved>(
-        &directory, CHECKPOINT, &identity(config)?, CHECKPOINT_PREFIX,
+        &directory, CHECKPOINT, &identity(config)?,
     )
 }
 
@@ -580,7 +579,42 @@ fn archived_ancestry(
     Ok(false)
 }
 
-/// Only a missing checkpoint starts a new learner. Never skip a failed
+/// Validate a fixed authenticated cut without opening a writer, acquiring
+/// trading authority, or contacting the venue. Handback must still verify
+/// the promoted primary with its own learning evidence before switching.
+pub fn check_recovery(config: ConfigFile, wal: &std::path::Path) -> Result<serde_json::Value> {
+    let limit = config.maximum_record_bytes;
+    let report = Engine::verify_offline(wal, limit)?;
+    if report.torn_tail.is_some() || report.checkpoints.iter().any(|(_, result)| result.is_err()) {
+        return Err("unverified WAL tail or checkpoint".into());
+    }
+    let head = mm_core::journal::parse_hex(&report.head_sha256).ok_or("invalid Core head")?;
+    let config = Arc::new(config);
+    let (state, learning) = if wal == config.core_wal.as_path() {
+        let (_, formed, state) = restore(&config, (report.head_sequence, head))?;
+        (state, formed.note)
+    } else {
+        if wal != crate::daemon::state_dir(&config).join("emergency/core.wal").as_path() {
+            return Err("unexpected recovery path".into());
+        }
+        let state = Engine::inspect_state(wal, limit, mm_core::journal::TailPolicy::Strict)?;
+        (state, "pending verified handback".to_owned())
+    };
+    config.binding.check_state(&state)?;
+    Ok(serde_json::json!({
+        "ledger_recoverable": true,
+        "sequence": state.sequence,
+        "learning": learning,
+        "position": state.ledger.position,
+        "position_confirmed": state.position_confirmed,
+        "live_orders": state.active_orders().len(),
+        "pending_commands": state.pending_commands().count(),
+        "last_recovery_issues": state.recovery.as_ref().map(|report| &report.issues),
+        "venue_reconciliation": "required on live start",
+    }))
+}
+
+/// Missing or invalidated statistics require complete authenticated history. Never skip a failed
 /// observation by retrying at a later cut with partially observed history.
 fn restore(config: &Arc<ConfigFile>, head: (u64, [u8; 32])) -> Result<(Learning, Formed, State)> {
     let path = &config.core_wal;
@@ -2100,7 +2134,9 @@ impl Host {
         let forming = Instant::now();
         // The Core state `restore` replayed to is the engine's own.
         let (learning, formed, _) = restore(&config, (sequence, hash))?;
-        if formed.unobserved.is_some()
+        // Publish the rebuilt statistics by atomic replacement at the next
+        // checkpoint. A failed publication leaves the previous file untouched.
+        if formed.continued_from.is_none() || formed.unobserved.is_some()
             || formed.continued_from.is_some_and(|saved| engine.retained_checkpoint_hash(saved).is_none())
         {
             // The statistics checkpoint on disk is not at a Core checkpoint

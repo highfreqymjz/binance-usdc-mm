@@ -4,7 +4,7 @@
 #   bash mm-deploy.sh install HOST
 #   bash mm-deploy.sh update  HOST
 #   bash mm-deploy.sh start   HOST
-#   bash mm-deploy.sh status  HOST [--handoff STAGED_RELEASE_SHA256]
+#   bash mm-deploy.sh status  HOST
 #   bash mm-deploy.sh stop    HOST
 #
 # Installation never starts trading. A deploy preserves the existing instance.
@@ -348,7 +348,7 @@ verify_instance() {
 
 do_start() {
   [[ -x $bin/mm-service ]] || { echo "install a live release first" >&2; exit 78; }
-  [[ -f $env ]] || { echo "missing $env (VENUE, SYMBOL, ENVIRONMENT=live, credentials)" >&2; exit 78; }
+  [[ -f $env && ! -L $env && $(stat -c %U:%G:%a "$env") == mm:mm:600 ]] || { echo "missing $env (VENUE, SYMBOL, ENVIRONMENT=live, credentials)" >&2; exit 78; }
   if [[ ! -f $dir/config.json ]]; then
     [[ ! -L $dir && ! -L $dir/config.json ]] && unit_never_started "$real" && unit_never_started "$watchdog" ||
       { echo "missing config on an existing instance" >&2; exit 78; }
@@ -370,7 +370,7 @@ do_start() {
   systemctl is-active --quiet "$watchdog"
   systemctl is-active --quiet "$real"
   protect_on_exit=0
-  systemctl --no-pager --lines=0 status "$real" "$watchdog" || true
+  do_status
 }
 
 unit_never_started() {
@@ -433,24 +433,63 @@ sys.exit(0 if r.get("clean_shutdown") is True and r.get("position") == 0 else 1)
 }
 
 do_status() {
-  readlink /opt/mm/current || true
-  properties="Id,ActiveState,SubState,MainPID,Result,CPUUsageNSec,MemoryCurrent,MemoryPeak"
-  systemctl show --property "$properties" "$real" "$watchdog" || true
-  for f in report.json watchdog-report.json; do
-    if [[ -f $dir/$f ]]; then
-      python3 -I -c 'import json,sys; r=json.load(open(sys.argv[1])); print(sys.argv[2], {k: r.get(k) for k in ("clean_shutdown","position","halted","decisions","failures","peak_rss_bytes")})' "$dir/$f" "$f"
-    fi
-  done
-  [[ -e $dir/emergency/core.wal ]] && echo "watchdog takeover present: $dir/emergency/core.wal"
-  return 0
+  sudo -n -u mm python3 -I - "$dir" "$real" "$watchdog" <<'PYSTATUS'
+import json, pathlib, subprocess, sys, time
+root, real, guard = sys.argv[1:]
+def show(unit):
+    fields = "ActiveState,SubState,MainPID,InvocationID,Result,MemoryCurrent,CPUUsageNSec"
+    lines = subprocess.check_output(["systemctl","show","-p",fields,unit], text=True)
+    return dict(line.split("=",1) for line in lines.splitlines())
+def pick(data, names):
+    return {key:data.get(key) for key in names.split()}
+def emit(label, data):
+    print(label, json.dumps(data,ensure_ascii=False,separators=(",",":")))
+release = pathlib.Path("/opt/mm/current").resolve(strict=True)
+emit("installed_git",json.loads((release/"manifest.json").read_bytes())["source_commit"])
+for unit, folder, emergency in [(real,pathlib.Path(root),False),(guard,pathlib.Path(root)/"emergency",True)]:
+    before = show(unit)
+    emit(unit,before)
+    if before["ActiveState"] != "active":
+        continue
+    try:
+        with (folder/"status.json").open("rb") as stream:
+            import os
+            stamp = os.fstat(stream.fileno()).st_mtime_ns
+            doc = json.load(stream)
+    except (OSError,ValueError):
+        emit("snapshot","unavailable")
+        continue
+    runtime = doc.get("runtime") or {}
+    after = show(unit)
+    token = before.get("InvocationID")
+    if (not token or not token.strip("0") or after["ActiveState"] != "active"
+        or after["InvocationID"] != token or runtime.get("invocation_id") != token
+        or runtime.get("emergency_only") is not emergency):
+        emit("snapshot","no matching writer")
+        continue
+    emit("last_snapshot_age_ns",time.time_ns()-stamp)
+    emit("live",pick(doc,"identity semantic phase sequence snapshot_ns clock_ns position active_orders pending_commands unknown_commands missing_fees public_age_ns book_valid market_degraded deadman_armed halt_reasons recovery_issues health_remaining_ns model_fault model_unavailable model_epoch feed_blocker"))
+    emit("protection",pick(runtime,"watchdog_check retained_wal_bytes shed_records runlog_dropped_records"))
+    op = runtime.get("operating") or {}
+    emit("economics",pick(op,"sequence as_of_ns account quote"))
+    emit("last_decision",pick(doc.get("last_decision") or {},"sequence choice current chosen"))
+    market = op.get("installed_market") or {}
+    emit("market",pick(market,"family has_excitation live_missing"))
+    emit("hawkes",pick(market.get("live") or {},"rates_per_second aggregate_excitation_share excitation_share"))
+    emit("scan",pick(op.get("latest_scan") or {},"effective_milli block_effective_milli time_blocks weighted_paths"))
+    emit("run",pick(op.get("run") or {},"surface_matured surface_retained trading_wealth_change_18 trading_cash_change_18 maker_notional_atoms"))
+    emit("latency",[x for x in op.get("segments",[]) if x["segment"] in ("decision_compute","receive_to_decision")])
+if (pathlib.Path(root)/"emergency/core.wal").exists():
+    print("emergency ledger present")
+PYSTATUS
 }
 
-# Versions of the persistent formats of a binary, as one JSON line.
-versions() {
-  "$1" --venue "$(as_mm printenv VENUE)" --environment live --symbol "$(as_mm printenv SYMBOL)" versions
+recovery_check() {
+  as_mm "$staged/bin/exchange-connectors" --venue "$(as_mm printenv VENUE)" \
+    --environment live --symbol "$(as_mm printenv SYMBOL)" \
+    --maximum-bytes "$(record_bound)" recovery-check --config "$dir/config.json" --wal "$1"
 }
 
-# Validate the actual persistent format contract before stopping either writer.
 stage_release() {
   local dest=$1
   bash "$dest/bin/mm-release-install.sh" --release "$dest"
@@ -472,7 +511,7 @@ install_first() {
 }
 
 preflight() {
-  local old new source
+  local source
   [[ -f $dir/config.json && -L /opt/mm/current ]] ||
     { echo "update requires an initialized instance" >&2; exit 78; }
   source=$(realpath -e /opt/mm/current)
@@ -480,20 +519,6 @@ preflight() {
   python3 -I "$source/bin/mm-release-manifest.py" "$source" --expected "${source##*/}" \
     --machine "$(uname -m)" --production >/dev/null
   stage_release "$1"
-  old=$(versions "$bin/exchange-connectors")
-  new=$(versions "$staged/bin/exchange-connectors")
-  python3 -I - "$old" "$new" <<'PYVERS'
-import json, re, sys
-old, new = map(json.loads, sys.argv[1:])
-for v in (old, new):
-    if not all(type(v.get(k)) is int for k in ("state", "snapshot", "model", "online_stats")):
-        sys.exit("persistent versions unavailable")
-    if not re.fullmatch(r"trader-learning-v[0-9]+\.json\.gz", v.get("learning_checkpoint", "")):
-        sys.exit("invalid learning checkpoint identity")
-if old != new:
-    changed = sorted(k for k in old.keys() | new.keys() if old.get(k) != new.get(k))
-    sys.exit("switch refused before stop; persistent format changed: " + ", ".join(changed))
-PYVERS
   check_instance "$staged/bin"
   # Build timestamps and elapsed seconds change on a rebuild. Compare the
   # verified runtime file digests, including policy, launcher and unit files.
@@ -513,126 +538,16 @@ PYFILES
     exit 0
   fi
   [[ $change == changed ]] || exit 78
-}
-
-# Offline, read-only evidence inspection. No promotion, ledger conversion,
-# service control or permission to use a different state format.
-audit_handoff() {
-  local release=$1 source target old new primary emergency report
-  [[ $release =~ ^[0-9a-f]{64}$ ]] || return 64
-  source=$(realpath -e /opt/mm/current)
-  target=/opt/mm/releases/$release
-  [[ $source =~ ^/opt/mm/releases/[0-9a-f]{64}$ && $target == "$(realpath -e "$target")" ]] || return 3
-  for unit in "$real" "$watchdog"; do
-    [[ $(systemctl show "$unit" -p ActiveState --value) =~ ^(inactive|failed)$ &&
-       $(systemctl show "$unit" -p MainPID --value) == 0 ]] || {
-      echo "writer still active; keep protecting; audit requires a stopped cut" >&2
-      return 3
-    }
-  done
-  [[ ! -e $dir/handback.pending && ! -e $dir/compliance_halt.json &&
-     -f $dir/emergency/core.wal && -f $dir/core.wal ]] || return 3
-  for path in "$source" "$target"; do
-    # Each installed release verifies its own immutable file set and schema.
-    python3 -I "$path/bin/mm-release-manifest.py" "$path" --expected "$(basename "$path")" \
-      --machine "$(uname -m)" --production >/dev/null
-  done
-  old=$(versions "$source/bin/exchange-connectors")
-  new=$(versions "$target/bin/exchange-connectors")
-  check_instance "$target/bin"
-  primary=$(handback_verify "$dir/core.wal")
-  emergency=$(handback_verify "$dir/emergency/core.wal")
-  verify_exposure "$dir/core.wal"
-  verify_exposure "$dir/emergency/core.wal"
-  verify_watchdog_cut "$emergency"
-  verify_instance
-  report=$(as_mm python3 -I - "$dir" "$primary" "$emergency" "$old" "$new" "$checked_config" \
-    "$(basename "$source")" "$release" <<'PYAUDIT'
-import gzip, hashlib, json, pathlib, re, stat, sys, time
-root, primary, emergency, old, new, config_hash, source, target = sys.argv[1:]
-root = pathlib.Path(root)
-old, new = json.loads(old), json.loads(new)
-def check(ok, error):
-    if not ok:
-        sys.exit(error)
-def regular(path):
-    check(stat.S_ISREG(path.lstat().st_mode), "unexpected evidence file type")
-    return path
-def read(path):
-    return json.loads(regular(path).read_bytes())
-def digest(path):
-    h = hashlib.sha256()
-    with regular(path).open("rb") as stream:
-        for part in iter(lambda: stream.read(65536), b""):
-            h.update(part)
-    return h.hexdigest()
-config = read(root / "config.json")
-check(digest(root / "config.json") == config_hash, "config changed")
-execution = config["execution"]
-authority = read(pathlib.Path(execution["authority"]))
-lease = authority["lease"]
-check(hashlib.sha256(json.dumps(lease, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
-      == authority["hash"] and lease["epoch"] == execution["clock_epoch"]
-      and lease["last_lower_ns"] <= lease["valid_until_ns"] <= time.monotonic_ns(),
-      "writer lease not expired or identity mismatch")
-for folder in (root, root / "emergency"):
-    status = read(folder / "status.json")
-    check(all(type(status[k]) is int and status[k] == 0 for k in
-          ("position", "active_orders", "pending_commands", "unknown_commands", "missing_fees", "consumed_loss"))
-          and status["recovery_issues"] == [], "unresolved exposure, accounting or mandate consumption")
-for versions in (old, new):
-    check(re.fullmatch(r"trader-learning-v[0-9]+\.json\.gz", versions["learning_checkpoint"]),
-          "invalid checkpoint identity")
-path = regular(root / old["learning_checkpoint"])
-check(path.stat().st_size <= 256 << 20, "unbounded checkpoint")
-with gzip.open(path, "rb") as raw:
-    # The checkpoint writer emits the watermark before the learner state.
-    # Check the gzip trailer without retaining either learner in memory.
-    header = raw.read(65536)
-    match = re.match(rb'^\{"schema":(\d+),"binding":"([0-9a-f]+)","progress":\{"sequence":(\d+),"chain_hash":"([0-9a-f]{64})",', header)
-    check(match, "checkpoint header not identified")
-    size = len(header)
-    while chunk := raw.read(65536):
-        size += len(chunk)
-        check(size <= 2 << 30, "unbounded decoded checkpoint")
-cut = int(match[3])
-check(0 < cut <= int(primary.split()[0]), "learning cut outside primary chain")
-# Verify the learning cut against a retained original record. A pruned
-# watermark needs independent archive evidence, never assume it matches.
-def at_cut():
-    for segment in [root / "core.wal", *sorted(root.glob("core.wal.seg*"))]:
-        with regular(segment).open("rb") as stream:
-            stream.seek(48)
-            while length := stream.read(4):
-                n = int.from_bytes(length, "little")
-                check(len(length) == 4 and 0 < n <= config["maximum_record_bytes"], "invalid frame")
-                body, sha = stream.read(n), stream.read(32)
-                check(len(body) == n and hashlib.sha256(body).digest() == sha, "frame hash mismatch")
-                if sha.hex() == match[4].decode():
-                    return json.loads(body)["sequence"] == cut
-    return False
-check(at_cut(), "checkpoint chain anchor unavailable")
-print(json.dumps(dict(source=source, target=target, source_formats=old, target_formats=new,
-      primary=primary, emergency=emergency, config_sha256=config_hash,
-      authority_term=lease["term"], learning_sequence=cut, learning_schema=int(match[1]),
-      learning_sha256=digest(path), same_format=old == new, activation_authorized=False)))
-PYAUDIT
-  ) || return 3
-  [[ $(handback_verify "$dir/core.wal") == "$primary" &&
-     $(handback_verify "$dir/emergency/core.wal") == "$emergency" ]] || return 3
-  verify_instance || return 3
-  [[ $(realpath -e /opt/mm/current) == "$source" ]] || return 3
-  for unit in "$real" "$watchdog"; do
-    [[ $(systemctl show "$unit" -p ActiveState --value) =~ ^(inactive|failed)$ &&
-       $(systemctl show "$unit" -p MainPID --value) == 0 ]] || return 3
-  done
-  printf '%s\n' "$report"
+  if [[ -e $dir/emergency/core.wal ]]; then
+    recovery_check "$dir/emergency/core.wal"
+  else
+    recovery_check "$dir/core.wal"
+  fi
 }
 
 operation=$1
 shift
 case $operation in
-  audit-handoff) audit_handoff "$1" ;;
   start) do_start ;;
   stop) do_stop ;;
   install) install_first "$1" ;;
@@ -647,6 +562,7 @@ case $operation in
       handback
     fi
     if [[ -n $checked_config ]]; then verify_instance; fi
+    recovery_check "$dir/core.wal"
     bash "$staged/bin/mm-release-install.sh" --release "$staged" --switch
     do_start ;;
   *) exit 64 ;;
@@ -658,12 +574,7 @@ server() {
 }
 
 case $operation in
-  status)
-    if (( $# == 0 )); then server status
-    elif (( $# == 2 )) && [[ $1 == --handoff && $2 =~ ^[0-9a-f]{64}$ ]]; then
-      server audit-handoff "$2"
-    else usage; fi ;;
-  start|stop)
+  status|start|stop)
     (( $# == 0 )) || usage
     server "$operation" ;;
   install|update)
