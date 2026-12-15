@@ -581,7 +581,7 @@ impl VolumeProgress {
 
     /// Settlement units per calendar second. New bookings outside the
     /// projection's conversion window invalidate it in book_execution.
-    pub(crate) fn required_rate(&self, state: &crate::engine::State, now: u64) -> Option<f64> {
+    pub fn required_rate(&self, state: &crate::engine::State, now: u64) -> Option<f64> {
         let contract = &state.config.contract;
         let id = &contract.identity;
         if let Some(close) = state.operating_ledger.closing.as_ref()

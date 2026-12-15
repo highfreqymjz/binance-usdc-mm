@@ -24,6 +24,7 @@ use crate::joint::control::{Action, Command, OrderKey, Plan};
 /// the decision itself.
 pub(crate) struct DecisionLaw<'a> {
     pub hints: [u64; 2],
+    pub service: &'a super::model::ConditionalServiceLaw,
     pub phases: &'a CommandPhases<'a>,
     /// The cut's public condition leaf (`pipeline::cut_condition`).
     pub condition: usize,
@@ -126,9 +127,7 @@ pub(crate) fn advantage(plan: &PlanValue, baseline: &PlanValue) -> Result<(f64, 
     }
     let tv = Interval::point(plan.truncation).add(Interval::point(baseline.truncation))?.upper;
     let range = range.add(Interval::new(-tv, tv)?)?;
-    let center = range.midpoint().clamp(range.lower, range.upper);
-    let offset = range.sub(Interval::point(center))?;
-    Ok((center, offset.upper.max(-offset.lower)))
+    center_radius(range)
 }
 
 /// One valued plan.
@@ -407,7 +406,24 @@ fn cut_domain(cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, work: &mut dyn Sol
     };
     let mut domain = CandidateDomain::of(&observed, &law.domain, cut.tick_atoms, sizes, work)?;
     domain.ask_first = cut.ask_first;
-    for (side, hint) in domain.sides.iter_mut().zip(law.hints) { side.hint = hint; }
+    // The fitted service probability can jump at exact order quantities.
+    // Locate the closest supported grid point on either side in logarithmic
+    // work. All other quantities remain in the lazy enumeration.
+    for (index, side) in domain.sides.iter_mut().enumerate() {
+        let Some(level) = side.levels.iter().find(|l| l.improve_ticks == 0 && l.minimum <= l.maximum) else { continue };
+        side.hint = law.hints[index].clamp(level.minimum, level.maximum);
+        let rows = &law.service.rows;
+        let split = rows.partition_point(|r| {
+            let c = r.condition;
+            (c.side,c.distance_ticks,c.order_lots) < (index,0,side.hint)
+        });
+        side.service_points = [split.checked_sub(1),Some(split)].map(|at| {
+            at.and_then(|i| rows.get(i)).map(|r| r.condition)
+                .filter(|c| c.side == index && c.distance_ticks == 0
+                    && (level.minimum..=level.maximum).contains(&c.order_lots))
+                .map_or(0, |c| c.order_lots)
+        });
+    }
     if cut.inventory_lots != 0 {
         domain.sides[usize::from(cut.inventory_lots > 0)].flatten_lots = cut.inventory_lots.unsigned_abs();
     }
@@ -575,9 +591,8 @@ fn visit_staged(
             .saturating_sub(domain.sides[1].count())).unwrap_or(u64::MAX),
         ..Coverage::default()
     };
-    // Per-price coverage is reported by a decision (`LiveScanCoverage`);
-    // a release's exposure enumeration reports none, so it keeps no tally.
-    let mut tally = (!building_release).then(|| LevelTally::new(&domain, work)).transpose()?;
+    // Only the synchronous paths report per-price coverage.
+    let mut tally = send_now.then(|| LevelTally::new(&domain, work)).transpose()?;
     // a0: Keep with an obligation at the cut, Wait without one.
     let baseline_style = if cut.orders.iter().any(|order| order.remaining_lots > 0) || !cut.pending.is_empty() {
         CandidateLabelStyle::Keep
@@ -589,7 +604,17 @@ fn visit_staged(
     let mut keep_visited = false;
     let mut ended = None;
     let search_refused = work.refusals();
-    let prior = [previous.as_deref().unwrap_or(&[]), proposal];
+    // If the first profitable singleton always ended a fresh scan, a
+    // profitable two-sided plan would never reach the reader. Start a
+    // fresh flat book with the joint proposal; resume the cursor normally.
+    let joint = [0,1].map(|side| RelativeCommand::Post {
+        side, improve_ticks: 0, lots: domain.sides[side].hint,
+    });
+    let seed_joint = *cursor == [0;4] && cut.post_cursor.is_none()
+        && matches!(baseline_style, CandidateLabelStyle::Wait)
+        && cut.inventory_lots == 0 && domain.sides.iter().all(|s| s.hint > 0);
+    let prior = [previous.as_deref().unwrap_or(&[]),
+        if seed_joint { joint.as_slice() } else { &[] }, proposal];
     let bounded_plans = std::cell::Cell::new(0_u64);
     let enumeration_started = std::time::Instant::now();
     let enumeration_work = work.remaining();
@@ -665,39 +690,51 @@ fn visit_staged(
                     !(low..=high).contains(&r.price_ticks) || !(small..=large).contains(&r.lots))
             })) => StagedPlan::Unvalued(candidate, "Unknown: pending Post outside released price or size range".into()),
             None => {
-                super::inventory::reserve_solver_items::<Staged>(work, cuts.len())?;
-                let mut all = Vec::with_capacity(cuts.len());
+                // Each request has its own final send check. Preserve original IDs.
+                // No delivery is Keep. A venue rejection belongs to a sent leg.
+                let deliveries: &[Option<usize>] = match candidate.plan.commands.len() {
+                    0 | 1 => &[None],
+                    2 => &[None, Some(0), Some(1)],
+                    _ => return Err("more than two maker legs".into()),
+                };
+                let count = cuts.len().checked_mul(deliveries.len()).ok_or("delivery support overflow")?;
+                super::inventory::reserve_solver_items::<Staged>(work, count)?;
+                let mut all = Vec::with_capacity(count);
                 let mut unknown = None;
-                for (stage_cut, cut) in stage_cuts.iter().zip(cuts) {
-                    let refused = work.refusals();
-                    match stage_cut.stage(cut, (!keep).then_some(&candidate.plan), law.phases, work) {
-                        Ok(mut staged) => {
-                            for branch in &mut staged.states {
-                                let state = branch.state.without_transient();
-                                // Both publication and live reads use the generator's
-                                // zero-continuation representative for settled cash.
-                                // The branch retains its actual wealth and prior cash.
-                                // A Post, pending receipt or fill still needs its
-                                // exact queue, Mark and market coordinates.
-                                branch.state = if !state.print_exit && state.core.inventory == 0
-                                    && state.core.settled()
-                                {
-                                    super::terminal::disposal_continuation(state)
-                                } else {
-                                    state
-                                };
+                'inventory: for (stage_cut, cut) in stage_cuts.iter().zip(cuts) {
+                    let sends = if keep { [None;2] } else { super::pipeline::plan_intents(cut,&candidate.plan)? };
+                    for &only in deliveries {
+                        let sent = only.map_or(sends, |leg| [sends[leg],None]);
+                        let refused = work.refusals();
+                        match stage_cut.stage_delivery(cut, sent, law.phases, work) {
+                            Ok(mut staged) => {
+                                for branch in &mut staged.states {
+                                    let state = branch.state.without_transient();
+                                    // Both publication and live reads use the generator's
+                                    // zero-continuation representative for settled cash.
+                                    // The branch retains its actual wealth and prior cash.
+                                    // A Post, pending receipt or fill still needs its
+                                    // exact queue, Mark and market coordinates.
+                                    branch.state = if !state.print_exit && state.core.inventory == 0
+                                        && state.core.settled()
+                                    {
+                                        super::terminal::disposal_continuation(state)
+                                    } else {
+                                        state
+                                    };
+                                }
+                                all.push(staged);
                             }
-                            all.push(staged);
+                            Err(reason) if !keep && (exhausted(work) || work.refused_since(refused)) => {
+                                ended = Some(reason.clone());
+                                return Err(reason);
+                            }
+                            Err(reason) if reason.starts_with("Unknown") && !keep => {
+                                unknown = Some(reason);
+                                break 'inventory;
+                            }
+                            Err(reason) => return Err(reason),
                         }
-                        Err(reason) if !keep && (exhausted(work) || work.refused_since(refused)) => {
-                            ended = Some(reason.clone());
-                            return Err(reason);
-                        }
-                        Err(reason) if reason.starts_with("Unknown") && !keep => {
-                            unknown = Some(reason);
-                            break;
-                        }
-                        Err(reason) => return Err(reason),
                     }
                 }
                 match unknown {
@@ -779,7 +816,7 @@ fn visit_staged(
             let resume = cut.post_cursor.filter(|&i| i < pairs.len());
             let start = resume.unwrap_or(0);
             let mut completed = false;
-            // Look up the two hints directly. On resumption rotate through
+            // Look up the hints directly. On resumption rotate through
             // all tuples instead, so a costly hint cannot starve the tail.
             let hints = prior.map(|plan| {
                 if resume.is_some() || plan.is_empty() { return None; }
@@ -793,7 +830,8 @@ fn visit_staged(
                 }
                 pairs.binary_search(&key).ok()
             });
-            let first = hints[0].into_iter().chain(hints[1].filter(|i| Some(*i) != hints[0]));
+            let first = hints.iter().enumerate().filter_map(|(i,&index)|
+                index.filter(|_| !hints[..i].contains(&index)));
             let rest = (start..pairs.len()).chain(0..start).filter(|i| !hints.contains(&Some(*i)));
             for i in first.chain(rest) {
                 // Even the admission for the tuple can exhaust this
@@ -925,16 +963,10 @@ impl Exposure {
             }
             let mut hints = Vec::with_capacity(self.candidates.len());
             let target = required.map(|r| reader.volume_target(r));
-            let mut bounds = Vec::with_capacity(keep.len());
             for candidate in &self.candidates {
                 let start = std::time::Instant::now();
-                bounds.clear();
-                for (s,k) in candidate.iter().zip(&keep) {
-                    let Ok(pair) = score_published(s, &reader).and_then(|p| advantage(&p,k)) else { break };
-                    bounds.push(pair);
-                }
-                let interval = (bounds.len() == keep.len() && candidate.len() == keep.len())
-                    .then(|| least(&bounds).ok()).flatten()
+                let interval = delivery_bounds(candidate, &keep,
+                    |s,k| score_published(s, &reader).and_then(|p| advantage(&p,k)), |e| e).ok()
                     .and_then(|(a, e)| score_interval(a, e).ok())
                     .map(|v| (v.lower, v.upper));
                 hints.push(Refinement {
@@ -950,8 +982,8 @@ impl Exposure {
                 let Some(base) = self.baseline.iter().map(|s| reader.maker(s)).collect::<Option<Vec<_>>>()
                     else { return Ok(self.schedule(&hints)) };
                 for (hint, candidate) in hints.iter_mut().zip(&self.candidates) {
-                    if hint.priority(0.) == 0. || candidate.len() != base.len() { continue; }
-                    let gain = candidate.iter().zip(&base).try_fold(f64::INFINITY, |gain, (s,k)| {
+                    if hint.priority(0.) == 0. || base.is_empty() || candidate.len() % base.len() != 0 { continue; }
+                    let gain = candidate.iter().zip(base.iter().flat_map(|k| std::iter::repeat_n(k, candidate.len() / base.len()))).try_fold(f64::INFINITY, |gain, (s,k)| {
                         Some(gain.min(reader.maker(s)?.lower.min(target) - k.upper))
                     });
                     hint.volume = gain.unwrap_or(0.).max(0.) / hint.read_ns.max(1) as f64;
@@ -1021,6 +1053,53 @@ impl Exposure {
 
 }
 
+/// Exists only inside the synchronous read of one frozen cut. The release
+/// worker must never carry executable identities into a later decision.
+pub(crate) struct LocalScan {
+    plans: Vec<Candidate>,
+    selector: Selector,
+    coverage: Coverage,
+}
+
+impl LocalScan {
+    pub(super) fn new() -> Self {
+        Self { plans: Vec::new(), selector: Selector::new(), coverage: Coverage::default() }
+    }
+
+    pub(super) fn read(mut self, exposure: Exposure, table: &ReleasedTable,
+        now: u64, work: &mut dyn SolverWork) -> Result<Selection> {
+        if self.plans.len() != exposure.candidates.len() + 1 || exposure.baseline.is_empty() {
+            return Err("Unknown: incomplete local exposure".into());
+        }
+        let reader = table.reader(now)?;
+        let staged_count = self.coverage.valued;
+        let mut coverage = self.coverage;
+        coverage.valued = 0;
+        coverage.pairs_valued = 0;
+        let mut ended = exposure.ended;
+        let laws = std::iter::once(exposure.baseline).chain(exposure.candidates);
+        for (candidate, staged) in self.plans.into_iter().zip(laws) {
+            let pair = candidate.plan.commands.len() == 2;
+            work.charge(staged.len())?;
+            // Payoff arrays were admitted when the exposure was staged.
+            if self.selector.read_staged(candidate, staged, &reader, true, work)? {
+                coverage.valued += 1;
+                coverage.pairs_valued += u64::from(pair);
+            }
+            if self.selector.selection.choice.is_some() {
+                ended = Some(POSITIVE_END.into());
+                break;
+            }
+        }
+        // Price-level staging counts certify coverage only when every
+        // staged plan actually received a value.
+        if coverage.valued != staged_count {
+            for side in &mut coverage.sides { side.valued = 0; }
+        }
+        Ok(self.selector.finish(ended, coverage))
+    }
+}
+
 /// The decision exposure a release serves: the post-submission states of
 /// every legal plan at each inventory, each conditional law with weight one. An
 /// enumeration the resources end keeps the states of the plans it visited
@@ -1032,8 +1111,8 @@ impl Exposure {
 /// representative order, so the rows a decision needs most are published
 /// before the work runs out.
 pub(crate) fn exposure(
-    prefix: usize, cursor: &mut [u64; 4], send_now: bool,
-    cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, previous: Option<&Candidate>,
+    prefix: usize, cursor: &mut [u64; 4], mut local: Option<&mut LocalScan>,
+    cuts: &[ControlInputs<'_>], law: &DecisionLaw<'_>, previous: Option<&Candidate>,
     legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>, work: &mut dyn SolverWork,
 ) -> Result<Exposure> {
     let mut exposed = 0usize;
@@ -1045,16 +1124,20 @@ pub(crate) fn exposure(
     // Each authoritative cut contributes its complete conditional law
     // to scheduling, never a probability of that inventory. Live reads
     // compare each to Keep at that same cut and take the least bound.
-    let (_, cuts) = super::select::inventory_cuts(cut, work)?;
+    let send_now = local.is_some();
     let stop = std::cell::Cell::new(None);
-    let (ended, coverage) = visit_staged(cursor, &cuts, law, None, previous, legal, send_now, work, &stop, &false.into(), &[false; 2].into(), &mut |plan, relative, _, work| {
+    let (ended, coverage) = visit_staged(cursor, cuts, law, None, previous, legal, send_now, work, &stop, &false.into(), &[false; 2].into(), &mut |plan, relative, _, work| {
         let (candidate, staged) = match plan {
             StagedPlan::Staged(candidate, staged) => (candidate, staged),
-            StagedPlan::Unvalued(_, reason) => {
+            StagedPlan::Unvalued(candidate, reason) => {
+                if let Some(scan) = local.as_deref_mut() { scan.selector.omit(candidate, reason.clone(), work)?; }
                 unstaged.get_or_insert(reason);
                 return Ok(false);
             }
-            _ => return Ok(false),
+            StagedPlan::Refused(candidate, reason) => {
+                if let Some(scan) = local.as_deref_mut() { scan.selector.omit(candidate, reason, work)?; }
+                return Ok(false);
+            }
         };
         // Admit the whole plan before changing the shared exposure. A
         // late refusal must not leave orphan states, partial branch mass
@@ -1081,6 +1164,10 @@ pub(crate) fn exposure(
                 }
             }
         }
+        if let Some(scan) = local.as_deref_mut() {
+            reserve_selection_entry(&mut scan.plans, candidate_heap_bytes(&candidate), work)?;
+            scan.plans.push(candidate);
+        }
         if keep {
             baseline = staged;
         } else if !staged.is_empty() {
@@ -1095,6 +1182,7 @@ pub(crate) fn exposure(
     // A prefix that ended exactly at the last tuple is complete.
     let ended = ended.filter(|_| coverage.visited < coverage.plans || coverage.plans == u64::MAX);
     let interrupted = ended.is_some();
+    if let Some(scan) = local { scan.coverage = coverage; }
     let ended = ended.or(unstaged);
     if exposed == 0 {
         return Err(ended.unwrap_or_else(|| "Unknown: no legal plan at the cut has a staged law".into()));
@@ -1102,20 +1190,33 @@ pub(crate) fn exposure(
     Ok(Exposure { proposals, baseline, candidates, wealth, ended, interrupted })
 }
 
-/// The least advantage interval over the inventories of an unbooked
-/// support: an authoritative interval with no law in the economic model
-/// (the possible fills of independent protective reductions), not a
-/// conditional belief of the Trader, which `stage` integrates instead.
-/// Its lower end is the least B, its upper end the least A + ε, returned
-/// as (A, ε) whose B never exceeds the least B. One inventory keeps its
-/// own (A, ε).
-pub(crate) fn least(bounds: &[(f64, f64)]) -> Result<(f64, f64)> {
-    let (&(a, e), rest) = bounds.split_first().ok_or("no valuation of the plan")?;
-    let mut range = score_interval(a, e)?;
-    if rest.is_empty() { return Ok((a, e)); }
-    for &(center, radius) in rest {
-        range = range.min(score_interval(center, radius)?);
+/// Inventory-major, full delivery first. Delivery probabilities are
+/// unidentified. Enclose each inventory's delivery outcomes before taking
+/// the least advantage across possible unbooked inventory. No score buffer.
+pub(super) fn delivery_bounds<T, K, E>(
+    stages: &[T], baseline: &[K],
+    mut pair: impl FnMut(&T, &K) -> std::result::Result<(f64, f64), E>,
+    invalid: impl Fn(String) -> E,
+) -> std::result::Result<(f64, f64), E> {
+    let width = stages.len().checked_div(baseline.len()).unwrap_or(0);
+    if !matches!(width, 1 | 3) || width * baseline.len() != stages.len() {
+        return Err(invalid("incomplete delivery or inventory support".into()));
     }
+    let mut least: Option<Interval> = None;
+    for (group, keep) in stages.chunks_exact(width).zip(baseline) {
+        let (a,e) = pair(&group[0], keep)?;
+        let mut range = score_interval(a,e).map_err(&invalid)?;
+        if stages.len() == 1 { return Ok((a,e)); }
+        for stage in &group[1..] {
+            let (a,e) = pair(stage, keep)?;
+            range = range.hull(score_interval(a,e).map_err(&invalid)?);
+        }
+        least = Some(least.map_or(range, |prior| prior.min(range)));
+    }
+    center_radius(least.ok_or_else(|| invalid("empty inventory support".into()))?).map_err(invalid)
+}
+
+fn center_radius(range: Interval) -> Result<(f64, f64)> {
     let center = range.midpoint().clamp(range.lower, range.upper);
     let offset = range.sub(Interval::point(center))?;
     let radius = offset.upper.max(-offset.lower);
@@ -1185,17 +1286,39 @@ impl Selector {
         Ok(())
     }
 
-    fn push_admitted(&mut self, candidate: Candidate, values: Vec<Result<PlanValue>>, work: &mut dyn SolverWork, scratch: u64) -> Result<bool> {
+    fn read_staged(&mut self, candidate: Candidate, staged: Vec<Staged>,
+        reader: &super::publication::ReleasedReader<'_>, prepaid: bool,
+        work: &mut dyn SolverWork) -> Result<bool> {
         let baseline = candidate.plan.commands.is_empty();
-        let mut cuts: Vec<PlanValue> = Vec::with_capacity(values.len());
+        let before = work.held_bytes();
+        if !baseline && !prepaid {
+            let slots = staged.iter().try_fold(0usize, |sum, s| sum.checked_add(s.states.len()))
+                .ok_or("candidate payoff count overflow")?;
+            super::inventory::reserve_solver_items::<super::publication::Payoff>(work, slots)?;
+        }
+        super::inventory::reserve_solver_items::<PlanValue>(work, staged.len())?;
+        let scratch = work.held_bytes().saturating_sub(before);
+        let mut cuts = Vec::with_capacity(staged.len());
         let mut unknown = None;
-        for value in values {
-            match value {
+        for stage in &staged {
+            match score_published(stage, reader) {
                 Ok(value) => cuts.push(value),
                 Err(reason) if reason.starts_with("Unknown") => { unknown.get_or_insert(reason); }
                 Err(reason) => return Err(reason),
             }
         }
+        let valued = self.push_admitted(candidate, cuts, unknown, work, scratch)?;
+        if baseline || self.selection.choice.is_some() {
+            let first = staged.into_iter().next().map(|stage| stage.states);
+            if baseline { self.selection.baseline_states = first; }
+            else { self.selection.best_states = first; }
+        }
+        Ok(valued)
+    }
+
+    fn push_admitted(&mut self, candidate: Candidate, cuts: Vec<PlanValue>, unknown: Option<String>,
+        work: &mut dyn SolverWork, scratch: u64) -> Result<bool> {
+        let baseline = candidate.plan.commands.is_empty();
         if baseline {
             if self.baseline_seen {
                 return Err("the baseline is valued twice".into());
@@ -1223,13 +1346,8 @@ impl Selector {
         let comparison = if let Some(reason) = unknown {
             work.recovered();
             Err(reason)
-        } else if cuts.len() != self.baseline.len() {
-            return Err("a plan is not valued at every inventory of the support".into());
         } else {
-            cuts.iter().zip(&self.baseline)
-                .map(|(plan, keep)| advantage(plan, keep))
-                .collect::<Result<Vec<_>>>()
-                .and_then(|bounds| least(&bounds))
+            delivery_bounds(&cuts, &self.baseline, advantage, |e| e)
                 .map_err(|reason| format!("Unknown: numerically unresolved: {reason}"))
         };
         drop(cuts);
@@ -1293,27 +1411,9 @@ pub(crate) fn decide_over_support(
                 Ok(false)
             }
             Err((candidate, staged)) => {
-                let before = work.held_bytes();
-                if !candidate.plan.commands.is_empty() {
-                    let slots = staged.iter().try_fold(0usize, |sum, stage| sum.checked_add(stage.states.len()))
-                        .ok_or("candidate payoff count overflow")?;
-                    super::inventory::reserve_solver_items::<super::publication::Payoff>(work, slots)?;
-                }
-                let scratch = work.held_bytes().saturating_sub(before);
-                let values = staged.iter()
-                    .map(|staged| score_published(staged, &reader))
-                    .collect::<Vec<_>>();
                 let baseline = candidate.plan.commands.is_empty();
-                let valued = selector.push_admitted(candidate, values, work, scratch)?;
+                let valued = selector.read_staged(candidate, staged, &reader, false, work)?;
                 let won = selector.selection.choice.is_some();
-                if baseline || won {
-                    let first = staged.into_iter().next().map(|stage| stage.states);
-                    if baseline {
-                        selector.selection.baseline_states = first;
-                    } else {
-                        selector.selection.best_states = first;
-                    }
-                }
                 if won {
                     stop.set(Some(POSITIVE_END));
                 } else if valued && baseline {

@@ -30,18 +30,14 @@ use super::kernel::phases::PhaseLaw;
 use super::select::ControlInputs;
 use crate::Result;
 
-/// One command of a candidate plan, as the model sees it at stage.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum PlanIntent {
-    /// Sent at the decision: a model Send event.
-    Send { side: usize, command: joint_fill::PendingCommand },
-}
+/// At most two sends in original command order, stored on the stack.
+pub(super) type Intents = [Option<(usize, joint_fill::PendingCommand)>; 2];
 
 pub(crate) type QueueOrder<'a> = Option<&'a super::execution::OrderBelief>;
 
 /// The Core's commitments at the cut as one model state, with the working
 /// orders whose FIFO belief `StageCut` reads. The state carries no queue
-/// coordinate (`Order::ahead` 0): `StageCut::stage` writes the Trader's
+/// coordinate (`Order::ahead` 0): `StageCut::stage_delivery` writes the Trader's
 /// weighted FIFO belief into every staged state.
 pub(crate) fn core_cut_state<'a>(cut: &'a ControlInputs<'_>) -> Result<(joint_fill::State, [QueueOrder<'a>; 2])> {
     let mut orders = [None; 2];
@@ -70,7 +66,7 @@ pub(crate) fn core_cut_state<'a>(cut: &'a ControlInputs<'_>) -> Result<(joint_fi
             key: crate::joint::control::OrderKey { id: order.order_id, generation: order.generation },
             price_ticks: order.price_ticks,
             // Not a belief and never read as one: the cut's queue is the
-            // Trader's weighted FIFO belief, which `StageCut::stage` writes
+            // Trader's weighted FIFO belief, which `StageCut::stage_delivery` writes
             // into every staged state from `StageCut::belief`; the other
             // readers of this state do not read the lots ahead
             // (`Observable::of` hides them, the fill targets read key,
@@ -384,12 +380,12 @@ fn track_own_levels(cut: &ControlInputs<'_>, initial: &mut joint_fill::State) ->
 }
 
 /// The plan's commands in the model's terms.
-pub(crate) fn plan_intents(cut: &ControlInputs<'_>, plan: &crate::joint::control::Plan) -> Result<Vec<PlanIntent>> {
-    let mut intents = Vec::with_capacity(plan.commands.len());
+pub(crate) fn plan_intents(cut: &ControlInputs<'_>, plan: &crate::joint::control::Plan) -> Result<Intents> {
+    let mut intents = [None; 2];
     {
         plan.validate()?;
-        if plan.commands.is_empty() {
-            return Err("joint Core candidate plan is empty".into());
+        if !(1..=2).contains(&plan.commands.len()) {
+            return Err("expected one or two joint Core commands".into());
         }
         let side_for_order = |order_id: u64| {
             cut.orders
@@ -398,7 +394,7 @@ pub(crate) fn plan_intents(cut: &ControlInputs<'_>, plan: &crate::joint::control
                 .map(|order| usize::from(order.side < 0))
                 .ok_or("joint candidate command names no Core order")
         };
-        for command in &plan.commands {
+        for (slot,command) in intents.iter_mut().zip(&plan.commands) {
             let (side, pending_command) = match &command.action {
                 crate::joint::control::Action::Post { key, side, price, lots } => (
                     usize::from(*side < 0),
@@ -462,7 +458,7 @@ pub(crate) fn plan_intents(cut: &ControlInputs<'_>, plan: &crate::joint::control
                     },
                 ),
             };
-            intents.push(PlanIntent::Send { side, command: pending_command });
+            *slot = Some((side,pending_command));
         }
     }
 
@@ -556,7 +552,8 @@ pub(crate) fn stage(
     phases: &CommandPhases<'_>,
     work: &mut dyn super::inventory::SolverWork,
 ) -> Result<Staged> {
-    StageCut::new(cut, condition, phases, work)?.stage(cut, plan, phases, work)
+    let sends = plan.map(|p| plan_intents(cut,p)).transpose()?.unwrap_or_default();
+    StageCut::new(cut, condition, phases, work)?.stage_delivery(cut, sends, phases, work)
 }
 
 /// The CoreCut decomposition (final design §1) shared by all plans at the
@@ -820,33 +817,25 @@ impl StageCut {
             phase_support_complete })
     }
 
-    pub(crate) fn stage(
-        &self, cut: &ControlInputs<'_>, plan: Option<&crate::joint::control::Plan>,
+    pub(super) fn stage_delivery(
+        &self, cut: &ControlInputs<'_>, sends: Intents,
         phases: &CommandPhases<'_>, work: &mut dyn super::inventory::SolverWork,
     ) -> Result<Staged> {
         // The B-tree dies inside stage_inner, even on an early refusal.
         super::inventory::with_workspace(work, |stage: &Staged| super::inventory::vec_heap(&stage.states),
-            |work| self.stage_inner(cut, plan, phases, work))
+            |work| self.stage_inner(cut, sends, phases, work))
     }
 
     fn stage_inner(
-        &self, cut: &ControlInputs<'_>, plan: Option<&crate::joint::control::Plan>,
+        &self, cut: &ControlInputs<'_>, sends: Intents,
         phases: &CommandPhases<'_>, work: &mut dyn super::inventory::SolverWork,
     ) -> Result<Staged> {
-        // The plan: waiting intents, then model Send events, each request once.
-        let mut sends = Vec::new();
-        if let Some(plan) = plan {
-            for intent in plan_intents(cut, plan)? {
-                let PlanIntent::Send { side, command } = intent;
-                sends.push((side, command));
-            }
-        }
         let send_ns = [cut.now_ns; 2];
         // The plan's sends on a cut state whose hidden fills are applied:
         // a Send never fills; a plan's order behind the best starts behind
         // the displayed level at its price in the cut's book.
         let submit = |core: &mut joint_fill::State| -> Result<()> {
-            for &(side, command) in &sends {
+            for &(side, command) in sends.iter().flatten() {
                 if core.apply_change(send_ns, joint_fill::Change::Send { side, command })?.is_some() {
                     return Err("a model Send produced a fill".into());
                 }
@@ -864,7 +853,7 @@ impl StageCut {
         let mut direct = self.sides.iter().all(SideLaw::no_hidden_fill);
         let mut retained = self.retained_mismatch;
         let mut error = self.probability_tv;
-        for &(side, command) in &sends {
+        for &(side, command) in sends.iter().flatten() {
             sent_now[side] = Some(command);
             let [accept, cancel, reject] = phases.of(command.kind)?.immediate;
             direct &= [accept, cancel, reject] == [0.; 3];
@@ -905,7 +894,7 @@ impl StageCut {
             states.try_reserve_exact(count).map_err(|_| super::inventory::allocation_refused(work, "staged branch allocation failed"))?;
             weights.try_reserve_exact(count).map_err(|_| super::inventory::allocation_refused(work, "staged mass allocation failed"))?;
         }
-        let per_atom = sends.len().saturating_add(1);
+        let per_atom = sends.iter().flatten().count() + 1;
         for &(reduce_phase, reduce_mass) in &self.reduce_phase {
         for (ahead, fill, phase, factors) in joint_atoms(&self.sides) {
             let mass = factors.into_iter().try_fold(Interval::point(reduce_mass), Interval::scale)?;

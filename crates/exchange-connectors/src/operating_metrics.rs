@@ -871,6 +871,7 @@ pub struct OperatingStatus {
 
 /// Levels, wealth and resources read once for the summaries of an instant.
 struct Now {
+    required_atoms_per_second: Option<f64>,
     levels: Vec<(&'static str, i128)>,
     wealth: Wealth,
     resources: Resources,
@@ -2021,7 +2022,12 @@ impl OperatingMetrics {
         if let Some(unpaired) = wealth.unpaired_18 {
             levels.push(("unpaired_mtm_18", unpaired));
         }
-        Now { levels, wealth, resources: Resources::read(log) }
+        if let Some(market) = &state.market { market.flow_metrics(&mut levels); }
+        let required_atoms_per_second = state.config.volume_progress.as_ref()
+            .and_then(|v| v.required_rate(state, self.last_ns))
+            .map(|rate| rate * 10_f64.powi(i32::from(state.config.contract.money_decimals)))
+            .filter(|rate| rate.is_finite() && *rate > 0.);
+        Now { levels, wealth, resources: Resources::read(log), required_atoms_per_second }
     }
 
     fn summary(
@@ -2038,6 +2044,27 @@ impl OperatingMetrics {
         ];
         out.extend_from_slice(&now.levels);
         totals.fields(&mut out);
+        // A projection at the current reconciled target rate. These are
+        // operational opportunity proxies, never actual matched fills.
+        if totals.print_gaps == 0 && totals.unclassified_print_atoms == 0 && totals.elapsed_ns > 0 {
+            let market = totals.ordinary_print_atoms;
+            let available = totals.available_print_atoms;
+            let resting = totals.resting_print_atoms;
+            if market > 0 {
+                out.push(("available_share_ppm", (available as f64 / market as f64 * 1e6) as i128));
+            }
+            if available > 0 {
+                out.push(("resting_share_ppm", (resting as f64 / available as f64 * 1e6) as i128));
+            }
+            if let Some(rate) = now.required_atoms_per_second {
+                let target = rate * totals.elapsed_ns as f64 / 1e9;
+                out.push(("projected_target_atoms", target.ceil() as i128));
+                out.push(("resting_capacity_shortfall", i128::from(target > resting as f64)));
+                if resting > 0 {
+                    out.push(("required_resting_capture_ppm", (target / resting as f64 * 1e6).ceil() as i128));
+                }
+            }
+        }
         now.wealth.change(wealth, totals, &mut out);
         now.resources.change(resources, &mut out);
         out

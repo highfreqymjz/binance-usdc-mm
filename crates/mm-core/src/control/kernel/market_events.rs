@@ -1246,7 +1246,7 @@ impl<'a> ProductionLaw<'a> {
             disposal: model.execution.disposal_depth.as_ref(),
             touch: model.execution.touch_depth.as_ref(),
             report: model.execution.report_delay.as_ref(),
-            fill_tilt: if model.execution.price_residual.driver_conditional && model.execution.price_residual.identified { model.execution.price_residual.tilt } else { [0.0; 2] },
+            fill_tilt: if model.execution.price_residual.identified { model.execution.price_residual.tilt } else { [0.0; 2] },
             level_law_atoms: std::sync::atomic::AtomicUsize::new(0),
             resolutions: TradeResolutions::default(),
             predictions: None,

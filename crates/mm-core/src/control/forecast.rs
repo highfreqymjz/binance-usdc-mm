@@ -480,7 +480,6 @@ fn solve(
             None => None,
         };
         forecasts.push(FillForecastMoments {
-            driver_conditional: true,
             applied_tilt,
             probability: read(&value, 3 * k),
             lots: read(&value, 3 * k + 1),

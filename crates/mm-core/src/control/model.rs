@@ -10,7 +10,7 @@ pub use service::{ConditionalServiceLaw, PUBLIC_FIFO_ALLOCATION, PublicServiceCe
 pub(crate) use service::service_distribution;
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 70;
+pub const MODEL_SCHEMA_VERSION: u32 = 71;
 
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -736,8 +736,6 @@ impl FeeResidualLaw {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FillPriceResidualLaw {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub driver_conditional: bool,
     pub tilt: [f64; 2],
     /// Matured window labels of each side behind the fit.
     pub labels: [u64; 2],
@@ -747,7 +745,7 @@ pub struct FillPriceResidualLaw {
 }
 
 impl FillPriceResidualLaw {
-    pub const ZERO: Self = Self { driver_conditional: true, tilt: [0.0; 2], labels: [0; 2], identified: false };
+    pub const ZERO: Self = Self { tilt: [0.0; 2], labels: [0; 2], identified: false };
 
     pub fn validate(&self) -> Result<()> {
         if self.tilt.iter().any(|value| !value.is_finite()) {
@@ -1621,7 +1619,6 @@ impl ExecutionLaw {
             && (self.fee_residual.observations == 0) == (other.fee_residual.observations == 0)
             && self.fee_residual.schedule == other.fee_residual.schedule
             && self.fee_residual.observed_mean_rate == other.fee_residual.observed_mean_rate
-            && self.price_residual.driver_conditional == other.price_residual.driver_conditional
             && self.price_residual.identified == other.price_residual.identified
             && self.price_residual.tilt == other.price_residual.tilt
             && match (&self.confirmation_latency, &other.confirmation_latency) {

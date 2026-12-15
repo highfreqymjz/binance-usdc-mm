@@ -239,8 +239,6 @@ pub(super) struct Markout {
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PriceTilt {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    driver_conditional: bool,
     statistics: Statistics,
     forgetting: ForgettingRate,
     recent: VecDeque<Recent>,
@@ -271,11 +269,6 @@ impl PriceTilt {
         let pseudo = realized - corrected + response[0] * applied_tilt[0] + response[1] * applied_tilt[1];
         if side > 1 || !pseudo.is_finite() || response.iter().any(|value| !value.is_finite()) || through_ns < from_ns {
             return false;
-        }
-        // The old score held fill mass fixed. Its Hessian and overlap
-        // covariance have no meaning for the new conditional likelihood.
-        if !self.driver_conditional {
-            *self = Self { driver_conditional: true, ..Self::default() };
         }
         let rho = self.statistics.discount(through_ns, &mut self.forgetting);
         // Each retained score carries its label's weight w_l.
@@ -379,12 +372,12 @@ impl PriceTilt {
     }
 
     pub(super) fn labels_per_side(&self) -> [u64; 2] {
-        if self.driver_conditional { self.labels_per_side } else { [0; 2] }
+        self.labels_per_side
     }
 
     /// The hierarchical fit (module documentation).
     pub(super) fn fit(&self) -> TiltFit {
-        if !self.driver_conditional || self.labels_per_side.contains(&0) {
+        if self.labels_per_side.contains(&0) {
             return TiltFit::PUBLIC;
         }
         let statistics = &self.statistics;

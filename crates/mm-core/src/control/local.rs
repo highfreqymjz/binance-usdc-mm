@@ -300,7 +300,7 @@ fn solve_tail(
                 let before = work.refusals();
                 *cut.report = super::inventory::with_workspace(work, |_|0, |work|
                     super::absorption::occupation(rows, settled, &order, &rates, g,
-                        survival_upper, cut.contract, cut.includes_boundary, work)).ok();
+                        survival_upper, cut.time, cut.contract, cut.includes_boundary, work)).ok();
                 if work.refused_since(before) { work.recovered(); }
             }
             return Ok(current);

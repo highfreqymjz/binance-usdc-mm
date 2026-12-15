@@ -524,7 +524,6 @@ impl PublishedValue {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReleasedTable {
-    #[serde(default, skip_serializing_if = "no_size_hints")]
     pub(crate) size_hints: [u64; 2],
     /// Diagnostic provenance only. Individual states still have to project.
     pub(crate) valuation_touch: super::market::Touch,
@@ -961,8 +960,6 @@ struct PostIndex {
 impl PartialEq for PendingPosts {
     fn eq(&self, _: &Self) -> bool { true }
 }
-
-fn no_size_hints(hints: &[u64; 2]) -> bool { *hints == [0; 2] }
 
 impl ReleasedTable {
     /// The builder either keeps the exact fitted boxes or collapses
@@ -2826,7 +2823,7 @@ pub(crate) fn build(
 fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork,
     metrics: &mut ReleaseStages, status: &[super::kernel::generator::RowStatus]) -> (bool, usize)
 {
-    use super::decide::{advantage, least, score_read};
+    use super::decide::{advantage, delivery_bounds, score_read};
     use super::kernel::generator::RowStatus;
     use CoverageFailure as Failure;
     metrics.first_unvalued_candidate = None;
@@ -2900,7 +2897,6 @@ fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>, work: 
             || moments.rows.iter().flatten().count() > prior.covered_rows_at(inputs.now_ns)
     });
     let mut priced = 0;
-    let mut bounds = Vec::with_capacity(baseline.len());
     for (position, stages) in inputs.candidates.iter().enumerate() {
         if work.time_left().is_some_and(|left| left.is_zero()) {
             metrics.coverage_interrupted = true;
@@ -2911,12 +2907,10 @@ fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>, work: 
         root.set(None);
         reachable.set(BoundaryReach::default());
         let result = (|| {
-            if stages.len() != baseline.len() { return Err(Failure::Staging); }
-            bounds.clear();
-            for (stage, keep) in stages.iter().zip(&baseline) {
-                bounds.push(advantage(&score(stage)?, keep).map_err(|_| Failure::Advantage)?);
-            }
-            least(&bounds).and_then(|(a, e)| super::decide::score_interval(a, e))
+            let (a,e) = delivery_bounds(stages, &baseline,
+                |stage, keep| advantage(&score(stage)?, keep).map_err(|_| Failure::Advantage),
+                |_| Failure::Staging)?;
+            super::decide::score_interval(a, e)
                 .map_err(|_| Failure::Ranking)
         })();
         match result {
@@ -3133,7 +3127,5 @@ pub(crate) fn live_support(
         let counts = super::condition::projection::merged(model, proposed, &cut.memory_h, seconds, work)?;
         value.enclose_merge(&inputs, &law, counts, work)?;
     }
-    let mut local = value.take_table(tick, &cut.touch, &table.condition_partition, table.command_phases.clone(), work)?;
-    local.size_hints = table.size_hints;
-    Ok(local)
+    value.take_table(tick, &cut.touch, &table.condition_partition, table.command_phases.clone(), work)
 }

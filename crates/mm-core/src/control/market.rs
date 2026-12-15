@@ -14,7 +14,6 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MarketState {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) flow: Option<super::flow::Flow>,
     pub model_sha256: String,
     /// Hawkes memory on the model clock (seconds since its origin).
@@ -39,6 +38,10 @@ pub struct MarketState {
     pub omitted_prehistory_from_ns: Option<u64>,
 }
 impl MarketState {
+    pub fn flow_metrics(&self, out: &mut Vec<(&'static str, i128)>) {
+        if let Some(flow) = &self.flow { flow.metrics(out); }
+    }
+
     /// A state formed at `now_ns` from rest: the memory is empty until real
     /// trades excite it, and the covariates are unobserved (degraded) until
     /// `observe_book` runs.
@@ -155,9 +158,7 @@ impl MarketState {
                 }
             }
         }
-        if let Some(&depth) = features.get(1) {
-            super::flow::Flow::observe(&mut self.flow, book, own_displayed, depth);
-        }
+        super::flow::Flow::observe(&mut self.flow, book, own_displayed, features.get(1).copied().unwrap_or_default());
         self.features = features;
         self.initialize_prehistory(law)?;
         self.degraded = None;

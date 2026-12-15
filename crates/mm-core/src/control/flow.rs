@@ -4,6 +4,85 @@ use crate::facts::Book;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+// Lifetimes are measured on the public receive clock. At each dyadic
+// landmark store the remaining time of spells still alive there. Two
+// 32-entry arrays cover all u64 timestamps without an unbounded history.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Lifetime {
+    count: [[u64; 32]; 2],
+    mean_ns: [[f64; 32]; 2],
+    age_loss: f64,
+    constant_loss: f64,
+    scored: u64,
+}
+
+impl Lifetime {
+    fn complete(&mut self, duration: u64, prior_mean: f64) {
+        if duration == 0 {
+            return;
+        }
+        for i in 0..=duration.ilog2() as usize {
+            let age = 1u64 << i;
+            if duration <= age {
+                break;
+            }
+            let y = (duration - age) as f64;
+            let n = &mut self.count[i / 32][i % 32];
+            let mean = &mut self.mean_ns[i / 32][i % 32];
+            if *n > 0 {
+                self.age_loss += (y - *mean).powi(2);
+                self.constant_loss += (y - prior_mean).powi(2);
+                self.scored = self.scored.saturating_add(1);
+            }
+            *n = n.saturating_add(1);
+            *mean += (y - *mean) / *n as f64;
+        }
+    }
+
+    fn estimate(&self, age: u64) -> Option<(u64, f64)> {
+        let i = age.checked_ilog2()? as usize;
+        (self.count[i / 32][i % 32] > 0).then_some((1u64 << i, self.mean_ns[i / 32][i % 32]))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Recovery {
+    pending: Option<(u64, i64, i128)>,
+    completed: u64,
+    mean_ns: f64,
+    fraction: f64,
+}
+
+impl Recovery {
+    fn observe(&mut self, ns: u64, sign: i128, old: (i64, i128), new: (i64, i128)) -> f64 {
+        // Preserve the original target through a run of adverse moves.
+        if self.pending.is_none() && sign * i128::from(new.0) < sign * i128::from(old.0) {
+            self.pending = Some((ns, old.0, old.1));
+        }
+        let Some((start, p, q)) = self.pending else {
+            return 0.;
+        };
+        let elapsed = (ns - start) as f64;
+        self.fraction = match (sign * i128::from(new.0)).cmp(&(sign * i128::from(p))) {
+            std::cmp::Ordering::Less => 0.,
+            std::cmp::Ordering::Equal => (new.1 as f64 / q as f64).min(1.),
+            std::cmp::Ordering::Greater => 1.,
+        };
+        if self.fraction >= 1. {
+            self.completed = self.completed.saturating_add(1);
+            self.mean_ns += (elapsed - self.mean_ns) / self.completed as f64;
+            self.pending = None;
+            return 1.;
+        }
+        let persistence = if self.mean_ns > 0. {
+            elapsed / (elapsed + self.mean_ns)
+        } else {
+            0.
+        };
+        (self.fraction - 1.) * (1. + persistence)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Flow {
@@ -14,21 +93,23 @@ pub(crate) struct Flow {
     lots: [i128; 2],
     since: [u64; 2],
     joint_since: u64,
+    lifetimes: [Lifetime; 3],
+    recovery: [Recovery; 2],
     joint_completed: u64,
     joint_duration: u128,
-    recent_xy: [f64; 6],
-    recent_xx: [f64; 6],
-    recent_error: [f64; 6],
+    recent_xy: [f64; 9],
+    recent_xx: [f64; 9],
+    recent_error: [f64; 9],
     // Observed lifetime starts at the first observation, not at the
     // unknown entry time of a level present in the opening snapshot.
     completed: [u64; 2],
     duration: [u128; 2],
-    features: [f64; 6],
+    features: [f64; 9],
     // Univariate least-squares experts. All statistics use the frozen
     // previous frame; the next frame can never enter its own forecast.
-    xy: [f64; 6],
-    xx: [f64; 6],
-    squared_error: [f64; 6],
+    xy: [f64; 9],
+    xx: [f64; 9],
+    squared_error: [f64; 9],
     null_error: f64,
 }
 
@@ -84,7 +165,7 @@ impl Flow {
     ) {
         let total = (lots[0] + lots[1]) as f64;
         let imbalance = (lots[0] - lots[1]) as f64 / total;
-        let mut features = [imbalance, depth, 0., 0., 0., 0.];
+        let mut features = [imbalance, depth, 0., 0., 0., 0., 0., 0., 0.];
         let Some(f) = slot
             .as_mut()
             .filter(|f| f.epoch == epoch && ns >= f.ns && sequence >= f.sequence)
@@ -97,17 +178,19 @@ impl Flow {
                 lots,
                 since: [ns; 2],
                 joint_since: ns,
+                lifetimes: Default::default(),
+                recovery: Default::default(),
                 joint_completed: 0,
                 joint_duration: 0,
-                recent_xy: [0.; 6],
-                recent_xx: [0.; 6],
-                recent_error: [0.; 6],
+                recent_xy: [0.; 9],
+                recent_xx: [0.; 9],
+                recent_error: [0.; 9],
                 completed: [0; 2],
                 duration: [0; 2],
                 features,
-                xy: [0.; 6],
-                xx: [0.; 6],
-                squared_error: [0.; 6],
+                xy: [0.; 9],
+                xx: [0.; 9],
+                squared_error: [0.; 9],
                 null_error: 0.,
             });
             return;
@@ -156,6 +239,8 @@ impl Flow {
         for s in 0..2 {
             let sign = if s == 0 { 1i128 } else { -1 };
             let d = sign * (i128::from(price[s]) - i128::from(f.price[s]));
+            features[6] += sign as f64
+                * f.recovery[s].observe(ns, sign, (f.price[s], f.lots[s]), (price[s], lots[s]));
             if d >= 0 {
                 ofi += sign * lots[s];
             }
@@ -167,6 +252,9 @@ impl Flow {
             } else {
                 // First observed lifetime is left-censored.
                 if f.completed[s] > 0 {
+                    let mean =
+                        f.duration[s] as f64 / f.completed[s].saturating_sub(1).max(1) as f64;
+                    f.lifetimes[s].complete(ns - f.since[s], mean);
                     f.duration[s] += u128::from(ns - f.since[s]);
                 }
                 f.completed[s] = f.completed[s].saturating_add(1);
@@ -176,10 +264,18 @@ impl Flow {
             if f.duration[s] > 0 {
                 let mean = f.duration[s] as f64 / (f.completed[s] - 1) as f64;
                 features[4 + s] = age / (age + mean);
+                if f.lifetimes[s].age_loss < f.lifetimes[s].constant_loss
+                    && let Some((_, residual)) = f.lifetimes[s].estimate(ns - f.since[s])
+                {
+                    features[7] += sign as f64 * (residual - mean) / (mean + residual);
+                }
             }
         }
         if price != f.price {
             if f.joint_completed > 0 {
+                let mean =
+                    f.joint_duration as f64 / f.joint_completed.saturating_sub(1).max(1) as f64;
+                f.lifetimes[2].complete(ns - f.joint_since, mean);
                 f.joint_duration += u128::from(ns - f.joint_since);
             }
             f.joint_completed = f.joint_completed.saturating_add(1);
@@ -188,11 +284,85 @@ impl Flow {
         let scale = total + (f.lots[0] + f.lots[1]) as f64;
         features[2] = ofi as f64 / scale;
         features[3] = refill as f64 / scale;
+        if f.joint_duration > 0
+            && f.lifetimes[2].age_loss < f.lifetimes[2].constant_loss
+            && let Some((_, residual)) = f.lifetimes[2].estimate(ns - f.joint_since)
+        {
+            let mean = f.joint_duration as f64 / (f.joint_completed - 1) as f64;
+            features[8] = imbalance * mean / (mean + residual);
+        }
         f.features = features;
         f.price = price;
         f.lots = lots;
         f.ns = ns;
         f.sequence = sequence;
+    }
+
+    pub(super) fn metrics(&self, out: &mut Vec<(&'static str, i128)>) {
+        for (s, keys) in [
+            [
+                "bid_age_ns",
+                "bid_landmark_ns",
+                "bid_residual_mean_ns",
+                "bid_lifetime_scores",
+                "bid_age_gain_ns2",
+            ],
+            [
+                "ask_age_ns",
+                "ask_landmark_ns",
+                "ask_residual_mean_ns",
+                "ask_lifetime_scores",
+                "ask_age_gain_ns2",
+            ],
+            [
+                "joint_age_ns",
+                "joint_landmark_ns",
+                "joint_residual_mean_ns",
+                "joint_lifetime_scores",
+                "joint_age_gain_ns2",
+            ],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let age = self.ns - self.since.get(s).copied().unwrap_or(self.joint_since);
+            let life = &self.lifetimes[s];
+            out.push((keys[0], i128::from(age)));
+            if let Some((landmark, mean)) = life.estimate(age) {
+                out.push((keys[1], i128::from(landmark)));
+                out.push((keys[2], mean as i128));
+            }
+            out.push((keys[3], i128::from(life.scored)));
+            if life.scored > 0 {
+                out.push((
+                    keys[4],
+                    ((life.constant_loss - life.age_loss) / life.scored as f64) as i128,
+                ));
+            }
+        }
+        for (r, keys) in self.recovery.iter().zip([
+            [
+                "bid_recoveries",
+                "bid_recovery_mean_ns",
+                "bid_recovery_wait_ns",
+                "bid_recovery_ppm",
+            ],
+            [
+                "ask_recoveries",
+                "ask_recovery_mean_ns",
+                "ask_recovery_wait_ns",
+                "ask_recovery_ppm",
+            ],
+        ]) {
+            out.push((keys[0], i128::from(r.completed)));
+            if r.completed > 0 {
+                out.push((keys[1], r.mean_ns as i128));
+            }
+            if let Some((start, _, _)) = r.pending {
+                out.push((keys[2], i128::from(self.ns - start)));
+                out.push((keys[3], (r.fraction * 1e6) as i128));
+            }
+        }
     }
 
     pub(crate) fn ask_first(&self) -> bool {

@@ -284,6 +284,7 @@ impl Level {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SideDomain {
     pub hint: u64,
+    pub service_points: [u64; 2],
     pub flatten_lots: u64,
     pub cancel: bool,
     pub amend: bool,
@@ -332,7 +333,7 @@ impl SideDomain {
             let improve = self.levels[index].improve_ticks;
             (improve.unsigned_abs(), improve < 0)
         });
-        let capacity = usize::from(self.cancel) + 11 * levels.len();
+        let capacity = usize::from(self.cancel) + 23 * levels.len();
         super::inventory::reserve_solver_items::<(Run, u128)>(work, capacity)?;
         let mut order = SideOrder { runs: Vec::new(), ends: Vec::new() };
         order.runs.try_reserve_exact(capacity)
@@ -345,8 +346,12 @@ impl SideDomain {
             let h = if level.improve_ticks == 0 && self.hint > 0 {
                 self.hint.clamp(level.minimum, level.maximum)
             } else { level.minimum };
-            [h, level.minimum, self.flatten_lots, level.maximum,
-                h.saturating_sub(1), h.saturating_add(1)]
+            let [a,b] = if level.improve_ticks == 0 { self.service_points } else { [0;2] };
+            let neighbors = |q: u64| if q == 0 { [0,0] } else { [q-1,q.saturating_add(1)] };
+            let [al,ar] = neighbors(a);
+            let [bl,br] = neighbors(b);
+            [h, level.minimum, self.flatten_lots, a, b, level.maximum,
+                h.saturating_sub(1), h.saturating_add(1), al, ar, bl, br]
         };
         for &index in &levels {
             let level = &self.levels[index];
@@ -566,7 +571,7 @@ impl CandidateDomain {
         work.charge(1)?;
         visit(&[], work)?;
         // Previous decision and pre-ranked proposal.
-        let mut first: [&[RelativeCommand]; 2] = [&[]; 2];
+        let mut first: [&[RelativeCommand]; 3] = [&[]; 3];
         let mut firsts = 0;
         for &plan in prior.iter() {
             if dominated() { return Ok(()); }

@@ -1785,9 +1785,8 @@ struct OtherSide {
     base_lots: Option<f64>,
     corrected_lots: Option<f64>,
     lot_mark_ticks: Option<f64>,
+    #[serde(rename = "conditional_lot_mark_sensitivity")]
     lot_mark_sensitivity: Option<[f64; 2]>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    driver_conditional: bool,
     applied_tilt: Option<[f64; 2]>,
     base_lot_mark_ticks: Option<f64>,
     filled_lots: i64,
@@ -2813,7 +2812,7 @@ impl DecisionLabels {
             let other_filled = other.filled_lots.min(other.max_lots).max(0);
             // The other order's window: y = F·ΔM, a real zero without a fill.
             let realized = if other_filled == 0 { Some(0.0) } else { change.map(|change| other_filled as f64 * change) };
-            match (realized, other.lot_mark_ticks, other.lot_mark_sensitivity, other.applied_tilt.filter(|_| other.driver_conditional)) {
+            match (realized, other.lot_mark_ticks, other.lot_mark_sensitivity, other.applied_tilt) {
                 (Some(realized), Some(corrected), Some(response), Some(applied)) => {
                     if self.price.label(usize::from(label.side >= 0), label.decided_ns, label.endpoint_ns,
                         other_filled as u64, realized, corrected, response, applied, other.base_lot_mark_ticks) {
@@ -2833,7 +2832,7 @@ impl DecisionLabels {
         // The window label of the main order against its frozen corrected
         // forecast and response; every matured label enters, zero fills
         // with y = 0, so the fit is not conditioned on the fill.
-        match (lot_mark, label.corrected.as_ref(), label.corrected.as_ref().filter(|f| f.driver_conditional).and_then(|corrected| corrected.lot_mark_sensitivity.zip(corrected.applied_tilt))) {
+        match (lot_mark, label.corrected.as_ref(), label.corrected.as_ref().and_then(|corrected| corrected.lot_mark_sensitivity.zip(corrected.applied_tilt))) {
             (Some(realized), Some(corrected), Some((response, applied))) => {
                 if self.price.label(usize::from(label.side < 0), label.decided_ns, label.endpoint_ns,
                     filled as u64, realized, corrected.lot_mark_ticks, response, applied,
@@ -3480,7 +3479,6 @@ impl DecisionLabels {
                     base_lots: theirs.base.as_ref().map(|forecast| forecast.lots), corrected_lots: theirs.corrected.as_ref().map(|forecast| forecast.lots),
                     lot_mark_ticks: theirs.corrected.as_ref().map(|forecast| forecast.lot_mark_ticks),
                     lot_mark_sensitivity: theirs.corrected.as_ref().and_then(|forecast| forecast.lot_mark_sensitivity),
-                    driver_conditional: theirs.corrected.as_ref().is_some_and(|forecast| forecast.driver_conditional),
                     applied_tilt: theirs.corrected.as_ref().and_then(|forecast| forecast.applied_tilt),
                     base_lot_mark_ticks: theirs.base.as_ref().map(|forecast| forecast.lot_mark_ticks),
                     filled_lots: 0, fills: Vec::new(),
@@ -3920,7 +3918,6 @@ impl DecisionLabels {
         let fit = self.price.fit();
         (
             mm_core::control::model::FillPriceResidualLaw {
-                driver_conditional: true,
                 tilt: fit.tilt,
                 labels: self.price.labels_per_side(),
                 identified: fit.identified,

@@ -91,3 +91,7 @@
 - `maker_notional_atoms` 使用真实核账成交及迟到的流动性标记。按同一窗口观察上述各层金额，报告跨窗成交及未归类部分。只有归属对齐时才计算捕获率，不能强行截到 100%。
 - FIFO 已配对且入场时间、价格已知的数量以入场名义额计权。`paired_entry_atom_ns / paired_entry_atoms` 得到纳秒均值，`paired_notional_weighted_holding_ns` 为向下取整后的结果。时钟倒退或累计失败计入 `holding_clock_errors`。跨窗、继承仓和仍未平仓量须结合 `unpaired_mtm_change_18` 等字段单列。
 - 按 `trading_wealth_change_18 / window_ns` 计算同一墙钟内每纳秒的标记净财富变化，单位为 10⁻¹⁸ 结算货币。只有首尾均有标记且对账通过才解释为经营结果。分母含空闲时间。占用另看 `capital_atom_ns`。
+
+完整观测窗口按百万分比输出可用份额 `available_share_ppm` 和可用时已挂单份额 `resting_share_ppm`。当前核账目标和换算仍有效时，按剩余目标速率投影同样长的窗口，输出 `projected_target_atoms`。该投影超过在险机会额时标记 `resting_capacity_shortfall`。在险机会额为正时报告 `required_resting_capture_ppm`，保留超过百万的数值。任一已知成交缺口或普通量未归类会停止比率推断。该投影不含未来市场变化、精确排位或成交质量。
+
+`bid`、`ask` 和 `joint` 的 `age_ns` 是最后深度水位的价格年龄。`residual_mean_ns` 条件于存活超过 `landmark_ns`，时间点取不超过当前年龄的最大二次幂纳秒。`age_gain_ns2` 是条件均值相对无年龄均值的逐时间点平方误差改善。`recovery_wait_ns` 和 `recovery_ppm` 描述尚未恢复的价量，已完成次数和平均等待单列。它们是当前连续观察段的状态，不能当作各经营窗口新增事件数。

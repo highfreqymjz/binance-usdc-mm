@@ -14,7 +14,12 @@ pub struct Absorption {
     pub inventory_blocks: usize,
     pub reverse_edges: usize,
     pub inverse_norm_upper: f64,
+    /// Supremum over transient starting rows at this calendar horizon.
+    pub horizon_seconds: [f64; 2],
+    pub survival_lower: f64,
     pub survival_upper: f64,
+    pub restricted_seconds: [f64; 2],
+    pub restricted_notional_seconds_upper: Option<f64>,
     pub max_expected_seconds_upper: f64,
     pub max_second_seconds_squared_upper: f64,
     pub max_notional_seconds_upper: Option<f64>,
@@ -148,6 +153,7 @@ pub(super) fn occupation(
     rates: &[I],
     gain: I,
     survival: f64,
+    horizon: I,
     contract: &Contract,
     includes_boundary: bool,
     work: &mut dyn SolverWork,
@@ -155,6 +161,7 @@ pub(super) fn occupation(
     let zero = I::point(0.);
     let mut report = Absorption {
         inverse_norm_upper: gain.upper,
+        horizon_seconds: [horizon.lower, horizon.upper],
         survival_upper: survival,
         includes_boundary,
         ..Default::default()
@@ -162,6 +169,10 @@ pub(super) fn occupation(
     let mut last = None;
     let mut cost = buffer(rows.len(), zero, work)?;
     let mut marked = true;
+    let mut min_exit = f64::INFINITY;
+    let mut max_exit = 0_f64;
+    let mut slowest = f64::INFINITY;
+    let mut max_notional = zero;
     let scale = I::from_integer(
         10i128
             .checked_pow(contract.money_decimals.into())
@@ -179,11 +190,18 @@ pub(super) fn occupation(
         }
         report.transient_rows += 1;
         work.charge(row.marks.len())?;
+        let mut exit = zero;
         for edge in &row.marks {
+            if settled[edge.target] {
+                exit = exit.add(edge.rate_bounds)?;
+            }
             if !settled[edge.target] && quantity(&rows[edge.target]) > q {
                 report.reverse_edges += 1;
             }
         }
+        min_exit = min_exit.min(exit.lower);
+        max_exit = max_exit.max(exit.upper);
+        slowest = slowest.min(rates[i].upper);
         match row.price {
             Some((Some([b, a]), _)) if q > 0 => {
                 let atoms = contract.notional(1, contract.units().lot)?;
@@ -192,6 +210,7 @@ pub(super) fn occupation(
                     .mul(I::from_integer(i128::from(b) + i128::from(a)))?
                     .scale(0.5)?
                     .div_positive(scale)?;
+                max_notional = max_notional.max(cost[i]);
             }
             None => marked = false,
             Some((None, q)) if q != 0 => marked = false,
@@ -254,5 +273,49 @@ pub(super) fn occupation(
     } else {
         None
     };
+    // The hazard of absorption at time u is a conditional mixture of
+    // direct exit rates. Also, remaining in the slowest state without
+    // any jump witnesses survival. Intersect the resulting continuous
+    // time bounds with the potential and Markov moment bounds.
+    let one = I::point(1.);
+    let lower_rate = min_exit.max(0.);
+    let upper_rate = max_exit.min(slowest);
+    let survival_at = |rate: f64| horizon.scale(-rate)?.exp()?.probability();
+    report.survival_lower = survival_at(upper_rate)?.lower;
+    let mut upper = survival_at(lower_rate)?.upper.min(survival);
+    if horizon.lower > 0. {
+        upper = upper
+            .min(
+                I::point(report.max_expected_seconds_upper)
+                    .div_positive(horizon)?
+                    .upper,
+            )
+            .min(
+                I::point(report.max_second_seconds_squared_upper)
+                    .div_positive(horizon)?
+                    .div_positive(horizon)?
+                    .upper,
+            );
+    }
+    report.survival_upper = I::new(report.survival_lower, upper)?.upper;
+    let integral = |rate: f64| -> Result<I> {
+        if rate == 0. {
+            return Ok(horizon);
+        }
+        one.sub(survival_at(rate)?)?
+            .div_positive(I::point(rate))?
+            .max(zero)
+            .min(horizon)
+    };
+    let held = I::new(
+        integral(upper_rate)?.lower,
+        integral(lower_rate)?
+            .upper
+            .min(report.max_expected_seconds_upper),
+    )?;
+    report.restricted_seconds = [held.lower, held.upper];
+    if let Some(full) = report.max_notional_seconds_upper {
+        report.restricted_notional_seconds_upper = Some(max_notional.mul(held)?.upper.min(full));
+    }
     Ok(report)
 }

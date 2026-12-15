@@ -473,8 +473,6 @@ pub struct FillForecastOutcome {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FillForecastMoments {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub driver_conditional: bool,
     pub probability: f64,
     pub lots: f64,
     pub lots_squared: f64,
@@ -485,6 +483,7 @@ pub struct FillForecastMoments {
     /// (`ProductionLaw::fill_tilt`, the model's identified tilt): the window
     /// response the Learner fits the private price tilt against. The
     /// production-law (corrected) forecast only.
+    #[serde(rename = "conditional_lot_mark_sensitivity")]
     pub lot_mark_sensitivity: Option<[f64; 2]>,
     pub applied_tilt: Option<[f64; 2]>,
     /// The sup-norm error bound the solve reports for the probability, the
@@ -1030,8 +1029,7 @@ fn decision_fill_targets(inputs: &ControlInputs<'_>, decision: &Decision) -> Res
         }
     }
     if !plan.commands.is_empty() {
-        for intent in super::pipeline::plan_intents(inputs, plan)? {
-            let super::pipeline::PlanIntent::Send { side, command } = intent;
+        for (side,command) in super::pipeline::plan_intents(inputs, plan)?.into_iter().flatten() {
             if let Some(replacement) = command.replacement
                 && !matches!(command.kind, super::kernel::joint_fill::CommandKind::Reduce)
             {
@@ -1261,6 +1259,7 @@ pub(crate) fn optimize_live_quotes(
         let lattice = &continuation.inventory_boundary.inventory_lattice;
         let decision_law = super::decide::DecisionLaw {
             hints: table.size_hints,
+            service: &model.execution.service,
             phases: &phases,
             condition,
             domain: super::reference::Domain {
@@ -1290,7 +1289,7 @@ pub(crate) fn optimize_live_quotes(
         // Only a miss can request a second scan. A proved improvement
         // always wins immediately. Preserve a legal cached Keep on refusal.
         let missing = match &cached {
-            Ok(s) => s.choice.is_none() && s.valued_count <= 1 &&
+            Ok(s) => s.choice.is_none() &&
                 (s.coverage.bounded > 0 || s.model_unidentified || s.search_ended.as_deref() == Some(super::decide::UNSUPPORTED_POSTS)
                     || s.omitted.iter().any(|(_, why)| why.starts_with("Unknown:"))),
             Err(reason) => reason.starts_with("Unknown: a decision state")
@@ -1305,14 +1304,15 @@ pub(crate) fn optimize_live_quotes(
             let attempt = (|| -> Result<_> {
                 let sides = decision_law.domain.quote_sides.iter().filter(|&&b| b).count();
                 let width = (1usize << sides).saturating_sub(1).max(1);
-                let exposure = super::decide::exposure(width, &mut [0; 4], true, inputs, &decision_law,
+                let mut plans = super::decide::LocalScan::new();
+                let exposure = super::decide::exposure(width, &mut [0; 4], Some(&mut plans), &cuts, &decision_law,
                     previous_winner, &legal, &mut work)?;
                 let local = super::publication::live_support(inputs, model, continuation, &exposure, &mut work)?;
-                let scan = super::decide::decide_over_support(&cuts, &decision_law, &local, previous_winner, &legal, &mut work)?;
+                let scan = plans.read(exposure, &local, inputs.now_ns, &mut work)?;
                 Ok((scan, local.rows.len()))
             })();
             match attempt {
-                Ok((scan, n)) if selection.is_err() || scan.valued_count > 1 => {
+                Ok((scan, n)) if scan.choice.is_some() || selection.as_ref().map_or(true, |s| scan.valued_count > s.valued_count) => {
                     local_rows = n;
                     selection = Ok(scan);
                 }
