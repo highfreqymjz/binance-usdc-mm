@@ -397,7 +397,7 @@ pub fn run(
     if emergency_stop_file.try_exists().map_err(|e| format!("inspect emergency stop file: {e}"))? {
         return Err("remove existing stop file before starting service".into());
     }
-    let credentials = crate::auth::Credentials::from_env(config.binding.venue)?;
+    let credentials = crate::auth::Credentials::from_env()?;
     let primary_execution = &config.execution;
     if primary_execution.emergency_only {
         return Err("watchdog requires the primary configuration".into());

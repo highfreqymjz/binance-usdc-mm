@@ -269,7 +269,7 @@ impl Keepalive {
         client: Client, credentials: &Credentials, key: String, broker: std::sync::Arc<crate::broker::Broker>,
         interval: Duration,
     ) -> Result<Self> {
-        let credentials = Credentials::new(credentials.key.clone(), credentials.secret.clone())?;
+        let credentials = credentials.clone();
         let shared = std::sync::Arc::new((std::sync::Mutex::new(KeepaliveState::default()), std::sync::Condvar::new()));
         let worker = std::sync::Arc::clone(&shared);
         std::thread::Builder::new()
@@ -375,7 +375,7 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
         options.maximum_bytes,
     )?;
     let credentials = if options.private {
-        Some(Credentials::from_env(options.binding.venue)?)
+        Some(Credentials::from_env()?)
     } else {
         None
     };
@@ -475,7 +475,7 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                             failure = Some(network::ConnectError::Throttled { status, retry_after_seconds });
                         }
                     })?;
-                let route = venue.private_websocket_route(Some(&key))?;
+                let route = venue.private_websocket_route(&key);
                 listen_key = Some(key);
                 vec![route]
             } else {
@@ -526,7 +526,8 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                 // reads include the updates buffered since.
                 let ticket =
                     crate::broker::permit(&options.broker, mm_core::service::Kind::PublicRead)?;
-                let snapshot = client.query(Query::Book, symbol, None, crate::rest::system_wall_ms()?, None)?;
+                let book = Client::prepare_query(Query::Book, symbol, None, None, None)?;
+                let (_, snapshot) = client.query(book, None, crate::rest::system_wall_ms()?)?;
                 if let Some(permit) = ticket {
                     permit.finish_counted(snapshot.complete, Some(snapshot.status),
                         snapshot.retry_after_seconds, snapshot.counters.clone());
@@ -627,14 +628,13 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                             // The one decode of a frame: from its bytes to the
                             // typed frame the service commits.
                             tungstenite::Message::Text(raw) if private => {
-                                use protocol::private::{Event, event_text};
-                                let evidence = match event_text(raw.as_str())
-                                    .and_then(|text| Ok((Event::parse(text)?, text)))
-                                {
-                                    Ok((Event::ListenKeyExpired, _)) => {
+                                use protocol::private::Event;
+                                let text = raw.as_str();
+                                let evidence = match serde_json::from_str::<Event<'_>>(text) {
+                                    Ok(Event::ListenKeyExpired) => {
                                         return Err("subscription expired".into());
                                     }
-                                    Ok((event, text)) => private::decode(
+                                    Ok(event) => private::decode(
                                         &options.binding,
                                         &event,
                                         text,

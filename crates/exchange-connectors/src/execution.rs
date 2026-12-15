@@ -907,7 +907,7 @@ impl AsyncDispatch {
                 // worker of its own, off the service thread.
                 Wire::Rest(request) => {
                     let client = client.clone();
-                    let credentials = Credentials::new(credentials.key.clone(), credentials.secret.clone())?;
+                    let credentials = credentials.clone();
                     let mut worker_clock = clock.clone();
                     let owner = options.owner.to_owned();
                     let term = options.term;

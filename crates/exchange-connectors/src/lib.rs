@@ -70,20 +70,8 @@ impl Venue {
     /// The private (user data) connection. Binance carries the listen key in
     /// the path of the `/private` route.
     /// <https://developers.binance.com/docs/derivatives/usds-margined-futures/user-data-streams/Connect>
-    pub fn private_websocket_route(
-        self,
-        listen_key: Option<&str>,
-    ) -> Result<(&'static str, String)> {
-        let key = listen_key.ok_or("missing Binance listen key")?;
-        if !key.is_empty()
-            && key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            Ok((self.websocket_host(), format!("/private/ws/{key}")))
-        } else {
-            Err("invalid Binance listen key".into())
-        }
+    pub(crate) fn private_websocket_route(self, key: &str) -> (&'static str, String) {
+        (self.websocket_host(), format!("/private/ws/{key}"))
     }
     fn websocket_host(self) -> &'static str {
         "fstream.binance.com"

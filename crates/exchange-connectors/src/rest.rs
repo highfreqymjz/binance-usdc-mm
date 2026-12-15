@@ -300,6 +300,14 @@ pub struct TradingSendCounts {
     pub confirmed_responses: u64,
     pub transport_failures: u64,
 }
+/// An immutable read prepared once for transmission and evidence.
+pub struct PreparedQuery {
+    wire: crate::execution::WireRequest,
+    private: bool,
+}
+impl PreparedQuery {
+    pub fn authenticated(&self) -> bool { self.private }
+}
 impl Client {
     pub fn new(
         venue: Venue,
@@ -364,7 +372,6 @@ impl Client {
             serde_json::from_slice(&raw).map_err(|_| "invalid listen-key response")?;
         let key = v["listenKey"]
             .as_str()
-            .or(existing)
             .ok_or("missing listen key")?;
         if key.is_empty()
             || !key
@@ -391,48 +398,16 @@ impl Client {
         *self.trading_sends.lock().unwrap_or_else(|error| error.into_inner())
     }
     pub fn query(
-        &self,
-        query: Query,
-        symbol: &str,
-        credentials: Option<&Credentials>,
-        timestamp_ms: u64,
-        client_id: Option<&str>,
-    ) -> Result<Response> {
-        self.query_with_time_range(
-            query,
-            symbol,
-            credentials,
-            timestamp_ms,
-            client_id,
-            None,
-            None,
-        )
+        &self, prepared: PreparedQuery, credentials: Option<&Credentials>, timestamp_ms: u64,
+    ) -> Result<(crate::execution::WireRequest, Response)> {
+        if prepared.private != credentials.is_some() {
+            return Err("query authentication mismatch".into());
+        }
+        let wire = prepared.wire;
+        let response = self.request(&wire.method, &wire.path, &wire.parameters, credentials, timestamp_ms)?;
+        Ok((wire, response))
     }
-    pub fn query_with_time_range(
-        &self,
-        query: Query,
-        symbol: &str,
-        credentials: Option<&Credentials>,
-        timestamp_ms: u64,
-        client_id: Option<&str>,
-        start_time_ms: Option<u64>,
-        end_time_ms: Option<u64>,
-    ) -> Result<Response> {
-        let (wire, private) =
-            self.query_wire_with_time_range(query, symbol, client_id, start_time_ms, end_time_ms)?;
-        let credentials = if private {
-            Some(credentials.ok_or("private query requires credentials")?)
-        } else {
-            None
-        };
-        self.request(
-            &wire.method,
-            &wire.path,
-            &wire.parameters,
-            credentials,
-            timestamp_ms,
-        )
-    }
+
     pub(crate) fn bound_query(
         &self,
         binding: &crate::execution::Binding,
@@ -443,24 +418,16 @@ impl Client {
         if self.venue != binding.venue || self.environment != binding.environment {
             return Err("query transport environment mismatch".into());
         }
-        self.query_wire(query, &binding.contract.identity.instrument, client_id)
+        let prepared = Self::prepare_query(query, &binding.contract.identity.instrument, client_id, None, None)?;
+        Ok((prepared.wire, prepared.private))
     }
-    pub fn query_wire(
-        &self,
-        query: Query,
-        symbol: &str,
-        client_id: Option<&str>,
-    ) -> Result<(crate::execution::WireRequest, bool)> {
-        self.query_wire_with_time_range(query, symbol, client_id, None, None)
-    }
-    pub fn query_wire_with_time_range(
-        &self,
+    pub fn prepare_query(
         query: Query,
         symbol: &str,
         client_id: Option<&str>,
         start_time_ms: Option<u64>,
         end_time_ms: Option<u64>,
-    ) -> Result<(crate::execution::WireRequest, bool)> {
+    ) -> Result<PreparedQuery> {
         crate::validate_symbol(symbol)?;
         if start_time_ms.is_some() || end_time_ms.is_some() {
             if !matches!(query, Query::FundingHistory) {
@@ -542,14 +509,14 @@ impl Client {
                 ("GET", "/fapi/v1/order", true)
             }
         };
-        Ok((
-            crate::execution::WireRequest {
+        Ok(PreparedQuery {
+            wire: crate::execution::WireRequest {
                 method: method.into(),
                 path: path.into(),
                 parameters: params,
             },
             private,
-        ))
+        })
     }
     /// The exact query string a request sends and its authentication
     /// headers. Every parameter travels in the URL query (the body is empty)
@@ -557,9 +524,7 @@ impl Client {
     /// appends `timestamp`, `recvWindow` and finally `signature`
     /// (general-info, SIGNED endpoints). The endpoint specifications declare
     /// every parameter `in: query` and define no request body.
-    pub(crate) fn signed_parts(
-        &self,
-        _path: &str,
+    fn signed_parts(
         params: &BTreeMap<String, String>,
         credentials: Option<&Credentials>,
         timestamp_ms: u64,
@@ -587,7 +552,7 @@ impl Client {
     ) -> Result<Response> {
         // After a compliance signal nothing leaves this process, cancels included.
         self.egress.check()?;
-        let (encoded, headers) = self.signed_parts(path, params, credentials, timestamp_ms)?;
+        let (encoded, headers) = Self::signed_parts(params, credentials, timestamp_ms)?;
         let host = self.venue.rest_host();
         let url = format!(
             "https://{}{}{}{}",

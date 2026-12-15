@@ -244,15 +244,26 @@ fn run() -> Result<()> {
     run_cli(cli)
 }
 impl Cli {
+    fn check_identity(&self, config: &exchange_connectors::daemon::ConfigFile) -> Result<()> {
+        if config.binding.venue != self.venue || config.binding.environment != self.environment
+            || config.binding.contract.identity.instrument != self.symbol
+        {
+            return Err("CLI/config identity mismatch".into());
+        }
+        Ok(())
+    }
+
+    fn load_config(&self, path: &std::path::Path) -> Result<exchange_connectors::daemon::ConfigFile> {
+        let config = exchange_connectors::daemon::load(path, self.maximum_bytes)?;
+        self.check_identity(&config)?;
+        Ok(config)
+    }
+
     fn approved(
         &self, path: &std::path::Path, digest: &str, tail: Option<TailPolicy>, role: &str,
     ) -> Result<exchange_connectors::daemon::ConfigFile> {
         let mut config = exchange_connectors::daemon::load_approved(path, self.maximum_bytes, digest)?;
-        if config.binding.venue != self.venue || config.binding.environment != self.environment
-            || config.binding.contract.identity.instrument != self.symbol
-        {
-            return Err(format!("{role} CLI/config identity mismatch"));
-        }
+        self.check_identity(&config).map_err(|reason| format!("{role} {reason}"))?;
         if let Some(policy) = tail {
             config.wal_tail_policy = policy.into();
         }
@@ -467,29 +478,14 @@ fn run_cli(cli: Cli) -> Result<()> {
             )?;
             // Preserve the exact unsigned request identity with the response;
             // credentials and signatures must never enter this evidence.
-            let (wire, private) = client.query_wire_with_time_range(
-                *query,
-                &cli.symbol,
-                client_id.as_deref(),
-                *start_time_ms,
-                *end_time_ms,
+            let prepared = Client::prepare_query(
+                *query, &cli.symbol, client_id.as_deref(), *start_time_ms, *end_time_ms,
             )?;
-            let credentials = if private {
-                Some(Credentials::from_env(cli.venue)?)
-            } else {
-                None
-            };
+            let private = prepared.authenticated();
+            let credentials = private.then(Credentials::from_env).transpose()?;
             let requested_ms = exchange_connectors::rest::system_wall_ms()?;
             let started = Instant::now();
-            let r = client.query_with_time_range(
-                *query,
-                &cli.symbol,
-                credentials.as_ref(),
-                requested_ms,
-                client_id.as_deref(),
-                *start_time_ms,
-                *end_time_ms,
-            )?;
+            let (wire, r) = client.query(prepared, credentials.as_ref(), requested_ms)?;
             let received_ms = exchange_connectors::rest::system_wall_ms()?;
             let elapsed_ns = u64::try_from(started.elapsed().as_nanos())
                 .map_err(|_| "query elapsed time overflow")?;
@@ -551,13 +547,7 @@ fn run_cli(cli: Cli) -> Result<()> {
         Mode::ClearHalt {
             command: HaltRelease::RequestCooldown { config, blocked_until_ms, note },
         } => {
-            let config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
-            if config.binding.venue != cli.venue
-                || config.binding.environment != cli.environment
-                || config.binding.contract.identity.instrument != cli.symbol
-            {
-                return Err("CLI/config identity mismatch".into());
-            }
+            let config = cli.load_config(config)?;
             let cleared = exchange_connectors::daemon::clear_request_cooldown(
                 &config,
                 *blocked_until_ms,
@@ -568,13 +558,7 @@ fn run_cli(cli: Cli) -> Result<()> {
         Mode::ClearHalt {
             command: HaltRelease::Operator { config, halt, confirm_halt, note },
         } => {
-            let config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
-            if config.binding.venue != cli.venue
-                || config.binding.environment != cli.environment
-                || config.binding.contract.identity.instrument != cli.symbol
-            {
-                return Err("CLI/config identity mismatch".into());
-            }
+            let config = cli.load_config(config)?;
             let cleared = exchange_connectors::daemon::clear_operator_halt(
                 &config,
                 halt,
@@ -621,13 +605,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             }))
         }
         Mode::OperatingReport { config, checkpoint, volume_evidence } => {
-            let config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
-            if config.binding.venue != cli.venue
-                || config.binding.environment != cli.environment
-                || config.binding.contract.identity.instrument != cli.symbol
-            {
-                return Err("operating report CLI/config identity mismatch".into());
-            }
+            let config = cli.load_config(config)?;
             let evidence = volume_evidence.as_ref().map(|path| -> Result<Vec<u8>> {
                 use std::io::Read;
                 let mut bytes = Vec::new();
@@ -643,13 +621,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             write_json(&mut std::io::stdout().lock(), &report)
         }
         Mode::ValidateExecution { config } => {
-            let config = exchange_connectors::daemon::load(config, cli.maximum_bytes)?;
-            if config.binding.venue != cli.venue
-                || config.binding.environment != cli.environment
-                || config.binding.contract.identity.instrument != cli.symbol
-            {
-                return Err("execution validation CLI/config identity mismatch".into());
-            }
+            let config = cli.load_config(config)?;
             config.validate_execution_start()
         }
     }

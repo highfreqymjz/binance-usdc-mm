@@ -1514,7 +1514,7 @@ pub(crate) fn run_stoppable(
         });
         // Without a command connection the Trader still runs: ordinary
         // commands are not admitted, protection keeps its REST path.
-        let started = crate::auth::command_signing(config.binding.venue, config.command_key)
+        let started = crate::auth::command_signing(config.command_key)
             .and_then(|signing| driver.start_command_connection(
                 signing,
                 crate::network::command::ConnectPolicy {

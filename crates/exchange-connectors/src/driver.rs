@@ -244,7 +244,7 @@ impl Driver {
         let client = Client::new(
             binding.venue, binding.environment, std::time::Duration::from_millis(timeout_ms), maximum_bytes,
         )?;
-        let credentials = Credentials::from_env(binding.venue)?;
+        let credentials = Credentials::from_env()?;
         // Startup has no network side channel. The first server clock read
         // uses the same durable admission/raw/proof path as periodic checks.
         let mut check = crate::clock_check::ClockCheck::new(

@@ -372,14 +372,7 @@ impl AsyncReads {
                 accounting_time: options.accounting_time,
             }))?;
             let client = client.clone();
-            let credentials = if private {
-                Some(Credentials::new(
-                    credentials.key.clone(),
-                    credentials.secret.clone(),
-                )?)
-            } else {
-                None
-            };
+            let credentials = private.then(|| credentials.clone());
             // The whole market's rules are checked against the binding by
             // the worker that reads them (`instrument::OfficialRules`).
             let rules = (wire.path == "/fapi/v1/exchangeInfo").then(|| binding.clone());
