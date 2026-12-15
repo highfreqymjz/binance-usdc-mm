@@ -10,7 +10,7 @@ pub use service::{ConditionalServiceLaw, PUBLIC_FIFO_ALLOCATION, PublicServiceCe
 pub(crate) use service::service_distribution;
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 71;
+pub const MODEL_SCHEMA_VERSION: u32 = 72;
 
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,8 +49,9 @@ pub const MARKET_COVARIATES: usize = 1;
 #[serde(rename_all = "snake_case")]
 pub enum MarketFeature {
     Intercept,
-    /// Signed depth imbalance of the canonical book over `levels` price
-    /// levels per side, without own orders: (bid − ask) / (bid + ask).
+    /// Signed imbalance over the first `levels` externally occupied
+    /// prices per side, (bid − ask) / (bid + ask). Own-only prices do
+    /// not consume a rank.
     DepthImbalance { levels: usize },
 }
 

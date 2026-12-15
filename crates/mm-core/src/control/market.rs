@@ -19,7 +19,10 @@ pub struct MarketState {
     /// Hawkes memory on the model clock (seconds since its origin).
     pub memory: Memory,
     /// Baseline covariates in `MarketLaw::features` order.
-    pub features: Vec<f64>,
+    /// Absent while the displayed own-quantity bounds disagree in a
+    /// consumed level. Excitation is still observed during that interval.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub features: Option<Vec<f64>>,
     /// Why the market coordinates cannot support new risk, if so: a missing
     /// or stale input, an identified gap, an uncovered interval.
     pub degraded: Option<String>,
@@ -53,7 +56,7 @@ impl MarketState {
             flow: None,
             model_sha256,
             memory: Memory::empty(&model.market.parameters, time)?,
-            features: vec![f64::NAN; model.market.features.len()],
+            features: None,
             degraded: Some("market covariates not yet observed".into()),
             last_trade_receive_ns: None,
             trades: 0,
@@ -75,7 +78,9 @@ impl MarketState {
         if cut > self.memory.time {
             return Err("omitted prehistory cut follows the market memory".into());
         }
-        let mean = law.parameters.stationary_mean_memory(&self.features)?;
+        let mean = law.parameters.stationary_mean_memory(
+            self.features.as_deref().ok_or("missing initial market coordinates")?,
+        )?;
         let elapsed = self.memory.time - cut;
         let mut h = self.memory.h.clone();
         for (channel, means) in h.iter_mut().zip(&mean) {
@@ -132,7 +137,22 @@ impl MarketState {
         law: &MarketLaw,
         book: &Book,
         own_displayed: &BTreeMap<(i64, i64), i128>,
+        certain: &BTreeMap<(i64, i64), i128>,
     ) -> Result<()> {
+        let observed = law.features.iter().filter_map(|feature| match feature {
+            MarketFeature::DepthImbalance { levels } => Some(*levels),
+            MarketFeature::Intercept => None,
+        }).max().unwrap_or(0);
+        let ambiguous = ambiguous_depth(book, own_displayed, certain, observed.max(1));
+        if ambiguous {
+            if let Some(flow) = &mut self.flow { flow.suspend(); }
+            if observed > 0 {
+                self.features = None;
+                self.degraded = self.omitted_prehistory_from_ns
+                    .map(|_| "initial depth attribution unavailable".into());
+                return Ok(());
+            }
+        }
         let mut features = Vec::with_capacity(law.features.len());
         for feature in &law.features {
             match feature {
@@ -146,19 +166,19 @@ impl MarketState {
                 }
             }
         }
-        super::flow::Flow::observe(
-            &mut self.flow,
-            book,
-            own_displayed,
-            features.get(1).copied().unwrap_or_default(),
-        );
-        self.features = features;
+        if !ambiguous {
+            super::flow::Flow::observe(
+                &mut self.flow, book, own_displayed, features.get(1).copied().unwrap_or_default(),
+            );
+        }
+        self.features = Some(features);
         self.initialize_prehistory(law)?;
         self.degraded = None;
         Ok(())
     }
     pub fn degrade(&mut self, reason: impl Into<String>) {
         self.flow = None;
+        self.features = None;
         self.degraded = Some(reason.into());
     }
 }
@@ -204,8 +224,63 @@ fn imbalance([b, a]: [i128; 2]) -> Option<f64> {
     (b + a > 0).then(|| (b - a) as f64 / (b + a) as f64)
 }
 
-// The same coverage and own-quantity subtraction feeds fitting and
-// live projection. The live call stops at its installed level.
+// A displayed price occupied solely by us is not an external level.
+// An uncertain price consumes an unknown rank. All deeper cumulative
+// observations on that side then lack an identified external quantity.
+fn external_levels<'a>(
+    side: i64,
+    prices: impl Iterator<Item = (&'a i64, &'a i64)> + 'a,
+    upper: &'a BTreeMap<(i64, i64), i128>,
+    certain: &'a BTreeMap<(i64, i64), i128>,
+) -> impl Iterator<Item = Option<(i64, i128)>> + 'a {
+    let has_own = !upper.is_empty() || !certain.is_empty();
+    prices.filter_map(move |(&price, &quantity)| {
+        let mut external = i128::from(quantity);
+        if has_own {
+            let key = (side, price);
+            let own = upper.get(&key);
+            if own != certain.get(&key) {
+                return Some(None);
+            }
+            external -= own.copied().unwrap_or_default();
+        }
+        (external > 0).then_some(Some((price, external)))
+    })
+}
+
+fn covered_levels<'a>(
+    book: &'a Book,
+    upper: &'a BTreeMap<(i64, i64), i128>,
+    certain: &'a BTreeMap<(i64, i64), i128>,
+) -> Option<(
+    impl Iterator<Item = Option<(i64, i128)>> + 'a,
+    impl Iterator<Item = Option<(i64, i128)>> + 'a,
+)> {
+    let coverage = book.coverage.as_ref().filter(|_| book.invalid.is_none())?;
+    let bids = book.bids.iter().rev().take_while(move |(price, _)| **price >= coverage.bid_floor);
+    let asks = book.asks.iter().take_while(move |(price, _)| **price <= coverage.ask_ceiling);
+    Some((external_levels(1, bids, upper, certain), external_levels(-1, asks, upper, certain)))
+}
+
+pub fn ambiguous_depth(
+    book: &Book,
+    upper: &BTreeMap<(i64, i64), i128>,
+    certain: &BTreeMap<(i64, i64), i128>,
+    levels: usize,
+) -> bool {
+    if upper == certain { return false; }
+    let Some((bids, asks)) = covered_levels(book, upper, certain) else { return false };
+    bids.take(levels).chain(asks.take(levels)).any(|level| level.is_none())
+}
+
+pub(super) fn external_best(
+    book: &Book,
+    own: &BTreeMap<(i64, i64), i128>,
+) -> Option<[(i64, i128); 2]> {
+    let (mut bids, mut asks) = covered_levels(book, own, own)?;
+    Some([bids.next()??, asks.next()??])
+}
+
 fn walk_depth(
     book: &Book,
     own_displayed: &BTreeMap<(i64, i64), i128>,
@@ -213,38 +288,14 @@ fn walk_depth(
     limit: usize,
     mut observe: impl FnMut(usize, Option<[i128; 2]>),
 ) {
-    let (Some(coverage), None) = (&book.coverage, &book.invalid) else {
-        return;
-    };
-    let bids = book
-        .bids
-        .iter()
-        .rev()
-        .take_while(|(price, _)| **price >= coverage.bid_floor);
-    let asks = book
-        .asks
-        .iter()
-        .take_while(|(price, _)| **price <= coverage.ask_ceiling);
-    let mut total = [0i128; 2];
-    let mut known = true;
-    let has_own = !own_displayed.is_empty() || !certain.is_empty();
+    let Some((bids, asks)) = covered_levels(book, own_displayed, certain) else { return };
+    let mut total = Some([0i128; 2]);
     for (index, (bid, ask)) in bids.zip(asks).take(limit).enumerate() {
-        if known {
-            for (i, (&price, &quantity)) in [bid, ask].into_iter().enumerate() {
-                let key = (if i == 0 { 1 } else { -1 }, price);
-                let mut q = i128::from(quantity);
-                if has_own {
-                    let upper = own_displayed.get(&key);
-                    if upper != certain.get(&key) {
-                        known = false;
-                        break;
-                    }
-                    q = (q - upper.copied().unwrap_or_default()).max(0);
-                }
-                total[i] += q;
-            }
-        }
-        observe(index + 1, known.then_some(total));
+        total = match (total, bid, ask) {
+            (Some([b, a]), Some((_, x)), Some((_, y))) => Some([b + x, a + y]),
+            _ => None,
+        };
+        observe(index + 1, total);
     }
 }
 

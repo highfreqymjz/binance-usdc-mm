@@ -209,6 +209,9 @@ impl<'a> StayInput<'a> {
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct StayLeft {
+    // Only a positive interval in this uninterrupted run may receive
+    // additional trades at exactly this timestamp.
+    has_interval: bool,
     at: u64,
     until: u64,
     sequence: u64,
@@ -273,6 +276,10 @@ impl ConditionExposureStatistics {
         {
             self.parameters_sha256 = Some(law.parameters_sha256.clone());
         }
+        let Some(features) = next_market.features.as_ref() else {
+            self.left = None;
+            return;
+        };
         let StayInput::Receipt { at, trade } = input else { return };
         let channel = trade.and_then(|trade| law.channel_for_aggressor(trade.side).ok());
         let mut memory = next_market.memory.clone();
@@ -283,13 +290,16 @@ impl ConditionExposureStatistics {
         if channel.is_some() != trade.is_some()
             || market.trades.checked_add(u64::from(trade.is_some())) != Some(next_market.trades)
             || time < memory.time || (time > memory.time && memory.advance(&law.parameters, time).is_err())
-            || next_market.features.iter().any(|value| !value.is_finite())
-            || Self::observed_levels(law, after).is_none()
+            || features.iter().any(|value| !value.is_finite())
         {
             *self = Self::default();
             return;
         }
-        self.receipt(law, after, sequence, at, memory.h, next_market.features.clone(), channel);
+        if Self::observed_levels(law, after).is_none() {
+            self.left = None;
+            return;
+        }
+        self.receipt(law, after, sequence, at, memory.h, features.clone(), channel);
     }
 
     fn receipt(
@@ -301,31 +311,38 @@ impl ConditionExposureStatistics {
             return;
         };
         let budget = state.calibration_index_budget_bytes() as usize;
-        let left = StayLeft { at, until, sequence, memory, features };
+        let has_interval = self.left.as_ref().is_some_and(|prior| at > prior.at || prior.has_interval);
+        let left = StayLeft { has_interval, at, until, sequence, memory, features };
         let bytes = Self::memory_bytes(&left.memory, &left.features);
         if bytes > budget {
             *self = Self::default();
             return;
         }
         if !self.complete || self.parameters_sha256.as_ref() != Some(&law.parameters_sha256)
-            || self.left.as_ref().is_none_or(|prior| at < prior.at || at >= prior.until)
+            || self.left.as_ref().is_some_and(|prior| at < prior.at || at >= prior.until)
         {
             *self = Self {
-                parameters_sha256: Some(law.parameters_sha256.clone()), left: Some(left),
+                parameters_sha256: Some(law.parameters_sha256.clone()),
+                left: Some(StayLeft { has_interval: false, ..left }),
                 complete: true, ..Self::default()
             };
             return;
         }
-        let Some(prior) = self.left.replace(left) else { return };
+        let Some(prior) = self.left.replace(left) else {
+            // Own attribution resumed. Keep completed exposures, never
+            // add the censored wall time or an event at this new origin.
+            if self.resident_bytes() > budget - bytes { self.restore_budget(budget); }
+            return;
+        };
         if at == prior.at {
-            if let Some(channel) = channel {
+            if prior.has_interval && let Some(channel) = channel {
                 self.count_same_instant(channel);
             }
             return;
         }
         self.add_stay(
             prior.memory, prior.features, (at - prior.at) as f64 / 1e9,
-            law.parameters.channels.len(), channel, budget - bytes,
+            law.parameters.channels.len(), channel, budget - bytes, prior.has_interval,
         );
     }
 
@@ -343,7 +360,7 @@ impl ConditionExposureStatistics {
     /// move an earlier packet to the end of a later interval.
     fn add_stay(
         &mut self, memory: Vec<Vec<f64>>, features: Vec<f64>, seconds: f64, channels: usize,
-        channel: Option<usize>, budget: usize,
+        channel: Option<usize>, budget: usize, continuous: bool,
     ) {
         if !(seconds.is_finite() && seconds > 0.0) {
             return;
@@ -354,7 +371,7 @@ impl ConditionExposureStatistics {
         {
             *count = 1;
         }
-        if self.resident_bytes() <= budget && let Some(last) = self.points.back_mut()
+        if continuous && self.resident_bytes() <= budget && let Some(last) = self.points.back_mut()
             && last.memory == memory && last.features == features
             && last.events.len() == events.len() && last.events.iter().all(|&n| n == 0)
             && memory.iter().flatten().all(|&h| h == 0.)
@@ -606,8 +623,7 @@ impl CandidateExposure {
         }
         if self.first_stay_ns.is_none() && !self.prefix.covered(law, at) { return; }
         let Some(features) = Self::features(law, after) else {
-            self.exposure = ConditionExposureStatistics::default();
-            self.first_stay_ns = None;
+            self.exposure.left = None;
             return;
         };
         self.exposure.receipt(law, after, sequence, at, memory.h.clone(), features, channel);
@@ -1186,6 +1202,15 @@ impl MarketStatistics {
             return;
         }
         let input = StayInput::of(before, after, event, sequence);
+        // Private command changes can invalidate the covariates even
+        // without a public timestamp. Do not integrate through the gap.
+        if matches!(input, StayInput::Idle)
+            && (before.own_displayed_bounds().ok() != after.own_displayed_bounds().ok()
+                || before.own_displayed_certain().ok() != after.own_displayed_certain().ok())
+        {
+            self.condition_exposure.left = None;
+            self.candidate_exposure.exposure.left = None;
+        }
         self.condition_exposure.record(before, after, input, sequence);
         self.candidate_exposure.record(before, after, input, sequence);
         self.depth_levels.observe(before, after, event);

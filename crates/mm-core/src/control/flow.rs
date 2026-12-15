@@ -12,6 +12,9 @@ const FEATURES: usize = 11;
 // 32-entry arrays cover all u64 timestamps without an unbounded history.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Lifetime {
+    observed_start: bool,
+    completed: u64,
+    elapsed: u128,
     count: [[u64; 32]; 2],
     mean_ns: [[f64; 32]; 2],
     age_loss: f64,
@@ -20,10 +23,21 @@ struct Lifetime {
 }
 
 impl Lifetime {
-    fn complete(&mut self, duration: u64, prior_mean: f64) {
-        if duration == 0 {
+    fn mean(&self) -> Option<f64> {
+        (self.elapsed > 0).then(|| self.elapsed as f64 / self.completed as f64)
+    }
+
+    fn change(&mut self, duration: u64) {
+        // The opening spell after a snapshot or an attribution gap is
+        // left-censored. The next price change starts an observable spell.
+        if !self.observed_start {
+            self.observed_start = true;
             return;
         }
+        let prior_mean = self.mean().unwrap_or(0.);
+        self.completed = self.completed.saturating_add(1);
+        self.elapsed += u128::from(duration);
+        if duration == 0 { return; }
         for i in 0..=duration.ilog2() as usize {
             let age = 1u64 << i;
             if duration <= age {
@@ -98,15 +112,10 @@ pub(crate) struct Flow {
     joint_since: u64,
     lifetimes: [Lifetime; 3],
     recovery: [Recovery; 2],
-    joint_completed: u64,
-    joint_duration: u128,
+    suspended: bool,
     recent_xy: [f64; FEATURES],
     recent_xx: [f64; FEATURES],
     recent_error: [f64; FEATURES],
-    // Observed lifetime starts at the first observation, not at the
-    // unknown entry time of a level present in the opening snapshot.
-    completed: [u64; 2],
-    duration: [u128; 2],
     features: [f64; FEATURES],
     // Univariate least-squares experts. All statistics use the frozen
     // previous frame; the next frame can never enter its own forecast.
@@ -126,6 +135,7 @@ impl Flow {
     // exchange sequence. Keep the full-service scenario distinct from
     // the observed net delta. Nothing here mutates actual FIFO.
     pub(super) fn print(&mut self, trade: &PublicTrade) {
+        if self.suspended { return; }
         let side = usize::from(trade.side > 0);
         if trade.price != self.price[side] {
             return;
@@ -145,32 +155,17 @@ impl Flow {
         }
     }
 
+    pub(super) fn suspend(&mut self) {
+        self.suspended = true;
+    }
+
     pub(crate) fn observe(
         slot: &mut Option<Self>,
         book: &Book,
         own: &BTreeMap<(i64, i64), i128>,
         depth: f64,
     ) {
-        let Some(c) = &book.coverage else {
-            *slot = None;
-            return;
-        };
-        let external = |s: i64, p: i64, q: i64| {
-            let qty = i128::from(q) - own.get(&(s, p)).copied().unwrap_or_default();
-            (qty > 0).then_some((p, qty))
-        };
-        let b = book
-            .bids
-            .iter()
-            .rev()
-            .take_while(|(p, _)| **p >= c.bid_floor)
-            .find_map(|(&p, &q)| external(1, p, q));
-        let a = book
-            .asks
-            .iter()
-            .take_while(|(p, _)| **p <= c.ask_ceiling)
-            .find_map(|(&p, &q)| external(-1, p, q));
-        let (Some((bid, x)), Some((ask, y))) = (b, a) else {
+        let Some([(bid, x), (ask, y)]) = super::market::external_best(book, own) else {
             *slot = None;
             return;
         };
@@ -213,13 +208,10 @@ impl Flow {
                 joint_since: ns,
                 lifetimes: Default::default(),
                 recovery: Default::default(),
-                joint_completed: 0,
-                joint_duration: 0,
+                suspended: false,
                 recent_xy: [0.; FEATURES],
                 recent_xx: [0.; FEATURES],
                 recent_error: [0.; FEATURES],
-                completed: [0; 2],
-                duration: [0; 2],
                 features,
                 xy: [0.; FEATURES],
                 xx: [0.; FEATURES],
@@ -233,14 +225,26 @@ impl Flow {
             });
             return;
         };
-        // Own acknowledgements at an unchanged public sequence do not
-        // generate order flow or labels. Re-anchor if external depth changed.
-        if sequence == f.sequence {
-            if price != f.price || lots != f.lots {
-                *slot = None;
-            }
+        // A private reattribution is not a market change. Keep the
+        // mature evidence, censor pending outcomes and start a new run.
+        if f.suspended || (sequence == f.sequence
+            && (price != f.price || lots != f.lots || depth != f.features[1])) {
+            f.suspended = false;
+            f.sequence = sequence;
+            f.ns = ns;
+            f.price = price;
+            f.lots = lots;
+            f.features = features;
+            f.since = [ns; 2];
+            f.joint_since = ns;
+            for life in &mut f.lifetimes { life.observed_start = false; }
+            for r in &mut f.recovery { r.pending = None; r.fraction = 0.; }
+            f.pending_quantity = [0; 2];
+            f.incomplete = false;
+            f.last_print_ns = 0;
             return;
         }
+        if sequence == f.sequence { return; }
         let movement = (i128::from(price[0]) + i128::from(price[1])
             - i128::from(f.price[0])
             - i128::from(f.price[1]))
@@ -248,11 +252,7 @@ impl Flow {
         // Compare unforgotten sufficient statistics with a model
         // discounted by observed joint BBO lifetime. Both are scored
         // against the same next batch before seeing its outcome.
-        let rho = if f.joint_duration == 0 {
-            1.
-        } else {
-            (-((ns - f.ns) as f64) * (f.joint_completed - 1) as f64 / f.joint_duration as f64).exp()
-        };
+        let rho = f.lifetimes[2].mean().map_or(1., |mean| (-((ns - f.ns) as f64) / mean).exp());
         f.scored_frames = f.scored_frames.saturating_add(1);
         f.null_error += movement * movement;
         for (i, &x) in f.features.iter().enumerate() {
@@ -289,19 +289,11 @@ impl Flow {
             if d == 0 {
                 refill += sign * (lots[s] - f.lots[s]).max(0);
             } else {
-                // First observed lifetime is left-censored.
-                if f.completed[s] > 0 {
-                    let mean =
-                        f.duration[s] as f64 / f.completed[s].saturating_sub(1).max(1) as f64;
-                    f.lifetimes[s].complete(ns - f.since[s], mean);
-                    f.duration[s] += u128::from(ns - f.since[s]);
-                }
-                f.completed[s] = f.completed[s].saturating_add(1);
+                f.lifetimes[s].change(ns - f.since[s]);
                 f.since[s] = ns;
             }
             let age = (ns - f.since[s]) as f64;
-            if f.duration[s] > 0 {
-                let mean = f.duration[s] as f64 / (f.completed[s] - 1) as f64;
+            if f.lifetimes[s].observed_start && let Some(mean) = f.lifetimes[s].mean() {
                 features[4 + s] = age / (age + mean);
                 if f.lifetimes[s].age_loss < f.lifetimes[s].constant_loss
                     && let Some((_, residual)) = f.lifetimes[s].estimate(ns - f.since[s])
@@ -311,23 +303,17 @@ impl Flow {
             }
         }
         if price != f.price {
-            if f.joint_completed > 0 {
-                let mean =
-                    f.joint_duration as f64 / f.joint_completed.saturating_sub(1).max(1) as f64;
-                f.lifetimes[2].complete(ns - f.joint_since, mean);
-                f.joint_duration += u128::from(ns - f.joint_since);
-            }
-            f.joint_completed = f.joint_completed.saturating_add(1);
+            f.lifetimes[2].change(ns - f.joint_since);
             f.joint_since = ns;
         }
         let scale = total + (f.lots[0] + f.lots[1]) as f64;
         features[2] = ofi as f64 / scale;
         features[3] = refill as f64 / scale;
-        if f.joint_duration > 0
+        if f.lifetimes[2].observed_start
+            && let Some(mean) = f.lifetimes[2].mean()
             && f.lifetimes[2].age_loss < f.lifetimes[2].constant_loss
             && let Some((_, residual)) = f.lifetimes[2].estimate(ns - f.joint_since)
         {
-            let mean = f.joint_duration as f64 / (f.joint_completed - 1) as f64;
             features[8] = imbalance * mean / (mean + residual);
         }
         if f.incomplete || f.last_print_ns > ns {
@@ -353,6 +339,8 @@ impl Flow {
     }
 
     pub(super) fn metrics(&self, out: &mut Vec<(&'static str, i128)>) {
+        out.push(("flow_suspended", self.suspended as i128));
+        if self.suspended { return; }
         let (index, signal, loss, discounted) = self.forecast();
         out.push(("flow_discounted", discounted as i128));
         out.push(("flow_scored_frames", i128::from(self.scored_frames)));
@@ -394,7 +382,7 @@ impl Flow {
             let age = self.ns - self.since.get(s).copied().unwrap_or(self.joint_since);
             let life = &self.lifetimes[s];
             out.push((keys[0], i128::from(age)));
-            if let Some((landmark, mean)) = life.estimate(age) {
+            if life.observed_start && let Some((landmark, mean)) = life.estimate(age) {
                 out.push((keys[1], i128::from(landmark)));
                 out.push((keys[2], mean as i128));
             }
@@ -432,7 +420,7 @@ impl Flow {
     }
 
     pub(crate) fn ask_first(&self) -> bool {
-        self.forecast().1 < 0.
+        !self.suspended && self.forecast().1 < 0.
     }
 
     fn forecast(&self) -> (usize, f64, f64, bool) {

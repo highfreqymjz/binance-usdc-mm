@@ -39,7 +39,7 @@ const WINDOW_FORMAT: &str = "public-runs-v5";
 const BATCH_OBSERVATION: &str = "covered-exchangeable-packets-v7";
 pub(super) const STATUS: &str = "public-learner.json";
 pub(super) const STATUS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
-const CANDIDATE_VERSION: u32 = 37;
+const CANDIDATE_VERSION: u32 = 38;
 const ONLINE_CLOCK: &str = "local-monotonic-receive-time";
 
 

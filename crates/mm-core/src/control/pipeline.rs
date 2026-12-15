@@ -541,7 +541,15 @@ fn in_flight_ages(cut: &ControlInputs<'_>, state: &joint_fill::State) -> Result<
 pub(crate) fn cut_condition(
     cut: &ControlInputs<'_>, leaves: &super::condition::ConditionLeaves, law: &crate::joint::hawkes::Parameters,
 ) -> Result<usize> {
-    let rates = super::condition::intensities(law, &cut.memory_h, &cut.features)?;
+    if let [leaf] = leaves.leaves.as_slice()
+        && leaf.lower.len() == law.channels.len() && leaf.upper.len() == law.channels.len()
+        && leaf.lower.iter().all(|&x| x == f64::NEG_INFINITY)
+        && leaf.upper.iter().all(|&x| x == f64::INFINITY)
+    {
+        return Ok(0);
+    }
+    let x = cut.features.as_deref().ok_or("Unknown: own display does not identify a condition leaf")?;
+    let rates = super::condition::intensities(law, &cut.memory_h, x)?;
     leaves.project(&rates)
 }
 

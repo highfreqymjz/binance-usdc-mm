@@ -386,32 +386,9 @@ impl Assembler {
 /// own and external quantity.
 pub(crate) const OWN_AMBIGUOUS: &str = "own display ambiguous at the touch or the imbalance levels";
 
-/// Whether a level the window reads is ambiguous between own and external
-/// quantity (`State::own_display_ambiguous`): on each side, from the best,
-/// the first `levels` covered levels (the depth imbalance) and the levels
-/// up to the second with external depth (the touch and the level behind
-/// it, `market::Touch`).
+/// Touch consumes two external levels. The imbalance can reach deeper.
 pub(crate) fn own_ambiguous_within(state: &mm_core::engine::State, levels: usize) -> Result<bool> {
-    let book = &state.book;
-    let Some(coverage) = book.coverage.as_ref() else { return Ok(false) };
-    let own = state.own_displayed_bounds()?;
-    let lot = i128::from(state.config.contract.units().lot.max(1));
-    let ambiguous = |side: i64, walked: &mut dyn Iterator<Item = (&i64, &i64)>| -> Result<bool> {
-        let mut external_levels = 0;
-        for (index, (&price, &quantity)) in walked.enumerate() {
-            if index >= levels && external_levels >= 2 {
-                break;
-            }
-            if state.own_display_ambiguous(side, price)? {
-                return Ok(true);
-            }
-            let external = (i128::from(quantity) - own.get(&(side, price)).copied().unwrap_or(0)).max(0) / lot;
-            if external > 0 {
-                external_levels += 1;
-            }
-        }
-        Ok(false)
-    };
-    Ok(ambiguous(1, &mut book.bids.iter().rev().take_while(|(p,_)| **p >= coverage.bid_floor))?
-        || ambiguous(-1, &mut book.asks.iter().take_while(|(p,_)| **p <= coverage.ask_ceiling))?)
+    Ok(mm_core::control::market::ambiguous_depth(
+        &state.book, state.own_displayed_bounds()?, state.own_displayed_certain()?, levels.max(2),
+    ))
 }

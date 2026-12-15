@@ -1982,8 +1982,10 @@ impl Learning {
         // The covariates this batch left are the state the next batch's
         // trades arrive in.
         self.trade_impacts.features_before = batch.applied_state.market.as_ref()
-            .filter(|market| market.degraded.is_none() && market.features.iter().all(|value| value.is_finite()))
-            .map(|market| market.features.clone());
+            .filter(|market| market.degraded.is_none())
+            .and_then(|market| market.features.as_ref())
+            .filter(|features| features.iter().all(|value| value.is_finite()))
+            .cloned();
     }
 
     /// The public trade run ended: the open trade's successor is unobserved.
@@ -2493,10 +2495,11 @@ fn coordinates_for_market(
     let mut memory = market.memory.clone();
     memory.advance(&law.parameters,
         mm_core::control::model::model_time(law.time_origin_ns, receive_ns)?)?;
-    let rates = memory.rates(&law.parameters, &market.features)?;
+    let features = market.features.as_deref().ok_or("Official Mark depth attribution unavailable")?;
+    let rates = memory.rates(&law.parameters, features)?;
     let channel = |kind| law.parameters.channels.iter().position(|c| c.kind == kind)
         .and_then(|i| rates.get(i)).copied().ok_or("missing Official Mark rate");
-    feature_coordinates(&market.features, channel(EventKind::ConsumeBid)?, channel(EventKind::ConsumeAsk)?)
+    feature_coordinates(features, channel(EventKind::ConsumeBid)?, channel(EventKind::ConsumeAsk)?)
 }
 
 /// The Official-Mark coordinates of the market law's `features` and the

@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 230;
+pub const STATE_VERSION: u32 = 231;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -1356,6 +1356,7 @@ struct MarketInputs {
 impl MarketInputs {
     fn same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.model, &other.model)
+            && self.book.sequence == other.book.sequence
             && self.book.shares_queue_depth(&other.book)
             && Arc::ptr_eq(&self.own_displayed, &other.own_displayed)
             && Arc::ptr_eq(&self.certain, &other.certain)
@@ -3260,7 +3261,12 @@ impl State {
         let proposed = model.market.conditional_exposure.partition.as_ref().unwrap_or(&coarse);
         let seconds = ((funding.disposal_cutoff_ns.checked_sub(now_ns).ok_or("regressive release cutoff")?
             as f64).next_up() / 1e9).next_up();
-        let (cross, mut joint) = proposed.projection_risks(parameters, &cut.memory_h, &cut.features, seconds)?;
+        let (cross, mut joint) = match cut.features.as_deref() {
+            Some(features) => proposed.projection_risks(parameters, &cut.memory_h, features, seconds)?,
+            // Use the all-book count bound when the observed own quantity
+            // cannot identify the fitted intensity cell.
+            None => (false, !proposed.unconditional(parameters.channels.len())),
+        };
         let mut crossings = usize::from(cross);
         if proposed.boxes.len() > 1 {
             for point in model.market.conditional_exposure.points.iter() {
@@ -3302,7 +3308,7 @@ impl State {
         let condition = pipeline::cut_condition(&cut, leaves, parameters)?;
         let first_packet_horizon_ns = bridge_ns - now_ns;
         let first_packet_survival_gap = rows.get(condition).and_then(|row| row.survival_gap(
-            parameters, &cut.memory_h, &cut.features, first_packet_horizon_ns as f64 / 1e9,
+            parameters, &cut.memory_h, cut.features.as_deref()?, first_packet_horizon_ns as f64 / 1e9,
         ));
         let with_condition = |stages: publication::ReleaseStages| publication::ReleaseStages {
             first_packet_survival_gap,
@@ -4097,8 +4103,7 @@ impl State {
         } else if inputs.gap {
             market.degrade("identified public trade history or depth gap");
         } else {
-            market.observe_book(&inputs.model.market, &inputs.book, &inputs.own_displayed)?;
-            if inputs.own_displayed != inputs.certain { market.flow = None; }
+            market.observe_book(&inputs.model.market, &inputs.book, &inputs.own_displayed, &inputs.certain)?;
         }
         self.market_inputs = Some(inputs);
         Ok(())
@@ -6292,15 +6297,13 @@ impl State {
     /// Project the same decayed excitation and features as the live reader.
     /// This is a scheduling key, never a substitute for the live law checks.
     pub fn release_condition_leaf(&self, table: &crate::control::publication::ReleasedTable) -> Result<usize> {
-        let boxes = &table.condition_partition.boxes;
-        if boxes.len() == 1 && boxes[0].lower.iter().chain(&boxes[0].upper).all(Option::is_none) {
+        let model = self.model.as_deref().ok_or("no installed model")?;
+        if table.condition_partition.unconditional(model.market.parameters.channels.len()) {
             return Ok(0);
         }
-        let model = self.model.as_deref().ok_or("no installed model")?;
         let market = self.market.as_deref().ok_or("no market state")?;
         let memory = Self::decayed_memory(model, market, self.clock_ns)?;
-        let rates = crate::control::condition::intensities(&model.market.parameters, &memory, &market.features)?;
-        table.condition_partition.project(&rates)
+        table.condition_partition.project_cut(&model.market.parameters, &memory, market.features.as_deref())
     }
 
     fn execution_fingerprint(&self, sweep: &impl Serialize) -> Result<String> {
@@ -8363,9 +8366,6 @@ impl State {
                     return Err("model switch lacks covered market memory".into());
                 }
                 market.advance(previous_law, *now_ns)?;
-                if previous_law.features != model.market.features {
-                    market.flow = None;
-                }
                 market.model_sha256 = model.sha256()?;
                 self.model_epoch = self.model_epoch.checked_add(1).ok_or("model epoch overflow")?;
                 self.model = Some(Arc::clone(model));

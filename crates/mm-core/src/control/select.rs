@@ -31,7 +31,7 @@ pub struct ControlInputs<'a> {
     pub tick_atoms: i64,
     pub lot_atoms: i64,
     pub memory_h: Vec<Vec<f64>>,
-    pub features: Vec<f64>,
+    pub features: Option<Vec<f64>>,
     pub orders: Vec<OrderBelief>,
     /// Every unresolved command that still owns an order, including waiting
     /// commands: its order keeps its obligation and is valued in flight.
@@ -1243,15 +1243,17 @@ pub(crate) fn optimize_live_quotes(
             fill_fee: super::reward::MakerFee::new(inputs.contract, inputs.now_ns)
                 .and_then(|fee| fee.with_fee_residual_law(&model.execution.fee_residual)).ok(),
         };
-        let rates = super::condition::intensities(&model.market.parameters, &inputs.memory_h, &inputs.features)?;
-        let condition = table.condition_partition.project(&rates)?;
+        let condition = table.condition_partition.project_cut(
+            &model.market.parameters, &inputs.memory_h, inputs.features.as_deref(),
+        )?;
         if let Some(bound) = table.merged_memory_mass {
             super::condition::projection::check_memory(&model.market.parameters, &inputs.memory_h, bound)?;
         }
         if table.condition_partition.boxes.len() > 1 {
             let horizon = continuation.funding_evidence.as_ref().ok_or("Unknown: missing decay horizon")?
                 .disposal_cutoff_ns.checked_sub(continuation.valid_from_ns).ok_or("invalid decay horizon")?;
-            if table.condition_partition.projection_risks(&model.market.parameters, &inputs.memory_h, &inputs.features,
+            let features = inputs.features.as_deref().ok_or("Unknown: ambiguous condition coordinates")?;
+            if table.condition_partition.projection_risks(&model.market.parameters, &inputs.memory_h, features,
                 ((horizon as f64).next_up() / 1e9).next_up())? != (false, false) {
                 return Err("Unknown: decay or compound jump crosses a released cell".into());
             }

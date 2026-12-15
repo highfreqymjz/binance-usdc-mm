@@ -155,6 +155,19 @@ impl ConditionPartition {
         Ok(index)
     }
 
+    pub(crate) fn unconditional(&self, channels: usize) -> bool {
+        matches!(self.boxes.as_slice(), [leaf] if leaf.lower.len() == channels
+            && leaf.upper.len() == channels && leaf.lower.iter().chain(&leaf.upper).all(Option::is_none))
+    }
+
+    pub(crate) fn project_cut(
+        &self, law: &Parameters, h: &[Vec<f64>], features: Option<&[f64]>,
+    ) -> Result<usize> {
+        if self.unconditional(law.channels.len()) { return Ok(0); }
+        let x = features.ok_or("Unknown: own display does not identify a condition leaf")?;
+        self.project(&intensities(law, h, x)?)
+    }
+
     /// Projection at both ends suffices: every coordinate is monotone
     /// during uninterrupted decay and each box is convex in that order.
     pub(crate) fn projection_risks(
