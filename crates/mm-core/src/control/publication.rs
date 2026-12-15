@@ -2667,24 +2667,22 @@ fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>, work: 
             true
         });
         if !finite { continue; }
-        if let Ok((a, e)) = least(&bounds) {
-            let lower = a - e;
-            if lower.is_finite() && (a + e).is_finite() {
-                priced += 1;
-                #[cfg(any(test, feature = "test-fixtures"))]
-                if let Some(slot) = metrics.first_advantages.get_mut(priced - 1) {
-                    *slot = Some([lower, a + e]);
-                }
-                // Rank only the moments already built in this background
-                // pass. Never expand the graph to finish ranking. A live
-                // read still ends at its first certified positive action.
-                if lower > 0. && metrics.best_lower_bound.is_none_or(|best| lower > best) {
-                    metrics.leading_candidate = Some(position);
-                }
-                metrics.best_lower_bound = Some(metrics.best_lower_bound.map_or(lower, |b| b.max(lower)));
-                if lower > 0. { metrics.positive_candidates += 1; }
-                else if a + e > 0.0 { metrics.unresolved_candidates += 1; }
+        if let Ok(score) = least(&bounds).and_then(|(a, e)| super::decide::score_interval(a, e)) {
+            let (lower, upper) = (score.lower, score.upper);
+            priced += 1;
+            #[cfg(any(test, feature = "test-fixtures"))]
+            if let Some(slot) = metrics.first_advantages.get_mut(priced - 1) {
+                *slot = Some([lower, upper]);
             }
+            // Rank only the moments already built in this background
+            // pass. Never expand the graph to finish ranking. A live
+            // read still ends at its first certified positive action.
+            if lower > 0. && metrics.best_lower_bound.is_none_or(|best| lower > best) {
+                metrics.leading_candidate = Some(position);
+            }
+            metrics.best_lower_bound = Some(metrics.best_lower_bound.map_or(lower, |b| b.max(lower)));
+            if lower > 0. { metrics.positive_candidates += 1; }
+            else if upper > 0.0 { metrics.unresolved_candidates += 1; }
         }
     }
     (true, priced)

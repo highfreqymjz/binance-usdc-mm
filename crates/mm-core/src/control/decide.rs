@@ -170,7 +170,11 @@ pub(crate) struct Valued {
 impl Valued {
     /// B(a) = A(a) − ε(a).
     pub(crate) fn bound(&self) -> f64 {
-        self.advantage - self.error
+        advantage_interval(self).map_or(f64::NEG_INFINITY, |v| v.lower)
+    }
+
+    fn upper(&self) -> f64 {
+        advantage_interval(self).map_or(f64::INFINITY, |v| v.upper)
     }
 }
 
@@ -192,7 +196,8 @@ impl Valued {
 pub(crate) fn choose_by_advantage(items: impl IntoIterator<Item = (f64, f64)>) -> Option<usize> {
     let mut best: Option<(usize, f64)> = None;
     for (index, (advantage, error)) in items.into_iter().enumerate() {
-        let bound = advantage - error;
+        let Ok(interval) = score_interval(advantage, error) else { continue };
+        let bound = interval.lower;
         if bound > 0.0 && best.is_none_or(|(_, top)| bound > top) {
             best = Some((index, bound));
         }
@@ -970,8 +975,8 @@ impl Exposure {
             }
             let interval = (bounds.len() == keep.len() && candidate.len() == keep.len())
                 .then(|| least(&bounds).ok()).flatten()
-                .map(|(a,e)| (a-e, a+e))
-                .filter(|(lo,hi)| lo.is_finite() && hi.is_finite() && lo <= hi);
+                .and_then(|(a, e)| score_interval(a, e).ok())
+                .map(|v| (v.lower, v.upper));
             hints.push(Refinement {
                 interval, read_ns: u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX), volume: 0.,
             });
@@ -982,7 +987,7 @@ impl Exposure {
             && let Some(base) = self.baseline.iter().map(|s| reader.maker(s)).collect::<Option<Vec<_>>>()
         {
             for (hint, candidate) in hints.iter_mut().zip(&self.candidates) {
-                if hint.priority(0.) == 0. { continue; }
+                if hint.priority(0.) == 0. || candidate.len() != base.len() { continue; }
                 let gain = candidate.iter().zip(&base).try_fold(f64::INFINITY, |gain, (s,k)| {
                     Some(gain.min(reader.maker(s)?.lower.min(target) - k.upper))
                 });
@@ -1034,13 +1039,16 @@ impl Exposure {
             self.ended.get_or_insert_with(|| "Anytime: nonpositive alternatives deferred".into());
         }
         let economic = leader.or(next).or(missing);
-        let promoted = promoted.filter(|&i| Some(i) != economic && i > 1);
+        // Moving the economic leader to the front shifts every earlier
+        // challenger one place back, including the old second proposal.
+        let shifted = |i: usize| i + usize::from(economic.is_some_and(|e| i < e));
+        let promoted = promoted.filter(|&i| Some(i) != economic && shifted(i) > 1);
         if let Some(i) = economic {
             self.candidates[..=i].rotate_right(1);
             self.proposals[..=i].rotate_right(1);
         }
         if let Some(i) = promoted {
-            let shifted = i + usize::from(economic.is_some_and(|e| i < e));
+            let shifted = shifted(i);
             self.candidates[1..=shifted].rotate_right(1);
             self.proposals[1..=shifted].rotate_right(1);
         }
@@ -1156,17 +1164,17 @@ pub(crate) fn exposure(
 /// as (A, ε) whose B never exceeds the least B. One inventory keeps its
 /// own (A, ε).
 pub(crate) fn least(bounds: &[(f64, f64)]) -> Result<(f64, f64)> {
-    match bounds {
-        [] => Err("no valuation of the plan".into()),
-        [single] => Ok(*single),
-        _ => {
-            let lower = bounds.iter().map(|(advantage, error)| advantage - error).fold(f64::INFINITY, f64::min);
-            let upper = bounds.iter().map(|(advantage, error)| advantage + error).fold(f64::INFINITY, f64::min);
-            let advantage = lower * 0.5 + upper * 0.5;
-            let error = (advantage - lower).max(upper - advantage).next_up();
-            Ok((advantage, error))
-        }
+    let (&(a, e), rest) = bounds.split_first().ok_or("no valuation of the plan")?;
+    let mut range = score_interval(a, e)?;
+    if rest.is_empty() { return Ok((a, e)); }
+    for &(center, radius) in rest {
+        range = range.min(score_interval(center, radius)?);
     }
+    let center = range.midpoint().clamp(range.lower, range.upper);
+    let offset = range.sub(Interval::point(center))?;
+    let radius = offset.upper.max(-offset.lower);
+    score_interval(center, radius)?;
+    Ok((center, radius))
 }
 
 /// Streams valued plans into a selection: the baseline first (its
@@ -1205,7 +1213,7 @@ impl Selector {
     /// `finish` (the plan it displaces and every plan not retained count
     /// toward `runner_up_upper`).
     fn retain_valued(&mut self, valued: Valued, work: &mut dyn SolverWork) -> Result<()> {
-        let unresolved = valued.advantage + valued.error > 0.0 && valued.bound() <= 0.0;
+        let unresolved = valued.upper() > 0.0 && valued.bound() <= 0.0;
         if unresolved {
             self.selection.numerical_unresolved = true;
             if let CandidateKind::Joint { legs } = &valued.candidate.kind {
@@ -1225,7 +1233,7 @@ impl Selector {
             Some(best) => valued.bound() > 0.0 && valued.bound() > best.bound(),
             None => valued.bound() > 0.0,
         };
-        let upper = |plan: &Valued| plan.advantage + plan.error;
+        let upper = Valued::upper;
         self.replaced = better;
         if better {
             // A refusal here ends the scan but preserves the previous
@@ -1344,7 +1352,7 @@ impl Selector {
         };
         self.retain_valued(Valued { candidate, advantage, error }, work)?;
         self.selection.valued_count = self.selection.valued_count.saturating_add(1);
-        self.incumbent = self.incumbent.max(advantage - error);
+        self.incumbent = self.incumbent.max(score_interval(advantage, error)?.lower);
         Ok(true)
     }
 
@@ -1355,7 +1363,7 @@ impl Selector {
             let chosen = self.selection.choice;
             self.selection.runner_up_upper = self.selection.valued.iter().enumerate().skip(1)
                 .filter(|(index, _)| Some(*index) != chosen)
-                .map(|(_, plan)| plan.advantage + plan.error)
+                .map(|(_, plan)| plan.upper())
                 .fold(f64::NEG_INFINITY, f64::max);
         }
         self.selection.search_ended = search_ended;
@@ -1502,7 +1510,7 @@ pub(super) fn search(
     {
         selection.choice = Some(winner);
         selection.runner_up_upper = selection.valued.iter().enumerate().skip(1)
-            .filter(|(i,_)| *i != winner).map(|(_,v)| v.advantage + v.error)
+            .filter(|(i,_)| *i != winner).map(|(_,v)| v.upper())
             .fold(f64::NEG_INFINITY, f64::max);
     }
     Ok(selection)
@@ -1510,7 +1518,12 @@ pub(super) fn search(
 
 /// The advantage interval of a valued plan as the decision records it.
 pub(crate) fn advantage_interval(valued: &Valued) -> Result<Interval> {
-    Interval::new(valued.advantage - valued.error, valued.advantage + valued.error)
+    score_interval(valued.advantage, valued.error)
+}
+
+/// Use the same outward endpoints for scheduling, selection and the WAL.
+pub(super) fn score_interval(center: f64, radius: f64) -> Result<Interval> {
+    Interval::point(center).add(Interval::new(-radius, radius)?)
 }
 
 #[cfg(test)]

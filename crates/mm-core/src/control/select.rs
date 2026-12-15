@@ -1278,9 +1278,10 @@ pub(crate) fn optimize_live_quotes(
             decision.choice = Choice::Candidate(position);
             decision.desired_state = Some(working.propose(inputs, &valued.candidate)?);
             decision.economic_qualification = EconomicQualification::PositiveEstimatedAdvantage;
+            let score = super::decide::advantage_interval(valued)?;
             decision.advantage = Some(AdvantageBound {
-                lower_bound: valued.advantage - valued.error,
-                upper_bound: valued.advantage + valued.error,
+                lower_bound: score.lower,
+                upper_bound: score.upper,
             });
         }
         decision.evaluated.clear();
