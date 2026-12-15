@@ -62,25 +62,12 @@ impl BookCut {
         let offset = passive_offsets(spread)[k];
         self.price[s].saturating_add(sign(s) * offset)
     }
-    fn ahead(&self, s: usize, p: i64) -> Option<i64> {
-        if (self.price[1 - s] - p) * sign(s) <= 0 {
-            return None;
-        }
-        if (self.price[s] - p) * sign(s) < 0 {
-            return Some(0);
-        }
-        for &(price, q) in self.levels[s].iter() {
-            if price == 0 {
-                break;
-            }
-            if p == price {
-                return Some(q);
-            }
-            if (price - p) * sign(s) < 0 {
-                return Some(0);
-            }
-        }
-        None
+    // Quantity comes from the last complete L2 observation at this
+    // anchor, independent of the cash sweep's funded prefix.
+    fn ahead(&self, s: usize, p: i64, observed: Option<i64>) -> Option<i64> {
+        if (self.price[1 - s] - p) * sign(s) <= 0 { return None; }
+        if (self.price[s] - p) * sign(s) < 0 { return Some(0); }
+        observed
     }
 }
 #[derive(Default, Debug, Clone, Copy, Serialize, Deserialize)]
@@ -130,7 +117,7 @@ struct Level {
     before_cancel: Option<Print>,
     entries: [Arrival;2],
     outside: bool,
-    visible: bool,
+    observed: Option<i64>,
 }
 impl Level {
     fn clear(&mut self, arrived: [bool;2]) {
@@ -146,7 +133,7 @@ struct Release {
     late: Print,
     queue: Option<i64>,
     outside: bool,
-    visible: bool,
+    observed: Option<i64>,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct ExitPath {
@@ -213,34 +200,34 @@ impl Sample {
     fn slot(&self, amend: bool) -> usize {
         usize::from(amend && self.start.amend.is_some_and(|t| t != self.lag))
     }
-    fn depth(&mut self, now: u64, present: impl Fn(usize, i64) -> Option<bool>) {
+    fn depth(&mut self, now: u64, mut quantity: impl FnMut(usize, i64) -> Option<i64>) {
         let age = now.saturating_sub(self.start.at);
         if age >= self.h + self.release_ns { return; }
         for s in 0..2 {
             if age >= self.h {
+                let l = &mut self.release[s];
+                let next = quantity(s, self.end.price[s]);
                 if self.exit_arrival {
-                    let l = &mut self.release[s];
-                    match present(s,self.end.price[s]) {
-                        None => l.outside = true,
-                        Some(visible) => {
-                            if l.visible && !visible { l.late.clear_ahead(); }
-                            l.visible = visible;
-                        }
+                    if next.is_none() { l.outside = true; }
+                    if l.observed.is_some_and(|q| q > 0) && next == Some(0) {
+                        l.late.clear_ahead();
                     }
                 }
+                l.observed = next;
                 continue;
             }
             for k in 0..self.start.anchors(s) {
                 let l = &mut self.leg[s][k];
-                let Some(visible) = present(s,self.start.px(s,k)) else {
+                let next = quantity(s, self.start.px(s,k));
+                if next.is_none() {
                     l.outside = true;
                     for i in 0..2 {
                         if self.arrival[i] { l.entries[i].outside = true; }
                     }
-                    continue;
-                };
-                if l.visible && !visible { l.clear(self.arrival); }
-                l.visible = visible;
+                } else if l.observed.is_some_and(|q| q > 0) && next == Some(0) {
+                    l.clear(self.arrival);
+                }
+                l.observed = next;
             }
         }
     }
@@ -263,7 +250,7 @@ impl Sample {
                     if arriving {
                         entry.before = l.total;
                         let px = self.start.px(s,k);
-                        entry.queue = book.ahead(s,px);
+                        entry.queue = book.ahead(s,px,l.observed);
                         entry.outside = entry.queue.is_none() && (book.price[1-s]-px)*sign(s)>0;
                     }
                     if mid { entry.mid = l.total; }
@@ -276,14 +263,14 @@ impl Sample {
             }
         }
         if age >= self.h && self.end.at == 0 {
-            self.end = book.origin()
+            self.end = book.origin();
+            for s in 0..2 { self.release[s].observed = Some(book.depth[s]); }
         }
         if age >= self.h.saturating_add(self.lag) && !self.exit_arrival {
             self.exit_arrival = true;
             for s in 0..2 {
                 let l = &mut self.release[s];
-                l.queue = book.ahead(s, self.end.price[s]);
-                l.visible = l.queue.is_some_and(|q| q > 0);
+                l.queue = book.ahead(s, self.end.price[s], l.observed);
                 l.outside =
                     l.queue.is_none() && (book.price[1 - s] - self.end.price[s]) * sign(s) > 0;
             }
@@ -412,7 +399,7 @@ impl Surface {
         h: u64,
         lag: u64,
         release_ns: u64,
-        present: impl Fn(usize, i64) -> Option<bool>,
+        quantity: impl Fn(usize, i64) -> Option<i64>,
     ) {
         if b.at == 0 || b.at <= self.last.at {
             return self.interrupt("clock");
@@ -428,11 +415,15 @@ impl Surface {
         }
         // All frozen starts consume the same book and prints. Retain only
         // compressed level statistics, never a copy of the event stream.
+        // Many origins and several offsets can refer to the same price.
+        // Retain the observed absence of coverage too, for this cut only.
+        let mut seen = std::collections::BTreeMap::new();
+        let mut at_price = |side, px| *seen.entry((side, px)).or_insert_with(|| quantity(side, px));
         let mut active = std::mem::take(&mut self.active);
         let starts = Arc::make_mut(&mut active);
         starts.retain_mut(|a| {
             a.advance(b.at, &self.last);
-            a.depth(b.at, &present);
+            a.depth(b.at, &mut at_price);
             if a.last.at != 0 {
                 let bytes = a.bytes();
                 if bytes > HISTORY_BYTES {
@@ -477,7 +468,7 @@ impl Surface {
                 midpoint: [false; 2],
                 exit_arrival: false,
             };
-            sample.depth(b.at, &present);
+            sample.depth(b.at, &mut at_price);
             sample.advance(b.at, &b);
             starts.push(sample);
             self.started = self.started.saturating_add(1);
@@ -1334,7 +1325,7 @@ mod tests {
         };
         b.levels = [Arc::new(vec![(99,2)]),Arc::new(vec![(101,2)])];
         let mut surface = Surface::default();
-        surface.observe(b.clone(), 8, 2, 8, |_, _| Some(true));
+        surface.observe(b.clone(), 8, 2, 8, |_, _| Some(2));
         let mut row = surface.active[0].clone();
         row.advance(3, &b);
         row.print(4, 0, 99, 3.);
@@ -1343,12 +1334,25 @@ mod tests {
     }
 
     #[test]
+    fn fifo_uses_depth_beyond_funded_sweep_without_retroactive_updates() {
+        let mut b = sample().last;
+        let mut surface = Surface::default();
+        surface.observe(b.clone(), 8, 2, 8, |_, px| if px == 98 { Some(7) } else { Some(2) });
+        b.at += 2;
+        surface.observe(b, 8, 2, 8, |_, _| Some(0));
+        let row = &surface.active[0];
+        assert_eq!(row.start.px(0, 1), 98);
+        assert_eq!(row.leg[0][1].entries[0].queue, Some(7));
+        assert_eq!(row.leg[0][1].observed, Some(0));
+    }
+
+    #[test]
     fn distinct_arrivals_share_service_but_never_pre_arrival_fills() {
         let mut b = sample().last;
         b.amend = Some(4);
         b.cancel = Some(3);
         let mut surface = Surface::default();
-        surface.observe(b.clone(),8,2,8,|_,_| Some(true));
+        surface.observe(b.clone(),8,2,8,|_,_| Some(2));
         surface.print(3,0,99,3);
         surface.print(4,0,99,1);
         surface.print(5,0,99,3);
@@ -1533,7 +1537,7 @@ mod tests {
         let mut b = sample().last;
         for at in [1, 2] {
             b.at = at;
-            surface.observe(b.clone(), 8, 2, 8, |_, _| Some(true));
+            surface.observe(b.clone(), 8, 2, 8, |_, _| Some(2));
         }
         assert_eq!(surface.active.len(), 2);
         surface.print(5, 0, 99, 3);
@@ -1542,7 +1546,7 @@ mod tests {
             assert_eq!(l.entries[0].fill(l.total),1.);
         }
         b.at = 17;
-        surface.observe(b.clone(), 8, 2, 8, |_, _| Some(true));
+        surface.observe(b.clone(), 8, 2, 8, |_, _| Some(2));
         assert_eq!(surface.matured, 1);
         let mut excluded = [0; 5];
         let _ = surface.window(b, 9, 2, 8, &mut excluded);

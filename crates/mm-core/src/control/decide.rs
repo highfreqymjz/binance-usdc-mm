@@ -228,7 +228,9 @@ pub(crate) fn observation(
         ..Default::default()
     };
     for s in 0..2 {
-        let mut remaining = gross_lots.filter(|&n| n > 0).unwrap_or(i64::MAX);
+        // Before a funded domain exists we need only the external touch.
+        // Never copy the entire ladder as a substitute for a missing bound.
+        let mut remaining = gross_lots.unwrap_or_default().max(1);
         let mut levels = Vec::new();
         let mut add = |(&price, &size): (&i64, &i64)| -> Result<bool> {
             if price % book.units.tick != 0 || size % book.units.lot != 0 {

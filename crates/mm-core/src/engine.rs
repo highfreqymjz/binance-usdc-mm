@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 244;
+pub const STATE_VERSION: u32 = 245;
 mod diagnostics;
 mod market_evidence;
 pub use market_evidence::DepthEvidence;
@@ -3706,7 +3706,10 @@ impl State {
                     if price < coverage.bid_floor || price > coverage.ask_ceiling { return None; }
                     let (levels, direction) = if side == 0 { (&book.bids, 1) } else { (&book.asks, -1) };
                     let own = inputs.own_displayed.get(&(direction, price)).copied().unwrap_or(0);
-                    Some(i128::from(levels.get(&price).copied().unwrap_or(0)) > own)
+                    let external = i128::from(levels.get(&price).copied().unwrap_or(0)) - own;
+                    let lot = i128::from(book.units.lot);
+                    if external < 0 || lot <= 0 || external % lot != 0 { return None; }
+                    i64::try_from(external / lot).ok()
                 });
             } else if let Err(reason) = observation {
                 self.surface.interrupt(reason);
