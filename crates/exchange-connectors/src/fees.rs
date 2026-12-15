@@ -4,7 +4,7 @@
 //! (`FEE_RATE_DENOMINATOR` = 10^7), so 0 and negative maker rebates such as
 //! -0.1 bp ("-0.00001" = -100) are represented without rounding.
 //! <https://developers.binance.com/docs/derivatives/usds-margined-futures/account/rest-api/User-Commission-Rate>
-use crate::{Result, execution::Binding};
+use crate::Result;
 use mm_core::contracts::FeeSchedule;
 use serde_json::Value;
 
@@ -12,12 +12,6 @@ use serde_json::Value;
 fn millibp(v: &Value) -> Result<i64> {
     let raw = v.as_str().ok_or("missing commission rate")?;
     mm_core::atoms(raw, 7).map_err(|_| "commission rate finer than 1/1000 bp".into())
-}
-
-/// `(maker, taker)` in 1/1000 bp for the bound symbol.
-pub fn binance_commission(binding: &Binding, raw: &[u8]) -> Result<(i64, i64)> {
-    binding.validate()?;
-    commission_for_symbol(&binding.contract.identity.instrument, raw)
 }
 
 /// Decode an authenticated response before a contract exists at first installation.

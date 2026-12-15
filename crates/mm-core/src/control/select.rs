@@ -1345,6 +1345,7 @@ pub struct LiveScanCoverage {
     pub nonpositive_gain: u64,
     pub uncertain_gain: u64,
     /// [point gain, lower endpoint] of the rejection with highest lower endpoint.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub best_rejected_pico: Option<[i64; 2]>,
     pub reference_lots: i64,
     pub peak_reserved_bytes: u64,
