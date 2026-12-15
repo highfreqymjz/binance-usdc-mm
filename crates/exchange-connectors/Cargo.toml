@@ -8,6 +8,7 @@ rust-version = "1.94"
 default = ["live-orders"]
 live-orders = []
 [dependencies]
+imbl = { version = "7", features = ["serde"] }
 mm-core = { path = "../mm-core" }
 hmac = "0.12"
 libc = "0.2"

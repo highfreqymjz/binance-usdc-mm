@@ -398,7 +398,7 @@ pub(super) struct PublicState {
     /// The warmup window, oldest first, until a law is published: every
     /// accepted record while the host's memory allows, the oldest leaving
     /// for each new one while it does not.
-    runs: std::collections::VecDeque<PublicRun>,
+    runs: Runs,
     /// Records the memory bound has evicted from the window.
     window_evicted: u64,
     /// Identifies coverage breaks to the online filters, including after warmup.
@@ -442,6 +442,10 @@ pub(super) struct PublicState {
     // Checkpoint snapshots clone the state but discard in-flight work.
     // Share the buffer until that snapshot releases its reference.
     deferred: Arc<Vec<DeferredScore>>,
+    /// Allocation handed to the background replay. It still owns this
+    /// capacity while the foreground accumulates its next suffix.
+    #[serde(skip)]
+    replay_capacity: usize,
     #[serde(skip)]
     deferred_lost: bool,
     #[serde(skip)]
@@ -488,13 +492,29 @@ pub(super) struct Recovery {
     pub(super) incumbent_parameters_sha256: Option<String>,
 }
 
+type Runs = imbl::Vector<Arc<PublicRun>>;
+
+// Receipt clocks can regress across interruptions, never within a run.
+// Both extrema are at run boundaries, even after left truncation.
+fn window_span(runs: &Runs) -> u64 {
+    let mut first = u64::MAX;
+    let mut last = 0;
+    for run in runs {
+        if let (Some(a), Some(b)) = (run.events.front(), run.events.back()) {
+            first = first.min(a.receive_ns);
+            last = last.max(b.receive_ns);
+        }
+    }
+    last.saturating_sub(first)
+}
+
 /// A warmup fit for the background solver.
 pub(super) struct FitJob {
     pub(super) cancelled: Arc<std::sync::atomic::AtomicBool>,
     policy: PublicLearning,
     contract: String,
     instrument: String,
-    runs: Vec<PublicRun>,
+    runs: Runs,
     window_evicted_records: u64,
     cut: CoreWatermark,
     last_run_serial: Option<u64>,
@@ -637,12 +657,25 @@ impl PublicState {
     // interruptions. Never qualify a trainer on a truncated replay.
     fn defer(&mut self, operation: DeferredScore, state: &State) {
         if self.deferred_lost || self.fit_cancelled() { return; }
+        let budget = self.deferred_budget(state);
         let pending = Arc::make_mut(&mut self.deferred);
-        if super::learner::reserve_observation(pending, state.calibration_index_budget_bytes() as usize) {
+        if super::learner::reserve_observation(pending, budget) {
             pending.push(operation);
         } else {
+            self.cancel_work(true);
+        }
+    }
+
+    fn deferred_budget(&self, state: &State) -> usize {
+        (state.calibration_index_budget_bytes() as usize)
+            .saturating_sub(self.replay_capacity.saturating_mul(size_of::<DeferredScore>()))
+    }
+
+    fn cancel_work(&mut self, lost: bool) {
+        if let Some(flag) = &self.adopting {
+            flag.store(true, std::sync::atomic::Ordering::Release);
             self.deferred = Arc::default();
-            self.deferred_lost = true;
+            self.deferred_lost = lost;
         }
     }
 
@@ -652,6 +685,11 @@ impl PublicState {
 
     fn drain_cancelled(&mut self) -> bool {
         if !self.fit_cancelled() { return false; }
+        self.replay_capacity = 0;
+        if self.deferred_lost {
+            self.refuse_fit("combined public replay and deferred observation budget exhausted".into());
+            return true;
+        }
         self.adopting = None;
         // The obsolete fit's window and backoff do not describe this scale.
         self.fit_read = 0;
@@ -662,6 +700,7 @@ impl PublicState {
     }
 
     fn refuse_fit(&mut self, reason: String) {
+        self.replay_capacity = 0;
         self.adopting = None;
         self.deferred = Arc::default();
         self.deferred_lost = false;
@@ -702,12 +741,8 @@ impl PublicState {
         let gate = self.gate.as_mut().ok_or("public gate was not opened")?;
         gate.set_levels(levels)?;
         self.depth_levels.switch(levels, receive_ns);
-        if let Some(flag) = &self.adopting {
-            flag.store(true, std::sync::atomic::Ordering::Release);
-            self.deferred = Arc::default();
-            self.deferred_lost = false;
-        }
         gate.end("depth_levels_changed");
+        self.cancel_work(false);
         if let Some((trainer,_)) = &self.trainer {
             self.mark_discount = trainer.score.filter.stats.estimator.as_ref().map(|e| e.forgetting.rate);
         }
@@ -758,12 +793,12 @@ impl PublicState {
                     if self.runs.back().is_some_and(|run| run.events.is_empty()) {
                         self.runs.pop_back();
                     }
-                    self.runs.push_back(PublicRun {
+                    self.runs.push_back(Arc::new(PublicRun {
                         start: piece.start,
                         start_covariates: None,
                         start_sampled_trade_ns: None,
                         events: Default::default(),
-                    });
+                    }));
                 }
             }
             // A qualified trainer released its window. Loss of support
@@ -771,12 +806,12 @@ impl PublicState {
             // The first new receipt is the left boundary, never exposure
             // from the discarded prefix.
             if windowing && self.runs.is_empty() {
-                self.runs.push_back(PublicRun {
+                self.runs.push_back(Arc::new(PublicRun {
                     start: piece.event.end,
                     start_covariates: None,
                     start_sampled_trade_ns: None,
                     events: Default::default(),
-                });
+                }));
             }
             // Score only the trainer's closed interval. The current
             // receipt has not yet changed its covariates or packet counts.
@@ -814,11 +849,12 @@ impl PublicState {
                 // including the correct covariate at its left boundary.
                 let bound = Self::window_limit(state);
                 if bound == 0 {
-                    self.window_evicted = self.window_evicted.saturating_add(1);
+                    self.window_evicted = self.window_evicted.saturating_add(self.held as u64).saturating_add(1);
                     self.runs = Default::default();
+                    self.held = 0;
+                    self.aggressors = [0; 2];
                 } else {
-                    // Evict before pushing. A full power-of-two deque would
-                    // otherwise double its allocation on the first rollover.
+                    // Evict before appending to keep the live suffix bounded.
                     self.evict_beyond(bound - 1);
                     let run = self
                         .runs
@@ -828,7 +864,7 @@ impl PublicState {
                     for (count, observed) in self.aggressors.iter_mut().zip(event.aggressor_counts()) {
                         *count += observed;
                     }
-                    Arc::make_mut(&mut run.events).push_back(event);
+                    Arc::make_mut(run).events.push_back(Arc::new(event));
                 }
             }
         }
@@ -890,7 +926,11 @@ impl PublicState {
     }
 
     fn window_limit(state: &State) -> usize {
-        state.calibration_index_budget_bytes() as usize / (size_of::<PublicEvent>() + size_of::<PublicRun>())
+        // Charge one run per event even if continuous. Count both Arc
+        // headers and handles along with the two owned payloads.
+        let event = size_of::<PublicEvent>() + size_of::<Arc<PublicEvent>>();
+        let run = size_of::<PublicRun>() + size_of::<Arc<PublicRun>>();
+        state.calibration_index_budget_bytes() as usize / (event + run + 4 * size_of::<usize>())
     }
 
     fn reduce_budget(&mut self, state: &State) {
@@ -902,17 +942,17 @@ impl PublicState {
             self.aggressors = [0; 2];
         } else {
             self.evict_beyond(bound);
-            self.runs.shrink_to_fit();
-            for run in &mut self.runs {
-                if let Some(events) = Arc::get_mut(&mut run.events) {
-                    events.shrink_to_fit();
-                }
-            }
         }
-        let limit = state.calibration_index_budget_bytes() as usize / size_of::<DeferredScore>();
-        if self.deferred.len() > limit {
-            self.deferred = Arc::default();
-            self.deferred_lost = true;
+        if self.adopting.is_some() && self.fit_read > bound as u64 {
+            self.last_refusal = Some("public fit window exceeds reduced observation budget".into());
+            self.cancel_work(false);
+            return;
+        }
+        let limit = self.deferred_budget(state) / size_of::<DeferredScore>();
+        if self.deferred.len() > limit
+            || self.replay_capacity > state.calibration_index_budget_bytes() as usize / size_of::<DeferredScore>()
+        {
+            self.cancel_work(true);
         } else if self.deferred.capacity() > limit && let Some(rows) = Arc::get_mut(&mut self.deferred) {
             rows.shrink_to_fit();
         }
@@ -926,7 +966,8 @@ impl PublicState {
             let Some(oldest) = self.runs.front_mut() else {
                 break;
             };
-            match Arc::make_mut(&mut oldest.events).pop_front() {
+            let oldest = Arc::make_mut(oldest);
+            match oldest.events.pop_front() {
                 Some(event) => {
                     oldest.start = event.end;
                     if event.trade.is_some()
@@ -1107,6 +1148,7 @@ impl PublicState {
         committed.adopting = None;
         committed.deferred = Arc::default();
         committed.deferred_lost = false;
+        committed.replay_capacity = 0;
         committed.official_mark = self.official_mark.committed_at(cut)?;
         Ok(committed)
     }
@@ -1135,7 +1177,7 @@ impl PublicState {
         let last = self.runs.iter().rev().find_map(|run| run.events.back())?;
         if next <= last.end { return None; }
         let (sequence, hash) = self.position?;
-        let runs = self.window();
+        let runs = self.runs.clone();
         let last_run_serial = self
             .runs
             .back()
@@ -1144,11 +1186,10 @@ impl PublicState {
             })
             .map(|_| self.run_serial);
         let cut = CoreWatermark { sequence, chain_hash: mm_core::journal::hex(&hash) };
-        let receipts = || runs.iter().flat_map(|run| run.events.iter().map(|event| event.receive_ns));
-        let window_ns = receipts().max().zip(receipts().min()).map_or(0, |(last, first)| last.saturating_sub(first));
+        let window_ns = window_span(&runs);
         // The window the fit reads: the next fit waits for a later record.
         self.fitted_at = self.collected;
-        self.fit_read = runs.iter().map(|run| run.events.len() as u64).sum();
+        self.fit_read = self.held as u64;
         self.fits_started += 1;
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.adopting = Some(Arc::clone(&cancelled));
@@ -1183,13 +1224,11 @@ impl PublicState {
         let cancelled = Arc::clone(self.adopting.as_ref().ok_or("public fit result lacks its adoption state")?);
         match outcome {
             Ok(mut trainer) => {
-                if self.deferred_lost {
-                    self.refuse_fit("public fit exceeded deferred observation budget".into());
-                    return Ok(None);
-                }
                 let learned = trainer.candidate.parameters.clone();
                 trainer.score.filter.enable_learning(&learned);
-                Ok(Some(CatchUp { cancelled, trainer, learned, operations: Arc::unwrap_or_clone(std::mem::take(&mut self.deferred)) }))
+                let operations = Arc::unwrap_or_clone(std::mem::take(&mut self.deferred));
+                self.replay_capacity = operations.capacity();
+                Ok(Some(CatchUp { cancelled, trainer, learned, operations }))
             }
             Err(reason) => {
                 self.refuse_fit(reason);
@@ -1207,10 +1246,7 @@ impl PublicState {
         if self.adopting.take().is_none() {
             return Err("public fit result lacks its adoption state".into());
         }
-        if self.deferred_lost {
-            self.refuse_fit("public catch-up exceeded deferred observation budget".into());
-            return Ok(());
-        }
+        self.replay_capacity = 0;
         let deferred = Arc::unwrap_or_clone(std::mem::take(&mut self.deferred));
         let (mut trainer, mut learned) = caught_up?;
         if trainer.candidate.imbalance_levels != self.depth_levels.in_force {
@@ -1473,14 +1509,6 @@ impl PublicState {
         Ok(())
     }
 
-    /// The window as a fit reads it.
-    fn window(&self) -> Vec<PublicRun> {
-        self.runs
-            .iter()
-            .filter(|run| !run.events.is_empty())
-            .cloned()
-            .collect()
-    }
     /// Check restored statistics at the Core cut they were saved at and give
     /// back what their encoding does not carry.
     pub(super) fn resume_at(
@@ -1513,7 +1541,7 @@ impl PublicState {
             return Err("qualified public learner retained a warmup window".into());
         }
         for run in &current.runs {
-            if !run.start.is_finite()
+            if run.events.is_empty() || !run.start.is_finite()
                 || run.start < 0.0
                 || run.start_covariates.is_some_and(|values| values.iter().any(|value| !value.is_finite()))
                 || run.start_sampled_trade_ns.is_some_and(|sample| {
@@ -1524,10 +1552,12 @@ impl PublicState {
                 return Err("invalid public checkpoint run boundary".into());
             }
             let mut previous = run.start;
+            let mut last_receive = None;
             for event in run.events.iter() {
                 let time =
                     mm_core::control::model::model_time(time_origin_ns, event.receive_ns)?;
                 if time != event.end
+                    || last_receive.replace(event.receive_ns).is_some_and(|ns| ns > event.receive_ns)
                     || event.end < previous
                     || event.covariates.iter().any(|value| !value.is_finite())
                     || event
@@ -1808,7 +1838,7 @@ struct PublicMarketFit {
 }
 
 fn fit_public_market(
-    runs: &[crate::learning_window::PublicRun],
+    runs: &Runs,
     last_run_open: bool,
     trade_lots: &[i64],
     deadline: Option<std::time::Instant>,
@@ -1960,7 +1990,7 @@ fn fit(
     policy: &PublicLearning,
     contract: &str,
     instrument: &str,
-    runs: Vec<PublicRun>,
+    runs: Runs,
     window_evicted_records: u64,
     cut: CoreWatermark,
     last_run_serial: Option<u64>,
@@ -1972,8 +2002,7 @@ fn fit(
     between: &mut dyn FnMut(),
 ) -> Result<Scored> {
     let window_records = runs.iter().map(|run| run.events.len() as u64).sum();
-    let receipts = || runs.iter().flat_map(|run| run.events.iter().map(|event| event.receive_ns));
-    let window_ns = receipts().max().zip(receipts().min()).map_or(0, |(last, first)| last.saturating_sub(first));
+    let window_ns = window_span(&runs);
     let window_sha256 =
         mm_core::joint::controller::fingerprint(&(WINDOW_FORMAT, policy.time_origin_ns, &runs))?;
     let mark_bins = super::resource_pressure::with_solver_memory(|| {

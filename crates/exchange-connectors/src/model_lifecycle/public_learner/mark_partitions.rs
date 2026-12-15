@@ -242,7 +242,7 @@ fn compare(
 impl MarkBins {
     pub(super) fn select(
         &self,
-        runs: &[PublicRun],
+        runs: &Runs,
         per_second: f64,
         cancelled: impl Fn() -> bool,
     ) -> Result<Self> {

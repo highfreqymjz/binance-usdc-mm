@@ -111,7 +111,9 @@ pub(crate) struct PublicRun {
     /// Largest known pre-sort trade time before the retained receipts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_sampled_trade_ns: Option<u64>,
-    pub events: Arc<std::collections::VecDeque<PublicEvent>>,
+    // A fit or checkpoint holding the previous cut shares immutable
+    // chunks. Appends and eviction never copy an entire run of receipts.
+    pub events: imbl::Vector<Arc<PublicEvent>>,
 }
 /// One accepted public receipt and the coverage run that contains it.
 pub(crate) struct PublicPiece {
