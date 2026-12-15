@@ -1242,14 +1242,13 @@ pub(crate) fn optimize_live_quotes(
             legal,
             &mut work,
         )?;
-        let local_rows = surface.len();
         decision.live_scan = Some(LiveScanCoverage::of(
             &selection.coverage,
             &table.valuation_touch,
             &inputs.touch,
             u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
             work.peak_bytes(),
-            local_rows,
+            selection.coverage.matched_rows,
         ));
         if selection.stopped_positive {
             decision.omissions.push(Omission::text(
@@ -1341,7 +1340,6 @@ pub(crate) fn optimize_live_quotes(
 #[serde(deny_unknown_fields)]
 pub struct LiveScanCoverage {
     pub reference_lots: i64,
-    pub matched_rows: usize,
     pub peak_reserved_bytes: u64,
     pub local_rows: usize,
     /// Differences from the publication touch. The surface uses the live cut.
@@ -1386,7 +1384,6 @@ impl LiveScanCoverage {
         };
         Self {
             reference_lots: coverage.reference_lots,
-            matched_rows: coverage.matched_rows,
             peak_reserved_bytes,
             local_rows,
             bbo_changed: (priced.bid_ticks, priced.ask_ticks) != (live.bid_ticks, live.ask_ticks),

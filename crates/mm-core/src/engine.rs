@@ -438,6 +438,7 @@ pub struct DecisionRecord {
     /// The plan the chosen candidate prepares; empty for Keep, Unknown or a
     /// session without send authorization.
     pub plan: Plan,
+    #[serde(deserialize_with = "required_option")]
     pub certificate: Option<DecisionCertificate>,
     /// When the decision lapses: the end of its cut's market applicability
     /// or a calendar node (`State::decide`).
@@ -4311,17 +4312,7 @@ impl State {
         let epochs = crate::control::snapshot::EpochTrace::of(
             core_cut.clone(), release.model_install.clone(), release.control.model_sha256.clone(), release.control,
         )?;
-        let (decision, decision_working_cut) = {
-            let needs_working_cut = matches!(
-                &release.control.continuation.approximation,
-                crate::control::snapshot::ContinuationApproximation::Released
-            );
-            let working_cut = needs_working_cut
-                .then(|| self.working_transition_cut_from(
-                    &execution_signature,
-                    &economic_observation,
-                ))
-                .transpose()?;
+        let decision = {
             let control = release.control;
             let deadline = Self::economic_review_deadline(control, inputs.funding_review_limit_ns);
             // The decision holds while its cut applies: until the market
@@ -4335,7 +4326,7 @@ impl State {
             let overlay = std::cell::RefCell::new((
                 Vec::new(), Vec::new(),
             ));
-            let decision = crate::control::select::optimize_live_quotes(
+            crate::control::select::optimize_live_quotes(
                 &inputs, model, control, &self.surface, &epochs, review_ns, started, check_solver_resources,
                 |plan, review_ns, work| {
                     let mut buffers = overlay.borrow_mut();
@@ -4344,8 +4335,7 @@ impl State {
                         plan, now_ns, review_ns, model, &account.obligations, &risk, (overlay, certain), work,
                     )
                 },
-            )?;
-            (decision, working_cut)
+            )?
         };
         let review_ns = decision.review_ns;
         let mut plan = Plan::default();
@@ -4363,14 +4353,9 @@ impl State {
                 core_cut: core_cut.clone(),
             });
         }
-        let working_transition_cut = if !plan.commands.is_empty() {
-            Some(match decision_working_cut {
-                Some(cut) => cut,
-                None => self.working_transition_cut_from(&execution_signature, &economic_observation)?,
-            })
-        } else {
-            None
-        };
+        let working_transition_cut = (!plan.commands.is_empty())
+            .then(|| self.working_transition_cut_from(&execution_signature, &economic_observation))
+            .transpose()?;
         let reevaluate_ns = window_reset_ns.map_or(review_ns, |reset| reset.min(review_ns));
         Ok(DecisionRecord {
             reevaluate_ns,
