@@ -233,34 +233,41 @@ impl ConditionalServiceLaw {
 /// ordinary lot against that queue from the front.
 pub const PUBLIC_FIFO_ALLOCATION: f64 = 1.0;
 
-/// Entire finite support, normalized from the mode in one admitted
-/// buffer. The caller releases its capacity after consuming the law.
-pub(crate) fn service_distribution(n: u64, p: f64, work: &mut dyn crate::control::inventory::SolverWork) -> Result<Vec<(u64, f64)>> {
-    if !(p.is_finite() && (0.0..=1.0).contains(&p)) || n > (1u64 << 53) {
+/// Distribution of min(Binomial(n,p), cap). Beyond cap the physical
+/// FIFO successor is identical. Sum from the mode, with one accumulator
+/// for the entire saturated tail rather than a vector of length n+1.
+pub(crate) fn service_distribution(n:u64,p:f64,cap:u64,work:&mut dyn crate::control::inventory::SolverWork)->Result<Vec<(u64,f64)>> {
+    if !p.is_finite() || !(0.0..=1.0).contains(&p) || n>(1u64<<53) {
         return Err("invalid service distribution".into());
     }
-    let count = if p == 0.0 || p == 1.0 { 1 } else {
-        usize::try_from(n).ok().and_then(|n| n.checked_add(1))
-            .ok_or("conditional service support overflow")?
-    };
-    work.charge(count)?;
-    crate::control::inventory::reserve_solver_items::<(u64, f64)>(work, count)?;
-    if p == 0.0 { return Ok(vec![(0, 1.0)]); }
-    if p == 1.0 { return Ok(vec![(n, 1.0)]); }
-    let mut weights = Vec::new();
-    weights.try_reserve_exact(count)
-        .map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: service distribution"))?;
-    weights.extend((0..=n).map(|lots| (lots, 0.0)));
-    let mode = (((n as f64 + 1.0) * p).floor() as u64).min(n);
-    weights[mode as usize].1 = 1.0;
+    let cap=cap.min(n);
+    let deterministic=p==0. || p==1. || cap==0;
+    let len=if deterministic {1} else {usize::try_from(cap+1).map_err(|_|"service support overflow")?};
+    work.charge(len)?;
+    crate::control::inventory::reserve_solver_items::<(u64,f64)>(work,len)?;
+    if deterministic { return Ok(vec![(if p==0. {0}else{cap},1.)]); }
+    let mut weights=Vec::new();
+    weights.try_reserve_exact(len).map_err(|_|crate::control::inventory::allocation_refused(work,"service support"))?;
+    weights.extend((0..=cap).map(|k|(k,0.)));
+    let mode=(((n as f64+1.)*p).floor() as u64).min(n);
+    weights[mode.min(cap) as usize].1=1.;
+    let mut w=1.;
     for k in mode..n {
-        weights[k as usize + 1].1 = weights[k as usize].1 * (n - k) as f64 * p / ((k + 1) as f64 * (1.0 - p));
+        work.charge(1)?;
+        w*=((n-k) as f64*p)/((k+1) as f64*(1.-p));
+        if w==0. {break;}
+        weights[(k+1).min(cap) as usize].1+=w;
     }
+    w=1.;
     for k in (1..=mode).rev() {
-        weights[k as usize - 1].1 = weights[k as usize].1 * k as f64 * (1.0 - p) / ((n - k + 1) as f64 * p);
+        work.charge(1)?;
+        w*=(k as f64*(1.-p))/((n-k+1) as f64*p);
+        if w==0. {break;}
+        weights[(k-1).min(cap) as usize].1+=w;
     }
-    let total: f64 = weights.iter().map(|entry| entry.1).sum();
-    weights.retain(|entry| entry.1 > 0.0);
-    for (_, mass) in &mut weights { *mass /= total; }
+    let total=weights.iter().map(|e|e.1).sum::<f64>();
+    if !total.is_finite() || total<=0. {return Err("Unknown: invalid service mass".into());}
+    for (_,mass) in &mut weights {*mass/=total;}
+    weights.retain(|e|e.1>0.);
     Ok(weights)
 }

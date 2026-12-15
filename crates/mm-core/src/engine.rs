@@ -3360,7 +3360,8 @@ impl State {
         };
         // The cut's depth domain under this law's depth queue.
         let domain = reference::Domain { depth: reference::Domain::depth_at_cut(&cut, law.queue), ..domain };
-        let decision_law = decide::DecisionLaw { phases: &phases, condition, domain };
+        let hints = crate::control::sizing::hints(&cut, &events, phases.fill_fee, work)?;
+        let decision_law = decide::DecisionLaw { hints, phases: &phases, condition, domain };
         // Filter impossible transitions before staging. A first publication
         // cannot require an already installed model or spend send quota.
         let previous_winner = self.last_decision.as_deref()
@@ -3430,7 +3431,7 @@ impl State {
             } else { old.solve.stages.next_search }
         });
         let mut cursor = search_start.unwrap_or_default();
-        let mut exposure = decide::exposure(prefix, &mut cursor, &cut, &decision_law, previous_winner, &|candidate, work| {
+        let mut exposure = decide::exposure(prefix, &mut cursor, false, &cut, &decision_law, previous_winner, &|candidate, work| {
             let mut scratch = buffers.borrow_mut();
             let (overlay, certain) = &mut *scratch;
             let result = self.check_live_plan(
@@ -3478,6 +3479,7 @@ impl State {
             && incumbent.is_some_and(|old| exposure.candidates.len() > old.solve.candidates_total
                 && old.table.search_start == search_start && old.solve.stages.unresolved_candidates > 0);
         let inputs = publication::ReleaseInputs {
+            first_frontier: false,
             protective: self.exit_tier() == ExitTier::Reduce,
             prior_values, prior_rows, widened, reprice,
             market_clock_ns,
@@ -3534,6 +3536,7 @@ impl State {
         let awaiting_graph = candidates_total > 0 && candidates_valued == 0
             && stages.graph_blocked_candidates == candidates_total;
         table.expansion_pending = interrupted || stages.coverage_interrupted || awaiting_graph;
+        table.size_hints = hints;
         table.search_start = search_start;
         table.proposal = proposal;
         stages.table_ns = u64::try_from(table_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -4446,6 +4449,8 @@ impl State {
                 .and_then(crate::control::reward::positive_wealth)
         }).transpose()?;
         Ok(ControlInputs {
+            protective: self.exit_tier() == ExitTier::Reduce,
+            ask_first: market.flow.as_ref().is_some_and(|f| f.ask_first()),
             post_cursor: None,
             volume_rate: self.config.volume_progress.as_ref().and_then(|v| v.required_rate(self, now_ns)),
             now_ns,

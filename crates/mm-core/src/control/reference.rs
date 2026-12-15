@@ -283,11 +283,11 @@ impl Level {
 /// order or Post when none works.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SideDomain {
+    pub hint: u64,
+    pub flatten_lots: u64,
     pub cancel: bool,
     pub amend: bool,
-    /// The own tracked level, the covered deep levels from the deepest,
-    /// then the best and the prices inside the spread (the search visits
-    /// them in `SideDomain::priority`).
+    /// Optional tracked working level followed by the current touch.
     pub levels: Vec<Level>,
     /// Outside the covered domain (§6.1 "覆盖外候选明确记录"): legal
     /// prices behind the best inside the covered book whose depth has no
@@ -320,16 +320,8 @@ impl SideDomain {
         }
     }
 
-    /// The side's one-sided commands in search priority (final design,
-    /// final design "联合报价搜索" "盘口单侧及双侧代表性合法价量尽早交错访问，再价差改善/其他深档及剩余区域"):
-    /// the Cancel of the seen order; then each priced level's
-    /// representatives, the two ends of its legal size interval (the least
-    /// and the greatest legal quantity: the venue/mandate and inventory
-    /// bounds), levels by their distance from the best — the best first,
-    /// then a tick inside before a tick behind at each distance; then the
-    /// sizes strictly between the ends, levels in the same order. A
-    /// permutation of the side's commands: the order changes, never the
-    /// domain. Its runs are admitted against `work`.
+    /// Cancel, fitted touch size, endpoints, inventory zero and adjacent
+    /// grid points. Remaining intervals stay lazy and disjoint.
     fn priority(&self, work: &mut dyn SolverWork) -> Result<SideOrder> {
         let mut levels: Vec<usize> = Vec::new();
         super::inventory::reserve_solver_items::<usize>(work, self.levels.len())?;
@@ -340,7 +332,7 @@ impl SideDomain {
             let improve = self.levels[index].improve_ticks;
             (improve.unsigned_abs(), improve < 0)
         });
-        let capacity = usize::from(self.cancel) + 3 * levels.len();
+        let capacity = usize::from(self.cancel) + 11 * levels.len();
         super::inventory::reserve_solver_items::<(Run, u128)>(work, capacity)?;
         let mut order = SideOrder { runs: Vec::new(), ends: Vec::new() };
         order.runs.try_reserve_exact(capacity)
@@ -349,17 +341,30 @@ impl SideDomain {
         if self.cancel {
             order.push(Run { level: None, first: 0, last: 0 });
         }
+        let points = |level: &Level| {
+            let h = if level.improve_ticks == 0 && self.hint > 0 {
+                self.hint.clamp(level.minimum, level.maximum)
+            } else { level.minimum };
+            [h, level.minimum, self.flatten_lots, level.maximum,
+                h.saturating_sub(1), h.saturating_add(1)]
+        };
         for &index in &levels {
             let level = &self.levels[index];
-            order.push(Run { level: Some(index), first: level.minimum, last: level.minimum });
-            if level.maximum > level.minimum {
-                order.push(Run { level: Some(index), first: level.maximum, last: level.maximum });
+            let keys = points(level);
+            for (i, &q) in keys.iter().enumerate() {
+                if (level.minimum..=level.maximum).contains(&q) && !keys[..i].contains(&q) {
+                    order.push(Run { level: Some(index), first: q, last: q });
+                }
             }
         }
         for &index in &levels {
             let level = &self.levels[index];
-            if level.maximum - level.minimum >= 2 {
-                order.push(Run { level: Some(index), first: level.minimum + 1, last: level.maximum - 1 });
+            let mut keys = points(level);
+            keys.sort_unstable();
+            for pair in keys.windows(2) {
+                if pair[0] >= level.minimum && pair[1] <= level.maximum && pair[1] - pair[0] > 1 {
+                    order.push(Run { level: Some(index), first: pair[0] + 1, last: pair[1] - 1 });
+                }
             }
         }
         Ok(order)
@@ -428,6 +433,7 @@ impl SideOrder {
 /// and every pair whose two prices do not cross.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct CandidateDomain {
+    pub ask_first: bool,
     pub sides: [SideDomain; 2],
 }
 
@@ -437,7 +443,6 @@ impl CandidateDomain {
         sizes: impl Fn(usize, i64, bool) -> Result<(u64, u64)>, work: &mut dyn SolverWork,
     ) -> Result<Self> {
         let best = best_ticks(observed, tick_atoms)?;
-        let spread = best[1] - best[0];
         let inventory = i128::from(observed.inventory);
         let maximum = i128::from(domain.maximum_inventory_lots);
         let mut sides: [SideDomain; 2] = Default::default();
@@ -462,27 +467,20 @@ impl CandidateDomain {
                 let evidence = &depth[index];
                 evidence.lot_seconds[side] > 0.0 && evidence.level_seconds[side] > 0.0
             };
-            // The own order's tracked level behind the best when the depth
-            // domain does not hold its distance.
-            let tracked = observed.own_level[side].map(|level| {
-                if side == 0 { level.price_ticks - best[0] } else { best[1] - level.price_ticks }
-            }).filter(|&inside| {
-                let distance = inside.unsigned_abs();
-                inside < 0 && usize::try_from(distance - 1).ok().is_none_or(|index| index >= depth.len() || !lawful(index))
-            });
-            let lawless = (0..depth.len()).filter(|&index| !lawful(index)).count();
-            out.lawless_prices = u32::try_from(lawless).unwrap_or(u32::MAX);
+            // Only an existing deep order can retain its queue. A depth
+            // removal rate alone gives neither an entry distribution nor
+            // evidence for an improved-price post. Never build the price
+            // lattice from the numerical spread.
+            let tracked = observed.own_level[side].filter(|level|
+                observed.orders[side].is_some_and(|o| o.price_ticks == level.price_ticks))
+                .map(|level| if side == 0 { level.price_ticks - best[0] } else { best[1] - level.price_ticks })
+                .filter(|&ticks| ticks < 0);
+            out.lawless_prices = u32::try_from((0..depth.len()).filter(|&i| !lawful(i)).count()).unwrap_or(u32::MAX);
             out.covered_depth_ticks = (0..depth.len()).rposition(lawful).map_or(0, |index| index as u64 + 1);
-            let deep = (0..depth.len()).rev().filter_map(|index| lawful(index).then_some(-((index + 1) as i64)));
-            // The price interval may span many ticks. Admit the real
-            // levels before enumerating it, with no duplicate price vector.
-            let count = usize::try_from(spread).ok()
-                .and_then(|n| n.checked_add(depth.len() - lawless))
-                .and_then(|n| n.checked_add(usize::from(tracked.is_some())))
-                .ok_or("candidate price count overflow")?;
+            let count = 1 + usize::from(tracked.is_some());
             super::inventory::reserve_solver_items::<Level>(work, count)?;
             out.levels.try_reserve_exact(count).map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: candidate levels"))?;
-            for improve_ticks in tracked.into_iter().chain(deep).chain(0..spread) {
+            for improve_ticks in tracked.into_iter().chain(std::iter::once(0)) {
                 let Ok(price_ticks) = price(best, side, improve_ticks) else { continue };
                 let (least, most) = sizes(side, price_ticks, amend)?;
                 let minimum = least.max(1);
@@ -492,7 +490,7 @@ impl CandidateDomain {
                 out.levels.push(Level { improve_ticks, price_ticks, minimum, maximum: most.min(room) });
             }
         }
-        Ok(Self { sides })
+        Ok(Self { sides, ask_first: false })
     }
 
     /// Whether a relative plan is in the domain: each command's side
@@ -610,12 +608,12 @@ impl CandidateDomain {
             let split = shell == start;
             let [begin, ask_begin, bid_begin] = if split && !wrapping { saved } else { [0; 3] };
             let [end, ask_end, bid_end] = if split && wrapping { saved } else { [2, u128::MAX, u128::MAX] };
-            for side in begin.min(2)..end.min(2) {
-                let side = side as usize;
+            for slot in begin.min(2)..end.min(2) {
+                let side = slot as usize ^ usize::from(self.ask_first);
                 if shell < counts[side] {
-                    *cursor = save(shell, side as u128, 0, 0);
+                    *cursor = save(shell, slot, 0, 0);
                     step(&[option(side, shell).0], work)?;
-                    *cursor = save(shell, side as u128 + 1, 0, 0);
+                    *cursor = save(shell, slot + 1, 0, 0);
                     if dominated() { return Ok(()); }
                 }
             }

@@ -23,6 +23,7 @@ use crate::joint::control::{Action, Command, OrderKey, Plan};
 /// The laws a decision stages with, shared by the release exposure and
 /// the decision itself.
 pub(crate) struct DecisionLaw<'a> {
+    pub hints: [u64; 2],
     pub phases: &'a CommandPhases<'a>,
     /// The cut's public condition leaf (`pipeline::cut_condition`).
     pub condition: usize,
@@ -404,7 +405,12 @@ fn cut_domain(cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, work: &mut dyn Sol
         }
         Ok((least, capacity.min(most)))
     };
-    let domain = CandidateDomain::of(&observed, &law.domain, cut.tick_atoms, sizes, work)?;
+    let mut domain = CandidateDomain::of(&observed, &law.domain, cut.tick_atoms, sizes, work)?;
+    domain.ask_first = cut.ask_first;
+    for (side, hint) in domain.sides.iter_mut().zip(law.hints) { side.hint = hint; }
+    if cut.inventory_lots != 0 {
+        domain.sides[usize::from(cut.inventory_lots > 0)].flatten_lots = cut.inventory_lots.unsigned_abs();
+    }
     Ok((observed, domain, filled))
 }
 
@@ -1026,7 +1032,7 @@ impl Exposure {
 /// representative order, so the rows a decision needs most are published
 /// before the work runs out.
 pub(crate) fn exposure(
-    prefix: usize, cursor: &mut [u64; 4],
+    prefix: usize, cursor: &mut [u64; 4], send_now: bool,
     cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, previous: Option<&Candidate>,
     legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>, work: &mut dyn SolverWork,
 ) -> Result<Exposure> {
@@ -1041,7 +1047,7 @@ pub(crate) fn exposure(
     // compare each to Keep at that same cut and take the least bound.
     let (_, cuts) = super::select::inventory_cuts(cut, work)?;
     let stop = std::cell::Cell::new(None);
-    let (ended, coverage) = visit_staged(cursor, &cuts, law, None, previous, legal, false, work, &stop, &false.into(), &[false; 2].into(), &mut |plan, relative, _, work| {
+    let (ended, coverage) = visit_staged(cursor, &cuts, law, None, previous, legal, send_now, work, &stop, &false.into(), &[false; 2].into(), &mut |plan, relative, _, work| {
         let (candidate, staged) = match plan {
             StagedPlan::Staged(candidate, staged) => (candidate, staged),
             StagedPlan::Unvalued(_, reason) => {

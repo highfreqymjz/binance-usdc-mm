@@ -80,6 +80,10 @@ impl Impact {
             if let Some(order) = core.orders[side] {
                 let lots = self.service[side];
                 let price_ticks = order.price_ticks;
+                let price = price_ticks.checked_mul(tick).ok_or("packet order price overflow")?;
+                if lots.saturating_sub(order.ahead) < order.remaining && super::beyond(side,next[side],price) {
+                    next[side]=price;
+                }
                 if lots > 0 {
                     serve = Some(Change::Serve {
                         side,
@@ -112,7 +116,7 @@ impl Impact {
             return Err("Unknown: joint packet impact outside the book".into());
         }
         changes.push(Change::EconomicBbo(Some(next)));
-        Ok(JointMark {
+        Ok(JointMark { driver: 0,
             probability,
             changes,
             condition: core.market,

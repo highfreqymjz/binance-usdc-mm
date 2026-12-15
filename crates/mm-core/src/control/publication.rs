@@ -40,6 +40,7 @@ pub(crate) struct FundingSettlement {
 }
 
 pub(crate) struct ReleaseInputs<'a> {
+    pub first_frontier: bool,
     pub protective: bool,
     pub widened: bool,
     pub reprice: bool,
@@ -166,6 +167,10 @@ pub enum CoverageFailure {
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReleaseStages {
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub absorption: Option<super::absorption::Absorption>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub disposal_absorption: Option<super::absorption::Absorption>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub expansion_stop: Option<super::kernel::generator::ExpansionStop>,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -406,6 +411,14 @@ impl PublishedValue {
                 *live |= row.is_some();
             }
         }
+        // Rolling delivery has no future calendar cuts. Continuation-only
+        // rows belong to the solver cache, not the live reader or WAL.
+        // Preserve calendar pieces with their distinct funding cursors.
+        if self.rolling {
+            for (live, node) in readable.iter_mut().zip(&self.representatives.nodes) {
+                *live &= node.exposure > 0.;
+            }
+        }
         let count = readable.iter().filter(|&&live| live).count();
         reserve_solver_items::<(ModelState, usize)>(work, count)?;
         reserve_solver_items::<ReleasedPiece>(work, self.pieces.len())?;
@@ -416,6 +429,9 @@ impl PublishedValue {
         for piece in &mut self.pieces {
             let mut mask = readable.iter();
             piece.moments.rows.retain(|_| mask.next().copied().unwrap_or(false));
+            if self.rolling {
+                piece.moments.compact(work)?;
+            }
         }
         let mut rows_by_state: Vec<usize> = (0..rows.len()).collect();
         rows_by_state.sort_unstable_by_key(|&row| rows[row]);
@@ -429,6 +445,7 @@ impl PublishedValue {
             work.charge(count.saturating_mul(2).saturating_add(slots.saturating_mul(slots.max(1).ilog2() as usize + 2)))?;
         }
         let table = ReleasedTable {
+            size_hints: [0; 2],
             valuation_touch: valuation_touch.clone(),
             expansion_pending: false,
             merged_memory_mass: self.merged_memory_mass,
@@ -471,6 +488,8 @@ impl PublishedValue {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReleasedTable {
+    #[serde(default, skip_serializing_if = "no_size_hints")]
+    pub(crate) size_hints: [u64; 2],
     /// Diagnostic provenance only. Individual states still have to project.
     pub(crate) valuation_touch: super::market::Touch,
     /// Request another exposure pass after truncation or once new
@@ -600,6 +619,45 @@ struct TimeWindow {
 }
 
 impl ReleasedMoments {
+    // Preserve aliases and the original span for unresolved mass. The
+    // carry can still own the full columns and must never be mutated.
+    fn compact(&mut self, work: &mut dyn SolverWork) -> Result<()> {
+        let n = self.mean_ceiling.len();
+        let count = self.rows.len();
+        if n <= count {
+            self.rows.shrink_to_fit();
+            return Ok(());
+        }
+        work.charge(count.saturating_mul(count.max(1).ilog2() as usize + 2)
+            .saturating_add(count.saturating_mul(self.nodes.len() + 5)))?;
+        reserve_solver_items::<usize>(work, count)?;
+        let mut keep = Vec::with_capacity(count);
+        keep.extend(self.rows.iter().flatten().copied());
+        keep.sort_unstable();
+        keep.dedup();
+        if keep.last().is_some_and(|&i| i >= n) { return Err("invalid release index".into()); }
+        for i in self.rows.iter_mut().flatten() {
+            *i = keep.binary_search(i).map_err(|_| "missing delivery column")?;
+        }
+        self.rows.shrink_to_fit();
+        fn select<T: Copy>(source: &[T], keep: &[usize], work: &mut dyn SolverWork) -> Result<Vec<T>> {
+            reserve_solver_items::<T>(work, keep.len())?;
+            let mut out = Vec::with_capacity(keep.len());
+            for &i in keep {
+                out.push(*source.get(i).ok_or("short delivery column")?);
+            }
+            Ok(out)
+        }
+        self.mean_ceiling = select(&self.mean_ceiling, &keep, work)?;
+        self.unresolved = select(&self.unresolved, &keep, work)?;
+        if !self.maker_floor.is_empty() { self.maker_floor = select(&self.maker_floor, &keep, work)?; }
+        if !self.maker_ceiling.is_empty() { self.maker_ceiling = select(&self.maker_ceiling, &keep, work)?; }
+        for node in &mut self.nodes {
+            node.moments = Arc::new(select(node.moments.as_slice(), &keep, work)?);
+        }
+        Ok(())
+    }
+
     /// Assemble a piece's moments with the row ceilings and the hull its
     /// reads bound spans by: each node's value widened by the moment
     /// slopes over the largest gap between consecutive node times (a read
@@ -868,6 +926,8 @@ impl PartialEq for PendingPosts {
     fn eq(&self, _: &Self) -> bool { true }
 }
 
+fn no_size_hints(hints: &[u64; 2]) -> bool { *hints == [0; 2] }
+
 impl ReleasedTable {
     /// The builder either keeps the exact fitted boxes or collapses
     /// them to the single unbounded box with a cash certificate.
@@ -1035,7 +1095,11 @@ impl ReleasedTable {
             // These serialized values can prune a complete joint region.
             // Check them against the actual moment nodes before use.
             let (ceilings, hull) = ReleasedMoments::bounds(&piece.moments.rows, piece.moments.moment_slopes, nodes)?;
-            if ceilings != piece.moments.mean_ceiling || hull != piece.moments.hull
+            // The original full-law hull may be wider after projection.
+            // Never accept a narrower span, even on replay.
+            let span = piece.moments.hull;
+            if ceilings != piece.moments.mean_ceiling
+                || span.mean.hull(hull.mean) != span.mean || span.second.hull(hull.second) != span.second
                 || piece.start_ns >= piece.end_ns || nodes.len() < 2
                 || piece.moments.validate(n).is_err()
                 || piece.reference_wealth.validate().is_err() || piece.reference_wealth.lower <= 0.0
@@ -1859,7 +1923,7 @@ fn moment_disposal(
         }
         apply_boundary(&segment.boundary, &segment.certified, &mut moments, work)?;
         let accelerated = if let Some(settled) = final_settlement.take() {
-            super::local::finite_tail(segment.rows.reward_rows()?, &settled, segment.duration, &moments, tolerance, work)?
+            super::local::finite_tail(segment.rows.reward_rows()?, &settled, segment.duration, &moments, tolerance, inputs.contract, segment.boundary.iter().any(Option::is_some), &mut stages.disposal_absorption, work)?
         } else { None };
         let propagated = match accelerated {
             Some(values) => (values, poisson),
@@ -1974,6 +2038,7 @@ fn ordinary_rows(
     support_ends: &[usize], work: &mut dyn SolverWork,
 ) -> Result<(JointRows, usize, Option<super::kernel::generator::ExpansionStop>)> {
     let mut rows = super::kernel::generator::RowAssembly::default();
+    rows.first_frontier = inputs.first_frontier;
     rows.prior_rows = inputs.prior_rows.cloned();
     rows.shared_horizon_ns = (inputs.rolling && inputs.funding.is_empty()
         && inputs.operating_end_ns < inputs.cutoff_ns).then_some(inputs.operating_end_ns - inputs.now_ns);
@@ -2212,7 +2277,7 @@ fn ordinary_moment_piece(
                 let state = physical(i);
                 super::terminal::settled_wealth_is_final(&state.core)
             }).collect();
-            super::local::finite_tail(marked, &settled, time, &terminal_moments, tolerance, work)?
+            super::local::finite_tail(marked, &settled, time, &terminal_moments, tolerance, inputs.contract, boundary.iter().any(Option::is_some), &mut stages.absorption, work)?
         };
         if let Some(values) = tail {
             terminal_moments = values;
@@ -2628,6 +2693,8 @@ pub(crate) fn build(
         let remaining = work.time_left();
         let refused = work.refusals();
         stages.horizons = stages.horizons.saturating_add(1);
+        stages.absorption = None;
+        stages.disposal_absorption = None;
         stages.residual_rows = 0;
         stages.compared_rows = 0;
         stages.changed_rows = 0;
@@ -2968,4 +3035,67 @@ impl SharedOrdinary {
             stages: *stages, coverage: (false, 0),
         })
     }
+}
+
+// Fixed-horizon local evaluation. Never optimize H independently of the
+// installed release. No persistent publication or prior cache is created.
+pub(crate) fn live_support(
+    cut: &super::select::ControlInputs<'_>, model: &super::model::Model,
+    continuation: &super::snapshot::LocalContinuation, exposure: &super::decide::Exposure,
+    work: &mut dyn SolverWork,
+) -> Result<ReleasedTable> {
+    let table = continuation.released.as_ref().ok_or("Unknown: missing operating mandate")?;
+    let funding = continuation.funding_evidence.as_ref().ok_or("Unknown: missing Funding evidence")?;
+    if !table.rolling || !funding.settlements.is_empty() || !funding.disposal.is_empty()
+        || exposure.baseline.is_empty() || exposure.candidates.is_empty() {
+        return Err("Unknown: no homogeneous local support".into());
+    }
+    let shift = continuation.calendar_shift_ns(cut.now_ns);
+    let advance = |t: u64| t.checked_add(shift).ok_or("local calendar overflow");
+    let bridge_ns = advance(table.bridge_ns)?;
+    let operating_end_ns = advance(table.operating_end_ns)?;
+    let cutoff_ns = advance(funding.disposal_cutoff_ns)?;
+    if !(cut.now_ns < bridge_ns && bridge_ns <= operating_end_ns && operating_end_ns <= cutoff_ns) {
+        return Err("Unknown: local calendar mismatch".into());
+    }
+    let mark = continuation.official_mark_risk.as_ref().ok_or("Unknown: missing mark evidence")?;
+    let wealth = exposure.wealth.ok_or("Unknown: missing wealth")?;
+    let budget = super::value::reward_moments::finite_utility(
+        Interval::point(cut.money_per_lot_tick).div_positive(wealth)?)?.lower;
+    if !budget.is_finite() || budget <= 0. { return Err("Unknown: invalid wealth resolution".into()); }
+    let tick = cut.tick_atoms;
+    let (economics, maker_until) = RowEconomics::ordinary(cut.contract, model, tick, cut.now_ns)?;
+    let (disposal, taker_until) = RowEconomics::disposal(cut.contract, model, tick, cut.now_ns)?;
+    if [maker_until, taker_until].into_iter().flatten().any(|t| t < bridge_ns) {
+        return Err("Unknown: local horizon exceeds fee validity".into());
+    }
+    let owned = super::kernel::market_events::ProductionLaw::from_model(
+        model, mark, tick, &table.condition_partition, None, work)?;
+    let law = owned.as_law();
+    if law.phases != &table.command_phases { return Err("Unknown: command phases changed".into()); }
+    let reference = ReferencePolicy {
+        tick_atoms: tick, absorption: Some(super::reference::AbsorptionLegality::of(cut.contract)),
+    };
+    let inputs = ReleaseInputs {
+        first_frontier: true, protective: cut.protective, widened: false, reprice: true,
+        prior_values: None, prior_rows: None, market_clock_ns: None, track_volume: false,
+        law: &law, economics: &economics, disposal_economics: &disposal, contract: cut.contract,
+        baseline: &exposure.baseline, candidates: &exposure.candidates, publication_reserve_ns: 0,
+        refine_ranking: false, incumbent: None, same_bookings: false, wealth,
+        exposure_ended: exposure.ended.as_deref(), now_ns: cut.now_ns, operating_end_ns,
+        bridge_ns, cutoff_ns, funding: &[], budget, rolling: true, reference: &reference,
+    };
+    reference_wealth(&inputs)?;
+    let mut shared = SharedOrdinary::build(&inputs, work)?;
+    let mut stages = ReleaseStages { expansion_stop: shared.expansion_stop, ..Default::default() };
+    let mut value = shared.finish(&inputs, bridge_ns, work, &mut stages)?;
+    if table.merged_memory_mass.is_some() {
+        let proposed = model.market.conditional_exposure.partition.as_ref().unwrap_or(&table.condition_partition);
+        let seconds = (((cutoff_ns - cut.now_ns) as f64).next_up() / 1e9).next_up();
+        let counts = super::condition::projection::merged(model, proposed, &cut.memory_h, seconds, work)?;
+        value.enclose_merge(&inputs, &law, counts, work)?;
+    }
+    let mut local = value.take_table(tick, &cut.touch, &table.condition_partition, table.command_phases.clone(), work)?;
+    local.size_hints = table.size_hints;
+    Ok(local)
 }

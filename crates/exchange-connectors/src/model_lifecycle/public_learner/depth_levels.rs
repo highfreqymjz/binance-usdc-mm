@@ -1,7 +1,7 @@
 //! The number of book levels of the depth imbalance covariate (final design
 //! §3, §7: no fixed count), chosen on prospective evidence.
 //!
-//! Every level count L the book covers on both sides is a candidate. A full
+//! Compare dyadic scales and retain the installed depth across migrations. A full
 //! Hawkes fit per L is beyond a 2 vCPU host, so the selection compares the
 //! counts under one declared approximation: the excitation is the one of
 //! the law in force (λ = baseline + excitation, the excitation from the
@@ -27,6 +27,25 @@ use super::*;
 use mm_core::control::model::ScoreGain;
 use std::collections::BTreeMap;
 
+type Samples = BTreeMap<usize, Option<f64>>;
+
+fn read_previous<'de, D: serde::Deserializer<'de>>(d: D)
+    -> std::result::Result<Option<(f64, Samples)>, D::Error>
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum History { Sparse(BTreeMap<String, Option<f64>>), Dense(Vec<Option<f64>>) }
+    let Some((time, values)) = Option::<(f64, History)>::deserialize(d)? else { return Ok(None) };
+    let values = match values {
+        History::Dense(values) => values.into_iter().enumerate()
+            .filter_map(|(i, x)| (i+1).is_power_of_two().then_some((i+1, x))).collect(),
+        History::Sparse(values) => values.into_iter().map(|(k, x)|
+            k.parse::<usize>().map(|n| (n, x)).map_err(serde::de::Error::custom))
+            .collect::<std::result::Result<_, D::Error>>()?,
+    };
+    Ok(Some((time, values)))
+}
+
 /// One candidate count's baseline weights per channel and their
 /// accumulated Gauss–Newton information (symmetric 2 × 2: a, b, c).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -49,8 +68,8 @@ pub(in crate::model_lifecycle) struct DepthLevels {
     pub dropped: Vec<usize>,
     pub uncovered: u64,
     /// The previous record's model time and imbalances, within one run.
-    #[serde(deserialize_with = "Option::deserialize")]
-    previous: Option<(f64, Vec<Option<f64>>)>,
+    #[serde(deserialize_with = "read_previous")]
+    previous: Option<(f64, Samples)>,
     /// Times the count in force changed, and the receipt of the last
     /// change: from it until a fit with the new count is adopted the law
     /// in force stays published, frozen, while a new window collects.
@@ -87,7 +106,7 @@ impl DepthLevels {
     /// count that comes in force, if one does.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn observe(
-        &mut self, time: f64, receive_ns: u64, imbalances: &[Option<f64>], channel: Option<usize>,
+        &mut self, time: f64, receive_ns: u64, imbalances: &Samples, channel: Option<usize>,
         parameters: &Parameters, memory: Option<&mm_core::joint::hawkes::Memory>, features: &[f64],
         forgetting_per_second: f64,
     ) -> Result<Option<usize>> {
@@ -99,7 +118,10 @@ impl DepthLevels {
         // degrade the Trader's market memory, `MarketState::observe_book`),
         // even the count in force. A wider book after the next snapshot
         // does not bring it back.
-        let covered = imbalances.len();
+        let covered = imbalances.keys().next_back().copied().unwrap_or(0);
+        let installed = self.in_force;
+        self.candidates.retain(|&l, _| l.is_power_of_two() || l == installed);
+        self.gains.retain(|&l, _| l.is_power_of_two() || l == installed);
         let uncovered: Vec<usize> = self.candidates.keys().copied().filter(|&levels| levels > covered)
             .chain((self.in_force > covered && !self.candidates.contains_key(&self.in_force)).then_some(self.in_force))
             .collect();
@@ -115,24 +137,25 @@ impl DepthLevels {
         // a scored alternative starts a new run at the observed depth.
         if covered > 0 && self.in_force > covered {
             let next = self.candidates.keys().copied()
-                .filter(|&levels| levels <= covered && imbalances[levels - 1].is_some())
+                .filter(|&levels| imbalances.get(&levels).is_some_and(Option::is_some))
                 .filter_map(|levels| self.gains.get(&levels).map(|gain| (levels, gain.sum)))
                 .max_by(|a, b| a.1.total_cmp(&b.1))
                 .map(|(levels, _)| levels);
             let next = match next {
                 Some(levels) => levels,
-                None => imbalances.iter().enumerate().rev()
-                    .find_map(|(index, value)| (value.is_some() && !self.dropped.contains(&(index + 1))).then_some(index + 1))
+                None => imbalances.iter().rev()
+                    .find_map(|(&level, value)| (value.is_some() && !self.dropped.contains(&level)).then_some(level))
                     .ok_or("no observable depth candidate after coverage loss")?,
             };
             self.in_force = next;
             self.gains.clear();
             self.changes = self.changes.saturating_add(1);
             self.changed_ns = Some(receive_ns);
-            self.previous = Some((time, imbalances.to_vec()));
+            self.previous = Some((time, imbalances.clone()));
             return Ok(Some(next));
         }
-        for levels in 1..=covered {
+        for &levels in imbalances.keys() {
+            if !levels.is_power_of_two() && levels != self.in_force { continue; }
             if self.dropped.contains(&levels) || self.candidates.contains_key(&levels) {
                 continue;
             }
@@ -149,7 +172,7 @@ impl DepthLevels {
             self.gains.remove(&largest);
             self.dropped.push(largest);
         }
-        let previous = self.previous.replace((time, imbalances.to_vec()));
+        let previous = self.previous.replace((time, imbalances.clone()));
         let Some((then, held)) = previous else { return Ok(None) };
         let seconds = time - then;
         if !(seconds.is_finite() && seconds >= 0.0) {
@@ -171,7 +194,7 @@ impl DepthLevels {
         };
         let mut scores = BTreeMap::new();
         for (&levels, candidate) in &mut self.candidates {
-            let Some(Some(x)) = held.get(levels - 1).copied() else { continue };
+            let Some(Some(x)) = held.get(&levels).copied() else { continue };
             let z = [1.0, x];
             let mut score = 0.0;
             for (index, channel_law) in parameters.channels.iter().enumerate() {

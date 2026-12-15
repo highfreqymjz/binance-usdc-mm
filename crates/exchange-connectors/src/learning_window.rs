@@ -117,8 +117,8 @@ pub(crate) struct PublicRun {
 pub(crate) struct PublicPiece {
     pub start: f64,
     pub continues: bool,
-    /// The depth imbalance at every covered level count (element L − 1).
-    pub imbalances: Vec<Option<f64>>,
+    /// The depth imbalance at each sampled count, keyed by level count.
+    pub imbalances: BTreeMap<usize, Option<f64>>,
     pub event: PublicEvent,
 }
 
@@ -265,7 +265,7 @@ impl Assembler {
         &mut self,
         state: &mm_core::engine::State,
         batch: &crate::session::LearningReceipt<'_>,
-    ) -> Result<Option<(f64, f64, [f64; mm_core::control::model::MARKET_COVARIATES], bool, Vec<Option<f64>>)>> {
+    ) -> Result<Option<(f64, f64, [f64; mm_core::control::model::MARKET_COVARIATES], bool, BTreeMap<usize, Option<f64>>)>> {
         let frame = batch.frame;
         if let Some(reason) = &batch.training_exclusion {
             return Err(format!("training receipt excluded: {reason}"));
@@ -338,7 +338,7 @@ impl Assembler {
             .ok_or("traded market depth imbalance unavailable")?;
         // Every covered level count, for the selection of the count
         // (`public_learner::DepthLevels`); the gate reads the one in force.
-        let imbalances = mm_core::control::market::depth_imbalances(&state.book, own);
+        let imbalances = mm_core::control::market::depth_imbalances(&state.book, own, self.levels);
         let continues = self.public_start.is_some();
         let start = *self.public_start.get_or_insert(time);
         if !continues {
@@ -362,13 +362,9 @@ pub(crate) fn own_ambiguous_within(state: &mm_core::engine::State, levels: usize
     let Some(coverage) = book.coverage.as_ref() else { return Ok(false) };
     let own = state.own_displayed_bounds()?;
     let lot = i128::from(state.config.contract.units().lot.max(1));
-    let sides: [(i64, Vec<(i64, i64)>); 2] = [
-        (1, book.bids.iter().rev().take_while(|(price, _)| **price >= coverage.bid_floor).map(|(p, q)| (*p, *q)).collect()),
-        (-1, book.asks.iter().take_while(|(price, _)| **price <= coverage.ask_ceiling).map(|(p, q)| (*p, *q)).collect()),
-    ];
-    for (side, walked) in sides {
+    let ambiguous = |side: i64, walked: &mut dyn Iterator<Item = (&i64, &i64)>| -> Result<bool> {
         let mut external_levels = 0;
-        for (index, (price, quantity)) in walked.into_iter().enumerate() {
+        for (index, (&price, &quantity)) in walked.enumerate() {
             if index >= levels && external_levels >= 2 {
                 break;
             }
@@ -380,6 +376,8 @@ pub(crate) fn own_ambiguous_within(state: &mm_core::engine::State, levels: usize
                 external_levels += 1;
             }
         }
-    }
-    Ok(false)
+        Ok(false)
+    };
+    Ok(ambiguous(1, &mut book.bids.iter().rev().take_while(|(p,_)| **p >= coverage.bid_floor))?
+        || ambiguous(-1, &mut book.asks.iter().take_while(|(p,_)| **p <= coverage.ask_ceiling))?)
 }

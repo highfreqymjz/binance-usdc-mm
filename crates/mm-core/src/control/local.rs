@@ -28,7 +28,7 @@ fn empty_cash() -> Cash {
     }
 }
 
-fn buffer<T: Clone>(n: usize, value: T, work: &mut dyn SolverWork) -> Result<Vec<T>> {
+pub(super) fn buffer<T: Clone>(n: usize, value: T, work: &mut dyn SolverWork) -> Result<Vec<T>> {
     work.charge(n)?;
     reserve_solver_items::<T>(work, n)?;
     let mut out = Vec::new();
@@ -129,6 +129,9 @@ pub(crate) fn one_exit(
 struct FiniteCut<'a> {
     time: I,
     end: &'a [Option<Cash>],
+    contract: &'a crate::contracts::Contract,
+    includes_boundary: bool,
+    report: &'a mut Option<super::absorption::Absorption>,
 }
 
 fn solve_tail(
@@ -176,15 +179,42 @@ fn solve_tail(
             return Err("Unknown: dead end before settlement".into());
         }
         rates[i] = rate;
-        live[i] = one();
         beta = beta.max(cost.div_positive(rate)?.upper);
         coupling = coupling.max(cost.upper);
         slowest = slowest.min(rate.lower);
     }
     // ||(Id-P)^-1||∞ <= k/(1-||P^k||∞). The transient matrix
     // omits self transitions, retaining their cash in the forcing.
+    let order = super::absorption::order(rows, settled, work)?;
+    // Reuse the live scratch as an integer path length. A zero transient
+    // successor hasn't been solved yet, so fall back to the general proof.
     let mut gain = None;
-    for k in 1..=n {
+    live.fill(z());
+    let mut longest = 0usize;
+    let mut triangular = true;
+    for &i in &order {
+        if settled[i] { continue; }
+        work.charge(rows[i].marks.len().saturating_add(1))?;
+        let mut depth = 1usize;
+        for edge in &rows[i].marks {
+            if edge.target == i || settled[edge.target] { continue; }
+            let d = live[edge.target].lower as usize;
+            if d == 0 { triangular = false; break; }
+            depth = depth.max(d + 1);
+        }
+        if !triangular { break; }
+        longest = longest.max(depth);
+        live[i] = I::point(depth as f64);
+    }
+    if triangular && longest > 0 {
+        // P^longest = 0. No need to visit every edge once per layer.
+        gain = Some((longest, I::from_integer(longest as i128)));
+    } else {
+        for (x, closed) in live.iter_mut().zip(settled) {
+            *x = if *closed { z() } else { one() };
+        }
+    }
+    for k in 1..=if gain.is_some() { 0 } else { n } {
         work.charge(n)?;
         let mut alpha = 0f64;
         for (i, row) in rows.iter().enumerate() {
@@ -206,6 +236,7 @@ fn solve_tail(
         std::mem::swap(&mut live, &mut survival);
     }
     let (k, g) = gain.ok_or("Unknown: absorption unproved")?;
+    let survival_upper;
     let correction = {
         // v = sum_{j<k} P^j 1 satisfies 1 <= v <= k and Qv <= -slowest/g v.
         // The cross term propagates on both sides of B, so the bound on
@@ -213,6 +244,7 @@ fn solve_tail(
         let prefactor = I::from_integer(k as i128);
         let envelope = cut.time.scale(-slowest)?.div_positive(g)?.exp()?.mul(prefactor)?;
         let survival = envelope.min(one());
+        survival_upper = survival.upper;
         let convolution = envelope.mul(prefactor)?.min(one());
         // ||m|| <= g beta. Bound the square with its own forcing term.
         let fixed = current.iter().fold([0.0_f64; 2], |v, c| {
@@ -243,6 +275,15 @@ fn solve_tail(
         }
         [first, second]
     };
+    // A block sweep is a proposal, never the error certificate. Use a
+    // simultaneous residual below so that same-layer cycles, sign flips
+    // and races that increase inventory retain their original equations.
+    for &i in &order {
+        if settled[i] { continue; }
+        work.charge(1 + rows[i].marks.len())?;
+        let v = exit(i, &rows[i], &current, None)?.limit;
+        current[i] = v;
+    }
     loop {
         work.charge(n)?;
         let (mut r1, mut r2, mut changed) = (0f64, 0f64, false);
@@ -276,6 +317,17 @@ fn solve_tail(
                 c.second = c.second.add(band(e2.upper)?)?.max(z());
                 c.validate()?;
             }
+            // Diagnostics cannot consume the remaining publication budget.
+            // Admit only if the entire bounded pass fits.
+            let visits = rows.iter().fold(n.saturating_mul(6), |v,r| v.saturating_add(r.marks.len().saturating_mul(3)));
+            let bytes = n.saturating_mul(std::mem::size_of::<[I;4]>());
+            if visits <= work.remaining() && work.memory_left().is_none_or(|m| m >= bytes as u64) {
+                let before = work.refusals();
+                *cut.report = super::inventory::with_workspace(work, |_|0, |work|
+                    super::absorption::occupation(rows, settled, &order, &rates, g,
+                        survival_upper, cut.contract, cut.includes_boundary, work)).ok();
+                if work.refused_since(before) { work.recovered(); }
+            }
             return Ok(current);
         }
         if !changed {
@@ -289,7 +341,8 @@ fn solve_tail(
 /// interval covering every remaining time. A zero rate proves neither.
 pub(super) fn finite_tail(
     rows: &[Row], settled: &[bool], time: I, end: &[Option<Cash>], tolerance: Cash,
-    work: &mut dyn SolverWork,
+    contract: &crate::contracts::Contract, includes_boundary: bool,
+    report: &mut Option<super::absorption::Absorption>, work: &mut dyn SolverWork,
 ) -> Result<Option<Vec<Option<Cash>>>> {
     if rows.len() != end.len() || settled.len() != end.len() || !settled.contains(&true)
         || !settled.contains(&false) || end.iter().any(Option::is_none)
@@ -305,7 +358,7 @@ pub(super) fn finite_tail(
     let mut output = buffer(rows.len(), None, work)?;
     let before = work.refusals();
     let base = work.held_bytes();
-    let result = solve_tail(rows, settled, tolerance, FiniteCut { time, end }, work);
+    let result = solve_tail(rows, settled, tolerance, FiniteCut { time, end, contract, includes_boundary, report }, work);
     let current = match result {
         Ok(current) => current,
         Err(error) => {

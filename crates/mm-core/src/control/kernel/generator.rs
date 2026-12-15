@@ -435,6 +435,10 @@ impl Observable {
 /// the Trader observes it (a public stream message or a private report).
 #[derive(Clone, Debug)]
 pub(crate) struct JointMark {
+    /// Positive ordinal of the external print before private service,
+    /// depth and receipt splitting. Local to this event. Zero means
+    /// unidentifiable (including compounded packets), hence no tilt.
+    pub driver: usize,
     pub probability: f64,
     pub changes: Vec<Change>,
     pub condition: usize,
@@ -1680,6 +1684,7 @@ pub(crate) struct RowAssembly {
     edges: usize,
     final_slot: bool,
     interrupted: bool,
+    pub(crate) first_frontier: bool,
     pub(crate) local_floor: Option<usize>,
     pub(crate) priced_floor: usize,
     pub(crate) shared_horizon_ns: Option<u64>,
@@ -1812,6 +1817,14 @@ impl RowAssembly {
             if next == added_seeds && disposal_horizon.is_some() {
                 frontier_size = (representatives.nodes.len() - first).max(1);
                 local_floor = local_floor.map(|min| min.max(frontier_size));
+            }
+            // A live miss may visit the seed plans and their immediate
+            // successors (including acceptance). Do not recursively grow
+            // their physical future on the event thread. The monetary
+            // solver still needs a certified first-exit bound for each leaf.
+            if self.first_frontier && next >= frontier_size && next >= added_seeds {
+                self.stop = Some(ExpansionStop::Frontier);
+                break;
             }
             // Expand every seed, then stop at the first frontier for which
             // every remaining branch has a finite certificate estimate.

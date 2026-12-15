@@ -861,11 +861,13 @@ impl StageCut {
         // Add the newly sent requests to the same coupling as outstanding
         // requests. A simultaneous response and a delayed one may share a
         // connection. Keep the most diffuse coordinate across all factors.
+        let mut direct = self.sides.iter().all(SideLaw::no_hidden_fill);
         let mut retained = self.retained_mismatch;
         let mut error = self.probability_tv;
         for &(side, command) in &sends {
             sent_now[side] = Some(command);
             let [accept, cancel, reject] = phases.of(command.kind)?.immediate;
+            direct &= [accept, cancel, reject] == [0.; 3];
             let delayed = (1. - (accept + cancel + reject)).max(0.);
             let masses = [accept, cancel, reject, delayed];
             if masses.iter().filter(|&&p| p > 0.).count() > 1 {
@@ -887,6 +889,22 @@ impl StageCut {
         // by entry at its real type (`reserve_tree_entry`).
         type Key = (ModelState, [u64; 2]);
         let mut merged: std::collections::BTreeMap<Key, (Interval, Interval)> = std::collections::BTreeMap::new();
+        // Without fills or immediate effects, queue and phase coordinates
+        // survive unchanged. Write directly to the output, keeping only
+        // interval masses alongside it instead of a second tree of states.
+        let mut states = Vec::<Branch>::new();
+        let mut weights = Vec::<Interval>::new();
+        if direct {
+            let count = self.sides.iter().try_fold(self.reduce_phase.len(), |n, side| {
+                n.checked_mul(side.queue.as_ref().map_or(1, Vec::len))?
+                    .checked_mul(side.phases.as_ref().map_or(1, Vec::len))
+            }).ok_or("staged support overflow")?;
+            if count > work.remaining() { work.charge(count)?; }
+            super::inventory::reserve_solver_items::<Branch>(work, count)?;
+            super::inventory::reserve_solver_items::<Interval>(work, count)?;
+            states.try_reserve_exact(count).map_err(|_| super::inventory::allocation_refused(work, "staged branch allocation failed"))?;
+            weights.try_reserve_exact(count).map_err(|_| super::inventory::allocation_refused(work, "staged mass allocation failed"))?;
+        }
         let per_atom = sends.len().saturating_add(1);
         for &(reduce_phase, reduce_mass) in &self.reduce_phase {
         for (ahead, fill, phase, factors) in joint_atoms(&self.sides) {
@@ -963,6 +981,11 @@ impl StageCut {
                 reduce.phase = reduce_phase;
             }
             let state = ModelState { print_exit: false, core, phase, funding_cursor: 0 };
+            if direct {
+                states.push(Branch { state, wealth: cut.economic_wealth, cash, mass: 0. });
+                weights.push(mass);
+                continue;
+            }
             immediate_answers_into(0, state, cash, mass, sent_now, phases, cut, send_ns, work, &mut |state, cash, mass, work| {
                 if mass.lower <= 0.0 { return Err("Unknown: invalid immediate answer mass".into()); }
                 let key = (state, [cash.lower.to_bits(), cash.upper.to_bits()]);
@@ -976,28 +999,31 @@ impl StageCut {
             })?;
         }
         }
-        let total = merged.values().try_fold(Interval::point(0.0), |sum, (_, mass)| sum.add(*mass))?;
-        if total.lower <= 0.0 {
-            return Err("staged state law has no mass".into());
+        if !direct {
+            super::inventory::reserve_solver_items::<Branch>(work, merged.len())?;
+            super::inventory::reserve_solver_items::<Interval>(work, merged.len())?;
+            states.try_reserve_exact(merged.len()).map_err(|_| super::inventory::allocation_refused(work, "staged branch allocation failed"))?;
+            weights.try_reserve_exact(merged.len()).map_err(|_| super::inventory::allocation_refused(work, "staged mass allocation failed"))?;
+            for ((state, _), (cash, weight)) in merged {
+                states.push(Branch { state, wealth: cut.economic_wealth, cash, mass: 0. });
+                weights.push(weight);
+            }
         }
-        super::inventory::reserve_solver_items::<Branch>(work, merged.len())?;
-        let mut states = Vec::new();
-        states.try_reserve_exact(merged.len()).map_err(|_| {
-            super::inventory::allocation_refused(work, "staged branch allocation failed")
-        })?;
+        let total = weights.iter().try_fold(Interval::point(0.), |sum, mass| sum.add(*mass))?;
+        if total.lower <= 0. { return Err("staged state law has no mass".into()); }
         // The reader normalizes the stored points again. Bound the
         // distance to both normalizations, even if the f64 sum looks exact.
         let mut l1 = Interval::point(0.0);
         let mut stored = Interval::point(0.0);
-        let singleton = merged.len() == 1;
-        for ((state, _), (cash, weight)) in merged {
+        let singleton = states.len() == 1;
+        for (branch, weight) in states.iter_mut().zip(weights) {
             let share = if singleton { Interval::point(1.0) } else { weight.div_positive(total)?.probability()? };
             let mass = share.midpoint().clamp(share.lower, share.upper);
             if mass <= 0.0 { return Err("Unknown: normalized probability underflows".into()); }
             let delta = share.sub(Interval::point(mass))?;
             l1 = l1.add(Interval::point(delta.upper.max(-delta.lower)))?;
             stored = stored.add(Interval::point(mass))?;
-            states.push(Branch { state, wealth: cut.economic_wealth, cash, mass });
+            branch.mass = mass;
         }
         let delta = stored.sub(Interval::point(1.0))?;
         l1 = l1.add(Interval::point(delta.upper.max(-delta.lower)))?;

@@ -116,7 +116,7 @@ impl MarkUpdateLaw {
             if doubled <= 0 || doubled % 2 != 0 {
                 return Err("Official Mark basis does not give a native Mark at this BBO".into());
             }
-            marks.push(JointMark {
+            marks.push(JointMark { driver: 0,
                 probability: share,
                 changes: vec![Change::OfficialMark { exact_atoms: doubled / 2 }],
                 condition,
@@ -1246,7 +1246,7 @@ impl<'a> ProductionLaw<'a> {
             disposal: model.execution.disposal_depth.as_ref(),
             touch: model.execution.touch_depth.as_ref(),
             report: model.execution.report_delay.as_ref(),
-            fill_tilt: if model.execution.price_residual.identified { model.execution.price_residual.tilt } else { [0.0; 2] },
+            fill_tilt: if model.execution.price_residual.driver_conditional && model.execution.price_residual.identified { model.execution.price_residual.tilt } else { [0.0; 2] },
             level_law_atoms: std::sync::atomic::AtomicUsize::new(0),
             resolutions: TradeResolutions::default(),
             predictions: None,
@@ -1321,7 +1321,7 @@ impl ProductionLaw<'_> {
         }
         let law = self.phases[0].as_ref().map_err(|reason| unknown(reason))?;
         let current = law.phases.get(usize::from(reduce.phase)).ok_or("reduction phase outside its law")?;
-        let mark = |changes: Vec<Change>, observed: bool| JointMark {
+        let mark = |changes: Vec<Change>, observed: bool| JointMark { driver: 0,
             probability: 1.0, changes, condition: state.core.market, phase: None, observed,
         };
         let accept = current.answer[0] + current.answer[1];
@@ -1390,7 +1390,7 @@ pub(crate) fn reduction_marks(
     let requested = command.replacement.ok_or("joint reduction lacks its size")?;
     let reducible = if side == 1 { state.core.inventory.max(0) } else { state.core.inventory.min(0) };
     let lots = requested.lots.min(reducible.unsigned_abs());
-    let mark = |probability: f64, changes: Vec<Change>| JointMark {
+    let mark = |probability: f64, changes: Vec<Change>| JointMark { driver: 0,
         probability, changes, condition: state.core.market, phase: None, observed: true,
     };
     // A competing execution can exhaust the position before the IOC
@@ -1495,7 +1495,7 @@ pub(crate) fn reduction_settlement(
     let Some(rate) = law.rate() else {
         return Err("an executed reduction awaits a report the law always gives at once".into());
     };
-    Ok(Some(PredictedEvent { rate, marks: vec![JointMark {
+    Ok(Some(PredictedEvent { rate, marks: vec![JointMark { driver: 0,
         probability: 1.0,
         changes: vec![Change::Receipt { side, command: command.id }],
         condition: state.core.market,
@@ -1611,7 +1611,7 @@ fn tail_service(
         }
         cursor = quantity.checked_add(1).ok_or("Unknown: tail quantity overflow")?;
         let before = work.held_bytes();
-        let distribution = crate::control::model::service_distribution(lots, p, work)?;
+        let distribution = crate::control::model::service_distribution(lots, p, ordinary, work)?;
         let temporary = work.held_bytes().saturating_sub(before);
         for (lots, probability) in distribution {
             let lots = lots.min(ordinary);
@@ -1868,6 +1868,7 @@ impl ProductionLaw<'_> {
                 // look quadratic and can exhaust the first Post row.
                 let begin = event_marks.len();
                 for (mark, probability) in &shares.marks {
+                    let driver = event_marks.len() + 1;
                     if probability.width() > 64.0 * f64::EPSILON {
                         return Err("aligned trade share is not a point".into());
                     }
@@ -1894,7 +1895,7 @@ impl ProductionLaw<'_> {
                                 tail_service(self.service, marks_law, transition.offset, from, mark, condition, work)?
                             } else {
                                 let p = self.service.allocation_probability(condition);
-                                crate::control::model::service_distribution(ordinary, p, work)?
+                                crate::control::model::service_distribution(ordinary, p, service_cap(state, resting), work)?
                             }
                         }
                         None => {
@@ -1911,6 +1912,16 @@ impl ProductionLaw<'_> {
                     // Serve + OwnLevelRemove + LevelRemove + EconomicBbo.
                     crate::control::inventory::reserve_solver_items::<[Change; 4]>(work, service.len())?;
                     for (served, service_probability) in service {
+                        let mut next = next;
+                        if let Some(order) = state.core.orders[resting]
+                            && order.price_ticks == print_ticks && beyond(resting, next[resting], print_ticks)
+                            && served.saturating_sub(order.ahead) < order.remaining
+                        {
+                            // The same demand may move the unoccupied book
+                            // but cannot trade through our unfilled remainder.
+                            next[resting] = print_ticks;
+                            if next[0] >= next[1] { return Err("Unknown: print crosses retained order".into()); }
+                        }
                         let mut changes = Vec::with_capacity(4);
                         // Remove external lots while the old price is
                         // still tracked. A full Serve retires the order
@@ -1933,10 +1944,9 @@ impl ProductionLaw<'_> {
                                     changes.push(Change::OwnLevelRemove { side: resting, lots: external });
                                 }
                             } else if holding_own_level(&state.core, resting).is_some_and(|price| beyond(resting, next[resting], price)) {
-                                // The best cannot pass displayed lots no print took:
-                                // this mark is impossible in this state and the
-                                // print's law is conditioned on the others.
-                                continue;
+                                // This print never reached the held level.
+                                // Project the price without deleting demand.
+                                next[resting] = level.price_ticks;
                             }
                         }
                         if let Some(order) = state.core.orders[resting] {
@@ -1955,6 +1965,16 @@ impl ProductionLaw<'_> {
                                 });
                             }
                         }
+                        let other = 1 - resting;
+                        if let Some(order) = state.core.orders[other]
+                            && beyond(other, next[other], order.price_ticks) {
+                            next[other] = order.price_ticks;
+                        }
+                        if let Some(price) = holding_own_level(&state.core, other)
+                            && beyond(other, next[other], price) {
+                            next[other] = price;
+                        }
+                        if next[0] >= next[1] { return Err("Unknown: crossed post-print book".into()); }
                         // A print at a kept best consumes its external lots: those
                         // ahead of an own order there, then the own order, then
                         // those behind. With no own order a kept best still shows
@@ -1973,7 +1993,7 @@ impl ProductionLaw<'_> {
                             }
                         }
                         changes.push(Change::EconomicBbo(Some(bbo_atoms(next, self.tick_atoms)?)));
-                        event_marks.push(JointMark {
+                        event_marks.push(JointMark { driver,
                             probability: probability.midpoint() * service_probability,
                             changes,
                             condition: transition.successor,
@@ -2027,30 +2047,33 @@ impl ProductionLaw<'_> {
         let law = self.shift.as_ref().map_err(|reason| unknown(reason))?;
         let bbo = bbo_ticks(state, self.tick_atoms, "a touch shift")?;
         let at_touch = [0, 1].map(|side| state.core.orders[side].is_some_and(|order| order.price_ticks == bbo[side]));
-        // A held own level behind the best stops the best there: moves past
-        // it are conditioned out like moves past an own order at the touch.
         let held = [0, 1].map(|side| holding_own_level(&state.core, side));
         let mut kept = 0.0;
         let mut marks = Vec::new();
         for &([bid, ask], share) in &law.marks {
-            if (at_touch[0] && bid < 0) || (at_touch[1] && ask > 0) {
-                continue;
+            let mut next = shifted_ticks(bbo, [bid, ask])?;
+            if next[0] <= 0 || next[1] <= next[0] { continue; }
+            let mut changes = Vec::new();
+            for side in 0..2 {
+                // External withdrawal at a held best consumes all external
+                // depth, never the resting order. Preserve the shock's
+                // intensity and its other side even when our price holds.
+                if at_touch[side] && beyond(side, next[side], bbo[side]) {
+                    next[side] = bbo[side];
+                    if let Some(order) = state.core.orders[side] && order.ahead > 0 {
+                        changes.push(Change::RemoveAhead { side, price_ticks: order.price_ticks, lots: order.ahead });
+                    }
+                    if state.core.touch_lots[side].is_some() {
+                        changes.push(Change::LevelSet {side, lots:0});
+                    }
+                } else if let Some(price) = held[side] && beyond(side, next[side], price) {
+                    next[side] = price;
+                }
             }
-            let next = shifted_ticks(bbo, [bid, ask])?;
-            if (0..2).any(|side| held[side].is_some_and(|price| beyond(side, next[side], price))) {
-                continue;
-            }
-            if next[0] <= 0 || next[1] <= next[0] {
-                // The book cannot cross (or leave the positive prices): at
-                // this BBO the mark is impossible and the shift's law is
-                // conditioned on the others, as moves past an own order are
-                // above and impossible prints are in `trades`.
-                continue;
-            }
+            if next[0] >= next[1] { return Err("Unknown: public shift crosses a retained order".into()); }
             kept += share;
-            marks.push(JointMark {
-                probability: share,
-                changes: vec![Change::EconomicBbo(Some(bbo_atoms(next, self.tick_atoms)?))],
+            changes.push(Change::EconomicBbo(Some(bbo_atoms(next, self.tick_atoms)?)));
+            marks.push(JointMark { driver: 0, probability: share, changes,
                 condition: state.core.market, phase: None, observed: true,
             });
         }
@@ -2101,7 +2124,7 @@ impl ProductionLaw<'_> {
             }
             if rate > 0.0 {
                 let (from_ahead, _) = super::joint_fill::lot_removal_split(order.ahead, 0, law.ahead_odds)?;
-                out.push(PredictedEvent { rate, marks: vec![JointMark {
+                out.push(PredictedEvent { rate, marks: vec![JointMark { driver: 0,
                     probability: from_ahead,
                     changes: vec![Change::RemoveAhead { side, price_ticks: order.price_ticks, lots: 1 }],
                     condition: state.core.market,
@@ -2141,7 +2164,7 @@ impl ProductionLaw<'_> {
             if state.core.awaiting_receipt[side].is_some() {
                 let rate: f64 = current.answer.iter().sum();
                 if rate > 0.0 {
-                    out.push(PredictedEvent { rate, marks: vec![JointMark {
+                    out.push(PredictedEvent { rate, marks: vec![JointMark { driver: 0,
                         probability: 1.0,
                         changes: vec![Change::Receipt { side, command: command.id }],
                         condition: state.core.market,
@@ -2164,7 +2187,7 @@ impl ProductionLaw<'_> {
                             if let Some(largest) = self.level_law_atoms {
                                 largest.fetch_max(law.len(), std::sync::atomic::Ordering::Relaxed);
                             }
-                            let marks = law.into_iter().map(|(changes, probability)| JointMark {
+                            let marks = law.into_iter().map(|(changes, probability)| JointMark { driver: 0,
                                 probability, changes, condition: state.core.market, phase: Some(answered), observed: true,
                             }).collect();
                             out.push(PredictedEvent { rate, marks });
@@ -2172,7 +2195,7 @@ impl ProductionLaw<'_> {
                         }
                         _ => unreachable!(),
                     };
-                    out.push(PredictedEvent { rate, marks: vec![JointMark {
+                    out.push(PredictedEvent { rate, marks: vec![JointMark { driver: 0,
                         probability: 1.0,
                         changes: vec![Change::Resolve { side, command: command.id, effect }],
                         condition: state.core.market,
@@ -2184,7 +2207,7 @@ impl ProductionLaw<'_> {
             if current.advance > 0.0 {
                 let mut phases = state.phase;
                 phases[side] = u8::try_from(phase + 1).map_err(|_| "command phase overflow")?;
-                out.push(PredictedEvent { rate: current.advance, marks: vec![JointMark {
+                out.push(PredictedEvent { rate: current.advance, marks: vec![JointMark { driver: 0,
                     probability: 1.0, changes: Vec::new(), condition: state.core.market, phase: Some(phases), observed: false,
                 }] });
             }
@@ -2367,7 +2390,7 @@ impl ProductionLaw<'_> {
             }
             let law = self.report.ok_or("Unknown: no fill report clock")?;
             let rate = law.rate().ok_or("an unreported fill under a law whose reports all come with the print")?;
-            out.push(PredictedEvent { rate, marks: vec![JointMark {
+            out.push(PredictedEvent { rate, marks: vec![JointMark { driver: 0,
                 probability: 1.0, changes: vec![Change::Report { side }], condition: state.core.market, phase: None, observed: true,
             }] });
         }
@@ -2455,7 +2478,7 @@ impl ProductionLaw<'_> {
             let Some(level) = state.core.touch_lots[side] else { continue };
             let (addition, removal) = self.level_rates(side)?;
             let bbo = bbo_ticks(state, self.tick_atoms, "a displayed level")?;
-            let mark = |changes: Vec<Change>| JointMark {
+            let mark = |changes: Vec<Change>| JointMark { driver: 0,
                 probability: 1.0, changes, condition: state.core.market, phase: None, observed: true,
             };
             if addition > 0.0 {
@@ -2510,7 +2533,7 @@ impl ProductionLaw<'_> {
             if !(removal.is_finite() && removal >= 0.0 && addition.is_finite() && addition >= 0.0) {
                 return Err("depth level rates are not rates".into());
             }
-            let mark = |changes: Vec<Change>| JointMark {
+            let mark = |changes: Vec<Change>| JointMark { driver: 0,
                 probability: 1.0, changes, condition: state.core.market, phase: None, observed: true,
             };
             if addition > 0.0 {
@@ -2718,7 +2741,7 @@ fn merge_identical(marks: &mut Vec<JointMark>, work: &mut dyn SolverWork) -> Res
     }
     let key = |i: usize| {
         let mark = &marks[i];
-        (mark.condition, mark.phase, mark.observed, &mark.changes)
+        (mark.driver, mark.condition, mark.phase, mark.observed, &mark.changes)
     };
     order.sort_unstable_by(|&a, &b| key(a).partial_cmp(&key(b)).expect("finite event marks").then(a.cmp(&b)));
     let mut kept = 0;
@@ -2727,7 +2750,7 @@ fn merge_identical(marks: &mut Vec<JointMark>, work: &mut dyn SolverWork) -> Res
         if kept > 0 {
             let first = order[kept - 1];
             let (a, b) = (&marks[first], &marks[next]);
-            if a.condition == b.condition && a.phase == b.phase && a.observed == b.observed && a.changes == b.changes {
+            if a.driver == b.driver && a.condition == b.condition && a.phase == b.phase && a.observed == b.observed && a.changes == b.changes {
                 let mass = b.probability;
                 marks[first].probability += mass;
                 continue;

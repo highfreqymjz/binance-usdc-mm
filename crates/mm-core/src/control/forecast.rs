@@ -29,7 +29,7 @@ use super::kernel::generator::JointMark;
 use super::kernel::joint_fill::State;
 use crate::Result;
 use crate::joint::control::OrderKey;
-use std::collections::BTreeMap;
+
 
 use super::select::FillForecastMoments;
 
@@ -88,20 +88,46 @@ fn fill_effect(from: &ModelState, changes: &[Change], shift: Option<super::kerne
     Ok((ModelState::normalized(next, from.phase), sides))
 }
 
-/// The private fill-price tilt of one event's joint mark law (final
-/// design §3: the private residual updates the same joint mark law by a
-/// support-preserving exponential tilt, never a separate return term),
-/// conditional on the own fill: marks are grouped by their own fill
-/// (f_b, f_a) and, inside each group G,
-/// p_θ(m) = p(m)·exp(θ_b S_b(m) + θ_a S_a(m)) · P(G) / Σ_{m′∈G} p(m′)exp(θ·S(m′)),
-/// S from `fill_price_statistic`. The event's rate and the mass of every
-/// fill group are kept: the law of the own fill (service, queue removal)
-/// and the marks without an own fill do not move; only the price response
-/// given a fill does (the conditional X response of §6.3, separate from
-/// the service calibration). A mark of zero mass stays at zero and no mark
-/// is added. θ, 1/(lot·tick), comes from the window-level fit of matured
-/// private labels against their frozen exposure response; with θ = 0 the
-/// law is unchanged.
+/// Normalize only conditional execution given an identified external
+/// driver. Include zero fills in the denominator. Compound packets with
+/// no identifiable external parent keep the public law and zero slope.
+fn conditional_tilt(marks: &mut [JointMark], logits: &[f64]) -> Result<()> {
+    let mut start = 0;
+    while start < marks.len() {
+        let driver = marks[start].driver;
+        let mut end = start + 1;
+        while end < marks.len() && marks[end].driver == driver { end += 1; }
+        if end < marks.len() && marks[end].driver < driver {
+            return Err("unordered execution drivers".into());
+        }
+        if driver != 0 && end > start + 1 {
+            let rows = &mut marks[start..end];
+            let scores = &logits[start..end];
+            let max = rows.iter().zip(scores).filter(|(m,_)| m.probability > 0.)
+                .map(|(_,v)| *v).fold(f64::NEG_INFINITY, f64::max);
+            let mut mass = 0.;
+            let mut norm = 0.;
+            for (m, v) in rows.iter().zip(scores) {
+                if m.probability > 0. {
+                    mass += m.probability;
+                    norm += m.probability * (v-max).exp();
+                }
+            }
+            if mass > 0. {
+                if !(norm.is_finite() && norm > 0.) { return Err("Unknown: conditional service normalization".into()); }
+                for (m, v) in rows.iter_mut().zip(scores) {
+                    if m.probability == 0. { continue; }
+                    let p = mass * ((m.probability * (v-max).exp()) / norm);
+                    if !(p.is_finite() && p > 0.) { return Err("Unknown: conditional service support lost".into()); }
+                    m.probability = p;
+                }
+            }
+        }
+        start = end;
+    }
+    Ok(())
+}
+
 pub(crate) fn tilt_fill_marks(state: &ModelState, marks: &mut [JointMark], theta: [f64; 2], tick_atoms: i64, work: &mut dyn SolverWork) -> Result<()> {
     if theta.iter().any(|value| !value.is_finite()) {
         return Err("invalid fill price tilt".into());
@@ -109,11 +135,13 @@ pub(crate) fn tilt_fill_marks(state: &ModelState, marks: &mut [JointMark], theta
     if theta == [0.0; 2] || marks.is_empty() {
         return Ok(());
     }
-    // Per mark: its fill group and exponent θ·S.
-    let mut tilted: Vec<([u64; 2], f64)> = Vec::new();
-    super::inventory::reserve_solver_items::<([u64; 2], f64)>(work, marks.len())?;
+    work.charge(marks.len())?;
+    if marks.iter().all(|m| m.driver == 0) { return Ok(()); }
+    let mut tilted: Vec<f64> = Vec::new();
+    super::inventory::reserve_solver_items::<f64>(work, marks.len())?;
     tilted.try_reserve_exact(marks.len()).map_err(|_| super::inventory::allocation_refused(work, "tilt exponents"))?;
     for mark in marks.iter() {
+        if mark.driver == 0 { tilted.push(0.); continue; }
         let (next, sides) = fill_effect(state, &mark.changes, None)?;
         let exponent = if mark.probability > 0.0 && sides != [0; 2] {
             let jump = mid_ticks(&next.core, tick_atoms)? - mid_ticks(&state.core, tick_atoms)?;
@@ -125,33 +153,9 @@ pub(crate) fn tilt_fill_marks(state: &ModelState, marks: &mut [JointMark], theta
         } else {
             0.0
         };
-        tilted.push((sides, exponent));
+        tilted.push(exponent);
     }
-    let mut groups: BTreeMap<[u64; 2], (f64, f64, f64)> = BTreeMap::new();
-    for (mark, &(group, exponent)) in marks.iter().zip(&tilted) {
-        if mark.probability > 0.0 && group != [0; 2] {
-            if !groups.contains_key(&group) { super::inventory::reserve_tree_entry(work, &groups)?; }
-            let entry = groups.entry(group).or_insert((0.0, f64::NEG_INFINITY, 0.0));
-            entry.0 += mark.probability;
-            entry.1 = entry.1.max(exponent);
-        }
-    }
-    for (mark, &(group, exponent)) in marks.iter().zip(&tilted) {
-        if mark.probability > 0.0 && let Some((_, largest, weight)) = groups.get_mut(&group) {
-            *weight += mark.probability * (exponent - *largest).exp();
-        }
-    }
-    for (mark, &(group, exponent)) in marks.iter_mut().zip(&tilted) {
-        if let Some(&(mass, largest, weight)) = groups.get(&group)
-            && mark.probability > 0.0
-        {
-            if !(weight.is_finite() && weight > 0.0) {
-                return Err("fill price tilt group has no mass".into());
-            }
-            mark.probability *= (exponent - largest).exp() * mass / weight;
-        }
-    }
-    Ok(())
+    conditional_tilt(marks, &tilted)
 }
 
 /// Buffers of `tilt_slopes`, admitted once per row build for the most
@@ -160,44 +164,34 @@ pub(crate) fn tilt_fill_marks(state: &ModelState, marks: &mut [JointMark], theta
 pub(crate) struct TiltScratch {
     /// ∂p_θ(m)/∂θ_s per mark, per side.
     pub slopes: Vec<[f64; 2]>,
-    statistics: Vec<([u64; 2], [f64; 2])>,
-    /// (G, P(G), Σ_{m∈G} p_θ(m) S(m)) per own fill group.
-    groups: Vec<([u64; 2], f64, [f64; 2])>,
+    statistics: Vec<[f64; 2]>,
 }
 
 impl TiltScratch {
     pub(crate) fn heap_bytes(&self) -> u64 {
         use super::inventory::vec_heap;
-        vec_heap(&self.slopes).saturating_add(vec_heap(&self.statistics)).saturating_add(vec_heap(&self.groups))
+        vec_heap(&self.slopes).saturating_add(vec_heap(&self.statistics))
     }
 
     /// Room for `marks` marks, admitted by the solver memory budget.
     pub(crate) fn admit(&mut self, marks: usize, work: &mut dyn SolverWork) -> Result<()> {
         use super::inventory::grow_buffer;
         grow_buffer(work, &mut self.slopes, marks, "tilt slope allocation")?;
-        grow_buffer(work, &mut self.statistics, marks, "tilt statistics allocation")?;
-        grow_buffer(work, &mut self.groups, marks, "tilt group allocation")
+        grow_buffer(work, &mut self.statistics, marks, "tilt statistics allocation")
     }
 }
 
-/// The slope of each mark's probability in the private fill price tilt at
-/// the law's θ⁰, per side (`scratch.slopes[m][s]` = ∂p_θ(m)/∂θ_s): the
-/// marks are the event's law as tilted (`tilt_fill_marks`), grouped by own
-/// fill G = (f_b, f_a) with the statistic S_s(m) = f_s(m)·ΔM(m) in ticks;
-/// within a group with an own fill, ∂p_θ(m)/∂θ_s = p_θ(m)·(S_s(m) −
-/// E_{p_θ|G}[S_s]) (the group's mass is kept, so the slopes of a group sum
-/// to zero); a mark with no own fill, or of zero mass, has none. θ⁰ itself
-/// enters only through the tilted masses. The buffers are admitted by the
-/// caller (`TiltScratch::admit`).
+/// Derivative of the same driver-conditional softmax used for pricing.
 pub(crate) fn tilt_slopes(state: &ModelState, marks: &[JointMark], tick_atoms: i64, shift: Option<super::kernel::joint_fill::PriceShift>, scratch: &mut TiltScratch) -> Result<()> {
     if scratch.slopes.capacity() < marks.len() {
         return Err("tilt slopes were not admitted for this event".into());
     }
-    let TiltScratch { slopes, statistics, groups } = scratch;
+    let TiltScratch { slopes, statistics } = scratch;
     slopes.clear();
     statistics.clear();
-    groups.clear();
+
     for mark in marks {
+        if mark.driver == 0 { statistics.push([0.; 2]); continue; }
         let (next, sides) = fill_effect(state, &mark.changes, shift)?;
         let statistic = if mark.probability > 0.0 && sides != [0; 2] {
             let jump = mid_ticks(&next.core, tick_atoms)? - mid_ticks(&state.core, tick_atoms)?;
@@ -208,39 +202,59 @@ pub(crate) fn tilt_slopes(state: &ModelState, marks: &[JointMark], tick_atoms: i
         if statistic.iter().any(|value| !value.is_finite()) {
             return Err("fill price tilt statistic is not finite".into());
         }
-        statistics.push((sides, statistic));
+        statistics.push(statistic);
     }
-    // E_{p_θ|G}[S_s] per own fill group.
-    for (mark, &(group, statistic)) in marks.iter().zip(statistics.iter()) {
-        if mark.probability > 0.0 && group != [0; 2] {
-            let position = match groups.iter().position(|(key, _, _)| *key == group) {
-                Some(position) => position,
-                None => {
-                    groups.push((group, 0.0, [0.0; 2]));
-                    groups.len() - 1
-                }
-            };
-            let entry = &mut groups[position];
-            entry.1 += mark.probability;
-            for side in 0..2 {
-                entry.2[side] += mark.probability * statistic[side];
-            }
-        }
-    }
-    for (mark, &(group, statistic)) in marks.iter().zip(statistics.iter()) {
-        let slope = match groups.iter().find(|(key, _, _)| *key == group) {
-            Some(&(_, mass, weighted)) if mark.probability > 0.0 && group != [0; 2] => {
-                if !(mass.is_finite() && mass > 0.0) {
-                    return Err("fill price tilt group has no mass".into());
-                }
-                [0, 1].map(|side| mark.probability * (statistic[side] - weighted[side] / mass))
-            }
-            _ => [0.0; 2],
-        };
-        slopes.push(slope);
-    }
+    conditional_slopes(marks, statistics, slopes);
     Ok(())
 }
+
+fn conditional_slopes(marks: &[JointMark], stats: &[[f64;2]], slopes: &mut Vec<[f64;2]>) {
+    let mut start = 0;
+    while start < marks.len() {
+        let driver = marks[start].driver;
+        let mut end = start;
+        let mut mass = 0.;
+        let mut weighted = [0.;2];
+        while end < marks.len() && marks[end].driver == driver {
+            let p = marks[end].probability;
+            mass += p;
+            for k in 0..2 { weighted[k] += p * stats[end][k]; }
+            end += 1;
+        }
+        for i in start..end {
+            slopes.push(if driver == 0 || mass == 0. || end == start+1 { [0.;2] }
+                else { [0,1].map(|k| marks[i].probability * (stats[i][k]-weighted[k]/mass)) });
+        }
+        start = end;
+    }
+}
+
+#[cfg(test)]
+mod conditional_tests {
+    use super::*;
+    #[test]
+    fn driver_mass_and_slope() {
+        let base = [(0,0.1),(1,0.2),(1,0.3),(4,0.4)].map(|(driver,probability)|
+            JointMark {driver, probability, changes: vec![], condition:0, phase:None, observed:true});
+        let eval = |x:f64| {
+            let mut m = base.clone();
+            conditional_tilt(&mut m,&[0.,0.,x,0.]).unwrap();
+            m
+        };
+        let marks = eval(0.7);
+        assert!((marks[1].probability+marks[2].probability-0.5).abs()<1e-15);
+        assert_eq!(marks[0].probability,0.1);
+        assert_eq!(marks[3].probability,0.4);
+        let mut slopes=vec![];
+        conditional_slopes(&marks,&[[0.;2],[0.;2],[1.,0.],[1.,0.]],&mut slopes);
+        let (a,b)=(eval(0.700001),eval(0.699999));
+        for i in 0..4 {
+            assert!((slopes[i][0]-(a[i].probability-b[i].probability)/2e-6).abs()<1e-9);
+        }
+        assert!(conditional_tilt(&mut base.clone(),&[0.,0.,-1000.,0.]).is_err());
+    }
+}
+
 
 /// Why a fill forecast is Unknown: the admitted solver work (or its
 /// deadline) ran out, the solver memory admission (or the allocator) refused
@@ -466,6 +480,7 @@ fn solve(
             None => None,
         };
         forecasts.push(FillForecastMoments {
+            driver_conditional: true,
             applied_tilt,
             probability: read(&value, 3 * k),
             lots: read(&value, 3 * k + 1),

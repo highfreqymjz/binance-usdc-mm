@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 /// committed facts. Prices in ticks, quantities in lots.
 #[derive(Clone)]
 pub struct ControlInputs<'a> {
+    pub(crate) protective: bool,
+    pub(crate) ask_first: bool,
     pub(crate) post_cursor: Option<usize>,
     pub(crate) volume_rate: Option<f64>,
     pub now_ns: u64,
@@ -471,6 +473,8 @@ pub struct FillForecastOutcome {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FillForecastMoments {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub driver_conditional: bool,
     pub probability: f64,
     pub lots: f64,
     pub lots_squared: f64,
@@ -1251,6 +1255,7 @@ pub(crate) fn optimize_live_quotes(
         }
         let lattice = &continuation.inventory_boundary.inventory_lattice;
         let decision_law = super::decide::DecisionLaw {
+            hints: table.size_hints,
             phases: &phases,
             condition,
             domain: super::reference::Domain {
@@ -1276,7 +1281,45 @@ pub(crate) fn optimize_live_quotes(
         // holds a conditional belief over (FIFO position, command phase) is
         // integrated in the staged law S_a instead (max E[Q], not E[max Q]).
         let (support, cuts) = inventory_cuts(inputs, &mut work)?;
-        let selection = super::decide::decide_over_support(&cuts, &decision_law, table, previous_winner, &legal, &mut work)?;
+        let cached = super::decide::decide_over_support(&cuts, &decision_law, table, previous_winner, &legal, &mut work);
+        // Only a miss can request a second scan. A proved improvement
+        // always wins immediately. Preserve a legal cached Keep on refusal.
+        let missing = match &cached {
+            Ok(s) => s.choice.is_none() && s.valued_count <= 1 &&
+                (s.model_unidentified || s.search_ended.as_deref() == Some(super::decide::UNSUPPORTED_POSTS)
+                    || s.omitted.iter().any(|(_, why)| why.starts_with("Unknown:"))),
+            Err(reason) => reason.starts_with("Unknown: a decision state"),
+        };
+        let mut local_rows = 0;
+        let mut local_failure = None;
+        let mut selection = cached;
+        if missing && table.rolling {
+            use super::inventory::SolverWork;
+            let before = work.refusals();
+            let attempt = (|| -> Result<_> {
+                let sides = decision_law.domain.quote_sides.iter().filter(|&&b| b).count();
+                let width = (1usize << sides).saturating_sub(1).max(1);
+                let exposure = super::decide::exposure(width, &mut [0; 4], true, inputs, &decision_law,
+                    previous_winner, &legal, &mut work)?;
+                let local = super::publication::live_support(inputs, model, continuation, &exposure, &mut work)?;
+                let scan = super::decide::decide_over_support(&cuts, &decision_law, &local, previous_winner, &legal, &mut work)?;
+                Ok((scan, local.rows.len()))
+            })();
+            match attempt {
+                Ok((scan, n)) if selection.is_err() || scan.valued_count > 1 => {
+                    local_rows = n;
+                    selection = Ok(scan);
+                }
+                Ok(_) => local_failure = Some(OmissionCode::UnvaluedModel),
+                Err(reason) => {
+                    let refused = work.refused_since(before);
+                    if refused { work.recovered(); }
+                    if let Err(original) = &selection { return Err(format!("{original}; local support: {reason}")); }
+                    local_failure = Some(if refused { OmissionCode::SearchBudgetEnded } else { OmissionCode::candidate(&reason) });
+                }
+            }
+        }
+        let selection = selection?;
         let stop_code = selection.search_ended.as_deref().map(|reason| match reason {
             super::decide::POSITIVE_END => OmissionCode::PositiveBoundReached,
             super::decide::UNSUPPORTED_POSTS => OmissionCode::UnvaluedModel,
@@ -1287,6 +1330,10 @@ pub(crate) fn optimize_live_quotes(
             stop_code == Some(OmissionCode::SearchBudgetEnded),
             u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
         ));
+        if let Some(scan) = &mut decision.live_scan {
+            scan.local_rows = local_rows;
+            scan.local_failure = local_failure;
+        }
         if support != [0, 0] {
             decision.outcome_support = Some(OutcomeSupport {
                 inventory: support,
@@ -1378,6 +1425,10 @@ pub(crate) fn optimize_live_quotes(
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LiveScanCoverage {
+    #[serde(default, skip_serializing_if = "no_local_rows")]
+    pub local_rows: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_failure: Option<OmissionCode>,
     /// Differences from the actual table being read. These never veto a plan.
     pub bbo_changed: bool,
     pub depth_changed: bool,
@@ -1411,6 +1462,8 @@ pub struct LiveScanCoverage {
     pub pair_quantities_domain: u64,
 }
 
+fn no_local_rows(n: &usize) -> bool { *n == 0 }
+
 impl LiveScanCoverage {
     fn of(coverage: &super::decide::Coverage, priced: &Touch, live: &Touch,
         budget_ended: bool, elapsed_ns: u64) -> Self {
@@ -1420,6 +1473,7 @@ impl LiveScanCoverage {
             covered_depth_ticks: side.covered_depth_ticks,
         };
         Self {
+            local_rows: 0, local_failure: None,
             bbo_changed: (priced.bid_ticks, priced.ask_ticks) != (live.bid_ticks, live.ask_ticks),
             depth_changed: priced.depth_lots != live.depth_lots || priced.next_gap_ticks != live.next_gap_ticks
                 || priced.next_depth_lots != live.next_depth_lots,

@@ -59,6 +59,7 @@
 //! every command the decision prepares. A decision reads one compatible
 //! Model+Value release (`engine::State::compatible_release`) of one
 //! immutable state, once.
+pub mod absorption;
 pub mod condition;
 pub(crate) mod decide;
 pub(crate) mod forecast;
@@ -75,6 +76,8 @@ pub use publication::{EnclosureSource, EnclosureTerm, SolveSummary};
 pub(crate) mod reference;
 pub(crate) mod release;
 pub mod market;
+mod flow;
+pub(crate) mod sizing;
 pub mod model;
 pub mod reward;
 pub mod select;
