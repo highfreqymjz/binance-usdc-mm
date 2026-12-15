@@ -369,7 +369,12 @@ impl MemoryWindow {
     }
 
     fn solver_room(&self) -> Option<u64> {
-        Some(self.remaining(self.solver_headroom?).saturating_sub(self.ingress.private_reserve()))
+        // A public gap invalidates the book the solve is consuming.
+        // Keep room to refill both streams to their observed concurrent
+        // high-water marks. Already-held leases are debited above.
+        Some(self.remaining(self.solver_headroom?)
+            .saturating_sub(self.ingress.private_reserve())
+            .saturating_sub(self.ingress.peak[0].saturating_sub(self.ingress.used[0])))
     }
 }
 

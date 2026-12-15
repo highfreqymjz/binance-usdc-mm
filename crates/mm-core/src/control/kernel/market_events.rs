@@ -1744,7 +1744,9 @@ impl ProductionLaw<'_> {
             // real observation without a contemporaneous book.
             let roundoff = 64.0 * f64::EPSILON * (shares.marks.len() as f64 + 2.0);
             if shares.marks.is_empty() || shares.unresolved.upper > roundoff
-                || shares.marks.iter().any(|(mark, _)| mark.ordinary_lots.is_none())
+                // Reject before any midpoint is used, including for tail service.
+                || shares.marks.iter().any(|(mark, p)| mark.ordinary_lots.is_none()
+                    || p.width() > 64.0 * f64::EPSILON)
             {
                 // Stop this entire lot class. A partially attributed
                 // denominator is never conditioned on the successful part.

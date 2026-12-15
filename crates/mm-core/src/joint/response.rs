@@ -254,6 +254,23 @@ pub(crate) struct AlignedTradeShares {
     pub unresolved: Interval,
 }
 
+// Outward rounding grows with tree depth. Linear accumulation can
+// make a fully observed quantity look unidentified as the book ages.
+fn weight_sum<T>(items: &[(T, f64)]) -> Result<Interval> {
+    weight_sum_by(items, |item| item.1)
+}
+
+fn weight_sum_by<T>(items: &[T], value: impl Fn(&T) -> f64 + Copy) -> Result<Interval> {
+    match items {
+        [] => Ok(Interval::point(0.0)),
+        [item] => Ok(Interval::point(value(item))),
+        _ => {
+            let (left, right) = items.split_at(items.len() / 2);
+            weight_sum_by(left, value)?.add(weight_sum_by(right, value)?)
+        }
+    }
+}
+
 impl JointQuantityImpact {
     fn contains_total(&self, lots: i64) -> bool {
         lots >= self.total_lower_lots && self.total_upper_lots.is_none_or(|hi| lots <= hi)
@@ -267,7 +284,7 @@ impl JointQuantityImpact {
         let exact = self.quantity_weights.binary_search_by_key(&lots, |entry| entry.0)
             .ok().map_or(0.0, |index| self.quantity_weights[index].1);
         let unresolved = Interval::point(unresolved);
-        let represented = Interval::sum(self.quantity_weights.iter().map(|entry| Interval::point(entry.1)))?
+        let represented = weight_sum(&self.quantity_weights)?
             .add(unresolved)?;
         let other = Interval::point(self.weight).sub(represented)?.max(Interval::point(0.0));
         Interval::point(exact).add(unresolved)?.add(other)
@@ -678,7 +695,6 @@ impl PriceResponse {
         work.charge(classes.len())?;
         let mut denominator = zero;
         let mut attributed = zero;
-        let mut kept = zero;
         for class in classes.iter().filter(|class| class.contains_total(total_lots)) {
             if !class.tilt.is_empty() {
                 return Ok(AlignedTradeShares { marks: Vec::new(), unresolved: one });
@@ -687,11 +703,11 @@ impl PriceResponse {
             denominator = denominator.add(class.total_weight_upper(total_lots)?)?;
             let first = class.aligned_marks.partition_point(|(mark, _)| mark.total_lots < total_lots);
             let end = class.aligned_marks.partition_point(|(mark, _)| mark.total_lots <= total_lots);
-            for &(mark, weight) in &class.aligned_marks[first..end] {
+            let marks = &class.aligned_marks[first..end];
+            attributed = attributed.add(weight_sum(marks)?)?;
+            for &(mark, weight) in marks {
                 let weight = Interval::point(weight);
-                attributed = attributed.add(weight)?;
                 if keep(&mark) {
-                    kept = kept.add(weight)?;
                     if result.marks.len() == result.marks.capacity() {
                         let additional = result.marks.capacity().max(1);
                         crate::control::inventory::reserve_solver_items::<(AlignedTradeMark, Interval)>(work, additional)?;
@@ -708,6 +724,7 @@ impl PriceResponse {
         // observations are part of the denominator even if their stored
         // total slightly exceeds the reported observation weight.
         let denominator = denominator.max(attributed);
+        let kept = weight_sum_by(&result.marks, |(_, w)| w.lower)?;
         for (_, weight) in &mut result.marks {
             *weight = weight.div_positive(denominator)?.probability()?;
         }
@@ -1064,4 +1081,14 @@ impl ResponseOperator {
             .ok_or("conditional price response channel")?;
         Ok(beta.iter().zip(&row[start..start + self.decays]).map(|(decay, value)| decay * value).sum())
     }
+}
+
+#[test]
+fn many_exact_prints_preserve_a_point_share() {
+    let mut entries = vec![((), 0.1); 4096];
+    entries.push(((), 409.6));
+    let sum = weight_sum(&entries).unwrap();
+    let share = Interval::point(409.6).div_positive(sum).unwrap();
+    assert!(share.lower <= 0.5 && share.upper >= 0.5);
+    assert!(share.width() <= 64.0 * f64::EPSILON);
 }

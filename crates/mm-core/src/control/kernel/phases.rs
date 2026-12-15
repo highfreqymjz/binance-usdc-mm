@@ -350,23 +350,91 @@ impl PhaseLaw {
     /// Σ m ln[(1 − Σ immediate) e₁exp(c̄D₀)(Σ_y D_y)1] (an atom at 0: m ln Σ
     /// immediate).
     fn formation_score(&self, atoms: &[(f64, f64)], work: &mut dyn crate::control::inventory::SolverWork) -> Result<f64> {
-        let mut score = 0.0;
-        let rates: Vec<f64> = self.phases.iter().map(|phase| phase.answer.iter().sum()).collect();
-        for &(time, mass) in atoms {
-            let value = if time == 0.0 {
-                self.immediate.iter().sum::<f64>()
-            } else {
-                crate::control::inventory::with_workspace(work, |_| 0, |work| {
-                    let mut posterior = self.unanswered_posterior(time, work)?;
-                    Ok(posterior.survival * posterior.condition(&rates)?)
-                })?
-            };
-            if !(value > 0.0) {
-                return Err("command phase law gives no density to its own formation mass".into());
+        use crate::control::interval::Interval;
+        use crate::control::inventory::{reserve_solver_items, with_workspace};
+        use crate::control::value::{PoissonTails, reward_moments::poisson_weight};
+        // Only the unmarked density is consumed. Share P^n r among all
+        // ages, r = answer rates, P = I + D0/lambda. No vector posterior
+        // per atom and no stored history of powers.
+        with_workspace(work, |_| 0, |work| {
+            let k = self.phases.len();
+            work.charge(k.saturating_add(atoms.len()))?;
+            reserve_solver_items::<[Interval; 3]>(work, k)?;
+            let mut rows = Vec::with_capacity(k);
+            let mut rate = 0.0_f64;
+            for phase in &self.phases {
+                let answer = Interval::sum(phase.answer.map(Interval::point))?;
+                let advance = Interval::point(phase.advance);
+                let total = answer.add(advance)?;
+                rate = rate.max(total.upper);
+                rows.push([total, advance, answer]);
             }
-            score += mass * value.ln();
-        }
-        Ok(score)
+            let immediate = self.immediate.iter().sum::<f64>();
+            let one = Interval::point(1.);
+            if rate > 0. {
+                let lambda = Interval::point(rate);
+                for [stay, advance, _] in &mut rows {
+                    *stay = one.sub(stay.div_positive(lambda)?)?.probability()?;
+                    *advance = advance.div_positive(lambda)?.probability()?;
+                }
+            }
+            reserve_solver_items::<(Option<PoissonTails>, f64, Interval)>(work, atoms.len())?;
+            let mut clocks = Vec::with_capacity(atoms.len());
+            let mut remaining = 0;
+            for &(time, _) in atoms {
+                if time == 0. {
+                    clocks.push((None, 0., Interval::point(immediate)));
+                } else if k == 1 && time > 0. {
+                    let hazard = rows[0][2];
+                    let density = hazard.scale(-time)?.exp()?.mul(hazard)?.scale(1. - immediate)?;
+                    clocks.push((None, 0., density));
+                } else {
+                    if !(rate > 0. && time > 0. && immediate < 1.) {
+                        return Err("no delayed command density".into());
+                    }
+                    let mean = rate * time;
+                    clocks.push((Some(PoissonTails::admitted(mean, work)?), mean, Interval::point(0.)));
+                    remaining += 1;
+                }
+            }
+            let mut n = 0u64;
+            while remaining > 0 {
+                work.charge(k.saturating_add(clocks.len()))?;
+                // Substochastic P contracts the infinity norm. This
+                // bounds every later coefficient, even before the mode.
+                let cap = rows.iter().map(|row| row[2].upper).fold(0., f64::max);
+                for (clock, mean, density) in &mut clocks {
+                    let Some(tails) = clock.as_ref() else { continue };
+                    *density = density.weighted(poisson_weight(tails, n)?, rows[0][2])?;
+                    if n as f64 >= *mean {
+                        let tail = tails.at(n);
+                        let omitted = Interval::point(tail.survival)
+                            .add(Interval::point(tail.survival_error))?.scale(cap)?.upper;
+                        if omitted <= f64::EPSILON * density.lower || omitted < f64::MIN_POSITIVE {
+                            *density = density.scale(1. - immediate)?;
+                            *clock = None;
+                            remaining -= 1;
+                        }
+                    }
+                }
+                if remaining == 0 { break; }
+                for i in 0..k {
+                    let [stay, advance, value] = rows[i];
+                    let mut next = stay.mul(value)?;
+                    if i + 1 < k { next = next.weighted(advance, rows[i + 1][2])?; }
+                    rows[i][2] = next;
+                }
+                n = n.checked_add(1).ok_or("phase score step overflow")?;
+            }
+            let mut score = 0.;
+            for ((_, mass), (_, _, density)) in atoms.iter().zip(clocks) {
+                if density.lower <= 0. {
+                    return Err("command phase law gives no density to its own formation mass".into());
+                }
+                score += mass * density.midpoint().ln();
+            }
+            Ok(score)
+        })
     }
 
     /// Keep each coarser set only when comparing the whole family.
@@ -494,5 +562,35 @@ impl Posterior {
             *p = (*p * l) / total;
         }
         Ok(total)
+    }
+}
+
+#[cfg(test)]
+mod formation_tests {
+    use super::*;
+    #[test]
+    fn shared_density_matches_erlang_and_filtered_likelihood() {
+        let law = PhaseLaw {
+            immediate: [0.25, 0., 0.],
+            phases: vec![
+                Phase { answer: [0.; 3], advance: 4. },
+                Phase { answer: [3., 0., 1.], advance: 0. },
+            ],
+            breakpoints: vec![0.25],
+        };
+        let atoms = [(0., 0.25), (0.01, 0.1), (0.4, 0.5), (4., 0.15)];
+        let mut work = 1_000_000usize;
+        let score = law.formation_score(&atoms, &mut work).unwrap();
+        let mut expected = 0.25 * 0.25_f64.ln();
+        for &(t, m) in &atoms[1..] {
+            let mut posterior = law.unanswered_posterior(t, &mut work).unwrap();
+            let density = posterior.survival * posterior.condition(&[0., 4.]).unwrap();
+            let analytic = 0.75 * 16. * t * (-4. * t).exp();
+            assert!((density / analytic - 1.).abs() < 1e-11);
+            expected += m * analytic.ln();
+        }
+        assert!((score - expected).abs() < 1e-11);
+        let mut exhausted = 0usize;
+        assert!(law.formation_score(&atoms, &mut exhausted).is_err());
     }
 }
