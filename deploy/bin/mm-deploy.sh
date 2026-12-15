@@ -426,8 +426,12 @@ if not isinstance(checkpoint, str) or not re.fullmatch(r"trader-learning-v[0-9]+
 if old and any(new[k] < old[k] for k in ("model", "snapshot", "online_stats")):
     sys.exit("refusing a downgrade")
 retire = bool(old) and any(old[k] != new[k] for k in ("model", "snapshot"))
-if retire and (new["model"], new["snapshot"]) != (65, 134):
-    sys.exit("WAL retirement is scoped to the compound-packet cutover")
+def epoch(v):
+    return tuple(v[k] for k in ("state", "model", "snapshot", "online_stats", "learning_checkpoint"))
+if retire and (epoch(old), epoch(new)) != (
+        (229, 67, 138, 14, "trader-learning-v31.json.gz"),
+        (229, 70, 141, 14, "trader-learning-v34.json.gz")):
+    sys.exit("unrecognized closed-ledger cutover")
 reset = retire or old.get("online_stats") != new["online_stats"]
 print(checkpoint, int(reset), int(retire))
 PYVERS
@@ -470,7 +474,7 @@ retire_ledger() {
   if [[ $1 == check ]]; then
     retired_head=$head
   else
-    [[ $1 == delete && -n ${retired_head:-} && $head == "$retired_head" ]] || return 3
+    [[ $1 == archive && -n ${retired_head:-} && $head == "$retired_head" ]] || return 3
   fi
   python3 -I - "$dir" "$head" "$1" <<'PYRETIRE'
 import fcntl, json, os, re, stat, sys
@@ -501,7 +505,7 @@ for name in sorted(os.listdir(fd)):
     targets.append(name)
 if not targets or targets[0] != "core.wal":
     sys.exit("missing WAL")
-if mode == "delete":
+if mode == "archive":
     # Retain the closing account report independently of report.json,
     # which is overwritten at the next shutdown. No WAL bytes are copied.
     import hashlib
@@ -518,13 +522,20 @@ if mode == "delete":
             stream.flush()
             os.fsync(stream.fileno())
         os.fsync(fd)
-    # Never select fresh startup while any old continuation is present.
+    # Keep the verified chain outside the live WAL namespace. Move the
+    # primary last so an incomplete archive cannot signal a fresh boot.
+    folder = archive.removesuffix(".json")
+    os.mkdir(folder, 0o700, dir_fd=fd)
+    dest = os.open(folder, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+    os.fsync(fd)
     for name in targets[1:]:
-        os.unlink(name, dir_fd=fd)
+        os.rename(name, name, src_dir_fd=fd, dst_dir_fd=dest)
+    os.fsync(dest)
     os.fsync(fd)
-    os.unlink("core.wal", dir_fd=fd)
+    os.rename("core.wal", "core.wal", src_dir_fd=fd, dst_dir_fd=dest)
+    os.fsync(dest)
     os.fsync(fd)
-    print("retired closed WAL", head)
+    print("archived closed WAL", head)
 PYRETIRE
 }
 
@@ -573,7 +584,7 @@ case $operation in
       checked_config="${checked_config#*:}:${checked_config#*:}"
     fi
     cleanup_learning "$checkpoint" "$reset_learning"
-    bin="$outgoing" retire_ledger delete
+    bin="$outgoing" retire_ledger archive
     do_start ;;
   *) exit 64 ;;
 esac

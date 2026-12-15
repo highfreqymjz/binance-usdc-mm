@@ -145,6 +145,14 @@ def upgrade(args, directory):
         schedule = execution["scheduling"]
         if not isinstance(schedule, dict):
             raise Refused("invalid execution.scheduling")
+        # The first published schedule predates explicit recovery and
+        # watchdog limits. Only upgrade that complete field set.
+        if set(schedule) == {"decision_ms", "delivery_margin_ms", "maximum_drain_ms",
+                             "idle_park_ms", "status_interval_ms", "exclusive_window_lookahead_ms",
+                             "renewal_retry_ms"}:
+            for key in ("maximum_unconverged_cycles", "maximum_recovery_backoff_ms",
+                        "watchdog_maximum_source_records"):
+                schedule[key] = policy["scheduling"][key]
         changed = bool(RETIRED_SCHEDULING.intersection(schedule))
         for field in RETIRED_SCHEDULING:
             schedule.pop(field, None)
