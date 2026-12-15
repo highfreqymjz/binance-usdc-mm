@@ -54,8 +54,6 @@ enum Mode {
         approved_config_sha256: String,
         #[arg(long)]
         emergency_wal: PathBuf,
-        #[arg(long, default_value_t = 1000000)]
-        maximum_source_records: usize,
         /// Incomplete final record of the primary core WAL: refuse, or fork without it.
         #[arg(long, value_enum)]
         tail_policy: Option<TailPolicy>,
@@ -87,7 +85,7 @@ enum Mode {
         /// The same instance's public-learner.json, for saved recovery evidence.
         #[arg(long, requires_all = ["socket", "watch"])]
         learner_status: Option<PathBuf>,
-        #[arg(long, default_value_t = 1000)]
+        #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..))]
         interval_ms: u64,
     },
     /// Real Run: the single-writer public/private evidence and execution
@@ -278,7 +276,6 @@ fn run_cli(cli: Cli) -> Result<()> {
             config,
             approved_config_sha256,
             emergency_wal,
-            maximum_source_records,
             tail_policy,
             seconds,
         } => {
@@ -289,7 +286,6 @@ fn run_cli(cli: Cli) -> Result<()> {
             let result = exchange_connectors::watchdog::run(
                 config,
                 emergency_wal.clone(),
-                *maximum_source_records,
                 seconds.map(Duration::from_secs),
             )?;
             write_json(&mut std::io::stdout().lock(), &result)
@@ -299,25 +295,8 @@ fn run_cli(cli: Cli) -> Result<()> {
             watch: false,
             ..
         } => {
-            let value = read_status_socket(socket, cli.maximum_bytes)?;
-            if value.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
-                if let Some(status) = value.get("status") {
-                    write_json(&mut std::io::stdout().lock(), status)?;
-                } else {
-                    write_json(&mut std::io::stdout().lock(), &value)?;
-                }
-            } else {
-                let error = value
-                    .get("error")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown");
-                let stale = value
-                    .get("stale")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                return Err(format!("status not available (stale={stale}): {error}").into());
-            }
-            Ok(())
+            let status = read_status_socket(socket, cli.maximum_bytes)?;
+            write_json(&mut std::io::stdout().lock(), &status)
         }
         Mode::Status {
             socket: Some(socket),
@@ -328,7 +307,7 @@ fn run_cli(cli: Cli) -> Result<()> {
         } => {
             use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 
-            let interval = Duration::from_millis((*interval_ms).max(1));
+            let interval = Duration::from_millis(*interval_ms);
             let (commands, input) = sync_channel(1);
             std::thread::spawn(move || {
                 for line in std::io::stdin().lines() {
@@ -344,29 +323,13 @@ fn run_cli(cli: Cli) -> Result<()> {
                 }
             });
             loop {
-                match read_status_socket(socket, cli.maximum_bytes) {
-                    Ok(mut value) => {
-                        let published = value.get_mut("status").map(serde_json::Value::take);
-                        let status = published
-                            .ok_or_else(|| {
-                                value
-                                    .get("error")
-                                    .and_then(serde_json::Value::as_str)
-                                    .unwrap_or("snapshot missing")
-                                    .to_owned()
-                            })
-                            .and_then(|published| {
-                                serde_json::from_value::<mm_core::status::Status>(published)
-                                    .map_err(|reason| reason.to_string())
-                            });
-                        match status {
-                            Ok(status) => {
-                                print_monitor_panel(&status);
-                                if let Some(path) = &learner_status {
-                                    print_learner_recovery(path);
-                                }
-                            }
-                            Err(reason) => eprintln!("status: {reason}"),
+                match read_status_socket(socket, cli.maximum_bytes).and_then(|value| {
+                    serde_json::from_value::<mm_core::status::Status>(value).map_err(|reason| reason.to_string())
+                }) {
+                    Ok(status) => {
+                        print_monitor_panel(&status);
+                        if let Some(path) = &learner_status {
+                            print_learner_recovery(path);
                         }
                     }
                     Err(reason) => eprintln!("status: {reason}"),
@@ -435,7 +398,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             if !*watch {
                 break Ok(());
             }
-            std::thread::sleep(Duration::from_millis((*interval_ms).max(1)));
+            std::thread::sleep(Duration::from_millis(*interval_ms));
         },
         Mode::WsLimits { state_dir } => {
             use exchange_connectors::binance_request_load as load;
@@ -514,9 +477,8 @@ fn run_cli(cli: Cli) -> Result<()> {
                     let mut limits = load::parse_limits(&payload)?;
                     // USD-M connection attempts per IP and inbound messages per socket.
                     // Sharing one message window across links covers each individual socket.
-                    use mm_core::request_budget::Limit;
-                    limits.insert("ws-connect-local".into(), Limit { window_ms: 300_000, capacity: 300 });
-                    limits.insert("ws-message-local".into(), Limit { window_ms: 1_000, capacity: 10 });
+                    limits.insert("ws-connect-local".into(), load::WS_CONNECT_LIMIT);
+                    limits.insert("ws-message-local".into(), load::WS_MESSAGE_LIMIT);
                     Some(serde_json::json!({
                         "rules": spec.rules, "market_rules": spec.market_rules,
                         "settlement_currency": spec.margin_asset, "price_band": spec.percent_price,
@@ -703,7 +665,17 @@ fn read_status_socket(socket: &std::path::Path, maximum_bytes: usize) -> Result<
     if reply.len() > maximum_bytes {
         return Err("status response exceeds byte bound".into());
     }
-    serde_json::from_slice(&reply).map_err(|e| format!("invalid status response: {e}"))
+    let mut envelope: serde_json::Value =
+        serde_json::from_slice(&reply).map_err(|e| format!("invalid status response: {e}"))?;
+    match envelope["ok"].as_bool() {
+        Some(true) if envelope["status"].is_object() => Ok(envelope["status"].take()),
+        Some(false) => {
+            let reason = envelope["error"].as_str().ok_or("missing status error")?;
+            let stale = envelope["stale"].as_bool().ok_or("missing status freshness")?;
+            Err(format!("status not available (stale={stale}): {reason}"))
+        }
+        _ => Err("invalid status response envelope".into()),
+    }
 }
 
 fn print_monitor_panel(status: &mm_core::status::Status) {

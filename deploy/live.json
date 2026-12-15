@@ -23,7 +23,12 @@
     "idle_park_ms": 5,
     "status_interval_ms": 50,
     "exclusive_window_lookahead_ms": 2000,
-    "renewal_retry_ms": 100
+    "renewal_retry_ms": 100,
+    "maximum_unconverged_cycles": 8,
+    "maximum_recovery_backoff_ms": 60000,
+    "stream_read_batch": 256,
+    "watchdog_poll_ms": 100,
+    "watchdog_maximum_source_records": 1000000
   },
   "runlog": {
     "maximum_file_bytes": 67108864,

@@ -264,8 +264,8 @@ fn capability_costs(dimension: &str) -> &'static [(&'static str, u64)] {
         &[
             ("query", 1),
             ("cancel", 1),
-            ("deadman", 10),
-            ("public_read", 20),
+            ("deadman", DEADMAN.cost),
+            ("public_read", DEPTH_1000.cost),
             ("listen_key", 1),
         ]
     } else if dimension.starts_with("x-mbx-order-count-") {
@@ -486,6 +486,9 @@ const BINANCE_FULL: &[Read] = &[
     ORDER_RATE_LIMIT,
     FUNDING_HISTORY,
     FUNDING_INFO,
+    // AccountAfter repeats the two snapshots taken at AccountBefore.
+    ACCOUNT,
+    POSITIONS,
     MARK,
 ];
 const BINANCE_COMMISSION: &[Read] = &[COMMISSION];
@@ -560,7 +563,7 @@ pub fn request_weight(wire: &crate::execution::WireRequest) -> Result<u64> {
     Ok(read.cost)
 }
 /// The documented Binance reads for `work`, at their fewest.
-pub fn reads(work: Work) -> &'static [Read] {
+pub const fn reads(work: Work) -> &'static [Read] {
     match work {
         Work::Light => BINANCE_LIGHT,
         Work::Full => BINANCE_FULL,
@@ -614,48 +617,37 @@ impl Load {
 }
 /// How many of something started at most once per `period_ms` fit in one
 /// `window_ms`.
-fn per_window(window_ms: u64, period_ms: u64) -> u64 {
-    (window_ms / period_ms.max(1)).saturating_add(1)
+pub(crate) fn per_window(window_ms: u64, period_ms: u64) -> Result<u64> {
+    window_ms.checked_div(period_ms).and_then(|n| n.checked_add(1))
+        .ok_or_else(|| "invalid request period or window overflow".into())
+}
+
+pub(crate) fn recovery_work(binding: &Binding, policy: &Policy) -> impl Iterator<Item = (Work, u64)> {
+    [(Work::Light, policy.refresh_ms), (Work::Full, policy.light.full_spacing_ms)]
+        .into_iter().chain(crate::auto_recovery::reads_commission(binding)
+            .then_some((Work::Commission, policy.light.commission_refresh_ms)))
 }
 
 fn scheduler_loads(
     binding: &Binding,
     policy: &Policy,
-    renewal_interval_ms: Option<u64>,
+    renewal_interval_ms: u64,
     pools: &[Pool],
-) -> Vec<Load> {
-    let commission = crate::auto_recovery::reads_commission(binding);
+) -> Result<Vec<Load>> {
     pools
         .iter()
         .map(|&pool| {
-            let window = pool.window_ms;
             let mut parts = Vec::new();
-            let light = &policy.light;
-            parts.push((
-                Work::Light,
-                per_window(window, policy.refresh_ms),
-                cost(Work::Light),
-            ));
-            parts.push((
-                Work::Full,
-                per_window(window, light.full_spacing_ms),
-                cost(Work::Full),
-            ));
-            if commission {
-                parts.push((
-                    Work::Commission,
-                    per_window(window, light.commission_refresh_ms),
-                    cost(Work::Commission),
-                ));
-            }
-            if let Some(interval) = renewal_interval_ms {
-                parts.push((Work::Deadman, per_window(window, interval), cost(Work::Deadman)));
+            for (work, interval) in recovery_work(binding, policy)
+                .chain(std::iter::once((Work::Deadman, renewal_interval_ms)))
+            {
+                parts.push((work, per_window(pool.window_ms, interval)?, cost(work)));
             }
             let total = parts
                 .iter()
                 .map(|(_, n, c)| n.saturating_mul(*c))
                 .fold(0u64, u64::saturating_add);
-            Load { pool, parts, total }
+            Ok(Load { pool, parts, total })
         })
         .collect()
 }
@@ -667,19 +659,10 @@ pub fn check(
     renewal_interval_ms: u64,
     pools: &[Pool],
 ) -> Result<()> {
-    check_scheduler(binding, policy, Some(renewal_interval_ms), pools)
-}
-
-pub(crate) fn check_scheduler(
-    binding: &Binding,
-    policy: &Policy,
-    renewal_interval_ms: Option<u64>,
-    pools: &[Pool],
-) -> Result<()> {
     if pools.is_empty() || pools.iter().any(|p| p.capacity == 0 || p.window_ms == 0) {
         return Err("request load requires nonzero current limits".into());
     }
-    for load in scheduler_loads(binding, policy, renewal_interval_ms, pools) {
+    for load in scheduler_loads(binding, policy, renewal_interval_ms, pools)? {
         if load.allowed() == 0 && load.total > 0 {
             return Err(format!(
                 "execution.recovery: the standing reserve {} of {} takes its whole \
@@ -729,6 +712,10 @@ pub struct WsCost {
     pub ip_weight: u64,
 }
 
+/// USD-M connection attempts per IP and messages per market stream socket.
+pub const WS_CONNECT_LIMIT: Limit = Limit { window_ms: 300_000, capacity: 300 };
+pub const WS_MESSAGE_LIMIT: Limit = Limit { window_ms: 1_000, capacity: 10 };
+
 /// Counter dimensions of the WebSocket API's own IP weight pool.
 pub const WS_WEIGHT_PREFIX: &str = "ws-fapi-used-weight-";
 pub const WS_ORDER_CANCEL: WsCost = WsCost { method: "order.cancel", ip_weight: 1 };
@@ -761,9 +748,7 @@ pub const WS_ACCOUNT_READ: u64 = if WS_ACCOUNT_STATUS.ip_weight > WS_ACCOUNT_POS
 /// every WebSocket API weight window (`WS_WEIGHT_PREFIX`) of `limits`, at
 /// most the window less its standing reserve as for the REST pool
 /// (`background_allowance`; `reserve` from `standing_reserve`: ordinary
-/// cancels, identity checks and connection setup). The REST load check (`check_scheduler`) keeps the same two reads
-/// in `Work::Light`: without a sending command connection the light
-/// refresh reads them over REST (`driver::RecoveryTransport::account_read`).
+/// cancels, identity checks and connection setup). The REST load check includes the independent emergency reads.
 pub fn check_ws_light(
     policy: &Policy,
     limits: &BTreeMap<String, Limit>,
@@ -774,7 +759,7 @@ pub fn check_ws_light(
         if !dimension.starts_with(WS_WEIGHT_PREFIX) {
             continue;
         }
-        let refreshes = per_window(limit.window_ms, policy.refresh_ms);
+        let refreshes = per_window(limit.window_ms, policy.refresh_ms)?;
         let total = refreshes.saturating_mul(each);
         let allowed = background_allowance(limit.capacity, reserve.get(dimension).copied().unwrap_or(0));
         if total > allowed {

@@ -148,6 +148,7 @@ pub enum CoverageFailure {
     Missing(usize),
     Unbuilt(usize),
     StoppedPrint(usize),
+    MissingTerminal(usize),
     NoMoments(usize),
     Valuation,
     Advantage,
@@ -214,6 +215,8 @@ pub struct ReleaseStages {
     pub ordinary_states: usize,
     /// First packet exits, counted separately from decision roots.
     pub stopped_print_rows: usize,
+    /// Paired own fills behind the report clock at this cut.
+    pub fill_report_samples: u64,
     pub relative_structures: usize,
     pub ordinary_edges: usize,
     pub maximum_exit_per_second: f64,
@@ -2039,7 +2042,7 @@ fn ordinary_moment_piece(
     // reaching a Missing row or an uncertified boundary stays Unknown
     // without rejecting the others.
     let band_boundary = boundary_certificates(inputs, band_rows, funded, start_ns, work)?;
-    let (certified, refused_dependencies) = certified_rows(band_rows, &band_boundary, start_ns == inputs.now_ns, work)?;
+    let (certified, mut refused_dependencies) = certified_rows(band_rows, &band_boundary, start_ns == inputs.now_ns, work)?;
     let selected = (0..funded.len())
         .filter(|&row| funded.nodes[row].funding_cursor == cursor && certified[row]);
     // Recheck every row, but do not allocate a second index just to
@@ -2186,7 +2189,10 @@ fn ordinary_moment_piece(
     let mut moment_slopes = [0.0_f64; 2];
     let mut coupling = 0.0_f64;
     let mag = |v: Interval| v.lower.abs().max(v.upper.abs());
-    let missing = super::value::reward_moments::uncertified(marked, &terminal_moments, work)?;
+    let missing = super::value::reward_moments::uncertified_with_sources(
+        marked, &terminal_moments, work,
+        (start_ns == inputs.now_ns).then_some((kept.as_slice(), refused_dependencies.as_mut_slice())),
+    )?;
     for (index, row) in marked.iter().enumerate() {
         if missing[index] {
             starts[kept[index]] = None;
@@ -2649,7 +2655,8 @@ fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>, work: 
                         Some(RowStatus::Missing(_)) => Failure::Missing(dependency),
                         Some(RowStatus::Unbuilt) => Failure::Unbuilt(dependency),
                         Some(RowStatus::StoppedPrint) => Failure::StoppedPrint(dependency),
-                        _ => Failure::NoMoments(i),
+                        Some(RowStatus::Built) => Failure::MissingTerminal(dependency),
+                        None => Failure::NoMoments(i),
                     });
                 }
                 Some(i)

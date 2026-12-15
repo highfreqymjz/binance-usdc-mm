@@ -1069,16 +1069,18 @@ impl QueueEntry {
         type Key = (i64, Option<i64>, i64, i64, i64);
         let mut states: Vec<(Key, f64)> = vec![((joins, None, 0, totals.0, 0), 1.0)];
         let mut previous = from;
+        let mut draws = Vec::new();
         for (ms, kind, index) in nodes {
             let elapsed = ms - previous;
             let share = if previous == to { 0.0 } else { elapsed as f64 / (to - previous) as f64 };
             let mut next: Vec<(Key, f64)> = Vec::new();
             for ((remaining, entry, consumed, service_left, served_after), mass) in states {
-                let draws = match kind {
-                    1 => vec![(0, 1.0)],
-                    0 => groups[0].conditional(index, service_left),
-                    _ => groups[1].conditional(index, service_left),
-                };
+                draws.clear();
+                match kind {
+                    1 => draws.push((0, 1.0)),
+                    0 => groups[0].conditional(index, service_left, &mut draws),
+                    _ => groups[1].conditional(index, service_left, &mut draws),
+                }
                 let arrivals = binomial(remaining, share, work)?;
                 // Admit the memory of this state's successors before
                 // forming them.
@@ -1173,14 +1175,15 @@ impl QueueEntry {
         // is decomposed for each pair of totals served before and after E.
         let (Some(early), Some(late)) = (PrintService::new(earlier, work), PrintService::new(later, work))
             else { return Ok(QueueRest::Unknown) };
-        let (early_totals, late_totals) = (early.total(), late.total());
-        let Some(pairs) = early_totals.len().checked_mul(late_totals.len()) else { return Ok(QueueRest::Unknown) };
+        let Some(pairs) = early.total().count().checked_mul(late.total().count()) else { return Ok(QueueRest::Unknown) };
         if work.admit(pairs).is_none() {
             return Ok(QueueRest::Unknown);
         }
         let (mut atoms, mut removals) = (Vec::new(), AheadRemovals::default());
         let mut entry = QueueBelief { atoms: Vec::new(), beyond: Vec::new() };
-        for &(early_served, early_mass) in &early_totals {
+        // Only the inner marginal needs repeated traversal.
+        let late_totals: Vec<_> = late.total().collect();
+        for (early_served, early_mass) in early.total() {
             for &(late_served, late_mass) in &late_totals {
                 let pair = early_mass * late_mass;
                 let unattributed = before_level - after_level - early_served - late_served;
@@ -1336,6 +1339,7 @@ impl PrintService<'_> {
         }
         let mut exposure = AheadRemovals::default();
         let mut previous = from_ms;
+        let mut draws = Vec::new();
         for index in 0..=prints.len() {
             let last = index == prints.len();
             let ms = if last { to_ms } else { prints[index].0 }.clamp(previous, to_ms);
@@ -1345,7 +1349,8 @@ impl PrintService<'_> {
             // (state, queue ahead, mass) of every successor atom.
             let mut next: Vec<((i64, i64, i64), i64, i64, f64)> = Vec::new();
             for ((remaining, service_left, population), (mass, belief)) in states {
-                let draws = if last { vec![(0, 1.0)] } else { self.conditional(index, service_left) };
+                draws.clear();
+                if last { draws.push((0, 1.0)); } else { self.conditional(index, service_left, &mut draws); }
                 let Some(counts) = binomial(remaining, fraction, work) else { return Ok(None) };
                 for (count, probability) in counts {
                     let branch = mass * probability;
@@ -1958,8 +1963,15 @@ struct PrintService<'a> {
 impl<'a> PrintService<'a> {
     /// None when the memory of the convolutions is not admitted.
     fn new(prints: &'a [Print], work: &mut FilterWork) -> Option<Self> {
-        let laws = prints.iter().map(|print| binomial(print.1, print.2, work)).collect::<Option<Vec<_>>>()?;
-        let mut suffix = vec![(0_i64, vec![1.0])];
+        let mut laws = Vec::new();
+        for print in prints {
+            let law = binomial(print.1, print.2, work)?;
+            laws.try_reserve(1).ok()?;
+            laws.push(law);
+        }
+        let mut suffix = Vec::new();
+        suffix.try_reserve_exact(laws.len().checked_add(1)?).ok()?;
+        suffix.push((0_i64, vec![1.0]));
         for law in laws.iter().rev() {
             let (origin, last) = suffix.last()?;
             let first = law.first()?.0;
@@ -1986,26 +1998,26 @@ impl<'a> PrintService<'a> {
     }
 
     /// The law of Σ S_i over its support.
-    fn total(&self) -> Vec<(i64, f64)> {
+    fn total(&self) -> impl Iterator<Item = (i64, f64)> + '_ {
         let (start, values) = &self.suffix[0];
         values.iter().enumerate().filter(|entry| *entry.1 > 0.0)
-            .map(|(offset, mass)| (*start + offset as i64, *mass)).collect()
+            .map(move |(offset, mass)| (*start + offset as i64, *mass))
     }
 
     /// P(S_i = s | Σ_{j≥i} S_j = remaining).
-    fn conditional(&self, index: usize, remaining: i64) -> Vec<(i64, f64)> {
+    fn conditional(&self, index: usize, remaining: i64, draws: &mut Vec<(i64, f64)>) {
         let at = |(start, values): &(i64, Vec<f64>), r: i64| {
             r.checked_sub(*start).and_then(|offset| usize::try_from(offset).ok())
                 .and_then(|offset| values.get(offset).copied()).unwrap_or(0.0)
         };
         let here = at(&self.suffix[index], remaining);
         if !(here > 0.0) {
-            return Vec::new();
+            return;
         }
-        self.laws[index].iter().filter_map(|&(served, probability)| {
+        draws.extend(self.laws[index].iter().filter_map(|&(served, probability)| {
             let mass = probability * at(&self.suffix[index + 1], remaining - served);
             (mass > 0.0).then_some((served, mass / here))
-        }).collect()
+        }))
     }
 }
 

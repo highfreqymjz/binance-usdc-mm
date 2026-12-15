@@ -197,16 +197,24 @@ impl ConditionalServiceLaw {
     /// private row at that condition, or a public cell of the side at the
     /// touch), ascending: at every other quantity `allocation_probability`
     /// is the structural prior `PUBLIC_FIFO_ALLOCATION`.
-    pub fn allocated_quantities(&self, side: usize, distance_ticks: i64, order_lots: u64) -> Vec<u64> {
-        let mut quantities: Vec<u64> = self.rows.iter()
-            .filter(|row| (row.condition.side, row.condition.distance_ticks, row.condition.order_lots) == (side, distance_ticks, order_lots))
-            .map(|row| row.condition.ordinary_lots)
-            .chain(self.public.as_ref().filter(|public| public.strength.is_some() && distance_ticks == 0)
-                .into_iter().flat_map(|public| public.cells.iter().filter(|cell| cell.side == side).map(|cell| cell.ordinary_lots)))
-            .collect();
-        quantities.sort_unstable();
-        quantities.dedup();
-        quantities
+    pub fn allocated_quantities(
+        &self, side: usize, distance_ticks: i64, order_lots: u64,
+    ) -> impl Iterator<Item = u64> + '_ {
+        // validate() establishes strict order in each source. Merge their
+        // matching subsequences directly, visiting a shared quantity once.
+        let mut private = self.rows.iter()
+            .filter(move |row| (row.condition.side, row.condition.distance_ticks, row.condition.order_lots)
+                == (side, distance_ticks, order_lots))
+            .map(|row| row.condition.ordinary_lots).peekable();
+        let mut public = self.public.as_ref().filter(|law| law.strength.is_some() && distance_ticks == 0)
+            .into_iter().flat_map(|law| &law.cells).filter(move |cell| cell.side == side)
+            .map(|cell| cell.ordinary_lots).peekable();
+        std::iter::from_fn(move || match (private.peek(), public.peek()) {
+            (Some(a), Some(b)) if a == b => { public.next(); private.next() }
+            (Some(a), Some(b)) if a < b => private.next(),
+            (_, Some(_)) => public.next(),
+            _ => private.next(),
+        })
     }
 
     /// The allocation probability the production law uses: the private row
@@ -225,30 +233,34 @@ impl ConditionalServiceLaw {
 /// ordinary lot against that queue from the front.
 pub const PUBLIC_FIFO_ALLOCATION: f64 = 1.0;
 
-/// Entire finite support, normalized from the mode. Resource admission is
-/// the caller's responsibility (`work` records an allocation the allocator
-/// refuses). No probability tail is intentionally cut.
+/// Entire finite support, normalized from the mode in one admitted
+/// buffer. The caller releases its capacity after consuming the law.
 pub(crate) fn service_distribution(n: u64, p: f64, work: &mut dyn crate::control::inventory::SolverWork) -> Result<Vec<(u64, f64)>> {
-    let count = usize::try_from(n).ok().and_then(|n| n.checked_add(1))
-        .ok_or("conditional service support overflow")?;
     if !(p.is_finite() && (0.0..=1.0).contains(&p)) || n > (1u64 << 53) {
         return Err("invalid service distribution".into());
     }
+    let count = if p == 0.0 || p == 1.0 { 1 } else {
+        usize::try_from(n).ok().and_then(|n| n.checked_add(1))
+            .ok_or("conditional service support overflow")?
+    };
+    work.charge(count)?;
+    crate::control::inventory::reserve_solver_items::<(u64, f64)>(work, count)?;
     if p == 0.0 { return Ok(vec![(0, 1.0)]); }
     if p == 1.0 { return Ok(vec![(n, 1.0)]); }
     let mut weights = Vec::new();
     weights.try_reserve_exact(count)
         .map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: service distribution"))?;
-    weights.resize(count, 0.0);
+    weights.extend((0..=n).map(|lots| (lots, 0.0)));
     let mode = (((n as f64 + 1.0) * p).floor() as u64).min(n);
-    weights[mode as usize] = 1.0;
+    weights[mode as usize].1 = 1.0;
     for k in mode..n {
-        weights[k as usize + 1] = weights[k as usize] * (n - k) as f64 * p / ((k + 1) as f64 * (1.0 - p));
+        weights[k as usize + 1].1 = weights[k as usize].1 * (n - k) as f64 * p / ((k + 1) as f64 * (1.0 - p));
     }
     for k in (1..=mode).rev() {
-        weights[k as usize - 1] = weights[k as usize] * k as f64 * (1.0 - p) / ((n - k + 1) as f64 * p);
+        weights[k as usize - 1].1 = weights[k as usize].1 * k as f64 * (1.0 - p) / ((n - k + 1) as f64 * p);
     }
-    let total: f64 = weights.iter().sum();
-    Ok(weights.into_iter().enumerate().filter(|(_, mass)| *mass > 0.0)
-        .map(|(lots, mass)| (lots as u64, mass / total)).collect())
+    let total: f64 = weights.iter().map(|entry| entry.1).sum();
+    weights.retain(|entry| entry.1 > 0.0);
+    for (_, mass) in &mut weights { *mass /= total; }
+    Ok(weights)
 }

@@ -2,78 +2,108 @@
 //! update by real time and generation).
 use super::*;
 
-/// Pairs each own fill with the committed public print that holds its
-/// venue trade id (the aggregate's first..=last ids) and measures, on the
-/// Core clock, the delay from the print's commit to the fill's commit. A
-/// fill committed at or before its print is immediate. Prints are kept
-/// only while an own order rests at their price on their resting side,
-/// and fills only until a later print passes their id unpaired: the
-/// retained set follows the own orders, not a fixed window.
+/// The public aggregate's endpoints identify actual venue trades.
+/// Interior IDs alone do not. Both maker and taker reports use the first
+/// live booking, even if fee or generation attribution arrives later.
+#[derive(Clone, Copy)]
+struct Print {
+    first: u64,
+    last: u64,
+    price: i64,
+    aggressor: i8,
+    committed: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Fill {
+    id: u64,
+    price: i64,
+    side: i64,
+    maker: Option<bool>,
+}
+
+impl Print {
+    fn contains(self, fill: Fill) -> bool {
+        (fill.id == self.first || fill.id == self.last)
+            && fill.price == self.price
+            && fill.maker.is_none_or(|maker|
+                fill.side == if maker { -i64::from(self.aggressor) } else { i64::from(self.aggressor) })
+    }
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ReportDelayStatistics {
     reports: u64,
     immediate: u64,
     delayed_seconds: f64,
-    /// (first id, last id, resting side +1 bid −1 ask, price atoms, commit ns).
     #[serde(skip)]
-    prints: std::collections::VecDeque<(u64, u64, i8, i64, u64)>,
-    /// Venue trade ids of fills whose print is not yet seen.
+    prints: VecDeque<Print>,
     #[serde(skip)]
-    fills: Vec<u64>,
+    fills: VecDeque<Fill>,
 }
 
 impl ReportDelayStatistics {
-    pub(super) fn observe(&mut self, after: &State, event: &Event) {
-        let facts: &[mm_core::input::Fact] = match event {
-            Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) => &frame.facts,
-            Event::Restart | Event::ClockDiscontinuity { .. } => {
-                self.prints.clear();
-                self.fills.clear();
-                return;
-            }
-            _ => return,
-        };
+    pub(super) fn observe(&mut self, before: &State, after: &State, event: &Event) -> Result<()> {
+        let source = mm_core::input::PublicStream::AggregateTrade.source();
+        let budget = after.calibration_index_budget_bytes() as usize;
+        if budget < before.calibration_index_budget_bytes() as usize {
+            while self.prints.len() > budget / size_of::<Print>() { self.prints.pop_front(); }
+            while self.fills.len() > budget / size_of::<Fill>() { self.fills.pop_front(); }
+            self.prints.shrink_to_fit();
+            self.fills.shrink_to_fit();
+        }
+        if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
+            || after.clock_ns < before.clock_ns
+            || after.public_sources.get(source).is_some_and(|cursor| cursor.identified_gap())
+            || before.source_epochs.get(source) != after.source_epochs.get(source)
+                && before.source_epochs.contains_key(source)
+        {
+            self.prints.clear();
+            self.fills.clear();
+            return Ok(());
+        }
         let now = after.clock_ns;
-        let tick = after.config.contract.units().tick;
-        let resting = |side: i8, price: i64| after.execution.orders.values().any(|order| {
-            order.resting && order.side == side && order.price_ticks.checked_mul(tick) == Some(price)
-        });
-        for fact in facts {
-            match fact {
-                mm_core::input::Fact::PublicTrade(trade) => {
-                    let Some((first, last)) = trade.trade_ids else { continue };
-                    // A buyer aggressor takes the resting ask.
-                    let side = if trade.side > 0 { -1 } else { 1 };
-                    // Fills committed before their print are immediate; a
-                    // fill whose id this print passes lost its own print.
-                    let mut paired = 0;
-                    self.fills.retain(|&id| {
-                        if (first..=last).contains(&id) {
-                            paired += 1;
-                            false
-                        } else {
-                            id > last
-                        }
-                    });
-                    for _ in 0..paired {
-                        self.record(0.0);
-                    }
-                    if resting(side, trade.price) {
-                        self.prints.push_back((first, last, side, trade.price, now));
-                    }
+        let trade = match event {
+            Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame)
+                if frame.source == source && before.source_sequences.get(source) != after.source_sequences.get(source) =>
+                    frame.joint_aggregate_trade()?,
+            Event::PublicTrade(trade) => Some(trade),
+            _ => None,
+        };
+        if let Some(trade) = trade && let Some((first, last)) = trade.trade_ids {
+            let print = Print { first, last, price: trade.price, aggressor: trade.side, committed: now };
+            let mut paired = 0;
+            self.fills.retain(|fill| {
+                if print.contains(*fill) {
+                    paired += 1;
+                    false
+                } else {
+                    fill.id > last
                 }
-                mm_core::input::Fact::Fill { trade, .. } => {
-                    let Some(id) = trade.native_trade_id else { continue };
-                    match self.prints.iter().find(|(first, last, ..)| (*first..=*last).contains(&id)) {
-                        Some(&(.., committed)) => self.record(now.saturating_sub(committed) as f64 / 1e9),
-                        None => self.fills.push(id),
-                    }
-                }
-                _ => {}
+            });
+            for _ in 0..paired { self.record(0.0); }
+            // A taker reduction need never rest. A terminal ACK may
+            // precede the private fill, so keep an admitted print even
+            // after the order leaves the resting index.
+            if before.active_orders().len() != 0 || before.pending_commands().next().is_some()
+                || before.unsettled_terminal_reports().next().is_some()
+            {
+                if self.prints.len() >= budget / size_of::<Print>() { self.prints.pop_front(); }
+                push_observation(&mut self.prints, print, budget);
             }
         }
-        self.prints.retain(|&(_, _, side, price, _)| resting(side, price));
+        mm_core::learning::for_each_committed_fill(before, event, after, |_, prior, trade, historical| {
+            if historical || prior.is_some() { return; }
+            let Some(id) = trade.native_trade_id else { return };
+            let fill = Fill { id, price: trade.price, side: trade.side, maker: trade.maker };
+            if let Some(print) = self.prints.iter().rev().find(|print| print.contains(fill)) {
+                self.record(now.saturating_sub(print.committed) as f64 / 1e9);
+            } else if after.last_public_trade.as_ref().and_then(|t| t.trade_ids).is_none_or(|(_, last)| id > last) {
+                if self.fills.len() >= budget / size_of::<Fill>() { self.fills.pop_front(); }
+                push_observation(&mut self.fills, fill, budget);
+            }
+        })
     }
 
     fn record(&mut self, delay_seconds: f64) {

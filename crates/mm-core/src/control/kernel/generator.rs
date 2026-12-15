@@ -1297,7 +1297,11 @@ fn node_row(
     let race = if retain_rewards && counting.is_none() && law.censored_post(state, work)? {
         Some(law.opening_race(state, work)?)
     } else { None };
-    let predicted = if let Some((known, rate)) = &race {
+    let predicted = if let Some((known, 0.0)) = &race {
+        // A missing report clock only matters for executable packets.
+        // Here the FIFO queue absorbs every identified print.
+        known
+    } else if let Some((known, rate)) = &race {
         if !rate.is_finite() || *rate <= 0.0 { return Err("Unknown: invalid censored packet rate".into()); }
         use crate::control::value::reward_moments::RewardEdge;
         let target = representatives.register(&ModelState { print_exit: true, ..*state }, Some((work, true)))?;
@@ -1589,6 +1593,12 @@ pub(crate) struct RowAssembly {
 }
 
 impl RowAssembly {
+    fn admit_rows(rows: &mut Vec<BuiltRow>, count: usize, finishing: bool, work: &mut dyn SolverWork) -> Result<()> {
+        if count <= rows.capacity() { return Ok(()); }
+        let target = if finishing { count } else { count.max(rows.capacity().saturating_mul(2)) };
+        crate::control::inventory::grow_buffer_inner(work, rows, target, "generator row allocation", finishing)
+    }
+
     pub(crate) fn interrupted(&self) -> bool {
         self.interrupted
     }
@@ -1640,7 +1650,7 @@ impl RowAssembly {
         self.counting = counting;
         self.retain_rewards = retain_rewards;
         reserve_solver_items::<usize>(work, added_seeds)?;
-        reserve_solver_items::<BuiltRow>(work, added_seeds)?;
+        Self::admit_rows(&mut self.built, seeds, false, work)?;
         let mut order: Vec<_> = (first..seeds).collect();
         // Ordinary exposure rows already form contiguous groups in first
         // use order (Keep, compatible previous plan, then domain order).
@@ -1688,12 +1698,14 @@ impl RowAssembly {
         let mut sampling_start = std::time::Instant::now();
         let mut sampling_work = work.remaining();
         let mut next = 0;
-        let mut priority = std::collections::BTreeSet::<(u8, u64, std::cmp::Reverse<usize>)>::new();
+        type Priority = (u8, u64, std::cmp::Reverse<usize>);
+        let mut priority = std::collections::BTreeSet::<Priority>::new();
+        let mut priority_bytes = 0u64;
         // Per state: reach mass, own boundary width ΔV (negative: not yet
         // certified), and the estimated cost ĉ of building its row.
         let mut reach = Vec::<Frontier>::new();
         if retain_rewards {
-            reserve_solver_items::<Frontier>(work, added_seeds)?;
+            crate::control::inventory::grow_buffer(work, &mut reach, added_seeds, "generator frontier")?;
             reach.extend(representatives.nodes[first..].iter().map(|node| Frontier { seed_successor: false, p: node.exposure, first: 0.0, second: 0.0, width: [0.0;3], cost: 1.0 }));
         }
         let mut local_floor = self.local_floor;
@@ -1782,6 +1794,7 @@ impl RowAssembly {
                 index
             } else { next };
             let refused = work.refusals();
+            if !retain_rewards { Self::admit_rows(built, index + 1, false, work)?; }
             if let Err(reason) = work.reserve_memory(std::mem::size_of::<NodeRow>()) {
                 if retain_rewards && work.refused_since(refused) {
                     self.stop = work.refusals().since(refused).map(ExpansionStop::from);
@@ -1792,6 +1805,7 @@ impl RowAssembly {
             }
             let state = representatives.nodes[index].state();
             if state.print_exit {
+                work.release_scratch(size_of::<NodeRow>() as u64);
                 if !retain_rewards || counting.is_some() { return Err("stopped print in point prediction".into()); }
                 built[index] = Err(RowStatus::StoppedPrint);
                 reach[index - first].p = -1.0;
@@ -1813,6 +1827,7 @@ impl RowAssembly {
                 Ok(None) => node_row(representatives, index, &state, law, policy, economics, counting, work, &mut prediction, &mut scratch, &mut final_slot, retain_rewards),
                 Err(error) => Err(error),
             };
+            if result.is_err() { work.release_scratch(size_of::<NodeRow>() as u64); }
             let row = match result {
                 Ok(row) => Ok(row),
                 Err(error) if work.refused_since(refused) => {
@@ -1834,7 +1849,12 @@ impl RowAssembly {
                 if !retain_rewards { return Ok(()); }
                 let added = representatives.nodes.len() - first - reach.len();
                 if added > 0 {
-                    reserve_solver_items::<(Frontier, (u8, u64, usize), BuiltRow)>(work, added)?;
+                    Self::admit_rows(built, representatives.nodes.len(), false, work)?;
+                    let count = representatives.nodes.len() - first;
+                    if count > reach.capacity() {
+                        let target = count.max(reach.capacity().saturating_mul(2));
+                        crate::control::inventory::grow_buffer(work, &mut reach, target, "generator frontier")?;
+                    }
                     reach.resize(representatives.nodes.len() - first, Frontier { seed_successor: false, p: 0.0, first: 0.0, second: 0.0, width: [-1.0;3], cost: 1.0 });
                     built.resize_with(representatives.nodes.len(), || Err(RowStatus::Unbuilt));
                 }
@@ -1928,6 +1948,11 @@ impl RowAssembly {
                         next_reach.first += factor * (u * rate + p * d);
                         next_reach.second += factor * (v * rate + 2.0 * u * d + p * s);
                         reach[target - first].cost = reach[target - first].cost.min(cost);
+                        let bytes = crate::control::inventory::tree_bytes::<Priority, ()>(priority.len() + 1);
+                        if bytes > priority_bytes {
+                            work.reserve((bytes - priority_bytes) as usize)?;
+                            priority_bytes = bytes;
+                        }
                         priority.insert(reach[target - first].key(target));
                     }
                 }
@@ -1953,12 +1978,13 @@ impl RowAssembly {
             next += 1;
         }
         let nodes = representatives.nodes.len();
-        if retain_rewards && nodes > built.len() {
-            // A failed row may already have registered successors. Only
-            // reserve their Unbuilt slots here, even after the deadline.
-            work.reserve_memory((nodes - built.len()).checked_mul(std::mem::size_of::<BuiltRow>())
-                .ok_or("unbuilt row storage overflow")?)?;
-        }
+        // Search buffers die before the final Unbuilt suffix is admitted.
+        let temporary = priority_bytes.saturating_add(scratch.heap_bytes())
+            .saturating_add(crate::control::inventory::vec_heap(&reach))
+            .saturating_add(crate::control::inventory::vec_heap(&order));
+        drop((priority, scratch, reach, order));
+        work.release_scratch(temporary);
+        Self::admit_rows(built, nodes, true, work)?;
         built.resize_with(nodes, || Err(RowStatus::Unbuilt));
         self.fastest = fastest;
         self.edges = edges;
@@ -1986,7 +2012,7 @@ impl RowAssembly {
         if nodes > built.len() {
             // Another policy or the calendar appended rows just as the work
             // limit stopped expansion. Preserve their ETFSP obligations.
-            reserve_solver_items::<BuiltRow>(work, nodes - built.len())?;
+            Self::admit_rows(&mut built, nodes, true, work)?;
         }
         built.resize_with(nodes, || Err(RowStatus::Unbuilt));
         // Absorbing stopped rows, by counted value.

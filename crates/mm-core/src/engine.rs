@@ -834,6 +834,16 @@ pub enum EventOf<C, M, D, R, F> {
     RetireRequests {
         time: crate::request_budget::TimeRange,
     },
+    /// A successful, timely account read on the actual order-entry socket.
+    /// The timing and completion share a WAL record, so replay cannot count
+    /// a raw, abandoned or already resolved response as a clock sample.
+    WsAccountAnswered {
+        id: u64,
+        evidence_hash: String,
+        sent_ns: u64,
+        receive_ns: u64,
+        timeout_ns: u64,
+    },
     ServiceResult {
         id: u64,
         evidence_hash: Option<String>,
@@ -3306,6 +3316,7 @@ impl State {
         ));
         let with_condition = |stages: publication::ReleaseStages| publication::ReleaseStages {
             first_packet_survival_gap,
+            fill_report_samples: model.execution.report_delay.as_ref().map_or(0, |law| law.reports),
             first_packet_horizon_ns: Some(first_packet_horizon_ns),
             event_law_ns: law_ns,
             condition_stays: leaves.stays.len(),
@@ -3527,10 +3538,9 @@ impl State {
                 };
                 Some((i, reason.clone()))
             }
-            _ => rows.iter().enumerate().find_map(|(i, row)| match row {
-                RowStatus::Missing(reason) => Some((i, reason.clone())),
-                _ => None,
-            }),
+            // Never attribute a timeout or missing terminal to a
+            // different candidate's missing ordinary row.
+            _ => None,
         };
         let unbuilt_rows = rows.iter().filter(|r| **r == RowStatus::Unbuilt).count();
         Ok((table, fee_schedule_until_ns, ReleaseSolve {
@@ -7591,6 +7601,16 @@ impl State {
                     return Err("unsolicited service response".into());
                 }
             }
+            Event::WsAccountAnswered { id, evidence_hash, sent_ns, receive_ns, timeout_ns } => {
+                let attempt = &self.services.get(id).ok_or("unknown WS account read")?.attempt;
+                if attempt.kind != crate::service::Kind::WsAccountRead
+                    || *sent_ns < attempt.now_ns || receive_ns <= sent_ns
+                    || receive_ns.checked_sub(attempt.now_ns).is_none_or(|elapsed| elapsed >= *timeout_ns)
+                {
+                    return Err("invalid WS account response clock".into());
+                }
+                crate::service::finish(&mut self.services, &mut self.requests, *id, Some(evidence_hash.as_str()))?;
+            }
             Event::ServiceResult { id, evidence_hash } => {
                 crate::service::finish(
                     &mut self.services,
@@ -11043,7 +11063,8 @@ impl Engine {
                 // Tokyo were mostly these). Deadman, sweeps and listen keys
                 // stay durable at once.
                 Event::ServiceAttempt(attempt) => attempt.kind.reads_only(),
-                Event::ServiceResponse { id, .. } | Event::ServiceResult { id, .. } => self
+                Event::ServiceResponse { id, .. } | Event::ServiceResult { id, .. }
+                | Event::WsAccountAnswered { id, .. } => self
                     .state
                     .services
                     .get(id)

@@ -172,52 +172,47 @@ fn entry_notional(
         .ok_or("entry tolerance overflow")?;
     Ok((notional, tolerance))
 }
-fn validated_positions(binding: &Binding, positions_raw: &[u8]) -> Result<Value> {
+fn validated_position(binding: &Binding, positions_raw: &[u8]) -> Result<Option<Value>> {
     binding.validate()?;
-    let positions: Value =
-        serde_json::from_slice(positions_raw).map_err(|_| "invalid position JSON")?;
-    let mut bound_seen = false;
-    for row in positions.as_array().ok_or("missing Binance positions")? {
-        if row["symbol"].as_str() == Some(&binding.contract.identity.instrument) {
-            if bound_seen
+    let positions: Vec<Value> =
+        serde_json::from_slice(positions_raw).map_err(|_| "invalid Binance position array")?;
+    let mut bound = None;
+    for row in positions {
+        let symbol = row["symbol"].as_str().ok_or("missing position symbol")?;
+        if symbol == binding.contract.identity.instrument {
+            if bound.is_some()
                 || row["positionSide"] != "BOTH"
-                || row["marginAsset"].as_str()
-                    != Some(&binding.contract.identity.settlement_currency)
+                || row["marginAsset"].as_str() != Some(&binding.contract.identity.settlement_currency)
             {
                 return Err("unsupported hedge/margin position mode".into());
             }
-            bound_seen = true;
-        } else if decimal(
-            &row["positionAmt"],
-            binding.contract.units().quantity_decimals,
-        )? != 0
-        {
+            bound = Some(row);
+        } else if decimal(&row["positionAmt"], binding.contract.units().quantity_decimals)? != 0 {
             return Err("external position in dedicated Binance account".into());
         }
     }
-    Ok(positions)
+    Ok(bound)
 }
 
 pub(crate) fn position_mode(binding: &Binding, positions_raw: &[u8]) -> Result<()> {
-    validated_positions(binding, positions_raw).map(|_| ())
+    validated_position(binding, positions_raw).map(|_| ())
 }
 
 pub fn decode(binding: &Binding, account_raw: &[u8], positions_raw: &[u8]) -> Result<Observation> {
-    binding.validate()?;
     let account: Value = serde_json::from_slice(account_raw).map_err(|_| "invalid account JSON")?;
-    let positions = validated_positions(binding, positions_raw)?;
+    let bound = validated_position(binding, positions_raw)?;
     let c = &binding.contract;
     let (position, entry, wallet, equity, free_margin, position_equity, isolated_account) = {
         // `/fapi/v3/account` (Account-Information-V3) has no permission,
         // position-mode or margin-type fields; those are proven by
-        // `binance_mode` from accountConfig and symbolConfig.
+        // `account_mode` and `symbol_mode` from accountConfig and symbolConfig.
         let mut account_position = None;
         for other in account["positions"]
             .as_array()
             .ok_or("missing account positions")?
         {
             let quantity = decimal(&other["positionAmt"], c.units().quantity_decimals)?;
-            if other["symbol"].as_str() != Some(&c.identity.instrument) {
+            if other["symbol"].as_str().ok_or("missing account position symbol")? != c.identity.instrument {
                 if quantity != 0 {
                     return Err("external position in dedicated Binance account".into());
                 }
@@ -278,11 +273,7 @@ pub fn decode(binding: &Binding, account_raw: &[u8], positions_raw: &[u8]) -> Re
         // position (a fresh, idle account answers `[]`). A row for
         // another symbol is refused like an account position there.
         // https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/Position-Information-V3
-        let row = positions
-            .as_array()
-            .ok_or("missing Binance positions")?
-            .iter()
-            .find(|row| row["symbol"].as_str() == Some(&c.identity.instrument));
+        let row = bound.as_ref();
         let (position, entry) = match row {
             Some(row) => (
                 decimal(&row["positionAmt"], c.units().quantity_decimals)?,
@@ -296,7 +287,7 @@ pub fn decode(binding: &Binding, account_raw: &[u8], positions_raw: &[u8]) -> Re
         if account_position.unwrap_or(0) != position {
             return Err(SNAPSHOT_CHANGED.into());
         }
-        // `binance_mode` proves the bound symbol ISOLATED with auto-add
+        // `account_mode` and `symbol_mode` proves the bound symbol ISOLATED with auto-add
         // off: the venue liquidates the position when its isolated
         // wallet plus unrealized PnL falls to maintenance, whatever the
         // rest of the asset's wallet holds. Position-Information-V3
@@ -373,19 +364,9 @@ pub fn decode(binding: &Binding, account_raw: &[u8], positions_raw: &[u8]) -> Re
 /// `GET /fapi/v1/accountConfig` and `GET /fapi/v1/symbolConfig?symbol=`:
 /// trading allowed, one-way position mode, single-asset margin, and the bound
 /// symbol isolated with auto-add margin off. Anything else, or a missing
-/// field, refuses. Returns the evidence hashes.
+/// field, refuses.
 /// <https://developers.binance.com/docs/derivatives/usds-margined-futures/account/rest-api/Account-Config>,
 /// <https://developers.binance.com/docs/derivatives/usds-margined-futures/account/rest-api/Symbol-Config>
-pub fn binance_mode(
-    binding: &Binding,
-    account_config_raw: &[u8],
-    symbol_config_raw: &[u8],
-) -> Result<Vec<String>> {
-    account_mode(binding, account_config_raw)?;
-    symbol_mode(binding, symbol_config_raw)?;
-    Ok(vec![hash(account_config_raw), hash(symbol_config_raw)])
-}
-
 pub(crate) fn account_mode(binding: &Binding, account_config_raw: &[u8]) -> Result<()> {
     binding.validate()?;
     let account: Value =

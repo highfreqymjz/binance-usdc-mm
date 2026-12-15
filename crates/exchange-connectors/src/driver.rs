@@ -41,15 +41,26 @@ pub struct Scheduling {
     pub status_interval_ms: u64,
     pub exclusive_window_lookahead_ms: u64,
     pub renewal_retry_ms: u64,
+    pub maximum_unconverged_cycles: u32,
+    pub maximum_recovery_backoff_ms: u64,
+    pub stream_read_batch: usize,
+    pub watchdog_poll_ms: u64,
+    pub watchdog_maximum_source_records: usize,
 }
 
 impl Config {
     pub(crate) fn network_timeout_ms(&self) -> Result<u64> {
         let s = &self.scheduling;
         if [s.decision_ms, s.delivery_margin_ms, s.maximum_drain_ms, s.idle_park_ms,
-            s.status_interval_ms, s.exclusive_window_lookahead_ms, s.renewal_retry_ms].contains(&0)
+            s.status_interval_ms, s.exclusive_window_lookahead_ms, s.renewal_retry_ms,
+            s.maximum_recovery_backoff_ms, s.watchdog_poll_ms].contains(&0)
+            || s.maximum_unconverged_cycles == 0 || s.stream_read_batch == 0
+            || s.watchdog_maximum_source_records == 0
         {
-            return Err("execution.scheduling intervals must be positive".into());
+            return Err("execution.scheduling bounds must be positive".into());
+        }
+        if s.watchdog_poll_ms >= self.lease_ms {
+            return Err("watchdog poll interval must be shorter than the lease".into());
         }
         if s.maximum_drain_ms > s.delivery_margin_ms || s.idle_park_ms > s.delivery_margin_ms {
             return Err("drain and idle intervals must fit the delivery margin".into());
@@ -1680,6 +1691,7 @@ impl Driver {
             // (shutdown/takeover) must not cause an endless recovery loop after
             // a successful account check and starve the safety continuation.
             let due = engine.state().health.is_none()
+                || session.account_update_pending()
                 || now.saturating_sub(self.last_recovery_ns) >= interval;
             if self.recovery.is_none() && self.refresh.is_none() {
                 match self.next_cycle(engine, session, now, due)? {
@@ -1805,7 +1817,7 @@ impl Driver {
                         // full cycle is required is as it was before.
                         self.reads.abandon(engine)?;
                         self.last_recovery_ns = 0;
-                        let limit = self.backoff.changed(now, self.config.recovery.refresh_ms)?;
+                        let limit = self.backoff.changed(now, &self.config)?;
                         self.note_recovery_failed(engine, &reason);
                         if limit && !engine.state().halted.contains(RECOVERY_NOT_CONVERGING_HALT) {
                             engine.apply(mm_core::engine::Event::Trip {
@@ -1835,7 +1847,7 @@ impl Driver {
                         // otherwise rerun every cycle without pause.
                         self.last_recovery_ns = 0;
                         self.full_required = true;
-                        let limit = self.backoff.changed(now, self.config.recovery.refresh_ms)?;
+                        let limit = self.backoff.changed(now, &self.config)?;
                         self.note_recovery(engine, crate::runlog::Reason::RecoveryAccountChanged);
                         if limit && !engine.state().halted.contains(RECOVERY_NOT_CONVERGING_HALT) {
                             engine.apply(mm_core::engine::Event::Trip {
@@ -1960,14 +1972,14 @@ impl Driver {
 /// Independent recovery reads in flight at once (`AsyncReads`); each is
 /// still admitted by the request budget on its own. A wave's reads are
 /// independent by construction, so the largest wave goes out together: the
-/// light refresh's reads (`LIGHT_QUERIES_PER_REFRESH`); a full cycle's proof
+/// light refresh's reads (`Work::Light`); a full cycle's proof
 /// wave (rules, account and symbol configuration, commission, trading
 /// status, order rate limits, Funding info) is smaller. A lower bound split
 /// waves into sequential round trips, and the full cycle ran past
 /// `maximum_cycle_ms` on every attempt (Tokyo, 2026-12-03: eleven steps
 /// about 80 ms apart, 964–1039 ms).
 pub(crate) const RECOVERY_READS_IN_FLIGHT: usize =
-    crate::auto_recovery::LIGHT_QUERIES_PER_REFRESH as usize;
+    crate::binance_request_load::reads(crate::binance_request_load::Work::Light).len();
 /// The request budget refused a request before anything was recorded:
 /// shared capacity or tokens exhausted, a throttle cooldown, a counter
 /// update past the capacity.
@@ -2009,45 +2021,37 @@ enum Cycle {
     Full,
     Light,
 }
-/// Halt latched once `MAXIMUM_UNCONVERGED_CYCLES` recovery cycles in a row
+/// Halt latched when the configured number of consecutive recovery cycles
 /// ended in `AccountChanged`: the account could not be verified for that
 /// long. Like any halt it stops new risk and the kernel's exit cancels
 /// resting orders; recovery keeps retrying at the capped delay, and the
 /// first clean reconciliation clears it (`Session::reconcile_clears`).
 pub const RECOVERY_NOT_CONVERGING_HALT: &str = "recovery_not_converging";
-/// Consecutive `AccountChanged` cycles before `RECOVERY_NOT_CONVERGING_HALT`.
-/// With the delay doubling from `refresh_ms` this is about 255 refresh
-/// periods (about 100 s at 400 ms) without one clean reconciliation.
-pub const MAXIMUM_UNCONVERGED_CYCLES: u32 = 8;
-/// Longest delay between two recovery cycles after `AccountChanged`.
-pub const MAXIMUM_RECOVERY_BACKOFF_MS: u64 = 60_000;
-/// Delay before the next recovery cycle after cycles that ended in
-/// `AccountChanged`: `refresh_ms`, doubled per further consecutive one, at
-/// most `MAXIMUM_RECOVERY_BACKOFF_MS`. A recovered cycle resets it.
+/// Each consecutive account change doubles the delay up to the configured cap.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(crate) struct RecoveryBackoff {
+struct RecoveryBackoff {
     consecutive: u32,
     not_before_ns: u64,
 }
 impl RecoveryBackoff {
-    pub(crate) fn ready(&self, now_ns: u64) -> bool {
+    fn ready(&self, now_ns: u64) -> bool {
         now_ns >= self.not_before_ns
     }
-    pub(crate) fn recovered(&mut self) {
+    fn recovered(&mut self) {
         *self = Self::default();
     }
     /// Records one more `AccountChanged` at `now_ns`; true once the count
-    /// reaches `MAXIMUM_UNCONVERGED_CYCLES`.
-    pub(crate) fn changed(&mut self, now_ns: u64, refresh_ms: u64) -> Result<bool> {
+    /// reaches the configured halt threshold.
+    fn changed(&mut self, now_ns: u64, config: &Config) -> Result<bool> {
         self.consecutive = self.consecutive.saturating_add(1);
-        let doublings = self.consecutive.saturating_sub(1).min(32);
-        let delay_ms = refresh_ms
+        let doublings = (self.consecutive - 1).min(u64::BITS - 1);
+        let delay_ms = config.recovery.refresh_ms
             .saturating_mul(1u64 << doublings)
-            .min(MAXIMUM_RECOVERY_BACKOFF_MS);
+            .min(config.scheduling.maximum_recovery_backoff_ms);
         self.not_before_ns = now_ns
             .checked_add(delay_ms.checked_mul(1_000_000).ok_or("backoff overflow")?)
             .ok_or("backoff overflow")?;
-        Ok(self.consecutive >= MAXIMUM_UNCONVERGED_CYCLES)
+        Ok(self.consecutive >= config.scheduling.maximum_unconverged_cycles)
     }
 }
 

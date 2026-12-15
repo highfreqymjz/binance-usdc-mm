@@ -166,6 +166,11 @@ pub(crate) struct TiltScratch {
 }
 
 impl TiltScratch {
+    pub(crate) fn heap_bytes(&self) -> u64 {
+        use super::inventory::vec_heap;
+        vec_heap(&self.slopes).saturating_add(vec_heap(&self.statistics)).saturating_add(vec_heap(&self.groups))
+    }
+
     /// Room for `marks` marks, admitted by the solver memory budget.
     pub(crate) fn admit(&mut self, marks: usize, work: &mut dyn SolverWork) -> Result<()> {
         use super::inventory::grow_buffer;

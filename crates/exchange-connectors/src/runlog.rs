@@ -44,7 +44,7 @@ impl Config {
             || self.maximum_file_bytes < 1024
             || self.maximum_total_bytes.saturating_sub(self.maximum_file_bytes) < 2 * 1024
             || self.maximum_file_age_ms == 0
-            || !(30_000..=60_000).contains(&self.debug_window_ms)
+            || self.debug_window_ms < self.maximum_file_age_ms
             || self.queue_capacity == 0
             || self.latency_window_ms == 0
         {
@@ -747,17 +747,16 @@ pub struct Stats {
     pub write_errors: u64,
     pub files: u64,
 }
-/// Owns the writer thread. `finish` waits a bounded time for the final flush.
+/// `finish` waits a bounded time for the writer to close its files.
 pub struct Guard {
     shared: Arc<Shared>,
     tx: SyncSender<Message>,
     done: mpsc::Receiver<Stats>,
-    thread: Option<std::thread::JoinHandle<()>>,
 }
 impl Guard {
     /// Closes the log after queued records. Bounded: a stuck disk cannot hold
     /// up process exit; the writer thread is then detached.
-    pub fn finish(mut self, wait: Duration) -> Option<Stats> {
+    pub fn finish(self, wait: Duration) -> Option<Stats> {
         let deadline = Instant::now() + wait;
         loop {
             match self.tx.try_send(Message::Close) {
@@ -782,15 +781,6 @@ impl Guard {
                 .persistence_errors
                 .fetch_add(1, Ordering::Relaxed);
         }
-        if stats.is_some()
-            && let Some(thread) = self.thread.take()
-            && thread.join().is_err()
-        {
-            self.shared
-                .persistence_errors
-                .fetch_add(1, Ordering::Relaxed);
-            return None;
-        }
         stats
     }
 }
@@ -814,7 +804,7 @@ pub fn start(
     });
     let (done_tx, done) = mpsc::sync_channel(1);
     let mut writer = Writer::new(config.clone(), shared.clone());
-    let thread = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("runlog".into())
         .spawn(move || {
             crate::model_lifecycle::placement::leave_event_core();
@@ -832,7 +822,6 @@ pub fn start(
             shared,
             tx,
             done,
-            thread: Some(thread),
         },
     ))
 }
@@ -855,6 +844,9 @@ struct Writer {
     summary: Option<SummarySegment>,
     summary_index: u64,
     last_dropped: u64,
+    pending_debug: u64,
+    pending_summary: u64,
+    pending_notice: bool,
     stats: Stats,
     prefix: String,
     summary_prefix: String,
@@ -875,6 +867,9 @@ impl Writer {
             summary: None,
             summary_index: 0,
             last_dropped: 0,
+            pending_debug: 0,
+            pending_summary: 0,
+            pending_notice: false,
             stats: Stats::default(),
             prefix,
             summary_prefix,
@@ -894,9 +889,11 @@ impl Writer {
     }
     fn run(&mut self, rx: mpsc::Receiver<Message>) {
         drop(self.prune(0));
+        let age = Duration::from_millis(self.config.maximum_file_age_ms);
         let mut open = true;
         while open {
-            let first = match rx.recv_timeout(Duration::from_millis(200)) {
+            let until_maintenance = age.saturating_sub(self.last_maintenance.elapsed());
+            let first = match rx.recv_timeout(until_maintenance) {
                 Ok(message) => Some(message),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -919,14 +916,14 @@ impl Writer {
             }
             self.note_drops();
             self.flush();
-            if !open || self.last_maintenance.elapsed() >= Duration::from_secs(1) {
+            if !open || self.last_maintenance.elapsed() >= age {
                 self.last_maintenance = Instant::now();
                 self.debug_failed = false;
                 self.summary_failed = false;
                 if self
                     .file
                     .as_ref()
-                    .is_some_and(|(_, _, _, opened)| opened.elapsed() >= Duration::from_secs(1))
+                    .is_some_and(|(_, _, _, opened)| opened.elapsed() >= age)
                 {
                     self.file = None;
                 }
@@ -961,9 +958,8 @@ impl Writer {
                 hash: None,
                 diagnostic: None,
             };
-            let before = self.stats.written;
             self.write_entry(&entry);
-            if self.stats.written != before {
+            if self.pending_notice {
                 self.flush();
                 if !self.debug_failed {
                     self.last_dropped = dropped;
@@ -994,7 +990,7 @@ impl Writer {
         let rotate = self.file.as_ref().is_some_and(|(_, _, size, opened)| {
             size.saturating_add(bytes) > self.config.maximum_file_bytes
                 || opened.elapsed()
-                    >= Duration::from_millis(self.config.maximum_file_age_ms.min(1_000))
+                    >= Duration::from_millis(self.config.maximum_file_age_ms)
         });
         if rotate {
             self.flush();
@@ -1012,12 +1008,11 @@ impl Writer {
         };
         if file.write_all(line.as_bytes()).is_ok() && file.write_all(b"\n").is_ok() {
             *size = size.saturating_add(bytes);
-            self.stats.written += 1;
+            self.pending_debug += 1;
+            self.pending_notice |= entry.reason == Reason::RunlogDropped;
         } else {
             self.drop_entry(entry);
-            self.write_failure();
-            self.debug_failed = true;
-            self.file = None;
+            self.fail_segment(false);
         }
     }
     /// A record of the summary class, into the current summary segment.
@@ -1047,12 +1042,10 @@ impl Writer {
         };
         if segment.file.write_all(line.as_bytes()).is_ok() && segment.file.write_all(b"\n").is_ok() {
             segment.bytes = segment.bytes.saturating_add(bytes);
-            self.stats.written += 1;
+            self.pending_summary += 1;
         } else {
             self.drop_entry(entry);
-            self.write_failure();
-            self.summary_failed = true;
-            self.summary = None;
+            self.fail_segment(true);
         }
     }
     fn create(&mut self, path: &std::path::Path) -> Option<std::io::BufWriter<std::fs::File>> {
@@ -1096,20 +1089,38 @@ impl Writer {
             self.write_failure();
         }
     }
-    fn flush(&mut self) {
-        if let Some((file, _, _, _)) = &mut self.file
-            && file.flush().is_err()
-        {
-            self.write_failure();
-            self.debug_failed = true;
-            self.file = None;
-        }
-        if let Some(segment) = &mut self.summary
-            && segment.file.flush().is_err()
-        {
-            self.write_failure();
+    // A successful write into BufWriter does not confirm that its batch
+    // reached the file. Count unconfirmed rows on either write or flush
+    // failure, excluding the retryable loss notice itself.
+    fn fail_segment(&mut self, summary: bool) {
+        let lost = if summary {
             self.summary_failed = true;
             self.summary = None;
+            std::mem::take(&mut self.pending_summary)
+        } else {
+            self.debug_failed = true;
+            self.file = None;
+            std::mem::take(&mut self.pending_debug) - u64::from(std::mem::take(&mut self.pending_notice))
+        };
+        self.shared.dropped.fetch_add(lost, Ordering::Relaxed);
+        self.write_failure();
+    }
+
+    fn flush(&mut self) {
+        if let Some((file, _, _, _)) = &mut self.file {
+            if file.flush().is_err() {
+                self.fail_segment(false);
+            } else {
+                self.stats.written += std::mem::take(&mut self.pending_debug);
+                self.pending_notice = false;
+            }
+        }
+        if let Some(segment) = &mut self.summary {
+            if segment.file.flush().is_err() {
+                self.fail_segment(true);
+            } else {
+                self.stats.written += std::mem::take(&mut self.pending_summary);
+            }
         }
     }
     /// Serialize directory accounting through creation and acquisition

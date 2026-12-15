@@ -28,7 +28,6 @@ pub struct Session {
     private_epoch: u64,
     last_private_connection: Option<u32>,
     market: MarketAdapter,
-    last_managed_trade_ms: Option<u64>,
     /// An order-caused ACCOUNT_UPDATE that arrived before its fill was
     /// fully booked, corroborated once it is.
     deferred_account: Option<private::AccountUpdate>,
@@ -381,7 +380,6 @@ impl Session {
                 .ok_or("private ingress epoch overflow")?,
             last_private_connection: None,
             market,
-            last_managed_trade_ms: None,
             deferred_account: None,
             model: None,
             defer_economic_review: false,
@@ -469,6 +467,12 @@ impl Session {
     pub fn private_ready(&self) -> bool {
         self.last_private_transport_ns != 0
     }
+    pub(crate) fn account_update_pending(&self) -> bool {
+        self.deferred_account.is_some()
+    }
+    pub(crate) fn account_reconciled(&mut self) {
+        self.deferred_account = None;
+    }
     /// Derive health only from committed facts and proven transport state.
     /// This method never manufactures account reconciliation or posterior state.
     pub fn refresh_health(&self, engine: &mut Engine, now_ns: u64) -> Result<()> {
@@ -499,7 +503,11 @@ impl Session {
         } else {
             FeedHealth::missing()
         };
-        let account = mm_core::health::account(state, ttl, now_ns)?;
+        let account = if self.account_update_pending() {
+            FeedHealth::invalid("unmatched private order balance update")
+        } else {
+            mm_core::health::account(state, ttl, now_ns)?
+        };
         let model = mm_core::health::model(state, ttl, now_ns)?;
         let health = SystemHealth {
             book,
@@ -1492,19 +1500,13 @@ impl Session {
         } = self.private_facts(engine.state(), &evidence, receive_ns)?;
         let event = Some(evidence.event.as_str());
         let foreign_contract_event = evidence.foreign;
+        // An ORDER delta carries no ledger fact. Check the booked position,
+        // fee and equivalent cash before publishing this frame's health.
         let paired_account = event == Some("ACCOUNT_UPDATE")
-            && evidence
-                .transaction_ms
-                .is_some_and(|t| Some(t) == self.last_managed_trade_ms)
             && evidence.account.as_ref().is_some_and(|account| {
                 crate::binance_account::corroborates_fill(&self.binding, engine.state(), account)
                     .unwrap_or(false)
             });
-        let last_managed_trade_ms = evidence
-            .fills
-            .first()
-            .filter(|f| external == 0 && f.fee.is_some() && evidence.fills.len() == 1)
-            .map(|f| f.event_ms);
         // A fill reaches us as TRADE_LITE (no fee), ORDER_TRADE_UPDATE (fee)
         // and an order-caused ACCOUNT_UPDATE, in any order and with venue
         // times up to a millisecond apart (Tokyo WAL). An ACCOUNT_UPDATE that
@@ -1513,22 +1515,27 @@ impl Session {
         // or a mismatch once the fee is booked, latches the refresh. The fill
         // voids the account health, so no risk is admitted meanwhile. Every
         // own fill used to force a minute-spaced full reconciliation.
-        let deferred = self.deferred_account.take();
+        let deferred = self.account_update_pending();
         let own_fill_frame = !evidence.fills.is_empty() && external == 0;
         let fee_booked = evidence.fills.iter().any(|f| f.fee.is_some());
-        if deferred.is_some() && !own_fill_frame {
+        if deferred && !own_fill_frame {
             eprintln!("account refresh required: held ACCOUNT_UPDATE not followed by its fill");
             engine.apply(Event::Trip {
                 reason: "account_refresh_required".into(),
             })?;
+            self.deferred_account = None;
         }
-        let deferred = deferred.filter(|_| own_fill_frame);
         let defer_account = event == Some("ACCOUNT_UPDATE")
             && !paired_account
             && evidence
                 .account
                 .as_ref()
                 .is_some_and(|account| account.reason.as_deref() == Some("ORDER"));
+        if defer_account {
+            // Before the first fill the previous health grant can still be
+            // live. Block its use through this frame and any later recheck.
+            self.deferred_account = evidence.account.clone();
+        }
         // The fill classifier cannot see an external resting order before its
         // first execution. A namespace match alone is not proof of ownership.
         let unknown_order = evidence.orders.iter().any(|order| {
@@ -1640,17 +1647,8 @@ impl Session {
             .is_some_and(|(s, h)| *s == sequence && *h == evidence_hash);
         if committed {
             // A post-commit model or health error cannot roll back the facts.
-            self.last_managed_trade_ms = last_managed_trade_ms;
             self.last_private_transport_ns = receive_ns;
-            // Arriving last, the fill is already booked: corroborate now.
-            if defer_account
-                && let Some(account) = &evidence.account
-                && !crate::binance_account::corroborates_fill(&self.binding, engine.state(), account)
-                    .unwrap_or(false)
-            {
-                self.deferred_account = Some(account.clone());
-            }
-            if let Some(packet) = deferred {
+            if own_fill_frame && let Some(packet) = self.deferred_account.take() {
                 let corroborated = crate::binance_account::corroborates_fill(&self.binding, engine.state(), &packet)
                     .unwrap_or(false);
                 if !corroborated && !fee_booked {
@@ -1662,7 +1660,7 @@ impl Session {
                     })?;
                 }
             }
-        } else if defer_account || deferred.is_some() {
+        } else if defer_account || deferred {
             engine.apply(Event::Trip {
                 reason: "account_refresh_required".into(),
             })?;
@@ -1672,7 +1670,6 @@ impl Session {
     pub fn disconnect(&mut self, engine: &mut Engine, private: bool) -> Result<()> {
         self.binding.bind_engine(engine)?;
         if private {
-            self.last_managed_trade_ms = None;
             self.deferred_account = None;
             engine.apply(Event::Trip {
                 reason: "private_connection_lost".into(),
@@ -1926,6 +1923,7 @@ impl Session {
             .clone()
             .ok_or("recovery report missing")?;
         if report.issues.is_empty() {
+            self.account_reconciled();
             for reason in self.reconcile_clears() {
                 if engine.state().halted.contains(reason) {
                     engine.apply(Event::ClearTrip {

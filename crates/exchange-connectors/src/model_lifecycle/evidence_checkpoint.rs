@@ -9,7 +9,7 @@ use std::{
     path::Path,
 };
 
-const SCHEMA: u32 = 11;
+const SCHEMA: u32 = 12;
 
 // Limits apply to the serialized stream, independently of the service RSS limit.
 const MAX_COMPRESSED: u64 = 256 << 20;

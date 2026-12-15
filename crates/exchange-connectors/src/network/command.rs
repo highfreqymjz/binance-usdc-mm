@@ -164,12 +164,12 @@ pub(crate) enum CommandEvent {
     Accepted { epoch: u64, request_id: String, command_id: u64, attempt: u64, receive_ns: u64, result: Value, rate_limits: RateLimits, after_unknown: bool },
     /// Includes -1007 and -1006. Their counters are evidence, but the
     /// execution outcome remains unknown to the order classifier.
-    ErrorResponse { epoch: u64, request_id: String, command_id: u64, attempt: u64, receive_ns: u64, status: u16, code: i64, msg: String, rate_limits: RateLimits, after_unknown: bool },
-    Throttled { epoch: u64, request_id: String, command_id: u64, attempt: u64, receive_ns: u64, status: u16, code: i64, retry_after_seconds: Option<u64>, rate_limits: RateLimits, after_unknown: bool },
+    ErrorResponse { epoch: u64, request_id: String, command_id: u64, attempt: u64, receive_ns: u64, status: u16, code: Option<i64>, msg: Option<String>, rate_limits: RateLimits, after_unknown: bool },
+    Throttled { epoch: u64, request_id: String, command_id: u64, attempt: u64, receive_ns: u64, status: u16, code: Option<i64>, retry_after_seconds: Option<u64>, rate_limits: RateLimits, after_unknown: bool },
     Unknown { epoch: u64, request_id: String, command_id: u64, attempt: u64, cause: UnknownCause },
     /// The session's key or permissions were revoked: nothing is sent again
     /// until the operator acts.
-    AuthRevoked { epoch: Option<u64>, receive_ns: u64, code: i64, msg: String },
+    AuthRevoked { epoch: Option<u64>, receive_ns: u64, code: Option<i64>, msg: Option<String> },
     /// A connection became the sending one (after its logon, if any), with
     /// the time its handshake and logon took.
     EpochStarted { epoch: u64, receive_ns: u64, setup_ns: u64 },
@@ -328,8 +328,6 @@ struct Connection {
     started_ns: u64,
     /// The id of the logon request awaiting its answer.
     logon: Option<(String, u64, crate::broker::Permit)>,
-    /// Why its logon was refused, if it was.
-    refused: Option<String>,
     /// The last ping the venue sent, or the handshake start before the
     /// first one (`PONG_DEADLINE_NS`).
     last_ping_ns: u64,
@@ -349,8 +347,8 @@ pub(crate) struct CommandChannel {
     /// The largest ORDERS limit the venue reported: no more requests than
     /// that can be legitimately unanswered on one connection.
     orders_limit: Option<u64>,
-    /// The sending connection.
-    current: Option<Connection>,
+    /// Sending connection and its measured setup time, used to schedule rotation.
+    current: Option<(Connection, u64)>,
     /// A successor between its handshake and its readiness (logon).
     pending: Option<Connection>,
     /// Connections that no longer send and read until their requests are
@@ -361,9 +359,6 @@ pub(crate) struct CommandChannel {
     logons: u64,
     revoked: bool,
     events: VecDeque<CommandEvent>,
-    /// Setup time (handshake and logon) of the last ready connection: the
-    /// lead a rotation starts with before the venue's 24 hours end.
-    last_setup_ns: Option<u64>,
 }
 
 impl CommandChannel {
@@ -384,7 +379,6 @@ impl CommandChannel {
             logons: 0,
             revoked: false,
             events: VecDeque::new(),
-            last_setup_ns: None,
         })
     }
 
@@ -402,7 +396,7 @@ impl CommandChannel {
         if let Some(mut earlier) = self.pending.take() {
             close(&mut earlier.transport);
         }
-        let mut connection = Connection { epoch: None, transport, in_flight: BTreeMap::new(), next_sequence: 0, started_ns, logon: None, refused: None, last_ping_ns: started_ns, pongs: CommandPongWindow::default(), aborted: false };
+        let mut connection = Connection { epoch: None, transport, in_flight: BTreeMap::new(), next_sequence: 0, started_ns, logon: None, last_ping_ns: started_ns, pongs: CommandPongWindow::default(), aborted: false };
         match &self.signing {
             Signing::Ed25519 { api_key, signer } => {
                 let mut params = BTreeMap::from([
@@ -436,7 +430,7 @@ impl CommandChannel {
     /// ends it 24 hours after its handshake, and a successor needs the
     /// setup time measured on the last one (the first one's when no other).
     pub(crate) fn rotation_due(&self, now_ns: u64) -> bool {
-        let Some(current) = &self.current else { return false };
+        let Some((current, setup_ns)) = &self.current else { return false };
         if self.pending.is_some() {
             return false;
         }
@@ -444,7 +438,7 @@ impl CommandChannel {
         // latest deadline in flight still needs on this one: requests sent
         // before the hand-over are answered before the venue ends it.
         let in_flight = current.in_flight.values().map(|request| request.deadline_ns.saturating_sub(now_ns)).max().unwrap_or(0);
-        let lead = self.last_setup_ns.unwrap_or(0).saturating_add(in_flight);
+        let lead = setup_ns.saturating_add(in_flight);
         now_ns.saturating_add(lead) >= current.started_ns.saturating_add(CONNECTION_LIFETIME_NS)
     }
 
@@ -453,9 +447,8 @@ impl CommandChannel {
         self.epochs += 1;
         connection.epoch = Some(epoch);
         let setup_ns = now_ns.saturating_sub(connection.started_ns);
-        self.last_setup_ns = Some(setup_ns);
         self.events.push_back(CommandEvent::EpochStarted { epoch, receive_ns: now_ns, setup_ns });
-        if let Some(earlier) = self.current.replace(connection) {
+        if let Some((earlier, _)) = self.current.replace((connection, setup_ns)) {
             // The earlier connection sends nothing more and reads its
             // requests in flight.
             self.draining.push(earlier);
@@ -488,7 +481,7 @@ impl CommandChannel {
             let signature = crate::auth::hmac_hex(&payload(&params), &credentials.secret).map_err(NotSent::Invalid)?;
             params.insert("signature".into(), signature);
         }
-        let Some(connection) = self.current.as_mut() else { return Err(NotSent::NoConnection) };
+        let Some((connection, _)) = self.current.as_mut() else { return Err(NotSent::NoConnection) };
         let epoch = connection.epoch.expect("a sending connection has its epoch");
         let request_id = format!("{}-{epoch}-{}", self.run, connection.next_sequence);
         let text = frame(&request_id, write.method.name(), params)?;
@@ -509,7 +502,7 @@ impl CommandChannel {
         if let Err(WriteError::MaybeWritten(error)) = written {
             // The frame may have left: it is sent, its outcome unknown, and
             // the connection ends (nothing of this write is retried here).
-            if let Some(ended) = self.current.take() {
+            if let Some((ended, _)) = self.current.take() {
                 self.end(ended, now_ns, format!("write failed: {error}"), UnknownCause::Disconnected);
             }
         }
@@ -522,10 +515,6 @@ impl CommandChannel {
         if let Some(mut pending) = self.pending.take() {
             match self.read(&mut pending, now_ns) {
                 Ok(()) if self.revoked => self.end(pending, now_ns, "session revoked during logon".into(), UnknownCause::EpochEnded),
-                Ok(()) if pending.refused.is_some() => {
-                    let reason = pending.refused.take().unwrap_or_default();
-                    self.end(pending, now_ns, reason, UnknownCause::EpochEnded);
-                }
                 Ok(()) if pending.logon.is_none() => self.ready(pending, now_ns),
                 Ok(()) => match Self::alive(&pending, now_ns, None) {
                     Ok(()) => self.pending = Some(pending),
@@ -534,12 +523,12 @@ impl CommandChannel {
                 Err(reason) => self.end(pending, now_ns, reason, UnknownCause::EpochEnded),
             }
         }
-        if let Some(mut current) = self.current.take() {
+        if let Some((mut current, setup_ns)) = self.current.take() {
             // Readiness and the timer can wake the same poll. An answer
             // first observed at or past its deadline is already late.
             self.expire(&mut current, now_ns);
             match self.read(&mut current, now_ns).and_then(|()| Self::alive(&current, now_ns, self.orders_limit)) {
-                Ok(()) => self.current = Some(current),
+                Ok(()) => self.current = Some((current, setup_ns)),
                 Err(reason) => self.end(current, now_ns, reason, UnknownCause::Disconnected),
             }
         }
@@ -605,16 +594,16 @@ impl CommandChannel {
                     }
                     connection.last_ping_ns = now_ns;
                 }
-                Some(Incoming::Text(text)) => self.answer(connection, &text, now_ns),
+                Some(Incoming::Text(text)) => self.answer(connection, &text, now_ns)?,
             }
         }
         flush(&mut connection.transport)
     }
 
     /// One response frame.
-    fn answer(&mut self, connection: &mut Connection, text: &str, now_ns: u64) {
-        let Ok(response) = serde_json::from_str::<Value>(text) else { return };
-        let status = response.get("status").and_then(Value::as_u64).and_then(|s| u16::try_from(s).ok()).unwrap_or(0);
+    fn answer(&mut self, connection: &mut Connection, text: &str, now_ns: u64) -> crate::Result<()> {
+        let response: Value = serde_json::from_str(text).map_err(|_| "invalid command response JSON")?;
+        let status = response.get("status").and_then(Value::as_u64).and_then(|s| u16::try_from(s).ok());
         let rate_limits = crate::binance_request_load::parse_ws_rate_limits(&response["rateLimits"]);
         let result = response.get("result").filter(|value| !value.is_null());
         let error = response.get("error").filter(|value| !value.is_null())
@@ -630,26 +619,27 @@ impl CommandChannel {
                         wall.saturating_sub(crate::rest::BINANCE_RECV_WINDOW_MS)))?;
                 Some(until.saturating_sub(now).div_ceil(1000))
             });
-        let msg = error.and_then(|e| e.get("msg")).and_then(Value::as_str).unwrap_or_default().to_owned();
-        if code == Some(-2015) || status == 401 {
+        let msg = error.and_then(|e| e.get("msg")).and_then(Value::as_str).map(str::to_owned);
+        if code == Some(-2015) || status == Some(401) {
             self.revoked = true;
-            self.events.push_back(CommandEvent::AuthRevoked { epoch: connection.epoch, receive_ns: now_ns, code: code.unwrap_or(0), msg: msg.clone() });
+            self.events.push_back(CommandEvent::AuthRevoked { epoch: connection.epoch, receive_ns: now_ns, code, msg: msg.clone() });
         }
-        let Some(id) = response.get("id").and_then(Value::as_str).map(str::to_owned) else { return };
+        let Some(id) = response.get("id").and_then(Value::as_str).map(str::to_owned) else { return Ok(()) };
+        let status = status.filter(|s| (100..600).contains(s)).ok_or("invalid command response status")?;
+        let throttled = matches!(status, 418 | 429) || matches!(code, Some(-1003 | -1015 | -1008));
         if let Some((_, handshake, permit)) = connection.logon.take_if(|(pending, _, _)| *pending == id) {
             let services = [handshake, permit.id()];
-            let throttle = if status != 418 && matches!(code, Some(-1003 | -1015 | -1008)) { 429 } else { status };
+            let throttle = if throttled && status != 418 { 429 } else { status };
             let accepted = status == 200 && error.is_none() && result.is_some_and(Value::is_object);
             permit.finish(accepted, Some(throttle), retry_after_seconds);
             self.events.push_back(CommandEvent::SessionAnswered { receive_ns: now_ns, status, code, rate_limits, services });
             if !accepted {
-                // A refused logon leaves nothing to send on: `poll` ends it.
-                connection.refused = Some(format!("logon refused: {code:?} {msg}"));
+                return Err(format!("logon refused: {code:?} {msg:?}"));
             }
-            return;
+            return Ok(());
         }
-        let Some(epoch) = connection.epoch else { return };
-        let Some(request) = connection.in_flight.remove(&id) else { return };
+        let Some(epoch) = connection.epoch else { return Ok(()) };
+        let Some(request) = connection.in_flight.remove(&id) else { return Ok(()) };
         let (request_id, command_id, attempt, after_unknown) = (id, request.command_id, request.attempt, request.reported);
         if let Ok(windows) = &rate_limits
             && let Some(limit) = windows.iter().filter(|(name, _)| name.starts_with("x-mbx-order-count-"))
@@ -665,14 +655,15 @@ impl CommandChannel {
             (200, None, _) => CommandEvent::Unknown {
                 epoch, request_id, command_id, attempt, cause: UnknownCause::InvalidResponse,
             },
-            (418 | 429, code, _) | (_, code @ Some(-1003 | -1015 | -1008), _) => CommandEvent::Throttled {
-                epoch, request_id, command_id, attempt, receive_ns: now_ns, status, code: code.unwrap_or(0), retry_after_seconds, rate_limits, after_unknown,
+            _ if throttled => CommandEvent::Throttled {
+                epoch, request_id, command_id, attempt, receive_ns: now_ns, status, code, retry_after_seconds, rate_limits, after_unknown,
             },
             (_, code, _) => CommandEvent::ErrorResponse {
-                epoch, request_id, command_id, attempt, receive_ns: now_ns, status, code: code.unwrap_or(0), msg, rate_limits, after_unknown,
+                epoch, request_id, command_id, attempt, receive_ns: now_ns, status, code, msg, rate_limits, after_unknown,
             },
         };
         self.events.push_back(event);
+        Ok(())
     }
 
     /// End a connection: its unanswered requests are Unknown with `cause`.
@@ -721,7 +712,7 @@ impl CommandChannel {
     /// is being connected, a retry is waiting or the channel is halted:
     /// a rotation time already past would otherwise spin the IO thread).
     pub(crate) fn next_wake(&self, rotation: bool) -> Option<u64> {
-        let connections = self.current.iter().chain(&self.draining).chain(&self.pending);
+        let connections = self.current.iter().map(|(connection, _)| connection).chain(&self.draining).chain(&self.pending);
         let mut next: Option<u64> = None;
         let mut at = |ns: u64| next = Some(next.map_or(ns, |known| known.min(ns)));
         for connection in connections {
@@ -730,12 +721,11 @@ impl CommandChannel {
                 at(request.deadline_ns);
             }
         }
-        if let Some(current) = &self.current
+        if let Some((current, setup_ns)) = &self.current
             && self.pending.is_none()
             && rotation
         {
-            let lead = self.last_setup_ns.unwrap_or(0);
-            at(current.started_ns.saturating_add(CONNECTION_LIFETIME_NS).saturating_sub(lead));
+            at(current.started_ns.saturating_add(CONNECTION_LIFETIME_NS).saturating_sub(*setup_ns));
         }
         next
     }

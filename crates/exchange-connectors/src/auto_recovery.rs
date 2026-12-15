@@ -173,50 +173,22 @@ impl LightPolicy {
         Ok(())
     }
 }
-/// The fewest `query` requests one recovery cycle sends (`Recovery::step`)
-/// without the commission read: instruments, account and positions before
-/// and after, open orders, at least one history page each of orders, fills
-/// and cash, and the mark; Binance adds the account and symbol
-/// configuration. Order lookups and further history pages come on top.
-pub const FULL_QUERIES_WITHOUT_COMMISSION: u64 = 14;
 /// Whether full cycles read the account's commission rate (Binance with a
 /// bound fee schedule).
 pub fn reads_commission(binding: &Binding) -> bool {
     binding.contract.fee_schedule.is_some()
 }
-/// The `query` requests one light refresh sends (`Refresh::step`): account,
-/// positions, ordinary/algo orders, mark, account/symbol configuration and
-/// Binance quantitative-trading status.
-pub const LIGHT_QUERIES_PER_REFRESH: u64 = 8;
 /// The answers of one wave of reads, by position; a tolerated refusal is
 /// an answer too.
 type Answers = Vec<Option<std::result::Result<Response, String>>>;
-/// One wave of independent reads: every read of `queries` not yet answered
-/// is sent (each admitted, reserved and journaled on its own; in flight
-/// together up to the reader's capacity) and what came back is collected.
-/// `Ok(true)` once each is answered. A read the request budget refused is
-/// tried again at a later step; when nothing else of the wave is in flight
-/// the refusal is returned, and the driver waits as before. An error
-/// `tolerate` accepts is that read's answer; any other error ends the cycle.
+/// Independent reads keep their answers until the wave completes. Only
+/// order lookups may treat a rejected read as an inconclusive answer.
 fn read_wave(
     engine: &mut Engine,
     binding: &Binding,
     io: &mut crate::driver::RecoveryTransport<'_>,
     queries: &[(Query, Option<String>)],
     answers: &mut Answers,
-    tolerate: impl Fn(&str) -> bool,
-) -> Result<bool> {
-    read_wave_routed(engine, binding, io, queries, answers, tolerate, false)
-}
-/// `read_wave`; with `light`, the account and position reads go by
-/// `RecoveryTransport::account_read` (a light refresh).
-fn read_wave_routed(
-    engine: &mut Engine,
-    binding: &Binding,
-    io: &mut crate::driver::RecoveryTransport<'_>,
-    queries: &[(Query, Option<String>)],
-    answers: &mut Answers,
-    tolerate: impl Fn(&str) -> bool,
     light: bool,
 ) -> Result<bool> {
     if answers.len() != queries.len() {
@@ -237,7 +209,7 @@ fn read_wave_routed(
             Ok(response) => *answer = Some(Ok(response)),
             Err(reason) if reason == crate::service::READ_PENDING => waiting = true,
             Err(reason) if crate::driver::budget_refused(&reason) => refused = Some(reason),
-            Err(reason) if tolerate(&reason) => *answer = Some(Err(reason)),
+            Err(reason) if matches!(query, Query::Order) && reason == crate::service::QUERY_REJECTED => *answer = Some(Err(reason)),
             Err(reason) => return Err(reason),
         }
     }
@@ -255,6 +227,37 @@ fn answered(answers: &Answers, index: usize) -> Result<&Response> {
         _ => Err("recovery read answer absent".into()),
     }
 }
+/// An incompatible account mode or lock invalidates health even if another
+/// read in this wave is still pending.
+fn validate_account_controls(binding: &Binding, answers: &Answers, mode: usize, status: usize) -> Result<()> {
+    if answers[mode].is_some() {
+        binance_account::account_mode(binding, &answered(answers, mode)?.body)?;
+    }
+    if answers[mode + 1].is_some() {
+        binance_account::symbol_mode(binding, &answered(answers, mode + 1)?.body)?;
+    }
+    if answers[status].is_some() && binance_account::api_trading_status(&answered(answers, status)?.body)? {
+        return Err("Binance account quantitative-trading status is locked".into());
+    }
+    Ok(())
+}
+
+/// Validate a position immediately if it precedes the account. Once both
+/// arrive, retain the observation for commit while private overlap is proven.
+fn observe_account(
+    binding: &Binding, answers: &Answers, observed: &mut Option<binance_account::Observation>,
+) -> Result<()> {
+    if observed.is_some() || answers[1].is_none() {
+        return Ok(());
+    }
+    let positions = &answered(answers, 1)?.body;
+    if answers[0].is_none() {
+        return binance_account::position_mode(binding, positions);
+    }
+    *observed = Some(binance_account::decode(binding, &answered(answers, 0)?.body, positions)?);
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Progress {
     Pending,
@@ -286,17 +289,11 @@ pub struct Recovery {
     policy: Policy,
     stage: Stage,
     started_ns: u64,
-    /// Each step of the cycle: its stage on entry, start time and duration
-    /// (diagnostics of a cycle that runs past its bound).
-    stage_trace: Vec<(Stage, u64, u64)>,
     end_ms: u64,
     history_start_ms: Option<u64>,
-    account_config: Option<Response>,
-    account_before: Option<Response>,
-    positions_before: Option<Response>,
+    account_before: Option<binance_account::Observation>,
     active_orders: Vec<crate::private::Order>,
-    account_after: Option<Response>,
-    positions_after: Option<Response>,
+    account_after: Option<binance_account::Observation>,
     /// Remaining (kind, since, before) shards; `None` until planned.
     plan: Option<VecDeque<(Kind, u64, u64)>>,
     /// Client ids still to query individually (Binance pre-window orders).
@@ -392,12 +389,9 @@ impl Recovery {
             started_ns,
             end_ms,
             history_start_ms: None,
-            account_config: None,
             account_before: None,
-            positions_before: None,
             active_orders: vec![],
             account_after: None,
-            positions_after: None,
             plan: None,
             lookups: None,
             lookup_orders: vec![],
@@ -425,7 +419,6 @@ impl Recovery {
             funding_pager: None,
             adjusted_funding_interval_ms: None,
             adjusted_funding_rate_bounds: None,
-            stage_trace: vec![],
         })
     }
     /// This cycle uses still-valid canonical exchangeInfo evidence. The
@@ -458,12 +451,7 @@ impl Recovery {
         session: &mut Session,
         io: &mut crate::driver::RecoveryTransport<'_>,
     ) -> Result<Progress> {
-        let entered = (self.stage, io.now_ns().unwrap_or(0));
         let result = self.step_reads(engine, session, io);
-        if self.stage_trace.len() < 64 {
-            let now = io.now_ns().unwrap_or(entered.1);
-            self.stage_trace.push((entered.0, entered.1, now.saturating_sub(entered.1)));
-        }
         // A cycle that failed on its transport or its time bound read
         // nothing about the account and committed nothing: the account is
         // exactly as proven as before it. It is retried; existing health
@@ -501,12 +489,8 @@ impl Recovery {
     ) -> Result<Progress> {
         let now = io.now_ns()?;
         if self.policy.cycle_expired(self.started_ns, now)? {
-            let trace: Vec<String> = self.stage_trace.iter()
-                .map(|(stage, at, spent)| format!("{stage:?}@{}+{}ms",
-                    at.saturating_sub(self.started_ns) / 1_000_000, spent / 1_000_000))
-                .collect();
-            eprintln!("recovery cycle past its bound at {} ms: {}",
-                now.saturating_sub(self.started_ns) / 1_000_000, trace.join(" "));
+            eprintln!("recovery cycle expired in {:?} after {} ms", self.stage,
+                now.saturating_sub(self.started_ns) / 1_000_000);
             return Err("recovery cycle exceeded declared time bound".into());
         }
         let binding = &session.binding.clone();
@@ -575,32 +559,8 @@ impl Recovery {
                     self.stage = Stage::Done;
                     return Ok(Progress::AccountChanged);
                 }
-                let before = binance_account::decode(
-                    binding,
-                    &self
-                        .account_before
-                        .as_ref()
-                        .ok_or("account before absent")?
-                        .body,
-                    &self
-                        .positions_before
-                        .as_ref()
-                        .ok_or("positions before absent")?
-                        .body,
-                )?;
-                let after = binance_account::decode(
-                    binding,
-                    &self
-                        .account_after
-                        .as_ref()
-                        .ok_or("account after absent")?
-                        .body,
-                    &self
-                        .positions_after
-                        .as_ref()
-                        .ok_or("positions after absent")?
-                        .body,
-                )?;
+                let before = self.account_before.as_ref().ok_or("account before absent")?;
+                let after = self.account_after.as_ref().ok_or("account after absent")?;
                 if before.position != after.position
                     || before.equivalent_cash != after.equivalent_cash
                     || self
@@ -796,7 +756,7 @@ impl Recovery {
                     return Ok(Progress::AccountChanged);
                 }
                 let mut hashes = self.hashes.clone();
-                hashes.extend(before.evidence_hashes);
+                hashes.extend(before.evidence_hashes.iter().cloned());
                 hashes.extend(after.evidence_hashes.iter().cloned());
                 let report = session.recover(
                     engine,
@@ -874,7 +834,7 @@ impl Recovery {
                         now,
                         until,
                         mark: self.mark.ok_or("mark absent")?,
-                        account: &after,
+                        account: after,
                         public_until,
                         private_until,
                     },
@@ -925,14 +885,14 @@ impl Recovery {
                 queries.push((Query::AccountConfig, None));
                 queries.push((Query::SymbolConfig, None));
                 // Without a schedule the fee gate already withholds quotes.
-                if binding.contract.fee_schedule.is_some() && self.read_commission {
+                if self.read_commission {
                     queries.push((Query::Commission, None));
                 }
                 queries.push((Query::ApiTradingStatus, None));
                 queries.push((Query::OrderRateLimit, None));
                 queries.push((Query::FundingInfo, None));
                 let done =
-                    match read_wave(engine, binding, io, &queries, &mut self.proof, |_| false) {
+                    match read_wave(engine, binding, io, &queries, &mut self.proof, false) {
                         Ok(done) => done,
                         Err(reason) => {
                             if self.read_rules {
@@ -946,21 +906,7 @@ impl Recovery {
                         }
                     };
                 let mode_at = usize::from(self.read_rules);
-                if self.proof.get(mode_at).is_some_and(Option::is_some) {
-                    binance_account::account_mode(binding, &answered(&self.proof, mode_at)?.body)?;
-                }
-                if self.proof.get(mode_at + 1).is_some_and(Option::is_some) {
-                    binance_account::symbol_mode(
-                        binding,
-                        &answered(&self.proof, mode_at + 1)?.body,
-                    )?;
-                }
-                let status_at = queries.len() - 3;
-                if self.proof.get(status_at).is_some_and(Option::is_some)
-                    && binance_account::api_trading_status(&answered(&self.proof, status_at)?.body)?
-                {
-                    return Err("Binance account quantitative-trading status is locked".into());
-                }
+                validate_account_controls(binding, &self.proof, mode_at, queries.len() - 3)?;
                 let order_limits_at = queries.len() - 2;
                 if self.proof.get(order_limits_at).is_some_and(Option::is_some) {
                     let order_limits = crate::binance_request_load::parse_order_rate_limits(
@@ -994,9 +940,8 @@ impl Recovery {
                 }).transpose()?;
                 if matching.next().is_some() { return Err("duplicate Funding adjustment for bound symbol".into()); }
                 self.hashes.push(info.body_sha256());
-                let mut at = 0;
                 if self.read_rules {
-                    let r = answered(&self.proof, at)?;
+                    let r = answered(&self.proof, 0)?;
                     let now = io.now_ns()?.max(engine.state().clock_ns);
                     // The reply (the whole market's rules, 1–2 MB) was
                     // parsed, checked against the binding and hashed by the
@@ -1021,8 +966,8 @@ impl Recovery {
                             engine.state().protection_order_scope()?,
                         )?;
                         let pools = crate::binance_request_load::pools_from_limits(limits, &reserve)?;
-                        let renewal = Some(engine.state().safety.policy.renewal_interval_ms());
-                        crate::binance_request_load::check_scheduler(binding, &self.policy, renewal, &pools)?;
+                        let renewal = engine.state().safety.policy.renewal_interval_ms();
+                        crate::binance_request_load::check(binding, &self.policy, renewal, &pools)?;
                         // Start validity before any request in this cycle. A slow
                         // parallel response cannot extend an older rules reply.
                         let ttl_ms = self.policy.light.full_valid_ms;
@@ -1054,19 +999,11 @@ impl Recovery {
                         return Err(EXCHANGE_FACTS_UNAVAILABLE.into());
                     }
                     self.hashes.push(r.body_sha256());
-                    at += 1;
                 }
-                let account = answered(&self.proof, at)?;
-                let symbol = answered(&self.proof, at + 1)?;
-                self.hashes.extend(crate::binance_account::binance_mode(
-                    binding,
-                    &account.body,
-                    &symbol.body,
-                )?);
-                self.account_config = Some(account.clone());
-                at += 2;
-                if binding.contract.fee_schedule.is_some() && self.read_commission {
-                    let r = answered(&self.proof, at)?;
+                self.hashes.push(answered(&self.proof, mode_at)?.body_sha256());
+                self.hashes.push(answered(&self.proof, mode_at + 1)?.body_sha256());
+                if self.read_commission {
+                    let r = answered(&self.proof, mode_at + 2)?;
                     let schedule = binding
                         .contract
                         .fee_schedule
@@ -1078,6 +1015,7 @@ impl Recovery {
                     )?;
                     self.hashes.push(r.body_sha256());
                 }
+                self.proof.clear();
                 self.stage = Stage::AccountBefore;
             }
             Stage::AccountBefore => {
@@ -1085,20 +1023,12 @@ impl Recovery {
                     self.watermarks_before = Some(account_cursors(engine.state()));
                 }
                 let queries = [(Query::Account, None), (Query::Positions, None)];
-                let done = read_wave(engine, binding, io, &queries, &mut self.before, |_| false)?;
-                if self.before.get(1).is_some_and(Option::is_some) {
-                    binance_account::position_mode(binding, &answered(&self.before, 1)?.body)?;
-                }
+                let done = read_wave(engine, binding, io, &queries, &mut self.before, false)?;
+                observe_account(binding, &self.before, &mut self.account_before)?;
                 if !done {
                     return Ok(());
                 }
-                self.account_before = Some(answered(&self.before, 0)?.clone());
-                self.positions_before = Some(answered(&self.before, 1)?.clone());
-                binance_account::decode(
-                    binding,
-                    &answered(&self.before, 0)?.body,
-                    &answered(&self.before, 1)?.body,
-                )?;
+                self.before.clear();
                 self.stage = Stage::Listing;
             }
             Stage::Listing => {
@@ -1285,7 +1215,7 @@ impl Recovery {
                     io,
                     &queries,
                     &mut self.lookup_answers,
-                    |r| r == LOOKUP_REJECTED,
+                    false,
                 )? {
                     return Ok(());
                 }
@@ -1308,35 +1238,22 @@ impl Recovery {
                     (Query::Positions, None),
                     (Query::Mark, None),
                 ];
-                let done = read_wave(engine, binding, io, &queries, &mut self.after, |_| false)?;
-                if self.after.get(1).is_some_and(Option::is_some) {
-                    binance_account::position_mode(binding, &answered(&self.after, 1)?.body)?;
-                }
-                if self.after.first().is_some_and(Option::is_some)
-                    && self.after.get(1).is_some_and(Option::is_some)
-                {
-                    binance_account::decode(
-                        binding,
-                        &answered(&self.after, 0)?.body,
-                        &answered(&self.after, 1)?.body,
-                    )?;
-                }
+                let done = read_wave(engine, binding, io, &queries, &mut self.after, false)?;
+                observe_account(binding, &self.after, &mut self.account_after)?;
                 // The private transport cursor once both account reads are
                 // in: the commit waits for a frame after it.
                 if self.transport_after_reads.is_none()
-                    && self.after.first().is_some_and(Option::is_some)
-                    && self.after.get(1).is_some_and(Option::is_some)
+                    && self.account_after.is_some()
                 {
                     self.transport_after_reads = Some(request_private_cut(engine, session));
                 }
                 if !done {
                     return Ok(());
                 }
-                self.account_after = Some(answered(&self.after, 0)?.clone());
-                self.positions_after = Some(answered(&self.after, 1)?.clone());
                 let mark = answered(&self.after, 2)?;
                 self.hashes.push(mark.body_sha256());
                 self.mark = Some(decode_mark(binding, &mark.body)?);
+                self.after.clear();
                 self.stage = Stage::Commit;
             }
             Stage::Commit | Stage::Done => {}
@@ -1556,7 +1473,7 @@ enum RefreshStage {
 /// One light refresh: the current-state reads only (account, positions,
 /// ordinary/algo orders, mark, account/symbol configuration and Binance
 /// quantitative-trading status;
-/// `LIGHT_QUERIES_PER_REFRESH`), compared with the kernel. No history, fees,
+/// `Work::Light`), compared with the kernel. No history, fees,
 /// funding or exchange rules are read, and
 /// nothing is applied to the kernel but the renewed health or the latch.
 /// The invariants: a difference latches `account_refresh_required` and
@@ -1570,8 +1487,7 @@ pub struct Refresh {
     policy: Policy,
     stage: RefreshStage,
     started_ns: u64,
-    account: Option<Response>,
-    positions: Option<Response>,
+    account: Option<binance_account::Observation>,
     active_orders: Vec<crate::private::Order>,
     hashes: Vec<String>,
     mark: Option<i64>,
@@ -1588,7 +1504,6 @@ impl Refresh {
             stage: RefreshStage::Reads,
             started_ns,
             account: None,
-            positions: None,
             active_orders: vec![],
             hashes: vec![],
             mark: None,
@@ -1677,75 +1592,18 @@ impl Refresh {
                     (Query::SymbolConfig, None),
                     (Query::ApiTradingStatus, None),
                 ];
-                let done = read_wave_routed(engine, binding, io, &queries, &mut self.answers, |_| false, true)?;
-                if self.answers[1].is_some() {
-                    binance_account::position_mode(binding, &answered(&self.answers, 1)?.body)?;
-                }
-                // Account/position evidence can invalidate a still-live old
-                // grant even while unrelated mark/order/config reads wait.
-                if self.answers[0].is_some() && self.answers[1].is_some() {
-                    binance_account::decode(
-                        binding,
-                        &answered(&self.answers, 0)?.body,
-                        &answered(&self.answers, 1)?.body,
-                    )?;
-                }
-                // Do not keep using health from an incompatible mode
-                // has arrived just because another independent read is slow.
-                for (index, validate) in [
-                    (
-                        5,
-                        binance_account::account_mode as fn(&Binding, &[u8]) -> Result<()>,
-                    ),
-                    (
-                        6,
-                        binance_account::symbol_mode as fn(&Binding, &[u8]) -> Result<()>,
-                    ),
-                ] {
-                    if self.answers[index].is_some()
-                        && let Err(reason) =
-                            validate(binding, &answered(&self.answers, index)?.body)
-                    {
-                        self.stage = RefreshStage::Done;
-                        return Self::escalate(engine, reason);
-                    }
-                }
-                if self.answers[7].is_some() {
-                    let status = match binance_account::api_trading_status(
-                        &answered(&self.answers, 7)?.body,
-                    ) {
-                        Ok(status) => status,
-                        Err(reason) => {
-                            self.stage = RefreshStage::Done;
-                            return Self::escalate(engine, reason);
-                        }
-                    };
-                    if status {
-                        self.stage = RefreshStage::Done;
-                        return Self::escalate(
-                            engine,
-                            "Binance account quantitative-trading status is locked".into(),
-                        );
-                    }
-                }
-                // The private transport cursor once the account reads are
-                // in: the commit waits for a frame after it.
-                if self.transport_after_reads.is_none() && self.answers.iter().all(Option::is_some)
-                {
-                    self.transport_after_reads = Some(request_private_cut(engine, session));
+                let done = read_wave(engine, binding, io, &queries, &mut self.answers, true)?;
+                observe_account(binding, &self.answers, &mut self.account)?;
+                if let Err(reason) = validate_account_controls(binding, &self.answers, 5, 7) {
+                    self.stage = RefreshStage::Done;
+                    return Self::escalate(engine, reason);
                 }
                 if !done {
                     return Ok(RefreshProgress::Pending);
                 }
-                let account_config = answered(&self.answers, 5)?;
-                let symbol_config = answered(&self.answers, 6)?;
-                self.hashes.extend(binance_account::binance_mode(
-                    binding,
-                    &account_config.body,
-                    &symbol_config.body,
-                )?);
-                self.account = Some(answered(&self.answers, 0)?.clone());
-                self.positions = Some(answered(&self.answers, 1)?.clone());
+                self.transport_after_reads = Some(request_private_cut(engine, session));
+                self.hashes.push(answered(&self.answers, 5)?.body_sha256());
+                self.hashes.push(answered(&self.answers, 6)?.body_sha256());
                 let response = answered(&self.answers, 2)?;
                 self.active_orders = crate::reconcile::open_orders(binding, &response.body)?;
                 self.hashes.push(response.body_sha256());
@@ -1760,6 +1618,7 @@ impl Refresh {
                     now_ns: now,
                     evidence_hash: r.body_sha256(),
                 })?;
+                self.answers.clear();
                 self.stage = RefreshStage::Commit;
             }
             RefreshStage::Commit => {
@@ -1784,8 +1643,13 @@ impl Refresh {
                     // quoting account's normal activity, with or without a
                     // current health grant: nothing is renewed from these
                     // reads and the next refresh reads again.
+                    // TRADE_LITE can precede its fee-bearing report. These
+                    // reads already straddle a private change and grant
+                    // nothing. A stable retry still must reconcile all fees.
                     if state.position_confirmed
-                        && state.halted.is_empty() && state.ledger.missing_fees() == 0
+                        && state.halted.is_empty()
+                        && (state.ledger.missing_fees() == 0
+                            || after.get("private/TRADE_LITE") != before.get("private/TRADE_LITE"))
                         && before.keys().all(|key| after.contains_key(key))
                         && after.iter().filter(|(k, n)| before.get(*k) != Some(*n)).all(|(k, _)| {
                             matches!(k.as_str(), "private/ORDER_TRADE_UPDATE" | "private/TRADE_LITE" | "private/ACCOUNT_UPDATE")
@@ -1821,11 +1685,7 @@ impl Refresh {
                 if now >= public_until || now >= private_until {
                     return Ok(RefreshProgress::Pending);
                 }
-                let observed = binance_account::decode(
-                    binding,
-                    &self.account.as_ref().ok_or("account absent")?.body,
-                    &self.positions.as_ref().ok_or("positions absent")?.body,
-                )?;
+                let observed = self.account.as_ref().ok_or("account absent")?;
                 let (own, external): (Vec<_>, Vec<_>) =
                     self.active_orders.iter().cloned().partition(|o| {
                         o.client_id
@@ -1929,11 +1789,14 @@ impl Refresh {
                         now,
                         until,
                         mark: self.mark.ok_or("mark absent")?,
-                        account: &observed,
+                        account: observed,
                         public_until,
                         private_until,
                     },
                 )?;
+                // No account cursor changed across these reads. Their
+                // balance, position and open orders agree with the ledger.
+                session.account_reconciled();
                 return Ok(RefreshProgress::Renewed);
             }
             RefreshStage::Done => {
@@ -2042,8 +1905,6 @@ fn merge_active(
     Ok(Some(orders))
 }
 
-/// Error the service read layer returns for a non-2xx or error-body reply.
-const LOOKUP_REJECTED: &str = crate::service::QUERY_REJECTED;
 
 /// Binance history is filtered by order creation time, so a managed order
 /// created before the window is absent from it. Query such orders one by one

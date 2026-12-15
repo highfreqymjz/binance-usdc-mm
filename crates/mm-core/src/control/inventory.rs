@@ -376,10 +376,17 @@ pub(crate) fn reserve_tree_entry<K, V>(work: &mut dyn SolverWork, map: &std::col
 pub(crate) fn grow_buffer<T>(
     work: &mut dyn SolverWork, buffer: &mut Vec<T>, capacity: usize, reason: &str,
 ) -> Result<()> {
+    grow_buffer_inner(work, buffer, capacity, reason, false)
+}
+
+/// Only final Unbuilt row bookkeeping may bypass the clock.
+pub(crate) fn grow_buffer_inner<T>(
+    work: &mut dyn SolverWork, buffer: &mut Vec<T>, capacity: usize, reason: &str, finishing: bool,
+) -> Result<()> {
     if capacity <= buffer.capacity() { return Ok(()); }
     let previous = vec_heap(buffer);
     let requested = capacity.checked_mul(size_of::<T>()).ok_or("solver buffer size overflow")?;
-    work.reserve(requested)?;
+    if finishing { work.reserve_memory(requested)?; } else { work.reserve(requested)?; }
     if buffer.try_reserve_exact(capacity - buffer.len()).is_err() {
         work.release_scratch(requested as u64);
         return Err(allocation_refused(work, reason));

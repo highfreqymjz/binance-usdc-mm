@@ -105,7 +105,7 @@ impl Publication {
 }
 
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
-    fingerprint(&("control-learner-v74", policy, binding))
+    fingerprint(&("control-learner-v75", policy, binding))
 }
 
 // ---------------------------------------------------------------- market statistics
@@ -2353,7 +2353,10 @@ impl ExecutionStatistics {
         self.commands.select_phases(latency, installed.and_then(|law| law.confirmation_latency.as_ref()), work)
     }
 
-    fn missing_from(&self, law: &ExecutionLaw, compare_service: bool) -> Option<String> {
+    fn missing_from(&self, law: &ExecutionLaw, compare_service: bool, reports: u64) -> Option<String> {
+        if law.report_delay.as_ref().is_some_and(|delay| delay.reports > reports) {
+            return Some("fill report clock holds fewer paired live executions than the law in force".into());
+        }
         if compare_service && law.service.rows.iter().any(|installed| {
             self.labels.service_observations_for(installed.condition) < installed.observations
         }) {
@@ -2397,6 +2400,11 @@ impl ExecutionStatistics {
         installed: &ExecutionLaw,
         compare_service: bool,
     ) {
+        if let Some(old) = &installed.report_delay
+            && refreshed.report_delay.as_ref().is_none_or(|fresh| fresh.reports < old.reports)
+        {
+            refreshed.report_delay = Some(old.clone());
+        }
         let count = |law: &ExecutionLaw| law.queue_removal.as_ref().map_or(0, |removal| {
             removal.evidence.reached_generations.saturating_add(removal.evidence.unreached_generations)
         });
@@ -3856,7 +3864,7 @@ impl LearnerState {
             return Ok(());
         }
         match self.execution.missing_from(&installed.execution,
-            installed.schema_version == mm_core::control::model::MODEL_SCHEMA_VERSION) {
+            installed.schema_version == mm_core::control::model::MODEL_SCHEMA_VERSION, self.report_delay.revision()) {
             Some(missing) => Err(format!(
                 "learning checkpoint holds less own-order evidence than the installed model ({missing})"
             )),
@@ -4018,7 +4026,7 @@ impl LearnerState {
         self.funding_forecast_calibration.observe(sequence, &hash, before, after, event)?;
         self.exit_depth.observe(after);
         self.touch_depth.observe(after);
-        self.report_delay.observe(after, event);
+        self.report_delay.observe(before, after, event)?;
         if let Some(observation) = ZeroTimeObservation::from_transition(previous, sequence, hash, before, event, after) {
             self.latest_zero_time_observation = Some(observation);
         }
@@ -4763,7 +4771,7 @@ impl ControlSolver {
         let public_service = public_layer(base_public, public_service)?;
         let withheld = market.zip(current.position.as_ref()).and_then(|(market, (_, _, state))| {
             let installed = installed_law_in_force(state, market)?;
-            Some((installed.clone(), current.execution.missing_from(installed, true)?))
+            Some((installed.clone(), current.execution.missing_from(installed, true, current.report_delay.revision())?))
         });
         if let Some(market) = market
             && let Some(review_at_ns) = if refreshed_public_fit {

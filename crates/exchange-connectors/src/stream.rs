@@ -224,13 +224,16 @@ pub struct Options {
     /// (0: none in flight). The service never claims no-message silence at
     /// or after an in-flight stamp, so a frame stamped before a silence
     /// claim cannot arrive after it.
-    pub inflight: Option<Arc<AtomicU64>>,
+    pub inflight: Arc<AtomicU64>,
     /// Immediate ping requests (see `PingNow`).
     pub ping_now: Option<PingNow>,
 }
 /// Liveness and read-loop bounds of one stream worker.
 #[derive(Clone, Copy, Debug)]
 pub struct Tuning {
+    /// Stop and gate checks while no socket can signal readiness.
+    pub control_interval: Duration,
+    pub read_batch: usize,
     /// Interval between client WebSocket pings.
     pub ping_interval: Duration,
     /// A connection is dead only after this long without any inbound frame
@@ -239,8 +242,6 @@ pub struct Tuning {
     /// book snapshot.
     pub silence_timeout: Duration,
 }
-const READ_BATCH: usize = 256;
-const RECONNECT_RESET_AFTER: Duration = Duration::from_secs(300);
 /// Binance USDⓈ-M: "A single connection is only valid for 24 hours; expect to
 /// be disconnected at the 24 hour mark" (websocket-market-streams and
 /// user-data-streams/Connect). The worker rotates 30 minutes earlier, so the
@@ -328,7 +329,7 @@ pub const BINANCE_CONNECTION_LIFETIME_REASON: &str = "planned Binance connection
 /// Binance USDⓈ-M WebSocket Market Streams, Connect: at most ten
 /// client messages per second on one connection. These feed URLs carry
 /// subscriptions in the path, leaving client ping/pong as normal writes.
-const BINANCE_STREAM_MESSAGES_PER_SECOND: usize = 10;
+const BINANCE_STREAM_MESSAGES_PER_SECOND: usize = crate::binance_request_load::WS_MESSAGE_LIMIT.capacity as usize;
 
 #[derive(Default)]
 struct StreamMessageWindow {
@@ -338,7 +339,7 @@ struct StreamMessageWindow {
 impl StreamMessageWindow {
     fn admit(&mut self, now: Instant, answering_ping: bool) -> Result<()> {
         while self.admitted.front().is_some_and(|sent| {
-            now.saturating_duration_since(*sent) >= Duration::from_secs(1)
+            now.saturating_duration_since(*sent) >= Duration::from_millis(crate::binance_request_load::WS_MESSAGE_LIMIT.window_ms)
         }) {
             self.admitted.pop_front();
         }
@@ -379,7 +380,7 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
     } else {
         None
     };
-    if tuning.ping_interval.is_zero()
+    if tuning.read_batch == 0 || tuning.control_interval.is_zero() || tuning.ping_interval.is_zero()
         || tuning.silence_timeout.is_zero()
     {
         return Err("invalid stream tuning".into());
@@ -393,7 +394,6 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
         &options.binding.contract.identity,
         *options.binding.contract.units(),
     );
-    let deadline = options.duration.unwrap_or(Duration::MAX);
     let started = options.origin;
     let cli = &options;
     let last_ns = Cell::new(0u64);
@@ -431,7 +431,7 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
             body,
         })
     };
-    let elapsed = || Instant::now().saturating_duration_since(started);
+    let expired = || options.duration.is_some_and(|duration| started.elapsed() >= duration);
     let mut poll = mio::Poll::new().map_err(|e| e.to_string())?;
     if let Some(ping_now) = &options.ping_now {
         ping_now.bind(&poll)?;
@@ -444,15 +444,15 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
         // fixed-interval busy sleep. The gate AtomicBool cannot be registered with
         // mio, so we poll with a bounded timeout and re-check.
         while !options.gate.load(Ordering::Relaxed) {
-            if options.stop.load(Ordering::Relaxed) || elapsed() >= deadline {
+            if options.stop.load(Ordering::Relaxed) || expired() {
                 return Ok(());
             }
             let _ = poll.poll(
                 &mut gate_events,
-                Some(Duration::from_millis(50)),
+                Some(tuning.control_interval),
             );
         }
-        if elapsed() >= deadline || options.stop.load(Ordering::Relaxed) {
+        if expired() || options.stop.load(Ordering::Relaxed) {
             break;
         }
         // Typed cause of this attempt's failure, when it decides the retry policy.
@@ -567,7 +567,7 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
             let mut backlog = true;
             let registered = links.len() + usize::from(options.ping_now.is_some());
             let mut events = mio::Events::with_capacity(registered.max(1));
-            while elapsed() < deadline && !options.stop.load(Ordering::Relaxed) {
+            while !expired() && !options.stop.load(Ordering::Relaxed) {
                 let now = Instant::now();
                 let mut wake = connected + lifetime;
                 for link in &links {
@@ -578,9 +578,7 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                 let read_timeout = if backlog {
                     Duration::ZERO
                 } else {
-                    wake.checked_duration_since(now)
-                        .unwrap_or(Duration::from_millis(50))
-                        .max(Duration::from_millis(10))
+                    wake.saturating_duration_since(now)
                 };
                 let _ = poll.poll(&mut events, Some(read_timeout));
                 if options.restart.requested(attempt) {
@@ -605,23 +603,19 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                     let feed = &mut link.feed;
                     let mut read = 0usize;
                     loop {
-                        if read == READ_BATCH {
+                        if read == tuning.read_batch {
                             backlog = true;
                             break;
                         }
                         // The previous frame (if any) was already handed off.
-                        if let Some(inflight) = &options.inflight {
-                            inflight.store(0, Ordering::SeqCst);
-                        }
+                        options.inflight.store(0, Ordering::SeqCst);
                         let message = match feed.read() {
                             Ok(message) => message,
                             Err(e) if network::pending(&e) => break,
                             Err(_) => return Err("websocket read failed".into()),
                         };
                         let receive_ns = clock(link.batch_receive_time)?;
-                        if let Some(inflight) = &options.inflight {
-                            inflight.store(receive_ns.max(1), Ordering::SeqCst);
-                        }
+                        options.inflight.store(receive_ns.max(1), Ordering::SeqCst);
                         read += 1;
                         link.last_message = Instant::now();
                         match message {
@@ -681,7 +675,7 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                 }
                 let now = Instant::now();
                 for link in &mut links {
-                    if now.saturating_duration_since(link.last_message) > tuning.silence_timeout {
+                    if now.saturating_duration_since(link.last_message) >= tuning.silence_timeout {
                         return Err("websocket heartbeat timeout".into());
                     }
                 }
@@ -691,7 +685,7 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                 let ping_now = options.ping_now.as_ref().is_some_and(PingNow::take);
                 for link in &mut links {
                     if ping_now
-                        || now.saturating_duration_since(link.last_ping) > tuning.ping_interval
+                        || now.saturating_duration_since(link.last_ping) >= tuning.ping_interval
                     {
                         // A ping the writer did not admit in time was never
                         // sent: skip it and try again next interval. The
@@ -735,9 +729,7 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
         })();
         // A frame read when the connection ended is never handed over; its
         // stamp must not hold the service's receive order or silence back.
-        if let Some(inflight) = &options.inflight {
-            inflight.store(0, Ordering::SeqCst);
-        }
+        options.inflight.store(0, Ordering::SeqCst);
         match session {
             Ok(()) => return Ok(()),
             Err(reason) => {
@@ -755,7 +747,7 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                 }
                 let ended = Instant::now();
                 let stable = ready_at.is_some_and(|ready| {
-                    ended.saturating_duration_since(ready) >= RECONNECT_RESET_AFTER
+                    ended.saturating_duration_since(ready) >= Duration::from_millis(crate::binance_request_load::WS_CONNECT_LIMIT.window_ms)
                 });
                 // Bounded by the request budget of the snapshot instead.
                 let overloaded = options.overload.requested(attempt);
@@ -784,10 +776,10 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                     // Resubscribe once the service has declared this
                     // connection's gap: its queued records are applied.
                     while !options.declared.requested(ended_attempt)
-                        && elapsed() < deadline
+                        && !expired()
                         && !options.stop.load(Ordering::Relaxed)
                     {
-                        std::thread::sleep(Duration::from_millis(100));
+                        std::thread::sleep(tuning.control_interval);
                     }
                     continue;
                 }
@@ -802,13 +794,13 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                 };
                 let until = Instant::now() + delay;
                 while Instant::now() < until
-                    && elapsed() < deadline
+                    && !expired()
                     && !options.stop.load(Ordering::Relaxed)
                 {
                     std::thread::sleep(
                         until
                             .saturating_duration_since(Instant::now())
-                            .min(Duration::from_millis(100)),
+                            .min(tuning.control_interval),
                     );
                 }
             }

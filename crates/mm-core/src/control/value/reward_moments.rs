@@ -352,14 +352,26 @@ pub(crate) fn uncertified(
     terminal: &[Option<RewardMoments>],
     work: &mut dyn crate::control::inventory::SolverWork,
 ) -> Result<Vec<bool>> {
+    uncertified_with_sources(rows, terminal, work, None)
+}
+
+/// Carry the original physical row of the missing terminal back through
+/// the same reverse pass that excludes its predecessors. Projected row
+/// numbers have no meaning in the release diagnostics.
+pub(crate) fn uncertified_with_sources(
+    rows: &[RewardRow], terminal: &[Option<RewardMoments>],
+    work: &mut dyn crate::control::inventory::SolverWork,
+    sources: Option<(&[usize], &mut [usize])>,
+) -> Result<Vec<bool>> {
     crate::control::inventory::with_workspace(work, crate::control::inventory::vec_heap,
-        |work| reverse_unknown(rows, terminal, work))
+        |work| reverse_unknown(rows, terminal, work, sources))
 }
 
 fn reverse_unknown(
     rows: &[RewardRow],
     terminal: &[Option<RewardMoments>],
     work: &mut dyn crate::control::inventory::SolverWork,
+    mut sources: Option<(&[usize], &mut [usize])>,
 ) -> Result<Vec<bool>> {
     use crate::control::inventory::reserve_solver_items;
     let n = rows.len();
@@ -402,10 +414,19 @@ fn reverse_unknown(
     let mut unknown: Vec<bool> = terminal.iter().map(Option::is_none).collect();
     let mut stack = Vec::with_capacity(n);
     stack.extend((0..n).filter(|&i| unknown[i]));
+    if let Some((global, cause)) = &mut sources {
+        if global.len() != n || global.iter().any(|&i| i >= cause.len()) {
+            return Err("invalid terminal dependency projection".into());
+        }
+        for &i in &stack { cause[global[i]] = global[i]; }
+    }
     while let Some(j) = stack.pop() {
         for &i in &source[incoming[j]..incoming[j + 1]] {
             if !unknown[i] {
                 unknown[i] = true;
+                if let Some((global, cause)) = &mut sources {
+                    cause[global[i]] = cause[global[j]];
+                }
                 stack.push(i);
             }
         }

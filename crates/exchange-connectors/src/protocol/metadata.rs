@@ -83,16 +83,15 @@ pub fn compile(root: &Value, symbol: &str, version: u64) -> Result<Instrument> {
         .get("filters")
         .and_then(Value::as_array)
         .ok_or("missing filters")?;
-    let get = |name: &str| -> Result<&Value> {
-        let mut it = filters
-            .iter()
-            .filter(|f| f.get("filterType").and_then(Value::as_str) == Some(name));
-        let v = it.next().ok_or(format!("missing {name}"))?;
-        if it.next().is_some() {
+    let optional = |name: &str| -> Result<Option<&Value>> {
+        let mut matches = filters.iter().filter(|f| f.get("filterType").and_then(Value::as_str) == Some(name));
+        let first = matches.next();
+        if matches.next().is_some() {
             return Err(format!("duplicate {name}"));
         }
-        Ok(v)
+        Ok(first)
     };
+    let get = |name: &str| optional(name)?.ok_or_else(|| format!("missing {name}"));
     let price = get("PRICE_FILTER")?;
     let qty = get("LOT_SIZE")?;
     let notional = get("MIN_NOTIONAL")?;
@@ -118,51 +117,23 @@ pub fn compile(root: &Value, symbol: &str, version: u64) -> Result<Instrument> {
         min_notional_product_atoms: wide_atoms(str_field(notional, "notional")?, cash_scale)?,
     };
     rules.validate()?;
-    let market_rules = match filters
-        .iter()
-        .filter(|f| f.get("filterType").and_then(Value::as_str) == Some("MARKET_LOT_SIZE"))
-        .count()
-    {
-        0 => None,
-        1 => {
-            let market = get("MARKET_LOT_SIZE")?;
-            if atoms(str_field(market, "stepSize")?, qd)? != rules.units.lot {
-                return Err("market lot differs from limit lot".into());
-            }
-            let market = LimitRules {
-                min_quantity: atoms(str_field(market, "minQty")?, qd)?,
-                max_quantity: atoms(str_field(market, "maxQty")?, qd)?,
-                ..rules.clone()
-            };
-            market.validate()?;
-            Some(market)
+    let market_rules = optional("MARKET_LOT_SIZE")?.map(|market| -> Result<LimitRules> {
+        if atoms(str_field(market, "stepSize")?, qd)? != rules.units.lot {
+            return Err("market lot differs from limit lot".into());
         }
-        _ => return Err("duplicate MARKET_LOT_SIZE".into()),
-    };
-    let percent_price = match filters
-        .iter()
-        .filter(|f| f.get("filterType").and_then(Value::as_str) == Some("PERCENT_PRICE"))
-        .count()
-    {
-        0 => None,
-        1 => Some(percent_price(get("PERCENT_PRICE")?)?),
-        _ => return Err("duplicate PERCENT_PRICE".into()),
-    };
-    let max_num_orders = match filters
-        .iter()
-        .filter(|f| f.get("filterType").and_then(Value::as_str) == Some("MAX_NUM_ORDERS"))
-        .count()
-    {
-        0 => None,
-        1 => Some(
-            get("MAX_NUM_ORDERS")?
-                .get("limit")
-                .and_then(Value::as_u64)
-                .filter(|n| *n > 0)
-                .ok_or("invalid MAX_NUM_ORDERS limit")?,
-        ),
-        _ => return Err("duplicate MAX_NUM_ORDERS".into()),
-    };
+        let market = LimitRules {
+            min_quantity: atoms(str_field(market, "minQty")?, qd)?,
+            max_quantity: atoms(str_field(market, "maxQty")?, qd)?,
+            ..rules.clone()
+        };
+        market.validate()?;
+        Ok(market)
+    }).transpose()?;
+    let percent_price = optional("PERCENT_PRICE")?.map(percent_price).transpose()?;
+    let max_num_orders = optional("MAX_NUM_ORDERS")?.map(|filter| {
+        filter.get("limit").and_then(Value::as_u64).filter(|n| *n > 0)
+            .ok_or("invalid MAX_NUM_ORDERS limit")
+    }).transpose()?;
     let strings = |field: &str| -> Result<Vec<String>> {
         s.get(field).and_then(Value::as_array).ok_or_else(|| format!("missing {field}"))?
             .iter().map(|v| v.as_str().map(str::to_owned).ok_or_else(|| format!("invalid {field}"))).collect()

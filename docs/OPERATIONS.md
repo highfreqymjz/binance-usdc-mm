@@ -4,9 +4,20 @@
 
 值班以[最终设计](FINAL_SYSTEM_DESIGN.md)、[同版验收](IMPLEMENTATION_STATUS.md#生产流水线与证据分级)和已安装发布为准。恢复及历史账务依赖的 WAL 按实际水位保存。
 
-**价值发布切换。** State 229、Model 67、Snapshot 138、公开候选 36、在线统计 14，学习检查点 v31。State 版本不同时部署预检会在停机前拒绝切换，原 WAL 保留。缺少当前合同字段的旧数据拒绝恢复。模型或快照升级仅在本次停机回执匹配、旧程序严格验链、确认空仓且零挂单零在途、无交还及其他停机责任后才切换。切换后复核同一 WAL 头，锁定并删除已退役的主日志、分段及检查点，最后同步目录。保留账户配置和核账身份。旧格式不交给新程序。相同版本继续原 WAL，拒绝降级。状态检查点格式或版本不符、读取不可用时停止恢复，不跳过该文件改读更旧的检查点。同版损坏恢复仍须验证日志链并重建至已提交头。升级前应独立保留成交、核账及授权使用证据，禁止以重建日志重置授权。
+**价值发布切换。** State 229、Model 68、Snapshot 139、公开候选 36、在线统计 14，学习检查点 v32。State 版本不同时部署预检会在停机前拒绝切换，原 WAL 保留。缺少当前合同字段的旧数据拒绝恢复。模型或快照升级仅在本次停机回执匹配、旧程序严格验链、确认空仓且零挂单零在途、无交还及其他停机责任后才切换。切换后复核同一 WAL 头，锁定并删除已退役的主日志、分段及检查点，最后同步目录。保留账户配置和核账身份。旧格式不交给新程序。相同版本继续原 WAL，拒绝降级。状态检查点格式或版本不符、读取不可用时停止恢复，不跳过该文件改读更旧的检查点。同版损坏恢复仍须验证日志链并重建至已提交头。升级前应独立保留成交、核账及授权使用证据，禁止以重建日志重置授权。
 
-**配置格式。** 当前版本需要显式提供 WAL 尾部策略和分段大小、执行模式、启动额度读数、节流参数及完整日志配置。首次安装使用同版 `mm-mkconfig.py`。已有实例缺字段时拒绝加载，保留原账本、授权和未结责任。学习检查点只接受 v31（内部 schema 11）。
+**配置格式。** 当前版本需要显式提供 WAL 尾部策略和分段大小、执行模式、启动额度读数、节流参数及完整日志配置。首次安装使用同版 `mm-mkconfig.py`。已有实例缺字段时拒绝加载，保留原账本、授权和未结责任。学习检查点只接受 v32（内部 schema 12）。
+
+**执行调度配置。** 发布包根目录的 [live.json](../deploy/live.json) 纳入发布清单校验。`mm-deploy.sh start` 仅在首次初始化时通过 `--policy` 传入该文件。已有实例升级前需在原配置的 `execution` 下显式提供 `scheduling`，字段与同版发布策略的 `scheduling` 一致。保留原有身份、历史起点、授权和 WAL，不用首次初始化覆盖旧实例。更新后按新文件摘要核对 Trader 和 Watchdog 的配置。
+
+| 字段 | 用途 |
+| --- | --- |
+| `decision_ms`、`delivery_margin_ms` | 从准入期限中预留决策、持久化及交付时间 |
+| `maximum_drain_ms`、`idle_park_ms`、`status_interval_ms` | 队列处理、空闲等待和状态发布间隔 |
+| `exclusive_window_lookahead_ms`、`renewal_retry_ms` | 独占请求窗口提前量、续期准入被拒后的重试间隔 |
+| `maximum_unconverged_cycles`、`maximum_recovery_backoff_ms` | 账户快照持续不一致时的停机阈值和退避上限 |
+| `stream_read_batch` | 每个流连接一次连续读取的上限 |
+| `watchdog_poll_ms`、`watchdog_maximum_source_records` | 看门狗轮询间隔和源日志记录上限，原 `--maximum-source-records` 参数已移除 |
 
 **启动与预热。** 核对构建与授权、账户模式、费率、持仓、活动订单及在途命令。桥接深度快照并核验私有回报覆盖。在同一切面恢复 Core 和 Trader 学习状态。事实缺口限制相关动作，独立保护及核账继续运行。
 
@@ -76,7 +87,7 @@ WS API 方法清单（USDⓈ-M，`wss://ws-fapi.binance.com/ws-fapi/v1`）：`or
 
 `order.modify` 的 `modifyId`：官方 Modify-Order 页（WS 与参数表）列出可选参数 `modifyId`（INT64，“User-defined modification identifier, returned as-is”，不校验唯一性），故普通改单继续发送 `modifyId`=命令 id。
 
-Ed25519：`command_key=ed25519` 时命令连接每条连接先 `session.logon`（权重 2），之后命令不再带 `apiKey`/`signature`，仍带 `timestamp`/`recvWindow`；选择规则写在 `mm-mkconfig.py`：已有获授权的 Ed25519 密钥则优先，没有才用 `hmac`，工具不新建、不变更、不读取密钥。
+首次配置从发布策略的 `command_key` 明确选择 `hmac` 或 `ed25519`，不自动切换密钥类型。选用 Ed25519 时，每条命令连接先执行 `session.logon`，之后命令保留 `timestamp` 和 `recvWindow`，省去逐条签名。
 
 文档 URL（2026-12-09 查阅）：
 - 通用信息、限额池、`session.logon`：https://developers.binance.com/docs/derivatives/usds-margined-futures/websocket-api-general-info
@@ -176,7 +187,7 @@ watchdog 预检、状态检查和 WAL 分叉使用同一检查点书签读取逻
 
 交还操作须满足（主机脚本不在仓库内，按此核对）：
 
-- 保留实例状态目录下的 `trader-learning-v31.json.gz`，不随旧主 WAL 一起删除或移走。文件缺失时走第 3 种结果。
+- 保留实例状态目录下的 `trader-learning-v32.json.gz`，不随旧主 WAL 一起删除或移走。文件缺失时走第 3 种结果。
 - 提升应急账本时保留旧主账本的 Core 检查点文件（`core.wal.ckpt*`，与提升后的检查点同名规则、同目录）。应急 WAL 尚未回收分叉前缀时，其首条记录紧接检查点 C，Trader 可用 C 的状态做第 1 种连续恢复；这些旧检查点不被 Core 选作恢复起点（有更新的应急检查点），下一次 Core 检查点完成时按保留数清除。
 - 接管后尽早交还。应急进程写满保留数的检查点后会回收更早的 WAL，分叉前缀和应急初期记录随之不可读，只能得到第 2 种结果；缺口内的账务事实仍在 Core 账本和检查点里，只是学习统计无法逐条观察。
 - 启动后核对 `learning.continued_from`、`learning.unobserved`、`learning.history_lost` 与 `execution_law_withheld`，并确认随后写出的学习检查点落在当前账本的切面上（Trader 在第 2、3 种结果后会立即请求一次检查点）。
@@ -238,10 +249,13 @@ exchange-connectors --venue binance --environment live --symbol "$SYMBOL" \
 
 ### 持续运行时的容量与日志
 
+- 求解器扩容时先预留整个新缓冲区，成功后归还旧容量。采样期间仍在使用的额度会带入下一次宿主读数。工作区归还额度后，分配器可能仍保留内存，跨轮缓存也可能继续驻留。联合查看进程 RSS、宿主可用内存和求解拒绝原因。不能从单次额度下降推断 RSS 已下降。
+- 观察线程落后时，联合查看 `queue_capacity`、`queue_overflows`、`reading_wal`、`backlog_records` 和 `backlog_lag_ns`。队列按记录数限制，单条记录持有的共享状态大小会变化。回放只能读到已持久化的位置，未追平时还要核对 WAL 持久化进度及最近成功写入的学习检查点。资源恢复后会重审待求解请求。恢复中断的公共拟合仍需等接收时间和模型时间都推进，确认此前的同一时刻记录已经收齐。
 - 公共拟合窗口按 Core 已记录的单索引预算保留最近的观测。检查 `window_records`、`window_evicted_records` 和 `window_aggressor_events`。拟合或追赶期间用 `deferred_operations` 查看尚待处理的记录数。若 `deferred_lost` 为真，这次拟合无法连续评分，完成时会拒绝采用并记录原因。已有模型仍按原有适用条件使用。
 
 - 运行日志的 `maximum_file_bytes` 至少为 1024 字节，`maximum_total_bytes` 至少比它多 2048 字节。摘要单段上限为单文件上限与剩余额度一半的较小值。诊断对象超过 16 KiB 时仅保留关联序号和 `diagnostic_oversize` 标志。完整行超过段上限仍会丢弃。目录读写失败后按维护周期重试，核对丢弃和持久化错误计数。同一目录中的写入进程使用目录锁串行检查额度并创建分段。文件名中的 `-cap` 后缀标明该段预留字节数。活跃文件以段上限计费，关闭后按实际长度计费。共用目录的进程应使用相同总额度。
-- 学习状态中的 `dropped_background_notes` 记录后台说明队列丢弃量。检查 `touch_budget_interruptions`、`labels_budget_refused`、`truncated_budget_refused` 和 `traces_refused`，区分容量不足、标签尚未成熟与真实零成交。交易命令的效果时延缺证计入 `effects_unproven`。
+- 日志写入数在缓冲区刷新成功后更新。写入或刷新失败时，未获确认的整批记录计入丢弃数，部分记录可能已经到达文件。丢弃通知在写入恢复后重试。清理时仅删除已取得独占锁并重新确认长度为零的空段。刷新成功不保证断电持久性。
+- 学习状态中的 `status_errors` 累计公共与控制学习状态的编码、投递或写入错误。两类状态各限 1 MiB，失败时旧文件可能仍在，需核对其中的 WAL 位置。`dropped_background_notes` 记录后台说明队列丢弃量。检查 `touch_budget_interruptions`、`labels_budget_refused`、`truncated_budget_refused` 和 `traces_refused`，区分容量不足、标签尚未成熟与真实零成交。交易命令的效果时延缺证计入 `effects_unproven`。
 - 运行窗口用 `roles_awaiting` 和 `roles_spilled` 查看等待成交角色更正的总数和文件索引条数。学习状态对应手续费的指标为 `fees_awaiting` 和 `fees_spilled`。文件索引分批迁移，旧快照释放后才能回收旧段。未结身份持续增加仍需磁盘空间。核对 `booking_read_errors` 和磁盘余量，避免将缺证窗口当作完整统计。
 
 日常诊断先核实实际运行 SHA，查看现有 status、model_lifecycle.json、control-learner.json、public-learner.json、runlog、journal；按 request_waits→各 feed/clock→账户/保护→public scorer exposure→release stages/last_refusal→control installs→baseline/candidate coverage→decisions→Desired/Attempt/Effect→Fill/refill/labels 追查首个失败。系统活着或模型不断安装不能证明可发单；无正 B 与 Unknown、未覆盖、非法分开。过载先查处理吞吐、积压时间和真实 stage 成本，不只重启或扩大队列。所有性能/经营研究、冷升级和反馈记录按 [实施状态](IMPLEMENTATION_STATUS.md) 与 [RSI §6.4](FINAL_SYSTEM_DESIGN.md)。

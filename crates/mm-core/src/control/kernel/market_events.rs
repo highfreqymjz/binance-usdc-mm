@@ -1044,6 +1044,7 @@ pub(crate) struct ResolvedTransition {
 /// must saturate *every* positive unbounded transition on that side.
 #[derive(Debug, Clone, Copy)]
 struct GapSupport {
+    aligned: bool,
     fixed: bool,
     saturated_through: [u64; 2],
 }
@@ -1057,8 +1058,8 @@ impl GapSupport {
 /// Resolved trade transitions of one law, by (condition leaf, transition).
 #[derive(Debug, Default)]
 pub(crate) struct TradeResolutions {
-    gaps: std::sync::Mutex<std::collections::HashMap<usize, GapSupport>>,
-    resolved: std::sync::Mutex<std::collections::HashMap<(usize, usize), CachedResult<ResolvedTransition>>>,
+    gaps: std::sync::Mutex<std::collections::BTreeMap<usize, GapSupport>>,
+    resolved: std::sync::Mutex<std::collections::BTreeMap<(usize, usize), CachedResult<ResolvedTransition>>>,
 }
 
 pub(crate) struct OwnedProductionLaw<'a> {
@@ -1591,9 +1592,6 @@ fn tail_service(
         .map_err(|reason| unknown(&reason));
     let scanned = service.rows.len().saturating_add(service.public.as_ref().map_or(0, |p| p.cells.len()));
     work.charge(scanned)?;
-    let before_scan = work.held_bytes();
-    crate::control::inventory::reserve_solver_items::<u64>(work, scanned.saturating_mul(2))?;
-    let scan_bytes = work.held_bytes().saturating_sub(before_scan);
     for lots in service.allocated_quantities(condition.side, condition.distance_ticks, condition.order_lots) {
         let Some(quantity) = lots.checked_add(unordinary).and_then(|quantity| i64::try_from(quantity).ok()) else { continue };
         if quantity < from {
@@ -1609,12 +1607,7 @@ fn tail_service(
             saturated += mass(cursor, Some(quantity - 1))? / tail_mass;
         }
         cursor = quantity.checked_add(1).ok_or("Unknown: tail quantity overflow")?;
-        let count = if p == 0.0 { 1 } else {
-            usize::try_from(lots).ok().and_then(|count| count.checked_add(1)).ok_or("service support size overflow")?
-        };
         let before = work.held_bytes();
-        work.charge(count)?;
-        crate::control::inventory::reserve_solver_items::<(u64, f64)>(work, count.checked_mul(2).ok_or("service distribution size overflow")?)?;
         let distribution = crate::control::model::service_distribution(lots, p, work)?;
         let temporary = work.held_bytes().saturating_sub(before);
         for (lots, probability) in distribution {
@@ -1630,7 +1623,6 @@ fn tail_service(
         }
         work.release_scratch(temporary);
     }
-    work.release_scratch(scan_bytes);
     saturated += mass(cursor, None)? / tail_mass;
     if saturated > 0.0 {
         if !served.contains_key(&ordinary) {
@@ -1659,24 +1651,25 @@ impl ProductionLaw<'_> {
     fn resolve(
         &self, leaf: usize, index: usize, transition: &crate::control::condition::TradeTransition, work: &mut dyn SolverWork,
     ) -> Result<std::sync::Arc<ResolvedTransition>> {
-        let Some(resolutions) = self.resolutions else {
-            return self.resolve_transition(transition, work).map(std::sync::Arc::new);
+        let make = |work: &mut dyn SolverWork| {
+            let value = self.resolve_transition(transition, work)?;
+            work.reserve(size_of::<(usize, usize, ResolvedTransition)>())?;
+            Ok(std::sync::Arc::new(value))
         };
+        let Some(resolutions) = self.resolutions else { return make(work); };
         let found = resolutions.resolved.lock().map_err(|_| "trade resolutions poisoned")?.get(&(leaf, index)).cloned();
         if let Some(found) = found {
             return found.map_err(|reason| reason.to_string());
         }
         let refused = work.refusals();
-        let resolved = self.resolve_transition(transition, work).map(std::sync::Arc::new);
+        let resolved = make(work);
         // A refusal for want of solver resources is the pass's, not the
         // transition's: it is not kept.
         if resolved.is_ok() || !work.refused_since(refused) {
-            let kept = resolved.as_ref().cloned().map_err(|reason| std::sync::Arc::from(reason.as_str()));
-            let mut entries = resolutions.resolved.lock().map_err(|_| "trade resolutions poisoned")?;
-            if let std::collections::hash_map::Entry::Vacant(slot) = entries.entry((leaf, index)) {
-                slot.insert(kept);
-            }
-            drop(entries);
+            let extra = resolved.as_ref().err().map_or(0, |reason| reason.len() + size_of::<[usize; 2]>());
+            cache_entry(&resolutions.resolved, (leaf, index), extra, || {
+                resolved.as_ref().cloned().map_err(|reason| std::sync::Arc::from(reason.as_str()))
+            }, work)?;
         }
         resolved
     }
@@ -1858,15 +1851,6 @@ impl ProductionLaw<'_> {
                                 tail_service(self.service, marks_law, transition.offset, from, tail_mass, mark, condition, work)?
                             } else {
                                 let p = self.service.allocation_probability(condition);
-                                let count = if p == 0.0 || p == 1.0 {
-                                    1
-                                } else {
-                                    usize::try_from(ordinary).ok().and_then(|count| count.checked_add(1))
-                                        .ok_or("service support size overflow")?
-                                };
-                                work.charge(count)?;
-                                crate::control::inventory::reserve_solver_items::<(u64, f64)>(work,
-                                    count.checked_mul(2).ok_or("service distribution size overflow")?)?;
                                 crate::control::model::service_distribution(ordinary, p, work)?
                             }
                         }
@@ -3035,7 +3019,8 @@ impl ProductionLaw<'_> {
             || self.growth.is_none() || self.queue.is_none() || self.touch.is_none()
             || self.mark.is_err() || self.shift.is_err() || self.phases[0].is_err() || self.phases[1].is_err()
         { return Ok(false); }
-        self.sparse_marks(state, work)
+        let support = self.gap_support(state, work)?;
+        Ok(support.missing(state) || (support.aligned && resting && self.report.is_none()))
     }
 
     pub(crate) fn opening_race(&self, state: &ModelState, work: &mut dyn SolverWork) -> Result<(super::generator::Prediction, f64)> {
@@ -3048,7 +3033,7 @@ impl ProductionLaw<'_> {
     pub(crate) fn sparse_frontier(&self, state: &ModelState, work: &mut dyn SolverWork) -> Result<bool> {
         if state.print_exit { return Ok(true); }
         if state.core.orders.iter().all(Option::is_none) && state.core.inventory == 0 { return Ok(false); }
-        Ok(self.sparse_marks(state, work)? && !self.censored_post(state, work)?)
+        Ok(self.gap_support(state, work)?.missing(state) && !self.censored_post(state, work)?)
     }
 
     pub(crate) fn beyond_depth_support(&self, state: &ModelState) -> bool {
@@ -3157,22 +3142,21 @@ impl ProductionLaw<'_> {
 }
 
 impl ProductionLaw<'_> {
-    fn sparse_marks(&self, state: &ModelState, work: &mut dyn SolverWork) -> Result<bool> {
+    fn gap_support(&self, state: &ModelState, work: &mut dyn SolverWork) -> Result<GapSupport> {
         let leaf = state.core.market;
-        let Some(cache) = self.resolutions else { return Ok(self.detect_gap(leaf, work)?.missing(state)) };
+        let Some(cache) = self.resolutions else { return self.detect_gap(leaf, work) };
         if let Some(&gap) = cache.gaps.lock().map_err(|_| "trade gap cache poisoned")?.get(&leaf) {
-            return Ok(gap.missing(state));
+            return Ok(gap);
         }
         let gap = self.detect_gap(leaf, work)?;
-        work.reserve_memory(4 * std::mem::size_of::<(usize, GapSupport)>())?;
-        cache.gaps.lock().map_err(|_| "trade gap cache poisoned")?.insert(leaf, gap);
-        Ok(gap.missing(state))
+        cache_entry(&cache.gaps, leaf, 0, || gap, work)?;
+        Ok(gap)
     }
 
     fn detect_gap(&self, leaf: usize, work: &mut dyn SolverWork) -> Result<GapSupport> {
-        let unavailable = GapSupport { fixed: false, saturated_through: [u64::MAX; 2] };
+        let unavailable = GapSupport { aligned: false, fixed: false, saturated_through: [u64::MAX; 2] };
         let Some(ConditionRow::Built { trades, .. }) = self.condition.get(leaf) else { return Ok(unavailable) };
-        let mut gap = unavailable;
+        let mut gap = GapSupport { aligned: true, ..unavailable };
         for (index, t) in trades.iter().enumerate().filter(|(_, t)| t.rate > 0.) {
             let Some(classes) = self.response.joint_classes.get(t.channel) else { return Ok(unavailable) };
             work.charge(classes.len())?;
@@ -3237,7 +3221,7 @@ impl ProductionLaw<'_> {
             .map(|(i, t)| (t.channel, if opening { gaps[i] } else { 0. }));
         // The packet power tables are temporary. The resulting event
         // support alone escapes, and no cache is written by compose.
-        let stopped = crate::control::inventory::with_workspace(work,
+        let mut stopped = crate::control::inventory::with_workspace(work,
             |&(_, retained)| retained,
             |work| {
                 let stopped = packet::compose(state, self.tick_atoms, self.market, labels, out, first_trade, work)?;
@@ -3248,6 +3232,59 @@ impl ProductionLaw<'_> {
                 Ok((stopped, retained))
             },
         )?.0;
+        let gap_bytes = crate::control::inventory::vec_heap(&gaps);
+        drop(gaps);
+        work.release_scratch(gap_bytes);
+        // No private sample identifies a report delay before the first
+        // own fill. Stop precisely those packets that execute, after the
+        // public packet composition and before any report or level split.
+        // Their entire cash path belongs to the stopped commitment bound.
+        if opening && self.report.is_none() && state.core.orders.iter().any(Option::is_some) {
+            for event in &mut out[first_trade..] {
+                normalize(&event.marks)?;
+                let mut kept = 0;
+                let mut live = 0.0;
+                let mut exit = 0.0;
+                for i in 0..event.marks.len() {
+                    let mark = &event.marks[i];
+                    work.charge(mark.changes.len().saturating_add(1))?;
+                    let p = mark.probability;
+                    if !(0.0..=1.0).contains(&p) { return Err("invalid packet probability".into()); }
+                    if p == 0.0 { continue; }
+                    let next = state_after_mark(state, mark)?;
+                    if next.unreported.iter().any(Option::is_some) {
+                        exit += p;
+                    } else {
+                        live += p;
+                        event.marks.swap(kept, i);
+                        kept += 1;
+                    }
+                }
+                if exit == 0.0 {
+                    event.marks.truncate(kept);
+                    continue;
+                }
+                let flux = event.rate * exit;
+                if !(flux > 0.0) || (live > 0.0 && event.rate * live == 0.0) {
+                    return Err("Unknown: first fill packet intensity underflows".into());
+                }
+                if (live + exit - 1.0).abs() > 64.0 * f64::EPSILON * event.marks.len() as f64 {
+                    return Err("Unknown: first fill packet mass does not close".into());
+                }
+                stopped += flux;
+                if !stopped.is_finite() {
+                    return Err("Unknown: first fill intensity overflow".into());
+                }
+                event.marks.truncate(kept);
+                event.rate *= live;
+                for mark in &mut event.marks { mark.probability /= live; }
+            }
+            let mut position = 0;
+            out.retain(|event| {
+                position += 1;
+                position <= first_trade || !event.marks.is_empty()
+            });
+        }
         self.shifts(state, out)?;
         if state.core.official_mark_exact_atoms.is_some() {
             let law = self.mark.as_ref().map_err(|reason| unknown(reason))?;

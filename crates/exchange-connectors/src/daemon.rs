@@ -530,7 +530,7 @@ pub fn deadman_request_load(core: &mm_core::engine::Config) -> Result<()> {
             .limits
             .get(dimension)
             .ok_or("deadman cost charged to an unknown budget dimension")?;
-        let renewals = (limit.window_ms / interval).saturating_add(1);
+        let renewals = crate::binance_request_load::per_window(limit.window_ms, interval)?;
         if cost.saturating_mul(renewals) > limit.capacity / 2 {
             return Err(format!(
                 "deadman renewals every {interval} ms cost up to {} of {dimension}'s {} per \
@@ -576,7 +576,7 @@ pub fn validate_execution_freshness(execution: &crate::driver::Config) -> Result
 ///   `refresh_ms + maximum_cycle_ms + ping_interval_ms + 2 × maximum_admission_ms`
 ///   stays below `health_ttl_ms`. Otherwise renewals are skipped near the
 ///   end of every health period (`Driver::renewal_fits_health`).
-/// - A light refresh (`auto_recovery::LIGHT_QUERIES_PER_REFRESH` queries) starts at
+/// - A light refresh (`Work::Light` queries) starts at
 ///   most once per `refresh_ms`, a full cycle (without the commission read)
 ///   at most once per `full_spacing_ms` and the commission read at most
 ///   once per `commission_refresh_ms`. With the deadman renewals they must
@@ -699,11 +699,10 @@ pub fn derive_recovery_cadence(config: &mut ConfigFile) -> Result<()> {
     light.commission_refresh_ms = light.full_valid_ms;
     let lower = recovery.refresh_ms.max(recovery.maximum_cycle_ms).saturating_add(1);
     let upper = light.full_refresh_ms;
-    let fits = |config: &ConfigFile, spacing: u64| -> Result<()> {
-        let mut trial = config.clone();
-        trial.execution.recovery.light.full_spacing_ms = spacing;
-        trial.execution.recovery.validate()?;
-        validate_execution_timing(&trial, &trial.execution)
+    let fits = |config: &mut ConfigFile, spacing: u64| -> Result<()> {
+        config.execution.recovery.light.full_spacing_ms = spacing;
+        config.execution.recovery.validate()?;
+        validate_execution_timing(config)
     };
     if lower > upper {
         return Err(format!(
@@ -719,10 +718,8 @@ pub fn derive_recovery_cadence(config: &mut ConfigFile) -> Result<()> {
     config.execution.recovery.light.full_spacing_ms = high;
     Ok(())
 }
-pub fn validate_execution_timing(
-    config: &ConfigFile,
-    execution: &crate::driver::Config,
-) -> Result<()> {
+fn validate_execution_timing(config: &ConfigFile) -> Result<()> {
+    let execution = &config.execution;
     let admission = execution.maximum_admission_ms;
     let timeout = config.timeout_ms;
     if admission < timeout {
@@ -797,82 +794,46 @@ pub fn validate_execution_timing(
             ));
         }
     }
-    let interval = Some(core.safety_policy.renewal_interval_ms());
+    let interval = core.safety_policy.renewal_interval_ms();
     // Startup checks the minimum scope of one prospective order per side.
     // Recovery and the driver recalculate it from the recovered obligations.
     let reserve = crate::binance_request_load::standing_reserve(core, &core.requests, 2)?;
-    let pools = crate::binance_request_load::pools_from_limits(&core.requests.budget.limits, &reserve)?;
-    crate::binance_request_load::check_scheduler(&config.binding, recovery, interval, &pools)?;
     crate::binance_request_load::check_ws_light(recovery, &core.requests.budget.limits, &reserve)?;
-    // (what, queries each, period): the cycles that start at most once per
-    // period.
-    let binding = &config.binding;
-    let full = crate::auto_recovery::FULL_QUERIES_WITHOUT_COMMISSION;
-    let commission = u64::from(crate::auto_recovery::reads_commission(binding));
-    use crate::binance_request_load::{Work, work_cost_with_floor};
-    let light = &recovery.light;
-    let cycles: Vec<(&str, u64, u64, Vec<Work>)> = vec![
-        (
-            "light refreshes",
-            crate::auto_recovery::LIGHT_QUERIES_PER_REFRESH,
-            recovery.refresh_ms,
-            vec![Work::Light],
-        ),
-        ("full cycles", full, light.full_spacing_ms, vec![Work::Full]),
-        (
-            "commission reads",
-            commission,
-            light.commission_refresh_ms,
-            if commission > 0 {
-                vec![Work::Commission]
-            } else {
-                Vec::new()
-            },
-        ),
-    ];
+    use crate::binance_request_load::{Work, per_window, reads, recovery_work, work_cost_with_floor};
     let query_costs = core
         .requests
         .command_costs
         .get("query")
         .ok_or("missing query request costs")?;
-    let deadman_costs = interval.map(|_| {
-        core.requests.command_costs.get(Kind::Deadman.cost_key())
-            .ok_or("missing deadman request costs")
-    }).transpose()?;
+    let deadman_costs = core.requests.command_costs.get(Kind::Deadman.cost_key())
+        .ok_or("missing deadman request costs")?;
     for (dimension, limit) in &core.requests.budget.limits {
         let query = query_costs.get(dimension).copied().unwrap_or(0);
         let mut parts = Vec::new();
-        let mut reads = 0u64;
-        for (what, queries, period, work) in &cycles {
-            let count = (limit.window_ms / period.max(&1)).saturating_add(1);
+        let mut read_cost = 0u64;
+        for (work, period) in recovery_work(&config.binding, recovery) {
+            let count = per_window(limit.window_ms, period)?;
+            let queries = reads(work).len() as u64;
             let each = if dimension.starts_with("x-mbx-used-weight-") {
-                work.iter()
-                    .try_fold(0u64, |sum, work| {
-                        sum.checked_add(work_cost_with_floor(*work, query))
-                    })
-                    .ok_or("recovery weight overflow")?
+                work_cost_with_floor(work, query)
             } else {
-                query
-                    .checked_mul(*queries)
-                    .ok_or("recovery request cost overflow")?
+                query.checked_mul(queries).ok_or("recovery request cost overflow")?
             };
             let cost = each
                 .checked_mul(count)
                 .ok_or("recovery cycle cost overflow")?;
-            reads = reads.saturating_add(cost);
-            parts.push(format!(
-                "{count} {what} of at least {queries} queries ({cost})"
-            ));
+            read_cost = read_cost.checked_add(cost).ok_or("recovery load overflow")?;
+            parts.push(format!("{count} {work:?} cycles of at least {queries} queries ({cost})"));
         }
-        let renewals = interval.map_or(0, |interval| (limit.window_ms / interval.max(1)).saturating_add(1));
-        let mut deadman_each = deadman_costs.and_then(|costs| costs.get(dimension)).copied().unwrap_or(0);
+        let renewals = per_window(limit.window_ms, interval)?;
+        let mut deadman_each = deadman_costs.get(dimension).copied().unwrap_or(0);
         if dimension.starts_with("x-mbx-used-weight-") {
             deadman_each = work_cost_with_floor(Work::Deadman, deadman_each);
         }
         let deadman = deadman_each
             .checked_mul(renewals)
             .ok_or("deadman cost overflow")?;
-        let load = reads.saturating_add(deadman);
+        let load = read_cost.checked_add(deadman).ok_or("total request load overflow")?;
         let reserved = reserve.get(dimension).copied().unwrap_or(0);
         let allowed = crate::binance_request_load::background_allowance(limit.capacity, reserved);
         if load > allowed {
@@ -945,6 +906,8 @@ impl ConfigFile {
     /// The stream worker's liveness bounds from this configuration.
     pub fn stream_tuning(&self) -> stream::Tuning {
         stream::Tuning {
+            control_interval: Duration::from_millis(self.execution.scheduling.idle_park_ms),
+            read_batch: self.execution.scheduling.stream_read_batch,
             ping_interval: Duration::from_millis(self.ping_interval_ms),
             silence_timeout: Duration::from_millis(self.silence_timeout_ms),
         }
@@ -1085,7 +1048,7 @@ impl ConfigFile {
         }
         validate_execution_freshness(execution)?;
         execution.recovery.validate()?;
-        validate_execution_timing(self, execution)?;
+        validate_execution_timing(self)?;
         if mm_core::joint::controller::fingerprint(&self.core.contract)?
             != mm_core::joint::controller::fingerprint(&self.binding.contract)?
             || self.maximum_record_bytes == 0
@@ -1115,17 +1078,6 @@ pub fn run(config: ConfigFile, resume: bool, duration: Option<Duration>) -> Resu
     let sender_slot = std::fs::File::open(root).map_err(|error| error.to_string())?;
     sender_slot.try_lock().map_err(|error| format!("cannot acquire the single Live sender slot: {error}"))?;
     run_claimed(config, resume, duration, None)
-}
-pub(crate) fn run_claimed(
-    config: ConfigFile,
-    resume: bool,
-    duration: Option<Duration>,
-    claimed: Option<u64>,
-) -> Result<Report> {
-    // Before anything else: a SIGTERM or SIGINT from here on stops the
-    // service the way the stop file does (`signals`).
-    crate::signals::install()?;
-    run_stoppable(config, resume, duration, claimed)
 }
 /// Whether emergency exit has work to plan/send or a reduction-authorized
 /// residual position that still needs an exit attempt at `now_ns`.
@@ -1178,13 +1130,14 @@ pub(crate) fn exit_before_stop(
         std::thread::sleep(Duration::from_millis(1));
     }
 }
-pub(crate) fn run_stoppable(
+pub(crate) fn run_claimed(
     config: ConfigFile,
     resume: bool,
     duration: Option<Duration>,
     claimed: Option<u64>,
 ) -> Result<Report> {
     use crate::runlog::{Category, Event as Log, Reason, Stage};
+    crate::signals::install()?;
     let stop_requested = crate::signals::requested();
     config.validate()?;
     // Decided before any thread is spawned: every thread inherits the CPUs
@@ -1561,7 +1514,7 @@ pub(crate) fn run_stoppable(
             },
             stop: stop.clone(),
             tuning: config.stream_tuning(),
-            inflight: Some(inflight[usize::from(private)].clone()),
+            inflight: inflight[usize::from(private)].clone(),
             ping_now: private.then(|| private_ping.clone()),
         };
         let overload = options.overload.clone();

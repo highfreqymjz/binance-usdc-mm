@@ -539,7 +539,7 @@ impl OwnClock {
 ///
 /// Resolution clock. R(s) is the probability that a command of the
 /// operation is settled within s of its decision cut: answered by the
-/// venue within the request timeout T (the actual HTTP timeout of the
+/// venue within the request timeout T (the actual network timeout of the
 /// order-entry client), or, past it, settled by a query of the order by
 /// its identity (final design §3 命令, final design "Binance 连接": 已发未决命令先按
 /// 身份查证). An abandoned observation keeps
@@ -547,18 +547,16 @@ impl OwnClock {
 ///
 /// Base law (final design §6, cold start): the observed response clock of
 /// other real requests on the same order-entry channel, here the round
-/// trips of the periodic server-time request the clock monitor sends
-/// through the same REST client, at their measured monotonic precision
-/// (`AuthorityObservation::request_started_ns`), with predictive survival
+/// trips of actual authenticated account and position reads on ws-fapi.
+/// Socket handoff and receipt share the driver's monotonic clock
+/// (WsAccountAnswered). The observed clock has predictive survival
 /// S₀ (`ChannelClock::survival`) on [0, T]: a round trip longer than T
 /// would have timed out, and the predictive mass beyond the last sample is
 /// the mass not answered by T. It is a labelled structural hypothesis: "a
 /// command's answer clock, from durable socket Send, is distributed as
-/// those round trips". The requests share the order requests' host name
-/// and HTTP connection pool (`rest::Client::request` on the write driver's
-/// client); they are public reads that count against the IP request weight
-/// only and do not pass the order gateway and matching path. No request is
-/// sent to obtain it; without any such round trip, or without T, the base
+/// those round trips". The reads share the order socket and signing path
+/// but not matching or order-count usage. They serve reconciliation
+/// independently of estimation. Without any such round trip or T, the base
 /// law is missing and reported so. The base law of the query branch: the
 /// query is sent at T and answered on the same channel clock (a read on the
 /// same client); one not answered by its own timeout is queried again. The
@@ -625,14 +623,9 @@ pub(super) struct CommandCalibration {
     /// statistics' `CommandOutcomes` are recounted from the Core at each
     /// formation and so cannot tell what the shares already hold.
     consumed: CommandOutcomes,
-    /// The observed round trips of the order-entry channel (one per clock
-    /// check), undiscounted.
+    /// Successful reconciliation reads on the ordinary order socket.
     channel: ClockSketch,
-    /// The request timeout of the order-entry client (the clock checks run
-    /// on the same client and state it with each round trip,
-    /// `AccountingTimePolicy::timeout_ms`): an answer comes within it or not
-    /// at all.
-    #[serde(deserialize_with = "Option::deserialize")]
+    /// Network deadline of the channel, in monotonic nanoseconds.
     request_timeout_ns: Option<u64>,
     local: ClockSketch,
     /// Post, Cancel, Amend: the matured decision commands.
@@ -684,7 +677,7 @@ const HAZARD_PRIOR: (f64, f64) = (1.0, 1.0);
 
 const CHANNEL_HYPOTHESIS: &str = concat!(
     "a command's answer clock, from durable socket Send, is distributed as the observed round trips of the ",
-    "periodic GET /fapi/v1/time on the same REST client; the outcome mass is not given by it and keeps the support ",
+    "authenticated account reads on the same ws-fapi connection. Outcome probabilities retain the support ",
     "of the venue's rules",
 );
 const CANCEL_STRUCTURAL_HYPOTHESIS: &str = concat!(
@@ -726,11 +719,8 @@ const OUTCOME_HYPOTHESIS: &str =
     "the answer's outcome (applied, rejected, terminated) has the same share at every answer time";
 
 /// What "the same order-entry channel" rests on, and what it does not.
-const CHANNEL_SHARED: &str = "host name fapi.binance.com and the HTTP connection pool of the write driver's REST client";
-const CHANNEL_NOT_SHARED: &str = concat!(
-    "the request is a public read: it counts against the IP request weight only (orders also against the order ",
-    "count limits) and does not pass the order gateway and matching path; the hazard ratio measures that difference",
-);
+const CHANNEL_SHARED: &str = "ws-fapi ordinary command connection, signing and response dispatch";
+const CHANNEL_NOT_SHARED: &str = "authenticated account reads do not match orders or consume order count";
 const CHANNEL_CLOCK: &str = concat!(
     "a round trip bounds the effect from above only: the law is the law of 'proven effective by t'; the one-way ",
     "effect time is represented separately by the venue's effective-time interval when available",
@@ -976,15 +966,9 @@ impl CommandCalibration {
     /// One committed record: a real request on the order-entry channel
     /// whose producer measured when it was sent gives one round trip.
     pub(super) fn observe_channel(&mut self, event: &Event) {
-        let Event::AuthorityObservation(observation) = event else { return };
-        if observation.request_started_ns.is_some()
-            && let Some(policy) = observation.accounting_time_policy
-        {
-            self.request_timeout_ns = policy.timeout_ms.checked_mul(1_000_000);
-        }
-        let Some(elapsed) = observation.request_started_ns.and_then(|started| observation.receive_ns.checked_sub(started))
-        else { return };
-        self.channel.insert(elapsed as f64 / 1e9);
+        let Event::WsAccountAnswered { sent_ns, receive_ns, timeout_ns, .. } = event else { return };
+        self.request_timeout_ns = Some(*timeout_ns);
+        self.channel.insert((*receive_ns - *sent_ns) as f64 / 1e9);
     }
 
     /// The hazard ratio of an estimate; one (the base law) without one.
@@ -1090,7 +1074,7 @@ impl CommandCalibration {
         let local_ns = sent - decided;
         self.local.insert(seconds(local_ns));
         // A terminal private observation can stop tracking the write before
-        // the HTTP result is observed. Its elapsed time censors that clock.
+        // the command response is observed. Its elapsed time censors that clock.
         let timeout = self.request_timeout_ns.map(seconds);
         let direct = record["direct_response_receive_ns"].as_u64()
             .filter(|_| answer)

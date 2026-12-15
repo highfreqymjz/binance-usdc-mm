@@ -21,12 +21,19 @@ pub const QUERY_LATE: &str = "query response exceeded its bounded completion dea
 /// either way, the cycle is retried like a failed REST transport.
 pub const WS_READ_FAILED: &str = "ws-fapi account read failed";
 
+struct ChannelTiming {
+    sent_ns: u64,
+    receive_ns: u64,
+    timeout_ns: u64,
+}
+
 /// A worker's reply, with everything that takes a whole pass over it done
 /// on the worker: the evidence envelope and its journal payload, the body's
 /// parse and hash, and what the reply's consumers take from the parse
 /// (`Response::derive`). The event thread commits the record and compares.
 pub(crate) struct Answer {
     response: Response,
+    channel_timing: Option<ChannelTiming>,
     record: Result<(u64, mm_core::engine::Encoded<str>)>,
 }
 impl Answer {
@@ -47,7 +54,7 @@ impl Answer {
                 Ok((id, mm_core::engine::Encoded::<str>::of(raw.into())?))
             });
         response.derive(rules);
-        Self { response, record }
+        Self { response, record, channel_timing: None }
     }
 }
 fn persist_response(
@@ -577,11 +584,26 @@ impl AsyncReads {
                 let handoff = worker_io
                     .send(write)
                     .map_err(|refused| format!("{WS_READ_FAILED}: not sent: {refused:?}"))?;
-                crate::command_link::response_of(worker_io.wait(&handoff, completion_deadline))
+                let event = worker_io.wait(&handoff, completion_deadline);
+                let timing = match &event {
+                    Some(crate::network::command::CommandEvent::Accepted {
+                        epoch, request_id, receive_ns, after_unknown: false, ..
+                    }) if *epoch == handoff.epoch && request_id == &handoff.request_id
+                        && handoff.sent_ns >= now && *receive_ns > handoff.sent_ns
+                        && *receive_ns - now < timeout_ns =>
+                        Some(ChannelTiming { sent_ns: handoff.sent_ns, receive_ns: *receive_ns, timeout_ns }),
+                    _ => None,
+                };
+                crate::command_link::response_of(event)
+                    .map(|response| (response, timing))
                     .map_err(|reason| format!("{WS_READ_FAILED}: {reason}"))
             })();
             let arrived = std::time::Instant::now();
-            let answer = result.map(|response: Response| Answer::prepare(id, response, maximum_response_bytes, None));
+            let answer = result.map(|(response, timing)| {
+                let mut answer = Answer::prepare(id, response, maximum_response_bytes, None);
+                answer.channel_timing = timing;
+                answer
+            });
             let _ = sender.send((answer, arrived));
         };
         self.dispatch_ws(worker)?;
@@ -683,7 +705,7 @@ impl AsyncReads {
             let pending = self.pending.remove(slot);
             self.completed_id = Some(pending.id);
             match result {
-                Ok(Answer { response, record }) => {
+                Ok(Answer { response, record, channel_timing }) => {
                     persist_response(engine, pending.kind, record)?;
                     let retired = !engine.state().services.contains_key(&pending.id);
                     if retired || arrived >= pending.completion_deadline {
@@ -723,7 +745,15 @@ impl AsyncReads {
                         Some(format!("service/{}", pending.id)),
                     )?;
                     let complete = response.derived.as_ref().is_some_and(|d| d.accepted);
-                    if pending.kind.is_query() || !complete {
+                    if complete && let Some(timing) = channel_timing {
+                        engine.apply(Event::WsAccountAnswered {
+                            id: pending.id,
+                            evidence_hash: response.body_sha256(),
+                            sent_ns: timing.sent_ns,
+                            receive_ns: timing.receive_ns,
+                            timeout_ns: timing.timeout_ns,
+                        })?;
+                    } else if pending.kind.is_query() || !complete {
                         engine.apply(Event::ServiceResult {
                             id: pending.id,
                             evidence_hash: complete.then(|| response.body_sha256()),

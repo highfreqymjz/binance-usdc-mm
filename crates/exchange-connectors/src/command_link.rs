@@ -113,7 +113,7 @@ pub(crate) fn response_of(event: Option<CommandEvent>) -> crate::Result<Response
         }
         Some(CommandEvent::Unknown { cause, .. }) => return Err(format!("{UNKNOWN_PREFIX}: {cause:?}")),
         Some(CommandEvent::AuthRevoked { code, .. }) => {
-            return Err(format!("{UNKNOWN_PREFIX}: session revoked ({code})"));
+            return Err(format!("{UNKNOWN_PREFIX}: session revoked ({code:?})"));
         }
         Some(other) => return Err(format!("{UNKNOWN_PREFIX}: unexpected event {other:?}")),
         None => return Err(format!("{UNKNOWN_PREFIX}: no answer by the completion deadline")),

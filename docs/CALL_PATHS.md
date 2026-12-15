@@ -2,11 +2,17 @@
 
 从 [CLI 分派](../crates/exchange-connectors/src/main.rs) 的 `run_cli` 开始查。下表按数据流列出关键调用和跨线程交接。箭头也包括队列、持久化和异步回执，不能据此推断同步调用栈。连接层路径相对 `crates/exchange-connectors/src`，核心路径相对 `crates/mm-core/src`。
 
+## 首次配置
+
+- `query instruments` 经 `protocol::metadata::compile` 和 `binance_request_load::parse_limits` 生成合约网格、价格带、清算费和额度窗口。运行时核对规则也经过这些函数。
+- `ws-limits` 和命令回执共用 `parse_ws_rate_limits`。容量与已用量分开处理，缺少计数的窗口不提供额度抵扣。`initial_costs` 和 `validate_capability_costs` 共用请求成本表。
+- `Config::network_timeout_ms` 从准入时间扣除决策预算和交付余量。`derive_network_timing` 与 `derive_recovery_cadence` 再按健康期限和请求额度推导心跳与核账周期。
+
 ## 启动与事件
 
 | 入口 | 数据流 | 责任边界 |
 | --- | --- | --- |
-| Real | `deploy/bin/mm-mkconfig.py` 生成配置，`mm-real-run` 启动进程。CLI 读取批准配置，`daemon::run → run_claimed → run_stoppable` | 服务身份、目录占用、引擎绑定 |
+| Real | `deploy/bin/mm-mkconfig.py` 读取发布包的 `live.json` 和同版 CLI 的交易所证据生成配置，`mm-real-run` 启动进程。CLI 读取批准配置，`daemon::run → run_claimed` | 服务身份、目录占用、引擎绑定 |
 | 新建与恢复 | `Engine::create` 或 `resume_with_handback`，恢复涉及 `checkpoint.rs`、`journal::Scan` 和 `RecordReader` | 分段日志校验、状态重放、未决订单交接。保留检查点时由 `Engine::verify_checkpoint_anchor` 验证文件和对应日志位置 |
 | 行情与私有流 | `stream::run → daemon::Ingress → Session::{public_decoded_at, private_decoded_at}` | `market.rs`、`private.rs` 解码，接收时刻随事件进入会话 |
 | 状态提交 | `Engine::apply → commit_payload`，核心 `State::apply_frame → apply_scoped` | 订单、账户账本和经营账本分别见 `orders.rs`、`ledger.rs`、`operating_ledger.rs` |

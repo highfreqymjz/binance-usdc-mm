@@ -147,10 +147,10 @@ pub fn cash(binding: &Binding, rows: &[Value]) -> Result<Vec<Fact>> {
     for row in rows {
         let kind = row["incomeType"].as_str().ok_or("missing cash type")?;
         let class = binance_income_class(kind).ok_or(format!("unsupported income type:{kind}"))?;
-        if row["asset"].as_str() != Some(&binding.contract.identity.settlement_currency) {
+        if row["asset"].as_str().ok_or("missing cash asset")? != binding.contract.identity.settlement_currency {
             continue;
         }
-        let symbol = row["symbol"].as_str().unwrap_or("");
+        let symbol = row["symbol"].as_str().ok_or("missing cash symbol")?;
         let ours = symbol.is_empty() || symbol == binding.contract.identity.instrument;
         match class {
             IncomeClass::FromTrades | IncomeClass::ContractCash if !ours => {

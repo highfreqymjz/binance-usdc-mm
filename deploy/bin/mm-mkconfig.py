@@ -40,7 +40,7 @@ def read_evidence(binary, venue, symbol, directory, query, path, private=False, 
     return evidence
 
 
-def read_ws_limits(binary, venue, symbol, directory, readings):
+def read_ws_limits(binary, venue, symbol, directory):
     """The WebSocket API's own request-weight windows, read at deployment as
     exchangeInfo gives the REST ones: the rateLimits of one unsigned
     session.status on the command endpoint (the runtime calibrates them on
@@ -56,17 +56,7 @@ def read_ws_limits(binary, venue, symbol, directory, readings):
         raise Refused("ws-limits evidence differs from the requested read")
     if not evidence["limits"]:
         raise Refused("missing WebSocket request-weight limits")
-    readings.append({"requested_ms": evidence["requested_at_ms"], "received_ms": evidence["received_at_ms"],
-                     "counts": evidence["counters"]})
     return evidence
-
-
-def remember_rest(readings, evidence):
-    # A header is inclusive of this request. A later REST read without
-    # that header invalidates the previous total for that weight pool.
-    source = evidence["source"]
-    readings[:] = [{"requested_ms": source["requested_at_ms"], "received_ms": source["received_at_ms"],
-                    "counts": evidence["counters"]}]
 
 
 def one(items, symbol, key):
@@ -78,12 +68,14 @@ def one(items, symbol, key):
     return found[0]
 
 
-def public_request_policy(limits, readings):
-    # The venue clock uncertainty is calibrated at runtime from each
-    # measured round trip (clock_check::calibrate), never configured.
-    for reading in readings:
-        reading["counts"] = {k: v for k, v in reading["counts"].items() if k in limits}
-    return {"bootstrap": {"exclusive_scopes": sorted(limits), "readings": readings}}
+def bootstrap(limits, last_rest, ws):
+    # Only the last REST answer can attest to usage after all REST reads.
+    def reading(source, counters):
+        return {"requested_ms": source["requested_at_ms"], "received_ms": source["received_at_ms"],
+                "counts": {k: v for k, v in counters.items() if k in limits}}
+
+    return {"exclusive_scopes": sorted(limits),
+            "readings": [reading(last_rest["source"], last_rest["counters"]), reading(ws, ws["counters"])]}
 
 
 def publish_config(directory, config, binary, venue, symbol):
@@ -123,7 +115,7 @@ BINANCE_CAPABILITIES = {"post_only": True, "cancel": True, "amend_loses_priority
                         "reduce_only_limit": True, "reduce_only_market": True}
 
 
-def live_initial_config(policy, args, spec, directory, readings):
+def live_initial_config(policy, args, spec, directory):
     name = os.path.basename(directory)
     rules = spec["rules"]
     units = rules["units"]
@@ -133,26 +125,22 @@ def live_initial_config(policy, args, spec, directory, readings):
         raise Refused("invalid instrument identity or liquidation fee")
     # The first authenticated read provides the new instance's inception timestamp.
     read = (args.bin, args.venue, args.symbol, directory)
-    def observed_read(*args, **kwargs):
-        evidence = read_evidence(*read, *args, **kwargs)
-        remember_rest(readings, evidence)
-        return evidence
-
-    account_evidence = observed_read("account-config", "/fapi/v1/accountConfig", True, symbol_scoped=False)
+    account_evidence = read_evidence(*read, "account-config", "/fapi/v1/accountConfig", True, symbol_scoped=False)
     account = account_evidence["payload"]
     inception = account_evidence["source"]["requested_at_ms"]
     if account.get("canTrade") is not True or account.get("multiAssetsMargin") is not False or account.get("dualSidePosition") is not False:
         raise Refused("Live requires a trade-enabled single-asset one-way account")
-    rows = observed_read("symbol-config", "/fapi/v1/symbolConfig", True)["payload"]
+    rows = read_evidence(*read, "symbol-config", "/fapi/v1/symbolConfig", True)["payload"]
     observed = one(rows, args.symbol, "symbol")
     auto_add = observed.get("isAutoAddMargin")
     if observed.get("marginType") != "ISOLATED" or not (auto_add is False or auto_add == "false"):
         raise Refused("Live requires isolated margin with automatic margin addition disabled")
     if type(observed.get("leverage")) is not int or observed["leverage"] != policy["leverage"]:
         raise Refused("actual leverage differs from the authorized policy")
-    commission = observed_read("commission", "/fapi/v1/commissionRate", True)
-    tiers = observed_read("leverage-bracket", "/fapi/v1/leverageBracket", True,
-                          ("--money-decimals", str(money)))["normalized"]
+    commission = read_evidence(*read, "commission", "/fapi/v1/commissionRate", True)
+    brackets = read_evidence(*read, "leverage-bracket", "/fapi/v1/leverageBracket", True,
+                             ("--money-decimals", str(money)))
+    tiers = brackets["normalized"]
     if tiers.get("money_decimals") != money or not tiers.get("maintenance"):
         raise Refused("missing account maintenance brackets in the authorized settlement scale")
     contract = dict(
@@ -170,7 +158,7 @@ def live_initial_config(policy, args, spec, directory, readings):
     )
     if spec["price_band"] is not None:
         contract["price_band"] = spec["price_band"]
-    ws = read_ws_limits(*read, readings)
+    ws = read_ws_limits(*read)
     limits = spec["limits"]
     if limits.keys() & ws["limits"].keys():
         raise Refused("overlapping REST and WebSocket weight dimensions")
@@ -202,7 +190,7 @@ def live_initial_config(policy, args, spec, directory, readings):
                  "safety_policy": policy["safety_policy"]},
         "execution": {"emergency_only": False, "owner": "live-" + name, "clock_epoch": name,
                       "lease_ms": policy["lease_ms"], "maximum_admission_ms": policy["maximum_admission_ms"],
-                      "scheduling": policy["scheduling"], **public_request_policy(limits, readings),
+                      "scheduling": policy["scheduling"], "bootstrap": bootstrap(limits, brackets, ws),
                       "recovery": {"inception_ms": inception, "health_ttl_ms": policy["safety_policy"]["health_ttl_ms"],
                                    "maximum_cycle_ms": policy["maximum_cycle_ms"],
                                    "light": {"full_valid_ms": policy["full_valid_ms"]}}},
@@ -236,7 +224,7 @@ def prepare_live(args, directory):
         if type(policy[field]) is not int or policy[field] <= 0:
             raise Refused("invalid live policy field " + field)
     evidence = read_evidence(args.bin, args.venue, args.symbol, directory, "instruments", "/fapi/v1/exchangeInfo")
-    config = live_initial_config(policy, args, evidence["normalized"], directory, [])
+    config = live_initial_config(policy, args, evidence["normalized"], directory)
     for field, filename in (("core_wal", "core.wal"), ("stop_file", "stop"),
                             ("status_socket", "status.sock"), ("control_socket", "control.sock")):
         config[field] = os.path.join(directory, filename)

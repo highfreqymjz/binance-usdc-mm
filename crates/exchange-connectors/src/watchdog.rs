@@ -379,7 +379,6 @@ pub struct Outcome {
 pub fn run(
     mut config: ConfigFile,
     emergency_wal: PathBuf,
-    maximum_source_records: usize,
     duration: Option<Duration>,
 ) -> Result<Outcome> {
     // Before the wait for the primary's lease: a SIGTERM or SIGINT while
@@ -388,9 +387,9 @@ pub fn run(
     let stop = crate::signals::requested();
     config.validate()?;
     let configuration_hash = configuration_hash(&config)?;
-    if maximum_source_records == 0
-        || emergency_wal == config.core_wal
-    {
+    let maximum_source_records = config.execution.scheduling.watchdog_maximum_source_records;
+    let poll_interval = Duration::from_millis(config.execution.scheduling.watchdog_poll_ms);
+    if emergency_wal == config.core_wal {
         return Err("watchdog requires bounded independent emergency storage".into());
     }
     let emergency_stop_file = emergency_wal.with_extension("stop");
@@ -552,7 +551,7 @@ pub fn run(
             Err(error) if error.starts_with("authority currently held") => {}
             Err(error) => return Err(error),
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(poll_interval);
     };
     readiness.invalidate();
     drop(preflight_worker);

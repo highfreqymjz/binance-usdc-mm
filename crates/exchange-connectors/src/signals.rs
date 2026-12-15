@@ -2,7 +2,7 @@
 //! (`daemon`): the handler only sets a flag, which is async-signal-safe;
 //! the service loop reads it on its next turn, latches `shutdown_requested`,
 //! cancels what the kernel's exit plan allows and writes `Stopped`. Startup
-//! steps before the loop read it too (`daemon::run_stoppable`), and so does
+//! steps before the loop read it too (`daemon::run_claimed`), and so does
 //! the watchdog while it waits for the primary's lease. A
 //! second signal changes nothing; SIGKILL still ends the process at once
 //! (the venue deadman covers resting orders then). Standard library and the
