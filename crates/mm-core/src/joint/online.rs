@@ -20,7 +20,7 @@ use super::numeric::StabilityWorkspace;
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
-pub const ONLINE_STATS_VERSION: u32 = 11;
+pub const ONLINE_STATS_VERSION: u32 = 12;
 
 /// Time-discounted information and the forgetting rate κ (1/s) learned from
 /// the frozen forward likelihood.
@@ -262,7 +262,9 @@ impl Forgetting {
 pub struct ProjectedNaturalGradient {
     pub updates: u64,
     /// Fixed for the life of this estimator, including checkpoint recovery.
-    #[serde(default)]
+    // Even a declined gradient consumes one completed packet. Keep its
+    // size in the evidence, separate from the last certified law.
+    observed_sizes: Vec<(u64, u64)>,
     stability_weights: Vec<f64>,
     /// Per target, upper triangular R with RᵀR = I_t, the time-discounted
     /// information of `Forgetting`. With κ = 0 this is the initial metric
@@ -323,6 +325,7 @@ impl ProjectedNaturalGradient {
         }).collect();
         let mut estimator = Self {
             updates: 0,
+            observed_sizes: parameters.packet_sizes.clone(),
             stability_weights: parameters.integrated()
                 .and_then(|matrix| super::numeric::stability_certificate(&matrix, 0., 10000))
                 .map(|(_, w)| w).unwrap_or_default(),
@@ -336,7 +339,8 @@ impl ProjectedNaturalGradient {
         estimator
     }
     fn valid_for(&self, parameters: &Parameters) -> bool {
-        self.stability_weights.len() == parameters.channels.len()
+        Parameters::histogram_totals(&self.observed_sizes).is_ok()
+            && self.stability_weights.len() == parameters.channels.len()
             && self.stability_weights.iter().all(|x| x.is_finite() && *x > 0.)
             && self.information_factors.len() == parameters.channels.len()
             && self.mark_category_mass.len() == parameters.channels.len()
@@ -384,6 +388,17 @@ impl ProjectedNaturalGradient {
         }
         let mut statistic = 0.0;
         let mut degrees = 0usize;
+        let (packets, _) = estimate.packet_totals()?;
+        let (prior, _) = published.packet_totals()?;
+        if estimate.packet_sizes.iter().map(|x| x.0).ne(published.packet_sizes.iter().map(|x| x.0)) {
+            return Ok((f64::INFINITY, 1));
+        }
+        for ((_, n), (_, old)) in estimate.packet_sizes.iter().zip(&published.packet_sizes) {
+            let p = *n as f64 / packets as f64;
+            let q = *old as f64 / prior as f64;
+            statistic += packets as f64 * (p - q).powi(2) / p;
+        }
+        degrees += estimate.packet_sizes.len() - 1;
         for (target, r) in self.information_factors.iter().enumerate() {
             let (channel, base) = (&estimate.channels[target], &published.channels[target]);
             if channel.weights.len() != base.weights.len()
@@ -438,6 +453,7 @@ impl ProjectedNaturalGradient {
     fn assign(&mut self, source: &Self) {
         let Self {
             updates,
+            observed_sizes,
             stability_weights,
             information_factors,
             mark_category_mass,
@@ -446,6 +462,7 @@ impl ProjectedNaturalGradient {
             forgetting,
         } = source;
         self.updates = *updates;
+        self.observed_sizes.clone_from(observed_sizes);
         self.stability_weights.clone_from(stability_weights);
         self.information_factors.clone_from(information_factors);
         self.mark_category_mass.clone_from(mark_category_mass);
@@ -783,8 +800,16 @@ impl ProjectedNaturalGradient {
         // Freeze every channel and its κ tangent before updating any block.
         // Given packet size K>0, L = Σ n_i log λ_i - (K-1) log Σ λ_i
         // up to the unordered mark mass. Empty exposure contributes only -Σμ.
-        let extra = counts.iter().try_fold(0u64, |a,&b| a.checked_add(b))
-            .ok_or("packet size overflow")?.saturating_sub(1) as f64;
+        let size = counts.iter().try_fold(0u64, |a,&b| a.checked_add(b)).ok_or("packet size overflow")?;
+        let extra = size.saturating_sub(1) as f64;
+        if size != 0 {
+            match self.observed_sizes.binary_search_by_key(&size, |x| x.0) {
+                Ok(i) => self.observed_sizes[i].1 = self.observed_sizes[i].1.checked_add(1).ok_or("packet count overflow")?,
+                Err(i) => self.observed_sizes.insert(i, (size, 1)),
+            }
+        }
+        candidate.packet_sizes.clone_from(&self.observed_sizes);
+        candidate.packet_totals()?;
         endpoint.clear();
         let (mut total, mut total_v) = (0., 0.);
         for (i, channel) in candidate.channels.iter().enumerate() {
@@ -966,6 +991,7 @@ impl ProjectedNaturalGradient {
             loop {
                 let stepped = fraction >= f64::EPSILON / 2.0;
                 copy_law(candidate, parameters);
+                candidate.packet_sizes.clone_from(&self.observed_sizes);
                 for (channel, target) in candidate.channels.iter_mut().zip(&proposed.channels) {
                     copy_marks(&mut channel.marks, &target.marks);
                     if !stepped {
@@ -1093,7 +1119,8 @@ fn copy_marks(target: &mut MarkLaw, source: &MarkLaw) {
 
 /// Copy the law `source` into the storage of `target`.
 fn copy_law(target: &mut Parameters, source: &Parameters) {
-    let Parameters { beta, excitation, channels } = source;
+    let Parameters { beta, excitation, channels, packet_sizes } = source;
+    target.packet_sizes.clone_from(packet_sizes);
     target.beta.clone_from(beta);
     target.excitation.clone_from(excitation);
     if target.channels.len() != channels.len() {
@@ -1657,6 +1684,7 @@ impl OnlineFilter {
             match stepped {
                 Ok(true) => self.workspace.staged = self.stats.estimator.replace(staged),
                 Ok(false) => {
+                    self.stats.estimator.as_mut().ok_or("missing estimator")?.observed_sizes.clone_from(&staged.observed_sizes);
                     self.workspace.staged = Some(staged);
                     self.stats.declined_updates = self.stats.declined_updates.saturating_add(1);
                 }
@@ -1942,6 +1970,7 @@ mod tests {
     #[test]
     fn information_distance_is_zero_at_the_estimate_and_grows_with_departure() {
         let law = Parameters {
+            packet_sizes: vec![(1, 1)],
             beta: vec![1.0],
             excitation: vec![vec![vec![0.2]]],
             channels: vec![Channel {
@@ -1985,6 +2014,7 @@ mod tests {
         // K, repeated identical marks still contribute just one arrival.
         for (a, k) in [(0., 1usize), (0.2, 0), (0.2, 1), (0.2, 2)] {
             let mut law = Parameters {
+                packet_sizes: vec![(1, 1)],
                 beta: vec![1.0],
                 excitation: vec![vec![vec![a]]],
                 channels: vec![Channel {
@@ -2031,6 +2061,7 @@ mod tests {
     #[test]
     fn online_scoring_retains_left_limit_intensity_across_tied_arrivals() {
         let law = Parameters {
+            packet_sizes: vec![(1, 1)],
             beta: vec![1.0],
             excitation: vec![vec![vec![0.0]]],
             channels: vec![Channel {

@@ -10,7 +10,7 @@ pub use service::{ConditionalServiceLaw, PUBLIC_FIFO_ALLOCATION, PublicServiceCe
 pub(crate) use service::service_distribution;
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 64;
+pub const MODEL_SCHEMA_VERSION: u32 = 65;
 
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -567,6 +567,7 @@ mod memory_tests {
             time_origin_ns: origin,
             instrument: "BTCUSDC".into(),
             parameters: Parameters {
+                packet_sizes: vec![(1, 1)],
                 beta: vec![0.5, 2.0],
                 excitation: vec![vec![vec![0.1, 0.1]; 2]; 2],
                 channels: [EventKind::ConsumeBid, EventKind::ConsumeAsk]
@@ -1990,6 +1991,7 @@ impl Model {
             marks: MarkLaw { bins: vec![], tail_start: 1, tail_probability: 1.0, tail_success: 0.5, tail_offset: 0, fit_events: 2.0, fit_tail_events: 1.0 },
         };
         let parameters = Parameters {
+            packet_sizes: vec![(1, 1)],
             beta: vec![1.0],
             excitation: vec![vec![vec![0.0]; 2]; 2],
             channels: vec![channel(EventKind::ConsumeAsk), channel(EventKind::ConsumeBid)],

@@ -472,12 +472,11 @@ pub(crate) trait EventLaw {
     /// every remaining time in [0, `horizon`] seconds
     /// (`reward_moments::BoundaryCertificate`). None: the state has no
     /// certified continuation, and every row reaching it stays Unknown.
-    /// Only at the actual policy switch is the duration fixed and the
-    /// preceding built physical row available for the first-event race.
+    /// The rolling reference guarantees a Maker continuation through T.
     fn boundary_certificate(
         &self, _state: &ModelState, _window: crate::control::publication::BoundaryWindow,
         _release: &crate::control::publication::ReleaseInputs<'_>,
-        _at_switch: Option<&crate::control::value::reward_moments::RewardRow>, _work: &mut dyn SolverWork,
+        _work: &mut dyn SolverWork,
     ) -> Result<Option<crate::control::value::reward_moments::BoundaryCertificate>> {
         Ok(None)
     }

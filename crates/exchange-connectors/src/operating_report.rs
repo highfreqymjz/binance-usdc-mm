@@ -677,6 +677,10 @@ mod tests {
         assert_eq!(compared["receipt_checks"][0]["quote_minus_booked_18"], 1);
         assert_eq!(compared["receipt_checks"][0]["commission_minus_booked_18"], 0);
         assert_eq!(compared["rolling"], volume["rolling"]);
+        assert!(volume["application_estimate_usd"].is_number());
+        assert!(compared["application_estimate_usd"].is_null());
+        assert!(compared["official_minus_estimate_usd"].is_null());
+        assert_eq!(compared["volume_progress"], volume["volume_progress"]);
         evidence["receipts"][0]["native_trade_id"] = json!(2);
         assert!(report(&evidence).is_err());
         evidence["receipts"] = json!([receipt, receipt]);

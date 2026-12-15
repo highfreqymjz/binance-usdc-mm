@@ -1,7 +1,7 @@
 name: Isolated release replay
 on:
   push:
-    branches: [codex/packet-likelihood, codex/p0-5-decision-work]
+    branches: [codex/packet-likelihood, codex/p0-5-decision-work, codex/conditional-exit]
   workflow_dispatch:
 permissions:
   contents: read
@@ -44,6 +44,10 @@ jobs:
           replay --closed-loop --wall-clock --async-attempt
           isolated cash_paths.py > "$RUNNER_TEMP/cash-zero.json"
           isolated cash_paths.py --exit-costs > "$RUNNER_TEMP/cash-charged.json"
+          for report in "$RUNNER_TEMP"/cash-{zero,charged}.json; do
+            echo "$report"
+            jq -c 'to_entries[] | .key as $cut | .value | to_entries[] | select(.key != "Keep") | {cut:$cut,plan:.key} + (.value | del(.detail))' "$report"
+          done
           isolated archived_release.py --samples 10
   workspace:
     runs-on: ubuntu-24.04

@@ -191,6 +191,7 @@ impl QuantityImpact {
 #[serde(deny_unknown_fields)]
 pub struct AlignedTradeMark {
     pub total_lots: i64,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub ordinary_lots: Option<i64>,
     /// Print price minus the pre-event best price on the resting side.
     pub price_offset_ticks: i64,
@@ -198,7 +199,7 @@ pub struct AlignedTradeMark {
     pub ask_change_ticks: i64,
     /// Raw BBO quantities in atoms before and after the response window.
     /// They constrain the transition without allocating it to FIFO service.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub touch_quantities: Option<TouchQuantities>,
 }
 
@@ -218,8 +219,11 @@ pub struct TouchQuantities {
 #[serde(deny_unknown_fields)]
 pub struct JointQuantityImpact {
     pub total_lower_lots: i64,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub total_upper_lots: Option<i64>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub ordinary_lower_lots: Option<i64>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub ordinary_upper_lots: Option<i64>,
     /// Discounted frequency of this joint class within its Hawkes total-quantity class.
     pub weight: f64,
@@ -235,10 +239,8 @@ pub struct JointQuantityImpact {
     pub touch_changed_weight: f64,
     /// Discounted observations. Residual weight is unresolved and remains
     /// in the denominator, including observations outside retained support.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aligned_marks: Vec<(AlignedTradeMark, f64)>,
     /// Exact total-quantity frequencies, including trades without aligned quotes.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quantity_weights: Vec<(i64, f64)>,
     /// Weight whose exact quantity was not retained (a quantity not
     /// tracked under a memory shortage). Class weight that no entry
@@ -459,9 +461,7 @@ pub struct PriceResponse {
     /// memory marks, from which E[response · 1{S ≥ x}] follows.
     pub classes: Vec<Vec<QuantityImpact>>,
     /// Per channel, the conditional joint law of full Hawkes quantity and
-    /// identified ordinary service quantity. Older publications leave this
-    /// empty and cannot seed the multi-event K3 producer.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// identified ordinary service quantity. Absence is never an empty law.
     pub joint_classes: Vec<Vec<JointQuantityImpact>>,
     /// Maximum duration covered by the conditional response operator, in seconds.
     pub maximum_seconds: f64,
@@ -906,13 +906,14 @@ impl ResponseOperator {
         {
             return Err("conditional price response does not match the market law".into());
         }
+        let multiplicity = law.packet_mean()?;
         let mut drift = vec![0.0; n * n];
         let mut price = vec![0.0; n];
         for j in 0..channels {
             for k in 0..decays {
                 let row = j * decays + k;
                 drift[row * n + row] -= law.beta[k];
-                let gain = law.beta[k] * impacts[j].excitation_strength;
+                let gain = multiplicity * law.beta[k] * impacts[j].excitation_strength;
                 for parent in 0..channels {
                     for basis in 0..decays {
                         drift[row * n + parent * decays + basis] += gain * law.excitation[j][parent][basis];
@@ -923,7 +924,7 @@ impl ResponseOperator {
         for (i, impact) in impacts.iter().enumerate() {
             for parent in 0..channels {
                 for basis in 0..decays {
-                    price[parent * decays + basis] += impact.jump_ticks * law.excitation[i][parent][basis];
+                    price[parent * decays + basis] += multiplicity * impact.jump_ticks * law.excitation[i][parent][basis];
                 }
             }
         }
@@ -1111,6 +1112,20 @@ mod tests {
     use super::*;
     use crate::joint::hawkes::{Channel, EventKind, MarkLaw};
 
+    #[test]
+    fn missing_service_evidence_is_not_empty_or_null() {
+        let response = PriceResponse::test_quoting("0".repeat(64), 600.0).unwrap();
+        let value = serde_json::to_value(response).unwrap();
+        serde_json::from_value::<PriceResponse>(value.clone()).unwrap();
+        for (parent, name) in [("", "joint_classes"), ("/joint_classes/0/0", "aligned_marks"),
+            ("/joint_classes/0/0", "quantity_weights"),
+            ("/joint_classes/0/0/aligned_marks/0/0", "touch_quantities")] {
+            let mut incomplete = value.clone();
+            incomplete.pointer_mut(parent).unwrap().as_object_mut().unwrap().remove(name).unwrap();
+            assert!(serde_json::from_value::<PriceResponse>(incomplete).is_err());
+        }
+    }
+
     /// The quoting fixture validates and resolves its one-lot prints.
     #[test]
     fn the_quoting_fixture_resolves_its_prints() {
@@ -1128,7 +1143,7 @@ mod tests {
             marks: MarkLaw { bins: vec![], tail_start: 1, tail_probability: 1.0, tail_success: 0.5, tail_offset: 0, fit_events: 2.0, fit_tail_events: 1.0 },
         };
         let kinds = [EventKind::ConsumeAsk, EventKind::ConsumeBid];
-        Parameters { beta, channels: excitation.iter().enumerate().map(|(i, _)| channel(kinds[i])).collect(), excitation }
+        Parameters { packet_sizes: vec![(1, 1)], beta, channels: excitation.iter().enumerate().map(|(i, _)| channel(kinds[i])).collect(), excitation }
     }
 
     fn impact(strength: f64, jump: f64) -> EventImpact {

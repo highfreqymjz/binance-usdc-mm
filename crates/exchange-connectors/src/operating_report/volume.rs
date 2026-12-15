@@ -270,6 +270,7 @@ pub(super) fn build(
         .ok_or("volume scale overflow")?;
     let fee_scale = 10_i128.pow(mm_core::RESIDUAL_DECIMALS.into()) / scale;
     let mut receipt_checks = Vec::new();
+    let mut rolling_dispute = false;
     let mut retained_dispute = false;
     let mut ids = std::collections::BTreeSet::new();
     for receipt in ev.into_iter().flat_map(|e| &e.receipts) {
@@ -327,12 +328,10 @@ pub(super) fn build(
             _ => None,
         };
         if quote_minus_booked_18.is_some_and(|delta| delta != 0)
-            && trade
-                .execution_ms
-                .and_then(|ms| ms.checked_mul(1_000_000))
-                .is_some_and(|ns| (retain..end.min(target)).contains(&ns))
+            && let Some(ns) = trade.execution_ms.and_then(|ms| ms.checked_mul(1_000_000))
         {
-            retained_dispute = true;
+            rolling_dispute |= (start..end).contains(&ns);
+            retained_dispute |= (retain..end.min(target)).contains(&ns);
         }
         receipt_checks.push(ReceiptCheck {
             trade_id: receipt.trade_id,
@@ -396,7 +395,7 @@ pub(super) fn build(
         && undated.fills == 0
         && end >= WINDOW;
     let known = dollars(&rolling);
-    let estimate = (complete && rolling.unconverted_atoms == 0).then_some(known);
+    let estimate = (complete && !rolling_dispute && rolling.unconverted_atoms == 0).then_some(known);
     let target_units = mm_core::operating_ledger::VOLUME_TARGET_USD
         .checked_mul(scale)
         .and_then(|v| v.checked_mul(1_000_000_000))

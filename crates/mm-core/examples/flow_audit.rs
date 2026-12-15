@@ -124,10 +124,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Sensitivity grid fixed before scoring. No parameter selection on test.
     for beta in [0.5, 2., 10.] {
         let mut law = Parameters {
+            packet_sizes: Parameters::packet_histogram(training.chunk_by(|a, b| a.0 == b.0).map(|p| p.len()))?,
             beta: vec![beta],
             channels: channels.clone(),
             excitation: vec![vec![vec![0.1], vec![0.05]], vec![vec![0.05], vec![0.1]]],
         };
+        eprintln!("training packets={} marks={} mean_K={} integrated={:?}", packets, training.len(), law.packet_mean()?, law.integrated()?);
         let mut filter = OnlineFilter::new(&law, "aggTrade UTC")?;
         filter.enable_learning(&law);
         let mut watermark = 1;

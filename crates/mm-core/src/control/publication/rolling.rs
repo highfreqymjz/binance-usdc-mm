@@ -294,6 +294,7 @@ pub(super) fn solve(
         if fixed(&marked[i]) {
             continue;
         }
+        stages.compared_rows += 1;
         let root = parent[i];
         if i == root {
             let same = |u: usize, v: usize| indicator[u] == open(&old.representatives.nodes[v].state());

@@ -1,19 +1,8 @@
-//! The terminal and calendar pieces of the one value release (final design
-//! §5.2; #407 the publication): the authorized disposal after T and its value
-//! G_X at T, the switch at T, and Regular Funding calendar jumps. All of
-//! them use the same rows (`generator::build_rows`), projection and value
-//! propagation (`value::reward_moments::uniformize_grid_with`, `RewardMoments::shifted`) as the ordinary
-//! segment: there is no second solver.
-//!
-//! Disposal (§5.2). At T ordinary new Post/Amend operation stops: every
-//! held intent is abandoned and the authorized disposal policy reacts on
-//! the observed state: it cancels each working order and, once no order
-//! works or is in flight on either side, reduces the position by Core's
-//! own rule (`terminal::disposal_action`: a reduce-only IOC at the
-//! opposite touch, a reduce-only market order, or nothing where Core
-//! refuses) (`DisposalPolicy`). In-flight and late
-//! commands and their executions keep their real lifecycle; nothing is
-//! cleared without its event.
+//! Calendar pieces share the ordinary generator and cash moments.
+//! H, T and Funding boundaries do not authorize protective executions.
+//! Ordinary inventory retains passive FIFO service. Only the Core
+//! reduction tier activates DisposalPolicy, including the real taker
+//! fee, depth and all unresolved commands and receipts.
 //!
 //! At T_g, a terminal row needs a net-wealth closeout certificate from
 //! `terminal::covered_closeout`. A settled wealth state has zero remaining

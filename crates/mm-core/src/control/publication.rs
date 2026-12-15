@@ -13,7 +13,7 @@ use std::sync::Arc;
 use super::interval::Interval;
 use super::inventory::{SolverWork, reserve_solver_items};
 use super::kernel::generator::{
-    EventLaw, JointRows, ModelState, Observable, ReactivePolicy, Representatives,
+    EventLaw, JointRows, ModelState, Observable, Representatives,
     RowEconomics,
 };
 
@@ -42,6 +42,7 @@ pub(crate) struct FundingSettlement {
 }
 
 pub(crate) struct ReleaseInputs<'a> {
+    pub protective: bool,
     pub widened: bool,
     pub reprice: bool,
     pub prior_values: Option<&'a Arc<super::kernel::generator::PriorRows>>,
@@ -69,16 +70,11 @@ pub(crate) struct ReleaseInputs<'a> {
     /// visited seed no row.
     pub exposure_ended: Option<&'a str>,
     pub now_ns: u64,
-    /// T: ordinary operation stops.
+    /// Inventory continuation cut T, never an emergency trigger.
     pub operating_end_ns: u64,
-    /// The release's bridge (≤ T): the finite-commitment reference holds
-    /// through it, then switches to the cancel-and-reduce continuation
-    /// (`DisposalPolicy`) through T_g. It is the end of the release's own
-    /// validity (the next Funding window, the clock proof, the fee
-    /// schedule, or T): a declared reference continuation, a lower bound on
-    /// the optimal value, never a cancel of the Trader's real orders.
+    /// H ends turnover observation, not the cash path.
     pub bridge_ns: u64,
-    /// T_g: the disposal solve's cutoff (≥ T).
+    /// T_g: residual cash certificate cutoff (≥ T).
     pub cutoff_ns: u64,
     /// Ascending; those in (now, T_g] are applied.
     pub funding: &'a [FundingSettlement],
@@ -155,7 +151,9 @@ pub struct ReleaseStages {
     pub volume_promotion: Option<usize>,
     pub market_clock_ns: Option<u64>,
     pub residual_rows: usize,
-    #[serde(skip)]
+    /// Dynamic rows checked for residual reuse against a previous solve.
+    pub compared_rows: usize,
+    /// Reused rows whose component has a nonzero certified perturbation.
     pub changed_rows: usize,
     #[serde(skip)]
     pub(crate) reserved_for_change: bool,
@@ -167,9 +165,9 @@ pub struct ReleaseStages {
     pub condition_segments: usize,
     pub condition_leaves: usize,
     pub condition_trade_transitions: usize,
-    pub condition_decay_transitions: usize,
+    pub deterministic_crossings: usize,
+    pub condition_cells_merged: usize,
     /// Previously built event templates with identical support and marks.
-    #[serde(skip)]
     pub template_hits: usize,
     pub retained_predictions: usize,
     pub exposure_ns: u64,
@@ -1095,7 +1093,7 @@ fn admit_funding_successors(
 
 /// React once per eligible ordinary state at H.
 fn switch_policy<'a>(inputs: &'a ReleaseInputs<'a>) -> Box<dyn super::kernel::generator::ReactivePolicy + 'a> {
-    if absorbs(inputs) {
+    if !inputs.protective {
         Box::new(super::release::AbsorbingContinuation {
             contract: inputs.contract, tick_atoms: inputs.economics.tick_atoms,
         })
@@ -1105,7 +1103,7 @@ fn switch_policy<'a>(inputs: &'a ReleaseInputs<'a>) -> Box<dyn super::kernel::ge
 }
 
 /// The low-dimensional absorbing continuation runs on [H, T) when the
-/// ordinary band ends before T and the disposal has time after T.
+/// ordinary band ends before T and there is a residual certification window after T.
 fn absorbs(inputs: &ReleaseInputs<'_>) -> bool {
     inputs.bridge_ns < inputs.operating_end_ns && inputs.operating_end_ns < inputs.cutoff_ns
 }
@@ -1143,9 +1141,6 @@ fn moment_value(
 }
 
 struct DisposalRewardSegment {
-    // Post-switch suffix at T for unresolved orders. Indexed by the
-    // pre-switch row, not by the next segment's representatives.
-    outstanding: Vec<(usize, super::value::reward_moments::RewardMoments)>,
     rows: JointRows,
     duration: Interval,
     /// Jump after the segment, indexed by its physical row.
@@ -1175,7 +1170,7 @@ fn boundary_certificates(
         work.charge(1)?;
         let refused = work.refusals();
         let certificate = match (status, physical.nodes.get(index)) {
-            (RowStatus::Unbuilt, Some(node)) => match inputs.law.boundary_certificate(&node.state(), horizon, inputs, None, work) {
+            (RowStatus::Unbuilt, Some(node)) => match inputs.law.boundary_certificate(&node.state(), horizon, inputs, work) {
                 Err(reason) if reason.starts_with("Unknown:") && !work.refused_since(refused) => None,
                 other => other?,
             },
@@ -1256,16 +1251,17 @@ fn apply_boundary(
 pub(crate) struct BoundaryWindow {
     pub duration: Interval,
     pub disposal: bool,
+    pub passive: bool,
     pub single_switch: bool,
 }
 
 fn boundary_window(inputs: &ReleaseInputs<'_>, start: u64) -> Result<BoundaryWindow> {
-    let disposal = start >= inputs.operating_end_ns;
+    let passive = continuous_reference(inputs) && start <= inputs.operating_end_ns;
+    let disposal = inputs.protective && start >= inputs.bridge_ns;
     Ok(BoundaryWindow {
         duration: disposal_duration(start, inputs.cutoff_ns)?,
-        disposal,
-        single_switch: disposal || (inputs.rolling && inputs.funding.is_empty()
-            && inputs.operating_end_ns < inputs.cutoff_ns),
+        disposal, passive,
+        single_switch: disposal || passive,
     })
 }
 
@@ -1374,7 +1370,7 @@ fn switch_support(
 /// generator, including passive inventory replenishment, runs up to T.
 /// Calendar jumps still need the explicit switch.
 fn continuous_reference(inputs: &ReleaseInputs<'_>) -> bool {
-    inputs.rolling && inputs.funding.is_empty() && absorbs(inputs)
+    !inputs.protective && inputs.rolling && inputs.funding.is_empty() && absorbs(inputs)
 }
 
 /// Terminal envelopes at T. Do not turn a still-live order into cash or
@@ -1391,12 +1387,11 @@ fn inventory_end(
     let mut destinations = vec![None; n];
     let mut moments = Vec::with_capacity(n);
     let left = boundary_window(inputs, inputs.operating_end_ns)?;
-    let marked = rows.reward_rows()?;
     for (i, node) in ordinary.nodes.iter().enumerate() {
         if rows.status[i] != RowStatus::Built { continue; }
         work.charge(1)?;
         let before = work.refusals();
-        let cert = match inputs.law.boundary_certificate(&node.state(), left, inputs, Some(&marked[i]), work) {
+        let cert = match inputs.law.boundary_certificate(&node.state(), left, inputs, work) {
             Err(reason) if reason.starts_with("Unknown:") && !work.refused_since(before) => continue,
             other => other?,
         };
@@ -1497,7 +1492,7 @@ fn moment_disposal(
             && (!absorbs(inputs) || !inputs.funding.is_empty() || inputs.law.beyond_depth_support(&next))))
             && !switch.wealth_is_final(&next.core) {
             let refused = work.refusals();
-            match inputs.law.boundary_certificate(&next, remaining, inputs, None, work) {
+            match inputs.law.boundary_certificate(&next, remaining, inputs, work) {
                 Ok(Some(cert)) => {
                     cert.validate()?;
                     if deferred.len() == deferred.capacity() {
@@ -1522,39 +1517,31 @@ fn moment_disposal(
     stages.disposal_seeds = stages.disposal_seeds.max(seeds);
     let mut destinations = Arc::new(destinations);
     let minimum_wealth = reference.lower;
-    let policy = DisposalPolicy { contract: inputs.contract };
-    let absorbing = super::release::AbsorbingContinuation {
-        contract: inputs.contract, tick_atoms: inputs.economics.tick_atoms,
-    };
-    // Cuts of the continuation: each Funding settlement in (H, T_g], and
-    // the policy switch at T from the absorbing continuation to the
-    // disposal (final plan §4.3), merged with a settlement at T.
-    let switch_at = absorbs(inputs).then_some(inputs.operating_end_ns);
-    let mut cuts: Vec<(u64, Option<(usize, &FundingSettlement)>, bool)> = boundaries()
-        .map(|(ordinal, event)| (event.at_ns, Some((ordinal, event)), Some(event.at_ns) == switch_at))
+    // Split only for time propagation and Funding. Never turn a
+    // numerical cut into a cancellation or a protective reduction.
+    let mut cuts: Vec<(u64, Option<(usize, &FundingSettlement)>)> = boundaries()
+        .map(|(ordinal, event)| (event.at_ns, Some((ordinal, event))))
         .collect();
-    if let Some(at) = switch_at && !cuts.iter().any(|&(cut, _, _)| cut == at) {
-        let index = cuts.partition_point(|&(cut, _, _)| cut < at);
-        cuts.insert(index, (at, None, true));
+    let at = inputs.operating_end_ns;
+    if !inputs.protective && inputs.bridge_ns < at && at < inputs.cutoff_ns
+        && !cuts.iter().any(|&(cut, _)| cut == at)
+    {
+        let index = cuts.partition_point(|&(cut, _)| cut < at);
+        cuts.insert(index, (at, None));
     }
     let first_end = cuts.first().map_or(inputs.cutoff_ns, |cut| cut.0);
     // A moving settlement window can cross a different H. Never reuse
     // its timing certificate without repeating that overlap check.
-    let reusable = deferred.is_empty() && !at_settlement && cuts.iter().all(|(_, event, _)| event.is_none_or(|(_, e)| e.window_ns == 0));
+    let reusable = deferred.is_empty() && !at_settlement && cuts.iter().all(|(_, event)| event.is_none_or(|(_, e)| e.window_ns == 0));
     let segment_count = cuts.len().checked_add(1).ok_or("disposal segment count overflow")?;
     reserve_solver_items::<DisposalRewardSegment>(work, segment_count)?;
     let mut segments = Vec::with_capacity(segment_count);
     let mut piece_start = inputs.bridge_ns;
     let mut timing_path_cash = Interval::point(0.0);
     let mut timing_mean_cash = Interval::point(0.0);
-    for (at_ns, settlement, switches) in cuts {
+    for (at_ns, settlement) in cuts {
         if physical.nodes.is_empty() { break; }
-        let absorbing_segment = switch_at.is_some_and(|switch| at_ns <= switch);
-        let (segment_policy, economics): (&dyn super::kernel::generator::ReactivePolicy, _) = if absorbing_segment {
-            (&absorbing, inputs.economics)
-        } else {
-            (&policy, inputs.disposal_economics)
-        };
+        let economics = if inputs.protective { inputs.disposal_economics } else { inputs.economics };
         let moving_cash = settlement.is_some_and(|(_, event)| event.window_ns != 0 && event.rate != Interval::point(0.0));
         if let Some((_, event)) = settlement {
             let earliest = event.at_ns.checked_sub(event.window_ns)
@@ -1567,7 +1554,7 @@ fn moment_disposal(
             }
         }
         let rows = super::kernel::generator::build_reward_rows(
-            &mut physical, inputs.law, segment_policy, economics, at_ns - piece_start, None, &[],
+            &mut physical, inputs.law, switch.as_ref(), economics, at_ns - piece_start, None, &[],
             local_floor(inputs), &mut boundary_width(inputs, boundary_window(inputs, piece_start)?), work,
         )?;
         // Per row: a row reaching a Missing row or an unbuilt row without
@@ -1577,7 +1564,6 @@ fn moment_disposal(
         let mut next = Representatives::priced(inputs.economics, None)?;
         reserve_solver_items::<Option<(usize, Interval)>>(work, physical.len())?;
         let mut funding = Vec::with_capacity(physical.len());
-        let mut outstanding = Vec::new();
         let mut timing_range: Option<Interval> = None;
         for (index, node) in physical.nodes.iter().enumerate() {
             work.charge(1)?;
@@ -1593,54 +1579,12 @@ fn moment_disposal(
                 funding.push(None);
                 continue;
             }
-            let (mut successor, cash) = match settlement {
+            let (successor, cash) = match settlement {
                 Some((ordinal, event)) => super::release::physical_funding_successor(
                     node.state(), inputs.contract, event.rate, ordinal,
                 )?,
                 None => (node.state(), Interval::point(0.0)),
             };
-            let can_react = if switches {
-                match successor.core.liquidation(inputs.contract) {
-                    Ok(hit) => !hit,
-                    Err(reason) if reason.starts_with("Unknown:") => {
-                        funding.push(None);
-                        continue;
-                    }
-                    Err(reason) => return Err(reason),
-                }
-            } else { false };
-            if can_react {
-                // At T the disposal's reaction applies, as at the switch.
-                for change in policy.react(&super::kernel::generator::Observable::of(&successor))? {
-                    successor.core.apply_change([0; 2], change)?;
-                }
-                successor = policy.continuation_state(successor.without_transient());
-            }
-            if switches && inputs.rolling && inputs.funding.is_empty()
-                && (successor.core.pending.iter().any(Option::is_some)
-                    || successor.core.orders.iter().any(Option::is_some)
-                    || successor.core.reduce.is_some())
-            {
-                // Delayed effects and unfilled inventory are not zero at T.
-                // Price them once, after applying the disposal reaction.
-                let left = boundary_window(inputs, at_ns)?;
-                let before = work.refusals();
-                match inputs.law.boundary_certificate(&successor, left, inputs, None, work) {
-                    Ok(Some(cert)) => {
-                        cert.validate()?;
-                        if outstanding.is_empty() {
-                            reserve_solver_items::<(usize, RewardMoments)>(work, physical.len())?;
-                            outstanding.try_reserve_exact(physical.len()).map_err(|_| "suffix allocation failed")?;
-                        }
-                        outstanding.push((index, cert.moments));
-                        funding.push(None);
-                        continue;
-                    }
-                    Ok(None) => {}
-                    Err(reason) if reason.starts_with("Unknown:") && !work.refused_since(before) => {}
-                    Err(reason) => return Err(reason),
-                }
-            }
             let row = next.add_exposure(successor, 1.0, work)?;
             funding.push(Some((row, cash)));
         }
@@ -1652,7 +1596,7 @@ fn moment_disposal(
             timing_mean_cash = timing_mean_cash.add(mean)?;
         }
         segments.push(DisposalRewardSegment {
-            rows, duration: disposal_duration(piece_start, at_ns)?, funding, outstanding, boundary, certified,
+            rows, duration: disposal_duration(piece_start, at_ns)?, funding, boundary, certified,
         });
         piece_start = at_ns;
         physical = next;
@@ -1661,9 +1605,31 @@ fn moment_disposal(
     let zero = Interval::point(0.0);
     let mut moments = Vec::new();
     let mut final_settlement = None;
-    if !physical.nodes.is_empty() {
+    if !inputs.protective {
+        // After the final jump, keep the Maker obligations. A deadline
+        // with no time left cannot certify an outstanding generation.
+        let left = boundary_window(inputs, piece_start)?;
+        reserve_solver_items::<Option<RewardMoments>>(work, physical.len())?;
+        moments.reserve_exact(physical.len());
+        for node in &physical.nodes {
+            let state = node.state();
+            let before = work.refusals();
+            let value = if piece_start == inputs.cutoff_ns && !switch.wealth_is_final(&state.core) {
+                None
+            } else {
+                match inputs.law.boundary_certificate(&state, left, inputs, work) {
+                    Ok(Some(cert)) => { cert.validate()?; Some(cert.moments) }
+                    Ok(None) => None,
+                    Err(reason) if reason.starts_with("Unknown:") && !work.refused_since(before) => None,
+                    Err(reason) => return Err(reason),
+                }
+            };
+            stages.certified_switch_boundaries += usize::from(value.is_some());
+            moments.push(value);
+        }
+    } else if !physical.nodes.is_empty() {
         let rows = super::kernel::generator::build_reward_rows(
-            &mut physical, inputs.law, &policy, inputs.disposal_economics, inputs.cutoff_ns - piece_start, None, &[],
+            &mut physical, inputs.law, switch.as_ref(), inputs.disposal_economics, inputs.cutoff_ns - piece_start, None, &[],
             local_floor(inputs), &mut boundary_width(inputs, boundary_window(inputs, piece_start)?), work,
         )?;
         let boundary = boundary_certificates(inputs, &rows, &physical, piece_start, work)?;
@@ -1692,7 +1658,7 @@ fn moment_disposal(
                 .map(|node| super::terminal::wealth_is_final(&node.state().core)).collect::<Vec<_>>());
         }
         segments.push(DisposalRewardSegment {
-            rows, duration: disposal_duration(piece_start, inputs.cutoff_ns)?, funding: Vec::new(), outstanding: Vec::new(),
+            rows, duration: disposal_duration(piece_start, inputs.cutoff_ns)?, funding: Vec::new(),
             boundary, certified,
         });
     }
@@ -1724,8 +1690,6 @@ fn moment_disposal(
                 jumped_moments.push(moments[target].map(|after: RewardMoments| after.shifted(cash)).transpose()?);
                 cash_hull = cash_hull.hull(cash);
             }
-            stages.certified_switch_boundaries += segment.outstanding.len();
-            for (row, suffix) in segment.outstanding { jumped_moments[row] = Some(suffix); }
             moments = jumped_moments;
             poisson = poisson.shifted(cash_hull)?;
         }
@@ -1813,7 +1777,7 @@ fn boundary_width<'a>(inputs: &'a ReleaseInputs<'a>, horizon: BoundaryWindow)
     move |state, work| {
         let unknown = [f64::INFINITY, 0.0, 0.0];
         let refused = work.refusals();
-        Ok(match inputs.law.boundary_certificate(state, horizon, inputs, None, work) {
+        Ok(match inputs.law.boundary_certificate(state, horizon, inputs, work) {
             Err(reason) if reason.starts_with("Unknown:") && !work.refused_since(refused) => unknown,
             Err(reason) => return Err(reason),
             Ok(None) => unknown,
@@ -2364,7 +2328,7 @@ fn ordinary_moment_band(
 /// `inputs.bridge_ns` is the release's applicability bound (Funding, clock
 /// proof, fee schedule, T), not the economic horizon. Every H in
 /// (now, bridge] is a valid declared continuation (the finite-commitment
-/// reference to H, the absorbing continuation to T, the disposal to T_g).
+/// reference to H, the absorbing continuation to T, the remaining obligations to T_g).
 ///
 /// The generator is shared: the ordinary rows are built once, at the bound,
 /// and every candidate H reads the same rows. Rows are transitions of
@@ -2439,6 +2403,7 @@ pub(crate) fn build(inputs: &ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Re
         let refused = work.refusals();
         stages.horizons = stages.horizons.saturating_add(1);
         stages.residual_rows = 0;
+        stages.compared_rows = 0;
         stages.changed_rows = 0;
         stages.reserved_for_change = false;
         match shared.finish(inputs, inputs.now_ns + horizon, work, &mut stages) {

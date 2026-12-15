@@ -237,6 +237,7 @@ mod tests {
         let marks = MarkLaw { bins: vec![], tail_start: 1, tail_probability: 1.0, tail_success: 0.5, tail_offset: 0, fit_events: 2.0, fit_tail_events: 1.0 };
         let channel = |kind| Channel { kind, cap: 10.0, weights: vec![0.0, 0.0], mark_scale: 1.0, marks: marks.clone() };
         Parameters {
+            packet_sizes: vec![(1, 1)],
             beta: vec![1.0],
             excitation: vec![vec![vec![0.0], vec![0.0]], vec![vec![0.0], vec![0.0]]],
             channels: vec![channel(EventKind::ConsumeAsk), channel(EventKind::ConsumeBid)],

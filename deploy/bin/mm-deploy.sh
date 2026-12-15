@@ -20,7 +20,7 @@
 # restart  stop, then start.
 # update   verify and stage before stopping. Resume the ledger in place.
 #          Delete obsolete learning caches after a successful switch.
-#          Incompatible ledgers require a separate accounting migration.
+#          Retire obsolete model/snapshot WALs only after verified closure.
 # status   release, services, memory and the last stop report.
 set -euo pipefail
 usage() {
@@ -100,9 +100,7 @@ print(head, report["head_sha256"])'
 }
 
 handback_exposure() {
-  local reader=$bin/exchange-connectors
-  if (( $# == 2 )); then reader=$2; fi
-  sudo -n -u mm "$reader" --venue "$(as_mm printenv VENUE)" \
+  sudo -n -u mm "$bin/exchange-connectors" --venue "$(as_mm printenv VENUE)" \
       --environment live --symbol "$(as_mm printenv SYMBOL)" \
       wal-exposure --wal "$1" | python3 -I -c '
 import json, sys
@@ -295,6 +293,7 @@ unit_never_started() {
 
 do_stop() {
   local invocation report active
+  closed=0
   if [[ ! -e $dir && ! -L $dir ]] &&
      unit_never_started "$real" && unit_never_started "$watchdog"; then
     echo "no previous instance to stop"
@@ -331,6 +330,7 @@ sys.exit(0 if r.get("clean_shutdown") is True and r.get("position") == 0 else 1)
       exit 3
     fi
     protect_on_exit=0
+    closed=1
     echo "stopped: flat and reconciled"
   elif [[ ( $active == inactive || $active == failed ) && -e $dir/emergency/core.wal ]] &&
        systemctl is-active --quiet "$watchdog"; then
@@ -379,11 +379,13 @@ if old and old["state"] != new["state"]:
 checkpoint = new.get("learning_checkpoint")
 if not isinstance(checkpoint, str) or not re.fullmatch(r"trader-learning-v[0-9]+\.json\.gz", checkpoint):
     sys.exit("invalid learning checkpoint identity")
-reset = any(old.get(k) != new[k] for k in ("model", "online_stats"))
-# Old records may contain a serialized model even without any control
-# installation. A change in these versions requires actual strict replay.
-replay = bool(old) and any(old[k] != new[k] for k in ("model", "snapshot"))
-print(checkpoint, int(reset), int(replay))
+if old and any(new[k] < old[k] for k in ("model", "snapshot", "online_stats")):
+    sys.exit("refusing a downgrade")
+retire = bool(old) and any(old[k] != new[k] for k in ("model", "snapshot"))
+if retire and (new["model"], new["snapshot"]) != (65, 134):
+    sys.exit("WAL retirement is scoped to the compound-packet cutover")
+reset = retire or old.get("online_stats") != new["online_stats"]
+print(checkpoint, int(reset), int(retire))
 PYVERS
 }
 
@@ -411,13 +413,75 @@ os.close(fd)
 PYCACHE
 }
 
-verify_transition() {
-  [[ $replay == 1 ]] || return 0
-  # Never race the writer. Read the final promoted ledger after both
-  # services stopped, before changing current or deleting any cache.
-  [[ -f $dir/core.wal && ! -L $dir/core.wal ]] &&
-    handback_exposure "$dir/core.wal" "$staged/bin/exchange-connectors" ||
-    { echo "candidate cannot confirm the stopped ledger, retaining current release" >&2; return 3; }
+# A normal restart always resumes the current WAL. Only the outgoing
+# binary knows its epoch. Do not feed old model events to a new reader.
+retire_ledger() {
+  [[ $retire == 1 ]] || return 0
+  [[ $closed == 1 && ! -e $dir/handback.pending && ! -e $dir/handback.json &&
+     ! -e $dir/emergency/core.wal && ! -e $dir/compliance_halt.json &&
+     -f $dir/core.wal && ! -L $dir/core.wal ]] || return 3
+  local head
+  head=$(handback_verify "$dir/core.wal") || return 3
+  handback_exposure "$dir/core.wal" || return 3
+  if [[ $1 == check ]]; then
+    retired_head=$head
+  else
+    [[ $1 == delete && -n ${retired_head:-} && $head == "$retired_head" ]] || return 3
+  fi
+  python3 -I - "$dir" "$head" "$1" <<'PYRETIRE'
+import fcntl, json, os, re, stat, sys
+directory, head, mode = sys.argv[1:]
+fd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+def read(name):
+    with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)) as f:
+        return json.load(f)
+r, c = read("report.json"), read("config.json")
+if (r.get("clean_shutdown") is not True or type(r.get("position")) is not int or r["position"] != 0
+        or r.get("halted") not in ([], ["shutdown_requested"])
+        or c["core_wal"] != os.path.join(directory, "core.wal")
+        or r["deployment"] != c["binding"]["deployment"]):
+    sys.exit("unsettled, halted or mismatched instance")
+targets = []
+locks = []
+for name in sorted(os.listdir(fd)):
+    if not name.startswith("core.wal"):
+        continue
+    if not re.fullmatch(r"core\.wal(?:\.seg[0-9]{6,}|\.ckpt[0-9]{20}(?:\.tmp|\.rejected(?:\.[0-9]+)?)?)?", name):
+        sys.exit("unexpected WAL path")
+    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        sys.exit("unexpected WAL file type")
+    lock = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    locks.append(lock)
+    targets.append(name)
+if not targets or targets[0] != "core.wal":
+    sys.exit("missing WAL")
+if mode == "delete":
+    # Retain the closing account report independently of report.json,
+    # which is overwritten at the next shutdown. No WAL bytes are copied.
+    import hashlib
+    archive = "closed-" + hashlib.sha256(head.encode()).hexdigest() + ".json"
+    receipt = dict(head=head, report=r)
+    try:
+        saved = os.open(archive, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+    except FileExistsError:
+        if read(archive) != receipt:
+            sys.exit("conflicting retirement receipt")
+    else:
+        with os.fdopen(saved, "w") as stream:
+            json.dump(receipt, stream, allow_nan=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.fsync(fd)
+    # Never select fresh startup while any old continuation is present.
+    for name in targets[1:]:
+        os.unlink(name, dir_fd=fd)
+    os.fsync(fd)
+    os.unlink("core.wal", dir_fd=fd)
+    os.fsync(fd)
+    print("retired closed WAL", head)
+PYRETIRE
 }
 
 stage_release() {
@@ -430,7 +494,9 @@ stage_release() {
   fi
   new=$(versions "$staged/bin/exchange-connectors")
   result=$(check_versions "$old" "$new" "$state")
-  read -r checkpoint reset_learning replay <<< "$result"
+  outgoing=$bin
+  if [[ $state == existing ]]; then outgoing=$(realpath -e -- "$bin"); fi
+  read -r checkpoint reset_learning retire <<< "$result"
 }
 
 operation=$1
@@ -449,9 +515,10 @@ case $operation in
       protect_on_exit=1
       handback
     fi
-    verify_transition
+    retire_ledger check
     bash "$staged/bin/mm-release-install.sh" --release "$staged" --switch
     cleanup_learning "$checkpoint" "$reset_learning"
+    bin="$outgoing" retire_ledger delete
     do_start ;;
   *) exit 64 ;;
 esac

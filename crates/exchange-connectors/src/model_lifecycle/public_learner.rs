@@ -36,10 +36,10 @@ pub(in crate::model_lifecycle) mod official_mark;
 pub(in crate::model_lifecycle) mod depth_levels;
 
 const WINDOW_FORMAT: &str = "public-runs-v5";
-const BATCH_OBSERVATION: &str = "covered-marked-counts-v5";
+const BATCH_OBSERVATION: &str = "covered-compound-packets-v6";
 pub(super) const STATUS: &str = "public-learner.json";
 pub(super) const STATUS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
-const CANDIDATE_VERSION: u32 = 34;
+const CANDIDATE_VERSION: u32 = 35;
 const ONLINE_CLOCK: &str = "local-monotonic-receive-time";
 
 
@@ -364,6 +364,7 @@ mod evidence_tests {
             marks: MarkLaw { bins: vec![], tail_start: 1, tail_probability: 1.0, tail_success: 0.5, tail_offset: 0, fit_events: 2.0, fit_tail_events: 1.0 },
         };
         let law = Parameters {
+            packet_sizes: vec![(1, 1)],
             beta: vec![1.0],
             excitation: vec![vec![vec![0.0], vec![0.0]], vec![vec![0.0], vec![0.0]]],
             channels: vec![channel(EventKind::ConsumeAsk), channel(EventKind::ConsumeBid)],
@@ -1602,6 +1603,7 @@ impl PublicState {
                         || *time_resolution <= 0.0
                         || *train_events == 0
                         || *train_packets == 0 || train_packets > train_events
+                        || candidate.parameters.packet_totals()? != (*train_packets as u64, *train_events as u64)
                         || poisson_rates.len() != candidate.parameters.channels.len()
                         || poisson_rates.iter().any(|rate| !rate.is_finite() || *rate <= 0.0))
                 {

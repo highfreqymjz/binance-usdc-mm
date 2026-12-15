@@ -4,7 +4,7 @@
 
 值班以[最终设计](FINAL_SYSTEM_DESIGN.md)、[同版验收](IMPLEMENTATION_STATUS.md#生产流水线与证据分级)和已安装发布为准。恢复及历史账务依赖的 WAL 按实际水位保存。
 
-**价值发布切换。** 方案 C 使用 model schema 64、snapshot schema 133 和公开学习候选 34。模型的空集合、零残差与可空证据必须显式写出。旧模型、缺字段的发布表和版本不符的学习候选均拒绝读取，不从旧候选自动重拟合。只读取当前格式，旧快照不能原地续用。升级前必须核清未结责任，确认有可恢复的权威账务切面。旧 WAL 中内嵌的旧控制表不能直接按新格式重放，保留原件和对应版本的恢复工具。旧价值区间和动作排名不可用于新决策。保留真实 WAL、未结责任和相容学习状态，按新合同重新生成价值发布。核对基准及同一切面的候选是否可读，分别记录未覆盖、Unknown、实际资金拒绝和无正优势。经营报告的已实现对数增长只用于核账分析。
+**价值发布切换。** Model 65、Snapshot 134、公开候选 35、在线统计 12，学习检查点 v24。缺少当前合同字段的旧数据拒绝恢复。模型或快照升级仅在本次停机回执匹配、旧程序严格验链、确认空仓且零挂单零在途、无交还及其他停机责任后才切换。切换后复核同一 WAL 头，锁定并删除已退役的主日志、分段及检查点，最后同步目录。保留账户配置和核账身份。旧格式不交给新程序。相同版本继续原 WAL，拒绝降级。升级前应独立保留成交、核账及授权使用证据，禁止以重建日志重置授权。
 
 **启动与预热。** 核对构建与授权、账户模式、费率、持仓、活动订单及在途命令。桥接深度快照并核验私有回报覆盖。在同一切面恢复 Core 和 Trader 学习状态。事实缺口限制相关动作，独立保护及核账继续运行。
 
@@ -174,7 +174,7 @@ watchdog 预检、状态检查和 WAL 分叉使用同一检查点书签读取逻
 
 交还操作须满足（主机脚本不在仓库内，按此核对）：
 
-- 保留实例状态目录下的 `trader-learning-v23.json.gz`，不随旧主 WAL 一起删除或移走。文件缺失时走第 3 种结果。
+- 保留实例状态目录下的 `trader-learning-v24.json.gz`，不随旧主 WAL 一起删除或移走。文件缺失时走第 3 种结果。
 - 提升应急账本时保留旧主账本的 Core 检查点文件（`core.wal.ckpt*`，与提升后的检查点同名规则、同目录）。应急 WAL 尚未回收分叉前缀时，其首条记录紧接检查点 C，Trader 可用 C 的状态做第 1 种连续恢复；这些旧检查点不被 Core 选作恢复起点（有更新的应急检查点），下一次 Core 检查点完成时按保留数清除。
 - 接管后尽早交还。应急进程写满保留数的检查点后会回收更早的 WAL，分叉前缀和应急初期记录随之不可读，只能得到第 2 种结果；缺口内的账务事实仍在 Core 账本和检查点里，只是学习统计无法逐条观察。
 - 启动后核对 `learning.continued_from`、`learning.unobserved`、`learning.history_lost` 与 `execution_law_withheld`，并确认随后写出的学习检查点落在当前账本的切面上（Trader 在第 2、3 种结果后会立即请求一次检查点）。
@@ -196,7 +196,7 @@ watchdog 预检、状态检查和 WAL 分叉使用同一检查点书签读取逻
 | `bash deploy/bin/mm-deploy.sh stop HOST` | 撤单、reduce-only 清仓至零、核账后停机。仅本次 systemd 调用的可信 receipt、干净且平仓且无接管才停 Watchdog，否则保持保护；已停止/失败且 Watchdog 正在接管的实例按现有 switch/handback 规则处理。 |
 | `bash deploy/bin/mm-deploy.sh restart HOST` | stop 后 start。 |
 | `bash deploy/bin/mm-deploy.sh status HOST` | 当前发布、服务、内存与最近停机报告。 |
-| `bash deploy/bin/mm-deploy.sh update HOST OUT_DIR --toolchain VERSION` | 从干净源码构建、上传并校验，先在目标机预装，再比较新旧持久版本。Core 状态格式不匹配时在停机前退出。模型或快照版本变化时，在原平仓、核账和交还之后由新二进制严格重放最终 WAL。重放失败或无法确认零敞口时不切换、不删缓存，保留原账本并单独迁移。切换后按新程序声明的文件名清除过期学习缓存和临时文件，模型或统计版本改变时重学。保留 env、WAL 与账务，不自动新建账本。操作结束清理本次已校验的上传目录。 |
+| `bash deploy/bin/mm-deploy.sh update HOST OUT_DIR --toolchain VERSION` | 从干净源码构建、上传并校验，先在目标机预装，再比较新旧持久版本。Core 状态格式不匹配时在停机前退出。模型或快照升级仅在本次停机回执匹配、旧程序严格验链、确认空仓且零挂单零在途、无交还及其他停机责任后才切换。切换后复核同一 WAL 头，锁定并删除已退役的主日志、分段及检查点，最后同步目录。保留账户配置和核账身份。旧格式不交给新程序。相同版本继续原 WAL，拒绝降级。按新程序声明的文件名清理过期学习缓存。 |
 
 人工解除停机统一用 `clear-halt`：`compliance --state-dir DIR --sha256 SHA256` 封存复核过的合规文件；`request-cooldown --config CONFIG --blocked-until-ms MS --note NOTE` 在停机且持有 WAL 写锁时解除匹配的冷却；`operator --config CONFIG --halt REASON --confirm-halt REASON --note NOTE` 仅解除 `external_algo_order` 或 `margin_call`，解除后重新核账。
 

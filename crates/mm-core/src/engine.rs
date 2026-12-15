@@ -2989,8 +2989,7 @@ impl State {
                 maximum_solver_work: solver.maximum_solver_work,
                 maximum_command_attempts,
             };
-            // The release bridges to the cancel-and-reduce continuation at
-            // the end of its own validity: past it a new release replaces it.
+            // An expiring release has no authority to switch the exit tier.
             let rolling = rolling_until_ns.is_some();
             let (released, fee_schedule_until_ns, solve, refresh) = self.release_from_facts(
                 model, &mark, &funding_scope, &lattice, now_ns, end,
@@ -3161,14 +3160,24 @@ impl State {
         let parameters = &model.market.parameters;
         // Learner owns partition selection. Evidence without identifiable
         // regimes projects onto a single box.
-        let coarse;
-        let partition = match &model.market.conditional_exposure.partition {
-            Some(partition) => partition,
-            None => {
-                coarse = crate::control::condition::ConditionPartition::coarse(parameters.channels.len());
-                &coarse
+        let coarse = crate::control::condition::ConditionPartition::coarse(parameters.channels.len());
+        let proposed = model.market.conditional_exposure.partition.as_ref().unwrap_or(&coarse);
+        let seconds = ((funding.disposal_cutoff_ns.checked_sub(now_ns).ok_or("regressive release cutoff")?
+            as f64).next_up() / 1e9).next_up();
+        let mut crossings = 0;
+        if proposed.boxes.len() > 1 {
+            crossings += usize::from(proposed.crosses(parameters, &cut.memory_h, &cut.features, seconds)?);
+            for point in model.market.conditional_exposure.points.iter() {
+                work.charge(1 + parameters.channels.len() * parameters.beta.len())?;
+                crossings += usize::from(proposed.crosses(parameters, &point.memory, &point.features, seconds)?);
             }
-        };
+        }
+        // An unresolved crossing is internal to the aggregated cell. Do
+        // not invent an exponential waiting time. A compound jump is
+        // projected once, never by chaining singleton successor indices.
+        let partition = if crossings > 0 || parameters.packet_sizes.last().is_some_and(|p| p.0 > 1) {
+            &coarse
+        } else { proposed };
         let law_started = std::time::Instant::now();
         let refused_before = work.refusals();
         let mut law = kernel::market_events::ProductionLaw::from_model(model, mark, tick, partition, Some(&self.condition_cache), work)
@@ -3198,10 +3207,8 @@ impl State {
                 crate::control::condition::ConditionRow::Built { trades, .. } => trades.len(),
                 crate::control::condition::ConditionRow::NoExposure => 0,
             }).sum(),
-            condition_decay_transitions: rows.iter().map(|row| match row {
-                crate::control::condition::ConditionRow::Built { decay, .. } => decay.len(),
-                crate::control::condition::ConditionRow::NoExposure => 0,
-            }).sum(),
+            deterministic_crossings: crossings,
+            condition_cells_merged: proposed.boxes.len() - partition.boxes.len(),
             retained_predictions,
             ..stages
         };
@@ -3322,6 +3329,7 @@ impl State {
             && incumbent.is_some_and(|old| exposure.candidates.len() > old.solve.candidates_total
                 && old.table.search_start == search_start && old.solve.stages.unresolved_candidates > 0);
         let inputs = publication::ReleaseInputs {
+            protective: self.exit_tier() == ExitTier::Reduce,
             prior_values, prior_rows, widened, reprice,
             market_clock_ns,
             track_volume: cut.volume_rate.is_some(),
@@ -6674,6 +6682,14 @@ impl State {
         }
         Ok(commands)
     }
+    // Share the same durable trigger with valuation. Publication expiry,
+    // Funding and inventory age never grant authority to take liquidity.
+    fn exit_tier(&self) -> ExitTier {
+        self.halted.iter().filter(|r| r.as_str() != "reconciliation_required")
+            .map(|reason| if self.reduce_halts.contains(reason) { ExitTier::Reduce } else { ExitTier::of(reason) })
+            .max().unwrap_or_default()
+    }
+
     /// Emergency derived from durable facts alone: the latched tier, its
     /// reasons, the next bounded step and the inventory that step leaves.
     /// Cancels go first and never wait for reconciliation. An order with a
@@ -6693,17 +6709,7 @@ impl State {
         if reasons.is_empty() {
             return Ok(None);
         }
-        let tier = reasons
-            .iter()
-            .map(|r| {
-                if self.reduce_halts.contains(r) {
-                    ExitTier::Reduce
-                } else {
-                    ExitTier::of(r)
-                }
-            })
-            .max()
-            .unwrap_or_default();
+        let tier = self.exit_tier();
         let mut commands = self.resting_cancels(first_command_id)?;
         let id = first_command_id
             .checked_add(commands.len() as u64)

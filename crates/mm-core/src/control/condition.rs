@@ -24,10 +24,9 @@
 //!   successor leaf changes (λ grows monotonically in q, a box is convex,
 //!   so each leaf holds one interval of q) and each piece is integrated in
 //!   closed form: no tail mass is dropped;
-//! * between events every intensity decays toward its baseline. The
-//!   deterministic exit from the leaf box at time τ_z is represented by a
-//!   transition at rate 1/τ_z to the leaf of h e^{−βτ_z} (same mean exit
-//!   time; the declared clock approximation of §4.3, reported as such).
+//! * deterministic crossing times are calendar evidence, never
+//!   exponential event intensities. A stationary release merges cells
+//!   when it cannot preserve the projected flow until its cutoff.
 //!
 //! A leaf without exposure points has no row: nothing is invented for a
 //! condition the Trader never observed.
@@ -79,7 +78,7 @@ pub(crate) enum ConditionRow {
         /// λ̄_e: the leaf's aggregated rate per channel.
         channel_rates: Vec<f64>,
         trades: Vec<TradeTransition>,
-        /// Decay exits: (successor leaf, rate).
+        /// Earliest deterministic crossing in seconds per destination.
         decay: Vec<(usize, f64)>,
     },
     /// No observed exposure in the leaf.
@@ -128,6 +127,14 @@ impl ConditionPartition {
             return Err("released condition partition overlaps".into());
         }
         Ok(index)
+    }
+
+    /// Projection at both ends suffices: every coordinate is monotone
+    /// during uninterrupted decay and each box is convex in that order.
+    pub(crate) fn crosses(&self, law: &Parameters, h: &[Vec<f64>], x: &[f64], seconds: f64) -> Result<bool> {
+        if self.boxes.len() == 1 { return Ok(false); }
+        let start = self.project(&intensities(law, h, x)?)?;
+        Ok(start != self.project(&intensities(law, &decayed(law, h, seconds), x)?)?)
     }
 
     pub(crate) fn validate(&self, channels: usize) -> Result<()> {
@@ -531,6 +538,8 @@ pub(super) fn high_seconds(
 fn leaf_multipliers(leaves: &ConditionLeaves, law: &Parameters) -> Result<Vec<Vec<f64>>> {
     let channels = law.channels.len();
     let ones = vec![vec![1.0; channels]; leaves.leaves.len()];
+    // Per-label Poisson offsets are not packet compensators.
+    if law.packet_sizes.last().is_some_and(|p| p.0 > 1) { return Ok(ones); }
     if leaves.leaves.iter().flat_map(|leaf| &leaf.points).any(|point| point.events.len() != channels) {
         return Ok(ones);
     }
@@ -597,7 +606,8 @@ pub(crate) fn condition_rows(leaves: &ConditionLeaves, law: &Parameters, work: &
                 weights[channel].push(share * rate);
             }
             if let Some((seconds, successor)) = point.decay {
-                *decay.entry(successor).or_insert(0.0) += share / seconds;
+                let first = decay.entry(successor).or_insert(seconds);
+                *first = first.min(seconds);
             }
         }
         let mut trades: Vec<TradeTransition> = Vec::new();
@@ -750,6 +760,7 @@ pub(crate) mod tests {
             tail_offset: 0, fit_events: 2.0, fit_tail_events: 1.0,
         };
         Parameters {
+            packet_sizes: vec![(1, 1)],
             beta: vec![2.0],
             excitation: vec![vec![vec![excitation]]],
             channels: vec![Channel { kind: EventKind::ConsumeBid, cap: 1.0, weights: crate::control::model::MarketFeature::test_weights(), mark_scale: 4.0, marks }],
@@ -864,7 +875,7 @@ pub(crate) mod tests {
         let tau = (0.5f64 * 4.0 / (2.0 - 0.5)).ln() / 2.0;
         assert_eq!(decay.len(), 1);
         assert_eq!(decay[0].0, leaves.project(&[1.9]).unwrap());
-        assert!((decay[0].1 - 1.0 / tau).abs() < 1e-9 / tau, "{} {}", decay[0].1, 1.0 / tau);
+        assert!((decay[0].1 - tau).abs() < 1e-9 * tau, "{} {}", decay[0].1, tau);
         // The lowest leaf holds its decay limit μ: no exit.
         let bottom = leaves.project(&[0.8]).unwrap();
         let ConditionRow::Built { decay, .. } = &rows[bottom] else { panic!() };

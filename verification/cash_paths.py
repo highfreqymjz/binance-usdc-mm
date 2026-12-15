@@ -55,6 +55,9 @@ def report(log):
                 "advantage": results[key]["bounds"][j - 1] if j else [0, 0],
                 "prefix_cash": prefix, "exit_width_over_wealth": width("exit/"),
                 "terminal_width_over_wealth": width("T/"),
+                "remaining_second_width": math.fsum(g["remaining_second_width"] for g in groups.values()),
+                "second_cross_width": math.fsum(g["second_cross_width"] for g in groups.values()),
+                "cut_error_maxima": results[key]["errors"],
                 "largest_bucket": max(groups, key=lambda g: groups[g]["remaining_cash_width"]),
                 "detail": item,
             }

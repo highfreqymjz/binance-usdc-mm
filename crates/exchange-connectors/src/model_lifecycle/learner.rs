@@ -325,19 +325,39 @@ impl ConditionExposureStatistics {
 /// committed public trades the installed memory sees, and the stays it
 /// spends at each memory and covariate point.
 ///
-/// The memory starts empty at the first retained trade of the Core cut it
-/// is formed at (`reconstruct_market_memory`'s replay). History omitted
-/// before that trade is not in it, so no stay is recorded until that
-/// omission has decayed below the f64 resolution of every kernel term
-/// (exp(−β_min·Δt) ≤ ε): before then the recorded memory would be the
-/// truncated one, not the candidate's.
+/// A WAL sequence can admit at most one public trade. Any evicted
+/// observations within the current origin precede the retained suffix.
+#[derive(Default, Serialize, Deserialize, Clone, Copy)]
+#[serde(deny_unknown_fields)]
+struct OmittedPrefix {
+    marks_upper: u64,
+    through_ns: u64,
+}
+
+impl OmittedPrefix {
+    fn of(law: &MarketLaw, state: &State) -> Self {
+        let bridge = &state.public_trade_bridge;
+        match bridge.prior_receive_ns.filter(|&t| t >= law.time_origin_ns) {
+            Some(through_ns) => Self { marks_upper: bridge.from_sequence, through_ns },
+            None => Self::default(),
+        }
+    }
+
+    fn covered(&self, law: &MarketLaw, now: u64) -> bool {
+        if self.marks_upper == 0 { return true; }
+        let Some(age) = now.checked_sub(self.through_ns) else { return false };
+        let seconds = ((age as f64).next_down() / 1e9).next_down().max(0.);
+        law.parameters.history_error(self.marks_upper, seconds).is_ok_and(|e| e.negligible())
+    }
+}
+
 #[derive(Default, Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct CandidateExposure {
     law: Option<MarketLaw>,
     memory: Option<mm_core::joint::hawkes::Memory>,
-    /// Model time from which stays are recorded (the omitted history has decayed).
-    recording_from: Option<f64>,
+    prefix: OmittedPrefix,
+    first_stay_ns: Option<u64>,
     exposure: ConditionExposureStatistics,
 }
 
@@ -363,6 +383,10 @@ impl CandidateExposure {
         match &self.law {
             Some(followed) if followed.parameters_sha256 == candidate.parameters_sha256 => {}
             Some(followed) if candidate_shares_basis(followed, candidate) => {
+                if self.first_stay_ns.is_some_and(|t| !self.prefix.covered(&law, t)) {
+                    self.exposure = ConditionExposureStatistics::default();
+                    self.first_stay_ns = None;
+                }
                 if self.exposure.parameters_sha256.is_some() {
                     self.exposure.parameters_sha256 = Some(candidate.parameters_sha256.clone());
                 }
@@ -373,7 +397,7 @@ impl CandidateExposure {
     }
 
     /// Form the memory from the retained trades of `state`.
-    fn form(law: &MarketLaw, state: &State) -> Option<(mm_core::joint::hawkes::Memory, f64)> {
+    fn form(law: &MarketLaw, state: &State) -> Option<mm_core::joint::hawkes::Memory> {
         let lot = state.config.contract.units().lot;
         let mut trades = state.public_trade_bridge.trades.iter().map(|(_, trade)| trade)
             .filter(|trade| trade.receive_ns >= law.time_origin_ns).peekable();
@@ -385,10 +409,7 @@ impl CandidateExposure {
             memory.excite(&law.parameters, law.channel_for_aggressor(trade.side).ok()?,
                 &mm_core::joint::hawkes::Mark { quantity: trade.quantity / lot, offset: 0 }).ok()?;
         }
-        let slowest = law.parameters.beta.iter().copied().fold(f64::INFINITY, f64::min);
-        if !(slowest.is_finite() && slowest > 0.0) { return None; }
-        // exp(−β_min·Δt) ≤ ε ⇔ Δt ≥ −ln ε / β_min.
-        Some((memory, first + -f64::EPSILON.ln() / slowest))
+        Some(memory)
     }
 
     fn record(&mut self, before: &State, after: &State, event: &Event) {
@@ -402,21 +423,24 @@ impl CandidateExposure {
             // A trade may be missing: the memory is formed again from the
             // retained trades, and its stays restart a new sample.
             self.memory = None;
-            self.recording_from = None;
+            self.first_stay_ns = None;
             self.exposure.complete = false;
             return;
         }
         if self.memory.is_none() {
             match Self::form(law, after) {
-                Some((memory, from)) => {
+                Some(memory) => {
                     self.memory = Some(memory);
-                    self.recording_from = Some(from);
+                    self.prefix = OmittedPrefix::of(law, after);
+                    self.first_stay_ns = None;
+                    self.exposure.complete = false;
                 }
                 None => return,
             }
             return;
         }
-        let (Some(memory), Some(from)) = (&mut self.memory, self.recording_from) else { return };
+        let Some(memory) = &mut self.memory else { return };
+        let covered = self.first_stay_ns.is_some() || self.prefix.covered(law, before.clock_ns);
         let (Ok(start), Ok(end)) = (law.model_time(before.clock_ns), law.model_time(after.clock_ns)) else {
             self.memory = None;
             return;
@@ -438,7 +462,7 @@ impl CandidateExposure {
             .map(|(market, _)| market.features.clone())
             .filter(|features| features.iter().all(|value| value.is_finite()));
         if let Some(features) = features
-            && start >= from
+            && covered
             && end > start
         {
             if !self.exposure.complete || self.exposure.parameters_sha256.as_deref() != Some(law.parameters_sha256.as_str()) {
@@ -446,13 +470,14 @@ impl CandidateExposure {
                     parameters_sha256: Some(law.parameters_sha256.clone()), complete: true, ..Default::default()
                 };
             }
+            self.first_stay_ns.get_or_insert(before.clock_ns);
             self.exposure.add_stay(
                 memory.h.clone(), features, (after.clock_ns - before.clock_ns) as f64 / 1e9,
                 law.parameters.channels.len(), channel, after.calibration_index_budget_bytes() as usize,
             );
         } else if let Some(channel) = channel
             && end == start
-            && start >= from
+            && covered
         {
             self.exposure.count_same_instant(channel);
         }
@@ -3990,6 +4015,9 @@ fn reconstruct_market_memory(
     if lot <= 0 {
         return Err("invalid contract lot for market memory reconstruction".into());
     }
+    if !OmittedPrefix::of(law, state).covered(law, state.clock_ns) {
+        return Err("Unknown: omitted WAL memory, intensity or compensator exceeds absolute precision".into());
+    }
     let mut observed = state.public_trade_bridge.trades.iter()
         .map(|(_, trade)| trade)
         .filter(|trade| trade.receive_ns >= law.time_origin_ns)
@@ -5240,7 +5268,7 @@ mod operating_window_tests {
         let market = before.market.as_deref().ok_or("missing starting market")?;
         let mut candidate = CandidateExposure {
             law: Some(model.market.clone()), memory: Some(market.memory.clone()),
-            recording_from: Some(0.0), ..Default::default()
+            ..Default::default()
         };
         let mut after = before.clone();
         after.clock_ns += STEP;

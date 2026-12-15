@@ -29,7 +29,7 @@ pub struct MarkReceiptPair {
     /// Mark's basis to the BBO mid there, 2M − (bid + ask), anchors the
     /// forward Mark law of the joint generator. None where no economic
     /// BBO was current.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub closing_bbo_atoms: Option<[i64; 2]>,
 }
 

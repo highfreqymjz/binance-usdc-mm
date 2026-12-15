@@ -1,6 +1,7 @@
 pub mod batch;
 
-use super::numeric::{StabilityWorkspace, nonnegative_add_upper, positive_mass_of, sigmoid};
+pub mod history;
+use super::numeric::{StabilityWorkspace, nonnegative_add_upper, nonnegative_product_upper, positive_mass_of, sigmoid};
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -301,19 +302,64 @@ impl Channel {
 ///   h_jk(t+dt) = exp(-beta_k dt) h_jk(t) + beta_k * g(mark),
 /// so mu and h are in 1/s, A and g = q/(q + mark_scale) are dimensionless,
 /// beta is in 1/s, and the integrated kernel (branching matrix) is
-///   `B_ej = sum_k A_ejk * E[g_j]`,
+///   `B_ej = E[K] sum_k A_ejk * E[g_j]`,
 /// independent of beta. `validate` bounds the baseline over its full feature
-/// domain by each channel's cap and certifies a subcritical sum_k A_ejk, an
+/// domain by each channel's cap and certifies a subcritical E[K] sum_k A_ejk, an
 /// upper bound of B because 0 <= g < 1. With finite initial memory these
 /// provide a dominating non-explosive Hawkes process; they do not bound
 /// instantaneous intensity on every path or prove coupled-book stationarity.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Parameters {
+    /// (K, number of nonempty covered packets), strictly increasing K.
+    /// One exogenous multiplicity draw per arrival, followed by K iid
+    /// marked labels drawn from the common pre-jump intensities.
+    pub packet_sizes: Vec<(u64, u64)>,
     pub beta: Vec<f64>,
     pub excitation: Vec<Vec<Vec<f64>>>,
     pub channels: Vec<Channel>,
 }
 impl Parameters {
+    pub fn packet_histogram(sizes: impl IntoIterator<Item = usize>) -> Result<Vec<(u64, u64)>> {
+        let mut bins = BTreeMap::new();
+        for k in sizes {
+            if k == 0 { return Err("empty arrival packet".into()); }
+            let n = bins.entry(k as u64).or_insert(0u64);
+            *n = n.checked_add(1).ok_or("packet count overflow")?;
+        }
+        if bins.is_empty() { return Err("no covered packet sizes".into()); }
+        Ok(bins.into_iter().collect())
+    }
+
+    pub fn packet_totals(&self) -> Result<(u64, u64)> {
+        Self::histogram_totals(&self.packet_sizes)
+    }
+
+    pub(super) fn histogram_totals(bins: &[(u64, u64)]) -> Result<(u64, u64)> {
+        let (mut last, mut packets, mut marks) = (0, 0u64, 0u64);
+        for &(k, count) in bins {
+            if k <= last || count == 0 { return Err("invalid packet histogram".into()); }
+            last = k;
+            packets = packets.checked_add(count).ok_or("packet count overflow")?;
+            marks = k.checked_mul(count).and_then(|n| marks.checked_add(n)).ok_or("packet mass overflow")?;
+        }
+        if packets == 0 || marks > 1 << f64::MANTISSA_DIGITS {
+            return Err("missing or inexact packet mass".into());
+        }
+        Ok((packets, marks))
+    }
+
+    pub fn packet_mean(&self) -> Result<f64> {
+        let (packets, marks) = self.packet_totals()?;
+        Ok(marks as f64 / packets as f64)
+    }
+
+    fn packet_upper(&self) -> Result<f64> {
+        let (packets, marks) = self.packet_totals()?;
+        let mean = marks as f64 / packets as f64;
+        Ok(if marks % packets == 0 { mean } else { mean.next_up() })
+    }
+
 
     /// Dimensions, domains and mark laws, and the certificate of the
     /// integrated dominating kernel under the acceptance rule of published
@@ -364,9 +410,10 @@ impl Parameters {
     }
     /// The integrated kernel of an n-channel square tensor, row major.
     fn fill_integrated(&self, matrix: &mut [f64], n: usize) -> Result<()> {
+        let k = self.packet_upper()?;
         for (target, row) in matrix.chunks_exact_mut(n).zip(&self.excitation) {
             for (entry, a) in target.iter_mut().zip(row) {
-                *entry = Self::integrated_entry(a)?;
+                *entry = nonnegative_product_upper(k, Self::integrated_entry(a)?)?;
             }
         }
         Ok(())
@@ -377,15 +424,16 @@ impl Parameters {
     /// Upper enclosure of the integrated dominating kernel, not a rounded
     /// point estimate. The full excitation tensor must be covered by M2.
     pub fn integrated(&self) -> Result<Vec<Vec<f64>>> {
+        let k = self.packet_upper()?;
         self.excitation
             .iter()
-            .map(|r| r.iter().map(|a| Self::integrated_entry(a)).collect())
+            .map(|r| r.iter().map(|a| nonnegative_product_upper(k, Self::integrated_entry(a)?)).collect())
             .collect()
     }
     /// The stationary mean memory E[h_jk] of the subcritical law with its
     /// covariates held at `features`: the mean rates solve
-    /// Λ = μ(x) + B Λ with B_ej = Σ_k a_ejk E[g_j] (each event of channel j
-    /// adds β_k g to h_jk, which decays at β_k, so E[h_jk] = Λ_j E[g_j]).
+    /// Λ = μ(x) + B Λ with B_ej = E[K] Σ_k a_ejk E[g_j] (each event of channel j
+    /// adds β_k g to h_jk, which decays at β_k, so E[h_jk] = Λ_j E[K] E[g_j]).
     /// This is an expectation, the initial condition of omitted
     /// prehistory, not a bound on any realization. Solved by Gaussian
     /// elimination with partial pivoting; a law whose mean rates are not
@@ -393,7 +441,8 @@ impl Parameters {
     pub fn stationary_mean_memory(&self, features: &[f64]) -> Result<Vec<Vec<f64>>> {
         let n = self.channels.len();
         let mu = self.baseline(features)?;
-        let strength = self.channels.iter().map(|channel| channel.marks.mean_strength(channel.mark_scale)).collect::<Result<Vec<f64>>>()?;
+        let k = self.packet_mean()?;
+        let strength = self.channels.iter().map(|channel| channel.marks.mean_strength(channel.mark_scale).map(|g| g * k)).collect::<Result<Vec<f64>>>()?;
         // (I − B) Λ = μ.
         let mut matrix: Vec<Vec<f64>> = (0..n).map(|e| (0..n).map(|j| {
             let a: f64 = self.excitation[e][j].iter().sum();
@@ -864,6 +913,7 @@ mod conditional_mark_tests {
             },
         };
         let law = Parameters {
+            packet_sizes: vec![(1, 1)],
             beta: vec![0.5, 500.0],
             excitation: vec![
                 vec![vec![0.1, 0.2], vec![0.1, 0.0]],

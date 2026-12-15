@@ -26,6 +26,9 @@
 //! fill, and the forward law of the Official Mark for a state whose
 //! capital reads it.
 
+mod conditional;
+mod packet;
+
 use std::sync::Arc;
 use super::generator::{EventLaw, JointMark, ModelState, PredictedEvent};
 use super::joint_fill::{Change, CommandKind, Effect};
@@ -332,61 +335,11 @@ pub(crate) struct CashGrowth {
     static_print: Option<(f64, i128, bool)>,
     no_shift: Option<Interval>,
     // A guaranteed mass settled before cutoff and its known cash. Set
-    // only after the growth lookup, using this cut's actual physical row.
+    // only after the growth lookup, using the current queue, Post phases and Hawkes service floor.
     settled: Option<(f64, Interval)>,
     answer_slope: f64,
     answer_rate: f64,
     reduction_rate: f64,
-}
-
-/// First resolution before a fixed cut, while a Cancel progresses
-/// through its actual phases. The other clock either kills the path
-/// (possible print against flat inventory) or includes a marked success
-/// (Maker exit of a carried lot). Rejects never count as cancellations.
-#[derive(Clone, Copy)]
-enum SettlementRace {
-    Cancel { print_cap: f64 },
-    Maker { total: f64, fill: f64 },
-}
-
-impl SettlementRace {
-    fn lower(self, cancel: &PhaseLaw, time: Interval) -> Result<f64> {
-        if time.lower <= 0.0 || cancel.immediate != [0.0; 3] || cancel.phases.is_empty() {
-            return Ok(0.0);
-        }
-        let other = match self {
-            Self::Cancel { print_cap } => print_cap,
-            Self::Maker { total, fill } if fill > 0.0 && fill <= total => total,
-            Self::Maker { .. } => return Ok(0.0),
-        };
-        let p = Interval::point;
-        let mut eventual = p(0.);
-        let mut maximum = 0.0_f64;
-        let mut slowest = f64::INFINITY;
-        let mut direct = 0.0;
-        for (i, phase) in cancel.phases.iter().enumerate().rev() {
-            let applied = p(phase.answer[0]).add(p(phase.answer[1]))?;
-            let success = match self {
-                Self::Maker { fill, .. } => p(fill),
-                Self::Cancel { .. } => applied,
-            };
-            let exit = applied.add(p(phase.answer[2]))?.add(p(other))?;
-            let total = exit.add(p(phase.advance))?;
-            if total.lower <= 0.0 { return Ok(0.0); }
-            // D_i = (success_i + advance_i D_{i+1}) / total_i.
-            // Remaining success after t is at most max D times survival.
-            eventual = success.add(eventual.scale(phase.advance)?)?.div_positive(total)?.probability()?;
-            maximum = maximum.max(eventual.upper);
-            slowest = slowest.min(exit.lower);
-            if i == 0 && success.lower > 0.0 {
-                let survival = p(time.lower).scale(-total.upper)?.exp()?;
-                direct = p(1.).sub(survival)?.mul(success)?.div_positive(total)?.probability()?.lower;
-            }
-        }
-        if cancel.phases.len() == 1 || slowest <= 0.0 { return Ok(direct); }
-        let residual = p(time.lower).scale(-slowest)?.exp()?.scale(maximum)?;
-        Ok(direct.max(eventual.sub(residual)?.lower))
-    }
 }
 
 impl CashGrowth {
@@ -698,6 +651,7 @@ pub(crate) struct BoundaryMemo {
     /// (`funding_rate_tail`).
     funding_tail: std::sync::OnceLock<Vec<f64>>,
     condition_closed: std::sync::OnceLock<Vec<bool>>,
+    completion: conditional::Completion,
 }
 
 /// Per Funding cursor c, an upper bound of Σ_{k ≥ c, t_k ≤ cutoff}
@@ -729,7 +683,7 @@ fn closed_conditions(rows: &[ConditionRow], work: &mut dyn SolverWork) -> Result
             let count = trades.len().saturating_add(decay.len());
             work.charge(count.saturating_add(1))?;
             reserve_solver_items::<usize>(work, count)?;
-            for (j, rate) in trades.iter().map(|t| (t.successor, t.rate)).chain(decay.iter().copied()) {
+            for (j, rate) in trades.iter().map(|t| (t.successor, t.rate)) {
                 if rate == 0.0 { continue; }
                 if !rate.is_finite() || rate < 0.0 || j >= rows.len() {
                     closed[i] = false;
@@ -1137,6 +1091,16 @@ impl<'a> ProductionLaw<'a> {
                     }
                 }
             }
+            if let Some((k, _)) = model.market.parameters.packet_sizes.last().copied().filter(|x| x.0 > 1)
+                && let Some(envelope) = &mut growth
+            {
+                envelope.max_service = envelope.max_service.and_then(|m| m.checked_mul(k));
+                envelope.step_atoms = envelope.step_atoms.checked_mul(i64::try_from(k).map_err(|_| "packet too large")?)
+                    .ok_or("compound price envelope overflow")?;
+                // A packet can serve either side even if its first label
+                // belongs to the other. Count the entire packet clock.
+                envelope.side_rate = [envelope.rate; 2];
+            }
             let translation = match (&shift, &mark) {
                 (Ok(shifts), Ok(marks)) => Translation::of(shifts, marks, response),
                 _ => None,
@@ -1146,12 +1110,22 @@ impl<'a> ProductionLaw<'a> {
             let (template_identity, rates) = if cache.is_some() {
                 let channels = model.market.parameters.channels.iter()
                     .map(|c| (c.kind, &c.marks)).collect::<Vec<_>>();
-                let (support, rates) = template_support(&chain.1, work)?;
+                let (support, mut rates) = template_support(&chain.1, work)?;
+                let sizes = &model.market.parameters.packet_sizes;
+                // Label probabilities depend on rate ratios. Until they
+                // are re-proved, only identical rates share compound marks.
+                let compound = sizes.last().is_some_and(|p| p.0 > 1);
+                let mixture = compound.then(|| crate::joint::controller::fingerprint(&rates)).transpose()?;
+                if compound {
+                    for row in &mut rates {
+                        if !row.is_empty() { *row = Arc::from([row.iter().sum::<f64>()]); }
+                    }
+                }
                 let key = crate::joint::controller::fingerprint(&(
                     tick_atoms, channels, &response.joint_classes, &mark, &shift, &phases,
                     queue, &model.execution.service, &model.execution.disposal_depth,
                     &model.execution.touch_depth, &model.execution.report_delay,
-                    &model.execution.price_residual, support,
+                    &model.execution.price_residual, support, sizes, mixture,
                 ))?;
                 (key, rates)
             } else { (String::new(), Vec::new()) };
@@ -1211,7 +1185,7 @@ fn template_support(rows: &[ConditionRow], work: &mut dyn SolverWork) -> Result<
             current.push(t.rate);
         }
         shapes.push(Some((keys, decay.iter().map(|x| x.0).collect())));
-        current.extend(decay.iter().map(|x| x.1));
+        // A crossing is a time, never a rate to rebind.
         rates.push(current.into());
     }
     Ok((crate::joint::controller::fingerprint(&shapes)?, rates))
@@ -2780,7 +2754,7 @@ impl ProductionLaw<'_> {
         });
         // Separate an isolated one-pair path from the independent
         // exogenous shift clock. Until final retirement the only possible
-        // price change on a side is removal of its last own lot. A T cancel
+        // price change on a side is removal of its last own lot. A real cancel
         // and a fill cannot consume the same lot. A protective execution
         // retires the remaining unit, so its subsequent vacate cannot
         // reprice any inventory. Retain the full bound after any shift.
@@ -2828,67 +2802,6 @@ impl ProductionLaw<'_> {
     }
 }
 
-impl ProductionLaw<'_> {
-    /// At T all displayed resting orders without in-flight commands
-    /// receive Cancel. They keep their price and priority until the
-    /// answer. No new ordinary order is sent. This calculation applies
-    /// only to the one-pair, solvent, static-print certificate.
-    fn switch_settlement(
-        &self, state: &ModelState, row: &crate::control::value::reward_moments::RewardRow,
-        contract: &crate::contracts::Contract, time: Interval, work: &mut dyn SolverWork,
-    ) -> Result<Option<(f64, Interval)>> {
-        let core = &state.core;
-        if core.pending.iter().any(Option::is_some) || core.awaiting_receipt.iter().any(Option::is_some)
-            || core.orders.iter().all(Option::is_none) || row.flow != Interval::point(0.0)
-        { return Ok(None); }
-        let Some(growth) = self.growth else { return Ok(None) };
-        let Ok(law) = &self.phases[1] else { return Ok(None) };
-        let zero = Interval::point(0.0);
-        if core.inventory == 0 {
-            // Cancel before even the first potentially serving print.
-            // The competing side-specific dominating clock also covers
-            // changing Hawkes states. With two orders use a union bound
-            // on failures. Only applied answers receive credit.
-            let mut failed = zero;
-            for (side, order) in core.orders.iter().enumerate() {
-                if order.is_none() { continue; }
-                work.charge(law.phases.len())?;
-                let p = SettlementRace::Cancel { print_cap: growth.side_rate[side] }.lower(law, time)?;
-                failed = failed.add(Interval::point(1.).sub(Interval::point(p))?)?;
-            }
-            let p = Interval::point(1.).sub(failed)?.lower;
-            return Ok((p > 0.).then_some((p, zero)));
-        }
-        // The only live Maker can retire the entire one-lot position.
-        // Its first-print rate equals its marked notional flow divided
-        // by its exact notional. Until the first event, Cancel adds only
-        // its answer and ageing clocks to the existing physical row.
-        let side = usize::from(core.inventory > 0);
-        let Some(order) = core.orders[side] else { return Ok(None) };
-        if core.inventory.unsigned_abs() != 1 || order.remaining != 1 || core.orders[1-side].is_some() {
-            return Ok(None);
-        }
-        let Some([bid, ask]) = core.economic_bbo_atoms else { return Ok(None) };
-        let lot = contract.units().lot;
-        let money = Interval::from_integer(10_i128.pow(contract.money_decimals.into()));
-        let amount = Interval::from_integer(contract.notional([bid, ask][side], lot)?).div_positive(money)?;
-        work.charge(row.marks.len())?;
-        let mut total = zero;
-        let mut served = zero;
-        for edge in &row.marks {
-            total = total.add(Interval::point(edge.rate))?;
-            served = served.add(edge.maker)?;
-        }
-        if served.lower <= 0.0 || amount.lower <= 0.0 { return Ok(None); }
-        work.charge(law.phases.len())?;
-        let p = SettlementRace::Maker {
-            fill: served.div_positive(amount)?.lower, total: total.upper,
-        }.lower(law, time)?;
-        let earned = Interval::from_integer(contract.notional(ask - bid, lot)?).div_positive(money)?.scale(0.5)?;
-        Ok((p > 0.).then_some((p, earned)))
-    }
-}
-
 impl EventLaw for ProductionLaw<'_> {
     fn beyond_depth_support(&self, state: &ModelState) -> bool {
         let Some(queue) = self.queue else { return false };
@@ -2906,7 +2819,7 @@ impl EventLaw for ProductionLaw<'_> {
     fn boundary_certificate(
         &self, state: &ModelState, window: crate::control::publication::BoundaryWindow,
         release: &crate::control::publication::ReleaseInputs<'_>,
-        at_switch: Option<&crate::control::value::reward_moments::RewardRow>, work: &mut dyn SolverWork,
+        work: &mut dyn SolverWork,
     ) -> Result<Option<crate::control::value::reward_moments::BoundaryCertificate>> {
         use crate::control::value::reward_moments::{BoundaryCertificate, RewardMoments};
         work.charge(1)?;
@@ -2917,8 +2830,8 @@ impl EventLaw for ProductionLaw<'_> {
             return Ok(Some(BoundaryCertificate { moments: RewardMoments::deterministic(Interval::point(0.0))? }));
         }
         let Some(mut growth) = self.committed_boundary(state, window, release, work)? else { return Ok(None) };
-        if window.disposal && growth.no_shift.is_some() && let Some(row) = at_switch {
-            growth.settled = self.switch_settlement(state, row, release.economics.pricing.contract, horizon, work)?;
+        if window.passive && growth.no_shift.is_some() {
+            growth.settled = self.maker_completion(state, horizon, release, work)?;
         }
         let Some(build) = self.boundaries else { return growth.certificate(horizon).map(Some) };
         let (proof, reused) = build.proofs.0.lock().map_err(|_| "exit proof cache poisoned")?
@@ -2987,7 +2900,7 @@ impl EventLaw for ProductionLaw<'_> {
 impl ProductionLaw<'_> {
     fn predict_state(&self, state: &ModelState, out: &mut Vec<PredictedEvent>, work: &mut dyn SolverWork) -> Result<usize> {
         let row = self.condition.get(state.core.market).ok_or("unknown public condition leaf")?;
-        let ConditionRow::Built { decay, .. } = row else {
+        let ConditionRow::Built { .. } = row else {
             return Err("Unknown: no observed exposure in this public condition".into());
         };
         let first = out.len();
@@ -3002,11 +2915,7 @@ impl ProductionLaw<'_> {
         }
         let first_trade = out.len();
         self.trades(state, row, out, work)?;
-        for &(successor, rate) in decay {
-            out.push(PredictedEvent { rate, marks: vec![JointMark {
-                probability: 1.0, changes: Vec::new(), condition: successor, phase: None, observed: false,
-            }] });
-        }
+        packet::compose(state, self.tick_atoms, self.market, out, first_trade, work)?;
         self.shifts(state, out)?;
         if state.core.official_mark_exact_atoms.is_some() {
             let law = self.mark.as_ref().map_err(|reason| unknown(reason))?;
@@ -3042,7 +2951,7 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
-    fn template_rates_follow_trade_then_decay_and_changes_of_support_invalidate() {
+    fn template_rates_exclude_deterministic_times_and_changes_of_support_invalidate() {
         use crate::control::condition::TradeTransition;
         let support = |trade, decay, successor, offset| {
             let row = ConditionRow::Built {
@@ -3057,42 +2966,12 @@ pub(crate) mod tests {
         let (original, before) = support(2., 3., 1, 0);
         let (same, after) = support(7., 5., 1, 0);
         assert_eq!(original, same);
-        assert_eq!(&*before[0], &[2., 3.]);
-        assert_eq!(&*after[0], &[7., 5.]);
+        assert_eq!(&*before[0], &[2.]);
+        assert_eq!(&*after[0], &[7.]);
         assert!(after[1].is_empty());
         assert_ne!(original, support(0., 3., 1, 0).0);
         assert_ne!(original, support(2., 3., 0, 0).0);
         assert_ne!(original, support(2., 3., 1, -1).0);
-    }
-
-    #[test]
-    fn cancellation_race_counts_applied_answers_only_and_keeps_the_deadline() {
-        use super::super::phases::Phase;
-        let p = Interval::point;
-        let mut law = PhaseLaw { phases: vec![Phase { answer: [3., 1., 2.], advance: 0. }],
-            breakpoints: vec![], immediate: [0.; 3] };
-        let close = SettlementRace::Maker { total: 4., fill: 1. };
-        let cancel = SettlementRace::Cancel { print_cap: 4. };
-        for t in [0., 0.001, 0.2, 1.] {
-            let finish = -(-10.0_f64 * t).exp_m1();
-            for (race, truth) in [(close, 0.1 * finish), (cancel, 0.4 * finish)] {
-                let actual = race.lower(&law, p(t)).unwrap();
-                assert!(actual <= truth && truth - actual < 1e-12, "{actual} > {truth}");
-            }
-        }
-        // Phase advance precedes an applied answer. Against an
-        // independent competing clock, success by t is the integrated
-        // Erlang(2) density discounted by exp(-4t).
-        law.phases = vec![Phase { answer: [0.; 3], advance: 3. }, Phase { answer: [3., 0., 0.], advance: 0. }];
-        for t in [0.001, 0.2, 1., 10.] {
-            let exact = 9. / 49. * (1. - (1. + 7. * t) * (-7.0_f64 * t).exp());
-            let bound = cancel.lower(&law, p(t)).unwrap();
-            assert!(bound >= 0. && bound <= exact + f64::EPSILON);
-            if t >= 1. { assert!(bound > 0.); }
-        }
-        assert_eq!(close.lower(&law, Interval::new(0., 1.).unwrap()).unwrap(), 0.);
-        law.immediate[2] = 1.;
-        assert_eq!(close.lower(&law, p(1.)).unwrap(), 0.);
     }
 
     #[test]
@@ -3213,7 +3092,10 @@ pub(crate) mod tests {
     /// without a BBO beyond rounding leave it Unknown.
     #[test]
     fn only_positive_paths_to_an_empty_leaf_lose_support() {
-        let row = |decay| ConditionRow::Built { channel_rates: vec![1.0], trades: Vec::new(), decay };
+        let row = |links: Vec<(usize, f64)>| ConditionRow::Built { channel_rates: vec![1.0],
+            trades: links.into_iter().map(|(successor, rate)| crate::control::condition::TradeTransition {
+                channel: 0, offset: 0, quantity: (1, None), rate, successor,
+            }).collect(), decay: Vec::new() };
         let rows = [row(vec![(1, 0.0)]), ConditionRow::NoExposure,
             row(vec![(1, 1.0)]), row(vec![(2, 1.0)])];
         assert_eq!(closed_conditions(&rows, &mut usize::MAX.clone()).unwrap(), [true, false, false, false]);
