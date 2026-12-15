@@ -3509,14 +3509,10 @@ impl DecisionLabels {
     }
 
     fn finish_blocks(&mut self, decision_floor_ns: u64) {
-        // A later label can join a block only through a window starting
-        // before the block ends: the earliest open label or future cut.
-        let earliest = self.labels.iter()
-            .filter(|label| !label.endpoint_interrupted)
-            .map(|label| label.decided_ns)
-            .chain(Some(decision_floor_ns))
-            .min()
-            .unwrap_or(decision_floor_ns);
+        // Even with an interrupted price endpoint, a proved zero fill
+        // can still supply a price-response label on either side.
+        let earliest = self.labels.iter().map(|label| label.decided_ns)
+            .fold(decision_floor_ns, u64::min);
         self.price.retire_before(earliest);
     }
 

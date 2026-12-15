@@ -148,3 +148,7 @@
 `solver_live_bytes` 是最近一次观察的活跃求解器预留。`public_ingress_bytes` 和 `private_ingress_bytes` 包含通道、排序队首及正在交付的记录。对应的 `solver_peak_live_bytes`、`public_ingress_peak_bytes` 和 `private_ingress_peak_bytes` 为进程内各自的历史峰值，出现时间可以不同，不能相加推断同时高水位。
 
 `solver_memory_refusals`、`public_ingress_refusals` 和 `private_ingress_refusals` 是两次窗口读数之间的拒绝次数。求解器仅统计内存压力及容量拒绝。读数过期或 CPU 限制单列原因。解码前的网络缓冲、通道内部结构、分配器开销以及退出求解范围后仍被引用的模型须结合 RSS、主机余量和缓存指标观察。
+
+### 处置深度观测
+
+`exit_depth_censored` 中 `requested_lots` 为资金可达的历史最大需求，`admitted_lots` 为当前采集宽度，`measured_lots` 为两侧已建表宽度，空值表示尚未建表。宽度表示观测上限，实际成交仍受覆盖和排队限制。`width_changes` 记录新宽度开始计时的次数，`budget_limited_records` 按受限记录计数，`allocation_refusals` 记录分配失败，`unchanged_prefix_updates` 记录核对价量后复用成本的盘口更新。分辨率变化前后的分布样本量不能直接相加。

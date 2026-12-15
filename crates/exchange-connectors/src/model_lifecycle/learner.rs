@@ -3825,6 +3825,7 @@ impl LearnerState {
     fn restore_index_budgets(&mut self, state: &State) {
         let budget = state.calibration_index_budget_bytes() as usize;
         self.statistics.trim_market_indexes(budget);
+        self.exit_depth.trim(budget);
         self.execution.commands.phase_budget(budget);
         self.statistics.condition_exposure.restore_budget(budget);
         self.statistics.candidate_exposure.exposure.restore_budget(budget);
@@ -3833,6 +3834,7 @@ impl LearnerState {
     /// Bind restored statistics to the Core cut they were saved at and
     /// check what their encoding cannot carry.
     pub(super) fn resume_at(&mut self, sequence: u64, hash: [u8; 32], state: &Arc<State>) -> Result<()> {
+        self.exit_depth.validate_checkpoint()?;
         self.restore_index_budgets(state);
         self.previous = Some((sequence, hash));
         Ok(())
@@ -3857,6 +3859,7 @@ impl LearnerState {
             return Err("an unobserved span must end after the saved learning cut".into());
         }
         config.public_learning.as_ref().ok_or("execution learning requires a public policy")?;
+        self.exit_depth.validate_checkpoint()?;
         self.restore_index_budgets(state);
         self.memory_continuity_interrupted = true;
         let interruption = Event::Restart;
@@ -3864,6 +3867,7 @@ impl LearnerState {
         for record in &records {
             self.execution.consume(record);
         }
+        self.exit_depth.interrupt();
         self.execution.queue_removal.interrupt_unobserved_span();
         // Immature decision labels are interrupted, never zeros; matured
         // sufficient statistics stay and nothing is consumed twice. A fee
@@ -4061,7 +4065,14 @@ impl LearnerState {
         }
         self.inventory_exits.observe(before, after, event);
         self.funding_forecast_calibration.observe(sequence, &hash, before, after, event)?;
-        self.exit_depth.observe(after);
+        let depth_gap = after.book.invalid.is_some() || after.book.coverage.is_none()
+            || after.public_sources.values().any(|source| source.identified_gap());
+        if depth_gap || before.book.epoch != after.book.epoch || after.clock_ns < before.clock_ns
+            || matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
+        {
+            self.exit_depth.interrupt();
+        }
+        if !depth_gap { self.exit_depth.observe(before, after); }
         self.touch_depth.observe(after);
         self.report_delay.observe(before, after, event)?;
         if let Some(observation) = ZeroTimeObservation::from_transition(previous, sequence, hash, before, event, after) {
