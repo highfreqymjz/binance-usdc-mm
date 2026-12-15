@@ -91,10 +91,10 @@ report = json.load(sys.stdin)
 head = report["head_sequence"]
 # "gap" is retention: segments before first_retained_segment were pruned
 # behind a checkpoint. The chain is complete when a checkpoint verifies.
-checkpoints = report.get("checkpoints") or []
-retained = not report.get("gap") or any(isinstance(result, dict) and "Ok" in result
+checkpoints = report["checkpoints"]
+retained = report["gap"] is None or any(isinstance(result, dict) and "Ok" in result
                                         for _, result in checkpoints)
-if type(head) is not int or head <= 0 or report.get("torn_tail") or not retained:
+if type(head) is not int or head <= 0 or report["torn_tail"] is not None or not retained:
     sys.exit("ledger is not a complete verified chain")
 print(head, report["head_sha256"])'
 }

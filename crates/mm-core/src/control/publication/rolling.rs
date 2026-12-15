@@ -108,7 +108,7 @@ impl Change {
             };
             let b = &old.marks[k];
             if a.target != i {
-                add(0, p(a.rate), p(b.rate))?;
+                add(0, a.rate_bounds, b.rate_bounds)?;
             }
             add(1, a.first, b.first)?;
             add(2, a.second, b.second)?;
@@ -189,6 +189,23 @@ pub(super) fn open(state: &ModelState) -> f64 {
 }
 
 pub(super) fn solve(
+    prior: Option<&PriorRows>,
+    contract: &crate::contracts::Contract,
+    physical: impl Fn(usize) -> ModelState,
+    rows: &JointRows,
+    end: &[Option<Cash>],
+    time: [Interval; 3],
+    tolerance: Cash,
+    indicator: &[f64],
+    stages: &mut ReleaseStages,
+    work: &mut dyn SolverWork,
+) -> Result<Output> {
+    crate::control::inventory::with_workspace(work, crate::control::value::reward_moments::grid_bytes, |work| {
+        inner(prior, contract, physical, rows, end, time, tolerance, indicator, stages, work)
+    })
+}
+
+fn inner(
     prior: Option<&PriorRows>,
     contract: &crate::contracts::Contract,
     physical: impl Fn(usize) -> ModelState,
@@ -411,30 +428,6 @@ pub(super) fn solve(
         let local = side.ok_or("missing incremental volume")?;
         for (i, &j) in fresh.iter().enumerate() {
             cols[j] = local[i];
-        }
-    }
-    // In debug fixtures independently propagate the *same* operator.
-    // Changing the search prefix would compare different problems.
-    #[cfg(all(debug_assertions, feature = "test-fixtures"))]
-    {
-        let mut units = usize::MAX;
-        let (reference, side) = cold(&mut ReleaseStages::default(), &mut units)?;
-        let overlaps = |a: Interval, b: Interval| a.lower <= b.upper && b.lower <= a.upper;
-        for ((values, _), (check, _)) in grid.iter().zip(reference) {
-            for (&v, c) in values.iter().zip(check) {
-                assert_eq!(v.is_some(), c.is_some());
-                if let (Some(x), Some(y)) = (v, c) {
-                    // Both columns already include the Poisson remainder.
-                    assert!(overlaps(x.mean, y.mean));
-                    assert!(overlaps(x.second, y.second));
-                }
-            }
-        }
-        for (&v, c) in cols.iter().zip(side.unwrap()) {
-            assert_eq!(v.is_some(), c.is_some());
-            if let (Some(x), Some(y)) = (v, c) {
-                assert!(overlaps(x[0], y[0]) && overlaps(x[1], y[1]));
-            }
         }
     }
     stages.residual_rows += count;

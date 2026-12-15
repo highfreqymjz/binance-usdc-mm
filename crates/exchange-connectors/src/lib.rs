@@ -1,12 +1,8 @@
-//! Venue adapters around the single mm-core. No strategy or account defaults.
-//!
-//! The configured `Venue` selects the production Binance `ExecutionAdapter`.
+//! Binance USD-M connector for mm-core.
 /// The git commit this binary was built from (`build.rs`).
 pub const SOURCE_COMMIT: &str = env!("MM_SOURCE_COMMIT");
 /// The tree had no changes or untracked files when it was built.
 pub const SOURCE_CLEAN: bool = matches!(env!("MM_SOURCE_CLEAN").as_bytes(), b"true");
-pub mod adapter;
-pub mod adapters;
 pub mod auth;
 pub mod execution;
 pub mod fees;
@@ -18,21 +14,10 @@ pub mod private;
 pub mod rest;
 pub mod runlog;
 pub mod stage_marks;
-pub use adapter::ExecutionAdapter;
 pub mod protocol;
 pub use mm_core::rules::{LimitRules, PriceBand};
 pub use mm_core::{Result, Units, atoms, wide_atoms};
 
-/// Shared erased-serde Json trait, used to compare serde_json values across
-/// modules without tying them to a concrete type.
-pub trait Json {
-    fn json(&self) -> serde_json::Value;
-}
-impl<T: serde::Serialize> Json for T {
-    fn json(&self) -> serde_json::Value {
-        serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
-    }
-}
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -53,11 +38,6 @@ impl Environment {
     }
 }
 impl Venue {
-    pub(crate) fn execution_adapter(self) -> &'static dyn ExecutionAdapter {
-        match self {
-            Self::Binance => &adapters::binance::BinanceAdapter,
-        }
-    }
     pub fn name(self) -> &'static str {
         "binance"
     }

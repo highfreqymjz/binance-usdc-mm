@@ -11,7 +11,6 @@ use super::background::Shortage;
 
 #[cfg(target_os = "linux")]
 use std::{
-    cell::Cell,
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{
@@ -53,6 +52,9 @@ struct MemoryWindow {
     pressured: bool,
     /// Debits against the current reading only.
     solver_bytes: u64,
+    /// Gross admissions during the observer's unlocked host reads. They
+    /// may be newer than the sampled cgroup or MemAvailable value.
+    during_sample: Option<u64>,
     /// The first admission fixes an independent ceiling for overlapping
     /// scopes. Sampling cannot refund untouched pages to another solver.
     live_bytes: u64,
@@ -62,7 +64,7 @@ struct MemoryWindow {
 
 #[cfg(target_os = "linux")]
 static MEMORY: std::sync::Mutex<MemoryWindow> = std::sync::Mutex::new(MemoryWindow {
-    generation: 0, headroom: None, solver_headroom: None, pressured: false, solver_bytes: 0, live_bytes: 0, live_ceiling: 0, expires_ms: 0,
+    generation: 0, headroom: None, solver_headroom: None, pressured: false, solver_bytes: 0, during_sample: None, live_bytes: 0, live_ceiling: 0, expires_ms: 0,
 });
 
 #[cfg(target_os = "linux")]
@@ -119,7 +121,7 @@ static LEARNING_CPU_NS: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_os = "linux")]
 static SAMPLES: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(target_os = "linux")]
+use std::cell::Cell;
 thread_local! {
     // Last sample, admissions in that sample, total held by this scope.
     static SOLVER_RESERVED: Cell<Option<(u64, u64, u64)>> = const { Cell::new(None) };
@@ -364,7 +366,8 @@ pub(crate) fn unreserved_memory_headroom() -> Option<u64> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        None
+        let measured = measured_memory_headroom()?;
+        Some(native_reservations().room(measured))
     }
 }
 
@@ -595,55 +598,80 @@ pub(crate) fn start_observer() {
     });
 }
 
+// A native observation is current at each admission, but simultaneous
+// reservations can still cover pages no thread has touched yet.
+#[cfg(not(target_os = "linux"))]
+#[derive(Default)]
+struct NativeReservations {
+    held: u64,
+    ceiling: u64,
+}
+
+#[cfg(not(target_os = "linux"))]
+fn native_reservations() -> std::sync::MutexGuard<'static, NativeReservations> {
+    static LIVE: std::sync::Mutex<NativeReservations> =
+        std::sync::Mutex::new(NativeReservations { held: 0, ceiling: 0 });
+    LIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(not(target_os = "linux"))]
+impl NativeReservations {
+    fn room(&self, measured: u64) -> u64 {
+        if self.held == 0 { measured } else { measured.min(self.ceiling.saturating_sub(self.held)) }
+    }
+}
+
 /// Each outer solver retains its admissions until scope exit, including
 /// across observations. Nested calls share the same reservation.
 pub(crate) fn with_solver_memory<T>(compute: impl FnOnce() -> T) -> T {
-    #[cfg(target_os = "linux")]
-    {
-        struct Reservation;
-        impl Drop for Reservation {
-            fn drop(&mut self) {
-                if let Some((generation, bytes, total)) = SOLVER_RESERVED.with(|slot| slot.take()) {
-                    let mut window = memory_window();
-                    window.live_bytes -= total;
-                    if generation == window.generation {
-                        window.solver_bytes -= bytes;
-                    }
-                }
+    struct Reservation;
+    impl Drop for Reservation {
+        fn drop(&mut self) {
+            if let Some((_, _, total)) = SOLVER_RESERVED.with(|slot| slot.take()) {
+                // A table, prediction cache or decision may escape the
+                // solver. End its scope charge but do not spend those
+                // pages again before a fresh host reading.
+                #[cfg(target_os = "linux")]
+                { memory_window().live_bytes -= total; }
+                #[cfg(not(target_os = "linux"))]
+                { native_reservations().held -= total; }
             }
         }
-        let _reservation = SOLVER_RESERVED.with(|reserved| {
-            if reserved.get().is_some() {
-                None
-            } else {
-                reserved.set(Some((0, 0, 0)));
-                Some(Reservation)
-            }
-        });
-        compute()
     }
-    #[cfg(not(target_os = "linux"))]
+    let _reservation = SOLVER_RESERVED.with(|reserved| {
+        if reserved.get().is_some() {
+            None
+        } else {
+            reserved.set(Some((0, 0, 0)));
+            Some(Reservation)
+        }
+    });
     compute()
 }
 
-/// Return only the caller's last contiguous reservations. A sample may
-/// split the scratch across generations. Only the newest part can still
-/// be charged against the current reading, but all of it was live.
+/// A temporary may precede a retained output. Charge up to all of
+/// the remaining bytes to the newest generation, since byte counts
+/// alone cannot identify which pages were sampled.
 pub(crate) fn release_solver_scratch(bytes: u64) {
     #[cfg(target_os = "linux")]
     SOLVER_RESERVED.with(|reserved| {
         let Some((generation, recent, total)) = reserved.get() else { return };
         let Some(left) = total.checked_sub(bytes) else { return };
         let mut window = memory_window();
-        let newest = recent.min(bytes);
+        let remaining_recent = recent.min(left);
         window.live_bytes -= bytes;
         if generation == window.generation {
-            window.solver_bytes -= newest;
+            window.solver_bytes -= recent - remaining_recent;
         }
-        reserved.set(Some((generation, recent - newest, left)));
+        reserved.set(Some((generation, remaining_recent, left)));
     });
     #[cfg(not(target_os = "linux"))]
-    let _ = bytes;
+    SOLVER_RESERVED.with(|reserved| {
+        let Some((_, _, total)) = reserved.get() else { return };
+        let Some(left) = total.checked_sub(bytes) else { return };
+        native_reservations().held -= bytes;
+        reserved.set(Some((0, 0, left)));
+    });
 }
 
 /// Check the estimated buffer against concurrent solver demand without host I/O.
@@ -688,16 +716,28 @@ pub(crate) fn check_solver_memory(additional_bytes: usize) -> mm_core::Result<()
             // Admission bounds both totals by live_ceiling.
             window.live_bytes += requested;
             window.solver_bytes += requested;
+            if let Some(pending) = &mut window.during_sample {
+                *pending = pending.saturating_add(requested);
+            }
             reserved.set(Some((window.generation, next, total + requested)));
             Ok(())
         });
     }
     #[cfg(not(target_os = "linux"))]
     {
-        match measured_memory_headroom() {
-            Some(room) if (additional_bytes as u64) < room => Ok(()),
-            _ => Err("Unknown: solver allocation lacks measured headroom".into()),
-        }
+        let measured = measured_memory_headroom().ok_or("Unknown: no native memory reading")?;
+        SOLVER_RESERVED.with(|reserved| {
+            let (_, _, total) = reserved.get().ok_or("Unknown: missing solver reservation")?;
+            let mut live = native_reservations();
+            let requested = additional_bytes as u64;
+            if requested >= live.room(measured) {
+                return Err("Unknown: solver allocation lacks measured headroom".into());
+            }
+            if live.held == 0 { live.ceiling = measured; }
+            live.held += requested;
+            reserved.set(Some((0, 0, total + requested)));
+            Ok(())
+        })
     }
 }
 
@@ -798,7 +838,7 @@ pub(super) fn host() -> Host {
     }
 }
 
-/// Two K8 indexes share at most one sixty-fourth of measured headroom.
+/// Per-index allowance from unreserved headroom, rounded down to a budget step.
 pub(super) fn calibration_index_budget() -> u32 {
     const BYTES_PER_STEP: u64 = 64 * 1024;
     let per_index = unreserved_memory_headroom().unwrap_or(0) / 128;
@@ -1076,6 +1116,7 @@ fn observe_resources(counters: &mut Counters) {
     let (some, full) = io_shares.map_or((0, 0), |(some, full)| (some + 1, full + 1));
     IO_SOME_PPM.store(some, SeqCst);
     IO_FULL_PPM.store(full, SeqCst);
+    memory_window().during_sample = Some(0);
     let Cgroup { pressured, memory_visible, cpu_throttled, headroom: cgroup, cpu_quota_ppm } =
         cgroup_pressure(counters);
     if let Some(pages) = std::fs::read_to_string("/proc/self/statm").ok()
@@ -1132,7 +1173,8 @@ fn observe_resources(counters: &mut Counters) {
             headroom: if pressured { Some(0) } else { headroom },
             solver_headroom: if pressured { Some(0) } else { solver_headroom },
             pressured,
-            solver_bytes: 0,
+            solver_bytes: window.during_sample.unwrap_or(0),
+            during_sample: None,
             live_bytes: window.live_bytes,
             live_ceiling: window.live_ceiling,
             expires_ms,

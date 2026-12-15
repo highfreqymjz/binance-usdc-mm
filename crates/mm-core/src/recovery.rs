@@ -9,10 +9,12 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OrderFact {
     pub id: u64,
     pub generation: u64,
     pub side: i64,
+    pub price_atoms: i64,
     pub total: i64,
     pub filled: i64,
     pub terminal: bool,
@@ -74,6 +76,9 @@ fn cash_agrees(state: &State, snapshot: &Snapshot) -> bool {
 }
 
 pub fn equivalent_cash_agrees(state: &State, money_decimals: u8, cash: i128, tolerance: i128) -> bool {
+    if money_decimals != state.config.contract.money_decimals || tolerance < 0 {
+        return false;
+    }
     let Some(scale) = crate::RESIDUAL_DECIMALS.checked_sub(money_decimals) else {
         return false;
     };
@@ -94,6 +99,7 @@ pub fn equivalent_cash_agrees(state: &State, money_decimals: u8, cash: i128, tol
 /// booked 0.00069999 for an exact 0.0007 on Tokyo, 07:03 UTC). None on
 /// overflow.
 pub fn equivalent_cash_allowance_18(state: &State, factor: i128, tolerance: i128) -> Option<i128> {
+    if tolerance < 0 || factor <= 0 { return None; }
     let rounding = i128::try_from(state.ledger.trade_count()).ok()?;
     tolerance.checked_add(rounding)?.checked_mul(factor)
 }
@@ -162,7 +168,8 @@ pub fn reconcile(state: &State, snapshot: &Snapshot) -> Result<Report> {
     }
     let mut seen = BTreeMap::new();
     for fact in &snapshot.orders {
-        if fact.total <= 0
+        if fact.price_atoms < 0
+            || fact.total <= 0
             || fact.filled < 0
             || fact.filled > fact.total
             || ![-1, 1].contains(&fact.side)
@@ -177,6 +184,7 @@ pub fn reconcile(state: &State, snapshot: &Snapshot) -> Result<Report> {
         };
         if order.generation != fact.generation
             || order.order.side != fact.side
+            || state.venue_order_price(fact.id)? != fact.price_atoms
             || order.order.total != fact.total
             || order.order.filled != fact.filled
             || order.order.terminal != fact.terminal

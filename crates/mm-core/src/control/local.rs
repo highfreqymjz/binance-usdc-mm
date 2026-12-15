@@ -5,10 +5,7 @@ pub use super::value::reward_moments::{RewardMoments as Cash, RewardRow as Row};
 use super::{
     interval::Interval as I,
     inventory::{SolverWork, allocation_refused, reserve_solver_items},
-    value::{
-        PoissonTails,
-        reward_moments::{RewardEdge, poisson_weight},
-    },
+    value::reward_moments::RewardEdge,
 };
 use crate::Result;
 
@@ -41,337 +38,6 @@ fn buffer<T: Clone>(n: usize, value: T, work: &mut dyn SolverWork) -> Result<Vec
     Ok(out)
 }
 
-impl Row {
-    pub fn new(flow: I) -> Self {
-        Self {
-            price: None,
-            flow,
-            marks: Vec::new(),
-        }
-    }
-
-    /// Append one real mark. Same-successor marks keep their own second
-    /// moments. Maker notional excludes Taker trades, fees and public prints.
-    pub fn mark(
-        &mut self,
-        target: usize,
-        rate: f64,
-        cash: I,
-        maker: I,
-        work: &mut dyn SolverWork,
-    ) -> Result<()> {
-        maker.validate()?;
-        if maker.lower < 0.0 {
-            return Err("negative Maker execution".into());
-        }
-        work.charge(1 + self.marks.len().checked_ilog2().unwrap_or(0) as usize)?;
-        let slot = self.marks.binary_search_by_key(&target, |edge| edge.target);
-        let mut edge = match slot {
-            Ok(i) => self.marks[i],
-            Err(_) => RewardEdge::new(target),
-        };
-        edge.absorb(rate, cash)?;
-        edge.maker = edge.maker.add(maker.scale(rate)?)?;
-        let i = match slot {
-            Ok(i) => {
-                self.marks[i] = edge;
-                return Ok(());
-            }
-            Err(i) => i,
-        };
-        work.charge(self.marks.len() - i)?;
-        if self.marks.len() == self.marks.capacity() {
-            let more = self.marks.len().max(1);
-            reserve_solver_items::<RewardEdge>(
-                work,
-                self.marks.len().checked_add(more).ok_or("edge overflow")?,
-            )?;
-            self.marks
-                .try_reserve_exact(more)
-                .map_err(|_| allocation_refused(work, "local mark allocation refused"))?;
-        }
-        self.marks.insert(i, edge);
-        Ok(())
-    }
-
-    fn rate(&self, n: usize, work: &mut dyn SolverWork) -> Result<I> {
-        work.charge(self.marks.len().saturating_add(1))?;
-        self.flow.validate()?;
-        let mut rate = z();
-        for e in &self.marks {
-            e.validate(n)?;
-            rate = rate.add(I::point(e.rate))?;
-        }
-        Ok(rate)
-    }
-}
-
-/// Unnormalised forward measures conditional on the destination.
-#[derive(Clone, Copy, Debug)]
-pub struct Mass {
-    pub probability: I,
-    pub first: I,
-    pub second: I,
-    pub maker: I,
-}
-impl Mass {
-    fn zero() -> Self {
-        Self {
-            probability: z(),
-            first: z(),
-            second: z(),
-            maker: z(),
-        }
-    }
-    fn add(&mut self, src: Self, p: I, first: I, second: I, maker: I) -> Result<()> {
-        self.probability = self.probability.add(src.probability.mul(p)?)?;
-        self.first = self
-            .first
-            .add(src.first.mul(p)?)?
-            .add(src.probability.mul(first)?)?;
-        self.second = self
-            .second
-            .add(src.second.mul(p)?)?
-            .add(src.first.mul(first)?.scale(2.0)?)?
-            .add(src.probability.mul(second)?)?;
-        self.maker = self
-            .maker
-            .add(src.maker.mul(p)?)?
-            .add(src.probability.mul(maker)?)?;
-        Ok(())
-    }
-}
-
-/// Absolute allowances on omitted first moment, second moment and volume.
-/// These are numerical tolerances, not strategy thresholds.
-#[derive(Clone, Copy)]
-pub struct Precision {
-    pub cash: f64,
-    pub square: f64,
-    pub notional: f64,
-}
-impl Precision {
-    fn check(self) -> Result<()> {
-        if [self.cash, self.square, self.notional]
-            .iter()
-            .all(|x| x.is_finite() && *x > 0.0)
-        {
-            Ok(())
-        } else {
-            Err("invalid local kernel precision".into())
-        }
-    }
-}
-
-#[derive(Debug)]
-pub struct Price {
-    pub cash: Cash,
-    /// During the common observation window only.
-    pub maker: I,
-    pub mass: I,
-    pub steps: u64,
-    pub omitted_probability: f64,
-}
-
-/// A single homogeneous calendar segment. Stream (row, mass, initial cash)
-/// from the staged law. Caller supplies a certified conditional continuation
-/// for each row (including any settlement at the right boundary).
-pub fn price(
-    rows: &[Row],
-    roots: impl IntoIterator<Item = (usize, f64, I)>,
-    seconds: f64,
-    end: &[Cash],
-    precision: Precision,
-    work: &mut dyn SolverWork,
-) -> Result<Price> {
-    price_observed(rows, roots, seconds, end, precision, work, |_, _, _| {})
-}
-
-pub(super) fn price_observed(
-    rows: &[Row],
-    roots: impl IntoIterator<Item = (usize, f64, I)>,
-    seconds: f64,
-    end: &[Cash],
-    precision: Precision,
-    work: &mut dyn SolverWork,
-    mut observe: impl FnMut(usize, &Mass, f64),
-) -> Result<Price> {
-    precision.check()?;
-    let n = rows.len();
-    if n == 0 || n != end.len() || !seconds.is_finite() || seconds < 0.0 {
-        return Err("invalid local calendar segment".into());
-    }
-    let mut current = buffer(n, Mass::zero(), work)?;
-    let mut next = buffer(n, Mass::zero(), work)?;
-    let mut active = buffer(n, 0usize, work)?;
-    let mut pending = buffer(n, 0usize, work)?;
-    let mut seen = buffer(n, false, work)?;
-    active.clear();
-    pending.clear();
-    let mut rates = buffer(n, z(), work)?;
-    let (mut max_rate, mut jump2, mut flow, mut volume, mut terminal) =
-        (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
-    for (i, row) in rows.iter().enumerate() {
-        rates[i] = row.rate(n, work)?;
-        max_rate = max_rate.max(rates[i].upper);
-        flow = flow.max(mag(row.flow));
-        jump2 = jump2.max(I::sum(row.marks.iter().map(|e| e.second))?.upper);
-        volume = volume.max(I::sum(row.marks.iter().map(|e| e.maker))?.upper);
-        end[i].validate()?;
-        terminal = terminal.max(end[i].second.upper);
-    }
-    let mut initial = 0.0_f64;
-    let mut total = z();
-    for (id, p, c) in roots {
-        work.charge(1)?;
-        if id >= n || !p.is_finite() || p < 0.0 {
-            return Err("invalid local root".into());
-        }
-        c.validate()?;
-        if p == 0.0 {
-            continue;
-        }
-        if !seen[id] {
-            seen[id] = true;
-            active.push(id);
-        }
-        let atom = Mass {
-            probability: one(),
-            first: c,
-            second: c.square()?,
-            maker: z(),
-        };
-        current[id].add(atom, I::point(p), z(), z(), z())?;
-        total = total.add(I::point(p))?;
-        initial = initial.max(mag(c));
-    }
-    // A relative-weight input must first be normalised by the caller;
-    // missing evidence is never redistributed.
-    if !total.contains(1.0) {
-        return Err("Unknown: incomplete root mass".into());
-    }
-    let mut result = Mass::zero();
-    if max_rate == 0.0 || seconds == 0.0 {
-        for (i, src) in current.into_iter().enumerate() {
-            observe(i, &src, 1.0);
-            let c = end[i].shifted(rows[i].flow.scale(seconds)?)?;
-            result.add(src, one(), c.mean, c.second, z())?;
-        }
-        return finish(result, 0, 0.0);
-    }
-    // Choose the Poisson mean first. Dividing by h outwards encloses
-    // exactly the same uniformizing clock, even if rate*h rounded.
-    let x = I::point(max_rate).scale(seconds)?.upper;
-    if !x.is_finite() || x <= 0.0 {
-        return Err("Unknown: uniform clock out of range".into());
-    }
-    let lambda = I::point(x).div_positive(I::point(seconds))?;
-    let tails = PoissonTails::admitted(x, work)?;
-    let a = I::point(initial).add(I::point(terminal).sqrt()?)?;
-    let b = I::point(jump2)
-        .div_positive(lambda)?
-        .sqrt()?
-        .add(I::point(flow).div_positive(lambda)?)?;
-    let v = I::point(volume).div_positive(lambda)?;
-    let survival = |k: u64| -> Result<I> {
-        let t = tails.at(k);
-        I::point(t.survival)
-            .add(band(t.survival_error)?)?
-            .probability()
-    };
-    for k in 0..=work.remaining() as u64 {
-        work.charge(active.len())?;
-        let weight = poisson_weight(&tails, k)?;
-        for &i in &active {
-            let (src, c) = (&current[i], &end[i]);
-            observe(i, src, weight.midpoint());
-            // The cash cross term is conditional on this exact endpoint.
-            result.add(
-                *src,
-                weight,
-                c.mean.mul(weight)?,
-                c.second.mul(weight)?,
-                z(),
-            )?;
-        }
-        // Given k ticks, absolute first and second moments are bounded
-        // by A+kB and (A+kB)^2, including continuous flow cross terms.
-        // N 1[N>k] and N(N-1) 1[N>k] reduce to shifted Poisson tails.
-        let p = survival(k)?;
-        let m1 = if k == 0 { one() } else { survival(k - 1)? }.scale(x)?;
-        let m2 = if k < 2 { one() } else { survival(k - 2)? }
-            .scale(x)?
-            .scale(x)?
-            .add(m1)?;
-        let er = a.mul(p)?.add(b.mul(m1)?)?.upper;
-        let es = a
-            .square()?
-            .mul(p)?
-            .add(a.mul(b)?.scale(2.0)?.mul(m1)?)?
-            .add(b.square()?.mul(m2)?)?
-            .upper;
-        let ev = v.mul(m1)?.upper;
-        if er <= precision.cash && es <= precision.square && ev <= precision.notional {
-            result.probability = result.probability.add(p)?;
-            result.first = result.first.add(band(er)?)?;
-            result.second = result.second.add(band(es)?)?;
-            result.maker = result.maker.add(I::new(0.0, ev)?)?;
-            return finish(result, k, p.upper);
-        }
-        if k > 2 && survival(k - 2)?.upper <= f64::from_bits(8) {
-            return Err("Unknown: tail below numerical resolution".into());
-        }
-        for &i in &active {
-            seen[i] = false;
-        }
-        for i in active.drain(..) {
-            let src = std::mem::replace(&mut current[i], Mass::zero());
-            let row = &rows[i];
-            work.charge(row.marks.len())?;
-            let idle = one().sub(rates[i].div_positive(lambda)?)?.probability()?;
-            if !seen[i] {
-                seen[i] = true;
-                pending.push(i);
-            }
-            next[i].add(src, idle, row.flow.div_positive(lambda)?, z(), z())?;
-            for e in &row.marks {
-                if !seen[e.target] {
-                    seen[e.target] = true;
-                    pending.push(e.target);
-                }
-                next[e.target].add(
-                    src,
-                    I::point(e.rate).div_positive(lambda)?,
-                    e.first.div_positive(lambda)?,
-                    e.second.div_positive(lambda)?,
-                    e.maker.div_positive(lambda)?,
-                )?;
-            }
-        }
-        std::mem::swap(&mut active, &mut pending);
-        std::mem::swap(&mut current, &mut next);
-    }
-    Err("Unknown: Poisson tail unresolved".into())
-}
-
-fn finish(result: Mass, steps: u64, omitted_probability: f64) -> Result<Price> {
-    if !result.probability.contains(1.0) {
-        return Err("Unknown: local mass not conserved".into());
-    }
-    let cash = Cash {
-        mean: result.first,
-        second: result.second.max(z()),
-    };
-    cash.validate()?;
-    Ok(Price {
-        cash,
-        maker: result.maker.max(z()),
-        mass: result.probability,
-        steps,
-        omitted_probability,
-    })
-}
-
 /// One transient row with fixed successors. Real self marks accrue
 /// until the first departure. Conditional on no departure by t, a fresh
 /// continuation has the same law, independent of past self marks.
@@ -394,13 +60,13 @@ fn exit(i: usize, row: &Row, ends: &[Cash], indicator: Option<&[f64]>) -> Result
             drift = drift.add(e.first)?;
         } else {
             let c = ends[e.target];
-            rate = rate.add(I::point(e.rate))?;
-            mean = mean.add(c.mean.scale(e.rate)?)?;
+            rate = rate.add(e.rate_bounds)?;
+            mean = mean.add(c.mean.mul(e.rate_bounds)?)?;
             second = second
                 .add(e.first.mul(c.mean)?.scale(2.)?)?
-                .add(c.second.scale(e.rate)?)?;
+                .add(c.second.mul(e.rate_bounds)?)?;
             if let Some(g) = indicator {
-                open = open.add(I::point(g[e.target]).scale(e.rate)?)?;
+                open = open.add(I::point(g[e.target]).mul(e.rate_bounds)?)?;
             }
         }
     }
@@ -430,7 +96,7 @@ pub(crate) fn one_exit(
 ) -> Result<(Cash, SideColumns)> {
     let end = ends[i];
     let g = I::point(indicator.map_or(0., |x| x[i]));
-    if t.upper == 0. || row.marks.is_empty() {
+    if t.upper == 0. {
         return Ok((end, [g, z()]));
     }
     let x = exit(i, row, ends, indicator)?;
@@ -454,22 +120,11 @@ pub(crate) fn one_exit(
     Ok((Cash { mean, second }, [open, x.maker.mul(leave)?.max(z())]))
 }
 
-/// Homogeneous suffix only. Settled rows require independent evidence of
-/// closure. A row without events is insufficient evidence by itself.
-pub fn continuation(
-    rows: &[Row],
-    settled: &[bool],
-    precision: Precision,
-    work: &mut dyn SolverWork,
-) -> Result<Vec<Cash>> {
-    solve_tail(rows, settled, precision, None, work)
-}
-
 // For a finite terminal cut, the stationary solution is only a proposal.
 // With P the transient event kernel and v=sum_{j<k} P^j 1, 1<=v<=k,
 // Qv <= -min(rate)*(1-||P^k||)/k v. Hence the killed semigroup has
 // infinity norm <= k exp(-min(rate)*t/gain). Duhamel's formula bounds
-// the second-moment correction by survival*(d2 + 2*t*||B||*d1).
+// the second-moment correction by survival*d2 + 2*t*k²*exp(-min(rate)*t/gain)*||B||*d1.
 // This retains the actual closeout at the cut, including its cross term.
 struct FiniteCut<'a> {
     time: I,
@@ -477,10 +132,13 @@ struct FiniteCut<'a> {
 }
 
 fn solve_tail(
-    rows: &[Row], settled: &[bool], precision: Precision, cut: Option<FiniteCut<'_>>,
+    rows: &[Row], settled: &[bool], tolerance: Cash, cut: FiniteCut<'_>,
     work: &mut dyn SolverWork,
 ) -> Result<Vec<Cash>> {
-    precision.check()?;
+    let (mean_tol, square_tol) = (tolerance.mean.lower, tolerance.second.lower);
+    if ![mean_tol, square_tol].iter().all(|x| x.is_finite() && *x > 0.0) {
+        return Err("invalid local kernel precision".into());
+    }
     let n = rows.len();
     if n == 0 || n != settled.len() {
         return Err("invalid continuation shape".into());
@@ -500,11 +158,9 @@ fn solve_tail(
             if !row.marks.is_empty() || mag(row.flow) > 0.0 {
                 return Err("invalid settlement".into());
             }
-            if let Some(cut) = &cut {
-                current[i] = cut.end[i].ok_or("missing exit value")?;
-                current[i].validate()?;
-                next[i] = current[i];
-            }
+            current[i] = cut.end[i].ok_or("missing exit value")?;
+            current[i].validate()?;
+            next[i] = current[i];
             continue;
         }
         // The jump chain observes changes of state. Self prints pay
@@ -513,7 +169,7 @@ fn solve_tail(
         let mut cost = I::point(mag(row.flow));
         for e in &row.marks {
             e.validate(n)?;
-            if e.target != i { rate = rate.add(I::point(e.rate))?; }
+            if e.target != i { rate = rate.add(e.rate_bounds)?; }
             cost = cost.add(I::point(mag(e.first)))?;
         }
         if rate.lower <= 0.0 {
@@ -524,25 +180,6 @@ fn solve_tail(
         beta = beta.max(cost.div_positive(rate)?.upper);
         coupling = coupling.max(cost.upper);
         slowest = slowest.min(rate.lower);
-    }
-    if cut.is_none() && rows
-        .iter()
-        .enumerate()
-        .all(|(i, r)| r.marks.iter().all(|e| e.target == i || settled[e.target]))
-    {
-        for (i, row) in rows.iter().enumerate() {
-            if settled[i] {
-                continue;
-            }
-            work.charge(row.marks.len() + 1)?;
-            if row.marks.iter().all(|e| e.target == i) {
-                return Err("Unknown: absorption unproved".into());
-            }
-            let c = exit(i, row, &current, None)?.limit;
-            c.validate()?;
-            current[i] = c;
-        }
-        return Ok(current);
     }
     // ||(Id-P)^-1||∞ <= k/(1-||P^k||∞). The transient matrix
     // omits self transitions, retaining their cash in the forcing.
@@ -557,7 +194,7 @@ fn solve_tail(
             work.charge(row.marks.len())?;
             let mut p = z();
             for e in &row.marks {
-                if e.target != i { p = p.add(live[e.target].scale(e.rate)?)?; }
+                if e.target != i { p = p.add(live[e.target].mul(e.rate_bounds)?)?; }
             }
             survival[i] = p.div_positive(rates[i])?.probability()?;
             alpha = alpha.max(survival[i].upper);
@@ -569,8 +206,14 @@ fn solve_tail(
         std::mem::swap(&mut live, &mut survival);
     }
     let (k, g) = gain.ok_or("Unknown: absorption unproved")?;
-    let correction = if let Some(cut) = cut {
-        let survival = cut.time.scale(-slowest)?.div_positive(g)?.exp()?.mul(I::from_integer(k as i128))?;
+    let correction = {
+        // v = sum_{j<k} P^j 1 satisfies 1 <= v <= k and Qv <= -slowest/g v.
+        // The cross term propagates on both sides of B, so the bound on
+        // U(t-u) B U(u) needs two factors of k. Each U is substochastic.
+        let prefactor = I::from_integer(k as i128);
+        let envelope = cut.time.scale(-slowest)?.div_positive(g)?.exp()?.mul(prefactor)?;
+        let survival = envelope.min(one());
+        let convolution = envelope.mul(prefactor)?.min(one());
         // ||m|| <= g beta. Bound the square with its own forcing term.
         let fixed = current.iter().fold([0.0_f64; 2], |v, c| {
             [v[0].max(mag(c.mean)), v[1].max(mag(c.second))]
@@ -582,6 +225,7 @@ fn solve_tail(
             if settled[i] { continue; }
             work.charge(1 + row.marks.len())?;
             let end = cut.end[i].ok_or("Unknown: missing terminal")?;
+            end.validate()?;
             terminal[0] = terminal[0].max(mag(end.mean));
             terminal[1] = terminal[1].max(mag(end.second));
             let mut force = z();
@@ -592,12 +236,13 @@ fn solve_tail(
         let d2 = g.mul(I::point(square).add(mean.scale(beta)?.scale(2.)?)?)?
             .add(I::point(fixed[1]))?.add(I::point(terminal[1]))?;
         let first = survival.mul(d1)?.upper;
-        let second = survival.mul(d2.add(cut.time.scale(coupling)?.mul(d1)?.scale(2.)?)?)?.upper;
-        if first >= precision.cash || second >= precision.square {
+        let second = survival.mul(d2)?
+            .add(convolution.mul(cut.time)?.scale(coupling)?.mul(d1)?.scale(2.)?)?.upper;
+        if first >= mean_tol || second >= square_tol {
             return Err("Unknown: terminal correction requires calendar propagation".into());
         }
         [first, second]
-    } else { [0., 0.] };
+    };
     loop {
         work.charge(n)?;
         let (mut r1, mut r2, mut changed) = (0f64, 0f64, false);
@@ -622,7 +267,7 @@ fn solve_tail(
         let residual = g.scale(r1)?;
         let e1 = residual.add(I::point(correction[0]))?;
         let e2 = g.mul(I::point(r2).add(residual.scale(beta)?.scale(2.0)?)?)?.add(I::point(correction[1]))?;
-        if e1.upper <= precision.cash && e2.upper <= precision.square {
+        if e1.upper <= mean_tol && e2.upper <= square_tol {
             for (c, closed) in current.iter_mut().zip(settled) {
                 if *closed {
                     continue;
@@ -649,7 +294,6 @@ pub(super) fn finite_tail(
     if rows.len() != end.len() || settled.len() != end.len() || !settled.contains(&true)
         || !settled.contains(&false) || end.iter().any(Option::is_none)
     { return Ok(None); }
-    let precision = Precision { cash: tolerance.mean.lower, square: tolerance.second.lower, notional: f64::MAX };
     // For a short segment the transient expansion already has a small
     // clock. Avoid paying for an absorption proof on that path.
     for (i, (row, &done)) in rows.iter().zip(settled).enumerate() {
@@ -657,22 +301,22 @@ pub(super) fn finite_tail(
         work.charge(row.marks.len().saturating_add(1))?;
         if time.upper * row.marks.iter().filter(|e| e.target != i).map(|e| e.rate).sum::<f64>() <= 1. { return Ok(None); }
     }
-    let output_base = work.admitted();
+    let output_base = work.held_bytes();
     let mut output = buffer(rows.len(), None, work)?;
     let before = work.refusals();
-    let base = work.admitted();
-    let result = solve_tail(rows, settled, precision, Some(FiniteCut { time, end }), work);
+    let base = work.held_bytes();
+    let result = solve_tail(rows, settled, tolerance, FiniteCut { time, end }, work);
     let current = match result {
         Ok(current) => current,
         Err(error) => {
             drop(output);
-            work.release_scratch(work.admitted().saturating_sub(output_base));
+            work.release_scratch(work.held_bytes().saturating_sub(output_base));
             if work.refused_since(before) { return Err(error); }
             return Ok(None);
         }
     };
     for (slot, cash) in output.iter_mut().zip(current) { *slot = Some(cash); }
-    work.release_scratch(work.admitted().saturating_sub(base));
+    work.release_scratch(work.held_bytes().saturating_sub(base));
     Ok(Some(output))
 }
 
@@ -700,7 +344,7 @@ pub(crate) fn paired_seconds(a: I, b: I, delta: I, wa: I, wb: I) -> Result<I> {
     })
 }
 
-/// Dual of Mass::add. Multiple decision roots read the same conditional
+/// Multiple decision roots read the same conditional
 /// suffix, so publication advances the two cash columns once per row.
 /// Side columns carry unresolved probability and own maker notional.
 /// Real self events are folded into the diagonal reward, never discarded.
@@ -721,7 +365,7 @@ impl DualRow {
     // every Poisson step. Include its cross term before scaling by 1/Lambda.
     pub fn fold(&mut self, edge: &RewardEdge, p: I, value: Cash, indicator: I) -> Result<()> {
         self.drift = self.drift.add(p.mul(value.mean)?)?;
-        self.square = self.square.add(value.second.scale(edge.rate)?)?
+        self.square = self.square.add(value.second.mul(edge.rate_bounds)?)?
             .add(edge.first.mul(value.mean)?.scale(2.0)?)?;
         self.fixed_indicator = self.fixed_indicator.add(p.mul(indicator)?)?;
         Ok(())

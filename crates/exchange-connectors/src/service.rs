@@ -323,20 +323,7 @@ impl AsyncReads {
             if client.venue != binding.venue || client.environment != binding.environment {
                 return Err("service transport environment mismatch".into());
             }
-            let timeout_ns =
-                u64::try_from(client.timeout().as_nanos()).map_err(|_| "read timeout overflow")?;
-            let timeout_ms =
-                u64::try_from(client.timeout().as_millis()).map_err(|_| "timeout overflow")?;
-            if timeout_ns > options.maximum_admission_ns
-                || options.timestamp_ms < options.accounting_time.lower_ms
-                || options
-                    .timestamp_ms
-                    .checked_add(options.maximum_admission_ns.div_ceil(1_000_000))
-                    .and_then(|time| time.checked_add(timeout_ms))
-                    .is_none_or(|t| t > options.accounting_time.upper_ms)
-            {
-                return Err("service read outside admitted bounds".into());
-            }
+            let timeout_ns = read_timeout_ns(&options, client.timeout())?;
             let now = clock.now_ns()?;
             let admitted_at = std::time::Instant::now();
             let guard = options.authority.guard(
@@ -549,18 +536,7 @@ impl AsyncReads {
             return Ok(response);
         }
         binding.bind_engine(engine)?;
-        let timeout_ns = u64::try_from(timeout.as_nanos()).map_err(|_| "read timeout overflow")?;
-        let timeout_ms = u64::try_from(timeout.as_millis()).map_err(|_| "timeout overflow")?;
-        if timeout_ns > options.maximum_admission_ns
-            || options.timestamp_ms < options.accounting_time.lower_ms
-            || options
-                .timestamp_ms
-                .checked_add(options.maximum_admission_ns.div_ceil(1_000_000))
-                .and_then(|time| time.checked_add(timeout_ms))
-                .is_none_or(|t| t > options.accounting_time.upper_ms)
-        {
-            return Err("service read outside admitted bounds".into());
-        }
+        let timeout_ns = read_timeout_ns(&options, timeout)?;
         let now = clock.now_ns()?;
         let admitted_at = std::time::Instant::now();
         // The authority of every venue read: a process taken over sends
@@ -773,4 +749,20 @@ impl AsyncReads {
             Ok(None)
         }
     }
+}
+
+fn read_timeout_ns(options: &DispatchOptions<'_>, timeout: std::time::Duration) -> Result<u64> {
+    let timeout_ns = u64::try_from(timeout.as_nanos()).map_err(|_| "read timeout overflow")?;
+    let timeout_ms = u64::try_from(timeout.as_millis()).map_err(|_| "timeout overflow")?;
+    if timeout_ns > options.maximum_admission_ns
+        || options.timestamp_ms < options.accounting_time.lower_ms
+        || options
+            .timestamp_ms
+            .checked_add(options.maximum_admission_ns.div_ceil(1_000_000))
+            .and_then(|time| time.checked_add(timeout_ms))
+            .is_none_or(|t| t > options.accounting_time.upper_ms)
+    {
+        return Err("service read outside admitted bounds".into());
+    }
+    Ok(timeout_ns)
 }

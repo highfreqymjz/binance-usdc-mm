@@ -529,24 +529,12 @@ pub struct Memory {
 }
 impl Memory {
     pub fn validate(&self, p: &Parameters) -> Result<()> {
-        if !self.basis.matches(p) {
+        if !self.time.is_finite() || !self.basis.matches(p) {
             return Err("invalid memory/time or kernel version".into());
         }
-        Self::validate_coordinates(p, self.time, &self.h)
+        Self::validate_coordinates(p, &self.h)
     }
 
-    fn validate_coordinates(p: &Parameters, time: f64, h: &[Vec<f64>]) -> Result<()> {
-        if !time.is_finite()
-            || p.beta.is_empty()
-            || p.beta.iter().any(|b| !b.is_finite() || *b <= 0.0)
-            || h.len() != p.channels.len()
-            || h.iter()
-                .any(|h| h.len() != p.beta.len() || h.iter().any(|v| !v.is_finite() || *v < 0.0))
-        {
-            return Err("invalid memory/time or kernel version".into());
-        }
-        Ok(())
-    }
     pub fn empty(p: &Parameters, time: f64) -> Result<Self> {
         Self::from_state(p, time, vec![vec![0.0; p.beta.len()]; p.channels.len()])
     }
@@ -658,7 +646,7 @@ impl Memory {
     pub(super) fn stay_compensators(
         p: &Parameters, h: &[Vec<f64>], features: &[f64], seconds: f64,
     ) -> Result<Vec<f64>> {
-        Self::validate_coordinates(p, 0.0, h)?;
+        Self::validate_coordinates(p, h)?;
         Self::interval_values(p, h, features, seconds)
     }
 

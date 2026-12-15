@@ -225,31 +225,6 @@ impl ConditionalServiceLaw {
 /// ordinary lot against that queue from the front.
 pub const PUBLIC_FIFO_ALLOCATION: f64 = 1.0;
 
-/// Mean of Binomial(n,p) conditional on lower <= S <= upper. Recurrences
-/// start at the interval's modal term, keeping every intermediate weight
-/// at most one. Exact observations require no distribution allocation.
-/// The caller admits the full interval traversal before fitting.
-pub fn truncated_service_mean(n: u64, p: f64, lower: u64, upper: u64) -> f64 {
-    if lower == upper || p <= 0.0 { return lower as f64; }
-    if p >= 1.0 { return upper as f64; }
-    let mode = (((n as f64 + 1.0) * p).floor() as u64).clamp(lower, upper);
-    let mut mass = 1.0;
-    let mut moment = mode as f64;
-    let mut weight = 1.0;
-    for k in mode..upper {
-        weight *= (n - k) as f64 * p / ((k + 1) as f64 * (1.0 - p));
-        mass += weight;
-        moment += weight * (k + 1) as f64;
-    }
-    weight = 1.0;
-    for k in (lower + 1..=mode).rev() {
-        weight *= k as f64 * (1.0 - p) / ((n - k + 1) as f64 * p);
-        mass += weight;
-        moment += weight * (k - 1) as f64;
-    }
-    moment / mass
-}
-
 /// Entire finite support, normalized from the mode. Resource admission is
 /// the caller's responsibility (`work` records an allocation the allocator
 /// refuses). No probability tail is intentionally cut.

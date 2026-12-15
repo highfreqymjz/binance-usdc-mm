@@ -255,11 +255,6 @@ pub struct TouchFill {
     /// Lots executed, at the opposite best and, past an improved best, at
     /// the next non-empty level behind it within the limit.
     pub filled_lots: u64,
-    /// Lots the venue expires at once (IOC never rests). They stay in the
-    /// position; the disposal acts on them again only after the next
-    /// observable trigger (this Reduce's own report, a fill report or a
-    /// market event), with the touch current then (`disposal_action`).
-    pub expired_lots: u64,
     /// Σ over filled lots of the distance from the mid X to the execution
     /// price, in ticks: the `cost_ticks` of `Change::Reduction`. A point
     /// when every price is known; an enclosure when lots filled at a level
@@ -327,18 +322,26 @@ pub fn touch_limit_fill(
     // longer reaches it.
     let behind = if side == 1 { (bid - limit) / tick_atoms } else { (limit - ask) / tick_atoms };
     if behind < 0 {
-        return Ok(vec![(1.0, TouchFill { filled_lots: 0, expired_lots: lots, cost_ticks: Interval::point(0.0) })]);
+        return Ok(vec![(1.0, TouchFill { filled_lots: 0, cost_ticks: Interval::point(0.0) })]);
     }
     let available = touch_lots[1 - side]
         .ok_or("Unknown: the touch-limit reduction lacks the opposite touch depth")?;
-    // A lot at the best is half a spread from X.
-    let half_spread = (ask - bid) as f64 / (2.0 * tick_atoms as f64);
+    // A lot at the best is half a spread from X. Work in integer
+    // half-ticks until the final outward conversion, including the
+    // intervals for levels behind an improved touch.
+    let spread = i128::from((ask - bid) / tick_atoms);
     let at_best = lots.min(available);
-    let best_cost = at_best as f64 * half_spread;
+    let cost = |take: u64, distance: i64| -> crate::Result<Interval> {
+        let half_ticks = i128::from(take).checked_mul(2 * i128::from(distance))
+            .and_then(|extra| extra.checked_add(i128::from(at_best + take) * spread))
+            .ok_or("touch-limit cost overflow")?;
+        let bounds = Interval::from_integer(half_ticks);
+        Interval::new(bounds.lower * 0.5, bounds.upper * 0.5)
+    };
     let rest = lots - at_best;
     if rest == 0 || behind == 0 {
         return Ok(vec![(1.0, TouchFill {
-            filled_lots: at_best, expired_lots: rest, cost_ticks: Interval::point(best_cost),
+            filled_lots: at_best, cost_ticks: cost(0, 0)?,
         })]);
     }
     let law = behind_best()?;
@@ -349,13 +352,9 @@ pub fn touch_limit_fill(
     for &(depth, share) in &law {
         *by_take.entry(depth.min(rest)).or_insert(0.0) += share;
     }
-    let behind = behind as f64;
     by_take.into_iter().map(|(take, probability)| {
-        let cost = Interval::new(
-            best_cost + take as f64 * (half_spread + 1.0),
-            best_cost + take as f64 * (half_spread + behind),
-        )?;
-        Ok((probability, TouchFill { filled_lots: at_best + take, expired_lots: rest - take, cost_ticks: cost }))
+        let cost_ticks = cost(take, 1)?.hull(cost(take, behind)?);
+        Ok((probability, TouchFill { filled_lots: at_best + take, cost_ticks }))
     }).collect()
 }
 

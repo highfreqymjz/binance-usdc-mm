@@ -67,7 +67,16 @@ pub fn orders(binding: &Binding, rows: &[Value]) -> Result<Vec<Order>> {
             &serde_json::to_vec(row).map_err(|e| e.to_string())?,
         )?;
         for order in parsed {
-            out.insert(order.exchange_order_id.clone(), order);
+            // Overlapping history pages may repeat the same evidence.
+            // Conflicting versions require a fresh cut, never last-write-wins.
+            match out.entry(order.exchange_order_id.clone()) {
+                std::collections::btree_map::Entry::Vacant(entry) => { entry.insert(order); }
+                std::collections::btree_map::Entry::Occupied(entry) => {
+                    if entry.get().evidence_hash != order.evidence_hash {
+                        return Err("conflicting order history across pages".into());
+                    }
+                }
+            }
         }
     }
     Ok(out.into_values().collect())

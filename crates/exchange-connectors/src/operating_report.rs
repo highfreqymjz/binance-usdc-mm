@@ -211,11 +211,7 @@ fn log_growth_between(opening: i128, closing: i128) -> Result<mm_core::control::
 }
 
 /// Read the fixed operating period from a verified Core checkpoint.
-pub fn run(checkpoint: &Path, binding: &crate::execution::Binding) -> Result<Report> {
-    run_with_evidence(checkpoint, binding, None)
-}
-
-pub fn run_with_evidence(checkpoint: &Path, binding: &crate::execution::Binding, evidence: Option<&[u8]>) -> Result<Report> {
+pub fn run(checkpoint: &Path, binding: &crate::execution::Binding, evidence: Option<&[u8]>) -> Result<Report> {
     let checkpoint = mm_core::checkpoint::load(checkpoint)?;
     let closing_state = &checkpoint.state;
     let contract = &closing_state.config.contract;

@@ -1029,9 +1029,8 @@ impl EventPricing<'_> {
     /// filled lots (`DisposalDepthLaw::sweep`), taken as the economic mid X
     /// (own orders are cancelled before the sweep). Average execution price
     /// X ∓ cost/lots ticks; the fee is the official taker fee at that
-    /// price, enclosing schedule rounding over every lot partition (fee
-    /// linear in price: the expected fee is the fee of the expected
-    /// notional). A cost known only within an enclosure (a touch-limit
+    /// price before rounding, enclosing the separate schedule roundings
+    /// over every execution partition. A cost known only within an enclosure (a touch-limit
     /// IOC past an improved best) encloses both the slippage and the fee.
     pub(crate) fn taker_reduction(
         &self, price: Option<EconomicPrice>, side: usize, lots: u64, cost_ticks: Interval,
@@ -1046,7 +1045,7 @@ impl EventPricing<'_> {
     ) -> Result<(Interval, Interval, Interval)> {
         let taker = self.taker_fee.as_ref()
             .ok_or("Unknown: a protective reduction outside the terminal segment has no taker schedule")?;
-        if side > 1 || cost_ticks.validate().is_err() {
+        if side > 1 || cost_ticks.validate().is_err() || cost_ticks.lower < 0.0 {
             return Err("invalid protective reduction".into());
         }
         if lots == 0 {
@@ -1054,33 +1053,36 @@ impl EventPricing<'_> {
         }
         let x = price.ok_or("Unknown: protective reduction lacks its economic BBO")?;
         let quantity = self.quantity_atoms(lots)?;
-        // Buying from the asks: execution above the mid; selling: below.
-        let direction = if side == 0 { 1.0 } else { -1.0 };
-        let tick = self.contract.units().tick as f64;
-        let averages = [cost_ticks.lower, cost_ticks.upper]
-            .map(|cost| x.half_atoms() + direction * cost * tick / lots as f64);
-        if averages.iter().any(|average| !(average.is_finite() && *average >= 1.0)) {
-            return Err("protective reduction price leaves the representable range".into());
+        let headroom = if side == 0 { 2 * i128::from(i64::MAX) - x.twice_atoms() }
+            else { x.twice_atoms() - 2 };
+        let maximum = Interval::from_integer(headroom)
+            .mul(Interval::from_integer(i128::from(lots)))?
+            .div_positive(Interval::from_integer(2 * i128::from(self.contract.units().tick)))?;
+        if cost_ticks.upper > maximum.upper {
+            return Err("Unknown: protective reduction price leaves the representable range".into());
         }
-        let (low, high) = (averages[0].min(averages[1]), averages[0].max(averages[1]));
-        let fee_at = |atoms: f64| -> Result<Interval> {
-            let atoms = i64::try_from(atoms as i128).map_err(|_| "reduction price overflow")?;
-            taker.execution(atoms, self.contract.units().lot)
-                .and_then(|fee| fee.mul(Interval::from_integer(i128::from(lots))).ok())
-                .ok_or_else(|| "protective reduction fee is not representable".into())
-        };
-        let fee = fee_at(low.floor())?.hull(fee_at(high.ceil())?);
         // Economic reward: s·q·(X − price) − fee = −q·cost·tick − fee.
         // The cost sums the per-lot distances: one lot's atoms times it.
         let lot = self.quantity_atoms(1u64)?;
         let slippage = super::super::reward::tick_offset_value(self.contract, lot, cost_ticks.lower)?
             .hull(super::super::reward::tick_offset_value(self.contract, lot, cost_ticks.upper)?);
+        let at_mid = x.inventory_value(self.contract, quantity)?;
+        let notional = if side == 0 { at_mid.add(slippage)? } else { at_mid.sub(slippage)? };
+        let mut fee = taker.sweep_fee(notional, quantity)?;
+        // Every sale executes below X, every purchase above it. The
+        // monotone one-atom schedule also bounds every split execution.
+        let bound = if side == 1 { (x.twice_atoms() - 1) / 2 } else { x.twice_atoms() / 2 + 1 };
+        let bound = taker.official_execution(i64::try_from(bound).map_err(|_| "reduction price overflow")?, 1)
+            .ok_or("Unknown: protective fee limit unavailable")?
+            .mul(Interval::from_integer(i128::from(quantity)))?;
+        fee = if side == 1 {
+            Interval::new(fee.lower, fee.upper.min(bound.upper))?
+        } else {
+            Interval::new(fee.lower.max(bound.lower), fee.upper)?
+        };
         let profit = Interval::point(0.0).sub(slippage)?.sub(fee)?;
-        // Net cash: −signed q × price − fee, signed q = +q (buy) or −q (sell).
-        let signed = if side == 0 { quantity } else { -quantity };
-        let at_mid = x.inventory_value(self.contract, signed)?;
-        let offset = slippage;
-        let cash = Interval::point(0.0).sub(at_mid)?.sub(offset)?.sub(fee)?;
+        let proceeds = if side == 0 { Interval::point(0.0).sub(notional)? } else { notional };
+        let cash = proceeds.sub(fee)?;
         Ok((profit, cash, fee))
     }
 

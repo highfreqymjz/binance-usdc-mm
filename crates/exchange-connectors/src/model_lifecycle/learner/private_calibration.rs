@@ -434,9 +434,9 @@ impl ClockSketch {
         if self.is_empty() { 0.0 } else { Self::band(self.effective()) / 2.0 }
     }
 
-    /// Every weight times `rho` (∈ (0, 1]).
+    /// Exponential forgetting may underflow to zero across a long gap.
     fn discount(&mut self, rho: f64) {
-        if !(rho > 0.0 && rho < 1.0) {
+        if !(0.0..1.0).contains(&rho) {
             return;
         }
         for atom in &mut self.atoms {
@@ -444,6 +444,14 @@ impl ClockSketch {
         }
         self.total *= rho;
         self.square *= rho * rho;
+        self.atoms.retain(|atom| atom.1 > 0.0);
+        if self.atoms.is_empty() {
+            self.total = 0.0;
+            self.square = 0.0;
+        }
+        if self.atoms.capacity() > self.atoms.len().saturating_mul(2) {
+            self.atoms.shrink_to_fit();
+        }
     }
 
     fn insert(&mut self, seconds: f64) {
@@ -657,6 +665,11 @@ pub(super) struct CommandCalibration {
     /// (`select_phases`). Each formation drops those the installed law has
     /// already seen.
     prospective: [Vec<(u64, f64, Option<usize>)>; 3],
+    #[serde(skip)]
+    phase_prefix: Option<[usize; 3]>,
+    #[serde(skip)]
+    phase_budget: usize,
+    phase_unscored: u64,
     /// The command clock of the latest matured command consumed.
     latest_ns: u64,
     /// Post, Cancel, Amend: the phase count in force and, per other count,
@@ -795,7 +808,9 @@ impl Atom {
 /// their variances plus the variance of their means, each at its mass.
 /// The sums are taken about the first piece's mean, so the variance does
 /// not cancel against the square of a large time.
-fn thin(atoms: impl Iterator<Item = Atom>, step: f64) -> (Vec<ConfirmationLatencyPoint>, f64) {
+fn thin(
+    atoms: impl Iterator<Item = Atom>, step: f64, admit: fn(usize) -> Result<()>,
+) -> Result<(Vec<ConfirmationLatencyPoint>, f64)> {
     let mut atoms = atoms.peekable();
     let mut points: Vec<ConfirmationLatencyPoint> = Vec::new();
     let (mut cumulative, mut held, mut thinning) = (0.0_f64, 0.0_f64, 0.0_f64);
@@ -828,15 +843,106 @@ fn thin(atoms: impl Iterator<Item = Atom>, step: f64) -> (Vec<ConfirmationLatenc
             } else {
                 (seconds, 0.0)
             };
+            if points.len() == points.capacity() {
+                let extra = points.len().max(1);
+                admit(extra.saturating_mul(std::mem::size_of::<ConfirmationLatencyPoint>()))?;
+                points.try_reserve_exact(extra).map_err(|e| e.to_string())?;
+            }
             points.push(ConfirmationLatencyPoint { seconds, point: value, mean_seconds, variance });
             held = value;
             (mass, first, second) = (0.0, 0.0, 0.0);
         }
     }
-    (points, thinning)
+    Ok((points, thinning))
+}
+
+/// Only the prefix copied into this solve was examined. Later command
+/// outcomes can have the same timestamp, so a time watermark is insufficient.
+pub(in crate::model_lifecycle) struct PhaseProgress {
+    unscored: u64,
+    prefix: [usize; 3],
+    remaining: [Vec<(u64, f64, Option<usize>)>; 3],
+    gains: [(usize, BTreeMap<usize, mm_core::control::model::ScoreGain>); 3],
 }
 
 impl CommandCalibration {
+    const SAMPLE_BYTES: usize = std::mem::size_of::<(u64, f64, Option<usize>)>();
+
+    fn sample_capacity(&self) -> usize {
+        self.prospective.iter().map(Vec::capacity).sum()
+    }
+
+    // Only the optional comparison of phase counts is interrupted. The
+    // timing and outcome statistics consume every observation independently.
+    fn interrupt_scoring(&mut self) {
+        for samples in &mut self.prospective {
+            self.phase_unscored = self.phase_unscored.saturating_add(samples.len() as u64);
+            *samples = Vec::new();
+        }
+        self.phase_gains = Default::default();
+    }
+
+    pub(super) fn phase_budget(&mut self, bytes: usize) {
+        self.phase_budget = bytes / Self::SAMPLE_BYTES;
+        if self.sample_capacity() > self.phase_budget {
+            for samples in &mut self.prospective { samples.shrink_to_fit(); }
+            if self.sample_capacity() > self.phase_budget { self.interrupt_scoring(); }
+        }
+    }
+
+    fn queue_sample(&mut self, operation: usize, sample: (u64, f64, Option<usize>)) {
+        if self.phase_budget == 0 {
+            self.phase_unscored = self.phase_unscored.saturating_add(1);
+            return;
+        }
+        if self.prospective[operation].len() == self.prospective[operation].capacity() {
+            if self.sample_capacity() >= self.phase_budget {
+                for samples in &mut self.prospective { samples.shrink_to_fit(); }
+                if self.sample_capacity() >= self.phase_budget { self.interrupt_scoring(); }
+            }
+            let room = self.phase_budget - self.sample_capacity();
+            let samples = &mut self.prospective[operation];
+            if samples.try_reserve_exact(room.min(samples.len().max(1))).is_err() {
+                self.interrupt_scoring();
+                self.phase_unscored = self.phase_unscored.saturating_add(1);
+                return;
+            }
+        }
+        self.prospective[operation].push(sample);
+    }
+
+    pub(super) fn take_phase_progress(&mut self) -> Option<PhaseProgress> {
+        Some(PhaseProgress {
+            unscored: self.phase_unscored,
+            prefix: self.phase_prefix.take()?,
+            remaining: std::mem::take(&mut self.prospective),
+            gains: std::mem::take(&mut self.phase_gains),
+        })
+    }
+
+    pub(super) fn apply_phase_progress(&mut self, progress: PhaseProgress) -> mm_core::Result<()> {
+        // A budget contraction can interrupt the entire scoring cohort
+        // while this solve is running. Never splice it into a newer cohort.
+        if progress.unscored != self.phase_unscored { return Ok(()); }
+        for i in 0..3 {
+            if progress.prefix[i] > self.prospective[i].len()
+                || progress.remaining[i].len() > progress.prefix[i]
+            {
+                return Err("command phase feedback lost its observation prefix".into());
+            }
+        }
+        for (i, pending) in self.prospective.iter_mut().enumerate() {
+            let remaining = &progress.remaining[i];
+            pending[..remaining.len()].copy_from_slice(remaining);
+            pending.drain(remaining.len()..progress.prefix[i]);
+            if pending.capacity() > pending.len().saturating_mul(2) {
+                pending.shrink_to_fit();
+            }
+        }
+        self.phase_gains = progress.gains;
+        Ok(())
+    }
+
     /// One committed record: a real request on the order-entry channel
     /// whose producer measured when it was sent gives one round trip.
     pub(super) fn observe_channel(&mut self, event: &Event) {
@@ -921,10 +1027,7 @@ impl CommandCalibration {
     /// venue's effect time ("command_effect_time") is not taken: the answer
     /// already proved the effect by its own time, and a revision only moves
     /// a proof earlier after its label was consumed once.
-    pub(super) fn consume(&mut self, operation: usize, record: &serde_json::Value, timing_revision: bool) {
-        if timing_revision {
-            return;
-        }
+    pub(super) fn consume(&mut self, operation: usize, record: &serde_json::Value) {
         let (Some(decided), Some(attempted)) =
             (record["certificate"]["checked_ns"].as_u64(), record["attempted_ns"].as_u64()) else { return };
         let seconds = |ns: u64| ns as f64 / 1e9;
@@ -971,7 +1074,7 @@ impl CommandCalibration {
             Some("Confirmed") => Some(0),
             _ => None,
         };
-        self.prospective[operation].push((at_ns, local_seconds + follow_up, outcome));
+        self.queue_sample(operation, (at_ns, local_seconds + follow_up, outcome));
         self.latest_ns = self.latest_ns.max(at_ns);
         // The own clocks are members 3..6 of the clock block (the hazard
         // ratios are 0..3).
@@ -1113,18 +1216,39 @@ impl CommandCalibration {
         let query_tail = survival(within, 1.0);
         // Precompute each channel increment once. Repeated reads use
         // the channel hazard, the first request uses the own hazard.
-        check_solver_memory(channel.len().saturating_mul(std::mem::size_of::<[f64; 2]>()))?;
+        // Declared before the streams so their buffers drop before the
+        // admission is returned, including on every early error.
+        struct Scratch(u64);
+        impl Scratch {
+            fn reserve<T>(&mut self, n: usize) -> Result<()> {
+                let bytes = n.checked_mul(std::mem::size_of::<T>()).ok_or("clock allocation overflow")?;
+                check_solver_memory(bytes)?;
+                self.0 += bytes as u64;
+                Ok(())
+            }
+        }
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                crate::model_lifecycle::resource_pressure::release_solver_scratch(self.0);
+            }
+        }
+        let mut scratch = Scratch(0);
+        scratch.reserve::<[f64; 2]>(channel.len())?;
         let mut before = 0.0;
         let increments: Vec<_> = channel.iter().map(|&(_, weight)| {
             let mass = [ratio, 1.0].map(|r| survival(before, r) - survival(before + weight, r));
             before += weight;
             mass
         }).collect();
+        scratch.reserve::<f64>(1)?;
         let mut rounds = vec![1.0];
         while remaining * base_weight > step && !channel.is_empty() {
             let next = remaining * query_tail;
             if next >= remaining { return Err("Unknown: command timeout mass does not decrease".into()); }
-            check_solver_memory(std::mem::size_of::<f64>())?;
+            if rounds.len() == rounds.capacity() {
+                scratch.reserve::<f64>(rounds.len())?;
+                rounds.try_reserve_exact(rounds.len()).map_err(|e| e.to_string())?;
+            }
             rounds.push(remaining);
             remaining = next;
         }
@@ -1148,7 +1272,7 @@ impl CommandCalibration {
             rounds.len().checked_mul(local.len()).ok_or("command clock stream count overflow")?
         };
         let capacity = rows.checked_add(usize::from(!own_atoms.is_empty())).ok_or("command clock heap overflow")?;
-        check_solver_memory(capacity.saturating_mul(std::mem::size_of::<Head>()))?;
+        scratch.reserve::<Head>(capacity)?;
         let mut heap = BinaryHeap::with_capacity(capacity);
         let head = |row: usize, index: usize| -> Option<Head> {
             let seconds = if row == rows {
@@ -1179,7 +1303,7 @@ impl CommandCalibration {
         // within the base law's weight, the own clocks within their own.
         let base_gap = base_weight * (self.local.gap() + self.channel.gap());
         let own_gap = |sketch: &ClockSketch| base_weight * sketch.total * sketch.gap();
-        let (resolved, resolved_thinning) = thin(resolved, step);
+        let (resolved, resolved_thinning) = thin(resolved, step, check_solver_memory)?;
         let tail_seconds = tail_seconds.map(|tail| resolved.last().map_or(tail, |last| tail.max(last.seconds)));
         Ok(AnswerClock {
             resolved,
@@ -1207,6 +1331,10 @@ impl CommandCalibration {
             let (rejection, termination) = self.shares(operation);
             let known = rejection.zip(termination);
             if let Some((rejection, termination)) = known {
+                let copies = if operation == 2 { 3 } else { 2 };
+                crate::model_lifecycle::resource_pressure::check_solver_memory(
+                    clock.resolved.len().saturating_mul(copies * std::mem::size_of::<ConfirmationLatencyPoint>()),
+                )?;
                 law.operations[operation] = scaled(&clock.resolved, (1.0 - rejection - termination).max(0.0));
                 law.rejected[operation] = Some(scaled(&clock.resolved, rejection));
                 if operation == 2 {
@@ -1252,6 +1380,7 @@ impl CommandCalibration {
         work: &mut dyn mm_core::control::inventory::SolverWork,
     ) -> Vec<String> {
         use mm_core::control::model::{CommandOperation, PhaseSelection};
+        self.phase_prefix = Some(self.prospective.each_ref().map(Vec::len));
         let mut unscored = Vec::new();
         for (index, operation) in [CommandOperation::Post, CommandOperation::Cancel, CommandOperation::Amend].into_iter().enumerate() {
             let cut = installed.map_or(law.formed_through_ns, |installed| installed.formed_through_ns);
@@ -1266,9 +1395,16 @@ impl CommandCalibration {
             if self.phase_gains[index].0 != in_force {
                 self.phase_gains[index] = (in_force, BTreeMap::new());
             }
-            let samples: Vec<(f64, Option<usize>)> = self.prospective[index].iter().map(|sample| (sample.1, sample.2)).collect();
-            if !samples.is_empty() {
-                match installed.phase_score_differences(operation, &samples, work) {
+            if !self.prospective[index].is_empty() {
+                let held = work.held_bytes();
+                let result = (|| {
+                    let bytes = self.prospective[index].len().checked_mul(std::mem::size_of::<(f64, Option<usize>)>())
+                        .ok_or("command sample size overflow")?;
+                    work.reserve(bytes)?;
+                    let samples: Vec<_> = self.prospective[index].iter().map(|s| (s.1, s.2)).collect();
+                    installed.phase_score_differences(operation, &samples, work)
+                })();
+                match result {
                     Ok(differences) => {
                         // Each command's difference at its own clock, at the
                         // forgetting rate its clock block has learned.
@@ -1283,6 +1419,7 @@ impl CommandCalibration {
                     }
                     Err(reason) => unscored.push(format!("{operation:?} phase selection: {reason}")),
                 }
+                work.release_scratch(work.held_bytes().saturating_sub(held));
             }
             let gains = &self.phase_gains[index].1;
             let leading = gains.iter().max_by(|a, b| a.1.sum.total_cmp(&b.1.sum)).map(|(phases, gain)| (*phases, *gain));
@@ -1313,6 +1450,9 @@ impl CommandCalibration {
 
     pub(super) fn status(&self) -> CommandCalibrationStatus {
         CommandCalibrationStatus {
+            phase_pending: self.prospective.each_ref().map(Vec::len),
+            phase_unscored: self.phase_unscored,
+            phase_capacity_bytes: self.sample_capacity() * Self::SAMPLE_BYTES,
             matured: std::array::from_fn(|operation| self.own_samples(operation)),
             cancel_refusals: self.cancel_refusals,
             cancel_abandoned: self.cancel_abandoned,
@@ -1355,6 +1495,9 @@ impl CommandCalibration {
 /// their answer, and the information of the shares.
 #[derive(Serialize)]
 pub(super) struct CommandCalibrationStatus {
+    phase_pending: [usize; 3],
+    phase_unscored: u64,
+    phase_capacity_bytes: usize,
     matured: [u64; 3],
     /// Refused Cancels (the order left in the book) and abandoned ones:
     /// the first refused Cancel ends the structural hypothesis.
@@ -1560,14 +1703,11 @@ struct Closed {
     end: StepEnd,
     /// The latest local instant included in the frozen step.
     observed_ns: u64,
-    effect_pending: bool,
     /// The local receive clock can no longer order a late command receipt.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     clock_interrupted: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    competing_commands: Option<Vec<u64>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    chosen_sent_before_end: Option<bool>,
+    competing_commands: Vec<u64>,
+    chosen_sent_before_end: bool,
     /// The step needs no print reconciliation, or Core has settled all
     /// orders that contributed to its fill forecast.
     fills_final: bool,
@@ -1731,7 +1871,7 @@ impl DecisionLabel {
     fn command_sent_by_end(&self, state: &State, through_ns: u64) -> bool {
         self.closed.as_ref().is_some_and(|closed| {
             if closed.clock_interrupted {
-                closed.chosen_sent_before_end == Some(true)
+                closed.chosen_sent_before_end
             } else {
                 self.command_sent_by(state, through_ns)
             }
@@ -1845,16 +1985,9 @@ enum CompetingWrite {
 fn competing_write(label: &DecisionLabel, before: &State, after: &State, event: &Event, through_ns: u64) -> CompetingWrite {
     use mm_core::{engine::CommandStatus, learning::command_result_receive_ns};
 
-    let frozen = label.closed.as_ref().and_then(|closed| closed.competing_commands.as_deref());
+    let frozen = label.closed.as_ref().map(|closed| closed.competing_commands.as_slice());
     if frozen.is_some_and(<[u64]>::is_empty) {
         return CompetingWrite::Clear;
-    }
-    if frozen.is_none() && label.closed.as_ref().is_some_and(|closed| closed.clock_interrupted) {
-        return if label.closed.as_ref().is_some_and(|closed| closed.effect_pending) {
-            CompetingWrite::Unordered
-        } else {
-            CompetingWrite::Clear
-        };
     }
     let live = [Some(label.order_id), label.other.as_ref().map(|other| other.order_id)]
         .into_iter().flatten().flat_map(|id| {
@@ -2112,7 +2245,7 @@ struct FeeScores {
     /// Schedule-specific sufficient statistics.
     schedule_scores: Vec<FeeScheduleScore>,
     /// Ledger trade id and original schedule while the commission is pending.
-    awaiting: BTreeMap<u64, (mm_core::control::reward::MakerFee, Option<[i64;2]>)>,
+    awaiting: mm_core::ledger::PendingTrades<(mm_core::control::reward::MakerFee, Option<[i64;2]>)>,
     /// η of the fee residual rates of every schedule: one fee block.
     forgetting: Forgetting,
 }
@@ -2223,34 +2356,6 @@ impl CensoredStep {
             filled: label.filled_lots > 0,
             base: reads(label.base), corrected: reads(label.corrected),
         }
-    }
-}
-
-/// Decode the original (label, effect) tuple one record at a time. The
-/// clock contains an i128, so read it directly through the JSON decoder.
-#[derive(Clone, Serialize)]
-#[serde(transparent)]
-struct PendingCensor(CensoredStep);
-
-impl<'de> Deserialize<'de> for PendingCensor {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
-        struct StepVisitor;
-        impl<'de> serde::de::Visitor<'de> for StepVisitor {
-            type Value = PendingCensor;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a censored step or its original label and effect")
-            }
-            fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> std::result::Result<Self::Value, M::Error> {
-                CensoredStep::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(PendingCensor)
-            }
-            fn visit_seq<S: serde::de::SeqAccess<'de>>(self, seq: S) -> std::result::Result<Self::Value, S::Error> {
-                let (label, effect) = <(DecisionLabel, [u64; 2])>::deserialize(
-                    serde::de::value::SeqAccessDeserializer::new(seq),
-                )?;
-                Ok(PendingCensor(CensoredStep::freeze(label, effect)))
-            }
-        }
-        decoder.deserialize_any(StepVisitor)
     }
 }
 
@@ -2404,7 +2509,7 @@ pub(super) struct DecisionLabels {
     classes: [ClassScores; 3],
     /// Steps an own command ended, with the lower bound of its effect,
     /// awaiting the settlement of their generations (`truncate`).
-    truncated: Vec<PendingCensor>,
+    truncated: Vec<CensoredStep>,
     /// Those of them scored as right-censored (`OwnActionCensored`).
     own_action_censored: OwnActionCensored,
     fees: FeeScores,
@@ -2665,7 +2770,7 @@ impl DecisionLabels {
             && !label.endpoint_interrupted
             && let Some(closed) = &label.closed
             && !closed.clock_interrupted && !closed.needs_history && closed.single_service_print
-            && closed.competing_commands.as_ref().is_some_and(Vec::is_empty)
+            && closed.competing_commands.is_empty()
             && let Some(condition) = closed.service_condition
             && let Some(ahead) = closed.service_ahead.as_ref()
             && let Ok(filled) = u64::try_from(label.filled_lots)
@@ -2678,7 +2783,7 @@ impl DecisionLabels {
         if !label.endpoint_interrupted
             && let Some(closed) = &label.closed
             && !closed.clock_interrupted && !closed.needs_history && closed.single_service_print
-            && closed.competing_commands.as_ref().is_some_and(Vec::is_empty)
+            && closed.competing_commands.is_empty()
             && let Some(condition) = closed.other_service_condition
             && let Some(ahead) = closed.other_service_ahead.as_ref()
             && let Some(other) = &label.other
@@ -2771,7 +2876,7 @@ impl DecisionLabels {
                 side.spread_lot_ticks += trade.side as f64 * lots as f64
                     * (label.reference_ticks - trade.price as f64 / units.tick as f64);
             }
-            if self.fees.awaiting.contains_key(&id) {
+            if self.fees.awaiting.get(id)?.is_some() {
                 continue;
             }
             match trade.maker {
@@ -2783,7 +2888,7 @@ impl DecisionLabels {
                     side.maker_fees_observed = side.maker_fees_observed.saturating_add(1);
                 }
                 _ => {
-                    self.fees.awaiting.entry(id).or_insert((label.maker_fee, touch));
+                    self.fees.awaiting.insert(id, (label.maker_fee, touch), state.calibration_index_budget_bytes())?;
                 }
             }
         }
@@ -2802,7 +2907,7 @@ impl DecisionLabels {
         self.settle_label_fees(index, state, false)?;
         let label = self.drop_label(index);
         if label.generation.is_some() && label.other.as_ref().is_none_or(|other| other.generation.is_some()) {
-            self.truncated.push(PendingCensor(CensoredStep::freeze(label, effect_ns)));
+            self.truncated.push(CensoredStep::freeze(label, effect_ns));
         }
         Ok(())
     }
@@ -2874,7 +2979,7 @@ impl DecisionLabels {
     /// a fill that cannot be placed is not scored (unattributed).
     fn resolve_truncated(&mut self, state: &State) -> mm_core::Result<()> {
         let mut failure = None;
-        self.truncated.retain(|PendingCensor(step)| {
+        self.truncated.retain(|step| {
             if failure.is_some() { return true; }
             let [effect_from_ns, effect_to_ns] = step.effect_ns;
             match Self::censored_outcome(step, state) {
@@ -2931,8 +3036,7 @@ impl DecisionLabels {
         while index < self.labels.len() {
             let label = &self.labels[index];
             let closed = label.closed.as_ref().expect("interruption retains closed labels");
-            let gap_can_change_label = closed.competing_commands.is_none();
-            if closed.effect_pending || gap_can_change_label {
+            if !closed.competing_commands.is_empty() {
                 self.counts.interrupted = self.counts.interrupted.saturating_add(1);
                 self.censor(index, state)?;
                 continue;
@@ -2983,7 +3087,7 @@ impl DecisionLabels {
         }
         let own = label.command_id.and_then(|id| after.commands.get(&id));
         if label.closed.as_ref().is_some_and(|closed| {
-            closed.clock_interrupted && closed.chosen_sent_before_end != Some(true)
+            closed.clock_interrupted && !closed.chosen_sent_before_end
         }) {
             self.counts.unexecuted_labels = self.counts.unexecuted_labels.saturating_add(1);
             self.censor(index, after)?;
@@ -3014,11 +3118,10 @@ impl DecisionLabels {
             return Ok(false);
         }
         let closed = self.labels[index].closed.as_mut().expect("closed label");
-        closed.effect_pending = matches!(&competing, CompetingWrite::Pending(_));
-        closed.competing_commands = Some(match competing {
+        closed.competing_commands = match competing {
             CompetingWrite::Pending(ids) => ids,
             _ => Vec::new(),
-        });
+        };
         Ok(true)
     }
 
@@ -3033,17 +3136,13 @@ impl DecisionLabels {
         let mut index = 0;
         while index < self.labels.len() {
             let label = &mut self.labels[index];
-            // A frozen empty list is final. None on older records still
-            // requires command reconstruction, even when effect_pending is false.
-            if label.closed.as_ref().is_some_and(|closed|
-                !closed.effect_pending && closed.competing_commands.as_ref().is_some_and(Vec::is_empty))
-            {
+            if label.closed.as_ref().is_some_and(|closed| closed.competing_commands.is_empty()) {
                 for forecast in [&mut label.corrected, &mut label.base].into_iter().flatten() {
                     forecast.trace = None;
                 }
             }
             let Some(closed) = label.closed.as_ref().filter(|closed| {
-                !closed.effect_pending && label.command_sent_by_end(state, closed.observed_ns)
+                closed.competing_commands.is_empty() && label.command_sent_by_end(state, closed.observed_ns)
                     && label.command_resolved(state)
             }) else {
                 index += 1;
@@ -3272,7 +3371,10 @@ impl DecisionLabels {
             return;
         };
         let (mut forecasts, mut joint_fill_forecast) = match crate::model_lifecycle::resource_pressure::with_solver_memory(|| {
-            before.decision_fill_forecasts(decision, crate::model_lifecycle::resource_pressure::check_solver_memory)
+            before.decision_fill_forecasts(
+                decision, crate::model_lifecycle::resource_pressure::check_solver_memory,
+                crate::model_lifecycle::resource_pressure::release_solver_scratch,
+            )
         }) {
             Ok(formed) => {
                 self.counts.forecast.record(&formed);
@@ -3690,10 +3792,9 @@ impl DecisionLabels {
                     self.labels[index].closed = Some(Closed {
                         end,
                         observed_ns,
-                        effect_pending: !competing_commands.is_empty(),
                         clock_interrupted: false,
-                        competing_commands: Some(competing_commands),
-                        chosen_sent_before_end: Some(sent_by_end),
+                        competing_commands,
+                        chosen_sent_before_end: sent_by_end,
                         fills_final: false,
                         needs_history: false,
                         served_lots: served.iter().find(|entry| print && entry.0 == price_atoms && entry.1 == -side)
@@ -3739,36 +3840,37 @@ impl DecisionLabels {
         if self.fees.awaiting.is_empty() {
             return Ok(());
         }
-        let mut matched = Vec::new();
+        // A restart may settle the entire backlog. Walk an immutable
+        // root instead of collecting all restored trades in a second Vec.
         if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. }) {
-            for &id in self.fees.awaiting.keys() {
+            let pending = self.fees.awaiting.clone();
+            return pending.visit(|id, _| {
                 if let Some(trade) = after.ledger.lookup_trade(id)? {
-                    matched.push((id, trade.into_owned()));
+                    self.settle_fee(after, &trade)?;
                 }
-            }
-        } else {
-            mm_core::learning::for_each_committed_fill(before, event, after, |_, _, booked, _| {
-                if self.fees.awaiting.contains_key(&booked.id)
-                    && booked.fee.is_some() && booked.maker.is_some()
-                {
-                    matched.push((booked.id, booked.clone()));
-                }
-            })?;
+                Ok(())
+            });
         }
-        for (id, trade) in matched {
-            if trade.fee.is_none() || trade.maker.is_none() {
-                continue;
-            }
-            let Some((forecast,touch)) = self.fees.awaiting.get(&id).copied() else { continue };
-            if trade.maker == Some(true) {
-                let fee = self.fees.book(&after.config.contract, &trade, forecast, after.clock_ns)?;
-                let side = &mut self.sides[usize::from(trade.side < 0)];
-                side.markout.observe(&after.config.contract, &trade, touch);
-                side.maker_fees_money += fee;
-                side.maker_fees_observed = side.maker_fees_observed.saturating_add(1);
-            }
-            self.fees.awaiting.remove(&id);
+        let mut result = Ok(());
+        mm_core::learning::for_each_committed_fill(before, event, after, |_, _, booked, _| {
+            if result.is_ok() { result = self.settle_fee(after, booked); }
+        })?;
+        result
+    }
+
+    fn settle_fee(&mut self, after: &State, trade: &mm_core::ledger::Trade) -> mm_core::Result<()> {
+        // A confirmed taker never contributes to the Maker calibration,
+        // even when its commission is still absent from the ledger.
+        if trade.maker.is_none() || (trade.maker == Some(true) && trade.fee.is_none()) { return Ok(()); }
+        let Some((forecast, touch)) = self.fees.awaiting.get(trade.id)? else { return Ok(()) };
+        if trade.maker == Some(true) {
+            let fee = self.fees.book(&after.config.contract, trade, forecast, after.clock_ns)?;
+            let side = &mut self.sides[usize::from(trade.side < 0)];
+            side.markout.observe(&after.config.contract, trade, touch);
+            side.maker_fees_money += fee;
+            side.maker_fees_observed = side.maker_fees_observed.saturating_add(1);
         }
+        self.fees.awaiting.remove(trade.id)?;
         Ok(())
     }
 
@@ -3821,9 +3923,9 @@ impl DecisionLabels {
             awaiting_fill_identity: self.labels.iter()
                 .filter(|label| label.closed.as_ref().is_some_and(|closed| !closed.fills_final)).count(),
             awaiting_command_effect: self.labels.iter()
-                .filter(|label| label.closed.as_ref().is_some_and(|closed| closed.effect_pending)).count(),
+                .filter(|label| label.closed.as_ref().is_some_and(|closed| !closed.competing_commands.is_empty())).count(),
             awaiting_endpoint: self.labels.iter()
-                .filter(|label| label.closed.as_ref().is_some_and(|closed| closed.fills_final && !closed.effect_pending)).count(),
+                .filter(|label| label.closed.as_ref().is_some_and(|closed| closed.fills_final && closed.competing_commands.is_empty())).count(),
             oldest_immature: self.labels.front().map(|label| DecisionLabelVersion {
                 decision_sequence: label.decision_sequence,
                 decided_ns: label.decided_ns,

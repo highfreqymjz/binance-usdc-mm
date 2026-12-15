@@ -45,7 +45,7 @@ pub(crate) fn merged(
     // Include the original leaf calibration as well as the pooled law.
     // Compound packets have no singleton Gamma-Poisson correction.
     if law.packet_sizes.last().is_some_and(|p| p.0 == 1) {
-        let before = work.admitted();
+        let before = work.held_bytes();
         let result = (|| -> Result<()> {
             let leaves = ConditionLeaves::from_evidence(law, &model.market.conditional_exposure, proposed, work)?;
             for c in leaf_multipliers(&leaves, law, work)?.into_iter().flatten() {
@@ -57,7 +57,7 @@ pub(crate) fn merged(
             Ok(())
         })();
         // Only the scalar maximum survives, including on early refusal.
-        work.release_scratch(work.admitted().saturating_sub(before));
+        work.release_scratch(work.held_bytes().saturating_sub(before));
         result?;
     }
     count_bound(law, h, seconds, calibration, work)

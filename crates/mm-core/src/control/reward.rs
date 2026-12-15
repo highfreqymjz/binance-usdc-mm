@@ -51,9 +51,9 @@ impl EconomicPrice {
         Ok(Self(2 * i128::from(atoms)))
     }
 
-    /// The mid in price atoms (half-atom resolution).
-    pub(crate) fn half_atoms(self) -> f64 {
-        self.0 as f64 / 2.0
+    /// Exact twice-mid for bounds on execution prices.
+    pub(crate) fn twice_atoms(self) -> i128 {
+        self.0
     }
 
     /// Value the signed inventory in settlement currency at this exact BBO.
@@ -585,6 +585,35 @@ impl MakerFee {
         let notional = Interval::from_integer(notional_atoms)
             .div_positive(Interval::from_integer(money_units)).ok()?;
         official.add(notional.mul(self.fee_residual_rate).ok()?).ok()
+    }
+
+    /// A sweep identifies total notional but can trade at several prices.
+    /// Rounding the average price's fee does not enclose separately
+    /// rounded fills. The unrounded total is linear. At most one fee
+    /// quantum per quantity atom can be lost or added, and the result is
+    /// an integer number of quanta. Integral rates on the execution grid
+    /// incur no rounding. Only the uncalibrated taker schedule applies.
+    pub(crate) fn sweep_fee(self, notional: Interval, atoms: i64) -> Result<Interval> {
+        if self.rate_millibp < 0 || atoms <= 0 || self.fee_residual_rate != Interval::point(0.0)
+            || notional.lower <= 0.0 || self.units_per_money <= 0
+        {
+            return Err("Unknown: invalid taker fee basis".into());
+        }
+        if self.rate_millibp == 0 { return Ok(Interval::point(0.0)); }
+        let units = Interval::from_integer(self.units_per_money);
+        let rate = i128::from(self.rate_millibp);
+        let denominator = crate::contracts::FEE_RATE_DENOMINATOR;
+        let raw = notional.mul(units)?.mul(Interval::from_integer(rate))?
+            .div_positive(Interval::from_integer(denominator))?;
+        let exact = i128::from(self.tick_atoms).checked_mul(self.notional_multiplier)
+            .and_then(|v| v.checked_mul(rate)).and_then(|v| v.checked_mul(self.finer))
+            .zip(denominator.checked_mul(self.coarser))
+            .is_some_and(|(n, d)| d > 0 && n % d == 0);
+        if exact { return raw.div_positive(units); }
+        let count = Interval::from_integer(i128::from(atoms));
+        let low = raw.sub(count)?.lower.ceil().max(0.0);
+        let high = raw.add(count)?.upper.floor();
+        Interval::new(low, high)?.div_positive(units)
     }
 
     /// Per-lot valuation with an envelope for official fee rounding under

@@ -820,10 +820,6 @@ impl Counting {
 /// The stopping set of a counting extension.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StopRule {
-    /// Only the horizon ends the count (a reference the tests compare the
-    /// production stopping rules against).
-    #[cfg(test)]
-    Horizon,
     /// The first public print or public touch move ends it, or the horizon
     /// if earlier. A public event carries its economic BBO (a print always
     /// does, unchanged or not; a shift moves it); a mark that resolves an
@@ -839,18 +835,10 @@ pub(crate) enum StopRule {
     FreezeCountAtFirstPrintOrShift,
 }
 
-impl StopRule {
-    fn stops(self, mark: &JointMark) -> bool {
-        match self {
-            #[cfg(test)]
-            Self::Horizon => false,
-            Self::FirstPrintOrShift | Self::FreezeCountAtFirstPrintOrShift => {
-                let own = mark.changes.iter().any(|change| matches!(change,
-                    Change::Resolve { .. } | Change::Receipt { .. } | Change::Reduction { .. }));
-                !own && mark.changes.iter().any(|change| matches!(change, Change::EconomicBbo(_)))
-            }
-        }
-    }
+fn is_public_event(mark: &JointMark) -> bool {
+    let own = mark.changes.iter().any(|change| matches!(change,
+        Change::Resolve { .. } | Change::Receipt { .. } | Change::Reduction { .. }));
+    !own && mark.changes.iter().any(|change| matches!(change, Change::EconomicBbo(_)))
 }
 
 /// Targets at or above this index name the absorbing stopped row of the
@@ -1187,7 +1175,7 @@ fn physical_successor(
         (None, None) => 0.0,
         _ => return Err("Unknown: a mark changes whether X is identified".into()),
     };
-    let freezes = counting.is_some_and(|counting| counting.stop == StopRule::FreezeCountAtFirstPrintOrShift && counting.stop.stops(mark));
+    let freezes = counting.is_some_and(|counting| counting.stop == StopRule::FreezeCountAtFirstPrintOrShift && is_public_event(mark));
     let counts = match (counting, counted) {
         (Some(counting), Some(counts)) => [0, 1].map(|side| counting.targets[side].map(|_| {
             counts[side] | if frozen || freezes { COUNT_FROZEN } else { 0 }
@@ -1217,17 +1205,6 @@ fn value_successor(
 ) -> Result<Successor> {
     let state = ModelState { print_exit: false, core: physical.core, phase: physical.phase, funding_cursor: from.funding_cursor };
     Ok(Successor { state, reward, maker, x_increment })
-}
-
-/// The successor of one mark under a reaction policy and its reward, as
-/// the rows apply it (no counting extension): what a policy improvement
-/// scores per candidate reaction.
-#[cfg(test)]
-pub(crate) fn mark_successor(
-    from: &ModelState, mark: &JointMark, policy: &dyn ReactivePolicy, economics: &RowEconomics<'_>,
-) -> Result<(ModelState, ValueVector)> {
-    let successor = apply_mark(from, mark, policy, economics, None)?;
-    Ok((successor.state, successor.reward))
 }
 
 fn unknown(error: &str) -> bool {
@@ -1279,7 +1256,7 @@ impl NodeRow {
             for mark in marks.iter() {
                 let target = states.translated_target(mark.target, offset)?;
                 let actual = self.reward_marks.get(&target)?;
-                if actual.rate != mark.rate || actual.first != mark.first
+                if actual.rate != mark.rate || actual.rate_bounds != mark.rate_bounds || actual.first != mark.first
                     || actual.second != mark.second || actual.maker != mark.maker || actual.common_cash != mark.common_cash {
                     return None;
                 }
@@ -1476,7 +1453,7 @@ fn node_row(
                 row.truncated = true;
                 break 'event_pass;
             }
-            let stopped = counting.filter(|counting| counting.stop == StopRule::FirstPrintOrShift && counting.stop.stops(mark));
+            let stopped = counting.filter(|counting| counting.stop == StopRule::FirstPrintOrShift && is_public_event(mark));
             // Only the pre-admitted final slot needs a separate lookup.
             // Normal successors factor and probe the family just once.
             let existing = if *final_slot && retain_rewards && policy.wealth_is_final(&actual_target.core) {
@@ -1498,18 +1475,20 @@ fn node_row(
                     }
                 }
             };
-            if retain_rewards && flux > 0.0 {
+            let weight = Interval::point(rate).scale(mark.probability)?;
+            if retain_rewards {
                 use crate::control::value::reward_moments::RewardEdge;
                 if !row.reward_marks.contains_key(&target) {
                     // One aggregate per successor, entry and node counted.
                     work.reserve_memory(std::mem::size_of::<(usize, RewardEdge)>().saturating_mul(2))?;
                 }
                 let edge = row.reward_marks.entry(target).or_insert_with(|| RewardEdge::new(target));
-                edge.absorb(flux, successor.reward.profit)?;
-                edge.maker = edge.maker.add(successor.maker.scale(flux)?)?;
+                edge.absorb_weighted(flux, weight, successor.reward.profit)?;
+                if successor.maker.lower < 0.0 { return Err("negative Maker notional".into()); }
+                edge.maker = edge.maker.add(successor.maker.mul(weight)?.max(Interval::point(0.0)))?;
             }
-            row.reward = row.reward.add(scored.scale(flux)?)?;
-            row.components = row.components.add(&successor.reward.scale(Interval::point(flux))?)?;
+            row.reward = row.reward.add(scored.mul(weight)?)?;
+            row.components = row.components.add(&successor.reward.scale(weight)?)?;
             if target == index {
                 row.self_increment += flux * successor.x_increment;
             } else {
@@ -1647,11 +1626,35 @@ impl PriorRows {
     }
 }
 
+/// Why the ordinary graph stopped expanding, independently of whether
+/// the remaining rows later received boundary certificates.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum ExpansionStop {
+    Frontier,
+    ProjectedWork,
+    ProjectedTime,
+    ProjectedMemory,
+    RefusedWork,
+    RefusedMemory,
+    TruncatedRow,
+}
+
+impl From<crate::control::inventory::ResourceRefusal> for ExpansionStop {
+    fn from(reason: crate::control::inventory::ResourceRefusal) -> Self {
+        use crate::control::inventory::ResourceRefusal;
+        match reason {
+            ResourceRefusal::Memory => Self::RefusedMemory,
+            ResourceRefusal::Work => Self::RefusedWork,
+        }
+    }
+}
+
 /// One frozen policy on an append-only representation. Canonical row
 /// numbers never change, so new Funding cursors and other policies only
 /// extend the suffix. Pack CSR once after closure or interruption.
 #[derive(Default)]
 pub(crate) struct RowAssembly {
+    pub(crate) stop: Option<ExpansionStop>,
     pub(crate) prior_rows: Option<Arc<PriorRows>>,
     pub(crate) reused: usize,
     built: Vec<BuiltRow>,
@@ -1756,11 +1759,17 @@ impl RowAssembly {
         // Work for the reverse graph, SCC bounds, sparse propagation and
         // publication must still fit after each expansion. Measure the cost
         // of the actual rows here, not a machine-specific state limit.
-        let started = std::time::Instant::now();
-        let initial_work = work.remaining();
-        let initial_bytes = work.admitted();
+        let initial_bytes = work.held_bytes();
         let mut fastest = self.fastest;
         let mut edges = self.edges;
+        // An absorbing Keep needs no prediction and consumes no event
+        // work. Its elapsed setup time cannot estimate the cost of a
+        // Post row. Start extrapolating after the first nonterminal
+        // support has had a chance to pass actual resource admission.
+        self.stop = None;
+        let mut priced_rows = 0usize;
+        let mut sampling_start = std::time::Instant::now();
+        let mut sampling_work = work.remaining();
         let mut next = 0;
         let mut priority = std::collections::BTreeSet::<(u8, u64, std::cmp::Reverse<usize>)>::new();
         // Per state: reach mass, own boundary width ΔV (negative: not yet
@@ -1792,9 +1801,10 @@ impl RowAssembly {
                         && f64::from_bits(key) * reach[index - first].cost
                             <= budget / frontier_size as f64))
             {
+                self.stop = Some(ExpansionStop::Frontier);
                 break;
             }
-            if retain_rewards && next > 0 {
+            if retain_rewards && priced_rows > 0 {
                 let size = representatives.nodes.len();
                 let sparse = size.saturating_add(edges);
                 let certification = sparse.saturating_mul(2).saturating_mul(2);
@@ -1806,8 +1816,8 @@ impl RowAssembly {
                 let propagation = sparse.saturating_add(size).saturating_mul(steps.max(1));
                 let publication = size.saturating_mul(2);
                 let finish = certification.saturating_add(propagation).saturating_add(publication);
-                let spent = initial_work.saturating_sub(work.remaining());
-                let next_row = spent.div_ceil(next).max(1);
+                let spent = sampling_work.saturating_sub(work.remaining());
+                let next_row = spent.div_ceil(priced_rows).max(1);
                 // A rolling terminal reads one certificate per built row.
                 // It never constructs a second disposal generator.
                 let disposal = if self.shared_horizon_ns.is_some() { next } else { disposal_horizon.map_or(0, |duration| {
@@ -1833,14 +1843,20 @@ impl RowAssembly {
                 // these rows were admitted. The projection only orders
                 // work; every later buffer still faces real admission, and
                 // a refusal there is Unknown, never an overrun.
-                let expansion_bytes = work.admitted().saturating_sub(initial_bytes);
-                if work.remaining() <= required || work.time_left().is_some_and(|left| {
-                    let elapsed = started.elapsed().as_nanos();
-                    let projected = elapsed.saturating_mul(required as u128) / spent.max(1) as u128;
-                    left.as_nanos() <= projected
-                }) || work.memory_left().is_some_and(|left| left <= expansion_bytes) {
-                    break;
-                }
+                let expansion_bytes = work.held_bytes().saturating_sub(initial_bytes);
+                self.stop = if work.remaining() <= required {
+                    Some(ExpansionStop::ProjectedWork)
+                } else if work.time_left().is_some_and(|left| {
+                    let elapsed = sampling_start.elapsed().as_nanos();
+                    spent > 0 && left.as_nanos() <= elapsed.saturating_mul(required as u128) / spent as u128
+                }) {
+                    Some(ExpansionStop::ProjectedTime)
+                } else if work.memory_left().is_some_and(|left| left <= expansion_bytes) {
+                    Some(ExpansionStop::ProjectedMemory)
+                } else {
+                    None
+                };
+                if self.stop.is_some() { break; }
             }
             let index = if let Some(&seed) = order.get(next) {
                 seed
@@ -1850,7 +1866,11 @@ impl RowAssembly {
             } else { next };
             let refused = work.refusals();
             if let Err(reason) = work.reserve_memory(std::mem::size_of::<NodeRow>()) {
-                if retain_rewards && work.refused_since(refused) { work.recovered(); break; }
+                if retain_rewards && work.refused_since(refused) {
+                    self.stop = work.refusals().since(refused).map(ExpansionStop::from);
+                    work.recovered();
+                    break;
+                }
                 return Err(reason);
             }
             let state = representatives.nodes[index].state();
@@ -1860,6 +1880,11 @@ impl RowAssembly {
                 reach[index - first].p = -1.0;
                 next += 1;
                 continue;
+            }
+            let sample = retain_rewards && !policy.wealth_is_final(&state.core);
+            if sample && priced_rows == 0 {
+                sampling_start = std::time::Instant::now();
+                sampling_work = work.remaining();
             }
             let restored = match &self.prior_rows {
                 Some(cache) if retain_rewards && counting.is_none() =>
@@ -1874,6 +1899,7 @@ impl RowAssembly {
             let row = match result {
                 Ok(row) => Ok(row),
                 Err(_) if work.refused_since(refused) => {
+                    self.stop = work.refusals().since(refused).map(ExpansionStop::from);
                     work.recovered();
                     break;
                 }
@@ -1882,6 +1908,9 @@ impl RowAssembly {
             };
             let truncated = row.as_ref().is_ok_and(|row| row.truncated)
                 && !state.core.liquidation(economics.pricing.contract)?;
+            if sample && row.is_ok() && !truncated {
+                priced_rows += 1;
+            }
             if retain_rewards {
                 let added = representatives.nodes.len() - first - reach.len();
                 if added > 0 {
@@ -1996,6 +2025,7 @@ impl RowAssembly {
             }
             next += 1;
             if truncated {
+                self.stop = Some(ExpansionStop::TruncatedRow);
                 break;
             }
         }
@@ -2208,13 +2238,15 @@ impl JointRows {
     /// boundary: no finite continuation is attributed to it. A row
     /// reaching an uncertified row stays Unknown without rejecting any
     /// other row. Reverse reachability, O(rows + entries).
-    pub(crate) fn certified(&self, boundary: &[bool], work: &mut dyn SolverWork) -> Result<Vec<bool>> {
+    /// The second column identifies one reachable uncertified dependency
+    /// per refused root. Reuse the reverse-graph fill cursor for it.
+    pub(crate) fn certified(&self, boundary: &[bool], work: &mut dyn SolverWork) -> Result<(Vec<bool>, Vec<usize>)> {
         let n = self.len();
         if boundary.len() != n {
             return Err("boundary certificate mask does not match the rows".into());
         }
         work.charge(n.saturating_add(self.column.len()))?;
-        reserve_solver_items::<usize>(work, n.saturating_mul(2).saturating_add(self.column.len()))?;
+        reserve_solver_items::<usize>(work, n.saturating_mul(3).saturating_add(2).saturating_add(self.column.len()))?;
         let mut incoming = vec![0usize; n + 1];
         for &target in &self.column {
             incoming[target + 1] += 1;
@@ -2231,13 +2263,18 @@ impl JointRows {
                 fill[target] += 1;
             }
         }
+        reserve_solver_items::<bool>(work, n)?;
+        fill.truncate(n);
+        fill.fill(usize::MAX);
         let mut certified = vec![true; n];
-        let mut stack: Vec<usize> = (0..n).filter(|&i| match self.status[i] {
+        let mut stack = Vec::with_capacity(n);
+        stack.extend((0..n).filter(|&i| match self.status[i] {
             RowStatus::Built => false,
             RowStatus::Unbuilt | RowStatus::StoppedPrint => !boundary[i],
             RowStatus::Missing(_) => true,
-        }).collect();
+        }));
         for &i in &stack {
+            fill[i] = i;
             certified[i] = false;
         }
         // A certified boundary is a leaf: its (truncated) entries are
@@ -2247,11 +2284,12 @@ impl JointRows {
             for &i in &source[incoming[j]..incoming[j + 1]] {
                 if certified[i] && !leaf(i) {
                     certified[i] = false;
+                    fill[i] = fill[j];
                     stack.push(i);
                 }
             }
         }
-        Ok(certified)
+        Ok((certified, fill))
     }
 
     /// The rows `keep` (ascending, closed: every successor of a kept row
@@ -2357,43 +2395,6 @@ impl JointRows {
             }
         }
         bytes
-    }
-
-    /// Rows from CSR off-diagonal rates and scored rewards: the diagonal is
-    /// minus each row's departure (rows sum to zero), every row is built,
-    /// no components, price increment or stopped rows. The generator
-    /// structure is validated (nonnegative finite off-diagonal entries,
-    /// distinct sorted columns, no stored diagonal). The tests' constructor
-    /// of small known generators.
-    #[cfg(test)]
-    pub(crate) fn from_csr(row_start: Vec<usize>, column: Vec<usize>, rate: Vec<f64>, reward: Vec<Interval>) -> Result<Self> {
-        let n = reward.len();
-        if row_start.len() != n + 1 || row_start.first() != Some(&0) || row_start.windows(2).any(|pair| pair[0] > pair[1])
-            || row_start.last() != Some(&column.len()) || column.len() != rate.len()
-        {
-            return Err("generator CSR shape".into());
-        }
-        let diagonal = (0..n).map(|i| -rate[row_start[i]..row_start[i + 1]].iter().sum::<f64>()).collect();
-        let rows = Self {
-            reward_rows: None,
-            row_start, column, rate, diagonal, reward,
-            components: vec![ValueVector::zero(); n],
-            price_increment: None,
-            status: vec![RowStatus::Built; n],
-            boundary_value: vec![None; n],
-            stopped: Vec::new(),
-            tilt_response: None,
-        };
-        rows.validate()?;
-        Ok(rows)
-    }
-
-    /// Attach marked monetary rows to a CSR fixture (tests of the moment
-    /// and support recursions).
-    #[cfg(test)]
-    pub(crate) fn with_reward_rows(mut self, rewards: Vec<crate::control::value::reward_moments::RewardRow>) -> Self {
-        self.reward_rows = Some(rewards);
-        self
     }
 
     pub(crate) fn len(&self) -> usize {

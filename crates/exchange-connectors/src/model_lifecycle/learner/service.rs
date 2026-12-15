@@ -445,13 +445,6 @@ impl ServiceCalibration {
         }
     }
 
-    /// Σ w of a cohort's retained observations in its `candidate` copy.
-    #[cfg(test)]
-    pub(super) fn retained_weight(&self, condition: ServiceCondition, candidate: usize) -> f64 {
-        self.cohorts.binary_search_by_key(&condition, |cohort| cohort.condition)
-            .ok().map_or(0.0, |index| self.cohorts[index].retained(candidate).value)
-    }
-
     pub(super) fn observations_for(&self, condition: ServiceCondition) -> u64 {
         self.cohorts.binary_search_by_key(&condition, |cohort| cohort.condition)
             .ok().map_or(0, |index| self.cohorts[index].observed)

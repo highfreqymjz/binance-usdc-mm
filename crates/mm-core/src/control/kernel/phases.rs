@@ -105,8 +105,8 @@ impl PhaseLaw {
             }
         };
         let mut immediate = [0.0; 3];
-        let mut phases = Vec::new();
-        let mut kept_breakpoints = Vec::new();
+        let mut phases = Vec::with_capacity(chosen.len() + 1);
+        let mut kept_breakpoints = Vec::with_capacity(chosen.len());
         let mut start: f64 = 0.0;
         let mut resolved = 0.0;
         let mut cursor = 0;
@@ -180,11 +180,15 @@ impl PhaseLaw {
         if self.phases.is_empty() {
             return Err("invalid command age or empty phase law".into());
         }
-        let mut entry = vec![0.0; self.phases.len()];
-        entry[0] = 1.0;
-        let mut posterior = self.propagate(&entry, age, work)?;
-        posterior.survival *= 1.0 - self.immediate.iter().sum::<f64>();
-        Ok(posterior)
+        crate::control::inventory::with_workspace(work,
+            |posterior: &Posterior| crate::control::inventory::vec_heap(&posterior.phases), |work| {
+                crate::control::inventory::reserve_solver_items::<f64>(work, self.phases.len())?;
+                let mut entry = vec![0.0; self.phases.len()];
+                entry[0] = 1.0;
+                let mut posterior = self.propagate(&entry, age, work)?;
+                posterior.survival *= 1.0 - self.immediate.iter().sum::<f64>();
+                Ok(posterior)
+            })
     }
 
     /// No observable answer for `seconds` from the hidden phase belief
@@ -206,19 +210,18 @@ impl PhaseLaw {
         if !(start > 0.0) {
             return Err("command phase belief has no mass".into());
         }
-        let current: Vec<f64> = from.iter().map(|p| p / start).collect();
-        let totals: Vec<f64> = self.phases.iter().map(|phase| phase.answer.iter().sum::<f64>() + phase.advance).collect();
-        let rate = totals.iter().fold(0.0_f64, |most, total| most.max(*total));
-        if seconds == 0.0 || rate == 0.0 {
-            return Ok(Posterior { phases: current, survival: 1.0, error: 0.0 });
-        }
-        let mean = rate * seconds;
-        // Only the Poisson table uses the host reservation in this
-        // sweep. Its final owner drops on either success or refusal.
-        let before = work.admitted();
-        let result = self.sweep(current, &totals, rate, mean, work);
-        work.release_scratch(work.admitted().saturating_sub(before));
-        result
+        crate::control::inventory::with_workspace(work,
+            |posterior: &Posterior| crate::control::inventory::vec_heap(&posterior.phases), |work| {
+            crate::control::inventory::reserve_solver_items::<[f64; 2]>(work, k)?;
+            let current: Vec<f64> = from.iter().map(|p| p / start).collect();
+            let totals: Vec<f64> = self.phases.iter().map(|phase| phase.answer.iter().sum::<f64>() + phase.advance).collect();
+            let rate = totals.iter().fold(0.0_f64, |most, total| most.max(*total));
+            if seconds == 0.0 || rate == 0.0 {
+                return Ok(Posterior { phases: current, survival: 1.0, error: 0.0 });
+            }
+            let mean = rate * seconds;
+            self.sweep(current, &totals, rate, mean, work)
+        })
     }
 
     fn sweep(
@@ -227,6 +230,7 @@ impl PhaseLaw {
     ) -> Result<Posterior> {
         let k = current.len();
         let mut tails = crate::control::value::PoissonTails::admitted(mean, work)?;
+        crate::control::inventory::reserve_solver_items::<[f64; 2]>(work, k)?;
         let mut accumulated = vec![0.0; k];
         let mut next = vec![0.0; k];
         let mut n: u64 = 0;
@@ -280,21 +284,9 @@ impl PhaseLaw {
         Ok(self.phases.iter().map(|phase| phase.answer[outcome]).collect())
     }
 
-    /// Log score of matured samples under this law, each predicted before it
-    /// was seen: (age in s at which the answer was observed, its outcome),
-    /// or (age reached, None) for a command censored unanswered. The score
-    /// of an answer at t > 0 is ln[(1 − Σ immediate) e₁exp(tD₀)D_y1], of an
-    /// immediate answer ln immediate_y, of a censored one the log survival.
-    /// The answer is the exchange's reply as the law defines it (send to
-    /// receipt): an effect seen earlier is a different observation and is
-    /// never scored as the answer.
-    #[cfg(test)]
-    pub(crate) fn log_score(&self, samples: &[(f64, Option<usize>)], work: &mut dyn crate::control::inventory::SolverWork) -> Result<f64> {
-        Ok(self.sample_scores(samples, work)?.iter().sum())
-    }
-
     /// The log score of each of `samples` (`log_score`).
     fn sample_scores(&self, samples: &[(f64, Option<usize>)], work: &mut dyn crate::control::inventory::SolverWork) -> Result<Vec<f64>> {
+        crate::control::inventory::reserve_solver_items::<f64>(work, samples.len())?;
         let mut scores = Vec::with_capacity(samples.len());
         for &(age, outcome) in samples {
             let value = if age == 0.0 {
@@ -304,11 +296,16 @@ impl PhaseLaw {
                     None => 1.0 - self.immediate.iter().sum::<f64>(),
                 }
             } else {
-                let mut posterior = self.unanswered_posterior(age, work)?;
-                match outcome {
-                    Some(y) => posterior.survival * posterior.condition(&self.answer_rates(y)?)?,
-                    None => posterior.survival,
-                }
+                crate::control::inventory::with_workspace(work, |_| 0, |work| {
+                    let mut posterior = self.unanswered_posterior(age, work)?;
+                    Ok(match outcome {
+                        Some(y) => {
+                            crate::control::inventory::reserve_solver_items::<f64>(work, self.phases.len())?;
+                            posterior.survival * posterior.condition(&self.answer_rates(y)?)?
+                        }
+                        None => posterior.survival,
+                    })
+                })?
             };
             if !(value > 0.0) {
                 return Err("Unknown: a matured command sample has zero probability under the phase law".into());
@@ -330,8 +327,10 @@ impl PhaseLaw {
             let value = if time == 0.0 {
                 self.immediate.iter().sum::<f64>()
             } else {
-                let mut posterior = self.unanswered_posterior(time, work)?;
-                posterior.survival * posterior.condition(&rates)?
+                crate::control::inventory::with_workspace(work, |_| 0, |work| {
+                    let mut posterior = self.unanswered_posterior(time, work)?;
+                    Ok(posterior.survival * posterior.condition(&rates)?)
+                })?
             };
             if !(value > 0.0) {
                 return Err("command phase law gives no density to its own formation mass".into());
@@ -345,9 +344,13 @@ impl PhaseLaw {
     pub(crate) fn nested_breakpoints(
         law: &ConfirmationLatencyLaw, operation: CommandOperation, work: &mut dyn crate::control::inventory::SolverWork,
     ) -> Result<Vec<Vec<f64>>> {
-        let mut family = Vec::new();
-        let last = Self::merge_until(law, operation, 1, work, |points| {
+        let n = law.answered[index(operation)].len();
+        crate::control::inventory::reserve_solver_items::<Vec<f64>>(work, n)?;
+        let mut family = Vec::with_capacity(n);
+        let last = Self::merge_until(law, operation, 1, work, |points, work| {
+            crate::control::inventory::reserve_solver_items::<f64>(work, points.len())?;
             family.push(points.to_vec());
+            Ok(())
         })?;
         family.push(last);
         family.reverse();
@@ -359,15 +362,19 @@ impl PhaseLaw {
     /// store the finer sets or evaluate any coarser set.
     pub(crate) fn merge_until(
         law: &ConfirmationLatencyLaw, operation: CommandOperation, target: usize,
-        work: &mut dyn crate::control::inventory::SolverWork, mut finer: impl FnMut(&[f64]),
+        work: &mut dyn crate::control::inventory::SolverWork, mut finer: impl FnMut(&[f64], &mut dyn crate::control::inventory::SolverWork) -> Result<()>,
     ) -> Result<Vec<f64>> {
         let points = &law.answered[index(operation)];
+        // Atoms, current and trial breakpoints, one candidate law and
+        // its answer rates. The last phase can be an unresolved tail.
+        crate::control::inventory::reserve_solver_items::<(Phase, [f64; 6])>(work, points.len().saturating_add(1))?;
         let mut held = 0.0;
-        let atoms: Vec<(f64, f64)> = points.iter().filter_map(|point| {
+        let mut atoms = Vec::with_capacity(points.len());
+        atoms.extend(points.iter().filter_map(|point| {
             let mass = (point.point - held).max(0.0);
             held = held.max(point.point);
             (mass > 0.0).then_some((point.mean_seconds, mass))
-        }).collect();
+        }));
         let mut current: Vec<f64> = points.iter().map(|point| point.seconds).collect();
         if current.is_empty() {
             return Err("Unknown: the command has no resolution clock".into());
@@ -393,7 +400,7 @@ impl PhaseLaw {
                 }
             }
             let Some((_, removed)) = best else { break };
-            finer(&current);
+            finer(&current, work)?;
             current.remove(removed);
         }
         Ok(current)
@@ -411,7 +418,8 @@ impl PhaseLaw {
     ) -> Result<Vec<(usize, Vec<f64>)>> {
         let installed = candidates.get(incumbent).ok_or("no incumbent phase candidate")?;
         let base = Self::of(law, operation, Some(installed))?.sample_scores(samples, work)?;
-        let mut differences = Vec::new();
+        crate::control::inventory::reserve_solver_items::<(usize, Vec<f64>)>(work, candidates.len())?;
+        let mut differences = Vec::with_capacity(candidates.len());
         // Refinement splits a residence interval or isolates the atom at zero.
         // Keep only the current law and stop constructing laws on refusal.
         for (index, candidate) in candidates.iter().enumerate() {
@@ -420,7 +428,7 @@ impl PhaseLaw {
             let refused = work.refusals();
             let mut scores = match phases.sample_scores(samples, work) {
                 Ok(scores) => scores,
-                Err(_) if work.refused_since(refused) => { work.recovered(); break },
+                Err(_) if !differences.is_empty() && work.refused_since(refused) => { work.recovered(); break },
                 Err(reason) => return Err(reason),
             };
             for (score, old) in scores.iter_mut().zip(&base) { *score -= *old; }

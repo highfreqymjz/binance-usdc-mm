@@ -63,10 +63,10 @@ pub trait SolverWork {
     /// (headroom less admissions not yet observed), when the budget reads
     /// one; None: no reading, no memory projection.
     fn memory_left(&self) -> Option<u64> { None }
-    /// Bytes admitted through this budget so far.
-    fn admitted(&self) -> u64 { 0 }
-    /// Return a contiguous suffix of temporary admissions after its
-    /// final owner drops. Cumulative admission statistics do not rewind.
+    /// Outstanding reservations. A nested scratch release must not be
+    /// counted a second time by the enclosing owner.
+    fn held_bytes(&self) -> u64 { 0 }
+    /// Return temporary admissions after their final owner drops.
     fn release_scratch(&mut self, _bytes: u64) {}
     fn elapsed(&self) -> std::time::Duration { std::time::Duration::ZERO }
     /// The refusals this budget has given.
@@ -115,7 +115,7 @@ pub fn thread_cpu_ns() -> Option<u64> {
 /// A plain work counter, for unbounded budgets and numerical callers that
 /// never classify a failure: it has no room to count refusals and reports
 /// none. A finite budget whose exhaustion a caller classifies is
-/// `WorkUnits` (or `ResourceLimitedWork`).
+/// `ResourceLimitedWork`.
 impl SolverWork for usize {
     fn remaining(&self) -> usize { *self }
     fn charge(&mut self, amount: usize) -> Result<()> {
@@ -126,34 +126,6 @@ impl SolverWork for usize {
     fn refusals(&self) -> Refusals { Refusals::default() }
     fn refuse(&mut self, _refusal: ResourceRefusal) {}
     fn recovered(&mut self) {}
-}
-
-/// A finite work count that counts its refusals.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WorkUnits {
-    remaining: usize,
-    refused: Refusals,
-}
-
-impl WorkUnits {
-    pub fn new(units: usize) -> Self {
-        Self { remaining: units, refused: Refusals::default() }
-    }
-}
-
-impl SolverWork for WorkUnits {
-    fn remaining(&self) -> usize { self.remaining }
-    fn charge(&mut self, amount: usize) -> Result<()> {
-        let charged = self.remaining.charge(amount);
-        if charged.is_err() {
-            self.refuse(ResourceRefusal::Work);
-        }
-        charged
-    }
-    fn reserve(&mut self, _additional_bytes: usize) -> Result<()> { Ok(()) }
-    fn refusals(&self) -> Refusals { self.refused }
-    fn refuse(&mut self, refusal: ResourceRefusal) { self.refused.record(refusal); }
-    fn recovered(&mut self) { self.refused.recover(); }
 }
 
 /// The caller supplies resource observations from the running deployment.
@@ -183,6 +155,8 @@ pub struct ResourceLimitedWork {
     release: Option<fn(u64)>,
     /// Cumulative admissions, including scratch already returned to the host.
     admitted_bytes: u64,
+    held_bytes: u64,
+    peak_bytes: u64,
     largest_admission: u64,
     /// The refusals given (`SolverWork::refusals`).
     refused: Refusals,
@@ -201,7 +175,7 @@ impl ResourceLimitedWork {
         let deadline = started.checked_add(duration).ok_or("solver time budget overflow")?;
         Ok(Self {
             remaining: maximum, deadline, check, started, charged: 0, next_read: 0, last_read: None,
-            release: None, admitted_bytes: 0, largest_admission: 0, refused: Refusals::default(), headroom: None,
+            release: None, admitted_bytes: 0, held_bytes: 0, peak_bytes: 0, largest_admission: 0, refused: Refusals::default(), headroom: None,
         })
     }
 
@@ -263,9 +237,10 @@ impl ResourceLimitedWork {
         checked
     }
 
-    /// Bytes admitted through this budget so far: an upper bound of the
-    /// solve's peak reserved solver memory (the host divides it by the published
-    /// table's states for the measured b_state of §7, d_mem = ⌊B/b_state⌋).
+    /// High water of simultaneously reserved buffers, distinct from RSS.
+    pub fn peak_bytes(&self) -> u64 { self.peak_bytes }
+
+    /// Allocation traffic including returned scratch.
     pub fn admitted_bytes(&self) -> u64 {
         self.admitted_bytes
     }
@@ -286,9 +261,15 @@ impl ResourceLimitedWork {
 impl SolverWork for ResourceLimitedWork {
     fn elapsed(&self) -> std::time::Duration { self.started.elapsed() }
     fn memory_left(&self) -> Option<u64> { self.headroom.and_then(|headroom| headroom()) }
-    fn admitted(&self) -> u64 { self.admitted_bytes }
+    fn held_bytes(&self) -> u64 { self.held_bytes }
     fn release_scratch(&mut self, bytes: u64) {
-        if bytes != 0 && let Some(release) = self.release { release(bytes); }
+        if bytes == 0 { return; }
+        let Some(left) = self.held_bytes.checked_sub(bytes) else {
+            debug_assert!(false, "solver scratch exceeds outstanding admission");
+            return;
+        };
+        self.held_bytes = left;
+        if let Some(release) = self.release { release(bytes); }
     }
     fn time_left(&self) -> Option<std::time::Duration> {
         Some(self.deadline.saturating_duration_since(std::time::Instant::now()))
@@ -317,6 +298,8 @@ impl SolverWork for ResourceLimitedWork {
         }
         let bytes = u64::try_from(additional_bytes).unwrap_or(u64::MAX);
         self.admitted_bytes = self.admitted_bytes.saturating_add(bytes);
+        self.held_bytes = self.held_bytes.saturating_add(bytes);
+        self.peak_bytes = self.peak_bytes.max(self.held_bytes);
         self.largest_admission = self.largest_admission.max(bytes);
         Ok(())
     }
@@ -329,6 +312,21 @@ impl SolverWork for ResourceLimitedWork {
     fn recovered(&mut self) {
         self.refused.recover();
     }
+}
+
+/// Use only around a computation whose only escaping allocations are
+/// in its return value (never around writes into a cache). Inner scopes
+/// have already released their temporaries before the outer measurement.
+pub(crate) fn with_workspace<T>(
+    work: &mut dyn SolverWork, retained: impl FnOnce(&T) -> u64,
+    compute: impl FnOnce(&mut dyn SolverWork) -> Result<T>,
+) -> Result<T> {
+    let before = work.held_bytes();
+    let result = compute(work);
+    let output = result.as_ref().map_or(0, retained);
+    let reserved = work.held_bytes().saturating_sub(before);
+    work.release_scratch(reserved.saturating_sub(output));
+    result
 }
 
 /// Heap bytes of a Vec's buffer, exact: its capacity times the element
@@ -350,13 +348,26 @@ pub(crate) fn string_heap(text: &String) -> u64 {
 /// header (parent pointer, index and length). The entries' own heap is the
 /// caller's to add.
 pub(crate) fn btree_heap<K, V>(map: &std::collections::BTreeMap<K, V>) -> u64 {
-    if map.is_empty() {
+    tree_bytes::<K, V>(map.len())
+}
+
+pub(crate) fn tree_bytes<K, V>(len: usize) -> u64 {
+    if len == 0 {
         return 0;
     }
     let node = 11 * (std::mem::size_of::<K>() + std::mem::size_of::<V>())
         + 12 * std::mem::size_of::<usize>() + std::mem::size_of::<usize>() + 2 * std::mem::size_of::<u16>();
-    let nodes = map.len() / 5 + 1;
+    let nodes = len / 5 + 1;
     u64::try_from(nodes.saturating_mul(node)).unwrap_or(u64::MAX)
+}
+
+pub(crate) fn reserve_tree_entry<K, V>(work: &mut dyn SolverWork, map: &std::collections::BTreeMap<K, V>) -> Result<()> {
+    let len = map.len().checked_add(1).ok_or("tree size overflow")?;
+    let extra = tree_bytes::<K, V>(len) - btree_heap(map);
+    if extra == 0 {
+        return Ok(());
+    }
+    work.reserve(usize::try_from(extra).map_err(|_| "tree allocation overflow")?)
 }
 
 pub(crate) fn reserve_solver_items<T>(work: &mut dyn SolverWork, count: usize) -> Result<()> {
@@ -369,18 +380,6 @@ pub(crate) fn reserve_solver_buffers(work: &mut dyn SolverWork, buffers: &[(usiz
             .ok_or("inventory allocation size overflow")
     })?;
     work.reserve(bytes)
-}
-
-/// The point an enclosure holds, when the enclosure is only the outward
-/// rounding of a computed point: its width is within sixteen units in the
-/// last place of its magnitude (a handful of rounded operations on point
-/// inputs). An enclosure wider than that is a range, not a point, and has
-/// no point value: its center is never used as one (final design §14).
-pub(super) fn validate_solver_settings(maximum_work: usize, poisson_tail: f64) -> Result<()> {
-    if maximum_work == 0 || !(0.0 < poisson_tail && poisson_tail < 1.0) {
-        return Err("invalid inventory solver budget or numerical tolerance".into());
-    }
-    Ok(())
 }
 
 /// Validate the solver budget settings.
@@ -409,7 +408,6 @@ pub struct InventoryFunding {
 pub struct InventoryBoundary {
     /// Funded signed inventory domain in lots. Terminal values live in the conditional exit evidence.
     pub inventory_lattice: std::ops::RangeInclusive<i64>,
-    pub poisson_tail_tolerance: f64,
     pub maximum_solver_work: usize,
     /// Upper bound on place, amend, cancel and reduce requests through T,
     /// derived from fixed-window request caps and the time-accounting envelope.
@@ -442,7 +440,7 @@ impl InventoryBoundary {
     }
 
     pub(super) fn validate(&self) -> Result<()> {
-        validate_solver_settings(self.maximum_solver_work, self.poisson_tail_tolerance)?;
+        validate_solver_budget(self.maximum_solver_work)?;
         if self.inventory_lattice.is_empty() {
             return Err("empty inventory boundary".into());
         }

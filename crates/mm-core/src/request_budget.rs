@@ -115,7 +115,7 @@ pub const DOCUMENTED_MAXIMUM_BAN_MS: u64 = 3 * 24 * 3600 * 1000;
 /// for `maximum_ms` at once. A `Retry-After` is always honoured as given: the
 /// cooldown never ends before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+#[serde(deny_unknown_fields)]
 pub struct ThrottlePolicy {
     pub margin_ms: u64,
     pub maximum_ms: u64,

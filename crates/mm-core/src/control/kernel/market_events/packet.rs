@@ -125,7 +125,7 @@ fn put(map: &mut Distribution, x: Impact, mass: f64, work: &mut dyn SolverWork) 
     }
     if !map.contains_key(&x) {
         // Reserve the atom and tree node overhead before allocation.
-        reserve_solver_items::<(Impact, f64)>(work, 3)?;
+        crate::control::inventory::reserve_tree_entry(work, map)?;
     }
     *map.entry(x).or_default() += mass;
     Ok(())
@@ -227,7 +227,8 @@ pub(super) fn compose(
         if weight == 0. {
             return Ok(());
         }
-        let mut power = Distribution::from([(Impact::default(), 1.)]);
+        let mut power = Distribution::new();
+        put(&mut power, Impact::default(), 1., work)?;
         let mut size = 0;
         for &(k, n) in &law.packet_sizes {
             while size < k {
@@ -243,13 +244,19 @@ pub(super) fn compose(
                         put(&mut next, head.add(label, &caps)?, p * q, work)?;
                     }
                 }
+                // Only two consecutive convolution powers coexist.
+                let bytes = crate::control::inventory::btree_heap(&power);
                 power = next;
+                work.release_scratch(bytes);
                 size += 1;
             }
             for (&x, &p) in &power {
                 put(&mut all, x, p * (n as f64 / den as f64) * weight, work)?;
             }
         }
+        let bytes = crate::control::inventory::btree_heap(&power);
+        drop(power);
+        work.release_scratch(bytes);
         Ok(())
     };
     mix(single, 1. - rho)?;

@@ -117,6 +117,9 @@ pub struct OrderBelief {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct ReportCut {
     key: OrderKey,
+    /// Newly identified executions of this generation since the last
+    /// resting FIFO update. The order's cumulative quantity spans amendments.
+    pending_atoms: i64,
     native: Option<u64>,
     ms: Option<u64>,
 }
@@ -137,9 +140,6 @@ impl ReportCut {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionBelief {
-    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
-    reached_generations: std::collections::BTreeSet<OrderKey>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     report_cuts: Vec<ReportCut>,
     #[serde(with = "order_beliefs")]
     pub orders: Arc<BTreeMap<OrderKey, OrderBelief>>,
@@ -227,17 +227,22 @@ pub struct OrderFact {
 }
 
 impl ExecutionBelief {
-    pub(crate) fn reached(&mut self, key: OrderKey, fill: &crate::ledger::Trade) {
-        self.reached_generations.insert(key);
+    pub(crate) fn reached(&mut self, key: OrderKey, fill: &crate::ledger::Trade) -> Result<()> {
+        if fill.quantity <= 0 {
+            return Err("invalid FIFO report quantity".into());
+        }
         let ms = fill.execution_ms.filter(|&t| t != 0);
         if let Some(cut) = self.report_cuts.iter_mut().find(|c| c.key == key) {
+            cut.pending_atoms = cut.pending_atoms.checked_add(fill.quantity)
+                .ok_or("FIFO report quantity overflow")?;
             // If any report lacks an endpoint, that coordinate alone cannot
             // establish order for the whole generation.
             cut.native = cut.native.zip(fill.native_trade_id).map(|(a,b)| a.max(b));
             cut.ms = cut.ms.zip(ms).map(|(a,b)| a.max(b));
         } else {
-            self.report_cuts.push(ReportCut { key, native: fill.native_trade_id, ms });
+            self.report_cuts.push(ReportCut { key, pending_atoms: fill.quantity, native: fill.native_trade_id, ms });
         }
+        Ok(())
     }
 
     pub(crate) fn invalidate_public_queues(&mut self) {
@@ -329,7 +334,8 @@ impl ExecutionBelief {
             // in the effect millisecond may precede this generation.
             let after_entry = fact.resting && self.depth_ms.zip(fact.effective_ms)
                 .is_some_and(|(depth, effect)| depth > effect);
-            let reached = self.reached_generations.contains(&key) || prior.is_some_and(|p| p.queue_track.as_ref().is_some_and(|t| t.reached));
+            let report = self.report_cuts.iter_mut().find(|cut| cut.key == key);
+            let reached = report.is_some();
             let revised = prior.is_some_and(|p| p.conditioned_effect_ms != fact.effective_ms);
             let prior_same = prior.filter(|p| p.resting && !revised).and_then(|p| p.same_level_ahead_lots);
             let same_level_ahead_lots = if reached {
@@ -392,13 +398,16 @@ impl ExecutionBelief {
                 // A placement not yet confirmed has no queue position.
                 queue_ahead = None;
                 queue_track = None;
-            } else if reached {
+            } else if let Some(report) = report {
                 // Price-time priority: the order was reached, so no external
                 // lot is ahead of it, and later arrivals join behind. The
                 // service past the front the filter carried (U given A = 0)
                 // loses the lots this report states; what is left is still
                 // matched and unreported.
-                let reported = filled_lots - prior.map_or(0, |prior| prior.filled_lots);
+                if report.pending_atoms < 0 || report.pending_atoms % lot != 0 || report.pending_atoms > fact.filled_atoms {
+                    return Err("FIFO report conflicts with booked order quantity".into());
+                }
+                let reported = std::mem::take(&mut report.pending_atoms) / lot;
                 let held = QueueBelief::reached_after_report(prior.and_then(|prior| prior.queue_ahead.as_ref()), reported);
                 // A confirmed front is not evidence of zero hidden fills
                 // after an ambiguous print or a gap in the public stream.
@@ -553,9 +562,8 @@ impl ExecutionBelief {
             Arc::make_mut(&mut self.orders)
                 .retain(|key, _| seen.contains(key) || unresolved_ids.contains(&key.id));
         }
-        self.reached_generations.retain(|key| seen.contains(key) || facts.iter().any(|fact|
-            fact.order_id == key.id && fact.generation <= key.generation));
-        self.report_cuts.retain(|cut| self.reached_generations.contains(&cut.key));
+        self.report_cuts.retain(|cut| seen.contains(&cut.key) || facts.iter().any(|fact|
+            fact.order_id == cut.key.id && fact.generation <= cut.key.generation));
         self.depth_rebased = false;
         self.units_total.0 = self.units_total.0.saturating_add(work.charged);
         Ok(())

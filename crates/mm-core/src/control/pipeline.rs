@@ -1,4 +1,4 @@
-//! The the integration pieces of the frozen shared interface (#485/#406; final design
+//! The integration pieces of the frozen shared interface (final design
 //! §1, §2; the full table and units are in the `control` module doc):
 //!
 //! ```text
@@ -47,11 +47,6 @@ pub(crate) fn core_cut_state<'a>(cut: &'a ControlInputs<'_>) -> Result<(joint_fi
     let mut orders = [None; 2];
     let mut queue_orders = [None; 2];
     for order in cut.orders.iter().filter(|order| order.remaining_lots > 0) {
-        // A Core reduction in flight belongs in the model's reduction slot
-        // (`joint_fill::State::reduce`) with its command, answer-clock age
-        // and executed lots; the cut (`ControlInputs`) does not carry that
-        // command yet, so such a cut is Unknown rather than misplaced in a
-        // side's command slot.
         // A protective reduction is the reduction slot's, from its command
         // (`ControlInputs::reductions`), never a side's working order.
         if order.reduce_only {
@@ -811,6 +806,15 @@ impl StageCut {
         &self, cut: &ControlInputs<'_>, plan: Option<&crate::joint::control::Plan>,
         phases: &CommandPhases<'_>, work: &mut dyn super::inventory::SolverWork,
     ) -> Result<Staged> {
+        // The B-tree dies inside stage_inner, even on an early refusal.
+        super::inventory::with_workspace(work, |stage: &Staged| super::inventory::vec_heap(&stage.states),
+            |work| self.stage_inner(cut, plan, phases, work))
+    }
+
+    fn stage_inner(
+        &self, cut: &ControlInputs<'_>, plan: Option<&crate::joint::control::Plan>,
+        phases: &CommandPhases<'_>, work: &mut dyn super::inventory::SolverWork,
+    ) -> Result<Staged> {
         // The plan: waiting intents, then model Send events, each request once.
         let mut sends = Vec::new();
         if let Some(plan) = plan {
@@ -862,10 +866,8 @@ impl StageCut {
         // cash (e.g. every queue atom of an order an immediate answer
         // removed) are one branch of the law; the cash is keyed by its exact
         // bounds. Only the merged law is held; its growth is admitted entry
-        // by entry at its real type (`btree_entry_bytes`).
+        // by entry at its real type (`reserve_tree_entry`).
         type Key = (ModelState, [u64; 2]);
-        let entry_bytes = btree_entry_bytes::<Key, (Interval, f64)>();
-        super::inventory::reserve_solver_buffers(work, &[(1, btree_node_bytes::<Key, (Interval, f64)>())])?;
         let mut merged: std::collections::BTreeMap<Key, (Interval, f64)> = std::collections::BTreeMap::new();
         let per_atom = sends.len().saturating_add(1);
         for &(reduce_phase, reduce_mass) in &self.reduce_phase {
@@ -881,6 +883,9 @@ impl StageCut {
             } else {
                 // Service matched before the cut, applied before the plan.
                 let mut hidden = self.obligations;
+                let interleaved = hidden.isolated_basis.is_some() && !fill.contains(&0);
+                let mut limits = [0; 2];
+                let mut fees = [Interval::point(0.0); 2];
                 for side in 0..2 {
                     if fill[side] == 0 {
                         continue;
@@ -896,14 +901,31 @@ impl StageCut {
                     let Some(executed) = hidden.apply_change(send_ns, joint_fill::Change::Serve { side, price_ticks, lots: fill[side] })? else {
                         return Err("an unreported fill did not execute".into());
                     };
-                    let (_, net_cash) = pricing.maker_execution(price, executed)?;
+                    // Continuation rows start at the post-fill inventory
+                    // marked at X. Include z·X here just as on a later
+                    // generator edge, or the execution principal survives
+                    // even after closing the position at the same price.
+                    let (profit, _) = pricing.maker_execution(price, executed)?;
                     if hidden.isolated_basis.is_some() {
                         let limit = executed.price_ticks.checked_mul(cut.contract.units().tick).ok_or("fill price overflow")?;
                         let fee = pricing.maker_fee.split_lot(executed.price_ticks)
                             .ok_or("Unknown: isolated fill fee unavailable")?.mul(Interval::from_integer(executed.lots.into()))?;
-                        hidden.collateral_fill(cut.contract, prior, limit, fee)?;
+                        if interleaved {
+                            limits[side] = limit;
+                            fees[side] = fee;
+                        } else {
+                            hidden.collateral_fill(cut.contract, prior, limit, fee)?;
+                        }
                     }
-                    cash = cash.add(net_cash)?;
+                    cash = cash.add(profit)?;
+                }
+                if interleaved {
+                    hidden.isolated_basis = Some(hidden_basis(self.obligations, cut.contract, fill, limits, work)?);
+                    // Each debit or rebate can survive in the final basis
+                    // in any fraction from zero to one after reductions.
+                    for fee in fees {
+                        hidden.collateral_cash(cut.contract, Interval::point(0.0).sub(fee)?)?;
+                    }
                 }
                 submit(&mut hidden)?;
                 hidden
@@ -923,14 +945,14 @@ impl StageCut {
                 reduce.phase = reduce_phase;
             }
             let state = ModelState { print_exit: false, core, phase, funding_cursor: 0 };
-            immediate_answers_into(0, state, cash, mass, sent_now, phases, cut.contract, send_ns, work, &mut |state, cash, mass, work| {
+            immediate_answers_into(0, state, cash, mass, sent_now, phases, cut, send_ns, work, &mut |state, cash, mass, work| {
                 if !(mass > 0.0 && mass.is_finite()) { return Err("Unknown: invalid immediate answer mass".into()); }
-                match merged.entry((state, [cash.lower.to_bits(), cash.upper.to_bits()])) {
-                    std::collections::btree_map::Entry::Occupied(mut entry) => entry.get_mut().1 += mass,
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        super::inventory::reserve_solver_buffers(work, &[(1, entry_bytes)])?;
-                        entry.insert((cash, mass));
-                    }
+                let key = (state, [cash.lower.to_bits(), cash.upper.to_bits()]);
+                if let Some(entry) = merged.get_mut(&key) {
+                    entry.1 += mass;
+                } else {
+                    super::inventory::reserve_tree_entry(work, &merged)?;
+                    merged.insert(key, (cash, mass));
                 }
                 Ok(())
             })?;
@@ -954,20 +976,55 @@ impl StageCut {
     }
 }
 
-/// Bytes of one standard B-tree node holding `K`/`V` (the bound
-/// `inventory::btree_heap` uses): 11 keys, 11 values, 12 child pointers and
-/// its header.
-fn btree_node_bytes<K, V>() -> usize {
-    11 * (std::mem::size_of::<K>() + std::mem::size_of::<V>())
-        + 12 * std::mem::size_of::<usize>() + std::mem::size_of::<usize>() + 2 * std::mem::size_of::<u16>()
-}
-
-/// An upper bound on the node bytes one more entry adds: every node but
-/// the root holds at least five entries, so ⌊len/5⌋ + 1 nodes bound the
-/// map (`inventory::btree_heap`), one root admitted first and a fifth of a
-/// node, rounded up, per entry after it.
-fn btree_entry_bytes<K, V>() -> usize {
-    btree_node_bytes::<K, V>().div_ceil(5)
+/// The queue law identifies cumulative fills on each side, not their
+/// interleaving. At each (buys, sells) the position is fixed. Each
+/// collateral update is monotone in the previous basis, so the hull of
+/// the two predecessor images encloses every ordering, including a
+/// crossing through flat. Splitting a run into lots rounds the initial
+/// margin and retained fraction outwards. Fees are enclosed separately.
+fn hidden_basis(
+    mut state: joint_fill::State, contract: &crate::contracts::Contract,
+    fill: [u64; 2], limits: [i64; 2], work: &mut dyn super::inventory::SolverWork,
+) -> Result<[i128; 2]> {
+    let start = state.inventory;
+    let basis = state.isolated_basis.ok_or("missing isolated basis")?;
+    let inner = usize::from(fill[1] < fill[0]);
+    let width = usize::try_from(fill[inner]).ok().and_then(|n| n.checked_add(1))
+        .ok_or("hidden fill support overflow")?;
+    super::inventory::with_workspace(work, |_| 0, |work| {
+        super::inventory::reserve_solver_items::<[i128; 2]>(work, width)?;
+        let mut row = Vec::new();
+        row.try_reserve_exact(width).map_err(|_| {
+            super::inventory::allocation_refused(work, "hidden collateral allocation failed")
+        })?;
+        row.resize(width, basis);
+        for i in 0..=fill[1 - inner] {
+            work.charge(width)?;
+            for j in 0..width {
+                if i == 0 && j == 0 { continue; }
+                let delta = i128::from(i) - j as i128;
+                state.inventory = i64::try_from(i128::from(start) + if inner == 1 { delta } else { -delta })
+                    .map_err(|_| "hidden inventory overflow")?;
+                let mut advance = |side: usize, prior| -> Result<[i128; 2]> {
+                    state.isolated_basis = Some(prior);
+                    let old = state.inventory.checked_add(if side == 0 { -1 } else { 1 })
+                        .ok_or("hidden inventory overflow")?;
+                    state.collateral_fill(contract, old, limits[side], Interval::point(0.0))?;
+                    state.isolated_basis.ok_or_else(|| "missing updated isolated basis".into())
+                };
+                row[j] = if i == 0 {
+                    advance(inner, row[j - 1])?
+                } else if j == 0 {
+                    advance(1 - inner, row[j])?
+                } else {
+                    let a = advance(inner, row[j - 1])?;
+                    let b = advance(1 - inner, row[j])?;
+                    [a[0].min(b[0]), a[1].max(b[1])]
+                };
+            }
+        }
+        Ok(row[width - 1])
+    })
 }
 
 /// The age-0 answer atoms of the commands sent now (§2 stage), for one
@@ -980,23 +1037,24 @@ fn btree_entry_bytes<K, V>() -> usize {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn immediate_answers_into(
     side: usize, state: ModelState, cash: Interval, mass: f64, sent_now: [Option<joint_fill::PendingCommand>; 2],
-    phases: &CommandPhases<'_>, contract: &crate::contracts::Contract, send_ns: [u64; 2],
+    phases: &CommandPhases<'_>, cut: &ControlInputs<'_>, send_ns: [u64; 2],
     work: &mut dyn super::inventory::SolverWork,
     sink: &mut dyn FnMut(ModelState, Interval, f64, &mut dyn super::inventory::SolverWork) -> Result<()>,
 ) -> Result<()> {
     let Some(side) = (side..2).find(|&side| sent_now[side].is_some()) else {
         return sink(state, cash, mass, work);
     };
+    let contract = cut.contract;
     let command = sent_now[side].ok_or("staged command vanished")?;
     let law = phases.of(command.kind)?;
     let answered: f64 = law.immediate.iter().sum();
     if answered == 0.0 {
-        return immediate_answers_into(side + 1, state, cash, mass, sent_now, phases, contract, send_ns, work, sink);
+        return immediate_answers_into(side + 1, state, cash, mass, sent_now, phases, cut, send_ns, work, sink);
     }
     let branches = usize::from(answered < 1.0) + law.immediate.iter().filter(|&&mass| mass > 0.0).count();
     work.charge(branches)?;
     if answered < 1.0 {
-        immediate_answers_into(side + 1, state, cash, mass * (1.0 - answered), sent_now, phases, contract, send_ns, work, sink)?;
+        immediate_answers_into(side + 1, state, cash, mass * (1.0 - answered), sent_now, phases, cut, send_ns, work, sink)?;
     }
     for (outcome, &probability) in law.immediate.iter().enumerate() {
         if probability == 0.0 {
@@ -1015,7 +1073,21 @@ pub(crate) fn immediate_answers_into(
                 // behind the best, the level the cut's covered book
                 // shows there (`track_own_levels`), never a model law.
                 let pending = state.core.pending[side].ok_or("staged command is not in flight")?;
-                let law = super::kernel::market_events::installation(&state.core, side, pending, contract.units().tick, None, work)?;
+                // While an amend is pending, own_level follows the OLD
+                // generation. Only the immediate install branch can read the
+                // replacement depth at this cut. Keep the old generation
+                // present for the venue's installation eligibility check.
+                let mut installing = state.core;
+                if matches!(pending.kind, joint_fill::CommandKind::Amend { .. })
+                    && let Some(old) = installing.orders[side]
+                    && pending.replacement.is_some_and(|new| new.price_ticks != old.price_ticks)
+                {
+                    installing.orders[side] = None;
+                    installing.own_level[side] = None;
+                    track_own_levels(cut, &mut installing)?;
+                    installing.orders[side] = Some(old);
+                }
+                let law = super::kernel::market_events::installation(&installing, side, pending, contract.units().tick, None, work)?;
                 let [(changes, certain)] = <[_; 1]>::try_from(law)
                     .map_err(|_| "a staged installation is not one certain change list")?;
                 let mut answered_state = state;
@@ -1039,15 +1111,21 @@ pub(crate) fn immediate_answers_into(
                         answered_state.core.apply_change(send_ns, change)?;
                     }
                 }
+                // A private answer is an observation just as in apply_mark.
+                // Forget removed keys and initialize the new generation's
+                // visible remainder and ahead bound before row projection.
+                track_own_levels(cut, &mut answered_state.core)?;
+                super::kernel::generator::Observable::observe(&state.core, &mut answered_state.core, cut.tick_atoms);
                 immediate_answers_into(side + 1, answered_state, answered_cash, mass * probability * certain,
-                    sent_now, phases, contract, send_ns, work, sink)?;
+                    sent_now, phases, cut, send_ns, work, sink)?;
                 continue;
             }
             _ => unreachable!(),
         };
         let mut answered_state = state;
         answered_state.core.apply_change(send_ns, joint_fill::Change::Resolve { side, command: command.id, effect })?;
-        immediate_answers_into(side + 1, answered_state, cash, mass * probability, sent_now, phases, contract, send_ns, work, sink)?;
+        super::kernel::generator::Observable::observe(&state.core, &mut answered_state.core, cut.tick_atoms);
+        immediate_answers_into(side + 1, answered_state, cash, mass * probability, sent_now, phases, cut, send_ns, work, sink)?;
     }
     Ok(())
 }

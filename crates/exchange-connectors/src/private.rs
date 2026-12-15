@@ -54,6 +54,22 @@ pub struct Order {
     pub updated_ms: Option<u64>,
     pub evidence_hash: String,
 }
+/// Only coherent venue status and cumulative quantity can prove
+/// whether any part of the order is still live.
+pub(crate) fn order_terminal(status: Option<&str>, total: i64, filled: i64) -> Result<bool> {
+    if total <= 0 || !(0..=total).contains(&filled) {
+        return Err("invalid order status quantities".into());
+    }
+    match status {
+        Some("NEW") if filled == 0 => Ok(false),
+        Some("PARTIALLY_FILLED") if filled > 0 && filled < total => Ok(false),
+        Some("FILLED") if filled == total => Ok(true),
+        Some("REJECTED") if filled == 0 => Ok(true),
+        Some("CANCELED" | "EXPIRED" | "EXPIRED_IN_MATCH") => Ok(true),
+        _ => Err("unsupported order status or inconsistent cumulative quantity".into()),
+    }
+}
+
 /// What an `ORDER_TRADE_UPDATE` says of its order beyond the order state
 /// (`Order`) and the execution (`Fill`); each field as the venue sent it,
 /// absent when it did not.
@@ -258,23 +274,24 @@ pub fn decode(
             }
             let client_id = string(&o.client_id).map(str::to_owned);
             let exchange_order_id = identifier(&o.order_id)?;
+            let total = decimal(&o.quantity, u.quantity_decimals)?;
+            let filled = decimal(&o.filled, u.quantity_decimals)?;
             evidence.orders.push(Order {
                 client_id: client_id.clone(),
                 exchange_order_id: exchange_order_id.clone(),
                 symbol: symbol.clone(),
                 price: Some(decimal(&o.price, u.price_decimals)?),
                 side: side(&o.side, "invalid order side")?,
-                total: decimal(&o.quantity, u.quantity_decimals)?,
-                filled: decimal(&o.filled, u.quantity_decimals)?,
-                terminal: matches!(
-                    string(&o.status),
-                    Some("FILLED" | "CANCELED" | "EXPIRED" | "EXPIRED_IN_MATCH" | "REJECTED")
-                ),
+                total,
+                filled,
+                terminal: order_terminal(string(&o.status), total, filled)?,
                 placed_ms: None,
                 updated_ms: None,
                 evidence_hash: h.clone(),
             });
             if string(&o.execution) == Some("TRADE") {
+                let quantity = decimal(&o.last_quantity, u.quantity_decimals)?;
+                if quantity > filled { return Err("trade exceeds cumulative order fill".into()); }
                 let currency = string(&o.fee_asset).map(str::to_owned);
                 let (fee_atoms, fee_residual) = crate::fees::reported(
                     amount(&o.fee).filter(|amount| !amount.is_empty()),
@@ -288,7 +305,7 @@ pub fn decode(
                     exchange_order_id,
                     symbol,
                     side: side(&o.side, "invalid fill side")?,
-                    quantity: decimal(&o.last_quantity, u.quantity_decimals)?,
+                    quantity,
                     price: decimal(&o.last_price, u.price_decimals)?,
                     fee: fee_atoms,
                     fee_residual,
@@ -363,11 +380,6 @@ pub fn decode(
             return Err("invalid private fill amount".into());
         }
     }
-    for o in &evidence.orders {
-        if o.total <= 0 || o.filled < 0 || o.filled > o.total {
-            return Err("invalid order cumulative quantities".into());
-        }
-    }
     Ok(evidence)
 }
 fn bare(event: &str, clock: &wire::Clock, evidence_hash: String) -> PrivateEvidence {
@@ -422,16 +434,21 @@ pub(crate) fn stage_fills(
     let mut facts = Vec::new();
     let mut external = 0usize;
     for fill in fills {
-        let (id, _) = trade_identity(binding, &fill.symbol, &fill.external_id)?;
+        if fill.event_ms == 0 || fill.symbol != binding.contract.identity.instrument {
+            return Err("missing execution time or foreign fill".into());
+        }
+        // One order can have many trades. Only the scoped trade key is
+        // shared by TRADE_LITE, ORDER_TRADE_UPDATE and account history.
+        let (trade_id, _) = trade_identity(binding, &fill.symbol, &fill.external_id)?;
         let reason = match fill.client_id.as_deref() {
             Some(client) => crate::session::forced_close_halt(client).map(str::to_owned),
-            None => state.ledger.lookup_trade(id)?.and_then(|booked| booked.forced_close_reason.clone()),
+            None => state.ledger.lookup_trade(trade_id)?.and_then(|booked| booked.forced_close_reason.clone()),
         };
         if let Some(reason) = reason {
             external = external.checked_add(1).ok_or("external fill count overflow")?;
             let native_trade_id = native_trade_id(&fill.external_id)?;
             facts.push(Fact::ForcedFill { trade: Trade {
-                symbol: fill.symbol.clone(), id, native_trade_id: Some(native_trade_id),
+                symbol: fill.symbol.clone(), id: trade_id, native_trade_id: Some(native_trade_id),
                 managed_order_id: None, managed_order_generation: None, forced_close_reason: Some(reason),
                 side: fill.side, quantity: fill.quantity, price: fill.price,
                 maker: fill.maker, execution_ms: Some(fill.event_ms),
@@ -453,7 +470,7 @@ pub(crate) fn stage_fills(
             generation: order_generation(state, id, fill.event_ms, Some((fill.side, fill.price))),
             trade: Trade {
                 symbol: fill.symbol.clone(),
-                id,
+                id: trade_id,
                 native_trade_id: Some(native_id),
                 managed_order_id: Some(id),
                 managed_order_generation: None,
@@ -481,9 +498,7 @@ pub(crate) fn order_generation(
     state: &State, order_id: u64, event_ms: u64, execution: Option<(i64, i64)>,
 ) -> Option<u64> {
     // A reduce order is created by its own Reduce command (same id) and is
-    // never amended: its one generation is the order's. Without this its
-    // fills booked to the ledger but never to the order, and the reduce's
-    // receipt then waited for them for good.
+    // never amended. Its single generation is unambiguous.
     if state.commands.get(&order_id).is_some_and(|intent| {
         matches!(intent.command.action, Action::Reduce { .. })
     }) {
@@ -504,7 +519,7 @@ pub(crate) fn order_generation(
                         if receipt.outcome != ReceiptOutcome::Accepted {
                             continue;
                         }
-                        amendments.push((receipt.effective_ms?, key.generation, *new_generation, intent.previous_price, *price));
+                        amendments.push((receipt.effective_ms.or(receipt.placed_ms)?, key.generation, *new_generation, intent.previous_price, *price));
                     }
                     CommandStatus::Attempted | CommandStatus::Unknown => {
                         let Some(receipt) = intent.receipt.as_ref().filter(|receipt| {
@@ -512,7 +527,7 @@ pub(crate) fn order_generation(
                         }) else {
                             return None;
                         };
-                        amendments.push((receipt.effective_ms?, key.generation, *new_generation, intent.previous_price, *price));
+                        amendments.push((receipt.effective_ms.or(receipt.placed_ms)?, key.generation, *new_generation, intent.previous_price, *price));
                     }
                     CommandStatus::Rejected | CommandStatus::Abandoned | CommandStatus::Waiting | CommandStatus::Prepared => {}
                 }

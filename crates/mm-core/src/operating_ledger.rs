@@ -80,7 +80,6 @@ pub struct ObservedDrawdown {
 pub struct PeriodReconciliation {
     pub exact_cash_change_18: i128,
     pub recomputed_cash_change_18: i128,
-    pub marked_position_change_18: i128,
     pub trading_wealth_change_18: i128,
 }
 
@@ -124,7 +123,7 @@ impl OperatingLedger {
     }
 
     pub fn last_booking_sequence(&self) -> Option<u64> {
-        self.sealed_bookings.last.max(self.bookings.get_max().map(|(&sequence, _)| sequence))
+        self.sealed_bookings.last.max(self.bookings.get_max().map(|entry| entry.0))
     }
 
     pub(crate) fn earliest_gap(&self) -> Option<u64> {
@@ -287,7 +286,6 @@ impl OperatingLedger {
         Ok(PeriodReconciliation {
             exact_cash_change_18: exact,
             recomputed_cash_change_18: recomputed,
-            marked_position_change_18,
             trading_wealth_change_18: exact.checked_add(marked_position_change_18)
                 .ok_or("operating wealth change overflow")?,
         })

@@ -9,7 +9,7 @@ use rustls::{ClientConfig, ClientConnection, StreamOwned};
 use serde::{Deserialize, Serialize};
 use std::{
     io::{self, Read, Write},
-    net::{SocketAddr, TcpStream as BlockingTcp, ToSocketAddrs},
+    net::{TcpStream as BlockingTcp, ToSocketAddrs},
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError},
     time::{Duration, Instant},
@@ -106,28 +106,6 @@ pub fn connect(
         .recv_timeout(left)
         .map_err(|_| ConnectError::Transport("DNS deadline expired".into()))?
         .map_err(ConnectError::Transport)?;
-    connect_addresses(
-        &egress,
-        host,
-        path,
-        addresses,
-        config,
-        (started, timeout),
-        max_message,
-    )
-}
-/// Tries resolved addresses in order under one deadline. Split from `connect`
-/// so the halt path can be exercised against loopback.
-fn connect_addresses(
-    egress: &Egress,
-    host: &str,
-    path: &str,
-    addresses: Vec<SocketAddr>,
-    config: Arc<ClientConfig>,
-    (started, timeout): (Instant, Duration),
-    max_message: usize,
-) -> std::result::Result<Feed, ConnectError> {
-    let expired = || ConnectError::Transport("connection deadline expired".into());
     let mut last = ConnectError::Transport("no DNS addresses".into());
     for addr in addresses {
         // A halt tripped elsewhere in the process stops the address walk too.

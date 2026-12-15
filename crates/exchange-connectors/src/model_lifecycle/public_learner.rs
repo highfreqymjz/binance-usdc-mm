@@ -39,7 +39,7 @@ const WINDOW_FORMAT: &str = "public-runs-v5";
 const BATCH_OBSERVATION: &str = "covered-exchangeable-packets-v7";
 pub(super) const STATUS: &str = "public-learner.json";
 pub(super) const STATUS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
-const CANDIDATE_VERSION: u32 = 35;
+const CANDIDATE_VERSION: u32 = 36;
 const ONLINE_CLOCK: &str = "local-monotonic-receive-time";
 
 
@@ -76,7 +76,7 @@ impl PublicLearning {
 /// Identity of a learner's contract with its Trader: its checkpoints and its
 /// WAL retention acknowledgement belong to exactly this policy and binding.
 pub(crate) fn identity(policy: &PublicLearning, binding: &Binding) -> Result<String> {
-    mm_core::joint::controller::fingerprint(&("public-market-learner-v15", policy, binding))
+    mm_core::joint::controller::fingerprint(&("public-market-learner-v16", policy, binding))
 }
 
 /// A fitted law of the public aggressor stream with the evidence it came
@@ -411,6 +411,8 @@ mod evidence_tests {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Scored {
+    /// Last receipt in a positive-duration interval of the actual fit.
+    fitted_through_ns: u64,
     candidate: MarketCandidate,
     score: ProspectiveScore,
 }
@@ -1118,27 +1120,37 @@ impl PublicState {
         self.incumbent.as_ref().map(|incumbent| &incumbent.candidate)
     }
 
-    /// Review end of the public law: the most recent *scored* public
+    /// Review time of the public law: the most recent *scored* public
     /// observation plus the discounted exposure ∫exp(−k·age) over the
     /// observed span. It is an amount-of-evidence proxy that says when the
     /// law must be re-read, not a proven period over which its forecast
     /// holds; it is not the release applicability H nor any solve budget
     /// (`ControlSolver::solve`). A fresh WAL/account cut cannot roll it.
-    pub(super) fn review_until_ns(&self, now_ns: u64) -> Option<u64> {
+    pub(super) fn review_at_ns(&self, now_ns: u64) -> Option<u64> {
         let candidate = self.incumbent()?;
         let (at, span) = match &self.trainer {
             Some((seed, _)) => {
                 let stats = &seed.score.filter.stats;
                 if seed.score.failure.is_some() || stats.unsupported_events > 0 ||
                     !stats.log_likelihood().is_finite() { return None; }
-                if seed.score.ordinal.is_none() || !stats.channels.iter().any(|channel| channel.events > 0)
-                    || !(stats.exposure_seconds.is_finite() && stats.exposure_seconds > 0.0) { return None; }
+                if seed.score.ordinal.is_none() { return None; }
+                // The first fit can collect market stays while on trial.
+                // It is due for review immediately at its own observation
+                // cut. This adds neither forward evidence nor qualification.
+                if !stats.channels.iter().any(|channel| channel.events > 0)
+                    || seed.score.filter.completed_learning_exposure().is_none()
+                {
+                    return (!self.qualified && candidate.prospective.is_none()
+                        && candidate.parameters_sha256 == seed.candidate.parameters_sha256
+                        && seed.fitted_through_ns <= now_ns)
+                        .then_some(seed.fitted_through_ns);
+                }
+                if !(stats.exposure_seconds.is_finite() && stats.exposure_seconds > 0.0) { return None; }
                 let observed = stats.time.filter(|time| time.is_finite() && *time >= 0.0)?;
                 let at = candidate.time_origin_ns.checked_add((observed * 1e9).round() as u64)?;
-                let exposure = seed.score.filter.completed_learning_exposure().unwrap_or(0.0);
-                // Only the ongoing predictor's completed exposure supports
-                // renewal. The training span cannot lengthen its forecast.
-                let span = stats.exposure_seconds.max(exposure);
+                // Only accepted, closed intervals support renewal. The
+                // current packet and rejected steps are still in the score.
+                let span = seed.score.filter.completed_learning_exposure()?;
                 let rate = stats.estimator.as_ref().map_or(0.0, |e| e.forgetting.rate);
                 let effective = if rate > 0.0 { -(-rate * span).exp_m1() / rate } else { span };
                 (at, effective)
@@ -1150,8 +1162,13 @@ impl PublicState {
                 (incumbent.reduction_receipt_ns?, incumbent.reduction_exposure_seconds?)
             }
         };
-        let end = at.min(now_ns).checked_add((span * 1e9) as u64)?;
-        (end > now_ns).then_some(end)
+        // An overdue review asks the worker to read the evidence now. It
+        // cannot invalidate a scored fit, or allow an account-only update
+        // to manufacture a later review date.
+        if at > now_ns || !span.is_finite() || span <= 0.0 {
+            return None;
+        }
+        at.checked_add((span * 1e9) as u64).filter(|&review| review > candidate.time_origin_ns)
     }
 
     /// The published public layer of the own-service allocation.
@@ -1347,6 +1364,7 @@ impl PublicState {
             return self.refute_trial(reason).map(|()| true);
         }
         let prospective = self.prospective_evidence(&cut)?;
+        let mut newly_qualified = false;
         if !self.qualified && let Some(evidence) = &prospective {
             let ratio = evidence.log_likelihood - evidence.poisson_log_likelihood;
             let reduced = self.incumbent.as_ref().is_some_and(|law| law.reduction_exposure_seconds.is_some());
@@ -1366,10 +1384,21 @@ impl PublicState {
                 let mut score = (packets - expected).powi(2) / (expected + packets * (exposure / training));
                 let prior = warmup.train_events as f64;
                 if marks > 0. {
+                    // Conditional on packet sizes, the covariance of channel
+                    // counts is (M + ρ Σ K(K−1)) (diag(p) − ppᵀ). Scale
+                    // each sample's contribution to the two-sample Pearson
+                    // denominator separately. The clock above counts packets.
+                    let law = &seed.candidate.parameters;
+                    let prior_pairs = law.packet_sizes.iter().map(|&(k, count)| {
+                        count as f64 * k as f64 * (k - 1) as f64
+                    }).sum::<f64>();
+                    let prior_inflation = 1.0 + law.shared_direction * prior_pairs / prior;
+                    let inflation = 1.0 + stats.directions.rho * stats.ordered_packet_pairs as f64 / marks;
                     for (channel, intensity) in stats.channels.iter().zip(&warmup.poisson_rates) {
                         let observed = channel.events as f64;
                         let expected = intensity / rate * marks;
-                        score += (observed - expected).powi(2) / (expected + observed * (marks / prior));
+                        let variance = expected * inflation + observed * (marks / prior) * prior_inflation;
+                        score += (observed - expected).powi(2) / variance;
                     }
                 }
                 if !(training.is_finite() && training > 0.0 && score.is_finite()) {
@@ -1399,6 +1428,7 @@ impl PublicState {
                 return Ok(false);
             }
             if ratio > 0.0 {
+                newly_qualified = true;
                 self.qualified = true;
                 self.runs.clear();
                 self.held = 0;
@@ -1422,18 +1452,29 @@ impl PublicState {
                 }
             }
         }
-        let (Some((seed, learned)), Some(incumbent)) = (&self.trainer, &self.incumbent) else {
-            return Ok(false);
+        // A positive prospective comparison belongs to the public law
+        // even if its parameter displacement is too small for a Wald
+        // update. Preserve the fitted parameters and their training data.
+        // A simultaneous adaptive publication carries this same evidence.
+        let Some((seed, learned)) = &self.trainer else { return Ok(false) };
+        let Some(incumbent) = &mut self.incumbent else { return Ok(false) };
+        let update = seed.score.filter.stats.estimator.as_ref()
+            .zip(seed.score.filter.completed_learning_exposure());
+        let departure = match update {
+            Some((estimator, _)) => {
+                let (distance, degrees) = estimator.information_distance(learned, &incumbent.candidate.parameters)?;
+                departure_identified(distance, degrees).then_some((distance, degrees))
+            }
+            None => None,
         };
-        let (Some(estimator), Some(exposure_seconds)) = (
-            &seed.score.filter.stats.estimator, seed.score.filter.completed_learning_exposure(),
-        ) else {
-            return Ok(false);
+        let Some(((estimator, exposure_seconds), (distance, degrees))) = update.zip(departure) else {
+            if newly_qualified {
+                incumbent.candidate.trained_through = cut;
+                incumbent.candidate.prospective = prospective;
+                self.parameter_publications += 1;
+            }
+            return Ok(newly_qualified);
         };
-        let (distance, degrees) = estimator.information_distance(learned, &incumbent.candidate.parameters)?;
-        if !departure_identified(distance, degrees) {
-            return Ok(false);
-        }
         let identity = fingerprint(learned)?;
         learned.validate(0.0, 10000)?;
         let candidate = MarketCandidate {
@@ -1622,6 +1663,7 @@ impl PublicState {
                     seed_parameters.validate(0.0, 10000)?;
                     if *seed_parameters_sha256
                         != mm_core::joint::controller::fingerprint(seed_parameters)?
+                        || seed_parameters.shared_direction != candidate.parameters.shared_direction
                         || seed_parameters.beta != candidate.parameters.beta
                         || seed_parameters.channels.len() != candidate.parameters.channels.len()
                         || seed_parameters
@@ -1662,7 +1704,10 @@ impl PublicState {
                 learned.validate(0.0, 10000)?;
                 seed.poisson_rates()?;
                 let base = &seed.candidate.parameters;
-                if seed.score.filter.stats.estimator.is_none()
+                if seed.fitted_through_ns <= time_origin_ns
+                    || mm_core::control::model::model_time(time_origin_ns, seed.fitted_through_ns).is_err()
+                    || seed.score.filter.stats.estimator.is_none()
+                    || learned.shared_direction != base.shared_direction
                     || learned.beta != base.beta
                     || learned.channels.len() != base.channels.len()
                     || learned.channels.iter().zip(&base.channels).any(|(a, b)| {
@@ -1807,6 +1852,7 @@ fn aggressor_hawkes_plan(trade_lots: &[i64], execution_latency_seconds: Option<f
 }
 /// Fit marked counts on covered receive-time intervals.
 struct PublicMarketFit {
+    pub fitted_through_ns: u64,
     pub fit: fitting::HawkesFit,
     pub time_resolution: f64,
     pub plan_sha256: String,
@@ -1826,6 +1872,7 @@ fn fit_public_market(
     let mut windows = Vec::new();
     let mut endpoints = Vec::new();
     let mut receive_times = Vec::new();
+    let mut fitted_through_ns = None;
     let mut open_window_index = None;
     let mut open_zero_duration = None;
     let mut last_sampled_trade_ns = None;
@@ -1862,6 +1909,9 @@ fn fit_public_market(
                 window.events.push((event.end, channel, trade.lots));
             }
             window.end = event.end;
+            if event.end > window.start {
+                fitted_through_ns = Some(event.receive_ns);
+            }
             if event.end > window.start && segment_endpoints.last() != Some(&event.end) {
                 segment_endpoints.push(event.end);
             }
@@ -1936,6 +1986,7 @@ fn fit_public_market(
         None
     };
     Ok(PublicMarketFit {
+        fitted_through_ns: fitted_through_ns.ok_or("public fit has no covered interval")?,
         fit,
         time_resolution: request.time_resolution,
         plan_sha256: fingerprint(&(BATCH_OBSERVATION, &plan))?,
@@ -2038,6 +2089,7 @@ fn fit(
         None => OnlineFilter::new(&candidate.parameters, ONLINE_CLOCK)?,
     };
     Ok(Scored {
+        fitted_through_ns: fitted.fitted_through_ns,
         candidate,
         score: ProspectiveScore {
             filter,

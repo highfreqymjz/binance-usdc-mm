@@ -272,27 +272,8 @@ def rate_limits(body):
     return limits
 
 
-def rebuild_request_limits(requests, live):
-    """New empty request ledger; never retain stale venue dimensions."""
-    budget = requests["budget"]
-    if (budget.get("usage") or budget.get("reservations") or budget.get("ready")
-            or budget.get("last_serial", 0) or budget.get("latest_server_lower_ms", 0)
-            or budget.get("blocked_until_ms", 0) or budget.get("token_usage")):
-        raise Refused("configuration template contains a live request ledger")
-    if any(k.startswith("x-mbx-") for k in budget.get("token_buckets", {})):
-        raise Refused("venue windows cannot retain template token-bucket overrides")
-    old_limits = budget["limits"]
-    for dimension, floor in budget.get("protected", {}).items():
-        if dimension.startswith("x-mbx-") and dimension not in live:
-            raise Refused("protected user floor refers to absent rate limit: %s" % dimension)
-        if dimension in live and (isinstance(floor, bool) or not isinstance(floor, int)
-                                  or not 0 <= floor <= live[dimension]["capacity"]):
-            raise Refused("protected user floor exceeds current rate limit: %s" % dimension)
-    venue_window = lambda k: k.startswith("x-mbx-") or k.startswith(WS_WEIGHT_PREFIX)
-    budget["limits"] = {k: v for k, v in old_limits.items() if not venue_window(k)}
-    budget["limits"].update(live)
-    # Endpoint costs are protocol contracts; preserve stricter local floors
-    # and apply each cost to every current window in the same sharing scope:
+def request_costs(live):
+    # Apply each protocol cost to all current windows in its sharing scope
     # (REST IP weight, order count, WebSocket API IP weight). An ordinary
     # cancel is a ws-fapi order.cancel (weight 1 in the WebSocket pool); a
     # REST cancel also counts 1 there ("REST single/batch order
@@ -309,41 +290,21 @@ def rebuild_request_limits(requests, live):
                 # "Weight: 5" each (Account-Information-V2, Position-Info-V2
                 # pages, 2026-12-09; docs/OPERATIONS.md REST audit).
                 "ws_account_read": (0, 0, 5)}
-    command_costs = requests["command_costs"]
-    for command in command_costs.keys() | protocol.keys():
-        costs = command_costs.setdefault(command, {})
-        weight, orders, ws_weight = protocol.get(command, (0, 0, 0))
-        for dimension, cost in costs.items():
-            if isinstance(cost, bool) or not isinstance(cost, int) or not 0 <= cost <= U64:
-                raise Refused("invalid request cost for %s/%s" % (command, dimension))
-            if dimension.startswith("x-mbx-used-weight-"):
-                weight = max(weight, cost)
-            elif dimension.startswith("x-mbx-order-count-"):
-                orders = max(orders, cost)
-            elif dimension.startswith(WS_WEIGHT_PREFIX):
-                ws_weight = max(ws_weight, cost)
-            elif dimension.startswith("x-mbx-"):
-                raise Refused("unsupported request cost dimension: %s" % dimension)
-        preserved = {k: v for k, v in costs.items() if not venue_window(k)}
+    costs = {"ws_connect": {"ws-connect-local": 1}, "ws_message": {"ws-message-local": 1}}
+    for command, (weight, orders, ws_weight) in protocol.items():
+        costs[command] = {}
         for dimension in live:
             if dimension.startswith("x-mbx-used-weight-"):
                 cost = weight
             elif dimension.startswith(WS_WEIGHT_PREFIX):
                 cost = ws_weight
-            else:
+            elif dimension.startswith("x-mbx-order-count-"):
                 cost = orders
+            else:
+                raise Refused(f"unsupported request cost dimension: {dimension}")
             if cost:
-                preserved[dimension] = cost
-        command_costs[command] = preserved
-    # exchangeInfo does not supply connection-scope windows. Require explicit
-    # local throttles for traffic that cannot be budgeted from its response.
-    for command in ("ws_connect", "ws_message"):
-        costs = command_costs.get(command, {})
-        if not any(cost > 0 and not key.startswith("x-mbx-") for key, cost in costs.items()):
-            raise Refused(f"{command} requires a positive cost in a local throttle window")
-        for key in costs:
-            if key not in budget["limits"]:
-                raise Refused(f"{command} names missing throttle window {key}")
+                costs[command][dimension] = cost
+    return costs
 
 
 def percent_price(f):
@@ -511,13 +472,13 @@ def live_initial_config(policy, args, rules, multiplier, band, market_rules, dir
                                      "ws-message-local": {"window_ms": 1_000, "capacity": 10}},
             "token_buckets": {}, "token_states": {}, "last_serial": 0, "protected": {},
             "usage": {}, "reservations": {}, "latest_server_lower_ms": 0, "blocked_until_ms": 0,
-            "throttle": {}, "throttle_streak": 0,
+            "throttle": {"margin_ms": 5_000, "maximum_ms": 3 * 24 * 3600 * 1000}, "throttle_streak": 0,
         },
-        "command_costs": {"ws_connect": {"ws-connect-local": 1}, "ws_message": {"ws-message-local": 1}},
     }
     return {
         # Request timeout, ping, silence and reconnection are derived at load
         # (daemon::derive_network_timing); none is configured.
+        "wal_tail_policy": "strict",
         "command_key": policy["command_key"],
         "maximum_record_bytes": 32 << 20, "core_wal_segment_bytes": 128 << 20,
         "binding": {"venue": args.venue, "environment": "live", "deployment": policy["deployment"],
@@ -526,7 +487,7 @@ def live_initial_config(policy, args, rules, multiplier, band, market_rules, dir
                  "requests": configured_requests,
                  "safety_policy": {"provenance": "live-first-install", "health_ttl_ms": 5_000,
                                    "countdown_ms": 30_000, "delivery_budget_ms": 1_000}},
-        "execution": {"owner": "live-" + os.path.basename(directory), "clock_epoch": policy["deployment"],
+        "execution": {"emergency_only": False, "owner": "live-" + os.path.basename(directory), "clock_epoch": policy["deployment"],
                       "lease_ms": 6_000, "maximum_admission_ms": 350,
                       "recovery": {"inception_ms": inception,
                                    # Refresh, full-cycle due and spacing and the commission
@@ -566,7 +527,8 @@ def prepare_live(args, directory):
         raise Refused("invalid liquidationFee")
     config["core"]["contract"]["liquidation_fee_18"] = fee
     limits.update(read_ws_limits(args.bin, args.venue, args.symbol, directory, readings))
-    rebuild_request_limits(config["core"]["requests"], limits)
+    config["core"]["requests"]["budget"]["limits"].update(limits)
+    config["core"]["requests"]["command_costs"] = request_costs(limits)
     config["execution"].update(public_request_policy(config["core"]["requests"]["budget"]["limits"], readings))
     origin = time.time_ns()
     initialize_public_learning(config, rules, origin)
@@ -574,7 +536,12 @@ def prepare_live(args, directory):
                             ("status_socket", "status.sock"), ("control_socket", "control.sock")):
         config[field] = os.path.join(directory, filename)
     config["execution"]["authority"] = os.path.join(directory, "authority.json")
-    config["runlog"] = dict(config.get("runlog") or {}, directory=os.path.join(directory, "runlog"))
+    config["runlog"] = {
+        "directory": os.path.join(directory, "runlog"),
+        "maximum_file_bytes": 64 << 20, "maximum_file_age_ms": 1_000,
+        "maximum_total_bytes": 128 << 20, "debug_window_ms": 60_000,
+        "queue_capacity": 4096, "latency_window_ms": 10_000,
+    }
     size_core_wal(config, directory)
 
     publish_config(directory, config, args.bin, args.venue, args.symbol)

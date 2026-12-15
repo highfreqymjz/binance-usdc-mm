@@ -229,8 +229,8 @@ fn note(kind: Kind, text: String) {
 }
 
 /// A change in what background work waits for, for the run log.
-pub(crate) fn take_note() -> Option<String> {
-    NOTES.iter().find_map(|slot| slot.try_lock().ok()?.take())
+pub(crate) fn take_notes() -> impl Iterator<Item = String> {
+    NOTES.iter().filter_map(|slot| slot.try_lock().ok()?.take())
 }
 
 /// The event thread reports each turn of its loop: the age of the record
@@ -436,7 +436,7 @@ pub(crate) fn note_deferred(kind: Kind, cause: Shortage) -> bool {
 /// cause (`BackgroundStatus::stopped`). Only background threads run units:
 /// the event thread and the decision worker are refused the same resource
 /// without any unit of theirs being stopped, so nothing is counted there.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 pub(crate) fn note_stopped(cause: Shortage) {
     if BACKGROUND_THREAD.with(Cell::get) {
         STOPPED[cause as usize].fetch_add(1, SeqCst);

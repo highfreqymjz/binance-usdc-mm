@@ -16,7 +16,7 @@ use super::kernel::joint_fill::{Change, CommandKind};
 use super::pipeline::{CommandPhases, StageCut, Staged, core_cut_state};
 use super::publication::{ReleasedTable, ValueRead};
 use super::reference::{CandidateDomain, Domain, RelativeCommand, SizeRule, materialize};
-use super::select::{Candidate, CandidateKind, CandidateLabelStyle, ControlInputs, JointLeg};
+use super::select::{Candidate, CandidateKind, CandidateLabelStyle, ControlInputs, JointLeg, OmissionCode};
 use super::value::action_difference_error;
 use crate::Result;
 use crate::joint::control::{Action, Command, OrderKey, Plan};
@@ -287,7 +287,7 @@ pub(crate) struct Selection {
     /// choice: the winner's ranking is unproven when it reaches B*.
     pub runner_up_upper: f64,
     /// Some plan with A + ε > 0 ≥ B (numerically unresolved), and per side
-    /// such a plan posting on it (bid, ask).
+    /// such a plan posting on it (ask, bid in reporting order).
     pub numerical_unresolved: bool,
     pub numerical_unresolved_posts: [bool; 2],
     /// Some omission was an Unknown (model unidentified).
@@ -701,6 +701,7 @@ fn visit_staged(
                 return Err(reason);
             }
         }
+        let plan_start = work.held_bytes();
         super::inventory::reserve_solver_items::<Change>(work, plan.len())?;
         let changes = materialize(&observed, plan, tick)?;
         let candidate = if changes.is_empty() {
@@ -708,6 +709,7 @@ fn visit_staged(
         } else {
             core_plan(cut, &changes, work)?
         };
+        let plan_bytes = work.held_bytes().saturating_sub(plan_start);
         let keep = candidate.plan.commands.is_empty();
         let omitted = if keep {
             None
@@ -733,6 +735,7 @@ fn visit_staged(
             }
         };
         let refused_plan = omitted.is_some();
+        let staging_start = work.held_bytes();
         let staged = match omitted {
             Some(reason) => StagedPlan::Refused(candidate, reason),
             None if post_ranges.is_some_and(|ranges| changes.iter().any(|change| {
@@ -771,7 +774,11 @@ fn visit_staged(
                 }
             }
         };
+        drop(changes);
+        let staging_bytes = work.held_bytes().saturating_sub(staging_start);
+        let mut first_states = 0;
         if let StagedPlan::Staged(_, stages) = &staged {
+            first_states = stages.first().map_or(0, |s| super::inventory::vec_heap(&s.states));
             for stage in stages {
                 // Release construction retains the exposure. The live reader
                 // retains Keep and admits other reads only while comparing.
@@ -784,6 +791,14 @@ fn visit_staged(
             }
         }
         let was_valued = visit(staged, plan, &stage_cuts, work)?;
+        // The visitor separately admits any retained Core plan. A live
+        // streaming scan retains only Keep and its first positive winner.
+        // Release construction retains every successfully staged law.
+        work.release_scratch(plan_bytes);
+        if !building_release || !was_valued {
+            let kept = if keep || stop.get() == Some(POSITIVE_END) { first_states } else { 0 };
+            work.release_scratch(staging_bytes.saturating_sub(kept));
+        }
         // Count only a completed valuation or an explicit omission. A
         // resource refusal inside staging leaves this tuple uncovered.
         coverage.visited = coverage.visited.saturating_add(1);
@@ -844,7 +859,9 @@ fn visit_staged(
             let first = hints[0].into_iter().chain(hints[1].filter(|i| Some(*i) != hints[0]));
             let rest = (start..pairs.len()).chain(0..start).filter(|i| !hints.contains(&Some(*i)));
             for i in first.chain(rest) {
-                next_post = Some(i);
+                // Even the admission for the tuple can exhaust this
+                // pass. Rotate on a second failure at the same cursor.
+                next_post = Some(if !completed && resume == Some(i) { (i + 1) % pairs.len() } else { i });
                 work.charge(1)?;
                 let pair = pairs[i];
                 let [bid, ask] = [0, 1].map(|side| {
@@ -858,11 +875,6 @@ fn visit_staged(
                 let commands = [first, ask.unwrap_or(first)];
                 let plan = &commands[..1 + usize::from(bid.is_some() && ask.is_some())];
                 if domain.admits(plan) && !domain.crosses(plan) {
-                    // Retry a partially visited tuple with a fresh budget.
-                    // If it alone exhausts that budget, rotate past it once.
-                    if !completed && resume == Some(i) {
-                        next_post = Some((i + 1) % pairs.len());
-                    }
                     stage_one(plan, work)?;
                     completed = true;
                     if done() { break; }
@@ -920,6 +932,9 @@ pub(crate) struct Exposure {
     /// one of their states finds it outside the released rows and omits
     /// the plan as Unknown (never valued by a guess).
     pub ended: Option<String>,
+    /// Enumeration stopped on its resources, independently of whether
+    /// a visited candidate also lacked evidence.
+    pub interrupted: bool,
 }
 
 pub(crate) const PREFIX_END: &str = "Anytime: complete support prefix staged, remaining plans unvisited";
@@ -1067,15 +1082,6 @@ impl Exposure {
         })
     }
 
-    /// The exposure as one aggregated point law, per state.
-    #[cfg(test)]
-    pub(crate) fn points(&self) -> Vec<(ModelState, f64)> {
-        let mut points = std::collections::BTreeMap::<ModelState, f64>::new();
-        for (state, weight) in Self::weighted(&self.baseline, &self.candidates) {
-            *points.entry(state).or_insert(0.0) += weight;
-        }
-        points.into_iter().collect()
-    }
 }
 
 /// The decision exposure a release serves: the post-submission states of
@@ -1104,7 +1110,7 @@ pub(crate) fn exposure(
     // compare each to Keep at that same cut and take the least bound.
     let (_, cuts) = super::select::inventory_cuts(cut, work)?;
     let stop = std::cell::Cell::new(None);
-    let (ended, _) = visit_staged(cursor, &cuts, law, None, previous, legal, false, work, &stop, &false.into(), &[false; 2].into(), &mut |plan, relative, _, work| {
+    let (ended, coverage) = visit_staged(cursor, &cuts, law, None, previous, legal, false, work, &stop, &false.into(), &[false; 2].into(), &mut |plan, relative, _, work| {
         let (candidate, staged) = match plan {
             StagedPlan::Staged(candidate, staged) => (candidate, staged),
             StagedPlan::Unvalued(_, reason) => {
@@ -1149,11 +1155,14 @@ pub(crate) fn exposure(
         }
         Ok(true)
     })?;
+    // A prefix that ended exactly at the last tuple is complete.
+    let ended = ended.filter(|_| coverage.visited < coverage.plans || coverage.plans == u64::MAX);
+    let interrupted = ended.is_some();
     let ended = ended.or(unstaged);
     if exposed == 0 {
         return Err(ended.unwrap_or_else(|| "Unknown: no legal plan at the cut has a staged law".into()));
     }
-    Ok(Exposure { proposals, baseline, candidates, wealth, ended })
+    Ok(Exposure { proposals, baseline, candidates, wealth, ended, interrupted })
 }
 
 /// The least advantage interval over the inventories of an unbooked
@@ -1208,6 +1217,17 @@ impl Selector {
         }
     }
 
+    fn note_unresolved(&mut self, candidate: &Candidate) {
+        self.selection.numerical_unresolved = true;
+        if let CandidateKind::Joint { legs } = &candidate.kind {
+            for (index, side) in [-1i8, 1].into_iter().enumerate() {
+                if legs.iter().any(|leg| matches!(leg, JointLeg::Post { side: posted, .. } if *posted == side)) {
+                    self.selection.numerical_unresolved_posts[index] = true;
+                }
+            }
+        }
+    }
+
     /// A valued plan after the baseline: aggregates, then retained in
     /// full or, streaming, only while it is the best by the rule of
     /// `finish` (the plan it displaces and every plan not retained count
@@ -1215,14 +1235,7 @@ impl Selector {
     fn retain_valued(&mut self, valued: Valued, work: &mut dyn SolverWork) -> Result<()> {
         let unresolved = valued.upper() > 0.0 && valued.bound() <= 0.0;
         if unresolved {
-            self.selection.numerical_unresolved = true;
-            if let CandidateKind::Joint { legs } = &valued.candidate.kind {
-                for (index, side) in [-1i8, 1].into_iter().enumerate() {
-                    if legs.iter().any(|leg| matches!(leg, JointLeg::Post { side: posted, .. } if *posted == side)) {
-                        self.selection.numerical_unresolved_posts[index] = true;
-                    }
-                }
-            }
+            self.note_unresolved(&valued.candidate);
         }
         if !self.streaming {
             reserve_selection_entry(&mut self.selection.valued, candidate_heap_bytes(&valued.candidate), work)?;
@@ -1270,26 +1283,20 @@ impl Selector {
 
     fn omit(&mut self, candidate: Candidate, reason: String, work: &mut dyn SolverWork) -> Result<()> {
         self.selection.omitted_count = self.selection.omitted_count.saturating_add(1);
-        let unknown = reason.starts_with("Unknown");
-        self.selection.model_unidentified |= unknown;
+        let code = OmissionCode::candidate(&reason);
+        self.selection.model_unidentified |= code == OmissionCode::UnvaluedModel;
+        if code == OmissionCode::NumericalUnresolved {
+            self.note_unresolved(&candidate);
+            self.selection.runner_up_upper = f64::INFINITY;
+        }
         // Streaming: the first omission of each kind is the evidence.
-        if self.streaming && self.selection.omitted.iter().any(|(_, held)| held.starts_with("Unknown") == unknown) {
+        if self.streaming && self.selection.omitted.iter().any(|(_, held)| OmissionCode::candidate(held) == code) {
             return Ok(());
         }
         let extra = candidate_heap_bytes(&candidate) + reason.capacity();
         reserve_selection_entry(&mut self.selection.omitted, extra, work)?;
         self.selection.omitted.push((candidate, reason));
         Ok(())
-    }
-
-    /// One plan's values, one per inventory of the support, or the
-    /// Unknown that withholds it. Every value is finite (the utility is
-    /// finite on every path, `RewardMoments::utility`); the plan's B is the
-    /// least over the cuts of its advantage over Keep at the same cut
-    /// (`least`). Returns whether the plan was valued.
-    #[cfg(test)]
-    fn push(&mut self, candidate: Candidate, values: Vec<Result<PlanValue>>, work: &mut dyn SolverWork) -> Result<bool> {
-        self.push_admitted(candidate, values, work, 0)
     }
 
     fn push_admitted(&mut self, candidate: Candidate, values: Vec<Result<PlanValue>>, work: &mut dyn SolverWork, scratch: u64) -> Result<bool> {
@@ -1372,27 +1379,6 @@ impl Selector {
     }
 }
 
-/// Value every legal joint plan at the cut and select (module doc).
-/// `previous`: the last committed decision's winner (`Decision::chosen`),
-/// visited right after the baseline where still compatible
-/// (`previous_plan`); the order only, never the domain.
-/// `send_now`: the winner is sent at this cut (the live decision), so the
-/// cut's request windows must be readable and bound the plans; a decision
-/// on a release's own cut (its refinement comparison) sends nothing and
-/// is not bounded by that instant's quota (`visit_staged`).
-#[cfg(test)]
-pub(crate) fn decide(
-    cut: &ControlInputs<'_>,
-    law: &DecisionLaw<'_>,
-    table: &ReleasedTable,
-    previous: Option<&Candidate>,
-    legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>,
-    send_now: bool,
-    work: &mut dyn SolverWork,
-) -> Result<Selection> {
-    decide_over_support(std::slice::from_ref(cut), law, table, previous, legal, send_now, work)
-}
-
 /// `decide` at a cut whose inventory is known only within the support
 /// the `cuts` enumerate (one cut per inventory, all else equal): each
 /// plan is legal and valued at every one, against the baseline at the
@@ -1451,13 +1437,13 @@ pub(super) fn search(
                 Ok(false)
             }
             Err((candidate, staged)) => {
-                let before = work.admitted();
+                let before = work.held_bytes();
                 if !candidate.plan.commands.is_empty() {
                     let slots = staged.iter().try_fold(0usize, |sum, stage| sum.checked_add(stage.states.len()))
                         .ok_or("candidate payoff count overflow")?;
                     super::inventory::reserve_solver_items::<super::publication::Payoff>(work, slots)?;
                 }
-                let scratch = work.admitted().saturating_sub(before);
+                let scratch = work.held_bytes().saturating_sub(before);
                 let values = staged.iter()
                     .map(|staged| score_published(staged, &reader))
                     .collect::<Vec<_>>();

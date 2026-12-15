@@ -232,10 +232,8 @@ impl ReactivePolicy for ReferencePolicy {
 pub(crate) struct Domain<'a> {
     pub quote_sides: [bool; 2],
     pub maximum_inventory_lots: u64,
-    /// Depth actually covered by the cut, with its distance-specific law
-    /// (`depth_at_cut`); for a model reaction, every distance the law
-    /// supports (`depth_in_model`). The source says which.
-    pub depth: Option<(&'a super::model::QueueRemovalLaw, [u64; 2], DepthSource)>,
+    /// Observed depth at the cut and its distance-specific law.
+    pub depth: Option<(&'a super::model::QueueRemovalLaw, [u64; 2])>,
 
 }
 
@@ -249,53 +247,19 @@ impl std::fmt::Debug for Domain<'_> {
     }
 }
 
-/// Where a domain's deep levels come from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DepthSource {
-    /// A real cut: the level an order joins is the covered book's
-    /// (`pipeline::track_own_levels`); a distance needs the depth law
-    /// that evolves it.
-    Cut,
-    /// A model state: the level an unfollowed order joins is the invariant
-    /// law of its distance (`market_events::untracked_level`); a distance
-    /// needs that law too (`QueueRemovalLaw::invariant_level_mean`). At a
-    /// distance whose lots join and never leave (κ = 0, α > 0) the live
-    /// decision may still quote on the covered book while a model reaction
-    /// never does: a deliberate, conservative difference (no level law is
-    /// made up for the reaction; the live level is the book's).
-    #[cfg(test)]
-    Model,
-}
-
 impl<'a> Domain<'a> {
     pub(crate) fn depth_at_cut(
         cut: &super::select::ControlInputs<'_>, queue: Option<&'a super::model::QueueRemovalLaw>,
-    ) -> Option<(&'a super::model::QueueRemovalLaw, [u64; 2], DepthSource)> {
+    ) -> Option<(&'a super::model::QueueRemovalLaw, [u64; 2])> {
         let (queue, quote, coverage) = (queue?, cut.economic_bbo?, cut.book.coverage.as_ref()?);
         if cut.book.invalid.is_some() || cut.tick_atoms <= 0 {
             return None;
         }
         let bid_depth = quote.bid.saturating_sub(coverage.bid_floor.max(1)).max(0) / cut.tick_atoms;
         let ask_depth = coverage.ask_ceiling.saturating_sub(quote.ask).max(0) / cut.tick_atoms;
-        Some((queue, [bid_depth as u64, ask_depth as u64], DepthSource::Cut))
+        Some((queue, [bid_depth as u64, ask_depth as u64]))
     }
 
-    /// The depth of a model reaction (the release's reference): a
-    /// model state carries no book behind the best but its own followed
-    /// level, so every distance whose level the depth queue law gives an
-    /// invariant law on a side is in its domain (`QueueRemovalLaw::
-    /// invariant_level_mean`, the criterion of `market_events::
-    /// untracked_level` itself: exposure, and lots that leave where lots
-    /// join); the level a reaction's order joins there is that law at its
-    /// effect, never a level the state does not hold. None without the law.
-    #[cfg(test)]
-    pub(crate) fn depth_in_model(
-        queue: Option<&'a super::model::QueueRemovalLaw>,
-    ) -> Option<(&'a super::model::QueueRemovalLaw, [u64; 2], DepthSource)> {
-        let queue = queue?;
-        let followed = u64::try_from(queue.evidence.depth.len()).unwrap_or(u64::MAX);
-        Some((queue, [followed; 2], DepthSource::Model))
-    }
 }
 
 /// The legal sizes of a command at a price (§6.1 legal domain): the least
@@ -306,18 +270,6 @@ impl<'a> Domain<'a> {
 /// with the inventory room of the domain.
 pub(crate) trait SizeRule {
     fn sizes(&self, side: usize, price_ticks: i64, amend: bool) -> Result<(u64, u64)>;
-}
-
-/// The lot grid alone: every whole lot. A test rule; production
-/// reactions use the venue's (`release::VenueSizes`).
-#[cfg(test)]
-pub(crate) struct LotGrid;
-
-#[cfg(test)]
-impl SizeRule for LotGrid {
-    fn sizes(&self, _: usize, _: i64, _: bool) -> Result<(u64, u64)> {
-        Ok((1, u64::MAX))
-    }
 }
 
 /// One passive price of a side with its legal sizes (`minimum > maximum`:
@@ -508,20 +460,16 @@ impl CandidateDomain {
             if room == 0 {
                 continue;
             }
-            let (depth, queue, source) = match domain.depth {
-                Some((queue, limits, source)) => {
+            let depth = match domain.depth {
+                Some((queue, limits)) => {
                     let limit = usize::try_from(limits[side]).unwrap_or(usize::MAX);
-                    (&queue.evidence.depth[..queue.evidence.depth.len().min(limit)], Some(queue), source)
+                    &queue.evidence.depth[..queue.evidence.depth.len().min(limit)]
                 }
-                None => (&[][..], None, DepthSource::Cut),
+                None => &[][..],
             };
-            // Entry d − 1 is d ticks behind the best: its depth law (a cut)
-            // or also its level's invariant law (a model state).
             let lawful = |index: usize| {
                 let evidence = &depth[index];
                 evidence.lot_seconds[side] > 0.0 && evidence.level_seconds[side] > 0.0
-                    && (source == DepthSource::Cut
-                        || queue.is_some_and(|queue| queue.invariant_level_mean(side, index as u64 + 1).is_ok()))
             };
             // The own order's tracked level behind the best when the depth
             // domain does not hold its distance.
@@ -604,16 +552,6 @@ impl CandidateDomain {
         1_u128.saturating_add(bid.count()).saturating_add(ask.count()).saturating_add(pairs)
     }
 
-    /// Every joint plan streamed to `visit` without forming the product,
-    /// in the search priority of `for_each_from` with no prior plan.
-    #[cfg(test)]
-    pub(crate) fn for_each(
-        &self, work: &mut dyn SolverWork,
-        visit: &mut dyn FnMut(&[RelativeCommand], &mut dyn SolverWork) -> Result<()>,
-    ) -> Result<()> {
-        self.for_each_from(&[], work, visit)
-    }
-
     /// Whether a plan is a priced pair whose bid is not below its ask.
     pub(crate) fn crosses(&self, plan: &[RelativeCommand]) -> bool {
         let level = |command: RelativeCommand| match command {
@@ -627,39 +565,6 @@ impl CandidateDomain {
             [bid, ask] => matches!((level(*bid), level(*ask)), (Some(bid), Some(ask)) if bid >= ask),
             _ => false,
         }
-    }
-
-    /// Every joint plan of the domain streamed to `visit` once, without
-    /// forming the product, in the search priority of the final design
-    /// (final design "联合报价搜索" "基准 Keep/Wait，仍相容上一赢家与参考计划优先，盘口单侧及双侧代表性合法价量尽早交错访问，再价差改善/其他深档及剩余区域…避免先遍历全单侧数量才开始双侧"):
-    ///
-    /// 1. the baseline (Keep/Wait);
-    /// 2. each plan of `prior` in its order (the decision passes the
-    ///    previous winner, then the reference policy's plan at this
-    ///    observation) that the domain holds — at most one command per
-    ///    side, bid first, legal prices and sizes, not crossing — and that
-    ///    was not visited already;
-    /// 3. everything else in shells over the two sides' priority orders
-    ///    (`SideDomain::priority`: Cancel, the representatives at the best,
-    ///    then those of the spread improvements and deeper levels, then the
-    ///    sizes between them): shell k holds the bid's k-th and the ask's
-    ///    k-th one-sided plans and every pair whose later leg is the k-th
-    ///    of its side. One-sided and two-sided plans therefore interleave
-    ///    from the first shell (the best's least sizes on each side, then
-    ///    their pair), and a search the resources end has reached the same
-    ///    leading part of both sides alone and paired.
-    ///
-    /// The order is a proposal priority only: the domain, and the plan
-    /// counts of `count`, are unchanged. Each plan and each excluded run
-    /// of crossing pairs is charged one unit of `work`, so
-    /// the search ends where the resources do (the error of the charge,
-    /// with every plan visited before it valid).
-    #[cfg(test)]
-    pub(crate) fn for_each_from(
-        &self, prior: &[&[RelativeCommand]], work: &mut dyn SolverWork,
-        visit: &mut dyn FnMut(&[RelativeCommand], &mut dyn SolverWork) -> Result<()>,
-    ) -> Result<()> {
-        self.for_each_from_until(prior, &mut [0; 4], work, &|| false, &|_| false, &|_| {}, visit)
     }
 
     pub(crate) fn for_each_from_until(

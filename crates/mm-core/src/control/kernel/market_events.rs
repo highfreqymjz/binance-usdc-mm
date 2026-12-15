@@ -703,7 +703,8 @@ fn funding_rate_tail(release: &crate::control::publication::ReleaseInputs<'_>) -
 
 /// A maximum over built leaves dominates a continuation only if every
 /// positive-rate successor stays in those leaves. Propagate holes backwards
-/// once per frozen chain, including decay as well as marked trades.
+/// once per frozen chain. Deterministic decay crossings within the
+/// release horizon are merged before construction, never read as rates.
 fn closed_conditions(rows: &[ConditionRow], work: &mut dyn SolverWork) -> Result<Vec<bool>> {
     use crate::control::inventory::reserve_solver_items;
     reserve_solver_items::<(Vec<usize>, usize, bool)>(work, rows.len())?;
@@ -711,8 +712,8 @@ fn closed_conditions(rows: &[ConditionRow], work: &mut dyn SolverWork) -> Result
     let mut closed = vec![true; rows.len()];
     let mut holes = Vec::with_capacity(rows.len());
     for (i, row) in rows.iter().enumerate() {
-        if let ConditionRow::Built { trades, decay, .. } = row {
-            let count = trades.len().saturating_add(decay.len());
+        if let ConditionRow::Built { trades, .. } = row {
+            let count = trades.len();
             work.charge(count.saturating_add(1))?;
             reserve_solver_items::<usize>(work, count)?;
             for (j, rate) in trades.iter().map(|t| (t.successor, t.rate)) {
@@ -795,7 +796,7 @@ type CachedResult<T> = std::result::Result<std::sync::Arc<T>, std::sync::Arc<str
 /// law's current rates are rebound even when a prior pass was interrupted.
 #[derive(Debug, Default)]
 pub(crate) struct PredictionMemo {
-    states: std::sync::Mutex<std::collections::BTreeMap<ModelState, (usize, CachedResult<Vec<PredictedEvent>>)>>,
+    states: std::sync::Mutex<std::collections::BTreeMap<ModelState, MemoEntry>>,
     /// The most atoms an installation's level law took under this law.
     level_law_atoms: std::sync::atomic::AtomicUsize,
 }
@@ -846,10 +847,20 @@ impl CertificateCache {
     }
 }
 
+#[derive(Debug)]
+struct MemoEntry {
+    used: bool,
+    first: usize,
+    result: CachedResult<Vec<PredictedEvent>>,
+}
+
 impl PredictionMemo {
-    /// Predictions retained.
-    pub(crate) fn len(&self) -> usize {
-        self.states.lock().map_or(0, |states| states.len())
+    /// Only templates used by the previous pass enter the next pass.
+    /// Removing an entry cannot revoke an Arc held by an active reader.
+    pub(crate) fn begin_pass(&self) -> Result<usize> {
+        let mut states = self.states.lock().map_err(|_| "prediction memo poisoned")?;
+        states.retain(|_, entry| std::mem::take(&mut entry.used));
+        Ok(states.len())
     }
 }
 
@@ -989,10 +1000,24 @@ pub(crate) struct ResolvedTransition {
     missing: f64,
 }
 
+/// Leaf-level evidence for the state-dependent FIFO test. Each side
+/// must saturate *every* positive unbounded transition on that side.
+#[derive(Debug, Clone, Copy)]
+struct GapSupport {
+    fixed: bool,
+    saturated_through: [u64; 2],
+}
+
+impl GapSupport {
+    fn missing(self, state: &ModelState) -> bool {
+        self.fixed || (0..2).any(|side| service_cap(state, side) > self.saturated_through[side])
+    }
+}
+
 /// Resolved trade transitions of one law, by (condition leaf, transition).
 #[derive(Debug, Default)]
 pub(crate) struct TradeResolutions {
-    gaps: std::sync::Mutex<std::collections::HashMap<usize, bool>>,
+    gaps: std::sync::Mutex<std::collections::HashMap<usize, GapSupport>>,
     resolved: std::sync::Mutex<std::collections::HashMap<(usize, usize), CachedResult<ResolvedTransition>>>,
 }
 
@@ -1435,6 +1460,14 @@ pub(crate) fn reduction_settlement(
     }] }))
 }
 
+fn service_cap(state: &ModelState, side: usize) -> u64 {
+    let core = &state.core;
+    let level = core.own_level[side].map_or(0, |level| level.lots)
+        .max(core.touch_lots[side].unwrap_or(0))
+        .max(core.orders[side].map_or(0, |order| order.ahead));
+    core.orders[side].map_or(0, |order| order.remaining).saturating_add(level)
+}
+
 /// The joint marks that carry an unbounded trade range beyond its largest
 /// observed print (final design: the unbounded volume tail aggregates by the
 /// real FIFO-saturated successor and the joint tail of price, risk and
@@ -1453,14 +1486,10 @@ fn saturated_tail(
     state: &ModelState, resting: usize,
     resolved: &[(i64, crate::joint::response::AlignedTradeShares, f64)],
 ) -> Option<crate::joint::response::AlignedTradeShares> {
-    let core = &state.core;
     // The external lots of the level a print can take (the own order's
     // level behind the best, or the best; the lots ahead are among them),
     // and the own order behind them.
-    let level = core.own_level[resting].map_or(0, |level| level.lots)
-        .max(core.touch_lots[resting].unwrap_or(0))
-        .max(core.orders[resting].map_or(0, |order| order.ahead));
-    let ordinary_cap = core.orders[resting].map_or(0, |order| order.remaining).saturating_add(level);
+    let ordinary_cap = service_cap(state, resting);
     let mut marks = Vec::new();
     let mut total = 0.0;
     for (_, shares, mass) in resolved {
@@ -1518,12 +1547,21 @@ fn tail_service(
             continue;
         }
         let p = service.allocation_probability(crate::control::model::ServiceCondition { ordinary_lots: lots, ..condition });
-        let count = usize::try_from(lots).ok().and_then(|count| count.checked_add(1)).ok_or("service support size overflow")?;
+        let count = if p == 0.0 || p == 1.0 { 1 } else {
+            usize::try_from(lots).ok().and_then(|count| count.checked_add(1)).ok_or("service support size overflow")?
+        };
+        let before = work.held_bytes();
         work.charge(count)?;
         crate::control::inventory::reserve_solver_items::<(u64, f64)>(work, count.checked_mul(2).ok_or("service distribution size overflow")?)?;
-        for (lots, probability) in crate::control::model::service_distribution(lots, p, work)? {
+        let distribution = crate::control::model::service_distribution(lots, p, work)?;
+        let temporary = work.held_bytes().saturating_sub(before);
+        for (lots, probability) in distribution {
+            if !served.contains_key(&lots) {
+                crate::control::inventory::reserve_tree_entry(work, &served)?;
+            }
             *served.entry(lots).or_default() += weight / tail_mass * probability;
         }
+        work.release_scratch(temporary);
         assigned += weight;
     }
     let saturated = (tail_mass - assigned) / tail_mass;
@@ -1531,9 +1569,16 @@ fn tail_service(
         return Err("tail service mass exceeds the tail".into());
     }
     if saturated > 0.0 {
+        if !served.contains_key(&ordinary) {
+            crate::control::inventory::reserve_tree_entry(work, &served)?;
+        }
         *served.entry(ordinary).or_default() += saturated;
     }
-    Ok(served.into_iter().collect())
+    crate::control::inventory::reserve_solver_items::<(u64, f64)>(work, served.len())?;
+    let bytes = crate::control::inventory::btree_heap(&served);
+    let result = served.into_iter().collect();
+    work.release_scratch(bytes);
+    Ok(result)
 }
 
 fn unknown(reason: &str) -> String {
@@ -1689,10 +1734,15 @@ impl ProductionLaw<'_> {
             // print through the whole own order and level, the tail of the
             // range) merge in `predict` instead of being enumerated apart.
             let mut event_marks: Vec<JointMark> = Vec::new();
+            let mut reserved_marks = 0u64;
             for (entry, (_lots, shares, mass)) in resolved.enumerate() {
                 let share = mass / resolved_mass;
                 let tail = tail_entry.filter(|(index, ..)| *index == entry).map(|(_, from, mass)| (from, mass));
-                let mut marks = Vec::new();
+                // Write directly into the event. Only this suffix is
+                // conditional on the current quantity. Charging the
+                // entire prefix on each append makes a linear support
+                // look quadratic and can exhaust the first Post row.
+                let begin = event_marks.len();
                 for (mark, probability) in &shares.marks {
                     if probability.width() > 64.0 * f64::EPSILON {
                         return Err("aligned trade share is not a point".into());
@@ -1701,7 +1751,9 @@ impl ProductionLaw<'_> {
                     let next = shifted_ticks(bbo, [mark.bid_change_ticks, mark.ask_change_ticks])?;
                     let ordinary = u64::try_from(mark.ordinary_lots.ok_or("Unknown: no ordinary lots of a print")?)
                         .map_err(|_| "negative ordinary lots")?;
+                    let before_service = work.held_bytes();
                     let service = if ordinary == 0 {
+                        crate::control::inventory::reserve_solver_items::<(u64, f64)>(work, 1)?;
                         vec![(0, 1.0)]
                     } else { match state.core.orders[resting].filter(|order| order.price_ticks == print_ticks) {
                         Some(order) => {
@@ -1714,103 +1766,115 @@ impl ProductionLaw<'_> {
                             if let Some((from, tail_mass)) = tail {
                                 tail_service(self.service, marks_law, transition.offset, from, tail_mass, mark, condition, work)?
                             } else {
-                            let p = self.service.allocation_probability(condition);
-                            let count = if p == 0.0 || p == 1.0 {
-                                1
-                            } else {
-                                usize::try_from(ordinary).ok().and_then(|count| count.checked_add(1))
-                                    .ok_or("service support size overflow")?
-                            };
-                            work.charge(count)?;
-                            crate::control::inventory::reserve_solver_items::<(u64, f64)>(work,
-                                count.checked_mul(2).ok_or("service distribution size overflow")?)?;
-                            crate::control::model::service_distribution(ordinary, p, work)?
+                                let p = self.service.allocation_probability(condition);
+                                let count = if p == 0.0 || p == 1.0 {
+                                    1
+                                } else {
+                                    usize::try_from(ordinary).ok().and_then(|count| count.checked_add(1))
+                                        .ok_or("service support size overflow")?
+                                };
+                                work.charge(count)?;
+                                crate::control::inventory::reserve_solver_items::<(u64, f64)>(work,
+                                    count.checked_mul(2).ok_or("service distribution size overflow")?)?;
+                                crate::control::model::service_distribution(ordinary, p, work)?
                             }
                         }
-                        None => vec![(ordinary, 1.0)],
+                        None => {
+                            crate::control::inventory::reserve_solver_items::<(u64, f64)>(work, 1)?;
+                            vec![(ordinary, 1.0)]
+                        }
                     }};
-                    let required = marks.len().checked_add(service.len()).ok_or("service mark count overflow")?;
-                    crate::control::inventory::reserve_solver_items::<JointMark>(work, required)?;
-                    marks.try_reserve(service.len()).map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: trade marks"))?;
+                    let service_bytes = work.held_bytes().saturating_sub(before_service);
+                    let required = event_marks.len().checked_add(service.len()).ok_or("service mark count overflow")?;
+                    if required > event_marks.capacity() {
+                        let capacity = required.max(event_marks.capacity().saturating_mul(2));
+                        // Both buffers may be live during reallocation.
+                        crate::control::inventory::reserve_solver_items::<JointMark>(work, capacity)?;
+                        event_marks.try_reserve_exact(capacity - event_marks.len())
+                            .map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: trade marks"))?;
+                        work.release_scratch(reserved_marks);
+                        reserved_marks = (capacity * std::mem::size_of::<JointMark>()) as u64;
+                    }
+                    // Serve + OwnLevelRemove + LevelRemove + EconomicBbo.
+                    crate::control::inventory::reserve_solver_items::<[Change; 4]>(work, service.len())?;
                     for (served, service_probability) in service {
-                    let mut changes = Vec::new();
-                    // Price-time priority: a print at the own price serves its
-                    // queue from the front; a print through it took every lot
-                    // there, the own order's whole remainder included.
-                    if let Some(order) = state.core.orders[resting] {
-                        if order.price_ticks == print_ticks {
-                            changes.push(Change::Serve { side: resting, price_ticks: print_ticks, lots: served });
-                        } else if beyond(resting, print_ticks, order.price_ticks) {
-                            changes.push(Change::Serve {
-                                side: resting, price_ticks: order.price_ticks,
-                                lots: order.ahead.saturating_add(order.remaining),
-                            });
-                        }
-                    }
-                    if let Some(level) = state.core.own_level[resting] {
-                        if beyond(resting, print_ticks, level.price_ticks) {
-                            // Swept through: its external lots are gone.
-                            if level.lots > 0 {
-                                changes.push(Change::OwnLevelRemove { side: resting, lots: level.lots });
+                        let mut changes = Vec::with_capacity(4);
+                        // Price-time priority: a print at the own price serves its
+                        // queue from the front; a print through it took every lot
+                        // there, the own order's whole remainder included.
+                        if let Some(order) = state.core.orders[resting] {
+                            if order.price_ticks == print_ticks {
+                                changes.push(Change::Serve { side: resting, price_ticks: print_ticks, lots: served });
+                            } else if beyond(resting, print_ticks, order.price_ticks) {
+                                changes.push(Change::Serve {
+                                    side: resting, price_ticks: order.price_ticks,
+                                    lots: order.ahead.saturating_add(order.remaining),
+                                });
                             }
-                        } else if print_ticks == level.price_ticks {
-                            // At it: the external lots the FIFO service took,
-                            // those ahead of a resting own order, then those
-                            // behind it.
+                        }
+                        if let Some(level) = state.core.own_level[resting] {
+                            if beyond(resting, print_ticks, level.price_ticks) {
+                                // Swept through: its external lots are gone.
+                                if level.lots > 0 {
+                                    changes.push(Change::OwnLevelRemove { side: resting, lots: level.lots });
+                                }
+                            } else if print_ticks == level.price_ticks {
+                                // At it: the external lots the FIFO service took,
+                                // those ahead of a resting own order, then those
+                                // behind it.
+                                let external = match state.core.orders[resting].filter(|order| order.price_ticks == print_ticks) {
+                                    Some(order) => served.min(order.ahead) + served.saturating_sub(order.ahead + order.remaining),
+                                    None => served,
+                                }.min(level.lots);
+                                if external > 0 {
+                                    changes.push(Change::OwnLevelRemove { side: resting, lots: external });
+                                }
+                            } else if holding_own_level(&state.core, resting).is_some_and(|price| beyond(resting, next[resting], price)) {
+                                // The best cannot pass displayed lots no print took:
+                                // this mark is impossible in this state and the
+                                // print's law is conditioned on the others.
+                                continue;
+                            }
+                        }
+                        if next[0] <= 0 || next[1] <= next[0] {
+                            return Err("aligned trade mark crosses the book at this BBO".into());
+                        }
+                        // A print at a kept best consumes its external lots: those
+                        // ahead of an own order there, then the own order, then
+                        // those behind. With no own order a kept best still shows
+                        // at least one external lot (declared: the lots beyond the
+                        // model's level are not a coordinate); a moved best takes
+                        // its new level in `complete`.
+                        if let Some(level) = state.core.touch_lots[resting]
+                            && print_ticks == bbo[resting] && next[resting] == bbo[resting]
+                        {
                             let external = match state.core.orders[resting].filter(|order| order.price_ticks == print_ticks) {
-                                Some(order) => served.min(order.ahead) + served.saturating_sub(order.ahead + order.remaining),
-                                None => served,
-                            }.min(level.lots);
+                                Some(order) => (served.min(order.ahead) + served.saturating_sub(order.ahead + order.remaining)).min(level),
+                                None => served.min(level.saturating_sub(1)),
+                            };
                             if external > 0 {
-                                changes.push(Change::OwnLevelRemove { side: resting, lots: external });
+                                changes.push(Change::LevelRemove { side: resting, lots: external });
                             }
-                        } else if holding_own_level(&state.core, resting).is_some_and(|price| beyond(resting, next[resting], price)) {
-                            // The best cannot pass displayed lots no print took:
-                            // this mark is impossible in this state and the
-                            // print's law is conditioned on the others.
-                            continue;
                         }
+                        changes.push(Change::EconomicBbo(Some(bbo_atoms(next, self.tick_atoms)?)));
+                        event_marks.push(JointMark {
+                            probability: probability.midpoint() * service_probability,
+                            changes,
+                            condition: transition.successor,
+                            phase: None,
+                            observed: true,
+                        });
                     }
-                    if next[0] <= 0 || next[1] <= next[0] {
-                        return Err("aligned trade mark crosses the book at this BBO".into());
-                    }
-                    // A print at a kept best consumes its external lots: those
-                    // ahead of an own order there, then the own order, then
-                    // those behind. With no own order a kept best still shows
-                    // at least one external lot (declared: the lots beyond the
-                    // model's level are not a coordinate); a moved best takes
-                    // its new level in `complete`.
-                    if let Some(level) = state.core.touch_lots[resting]
-                        && print_ticks == bbo[resting] && next[resting] == bbo[resting]
-                    {
-                        let external = match state.core.orders[resting].filter(|order| order.price_ticks == print_ticks) {
-                            Some(order) => (served.min(order.ahead) + served.saturating_sub(order.ahead + order.remaining)).min(level),
-                            None => served.min(level.saturating_sub(1)),
-                        };
-                        if external > 0 {
-                            changes.push(Change::LevelRemove { side: resting, lots: external });
-                        }
-                    }
-                    changes.push(Change::EconomicBbo(Some(bbo_atoms(next, self.tick_atoms)?)));
-                    marks.push(JointMark {
-                        probability: probability.midpoint() * service_probability,
-                        changes,
-                        condition: transition.successor,
-                        phase: None,
-                        observed: true,
-                    });
-                    }
+                    work.release_scratch(service_bytes);
                 }
+                let marks = &mut event_marks[begin..];
                 let identified: f64 = marks.iter().map(|mark| mark.probability).sum();
                 if !(identified > 0.0) {
                     return Err("Unknown: no identified print of this trade quantity carries a mark".into());
                 }
-                for mark in &mut marks {
+                for mark in marks {
                     mark.probability *= share / identified;
                 }
-                crate::control::inventory::reserve_solver_items::<JointMark>(work, event_marks.len().saturating_add(marks.len()))?;
-                event_marks.try_reserve(marks.len()).map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: trade marks"))?;
-                event_marks.append(&mut marks);
             }
             normalize(&event_marks)?;
             out.push(PredictedEvent { rate, marks: event_marks });
@@ -2026,6 +2090,11 @@ pub(crate) fn installation(
         && core.orders[side].is_none_or(|order| order.key.id != command.key.id || order.key.generation != previous_generation)
     {
         return Ok(vec![(vec![Change::Resolve { side, command: command.id, effect: Effect::Reject }], 1.0)]);
+    }
+    // Serve nets old-generation executions out of a requested amend.
+    // Exhausting the amended size removes the remaining old order.
+    if requested.lots == 0 && matches!(command.kind, super::joint_fill::CommandKind::Amend { .. }) {
+        return Ok(vec![(vec![Change::Resolve { side, command: command.id, effect: Effect::Cancel }], 1.0)]);
     }
     let bbo = core.economic_bbo_atoms.ok_or("Unknown: no identified BBO for an installation")?;
     if tick_atoms <= 0 || bbo.iter().any(|atoms| atoms % tick_atoms != 0) {
@@ -2843,7 +2912,8 @@ impl ProductionLaw<'_> {
                 let ceiling = i64::try_from(i128::from(cap)
                     + (fills + reduction_limit) * i128::from(growth.answer_step) + 1)
                     .map_err(|_| "Unknown: protective fee price overflow")?;
-                taker.execution(ceiling, peak).ok_or("Unknown: protective fee unavailable")?
+                taker.official_execution(ceiling, 1).ok_or("Unknown: protective fee unavailable")?
+                    .mul(Interval::from_integer(i128::from(peak)))?
                     .hull(Interval::point(0.0))
             };
             Some(path.sub(fee)?)
@@ -2893,7 +2963,7 @@ impl EventLaw for ProductionLaw<'_> {
             || self.growth.is_none() || self.queue.is_none() || self.touch.is_none()
             || self.mark.is_err() || self.shift.is_err() || self.phases[0].is_err() || self.phases[1].is_err()
         { return Ok(false); }
-        self.sparse_marks(c.market, work)
+        self.sparse_marks(state, work)
     }
 
     fn opening_race(&self, state: &ModelState, work: &mut dyn SolverWork) -> Result<Option<(super::generator::Prediction, f64)>> {
@@ -2906,7 +2976,7 @@ impl EventLaw for ProductionLaw<'_> {
     fn sparse_frontier(&self, state: &ModelState, work: &mut dyn SolverWork) -> Result<bool> {
         if state.print_exit { return Ok(true); }
         if state.core.orders.iter().all(Option::is_none) && state.core.inventory == 0 { return Ok(false); }
-        Ok(self.sparse_marks(state.core.market, work)? && !self.censored_post(state, work)?)
+        Ok(self.sparse_marks(state, work)? && !self.censored_post(state, work)?)
     }
 
     fn beyond_depth_support(&self, state: &ModelState) -> bool {
@@ -2983,7 +3053,10 @@ impl EventLaw for ProductionLaw<'_> {
         // (`Translation`): one template per relative structure.
         let (key, back) = self.translation.and_then(|t| t.anchor(state, self.tick_atoms, contract))
             .map_or((*state, None), |(key, back)| (key, Some(back)));
-        let found = memo.states.lock().map_err(|_| "prediction memo poisoned")?.get(&key).cloned();
+        let found = memo.states.lock().map_err(|_| "prediction memo poisoned")?.get_mut(&key).map(|entry| {
+            entry.used = true;
+            (entry.first, entry.result.clone())
+        });
         if let Some((first, found)) = found {
             let events = found.map_err(|reason| reason.to_string())?;
             let rates = self.rates.get(key.core.market).ok_or("missing prediction leaf rates")?;
@@ -3007,7 +3080,7 @@ impl EventLaw for ProductionLaw<'_> {
         if let Some(kept) = kept {
             let mut states = memo.states.lock().map_err(|_| "prediction memo poisoned")?;
             if let std::collections::btree_map::Entry::Vacant(slot) = states.entry(key) {
-                slot.insert((predicted.as_ref().copied().unwrap_or(0), kept));
+                slot.insert(MemoEntry { used: true, first: predicted.as_ref().copied().unwrap_or(0), result: kept });
             }
             drop(states);
             if let Some(atoms) = self.level_law_atoms {
@@ -3020,28 +3093,51 @@ impl EventLaw for ProductionLaw<'_> {
 }
 
 impl ProductionLaw<'_> {
-    fn sparse_marks(&self, leaf: usize, work: &mut dyn SolverWork) -> Result<bool> {
-        let Some(cache) = self.resolutions else { return self.detect_gap(leaf, work) };
+    fn sparse_marks(&self, state: &ModelState, work: &mut dyn SolverWork) -> Result<bool> {
+        let leaf = state.core.market;
+        let Some(cache) = self.resolutions else { return Ok(self.detect_gap(leaf, work)?.missing(state)) };
         if let Some(&gap) = cache.gaps.lock().map_err(|_| "trade gap cache poisoned")?.get(&leaf) {
-            return Ok(gap);
+            return Ok(gap.missing(state));
         }
         let gap = self.detect_gap(leaf, work)?;
-        work.reserve_memory(4 * std::mem::size_of::<(usize, bool)>())?;
+        work.reserve_memory(4 * std::mem::size_of::<(usize, GapSupport)>())?;
         cache.gaps.lock().map_err(|_| "trade gap cache poisoned")?.insert(leaf, gap);
-        Ok(gap)
+        Ok(gap.missing(state))
     }
 
-    fn detect_gap(&self, leaf: usize, work: &mut dyn SolverWork) -> Result<bool> {
-        let Some(ConditionRow::Built { trades, .. }) = self.condition.get(leaf) else { return Ok(false) };
-        let mut gap = false;
+    fn detect_gap(&self, leaf: usize, work: &mut dyn SolverWork) -> Result<GapSupport> {
+        let unavailable = GapSupport { fixed: false, saturated_through: [u64::MAX; 2] };
+        let Some(ConditionRow::Built { trades, .. }) = self.condition.get(leaf) else { return Ok(unavailable) };
+        let mut gap = unavailable;
         for (index, t) in trades.iter().enumerate().filter(|(_, t)| t.rate > 0.) {
-            let Some(classes) = self.response.joint_classes.get(t.channel) else { return Ok(false) };
+            let Some(classes) = self.response.joint_classes.get(t.channel) else { return Ok(unavailable) };
             work.charge(classes.len())?;
             if !classes.iter().any(|c| !c.aligned_marks.is_empty()) || classes.iter().any(|c| !c.tilt.is_empty()) {
-                return Ok(false);
+                return Ok(unavailable);
             }
             let resolved = self.resolve(leaf, index, t, work)?;
-            gap |= resolved.missing > 0.;
+            gap.fixed |= resolved.missing > 0.;
+            if !gap.fixed && resolved.unobserved.is_some() {
+                let side = match self.aggressor.get(t.channel) {
+                    Some(1) => 1,
+                    Some(-1) => 0,
+                    _ => return Err("trade channel has no aggressor side".into()),
+                };
+                let mut largest = None;
+                for (_, shares, mass) in &resolved.entries {
+                    work.charge(shares.marks.len())?;
+                    for (mark, probability) in &shares.marks {
+                        if *mass * probability.midpoint() > 0.0 {
+                            largest = largest.max(mark.ordinary_lots.and_then(|q| u64::try_from(q).ok()));
+                        }
+                    }
+                }
+                if let Some(cap) = largest {
+                    gap.saturated_through[side] = gap.saturated_through[side].min(cap);
+                } else {
+                    gap.fixed = true;
+                }
+            }
         }
         Ok(gap)
     }
@@ -3075,7 +3171,19 @@ impl ProductionLaw<'_> {
         self.trades(state, row, out, opening.then_some(&mut gaps), work)?;
         let labels = trades.iter().filter(|t| t.rate > 0.).enumerate()
             .map(|(i, t)| (t.channel, if opening { gaps[i] } else { 0. }));
-        let stopped = packet::compose(state, self.tick_atoms, self.market, labels, out, first_trade, work)?;
+        // The packet power tables are temporary. The resulting event
+        // support alone escapes, and no cache is written by compose.
+        let stopped = crate::control::inventory::with_workspace(work,
+            |&(_, retained)| retained,
+            |work| {
+                let stopped = packet::compose(state, self.tick_atoms, self.market, labels, out, first_trade, work)?;
+                let retained = out[first_trade..].iter().fold(0u64, |sum, event| {
+                    event.marks.iter().fold(sum.saturating_add(crate::control::inventory::vec_heap(&event.marks)),
+                        |sum, mark| sum.saturating_add(crate::control::inventory::vec_heap(&mark.changes)))
+                });
+                Ok((stopped, retained))
+            },
+        )?.0;
         self.shifts(state, out)?;
         if state.core.official_mark_exact_atoms.is_some() {
             let law = self.mark.as_ref().map_err(|reason| unknown(reason))?;
@@ -3098,7 +3206,8 @@ impl ProductionLaw<'_> {
                 }
             }
             event.marks = std::mem::take(&mut marks);
-            merge_identical(&mut event.marks, work)?;
+            crate::control::inventory::with_workspace(work, |_| 0,
+                |work| merge_identical(&mut event.marks, work))?;
             normalize(&event.marks)?;
             crate::control::forecast::tilt_fill_marks(state, &mut event.marks, self.fill_tilt, self.tick_atoms)?;
         }

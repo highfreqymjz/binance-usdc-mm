@@ -39,7 +39,7 @@ fn defect(i: usize, row: &RewardRow, start: &[Columns], delta: &[Columns], t: In
             let y = at(edge.target)?;
             if edge.target != i {
                 for k in 0..4 {
-                    f[k] = f[k].add(y[k].sub(x[k])?.scale(edge.rate)?)?;
+                    f[k] = f[k].add(y[k].sub(x[k])?.mul(edge.rate_bounds)?)?;
                 }
             }
             f[0] = f[0].add(edge.first)?;
@@ -58,6 +58,17 @@ fn defect(i: usize, row: &RewardRow, start: &[Columns], delta: &[Columns], t: In
 /// Partition by current dependencies, including cash-only marks. Re-solve
 /// only rejected components. No row number survives a change of cut.
 pub(super) fn propagate(
+    old: Option<&ReleasedTable>, physical: impl Fn(usize) -> ModelState, rows: &JointRows,
+    terminal: &[Option<RewardMoments>], times: &[Interval], tolerance: RewardMoments,
+    inherited: PoissonMomentError, indicator: &[f64], stages: &mut ReleaseStages,
+    work: &mut dyn SolverWork,
+) -> Result<(Grid, Option<Vec<Option<crate::control::local::SideColumns>>>)> {
+    crate::control::inventory::with_workspace(work, crate::control::value::reward_moments::grid_bytes, |work| {
+        inner(old, physical, rows, terminal, times, tolerance, inherited, indicator, stages, work)
+    })
+}
+
+fn inner(
     old: Option<&ReleasedTable>, physical: impl Fn(usize) -> ModelState, rows: &JointRows,
     terminal: &[Option<RewardMoments>], times: &[Interval], tolerance: RewardMoments,
     inherited: PoissonMomentError, indicator: &[f64], stages: &mut ReleaseStages,

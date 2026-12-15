@@ -1,6 +1,7 @@
 //! Exact self-financing economic ledger, NOT the exchange wallet or margin balance.
 pub(crate) mod cold;
 use cold::Index;
+pub use cold::PendingTrades;
 use crate::Result;
 use imbl::OrdMap;
 use serde::{Deserialize, Serialize};
@@ -68,8 +69,9 @@ impl Trade {
     }
 
     fn complete(&self) -> bool {
-        self.native_trade_id.is_some() && self.managed_order_id.is_some() && self.maker.is_some()
+        self.native_trade_id.is_some() && self.maker.is_some()
             && self.execution_ms.is_some() && self.fee.is_some()
+            && (self.managed_order_id.is_some() || self.forced_close_reason.is_some())
     }
 }
 
@@ -557,22 +559,6 @@ impl Ledger {
             .checked_add(self.risk_cash(money_decimals)?)
             .ok_or_else(|| "wealth overflow".into())
     }
-    /// Marked wealth net of capital flows: `risk_wealth` less the exact
-    /// net capital booked (`cash_flow` with `capital`), rounded down to a
-    /// money atom. External capital flows are excluded from trading P&L.
-    pub fn trading_wealth(&self, price: i64, money_decimals: u8) -> Result<i128> {
-        let marked = self.marked_position(price)?;
-        self.trading_cash(money_decimals)?
-            .checked_add(marked)
-            .ok_or_else(|| "wealth overflow".into())
-    }
-
-    /// Trading cash net of capital flows, rounded down to a money atom.
-    pub fn trading_cash(&self, money_decimals: u8) -> Result<i128> {
-        let (exact, factor) = self.exact_trading_cash_ratio(money_decimals)?;
-        Ok(exact.div_euclid(factor))
-    }
-
     /// Trading cash in 10^-18 settlement units and the count of those units
     /// in one money atom. Both booked capital and its residual are excluded.
     pub fn exact_trading_cash_ratio(&self, money_decimals: u8) -> Result<(i128, i128)> {
@@ -587,15 +573,6 @@ impl Ledger {
             .and_then(|c| c.checked_sub(self.capital_residual_total))
             .map(|exact| (exact, factor))
             .ok_or_else(|| "exact cash overflow".into())
-    }
-
-    /// Capital-neutral marked trading wealth in 10^-18 settlement units.
-    /// Includes booked Funding and the exact signed fee/cash residuals.
-    pub fn exact_trading_wealth(&self, price: i64, money_decimals: u8) -> Result<i128> {
-        let (cash, factor) = self.exact_trading_cash_ratio(money_decimals)?;
-        let marked = self.marked_position(price)?;
-        marked.checked_mul(factor).and_then(|position| cash.checked_add(position))
-            .ok_or_else(|| "exact trading wealth overflow".into())
     }
 
     pub fn missing_fees(&self) -> usize {

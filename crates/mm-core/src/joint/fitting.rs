@@ -284,21 +284,6 @@ pub fn fit_hawkes_batches(
             return Err("invalid covered batch endpoints or covariate boundary".into());
         }
     }
-    fit_hawkes_observations(request, Observations::Batches(endpoints), between_evaluations, stop)
-}
-
-enum Observations<'a> {
-    Batches(&'a [Vec<f64>]),
-    #[cfg(test)]
-    Exact,
-}
-
-fn fit_hawkes_observations(
-    request: &HawkesRequest,
-    observations: Observations<'_>,
-    between_evaluations: fn(),
-    stop: &mut dyn FnMut() -> Option<super::numeric::Termination>,
-) -> Result<HawkesFit> {
     let n = request.kinds.len();
     if n == 0 {
         return Err("Hawkes fit needs channels".into());
@@ -365,34 +350,24 @@ fn fit_hawkes_observations(
         warmup: Vec<ExactEvent>,
         events: Vec<ExactEvent>,
         initial_features: Vec<f64>,
-        prepared: Prepared,
+        prepared: Vec<super::hawkes::batch::PreparedBatch>,
         terms: usize,
     }
     let parts: Vec<_> = request.windows.iter().enumerate().map(|(index, window)| {
         let mut events = exact_events(&window.events);
         let changes = window.changes(window.start, window.end);
-        let (prepared, boundaries) = match observations {
-            Observations::Batches(rows) => {
-                let batches = super::hawkes::batch::prepare(window.start, &events, &rows[index], changes)?;
-                // Prepared batches own the scored observations. Only the origin seeds memory.
-                let origin = events.partition_point(|event| event.time == window.start);
-                events.truncate(origin);
-                events.shrink_to_fit();
-                (Prepared::Batches(batches), rows[index].len())
-            }
-            #[cfg(test)]
-            Observations::Exact => {
-                let count = changes.len();
-                (Prepared::Exact(changes), count)
-            }
-        };
+        let ends = &endpoints[index];
+        let prepared = super::hawkes::batch::prepare(window.start, &events, ends, changes)?;
+        // Prepared batches own the scored observations. Only the origin seeds memory.
+        events.truncate(events.partition_point(|event| event.time == window.start));
+        events.shrink_to_fit();
         Ok(Part {
             window,
             warmup: exact_events(&window.warmup),
             events,
             initial_features: window.features_at(window.start),
             prepared,
-            terms: window.events.len() + window.warmup.len() + boundaries,
+            terms: window.events.len() + window.warmup.len() + ends.len(),
         })
     }).collect::<Result<_>>()?;
     let exposure: f64 = parts.iter().map(|part| part.window.end - part.window.start).sum();
@@ -499,16 +474,9 @@ fn fit_hawkes_observations(
     };
     let nll = |p: &Parameters| -> Result<f64> {
         parts.iter().try_fold(0.0, |acc, part| {
-            let nll = match &part.prepared {
-                Prepared::Batches(batches) => super::hawkes::batch::nll(
-                    p, part.window.start, &part.initial_features, &part.warmup, &part.events, batches,
-                )?,
-                #[cfg(test)]
-                Prepared::Exact(changes) => super::hawkes::exact_nll_covariates(
-                    p, &part.initial_features, part.window.start, part.window.end,
-                    &part.warmup, &part.events, changes,
-                )?,
-            };
+            let nll = super::hawkes::batch::nll(
+                p, part.window.start, &part.initial_features, &part.warmup, &part.events, &part.prepared,
+            )?;
             Ok(acc + nll)
         })
     };
@@ -536,11 +504,7 @@ fn fit_hawkes_observations(
         train_events: marks,
         train_packets: packets,
         poisson_rates: rates,
-        note: match observations {
-            Observations::Batches(_) => "visible packet likelihood conditional on multiplicity with integrated exposure",
-            #[cfg(test)]
-            Observations::Exact => "one shared decay capped by observation resolution and execution latency",
-        }.into(),
+        note: "visible packet likelihood conditional on multiplicity with integrated exposure".into(),
         parameters: Some(parameters),
     })
 }

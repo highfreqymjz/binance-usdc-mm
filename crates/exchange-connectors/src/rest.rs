@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Response {
-    #[serde(default)]
     pub complete: bool,
     pub status: u16,
     /// Stored as text when the bytes are UTF-8 (every Binance JSON body),
@@ -21,7 +20,6 @@ pub struct Response {
     /// every response) and `x-mbx-order-count-<n><unit>` (account order
     /// count, on order responses; not guaranteed on rejected ones).
     /// <https://developers.binance.com/docs/derivatives/usds-margined-futures/general-info>
-    #[serde(default)]
     pub counters: BTreeMap<String, u64>,
     /// What the read worker derived from this reply (`Response::derive`).
     /// Not part of the evidence envelope.
@@ -135,7 +133,7 @@ pub const BINANCE_RECV_WINDOW_MS: u64 = 5000;
 /// How far ahead of the server a Binance timestamp may be.
 pub const BINANCE_AHEAD_MS: i64 = 1000;
 /// The local wall clock, UTC ms.
-pub(crate) fn system_wall_ms() -> Result<u64> {
+pub fn system_wall_ms() -> Result<u64> {
     u64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -293,47 +291,10 @@ pub struct TradingSendCounts {
     pub confirmed_responses: u64,
     pub transport_failures: u64,
 }
-/// How a `Client` reaches its venue: the HTTP agent (name resolution and
-/// TLS trust roots) and the sticky egress state it reports statuses to.
-///
-/// `Transport::production` uses public DNS, the webpki roots, no proxy, and
-/// the process-wide egress state. The
-/// request host is never part of it; it is always the venue's own
-/// (`Venue::rest_host`).
-pub(crate) struct Transport {
-    agent: ureq::Agent,
-    egress: Arc<crate::network::Egress>,
-}
-impl Transport {
-    pub(crate) fn production(timeout: Duration) -> Self {
-        Self {
-            agent: ureq::Agent::new_with_config(crate::network::agent_config(timeout)),
-            egress: crate::network::process_egress(),
-        }
-    }
-}
 impl Client {
     pub fn new(
         venue: Venue,
         environment: Environment,
-        timeout: Duration,
-        maximum_body: usize,
-    ) -> Result<Self> {
-        Self::with_transport(
-            venue,
-            environment,
-            Transport::production(timeout),
-            timeout,
-            maximum_body,
-        )
-    }
-    /// `new` over a given transport. Requests still go to
-    /// `venue.rest_host()`; only resolution and trust roots come
-    /// from `transport`.
-    pub(crate) fn with_transport(
-        venue: Venue,
-        environment: Environment,
-        transport: Transport,
         timeout: Duration,
         maximum_body: usize,
     ) -> Result<Self> {
@@ -342,14 +303,15 @@ impl Client {
         }
         // Proxy variables and a standing compliance halt refuse here, before
         // any request can resolve or connect.
-        transport.egress.preflight()?;
+        let egress = crate::network::process_egress();
+        egress.preflight()?;
         Ok(Self {
             venue,
             environment,
             timeout,
             maximum_body,
-            agent: transport.agent,
-            egress: transport.egress,
+            agent: ureq::Agent::new_with_config(crate::network::agent_config(timeout)),
+            egress,
             trading_sends: Arc::new(std::sync::Mutex::new(TradingSendCounts::default())),
         })
     }
@@ -406,14 +368,11 @@ impl Client {
     }
     /// One public `GET /fapi/v1/time` and the local wall times (ms) at which
     /// it was sent and its response received, timed with `wall` (UTC ms).
-    pub(crate) fn binance_server_time_with(
-        &self,
-        wall: &dyn Fn() -> Result<u64>,
-    ) -> Result<(Response, u64, u64)> {
+    pub(crate) fn binance_server_time(&self) -> Result<(Response, u64, u64)> {
         let parameters = BTreeMap::new();
-        let sent = wall()?;
+        let sent = system_wall_ms()?;
         let response = self.request("GET", "/fapi/v1/time", &parameters, None, sent)?;
-        let received = wall()?;
+        let received = system_wall_ms()?;
         Ok((response, sent, received))
     }
     pub fn timeout(&self) -> Duration {
@@ -464,6 +423,18 @@ impl Client {
             credentials,
             timestamp_ms,
         )
+    }
+    pub(crate) fn bound_query(
+        &self,
+        binding: &crate::execution::Binding,
+        query: Query,
+        client_id: Option<&str>,
+    ) -> Result<(crate::execution::WireRequest, bool)> {
+        binding.validate()?;
+        if self.venue != binding.venue || self.environment != binding.environment {
+            return Err("query transport environment mismatch".into());
+        }
+        self.query_wire(query, &binding.contract.identity.instrument, client_id)
     }
     pub fn query_wire(
         &self,

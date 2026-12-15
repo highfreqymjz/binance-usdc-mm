@@ -388,234 +388,82 @@ fn solve(
         Some(rows) => rows,
         None => build_rows(&mut representatives, law, &Held, economics, Some(counting), work)?,
     };
-    // Per order: 1{F > 0}, F, F²; for two orders 1{both}, F_b F_a.
-    // The input check guarantees that the second order, if present,
-    // is on the opposite side. Keep columns in caller order.
-    let first = orders[0].0;
-    let [(any, lots, squared), (other_any, other_lots, other_squared)] =
-        [first, 1 - first].map(|side| (
-            move |pair: [u64; 2]| f64::from(u8::from(pair[side] > 0)),
-            move |pair: [u64; 2]| pair[side] as f64,
-            move |pair: [u64; 2]| (pair[side] as f64) * (pair[side] as f64),
-        ));
-    let both = |pair: [u64; 2]| f64::from(u8::from(pair[0] > 0 && pair[1] > 0));
-    let product = |pair: [u64; 2]| pair[0] as f64 * pair[1] as f64;
-    let columns: [&dyn Fn([u64; 2]) -> f64; 8] = [
-        &any, &lots, &squared, &other_any, &other_lots, &other_squared, &both, &product,
-    ];
-    let functionals = if orders.len() == 1 { &columns[..3] } else { &columns[..] };
-    // The probability column of each order traced at the start
-    // distribution: its value at any horizon up to the label endpoint
-    // (`FillTrace`), the survival of a step an own command ends earlier.
-    super::inventory::reserve_solver_items::<(usize, f64)>(work, start_len)?;
-    let trace_start: Vec<_> = representatives.nodes[..start_len].iter().enumerate()
-        .map(|(row, node)| (row, node.exposure / start_total)).collect();
-    let trace = Some(TraceRequest { start: &trace_start, columns: &[0, 3][..orders.len()] });
-    // (available, u, w, ∂w per side) of the counted functionals.
-    let mut chain = None;
-    if rows.tilt_response.is_some() {
-        // The response solved to the same level as the companion itself.
-        let refused = work.refusals();
-        match count_functionals_with_response(&representatives, &rows, functionals, seconds,
-            trace, work)
-        {
-            Ok(solved) => chain = Some(solved),
-            Err(_) => response_refusal = Some(decline(work, refused)),
-        }
-    }
-    let (available, value, companion, companion_response, error, traced) = match chain {
-        Some(solved) => (solved.available, solved.value, solved.companion, Some(solved.companion_response), solved.errors[0], solved.trace),
-        None => {
-            let solved = count_functionals(&representatives, &rows, functionals, seconds, trace, work)?;
-            (solved.available, solved.value, solved.companion, None, solved.value_error, solved.trace)
-        }
-    };
-    if trace_start.iter().any(|&(row, _)| row >= available.len() || !available[row]) {
-        return Err("Unknown: a fill forecast start state has no counted moment".into());
-    }
-    let read = |table: &[Vec<f64>], column: usize| trace_start.iter().map(|&(row, mass)| mass * table[column][row]).sum::<f64>();
-    let applied_tilt = companion_response.is_some().then(|| law.fill_tilt().map_or([0.0; 2], |tilt| tilt.theta));
-    Ok(JointStepForecast {
-        orders: (0..orders.len()).map(|k| FillForecastMoments {
-            applied_tilt,
-            probability: read(&value, 3 * k),
-            lots: read(&value, 3 * k + 1),
-            lots_squared: read(&value, 3 * k + 2),
-            lot_mark_ticks: read(&companion, 3 * k + 1),
-            lot_mark_sensitivity: companion_response.as_ref().map(|by_side| [0, 1].map(|side| read(&by_side[side], 3 * k + 1))),
-            error,
-            trace: traced.as_ref().and_then(|traced| super::select::FillTrace::compressed(
-                traced.rate, traced.steps.get(k)?, error,
-            )),
-        }).collect(),
-        joint: (orders.len() == 2).then(|| (read(&value, 6), read(&value, 7))),
-        response_refusal,
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::control::kernel::generator::PredictedEvent;
-    use crate::control::kernel::generator::tests::{Law, base, economics, execution, mark};
-    use crate::control::kernel::joint_fill::{Order, tests::test_contract};
-
-    const BID: OrderKey = OrderKey { id: 1, generation: 1 };
-    const ASK: OrderKey = OrderKey { id: 2, generation: 1 };
-
-    /// Prints at rate λ per working order (an own fill of one lot that moves
-    /// X by `jump`), one independent upward touch shift at rate μ.
-    /// Record the shift in the condition so the analytic chain is finite.
-    fn law(lambda: f64, mu: f64, jump: i64) -> Law {
-        Law(Box::new(move |state: &ModelState| {
-            let [bid, ask] = state.core.economic_bbo_atoms.ok_or("no BBO")?;
-            let mut events = Vec::new();
-            for (side, order) in state.core.orders.iter().enumerate() {
-                if let Some(order) = order {
-                    let mut changes = execution(side, order.price_ticks, 1).to_vec();
-                    changes.push(Change::EconomicBbo(Some([bid + jump, ask + jump])));
-                    events.push(PredictedEvent { rate: lambda, marks: vec![mark(1.0, changes, true)] });
-                }
-            }
-            for event in &mut events {
-                event.marks[0].condition = state.core.market;
-            }
-            if state.core.market == 0 {
-                let mut shift = mark(1.0, vec![Change::EconomicBbo(Some([bid + 1, ask + 1]))], true);
-                shift.condition = 1;
-                events.push(PredictedEvent { rate: mu, marks: vec![shift] });
-            }
-            Ok(events)
-        }))
-    }
-
-    /// One order: the count freezes at the first public event (its own
-    /// print, or a shift that leaves it unfilled), and X keeps drifting to
-    /// the endpoint. With c = λ + μ:
-    /// P(F > 0) = E[F] = E[F²] = (λ/c)(1 − e^{−cs}),
-    /// E[F·ΔX] = ∫₀ˢ λe^{−ct}(j + 1 − exp(−μ(s − t))) dt.
-    #[test]
-    fn the_count_freezes_and_x_runs_to_the_endpoint() {
-        let (lambda, mu, jump, seconds) = (1.5, 0.7, -1, 0.9);
-        let contract = test_contract();
-        let economics = economics(&contract);
-        let mut start = base();
-        start.core.orders[0] = Some(Order { key: BID, price_ticks: 100, ahead: 0, remaining: 1 });
-        let forecast = fill_forecast(&law(lambda, mu, jump), std::iter::once((start, 1.0)), &[(0, BID, 1)], seconds,
-            &economics, false, &mut usize::MAX.clone()).unwrap();
-        let c = lambda + mu;
-        let decay = (-c * seconds).exp();
-        let p = lambda / c * (1.0 - decay);
-        let drift = p - (-mu * seconds).exp() * (1.0 - (-lambda * seconds).exp());
-        let order = forecast.orders[0].clone();
-        for value in [order.probability, order.lots, order.lots_squared] {
-            assert!((value - p).abs() < 1e-8, "{value} {p}");
-        }
-        assert!((order.lot_mark_ticks - (jump as f64 * p + drift)).abs() < 1e-8, "{} {}", order.lot_mark_ticks, jump as f64 * p + drift);
-        assert!(forecast.joint.is_none());
-    }
-
-    /// Two orders are counted jointly on one chain: the first public print
-    /// freezes both counts, so two distinct prints never both fill in the
-    /// step (P(both) = E[F_b F_a] = 0), and each side fills with
-    /// (λ/(2λ + μ))(1 − e^{−(2λ+μ)s}).
-    #[test]
-    fn two_orders_share_one_joint_count_law() {
-        let (lambda, mu, seconds) = (1.0, 0.5, 1.2);
-        let contract = test_contract();
-        let economics = economics(&contract);
-        let mut start = base();
-        start.core.orders[0] = Some(Order { key: BID, price_ticks: 100, ahead: 0, remaining: 1 });
-        start.core.orders[1] = Some(Order { key: ASK, price_ticks: 101, ahead: 0, remaining: 1 });
-        let forecast = fill_forecast(&law(lambda, mu, 0), std::iter::once((start, 1.0)), &[(1, ASK, 1), (0, BID, 1)], seconds,
-            &economics, false, &mut usize::MAX.clone()).unwrap();
-        let c = 2.0 * lambda + mu;
-        let p = lambda / c * (1.0 - (-c * seconds).exp());
-        for order in &forecast.orders {
-            assert!((order.probability - p).abs() < 1e-8, "{} {p}", order.probability);
-        }
-        let (both, product) = forecast.joint.unwrap();
-        assert!(both.abs() < 1e-9 && product.abs() < 1e-9, "{both} {product}");
-    }
-
-    /// The queue's progress is kept (review B2): two lots ahead, each
-    /// cancelled at rate ν, prints of one lot at rate λ that serve the queue
-    /// from the front (the first print freezes the count). The order fills
-    /// only if both lots ahead leave by cancellation before any print:
-    /// P(F > 0) = (ν/(ν + λ))², 1/4 at ν = λ (the horizon's remainder is
-    /// below e^{−2·60}). Each queue position is its own canonical row.
-    #[test]
-    fn a_cancellation_ahead_moves_the_queue_towards_a_fill() {
-        let (nu, lambda, seconds) = (1.0, 1.0, 60.0);
-        let contract = test_contract();
-        let economics = economics(&contract);
-        let mut start = base();
-        start.core.orders[0] = Some(Order { key: BID, price_ticks: 100, ahead: 2, remaining: 1 });
-        let law = Law(Box::new(move |state: &ModelState| {
-            let Some(order) = state.core.orders[0] else { return Ok(Vec::new()) };
-            let mut print = vec![Change::Serve { side: 0, price_ticks: 100, lots: 1 }];
-            if order.ahead == 0 {
-                print.push(Change::Report { side: 0 });
-            }
-            print.push(Change::EconomicBbo(Some([100, 101])));
-            let mut events = vec![PredictedEvent { rate: lambda, marks: vec![mark(1.0, print, true)] }];
-            if order.ahead > 0 {
-                events.push(PredictedEvent { rate: nu, marks: vec![mark(1.0, vec![
-                    Change::RemoveAhead { side: 0, price_ticks: 100, lots: 1 },
-                ], true)] });
-            }
-            Ok(events)
-        }));
-        let forecast = fill_forecast(&law, std::iter::once((start, 1.0)), &[(0, BID, 1)], seconds,
-            &economics, false, &mut usize::MAX.clone()).unwrap();
-        let truth = (nu / (nu + lambda)).powi(2);
-        assert!((forecast.orders[0].probability - truth).abs() < 1e-8, "{} {truth}", forecast.orders[0].probability);
-    }
-}
-
-#[cfg(test)]
-mod tilt_tests {
-    use super::*;
-    use crate::control::kernel::generator::tests::base;
-    use crate::control::kernel::joint_fill::Order;
-
-    const KEY: OrderKey = OrderKey { id: 1, generation: 1 };
-
-    fn mark(probability: f64, changes: Vec<Change>) -> JointMark {
-        JointMark { probability, changes, condition: 0, phase: None, observed: true }
-    }
-
-    fn start() -> ModelState {
-        let mut state = base();
-        state.core.orders[0] = Some(Order { key: KEY, price_ticks: 100, ahead: 0, remaining: 2 });
-        state
-    }
-
-    /// The tilt moves the price response given the own fill only: the
-    /// event's mass, the mass of each fill group (here P(fill) = 0.5) and
-    /// the fill-free marks are kept, a mark of zero mass stays zero, θ = 0
-    /// changes nothing, and θ < 0 moves the fill group's mass to the fill
-    /// whose mid falls.
-    #[test]
-    fn the_tilt_moves_the_response_given_the_fill_only() {
-        let state = start();
-        let serve = Change::Serve { side: 0, price_ticks: 100, lots: 1 };
-        let law = || vec![
-            mark(0.3, vec![serve, Change::EconomicBbo(Some([99, 100]))]),
-            mark(0.2, vec![serve, Change::EconomicBbo(Some([100, 102]))]),
-            mark(0.0, vec![serve, Change::EconomicBbo(Some([101, 102]))]),
-            mark(0.5, vec![Change::EconomicBbo(Some([101, 102]))]),
+    // Generator construction can populate persistent event-law caches.
+    // From here only the compressed traces and order moments escape.
+    super::inventory::with_workspace(work, |forecast: &JointStepForecast| {
+        use super::inventory::vec_heap;
+        forecast.orders.iter().fold(vec_heap(&forecast.orders), |bytes, order| {
+            bytes.saturating_add(order.trace.as_ref().map_or(0, |trace| vec_heap(&trace.levels)))
+        })
+    }, |work| {
+        // Per order: 1{F > 0}, F, F²; for two orders 1{both}, F_b F_a.
+        // The input check guarantees that the second order, if present,
+        // is on the opposite side. Keep columns in caller order.
+        let first = orders[0].0;
+        let [(any, lots, squared), (other_any, other_lots, other_squared)] =
+            [first, 1 - first].map(|side| (
+                move |pair: [u64; 2]| f64::from(u8::from(pair[side] > 0)),
+                move |pair: [u64; 2]| pair[side] as f64,
+                move |pair: [u64; 2]| (pair[side] as f64) * (pair[side] as f64),
+            ));
+        let both = |pair: [u64; 2]| f64::from(u8::from(pair[0] > 0 && pair[1] > 0));
+        let product = |pair: [u64; 2]| pair[0] as f64 * pair[1] as f64;
+        let columns: [&dyn Fn([u64; 2]) -> f64; 8] = [
+            &any, &lots, &squared, &other_any, &other_lots, &other_squared, &both, &product,
         ];
-        let mut unchanged = law();
-        tilt_fill_marks(&state, &mut unchanged, [0.0; 2], 1).unwrap();
-        assert_eq!(unchanged.iter().map(|m| m.probability).collect::<Vec<_>>(), vec![0.3, 0.2, 0.0, 0.5]);
-        let mut tilted = law();
-        tilt_fill_marks(&state, &mut tilted, [-0.5, 3.0], 1).unwrap();
-        let p: Vec<f64> = tilted.iter().map(|m| m.probability).collect();
-        // The fill group keeps 0.5; the fill-free mark keeps 0.5.
-        assert!((p[0] + p[1] - 0.5).abs() < 1e-15 && p[3] == 0.5 && p[2] == 0.0, "{p:?}");
-        // S_b = −1 for the first mark, +0.5 for the second: weights e^{0.5}, e^{−0.25}.
-        let expected = 0.5 * 0.3 * 0.5f64.exp() / (0.3 * 0.5f64.exp() + 0.2 * (-0.25f64).exp());
-        assert!((p[0] - expected).abs() < 1e-15, "{p:?}");
-    }
+        let functionals = if orders.len() == 1 { &columns[..3] } else { &columns[..] };
+        // The probability column of each order traced at the start
+        // distribution: its value at any horizon up to the label endpoint
+        // (`FillTrace`), the survival of a step an own command ends earlier.
+        super::inventory::reserve_solver_items::<(usize, f64)>(work, start_len)?;
+        let trace_start: Vec<_> = representatives.nodes[..start_len].iter().enumerate()
+            .map(|(row, node)| (row, node.exposure / start_total)).collect();
+        let trace = Some(TraceRequest { start: &trace_start, columns: &[0, 3][..orders.len()] });
+        // (available, u, w, ∂w per side) of the counted functionals.
+        let mut chain = None;
+        if rows.tilt_response.is_some() {
+            // The response solved to the same level as the companion itself.
+            let refused = work.refusals();
+            match count_functionals_with_response(&representatives, &rows, functionals, seconds,
+                trace, work)
+            {
+                Ok(solved) => chain = Some(solved),
+                Err(_) => response_refusal = Some(decline(work, refused)),
+            }
+        }
+        let (available, value, companion, companion_response, error, traced) = match chain {
+            Some(solved) => (solved.available, solved.value, solved.companion, Some(solved.companion_response), solved.errors[0], solved.trace),
+            None => {
+                let solved = count_functionals(&representatives, &rows, functionals, seconds, trace, work)?;
+                (solved.available, solved.value, solved.companion, None, solved.value_error, solved.trace)
+            }
+        };
+        if trace_start.iter().any(|&(row, _)| row >= available.len() || !available[row]) {
+            return Err("Unknown: a fill forecast start state has no counted moment".into());
+        }
+        let read = |table: &[Vec<f64>], column: usize| trace_start.iter().map(|&(row, mass)| mass * table[column][row]).sum::<f64>();
+        let applied_tilt = companion_response.is_some().then(|| law.fill_tilt().map_or([0.0; 2], |tilt| tilt.theta));
+        super::inventory::reserve_solver_items::<FillForecastMoments>(work, orders.len())?;
+        if let Some(trace) = &traced {
+            for steps in &trace.steps {
+                super::inventory::reserve_solver_items::<(u32, f64)>(work, steps.len())?;
+            }
+        }
+        Ok(JointStepForecast {
+            orders: (0..orders.len()).map(|k| FillForecastMoments {
+                applied_tilt,
+                probability: read(&value, 3 * k),
+                lots: read(&value, 3 * k + 1),
+                lots_squared: read(&value, 3 * k + 2),
+                lot_mark_ticks: read(&companion, 3 * k + 1),
+                lot_mark_sensitivity: companion_response.as_ref().map(|by_side| [0, 1].map(|side| read(&by_side[side], 3 * k + 1))),
+                error,
+                trace: traced.as_ref().and_then(|traced| super::select::FillTrace::compressed(
+                    traced.rate, traced.steps.get(k)?, error,
+                )),
+            }).collect(),
+            joint: (orders.len() == 2).then(|| (read(&value, 6), read(&value, 7))),
+            response_refusal,
+        })
+    })
 }

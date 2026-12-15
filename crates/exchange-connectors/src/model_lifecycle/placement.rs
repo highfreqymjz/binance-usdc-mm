@@ -64,7 +64,7 @@ impl Placement {
 }
 
 /// One physical core: its allowed hardware threads, ascending.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Core {
     package: u32,
@@ -75,7 +75,7 @@ struct Core {
     outside: usize,
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 /// The decision from read values, a pure function: `allowed` CPU numbers,
 /// `topology(cpu)` = (package, core id, siblings), `interrupts(cpu)`.
 fn decide(
@@ -176,8 +176,7 @@ mod host {
         let base = format!("/sys/devices/system/cpu/cpu{cpu}/topology");
         let package = read_u32(&format!("{base}/physical_package_id"))?;
         let core = read_u32(&format!("{base}/core_id"))?;
-        let siblings = std::fs::read_to_string(format!("{base}/core_cpus_list"))
-            .or_else(|_| std::fs::read_to_string(format!("{base}/thread_siblings_list"))).ok()
+        let siblings = std::fs::read_to_string(format!("{base}/core_cpus_list")).ok()
             .and_then(|text| parse_list(&text))?;
         Some((package, core, siblings))
     }

@@ -117,6 +117,11 @@ pub const MAXIMUM_FULL_VALID_MS: u64 = 15 * 60_000;
 /// estimate's age.
 pub const MAXIMUM_COMMISSION_REFRESH_MS: u64 = 24 * 3_600_000;
 impl Policy {
+    fn cycle_expired(&self, started_ns: u64, now_ns: u64) -> Result<bool> {
+        Ok(now_ns < started_ns || now_ns - started_ns >
+            self.maximum_cycle_ms.checked_mul(1_000_000).ok_or("recovery deadline overflow")?)
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.refresh_ms == 0
             || self.health_ttl_ms <= self.refresh_ms
@@ -204,17 +209,9 @@ pub trait Io {
         pager: &mut FundingPager,
     ) -> Result<()>;
     fn now_ns(&mut self) -> Result<u64>;
-    /// A light refresh's account (`Query::Account`) or position
-    /// (`Query::Positions`) read. final design "Binance 连接": a
-    /// frequent query with a semantically equivalent WebSocket API method
-    /// goes by the WebSocket API (`v2/account.status`,
-    /// `v2/account.position`, docs/OPERATIONS.md REST audit). Without a
-    /// sending command connection it is the REST read (`query`): a read
-    /// changes no venue state, and health is not given up for a missing
-    /// connection. Full reconciliations keep REST.
-    fn account_read(&mut self, engine: &mut Engine, binding: &Binding, query: Query) -> Result<Response> {
-        self.query(engine, binding, query, None)
-    }
+    /// Ordinary light reads use ws-fapi. Emergency supervision and full
+    /// reconciliations use their independent REST paths.
+    fn account_read(&mut self, engine: &mut Engine, binding: &Binding, query: Query) -> Result<Response>;
 }
 /// The answers of one wave of reads, by position; a tolerated refusal is
 /// an answer too.
@@ -528,14 +525,7 @@ impl Recovery {
         io: &mut impl Io,
     ) -> Result<Progress> {
         let now = io.now_ns()?;
-        if now < self.started_ns
-            || now - self.started_ns
-                > self
-                    .policy
-                    .maximum_cycle_ms
-                    .checked_mul(1_000_000)
-                    .ok_or("recovery deadline overflow")?
-        {
+        if self.policy.cycle_expired(self.started_ns, now)? {
             let trace: Vec<String> = self.stage_trace.iter()
                 .map(|(stage, at, spent)| format!("{stage:?}@{}+{}ms",
                     at.saturating_sub(self.started_ns) / 1_000_000, spent / 1_000_000))
@@ -652,14 +642,21 @@ impl Recovery {
                     self.stage = Stage::Done;
                     return Ok(Progress::AccountChanged);
                 };
-                let clients: BTreeMap<_, _> = orders
-                    .iter()
-                    .filter_map(|o| {
-                        o.client_id
-                            .as_ref()
-                            .map(|c| (o.exchange_order_id.clone(), c.clone()))
-                    })
-                    .collect();
+                // Reject ambiguous ownership before recording any executions
+                // or settling attempts. A later snapshot rejection is too late.
+                let mut clients = BTreeMap::new();
+                let mut managed_ids = BTreeSet::new();
+                for order in &orders {
+                    let Some(client) = &order.client_id else { continue };
+                    if let Ok(id) = binding.order_id(client)
+                        && !managed_ids.insert(id)
+                    {
+                        return Err("managed client ID names multiple exchange orders".into());
+                    }
+                    if clients.insert(order.exchange_order_id.clone(), client.clone()).is_some() {
+                        return Err("exchange order ID has multiple history records".into());
+                    }
+                }
                 // Orders this system did not place: no client id, or one
                 // outside this deployment's namespace. Binance documents
                 // liquidation ("autoclose-"), ADL ("adl_autoclose") and
@@ -721,7 +718,9 @@ impl Recovery {
                 }
                 let page_rows = crate::binance_history::HISTORY_PAGE_ROWS;
                 for chunk in fills.chunks(page_rows) {
-                    session.apply_history(engine, chunk, &trade_history_hash, vec![], now)?;
+                    if !session.apply_history(engine, chunk, &trade_history_hash, vec![], now)? {
+                        self.incomplete.insert("fills");
+                    }
                 }
                 let cash_rows = serde_json::to_vec(&self.cash_rows).map_err(|e| e.to_string())?;
                 let cash_history_hash = crate::hash(&cash_rows);
@@ -747,13 +746,54 @@ impl Recovery {
                     .outstanding_attempts()
                     .map(|(id, _)| id)
                     .collect();
+                let mut timed_amendments = BTreeSet::new();
                 for id in pending {
                     for order in &orders {
+                        // A command can be attempted while the recovery reads
+                        // are in flight. Commit time does not date those reads.
                         if let Ok(receipt) =
-                            crate::reconcile::receipt(binding, engine.state(), id, order, now)
+                            crate::reconcile::receipt(binding, engine.state(), id, order, self.started_ns)
                         {
+                            if receipt.placed_ms.is_some()
+                                && let mm_core::joint::control::Action::Amend { key, .. } =
+                                    &engine.state().commands[&id].command.action
+                            {
+                                timed_amendments.insert(binding.client_id(key.id)?);
+                            }
                             engine.apply(Event::Receipt(receipt))?;
                             break;
+                        }
+                    }
+                }
+                // The cumulative amount was needed before the amendment's
+                // book time could be proved. Complete only missing generation
+                // metadata established by those new receipts, once per trade.
+                if !timed_amendments.is_empty() {
+                    let mut seen = BTreeSet::new();
+                    for page in fills.chunks(page_rows) {
+                        let mut attributed = Vec::new();
+                        for fill in page {
+                            let Some(client) = fill.client_id.as_ref() else { continue };
+                            if !timed_amendments.contains(client) {
+                                continue;
+                            }
+                            let (trade_id, _) = crate::private::trade_identity(
+                                binding, &fill.symbol, &fill.external_id,
+                            )?;
+                            let id = binding.order_id(client)?;
+                            if seen.insert(trade_id)
+                                && engine.state().ledger.lookup_trade(trade_id)?.is_some_and(|trade| {
+                                    trade.managed_order_id == Some(id) && trade.managed_order_generation.is_none()
+                                })
+                                && crate::private::order_generation(
+                                    engine.state(), id, fill.event_ms, Some((fill.side, fill.price)),
+                                ).is_some()
+                            {
+                                attributed.push(fill.clone());
+                            }
+                        }
+                        if !attributed.is_empty() {
+                            session.apply_history(engine, &attributed, &trade_history_hash, vec![], now)?;
                         }
                     }
                 }
@@ -1298,16 +1338,7 @@ impl Recovery {
                     && self.after.first().is_some_and(Option::is_some)
                     && self.after.get(1).is_some_and(Option::is_some)
                 {
-                    self.transport_after_reads = Some(
-                        engine
-                            .state()
-                            .source_sequences
-                            .get("private/transport")
-                            .map_or(0, |(n, _)| *n),
-                    );
-                    // The frame the commit waits for: a pong one round
-                    // trip away instead of the next scheduled ping's.
-                    session.request_private_ping();
+                    self.transport_after_reads = Some(request_private_cut(engine, session));
                 }
                 if !done {
                     return Ok(());
@@ -1629,14 +1660,7 @@ impl Refresh {
         io: &mut impl Io,
     ) -> Result<RefreshProgress> {
         let now = io.now_ns()?;
-        if now < self.started_ns
-            || now - self.started_ns
-                > self
-                    .policy
-                    .maximum_cycle_ms
-                    .checked_mul(1_000_000)
-                    .ok_or("recovery deadline overflow")?
-        {
+        if self.policy.cycle_expired(self.started_ns, now)? {
             return Err("recovery cycle exceeded declared time bound".into());
         }
         let binding = &session.binding.clone();
@@ -1719,14 +1743,7 @@ impl Refresh {
                 // in: the commit waits for a frame after it.
                 if self.transport_after_reads.is_none() && self.answers.iter().all(Option::is_some)
                 {
-                    self.transport_after_reads = Some(
-                        engine
-                            .state()
-                            .source_sequences
-                            .get("private/transport")
-                            .map_or(0, |(n, _)| *n),
-                    );
-                    session.request_private_ping();
+                    self.transport_after_reads = Some(request_private_cut(engine, session));
                 }
                 if !done {
                     return Ok(RefreshProgress::Pending);
@@ -1965,6 +1982,7 @@ fn close_venue_terminated(
             continue;
         };
         if record.terminal
+            && record.price == Some(engine.state().venue_order_price(*id)?)
             && record.side == managed.order.side
             && record.total == managed.order.total
             && record.filled == managed.order.filled
@@ -2012,6 +2030,12 @@ fn merge_active(
             .find(|o| o.exchange_order_id == active.exchange_order_id)
         {
             if old.terminal {
+                return Ok(None);
+            }
+            if old.client_id != active.client_id || old.side != active.side {
+                return Err("active order identity conflicts with order history".into());
+            }
+            if old.total != active.total || old.price != active.price || old.filled != active.filled {
                 return Ok(None);
             }
             *old = active.clone();
@@ -2082,4 +2106,11 @@ fn attribute_known_trades(
         }
     }
     Ok(())
+}
+
+/// Request a pong after the account reads and keep the preceding stream cursor.
+fn request_private_cut(engine: &Engine, session: &Session) -> u64 {
+    let cursor = engine.state().source_sequences.get("private/transport").map_or(0, |(n, _)| *n);
+    session.request_private_ping();
+    cursor
 }

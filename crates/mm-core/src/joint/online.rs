@@ -20,7 +20,7 @@ use super::numeric::StabilityWorkspace;
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
-pub const ONLINE_STATS_VERSION: u32 = 13;
+pub const ONLINE_STATS_VERSION: u32 = 14;
 
 /// Time-discounted information and the forgetting rate κ (1/s) learned from
 /// the frozen forward likelihood.
@@ -251,9 +251,14 @@ impl Forgetting {
         }
         let total = success + failure;
         let p = success / total;
-        let derivative = (ds * failure - success * df) / (total * total);
-        let (events, excess) = (events as f64, excess as f64);
-        (events / p - excess / (1.0 - p)) * derivative
+        // Match the represented tail law when the ratio rounds to one.
+        // Differentiate log masses directly to avoid subtracting 1 − p.
+        if p == 1.0 {
+            return 0.0;
+        }
+        let normalizer = (ds + df) / total;
+        events as f64 * (ds / success - normalizer)
+            + excess as f64 * (df / failure - normalizer)
     }
 }
 
@@ -261,10 +266,15 @@ impl Forgetting {
 #[serde(deny_unknown_fields)]
 pub struct ProjectedNaturalGradient {
     pub updates: u64,
-    /// Fixed for the life of this estimator, including checkpoint recovery.
+    /// Time actually used in accepted parameter updates.
+    accepted_exposure: f64,
+    /// Covered time since the last accepted update. Rejection rolls back
+    /// the proposal but must not stop the information decay clock.
+    deferred_decay: f64,
     // Even a declined gradient consumes one completed packet. Keep its
     // size in the evidence, separate from the last certified law.
     observed_sizes: Vec<(u64, u64)>,
+    /// Fixed for the life of this estimator, including checkpoint recovery.
     stability_weights: Vec<f64>,
     /// Per target, upper triangular R with RᵀR = I_t, the time-discounted
     /// information of `Forgetting`. With κ = 0 this is the initial metric
@@ -325,6 +335,8 @@ impl ProjectedNaturalGradient {
         }).collect();
         let mut estimator = Self {
             updates: 0,
+            accepted_exposure: 0.0,
+            deferred_decay: 0.0,
             observed_sizes: parameters.packet_sizes.clone(),
             stability_weights: parameters.integrated()
                 .and_then(|matrix| super::numeric::stability_certificate(&matrix, 0., 10000))
@@ -339,7 +351,10 @@ impl ProjectedNaturalGradient {
         estimator
     }
     fn valid_for(&self, parameters: &Parameters) -> bool {
-        Parameters::histogram_totals(&self.observed_sizes).is_ok()
+        self.accepted_exposure.is_finite() && self.accepted_exposure >= 0.0
+            && (self.updates == 0) == (self.accepted_exposure == 0.0)
+            && self.deferred_decay.is_finite() && self.deferred_decay >= 0.0
+            && Parameters::histogram_totals(&self.observed_sizes).is_ok()
             && self.stability_weights.len() == parameters.channels.len()
             && self.stability_weights.iter().all(|x| x.is_finite() && *x > 0.)
             && self.information_factors.len() == parameters.channels.len()
@@ -453,6 +468,8 @@ impl ProjectedNaturalGradient {
     fn assign(&mut self, source: &Self) {
         let Self {
             updates,
+            accepted_exposure,
+            deferred_decay,
             observed_sizes,
             stability_weights,
             information_factors,
@@ -462,6 +479,8 @@ impl ProjectedNaturalGradient {
             forgetting,
         } = source;
         self.updates = *updates;
+        self.accepted_exposure = *accepted_exposure;
+        self.deferred_decay = *deferred_decay;
         self.observed_sizes.clone_from(observed_sizes);
         self.stability_weights.clone_from(stability_weights);
         self.information_factors.clone_from(information_factors);
@@ -684,7 +703,13 @@ impl ProjectedNaturalGradient {
         }
         let mut forgetting = std::mem::take(&mut self.forgetting);
         let kappa = forgetting.rate;
-        let rho = (-kappa * dt).exp();
+        // Only the current interval contributes a compensator. Earlier
+        // declined intervals have already been scored under their own law.
+        let elapsed = self.deferred_decay + dt;
+        if !elapsed.is_finite() {
+            return Err("online estimator: decay clock overflow".into());
+        }
+        let rho = (-kappa * elapsed).exp();
         if !(0.0..=1.0).contains(&rho) {
             return Err("online estimator: invalid forgetting factor".into());
         }
@@ -757,7 +782,7 @@ impl ProjectedNaturalGradient {
                 .zip(&forgetting.mark_prior_category_mass[channel_index])
                 .zip(forgetting.mark_category_sensitivity[channel_index].iter_mut().zip(observed))
             {
-                Forgetting::discount(mass, *prior, sensitivity, *count as f64, rho, dt);
+                Forgetting::discount(mass, *prior, sensitivity, *count as f64, rho, elapsed);
             }
             Forgetting::discount(
                 &mut self.mark_tail_success_mass[channel_index],
@@ -765,7 +790,7 @@ impl ProjectedNaturalGradient {
                 &mut forgetting.mark_tail_success_sensitivity[channel_index],
                 tail_events as f64,
                 rho,
-                dt,
+                elapsed,
             );
             Forgetting::discount(
                 &mut self.mark_tail_failure_mass[channel_index],
@@ -773,7 +798,7 @@ impl ProjectedNaturalGradient {
                 &mut forgetting.mark_tail_failure_sensitivity[channel_index],
                 tail_excess[channel_index] as f64,
                 rho,
-                dt,
+                elapsed,
             );
             let total = self.mark_category_mass[channel_index].iter().sum::<f64>();
             if !total.is_finite() || total <= 0.0 {
@@ -899,12 +924,12 @@ impl ProjectedNaturalGradient {
             for i in 0..n {
                 for j in 0..n {
                     let index = i * n + j;
-                    sensitivity[index] = rho * sensitivity[index] - dt * rho * excess[index]
+                    sensitivity[index] = rho * sensitivity[index] - elapsed * rho * excess[index]
                         + fisher_tangent[i] * fisher_row[j] + fisher_row[i] * fisher_tangent[j];
                 }
             }
             forgetting.information_age[target] = rho * forgetting.information_age[target]
-                + dt * rho * (0..n).map(|i| excess[i * n + i]).sum::<f64>().max(0.0);
+                + elapsed * rho * (0..n).map(|i| excess[i * n + i]).sum::<f64>().max(0.0);
             // I' = ρ I + (1 − ρ) I₀ + J by rotations of the triangular factor.
             Self::discount_information(r, n, rho, row);
             if informative {
@@ -1003,6 +1028,17 @@ impl ProjectedNaturalGradient {
             Ok(log)
         };
         let initial = likelihood(parameters)?;
+        forgetting.forward_log_likelihood += initial;
+        forgetting.forward_rate_score += score;
+        // Score evidence advances on every completed forecast, so it
+        // discounts by dt alone even if the parameter step was declined.
+        forgetting.rate_information = (-kappa * dt).exp() * forgetting.rate_information + score * score;
+        if !forgetting.forward_log_likelihood.is_finite()
+            || !forgetting.forward_rate_score.is_finite()
+            || !forgetting.rate_information.is_finite()
+        {
+            return Err("online estimator: nonfinite frozen score".into());
+        }
         let mut admissible = |law: &Parameters| likelihood(law).is_ok_and(|l| l >= initial)
             && law.validate_online(&self.stability_weights, stability).is_ok();
         let mut accepted = 1.0;
@@ -1044,6 +1080,7 @@ impl ProjectedNaturalGradient {
                     // changed. Forgetting can make that proposal worse.
                     // A genuinely invalid incumbent must still fail.
                     parameters.validate_online(&self.stability_weights, stability)?;
+                    self.deferred_decay = elapsed;
                     self.forgetting = forgetting;
                     return Ok(false);
                 }
@@ -1059,7 +1096,6 @@ impl ProjectedNaturalGradient {
         // κ step scaled by discounted squared scores, bounded by
         // the age of the retained information, and raised only while every
         // discounted state still holds more data than prior.
-        forgetting.rate_information = rho * forgetting.rate_information + score * score;
         let mut age = 0.0_f64;
         let mut data_dominates = true;
         for (target, r) in self.information_factors.iter().enumerate() {
@@ -1106,12 +1142,10 @@ impl ProjectedNaturalGradient {
                 forgetting.rate = (kappa + change).max(0.0);
             }
         }
-        forgetting.forward_log_likelihood += initial;
-        forgetting.forward_rate_score += score;
-        if !forgetting.rate.is_finite()
-            || !forgetting.rate_information.is_finite()
-            || !forgetting.forward_log_likelihood.is_finite()
-            || !forgetting.forward_rate_score.is_finite()
+        self.accepted_exposure += dt;
+        self.deferred_decay = 0.0;
+        if !self.accepted_exposure.is_finite()
+            || !forgetting.rate.is_finite()
             || forgetting.parameter_sensitivity.iter().flatten()
                 .chain(forgetting.information_sensitivity.iter().flatten())
                 .any(|value| !value.is_finite())
@@ -1415,6 +1449,8 @@ pub struct OnlineStats {
     pub packet_log_factorial: f64,
     pub packet_log_normalizer: f64,
     pub extra_packet_marks: u64,
+    /// Σ K(K−1), including the open prefix, for correlated direction variance.
+    pub ordered_packet_pairs: u64,
     /// Completed intervals scored but left out of the recursive fit.
     pub declined_updates: u64,
     pub current_packet_size: u64,
@@ -1557,6 +1593,7 @@ impl OnlineFilter {
                 packet_log_factorial: 0.,
                 packet_log_normalizer: 0.,
                 extra_packet_marks: 0,
+                ordered_packet_pairs: 0,
                 declined_updates: 0,
                 current_packet_size: 0,
                 batch_time: None,
@@ -1592,6 +1629,9 @@ impl OnlineFilter {
             || !stats.packet_log_factorial.is_finite() || stats.packet_log_factorial < 0.
             || stats.batch_marks.iter().flatten().try_fold(0u64, |n, (_,c)| n.checked_add(*c)) != Some(stats.current_packet_size)
             || stats.extra_packet_marks > stats.channels.iter().fold(0u64, |n,c| n.saturating_add(c.events))
+            || !stats.ordered_packet_pairs.is_multiple_of(2)
+            || stats.ordered_packet_pairs / 2 < stats.extra_packet_marks
+            || stats.ordered_packet_pairs as u128 > (stats.extra_packet_marks as u128) * (stats.extra_packet_marks as u128 + 1)
             || stats.batch_time.is_some_and(|time| !time.is_finite() || Some(time) != stats.time)
             || stats.batch_time.is_some() != (stats.current_packet_size > 0)
             || stats.extra_packet_marks < stats.current_packet_size.saturating_sub(1)
@@ -1611,6 +1651,8 @@ impl OnlineFilter {
             .estimator
             .as_ref()
             .is_some_and(|estimator| !estimator.valid_for(law)
+                || estimator.accepted_exposure > stats.exposure_seconds
+                || estimator.deferred_decay > stats.exposure_seconds
                 || law.validate_online(&estimator.stability_weights, &mut StabilityWorkspace::default()).is_err())
         {
             return Err("invalid online estimator checkpoint".into());
@@ -1672,9 +1714,7 @@ impl OnlineFilter {
         if estimator.updates == 0 || self.stats.unsupported_events != 0 {
             return None;
         }
-        let pending = self.pending_learning.as_ref();
-        let pending_exposure = pending.map_or(0.0, |group| group.end - group.start_memory.time);
-        let exposure = self.stats.exposure_seconds - pending_exposure;
+        let exposure = estimator.accepted_exposure;
         (exposure.is_finite() && exposure > 0.0).then_some(exposure)
     }
     /// Apply the completed interval to the estimator and `parameters`. The
@@ -1705,7 +1745,12 @@ impl OnlineFilter {
             match stepped {
                 Ok(true) => self.workspace.staged = self.stats.estimator.replace(staged),
                 Ok(false) => {
-                    self.stats.estimator.as_mut().ok_or("missing estimator")?.observed_sizes.clone_from(&staged.observed_sizes);
+                    let retained = self.stats.estimator.as_mut().ok_or("missing estimator")?;
+                    retained.observed_sizes.clone_from(&staged.observed_sizes);
+                    retained.deferred_decay = staged.deferred_decay;
+                    retained.forgetting.forward_log_likelihood = staged.forgetting.forward_log_likelihood;
+                    retained.forgetting.forward_rate_score = staged.forgetting.forward_rate_score;
+                    retained.forgetting.rate_information = staged.forgetting.rate_information;
                     self.workspace.staged = Some(staged);
                     self.stats.declined_updates = self.stats.declined_updates.saturating_add(1);
                 }
@@ -1936,7 +1981,13 @@ impl OnlineFilter {
                                 self.stats.extra_packet_marks = self.stats.extra_packet_marks.checked_add(1)
                                     .ok_or("packet multiplicity overflow")?;
                             }
-                            self.stats.channels[*channel].events += 1;
+                            // Extending K−1 to K adds two ordered pairs per earlier mark.
+                            let added = (self.stats.current_packet_size - 1).checked_mul(2)
+                                .ok_or("packet pair count overflow")?;
+                            self.stats.ordered_packet_pairs = self.stats.ordered_packet_pairs.checked_add(added)
+                                .ok_or("packet pair count overflow")?;
+                            self.stats.channels[*channel].events = self.stats.channels[*channel].events.checked_add(1)
+                                .ok_or("channel event count overflow")?;
                             self.stats.channels[*channel].log_intensity += rate.ln();
                             self.stats.channels[*channel].log_mark_probability += mark_log_probability;
                             if self.stats.batch_time != Some(time) {

@@ -8,7 +8,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Quote advantage and ranking margins use the final published continuation.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 135;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 136;
 
 /// One settlement on the committed decision clock: its signed rate as a
 /// point law and its support.
@@ -497,7 +497,6 @@ pub struct ControlSnapshot {
     pub published_at_ns: u64,
     pub valid_until_ns: u64,
     /// Bound to the model for replay, independent of release validity.
-    #[serde(rename = "expires_ns")]
     pub review_at_ns: u64,
     pub evidence_through: Watermark,
     /// Shared immutable payloads keep publication and event clones bounded by

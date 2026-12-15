@@ -6,6 +6,7 @@ mod exit_value;
 mod touch_depth;
 mod report_delay;
 mod private_calibration;
+pub(super) use private_calibration::PhaseProgress;
 pub(crate) use private_calibration::ForecastCounts;
 mod service;
 mod queue_entry;
@@ -85,7 +86,7 @@ pub struct Publication {
 }
 
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
-    fingerprint(&("control-learner-v71", policy, binding))
+    fingerprint(&("control-learner-v72", policy, binding))
 }
 
 // ---------------------------------------------------------------- market statistics
@@ -104,23 +105,13 @@ struct MarketStatistics {
     touch_shifts: [u64; 2],
     touch_shift_up: [u64; 2],
     touch_exposure_seconds: f64,
-    /// Touch changes waiting for the trade stream to pass their exchange
-    /// millisecond: (ms, [bid, ask] changed and whether it improved). A
-    /// change in a trade's own millisecond is that trade's price mark
-    /// (`TradeImpacts`), not a touch shift (final design §5: one node).
-    /// Each waits only until the trade connection has passed its
-    /// millisecond (`trade_through_ms`), so they span no more than that
-    /// connection's delivery of one Mark interval and one publication lag.
-    pending_shifts: VecDeque<(u64, [Option<bool>; 2])>,
-    /// The signed best bid and ask changes (price atoms, 0 for an unchanged
-    /// side) of each waiting change, in lockstep with `pending_shifts`.
-    /// Same-length signed price changes for every pending touch shift.
-    pending_shift_changes: VecDeque<[i64; 2]>,
+    /// Exchange ms and the signed bid/ask changes in price atoms.
+    /// A trade in that millisecond owns this mark instead.
+    pending_shifts: VecDeque<(u64, [i64; 2])>,
+    touch_budget_interruptions: u64,
     /// The joint law of a touch shift's marks: per observed (bid change,
     /// ask change) in price atoms, the frames that shifted by it, sorted.
     touch_shift_marks: Vec<([i64; 2], u64)>,
-    /// Shift frames whose changes were not retained.
-    touch_shift_unresolved: u64,
     /// Exchange milliseconds of the trades not yet behind the quote stream;
     /// every committed quote passes those before it.
     trade_ms: VecDeque<u64>,
@@ -156,6 +147,10 @@ struct ConditionExposureStatistics {
     points: std::collections::VecDeque<mm_core::control::model::ConditionExposurePoint>,
     covered_seconds: f64,
     retained_bytes: usize,
+    /// Runtime turnover of this specific window. A restart begins a
+    /// fresh turnover measurement, without losing any restored stays.
+    #[serde(skip)]
+    inserted: u64,
     /// False when an eligible interval could not be recorded at all (its
     /// memory could not be advanced, or one point exceeds the budget).
     complete: bool,
@@ -183,6 +178,7 @@ impl ConditionExposureStatistics {
             || before.public_sources.values().any(|source| source.identified_gap())
             || after.public_sources.values().any(|source| source.identified_gap())
         {
+            self.complete = false;
             self.endpoint_ns = None;
             return;
         }
@@ -214,13 +210,17 @@ impl ConditionExposureStatistics {
             *self = Self { parameters_sha256: Some(parameters_sha256.clone()), complete: true, ..Self::default() };
         }
         let mut memory = market.memory.clone();
-        let Ok(time) = model.market.model_time(before.clock_ns) else { return };
+        let Ok(time) = model.market.model_time(before.clock_ns) else {
+            self.complete = false;
+            return;
+        };
         if time > memory.time && memory.advance(&model.market.parameters, time).is_err() {
             self.complete = false;
             return;
         }
         let features = market.features.clone();
         if features.iter().any(|value| !value.is_finite()) {
+            self.complete = false;
             return;
         }
         let seconds = (after.clock_ns - before.clock_ns) as f64 / 1e9;
@@ -258,7 +258,7 @@ impl ConditionExposureStatistics {
         {
             *count = 1;
         }
-        if let Some(last) = self.points.back_mut()
+        if self.resident_bytes() <= budget && let Some(last) = self.points.back_mut()
             && last.memory == memory && last.features == features
             && last.events.len() == events.len() && last.events.iter().all(|&n| n == 0)
             && memory.iter().flatten().all(|&h| h == 0.)
@@ -280,7 +280,8 @@ impl ConditionExposureStatistics {
     fn retain(&mut self, point: mm_core::control::model::ConditionExposurePoint, budget: usize) {
         let bytes = Self::point_bytes(&point);
         if bytes > budget {
-            self.complete = false;
+            // No retained point is usable after this gap.
+            *self = Self::default();
             return;
         }
         while self.retained_bytes.saturating_add(bytes) > budget {
@@ -294,13 +295,37 @@ impl ConditionExposureStatistics {
         self.covered_seconds += point.seconds;
         self.retained_bytes = self.retained_bytes.saturating_add(bytes);
         self.points.push_back(point);
+        self.inserted = self.inserted.saturating_add(1);
+        // Return obsolete deque storage after a budget contraction.
+        if self.resident_bytes() > budget || self.points.capacity() > self.points.len().saturating_mul(2) {
+            self.points.shrink_to_fit();
+        }
+    }
+
+    fn resident_bytes(&self) -> usize {
+        let spare = self.points.capacity().saturating_sub(self.points.len());
+        self.retained_bytes.saturating_add(spare.saturating_mul(
+            std::mem::size_of::<mm_core::control::model::ConditionExposurePoint>(),
+        ))
+    }
+
+    fn restore_budget(&mut self, budget: usize) {
+        self.retained_bytes = self.points.iter().map(Self::point_bytes).fold(0usize, usize::saturating_add);
+        while self.retained_bytes > budget {
+            let Some(old) = self.points.pop_front() else { break };
+            self.retained_bytes = self.retained_bytes.saturating_sub(Self::point_bytes(&old));
+        }
+        self.points.shrink_to_fit();
+        self.covered_seconds = self.points.iter().map(|p| p.seconds).sum();
+        if self.points.is_empty() { self.endpoint_ns = None; }
     }
 
     fn point_bytes(point: &mm_core::control::model::ConditionExposurePoint) -> usize {
         std::mem::size_of::<mm_core::control::model::ConditionExposurePoint>()
-            .saturating_add(point.memory.iter().map(|row| row.len()).sum::<usize>()
-                .saturating_add(point.features.len()).saturating_mul(std::mem::size_of::<f64>()))
-            .saturating_add(point.events.len().saturating_mul(std::mem::size_of::<u64>()))
+            .saturating_add(point.memory.capacity().saturating_mul(std::mem::size_of::<Vec<f64>>()))
+            .saturating_add(point.memory.iter().map(Vec::capacity).fold(point.features.capacity(), usize::saturating_add)
+                .saturating_mul(std::mem::size_of::<f64>()))
+            .saturating_add(point.events.capacity().saturating_mul(std::mem::size_of::<u64>()))
     }
 
     fn publication(
@@ -660,7 +685,15 @@ impl LevelRemovalStatistics {
             let closes = self.counted[side].as_ref().is_some_and(|fall| fall.price_atoms == trade.price
                 && ms == fall.to_ms && lots <= fall.removed_lots);
             match self.followed[side].as_mut().filter(|level| level.price_atoms == trade.price) {
-                Some(level) if ms > level.depth_ms || (ms == level.depth_ms && !closes) => level.pending_prints.push((ms, lots)),
+                Some(level) if ms > level.depth_ms || (ms == level.depth_ms && !closes) => {
+                    // Without the complete print set the next depth fall
+                    // cannot certify removals. Restart at the next depth.
+                    if reserve_observation(&mut level.pending_prints, after.calibration_index_budget_bytes() as usize) {
+                        level.pending_prints.push((ms, lots));
+                    } else {
+                        self.forget(side);
+                    }
+                }
                 _ => {
                     // Its window was closed without it.
                     if self.counted[side].as_ref().is_some_and(|fall| ms > fall.from_ms && ms <= fall.to_ms) {
@@ -1014,6 +1047,26 @@ impl DepthLevelStatistics {
     }
 }
 
+/// Bound retained capacity, including the spare slots of a growing vector.
+fn reserve_observation<T>(rows: &mut Vec<T>, budget: usize) -> bool {
+    let limit = budget / size_of::<T>();
+    if rows.len() >= limit { return false; }
+    if rows.len() < rows.capacity() { return true; }
+    let additional = rows.len().max(1).min(limit - rows.len());
+    rows.try_reserve_exact(additional).is_ok()
+}
+
+fn push_observation<T>(rows: &mut VecDeque<T>, value: T, budget: usize) -> bool {
+    let limit = budget / size_of::<T>();
+    if rows.len() >= limit { return false; }
+    if rows.len() == rows.capacity() {
+        let additional = rows.len().max(1).min(limit - rows.len());
+        if rows.try_reserve_exact(additional).is_err() { return false; }
+    }
+    rows.push_back(value);
+    true
+}
+
 impl MarketStatistics {
     /// The stay-time evidence of `parameters_sha256` through `through`:
     /// the installed parameters' when they are these, else the followed
@@ -1042,6 +1095,12 @@ impl MarketStatistics {
         self.condition_exposure.record(before, after, event);
         self.candidate_exposure.record(before, after, event);
         self.depth_levels.observe(before, after, event);
+        self.level_removal.observe(before, after, event);
+        let budget = after.calibration_index_budget_bytes() as usize;
+        if budget == 0 {
+            self.trim_market_indexes(0);
+            return;
+        }
         let covered = |state: &State| {
             state.book.invalid.is_none()
                 && !state.public_sources.values().any(|source| source.identified_gap())
@@ -1051,14 +1110,11 @@ impl MarketStatistics {
         {
             self.last_ticker = None;
             self.pending_shifts.clear();
-            self.pending_shift_changes.clear();
             self.trade_ms.clear();
             self.trade_connection = None;
             self.trade_event_ms = None;
-            self.level_removal.observe(before, after, event);
             return;
         }
-        self.level_removal.observe(before, after, event);
         let Event::EvidenceApplied { frame, .. } = event else {
             return;
         };
@@ -1102,31 +1158,27 @@ impl MarketStatistics {
                 Some(ms) => {
                     // The trade stream is at `ms`: earlier touch changes
                     // belong to no trade, those in it to this one.
-                    while let Some((shift_ms, sides)) = self.pending_shifts.front().copied().filter(|shift| shift.0 <= ms) {
+                    while let Some((shift_ms, changes)) = self.pending_shifts.front().copied().filter(|shift| shift.0 <= ms) {
                         self.pending_shifts.pop_front();
-                        let changes = self.pop_shift_changes();
-                        if shift_ms < ms {
-                            self.count_shift(sides, changes);
-                        }
+                        if shift_ms < ms && !self.count_shift(changes, budget) { return; }
                     }
-                    if self.trade_ms.back() != Some(&ms) {
-                        self.trade_ms.push_back(ms);
+                    if self.trade_ms.back() != Some(&ms) && !push_observation(&mut self.trade_ms, ms, budget) {
+                        self.interrupt_touch();
+                        return;
                     }
                 }
                 // A trade without its exchange time attributes nothing.
                 None => {
                     self.pending_shifts.clear();
-                    self.pending_shift_changes.clear();
                     self.trade_ms.clear();
                 }
             }
         }
         // Shifts no trade can still share are touch shifts.
         if let Some(through) = self.trade_through_ms() {
-            while let Some((_, sides)) = self.pending_shifts.front().copied().filter(|shift| shift.0 <= through) {
+            while let Some((_, changes)) = self.pending_shifts.front().copied().filter(|shift| shift.0 <= through) {
                 self.pending_shifts.pop_front();
-                let changes = self.pop_shift_changes();
-                self.count_shift(sides, changes);
+                if !self.count_shift(changes, budget) { return; }
             }
         }
         let Some(ticker) = after.last_ticker.as_ref().filter(|ticker| {
@@ -1140,10 +1192,6 @@ impl MarketStatistics {
             && ticker.receive_ns > last.receive_ns
         {
             self.touch_exposure_seconds += (ticker.receive_ns - last.receive_ns) as f64 / 1e9;
-            let sides = [
-                (ticker.bid != last.bid).then_some(ticker.bid > last.bid),
-                (ticker.ask != last.ask).then_some(ticker.ask < last.ask),
-            ];
             let changes = [ticker.bid - last.bid, ticker.ask - last.ask];
             // The quote stream is at its own exchange time: trades before it
             // can no longer share a later change.
@@ -1152,7 +1200,7 @@ impl MarketStatistics {
                     self.trade_ms.pop_front();
                 }
             }
-            if sides.iter().any(Option::is_some) {
+            if changes != [0, 0] {
                 match frame_ms {
                     Some(ms) => {
                         if self.trade_ms.front() == Some(&ms) {
@@ -1160,13 +1208,10 @@ impl MarketStatistics {
                         } else if self.trade_ms.front().is_some_and(|trade| *trade > ms)
                             || self.trade_through_ms().is_some_and(|through| ms <= through)
                         {
-                            self.count_shift(sides, Some(changes));
-                        } else {
-                            // The change deque is aligned to the back of the
-                            // waiting shifts: a checkpoint before the change
-                            // field leaves only its own older shifts without one.
-                            self.pending_shift_changes.push_back(changes);
-                            self.pending_shifts.push_back((ms, sides));
+                            if !self.count_shift(changes, budget) { return; }
+                        } else if !push_observation(&mut self.pending_shifts, (ms, changes), budget) {
+                            self.interrupt_touch();
+                            return;
                         }
                     }
                     // Without its exchange time the change cannot be told
@@ -1185,30 +1230,71 @@ impl MarketStatistics {
         Some(self.trade_event_ms?.saturating_sub(self.trade_lag_ms?).saturating_sub(1))
     }
 
-    /// The changes of the waiting shift just popped, when retained in
-    /// lockstep: the change deque is aligned to the back of the shifts.
-    fn pop_shift_changes(&mut self) -> Option<[i64; 2]> {
-        if self.pending_shift_changes.len() > self.pending_shifts.len() {
-            self.pending_shift_changes.pop_front()
-        } else {
-            None
+    // A missing mark changes the denominator as well as the numerator.
+    // Start a fresh cohort instead of treating a lost move as a quiet quote.
+    fn interrupt_touch(&mut self) {
+        self.touch_budget_interruptions = self.touch_budget_interruptions.saturating_add(1);
+        self.last_ticker = None;
+        self.pending_shifts = VecDeque::new();
+        self.trade_ms = VecDeque::new();
+        self.touch_shift_marks = Vec::new();
+        self.touch_shifts = [0; 2];
+        self.touch_shift_up = [0; 2];
+        self.touch_exposure_seconds = 0.0;
+        self.trade_event_ms = None;
+        self.trade_connection = None;
+    }
+
+    fn trim_market_indexes(&mut self, budget: usize) {
+        if self.pending_shifts.capacity() > budget / size_of::<(u64, [i64; 2])>()
+            || self.trade_ms.capacity() > budget / size_of::<u64>()
+            || self.touch_shift_marks.capacity() > budget / size_of::<([i64; 2], u64)>()
+        {
+            self.pending_shifts.shrink_to_fit();
+            self.trade_ms.shrink_to_fit();
+            self.touch_shift_marks.shrink_to_fit();
+            if self.pending_shifts.len() > budget / size_of::<(u64, [i64; 2])>()
+                || self.trade_ms.len() > budget / size_of::<u64>()
+                || self.touch_shift_marks.len() > budget / size_of::<([i64; 2], u64)>()
+            {
+                self.interrupt_touch();
+            }
+        }
+        if budget == 0 {
+            self.last_ticker = None;
+            self.trade_connection = None;
+            self.trade_event_ms = None;
+        }
+        for side in 0..2 {
+            if let Some(level) = &mut self.level_removal.followed[side]
+                && level.pending_prints.capacity() > budget / size_of::<(u64, i64)>()
+            {
+                level.pending_prints.shrink_to_fit();
+                if level.pending_prints.len() > budget / size_of::<(u64, i64)>() {
+                    self.level_removal.forget(side);
+                }
+            }
         }
     }
 
-    fn count_shift(&mut self, sides: [Option<bool>; 2], changes: Option<[i64; 2]>) {
-        for (side, improved) in sides.into_iter().enumerate() {
-            if let Some(improved) = improved {
-                self.touch_shifts[side] += 1;
-                self.touch_shift_up[side] += u64::from(improved);
+    fn count_shift(&mut self, changes: [i64; 2], budget: usize) -> bool {
+        match self.touch_shift_marks.binary_search_by_key(&changes, |entry| entry.0) {
+            Ok(index) => self.touch_shift_marks[index].1 += 1,
+            Err(index) => {
+                if !reserve_observation(&mut self.touch_shift_marks, budget) {
+                    self.interrupt_touch();
+                    return false;
+                }
+                self.touch_shift_marks.insert(index, (changes, 1));
             }
         }
-        match changes {
-            Some(changes) => match self.touch_shift_marks.binary_search_by_key(&changes, |entry| entry.0) {
-                Ok(index) => self.touch_shift_marks[index].1 += 1,
-                Err(index) => self.touch_shift_marks.insert(index, (changes, 1)),
-            },
-            None => self.touch_shift_unresolved += 1,
+        for (side, delta) in changes.into_iter().enumerate() {
+            if delta != 0 {
+                self.touch_shifts[side] += 1;
+                self.touch_shift_up[side] += u64::from((delta > 0) == (side == 0));
+            }
         }
+        true
     }
 }
 
@@ -1467,7 +1553,7 @@ const QUEUE_ODDS_MEMBER: u64 = 0;
 #[serde(deny_unknown_fields)]
 struct QueueRemovalCalibration {
     open: Vec<QueueLabelTrack>,
-    #[serde(default, with = "queue_entry::generation_index")]
+    #[serde(with = "queue_entry::generation_index")]
     pending_unreached: BTreeMap<mm_core::joint::control::OrderKey, PendingQueueLabel>,
     reached_generations: u64,
     unreached_generations: u64,
@@ -1944,7 +2030,6 @@ struct ExecutionStatistics {
     tracks: BTreeMap<u64, OrderTrack>,
     /// Command id → order id for attempted posts awaiting their acknowledgement.
     attempts: BTreeMap<u64, (u64, u64)>,
-    unresolved_attempts: u64,
     /// Matured decision commands as competing risks, and the outcome shares.
     commands: private_calibration::CommandCalibration,
     /// Frozen decision forecasts, their immature labels and the forward
@@ -2128,13 +2213,12 @@ impl ExecutionStatistics {
         let kind = record["kind"].as_str().unwrap_or("");
         let clock_ns = record["clock_ns"].as_u64().unwrap_or(0);
         match kind {
-            "command" | "command_effect_time" => {
+            "command" => {
                 let status = record["status"].as_str().unwrap_or("");
-                let timing_revision = kind == "command_effect_time";
                 // The venue's answer to a sent command is its outcome whoever
                 // receives it, and each command changes to an answered status
                 // once: the same commands `CommandOutcomes::recount` reads.
-                if !timing_revision && matches!(status, "Confirmed" | "Rejected")
+                if matches!(status, "Confirmed" | "Rejected")
                     && record["attempted_ns"].as_u64().is_some()
                 {
                     let action = &record["resolved_command"]["action"];
@@ -2154,29 +2238,23 @@ impl ExecutionStatistics {
                         self.commands.amend_answered(clock_ns, terminated, rejected);
                     }
                 }
-                if record["command_id"].as_u64().is_some_and(|id| self.interrupted_commands.contains(&id)) {
-                    if !timing_revision && matches!(status, "Confirmed" | "Rejected" | "Abandoned") {
+                let id = record["command_id"].as_u64().unwrap_or(0);
+                if self.interrupted_commands.contains(&id) {
+                    if matches!(status, "Confirmed" | "Rejected" | "Abandoned") {
+                        self.interrupted_commands.remove(&id);
+                        self.attempts.remove(&id);
                         self.interrupted_command_outcomes = self.interrupted_command_outcomes.saturating_add(1);
                     }
                     return;
                 }
-                // A matured decision command: one sample of its operation's
-                // competing-risk law, revised when the venue's own effect
-                // time arrives later.
+                // A later effect-time revision is not a second answer.
                 if matches!(status, "Confirmed" | "Rejected" | "Abandoned") {
                     let action = &record["resolved_command"]["action"];
                     if let Some(operation) = ["Post", "Cancel", "Amend"].iter()
                         .position(|name| action.get(*name).is_some())
                     {
-                        self.commands.consume(operation, record, timing_revision);
+                        self.commands.consume(operation, record);
                     }
-                }
-                if timing_revision {
-                    return;
-                }
-                let id = record["command_id"].as_u64().unwrap_or(0);
-                if status == "Unknown" {
-                    self.unresolved_attempts = self.unresolved_attempts.saturating_add(1);
                 }
                 if let Some(command) = record.get("command").filter(|c| !c.is_null()) {
                     if let Some(post) = command.get("action").and_then(|a| a.get("Post")) {
@@ -2468,7 +2546,7 @@ impl ExecutionStatistics {
                 touch_shifts: market.touch_shifts,
                 touch_shift_up: market.touch_shift_up,
                 touch_shift_marks: market.touch_shift_marks.clone(),
-                touch_shift_unresolved: market.touch_shift_unresolved,
+                touch_shift_unresolved: 0,
                 touch_exposure_seconds: exposure,
                 tracked_orders: self.tracked_orders,
                 through,
@@ -2793,14 +2871,15 @@ impl WindowExposure {
         let bbo = [to.bid, to.ask];
         let from = EconomicPrice::from_bbo_atoms(from.bid, from.ask)?;
         let to = EconomicPrice::from_bbo_atoms(to.bid, to.ask)?;
-        self.record_quote_jump(&after.config.contract, time, from, to, bbo)
+        self.record_quote_jump(after, time, from, to, bbo)
     }
 
     fn record_quote_jump(
-        &mut self, contract: &mm_core::contracts::Contract, time: u64, from: EconomicPrice, to: EconomicPrice,
+        &mut self, after: &State, time: u64, from: EconomicPrice, to: EconomicPrice,
         bbo: [i64; 2],
     ) -> Result<()> {
         use mm_core::control::reward::economic_quote_change;
+        let contract = &after.config.contract;
         if from == to {
             return Ok(());
         }
@@ -2820,7 +2899,7 @@ impl WindowExposure {
                 row.rise = row.rise.add(rise)?;
                 row.fall = row.fall.add(fall)?;
                 row.bbo = bbo;
-            } else if Self::reserve_row(&mut self.quotes, self.fills.capacity() * size_of::<WindowExecution>()) {
+            } else if Self::reserve_row(after, &mut self.quotes, self.fills.capacity() * size_of::<WindowExecution>()) {
                 self.quotes.push(QuoteRow { ms: time, variation, rise, fall, bbo });
             } else {
                 self.quote_history_complete = false;
@@ -2863,7 +2942,7 @@ impl WindowExposure {
                 return;
             }
             if let (Some(ms), Some(id), Some(quantity)) = (trade.execution_ms, trade.native_trade_id, quantity)
-                && Self::reserve_row(&mut self.fills, self.quotes.capacity() * size_of::<QuoteRow>())
+                && Self::reserve_row(after, &mut self.fills, self.quotes.capacity() * size_of::<QuoteRow>())
             {
                 self.fills.push(WindowExecution {
                     execution_ms: ms,
@@ -2888,14 +2967,9 @@ impl WindowExposure {
         Ok(())
     }
 
-    fn reserve_row<T>(rows: &mut Vec<T>, other_capacity_bytes: usize) -> bool {
-        if rows.len() < rows.capacity() {
-            return true;
-        }
-        let budget = super::resource_pressure::calibration_index_budget() as usize;
-        let available_rows = budget.saturating_sub(other_capacity_bytes) / size_of::<T>();
-        let target = rows.capacity().saturating_mul(2).max(rows.len() + 1).min(available_rows);
-        target > rows.len() && rows.try_reserve_exact(target - rows.len()).is_ok()
+    fn reserve_row<T>(after: &State, rows: &mut Vec<T>, other_capacity_bytes: usize) -> bool {
+        let budget = after.calibration_index_budget_bytes() as usize;
+        reserve_observation(rows, budget.saturating_sub(other_capacity_bytes))
     }
 
     /// Settlement proves the set of portfolio executions is closed. Source
@@ -3595,6 +3669,15 @@ impl FundingForecastCalibration {
             history.complete && (before.funding_history.as_ref() != Some(*history)
                 || before.funding_forecast != after.funding_forecast)
         }) else { return Ok(()) };
+        self.positions.retain(|ms, _| *ms >= history.since_ms);
+        // Only the latest regular settlement can still be paired, even
+        // when the next forecast or cadence is not yet available.
+        if let Some(actual) = history.latest_regular {
+            while self.pending.first_key_value().is_some_and(|(&ms, _)| ms < actual.settlement_ms) {
+                self.pending.pop_first();
+                self.skipped_unlabelled = self.skipped_unlabelled.saturating_add(1);
+            }
+        }
         let Some(actual) = history.latest_regular.filter(|actual| {
             self.latest.as_ref().is_none_or(|pair| pair.actual.settlement_ms < actual.settlement_ms)
         }) else { return Ok(()) };
@@ -3604,7 +3687,6 @@ impl FundingForecastCalibration {
         else { return Ok(()) };
         // Pair the result only with earlier forecasts for this exact settlement.
         let actual_rate = actual.rate_interval()?;
-        self.positions.retain(|ms, _| *ms >= history.since_ms);
         let mut paired = false;
         let mut groups_paired = BTreeSet::new();
         let target_ms = actual.settlement_ms;
@@ -3630,13 +3712,6 @@ impl FundingForecastCalibration {
             return Ok(());
         }
         self.matched = self.matched.saturating_add(1);
-        // Older targets are outside the current forecast and this settlement
-        // is paired exactly once. All keys here are venue timestamps.
-        let stale = self.pending.range(..target_ms).map(|(&target, _)| target).collect::<Vec<_>>();
-        for target in stale {
-            self.skipped_unlabelled = self.skipped_unlabelled.saturating_add(1);
-            self.pending.remove(&target);
-        }
         self.pending.remove(&target_ms);
         // Retain only the pairs a prediction can still use (`group_errors`):
         // each group's consecutive regular settlements ending at this one,
@@ -3705,6 +3780,14 @@ pub(super) struct LearnerState {
 }
 
 impl LearnerState {
+    pub(super) fn take_phase_progress(&mut self) -> Option<PhaseProgress> {
+        self.execution.commands.take_phase_progress()
+    }
+
+    pub(super) fn apply_phase_progress(&mut self, progress: PhaseProgress) -> Result<()> {
+        self.execution.commands.apply_phase_progress(progress)
+    }
+
     /// Follow the public candidate's parameters in the background stay
     /// statistics while another parameter set is installed.
     pub(super) fn track_candidate(&mut self, candidate: Option<&super::public_learner::MarketCandidate>, state: &State) {
@@ -3718,10 +3801,18 @@ impl LearnerState {
     pub(super) fn price_tilt_reading(&self) -> (mm_core::control::model::FillPriceResidualLaw, Option<[f64; 2]>) {
         self.execution.labels.price_tilt_reading()
     }
+    fn restore_index_budgets(&mut self, state: &State) {
+        let budget = state.calibration_index_budget_bytes() as usize;
+        self.statistics.trim_market_indexes(budget);
+        self.execution.commands.phase_budget(budget);
+        self.statistics.condition_exposure.restore_budget(budget);
+        self.statistics.candidate_exposure.exposure.restore_budget(budget);
+    }
+
     /// Bind restored statistics to the Core cut they were saved at and
     /// check what their encoding cannot carry.
     pub(super) fn resume_at(&mut self, sequence: u64, hash: [u8; 32], state: &Arc<State>) -> Result<()> {
-        let _ = state;
+        self.restore_index_budgets(state);
         self.previous = Some((sequence, hash));
         Ok(())
     }
@@ -3745,6 +3836,7 @@ impl LearnerState {
             return Err("an unobserved span must end after the saved learning cut".into());
         }
         config.public_learning.as_ref().ok_or("execution learning requires a public policy")?;
+        self.restore_index_budgets(state);
         self.memory_continuity_interrupted = true;
         let interruption = Event::Restart;
         let records = mm_core::learning::execution_increments(state, &interruption, state)?;
@@ -3897,6 +3989,9 @@ impl LearnerState {
             None
         };
 
+        if after.calibration_index_budget_bytes() < before.calibration_index_budget_bytes() {
+            self.restore_index_budgets(after);
+        }
         let execution = &mut self.execution;
 
         let (fills, repeated_history_fills) = queue_entry::booked_fills(before, event, after, |key| {
@@ -3909,6 +4004,7 @@ impl LearnerState {
         execution.entry.observe(before, event, after, cut.as_deref(), &fills, &zero_fill_terminals);
         execution.entry.observe_censored_fills(after, &repeated_history_fills);
         let records = mm_core::learning::execution_increments(before, event, after)?;
+        execution.commands.phase_budget(after.calibration_index_budget_bytes() as usize);
         for record in &records {
             execution.consume(record);
         }
@@ -3929,7 +4025,8 @@ impl LearnerState {
         // A decision's review ends within the Mark's continuity bound of its
         // cut (`State::market_applicable_until_ns`): older cuts bind none.
         let age = mm_core::facts::MARK_CONTINUITY_NS;
-        while recent.front().is_some_and(|state| state.clock_ns.saturating_add(age) < after.clock_ns) {
+        while recent.len() > mm_core::engine::Engine::APPENDED_CUTS
+            || recent.front().is_some_and(|state| state.clock_ns.saturating_add(age) <= after.clock_ns) {
             recent.pop_front();
         }
         if matches!(event, Event::Restart) {
@@ -4111,14 +4208,29 @@ struct CoreHistoryCounts {
     missing_fees: usize,
 }
 
+/// A speculative solve can be refused even when it priced Keep. Record
+/// its coverage and first missing dependency together, at this WAL cut.
+#[derive(Serialize)]
+struct ReleaseAttempt {
+    metrics: mm_core::engine::ReleaseMetrics,
+    first_missing_ordinary_row: Option<(usize, String)>,
+    unbuilt_ordinary_rows: usize,
+    selected: bool,
+}
+
 #[derive(Serialize)]
 struct Status<'a> {
+    release_attempt: Option<ReleaseAttempt>,
+    published_coverage: Option<mm_core::engine::ReleaseMetrics>,
     first_missing_ordinary_row: Option<&'a (usize, String)>,
     unbuilt_ordinary_rows: Option<usize>,
     contract: &'a str,
     wal_sequence: Option<u64>,
     execution_fills: u64,
     core_history_counts: Option<CoreHistoryCounts>,
+    pending_touch_shifts: usize,
+    pending_trade_times: usize,
+    touch_budget_interruptions: u64,
     /// The private execution calibration (final design §12, #409 M4):
     /// matured command samples, the frozen decision forecasts' labels with
     /// the base and corrected forward errors on the same matured samples,
@@ -4281,6 +4393,7 @@ pub(super) struct ControlSolver {
     model: Option<(mm_core::engine::Encoded<Model>, String)>,
     /// State sequence at which this solver formed the pending cold-start memory.
     pending_memory_cut: Option<u64>,
+    cold_window: Option<(u64, u64)>,
     execution_evaluated_cut: Option<(u64, [u8; 32])>,
     last_publication: Option<Arc<Publication>>,
     /// The last reconciliation of command outcome counts, and whether the
@@ -4346,7 +4459,10 @@ impl ControlSolver {
         let mut pending_memory_cut = self.pending_memory_cut.take();
         let mut execution_evaluated_cut = self.execution_evaluated_cut.take();
         let mut last_publication = self.last_publication.take();
+        let mut release_attempt = None;
         self.pending_status = None;
+        self.release_metrics = None;
+        self.release_refresh = None;
         // Statistics formed since the last reconciliation (restored, continued
         // across unobserved records, rebuilt or started empty) take the
         // outcome counts of every command the Core state retains before any
@@ -4497,13 +4613,13 @@ impl ControlSolver {
                     && !(first_release_pending && parameter_only_update(m, candidate)))
                     || m.market.time_origin_ns != candidate.time_origin_ns
                     || m.market.features != MarketFeature::law(candidate.imbalance_levels).to_vec()
-                    // Reaching the review time re-reads the evidence, except
-                    // while the first release is still being solved: that
-                    // solve is carried through (the review bounds no use).
-                    || replay_state.is_some_and(|state| !first_release_pending && (state.clock_ns >= m.review_at_ns
-                        || (review_at_ns.is_some_and(|end| end > m.review_at_ns)
-                            && (m.review_at_ns.saturating_sub(state.clock_ns) <= renewal_lead_ns
-                                || state.control.as_ref().is_some_and(|control| control.renewal_due(state.clock_ns, renewal_lead_ns))))))
+                    // A review reads the public evidence. Restamping the
+                    // same observations at a later WAL cut would invalidate
+                    // useful generator rows without changing that evidence.
+                    || (!first_release_pending && review_at_ns.is_some_and(|next| next > m.review_at_ns)
+                        && replay_state.is_some_and(|state|
+                            m.review_at_ns.saturating_sub(state.clock_ns) <= renewal_lead_ns
+                                || state.control.as_ref().is_some_and(|control| control.renewal_due(state.clock_ns, renewal_lead_ns))))
                     || (!first_release_pending && m.market.qualification.is_some() != candidate.prospective.is_some())
                     || current.position.as_ref().is_some_and(|(sequence, _, state)| {
                         if let Some(installed) = &state.model {
@@ -4563,7 +4679,9 @@ impl ControlSolver {
                     Err(reason) => current.last_refusal = Some(format!("model: {reason}")),
                 }
             }
-        } else if let Some((pending, _)) = &model
+        }
+        let refreshed_public_fit = revised_market.is_some();
+        if candidate.is_none() && let Some((pending, _)) = &model
             && let Some((sequence, hash, state)) = current.position.as_ref()
             && state.model.is_none()
             && state.model_fault.is_none()
@@ -4603,7 +4721,6 @@ impl ControlSolver {
                 Err(reason) => current.last_refusal = Some(format!("model: {reason}")),
             }
         }
-        let refreshed_public_fit = revised_market.is_some() && candidate.is_some();
         // A newly installed parameter set necessarily started without
         // stays. Promote its own first complete observations even when
         // the public fit has not changed, then refresh at renewal.
@@ -4614,13 +4731,20 @@ impl ControlSolver {
         {
             let stats = &current.statistics.condition_exposure;
             let prior = &held.market.conditional_exposure;
+            // A bounded window can rotate indefinitely without doubling
+            // its duration. One full replacement supplies fresh evidence.
+            let prior_inserted = self.cold_window
+                .filter(|&(seq, n)| seq == prior.through.sequence && n <= stats.inserted)
+                .map_or(stats.inserted, |(_, n)| n);
+            self.cold_window = Some((prior.through.sequence, prior_inserted));
+            let rotated = stats.inserted - prior_inserted >= stats.points.len() as u64;
             let due = state.control.as_ref().is_some_and(|control|
                 control.renewal_due(state.clock_ns, renewal_lead_ns)
                     && control.model_sha256.as_str() == held_sha.as_str());
             if stats.complete && !stats.points.is_empty()
                 && stats.parameters_sha256.as_ref() == Some(&held.market.parameters_sha256)
                 && (prior.points.is_empty() || !prior.complete || due
-                    || (state.control.is_none() && stats.covered_seconds >= 2.0 * prior.covered_seconds))
+                    || (state.applicable_installed_control(state.clock_ns).is_err() && (rotated || stats.covered_seconds >= 2.0 * prior.covered_seconds)))
                 && through.sequence > prior.through.sequence
             {
                 let mut market = held.market.clone();
@@ -4689,7 +4813,7 @@ impl ControlSolver {
                         // review time bounds nothing here.
                         mm_core::control::inventory::ResourceLimitedWork::budget(
                             state.clock_ns,
-                            match state.control.as_ref() {
+                            match state.applicable_installed_control(state.clock_ns).ok() {
                                 Some(control) => control.valid_until_ns.saturating_sub(publication_reserve_ns),
                                 None if renewal_lead_ns > 0 => state.clock_ns.saturating_add(renewal_lead_ns),
                                 // No time rule: a span no clock reaches and an
@@ -4840,7 +4964,8 @@ impl ControlSolver {
                 None => (&**candidate, candidate_sha, false, Some(candidate)),
             };
             let mut snapshot = last_snapshot.cloned();
-            let mut priced = false;
+            let mut selected = false;
+            let mut refused_expansion = false;
             // Boundary construction precedes policy publication and uses the
             // current authoritative account and market cut independently.
             // The continuation, its model and the release all stand at the
@@ -4878,17 +5003,19 @@ impl ControlSolver {
                     // reconciled wealth before anything is sent.
                     reference.model_sha256.as_str() == sha.as_str()
                         && reference.authorization_sha256 == authorization_sha256
-                        && !reference.renewal_due(now_ns, renewal_lead_ns)
                         && reference.covers(now_ns)
                         && state.check_control_applicability(m, reference, now_ns).is_ok()
+                        && state.check_continuation_obligations(&reference.continuation, now_ns).is_ok()
                         // Expansion requests a successor without retiring the applicable release.
                         && funded.as_ref().is_none_or(|(lattice, gross)| {
                             *gross <= reference.continuation.maximum_gross_lots
                                 && reference.continuation.inventory_boundary.require_lattice_coverage(lattice).is_ok()
                         })
                 });
-            let serving = still_applicable && !expanding;
-            if serving { current.last_refusal = None; }
+            // Measured lead time schedules work. It never retires a table
+            // whose own time, obligations and market facts still apply.
+            let renewal_due = last_snapshot.zip(solve_cut.as_ref()).is_some_and(|(reference, (_, _, state))|
+                reference.renewal_due(state.clock_ns, renewal_lead_ns));
             // The release in force, offered for reuse (§6.2): its table, the
             // solve this Learner kept for it, and the model it was solved for.
             let incumbent_model = last_snapshot.and_then(|control| match (previous, published_snapshot) {
@@ -4900,6 +5027,16 @@ impl ControlSolver {
                 let (key, solve) = self.release_solve.as_ref()?;
                 (control.sha256().ok()? == *key).then_some(mm_core::engine::IncumbentRelease { model, solve, table })
             });
+            // Applicability certifies the domain, not the presence of this
+            // cut's staged physical rows. Price the new touch and bookings
+            // even when the preceding search finished its entire domain.
+            // After restart an absent solve cannot prove an unchanged root.
+            let reprice_root = last_snapshot.is_some_and(|s| s.continuation.released.is_some())
+                && solve_cut.as_ref().is_some_and(|(_, _, state)|
+                    incumbent.as_ref().is_none_or(|old| !old.solve.matches_root(state)));
+            let successor_due = expanding || renewal_due || reprice_root;
+            let serving = still_applicable && !successor_due;
+            if serving { current.last_refusal = None; }
             // A cold basis has no calibrated stays yet. Publish the model
             // immediately so Trader can collect them before solving a table.
             let exposure = &m.market.conditional_exposure;
@@ -4935,14 +5072,21 @@ impl ControlSolver {
 
                 Ok((Arc::new(continuation), solve, refresh))
             })).transpose();
-            let (continuation, fresh_solve) = match continuation {
+            let (continuation, fresh_solve, refresh) = match continuation {
                 Ok(Some((continuation, solve, refresh))) => {
-                    self.release_refresh = refresh;
-                    self.release_metrics = solve.as_ref().map(|solve| solve.metrics());
-                    (Ok(Some(continuation)), solve)
+                    release_attempt = solve.as_ref().map(|solve| {
+                        let (missing, unbuilt) = solve.row_diagnostics();
+                        ReleaseAttempt {
+                            metrics: solve.metrics(),
+                            first_missing_ordinary_row: missing.cloned(),
+                            unbuilt_ordinary_rows: unbuilt,
+                            selected: false,
+                        }
+                    });
+                    (Ok(Some(continuation)), solve, refresh)
                 }
-                Ok(None) => (Ok(None), None),
-                Err(reason) => (Err(reason), None),
+                Ok(None) => (Ok(None), None, None),
+                Err(reason) => (Err(reason), None, None),
             };
             let continuation = match continuation {
                 Ok(Some(fresh)) => {
@@ -4989,7 +5133,7 @@ impl ControlSolver {
                     } else {
                         continuation.valid_until_ns.min(continuation.operating_end_ns)
                     };
-                    let incumbent_usable = last_snapshot.is_some_and(|previous| {
+                    let incumbent_usable = still_applicable && last_snapshot.is_some_and(|previous| {
                         previous.model_sha256.as_str() == sha.as_str()
                             && previous.authorization_sha256 == authorization_sha256
                             && previous.continuation.matches_solve_inputs(continuation)
@@ -5009,15 +5153,19 @@ impl ControlSolver {
                     // never published).
                     // A speculative extension with only Keep cannot displace
                     // a still applicable release covering a full alternative.
-                    let lost_support = expanding && still_applicable && incumbent_usable
+                    // The predecessor's coverage count is meaningful only
+                    // on its original root. It cannot veto a reprice.
+                    let lost_support = incumbent_usable && !reprice_root
                         && incumbent.is_some_and(|old| old.solve.metrics().candidates_valued > 0)
                         && fresh_solve.as_ref().is_some_and(|s| s.metrics().candidates_valued == 0);
-                    let renewal_due = expanding || last_snapshot.is_some_and(|previous| previous.renewal_due(now_ns, renewal_lead_ns));
+                    refused_expansion = lost_support && expanding;
                     let (next, refusal) = mm_core::control::snapshot::next_publication(
-                        snapshot.take(), incumbent_usable, renewal_due,
+                        snapshot.take(), incumbent_usable, successor_due,
                         || if lost_support {
-                            Err("Unknown: background expansion lost all valued alternatives".into())
+                            Err("Unknown: successor lost all valued alternatives".into())
                         } else if m.evidence_covered_by(&evidence_through) {
+                            state.check_continuation_obligations(continuation, now_ns)
+                                .map_err(|reason| format!("inventory lattice: {reason}"))?;
                             state.control_snapshot(m, Arc::clone(continuation), evidence_through.clone())
                         } else {
                             Err("Unknown: the local operating evidence cut does not cover the model evidence".into())
@@ -5028,29 +5176,19 @@ impl ControlSolver {
                         mm_core::control::snapshot::RefusalUpdate::Keep => {}
                         mm_core::control::snapshot::RefusalUpdate::Clear => {
                             current.last_refusal = None;
-                            // Keep the solve of the release just built for
-                            // the next pass's refresh.
-                            priced = fresh_solve.is_some();
-                            self.release_solve = match (snapshot.as_ref(), fresh_solve) {
-                                (Some(fresh), Some(solve)) => Some((fresh.sha256()?, solve)),
-                                _ => None,
-                            };
+                            // Commit the solve cache only after encoding its snapshot.
+                            selected = true;
                         }
                         mm_core::control::snapshot::RefusalUpdate::Set(reason) => current.last_refusal = Some(reason),
-                    }
-                    if let Some(candidate) = snapshot.as_ref() {
-                        let coverage = state.check_continuation_obligations(&candidate.continuation, now_ns);
-                        if let Err(reason) = coverage {
-                            snapshot = None;
-                            current.last_refusal = Some(format!("inventory lattice: {reason}"));
-                        }
                     }
                     if !m.evidence_covered_by(&evidence_through) {
                         current.last_refusal = Some("Unknown: the local operating evidence cut does not cover the model evidence".into());
                     }
                 }
             } else if !serving {
-                snapshot = None;
+                if !still_applicable {
+                    snapshot = None;
+                }
                 if authorization.is_some() {
                     let reason = if current.position.is_none() {
                         "Unknown: no committed account cut for inventory continuation"
@@ -5101,25 +5239,47 @@ impl ControlSolver {
                     adapter_binding: adapter_binding.clone(),
                     snapshot_sha256: snapshot.as_ref().map(|snapshot| snapshot.value().sha256()).transpose()?,
                     snapshot,
-                    solve_ns: priced.then(|| u64::try_from(encoding_started.saturating_duration_since(solve_started).as_nanos()).unwrap_or(u64::MAX)),
+                    solve_ns: (selected && fresh_solve.is_some()).then(|| u64::try_from(encoding_started.saturating_duration_since(solve_started).as_nanos()).unwrap_or(u64::MAX)),
                     encoding_ns: u64::try_from(encoding_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
                     encoded_at: std::time::Instant::now(),
                 };
                 last_publication = Some(Arc::new(publication));
+            }
+            if refused_expansion
+                && let Some((_, old)) = &mut self.release_solve
+                && let Some(attempt) = &fresh_solve
+            {
+                old.resume_after_refusal(attempt);
+            }
+            if selected {
+                self.release_solve = last_publication.as_ref().and_then(|p| p.snapshot_sha256.clone())
+                    .zip(fresh_solve);
+                if let Some(attempt) = &mut release_attempt {
+                    attempt.selected = true;
+                }
+                self.release_refresh = refresh;
             }
         }
         // Disk I/O runs after the release is handed to the observer.
         let correction_budget_bytes = current.position.as_ref().map_or(0, |(_, _, state)| {
             state.calibration_index_budget_bytes() as usize
         });
-        let rows = self.release_solve.as_ref().map(|(_, solve)| solve.row_diagnostics());
+        let published_solve = self.release_solve.as_ref().filter(|(key, _)|
+            last_publication.as_ref().and_then(|p| p.snapshot_sha256.as_ref()) == Some(key));
+        let rows = published_solve.map(|(_, solve)| solve.row_diagnostics());
+        self.release_metrics = published_solve.map(|(_, solve)| solve.metrics());
         self.pending_status = encode_status(
             &Status {
+                release_attempt,
+                published_coverage: self.release_metrics,
                 first_missing_ordinary_row: rows.and_then(|r| r.0),
                 unbuilt_ordinary_rows: rows.map(|r| r.1),
                 contract: &learner_identity,
                 wal_sequence: current.position.as_ref().map(|p| p.0),
                 execution_fills: current.execution.fills,
+                pending_touch_shifts: current.statistics.pending_shifts.len(),
+                pending_trade_times: current.statistics.trade_ms.len(),
+                touch_budget_interruptions: current.statistics.touch_budget_interruptions,
                 core_history_counts: current.position.as_ref().map(|(_, _, state)| CoreHistoryCounts {
                     orders: state.orders.len(),
                     active_orders: state.active_orders().len(),
@@ -5134,7 +5294,8 @@ impl ControlSolver {
                 queue_removal_calibration: current.execution.queue_removal.status(correction_budget_bytes),
                 queue_entry_feedback: current.execution.entry.status(correction_budget_bytes),
                 amendments_terminated: current.execution.outcomes.amend_terminations,
-                unresolved_attempts: current.execution.unresolved_attempts,
+                unresolved_attempts: current.position.as_ref().map_or(0, |(_, _, state)|
+                    state.outstanding_attempts().count() as u64),
                 interrupted_command_outcomes: current.execution.interrupted_command_outcomes,
                 command_reconciliation: command_reconciliation.as_ref(),
                 windows_completed: current.windows.completed_count,

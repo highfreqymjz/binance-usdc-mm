@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 227;
+pub const STATE_VERSION: u32 = 228;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -239,8 +239,10 @@ pub struct ReleaseSolve {
     repriced: bool,
     retried: bool,
     touch: Option<[i64; 4]>,
+    external_touch: Touch,
     // Scheduling evidence only. Never authorizes use of a prior value.
     booked_trades: usize,
+    retry_cursor: Option<[u64; 4]>,
     exit_proofs: Arc<crate::control::kernel::market_events::ExitProofs>,
     /// The most atoms a deep installation's level law took in the solve's
     /// passes (`market_events::untracked_level`; 1 for followed levels, 0
@@ -261,6 +263,22 @@ pub struct ReleaseSolve {
 }
 
 impl ReleaseSolve {
+    /// Scheduling only. The ticker and the depth excluding own orders
+    /// are distinct inputs to staging, and a round trip may end flat.
+    pub fn matches_root(&self, state: &State) -> bool {
+        self.booked_trades == state.ledger.trade_count()
+            && self.touch == state.last_ticker.as_ref().map(|x| [x.bid, x.bid_quantity, x.ask, x.ask_quantity])
+            && state.external_touch().is_ok_and(|touch| touch == self.external_touch)
+    }
+
+    /// Keep only the proposal order of a refused expansion. Its rows,
+    /// prices and diagnostic readings never replace the incumbent's.
+    pub fn resume_after_refusal(&mut self, attempt: &Self) {
+        if self.booked_trades == attempt.booked_trades {
+            self.retry_cursor = attempt.stages.next_search;
+        }
+    }
+
     /// First unavailable ordinary law and untouched frontier size. A missing
     /// law is not a work interruption, and neither is an economic loss.
     pub fn row_diagnostics(&self) -> (Option<&(usize, String)>, usize) {
@@ -1851,8 +1869,44 @@ impl State {
             .and_then(|report| report.settled_native_terminal()))
     }
 
+    /// Venue price in atoms. A market reduction stores the risk mark in
+    /// ManagedOrder, but the venue reports zero for its absent limit.
+    pub fn venue_order_price(&self, id: u64) -> Result<i64> {
+        let managed = self.orders.get(&id).ok_or("unknown venue order")?;
+        if managed.reduce_only {
+            match self.commands.get(&id).map(|intent| &intent.command.action) {
+                Some(Action::Reduce { limit: None, .. }) => return Ok(0),
+                Some(Action::Reduce { limit: Some(_), .. }) => {}
+                _ => return Err("reduce order lacks its originating command".into()),
+            }
+        }
+        Ok(managed.price)
+    }
+
     pub fn terminal_report_count(&self) -> usize {
         self.terminal_reports.len() + self.settled_reports.len()
+    }
+
+    /// The ledger checks net position and each order checks its cumulative
+    /// quantity independently. Also prove the identity join in both directions,
+    /// without building another index over historical executions.
+    pub(crate) fn validate_execution_ownership(&self) -> Result<()> {
+        let mut remaining = self.orders.values().try_fold(0usize, |count, managed| {
+            count.checked_add(managed.order.trades_in(0, u64::MAX).count())
+                .ok_or("recovered execution count overflow")
+        })?;
+        self.ledger.visit_executions(|trade| {
+            if trade.forced_close_reason.is_some() { return Ok(()); }
+            let managed = trade.managed_order_id.and_then(|id| self.orders.get(&id))
+                .ok_or("recovered execution lacks a managed order")?;
+            if managed.order.side != trade.side || managed.order.trade_quantity(trade.id) != Some(trade.quantity) {
+                return Err("recovered order and ledger execution disagree".into());
+            }
+            remaining = remaining.checked_sub(1).ok_or("execution missing from recovered orders")?;
+            Ok(())
+        })?;
+        if remaining != 0 { return Err("recovered order execution lacks a unique ledger entry".into()); }
+        Ok(())
     }
 
     pub(crate) fn validate_settled_reports(&self) -> Result<()> {
@@ -2589,7 +2643,7 @@ impl State {
         if order.remaining_bound() == 0 {
             return Ok(None);
         }
-        let amend = self.pending_amend_prices(id, managed)?;
+        let amend = self.pending_amend_prices(id, managed)?.map(|(_, new, old)| (new, old));
         Self::display_of(managed, amend)
     }
 
@@ -2624,12 +2678,12 @@ impl State {
         let Some(managed) = self.orders.get(&id).filter(|managed| !managed.order.terminal) else {
             return Ok(None);
         };
-        Self::certain_display(managed, self.pending_amend_prices(id, managed)?)
+        Self::certain_display(managed, self.pending_amend_prices(id, managed)?.map(|(_, new, old)| (new, old)))
     }
 
-    /// An order's unresolved amendment: its new price and the previous
-    /// (confirmed) price, atoms. None when no amendment is pending.
-    fn pending_amend_prices(&self, id: u64, managed: &ManagedOrder) -> Result<Option<(i64, i64)>> {
+    /// Pending replacement generation, new price and previous confirmed
+    /// price in atoms. No reservation is interpreted as a venue update.
+    fn pending_amend_prices(&self, id: u64, managed: &ManagedOrder) -> Result<Option<(u64, i64, i64)>> {
         let mut amend = None;
         if matches!(managed.order.pending, Pending::Amend { .. } | Pending::UnknownAmend { .. }) {
             let (_, intent) = self
@@ -2643,8 +2697,9 @@ impl State {
                         if key.id == id && key.generation == managed.generation)
                 })
                 .ok_or("unresolved amend lacks price evidence")?;
-            if let Action::Amend { price, .. } = &intent.command.action {
+            if let Action::Amend { new_generation, price, .. } = &intent.command.action {
                 amend = Some((
+                    *new_generation,
                     price
                         .checked_mul(self.config.contract.units().tick)
                         .ok_or("amend price overflow")?,
@@ -3035,7 +3090,6 @@ impl State {
             )?;
             let boundary = InventoryBoundary {
                 inventory_lattice: lattice.clone(), funding,
-                poisson_tail_tolerance: 1e-12,
                 maximum_solver_work: solver.maximum_solver_work,
                 maximum_command_attempts,
             };
@@ -3067,14 +3121,14 @@ impl State {
             if valid_until_ns <= now_ns {
                 return Err("Unknown: the release's selected horizon ends at the continuation's cut".into());
             }
-            // The measured b_state (§7): bytes the solve admitted per
+            // The measured b_state (§7): peak simultaneous reservations per
             // published state.
             let states = released.rows.len();
             if states == 0 {
                 return Err("Unknown: the release publishes no state".into());
             }
             work.reserve_memory(crate::joint::controller::FINGERPRINT_BUFFER_BYTES)?;
-            let solve_bytes_per_state = work.admitted_bytes() as f64 / states as f64;
+            let solve_bytes_per_state = work.peak_bytes() as f64 / states as f64;
             let evidence_sha256 = crate::joint::controller::fingerprint(&(
                 "continuation-facts-v9", through, &cut_sha, &mark,
                 &funding_scope, &boundary, now_ns, valid_until_ns,
@@ -3098,7 +3152,6 @@ impl State {
         // approximation error.
         let boundary = InventoryBoundary {
             inventory_lattice: 0..=0,
-            poisson_tail_tolerance: 1e-12,
             maximum_solver_work: usize::MAX,
             maximum_command_attempts: 0,
             funding: Vec::new(),
@@ -3245,7 +3298,7 @@ impl State {
         // segment_ns only selects the active schedule for fees and reserves.
         let row_identity = crate::joint::controller::fingerprint(&(&identity, contract, &economics.pricing.maker_fee))?;
         let memo = self.condition_cache.predictions(law.frozen.template_identity.clone())?;
-        let retained_predictions = memo.len();
+        let retained_predictions = memo.begin_pass()?;
         if let Some(old) = incumbent {
             law.boundaries.proofs = Arc::clone(&old.solve.exit_proofs);
         }
@@ -3313,7 +3366,7 @@ impl State {
         let reprice = rolling && settlements.is_empty() && same_bookings
             && incumbent.is_some_and(|old| (!old.solve.repriced || (old.solve.stages.reserved_for_change && !old.solve.retried))
                 && old.solve.ordinary_cache.as_ref().is_some_and(|c| c.carry.is_some()
-                    && (c.identity != row_identity || touch != old.solve.touch)));
+                    && (c.identity != row_identity || touch != old.solve.touch || cut.touch != old.solve.external_touch)));
         // After a successful breadth pass, spend the next compatible
         // renewal on its unresolved frontier before widening again.
         let refine_frontier = incumbent.is_some_and(|old| same_bookings && old.solve.widened
@@ -3337,7 +3390,13 @@ impl State {
         // throw away precisely the rows whose uncertainty needed work.
         // If breadth stalls, rotate so a partial prefix cannot starve others.
         let search_start = incumbent.filter(|_| same_bookings).and_then(|old| {
-            if reprice || (refine_frontier || prefix > old.solve.candidates_total) && old.solve.stages.unresolved_candidates > 0
+            // The refused attempt's cursor cannot replace the incumbent
+            // support on a mandatory repricing pass.
+            if reprice { return old.table.search_start; }
+            if old.solve.retry_cursor.is_some() {
+                return old.solve.retry_cursor;
+            }
+            if (refine_frontier || prefix > old.solve.candidates_total) && old.solve.stages.unresolved_candidates > 0
                 && old.solve.ordinary_cache.as_ref().is_some_and(|c| c.identity == row_identity)
                 && (refine_frontier || !old.solve.exposure_complete)
                 && old.solve.candidates_total >= shell
@@ -3422,6 +3481,7 @@ impl State {
         let (baseline_valued, candidates_valued) = published.coverage;
         let candidates_total = exposure.candidates.len();
         let exposure_complete = exposure.ended.is_none();
+        let interrupted = exposure.interrupted;
         // Delivery needs only the selected coordinates, moments, and
         // command phases. Release staged branches and per-solve caches
         // before allocating the WAL table and its index.
@@ -3443,6 +3503,7 @@ impl State {
         drop(memo);
         let carry = published.pieces.first_mut().and_then(|p| p.carry.take());
         let mut table = published.take_table(tick, partition, command_phases, work)?;
+        table.expansion_pending = interrupted || stages.coverage_interrupted;
         table.search_start = search_start;
         table.proposal = proposal;
         stages.table_ns = u64::try_from(table_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -3464,16 +3525,26 @@ impl State {
             }));
         use crate::control::kernel::generator::RowStatus;
         let rows = &published.generator.status;
-        let first_missing = rows.iter().enumerate().find_map(|(i, row)| match row {
-            RowStatus::Missing(reason) => Some((i, reason.clone())),
-            _ => None,
-        });
+        // Report the law that actually invalidated the first candidate.
+        // An earlier, unrelated missing branch may be outside its support.
+        let first_missing = match stages.first_coverage_failure {
+            Some(publication::CoverageFailure::Missing(i)) => {
+                let Some(RowStatus::Missing(reason)) = rows.get(i) else {
+                    return Err("coverage dependency does not name a missing law".into());
+                };
+                Some((i, reason.clone()))
+            }
+            _ => rows.iter().enumerate().find_map(|(i, row)| match row {
+                RowStatus::Missing(reason) => Some((i, reason.clone())),
+                _ => None,
+            }),
+        };
         let unbuilt_rows = rows.iter().filter(|r| **r == RowStatus::Unbuilt).count();
         Ok((table, fee_schedule_until_ns, ReleaseSolve {
             first_missing, unbuilt_rows,
-            ordinary_cache, widened, repriced: reprice, touch,
+            ordinary_cache, widened, repriced: reprice, touch, external_touch: cut.touch.clone(),
             retried: reprice && incumbent.is_some_and(|old| old.solve.repriced),
-            booked_trades, exit_proofs,
+            booked_trades, retry_cursor: None, exit_proofs,
             level_law_atoms, canonical_states, physical_states, generator_nonzeros,
             representation_bytes, table_bytes, currently_covered_states,
             baseline_valued, candidates_valued, candidates_total, exposure_complete, stages,
@@ -4101,25 +4172,28 @@ impl State {
             let unacknowledged =
                 matches!(managed.order.pending, Pending::Place | Pending::UnknownPlace);
             let receipt = self.generation_receipt(id, managed.generation);
+            // The maximum of the two limits and totals reserves risk.
+            // The old queue keeps its own limit and remaining quantity
+            // until the replacement acquires its own venue evidence.
+            let amend = self.pending_amend_prices(id, managed)?;
+            let remaining_atoms = if amend.is_some() {
+                (managed.order.total - managed.order.filled).max(0)
+            } else {
+                managed.order.remaining_bound()
+            };
             facts.push(OrderFact {
                 order_id: id,
                 generation: managed.generation,
                 side: managed.order.side as i8,
-                price_atoms: managed.price,
-                remaining_atoms: managed.order.remaining_bound(),
+                price_atoms: amend.map_or(managed.price, |(_, _, previous)| previous),
+                remaining_atoms,
                 filled_atoms: managed.order.filled,
                 resting: !unacknowledged,
                 command_pending: managed.order.pending != Pending::None,
                 reduce_only: managed.reduce_only,
                 effective_ms: receipt.and_then(|r| r.effective_ms.or(r.placed_ms)),
                 effect_confirmed: receipt.is_some_and(|r| r.effective_ms.is_some()),
-                pending_amend: self.pending_commands_for_order(id).find_map(|(_, intent)| match &intent.command.action {
-                    Action::Amend { key, new_generation, price, .. } if key.id == id && key.generation == managed.generation
-                        && matches!(intent.status, CommandStatus::Waiting | CommandStatus::Prepared
-                            | CommandStatus::Attempted | CommandStatus::Unknown) =>
-                        price.checked_mul(units.tick).map(|price_atoms| (*new_generation, price_atoms)),
-                    _ => None,
-                }),
+                pending_amend: amend.map(|(generation, price, _)| (generation, price)),
             });
         }
         // The privately calibrated odds of the removal allocation; the
@@ -4331,7 +4405,7 @@ impl State {
         };
         let bid_lots = legal(1)?;
         let ask_lots = legal(-1)?;
-        let (_, funding_clock, (earliest_funding_ns, latest_funding_ns)) =
+        let (_, funding_clock, (earliest_funding_ns, _)) =
             self.current_inventory_funding(now_ns)?;
         let funding_review_limit_ns = earliest_funding_ns.min(funding_clock.valid_until_ns.unwrap_or(now_ns));
         let next_command_id = self.next_command_id()?;
@@ -4455,7 +4529,6 @@ impl State {
                     }).collect()).map_err(|reason| reason.to_string())
             },
             funding_review_limit_ns,
-            funding_time_support_ns: [earliest_funding_ns, latest_funding_ns],
             next_order_id,
             next_command_id,
         })
@@ -4538,6 +4611,7 @@ impl State {
         &self,
         decision: &crate::control::select::Decision,
         check_solver_resources: fn(usize) -> Result<()>,
+        release_solver_scratch: fn(u64),
     ) -> Result<crate::control::select::FillForecastOutcome> {
         let started = std::time::Instant::now();
         let CompatibleRelease { model, control, .. } = self.compatible_release(decision.now_ns)?;
@@ -4553,7 +4627,7 @@ impl State {
             check_solver_resources,
             started,
             crate::control::inventory::ResourceLimitedWork::budget(decision.now_ns, decision.review_ns),
-        )?;
+        )?.with_scratch_release(release_solver_scratch);
         crate::control::select::fill_forecasts_of_decision(
             &inputs, model, control, &self.condition_cache, decision, &mut work,
         )
@@ -4664,8 +4738,19 @@ impl State {
             None
         };
         let economic_observation = Some(economic_observation);
-        let reevaluate_ns = window_reset_ns
+        let mut reevaluate_ns = window_reset_ns
             .map_or(review_ns, |reset| reset.min(review_ns));
+        // A quiet feed need not strand a partial Post scan until its
+        // market facts expire. Continue only while the cursor advances,
+        // stopping on wrap or a stalled tuple. No change to send validity.
+        if plan.commands.is_empty()
+            && let Some(scan) = decision.live_scan
+            && scan.budget_ended
+            && let Some(next) = scan.next_post
+            && inputs.post_cursor.is_none_or(|prior| next > prior)
+        {
+            reevaluate_ns = reevaluate_ns.min(now_ns.saturating_add(scan.elapsed_ns.max(1)));
+        }
         Ok(DecisionRecord {
             reevaluate_ns,
             sequence: self.sequence,
@@ -8720,6 +8805,9 @@ impl State {
                 {
                     return Err("receipt cumulative quantity outside order total".into());
                 }
+                if receipt.effective_ms == Some(0) || receipt.placed_ms == Some(0) {
+                    return Err("receipt contains a zero venue clock".into());
+                }
                 if receipt.rejection_rule.as_ref().is_some_and(|rule| {
                     rule.is_empty() || receipt.outcome != ReceiptOutcome::Rejected
                 }) {
@@ -8764,16 +8852,19 @@ impl State {
                         || receipt.total != expected_total
                         || prior.total != receipt.total
                         || receipt.terminal != prior.terminal
+                        || prior.terminal && receipt.filled != prior.filled
                         // The private NEW event (with its effective time) and
                         // the REST acknowledgement (without one) arrive in
                         // either order; two stated times must agree.
                         || prior.effective_ms.zip(receipt.effective_ms).is_some_and(|(a, b)| a != b)
-                        || expected_generation.is_some_and(|generation| {
-                            order.generation != generation || key.generation >= order.generation
-                        })
-                        // A Post's order keeps its generation; an amendment
-                        // is checked against its new generation above.
-                        || (expected_generation.is_none() && order.generation != key.generation)
+                        || prior.placed_ms.zip(receipt.placed_ms).is_some_and(|(a, b)| a != b)
+                        || expected_generation.is_some_and(|generation| generation <= key.generation)
+                        || expected_generation.unwrap_or(key.generation) > order.generation
+                        // A later amendment has already advanced this order.
+                        // Historical private evidence can only supply its clock.
+                        || (expected_generation.unwrap_or(key.generation) < order.generation
+                            && (receipt.filled != prior.filled || receipt.effective_ms.is_none()
+                                || receipt.placed_ms != prior.placed_ms))
                         || receipt.filled < prior.filled
                     {
                         return Err("later post or amendment evidence conflicts with confirmed command".into());
@@ -8814,38 +8905,10 @@ impl State {
                     return Err("book entry time belongs only to an accepted post or amendment".into());
                 }
                 let id = Self::command_order_id(&intent.command);
-                let booked_filled = self
-                    .orders
-                    .get(&id)
-                    .ok_or("receipt order absent")?
-                    .order
-                    .filled;
-                if let Some(prior) = &intent.receipt
-                    && (prior.command_id != receipt.command_id
-                        || prior.outcome != receipt.outcome
-                        || prior.total != receipt.total
-                        || prior.terminal && !receipt.terminal
-                        || prior.effective_ms.zip(receipt.effective_ms).is_some_and(|(a, b)| a != b)
-                        || prior.filled > receipt.filled)
-                {
-                    return Err("conflicting deferred command receipt".into());
-                }
-                // The late report may omit a venue clock that was present in the
-                // original deferred acknowledgement. Keep it in the resolved record.
-                let mut merged = receipt.clone();
-                merged.effective_ms = merged.effective_ms.or_else(|| intent.receipt.as_ref()?.effective_ms);
-                merged.placed_ms = merged.placed_ms.or_else(|| intent.receipt.as_ref()?.placed_ms);
-                let receipt = &merged;
-                if receipt.filled > booked_filled {
-                    let item = self.commands.get_mut(&receipt.command_id).ok_or("missing receipt command")?;
-                    item.receipt = Some(receipt.clone());
-                    self.position_confirmed = false;
-                    self.health = None;
-                    self.safety.health = None;
-                    self.halted.insert("account_refresh_required".into());
-                    return Ok(());
-                }
-                let order = self.orders.get_mut(&id).ok_or("receipt order absent")?;
+                let order = self.orders.get(&id).ok_or("receipt order absent")?;
+                let booked_filled = order.order.filled;
+                // A deferred receipt is already evidence for generation
+                // timing. Validate the durable action before retaining it.
                 let order_key = match &intent.command.action {
                     Action::Post { key, .. } | Action::Cancel { key } | Action::Amend { key, .. } => Some(key),
                     Action::Reduce { .. } => None,
@@ -8869,6 +8932,50 @@ impl State {
                     if matches!(intent.command.action, Action::Cancel { .. }) && !receipt.terminal {
                         return Err("cancel receipt is not terminal".into());
                     }
+                } else if receipt.outcome == ReceiptOutcome::AmendCancelled {
+                    if !matches!(intent.command.action, Action::Amend { .. })
+                        || !receipt.terminal || receipt.total != order.order.total
+                    {
+                        return Err("invalid amendment cancellation evidence".into());
+                    }
+                } else if receipt.filled > booked_filled
+                    && (!matches!(intent.command.action, Action::Amend { .. } | Action::Cancel { .. })
+                        || receipt.terminal && matches!(intent.command.action, Action::Cancel { .. })
+                        || receipt.total != order.order.total)
+                {
+                    return Err("rejection cannot establish these pending executions".into());
+                }
+                if receipt.terminal && receipt.filled < booked_filled {
+                    return Err("terminal cumulative quantity below booked fills".into());
+                }
+                if let Some(prior) = &intent.receipt
+                    && (prior.command_id != receipt.command_id
+                        || prior.outcome != receipt.outcome
+                        || prior.total != receipt.total
+                        || prior.terminal && (!receipt.terminal || prior.filled != receipt.filled)
+                        || prior.effective_ms.zip(receipt.effective_ms).is_some_and(|(a, b)| a != b)
+                        || prior.placed_ms.zip(receipt.placed_ms).is_some_and(|(a, b)| a != b)
+                        || prior.filled > receipt.filled)
+                {
+                    return Err("conflicting deferred command receipt".into());
+                }
+                // The late report may omit a venue clock that was present in the
+                // original deferred acknowledgement. Keep it in the resolved record.
+                let mut merged = receipt.clone();
+                merged.effective_ms = merged.effective_ms.or_else(|| intent.receipt.as_ref()?.effective_ms);
+                merged.placed_ms = merged.placed_ms.or_else(|| intent.receipt.as_ref()?.placed_ms);
+                let receipt = &merged;
+                if receipt.filled > booked_filled {
+                    let item = self.commands.get_mut(&receipt.command_id).ok_or("missing receipt command")?;
+                    item.receipt = Some(receipt.clone());
+                    self.position_confirmed = false;
+                    self.health = None;
+                    self.safety.health = None;
+                    self.halted.insert("account_refresh_required".into());
+                    return Ok(());
+                }
+                let order = self.orders.get_mut(&id).ok_or("receipt order absent")?;
+                if receipt.outcome == ReceiptOutcome::Accepted {
                     let cumulative_filled = order.order.filled.max(receipt.filled);
                     let terminal = receipt.terminal || cumulative_filled == receipt.total;
                     order
@@ -9045,44 +9152,44 @@ impl State {
                     }
                     booked.managed_order_generation = Some(*generation);
                 }
-                // Booked to the ledger for this very order while the order
-                // could not take it (a reduce fill seen before its generation
-                // was known): the order still owes the execution.
-                let owed = self.ledger.lookup_trade(trade.id)?
-                    .is_some_and(|old| old.managed_order_id == Some(*order_id))
-                    && !order.order.has_trade(trade.id);
-                let booked_delta = book_execution(&mut self.ledger, &mut self.config, booked)?;
-                if let Some(generation) = generation {
-                    if booked_delta != 0 || owed {
-                        self.execution.reached(OrderKey { id: *order_id, generation: *generation }, trade);
-                    }
+                // Amendments preserve the native order and its cumulative
+                // filled quantity. Generation evidence controls FIFO attribution
+                // only. Waiting for it here deadlocks an ACK that itself
+                // supplies the effect time needed to identify the generation.
+                let prior = self.ledger.lookup_trade(trade.id)?;
+                if prior.is_none() && order.order.terminal && order.order.pending == Pending::None {
+                    return Err("new execution contradicts settled terminal quantity".into());
                 }
-                let current_generation = *generation == Some(order.generation);
-                if current_generation && owed && booked_delta == 0 {
-                    order.order.fill(trade.id, trade.quantity)?;
-                    order.order.close_if_filled();
-                    self.refresh_order_indexes(*order_id);
-                } else if current_generation {
-                    if booked_delta != 0 || order.order.has_trade(trade.id) {
-                        let position_delta = order.order.fill(trade.id, trade.quantity)?;
-                        order.order.close_if_filled();
-                        if booked_delta != position_delta {
-                            return Err("ledger and order fill identity disagree".into());
-                        }
-                        self.refresh_order_indexes(*order_id);
-                    } else {
-                        self.position_confirmed = false;
-                        self.halted.insert("account_refresh_required".into());
+                let known_generation = prior.as_ref().and_then(|old| old.managed_order_generation);
+                let attribution = booked.managed_order_generation;
+                let fee_completed = prior.as_ref().is_some_and(|old| old.fee.is_none() && booked.fee.is_some());
+                drop(prior);
+                let booked_delta = book_execution(&mut self.ledger, &mut self.config, booked)?;
+                let position_delta = order.order.fill(trade.id, trade.quantity)?;
+                if booked_delta != position_delta {
+                    return Err("ledger and order fill identity disagree".into());
+                }
+                if let Some(generation) = attribution && known_generation.is_none() {
+                    self.execution.reached(OrderKey { id: *order_id, generation }, trade)?;
+                    self.execution_inputs = None;
+                }
+                if booked_delta == 0 {
+                    // Repeated history and private reports must not retire
+                    // fresh account evidence unless the fee changed cash.
+                    if fee_completed {
+                        self.health = None;
+                        self.safety.health = None;
                     }
-                } else {
+                    return Ok(());
+                }
+                if attribution != Some(order.generation) {
                     self.position_confirmed = false;
                     self.halted.insert("account_refresh_required".into());
                 }
+                order.order.close_if_filled();
+                self.refresh_order_indexes(*order_id);
                 self.health = None;
                 self.safety.health = None;
-                if !current_generation {
-                    return Ok(());
-                }
                 self.settle_terminal_after_fact(*order_id, joint_frame)?;
                 let booked_filled = self.orders[order_id].order.filled;
                 let deferred: Vec<_> = self.pending_commands_for_order(*order_id)
@@ -9093,7 +9200,7 @@ impl State {
                     })
                     .collect();
                 for receipt in deferred {
-                    self.apply_inner(&Event::Receipt(receipt))?;
+                    self.apply_scoped(&Event::Receipt(receipt), joint_frame)?;
                 }
             }
             Event::Cash {
@@ -9404,13 +9511,7 @@ pub struct CheckpointPolicy {
     /// Largest checkpoint file written; a larger state is not checkpointed
     /// (the journal then grows toward its budget, fail-safe). Checkpoint
     /// files count against the journal byte budget.
-    #[serde(default = "default_checkpoint_bytes")]
     pub maximum_bytes: u64,
-}
-/// Default bound of one checkpoint file.
-pub const DEFAULT_CHECKPOINT_BYTES: u64 = 16 << 20;
-fn default_checkpoint_bytes() -> u64 {
-    DEFAULT_CHECKPOINT_BYTES
 }
 impl CheckpointPolicy {
     pub fn validate(&self) -> Result<()> {
@@ -9462,13 +9563,22 @@ pub struct CheckpointWork {
 }
 /// Verified compact file roots. Comparing each logical root allows activity
 /// on one ledger to continue while an unchanged index retires its old file.
-pub(crate) struct CheckpointArchives {
+pub struct CheckpointArchives {
     trades: crate::ledger::cold::Index<u64, crate::ledger::Trade>,
     cash: crate::ledger::cold::Index<String, (i128, i128, bool)>,
     reports: crate::ledger::cold::Index<u64, TerminalReport>,
 }
 
 impl CheckpointArchives {
+    /// Only three immutable file handles and roots, independent of ledger size.
+    pub fn capture(state: &State) -> Self {
+        Self {
+            trades: state.ledger.archived_trades.clone(),
+            cash: state.ledger.archived_cash.clone(),
+            reports: state.settled_reports.clone(),
+        }
+    }
+
     pub(crate) fn from_state(state: State) -> Self {
         Self {
             trades: state.ledger.archived_trades,
@@ -9494,6 +9604,16 @@ pub struct CheckpointFile {
     checked: CheckpointAnchor,
     checked_retained: Vec<(u64, crate::checkpoint::FileStamp)>,
     removed_temporaries: Vec<PathBuf>,
+}
+impl CheckpointFile {
+    /// Only the optional in-process compaction follows the writer. Neither
+    /// the durable checkpoint cut nor the WAL anchor moves with it.
+    pub fn catch_up_archives(&mut self, latest: CheckpointArchives) -> Result<()> {
+        let trades = self.archives.trades.catch_up(&latest.trades);
+        let cash = self.archives.cash.catch_up(&latest.cash);
+        let reports = self.archives.reports.catch_up(&latest.reports);
+        trades.and(cash).and(reports)
+    }
 }
 #[derive(Clone)]
 struct VerifiedCheckpoint {
@@ -11756,6 +11876,9 @@ impl Engine {
         for (_, candidate) in crate::checkpoint::list(path)? {
             let checkpoint = match crate::checkpoint::load_checked(&candidate) {
                 Ok(checkpoint) => checkpoint,
+                Err(crate::checkpoint::Refusal::Incompatible(reason) | crate::checkpoint::Refusal::Unavailable(reason)) => {
+                    return Err(format!("{}: {reason}", candidate.display()));
+                }
                 Err(reason) => {
                     last_refusal = Some(reason.to_string());
                     continue;
@@ -11836,6 +11959,9 @@ impl Engine {
                 }
                 let checkpoint = match crate::checkpoint::load_checked(&candidate) {
                     Ok(checkpoint) => checkpoint,
+                    Err(crate::checkpoint::Refusal::Incompatible(reason) | crate::checkpoint::Refusal::Unavailable(reason)) => {
+                        return Err(format!("{}: {reason}", candidate.display()));
+                    }
                     Err(reason) => {
                         refusal = Some(reason.to_string());
                         continue;
@@ -11997,10 +12123,8 @@ impl Engine {
         self.journal.head()
     }
     /// Resume from the newest checkpoint that verifies and continues this
-    /// chain, replaying only the records after it; a checkpoint that fails
-    /// any check is reported and the next older one tried, then a full
-    /// replay, which needs every record since the first. The state is never
-    /// taken from a checkpoint the journal does not confirm.
+    /// chain. A schema mismatch stops recovery. Damaged same-version
+    /// anchors may be reconstructed only through the verified WAL head.
     pub fn resume_report(path: &Path, max_record: usize, policy: TailPolicy) -> Result<Resumed> {
         Self::resume_with_handback(path, max_record, policy, None)
     }
@@ -12021,17 +12145,11 @@ impl Engine {
         // once the resume holds the writer lock and has succeeded.
         let mut refused = Vec::new();
         let mut repaired = None;
-        // Intact checkpoints of another state version: kept, and named in
-        // the refusal when a full replay is impossible.
-        let mut incompatible = Vec::new();
         for (_, candidate) in crate::checkpoint::list(path)? {
             let checkpoint = match crate::checkpoint::load_checked(&candidate) {
                 Ok(checkpoint) => checkpoint,
-                Err(crate::checkpoint::Refusal::Unavailable(reason)) => return Err(reason),
-                Err(refusal @ crate::checkpoint::Refusal::Incompatible { .. }) => {
-                    rejected.push(format!("{}: {refusal}", candidate.display()));
-                    incompatible.push(refusal.to_string());
-                    continue;
+                Err(crate::checkpoint::Refusal::Incompatible(reason) | crate::checkpoint::Refusal::Unavailable(reason)) => {
+                    return Err(format!("{}: {reason}", candidate.display()));
                 }
                 Err(reason) => {
                     rejected.push(format!("{}: {reason}", candidate.display()));
@@ -12111,12 +12229,10 @@ impl Engine {
         // No checkpoint can be used: a full replay needs every record from
         // the first. Say which segments it lacks rather than fail on them.
         if let Some(gap) = crate::journal::gap(path)? {
-            let why = match (incompatible.first(), rejected.is_empty()) {
-                (Some(first), _) => format!("{first}. "),
-                (None, true) => "no checkpoint of this journal exists. ".into(),
-                (None, false) => {
-                    format!("every checkpoint was refused ({}). ", rejected.join("; "))
-                }
+            let why = if rejected.is_empty() {
+                "no checkpoint of this journal exists. ".to_owned()
+            } else {
+                format!("every checkpoint was refused ({}). ", rejected.join("; "))
             };
             return Err(format!(
                 "core journal records missing (reclaimed without a usable checkpoint): {why}{}",

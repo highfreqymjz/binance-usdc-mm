@@ -223,10 +223,7 @@ pub(crate) enum WriteError {
     MaybeWritten(String),
 }
 
-/// What the module needs of a WebSocket: nonblocking reads and writes of
-/// text frames, a flush of what the socket buffered. `Feed` in production,
-/// a loopback mock in tests. Pongs are the transport's own (tungstenite
-/// queues one for each ping it reads; `flush` sends it).
+/// Nonblocking command frames and automatic pong handling.
 pub(crate) trait Transport {
     fn send_text(&mut self, text: &str) -> std::result::Result<Written, WriteError>;
     /// Send what the write buffer holds; a socket that would block is no error.
@@ -234,7 +231,7 @@ pub(crate) trait Transport {
     /// The next frame, or None when none is waiting.
     fn receive(&mut self) -> std::result::Result<Option<Incoming>, String>;
     fn close(&mut self);
-    fn abort(&mut self) { self.close(); }
+    fn abort(&mut self);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -280,7 +277,7 @@ impl Transport for Feed {
         }
     }
     fn close(&mut self) {
-        let _ = WebSocketClose::close(self);
+        let _ = tungstenite::WebSocket::close(self, None);
     }
     fn abort(&mut self) {
         use std::net::Shutdown;
@@ -290,17 +287,6 @@ impl Transport for Feed {
         };
     }
 
-}
-
-/// `tungstenite::WebSocket::close` under a name that does not collide with
-/// `Transport::close`.
-trait WebSocketClose {
-    fn close(&mut self) -> tungstenite::Result<()>;
-}
-impl WebSocketClose for Feed {
-    fn close(&mut self) -> tungstenite::Result<()> {
-        tungstenite::WebSocket::close(self, None)
-    }
 }
 
 /// Open the production command connection (handshake only; the logon, if
@@ -381,11 +367,11 @@ impl CommandPongWindow {
     }
 }
 
-struct Connection<T> {
+struct Connection {
     /// Assigned when the connection becomes ready to send (after its
     /// handshake and logon): epochs count sending connections only.
     epoch: Option<u64>,
-    transport: T,
+    transport: Feed,
     in_flight: BTreeMap<String, InFlight>,
     next_sequence: u64,
     /// When the handshake started (monotonic), and when the connection
@@ -409,7 +395,7 @@ struct Connection<T> {
 /// The one ordinary command channel of the process: at most one sending
 /// connection, at most one successor being set up, and earlier connections
 /// still reading their requests in flight.
-pub(crate) struct CommandChannel<T> {
+pub(crate) struct CommandChannel {
     signing: Signing,
     /// The run (process) these request ids belong to: epochs restart at 0
     /// with each process, so the WAL tells requests of different runs apart.
@@ -418,12 +404,12 @@ pub(crate) struct CommandChannel<T> {
     /// that can be legitimately unanswered on one connection.
     orders_limit: Option<u64>,
     /// The sending connection.
-    current: Option<Connection<T>>,
+    current: Option<Connection>,
     /// A successor between its handshake and its readiness (logon).
-    pending: Option<Connection<T>>,
+    pending: Option<Connection>,
     /// Connections that no longer send and read until their requests are
     /// answered or their deadlines pass.
-    draining: Vec<Connection<T>>,
+    draining: Vec<Connection>,
     epochs: u64,
     /// Logon requests sent, for their ids (a successor has no epoch yet).
     logons: u64,
@@ -434,7 +420,7 @@ pub(crate) struct CommandChannel<T> {
     last_setup_ns: Option<u64>,
 }
 
-impl<T: Transport> CommandChannel<T> {
+impl CommandChannel {
     /// `run`: an identifier of this process run (the service identity, for
     /// example), ASCII letters and digits only.
     pub(crate) fn new(signing: Signing, run: &str) -> std::result::Result<Self, String> {
@@ -456,31 +442,19 @@ impl<T: Transport> CommandChannel<T> {
         })
     }
 
-    /// Requests in flight on every connection.
-    #[cfg(test)]
-    fn in_flight(&self) -> usize {
-        self.current.iter().chain(&self.draining).map(|connection| connection.in_flight.len()).sum()
-    }
-
-    /// The epoch of the sending connection.
-    #[cfg(test)]
-    fn epoch(&self) -> Option<u64> {
-        self.current.as_ref().and_then(|connection| connection.epoch)
-    }
-
     /// Adopt a connection whose handshake started at `started_ns` and just
     /// completed. With an Ed25519 key it logs on first and sends nothing
     /// before the logon is answered; otherwise it is ready at once. When it
     /// becomes ready it takes over sending and the earlier connection
     /// drains. `wall_ms`: UTC milliseconds for the logon timestamp.
-    pub(crate) fn adopt(&mut self, mut transport: T, started_ns: u64, now_ns: u64, wall_ms: u64,
+    pub(crate) fn adopt(&mut self, mut transport: Feed, started_ns: u64, now_ns: u64, wall_ms: u64,
         handshake_id: Option<u64>, logon_permit: Option<crate::broker::Permit>) -> std::result::Result<(), NotSent> {
         if self.revoked {
-            transport.close();
+            Transport::close(&mut transport);
             return Err(NotSent::AuthRevoked);
         }
         if let Some(mut earlier) = self.pending.take() {
-            earlier.transport.close();
+            Transport::close(&mut earlier.transport);
         }
         let mut connection = Connection { epoch: None, transport, in_flight: BTreeMap::new(), next_sequence: 0, started_ns, ready_ns: None, logon: None, logon_permit, handshake_id, refused: None, last_ping_ns: started_ns, pongs: CommandPongWindow::default(), aborted: false };
         match &self.signing {
@@ -501,7 +475,7 @@ impl<T: Transport> CommandChannel<T> {
                 match connection.transport.send_text(&frame) {
                     Ok(_) => {}
                     Err(WriteError::NotTaken(error) | WriteError::MaybeWritten(error)) => {
-                        connection.transport.close();
+                        Transport::close(&mut connection.transport);
                         return Err(NotSent::Transport(error));
                     }
                 }
@@ -529,7 +503,7 @@ impl<T: Transport> CommandChannel<T> {
         now_ns.saturating_add(lead) >= current.started_ns.saturating_add(CONNECTION_LIFETIME_NS)
     }
 
-    fn ready(&mut self, mut connection: Connection<T>, now_ns: u64) {
+    fn ready(&mut self, mut connection: Connection, now_ns: u64) {
         let epoch = self.epochs;
         self.epochs += 1;
         connection.epoch = Some(epoch);
@@ -542,13 +516,6 @@ impl<T: Transport> CommandChannel<T> {
             // requests in flight.
             self.draining.push(earlier);
         }
-    }
-
-    /// Send one write on the sending connection. Never blocks on the venue
-    /// and never falls back to REST.
-    #[cfg(test)]
-    pub(crate) fn send(&mut self, write: CommandWrite, now_ns: u64, wall_ms: u64) -> std::result::Result<Handoff, NotSent> {
-        self.send_with_clock(write, wall_ms, || Ok(now_ns))
     }
 
     fn send_with_clock(&mut self, write: CommandWrite, wall_ms: u64, clock: impl FnOnce() -> std::result::Result<u64, NotSent>) -> std::result::Result<Handoff, NotSent> {
@@ -651,7 +618,7 @@ impl<T: Transport> CommandChannel<T> {
     }
 
     /// Report requests past their deadline once; keep them for a late answer.
-    fn expire(&mut self, connection: &mut Connection<T>, now_ns: u64) {
+    fn expire(&mut self, connection: &mut Connection, now_ns: u64) {
         let Some(epoch) = connection.epoch else { return };
         for (request_id, request) in &mut connection.in_flight {
             if !request.reported && request.deadline_ns <= now_ns {
@@ -667,7 +634,7 @@ impl<T: Transport> CommandChannel<T> {
     /// Whether a connection is still alive: a ping within the venue's pong
     /// deadline, and (on the sending one) no more requests unanswered than
     /// the ORDERS limit the venue reported admits.
-    fn alive(connection: &Connection<T>, now_ns: u64, orders_limit: Option<u64>) -> std::result::Result<(), String> {
+    fn alive(connection: &Connection, now_ns: u64, orders_limit: Option<u64>) -> std::result::Result<(), String> {
         if now_ns.saturating_sub(connection.last_ping_ns) > PONG_DEADLINE_NS {
             return Err("no ping from the venue within its 10-minute pong deadline: the connection is dead".into());
         }
@@ -681,7 +648,7 @@ impl<T: Transport> CommandChannel<T> {
 
     /// Read what one connection has waiting, then flush what its socket
     /// buffered (a command frame that would have blocked, automatic pongs).
-    fn read(&mut self, connection: &mut Connection<T>, now_ns: u64) -> std::result::Result<(), String> {
+    fn read(&mut self, connection: &mut Connection, now_ns: u64) -> std::result::Result<(), String> {
         loop {
             match connection.transport.receive()? {
                 None => break,
@@ -697,11 +664,11 @@ impl<T: Transport> CommandChannel<T> {
                 Some(Incoming::Text(text)) => self.answer(connection, &text, now_ns),
             }
         }
-        connection.transport.flush()
+        Transport::flush(&mut connection.transport)
     }
 
     /// One response frame.
-    fn answer(&mut self, connection: &mut Connection<T>, text: &str, now_ns: u64) {
+    fn answer(&mut self, connection: &mut Connection, text: &str, now_ns: u64) {
         let Ok(response) = serde_json::from_str::<Value>(text) else { return };
         let status = response.get("status").and_then(Value::as_u64).and_then(|s| u16::try_from(s).ok()).unwrap_or(0);
         let rate_limits = rate_limits(&response);
@@ -759,9 +726,9 @@ impl<T: Transport> CommandChannel<T> {
     }
 
     /// End a connection: its unanswered requests are Unknown with `cause`.
-    fn end(&mut self, mut connection: Connection<T>, now_ns: u64, reason: String, cause: UnknownCause) {
+    fn end(&mut self, mut connection: Connection, now_ns: u64, reason: String, cause: UnknownCause) {
         if !connection.aborted {
-            connection.transport.close();
+            Transport::close(&mut connection.transport);
         }
         for (request_id, request) in std::mem::take(&mut connection.in_flight) {
             if let Some(epoch) = connection.epoch
@@ -795,7 +762,7 @@ fn rate_limits(response: &Value) -> Vec<RateLimit> {
 /// The next instant (monotonic ns) the channel has something to do without
 /// a frame arriving: the earliest unreported deadline in flight, the pong
 /// deadline of a connection, or the rotation of the sending one.
-impl<T: Transport> CommandChannel<T> {
+impl CommandChannel {
     /// `rotation`: whether the rotation time counts (not while a successor
     /// is being connected, a retry is waiting or the channel is halted:
     /// a rotation time already past would otherwise spin the IO thread).
@@ -834,7 +801,7 @@ pub(crate) struct ConnectPolicy {
 
 /// What the IO thread and the writers share.
 struct Shared {
-    channel: CommandChannel<Feed>,
+    channel: CommandChannel,
     /// The first event of each request a writer waits for, by request id;
     /// None until it arrives.
     waiting: BTreeMap<String, Option<CommandEvent>>,

@@ -38,15 +38,6 @@ pub struct Identity {
     pub mandate_version: u64,
 }
 impl Identity {
-    /// Strategy parameter versions do not change exchange/account/rule facts.
-    pub fn same_market_rules(&self, other: &Self) -> bool {
-        self.venue == other.venue
-            && self.account == other.account
-            && self.instrument == other.instrument
-            && self.settlement_currency == other.settlement_currency
-            && self.rules_version == other.rules_version
-            && self.mandate_version == other.mandate_version
-    }
     pub fn validate(&self) -> Result<()> {
         if [
             &self.venue,

@@ -184,6 +184,7 @@ fn emit_decision_notes(
             operating.observe(state, note.now_ns, review_due, None, latency);
         }
         operating.note_decision(&note, latency);
+        if !runlog.enabled() { continue; }
         let log = |reason| Log::new(Category::Model, reason).wal_seq(note.wal_sequence).state_sequence(note.sequence);
         match &note.record {
             Some(record) => {
@@ -269,26 +270,18 @@ pub struct ConfigFile {
     pub command_key: crate::auth::CommandKey,
     /// Disk-derived WAL budget generated for this instance.
     pub maximum_core_wal_bytes: u64,
-    /// `strict` (default) refuses a WAL with an incomplete final record;
+    /// `strict` refuses a WAL with an incomplete final record;
     /// `repair_torn` quarantines and drops that one record on resume.
-    #[serde(default)]
     pub wal_tail_policy: TailPolicy,
-    /// Rotate the core WAL into segment files of about this size. With
-    /// checkpoints, sealed segments covered by verified recovery and consumer
-    /// watermarks are deleted and leave the byte budget; without rotation nothing can be
-    /// reclaimed. None (default): one file.
-    #[serde(default)]
-    pub core_wal_segment_bytes: Option<u64>,
-    #[serde(default)]
+    /// Rotate the core WAL and reclaim verified checkpoint coverage.
+    pub core_wal_segment_bytes: u64,
     pub control_socket: Option<PathBuf>,
     /// Read-only status socket (`<instance>/status.sock`). Absent: no status
     /// endpoint is served; `exchange-connectors status --socket` cannot connect.
-    #[serde(default)]
     pub status_socket: Option<PathBuf>,
     pub execution: crate::driver::Config,
     /// Discardable diagnostics log; never read back, never part of recovery.
-    #[serde(default)]
-    pub runlog: Option<crate::runlog::Config>,
+    pub runlog: crate::runlog::Config,
     /// The SHA-256 of the file bytes this configuration was approved and
     /// loaded as (`load_approved`); not part of the file.
     #[serde(skip)]
@@ -312,28 +305,6 @@ pub struct ConfigFile {
     #[serde(skip)]
     pub silence_timeout_ms: u64,
 }
-/// The service clock is monotonic and, on macOS and Linux, stops while the
-/// host sleeps: a backlog read after waking would look fresh. Each loop turn
-/// compares it with the wall clock. When their advances differ by more than
-/// `maximum_skew_ms`, or one turn took longer than `maximum_loop_gap_ms`,
-/// every feed is taken as stale: the queued public backlog is dropped, the
-/// book is invalid and resubscribed from a snapshot, the private connection
-/// is replaced and the account reconciled, and the venue deadman is taken
-/// as possibly expired. Logged and alerted; not counted as an overload.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct ClockJumpConfig {
-    pub maximum_skew_ms: u64,
-    pub maximum_loop_gap_ms: u64,
-}
-impl Default for ClockJumpConfig {
-    fn default() -> Self {
-        Self {
-            maximum_skew_ms: 2_000,
-            maximum_loop_gap_ms: 10_000,
-        }
-    }
-}
 /// A monotonic/wall clock divergence between two loop turns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ClockJump {
@@ -349,11 +320,12 @@ pub(crate) struct ClockWatch {
     pending: Option<ClockJump>,
 }
 impl ClockWatch {
-    pub(crate) fn new(config: ClockJumpConfig) -> Self {
+    // A sleeping host can stop the monotonic clock while wall time advances.
+    pub(crate) fn new() -> Self {
         Self {
             last: None,
-            skew_ns: config.maximum_skew_ms.saturating_mul(1_000_000),
-            gap_ns: config.maximum_loop_gap_ms.saturating_mul(1_000_000),
+            skew_ns: 2_000_000_000,
+            gap_ns: 10_000_000_000,
             pending: None,
         }
     }
@@ -418,42 +390,12 @@ fn absolute_clock_base(previous_ns: u64, wall_time_ns: u64) -> Result<u64> {
     ))
 }
 
-/// Kernel checkpoints of the core WAL. A checkpoint is written after the
-/// loop's commit once either interval has passed; resume starts from the
-/// newest one that verifies and replays only the records after it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct CheckpointConfig {
-    pub enabled: bool,
-    pub every_records: u64,
-    pub every_bytes: u64,
-    /// Checkpoints kept. Core segments are reclaimed only once this many
-    /// exist, and only those the oldest kept one covers, so every kept
-    /// checkpoint can still be resumed from.
-    pub retained: usize,
-    /// Largest checkpoint file; a larger state is not checkpointed. The
-    /// checkpoint files count against `maximum_core_wal_bytes`.
-    pub maximum_bytes: u64,
-}
-impl Default for CheckpointConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            every_records: 200_000,
-            every_bytes: 64 << 20,
-            retained: 2,
-            maximum_bytes: mm_core::engine::DEFAULT_CHECKPOINT_BYTES,
-        }
-    }
-}
-impl CheckpointConfig {
-    fn policy(&self) -> Option<CheckpointPolicy> {
-        self.enabled.then_some(CheckpointPolicy {
-            every_records: self.every_records,
-            every_bytes: self.every_bytes,
-            retained: self.retained,
-            maximum_bytes: self.maximum_bytes,
-        })
+fn checkpoint_policy() -> CheckpointPolicy {
+    CheckpointPolicy {
+        every_records: 200_000,
+        every_bytes: 64 << 20,
+        retained: 2,
+        maximum_bytes: 16 << 20,
     }
 }
 /// A public connection whose next record cannot be queued is overloaded: that
@@ -847,7 +789,7 @@ pub fn validate_execution_timing(
     }
     let core = &config.core;
     // Every stream request of an execution run is admitted through the
-    // request budget (`stream::run_with_clock`, `broker::permit`): without
+    // request budget (`stream::run`, `broker::permit`): without
     // a cost, each connection fails at its first permit.
     use mm_core::service::Kind;
     // The active adapter is Binance USD-M; these are the stream request
@@ -998,7 +940,7 @@ pub struct Report {
     /// jump (its receive stamps are not arrival times), and every public
     /// record once the core WAL reached its safety reserve.
     pub shed_records: u64,
-    /// Clock jumps seen (`ClockJumpConfig`).
+    /// Clock jumps seen (`ClockWatch`).
     pub clock_jumps: u64,
     pub core_sequence: u64,
     pub position: i64,
@@ -1012,15 +954,11 @@ impl ConfigFile {
     pub fn core_wal_reserves(&self) -> (u64, u64) {
         (self.maximum_core_wal_bytes / 8, self.maximum_core_wal_bytes / 16)
     }
-    pub fn default_stream_tuning() -> stream::Tuning {
-        stream::Tuning::default()
-    }
     /// The stream worker's liveness bounds from this configuration.
     pub fn stream_tuning(&self) -> stream::Tuning {
         stream::Tuning {
             ping_interval: Duration::from_millis(self.ping_interval_ms),
             silence_timeout: Duration::from_millis(self.silence_timeout_ms),
-            ..Self::default_stream_tuning()
         }
     }
     /// Rules checked against the wall clock `now_ms` at start: the bound fee
@@ -1097,7 +1035,6 @@ impl ConfigFile {
         }
         if self.execution.emergency_only
             || self.control_socket.is_none()
-            || self.runlog.is_none()
             || self.core.mandate.operating.is_none()
         {
             return Err("execution requires a primary sender, private evidence, a control socket, a runlog and an operating mandate".into());
@@ -1118,41 +1055,28 @@ impl ConfigFile {
         let (soft, _) = self.core_wal_reserves();
         // The wal_budget halt latches one maximum record before the watermark;
         // without that room the service would start halted.
-        if self.core_wal_segment_bytes.is_some_and(|bytes| bytes <= 84)
-        {
+        let segment = self.core_wal_segment_bytes;
+        if segment <= 84 {
             return Err("WAL segment size below one record".into());
         }
-        // A rotation adds one 48-byte segment header before the record.
-        let rotation = if self.core_wal_segment_bytes.is_some() {
-            48
-        } else {
-            0
-        };
-        if soft > 0
-            && (self.maximum_record_bytes as u64).saturating_add(36 + rotation)
-                > self.maximum_core_wal_bytes - soft
+        // Reserve the 36-byte record overhead and 48-byte rotation header.
+        if soft > 0 && (self.maximum_record_bytes as u64).saturating_add(36 + 48)
+            > self.maximum_core_wal_bytes - soft
         {
             return Err("core WAL soft watermark leaves no room for one record".into());
         }
-        if let Some(policy) = CheckpointConfig::default().policy() {
-            policy.validate()?;
-            // Steady state with archiving: segment 0, the segments since the
-            // oldest kept checkpoint and the active one stay in place, with
-            // the checkpoint files. They must fit below the soft watermark,
-            // or the budget still halts.
-            if let Some(segment) = self.core_wal_segment_bytes {
-                let resident = (policy.retained as u64)
-                    .saturating_mul(policy.every_bytes)
-                    .saturating_add(segment.saturating_mul(3))
-                    .saturating_add(policy.resident_bytes());
-                if resident > self.maximum_core_wal_bytes - soft {
-                    return Err(format!(
-                        "core WAL checkpoints keep up to {resident} bytes in place, above the \
-                         soft watermark of {} bytes",
-                        self.maximum_core_wal_bytes - soft
-                    ));
-                }
-            }
+        let policy = checkpoint_policy();
+        policy.validate()?;
+        // Segment zero, the oldest retained cut and the active segment.
+        let resident = (policy.retained as u64)
+            .saturating_mul(policy.every_bytes)
+            .saturating_add(segment.saturating_mul(3))
+            .saturating_add(policy.resident_bytes());
+        if resident > self.maximum_core_wal_bytes - soft {
+            return Err(format!(
+                "core WAL checkpoints keep up to {resident} bytes in place, above the soft watermark of {} bytes",
+                self.maximum_core_wal_bytes - soft
+            ));
         }
         if let Some(public) = &self.public_learning {
             public.validate()?;
@@ -1184,14 +1108,12 @@ impl ConfigFile {
         {
             return Err("invalid service identity/resources/paths".into());
         }
-        if let Some(runlog) = &self.runlog {
-            runlog.validate()?;
-            if [&self.core_wal, &self.stop_file]
-                .iter()
-                .any(|p| p.starts_with(&runlog.directory))
-            {
-                return Err("run log directory must not contain WAL or stop paths".into());
-            }
+        self.runlog.validate()?;
+        if [&self.core_wal, &self.stop_file]
+            .iter()
+            .any(|p| p.starts_with(&self.runlog.directory))
+        {
+            return Err("run log directory must not contain WAL or stop paths".into());
         }
         Ok(())
     }
@@ -1216,72 +1138,7 @@ pub(crate) fn run_claimed(
     // Before anything else: a SIGTERM or SIGINT from here on stops the
     // service the way the stop file does (`signals`).
     crate::signals::install()?;
-    run_stoppable(
-        config,
-        resume,
-        duration,
-        claimed,
-        None,
-        &wall_ns,
-        Some(crate::signals::requested()),
-        VenueIo::production(),
-    )
-}
-/// How the execution driver reaches the venue: its REST client, account
-/// credentials and clock probe (`driver::Link`). The production
-/// `VenueIo::production` is the only constructor, and only the production
-/// entry (`run_claimed`) supplies the production dependencies
-/// production client (`Client::new`: public DNS, webpki roots, no proxy),
-/// `Credentials::from_env` and the system wall clock. Stream workers reach
-/// the configured venue through its stream adapter.
-pub(crate) struct VenueIo {
-    link: Box<LinkFactory>,
-}
-/// Builds the driver's link for a binding, REST timeout and body bound.
-type LinkFactory = dyn Fn(&Binding, Duration, usize) -> Result<crate::driver::Link>;
-impl VenueIo {
-    pub(crate) fn production() -> Self {
-        Self {
-            link: Box::new(|binding, timeout, maximum_bytes| {
-                Ok(crate::driver::Link {
-                    client: crate::rest::Client::new(
-                        binding.venue,
-                        binding.environment,
-                        timeout,
-                        maximum_bytes,
-                    )?,
-                    credentials: crate::auth::Credentials::from_env(binding.venue)?,
-                    probe: crate::driver::ClockProbe::system(),
-                })
-            }),
-        }
-    }
-    fn link(
-        &self,
-        binding: &Binding,
-        timeout: Duration,
-        maximum_bytes: usize,
-    ) -> Result<crate::driver::Link> {
-        (self.link)(binding, timeout, maximum_bytes)
-    }
-}
-/// Best-effort emergency exit before a fatal stop (private ingress overload,
-/// repeated public overload): the kernel's emergency plan for the latched
-/// halt, sent through the driver's durable, budgeted send path. Whatever it
-/// cannot send in time is left to the venue deadman.
-pub(crate) trait StopExit {
-    /// One bounded scheduler step that admits no new risk.
-    fn step(&mut self, engine: &mut Engine, session: &mut Session) -> Result<()>;
-    /// Nothing left to plan or send, and nothing in flight.
-    fn settled(&self, engine: &Engine, now_ns: u64) -> Result<bool>;
-}
-impl StopExit for crate::driver::Driver {
-    fn step(&mut self, engine: &mut Engine, session: &mut Session) -> Result<()> {
-        self.tick_with_ingress(engine, session, false).map(|_| ())
-    }
-    fn settled(&self, engine: &Engine, now_ns: u64) -> Result<bool> {
-        Ok(self.quiescent() && !exit_work_pending(engine.state(), now_ns)?)
-    }
+    run_stoppable(config, resume, duration, claimed)
 }
 /// Whether emergency exit has work to plan/send or a reduction-authorized
 /// residual position that still needs an exit attempt at `now_ns`.
@@ -1307,7 +1164,7 @@ pub(crate) enum StopExitOutcome {
 }
 /// Runs `exit` until it settles, fails or `deadline` passes.
 pub(crate) fn exit_before_stop(
-    exit: &mut dyn StopExit,
+    exit: &mut crate::driver::Driver,
     engine: &mut Engine,
     session: &mut Session,
     deadline: Instant,
@@ -1315,7 +1172,9 @@ pub(crate) fn exit_before_stop(
 ) -> StopExitOutcome {
     let mut steps = 0u64;
     loop {
-        let settled = now_ns().and_then(|now| exit.settled(engine, now));
+        let settled = now_ns().and_then(|now| -> Result<bool> {
+            Ok(exit.quiescent() && !exit_work_pending(engine.state(), now)?)
+        });
         match settled {
             Ok(true) => return StopExitOutcome::Settled { steps },
             Ok(false) => {}
@@ -1325,28 +1184,21 @@ pub(crate) fn exit_before_stop(
             return StopExitOutcome::TimedOut { steps };
         }
         steps = steps.saturating_add(1);
-        if let Err(reason) = exit.step(engine, session) {
+        if let Err(reason) = exit.tick_with_ingress(engine, session, false) {
             return StopExitOutcome::Failed { steps, reason };
         }
         // The send runs on its own worker; poll it without spinning.
         std::thread::sleep(Duration::from_millis(1));
     }
 }
-/// `run_with_clock`, with a stop request besides the stop file and the
-/// duration: the production entry passes the flag its SIGTERM/SIGINT
-/// handler sets (`signals`).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_stoppable(
     config: ConfigFile,
     resume: bool,
     duration: Option<Duration>,
     claimed: Option<u64>,
-    mut injected_exit: Option<Box<dyn StopExit>>,
-    wall: &dyn Fn() -> u64,
-    stop_requested: Option<&AtomicBool>,
-    io: VenueIo,
 ) -> Result<Report> {
     use crate::runlog::{Category, Event as Log, Reason, Stage};
+    let stop_requested = crate::signals::requested();
     config.validate()?;
     // Decided before any thread is spawned: every thread inherits the CPUs
     // off the event core; the event thread takes its core when its loop
@@ -1402,19 +1254,18 @@ pub(crate) fn run_stoppable(
             config.maximum_record_bytes,
         )?
     };
-    engine.set_journal_segment_bytes(config.core_wal_segment_bytes)?;
-    engine.set_checkpoint_policy(CheckpointConfig::default().policy())?;
+    engine.set_journal_segment_bytes(Some(config.core_wal_segment_bytes))?;
+    engine.set_checkpoint_policy(Some(checkpoint_policy()))?;
     engine.fit_journal_to_disk(config.maximum_core_wal_bytes)?;
     config.binding.bind_engine(&mut engine)?;
     // What this run is, before anything it decides or books (final design
     // §6.2 身份与发布: traceable to the source, build and configuration).
+    let approved_hash = config.approved_config_sha256.as_ref()
+        .ok_or("the service runs only a configuration loaded by its approved SHA-256")?;
     engine.apply(Event::ServiceIdentity {
         source_commit: crate::SOURCE_COMMIT.to_owned(),
         source_clean: crate::SOURCE_CLEAN,
-        approved_config_sha256: config
-            .approved_config_sha256
-            .clone()
-            .ok_or("the service runs only a configuration loaded by its approved SHA-256")?,
+        approved_config_sha256: approved_hash.clone(),
     })?;
     // Resume reconstructs Config from the WAL. Admit a newly supplied
     // report before the first reconciliation opens the next period.
@@ -1465,7 +1316,7 @@ pub(crate) fn run_stoppable(
     let origin = Instant::now();
     // The economic deadline is absolute Unix time. Restart must count the
     // wall interval spent stopped, while a regressed wall cannot rewind WAL.
-    let startup_wall_ns = wall();
+    let startup_wall_ns = wall_ns();
     let base_ns = absolute_clock_base(engine.state().clock_ns, startup_wall_ns)?;
     let model_status = match (engine.state().model.as_ref(), &lifecycle) {
         (Some(model), _) => format!(
@@ -1478,10 +1329,10 @@ pub(crate) fn run_stoppable(
         (None, None) => "ModelUnavailable: no model lifecycle configured".to_string(),
     };
     let (runlog, runlog_guard) = crate::runlog::open(
-        config.runlog.as_ref(),
+        &config.runlog,
         origin,
         base_ns,
-        &crate::hash(&serde_json::to_vec(&config).unwrap_or_default()),
+        approved_hash,
         &[
             ("resume", i128::from(resume)),
         ],
@@ -1511,12 +1362,7 @@ pub(crate) fn run_stoppable(
         fills: engine.state().ledger.trade_count() as u64,
         ..Default::default()
     };
-    let mut latency = crate::runlog::Latency::new(
-        config
-            .runlog
-            .as_ref()
-            .map_or(u64::MAX, |r| r.latency_window_ms),
-    );
+    let mut latency = crate::runlog::Latency::new(config.runlog.latency_window_ms);
     let mut operating =
         crate::operating_metrics::OperatingMetrics::new(engine.state(), base_ns, &runlog);
     // The operating status is a diagnostic copy: rebuilt once a second, as
@@ -1537,6 +1383,7 @@ pub(crate) fn run_stoppable(
         Instant,
         std::time::Duration,
         Option<std::sync::MutexGuard<'static, ()>>,
+        std::sync::Arc<std::sync::Mutex<Option<mm_core::engine::CheckpointArchives>>>,
     )> = None;
     if let Some(origin) = &resumed_from {
         for reason in &origin.rejected {
@@ -1585,7 +1432,7 @@ pub(crate) fn run_stoppable(
     // and the driver's startup requests are outside the request budget.
     crate::driver::refuse_while_cooling_down(
         engine.state().requests.budget.blocked_until_ms,
-        wall() / 1_000_000,
+        wall_ns() / 1_000_000,
         crate::clock_check::uncertainty_ms(engine.state()),
     )?;
     // A stop file or signal received during startup is taken at every
@@ -1596,16 +1443,11 @@ pub(crate) fn run_stoppable(
     // `Stopped`). WAL replay above is not interrupted; the flag is read
     // right after it.
     let startup_stop = || {
-        stop_requested.is_some_and(|s| s.load(Ordering::SeqCst)) || config.stop_file.exists()
+        stop_requested.load(Ordering::SeqCst) || config.stop_file.exists()
     };
     let mut startup_interrupted = startup_stop();
     let mut driver = (!startup_interrupted)
         .then(|| {
-            let link = io.link(
-                &config.binding,
-                Duration::from_millis(config.timeout_ms),
-                config.maximum_record_bytes,
-            )?;
             crate::driver::Driver::with_claim(
                 execution.clone(),
                 &config.binding,
@@ -1615,7 +1457,6 @@ pub(crate) fn run_stoppable(
                 config.maximum_record_bytes,
                 config.core.safety_policy.delivery_budget_ms,
                 claimed,
-                link,
             )
         })
         .transpose()?;
@@ -1744,7 +1585,7 @@ pub(crate) fn run_stoppable(
         };
         let overload = options.overload.clone();
         workers.push(std::thread::spawn(move || {
-            let result = options.binding.venue.execution_adapter().run_stream(options, &mut |r| {
+            let result = stream::run(options, |r| {
                 // A queued record holds the frame as the worker decoded it
                 // (`stream::Body`); the service never reads its bytes.
                 let connection = r.connection;
@@ -1841,14 +1682,14 @@ pub(crate) fn run_stoppable(
     }
     // Set once the core WAL reached its safety reserve (PUBLIC_WAL_RESERVE).
     let mut public_stopped = false;
-    let mut clock = ClockWatch::new(ClockJumpConfig::default());
+    let mut clock = ClockWatch::new();
     // Anchor the first turn to the same wall sample as the reactor epoch.
     clock.turn(0, startup_wall_ns);
     // Journal replay and learning recovery ran since that sample. They are
     // not a stalled loop: only the two clocks diverging during them counts.
     clock.settle(
         u64::try_from(origin.elapsed().as_nanos()).map_err(|_| "service clock overflow")?,
-        wall(),
+        wall_ns(),
     );
     let mut clock_jumps = 0u64;
     // Latest connections a record came from.
@@ -1859,13 +1700,8 @@ pub(crate) fn run_stoppable(
     let exit_timeout = Duration::from_millis(config.timeout_ms);
     let stop_exit = |engine: &mut Engine,
                      session: &mut Session,
-                     driver: &mut Option<crate::driver::Driver>,
-                     injected: &mut Option<Box<dyn StopExit>>| {
-        let exit: &mut dyn StopExit = match (driver.as_mut(), injected.as_deref_mut()) {
-            (Some(driver), _) => driver,
-            (None, Some(exit)) => exit,
-            (None, None) => return,
-        };
+                     driver: &mut Option<crate::driver::Driver>| {
+        let Some(exit) = driver.as_mut() else { return };
         let deadline = Instant::now() + exit_timeout;
         let clock = || {
             base_ns
@@ -1917,7 +1753,7 @@ pub(crate) fn run_stoppable(
             if shutdown_deadline.is_none()
                 && (startup_interrupted
                     || config.stop_file.exists()
-                    || stop_requested.is_some_and(|s| s.load(Ordering::SeqCst))
+                    || stop_requested.load(Ordering::SeqCst)
                     || duration.is_some_and(|d| origin.elapsed() >= d))
             {
                 shutdown_started_ns = Some(
@@ -1965,7 +1801,7 @@ pub(crate) fn run_stoppable(
             }
             let mono =
                 u64::try_from(origin.elapsed().as_nanos()).map_err(|_| "service clock overflow")?;
-            if let Some(jump) = clock.turn(mono, wall()) {
+            if let Some(jump) = clock.turn(mono, wall_ns()) {
                 clock_jumps = clock_jumps.saturating_add(1);
                 let authority_minimum_request_ns =
                     base_ns.checked_add(mono).ok_or("clock reset overflow")?;
@@ -2184,7 +2020,7 @@ pub(crate) fn run_stoppable(
                         format!("private ingress overload: evidence lost ({})", ingress_bytes.describe()));
                     failures += 1;
                     engine.commit_pending()?;
-                    stop_exit(&mut engine, &mut session, &mut driver, &mut injected_exit);
+                    stop_exit(&mut engine, &mut session, &mut driver);
                     return Err(
                         "private evidence queue overloaded; private evidence cannot be shed, \
                          service stopped and recovery-locked"
@@ -2481,6 +2317,8 @@ pub(crate) fn run_stoppable(
                     // the Core checkpoint they resume from.
                     let learning = lifecycle.as_ref().and_then(|lifecycle| lifecycle.learning_checkpoint(work.cut()));
                     let (sender, receiver) = std::sync::mpsc::channel();
+                    let tail = std::sync::Arc::new(std::sync::Mutex::new(None));
+                    let worker_tail = tail.clone();
                     std::thread::Builder::new()
                         .name("core-checkpoint".into())
                         .spawn(move || {
@@ -2497,18 +2335,24 @@ pub(crate) fn run_stoppable(
                             // observation thread to reach this cut. The
                             // statistics follow when it has; their outcome
                             // is in the learning status.
-                            let written = work.write();
+                            let mut written = work.write();
+                            let latest = worker_tail.lock().ok().and_then(|mut slot| slot.take());
+                            if let (Ok(file), Some(latest)) = (&mut written, latest)
+                                && let Err(reason) = file.catch_up_archives(latest)
+                            {
+                                eprintln!("checkpoint archive compaction: {reason}");
+                            }
                             let core_written = written.is_ok();
                             let _ = sender.send(written);
                             if core_written && let Some(learning) = learning {
                                 learning.write();
                             }
                         })
-                        .map(|_| receiver)
+                        .map(|_| (receiver, tail))
                         .map_err(|e| format!("checkpoint thread: {e}"))
                 });
                 match spawned {
-                    Ok(receiver) => checkpoint_job = Some((receiver, started, started.elapsed(), checkpoint_slot)),
+                    Ok((receiver, tail)) => checkpoint_job = Some((receiver, started, started.elapsed(), checkpoint_slot, tail)),
                     // A missing checkpoint only leaves the WAL to grow toward
                     // its budget; a failed commit has poisoned the journal
                     // and the next durable record stops the service.
@@ -2522,10 +2366,15 @@ pub(crate) fn run_stoppable(
                     }
                 }
             }
+            if let Some((_, _, _, _, tail)) = &checkpoint_job
+                && let Ok(mut slot) = tail.try_lock()
+            {
+                *slot = Some(mm_core::engine::CheckpointArchives::capture(engine.state()));
+            }
             let written = if journal_flushing {
                 None
             } else {
-                checkpoint_job.as_ref().and_then(|(receiver, _, _, _)| {
+                checkpoint_job.as_ref().and_then(|(receiver, _, _, _, _)| {
                     match receiver.try_recv() {
                         Ok(result) => Some(result),
                         Err(std::sync::mpsc::TryRecvError::Empty) => None,
@@ -2540,7 +2389,7 @@ pub(crate) fn run_stoppable(
             // the written checkpoint would never be completed (nothing
             // pruned, nothing reclaimed).
             if let Some(result) = written
-                && let Some((_, started, begin, _slot)) = checkpoint_job.take()
+                && let Some((_, started, begin, _slot, _)) = checkpoint_job.take()
             {
                 let finishing = Instant::now();
                 let finished = match result {
@@ -2605,7 +2454,7 @@ pub(crate) fn run_stoppable(
             // model and the driver must not act on what was read before the
             // jump. The jump is handled at the start of the next turn. The
             // rest of the turn uses this same wall reading.
-            let wall_now = wall();
+            let wall_now = wall_ns();
             if !clock.before_tick(
                 u64::try_from(origin.elapsed().as_nanos()).map_err(|_| "service clock overflow")?,
                 wall_now,
@@ -3209,19 +3058,17 @@ pub fn clear_request_cooldown(
     engine.commit_pending()?;
     let wal_seq = engine.wal_sequence();
     let detail = format!("cleared cooldown until {blocked_until_ms} ms: {note}");
-    if let Some(runlog) = &config.runlog {
-        match crate::runlog::start(runlog, Instant::now(), wall_ns()) {
-            Ok((log, guard)) => {
-                log.emit(
-                    Log::new(Category::Gate, Reason::RequestCooldownCleared)
-                        .wal_seq(wal_seq)
-                        .value("blocked_until_ms", blocked_until_ms)
-                        .detail(&detail),
-                );
-                let _ = guard.finish(Duration::from_secs(2));
-            }
-            Err(reason) => eprintln!("run log unavailable: {reason}"),
+    match crate::runlog::start(&config.runlog, Instant::now(), wall_ns()) {
+        Ok((log, guard)) => {
+            log.emit(
+                Log::new(Category::Gate, Reason::RequestCooldownCleared)
+                    .wal_seq(wal_seq)
+                    .value("blocked_until_ms", blocked_until_ms)
+                    .detail(&detail),
+            );
+            let _ = guard.finish(Duration::from_secs(2));
         }
+        Err(reason) => eprintln!("run log unavailable: {reason}"),
     }
     Ok(CooldownCleared {
         cleared: true,
@@ -3290,18 +3137,16 @@ pub fn clear_operator_halt(
     })?;
     engine.commit_pending()?;
     let wal_seq = engine.wal_sequence();
-    if let Some(runlog) = &config.runlog {
-        match crate::runlog::start(runlog, Instant::now(), wall_ns()) {
-            Ok((log, guard)) => {
-                log.emit(
-                    Log::new(Category::Gate, Reason::OperatorHaltCleared)
-                        .wal_seq(wal_seq)
-                        .detail(&format!("cleared {halt}: {note}")),
-                );
-                let _ = guard.finish(Duration::from_secs(2));
-            }
-            Err(reason) => eprintln!("run log unavailable: {reason}"),
+    match crate::runlog::start(&config.runlog, Instant::now(), wall_ns()) {
+        Ok((log, guard)) => {
+            log.emit(
+                Log::new(Category::Gate, Reason::OperatorHaltCleared)
+                    .wal_seq(wal_seq)
+                    .detail(&format!("cleared {halt}: {note}")),
+            );
+            let _ = guard.finish(Duration::from_secs(2));
         }
+        Err(reason) => eprintln!("run log unavailable: {reason}"),
     }
     Ok(OperatorHaltCleared {
         cleared: true,

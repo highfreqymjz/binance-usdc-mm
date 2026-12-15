@@ -2,7 +2,7 @@
 //! Multi-collateral FX, hedge mode, external positions and inexact conversion
 //! fail closed instead of inheriting unproven account-mode assumptions.
 use crate::{Result, decimal, execution::Binding, hash};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 pub(crate) const SNAPSHOT_CHANGED: &str =
     "account and position snapshots disagree; re-read required";
@@ -31,7 +31,7 @@ pub(crate) fn api_trading_status(raw: &[u8]) -> Result<bool> {
     }
     Ok(locked)
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Observation {
     pub position: i64,
     pub wallet: i128,
@@ -44,7 +44,6 @@ pub struct Observation {
     /// The bound position's own equity when it is margined in isolation
     /// (`mm_core::engine::AccountHealth::position_equity`); None when the
     /// account's equity margins it.
-    #[serde(default)]
     pub position_equity: Option<i128>,
     pub isolated_account: Option<mm_core::engine::IsolatedAccountCut>,
     pub evidence_hashes: Vec<String>,

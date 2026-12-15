@@ -36,9 +36,9 @@
 //!
 //! No fixed target: the sum is taken until a further step would lower no
 //! error below the rounding already accumulated (every read level's tail
-//! at most its rounding sum), and the value and companion errors reached
-//! — tail plus rounding — are reported apart. Only the work or memory a
-//! solve is refused leaves it Unknown. A row that is not
+//! at most its rounding sum). Both bounds govern convergence. The signed
+//! block returns the value error to its caller. Refused work or memory
+//! leaves a solve Unknown. A row that is not
 //! built, or that reaches one through L or K, has no value. Only the
 //! requested columns are computed.
 
@@ -46,7 +46,7 @@ use super::generator::{Coupling, JointRows, Representatives, RowStatus, TiltCoup
 #[cfg(test)]
 use super::generator::Counting;
 use crate::Result;
-use crate::control::inventory::{SolverWork, reserve_solver_items};
+use crate::control::inventory::{SolverWork, reserve_solver_items, vec_heap, with_workspace};
 use crate::control::value::PoissonTails;
 
 const EPS: f64 = f64::EPSILON;
@@ -88,22 +88,28 @@ pub(crate) struct Trace {
     pub steps: Vec<Vec<f64>>,
 }
 
-/// u(s) and w(s) per column, per row, with sup-norm error bounds.
+/// u(s) and w(s) per column, per row, with the sup-norm error bound for u(s).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SignedBlockValue {
     pub available: Vec<bool>,
     pub value: Vec<Vec<f64>>,
     pub companion: Vec<Vec<f64>>,
     pub value_error: f64,
-    pub companion_error: f64,
     pub trace: Option<Trace>,
 }
 
 fn record(trace: &mut Option<Trace>, request: Option<TraceRequest<'_>>, u: &[Vec<f64>], work: &mut dyn SolverWork) -> Result<()> {
     let (Some(trace), Some(request)) = (trace.as_mut(), request) else { return Ok(()) };
-    reserve_solver_items::<f64>(work, request.columns.len())?;
     for (steps, &column) in trace.steps.iter_mut().zip(request.columns) {
         let values = u.get(column).ok_or("trace column outside the system")?;
+        if steps.len() == steps.capacity() {
+            let old = steps.capacity();
+            let capacity = old.max(1).checked_add(old).ok_or("trace capacity overflow")?;
+            reserve_solver_items::<f64>(work, capacity)?;
+            steps.try_reserve_exact(capacity - old)
+                .map_err(|_| crate::control::inventory::allocation_refused(work, "count trace allocation failed"))?;
+            work.release_scratch((old * std::mem::size_of::<f64>()) as u64);
+        }
         steps.push(request.start.iter().map(|&(row, mass)| mass * values.get(row).copied().unwrap_or(0.0)).sum());
     }
     Ok(())
@@ -159,15 +165,15 @@ fn couple(coupling: &Coupling, available: &[bool], vector: &[f64], out: &mut [f6
 /// Returns the rounding bounds (u, w) of the step.
 fn step(
     rows: &JointRows, coupling: &Coupling, available: &[bool], lambda: f64,
-    u: &mut [Vec<f64>], w: &mut [Vec<f64>], scratch: &mut [f64],
+    u: &mut [Vec<f64>], w: &mut [Vec<f64>], scratch: &mut [f64], next: &mut [Vec<f64>; 2],
 ) -> (f64, f64) {
     let n = rows.len();
     let row_len = (0..n).map(|i| rows.row_start[i + 1] - rows.row_start[i]).max().unwrap_or(0) as f64;
     let (mut step_u, mut step_w) = (0.0_f64, 0.0_f64);
     for (u, w) in u.iter_mut().zip(w.iter_mut()) {
         step_w = step_w.max(couple(coupling, available, u, scratch) / lambda);
-        let mut next_u = vec![0.0; n];
-        let mut next_w = vec![0.0; n];
+        let [next_u, next_w] = next;
+        // Masked inputs start at zero and are never updated.
         for i in (0..n).filter(|&i| available[i]) {
             // 1 + L_ii/Λ ≥ 0 exactly; rounding below zero is clamped and
             // the clamp is within the step's rounding bound.
@@ -187,8 +193,8 @@ fn step(
             step_u = step_u.max((row_len + 3.0) * EPS * magnitude_u);
             step_w = step_w.max((row_len + 4.0) * EPS * (magnitude_w + scratch[i].abs() / lambda));
         }
-        *u = next_u;
-        *w = next_w;
+        std::mem::swap(u, next_u);
+        std::mem::swap(w, next_w);
     }
     (step_u, step_w)
 }
@@ -210,6 +216,8 @@ pub(crate) fn signed_block(block: &SignedBlock<'_>, work: &mut dyn SolverWork) -
     {
         return Err("invalid signed block system".into());
     }
+    reserve_solver_items::<bool>(work, n)?;
+    reserve_solver_items::<Vec<f64>>(work, columns.saturating_mul(7))?;
     let available = closed_available(rows, coupling);
     reserve_solver_items::<f64>(work, n.checked_mul(columns).and_then(|size| size.checked_mul(10)).ok_or("signed block size overflow")?)?;
     let zeros = vec![vec![0.0; n]; columns];
@@ -229,21 +237,19 @@ pub(crate) fn signed_block(block: &SignedBlock<'_>, work: &mut dyn SolverWork) -
     if lambda == 0.0 || s == 0.0 {
         // L = 0 on the available rows: u = u₀ + s b, w = w₀ + s(K u₀ + ∂b) + s²/2 K b.
         let (mut value, mut companion) = (u.clone(), w.clone());
-        let mut rounding = 0.0_f64;
         for k in 0..columns {
-            rounding = rounding.max(couple(coupling, &available, &u[k], &mut scratch));
+            couple(coupling, &available, &u[k], &mut scratch);
             let ku = scratch.clone();
-            rounding = rounding.max(couple(coupling, &available, &fu[k], &mut scratch));
+            couple(coupling, &available, &fu[k], &mut scratch);
             for i in 0..n {
                 value[k][i] += s * fu[k][i];
                 companion[k][i] += s * (ku[i] + fw[k][i]) + s * s / 2.0 * scratch[i];
             }
         }
         let value_error = 4.0 * EPS * (sup(&value, &available) + s * sup(&fu, &available));
-        let companion_error = (s + s * s / 2.0) * rounding + 8.0 * EPS * sup(&companion, &available);
         let mut trace = block.trace.map(|request| Trace { rate: 0.0, steps: vec![Vec::new(); request.columns.len()] });
         record(&mut trace, block.trace, &u, work)?;
-        return Ok(SignedBlockValue { available, value, companion, value_error, companion_error, trace });
+        return Ok(SignedBlockValue { available, value, companion, value_error, trace });
     }
     let x = lambda * s;
     let c = c_norm / lambda;
@@ -257,6 +263,7 @@ pub(crate) fn signed_block(block: &SignedBlock<'_>, work: &mut dyn SolverWork) -
     // Iterate rounding sup bounds of the four sequences and of the sums.
     let (mut iu, mut iw, mut ifu, mut ifw) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
     let (mut sum_u, mut sum_w) = (0.0_f64, 0.0_f64);
+    let mut next = [vec![0.0; n], vec![0.0; n]];
     let mut m = 0u64;
     loop {
         let tail = tails.advance()?;
@@ -267,11 +274,10 @@ pub(crate) fn signed_block(block: &SignedBlock<'_>, work: &mut dyn SolverWork) -
         let companion_tail = at_least * nw + c * nu * tail.m1_upper()
             + (nfw * tail.m1_upper() + c * nfu * tail.m2_upper() / 2.0) / lambda;
         let value_error = (value_tail + sum_u) * (1.0 + 4.0 * EPS);
-        let companion_error = (companion_tail + sum_w) * (1.0 + 4.0 * EPS);
         // Solved to the arithmetic's own level: a further step would lower
         // no error below the rounding already accumulated.
         if value_tail <= sum_u && companion_tail <= sum_w {
-            return Ok(SignedBlockValue { available, value, companion, value_error, companion_error, trace });
+            return Ok(SignedBlockValue { available, value, companion, value_error, trace });
         }
         work.charge((rows.column.len() + coupling.column.len() + n).saturating_mul(4 * columns))?;
         let q = tail.survival / lambda;
@@ -285,8 +291,8 @@ pub(crate) fn signed_block(block: &SignedBlock<'_>, work: &mut dyn SolverWork) -
         }
         sum_u += p * (iu + (p_relative + 2.0 * EPS) * nu) + q * ifu + q_error * nfu;
         sum_w += p * (iw + (p_relative + 2.0 * EPS) * nw) + q * ifw + q_error * nfw;
-        let (su, sw) = step(rows, coupling, &available, lambda, &mut u, &mut w, &mut scratch);
-        let (sfu, sfw) = step(rows, coupling, &available, lambda, &mut fu, &mut fw, &mut scratch);
+        let (su, sw) = step(rows, coupling, &available, lambda, &mut u, &mut w, &mut scratch, &mut next);
+        let (sfu, sfw) = step(rows, coupling, &available, lambda, &mut fu, &mut fw, &mut scratch, &mut next);
         // P is non-expansive; K/Λ multiplies a u error by at most c.
         iw = iw + c * iu + sw;
         iu += su;
@@ -384,15 +390,12 @@ pub(crate) fn signed_chain(chain: &SignedChain<'_>, work: &mut dyn SolverWork) -
     }
     // Rows with a value: built, reaching only such rows through L or any
     // coupling of the chain.
-    let mut available = closed_available(rows, chain.price);
-    for response in chain.responses {
-        for coupling in [&response.rate, &response.increment] {
-            let reach = closed_available(rows, coupling);
-            for (a, b) in available.iter_mut().zip(reach) {
-                *a &= b;
-            }
-        }
-    }
+    // One closure over the union of all couplings suffices.
+    reserve_solver_items::<bool>(work, n)?;
+    reserve_solver_items::<Vec<f64>>(work, columns.saturating_mul(4 + 4 * r))?;
+    reserve_solver_items::<Vec<Vec<f64>>>(work, 4 * r)?;
+    reserve_solver_items::<[f64; 10]>(work, r)?;
+    let mut available: Vec<_> = rows.status.iter().map(|s| *s == RowStatus::Built).collect();
     loop {
         let mut changed = false;
         for i in 0..n {
@@ -475,6 +478,10 @@ pub(crate) fn signed_chain(chain: &SignedChain<'_>, work: &mut dyn SolverWork) -
     let (mut idu, mut idw) = (vec![0.0_f64; r], vec![0.0_f64; r]);
     let (mut sum_u, mut sum_w) = (0.0_f64, 0.0_f64);
     let (mut sum_du, mut sum_dw) = (vec![0.0_f64; r], vec![0.0_f64; r]);
+    let mut next = vec![0.0; n];
+    let zeros = vec![0.0; n];
+    let (mut step_du, mut step_dw) = (vec![0.0_f64; r], vec![0.0_f64; r]);
+    let (mut ndu, mut ndw) = (vec![0.0; r], vec![0.0; r]);
     let largest = |values: &[f64]| values.iter().copied().fold(0.0, f64::max);
     let mut m = 0u64;
     loop {
@@ -484,16 +491,18 @@ pub(crate) fn signed_chain(chain: &SignedChain<'_>, work: &mut dyn SolverWork) -
         let (m1, m2) = (tail.m1_upper(), tail.m2_upper());
         let nu = sup(&u, &available);
         let nw = sup(&w, &available);
-        let ndu: Vec<f64> = du.iter().map(|table| sup(table, &available)).collect();
-        let ndw: Vec<f64> = dw.iter().map(|table| sup(table, &available)).collect();
+        for k in 0..r {
+            ndu[k] = sup(&du[k], &available);
+            ndw[k] = sup(&dw[k], &available);
+        }
         // From m on: ‖w_j‖ ≤ ‖w_m‖ + (j−m)c‖u_m‖; ‖∂u_j‖ ≤ ‖∂u_m‖ +
         // (j−m)d‖u_m‖; ‖∂w_j‖ ≤ ‖∂w_m‖ + (j−m)(d‖w_m‖ + e‖u_m‖ + c‖∂u_m‖)
         // + (j−m)(j−m−1)·cd‖u_m‖ (all in units of Λ).
         let tails_of = [
             at_least * nu,
-            largest(&(0..r).map(|k| at_least * ndu[k] + m1 * d[k] * nu).collect::<Vec<_>>()),
+            (0..r).map(|k| at_least * ndu[k] + m1 * d[k] * nu).fold(0.0, f64::max),
             at_least * nw + m1 * c * nu,
-            largest(&(0..r).map(|k| at_least * ndw[k] + m1 * (d[k] * nw + e[k] * nu + c * ndu[k]) + m2 * c * d[k] * nu).collect::<Vec<_>>()),
+            (0..r).map(|k| at_least * ndw[k] + m1 * (d[k] * nw + e[k] * nu + c * ndu[k]) + m2 * c * d[k] * nu).fold(0.0, f64::max),
         ];
         let sums = [sum_u, largest(&sum_du), sum_w, largest(&sum_dw)];
         let errors: [f64; 4] = std::array::from_fn(|level| (tails_of[level] + sums[level]) * (1.0 + 4.0 * EPS));
@@ -526,8 +535,8 @@ pub(crate) fn signed_chain(chain: &SignedChain<'_>, work: &mut dyn SolverWork) -
         }
         // One step of (I + A/Λ), every right side from the old vectors.
         let (mut step_u, mut step_w) = (0.0_f64, 0.0_f64);
-        let (mut step_du, mut step_dw) = (vec![0.0_f64; r], vec![0.0_f64; r]);
-        let zeros = vec![0.0; n];
+        step_du.fill(0.0);
+        step_dw.fill(0.0);
         for k in 0..columns {
             let [ku, buffer, other, extra] = &mut scratch;
             let ku_rounding = couple(chain.price, &available, &u[k], ku);
@@ -544,24 +553,20 @@ pub(crate) fn signed_chain(chain: &SignedChain<'_>, work: &mut dyn SolverWork) -
                 for i in 0..n {
                     extra[i] += buffer[i];
                 }
-                let mut next = vec![0.0; n];
                 let rounding = diffuse(rows, &available, lambda, row_len, &dw[index][k], extra, &mut next);
                 step_dw[index] = step_dw[index].max(rounding + dw_rounding / lambda);
-                dw[index][k] = next;
+                std::mem::swap(&mut dw[index][k], &mut next);
                 // ∂u ← P∂u + D u/Λ.
                 let du_rounding = couple(&response.rate, &available, &u[k], extra);
-                let mut next = vec![0.0; n];
                 let rounding = diffuse(rows, &available, lambda, row_len, &du[index][k], extra, &mut next);
                 step_du[index] = step_du[index].max(rounding + du_rounding / lambda);
-                du[index][k] = next;
+                std::mem::swap(&mut du[index][k], &mut next);
             }
             // w ← Pw + K u/Λ; u ← Pu.
-            let mut next = vec![0.0; n];
             step_w = step_w.max(diffuse(rows, &available, lambda, row_len, &w[k], ku, &mut next) + ku_rounding / lambda);
-            w[k] = next;
-            let mut next = vec![0.0; n];
+            std::mem::swap(&mut w[k], &mut next);
             step_u = step_u.max(diffuse(rows, &available, lambda, row_len, &u[k], &zeros, &mut next));
-            u[k] = next;
+            std::mem::swap(&mut u[k], &mut next);
         }
         // P is non-expansive; each coupling multiplies its source's error.
         for index in 0..r {
@@ -573,6 +578,15 @@ pub(crate) fn signed_chain(chain: &SignedChain<'_>, work: &mut dyn SolverWork) -
         iu += step_u;
         m = m.checked_add(1).ok_or("signed chain iteration overflow")?;
     }
+}
+
+fn columns_bytes(columns: &Vec<Vec<f64>>) -> u64 {
+    columns.iter().map(vec_heap).fold(vec_heap(columns), u64::saturating_add)
+}
+
+fn solution_bytes(mask: &Vec<bool>, values: &Vec<Vec<f64>>, companion: &Vec<Vec<f64>>, trace: &Option<Trace>) -> u64 {
+    vec_heap(mask).saturating_add(columns_bytes(values)).saturating_add(columns_bytes(companion))
+        .saturating_add(trace.as_ref().map_or(0, |trace| columns_bytes(&trace.steps)))
 }
 
 /// The counted functionals of `count_functionals` with the tilt response
@@ -589,48 +603,21 @@ pub(crate) fn count_functionals_with_response(
     if functionals.is_empty() {
         return Err("no T/C functional requested".into());
     }
-    let pairs = counted_pairs(representatives, rows, work)?;
-    reserve_solver_items::<f64>(work, rows.len().checked_mul(functionals.len()).ok_or("T/C size overflow")?)?;
-    let start: Vec<Vec<f64>> = functionals.iter().map(|f| pairs.iter().map(|&pair| f(pair)).collect()).collect();
-    signed_chain(&SignedChain {
-        rows, price, responses: &[&response[0], &response[1]], start: &start, seconds,
-        trace,
-    }, work)
-}
-
-/// T_k and C_k per row for the requested levels: a reading of
-/// `count_functionals` the tests check the T/C numerics with (production
-/// reads the functionals its consumer needs directly, `forecast::fill_forecast`;
-/// final design §5.4 "仅为实际标签/经济消费者算所需列").
-#[cfg(test)]
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct CountMoments {
-    pub levels: Vec<u64>,
-    pub available: Vec<bool>,
-    /// g_k(s) per level, per row: P(F ≥ k).
-    pub probability: Vec<Vec<f64>>,
-    /// w_k(s) per level, per row: E[ΔX · 1{F ≥ k}] in ticks.
-    pub price: Vec<Vec<f64>>,
-    pub probability_error: f64,
-    /// Ticks.
-    pub price_error: f64,
-}
-
-#[cfg(test)]
-impl CountMoments {
-    /// (T_k, C_k) of each level under a start law over rows.
-    pub(crate) fn at(&self, start: &[(usize, f64)]) -> Result<Vec<(f64, f64)>> {
-        let total: f64 = start.iter().map(|(_, mass)| mass).sum();
-        if !(total.is_finite() && total > 0.0)
-            || start.iter().any(|&(row, mass)| row >= self.available.len() || !self.available[row] || !(mass >= 0.0))
-        {
-            return Err("Unknown: a T/C start state has no counted moment".into());
-        }
-        Ok((0..self.levels.len()).map(|k| {
-            let read = |table: &[Vec<f64>]| start.iter().map(|&(row, mass)| mass / total * table[k][row]).sum::<f64>();
-            (read(&self.probability), read(&self.price))
-        }).collect())
-    }
+    with_workspace(work, |result: &SignedChainValue| {
+        [&result.value_response, &result.companion_response].into_iter().fold(
+            solution_bytes(&result.available, &result.value, &result.companion, &result.trace),
+            |total, matrices| matrices.iter().map(columns_bytes).fold(total.saturating_add(vec_heap(matrices)), u64::saturating_add),
+        )
+    }, |work| {
+        reserve_solver_items::<Vec<f64>>(work, 1 * functionals.len() + trace.map_or(0, |t| t.columns.len()))?;
+        let pairs = counted_pairs(representatives, rows, work)?;
+        reserve_solver_items::<f64>(work, rows.len().checked_mul(functionals.len()).ok_or("T/C size overflow")?)?;
+        let start: Vec<Vec<f64>> = functionals.iter().map(|f| pairs.iter().map(|&pair| f(pair)).collect()).collect();
+        signed_chain(&SignedChain {
+            rows, price, responses: &[&response[0], &response[1]], start: &start, seconds,
+            trace,
+        }, work)
+    })
 }
 
 /// The counted pair (bid, ask) of every row, without the frozen bit: a
@@ -662,39 +649,18 @@ pub(crate) fn count_functionals(
     if functionals.is_empty() {
         return Err("no T/C functional requested".into());
     }
-    let pairs = counted_pairs(representatives, rows, work)?;
-    reserve_solver_items::<f64>(work, rows.len().checked_mul(2 * functionals.len()).ok_or("T/C size overflow")?)?;
-    let start: Vec<Vec<f64>> = functionals.iter().map(|f| pairs.iter().map(|&pair| f(pair)).collect()).collect();
-    let zeros = vec![vec![0.0; rows.len()]; functionals.len()];
-    signed_block(&SignedBlock {
-        rows, coupling, start: &start, start_companion: &zeros, forcing: None, forcing_companion: None, seconds,
-        trace,
-    }, work)
-}
-
-/// T/C of one side's `levels` to the endpoint: g_k = P(F ≥ k),
-/// w_k = E[ΔX·1{F ≥ k}].
-#[cfg(test)]
-pub(crate) fn count_moments(
-    representatives: &Representatives, rows: &JointRows, counting: Counting, side: usize, levels: &[u64], seconds: f64,
-    work: &mut dyn SolverWork,
-) -> Result<CountMoments> {
-    let cap = counting.targets.get(side).copied().flatten().ok_or("T/C side is not counted")?.cap;
-    if levels.is_empty() || levels.iter().any(|&k| k == 0 || k > cap) || levels.windows(2).any(|pair| pair[0] >= pair[1]) {
-        return Err("invalid T/C request".into());
-    }
-    let functionals: Vec<Box<dyn Fn([u64; 2]) -> f64>> = levels.iter()
-        .map(|&k| Box::new(move |pair: [u64; 2]| f64::from(u8::from(pair[side] >= k))) as Box<dyn Fn([u64; 2]) -> f64>)
-        .collect();
-    let references: Vec<&dyn Fn([u64; 2]) -> f64> = functionals.iter().map(|f| f.as_ref()).collect();
-    let solved = count_functionals(representatives, rows, &references, seconds, None, work)?;
-    Ok(CountMoments {
-        levels: levels.to_vec(),
-        available: solved.available,
-        probability: solved.value,
-        price: solved.companion,
-        probability_error: solved.value_error,
-        price_error: solved.companion_error,
+    with_workspace(work, |result: &SignedBlockValue| {
+        solution_bytes(&result.available, &result.value, &result.companion, &result.trace)
+    }, |work| {
+        reserve_solver_items::<Vec<f64>>(work, 2 * functionals.len() + trace.map_or(0, |t| t.columns.len()))?;
+        let pairs = counted_pairs(representatives, rows, work)?;
+        reserve_solver_items::<f64>(work, rows.len().checked_mul(2 * functionals.len()).ok_or("T/C size overflow")?)?;
+        let start: Vec<Vec<f64>> = functionals.iter().map(|f| pairs.iter().map(|&pair| f(pair)).collect()).collect();
+        let zeros = vec![vec![0.0; rows.len()]; functionals.len()];
+        signed_block(&SignedBlock {
+            rows, coupling, start: &start, start_companion: &zeros, forcing: None, forcing_companion: None, seconds,
+            trace,
+        }, work)
     })
 }
 
