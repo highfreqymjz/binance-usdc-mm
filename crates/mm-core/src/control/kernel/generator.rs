@@ -19,8 +19,8 @@
 //! virtual self-loops. A row whose event law or successor cannot be read is
 //! marked Missing, never filled with zeros or a self-loop; rows the
 //! resources leave unexpanded are Unbuilt, their values Unknown. No
-//! probability mass is dropped, no state aggregated, no path history
-//! expanded.
+//! probability mass is dropped. The flat opening race may integrate
+//! out silent depth until a certified public exit, never for counting.
 //!
 //! T/C (§5.4) come from the same rows on a counting extension of the
 //! target generation, by uniformization of the block system
@@ -1378,6 +1378,7 @@ fn node_row(
     scratch: &mut crate::control::forecast::TiltScratch,
     final_slot: &mut bool,
     retain_rewards: bool,
+    flat_race: bool,
 ) -> Result<NodeRow> {
     let mut row = NodeRow::empty();
     if counting.is_none() && retain_rewards && policy.wealth_is_final(&state.core) {
@@ -1397,7 +1398,7 @@ fn node_row(
     // only at calendar boundaries): one prediction serves every cursor.
     let physical = PhysicalState::of(state);
     let race = if retain_rewards && counting.is_none() && law.censored_post(state, work)? {
-        Some(law.opening_race(state, work)?)
+        Some(if flat_race { law.flat_race(state, work)? } else { law.opening_race(state, work)? })
     } else { None };
     let predicted = if let Some((known, rate)) = &race {
         if !rate.is_finite() || *rate < 0.0 { return Err("Unknown: invalid censored packet rate".into()); }
@@ -1690,6 +1691,7 @@ pub(crate) struct RowAssembly {
     final_slot: bool,
     interrupted: bool,
     pub(crate) first_frontier: bool,
+    pub(crate) integrate_depth: bool,
     pub(crate) local_floor: Option<usize>,
     pub(crate) priced_floor: usize,
     pub(crate) shared_horizon_ns: Option<u64>,
@@ -1932,14 +1934,17 @@ impl RowAssembly {
                 sampling_start = std::time::Instant::now();
                 sampling_work = work.remaining();
             }
+            // A projected row cannot seed an explicit refinement, or
+            // vice versa. All other physical rows remain reusable.
+            let eligible = retain_rewards && counting.is_none() && law.silent_depth(&state);
             let restored = match &self.prior_rows {
-                Some(cache) if retain_rewards && counting.is_none() =>
+                Some(cache) if retain_rewards && counting.is_none() && !eligible =>
                     cache.restore(&state, index, representatives, work),
                 _ => Ok(None),
             };
             let result = match restored {
                 Ok(Some(row)) => { self.reused += 1; Ok(row) }
-                Ok(None) => node_row(representatives, index, &state, law, policy, economics, counting, work, &mut prediction, &mut scratch, &mut final_slot, retain_rewards),
+                Ok(None) => node_row(representatives, index, &state, law, policy, economics, counting, work, &mut prediction, &mut scratch, &mut final_slot, retain_rewards, eligible && self.integrate_depth),
                 Err(error) => Err(error),
             };
             if result.is_err() { work.release_scratch(size_of::<NodeRow>() as u64); }

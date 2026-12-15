@@ -106,25 +106,36 @@ impl MarkUpdateLaw {
         })
     }
 
-    /// The Mark update event at a state with BBO `bbo`.
-    fn event(&self, bbo: [i64; 2], condition: usize) -> Result<PredictedEvent> {
+    fn visit(&self, bbo: [i64; 2], mut emit: impl FnMut(i128, f64)) -> Result<()> {
         let scale = 10_i128.pow(u32::from(crate::facts::MARK_EXACT_SCALE));
         let mid = (i128::from(bbo[0]) + i128::from(bbo[1])).checked_mul(scale).ok_or("Official Mark basis overflow")?;
-        let mut marks = Vec::with_capacity(self.bases.len());
+        let mut total = 0.;
         for &(basis, share) in &self.bases {
             let doubled = mid.checked_add(basis).ok_or("Official Mark overflow")?;
             if doubled <= 0 || doubled % 2 != 0 {
                 return Err("Official Mark basis does not give a native Mark at this BBO".into());
             }
+            if !(0.0..=1.0).contains(&share) { return Err("invalid Mark probability".into()); }
+            total += share;
+            emit(doubled / 2, share);
+        }
+        if (total - 1.).abs() > 64. * f64::EPSILON * self.bases.len().max(1) as f64 {
+            return Err("event marks are not one law".into());
+        }
+        Ok(())
+    }
+
+    fn event(&self, bbo: [i64; 2], condition: usize) -> Result<PredictedEvent> {
+        let mut marks = Vec::with_capacity(self.bases.len());
+        self.visit(bbo, |exact_atoms, share| {
             marks.push(JointMark { driver: 0, demand_delta: [0; 2],
                 probability: share,
-                changes: vec![Change::OfficialMark { exact_atoms: doubled / 2 }],
+                changes: vec![Change::OfficialMark { exact_atoms }],
                 condition,
                 phase: None,
                 observed: true,
             });
-        }
-        normalize(&mut marks)?;
+        })?;
         Ok(PredictedEvent { rate: self.rate, marks })
     }
 }
@@ -146,6 +157,8 @@ struct PriceGrowth {
     basis: i128,
     sweep_atoms: i64,
     step_atoms: i64,
+    // Single-print expansion and first two raw moments of packet size.
+    packet: Option<(i64, [f64; 2])>,
     answer_step: i64,
     max_service: Option<u64>,
     side_rate: [f64; 2],
@@ -154,6 +167,42 @@ struct PriceGrowth {
     answer_rate: f64,
     reduction_rate: f64,
     rate: f64,
+}
+
+// Packet counts, not label counts, weight the jump moments. A single
+// shift uses one unit and so is dominated by the same K >= 1.
+fn packet_moments(histogram: &[(u64, u64)]) -> Result<[f64; 2]> {
+    let mut total = Interval::point(0.);
+    let mut first = total;
+    let mut second = total;
+    for &(k, count) in histogram {
+        if k == 0 || count == 0 { return Err("invalid packet support".into()); }
+        let k = Interval::from_integer(k.into());
+        let weight = Interval::from_integer(count.into());
+        total = total.add(weight)?;
+        first = first.add(k.mul(weight)?)?;
+        second = second.add(k.square()?.mul(weight)?)?;
+    }
+    Ok([first.div_positive(total)?.upper, second.div_positive(total)?.upper])
+}
+
+// For the dominating marked clock E[S]=nu E[Y], E[S²]=E[S]²+nu E[Y²].
+// Intersect each moment with the original worst-K bound. The FIFO
+// restriction and the packet size need not be independent.
+fn marked_bounds(nu: Interval, unit: f64, moments: [f64; 2]) -> Result<(Interval, Interval)> {
+    let mean = nu.scale(moments[0])?.scale(unit)?;
+    let second = mean.square()?.add(nu.scale(moments[1])?.mul(Interval::point(unit).square()?)?)?;
+    Ok((mean, second))
+}
+
+#[test]
+fn compound_jump_uses_raw_second_moment_and_packet_weights() {
+    let moments = packet_moments(&[(1, 9), (11, 1)]).unwrap();
+    // E[K] = 2, E[K²] = 13. A rate-time product of 3 and unit cost 2.
+    let (m, s) = marked_bounds(Interval::point(3.), 2., moments).unwrap();
+    assert!(m.upper >= 12. && m.upper < 12.000000001);
+    assert!(s.upper >= 300. && s.upper < 300.000000001);
+    assert!(packet_moments(&[(0, 1)]).is_err());
 }
 
 impl PriceGrowth {
@@ -261,7 +310,7 @@ impl PriceGrowth {
         let answer_rate = Interval::point(command).scale(2.0)?.upper;
         let reduction_rate = fastest(post)?;
         if !rate.is_finite() || !answer_rate.is_finite() { return Ok(None); }
-        Ok(Some(Self { basis, sweep_atoms, step_atoms, rate, answer_step, answer_rate, reduction_rate, max_service, side_rate, static_print, shift_rate }))
+        Ok(Some(Self { basis, sweep_atoms, step_atoms, packet: None, rate, answer_step, answer_rate, reduction_rate, max_service, side_rate, static_print, shift_rate }))
     }
 }
 
@@ -320,6 +369,7 @@ pub(crate) struct CashGrowth {
     lower: f64,
     upper: f64,
     slope: f64,
+    packet: Option<(f64, [f64; 2])>,
     rate: f64,
     answer_limit: Option<i128>,
     reduction_limit: i128,
@@ -349,11 +399,18 @@ impl CashGrowth {
         let (shift, shift_rms) = poisson(shift_rate)?;
         let (answers, answers_rms) = poisson(self.answer_rate)?;
         let (reductions, reductions_rms) = poisson(self.reduction_rate)?;
-        let drift = shift.add(Interval::point(counts.mean))?.scale(self.slope)?
+        let expansion = |shifts: Interval, packets: f64, labels: f64| -> Result<Interval> {
+            let worst = shifts.add(Interval::point(packets))?.scale(self.slope)?;
+            Ok(match self.packet {
+                Some((unit, _)) => worst.min(shifts.add(Interval::point(labels))?.scale(unit)?),
+                None => worst,
+            })
+        };
+        let drift = expansion(shift, counts.mean, counts.labels_mean)?
             .add(answers.add(reductions)?.scale(self.answer_slope)?)?;
         // Minkowski covers even perfectly correlated service and prices.
         let rms = Interval::point(self.lower.abs().max(self.upper.abs()))
-            .add(shift_rms.add(Interval::point(counts.rms))?.scale(self.slope)?)?
+            .add(expansion(shift_rms, counts.rms, counts.labels_rms)?)?
             .add(answers_rms.add(reductions_rms)?.scale(self.answer_slope)?)?;
         Ok(crate::control::value::reward_moments::RewardMoments {
             mean: Interval::new(self.lower.min(0.), self.upper.max(0.))?
@@ -406,7 +463,13 @@ impl CashGrowth {
             Some(gate) if self.flat => gate.restricted(duration, nu)?,
             _ => [Interval::point(if self.flat { nu.upper.min(1.0) } else { 1.0 }), nu, nu.square()?],
         };
-        let market = jump.mul(first)?;
+        let mut market = jump.mul(first)?;
+        let mut market_second = jump.square()?.mul(second_factorial.add(first)?)?;
+        if let Some((unit, moments)) = self.packet {
+            let (mean, second) = marked_bounds(nu, unit, moments)?;
+            market = market.min(mean);
+            market_second = market_second.min(second);
+        }
         // Keep the two endpoints distinct for inventory carried into
         // this state. The raw second moment still uses absolute growth.
         let directional = |variable: Interval| -> Result<Interval> {
@@ -416,7 +479,7 @@ impl CashGrowth {
         let mut mean = directional(commands.mul(active)?.add(market)?)?;
         let mut second = fixed.square()?.add(answer.square()?.mul(variance)?)?.mul(active)?
             .add(fixed.mul(market)?.scale(2.0)?)?
-            .add(jump.square()?.mul(second_factorial.add(first)?)?)?.upper;
+            .add(market_second)?.upper;
         // With unchanged aligned touch prices a print can move the
         // best only on removing the last own lot. An unheld touch keeps
         // its last external lot. Charge at most one vacate per maker
@@ -1192,6 +1255,13 @@ impl<'a> ProductionLaw<'a> {
                 && let Some(envelope) = &mut growth
             {
                 envelope.max_service = envelope.max_service.and_then(|m| m.checked_mul(k));
+                // A private tilt can change the conditional mixture.
+                // Retain worst-K in that case and for an already stopped
+                // packet (selection into a stop can depend on its size).
+                if !model.execution.price_residual.identified || model.execution.price_residual.tilt == [0.; 2] {
+                    work.charge(model.market.parameters.packet_sizes.len())?;
+                    envelope.packet = Some((envelope.step_atoms, packet_moments(&model.market.parameters.packet_sizes)?));
+                }
                 envelope.step_atoms = envelope.step_atoms.checked_mul(i64::try_from(k).map_err(|_| "packet too large")?)
                     .ok_or("compound price envelope overflow")?;
                 // A packet can serve either side even if its first label
@@ -2773,6 +2843,36 @@ fn beyond(side: usize, price: i64, limit: i64) -> bool {
     if side == 0 { price < limit } else { price > limit }
 }
 
+// Summing the conditional packet law over K and all labels leaves
+// the *packet* clock. All feasible external shifts count, including
+// those that become a crossed quote after applying the retained order.
+fn opening_clock(best: [i64; 2], shift: &ShiftLaw, trades: impl Iterator<Item=f64>) -> Result<f64> {
+    let mut share = 0.;
+    for &(delta, p) in &shift.marks {
+        if p == 0. { continue; }
+        let after = shifted_ticks(best, delta)?;
+        if after[0] > 0 && after[1] > after[0] { share += p; }
+    }
+    let mut rate = shift.rate * share;
+    if shift.rate > 0. && share > 0. && rate == 0. {
+        return Err("Unknown: opening shift rate underflows".into());
+    }
+    for r in trades {
+        if !(r >= 0. && r.is_finite()) { return Err("invalid opening trade rate".into()); }
+        rate += r;
+    }
+    if !(rate >= 0. && rate.is_finite()) { return Err("invalid opening rate".into()); }
+    Ok(rate)
+}
+
+#[test]
+fn opening_clock_excludes_only_infeasible_external_shifts() {
+    let shifts = ShiftLaw { rate: 4., marks: vec![([1, 1], 0.25), ([1, 0], 0.25), ([-1, 0], 0.5)] };
+    assert_eq!(opening_clock([1, 2], &shifts, [2., 3.].into_iter()).unwrap(), 6.);
+    assert_eq!(opening_clock([10, 12], &shifts, [2., 3.].into_iter()).unwrap(), 9.);
+    assert!(opening_clock([10, 12], &shifts, [f64::NAN].into_iter()).is_err());
+}
+
 fn shifted_ticks(bbo: [i64; 2], delta: [i64; 2]) -> Result<[i64; 2]> {
     Ok([bbo[0].checked_add(delta[0]).ok_or("Unknown: bid shift overflow")?,
         bbo[1].checked_add(delta[1]).ok_or("Unknown: ask shift overflow")?])
@@ -3113,6 +3213,12 @@ impl ProductionLaw<'_> {
         };
         let jump = |step| if step == 0 || reduced == 0 { Ok(0.0) } else { terms(step, step, step, false) };
         let slope = jump(growth.step_atoms)?;
+        // Every linear price term and the absolute rounded fee ceiling
+        // are subadditive, so K * jump(single) covers jump(K * single).
+        let packet = match growth.packet {
+            Some((single, moments)) => Some((jump(single)?, moments)),
+            None => None,
+        };
         let answer_slope = jump(growth.answer_step)?;
         // Liquidation remains an exit with the full conditional cash range.
         // Isolated margin and disabled auto-add do not by themselves certify
@@ -3176,7 +3282,7 @@ impl ProductionLaw<'_> {
             Some(path.sub(fee)?)
         } else { None };
         let result = CashGrowth {
-            lower, upper, fifo, no_shift, settled: None, flat: q == 0, slope, rate: growth.rate,
+            lower, upper, fifo, no_shift, settled: None, flat: q == 0, slope, packet, rate: growth.rate,
             answer_slope, answer_rate: growth.answer_rate, reduction_rate: growth.reduction_rate,
             reduction_limit, answer_limit, static_print: growth.static_print.then_some((growth.shift_rate, fills, passive_only && window.single_switch)),
         };
@@ -3223,6 +3329,67 @@ impl ProductionLaw<'_> {
         // held by our own remainder. The actual race determines whether
         // any mass stops. A zero exit rate creates no boundary.
         Ok(resting || c.touch_lots.iter().all(Option::is_some) || self.gap_support(state, work)?.missing(state))
+    }
+
+    // Before the first public packet, flat at-touch Post decisions
+    // have no inventory reaction. Internal joins and cancellations
+    // cannot vacate the best (the last unowned lot is protected).
+    // They affect neither the Post clock nor whether a Post crosses.
+    // The queue representative may therefore stand for ALL legal
+    // depths until that packet, never for service or a fill prediction.
+    pub(crate) fn silent_depth(&self, state: &ModelState) -> bool {
+        let c = &state.core;
+        if state.print_exit || self.fill_tilt != [0.; 2] || self.growth.is_none()
+            || c.inventory != 0 || c.reduce.is_some() || c.official_mark_exact_atoms.is_none()
+            || c.deferred.iter().any(Option::is_some) || c.unreported.iter().any(Option::is_some)
+            || c.awaiting_receipt.iter().any(Option::is_some) || c.own_level.iter().any(Option::is_some)
+        { return false; }
+        let Ok(best) = bbo_ticks(state, self.tick_atoms, "opening") else { return false };
+        let mut active = false;
+        for (side, price) in best.into_iter().enumerate() {
+            let Some(level) = c.touch_lots[side] else { return false };
+            if let Some(order) = c.orders[side] {
+                if order.price_ticks != price || order.ahead > level || c.pending[side].is_some() {
+                    return false;
+                }
+                active = true;
+            } else if level == 0 { return false; }
+            if let Some(post) = c.pending[side] {
+                if post.kind != CommandKind::Post || post.replacement.is_none_or(|o| o.price_ticks != price) {
+                    return false;
+                }
+                active = true;
+            }
+        }
+        active
+    }
+
+    pub(crate) fn flat_race(&self, state: &ModelState, work: &mut dyn SolverWork)
+        -> Result<(super::generator::Prediction, f64)>
+    {
+        // No queue value is read after a packet. Even known packets
+        // enter the full-jump certificate, including any possible fill.
+        // At the calendar boundary censored_post uses that same
+        // depth-independent envelope without charging an extra jump.
+        let ConditionRow::Built { trades, .. } = self.condition.get(state.core.market)
+            .ok_or("unknown public condition leaf")? else {
+            return Err("Unknown: no observed exposure in this public condition".into());
+        };
+        for side in 0..2 { self.level_rates(side)?; }
+        let best = bbo_ticks(state, self.tick_atoms, "opening race")?;
+        let shift = self.shift.as_ref().map_err(|e| unknown(e))?;
+        work.charge(trades.len().saturating_add(shift.marks.len()))?;
+        let stopped = opening_clock(best, shift, trades.iter().map(|t| t.rate))?;
+        // No funding and no position. Mark updates affect neither
+        // capital nor cash here. Validate their support; the exit price
+        // envelope contains the entire basis range, including the cut.
+        let mark = self.mark.as_ref().map_err(|e| unknown(e))?;
+        work.charge(mark.bases.len())?;
+        let bbo = state.core.economic_bbo_atoms.ok_or("Unknown: opening without BBO")?;
+        mark.visit(bbo, |_, _| {})?;
+        let mut events = Vec::new();
+        self.commands(state, &mut events, work)?;
+        Ok((super::generator::Prediction { hawkes: None, events: Arc::new(events), shift: None }, stopped))
     }
 
     pub(crate) fn opening_race(&self, state: &ModelState, work: &mut dyn SolverWork) -> Result<(super::generator::Prediction, f64)> {
@@ -3500,4 +3667,53 @@ impl ProductionLaw<'_> {
         if opening { out.retain(|event| event.rate > 0.); }
         Ok((first_trade, stopped))
     }
+}
+
+#[test]
+fn projected_public_race_equals_explicit_silent_chain() {
+    // Pending, installed, rejected and stopped. Two possible depths and
+    // two Mark states per live phase. Compare every uniformized power,
+    // including after installation. No sampling.
+    let shift = ShiftLaw { rate: 6., marks: vec![([1, 1], 0.5), ([1, 0], 0.5)] };
+    let stop = opening_clock([10, 11], &shift, [2., 3.].into_iter()).unwrap();
+    let mut full = [0_f64; 10];
+    let mut reduced = [1_f64, 0., 0., 0.];
+    full[0] = 1.;
+    let lambda = 128.;
+    for _ in 0..250 {
+        let mut next = full;
+        for i in 0..8 {
+            let mut send = |j: usize, rate: f64| {
+                let p = full[i] * rate / lambda;
+                next[j] += p;
+                next[i] -= p;
+            };
+            send(i ^ 1, if i % 2 == 0 { 43. } else { 83. });
+            send(i ^ 2, 9.);
+            send(9, 8.);
+            if i < 4 { send(i + 4, 13.); send(8, 2.); }
+        }
+        full = next;
+        let [p, w, r, e] = reduced;
+        reduced = [p * (1. - (stop + 15.) / lambda),
+            w * (1. - stop / lambda) + p * 13. / lambda,
+            r + p * 2. / lambda, e + (p + w) * stop / lambda];
+        let exact = [full[..4].iter().sum(), full[4..8].iter().sum(), full[8], full[9]];
+        for (a, b) in exact.into_iter().zip(reduced) { assert!((a-b).abs() < 2e-14); }
+    }
+}
+
+#[test]
+fn silent_mark_validation_matches_full_support() {
+    let mut law = MarkUpdateLaw { rate: 2., bases: vec![(-2, 0.25), (2, 0.75)] };
+    let mut points = Vec::new();
+    law.visit([100, 101], |x, p| points.push((x,p))).unwrap();
+    let event = law.event([100, 101], 0).unwrap();
+    for ((exact_atoms, p), mark) in points.into_iter().zip(event.marks) {
+        assert_eq!(mark.changes, vec![Change::OfficialMark { exact_atoms }]);
+        assert_eq!(mark.probability, p);
+    }
+    law.bases[0].0 = 1;
+    assert!(law.visit([100, 101], |_, _| {}).is_err());
+    assert!(law.event([100, 101], 0).is_err());
 }

@@ -2130,12 +2130,26 @@ fn local_floor(inputs: &ReleaseInputs<'_>) -> Option<usize> {
     }))
 }
 
+// Rows are built at the upper limit on H. A rolling search chooses
+// its actual H strictly inside that interval. Check it again at use.
+fn project_opening(inputs: &ReleaseInputs<'_>) -> bool {
+    inputs.first_frontier && inputs.reprice && !inputs.widened && !inputs.track_volume
+        && inputs.rolling && inputs.funding.is_empty() && !inputs.protective
+        && inputs.operating_end_ns < inputs.cutoff_ns
+        && (inputs.bridge_ns < inputs.operating_end_ns ||
+            (inputs.bridge_ns == inputs.operating_end_ns && inputs.market_clock_ns.is_some()
+                && inputs.bridge_ns.saturating_sub(inputs.now_ns) > 1))
+}
+
 fn ordinary_rows(
     inputs: &ReleaseInputs<'_>, representatives: &mut Representatives, policy: &ReferencePolicy,
     support_ends: &[usize], work: &mut dyn SolverWork,
 ) -> Result<(JointRows, usize, Option<super::kernel::generator::ExpansionStop>)> {
     let mut rows = super::kernel::generator::RowAssembly::default();
     rows.first_frontier = inputs.first_frontier;
+    // Only a rolling cash repricing can use a stopped observation.
+    // Full searches, refinements and volume mandates retain explicit FIFO.
+    rows.integrate_depth = project_opening(inputs);
     if inputs.first_frontier && inputs.widened && !inputs.reprice
         && let Some(old) = inputs.incumbent
     {
@@ -3127,6 +3141,9 @@ impl SharedOrdinary {
             return Err("candidate H outside the release's applicability".into());
         }
         let candidate = ReleaseInputs { bridge_ns, ..*inputs };
+        if project_opening(inputs) && !continuous_reference(&candidate) {
+            return Err("Unknown: opening projection requires a passive continuous reference".into());
+        }
         // H changes the switch and calendar, never the already admitted
         // graph. Retaining an earlier solution must not duplicate that graph.
         work.charge(1)?;

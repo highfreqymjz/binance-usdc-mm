@@ -8,6 +8,8 @@ pub(crate) struct Projection {
     pub memory_mass: f64,
     pub mean: f64,
     pub rms: f64,
+    pub labels_mean: f64,
+    pub labels_rms: f64,
 }
 
 // Integrated excitation left by the observed prefix. No baseline features
@@ -113,7 +115,7 @@ fn count_bound(
             let drift = mean.mul(b)?;
             let noise = second.mul(b)?.div_positive(slack)?.max(Interval::point(0.)).sqrt()?;
             let labels_rms = drift.add(noise)?.div_positive(slack)?;
-            // Count packets, since the price jump already includes K_max.
+            // Retain both packet and label bounds for subadditive cash costs.
             // Their compensated unit jumps have variance at most E A.
             let arrivals = b.div_positive(slack)?.max(Interval::point(0.));
             let packets_rms = b.add(labels_rms.scale(gain)?.scale(calibration)?)?
@@ -122,6 +124,8 @@ fn count_bound(
                 memory_mass,
                 mean: undo.mul(arrivals)?.upper,
                 rms: undo.mul(packets_rms)?.upper,
+                labels_mean: undo.mul(arrivals)?.mul(mean)?.upper,
+                labels_rms: undo.mul(labels_rms)?.upper,
             });
         }
         // A stable matrix need not contract in the unweighted column
