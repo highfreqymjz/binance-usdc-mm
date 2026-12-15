@@ -917,6 +917,8 @@ pub struct ReferenceStatus {
 
 struct SolveJob {
     started: Instant,
+    fee_schedule: Result<mm_core::control::reward::MakerFeeScheduleIdentity>,
+    spread: Option<i64>,
     statistics: LearnerState,
     incumbent: Option<MarketCandidate>,
     review_at_ns: Option<u64>,
@@ -1098,9 +1100,9 @@ impl LearningThread {
                     self.solver_generation = generation;
                 }
                 let solver = &mut self.solver;
-                let SolveJob { started, mut statistics, incumbent, review_at_ns, official_mark, public_service, memory_continuity_interrupted } = *job;
+                let SolveJob { started, mut statistics, fee_schedule, spread, incumbent, review_at_ns, official_mark, public_service, memory_continuity_interrupted } = *job;
                 let publication = solver.solve(
-                    &self.config, &mut statistics, incumbent.as_ref(), review_at_ns, &official_mark, public_service,
+                    &self.config, &mut statistics, fee_schedule, spread, incumbent.as_ref(), review_at_ns, &official_mark, public_service,
                     memory_continuity_interrupted, started, self.flow.renewal_lead_ns.load(Ordering::Acquire),
                     self.flow.publication_reserve_ns.load(Ordering::Relaxed),
                 );
@@ -1884,6 +1886,8 @@ impl Driver {
                         .committed_at(CoreWatermark { sequence, chain_hash: mm_core::journal::hex(&hash) })?;
                     let job = SolveJob {
                         started,
+                        fee_schedule: dependencies.execution.fees.as_ref().map(|(id, _)| *id).map_err(Clone::clone),
+                        spread: dependencies.external_touch.as_ref().and_then(|t| t.ask_ticks.checked_sub(t.bid_ticks)),
                         memory_continuity_interrupted: self.learning.control.take_memory_continuity_interrupted(),
                         statistics: self.learning.control.snapshot_at(Arc::clone(&state))?,
                         incumbent: self.learning.public.incumbent().cloned(),

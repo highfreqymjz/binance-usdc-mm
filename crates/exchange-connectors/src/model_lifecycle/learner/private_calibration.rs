@@ -4081,13 +4081,11 @@ impl DecisionLabels {
 
     pub(super) fn fee_residual_law(
         &self,
-        schedule: Option<mm_core::control::reward::MakerFeeScheduleIdentity>,
+        schedule: mm_core::control::reward::MakerFeeScheduleIdentity,
     ) -> mm_core::Result<mm_core::control::model::FeeResidualLaw> {
         self.fees.residual_law(schedule)
     }
 
-    /// The fill price tilt θ the event law applies (`tilt_fill_marks`):
-    /// zero, the public law, until the window fit is identified.
     pub(super) fn price_label_counts(&self) -> [u64; 2] {
         self.price.labels_per_side()
     }
@@ -4218,12 +4216,11 @@ impl FeeScores {
 
     fn residual_law(
         &self,
-        identity: Option<mm_core::control::reward::MakerFeeScheduleIdentity>,
+        identity: mm_core::control::reward::MakerFeeScheduleIdentity,
     ) -> mm_core::Result<mm_core::control::model::FeeResidualLaw> {
         // A schedule's member key in the fee block is its index.
-        let Some((member, score)) = identity.and_then(|identity| {
-            self.schedule_scores.iter().enumerate().find(|(_, score)| score.schedule == identity)
-        }) else {
+        let Some((member, score)) = self.schedule_scores.iter().enumerate()
+            .find(|(_, score)| score.schedule == identity) else {
             return Ok(mm_core::control::model::FeeResidualLaw::ZERO);
         };
         let observed_mean_rate = Interval::point(

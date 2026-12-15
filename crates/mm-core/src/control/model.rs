@@ -1626,8 +1626,13 @@ impl ExecutionLaw {
     /// Keep a validated law installed when fresh evidence leaves its execution
     /// parameters and applicability unchanged.
     pub fn same_execution_parameters(&self, other: &Self) -> bool {
+        self.same_public_rates(other) && self.same_command_parameters(other)
+    }
+
+    /// The moving public evidence compared independently of private
+    /// predictions when deciding whether a refresh is necessary.
+    pub fn same_public_rates(&self, other: &Self) -> bool {
         self.same_level_rates(other)
-            && self.same_command_parameters(other)
             && self.evidence.touch_shifts == other.evidence.touch_shifts
             && self.evidence.touch_shift_up == other.evidence.touch_shift_up
             && self.evidence.touch_shift_marks == other.evidence.touch_shift_marks

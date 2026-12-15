@@ -1793,8 +1793,8 @@ impl QueueRemovalCalibration {
     }
 }
 
-/// See `ExecutionStatistics::law_inputs`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// See `LearnerState::execution_inputs`.
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct ExecutionInputs {
     entry_revision: u64,
     outcomes: CommandOutcomes,
@@ -1813,10 +1813,9 @@ pub(super) struct ExecutionInputs {
     /// Matured window labels of the fill price tilt, per side.
     post_revision: u64,
     price_residual_labels: [u64; 2],
-    /// Booked fees consumed by the fee residual (including late commissions).
-    fee_residual_observations: u64,
-    /// The official schedule currently active for a new frozen fee law.
-    fee_schedule: Option<mm_core::control::reward::MakerFeeScheduleIdentity>,
+    /// Frozen official identity and the booked evidence for that identity.
+    /// A missing schedule is distinct from a schedule with no observations.
+    pub(super) fees: Result<(mm_core::control::reward::MakerFeeScheduleIdentity, u64)>,
 }
 
 #[derive(Default, Serialize, Deserialize, Clone)]
@@ -2118,37 +2117,6 @@ impl ExecutionStatistics {
             _ => {}
         }
     }
-    /// Identity of every own-order statistic `law` computes the command law
-    /// (rejection, amend termination, answer times), the private odds of the
-    /// queue removal law, and the fill-price and booked-fee residuals from.
-    /// While it is unchanged those parts of the law are unchanged. The touch
-    /// laws read `MarketStatistics`, which moves with every ticker and is
-    /// re-estimated at the public cadence. Counts `law` only reports as
-    /// evidence (fills, cancels, exposure, tracked orders) are not part of
-    /// it. A statistic added to `law` belongs here too.
-    fn law_inputs(&self, fee_schedule: Option<mm_core::control::reward::MakerFeeScheduleIdentity>) -> ExecutionInputs {
-        ExecutionInputs {
-            entry_revision: self.entry.revision,
-            outcomes: self.outcomes,
-            queue_removal: (
-                self.queue_removal.reached_generations, self.queue_removal.unreached_generations,
-                self.queue_removal.informative_generations,
-                self.queue_removal.odds_score.to_bits(), self.queue_removal.odds_information.to_bits(),
-            ),
-            commands: self.commands.inputs(),
-            service_revision: self.labels.service_revision(),
-            disposal_depth_revision: 0,
-            touch_depth_revision: 0,
-            report_delay_revision: (0, false),
-            depth_levels_revision: 0,
-            best_level_evidence: [[0; 2]; 4],
-            post_revision: self.labels.post_risk.revision(),
-            price_residual_labels: self.labels.price_label_counts(),
-            fee_residual_observations: self.labels.fee_residual_observations_for(fee_schedule),
-            fee_schedule,
-        }
-    }
-
     /// What `law`, an execution law already in force, rests on that these
     /// statistics do not hold, among the inputs of the law the Core state
     /// cannot give back: the queue generations behind the removal odds
@@ -2214,7 +2182,7 @@ impl ExecutionStatistics {
         market: &MarketStatistics,
         spread: Option<i64>,
         through: Watermark,
-        fee_schedule: Option<mm_core::control::reward::MakerFeeScheduleIdentity>,
+        fee_schedule: mm_core::control::reward::MakerFeeScheduleIdentity,
     ) -> Result<ExecutionLaw> {
         // The public base law needs displayed exposure on both sides; until
         // then the queue ahead has no removal law (Unknown, never a default).
@@ -3622,20 +3590,34 @@ impl LearnerState {
         self.statistics.candidate_stays(candidate, state.model.as_deref().map(|m| &m.market)).is_some()
     }
 
-    /// Inputs for the next model’s private execution laws (`ExecutionStatistics::law_inputs`).
+    /// Prediction inputs of the next execution law. Report-only counts
+    /// (exposure, tracked orders and total cancels) never trigger a solve.
     pub(super) fn execution_inputs(&self, state: &State) -> ExecutionInputs {
         let fee_schedule = mm_core::control::reward::MakerFee::new(
             &state.config.contract, state.clock_ns,
-        ).ok().map(|fee| fee.schedule_identity());
-        let mut inputs = self.execution.law_inputs(fee_schedule);
-        inputs.disposal_depth_revision = self.exit_depth.revision();
-        inputs.touch_depth_revision = self.touch_depth.revision();
-        inputs.report_delay_revision = self.report_delay.revision();
-        inputs.depth_levels_revision = self.statistics.depth_levels.revision;
+        ).map(|fee| fee.schedule_identity());
+        let execution = &self.execution;
         let removal = &self.statistics.level_removal;
-        inputs.best_level_evidence = [removal.removed_lots, removal.lot_seconds,
-            removal.added_lots, removal.level_seconds].map(|values| values.map(f64::to_bits));
-        inputs
+        ExecutionInputs {
+            entry_revision: execution.entry.revision,
+            outcomes: execution.outcomes,
+            queue_removal: (
+                execution.queue_removal.reached_generations, execution.queue_removal.unreached_generations,
+                execution.queue_removal.informative_generations,
+                execution.queue_removal.odds_score.to_bits(), execution.queue_removal.odds_information.to_bits(),
+            ),
+            commands: execution.commands.inputs(),
+            service_revision: execution.labels.service_revision(),
+            disposal_depth_revision: self.exit_depth.revision(),
+            touch_depth_revision: self.touch_depth.revision(),
+            report_delay_revision: self.report_delay.revision(),
+            depth_levels_revision: self.statistics.depth_levels.revision,
+            best_level_evidence: [removal.removed_lots, removal.lot_seconds,
+                removal.added_lots, removal.level_seconds].map(|values| values.map(f64::to_bits)),
+            post_revision: execution.labels.post_risk.revision(),
+            price_residual_labels: execution.labels.price_label_counts(),
+            fees: fee_schedule.map(|id| (id, execution.labels.fee_residual_observations_for(Some(id)))),
+        }
     }
 
     /// The touch counts so far: what the touch laws in force are tested on.
@@ -3650,9 +3632,13 @@ impl LearnerState {
     /// The operating constraint prices the next control is solved under.
     /// A copy for the background solver at the latest observed record,
     /// whose Core state is `state`.
-    pub(super) fn snapshot_at(&self, state: Arc<State>) -> Result<Self> {
+    pub(super) fn snapshot_at(&mut self, state: Arc<State>) -> Result<Self> {
         let (sequence, hash) = self.previous.ok_or("no observed record for a solve snapshot")?;
+        // Only the observer joins deferred decisions to previous WAL
+        // states. A solve must not pin that history for its lifetime.
+        let history = std::mem::take(&mut self.execution.decision_cuts);
         let mut snapshot = self.clone();
+        self.execution.decision_cuts = history;
         snapshot.position = Some((sequence, hash, state));
         Ok(snapshot)
     }
@@ -4163,6 +4149,8 @@ impl QuotePublisher {
         &mut self,
         config: &ConfigFile,
         current: &mut LearnerState,
+        fee_schedule: Result<mm_core::control::reward::MakerFeeScheduleIdentity>,
+        spread: Option<i64>,
         incumbent: Option<&super::public_learner::MarketCandidate>,
         review_at_ns: Option<u64>,
         official_mark: &super::public_learner::official_mark::Learning,
@@ -4527,14 +4515,9 @@ impl QuotePublisher {
             && (revised_market.is_some() || execution_evaluated_cut != Some((*seq, *hash)))
         {
             let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
-            let fee_schedule = mm_core::control::reward::MakerFee::new(
-                &state.config.contract,
-                state.clock_ns,
-            ).ok().map(|fee| fee.schedule_identity());
-            let spread = state.external_touch().ok().and_then(|t| t.ask_ticks.checked_sub(t.bid_ticks));
             let refreshed = match &withheld {
                 Some(reason) => Err(format!("incomplete execution evidence: {reason}")),
-                None => current.execution.law(&current.statistics, spread, through.clone(), fee_schedule),
+                None => fee_schedule.and_then(|id| current.execution.law(&current.statistics, spread, through.clone(), id)),
             }
                 .and_then(|mut law| {
                     law.disposal_depth = current.exit_depth.published();
@@ -4626,12 +4609,12 @@ impl QuotePublisher {
                             // only a refuted or first budget rebuilds.
                             previous.queue_filter_budget == queue_filter_budget &&
                             previous.schema_version == mm_core::control::model::MODEL_SCHEMA_VERSION
-                                && (execution.same_execution_parameters(prior)
-                                    || (execution.same_command_parameters(prior)
-                                    && !depth_statistics::rates_refuted(prior, &execution)
-                                    && !TouchEvidence::of(&prior.evidence).refuted_by(
-                                        &TouchEvidence::of(&execution.evidence),
-                                    )?))
+                                && execution.same_command_parameters(prior)
+                                && (execution.same_public_rates(prior)
+                                    || (!depth_statistics::rates_refuted(prior, &execution)
+                                        && !TouchEvidence::of(&prior.evidence).refuted_by(
+                                            &TouchEvidence::of(&execution.evidence),
+                                        )?))
                         }
                         None => false,
                     };
