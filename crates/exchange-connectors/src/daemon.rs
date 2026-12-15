@@ -517,9 +517,8 @@ fn release_scope() -> Result<ReleaseScope> {
 ///   stays below `health_ttl_ms`. Otherwise renewals are skipped near the
 ///   end of every health period (`Driver::renewal_fits_health`).
 /// - A light refresh (`Work::Light` queries) starts at
-///   most once per `refresh_ms`, a full cycle (without the commission read)
-///   at most once per `full_spacing_ms` and the commission read at most
-///   once per `commission_refresh_ms`. With the deadman renewals they must
+///   most once per `refresh_ms`, a full cycle at most once per
+///   `full_spacing_ms`. With the deadman renewals they must
 ///   leave every configured budget dimension they are charged to its
 ///   standing reserve (`binance_request_load::standing_reserve`: the
 ///   bounded protective continuation and the command connection's cancels,
@@ -613,7 +612,6 @@ fn derive_network_timing(config: &mut ConfigFile) -> Result<()> {
 ///   the timing rule of `validate_execution_timing`);
 /// - full cycles due `full_valid_ms − health_ttl_ms` after the last clean
 ///   one (the last light refresh before it grants its whole health);
-/// - the commission rate re-read at the full evidence validity;
 /// - full cycles spaced by the shortest period whose load passes every
 ///   request-budget check: the load falls as the spacing grows, so the
 ///   shortest passing spacing is found by bisection.
@@ -624,7 +622,6 @@ fn derive_recovery_cadence(config: &mut ConfigFile) -> Result<()> {
     light.full_refresh_ms = light.full_valid_ms.checked_sub(recovery.health_ttl_ms)
         .filter(|due| *due > 0)
         .ok_or("execution.recovery.light.full_valid_ms must exceed recovery.health_ttl_ms")?;
-    light.commission_refresh_ms = light.full_valid_ms;
     let lower = recovery.refresh_ms.max(recovery.maximum_cycle_ms).saturating_add(1);
     let upper = light.full_refresh_ms;
     let fits = |config: &mut ConfigFile, spacing: u64| -> Result<()> {
@@ -739,7 +736,7 @@ fn validate_execution_timing(config: &ConfigFile) -> Result<()> {
         let query = query_costs.get(dimension).copied().unwrap_or(0);
         let mut parts = Vec::new();
         let mut read_cost = 0u64;
-        for (work, period) in recovery_work(&config.binding, recovery) {
+        for (work, period) in recovery_work(recovery) {
             let count = per_window(limit.window_ms, period)?;
             let queries = reads(work).len() as u64;
             let each = if dimension.starts_with("x-mbx-used-weight-") {

@@ -134,8 +134,6 @@ pub struct Driver {
     /// Start of the last full cycle: full cycles start at most once per
     /// `full_spacing_ms`.
     last_full_started_ns: Option<u64>,
-    /// When a full cycle last proved the commission rate.
-    last_commission_ns: Option<u64>,
     /// When a full cycle last proved the instrument rules.
     /// Start of the last light refresh: light refreshes start at most once
     /// per `refresh_ms`, even when health is cleared in between.
@@ -350,7 +348,6 @@ impl Driver {
             refresh: None,
             full_required: true,
             last_full_started_ns: None,
-            last_commission_ns: None,
             last_light_started_ns: None,
             last_recovery_ns: 0,
             refresh_forced_for: None,
@@ -1136,11 +1133,7 @@ impl Driver {
         }
         Ok(full_ready.then_some(Cycle::Full))
     }
-    /// Whether the next full cycle needs fresh commission evidence.
-    fn commission_due(&self, now: u64) -> Result<bool> {
-        self.proof_due(self.last_commission_ns, now)
-    }
-    /// Rules/limits expire independently of commission. Skip only when the
+    /// Skip only when the
     /// current canonical observation remains valid through the next scheduled
     /// full cycle and its bounded reads.
     fn rules_due(&self, engine: &Engine, now: u64) -> Result<bool> {
@@ -1164,14 +1157,6 @@ impl Driver {
                     || facts.receive_ns > now
                     || facts.valid_until_ns.is_none_or(|until| through >= until)
             }))
-    }
-    fn proof_due(&self, last: Option<u64>, now: u64) -> Result<bool> {
-        let light = &self.config.recovery.light;
-        let period = light
-            .commission_refresh_ms
-            .checked_mul(1_000_000)
-            .ok_or("commission refresh overflow")?;
-        Ok(last.is_none_or(|at| now.saturating_sub(at) >= period))
     }
     /// The cycle in flight, if any, is given up (`detail` says why): its
     /// runlog record, marked `light` for a light refresh.
@@ -1786,14 +1771,11 @@ impl Driver {
                 match self.next_cycle(engine, session, now, due)? {
                     Some(Cycle::Full) => {
                         let mut recovery = crate::auto_recovery::Recovery::new(
-                            session.binding.clone(),
+                            session,
                             self.config.recovery.clone(),
                             now,
                             timestamp,
                         )?;
-                        if !self.commission_due(now)? {
-                            recovery = recovery.without_commission();
-                        }
                         if !self.rules_due(engine, now)? {
                             recovery = recovery.without_rules();
                         }
@@ -1803,10 +1785,9 @@ impl Driver {
                     }
                     Some(Cycle::Light) => {
                         self.refresh = Some(crate::auto_recovery::Refresh::new(
-                            &session.binding,
                             self.config.recovery.clone(),
                             now,
-                        )?);
+                        ));
                         self.last_light_started_ns = Some(now);
                         self.note_refresh(engine, crate::runlog::Reason::RecoveryStarted, None);
                     }
@@ -1922,9 +1903,6 @@ impl Driver {
                         self.last_recovery_ns = now;
                         self.backoff.recovered();
                         self.full_required = false;
-                        if let Some(proved_since) = recovery.commission_proof_started_ns() {
-                            self.last_commission_ns = Some(proved_since);
-                        }
                         crate::stage_marks::stamp(crate::stage_marks::Mark::Reconciled);
                         self.note_recovery(engine, crate::runlog::Reason::RecoveryCompleted);
                     }

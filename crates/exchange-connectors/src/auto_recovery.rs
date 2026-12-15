@@ -91,7 +91,7 @@ pub struct LightPolicy {
     pub full_refresh_ms: u64,
     /// Full cycles start at most once per this period, whatever triggers
     /// them: derived, the shortest period whose load with the light
-    /// refreshes, commission reads and deadman renewals leaves every
+    /// refreshes and deadman renewals leaves every
     /// request dimension its standing reserve
     /// (`daemon::derive_recovery_cadence`).
     #[serde(skip)]
@@ -99,23 +99,10 @@ pub struct LightPolicy {
     /// The longest age of the last clean full reconciliation at which
     /// health is still granted; a light refresh's health never outlasts it.
     pub full_valid_ms: u64,
-    /// Binance with a bound fee schedule: the account's commission rate is
-    /// re-read when the last read is this old: derived, the full
-    /// reconciliation's own evidence validity (`full_valid_ms`), the
-    /// periodic fee check the closeout contract keeps.
-    #[serde(skip)]
-    pub commission_refresh_ms: u64,
 }
 /// The longest `LightPolicy::full_valid_ms`: account history, fees and
 /// funding are re-read at least every 15 minutes.
 pub const MAXIMUM_FULL_VALID_MS: u64 = 15 * 60_000;
-/// The longest `LightPolicy::commission_refresh_ms`. Like
-/// `MAXIMUM_FULL_VALID_MS`, an operations bound on a configured re-read
-/// interval (how stale the booked fee rate may be at most), not a decision,
-/// model or publication number: the actual fee of every fill is booked from
-/// the account's execution reports, so this bounds only the pre-trade
-/// estimate's age.
-pub const MAXIMUM_COMMISSION_REFRESH_MS: u64 = 24 * 3_600_000;
 impl Policy {
     fn cycle_expired(&self, started_ns: u64, now_ns: u64) -> Result<bool> {
         Ok(now_ns < started_ns || now_ns - started_ns >
@@ -138,7 +125,6 @@ impl LightPolicy {
             full_refresh_ms: full,
             full_spacing_ms: spacing,
             full_valid_ms: valid,
-            commission_refresh_ms: commission,
         } = *self;
         let refresh = policy.refresh_ms;
         if spacing <= refresh || spacing <= policy.maximum_cycle_ms {
@@ -164,19 +150,8 @@ impl LightPolicy {
                 policy.health_ttl_ms
             ));
         }
-        if commission < spacing || commission > MAXIMUM_COMMISSION_REFRESH_MS {
-            return Err(format!(
-                "recovery.light.commission_refresh_ms ({commission}) must be at least \
-                 full_spacing_ms ({spacing}) and at most {MAXIMUM_COMMISSION_REFRESH_MS}"
-            ));
-        }
         Ok(())
     }
-}
-/// Whether full cycles read the account's commission rate (Binance with a
-/// bound fee schedule).
-pub fn reads_commission(binding: &Binding) -> bool {
-    binding.contract.fee_schedule.is_some()
 }
 /// The answers of one wave of reads, by position; a tolerated refusal is
 /// an answer too.
@@ -329,8 +304,7 @@ pub struct Recovery {
     /// History kinds whose shards were not all read to their end (the page
     /// budget ran out): reported to the kernel as not complete.
     incomplete: BTreeSet<&'static str>,
-    /// Whether this cycle reads the commission rate (when a fee schedule is
-    /// bound); `without_commission` turns it off.
+    /// Fixed for this wave, including polls after the rate response arrived.
     read_commission: bool,
     /// Whether this cycle reads the instrument rules; `without_rules`
     /// turns it off.
@@ -388,12 +362,10 @@ pub fn overlap_watermarks(
     Ok(watermarks)
 }
 impl Recovery {
-    pub fn new(binding: Binding, policy: Policy, started_ns: u64, end_ms: u64) -> Result<Self> {
-        policy.validate()?;
+    pub(crate) fn new(session: &Session, policy: Policy, started_ns: u64, end_ms: u64) -> Result<Self> {
         if end_ms <= policy.inception_ms {
             return Err("recovery boundary is not after inception".into());
         }
-        binding.validate()?;
         Ok(Self {
             policy,
             stage: Stage::Proof,
@@ -415,7 +387,7 @@ impl Recovery {
             watermarks_before: None,
             transport_after_reads: None,
             incomplete: BTreeSet::new(),
-            read_commission: reads_commission(&binding),
+            read_commission: session.binding.contract.fee_schedule.is_some() && session.commission_hash.is_none(),
             read_rules: true,
             proof: vec![],
             before: vec![],
@@ -433,27 +405,15 @@ impl Recovery {
         })
     }
     /// This cycle uses still-valid canonical exchangeInfo evidence. The
-    /// driver must check that its expiry covers the next full recovery;
-    /// commission freshness is independent of the public rules and limits.
+    /// driver must check that its expiry covers the next full recovery.
     pub fn without_rules(mut self) -> Self {
         self.read_rules = false;
-        self
-    }
-    /// This cycle does not read the commission rate: a recent one proved the
-    /// bound fee schedule (`LightPolicy::commission_refresh_ms`).
-    pub fn without_commission(mut self) -> Self {
-        self.read_commission = false;
         self
     }
     pub(crate) fn started_ns(&self) -> u64 {
         self.started_ns
     }
 
-    /// Conservative start of the commission proof for a recovered cycle.
-    /// Later account reads do not extend validity of an earlier fee read.
-    pub(crate) fn commission_proof_started_ns(&self) -> Option<u64> {
-        self.read_commission.then_some(self.started_ns)
-    }
     /// One step of the cycle: the reads of the current wave are sent or
     /// collected.
     pub(crate) fn step(
@@ -918,6 +878,16 @@ impl Recovery {
                 queries.push((Query::FundingInfo, None));
                 let wave = read_wave(engine, binding, io, &queries, &mut self.proof, false);
                 let mode_at = usize::from(self.read_rules);
+                // Keep the signed proof even if another read or the later
+                // account comparison forces the cycle to start over.
+                if self.read_commission && session.commission_hash.is_none()
+                    && let Some(Some(Ok(response))) = self.proof.get(mode_at + 2)
+                {
+                    let schedule = binding.contract.fee_schedule.as_ref().ok_or("fee schedule absent")?;
+                    let rates = crate::fees::commission_for_symbol(&binding.contract.identity.instrument, &response.body)?;
+                    crate::fees::check_schedule(schedule, rates)?;
+                    session.commission_hash = Some(response.body_sha256());
+                }
                 validate_account_controls(binding, &self.proof, mode_at, queries.len() - 3)?;
                 let order_limits_at = queries.len() - 2;
                 if self.proof.get(order_limits_at).is_some_and(Option::is_some) {
@@ -979,7 +949,7 @@ impl Recovery {
                         )?;
                         let pools = crate::binance_request_load::pools_from_limits(limits, &reserve)?;
                         let renewal = engine.state().safety.policy.renewal_interval_ms();
-                        crate::binance_request_load::check(binding, &self.policy, renewal, &pools)?;
+                        crate::binance_request_load::check(&self.policy, renewal, &pools)?;
                         // Start validity before any request in this cycle. A slow
                         // parallel response cannot extend an older rules reply.
                         let ttl_ms = self.policy.light.full_valid_ms;
@@ -1014,18 +984,8 @@ impl Recovery {
                 }
                 self.hashes.push(answered(&self.proof, mode_at)?.body_sha256());
                 self.hashes.push(answered(&self.proof, mode_at + 1)?.body_sha256());
-                if self.read_commission {
-                    let r = answered(&self.proof, mode_at + 2)?;
-                    let schedule = binding
-                        .contract
-                        .fee_schedule
-                        .as_ref()
-                        .ok_or("fee schedule absent")?;
-                    crate::fees::check_schedule(
-                        schedule,
-                        crate::fees::binance_commission(binding, &r.body)?,
-                    )?;
-                    self.hashes.push(r.body_sha256());
+                if let Some(hash) = &session.commission_hash {
+                    self.hashes.push(hash.clone());
                 }
                 self.proof.clear();
                 self.stage = Stage::AccountBefore;
@@ -1528,10 +1488,8 @@ pub struct Refresh {
     answers: Answers,
 }
 impl Refresh {
-    pub fn new(binding: &Binding, policy: Policy, started_ns: u64) -> Result<Self> {
-        policy.validate()?;
-        binding.validate()?;
-        Ok(Self {
+    pub(crate) fn new(policy: Policy, started_ns: u64) -> Self {
+        Self {
             policy,
             stage: RefreshStage::Reads,
             started_ns,
@@ -1542,7 +1500,7 @@ impl Refresh {
             cursors_before: None,
             transport_after_reads: None,
             answers: vec![],
-        })
+        }
     }
     fn escalate(engine: &mut Engine, reason: String) -> Result<RefreshProgress> {
         engine.apply(Event::Trip {
@@ -1599,7 +1557,7 @@ impl Refresh {
         if self.policy.cycle_expired(self.started_ns, now)? {
             return Err("recovery cycle exceeded declared time bound".into());
         }
-        let binding = &session.binding.clone();
+        let binding = &session.binding;
         match self.stage {
             RefreshStage::Reads => {
                 if self.cursors_before.is_none() {

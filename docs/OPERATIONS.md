@@ -79,7 +79,7 @@ WS API 方法清单（USDⓈ-M，`wss://ws-fapi.binance.com/ws-fapi/v1`）：`or
 | `GET /fapi/v1/time`（1） | 服务器时钟证明 | 启动，之后每 300 s（失败后 2 s 重试） | USDⓈ-M WS API 文档无 `time` | 保留。 |
 | `GET /fapi/v1/depth`（limit=1000，20） | 深度快照，diff depth 桥接 | 行情流启动及缺口恢复 | `depth`（limit=1000 同为 20） | 保留：初始化/恢复资源，频率按缺口；行情恢复不依赖带签名会话的交易连接，WS 无权重节省。 |
 | `GET /fapi/v1/order`（1） | 完整核账按 clientOrderId 补查窗口前订单；保护预算中的逐单查询 | 完整核账中按需 | `order.status`（1） | 保留：恢复/核账必须在交易连接不可用时可用。未知普通命令的身份查证已走 WS `order.status`（#829）。 |
-| `GET /fapi/v1/commissionRate`（20） | 费率 | 完整核账中每 300 s 至多 1 次 | 无 | 保留。 |
+| `GET /fapi/v1/commissionRate`（20） | 费率 | 每次启动首次完整核账成功核验一次 | 无 | 同一会话复用已核对的绑定费率，其他读失败不重查已核验费率。重启重新核验，费率变更须更新绑定并重启，到期停止报价。逐笔实际佣金按成交回执入账。 |
 | `GET /fapi/v1/leverageBracket`（1） | 维持保证金分档 | 完整核账 | 无 | 保留。 |
 | `GET /fapi/v1/rateLimit/order`（1） | 账户 ORDERS 限额 | 完整核账 | 无 | 保留。 |
 | `GET /fapi/v1/fundingInfo`（1）、`GET /fapi/v1/fundingRate`（1–20） | 资金费参数与历史 | 完整核账 | 无 | 保留：历史账务。 |

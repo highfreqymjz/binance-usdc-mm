@@ -1266,9 +1266,10 @@ impl Query<'_> {
             knots.push((d, w, w * y, w * y * y, w * carry * y));
         }
         knots.sort_unstable_by_key(|v| v.0);
-        if knots.is_empty() && partial {
-            return vec![min];
+        if knots.is_empty() {
+            return if partial { vec![min] } else { vec![] };
         }
+        let endpoint = knots.last().unwrap().0;
         // Reverse addition avoids losing rare large fills to 1-CDF cancellation.
         let mut tail = [0.; 4];
         for (_, p, g, h, cross) in knots.iter_mut().rev() {
@@ -1277,7 +1278,6 @@ impl Query<'_> {
                 *m = tail[i]
             }
         }
-        let mut sizes = vec![];
         let mut left = min;
         let mut sum = initial_marginal;
         let mut best = (f64::NEG_INFINITY, min);
@@ -1306,9 +1306,6 @@ impl Query<'_> {
                     if j > best.0 {
                         best = (j, n)
                     }
-                    if n == end && left == min {
-                        sizes.push(min)
-                    }
                 }
                 let u = left as f64 - 1.;
                 let v = end as f64;
@@ -1316,17 +1313,9 @@ impl Query<'_> {
                 left = end.saturating_add(1);
             }
         }
-        if !sizes.is_empty() {
-            sizes.push(best.1);
-            sizes.push(left.saturating_sub(1).max(min));
-            let zero = e.inventory.unsigned_abs() as i64;
-            if zero >= min && zero < left {
-                sizes.push(zero)
-            }
-        }
-        sizes.sort_unstable();
-        sizes.dedup();
-        sizes
+        // The caller already evaluated the minimum and deduplicates
+        // against inventory, old remainder and the refinement cap.
+        vec![best.1, endpoint]
     }
 }
 impl Surface {

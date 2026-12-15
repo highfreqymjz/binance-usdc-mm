@@ -720,6 +720,8 @@ pub(crate) fn select(
                 continue;
             };
             if max_service == 0 && cut.old[s].is_none() {
+                // No observed service cannot certify a zero population fill rate.
+                stats.uncovered += 1;
                 result.coverage.no_service += 1;
                 continue;
             }
@@ -748,7 +750,7 @@ pub(crate) fn select(
         .unwrap_or(0)
         .max(c.inventory_lots.saturating_abs());
     let reference = anchor.max(floor).min(room).min(liquidity.max(floor));
-    result.coverage.reference_lots = reference;
+    result.coverage.reference_lots = if prices.iter().all(Vec::is_empty) { 0 } else { reference };
     result.coverage.matched_rows = cut.q.paths();
     let unchanged = |s: usize, l: Leg| cut.old[s].is_some_and(|o| o.k == l.k && o.n == l.n);
     // Each price is queried at the common size and its own legal floor.
@@ -968,6 +970,14 @@ pub(crate) fn select(
                         let mut one = [None; 2];
                         one[s] = Some(leg);
                         let plan = proposal(c, one, b)?;
+                        if !mandate_permits(c, &plan.plan)
+                            || plan.plan.commands.len() > c.request_headroom as usize
+                            || !quota_admits(c, &plan.plan, &mut capacity)?
+                        {
+                            singles[s].push((leg, false));
+                            safe = false;
+                            break;
+                        }
                         let ok = match legal(&plan, work).and_then(|_| cut.score(one, count, work))
                         {
                             Ok((interval, _)) => interval.lower > 0.,

@@ -66,6 +66,8 @@ pub struct Session {
     /// The driver saw the independent watchdog ready on this turn: a
     /// complete reconciliation may then release `watchdog_unavailable`.
     clear_watchdog_halt_on_reconcile: bool,
+    /// Hash of the signed rate response verified for this session only.
+    pub(crate) commission_hash: Option<String>,
     /// The bound fee schedule expired during this run
     /// (`expire_fee_schedule`): no quote is decided again until a restart.
     fee_schedule_expired: Option<String>,
@@ -400,6 +402,7 @@ impl Session {
             clear_shutdown_on_reconcile: false,
             clear_clock_halt_on_reconcile: false,
             clear_watchdog_halt_on_reconcile: false,
+            commission_hash: None,
             fee_schedule_expired: None,
             private_ping: None,
             waker: None,

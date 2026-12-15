@@ -34,7 +34,7 @@
 //! wait for budget like any request. A cycle that runs out of budget waits
 //! and may be abandoned (the account stays locked). Not verified against the
 //! live Binance endpoint.
-use crate::{Result, auto_recovery::Policy, execution::Binding};
+use crate::{Result, auto_recovery::Policy};
 use mm_core::request_budget::{Limit, ManagedRequests};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -383,6 +383,7 @@ pub(crate) fn protection_footprint_for_scope(
             1,
         )?;
     }
+    // A cold takeover can require one signed rate proof. It is not periodic work.
     if config.contract.fee_schedule.is_some() {
         add(
             Kind::QueryWeighted {
@@ -425,11 +426,8 @@ pub(crate) fn protection_footprint_for_scope(
 pub enum Work {
     /// A light refresh (`auto_recovery::Refresh`).
     Light,
-    /// A full recovery cycle (`auto_recovery::Recovery`) without the
-    /// commission read.
+    /// A full recovery cycle after startup.
     Full,
-    /// Binance `GET /fapi/v1/commissionRate`, read by full cycles.
-    Commission,
     /// One deadman renewal.
     Deadman,
     /// A stop's venue sweep (cancel-all of ordinary and conditional orders).
@@ -491,7 +489,6 @@ const BINANCE_FULL: &[Read] = &[
     POSITIONS,
     MARK,
 ];
-const BINANCE_COMMISSION: &[Read] = &[COMMISSION];
 const BINANCE_DEADMAN: &[Read] = &[DEADMAN];
 const BINANCE_SWEEP: &[Read] = &[CANCEL_ORDERS, CANCEL_ALGO];
 
@@ -567,7 +564,6 @@ pub const fn reads(work: Work) -> &'static [Read] {
     match work {
         Work::Light => BINANCE_LIGHT,
         Work::Full => BINANCE_FULL,
-        Work::Commission => BINANCE_COMMISSION,
         Work::Deadman => BINANCE_DEADMAN,
         Work::Sweep => BINANCE_SWEEP,
     }
@@ -622,14 +618,11 @@ pub(crate) fn per_window(window_ms: u64, period_ms: u64) -> Result<u64> {
         .ok_or_else(|| "invalid request period or window overflow".into())
 }
 
-pub(crate) fn recovery_work(binding: &Binding, policy: &Policy) -> impl Iterator<Item = (Work, u64)> {
-    [(Work::Light, policy.refresh_ms), (Work::Full, policy.light.full_spacing_ms)]
-        .into_iter().chain(crate::auto_recovery::reads_commission(binding)
-            .then_some((Work::Commission, policy.light.commission_refresh_ms)))
+pub(crate) fn recovery_work(policy: &Policy) -> impl Iterator<Item = (Work, u64)> {
+    [(Work::Light, policy.refresh_ms), (Work::Full, policy.light.full_spacing_ms)].into_iter()
 }
 
 fn scheduler_loads(
-    binding: &Binding,
     policy: &Policy,
     renewal_interval_ms: u64,
     pools: &[Pool],
@@ -638,7 +631,7 @@ fn scheduler_loads(
         .iter()
         .map(|&pool| {
             let mut parts = Vec::new();
-            for (work, interval) in recovery_work(binding, policy)
+            for (work, interval) in recovery_work(policy)
                 .chain(std::iter::once((Work::Deadman, renewal_interval_ms)))
             {
                 parts.push((work, per_window(pool.window_ms, interval)?, cost(work)));
@@ -654,7 +647,6 @@ fn scheduler_loads(
 /// Refuses a recovery policy whose documented load does not leave the
 /// Binance request-weight pool its standing reserve, naming the numbers.
 pub fn check(
-    binding: &Binding,
     policy: &Policy,
     renewal_interval_ms: u64,
     pools: &[Pool],
@@ -662,7 +654,7 @@ pub fn check(
     if pools.is_empty() || pools.iter().any(|p| p.capacity == 0 || p.window_ms == 0) {
         return Err("request load requires nonzero current limits".into());
     }
-    for load in scheduler_loads(binding, policy, renewal_interval_ms, pools)? {
+    for load in scheduler_loads(policy, renewal_interval_ms, pools)? {
         if load.allowed() == 0 && load.total > 0 {
             return Err(format!(
                 "execution.recovery: the standing reserve {} of {} takes its whole \
