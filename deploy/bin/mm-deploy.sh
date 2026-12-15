@@ -346,9 +346,13 @@ verify_instance() {
   [[ ${current%% *} == "$checked_config" ]] || { echo "config changed since preflight" >&2; return 78; }
 }
 
+check_env() {
+  [[ -f $env && ! -L $env && $(stat -c %U:%G:%a "$env") == mm:mm:600 ]] || { echo "missing $env (VENUE, SYMBOL, ENVIRONMENT=live, credentials)" >&2; exit 78; }
+}
+
 do_start() {
   [[ -x $bin/mm-service ]] || { echo "install a live release first" >&2; exit 78; }
-  [[ -f $env && ! -L $env && $(stat -c %U:%G:%a "$env") == mm:mm:600 ]] || { echo "missing $env (VENUE, SYMBOL, ENVIRONMENT=live, credentials)" >&2; exit 78; }
+  check_env
   if [[ ! -f $dir/config.json ]]; then
     [[ ! -L $dir && ! -L $dir/config.json ]] && unit_never_started "$real" && unit_never_started "$watchdog" ||
       { echo "missing config on an existing instance" >&2; exit 78; }
@@ -434,7 +438,7 @@ sys.exit(0 if r.get("clean_shutdown") is True and r.get("position") == 0 else 1)
 
 do_status() {
   sudo -n -u mm python3 -I - "$dir" "$real" "$watchdog" <<'PYSTATUS'
-import json, pathlib, subprocess, sys, time
+import json, os, pathlib, subprocess, sys, time
 root, real, guard = sys.argv[1:]
 def show(unit):
     fields = "ActiveState,SubState,MainPID,InvocationID,Result,MemoryCurrent,CPUUsageNSec"
@@ -453,7 +457,6 @@ for unit, folder, emergency in [(real,pathlib.Path(root),False),(guard,pathlib.P
         continue
     try:
         with (folder/"status.json").open("rb") as stream:
-            import os
             stamp = os.fstat(stream.fileno()).st_mtime_ns
             doc = json.load(stream)
     except (OSError,ValueError):
@@ -471,6 +474,7 @@ for unit, folder, emergency in [(real,pathlib.Path(root),False),(guard,pathlib.P
     emit("live",pick(doc,"identity semantic phase sequence snapshot_ns clock_ns position active_orders pending_commands unknown_commands missing_fees public_age_ns book_valid market_degraded deadman_armed halt_reasons recovery_issues health_remaining_ns model_fault model_unavailable model_epoch feed_blocker"))
     emit("protection",pick(runtime,"watchdog_check retained_wal_bytes shed_records runlog_dropped_records"))
     op = runtime.get("operating") or {}
+    emit("running_git",(op.get("service_identity") or {}).get("source_commit"))
     emit("economics",pick(op,"sequence as_of_ns account quote"))
     emit("last_decision",pick(doc.get("last_decision") or {},"sequence choice current chosen"))
     market = op.get("installed_market") or {}
@@ -511,6 +515,7 @@ install_first() {
 }
 
 preflight() {
+  check_env
   local source
   [[ -f $dir/config.json && -L /opt/mm/current ]] ||
     { echo "update requires an initialized instance" >&2; exit 78; }
@@ -570,7 +575,8 @@ esac
 SERVER_SH
 
 server() {
-  ssh -o BatchMode=yes "$host" "sudo -n bash -c $(printf '%q' "$SERVER") _ $(printf '%q ' "$@")"
+  # All arguments are validated host operations or restricted upload paths.
+  ssh -o BatchMode=yes "$host" "sudo -n bash -s -- $(printf '%q ' "$@")" <<<"$SERVER"
 }
 
 case $operation in

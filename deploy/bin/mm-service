@@ -104,7 +104,14 @@ args=("$role" --config "$config" --approved-config-sha256 "$approved_config_sha"
 invocation=${INVOCATION_ID:-}
 if [[ $role == real ]]; then
   [[ -z $invocation || $invocation =~ ^[0-9a-f]{32}$ ]] || exit 78
-  if [[ -e $dir/core.wal ]]; then args+=(--resume); fi
+  if [[ -f $dir/core.wal && ! -L $dir/core.wal && ! -e $dir/initialize.once ]]; then
+    args+=(--resume)
+  elif [[ ! -e $dir/core.wal && ! -L $dir/core.wal ]] && rmdir -- "$dir/initialize.once"; then
+    sync -f -- "$dir"
+  else
+    echo "missing or ambiguous live ledger; refusing initialization" >&2
+    exit 78
+  fi
 else
   mkdir -p -- "$dir/emergency"
   args+=(--emergency-wal "$dir/emergency/core.wal")

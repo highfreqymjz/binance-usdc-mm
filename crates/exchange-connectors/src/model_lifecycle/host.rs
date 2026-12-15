@@ -601,6 +601,11 @@ pub fn check_recovery(config: ConfigFile, wal: &std::path::Path) -> Result<serde
         (state, "pending verified handback".to_owned())
     };
     config.binding.check_state(&state)?;
+    if mm_core::joint::controller::fingerprint(&state.config.mandate)?
+        != mm_core::joint::controller::fingerprint(&config.core.mandate)?
+    {
+        return Err("configured mandate differs from the recovered ledger".into());
+    }
     Ok(serde_json::json!({
         "ledger_recoverable": true,
         "sequence": state.sequence,

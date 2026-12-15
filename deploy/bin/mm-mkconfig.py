@@ -111,6 +111,9 @@ def publish_config(directory, config, binary, venue, symbol):
         os.fsync(output.fileno())
         validate_config(binary, venue, symbol, output.name, os.fstat(output.fileno()).st_size)
         try:
+            # Only this freshly initialized directory may create a ledger.
+            # The launcher consumes the empty directory once, before execution.
+            os.mkdir(os.path.join(directory, "initialize.once"), 0o700)
             os.link(output.name, target)
         except FileExistsError as error:
             raise Refused(f"{target} already exists") from error
