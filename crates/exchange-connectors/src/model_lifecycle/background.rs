@@ -266,12 +266,12 @@ pub(super) fn replay_blocked() -> bool {
     matches!(resource_pressure::host_shortage(), Some(Shortage::Memory | Shortage::Unobserved))
 }
 
-pub(crate) fn wait_for_replay(stopped: &std::sync::atomic::AtomicBool) -> bool {
+pub(crate) fn wait_for_replay(stopped: &dyn Fn() -> bool) -> bool {
     while replay_blocked() {
-        if stopped.load(SeqCst) { return false; }
+        if stopped() { return false; }
         std::thread::sleep(resource_pressure::OBSERVATION_INTERVAL);
     }
-    !stopped.load(SeqCst)
+    !stopped()
 }
 
 /// Time the event thread has been behind in all, through now.
@@ -453,7 +453,7 @@ pub(crate) fn try_checkpoint_slot() -> Option<CheckpointSlot> {
 /// Recheck the owning host and the fit deadline even when checkpoint
 /// I/O holds the slot. Catch-up needs memory but has no fit deadline.
 pub(crate) fn wait_for_slot(
-    kind: Kind, stopped: &std::sync::atomic::AtomicBool, deadline: Option<Instant>,
+    kind: Kind, stopped: impl Fn() -> bool, deadline: Option<Instant>,
     mut while_occupied: impl FnMut(),
 ) -> Option<MutexGuard<'static, ()>> {
     let pause = || {
@@ -462,7 +462,7 @@ pub(crate) fn wait_for_slot(
     };
     let mut causes = Vec::new();
     let guard = loop {
-        if stopped.load(SeqCst) || deadline.is_some_and(|at| Instant::now() >= at) {
+        if stopped() || deadline.is_some_and(|at| Instant::now() >= at) {
             note_admitted(kind);
             JOB_WAITING_SINCE_NS.store(0, SeqCst);
             return None;

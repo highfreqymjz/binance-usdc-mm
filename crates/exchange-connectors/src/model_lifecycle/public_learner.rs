@@ -503,7 +503,9 @@ pub(super) struct PublicState {
     #[serde(skip)]
     deferred_lost: bool,
     #[serde(skip)]
-    adopting: bool,
+    // One outstanding job until its result is drained. A depth change
+    // signals cancellation without admitting a second copy of the window.
+    adopting: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// A completed packet changed the law since the last host pass.
     #[serde(skip)]
     publication_changed: bool,
@@ -546,6 +548,7 @@ pub(super) struct Recovery {
 
 /// A warmup fit for the background solver.
 pub(super) struct FitJob {
+    pub(super) cancelled: Arc<std::sync::atomic::AtomicBool>,
     policy: PublicLearning,
     contract: String,
     instrument: String,
@@ -579,7 +582,7 @@ impl FitJob {
         fit(
             &self.policy, &self.contract, &self.instrument, self.runs, self.window_evicted_records,
             self.cut, self.last_run_serial, &self.mark_bins, self.mark_forgetting_per_second, self.imbalance_levels,
-            self.deadline, between,
+            self.deadline, &self.cancelled, between,
         )
     }
 }
@@ -587,6 +590,7 @@ impl FitJob {
 /// A fitted trainer and the operations deferred from its cut until it was
 /// returned: replayed on the learning thread, not on the event thread.
 pub(super) struct CatchUp {
+    pub(super) cancelled: Arc<std::sync::atomic::AtomicBool>,
     trainer: Scored,
     learned: Parameters,
     operations: Vec<DeferredScore>,
@@ -595,9 +599,10 @@ pub(super) struct CatchUp {
 impl CatchUp {
     /// `between` runs between replayed operations, as in `FitJob::run`.
     pub(super) fn run(self, stopped: &std::sync::atomic::AtomicBool, between: &mut dyn FnMut()) -> Result<(Scored, Parameters)> {
-        let Self { mut trainer, mut learned, operations } = self;
+        let Self { mut trainer, mut learned, operations, cancelled } = self;
         let parameters = trainer.candidate.parameters.clone();
-        replay_deferred(&mut trainer, &parameters, &mut learned, operations, stopped, between)?;
+        replay_deferred(&mut trainer, &parameters, &mut learned, operations, &|| stopped.load(std::sync::atomic::Ordering::Acquire)
+            || cancelled.load(std::sync::atomic::Ordering::Acquire), between)?;
         Ok((trainer, learned))
     }
 }
@@ -606,7 +611,7 @@ impl CatchUp {
 /// seen had it existed when each record came.
 fn replay_deferred(
     trainer: &mut Scored, parameters: &Parameters, learned: &mut Parameters, operations: Vec<DeferredScore>,
-    stopped: &std::sync::atomic::AtomicBool, between: &mut dyn FnMut(),
+    stopped: &dyn Fn() -> bool, between: &mut dyn FnMut(),
 ) -> Result<()> {
     for operation in operations {
         between();
@@ -689,7 +694,7 @@ impl PublicState {
     // The trial must see every operation after its fit cut, including
     // interruptions. Never qualify a trainer on a truncated replay.
     fn defer(&mut self, operation: DeferredScore, state: &State) {
-        if self.deferred_lost { return; }
+        if self.deferred_lost || self.fit_cancelled() { return; }
         let pending = Arc::make_mut(&mut self.deferred);
         if super::learner::reserve_observation(pending, state.calibration_index_budget_bytes() as usize) {
             pending.push(operation);
@@ -699,8 +704,23 @@ impl PublicState {
         }
     }
 
+    fn fit_cancelled(&self) -> bool {
+        self.adopting.as_ref().is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    fn drain_cancelled(&mut self) -> bool {
+        if !self.fit_cancelled() { return false; }
+        self.adopting = None;
+        // The obsolete fit's window and backoff do not describe this scale.
+        self.fit_read = 0;
+        self.fitted_at = 0;
+        self.refit_at = 0;
+        self.fits_refused = self.fits_refused.saturating_add(1);
+        true
+    }
+
     fn refuse_fit(&mut self, reason: String) {
-        self.adopting = false;
+        self.adopting = None;
         self.deferred = Arc::default();
         self.deferred_lost = false;
         self.refit_at = self.fitted_at.saturating_add(self.fit_read.max(1));
@@ -710,7 +730,7 @@ impl PublicState {
 
     fn interrupt_scores(&mut self, state: &State) -> Result<()> {
         self.depth_levels.interrupt();
-        if self.adopting {
+        if self.adopting.is_some() {
             self.defer(DeferredScore::Interrupt, state);
             return Ok(());
         }
@@ -740,6 +760,11 @@ impl PublicState {
         let gate = self.gate.as_mut().ok_or("public gate was not opened")?;
         gate.set_levels(levels)?;
         self.depth_levels.switch(levels, receive_ns);
+        if let Some(flag) = &self.adopting {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+            self.deferred = Arc::default();
+            self.deferred_lost = false;
+        }
         gate.end("depth_levels_changed");
         if let Some((trainer,_)) = &self.trainer {
             self.mark_discount = trainer.score.filter.stats.estimator.as_ref().map(|e| e.forgetting.rate);
@@ -813,10 +838,10 @@ impl PublicState {
             }
             // Score only the trainer's closed interval. The current
             // receipt has not yet changed its covariates or packet counts.
-            if !piece.continues || self.adopting {
+            if !piece.continues || self.adopting.is_some() {
                 self.depth_levels.interrupt();
             }
-            if !self.adopting && let Some((trainer, learned)) = &self.trainer {
+            if self.adopting.is_none() && let Some((trainer, learned)) = &self.trainer {
                 selected_depth = self.depth_levels.observe(
                     piece.event.end, piece.event.receive_ns, &piece.imbalances,
                     learned, &trainer.score.filter.stats,
@@ -825,7 +850,7 @@ impl PublicState {
             let event = piece.event;
             self.collected = self.collected.saturating_add(1);
             let ordinal = self.run_serial;
-            if self.adopting {
+            if self.adopting.is_some() {
                 self.defer(DeferredScore::Observe {
                     event: event.clone(), ordinal, sequence: batch.record_sequence,
                 }, state);
@@ -1124,7 +1149,7 @@ impl PublicState {
     }
 
     pub(super) fn fit_running(&self) -> bool {
-        self.adopting
+        self.adopting.is_some()
     }
 
     /// A copy bound to its Core cut, without background work in flight,
@@ -1132,12 +1157,12 @@ impl PublicState {
     pub(super) fn committed_at(&self, cut: CoreWatermark) -> Result<Self> {
         let mut committed = self.clone();
         // The worker and its result do not survive checkpoint recovery.
-        if committed.adopting {
+        if committed.adopting.is_some() {
             committed.fitted_at = 0;
             committed.fit_read = 0;
             committed.refit_at = 0;
         }
-        committed.adopting = false;
+        committed.adopting = None;
         committed.deferred = Arc::default();
         committed.deferred_lost = false;
         committed.official_mark = self.official_mark.committed_at(cut)?;
@@ -1155,7 +1180,7 @@ impl PublicState {
         let [buys, sells] = self.aggressors;
         if self.qualified
             || self.trainer.is_some()
-            || self.adopting
+            || self.adopting.is_some()
             || self.collected == self.fitted_at
             || self.collected < self.refit_at
             || buys < 2
@@ -1183,10 +1208,12 @@ impl PublicState {
         self.fitted_at = self.collected;
         self.fit_read = runs.iter().map(|run| run.events.len() as u64).sum();
         self.fits_started += 1;
-        self.adopting = true;
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.adopting = Some(Arc::clone(&cancelled));
         self.deferred_lost = false;
         self.deferred = Arc::default();
         Some(FitJob {
+            cancelled,
             policy: policy.clone(),
             contract: contract.into(),
             instrument: instrument.into(),
@@ -1210,18 +1237,17 @@ impl PublicState {
     /// the later ones and replays only those at `adopt`. A refused fit
     /// drops the adoption state here.
     pub(super) fn catch_up(&mut self, outcome: Result<Scored>) -> Result<Option<CatchUp>> {
+        if self.drain_cancelled() { return Ok(None); }
+        let cancelled = Arc::clone(self.adopting.as_ref().ok_or("public fit result lacks its adoption state")?);
         match outcome {
             Ok(mut trainer) => {
-                if !self.adopting {
-                    return Err("public fit result lacks its adoption state".into());
-                }
                 if self.deferred_lost {
                     self.refuse_fit("public fit exceeded deferred observation budget".into());
                     return Ok(None);
                 }
                 let learned = trainer.candidate.parameters.clone();
                 trainer.score.filter.enable_learning(&learned);
-                Ok(Some(CatchUp { trainer, learned, operations: Arc::unwrap_or_clone(std::mem::take(&mut self.deferred)) }))
+                Ok(Some(CatchUp { cancelled, trainer, learned, operations: Arc::unwrap_or_clone(std::mem::take(&mut self.deferred)) }))
             }
             Err(reason) => {
                 self.refuse_fit(reason);
@@ -1235,7 +1261,8 @@ impl PublicState {
     /// published and goes on prospective trial (`publish`); the window stays
     /// until the trial ends.
     pub(super) fn adopt(&mut self, caught_up: Result<(Scored, Parameters)>, stopped: &std::sync::atomic::AtomicBool) -> Result<()> {
-        if !std::mem::take(&mut self.adopting) {
+        if self.drain_cancelled() { return Ok(()); }
+        if self.adopting.take().is_none() {
             return Err("public fit result lacks its adoption state".into());
         }
         if self.deferred_lost {
@@ -1252,7 +1279,8 @@ impl PublicState {
         let candidate = trainer.candidate.clone();
         // The last deferred operations, on the host thread: nothing waits
         // on the learning thread here.
-        replay_deferred(&mut trainer, &candidate.parameters, &mut learned, deferred, stopped, &mut || {})?;
+        replay_deferred(&mut trainer, &candidate.parameters, &mut learned, deferred,
+            &|| stopped.load(std::sync::atomic::Ordering::Acquire), &mut || {})?;
         self.last_decision = Some(format!(
             "published warmup law {} fitted through record {}; its prospective trial runs",
             candidate.parameters_sha256, candidate.trained_through.sequence
@@ -1842,6 +1870,7 @@ fn fit_public_market(
     last_run_open: bool,
     trade_lots: &[i64],
     deadline: Option<std::time::Instant>,
+    cancelled: &std::sync::atomic::AtomicBool,
     between: &mut dyn FnMut(),
 ) -> Result<PublicMarketFit> {
     let plan = aggressor_hawkes_plan(trade_lots);
@@ -1860,6 +1889,7 @@ fn fit_public_market(
             .start_covariates
             .map(|covariates| public_segment(run.start, covariates));
         for event in run.events.iter() {
+            if cancelled.load(std::sync::atomic::Ordering::Acquire) { return Err("depth fit superseded".into()); }
             if event.trade.is_some() && !event.batch_trade_time(&mut previous_sample) {
                 if let Some(window) = segment.take().filter(|window| window.end > window.start) {
                     windows.push(window);
@@ -1926,12 +1956,14 @@ fn fit_public_market(
     let mut stop = || {
         use mm_core::joint::numeric::Termination;
         between();
-        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+        if cancelled.load(std::sync::atomic::Ordering::Acquire)
+            || deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
             return Some(Termination::Deadline);
         }
         super::resource_pressure::host_shortage().filter(|cause| !cause.is_cpu()).map(|_| Termination::ResourceRefused)
     };
     let fit = fitting::fit_hawkes_batches(&request, &endpoints, super::background::yield_to_foreground, &mut stop)?;
+    if cancelled.load(std::sync::atomic::Ordering::Acquire) { return Err("depth fit superseded".into()); }
     let open_segment = open_window_index
         .map(|index| &request.windows[index])
         .or(open_zero_duration.as_ref());
@@ -1939,6 +1971,7 @@ fn fit_public_market(
         use mm_core::joint::hawkes::{Mark, Memory};
         let mut memory = Memory::empty(parameters, window.start)?;
         for &(time, channel, quantity) in &window.events {
+            if cancelled.load(std::sync::atomic::Ordering::Acquire) { return Err("depth fit superseded".into()); }
             if time > memory.time {
                 memory.advance(parameters, time)?;
             }
@@ -1993,6 +2026,7 @@ fn fit(
     mark_forgetting_per_second: f64,
     imbalance_levels: usize,
     deadline: Option<std::time::Instant>,
+    cancelled: &std::sync::atomic::AtomicBool,
     between: &mut dyn FnMut(),
 ) -> Result<Scored> {
     let window_records = runs.iter().map(|run| run.events.len() as u64).sum();
@@ -2007,6 +2041,7 @@ fn fit(
         last_run_serial.is_some(),
         &mark_bins.edges,
         deadline,
+        cancelled,
         between,
     )?;
     let fit_cpu_ns = cpu_started.zip(super::resource_pressure::thread_cpu_ns()).map(|(from, to)| to.saturating_sub(from));

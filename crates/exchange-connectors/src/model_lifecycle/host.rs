@@ -1040,7 +1040,8 @@ fn work(
             Job::Fit(generation, fit) => {
                 let flow = Arc::clone(&thread.flow);
                 let Some(_slot) = background::wait_for_slot(
-                    Kind::PublicFit, &flow.stopped, fit.deadline,
+                    Kind::PublicFit, || flow.stopped.load(Ordering::Acquire)
+                        || fit.cancelled.load(Ordering::Acquire), fit.deadline,
                     || serve_waiting(&jobs, &mut thread, None, &mut deferred),
                 ) else {
                     if thread.flow.stopped.load(Ordering::Acquire) { return; }
@@ -1064,9 +1065,14 @@ fn work(
                 // waiting solve runs between replayed operations.
                 let flow = Arc::clone(&thread.flow);
                 let Some(_slot) = background::wait_for_slot(
-                    Kind::PublicCatchUp, &flow.stopped, None,
+                    Kind::PublicCatchUp, || flow.stopped.load(Ordering::Acquire)
+                        || job.cancelled.load(Ordering::Acquire), None,
                     || serve_waiting(&jobs, &mut thread, None, &mut deferred),
-                ) else { return };
+                ) else {
+                    if flow.stopped.load(Ordering::Acquire) { return; }
+                    thread.deliver(Outcome::CaughtUp(generation, Err("depth catch-up superseded".into())));
+                    continue;
+                };
                 let mut unit = background::Unit::begin(Kind::PublicCatchUp);
                 let caught = job.run(&flow.stopped, &mut || serve_waiting(&jobs, &mut thread, Some(&mut unit), &mut deferred));
                 drop(unit);
