@@ -355,7 +355,7 @@ impl PublishedValue {
         let mut bytes = vec_heap(&self.pieces);
         for piece in &mut self.pieces {
             if let Some(carry) = piece.carry.take() {
-                bytes = bytes.saturating_add(carry.heap_bytes());
+                bytes = bytes.saturating_add(carry.extra_bytes(&piece.moments.nodes));
             }
             let shared = piece.moments.nodes.iter()
                 .filter(|node| Arc::strong_count(&node.moments) > 1)
@@ -411,8 +411,7 @@ impl PublishedValue {
             // A time-uniform enclosure survives intersection of adjacent
             // node cones. Rebuild every pruning summary from widened nodes.
             work.charge(n.saturating_mul(m.nodes.len()))?;
-            reserve_solver_items::<Option<f64>>(work, n)?;
-            (m.mean_ceiling, m.hull) = ReleasedMoments::bounds(&m.rows, m.moment_slopes, &m.nodes)?;
+            m.hull = ReleasedMoments::fill_bounds(&m.rows, m.moment_slopes, &m.nodes, &mut m.mean_ceiling)?;
             // Keep the H-selection diagnostic consistent with the node
             // reads. The residual solver still compares projected laws.
             for node in &m.nodes {
@@ -426,8 +425,9 @@ impl PublishedValue {
             }
             piece.reward.contribution = piece.enclosure;
             piece.reward.half_width = piece.enclosure / 2.;
-            m.maker_floor.clear();
-            m.maker_ceiling.clear();
+            drop_buffer(work, bounds);
+            drop_buffer(work, std::mem::take(&mut m.maker_floor));
+            drop_buffer(work, std::mem::take(&mut m.maker_ceiling));
             m.unresolved.fill(Some(Interval::new(0., 1.)?));
         }
         self.merged_memory_mass = Some(counts.memory_mass);
@@ -476,6 +476,7 @@ impl PublishedValue {
                 piece.moments.compact(work)?;
             }
         }
+        drop_buffer(work, readable);
         let mut rows_by_state: Vec<usize> = (0..rows.len()).collect();
         rows_by_state.sort_unstable_by_key(|&row| rows[row]);
         if self.rolling {
@@ -519,7 +520,12 @@ impl PublishedValue {
             }).collect(),
             rows,
         };
-        table.validate()?;
+        // Validation reconstructs pruning ceilings one piece at a time.
+        let width = table.pieces.iter().map(|piece| piece.moments.mean_ceiling.len()).max().unwrap_or(0);
+        super::inventory::with_workspace(work, |_| 0, |work| {
+            reserve_solver_items::<Option<f64>>(work, width)?;
+            table.validate()
+        })?;
         Ok(table)
     }
 }
@@ -666,10 +672,8 @@ impl ReleasedMoments {
     fn compact(&mut self, work: &mut dyn SolverWork) -> Result<()> {
         let n = self.mean_ceiling.len();
         let count = self.rows.len();
-        if n <= count {
-            self.rows.shrink_to_fit();
-            return Ok(());
-        }
+        // Multiple physical rows may alias one column. Even count >= n
+        // does not prove all columns are referenced after filtering.
         work.charge(count.saturating_mul(count.max(1).ilog2() as usize + 2)
             .saturating_add(count.saturating_mul(self.nodes.len() + 5)))?;
         reserve_solver_items::<usize>(work, count)?;
@@ -682,21 +686,39 @@ impl ReleasedMoments {
             *i = keep.binary_search(i).map_err(|_| "missing delivery column")?;
         }
         self.rows.shrink_to_fit();
-        fn select<T: Copy>(source: &[T], keep: &[usize], work: &mut dyn SolverWork) -> Result<Vec<T>> {
-            reserve_solver_items::<T>(work, keep.len())?;
-            let mut out = Vec::with_capacity(keep.len());
-            for &i in keep {
-                out.push(*source.get(i).ok_or("short delivery column")?);
+        // Sorted distinct indices guarantee source >= destination.
+        // Gather private columns in place. A residual carry can still
+        // own a full moment column, so detach only shared columns.
+        fn gather<T: Copy>(column: &mut Vec<T>, keep: &[usize], work: &mut dyn SolverWork) -> Result<()> {
+            let before = vec_heap(column);
+            for (dst, &src) in keep.iter().enumerate() {
+                let value = *column.get(src).ok_or("short delivery column")?;
+                column[dst] = value;
             }
-            Ok(out)
+            column.truncate(keep.len());
+            column.shrink_to_fit();
+            work.release_scratch(before.saturating_sub(vec_heap(column)));
+            Ok(())
         }
-        self.mean_ceiling = select(&self.mean_ceiling, &keep, work)?;
-        self.unresolved = select(&self.unresolved, &keep, work)?;
-        if !self.maker_floor.is_empty() { self.maker_floor = select(&self.maker_floor, &keep, work)?; }
-        if !self.maker_ceiling.is_empty() { self.maker_ceiling = select(&self.maker_ceiling, &keep, work)?; }
-        for node in &mut self.nodes {
-            node.moments = Arc::new(select(node.moments.as_slice(), &keep, work)?);
+        if keep.len() < n {
+            gather(&mut self.mean_ceiling, &keep, work)?;
+            gather(&mut self.unresolved, &keep, work)?;
+            if !self.maker_floor.is_empty() { gather(&mut self.maker_floor, &keep, work)?; }
+            if !self.maker_ceiling.is_empty() { gather(&mut self.maker_ceiling, &keep, work)?; }
+            for node in &mut self.nodes {
+                if let Some(column) = Arc::get_mut(&mut node.moments) {
+                    gather(column, &keep, work)?;
+                } else {
+                    reserve_solver_items::<Option<super::value::reward_moments::RewardMoments>>(work, keep.len())?;
+                    let mut selected = Vec::with_capacity(keep.len());
+                    for &src in &keep {
+                        selected.push(*node.moments.get(src).ok_or("short delivery column")?);
+                    }
+                    node.moments = Arc::new(selected);
+                }
+            }
         }
+        drop_buffer(work, keep);
         Ok(())
     }
 
@@ -720,8 +742,17 @@ impl ReleasedMoments {
     fn bounds(rows: &[Option<usize>], moment_slopes: [f64; 2], nodes: &[MomentNode])
         -> Result<(Vec<Option<f64>>, super::value::reward_moments::RewardMoments)>
     {
+        let mut ceilings = vec![None; nodes.first().map_or(0, |node| node.moments.len())];
+        let hull = Self::fill_bounds(rows, moment_slopes, nodes, &mut ceilings)?;
+        Ok((ceilings, hull))
+    }
+
+    fn fill_bounds(rows: &[Option<usize>], moment_slopes: [f64; 2], nodes: &[MomentNode],
+        mean_ceiling: &mut [Option<f64>],
+    ) -> Result<super::value::reward_moments::RewardMoments> {
         use super::value::reward_moments::RewardMoments;
-        let count = nodes.first().map_or(0, |node| node.moments.len());
+        let count = mean_ceiling.len();
+        mean_ceiling.fill(None);
         let mut gap = 0.0_f64;
         let mut previous = 0.0;
         for node in nodes {
@@ -734,7 +765,6 @@ impl ReleasedMoments {
         }
         let reach = |k: usize| Interval::point(gap.next_up()).scale(moment_slopes[k]).map(|reach| reach.upper);
         let (reach_mean, reach_second) = (reach(0)?, reach(1)?);
-        let mut mean_ceiling = vec![None; count];
         let mut hull: Option<RewardMoments> = None;
         for &row in rows.iter().flatten() {
             if row >= count { return Err("invalid released moments".into()); }
@@ -755,7 +785,7 @@ impl ReleasedMoments {
             mean_ceiling[row] = Some(ceiling);
         }
         let zero = Interval::point(0.0);
-        Ok((mean_ceiling, hull.unwrap_or(RewardMoments { mean: zero, second: zero })))
+        Ok(hull.unwrap_or(RewardMoments { mean: zero, second: zero }))
     }
 
     /// The slope reach of a read at `remaining` past the last node.
@@ -2371,6 +2401,7 @@ fn ordinary_moment_piece(
             stages.release_window = super::absorption::window(marked, &settled, time,
                 inputs.contract, &boundary, work);
         }
+        drop_buffer(work, settled);
     }
     // Published rows: Built rows with certified moments (`uncertified`
     // below). A boundary row is never read as a start: its own event rate
@@ -2513,6 +2544,7 @@ fn ordinary_moment_piece(
             inputs.incumbent, physical, rows, &terminal_moments, &times, tolerance, inherited, &indicator, stages, work,
         )?
     };
+    drop_buffer(work, indicator);
     let columns = unresolved.ok_or("missing unresolved column")?;
     reserve_solver_items::<Option<Interval>>(work, columns.len())?;
     let unresolved = columns.iter().map(|entry| entry.map(|x| x[0])).collect();
@@ -2529,11 +2561,15 @@ fn ordinary_moment_piece(
             reserve_solver_items::<Option<RewardMoments>>(work, columns.len())?;
             let ends: Vec<_> = grid.first().ok_or("missing terminal column")?.0.iter().zip(&boundary)
                 .map(|(&m, b)| if b.is_some() { None } else { m }).collect();
-            Some(super::value::reward_moments::uncertified(marked, &ends, work)?)
+            let incomplete = super::value::reward_moments::uncertified(marked, &ends, work)?;
+            drop_buffer(work, ends);
+            Some(incomplete)
         } else { None };
-        columns.iter().enumerate().map(|(i, entry)| {
+        let ceilings = columns.iter().enumerate().map(|(i, entry)| {
             if incomplete.as_ref().is_some_and(|v| v[i]) { None } else { entry.map(|x| x[1].upper) }
-        }).collect()
+        }).collect();
+        if let Some(mask) = incomplete { drop_buffer(work, mask); }
+        ceilings
     };
     reserve_solver_items::<MomentNode>(work, node_count)?;
     // Move each grid column into the release. Only the interface at the
@@ -2578,6 +2614,7 @@ fn ordinary_moment_piece(
         time_error = time_error.max(offset.upper.abs().max(offset.lower.abs()));
         moment_nodes.push(MomentNode { seconds: elapsed, at, moments: Arc::new(moments), poisson });
     }
+    drop_buffer(work, starts);
     if moment_nodes.windows(2).any(|pair| pair[1].seconds <= pair[0].seconds) {
         return Ok(None);
     }
@@ -2596,6 +2633,7 @@ fn ordinary_moment_piece(
     let clock = if continuous { disposal_duration(start_ns, inputs.operating_end_ns)? } else { duration };
     stages.calendar_release = super::absorption::calendar(stages.calendar_release, marked,
         |i| boundary[i].is_some() || missing[i], clock, !continuous && later.is_none(), inputs.contract, work);
+    drop_buffer(work, missing);
     let start = if start_ns > inputs.now_ns {
         let boundary = moment_nodes.last().ok_or("missing calendar boundary")?;
         Some(OrdinaryMomentCut {
@@ -2615,14 +2653,20 @@ fn ordinary_moment_piece(
             *row = None;
         }
     }
+    reserve_solver_items::<Option<f64>>(work, moment_nodes.first().map_or(0, |node| node.moments.len()))?;
     let mut released = ReleasedMoments::new(
         moment_rows, timing_path_cash, timing_mean_cash, moment_slopes, moment_nodes, unresolved,
     )?;
     released.maker_floor = maker_floor;
     released.maker_ceiling = maker_ceiling;
-    let carry = snapshot.map(|(time, terminal)| Carry {
-        time, terminal, sides: columns, nodes: [released.nodes[0].clone(), released.nodes[1].clone()],
-    });
+    let carry = if let Some((time, terminal)) = snapshot {
+        Some(Carry {
+            time, terminal, sides: columns, nodes: [released.nodes[0].clone(), released.nodes[1].clone()],
+        })
+    } else {
+        drop_buffer(work, columns);
+        None
+    };
     Ok(Some((PublishedPiece {
         refused_dependencies,
         boundary_dependencies,

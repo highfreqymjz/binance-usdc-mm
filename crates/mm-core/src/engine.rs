@@ -3511,7 +3511,9 @@ impl State {
         let generator_nonzeros = published.stages.ordinary_edges
             .saturating_add(published.stages.ordinary_diagonal_nonzeros);
         let representation_bytes = published.representatives.heap_bytes().saturating_add(published.generator_bytes)
-            .saturating_add(carry.as_ref().map_or(0, |c| c.heap_bytes()));
+            .saturating_add(carry.as_ref().map_or(0, |c| c.extra_bytes(
+                table.pieces.first().map_or(&[][..], |piece| piece.moments.nodes.as_slice()),
+            )));
         let table_bytes = table.heap_bytes();
         let currently_covered_states = table.covered_rows_at(now_ns);
         let ordinary_cache = graph_identity

@@ -17,9 +17,16 @@ pub(crate) struct Carry {
 }
 
 impl Carry {
-    pub(crate) fn heap_bytes(&self) -> u64 {
-        // Moment vectors are already charged to the delivered table.
-        vec_heap(&self.terminal).saturating_add(vec_heap(&self.sides))
+    // Projection and merge widening can detach the delivered nodes.
+    // Count full physical columns only when the table no longer owns them.
+    pub(crate) fn extra_bytes(&self, delivered: &[MomentNode]) -> u64 {
+        let mut bytes = vec_heap(&self.terminal).saturating_add(vec_heap(&self.sides));
+        for (i, node) in self.nodes.iter().enumerate() {
+            if !delivered.iter().chain(&self.nodes[..i]).any(|other| Arc::ptr_eq(&node.moments, &other.moments)) {
+                bytes = bytes.saturating_add(vec_heap(&node.moments));
+            }
+        }
+        bytes
     }
 }
 
