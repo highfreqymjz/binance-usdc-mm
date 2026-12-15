@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 243;
+pub const STATE_VERSION: u32 = 244;
 mod diagnostics;
 mod market_evidence;
 pub use market_evidence::DepthEvidence;
@@ -3645,7 +3645,7 @@ impl State {
         let Some(model) = self.model.clone().filter(|_| {
             self.market.is_some() && self.model_unavailable.is_none()
         }) else {
-            if self.market_inputs.take().is_some() || self.surface.current().at != 0 {
+            if self.market_inputs.take().is_some() || self.surface.current_ns() != 0 {
                 self.surface.interrupt("model");
             }
             return Ok(());
@@ -3681,7 +3681,13 @@ impl State {
             self.surface.interrupt(if inputs.book.invalid.is_some() { "book" }
                 else if inputs.gap { "gap" } else if market.degraded.is_some() { "features" }
                 else { "ambiguous" });
-        } else if fresh && inputs.book.receive_ns > self.surface.current().at {
+        } else if !fresh && self.market_inputs.as_ref().is_some_and(|last|
+            last.own_displayed != inputs.own_displayed || last.certain != inputs.certain
+        ) {
+            // Reusing the cached external ladder would keep a cancelled own
+            // quantity subtracted or let a fresh own order serve itself.
+            self.surface.interrupt("ambiguous");
+        } else if fresh && inputs.book.receive_ns > self.surface.current_ns() {
             let observation = (|| -> std::result::Result<_, &'static str> {
                 let memory = Self::decayed_memory(&inputs.model, market, self.clock_ns).map_err(|_| "features")?;
                 crate::control::decide::observation(

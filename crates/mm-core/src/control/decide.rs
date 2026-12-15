@@ -179,20 +179,21 @@ fn command_clocks(model: &Model) -> [Option<u64>; 3] {
 
 /// QR law coordinates shared by frozen samples and current decisions.
 /// Positive signs denote buys consuming the ask. The packet multiplicity
-/// is common to both directions and cancels in the two pressure ratios.
+/// is common to both directions and cancels in the directional pressure ratios.
 fn condition_cut(
     b: &mut BookCut, m: &Model, memory: &[Vec<f64>], features: &[f64],
     clocks: [Option<u64>; 3],
 ) -> Result<(u64,u64,u64)> {
     let law = &m.market;
     let params = &law.parameters;
-    let rates = super::condition::intensities(params, memory, features)?;
+    let (base, rates) = super::condition::intensities(law, memory, features)?;
     let buy = law.channel_for_aggressor(1)?;
     let sell = law.channel_for_aggressor(-1)?;
     let total = rates[buy] + rates[sell];
-    let lots = |i: usize| -> Result<f64> { Ok(rates[i] * params.channels[i].marks.mean_lots()?) };
-    let (buy_lots, sell_lots) = (lots(buy)?, lots(sell)?);
-    let packet = params.packet_mean()?;
+    let moments = super::condition::moments(law)?;
+    let lots = moments.lots;
+    let packet = moments.packet;
+    let (buy_lots, sell_lots) = (rates[buy] * lots[buy], rates[sell] * lots[sell]);
     let lag = clocks[0].ok_or("Unknown: no passive placement clock")?;
     // Wait for one market packet after placement. For inventory, measure
     // the time to serve the external touch plus one lot in either direction.
@@ -207,31 +208,10 @@ fn condition_cut(
         .max((b.depth[1] as f64 + 1.) / (buy_lots * packet)))?;
     b.cancel = clocks[1].filter(|&t| t < horizon_ns);
     b.amend = clocks[2].filter(|&t| t < horizon_ns);
-    let h = horizon_ns as f64 * 1e-9;
-    if total <= 0. || buy_lots + sell_lots <= 0. || h <= 0. {
-        return Err("Unknown: no conditional aggressor mass".into());
-    }
-    // Average signed contribution of existing memory through the holding
-    // horizon. This term excludes jumps after the cut.
-    let mut carry = 0.;
-    for (k, &beta) in params.beta.iter().enumerate() {
-        let z = beta * h;
-        let weight = if z == 0. { 1. } else { -(-z).exp_m1() / z };
-        for (j, source) in memory.iter().enumerate() {
-            carry += (params.excitation[buy][j][k] - params.excitation[sell][j][k])
-                * source[k] * weight;
-        }
-    }
     let [_, imbalance] = features else { return Err("Unknown: QR depth coordinate".into()) };
-    let x = [
-        (rates[buy] - rates[sell]) / total,
-        (packet * total).ln_1p(),
-        (buy_lots - sell_lots) / (buy_lots + sell_lots),
-        carry / total,
-        *imbalance,
-    ];
-    if x.iter().any(|v| !v.is_finite()) { return Err("Unknown: nonfinite QR coordinate".into()); }
-    b.qr = x;
+    b.qr = super::condition::coordinates(
+        params, memory, &base, [lag, horizon_ns, release], moments, [buy, sell], *imbalance,
+    )?;
     Ok((horizon_ns, lag, release))
 }
 pub(crate) fn observation(
@@ -502,9 +482,9 @@ fn prepare<'a>(
         .as_ref()
         .ok_or("Unknown: command law")?;
     let baseline = if let Some(taker) = taker {
-        let levels = q.fee_levels();
+        let (levels,bytes) = q.fee_workspace(e.inventory);
         work.charge(levels)?;
-        work.reserve(levels.saturating_mul(std::mem::size_of::<f64>()))?;
+        work.reserve(bytes)?;
         q.price_fees(e, maker, taker)
             .ok_or_else(|| {
                 if e.inventory != 0 { evidence.exit_uncovered += 1; }
@@ -683,6 +663,7 @@ impl Cut<'_> {
                 used += 1;
             }
         }
+        let amend_trace = [0, 1].map(|s| self.old[s].is_some() && a[s].is_some_and(|op| op.new.is_some()));
         let cancel_trace = a.map(|p| p.is_some_and(|op| op.new.is_none()));
         let mut result = Score::default();
         let mut variance = 0.;
@@ -702,6 +683,7 @@ impl Cut<'_> {
                     let actions = std::array::from_fn(|s| {
                         let mut v = a[s].unwrap_or_default();
                         v.cancel_trace = baseline.is_none() && cancel_trace[s];
+                        v.amend_trace = baseline.is_none() && amend_trace[s];
                         v.old = self.old[s].map(|l| (l, [z0, z1][s]));
                         v
                     });
@@ -928,7 +910,11 @@ pub(crate) fn select(
                 },
             ))
         }
-        if c.protective {
+        if c.protective { continue; }
+        let op = if cut.old[s].is_some() { 2 } else { 0 };
+        if evidence.timing_missing[op] || evidence.outcome_missing[op] {
+            evidence.operation_missing[op] += 1;
+            result.model_unidentified = true;
             continue;
         }
         let Some(capacity) = [c.bid_lots, c.ask_lots][s] else {
@@ -1530,7 +1516,9 @@ pub(crate) fn forecasts(
         let cancel = matches!(o.change,ForecastChange::Cancel);
         let lag = if cancel {
             cut.q.b.cancel.ok_or("Unknown: no cancel clock")?
-        } else { cut.q.b.entry_lag(s,cut.lag) };
+        } else if matches!(o.change, ForecastChange::Place(_)) && cut.old[s].is_some() {
+            cut.q.b.amend.ok_or("Unknown: no amend clock")?
+        } else { cut.lag };
         o.endpoint_ns = endpoint;
         let moments = |v: &Score, tilt| FillForecastMoments {
             probability: v.fills[s].clamp(0., 1.),

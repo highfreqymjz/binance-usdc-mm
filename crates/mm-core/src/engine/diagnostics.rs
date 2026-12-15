@@ -40,9 +40,7 @@ impl super::State {
             let scope = self.depth_evidence_at(now_ns, top);
             let features = self.cut_features(model, market, top, scope)?
                 .ok_or("cut does not identify all baseline coordinates")?;
-            let base = p.baseline(&features)?;
-            crate::joint::hawkes::Memory::validate_coordinates(p, &memory)?;
-            let rates = crate::joint::hawkes::Memory::excited_rates(p, &memory, base.clone())?;
+            let (base, rates) = crate::control::condition::intensities(law, &memory, &features)?;
             let shares: Vec<_> = rates.iter().zip(&base).map(|(&r, &b)| {
                 (r > 0.).then(|| (r - b) / r)
             }).collect();
@@ -51,27 +49,10 @@ impl super::State {
                 -row.iter().zip(&memory).flat_map(|(a, h)| a.iter().zip(h).zip(&p.beta))
                     .map(|((a, h), beta)| a * h * beta).sum::<f64>()
             }).collect();
-            let forecast = (|| -> crate::Result<Value> {
-                let (hold, lag, release) = self.surface.observed_clocks().ok_or("no active depth clocks")?;
-                let clocks = [lag, hold, release];
-                let counts = crate::joint::response::conditional_marks(p, &memory, &base, clocks)?;
-                let buy = law.channel_for_aggressor(1)?;
-                let sell = law.channel_for_aggressor(-1)?;
-                let buys = p.channels[buy].marks.mean_lots()?;
-                let sells = p.channels[sell].marks.mean_lots()?;
-                Ok(json!({
-                    "clock_order": ["lag", "holding", "release"],
-                    "horizon_ns": clocks, "expected_marks_by_channel": counts,
-                    "expected_net_buy_marks": counts.map(|m| m[buy] - m[sell]),
-                    "expected_net_buy_lots": counts.map(|m| m[buy]*buys - m[sell]*sells),
-                }))
-            })();
             Ok(json!({
                 "rates_per_second": rates, "baseline_per_second": base,
                 "excitation_share": shares,
                 "no_jump_rate_slope_per_second2": slopes,
-                "fixed_book_forecast": forecast.as_ref().ok(),
-                "forecast_missing": forecast.as_ref().err(),
                 "aggregate_excitation_share": (total > 0.).then(|| (total - base.iter().sum::<f64>()) / total),
                 "features": features, "book_matches": scope.book_matches(),
                 "depth_feature_cut_ns": self.book.receive_ns,
