@@ -1,8 +1,11 @@
 //! Public depth, in receive order. This estimator only orders search.
 //! It cannot turn an unpriced action into an executable action.
-use crate::facts::Book;
+use crate::facts::{Book, PublicTrade};
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+const FEATURES: usize = 11;
 
 // Lifetimes are measured on the public receive clock. At each dyadic
 // landmark store the remaining time of spells still alive there. Two
@@ -97,23 +100,51 @@ pub(crate) struct Flow {
     recovery: [Recovery; 2],
     joint_completed: u64,
     joint_duration: u128,
-    recent_xy: [f64; 9],
-    recent_xx: [f64; 9],
-    recent_error: [f64; 9],
+    recent_xy: [f64; FEATURES],
+    recent_xx: [f64; FEATURES],
+    recent_error: [f64; FEATURES],
     // Observed lifetime starts at the first observation, not at the
     // unknown entry time of a level present in the opening snapshot.
     completed: [u64; 2],
     duration: [u128; 2],
-    features: [f64; 9],
+    features: [f64; FEATURES],
     // Univariate least-squares experts. All statistics use the frozen
     // previous frame; the next frame can never enter its own forecast.
-    xy: [f64; 9],
-    xx: [f64; 9],
-    squared_error: [f64; 9],
+    xy: [f64; FEATURES],
+    xx: [f64; FEATURES],
+    squared_error: [f64; FEATURES],
     null_error: f64,
+    scored_frames: u64,
+    pending_quantity: [i128; 2],
+    last_print_ns: u64,
+    incomplete: bool,
+    incomplete_frames: u64,
 }
 
 impl Flow {
+    // These prints and depth updates share a receive clock, not an
+    // exchange sequence. Keep the full-service scenario distinct from
+    // the observed net delta. Nothing here mutates actual FIFO.
+    pub(super) fn print(&mut self, trade: &PublicTrade) {
+        let side = usize::from(trade.side > 0);
+        if trade.price != self.price[side] {
+            return;
+        }
+        self.last_print_ns = self.last_print_ns.max(trade.receive_ns);
+        let Some(q) = trade
+            .normal_quantity
+            .filter(|&q| q >= 0 && q <= trade.quantity && trade.receive_ns > self.ns)
+        else {
+            self.incomplete = true;
+            return;
+        };
+        if let Some(v) = self.pending_quantity[side].checked_add(i128::from(q)) {
+            self.pending_quantity[side] = v;
+        } else {
+            self.incomplete = true;
+        }
+    }
+
     pub(crate) fn observe(
         slot: &mut Option<Self>,
         book: &Book,
@@ -165,7 +196,9 @@ impl Flow {
     ) {
         let total = (lots[0] + lots[1]) as f64;
         let imbalance = (lots[0] - lots[1]) as f64 / total;
-        let mut features = [imbalance, depth, 0., 0., 0., 0., 0., 0., 0.];
+        let mut features = [0.; FEATURES];
+        features[0] = imbalance;
+        features[1] = depth;
         let Some(f) = slot
             .as_mut()
             .filter(|f| f.epoch == epoch && ns >= f.ns && sequence >= f.sequence)
@@ -182,16 +215,21 @@ impl Flow {
                 recovery: Default::default(),
                 joint_completed: 0,
                 joint_duration: 0,
-                recent_xy: [0.; 9],
-                recent_xx: [0.; 9],
-                recent_error: [0.; 9],
+                recent_xy: [0.; FEATURES],
+                recent_xx: [0.; FEATURES],
+                recent_error: [0.; FEATURES],
                 completed: [0; 2],
                 duration: [0; 2],
                 features,
-                xy: [0.; 9],
-                xx: [0.; 9],
-                squared_error: [0.; 9],
+                xy: [0.; FEATURES],
+                xx: [0.; FEATURES],
+                squared_error: [0.; FEATURES],
                 null_error: 0.,
+                scored_frames: 0,
+                pending_quantity: [0; 2],
+                last_print_ns: 0,
+                incomplete: false,
+                incomplete_frames: 0,
             });
             return;
         };
@@ -215,6 +253,7 @@ impl Flow {
         } else {
             (-((ns - f.ns) as f64) * (f.joint_completed - 1) as f64 / f.joint_duration as f64).exp()
         };
+        f.scored_frames = f.scored_frames.saturating_add(1);
         f.null_error += movement * movement;
         for (i, &x) in f.features.iter().enumerate() {
             let forecast = if f.xx[i] > 0. {
@@ -291,6 +330,21 @@ impl Flow {
             let mean = f.joint_duration as f64 / (f.joint_completed - 1) as f64;
             features[8] = imbalance * mean / (mean + residual);
         }
+        if f.incomplete || f.last_print_ns > ns {
+            f.incomplete_frames = f.incomplete_frames.saturating_add(1);
+        } else {
+            let [sold, bought] = f.pending_quantity.map(|q| q as f64);
+            let normalizer = scale + sold + bought;
+            features[9] = (bought - sold) / normalizer;
+            if price == f.price && sold + bought > 0. {
+                let replenished =
+                    [0, 1].map(|i| (lots[i] - f.lots[i]) as f64 + f.pending_quantity[i] as f64);
+                features[10] = (replenished[0] - replenished[1]) / normalizer;
+            }
+        }
+        f.incomplete = false;
+        f.last_print_ns = 0;
+        f.pending_quantity = [0; 2];
         f.features = features;
         f.price = price;
         f.lots = lots;
@@ -299,6 +353,18 @@ impl Flow {
     }
 
     pub(super) fn metrics(&self, out: &mut Vec<(&'static str, i128)>) {
+        let (index, signal, loss, discounted) = self.forecast();
+        out.push(("flow_discounted", discounted as i128));
+        out.push(("flow_scored_frames", i128::from(self.scored_frames)));
+        out.push(("flow_incomplete_frames", i128::from(self.incomplete_frames)));
+        out.push(("flow_feature", index as i128));
+        out.push(("flow_direction_ppm", (signal * 1e6) as i128));
+        if self.scored_frames > 0 {
+            out.push((
+                "flow_mse_gain_ppm",
+                ((self.null_error - loss) * 1e6 / self.scored_frames as f64) as i128,
+            ));
+        }
         for (s, keys) in [
             [
                 "bid_age_ns",
@@ -366,20 +432,33 @@ impl Flow {
     }
 
     pub(crate) fn ask_first(&self) -> bool {
+        self.forecast().1 < 0.
+    }
+
+    fn forecast(&self) -> (usize, f64, f64, bool) {
+        let mut discounted = false;
+        let mut index = 0;
         let mut loss = self.null_error;
         let mut signal = 0.;
         for i in 0..self.xx.len() {
-            for (error, xy, xx) in [
-                (self.squared_error[i], self.xy[i], self.xx[i]),
-                (self.recent_error[i], self.recent_xy[i], self.recent_xx[i]),
+            for (recent, error, xy, xx) in [
+                (false, self.squared_error[i], self.xy[i], self.xx[i]),
+                (
+                    true,
+                    self.recent_error[i],
+                    self.recent_xy[i],
+                    self.recent_xx[i],
+                ),
             ] {
                 if xx > 0. && error < loss {
                     loss = error;
-                    signal = self.features[i] * xy;
+                    index = i + 1;
+                    discounted = recent;
+                    signal = (self.features[i] * xy / xx).clamp(-1., 1.);
                 }
             }
         }
-        signal < 0.
+        (index, signal, loss, discounted)
     }
 }
 #[cfg(test)]

@@ -39,7 +39,9 @@ pub struct MarketState {
 }
 impl MarketState {
     pub fn flow_metrics(&self, out: &mut Vec<(&'static str, i128)>) {
-        if let Some(flow) = &self.flow { flow.metrics(out); }
+        if let Some(flow) = &self.flow {
+            flow.metrics(out);
+        }
     }
 
     /// A state formed at `now_ns` from rest: the memory is empty until real
@@ -66,7 +68,9 @@ impl MarketState {
     /// an omitted stationary prehistory is the observed memory plus this
     /// decayed mean.
     fn initialize_prehistory(&mut self, law: &MarketLaw) -> Result<()> {
-        let Some(cut_ns) = self.omitted_prehistory_from_ns else { return Ok(()) };
+        let Some(cut_ns) = self.omitted_prehistory_from_ns else {
+            return Ok(());
+        };
         let cut = law.model_time(cut_ns)?;
         if cut > self.memory.time {
             return Err("omitted prehistory cut follows the market memory".into());
@@ -114,6 +118,9 @@ impl MarketState {
                 offset: 0,
             },
         )?;
+        if let Some(flow) = &mut self.flow {
+            flow.print(trade);
+        }
         self.last_trade_receive_ns = Some(trade.receive_ns);
         self.trades = self.trades.saturating_add(1);
         Ok(())
@@ -131,7 +138,7 @@ impl MarketState {
             match feature {
                 MarketFeature::Intercept => features.push(1.0),
                 MarketFeature::DepthImbalance { levels } => {
-                    let Some(value) = depth_imbalance(book,*levels,own_displayed)? else {
+                    let Some(value) = depth_imbalance(book, *levels, own_displayed)? else {
                         self.degrade("depth imbalance unavailable");
                         return Ok(());
                     };
@@ -139,7 +146,12 @@ impl MarketState {
                 }
             }
         }
-        super::flow::Flow::observe(&mut self.flow, book, own_displayed, features.get(1).copied().unwrap_or_default());
+        super::flow::Flow::observe(
+            &mut self.flow,
+            book,
+            own_displayed,
+            features.get(1).copied().unwrap_or_default(),
+        );
         self.features = features;
         self.initialize_prehistory(law)?;
         self.degraded = None;
@@ -159,41 +171,60 @@ pub fn depth_imbalance(
     levels: usize,
     own_displayed: &BTreeMap<(i64, i64), i128>,
 ) -> Result<Option<f64>> {
-    if levels == 0 { return Err("depth imbalance needs at least one level".into()); }
+    if levels == 0 {
+        return Err("depth imbalance needs at least one level".into());
+    }
     let mut value = None;
-    walk_depth(book,own_displayed,own_displayed,levels,|n,total| {
-        if n == levels { value = total.and_then(imbalance); }
+    walk_depth(book, own_displayed, own_displayed, levels, |n, total| {
+        if n == levels {
+            value = total.and_then(imbalance);
+        }
     });
     Ok(value)
 }
 
 /// External cumulative imbalance at dyadic scales plus the installed
 /// scale. The book itself remains full depth. Never infer a missing level.
-pub fn depth_imbalances(book: &Book, own_displayed: &BTreeMap<(i64, i64), i128>,
-    certain: &BTreeMap<(i64, i64), i128>, installed: usize)
-    -> BTreeMap<usize, Option<f64>>
-{
+pub fn depth_imbalances(
+    book: &Book,
+    own_displayed: &BTreeMap<(i64, i64), i128>,
+    certain: &BTreeMap<(i64, i64), i128>,
+    installed: usize,
+) -> BTreeMap<usize, Option<f64>> {
     let mut out = BTreeMap::new();
-    walk_depth(book,own_displayed,certain,usize::MAX,|levels,total| {
+    walk_depth(book, own_displayed, certain, usize::MAX, |levels, total| {
         if levels.is_power_of_two() || levels == installed {
-            out.insert(levels,total.and_then(imbalance));
+            out.insert(levels, total.and_then(imbalance));
         }
     });
     out
 }
 
-fn imbalance([b,a]: [i128;2]) -> Option<f64> {
-    (b+a > 0).then(|| (b-a) as f64 / (b+a) as f64)
+fn imbalance([b, a]: [i128; 2]) -> Option<f64> {
+    (b + a > 0).then(|| (b - a) as f64 / (b + a) as f64)
 }
 
 // The same coverage and own-quantity subtraction feeds fitting and
 // live projection. The live call stops at its installed level.
-fn walk_depth(book: &Book, own_displayed: &BTreeMap<(i64,i64),i128>,
-    certain: &BTreeMap<(i64,i64),i128>, limit: usize,
-    mut observe: impl FnMut(usize,Option<[i128;2]>)) {
-    let (Some(coverage), None) = (&book.coverage, &book.invalid) else { return };
-    let bids = book.bids.iter().rev().take_while(|(price, _)| **price >= coverage.bid_floor);
-    let asks = book.asks.iter().take_while(|(price, _)| **price <= coverage.ask_ceiling);
+fn walk_depth(
+    book: &Book,
+    own_displayed: &BTreeMap<(i64, i64), i128>,
+    certain: &BTreeMap<(i64, i64), i128>,
+    limit: usize,
+    mut observe: impl FnMut(usize, Option<[i128; 2]>),
+) {
+    let (Some(coverage), None) = (&book.coverage, &book.invalid) else {
+        return;
+    };
+    let bids = book
+        .bids
+        .iter()
+        .rev()
+        .take_while(|(price, _)| **price >= coverage.bid_floor);
+    let asks = book
+        .asks
+        .iter()
+        .take_while(|(price, _)| **price <= coverage.ask_ceiling);
     let mut total = [0i128; 2];
     let mut known = true;
     let has_own = !own_displayed.is_empty() || !certain.is_empty();
@@ -213,7 +244,7 @@ fn walk_depth(book: &Book, own_displayed: &BTreeMap<(i64,i64),i128>,
                 total[i] += q;
             }
         }
-        observe(index+1,known.then_some(total));
+        observe(index + 1, known.then_some(total));
     }
 }
 
@@ -260,7 +291,13 @@ impl Touch {
         tick: i64,
         lot: i64,
     ) -> Result<Self> {
-        Self::of_book_with(book, |side, price| own_displayed.get(&(side, price)).copied().unwrap_or(0), mark, tick, lot)
+        Self::of_book_with(
+            book,
+            |side, price| own_displayed.get(&(side, price)).copied().unwrap_or(0),
+            mark,
+            tick,
+            lot,
+        )
     }
 
     /// `of_book` with the own displayed quantity at (side, price atoms)
@@ -277,7 +314,10 @@ impl Touch {
         if book.invalid.is_some() {
             return Err("canonical book invalid".into());
         }
-        let coverage = book.coverage.as_ref().ok_or("canonical book lacks coverage")?;
+        let coverage = book
+            .coverage
+            .as_ref()
+            .ok_or("canonical book lacks coverage")?;
         if tick <= 0 || lot <= 0 || !mark.valid() {
             return Err("invalid units or mark".into());
         }
@@ -303,12 +343,8 @@ impl Touch {
             .filter(|(_, q)| *q > 0);
         let (bid, bid_depth) = bids.next().ok_or("no external bid within coverage")?;
         let (ask, ask_depth) = asks.next().ok_or("no external ask within coverage")?;
-        let (bid_next, bid_next_depth) = bids
-            .next()
-            .unwrap_or((coverage.bid_floor - tick, 0));
-        let (ask_next, ask_next_depth) = asks
-            .next()
-            .unwrap_or((coverage.ask_ceiling + tick, 0));
+        let (bid_next, bid_next_depth) = bids.next().unwrap_or((coverage.bid_floor - tick, 0));
+        let (ask_next, ask_next_depth) = asks.next().unwrap_or((coverage.ask_ceiling + tick, 0));
         if bid % tick != 0 || ask % tick != 0 || bid >= ask {
             return Err("crossed or off-tick external touch".into());
         }
@@ -316,7 +352,10 @@ impl Touch {
             bid_ticks: bid / tick,
             ask_ticks: ask / tick,
             depth_lots: [bid_depth, ask_depth],
-            next_gap_ticks: [((bid - bid_next) / tick).max(1), ((ask_next - ask) / tick).max(1)],
+            next_gap_ticks: [
+                ((bid - bid_next) / tick).max(1),
+                ((ask_next - ask) / tick).max(1),
+            ],
             next_depth_lots: [bid_next_depth, ask_next_depth],
             mark_ticks,
             mark_floor_ticks: mark.floor_ticks(tick)?,

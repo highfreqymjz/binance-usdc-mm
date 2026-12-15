@@ -95,3 +95,5 @@
 完整观测窗口按百万分比输出可用份额 `available_share_ppm` 和可用时已挂单份额 `resting_share_ppm`。当前核账目标和换算仍有效时，按剩余目标速率投影同样长的窗口，输出 `projected_target_atoms`。该投影超过在险机会额时标记 `resting_capacity_shortfall`。在险机会额为正时报告 `required_resting_capture_ppm`，保留超过百万的数值。任一已知成交缺口或普通量未归类会停止比率推断。该投影不含未来市场变化、精确排位或成交质量。
 
 `bid`、`ask` 和 `joint` 的 `age_ns` 是最后深度水位的价格年龄。`residual_mean_ns` 条件于存活超过 `landmark_ns`，时间点取不超过当前年龄的最大二次幂纳秒。`age_gain_ns2` 是条件均值相对无年龄均值的逐时间点平方误差改善。`recovery_wait_ns` 和 `recovery_ppm` 描述尚未恢复的价量，已完成次数和平均等待单列。它们是当前连续观察段的状态，不能当作各经营窗口新增事件数。
+
+`flow_feature` 为当前方向提案来源。0 是零方向，1–11 依次表示触价失衡、所选深度失衡、OFI、同价净增加、买价年龄、卖价年龄、恢复、双侧剩余寿命差、联合寿命交互、触价普通成交压力、同价全服务假设下的净补充差。`flow_direction_ppm` 是有符号方向预测。非零来源的 `flow_discounted` 为 1 表示按联合寿命衰减拟合，为 0 表示累计拟合。`flow_mse_gain_ppm` 是入选模型相对零方向的历史前瞻均方误差改善，存在择优偏差。成交与深度仅按接收顺序分窗，没有共同交易所序号，不能据此认定实际队列补充或撤单。`flow_incomplete_frames` 单列缺失普通成交量或接收顺序无法对齐的窗口，相关特征在此时不提供方向。
