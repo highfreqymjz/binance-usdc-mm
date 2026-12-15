@@ -412,17 +412,18 @@ pub(crate) fn quoting_rig_configured(
 fn market_rig(
     name: &str, edit: impl FnOnce(&mut mm_core::risk::RiskMandate), observe_counters: bool, busy: bool,
 ) -> RigResult<(Rig, std::sync::Arc<mm_core::control::model::Model>, u64)> {
-    market_rig_at(name, edit, observe_counters, busy, None)
+    market_rig_at(name, edit, observe_counters, busy, None, 0)
 }
 
 fn market_rig_at(
     name: &str, edit: impl FnOnce(&mut mm_core::risk::RiskMandate), observe_counters: bool, busy: bool,
-    archive_touch: Option<[i64; 4]>,
+    archive_touch: Option<[i64; 4]>, taker_millibp: i64,
 ) -> RigResult<(Rig, std::sync::Arc<mm_core::control::model::Model>, u64)> {
     let mut mandate = mandate();
     mandate.operating = Some(mm_core::risk::OperatingAuthorization {});
     edit(&mut mandate);
     let mut config = config_with(mandate)?;
+    config.contract.fee_schedule.as_mut().ok_or("missing rig schedule")?.taker_fee_millibp = taker_millibp;
     // Use the same dimensions as the exchangeInfo reply and the WS pool.
     use mm_core::request_budget::{Limit, ManagedRequests};
     let mut limits = crate::binance_request_load::parse_limits(&Rig::exchange_info())?;
@@ -1206,6 +1207,25 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn translated_book_rechecks_the_monetary_operator() -> RigResult {
+        let (r,model,_) = market_rig_at("start-book", |_| {}, true, false, Some([100,6,102,4]), 0)?;
+        let (first,solve,_,_) = solve_quoting_release(&r,&model,None)?;
+        let prior = mm_core::engine::IncumbentRelease { model: &model,
+            solve: solve.as_ref().unwrap(), table: first.released.as_ref().unwrap() };
+        let (b,next,_) = market_rig_at("next-book", |_| {}, true, false, Some([101,6,103,4]), 0)?;
+        let (second,priced,_,_) = solve_quoting_release(&b,&next,Some(prior))?;
+        let prior = mm_core::engine::IncumbentRelease { model: &next,
+            solve: priced.as_ref().unwrap(), table: second.released.as_ref().unwrap() };
+        let (c,last,_) = market_rig_at("last-book", |_| {}, true, false, Some([102,6,104,4]), 0)?;
+        let (_,again,_,_) = solve_quoting_release(&c,&last,Some(prior))?;
+        let m = again.unwrap().metrics();
+        eprintln!("book shift {} -> {} steps={}", priced.unwrap().metrics().stages.changed_rows,
+            m.stages.changed_rows,m.stages.poisson_steps);
+        assert!(m.stages.changed_rows > 0);
+        Ok(())
+    }
+
     /// An existing value with exact wealth coordinates must be rebuilt
     /// until there is a proof that it covers the new economic cut.
     #[test]
@@ -1232,10 +1252,50 @@ mod tests {
         encoded["proposal"] = proposal;
         encoded["reference"] = json!([]);
         assert!(rejects(&table, encoded));
-        let (_, warm, _, _) = solve_quoting_release(&rig, &model, Some(incumbent()))?;
-        let warm = warm.ok_or("no warm release")?.metrics();
-        assert!(warm.stages.reused_generator_rows > 0, "{warm:?}");
-        eprintln!("incremental reused={} rows={}", warm.stages.reused_generator_rows, warm.canonical_states);
+        let (next, warm, _, _) = solve_quoting_release(&rig, &model, Some(incumbent()))?;
+        let renewal = warm.ok_or("no warm release")?;
+        let warm = renewal.metrics();
+        assert!(warm.stages.reused_generator_rows > 0 && warm.stages.residual_rows > 0, "{warm:?}");
+        assert!(warm.candidates_total > solve.metrics().candidates_total);
+        let prior = mm_core::engine::IncumbentRelease { model: &model, solve: &renewal,
+            table: next.released.as_ref().ok_or("missing wider table")? };
+        let (_, deeper, _, _) = solve_quoting_release(&rig, &model, Some(prior))?;
+        let deep = deeper.ok_or("no frontier renewal")?.metrics();
+        eprintln!("incremental reused={} values={} rows={} deeper={} priced={} -> {}",
+            warm.stages.reused_generator_rows, warm.stages.residual_rows, warm.canonical_states,
+            deep.canonical_states, warm.currently_covered_states, deep.currently_covered_states);
+        assert_eq!(deep.candidates_total, warm.candidates_total);
+        assert!(deep.stages.reused_generator_rows > 0 && deep.currently_covered_states > warm.currently_covered_states, "{deep:?}");
+        let mut shifted = (*model).clone();
+        shifted.market.parameters.channels[0].cap *= 1.0 + 1e-9;
+        let digest = mm_core::joint::controller::fingerprint(&shifted.market.parameters)?;
+        shifted.market.parameters_sha256 = digest.clone();
+        shifted.market.conditional_exposure.parameters_sha256 = digest;
+        let (updated, repriced, _, _) = solve_quoting_release(&rig, &shifted, Some(incumbent()))?;
+        let moved = repriced.ok_or("missing repriced release")?.metrics();
+        eprintln!("Hawkes changed={} steps={}", moved.stages.changed_rows, moved.stages.poisson_steps);
+        assert_eq!(moved.stages.reused_generator_rows, 0);
+        assert!(moved.stages.changed_rows > 0);
+        eprintln!("Hawkes retained={} hits={}", moved.stages.retained_predictions, moved.stages.template_hits);
+        assert!(moved.stages.retained_predictions > 0 && moved.stages.template_hits > 0);
+        // Force an actual support change on the same committed ledger.
+        // The next solve must rebuild the original marks from scratch.
+        let mut different = shifted.clone();
+        for channel in &mut different.market.parameters.channels {
+            channel.marks.bins[0].lower = 2;
+            channel.marks.bins[0].upper = 2;
+            channel.marks.tail_start = 3;
+        }
+        let hash = mm_core::joint::controller::fingerprint(&different.market.parameters)?;
+        different.market.parameters_sha256 = hash.clone();
+        different.market.conditional_exposure.parameters_sha256 = hash;
+        let (_, alt, _, _) = solve_quoting_release(&rig, &different, None)?;
+        assert_eq!(alt.ok_or("no different release")?.metrics().stages.retained_predictions, 0);
+        let (rebuilt, fresh, _, _) = solve_quoting_release(&rig, &shifted, Some(incumbent()))?;
+        assert_eq!(fresh.ok_or("no rebuilt release")?.metrics().stages.retained_predictions, 0);
+        assert!(updated.released.is_some());
+        assert!(serde_json::to_vec(&updated.released)? == serde_json::to_vec(&rebuilt.released)?,
+            "rebound Hawkes rates changed the release relative to a cold mark rebuild");
         rig.account_health(now + 1_000_000, 60_000_000_000, 101, 10_000, 10_000, None)?;
         let (again, fresh, refresh, _) = solve_quoting_release(&rig, &model, Some(incumbent()))?;
         assert_eq!(fresh.ok_or("no fresh release")?.metrics().stages.reused_generator_rows, 0);
@@ -1251,12 +1311,23 @@ mod tests {
 // displayed sizes are observed. All other inputs use the TESTUSDC rig.
 #[test]
 fn archived_touch_coverage() -> RigResult<()> {
+    audit_touches(0)
+}
+
+#[test]
+fn archived_exit_costs() -> RigResult<()> {
+    audit_touches(4_000)
+}
+
+fn audit_touches(taker_millibp: i64) -> RigResult<()> {
     for (id, touch) in [
         (4307086438591_u64, [192297, 5, 192298, 391]),
         (4307083483062, [192324, 824, 192326, 5]),
         (4307087092328, [192374, 14, 192377, 312]),
     ] {
-        let (rig, _, now) = market_rig_at("archive", |_| {}, true, true, Some(touch))?;
+        let (rig, _, now) = market_rig_at("archive", |_| {}, true, true, Some(touch), taker_millibp)?;
+        assert_eq!(rig.engine.state().config.contract.fee_schedule.as_ref().unwrap().taker_fee_millibp, taker_millibp);
+        eprintln!("archive taker millibp={taker_millibp}");
         let metrics = rig.initial_solve.as_ref().ok_or("missing initial solve")?.metrics();
         let (state, cut) = rig.engine.shared_cut()?;
         let record = state.decide(now, cut, |_| Ok(()))?;

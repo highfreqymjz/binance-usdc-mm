@@ -10,6 +10,9 @@ pub(crate) mod placement;
 mod evidence_checkpoint;
 
 pub(crate) mod host;
+
+/// Persistent own-evidence format used by the operator's cold switch.
+pub const LEARNING_CHECKPOINT: &str = "trader-learning-v23.json.gz";
 pub(crate) mod resource_pressure;
 
 use crate::{

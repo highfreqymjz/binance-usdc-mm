@@ -174,7 +174,7 @@ watchdog 预检、状态检查和 WAL 分叉使用同一检查点书签读取逻
 
 交还操作须满足（主机脚本不在仓库内，按此核对）：
 
-- 保留实例状态目录下的 `trader-learning-v22.json.gz`，不随旧主 WAL 一起删除或移走。文件缺失时走第 3 种结果。
+- 保留实例状态目录下的 `trader-learning-v23.json.gz`，不随旧主 WAL 一起删除或移走。文件缺失时走第 3 种结果。
 - 提升应急账本时保留旧主账本的 Core 检查点文件（`core.wal.ckpt*`，与提升后的检查点同名规则、同目录）。应急 WAL 尚未回收分叉前缀时，其首条记录紧接检查点 C，Trader 可用 C 的状态做第 1 种连续恢复；这些旧检查点不被 Core 选作恢复起点（有更新的应急检查点），下一次 Core 检查点完成时按保留数清除。
 - 接管后尽早交还。应急进程写满保留数的检查点后会回收更早的 WAL，分叉前缀和应急初期记录随之不可读，只能得到第 2 种结果；缺口内的账务事实仍在 Core 账本和检查点里，只是学习统计无法逐条观察。
 - 启动后核对 `learning.continued_from`、`learning.unobserved`、`learning.history_lost` 与 `execution_law_withheld`，并确认随后写出的学习检查点落在当前账本的切面上（Trader 在第 2、3 种结果后会立即请求一次检查点）。
@@ -196,7 +196,7 @@ watchdog 预检、状态检查和 WAL 分叉使用同一检查点书签读取逻
 | `bash deploy/bin/mm-deploy.sh stop HOST` | 撤单、reduce-only 清仓至零、核账后停机。仅本次 systemd 调用的可信 receipt、干净且平仓且无接管才停 Watchdog，否则保持保护；已停止/失败且 Watchdog 正在接管的实例按现有 switch/handback 规则处理。 |
 | `bash deploy/bin/mm-deploy.sh restart HOST` | stop 后 start。 |
 | `bash deploy/bin/mm-deploy.sh status HOST` | 当前发布、服务、内存与最近停机报告。 |
-| `bash deploy/bin/mm-deploy.sh update HOST OUT_DIR --toolchain VERSION` | 冷升级：从当前源码构建完整发布（不混用旧二进制与新脚本）、上传、停机、安装切换、启动。持久版本相同则恢复状态；模型/快照统计版本变化则把学习缓存移入 `archive/` 并重新学习；Core 状态版本变化则把已平仓停机的实例目录整体归档到 `/var/lib/mm-retired/`（WAL 与账务保留），新实例以新 WAL 启动。 |
+| `bash deploy/bin/mm-deploy.sh update HOST OUT_DIR --toolchain VERSION` | 从干净源码构建、上传并校验，先在目标机预装，再比较新旧持久版本。Core 状态格式不匹配时在停机前退出。模型或快照版本变化时，在原平仓、核账和交还之后由新二进制严格重放最终 WAL。重放失败或无法确认零敞口时不切换、不删缓存，保留原账本并单独迁移。切换后按新程序声明的文件名清除过期学习缓存和临时文件，模型或统计版本改变时重学。保留 env、WAL 与账务，不自动新建账本。操作结束清理本次已校验的上传目录。 |
 
 人工解除停机统一用 `clear-halt`：`compliance --state-dir DIR --sha256 SHA256` 封存复核过的合规文件；`request-cooldown --config CONFIG --blocked-until-ms MS --note NOTE` 在停机且持有 WAL 写锁时解除匹配的冷却；`operator --config CONFIG --halt REASON --confirm-halt REASON --note NOTE` 仅解除 `external_algo_order` 或 `margin_call`，解除后重新核账。
 

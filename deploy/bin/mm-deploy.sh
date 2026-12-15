@@ -18,12 +18,9 @@
 #          orders, reconcile and exit. The Watchdog is stopped only after a
 #          clean flat stop; otherwise it keeps protecting what is left.
 # restart  stop, then start.
-# update   cold upgrade: build and upload the release, stop, install and
-#          switch, then start. Same persistent versions: the state resumes.
-#          A changed model/snapshot/statistics version: the learning cache is
-#          set aside and relearned. A changed Core state version: the stopped
-#          (flat) instance directory is archived whole (WAL and accounting
-#          kept) and a new instance starts with a new WAL.
+# update   verify and stage before stopping. Resume the ledger in place.
+#          Delete obsolete learning caches after a successful switch.
+#          Incompatible ledgers require a separate accounting migration.
 # status   release, services, memory and the last stop report.
 set -euo pipefail
 usage() {
@@ -103,14 +100,16 @@ print(head, report["head_sha256"])'
 }
 
 handback_exposure() {
-  as_mm "$bin/exchange-connectors" --venue "$(as_mm printenv VENUE)" \
+  local reader=$bin/exchange-connectors
+  if (( $# == 2 )); then reader=$2; fi
+  sudo -n -u mm "$reader" --venue "$(as_mm printenv VENUE)" \
       --environment live --symbol "$(as_mm printenv SYMBOL)" \
       wal-exposure --wal "$1" | python3 -I -c '
 import json, sys
 e = json.load(sys.stdin)
 print(e, file=sys.stderr)
-sys.exit(0 if e["position_confirmed"] is True and e["position"] == 0
-         and e["live_orders"] == 0 and e["pending_commands"] == 0 else 1)'
+flat = all(type(e.get(k)) is int and e[k] == 0 for k in ("position", "live_orders", "pending_commands"))
+sys.exit(0 if e.get("position_confirmed") is True and flat else 1)'
 }
 
 handback_fail() {
@@ -367,52 +366,71 @@ versions() {
   "$1" --venue binance --environment live --symbol VERSIONS versions
 }
 
-# Install the uploaded release and handle persistent-format changes. The
-# instance is stopped (flat) before this runs.
-do_switch() {
-  dest=$1
-  old='{}'
-  instance_state=fresh
-  if [[ -d $dir ]]; then
-    instance_state=existing
-    old=$(versions "$bin/exchange-connectors")
-  fi
-  new=$(versions "$dest/bin/exchange-connectors")
-  stamp=$(date -u +%Y%m%dT%H%M%SZ)
-  change=$(python3 -I -c '
-import json, sys
-old, new = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+# Compare the installed bytes before interrupting either authority.
+check_versions() {
+  python3 -I - "$@" <<'PYVERS'
+import json, re, sys
+old, new = map(json.loads, sys.argv[1:3])
 for v in ([old, new] if sys.argv[3] == "existing" else [new]):
     if not all(type(v.get(k)) is int for k in ("state", "snapshot", "model", "online_stats")):
-        sys.exit("persistent versions unavailable; refusing switch")
-if not old or old.get("state") != new.get("state") or old.get("snapshot") != new.get("snapshot"):
-    print("state")
-elif any(old.get(k) != new.get(k) for k in ("model", "online_stats")):
-    print("model")
-else:
-    print("same")' "$old" "$new" "$instance_state")
-  # A format change must not archive a promoted but unreconciled ledger.
-  if [[ $change == state && ( -e $dir/emergency/core.wal || -e $dir/handback.pending || -e $dir/handback.json ) ]]; then
-    echo "the Core state version changes while a watchdog takeover is present: not switching" >&2
-    exit 3
-  fi
-  bash "$dest/bin/mm-release-install.sh" --release "$dest" --switch
+        sys.exit("persistent versions unavailable")
+if old and old["state"] != new["state"]:
+    sys.exit("incompatible ledger format: reconcile and migrate before switching, WAL retained")
+checkpoint = new.get("learning_checkpoint")
+if not isinstance(checkpoint, str) or not re.fullmatch(r"trader-learning-v[0-9]+\.json\.gz", checkpoint):
+    sys.exit("invalid learning checkpoint identity")
+reset = any(old.get(k) != new[k] for k in ("model", "online_stats"))
+# Old records may contain a serialized model even without any control
+# installation. A change in these versions requires actual strict replay.
+replay = bool(old) and any(old[k] != new[k] for k in ("model", "snapshot"))
+print(checkpoint, int(reset), int(replay))
+PYVERS
+}
+
+cleanup_learning() {
   [[ -d $dir ]] || return 0
-  case $change in
-    state)
-      install -d -m 0700 /var/lib/mm-retired
-      mv -- "$dir" "/var/lib/mm-retired/$instance-$stamp"
-      echo "Core state version changed: archived the instance to /var/lib/mm-retired/$instance-$stamp; a new instance starts with a new WAL"
-      ;;
-    model)
-      if [[ -f $dir/model_lifecycle.json ]]; then
-        install -d -o mm -g mm -m 0750 "$dir/archive"
-        mv -- "$dir/model_lifecycle.json" "$dir/archive/model_lifecycle.$stamp.json"
-      fi
-      echo "model version changed: learning cache set aside; the model is relearned"
-      ;;
-    same) echo "persistent versions unchanged: the state resumes" ;;
-  esac
+  python3 -I - "$dir" "$@" <<'PYCACHE'
+import os, re, stat, sys
+directory, current, reset = sys.argv[1:]
+fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+targets = []
+for name in os.listdir(fd):
+    match = re.fullmatch(r"(trader-learning-v[0-9]+\.json\.gz)(\.partial)?", name)
+    if match and (reset == "1" or match[1] != current or match[2]):
+        targets.append(name)
+if reset == "1" or any(name.endswith(".gz") for name in targets):
+    targets.extend(n for n in os.listdir(fd) if n in ("model_lifecycle.json", "model_lifecycle.json.partial"))
+for name in targets:
+    if not stat.S_ISREG(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+        sys.exit("unexpected non-file learning cache")
+for name in targets:
+    os.unlink(name, dir_fd=fd)
+if targets:
+    os.fsync(fd)
+os.close(fd)
+PYCACHE
+}
+
+verify_transition() {
+  [[ $replay == 1 ]] || return 0
+  # Never race the writer. Read the final promoted ledger after both
+  # services stopped, before changing current or deleting any cache.
+  [[ -f $dir/core.wal && ! -L $dir/core.wal ]] &&
+    handback_exposure "$dir/core.wal" "$staged/bin/exchange-connectors" ||
+    { echo "candidate cannot confirm the stopped ledger, retaining current release" >&2; return 3; }
+}
+
+stage_release() {
+  local dest=$1 old='{}' state=fresh result new
+  bash "$dest/bin/mm-release-install.sh" --release "$dest"
+  staged=/opt/mm/releases/$(basename "$dest")
+  if [[ -d $dir ]]; then
+    state=existing
+    old=$(versions "$bin/exchange-connectors")
+  fi
+  new=$(versions "$staged/bin/exchange-connectors")
+  result=$(check_versions "$old" "$new" "$state")
+  read -r checkpoint reset_learning replay <<< "$result"
 }
 
 operation=$1
@@ -425,12 +443,15 @@ case $operation in
   # A takeover is handed back before the install, which runs with every mm
   # unit stopped. The trap remains armed from handback through startup.
   switch)
+    stage_release "$1"
     do_stop
     if [[ -e $dir/emergency/core.wal || -f $dir/handback.pending ]]; then
       protect_on_exit=1
       handback
     fi
-    do_switch "$1"
+    verify_transition
+    bash "$staged/bin/mm-release-install.sh" --release "$staged" --switch
+    cleanup_learning "$checkpoint" "$reset_learning"
     do_start ;;
   *) exit 64 ;;
 esac
@@ -457,6 +478,22 @@ case $operation in
     [[ $release =~ ^[0-9a-f]{64}$ ]] || { echo 'invalid build result' >&2; exit 1; }
     dest=$(bash "$here/mm-release-upload.sh" "$out/$release" "$host")
     [[ $dest =~ ^/var/tmp/mm-upload\.[A-Za-z0-9]{10}/[0-9a-f]{64}$ && ${dest##*/} == "$release" ]] || exit 1
+    # Drop only the fresh, verified upload as its SSH owner.
+    cleanup_upload() {
+      ssh -o BatchMode=yes "$host" "python3 -I - '$dest'" <<'PYCLEAN'
+import pathlib, shutil, sys
+path = pathlib.Path(sys.argv[1])
+if path.parent.is_symlink() or path.is_symlink() or not shutil.rmtree.avoids_symlink_attacks:
+    sys.exit("unsafe upload path")
+for folder in (path, path / "bin", path / "systemd"):
+    if folder.is_symlink():
+        sys.exit("unsafe upload directory")
+    folder.chmod(0o700)
+shutil.rmtree(path)
+path.parent.rmdir()
+PYCLEAN
+    }
+    trap 'cleanup_upload || echo "upload cleanup failed" >&2' EXIT
     server switch "$dest"
     ;;
   *) usage ;;

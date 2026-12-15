@@ -127,6 +127,21 @@ impl Interval {
         )
     }
 
+    /// Enclose a + p*x with one correctly rounded operation per endpoint.
+    /// Probability weights select the extreme endpoints by sign. Preserve
+    /// exact zeros (including cash-neutral cycles) and reject overflow.
+    #[inline]
+    pub(super) fn weighted(self, p: Self, x: Self) -> Result<Self> {
+        self.validate()?;
+        p.validate()?;
+        x.validate()?;
+        if p.lower < 0.0 || p == Self::point(1.) { return self.add(p.mul(x)?); }
+        if x == Self::point(0.) || p.upper == 0. { return Ok(self); }
+        let lo = if x.lower < 0. { p.upper } else { p.lower };
+        let hi = if x.upper < 0. { p.lower } else { p.upper };
+        Self::rounded(x.lower.mul_add(lo, self.lower), x.upper.mul_add(hi, self.upper))
+    }
+
     pub(super) fn square(self) -> Result<Self> {
         self.validate()?;
         let minimum = if self.contains(0.0) { 0.0 } else { self.lower.abs().min(self.upper.abs()) };
@@ -434,6 +449,19 @@ pub(crate) fn log_ratio_series(z: Interval) -> Result<Interval> {
 #[cfg(test)]
 mod weight_tests {
     use super::Interval as I;
+
+    #[test]
+    fn weighted_accumulation_encloses_signed_corners() {
+        let a = I::new(-0.25, 0.75).unwrap();
+        for (l,h) in [(-3., -1.), (-1., 3.), (0., 0.), (1., 4.)] {
+            let x = I::new(l,h).unwrap();
+            let result = a.weighted(I::new(0.125, 0.5).unwrap(), x).unwrap();
+            for u in [l,h] { for w in [0.125,0.5] {
+                assert!(result.contains(-0.25 + u*w) && result.contains(0.75 + u*w));
+            }}
+        }
+        assert!(a.weighted(I::point(f64::INFINITY), I::point(0.)).is_err());
+    }
 
     #[test]
     fn signed_cash_times_probability_matches_all_four_corners() {
