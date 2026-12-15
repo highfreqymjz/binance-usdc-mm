@@ -1702,8 +1702,7 @@ impl Driver {
                     Some(Kind::Deadman)
                 }
                 Work::CancelAllVenue { algo }
-                    if cfg!(feature = "live-orders")
-                        && !engine.state().pending_commands().any(|(id, intent)| {
+                    if !engine.state().pending_commands().any(|(id, intent)| {
                             self.route_ready(intent) && engine.state().safety_sendable(id, now)
                         }) =>
                 {

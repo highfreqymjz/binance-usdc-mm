@@ -157,14 +157,15 @@ impl Information {
         label: impl Fn(Option<f64>) -> Option<ScalarLabel<L>>,
     ) {
         self.discount(now_ns, forgetting, key);
-        let labels: [Option<ScalarLabel<L>>; CANDIDATES] = std::array::from_fn(|candidate| label(self.copies[candidate].estimate(prior)));
+        let estimates = self.copies.each_ref().map(|copy| copy.estimate(prior));
+        let labels = estimates.map(label);
         let paths: [Option<(f64, f64, f64, f64)>; CANDIDATES] = std::array::from_fn(|candidate| {
             let (copy, label) = (&self.copies[candidate], labels[candidate].as_ref()?);
             let total = prior.0 + copy.information;
             if !(total > 0.0 && label.score.is_finite() && label.fisher.is_finite() && label.fisher > 0.0) {
                 return None;
             }
-            let estimate = (prior.1 + copy.vector) / total;
+            let estimate = estimates[candidate]?;
             let sensitivity = (copy.d_vector - estimate * copy.d_information) / total;
             sensitivity.is_finite().then_some((estimate, sensitivity, label.score, label.fisher))
         });
@@ -2541,17 +2542,15 @@ struct MatchedMarkout {
 
 impl MatchedMarkout {
     fn observe(&mut self, contract: &mm_core::contracts::Contract,
-        trade: &mm_core::ledger::Trade, touch: Option<[i64;2]>) {
+        trade: &mm_core::ledger::Trade, touch: Option<[i64;2]>, amounts: FillAmounts) {
         let sample = || -> Option<[Interval;3]> {
             let [bid,ask] = touch?;
             if trade.maker != Some(true) || trade.forced_close_reason.is_some()
                 || bid <= 0 || ask < bid || trade.quantity <= 0 || !matches!(trade.side, -1 | 1)
             { return None; }
-            let scale = Interval::from_integer(10_i128.checked_pow(contract.money_decimals.into())?);
+            let FillAmounts { entry, fee, scale } = amounts;
             let money = |price| Interval::from_integer(contract.notional(price,trade.quantity).ok()?)
                 .div_positive(scale).ok();
-            let entry = money(trade.price)?;
-            let fee = booked_fee(contract,trade)?;
             let exit = [money(bid)?,money(ask)?];
             let mid = exit[0].add(exit[1]).ok()?.scale(0.5).ok()?;
             let net = |x: Interval| x.sub(entry).ok()?.scale(trade.side as f64).ok()?.sub(fee).ok();
@@ -2644,21 +2643,25 @@ pub(super) struct DecisionLabels {
     service: super::service::ServiceCalibration,
 }
 
-/// A booked trade's exact ledger fee in money, enclosed
-/// from the integer money atoms and the finer ledger residual. A rebate is
-/// negative. None while the fee is not booked or its scale cannot be read.
-fn booked_fee(
-    contract: &mm_core::contracts::Contract,
-    trade: &mm_core::ledger::Trade,
-) -> Option<Interval> {
-    let fee = trade.fee?;
-    let money_units = 10_i128.checked_pow(u32::from(contract.money_decimals))?;
-    let residual_units = 10_i128.checked_pow(u32::from(mm_core::RESIDUAL_DECIMALS))?;
-    Interval::from_integer(fee)
-        .div_positive(mm_core::control::interval::Interval::from_integer(money_units)).ok()?
-        .add(mm_core::control::interval::Interval::from_integer(trade.fee_residual)
-            .div_positive(mm_core::control::interval::Interval::from_integer(residual_units)).ok()?)
-        .ok()
+/// A single ledger conversion shared by cash, fee calibration and both exit marks.
+#[derive(Clone, Copy)]
+struct FillAmounts {
+    entry: Interval,
+    fee: Interval,
+    scale: Interval,
+}
+
+impl FillAmounts {
+    fn of(contract: &mm_core::contracts::Contract, trade: &mm_core::ledger::Trade) -> Option<Self> {
+        let scale = Interval::from_integer(10_i128.checked_pow(contract.money_decimals.into())?);
+        let entry = Interval::from_integer(contract.notional(trade.price, trade.quantity).ok()?)
+            .div_positive(scale).ok()?;
+        let residual_units = 10_i128.checked_pow(u32::from(mm_core::RESIDUAL_DECIMALS))?;
+        let fee = Interval::from_integer(trade.fee?).div_positive(scale).ok()?
+            .add(Interval::from_integer(trade.fee_residual)
+                .div_positive(Interval::from_integer(residual_units)).ok()?).ok()?;
+        Some(Self { entry, fee, scale })
+    }
 }
 
 impl DecisionLabels {
@@ -2953,42 +2956,36 @@ impl DecisionLabels {
                 link.record_maturity(&label, cash, cut.0);
             }
         }
-        if label.action == LabelAction::Keep
-            && !label.endpoint_interrupted
-            && let Some(closed) = &label.closed
-            && !closed.clock_interrupted && !closed.needs_history
-            && closed.competing_commands.is_empty()
-            && let Some(condition) = label.service_window.condition[0]
-            && let Some(ahead) = label.service_window.ahead[0].as_ref()
-            && let Ok(filled) = u64::try_from(label.filled_lots)
-            && let Some(control) = state.control.as_ref()
-        {
-            self.service.observe(condition, filled, ahead, closed.observed_ns, queue_forgetting,
-                control.continuation.inventory_boundary.maximum_solver_work,
-                state.calibration_index_budget_bytes() as usize);
-        }
         if !label.endpoint_interrupted
             && let Some(closed) = &label.closed
             && !closed.clock_interrupted && !closed.needs_history
             && closed.competing_commands.is_empty()
-            && let Some(condition) = label.service_window.condition[1]
-            && let Some(ahead) = label.service_window.ahead[1].as_ref()
-            && let Some(other) = &label.other
-            && let Ok(filled) = u64::try_from(other.filled_lots)
             && let Some(control) = state.control.as_ref()
         {
-            self.service.observe(condition, filled, ahead, closed.observed_ns, queue_forgetting,
-                control.continuation.inventory_boundary.maximum_solver_work,
-                state.calibration_index_budget_bytes() as usize);
+            let fills = [
+                (label.action == LabelAction::Keep).then_some(label.filled_lots),
+                label.other.as_ref().map(|other| other.filled_lots),
+            ];
+            let budget = state.calibration_index_budget_bytes() as usize;
+            for (slot, lots) in fills.into_iter().enumerate() {
+                if let Some(filled) = lots.and_then(|n| u64::try_from(n).ok())
+                    && let Some(condition) = label.service_window.condition[slot]
+                    && let Some(ahead) = label.service_window.ahead[slot].as_ref()
+                {
+                    self.service.observe(condition, filled, ahead, closed.observed_ns, queue_forgetting,
+                        control.continuation.inventory_boundary.maximum_solver_work, budget);
+                }
+            }
         }
+        let refused = label.refused_post(state);
         if let Some(key) = label.post_forecast()
             && label.closed.as_ref().is_some_and(|c| c.fills_final && !c.needs_history && !c.clock_interrupted
                 && c.observed_ns == label.endpoint_ns && c.competing_commands.is_empty())
         {
-            let outcome = if label.filled_lots > 0 { 0 } else if label.refused_post(state) { 2 } else { 3 };
+            let outcome = if label.filled_lots > 0 { 0 } else if refused { 2 } else { 3 };
             self.post_risk.observe(key, outcome);
         }
-        if label.refused_post(state) {
+        if refused {
             self.counts.proved_post_refusals_scored = self.counts.proved_post_refusals_scored.saturating_add(1);
         }
         let filled = label.filled_lots.min(label.lots).max(0);
@@ -3064,7 +3061,6 @@ impl DecisionLabels {
             && label.closed.as_ref().is_some_and(|c| c.fills_final && !c.clock_interrupted));
         let units = state.config.contract.units();
         let contract = &state.config.contract;
-        let scale = 10_i128.checked_pow(contract.money_decimals.into()).map(Interval::from_integer);
         let mut cash = [Some(Interval::point(0.)); 2];
         let mut quantities = [0i128; 2];
         for &id in label.fills.iter().chain(label.other.iter().flat_map(|other| &other.fills)) {
@@ -3073,11 +3069,14 @@ impl DecisionLabels {
             let side = &mut self.sides[index];
             quantities[index] = quantities[index].checked_add(i128::from(trade.quantity))
                 .ok_or("label quantity overflow")?;
+            let amounts = if mature || trade.maker == Some(true) {
+                FillAmounts::of(contract, &trade)
+            } else { None };
             if mature {
                 cash[index] = cash[index].and_then(|sum| {
-                    let amount = Interval::from_integer(contract.notional(trade.price,trade.quantity).ok()?)
-                        .div_positive(scale?).ok()?.scale(-(trade.side as f64)).ok()?;
-                    sum.add(amount.sub(booked_fee(contract, &trade)?).ok()?).ok()
+                    let values = amounts?;
+                    let signed = values.entry.scale(-(trade.side as f64)).ok()?;
+                    sum.add(signed.sub(values.fee).ok()?).ok()
                 });
             }
             if units.lot > 0 && units.tick > 0 {
@@ -3092,8 +3091,9 @@ impl DecisionLabels {
             match trade.maker {
                 Some(false) => {}
                 Some(true) if trade.fee.is_some() => {
-                    let fee = self.fees.book(&state.config.contract, &trade, label.maker_fee, state.clock_ns)?;
-                    side.markout.observe(&state.config.contract, &trade, touch);
+                    let amounts = amounts.ok_or("booked Maker amounts outside contract units")?;
+                    let fee = self.fees.book(amounts, &trade, label.maker_fee, state.clock_ns)?;
+                    side.markout.observe(contract, &trade, touch, amounts);
                     side.maker_fees_money += fee;
                     side.maker_fees_observed = side.maker_fees_observed.saturating_add(1);
                 }
@@ -3247,7 +3247,7 @@ impl DecisionLabels {
     pub(super) fn resume_after_gap(
         &mut self, state: &State, cut: (u64, [u8; 32]), entry: &super::queue_entry::EntryFeedback, queue_forgetting: &mut Forgetting,
     ) -> mm_core::Result<()> {
-        self.settle_fees(state, &Event::Restart, state)?;
+        self.settle_restored_fees(state)?;
         // Reconcile a restored version table once, then retire on removal.
         self.versions.retain(|version, _| self.labels.iter().any(|label| label.version == *version));
         self.interrupt(state, true)?;
@@ -3843,7 +3843,9 @@ impl DecisionLabels {
         queue_forgetting: &mut Forgetting,
     ) -> mm_core::Result<()> {
         let sequence = cut.0;
-        self.settle_fees(before, event, after)?;
+        if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. }) {
+            self.settle_restored_fees(after)?;
+        }
         for side in &mut self.sides {
             if let Some(link) = &mut side.last_consumed {
                 for cmd in &mut link.commands {
@@ -3874,6 +3876,29 @@ impl DecisionLabels {
                 self.counts.without_point_forecast = self.counts.without_point_forecast.saturating_add(1);
             }
         }
+        // Fee completions remain relevant after the last label has closed.
+        let mut saw_fill = false;
+        let track = !self.labels.is_empty() && units.lot > 0;
+        if track || !self.fees.awaiting.is_empty() {
+            let received = match event {
+                Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) => frame.receive_ns,
+                _ => after.clock_ns,
+            };
+            let mut result = Ok(());
+            let mut budget = None;
+            mm_core::learning::for_each_committed_fill(before, event, after, |_, previous, booked, historical| {
+                if result.is_err() { return; }
+                if !self.fees.awaiting.is_empty() {
+                    result = self.settle_fee(after, booked);
+                }
+                if result.is_ok() && track && (historical || previous != Some(booked)) {
+                    saw_fill = true;
+                    self.fill(sequence, after.sequence, previous, booked, units.lot, historical, received,
+                        *budget.get_or_insert_with(|| after.calibration_index_budget_bytes() as usize));
+                }
+            })?;
+            result?;
+        }
         if self.labels.is_empty() {
             // A competing command can consume the final full label before
             // its native settlement arrives. No new decision is required.
@@ -3881,20 +3906,6 @@ impl DecisionLabels {
             self.prune_pending();
             self.finish_blocks(decision_floor_ns(after));
             return Ok(());
-        }
-        let fill_received_ns = match event {
-            Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) => frame.receive_ns,
-            _ => after.clock_ns,
-        };
-        let mut saw_fill = false;
-        if units.lot > 0 {
-            mm_core::learning::for_each_committed_fill(before, event, after, |_, previous, booked, historical| {
-                if historical || previous != Some(booked) {
-                    saw_fill = true;
-                    self.fill(sequence, after.sequence, previous, booked, units.lot, historical,
-                        fill_received_ns, after.calibration_index_budget_bytes() as usize);
-                }
-            })?;
         }
         // No incomplete identity set may flow into either ordinary or
         // right-censored scoring. The authoritative ledger is untouched.
@@ -4076,26 +4087,16 @@ impl DecisionLabels {
     }
 
     /// A fee booked after its label matured goes to that label's trade.
-    fn settle_fees(&mut self, before: &State, event: &Event, after: &State) -> mm_core::Result<()> {
-        if self.fees.awaiting.is_empty() {
-            return Ok(());
-        }
-        // A restart may settle the entire backlog. Walk an immutable
-        // root instead of collecting all restored trades in a second Vec.
-        if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. }) {
-            let pending = self.fees.awaiting.clone();
-            return pending.visit(|id, _| {
-                if let Some(trade) = after.ledger.lookup_trade(id)? {
-                    self.settle_fee(after, &trade)?;
-                }
-                Ok(())
-            });
-        }
-        let mut result = Ok(());
-        mm_core::learning::for_each_committed_fill(before, event, after, |_, _, booked, _| {
-            if result.is_ok() { result = self.settle_fee(after, booked); }
-        })?;
-        result
+    fn settle_restored_fees(&mut self, state: &State) -> mm_core::Result<()> {
+        if self.fees.awaiting.is_empty() { return Ok(()); }
+        // Walk an immutable root while settled identities leave the live index.
+        let pending = self.fees.awaiting.clone();
+        pending.visit(|id, _| {
+            if let Some(trade) = state.ledger.lookup_trade(id)? {
+                self.settle_fee(state, &trade)?;
+            }
+            Ok(())
+        })
     }
 
     fn settle_fee(&mut self, after: &State, trade: &mm_core::ledger::Trade) -> mm_core::Result<()> {
@@ -4104,9 +4105,11 @@ impl DecisionLabels {
         if trade.maker.is_none() || (trade.maker == Some(true) && trade.fee.is_none()) { return Ok(()); }
         let Some((forecast, touch)) = self.fees.awaiting.get(trade.id)? else { return Ok(()) };
         if trade.maker == Some(true) {
-            let fee = self.fees.book(&after.config.contract, trade, forecast, after.clock_ns)?;
+            let amounts = FillAmounts::of(&after.config.contract, trade)
+                .ok_or("booked Maker amounts outside contract units")?;
+            let fee = self.fees.book(amounts, trade, forecast, after.clock_ns)?;
             let side = &mut self.sides[usize::from(trade.side < 0)];
-            side.markout.observe(&after.config.contract, trade, touch);
+            side.markout.observe(&after.config.contract, trade, touch, amounts);
             side.maker_fees_money += fee;
             side.maker_fees_observed = side.maker_fees_observed.saturating_add(1);
         }
@@ -4203,7 +4206,7 @@ impl DecisionLabels {
 impl FeeScores {
     fn book(
         &mut self,
-        contract: &mm_core::contracts::Contract,
+        amounts: FillAmounts,
         trade: &mm_core::ledger::Trade,
         schedule: mm_core::control::reward::MakerFee,
         observed_ns: u64,
@@ -4211,16 +4214,10 @@ impl FeeScores {
         if trade.maker != Some(true) {
             return Err("non-maker fee in maker calibration".into());
         }
-        let booked = booked_fee(contract, trade)
-            .ok_or("booked Maker fee cannot be represented in the contract units")?;
+        let FillAmounts { entry: notional, fee: booked, .. } = amounts;
         let official = schedule.official_execution(trade.price, trade.quantity)
             .ok_or("official Maker fee is outside its numeric domain")?;
         let deviation = booked.sub(official)?;
-        let notional_atoms = contract.notional(trade.price, trade.quantity)?;
-        let money_units = 10_i128.checked_pow(u32::from(contract.money_decimals))
-            .ok_or("fee money scale overflow")?;
-        let notional = Interval::from_integer(notional_atoms)
-            .div_positive(Interval::from_integer(money_units))?;
         let midpoint = |value: Interval| value.lower * 0.5 + value.upper * 0.5;
         let notional_weight = midpoint(notional);
         let observed_rate = midpoint(deviation.div_positive(notional)?);
@@ -4273,7 +4270,8 @@ impl FeeScores {
             return Ok(mm_core::control::model::FeeResidualLaw::ZERO);
         };
         let observed_mean_rate = Interval::point(
-            score.rate_information.estimate(FEE_RESIDUAL_PRIOR, &self.forgetting, member as u64).unwrap_or(0.0),
+            score.rate_information.estimate(FEE_RESIDUAL_PRIOR, &self.forgetting, member as u64)
+                .ok_or("observed Maker fee residual has no finite estimate")?,
         );
         Ok(mm_core::control::model::FeeResidualLaw {
             observed_mean_rate,

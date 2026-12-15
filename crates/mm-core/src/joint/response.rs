@@ -979,13 +979,7 @@ impl ResponseOperator {
         Ok(total)
     }
 
-    /// Σ_k row_(channel,k) β_k: the response of the memory jump of one
-    /// event of `channel` with unit excitation strength.
-    pub fn excited(&self, row: &[f64], channel: usize, beta: &[f64]) -> Result<f64> {
-        let start = channel.checked_mul(self.decays).filter(|start| start + self.decays <= row.len())
-            .ok_or("conditional price response channel")?;
-        Ok(beta.iter().zip(&row[start..start + self.decays]).map(|(decay, value)| decay * value).sum())
-    }
+
 }
 
 #[test]

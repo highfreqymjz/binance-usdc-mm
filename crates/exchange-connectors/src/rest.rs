@@ -95,7 +95,7 @@ impl Response {
     }
     /// Both the read worker and an unprocessed command answer use these
     /// rules. Error codes remain failures even in a 2xx envelope.
-    fn usage_of(&self, parsed: Option<&serde_json::Value>) -> (bool, Option<Throttle>, Option<i64>) {
+    pub(crate) fn usage_of(&self, parsed: Option<&serde_json::Value>) -> (bool, Option<Throttle>, Option<i64>) {
         let throttle = self.throttle_of(parsed);
         let restriction = parsed.filter(|_| self.complete).and_then(crate::outcome::account_restriction);
         let accepted = self.complete && (200..300).contains(&self.status) && throttle.is_none()

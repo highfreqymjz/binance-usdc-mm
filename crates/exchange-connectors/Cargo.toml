@@ -4,9 +4,6 @@ version = "1.0.0"
 edition = "2024"
 rust-version = "1.94"
 
-[features]
-default = ["live-orders"]
-live-orders = []
 [dependencies]
 imbl = { version = "7", features = ["serde"] }
 mm-core = { path = "../mm-core" }
