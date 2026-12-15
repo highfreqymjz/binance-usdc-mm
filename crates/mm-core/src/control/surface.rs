@@ -73,17 +73,32 @@ impl BookCut {
 struct Print {
     at: f64,
     through: f64,
+    // Same-price service observed up to the first extinction of the
+    // queue ahead. Later liquidity joins behind a surviving passive order.
+    cleared: Option<f64>,
 }
 impl Print {
     fn add(&mut self, s: usize, p: i64, px: i64, n: f64) {
         if p == px {
             self.at += n
         } else if (px - p) * sign(s) > 0 {
+            self.clear_ahead();
             self.through += n
         }
     }
+    fn clear_ahead(&mut self) {
+        self.cleared.get_or_insert(self.at);
+    }
+    fn append(&mut self, next: Self) {
+        if self.cleared.is_none() {
+            self.cleared = next.cleared.map(|at| self.at + at);
+        }
+        self.at += next.at;
+        self.through += next.through;
+    }
     fn fill(self, a: f64) -> f64 {
-        self.through + (self.at - a).max(0.)
+        let consumed_ahead = a.min(self.cleared.unwrap_or(self.at));
+        self.through + (self.at - consumed_ahead).max(0.)
     }
 }
 #[derive(Default, Debug, Clone, Copy, Serialize, Deserialize)]
@@ -94,6 +109,9 @@ struct Level {
     queue: Option<i64>,
     outside: bool,
     first: Option<u64>,
+    visible: bool,
+    epoch: u64,
+    arrival_epoch: Option<u64>,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct ExitPath {
@@ -151,6 +169,58 @@ struct Sample {
     exit_arrival: bool,
 }
 impl Sample {
+    // Touch only the fixed set of active prices. The canonical book, not
+    // the truncated cost ladder, determines whether a price disappeared.
+    fn depth(&mut self, now: u64, present: impl Fn(usize, i64) -> Option<bool>) {
+        let age = now.saturating_sub(self.start.at);
+        if age >= self.h + self.release_ns {
+            return;
+        }
+        for side in 0..2 {
+            let entry = age < self.h;
+            let count = if entry { GRID } else { 1 };
+            for k in 0..count {
+                let (level, px, arrived) = if entry {
+                    (&mut self.leg[side][k], self.start.px(side, k), self.arrival)
+                } else {
+                    (
+                        &mut self.release[side],
+                        self.end.price[side],
+                        self.exit_arrival,
+                    )
+                };
+                let Some(visible) = present(side, px) else {
+                    if arrived {
+                        level.outside = true
+                    }
+                    continue;
+                };
+                if visible && !level.visible {
+                    level.epoch = level.epoch.saturating_add(1);
+                    // Losing coverage is distinct from an observed zero. A
+                    // changed epoch with no boundary cannot inherit rank.
+                    if arrived
+                        && level.arrival_epoch != Some(level.epoch)
+                        && level.queue.is_some_and(|q| q > 0)
+                        && level.late.cleared.is_none()
+                    {
+                        level.outside = true;
+                    }
+                }
+                if level.visible && !visible {
+                    if arrived {
+                        level.late.clear_ahead();
+                        if entry && age < self.lag + (self.h - self.lag) / 2 {
+                            level.mid.clear_ahead()
+                        }
+                    } else if entry {
+                        level.early.clear_ahead()
+                    }
+                }
+                level.visible = visible;
+            }
+        }
+    }
     fn advance(&mut self, now: u64, book: &BookCut) {
         let age = now.saturating_sub(self.start.at);
         if !self.arrival && age >= self.lag {
@@ -159,6 +229,7 @@ impl Sample {
                 for k in 0..GRID {
                     let px = self.start.px(s, k);
                     let l = &mut self.leg[s][k];
+                    l.arrival_epoch = Some(l.epoch);
                     l.queue = book.ahead(s, px);
                     l.outside = l.queue.is_none() && (book.price[1 - s] - px) * sign(s) > 0;
                 }
@@ -171,7 +242,9 @@ impl Sample {
             self.exit_arrival = true;
             for s in 0..2 {
                 let l = &mut self.release[s];
+                l.arrival_epoch = Some(l.epoch);
                 l.queue = book.ahead(s, self.end.price[s]);
+                l.visible = l.queue.is_some_and(|q| q > 0);
                 l.outside =
                     l.queue.is_none() && (book.price[1 - s] - self.end.price[s]) * sign(s) > 0;
             }
@@ -390,7 +463,14 @@ impl Surface {
             a.print(at, side, price, lots as f64)
         }
     }
-    pub fn observe(&mut self, b: BookCut, h: u64, lag: u64, release_ns: u64) {
+    pub fn observe(
+        &mut self,
+        b: BookCut,
+        h: u64,
+        lag: u64,
+        release_ns: u64,
+        present: impl Fn(usize, i64) -> Option<bool>,
+    ) {
         if b.at == 0
             || b.at < self.last.at
             || b.price[0] <= 0
@@ -421,6 +501,7 @@ impl Surface {
         if let Some(item) = &mut self.active {
             let a = Arc::make_mut(item);
             a.advance(b.at, &self.last);
+            a.depth(b.at, &present);
             if a.last.at != 0 {
                 let row = self.active.take().unwrap();
                 self.residual =
@@ -461,6 +542,7 @@ impl Surface {
                 arrival: false,
                 exit_arrival: false,
             };
+            sample.depth(b.at, &present);
             sample.advance(b.at, &b);
             self.active = Some(Arc::new(sample));
         }
@@ -617,8 +699,7 @@ impl Action {
             let l = row.leg[s][leg.k];
             let mut v = l.early;
             if !self.change || self.new.is_some_and(|n| row.leg[s][n.k].queue.is_none()) {
-                v.at += prints(&l).at;
-                v.through += prints(&l).through
+                v.append(prints(&l));
             }
             f = v.fill(z as f64).min(leg.n as f64);
             entry = f * (row.start.px(s, leg.k) as f64 - row.start.mid());
@@ -983,30 +1064,57 @@ impl Query<'_> {
         }
         let mut knots = Vec::with_capacity(self.rows.len());
         let mut partial = false;
-        let mut g = 0.;
-        let mut h = 0.;
+        let mut initial_marginal = 0.;
         for &(r, w) in &self.rows {
             let l = r.leg[s][k];
             let Some(z) = l.queue else { continue };
             let d = (l.late.fill(z as f64) as i64).min(cap);
-            if d < min {
-                partial |= d > 0;
+            if d == 0 {
                 continue;
             }
             let y = sign(s) as f64 * (r.end.mid() - r.start.px(s, k) as f64) * e.tick - fee;
-            g += w * y;
-            h += w * y * y;
-            knots.push((d, w * y, w * y * y));
+            // Each bin is a positive measure. Compute the raw tail moments
+            // together, with the starting inventory mark as the cash base.
+            let carry = e.inventory as f64 * (r.end.mid() - r.start.mid()) * e.tick;
+            // Accumulate the feasible lower boundary including all
+            // partial fills. Above it only unsaturated paths have slope.
+            let f = d.min(min - 1) as f64;
+            let cash = f * y;
+            initial_marginal += w * (cash - (2. * carry * cash + cash * cash) / (2. * e.wealth));
+            if d < min {
+                partial = true;
+                continue;
+            }
+            knots.push((d, w, w * y, w * y * y, w * carry * y));
         }
         knots.sort_unstable_by_key(|v| v.0);
         if knots.is_empty() && partial {
             return vec![min];
         }
+        // Reverse addition avoids losing rare large fills to 1-CDF cancellation.
+        let mut tail = [0.; 4];
+        for (_, p, g, h, cross) in knots.iter_mut().rev() {
+            for (i, m) in [p, g, h, cross].into_iter().enumerate() {
+                tail[i] += *m;
+                *m = tail[i]
+            }
+        }
         let mut sizes = vec![];
         let mut left = min;
-        let mut sum = 0.;
+        let mut sum = initial_marginal;
         let mut best = (f64::NEG_INFINITY, min);
-        for (end, gy, hy) in knots {
+        for (end, mass, raw, h, cross) in knots {
+            // E[D] - (2 E[C_prev D] + E[D²])/(2W) for affine carry.
+            // Nonlinear release, amendments and opposite fills are repriced in cash().
+            if mass <= 0.
+                || !mass.is_finite()
+                || !raw.is_finite()
+                || !h.is_finite()
+                || !cross.is_finite()
+            {
+                return vec![];
+            }
+            let g = raw - cross / e.wealth;
             if end >= left {
                 let root = if h > 0. {
                     (e.wealth * g / h).clamp(left as f64, end as f64)
@@ -1029,8 +1137,6 @@ impl Query<'_> {
                 sum += (v - u) * g - (v * v - u * u) * h / (2. * e.wealth);
                 left = end.saturating_add(1);
             }
-            g -= gy;
-            h -= hy;
         }
         if !sizes.is_empty() {
             sizes.push(best.1);

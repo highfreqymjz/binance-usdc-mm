@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 237;
+pub const STATE_VERSION: u32 = 238;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -3663,7 +3663,15 @@ impl State {
                 Ok((b, h, lag, release))
             })();
             if let Ok((b, h, lag, release)) = observation {
-                self.surface.observe(b, h, lag, release);
+                self.surface.observe(b, h, lag, release, |side, tick| {
+                    let book = &inputs.book;
+                    let coverage = book.coverage.as_ref()?;
+                    let price = tick.checked_mul(book.units.tick)?;
+                    if price < coverage.bid_floor || price > coverage.ask_ceiling { return None; }
+                    let (levels, direction) = if side == 0 { (&book.bids, 1) } else { (&book.asks, -1) };
+                    let own = inputs.own_displayed.get(&(direction, price)).copied().unwrap_or(0);
+                    Some(i128::from(levels.get(&price).copied().unwrap_or(0)) > own)
+                });
             } else {
                 self.surface.reset();
             }
