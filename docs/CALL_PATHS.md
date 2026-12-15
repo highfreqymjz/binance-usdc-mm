@@ -12,7 +12,7 @@
 
 | 入口 | 数据流 | 责任边界 |
 | --- | --- | --- |
-| Real | `deploy/bin/mm-mkconfig.py` 读取发布包的 `live.json` 和同版 CLI 的交易所证据生成配置，`mm-real-run` 启动进程。CLI 读取批准配置，`daemon::run → run_claimed` | 服务身份、目录占用、引擎绑定 |
+| Real | `deploy/bin/mm-mkconfig.py` 读取发布包的 `live.json` 和同版 CLI 的交易所证据生成配置，`mm-service real start mm` 启动进程。CLI 读取批准配置，`daemon::run → run_claimed` | 服务身份、目录占用、引擎绑定 |
 | 新建与恢复 | `Engine::create` 或 `resume_with_handback`，恢复涉及 `checkpoint.rs`、`journal::Scan` 和 `RecordReader` | 分段日志校验、状态重放、未决订单交接。保留检查点时由 `Engine::verify_checkpoint_anchor` 验证文件和对应日志位置 |
 | 行情与私有流 | `stream::run → daemon::Ingress → Session::{public_decoded_at, private_decoded_at}` | `market.rs`、`private.rs` 解码，接收时刻随事件进入会话 |
 | 状态提交 | `Engine::apply → commit_payload`，核心 `State::apply_frame → apply_scoped` | 订单、账户账本和经营账本分别见 `orders.rs`、`ledger.rs`、`operating_ledger.rs` |
@@ -25,7 +25,7 @@
 3. **报价决策**　Session::tick_model → submit_cut → State::decide → control/select::optimize_live_quotes → decide::select → Query::tilted。DesiredState 生成的计划须与候选一致，Engine::commit_decision 复验模型、价格、代际、风险和可达库存。State::decision_fill_forecasts 冻结实际订单的前瞻预测。
 4. **命令发送**　`Driver::start_dispatch → AsyncDispatch::start`。在 `execution.rs` 查看引擎绑定、意图、发送许可与 `await_attempt`、`send_permitted`，在 `network/command.rs` 查看 `CommandIo::send_validated`。普通写命令走 WS。
 5. **结果回流**　`CommandChannel::answer → command_link::response_of → AsyncDispatch::poll`。命令响应、私有订单事件和后续对账分别见 `outcome.rs`、`private.rs`、`reconcile.rs`。查未决责任时需同时追踪三条路径。
-6. **退出与接管**　正常退出见 `daemon::exit_before_stop` 与 `Driver::safe_exit`。独立服务 `mm-watchdog-run` 从 Watchdog 进入 `watchdog::run → run_claimed`。这两条路径处理实际订单和账户责任。
+6. **退出与接管**　正常退出见 `daemon::exit_before_stop` 与 `Driver::safe_exit`。独立服务 `mm-service watchdog start mm` 从 Watchdog 进入 `watchdog::run → run_claimed`。这两条路径处理实际订单和账户责任。
 
 ## 交易所接入
 

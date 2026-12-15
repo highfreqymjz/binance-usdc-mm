@@ -14,29 +14,25 @@ v1.0 发布源码、数学及权威不变量、#408 第一阶段资格及维护�
 
 学习在 Trader 进程内运行（事件线程增量观察、一个低优先级后台求解线程），没有单独的 Learner 服务。实际资源占用在目标机核对 `mm-real@` 的 cgroup `memory.current`、`memory.peak`、`memory.events`，以及 `model_lifecycle.json` 中的学习开销。资源预算须依据目标机观测确定。
 
-实例环境文件见下文「五个命令」。处理已确认的 WAL 尾部损坏时，恢复操作可指定 `TAIL_POLICY=repair-torn`。
+## 五个命令
 
-复用同一个目标、工具链和 `--target-dir` 保存已编译依赖。正式构建使用 Cargo `--release`，打包保留 ELF 的行号信息，核验 ABI 后计算最终 SHA。构建秒数和发布二进制字节数记录在 `build-provenance.json`。
+唯一实例 `mm` 使用 Live。以下命令在本地仓库根目录执行，`tokyo` 是 SSH 主机别名。
 
-安装器核验发布摘要、清单、Linux ABI、配置权限、磁盘空间和服务账户。模型安装、撤回和学习统计的持久化见[运行手册](../docs/OPERATIONS.md)。
-
-## 常规命令与封存交接
-
-一个固定实例 `mm`：Trader `mm-real@mm` 与独立 Watchdog `mm-watchdog@mm`。运维者只提供 `/etc/mm/mm.env`（0600，属主 mm）：`VENUE=binance`、`SYMBOL`、`ENVIRONMENT=live` 与 `BINANCE_API_KEY`/`BINANCE_API_SECRET`（或 Ed25519 的 `BINANCE_ED25519_API_KEY`/`BINANCE_ED25519_PRIVATE_KEY_PATH`）。没有 policy、授权文件、人工 SHA、截止日期、部署报告或审批步骤；启动器只核验发布清单完整性，并以自算的配置 SHA 启动。
-
-```sh
-bash deploy/bin/mm-deploy.sh start   "$TARGET_HOST"
-bash deploy/bin/mm-deploy.sh stop    "$TARGET_HOST"
-bash deploy/bin/mm-deploy.sh restart "$TARGET_HOST"
-bash deploy/bin/mm-deploy.sh status  "$TARGET_HOST"
-bash deploy/bin/mm-deploy.sh update  "$TARGET_HOST" "$BUILD_OUTPUT" --toolchain "$RUST_VERSION"
+```bash
+bash deploy/bin/mm-deploy.sh install tokyo
+bash deploy/bin/mm-deploy.sh start tokyo
+bash deploy/bin/mm-deploy.sh status tokyo
+bash deploy/bin/mm-deploy.sh update tokyo
+bash deploy/bin/mm-deploy.sh stop tokyo
 ```
 
-- `start`：首次启动在 `/var/lib/mm/mm` 由 `mm-mkconfig.py --policy` 读取发布包的 [live.json](live.json) 和交易所证据生成配置（新实例，inception 取首次账户配置请求的时间，双边报价，停止时 reduce-only 处置）；之后的启动恢复同一 WAL 与状态。已有实例只读校验 [execution.scheduling](../docs/OPERATIONS.md)，不转换旧配置。存在 `emergency/core.wal` 或 `handback.pending` 时由启动脚本执行可续交还：验证应急 WAL/checkpoint、复制并核对 head、保留旧账本、交还旧写入租约后恢复核账；不手工删除 WAL，不在责任未明时强行启动。
-- `stop`：撤单、reduce-only 清仓至零、核账后退出；仅本次 systemd 调用的可信停止 receipt、干净且平仓且无接管才停止 Watchdog，否则保留保护。
-- `restart` 在停机前校验配置。交还完成后复核摘要，一致才启动服务。
-- `status`：当前发布、两个服务的状态/CPU/内存与最近停机报告。
-- `update` 从干净源码构建、上传并校验，在目标机预装后核对持久格式，用待发布程序离线校验配置。切换前和启动前均核对原配置摘要。持久化格式不同时在停机前退出。禁止跨格式切换、自动降级或重置 WAL。
+- 首次安装只准备系统账户、目录、程序和两个 systemd 单元。安装后在目标机准备 `/etc/mm/mm.env`，属主和组为 `mm:mm`，权限为 `0600`。使用普通 KEY=VALUE 行，设置 `VENUE=binance`、`SYMBOL=SOLUSDC`、`ENVIRONMENT=live` 和账户凭据。REST 使用 `BINANCE_API_KEY`、`BINANCE_API_SECRET`。使用 Ed25519 会话时按签名配置提供 `BINANCE_ED25519_API_KEY` 和 `BINANCE_ED25519_PRIVATE_KEY_PATH`。密钥留在主机上。
+- `start` 会启动实盘。首次启动读取交易所信息和包内 `live.json`，生成实例配置。恢复时沿用配置和账本。尾部处理策略由配置确定。
+- `status` 展示已安装 Git SHA、服务、本次运行最近快照的年龄、交易授权、保护、账户、学习、报价和延迟。快照有独立水位。缺测值保留为空，历史快照不能证明当前交易资格。报价下界使用效用单位，财富变动包含估值变化。
+- `update` 在干净工作区构建，上传并复核内容。运行文件相同则保持服务原状。有变化时先用目标程序读取现有配置与已验证的账本切面，通过后安全停机、交还并复核最终账本，再切换和启动。升级可能触发撤单和平仓。拒绝恢复时不清空状态。详见[运行手册](../docs/OPERATIONS.md)。
+- `stop` 请求撤单、只减仓退出和核账。没有本次干净平仓凭据时保留独立保护。
+
+本地需要 Git、SSH、rsync、Python 3、项目 [Rust 工具链](rust-version)、llvm-tools、目标标准库与离线 Cargo 依赖。脚本探测目标架构和 glibc，跨平台或 glibc 不同时还需要 Zig 和 cargo-zigbuild。构建输出位于 `target/mm-releases`。目标机需要 x86_64 或 aarch64 Linux、glibc、systemd、busctl、Bash、Python 3、rsync、flock、用户管理工具和非交互 sudo。发布摘要用于完整性检查，软件版本使用 Git SHA。
 
 ### 启动与交还的失败语义
 

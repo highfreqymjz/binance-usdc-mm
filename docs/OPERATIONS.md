@@ -4,11 +4,7 @@
 
 值班以[最终设计](FINAL_SYSTEM_DESIGN.md)、[同版验收](IMPLEMENTATION_STATUS.md)和已安装发布为准。恢复及历史账务依赖的 WAL 按实际水位保存。
 
-**价值发布切换。** State 246、Model 78、Snapshot 148、在线统计 15，学习检查点 v50，内部 schema 32。状态、模型、控制快照、在线统计或学习检查点格式不同时，已有实例在停机前拒绝切换。保留原 WAL、学习证据、归档和所有账务责任。不能用新程序直接接管旧格式，也不能通过清空目录或重建账本重置授权。已有实例的跨格式迁移不属于同版切换。升级前须由原程序核验链头、结清订单与未决责任并完成核账，另行处理历史及授权承接。状态检查点格式或版本不符、读取不可用时停止恢复，不跳过该文件改读更旧的检查点。同版损坏恢复仍须验证日志链并重建至已提交头。
-
-**停机交接审计。** 使用 `bash deploy/bin/mm-deploy.sh audit-handoff HOST STAGED_RELEASE_SHA256` 核查已停止的接管切面。必须已有经校验的目标发布目录，原 Trader 与 Watchdog 均已退出，接管账本尚未交回，原租约已经到期。该命令没有停机、下单、部署或授权功能，不能为运行审计而提前停止保护。原程序核验双账本链头与敞口，按交回协议在临时副本核对断连前的完整核账。核查原学习检查点压缩流、前缀水位与主账本链锚，记录源目标格式、哈希、租约任期和配置摘要。目标程序只离线核对配置。只接受完整命令成功后的输出。该检查不反序列化旧学习器，不验证新旧统计语义等价，也不提供跨格式激活许可。旧账本、原检查点、请求及授权证据全部原地保留。仍须按系统不变量第 5 节独立完成跨格式账务与授权交接。
-
-**配置格式。** 当前版本需要显式提供 WAL 尾部策略和分段大小、执行模式、启动额度读数、节流参数及完整日志配置。首次安装使用同版 `mm-mkconfig.py`。已有实例缺字段时拒绝加载，保留原账本、授权和未结责任。学习检查点只接受 v50（内部 schema 32）。旧触价累计表没有观测顺序，不能推断滚动窗口的到期次序。恢复时逐条核验窗口并重建频数索引。已发布处置深度的非零概率索引从模型实测分布重建，不单独持久化。
+**更新与恢复。** 对外版本采用 Git SHA。目标程序的 `recovery-check` 只读验证 WAL、检查点、合约绑定和学习恢复切面。应急账本先核验账务，提升为主账本后再验证学习恢复。离线结果只说明历史核账情况。实盘重新核账、租约、授权和模型适用性检查仍须通过。永久账本当前仍包含模型和决策记录，无法解码时拒绝切换。保留真实订单、费用、授权、未决命令和所有账务历史。
 
 **执行调度配置。** 首次安装由发布包的 [live.json](../deploy/live.json) 和交易所读数生成配置。已有实例使用目标版本的 `validate-execution` 离线核对完整配置，切换和启动前复核同一 SHA-256。调度字段缺失、多余或摘要变化均拒绝启动。部署脚本不修改配置。
 
@@ -190,13 +186,13 @@ watchdog 预检、状态检查和 WAL 分叉使用同一检查点书签读取逻
 
 1. 连续恢复：账本上仍有学习检查点同切面 L 的 Core 检查点或能从更早状态重建至 L，且 L 之后的记录都在。统计从 L 逐条观察到账本头，包括应急期间的成交、撤单、费用与两次 `Restart`。`continued_from = L`，`unobserved` 为空。
 2. 带缺口续接：L 之后的记录或 L 处的 Core 状态已不在账本上。统计从 L 的检查点接到账本上最早的、晚于 L 的 Core 检查点 G，再逐条观察到账本头。`unobserved = {after: L, through: G, reason}`；必须通过同切面 Core 检查点、WAL 前驱哈希或已验证模型切面认证 L。缺少链证明或发现冲突时拒绝恢复。L+1..G 的记录不进入统计，L 时仍未成熟的标签按重启处理：未到期 markout 记为 unavailable，在途命令、未终结订单曝光、队列代际、未平库存片段和未结束经营窗口均按中断删失，不记零成交、拒单或确认延迟。
-3. 缺学习检查点时，仅允许从第一条记录起完整且可验证的 WAL 成形。已有异版检查点、历史已回收、验链失败或观察失败均拒绝。禁止用剩余片段重建私有历史。新统计缺已安装执行律依赖的观测时，记录 `execution_law_withheld` 并拒绝本次执行律刷新，禁止从旧模型补齐参数。
+3. 缺学习检查点或算法指纹改变时，仅允许从第一条记录起完整且可验证的 WAL 成形。历史已回收、验链失败或观察失败均拒绝。禁止用剩余片段重建私有历史。新统计缺已安装执行律依赖的观测时，记录 `execution_law_withheld` 并拒绝本次执行律刷新，禁止从旧模型补齐参数。
 
-学习检查点不做跨版本兼容：其他版本的检查点被拒读并停止恢复；四个命令结果计数不落盘，每次成形后由 Core 保留的命令重数。
+学习检查点固定文件名。旧文件不参与读取，算法指纹失效时从完整证据重建并在下次成功发布时原子替换。绑定冲突和当前格式损坏均拒绝恢复。四个命令结果计数不落盘，每次成形后由 Core 保留的命令重数。
 
 交还时按 [部署脚本](../deploy/bin/mm-deploy.sh) 核对以下证据。
 
-- 保留实例状态目录下的 `trader-learning-v50.json.gz`，不随旧主 WAL 一起删除或移走。文件缺失时走第 3 种结果。
+- 保留实例状态目录下的 `trader-learning.json.gz`，不随旧主 WAL 一起删除或移走。文件缺失时走第 3 种结果。
 - 提升应急账本时保留旧主账本的 Core 检查点文件（`core.wal.ckpt*`，与提升后的检查点同名规则、同目录）。应急 WAL 尚未回收分叉前缀时，其首条记录紧接检查点 C，Trader 可用 C 的状态做第 1 种连续恢复；这些旧检查点不被 Core 选作恢复起点（有更新的应急检查点），下一次 Core 检查点完成时按保留数清除。
 - 接管后尽早交还。应急进程写满保留数的检查点后会回收更早的 WAL，分叉前缀和应急初期记录随之不可读，只能得到第 2 种结果；缺口内的账务事实仍在 Core 账本和检查点里，只是学习统计无法逐条观察。
 - 启动后核对 `learning.continued_from`、`learning.unobserved`、`learning.restoration_refusal` 与 `execution_law_withheld`，并确认随后写出的学习检查点落在当前账本的切面上（Trader 在第 2 种结果后会立即请求一次检查点）。
@@ -216,9 +212,9 @@ watchdog 预检、状态检查和 WAL 分叉使用同一检查点书签读取逻
 |---|---|
 | `bash deploy/bin/mm-deploy.sh start HOST` | 首次启动从交易所生成配置（新实例，inception 为当前时刻）；之后的启动恢复同一 WAL 与状态。存在 `emergency/core.wal` 或 `handback.pending` 时执行现有可续交还流程；核实应急 WAL/checkpoint、复制/验证、保留旧账本、旧写入租约到期及新 Trader 核账。失败保留真实责任与保护，不删 WAL。 |
 | `bash deploy/bin/mm-deploy.sh stop HOST` | 撤单、reduce-only 清仓至零、核账后停机。仅本次 systemd 调用的可信 receipt、干净且平仓且无接管才停 Watchdog，否则保持保护；已停止/失败且 Watchdog 正在接管的实例按现有 switch/handback 规则处理。 |
-| `bash deploy/bin/mm-deploy.sh restart HOST` | stop 后 start。 |
-| `bash deploy/bin/mm-deploy.sh status HOST` | 当前发布、服务、内存与最近停机报告。 |
-| `bash deploy/bin/mm-deploy.sh update HOST OUT_DIR --toolchain VERSION` | 从干净源码构建、上传并校验，在目标机预装后核对持久格式，并在停机前用目标程序校验已有实例的配置。任何持久格式不匹配时在停机前退出。同版更新继续原 WAL。 |
+| `bash deploy/bin/mm-deploy.sh install HOST` | 仅首次安装，创建服务账户和目录，安装程序和单元后保持停止。 |
+| `bash deploy/bin/mm-deploy.sh status HOST` | 核对已安装 Git SHA、两个单元、本次快照年龄、授权、保护与经营水位。 |
+| `bash deploy/bin/mm-deploy.sh update HOST` | 自动探测构建目标并上传。相同运行文件跳过切换。变更时验证配置与恢复能力，安全停机、交还、复验后切换并启动。 |
 
 人工解除停机统一用 `clear-halt`：`compliance --state-dir DIR --sha256 SHA256` 封存复核过的合规文件；`request-cooldown --config CONFIG --blocked-until-ms MS --note NOTE` 在停机且持有 WAL 写锁时解除匹配的冷却；`operator --config CONFIG --halt REASON --confirm-halt REASON --note NOTE` 仅解除 `external_algo_order` 或 `margin_call`，解除后重新核账。
 
