@@ -2121,6 +2121,13 @@ impl State {
         {
             return Ok(());
         }
+        let closed = || Event::OrderClosed {
+            order_id: id,
+            generation: report.order.generation,
+            total: report.total,
+            filled: report.filled,
+            evidence: report.evidence,
+        };
         if let Some(receipt) = report.receipt {
             let intent = self
                 .commands
@@ -2138,16 +2145,7 @@ impl State {
                 // A nonterminal ACK/query can confirm the command between
                 // the terminal notification and its late executions. Keep
                 // that command receipt, then close from the cumulative report.
-                self.apply_scoped(
-                    &Event::OrderClosed {
-                        order_id: id,
-                        generation: report.order.generation,
-                        total: report.total,
-                        filled: report.filled,
-                        evidence: report.evidence,
-                    },
-                    joint_frame,
-                )?;
+                self.apply_scoped(&closed(), joint_frame)?;
             } else if !managed.order.terminal
                 || managed.order.total != report.total
                 || (intent.status == CommandStatus::Rejected) == receipt.outcome.confirms_command()
@@ -2155,16 +2153,7 @@ impl State {
                 return Err("resolved command conflicts with terminal report".into());
             }
         } else if managed.order.pending == Pending::None {
-            self.apply_scoped(
-                &Event::OrderClosed {
-                    order_id: id,
-                    generation: report.order.generation,
-                    total: report.total,
-                    filled: report.filled,
-                    evidence: report.evidence,
-                },
-                joint_frame,
-            )?;
+            self.apply_scoped(&closed(), joint_frame)?;
         } else {
             self.position_confirmed = false;
             self.health = None;
@@ -3423,9 +3412,7 @@ impl State {
         drop(buffers);
         exposure.ended = exposure.ended.or(unavailable.into_inner());
         let (refine_ranking, volume_promotion) = match incumbent {
-            Some(old) => exposure.prioritize(old.table, now_ns, cut.volume_rate, old.solve.candidates_total,
-                same_bookings && rolling && settlements.is_empty()
-                    && old.solve.ordinary_cache.as_ref().is_some_and(|cache| cache.identity == row_identity), work)?,
+            Some(old) => exposure.prioritize(old.table, now_ns, cut.volume_rate, work)?,
             None => (false, None),
         };
         let exposure_ns = u64::try_from(exposure_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -10808,7 +10795,7 @@ impl Engine {
             path: path.clone(),
             checked: Some(checked),
         };
-        self.open_verified_checkpoint(&verified, true)?;
+        self.verify_checkpoint_anchor(&verified, true)?;
         archives.install(Arc::make_mut(&mut self.state));
         // Without a policy (a manual call) nothing is retired: only a
         // configured retention may end the full-replay path.
@@ -10835,7 +10822,7 @@ impl Engine {
         for checkpoint in next_verified.iter().filter(|checkpoint| checkpoint.sequence != sequence) {
             let checked = checkpoint.checked.is_some_and(|anchor|
                 checked_retained.contains(&(checkpoint.sequence, anchor.stamp)));
-            self.open_verified_checkpoint(checkpoint, checked)?;
+            self.verify_checkpoint_anchor(checkpoint, checked)?;
         }
         let oldest_sequence = next_verified[0].sequence;
         let removed: Vec<PathBuf> = crate::checkpoint::list(&self.path)?
@@ -10881,32 +10868,29 @@ impl Engine {
         })
     }
 
-    fn open_verified_checkpoint(
+    fn verify_checkpoint_anchor(
         &self,
         verified: &VerifiedCheckpoint,
         contents_checked: bool,
-    ) -> Result<crate::journal::RecordReader> {
-        // The checkpoint worker already decoded the complete written state.
-        // Validate the same file and authenticate its WAL frame at retirement.
-        if contents_checked && let Some(anchor) = verified.checked {
+    ) -> Result<()> {
+        let (position, hash) = if let Some(anchor) = verified.checked.filter(|_| contents_checked) {
             let metadata = std::fs::metadata(&verified.path).map_err(|error| error.to_string())?;
             if crate::checkpoint::FileStamp::from_metadata(metadata) != anchor.stamp {
                 return Err("verified checkpoint file changed before WAL retirement".into());
             }
-            return Journal::reader_after_position(&self.path, self.journal.maximum_record_bytes(),
-                anchor.position, (verified.sequence, anchor.hash));
-        }
-        let checkpoint = crate::checkpoint::load(&verified.path)?;
-        if checkpoint.header.sequence != verified.sequence {
-            return Err("retained checkpoint sequence changed".into());
-        }
-        let position = checkpoint.header.wal_position.ok_or("retained checkpoint lacks a WAL bookmark")?;
+            (anchor.position, anchor.hash)
+        } else {
+            let checkpoint = crate::checkpoint::load(&verified.path)?;
+            if checkpoint.header.sequence != verified.sequence {
+                return Err("retained checkpoint sequence changed".into());
+            }
+            let position = checkpoint.header.wal_position.ok_or("retained checkpoint lacks a WAL bookmark")?;
+            (position, checkpoint.chain_hash()?)
+        };
         Journal::reader_after_position(
-            &self.path,
-            self.journal.maximum_record_bytes(),
-            position,
-            (verified.sequence, checkpoint.chain_hash()?),
-        )
+            &self.path, self.journal.maximum_record_bytes(), position, (verified.sequence, hash),
+        )?;
+        Ok(())
     }
 
     /// Count this journal's checkpoint files against its byte budget.
@@ -11125,7 +11109,7 @@ impl Engine {
         Ok(())
     }
     fn commit(&mut self, event: Event) -> Result<u64> {
-        self.commit_from(event, None, CommitMode::Standard)
+        self.commit_payload(event, CommitMode::Standard, &[])
     }
     /// Poll at installation time. A single reader authenticates older cuts
     /// against a head already made durable by this writer.
@@ -11214,16 +11198,12 @@ impl Engine {
         self.verify_publication_cuts((next - 1, durable_hash), missing)
     }
 
-    fn commit_from(&mut self, event: Event, assessed: Option<&Arc<State>>, mode: CommitMode) -> Result<u64> {
-        self.commit_payload(event, assessed, mode, &[])
-    }
     /// `values`: the journal JSON of the values the event embeds, in slot
     /// order (`Encoded`), when they came with it; otherwise the event is
     /// encoded whole here.
     fn commit_payload(
         &mut self,
         mut event: Event,
-        assessed: Option<&Arc<State>>,
         mode: CommitMode,
         values: &[&str],
     ) -> Result<u64> {
@@ -11285,11 +11265,6 @@ impl Engine {
         lap(0);
         let mut next = self.state.as_ref().clone();
         lap(1);
-        if let Some(snapshot) = assessed
-            && !Arc::ptr_eq(snapshot, &self.state)
-        {
-            return Err("decision belongs to a superseded ledger snapshot".into());
-        }
         next.apply_committed(&event)?;
         lap(2);
         let class = self.journal_class(&event);
@@ -11396,21 +11371,21 @@ impl Engine {
         })
     }
 
-    /// Returning a command is the durable handoff boundary. Failure after this
+    /// Recording the attempt is the durable handoff boundary. Failure after this
     /// point is UNKNOWN; no automatic retry or replay of external effects.
     pub fn take_command(
         &mut self,
         command_id: u64,
         now_ns: u64,
         accounting_time: crate::request_budget::TimeRange,
-    ) -> Result<Command> {
+    ) -> Result<()> {
         self.apply(Event::Attempt {
             command_id,
             now_ns,
             accounting_time,
         })?;
         self.taken_commands = self.taken_commands.saturating_add(1);
-        Ok(self.state.commands[&command_id].command.clone())
+        Ok(())
     }
     /// Only the async transport may use this admission path. It must await
     /// the returned WAL sequence before its writable socket permit.
@@ -11421,11 +11396,11 @@ impl Engine {
         accounting_time: crate::request_budget::TimeRange,
     ) -> Result<u64> {
         self.check_wal_risk_headroom()?;
-        let sequence = self.commit_from(Event::Attempt {
+        let sequence = self.commit_payload(Event::Attempt {
             command_id,
             now_ns,
             accounting_time,
-        }, None, CommitMode::AsyncAttempt)?;
+        }, CommitMode::AsyncAttempt, &[])?;
         self.taken_commands = self.taken_commands.saturating_add(1);
         Ok(sequence)
     }
@@ -11441,11 +11416,11 @@ impl Engine {
     ) -> Result<u64> {
         let intent = self.state.commands.get(&command_id).ok_or("missing cancel intent")?;
         self.state.check_cancel_intent(intent, now_ns)?;
-        let sequence = self.commit_from(Event::Attempt {
+        let sequence = self.commit_payload(Event::Attempt {
             command_id,
             now_ns,
             accounting_time,
-        }, None, CommitMode::CancelAudit)?;
+        }, CommitMode::CancelAudit, &[])?;
         self.taken_commands = self.taken_commands.saturating_add(1);
         Ok(sequence)
     }
@@ -11567,13 +11542,13 @@ impl Engine {
         Ok(WalCommit { sequence, wal_bytes: self.journal.appended_bytes().saturating_sub(before) })
     }
     /// Commit the decision record its evaluator encoded.
-    pub fn commit_decision(&mut self, record: &Encoded<DecisionRecord>, now_ns: u64) -> Result<u64> {
-        self.apply_embedding(Event::Decision { record: Arc::clone(record.value()), now_ns }, &[record.json()])
+    pub fn commit_decision(&mut self, record: &Encoded<DecisionRecord>, now_ns: u64) -> Result<()> {
+        self.apply_embedding(Event::Decision { record: Arc::clone(record.value()), now_ns }, &[record.json()]).map(|_| ())
     }
     /// Commit the raw response of service request `id`, encoded by the
     /// worker that read it.
-    pub fn service_response(&mut self, id: u64, raw: &Encoded<str>) -> Result<u64> {
-        self.apply_embedding(Event::ServiceResponse { id, raw: Arc::clone(raw.value()) }, &[raw.json()])
+    pub fn service_response(&mut self, id: u64, raw: &Encoded<str>) -> Result<()> {
+        self.apply_embedding(Event::ServiceResponse { id, raw: Arc::clone(raw.value()) }, &[raw.json()]).map(|_| ())
     }
     /// Coverage returned after an outage: re-form the market memory.
     pub fn recover_market(&mut self, now_ns: u64) -> Result<u64> {
@@ -11584,7 +11559,7 @@ impl Engine {
     /// durability; the record holds the same payload.
     fn apply_embedding(&mut self, event: Event, values: &[&str]) -> Result<u64> {
         self.check_wal_risk_headroom()?;
-        self.commit_payload(event, None, CommitMode::Standard, values)
+        self.commit_payload(event, CommitMode::Standard, values)
     }
     /// Persist the protective cancel lifetime before a decision uses it.
     pub fn configure_feedback_protection(&mut self, cancel_ttl_ns: u64, now_ns: u64) -> Result<()> {

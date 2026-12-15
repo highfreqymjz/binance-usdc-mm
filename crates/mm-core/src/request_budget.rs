@@ -1048,11 +1048,11 @@ impl RequestBudget {
         upper_server_ms: u64,
         retry_after_ms: Option<u64>,
         ban: bool,
-    ) -> Result<u64> {
+    ) -> Result<()> {
         let until = self.throttle_until(upper_server_ms, retry_after_ms, ban)?;
         self.cooldown(until);
         self.throttle_streak = self.throttle_streak.saturating_add(1);
-        Ok(until)
+        Ok(())
     }
     /// A successful response produced no earlier than `lower_server_ms`,
     /// after the cooldown ended: the next throttle starts from the first step.

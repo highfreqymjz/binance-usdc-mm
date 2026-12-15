@@ -800,7 +800,7 @@ pub const WS_ACCOUNT_READ: u64 = if WS_ACCOUNT_STATUS.ip_weight > WS_ACCOUNT_POS
 /// (`background_allowance`; `reserve` from `standing_reserve`: ordinary
 /// cancels, identity checks and connection setup). The REST load check (`check_scheduler`) keeps the same two reads
 /// in `Work::Light`: without a sending command connection the light
-/// refresh reads them over REST (`auto_recovery::Io::account_read`).
+/// refresh reads them over REST (`driver::RecoveryTransport::account_read`).
 pub fn check_ws_light(
     policy: &Policy,
     limits: &BTreeMap<String, Limit>,

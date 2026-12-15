@@ -563,6 +563,7 @@ impl Translation {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct ProductionLaw<'a> {
     pub condition: &'a [ConditionRow],
     pub response: &'a PriceResponse,
@@ -689,8 +690,10 @@ pub(crate) struct BoundaryMemo {
 /// Per Funding cursor c, an upper bound of Σ_{k ≥ c, t_k ≤ cutoff}
 /// max(|r_k.lower|, |r_k.upper|), summed with outward rounding from the
 /// last settlement back: the release's calendar read once, not per state.
-fn funding_rate_tail(release: &crate::control::publication::ReleaseInputs<'_>) -> Result<Vec<f64>> {
-    let mut tail = vec![0.0; release.funding.len() + 1];
+fn funding_rate_tail(release: &crate::control::publication::ReleaseInputs<'_>, work: &mut dyn SolverWork) -> Result<Vec<f64>> {
+    let count = release.funding.len().checked_add(1).ok_or("funding tail overflow")?;
+    crate::control::inventory::reserve_solver_items::<f64>(work, count)?;
+    let mut tail = vec![0.0; count];
     for (cursor, settlement) in release.funding.iter().enumerate().rev() {
         let rate = if settlement.at_ns <= release.cutoff_ns {
             settlement.rate.validate()?;
@@ -706,36 +709,90 @@ fn funding_rate_tail(release: &crate::control::publication::ReleaseInputs<'_>) -
 /// once per frozen chain. Deterministic decay crossings within the
 /// release horizon are merged before construction, never read as rates.
 fn closed_conditions(rows: &[ConditionRow], work: &mut dyn SolverWork) -> Result<Vec<bool>> {
-    use crate::control::inventory::reserve_solver_items;
-    reserve_solver_items::<(Vec<usize>, usize, bool)>(work, rows.len())?;
-    let mut incoming = vec![Vec::new(); rows.len()];
-    let mut closed = vec![true; rows.len()];
-    let mut holes = Vec::with_capacity(rows.len());
-    for (i, row) in rows.iter().enumerate() {
-        if let ConditionRow::Built { trades, .. } = row {
-            let count = trades.len();
-            work.charge(count.saturating_add(1))?;
-            reserve_solver_items::<usize>(work, count)?;
-            for (j, rate) in trades.iter().map(|t| (t.successor, t.rate)) {
-                if rate == 0.0 { continue; }
-                if !rate.is_finite() || rate < 0.0 || j >= rows.len() {
-                    closed[i] = false;
-                    break;
+    use crate::control::inventory::{reserve_solver_items, vec_heap, with_workspace};
+    with_workspace(work, vec_heap, |work| {
+        // Count reverse edges before allocating. Separate growing vectors
+        // for each successor used to leave spare capacity unaccounted.
+        let n = rows.len();
+        reserve_solver_items::<usize>(work, n.checked_add(1).ok_or("condition shape overflow")?)?;
+        reserve_solver_items::<usize>(work, n)?;
+        reserve_solver_items::<bool>(work, n)?;
+        let mut offsets = vec![0usize; n + 1];
+        let mut closed = vec![true; n];
+        let mut holes = Vec::with_capacity(n);
+        for (i, row) in rows.iter().enumerate() {
+            if let ConditionRow::Built { trades, .. } = row {
+                work.charge(trades.len().saturating_add(1))?;
+                for t in trades {
+                    if t.rate == 0.0 { continue; }
+                    if !t.rate.is_finite() || t.rate < 0.0 || t.successor >= n {
+                        closed[i] = false;
+                        continue;
+                    }
+                    offsets[t.successor] += 1;
                 }
-                incoming[j].push(i);
+            } else {
+                closed[i] = false;
             }
-        } else {
-            closed[i] = false;
+            if !closed[i] { holes.push(i); }
         }
-        if !closed[i] { holes.push(i); }
-    }
-    while let Some(j) = holes.pop() {
-        work.charge(incoming[j].len().saturating_add(1))?;
-        for &i in &incoming[j] {
-            if std::mem::replace(&mut closed[i], false) { holes.push(i); }
+        for j in 1..=n {
+            offsets[j] = offsets[j].checked_add(offsets[j - 1]).ok_or("condition edge overflow")?;
+        }
+        reserve_solver_items::<usize>(work, offsets[n])?;
+        let mut incoming = vec![0usize; offsets[n]];
+        // Each end cursor becomes the start of its own incoming slice.
+        for (i, row) in rows.iter().enumerate() {
+            if let ConditionRow::Built { trades, .. } = row {
+                work.charge(trades.len())?;
+                for t in trades {
+                    if t.rate.is_finite() && t.rate > 0.0 && t.successor < n {
+                        offsets[t.successor] -= 1;
+                        incoming[offsets[t.successor]] = i;
+                    }
+                }
+            }
+        }
+        while let Some(j) = holes.pop() {
+            let predecessors = &incoming[offsets[j]..offsets[j + 1]];
+            work.charge(predecessors.len().saturating_add(1))?;
+            for &i in predecessors {
+                if std::mem::replace(&mut closed[i], false) { holes.push(i); }
+            }
+        }
+        Ok(closed)
+    })
+}
+
+/// Admit optional memo entries outside the map lock. Host admission may
+/// yield to foreground work. A competing insertion may change the node
+/// estimate in the meantime, in which case skip this cache write.
+fn cache_entry<K: Ord, V>(
+    map: &std::sync::Mutex<std::collections::BTreeMap<K, V>>, key: K,
+    extra: usize, value: impl FnOnce() -> V, work: &mut dyn SolverWork,
+) -> Result<()> {
+    use crate::control::inventory::tree_bytes;
+    let before = work.refusals();
+    if before.count != before.handled { return Ok(()); }
+    let len = map.lock().map_err(|_| "event cache poisoned")?.len();
+    let node = tree_bytes::<K, V>(len + 1) - tree_bytes::<K, V>(len);
+    let bytes = (node as usize).saturating_add(extra);
+    if bytes > 0 {
+        if work.memory_left().is_some_and(|left| left < bytes as u64) { return Ok(()); }
+        if let Err(reason) = work.reserve_memory(bytes) {
+            if !work.refused_since(before) { return Err(reason); }
+            work.recovered();
+            return Ok(());
         }
     }
-    Ok(closed)
+    let mut entries = map.lock().map_err(|_| "event cache poisoned")?;
+    if entries.len() == len && let std::collections::btree_map::Entry::Vacant(slot) = entries.entry(key) {
+        slot.insert(value());
+    } else {
+        drop(entries);
+        work.release_scratch(bytes as u64);
+    }
+    Ok(())
 }
 
 impl BoundaryMemo {
@@ -744,15 +801,7 @@ impl BoundaryMemo {
     }
 
     fn keep(&self, key: GrowthKey, growth: CashGrowth, work: &mut dyn SolverWork) -> Result<()> {
-        // Optional memoization must not make a proved boundary Unknown.
-        let refused = work.refusals();
-        let bytes = 3 * std::mem::size_of::<(GrowthKey, CashGrowth)>();
-        if let Err(reason) = work.reserve_memory(bytes) {
-            if work.refused_since(refused) { work.recovered(); return Ok(()); }
-            return Err(reason);
-        }
-        self.derived.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, growth);
-        Ok(())
+        cache_entry(&self.derived, key, 0, || growth, work)
     }
 }
 
@@ -2050,7 +2099,8 @@ impl ProductionLaw<'_> {
             let law = self.phases[operation].as_ref().map_err(|reason| unknown(reason))?;
             let phase = usize::from(state.phase[side]);
             let current = law.phases.get(phase).ok_or("command phase outside its law")?;
-            let mut events = Vec::new();
+            let mut answered = state.phase;
+            answered[side] = 0;
             // An effect already applied (seen before its receipt): the
             // outcome is known, so every answer of the current phase is
             // the receipt — the same time-to-answer law, conditioned on
@@ -2058,68 +2108,53 @@ impl ProductionLaw<'_> {
             if state.core.awaiting_receipt[side].is_some() {
                 let rate: f64 = current.answer.iter().sum();
                 if rate > 0.0 {
-                    let mut phases = state.phase;
-                    phases[side] = 0;
-                    events.push(PredictedEvent { rate, marks: vec![JointMark {
+                    out.push(PredictedEvent { rate, marks: vec![JointMark {
                         probability: 1.0,
                         changes: vec![Change::Receipt { side, command: command.id }],
                         condition: state.core.market,
-                        phase: Some(phases),
+                        phase: Some(answered),
                         observed: true,
                     }] });
                 }
-                if current.advance > 0.0 {
-                    let mut phases = state.phase;
-                    phases[side] = u8::try_from(phase + 1).map_err(|_| "command phase overflow")?;
-                    events.push(PredictedEvent { rate: current.advance, marks: vec![JointMark {
-                        probability: 1.0, changes: Vec::new(), condition: state.core.market, phase: Some(phases), observed: false,
-                    }] });
-                }
-                out.extend(events);
-                continue;
-            }
-            for (outcome, &rate) in current.answer.iter().enumerate() {
-                if rate == 0.0 {
-                    continue;
-                }
-                let effect = match (outcome, command.kind) {
-                    (2, _) => Effect::Reject,
-                    (_, CommandKind::Cancel) | (1, _) => Effect::Cancel,
-                    (0, CommandKind::Post | CommandKind::Amend { .. }) => {
-                        let mut phases = state.phase;
-                        phases[side] = 0;
-                        // The level the generation joins behind the best is
-                        // a law where the model state does not follow it.
-                        let law = installation(&state.core, side, command, self.tick_atoms, self.queue, work)?;
-                        if let Some(largest) = self.level_law_atoms {
-                            largest.fetch_max(law.len(), std::sync::atomic::Ordering::Relaxed);
-                        }
-                        let marks = law.into_iter().map(|(changes, probability)| JointMark {
-                            probability, changes, condition: state.core.market, phase: Some(phases), observed: true,
-                        }).collect();
-                        events.push(PredictedEvent { rate, marks });
+            } else {
+                for (outcome, &rate) in current.answer.iter().enumerate() {
+                    if rate == 0.0 {
                         continue;
                     }
-                    _ => unreachable!(),
-                };
-                let mut phases = state.phase;
-                phases[side] = 0;
-                events.push(PredictedEvent { rate, marks: vec![JointMark {
-                    probability: 1.0,
-                    changes: vec![Change::Resolve { side, command: command.id, effect }],
-                    condition: state.core.market,
-                    phase: Some(phases),
-                    observed: true,
-                }] });
+                    let effect = match (outcome, command.kind) {
+                        (2, _) => Effect::Reject,
+                        (_, CommandKind::Cancel) | (1, _) => Effect::Cancel,
+                        (0, CommandKind::Post | CommandKind::Amend { .. }) => {
+                            // The level the generation joins behind the best is
+                            // a law where the model state does not follow it.
+                            let law = installation(&state.core, side, command, self.tick_atoms, self.queue, work)?;
+                            if let Some(largest) = self.level_law_atoms {
+                                largest.fetch_max(law.len(), std::sync::atomic::Ordering::Relaxed);
+                            }
+                            let marks = law.into_iter().map(|(changes, probability)| JointMark {
+                                probability, changes, condition: state.core.market, phase: Some(answered), observed: true,
+                            }).collect();
+                            out.push(PredictedEvent { rate, marks });
+                            continue;
+                        }
+                        _ => unreachable!(),
+                    };
+                    out.push(PredictedEvent { rate, marks: vec![JointMark {
+                        probability: 1.0,
+                        changes: vec![Change::Resolve { side, command: command.id, effect }],
+                        condition: state.core.market,
+                        phase: Some(answered),
+                        observed: true,
+                    }] });
+                }
             }
             if current.advance > 0.0 {
                 let mut phases = state.phase;
                 phases[side] = u8::try_from(phase + 1).map_err(|_| "command phase overflow")?;
-                events.push(PredictedEvent { rate: current.advance, marks: vec![JointMark {
+                out.push(PredictedEvent { rate: current.advance, marks: vec![JointMark {
                     probability: 1.0, changes: Vec::new(), condition: state.core.market, phase: Some(phases), observed: false,
                 }] });
             }
-            out.extend(events);
         }
         Ok(())
     }
@@ -2316,14 +2351,7 @@ impl ProductionLaw<'_> {
             out.push(mark);
             return Ok(());
         }
-        let mut next = state.core;
-        for &change in &mark.changes {
-            if let Change::EconomicBbo(bbo) = change {
-                next.economic_bbo_atoms = bbo;
-            } else if !matches!(change, Change::OfficialMark { .. }) {
-                next.apply_change([0; 2], change)?;
-            }
-        }
+        let next = state_after_mark(state, &mark)?;
         let filled: Vec<usize> = (0..2).filter(|&side| {
             next.unreported[side].map(|unreported| unreported.lots) > state.core.unreported[side].map(|unreported| unreported.lots)
         }).collect();
@@ -2488,6 +2516,19 @@ impl ProductionLaw<'_> {
     }
 }
 
+/// Apply the economic changes needed to resolve reports and displayed depth.
+fn state_after_mark(state: &ModelState, mark: &JointMark) -> Result<super::joint_fill::State> {
+    let mut next = state.core;
+    for &change in &mark.changes {
+        if let Change::EconomicBbo(bbo) = change {
+            next.economic_bbo_atoms = bbo;
+        } else if !matches!(change, Change::OfficialMark { .. }) {
+            next.apply_change([0; 2], change)?;
+        }
+    }
+    Ok(next)
+}
+
 /// The public laws that complete a mark's displayed levels.
 pub(crate) struct Levels<'a> {
     pub touch: Option<&'a crate::control::model::TouchDepthLaw>,
@@ -2501,14 +2542,7 @@ impl Levels<'_> {
             out.push(mark);
             return Ok(());
         }
-        let mut next = state.core;
-        for &change in &mark.changes {
-            if let Change::EconomicBbo(bbo) = change {
-                next.economic_bbo_atoms = bbo;
-            } else if !matches!(change, Change::OfficialMark { .. }) {
-                next.apply_change([0; 2], change)?;
-            }
-        }
+        let next = state_after_mark(state, &mark)?;
         let before = bbo_ticks(state, self.tick_atoms, "a displayed level")?;
         let after = bbo_ticks(&ModelState::normalized(next, state.phase), self.tick_atoms, "a displayed level")?;
         for side in 0..2 {
@@ -2835,9 +2869,9 @@ impl ProductionLaw<'_> {
         let tail = match self.boundaries {
             Some(memo) => match memo.funding_tail.get() {
                 Some(tail) => tail,
-                None => { let tail = funding_rate_tail(release)?; memo.funding_tail.get_or_init(|| tail) }
+                None => { let tail = funding_rate_tail(release, work)?; memo.funding_tail.get_or_init(|| tail) }
             },
-            None => { computed = funding_rate_tail(release)?; &computed }
+            None => { computed = funding_rate_tail(release, work)?; &computed }
         };
         let rate = *tail.get(state.funding_cursor).ok_or("Unknown: Funding cursor outside frozen calendar")?;
         // Pair each bought atom with a sale, including initial inventory
@@ -3130,23 +3164,14 @@ impl ProductionLaw<'_> {
             reason.starts_with("Unknown") && !work.refused_since(refused)
         });
         if cacheable {
-            use crate::control::inventory::tree_bytes;
-            let mut states = memo.states.lock().map_err(|_| "prediction memo poisoned")?;
-            let len = states.len();
-            let node = tree_bytes::<ModelState, MemoEntry>(len + 1) - tree_bytes::<ModelState, MemoEntry>(len);
             let message = predicted.as_ref().err().map_or(0, |reason| reason.len() + 2 * size_of::<usize>());
-            let bytes = (node as usize).saturating_add(message);
-            if let std::collections::btree_map::Entry::Vacant(slot) = states.entry(key)
-                && work.memory_left().is_none_or(|left| left >= bytes as u64)
-            {
-                if bytes != 0 { work.reserve_memory(bytes)?; }
+            cache_entry(&memo.states, key, message, || {
                 let result = match &predicted {
                     Ok(_) => Ok(std::sync::Arc::clone(&predicted_events)),
                     Err(reason) => Err(std::sync::Arc::from(reason.as_str())),
                 };
-                slot.insert(MemoEntry { used: true, first: predicted.as_ref().copied().unwrap_or(0), result });
-            }
-            drop(states);
+                MemoEntry { used: true, first: predicted.as_ref().copied().unwrap_or(0), result }
+            }, work)?;
             if let Some(atoms) = self.level_law_atoms {
                 memo.level_law_atoms.fetch_max(atoms.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
             }
@@ -3273,7 +3298,9 @@ impl ProductionLaw<'_> {
             crate::control::inventory::with_workspace(work, |_| 0,
                 |work| merge_identical(&mut event.marks, work))?;
             normalize(&event.marks)?;
-            crate::control::forecast::tilt_fill_marks(state, &mut event.marks, self.fill_tilt, self.tick_atoms)?;
+            crate::control::inventory::with_workspace(work, |_| 0, |work| {
+                crate::control::forecast::tilt_fill_marks(state, &mut event.marks, self.fill_tilt, self.tick_atoms, work)
+            })?;
         }
         Ok((first_trade, stopped))
     }

@@ -221,19 +221,7 @@ impl Authority {
         {
             return Err("writer no longer owns an active lease".into());
         }
-        let next = Lease {
-            valid_until_ns: clock
-                .lower_ns
-                .checked_add(duration_ns)
-                .ok_or("lease renewal overflow")?,
-            last_lower_ns: clock.lower_ns,
-            ..old
-        };
-        if next.valid_until_ns <= clock.upper_ns {
-            return Err("lease extension cannot cover clock uncertainty".into());
-        }
-        Self::write(&mut file, &next, self.maximum_bytes)?;
-        Ok(next)
+        self.extend_term(&mut file, old, clock, duration_ns)
     }
     /// Extend this writer's own term after it lapsed during work that could
     /// not renew (a takeover's WAL replay). Under the exclusive lock the
@@ -250,7 +238,7 @@ impl Authority {
         term: u64,
         clock: &ClockSample,
         duration_ns: u64,
-    ) -> Result<Lease> {
+    ) -> Result<()> {
         if owner.is_empty() || duration_ns == 0 {
             return Err("invalid fencing owner/duration".into());
         }
@@ -259,18 +247,22 @@ impl Authority {
         if old.owner != owner || old.term != term {
             return Err("writer no longer owns its term".into());
         }
+        self.extend_term(&mut file, old, clock, duration_ns).map(|_| ())
+    }
+
+    fn extend_term(&self, file: &mut File, old: Lease, clock: &ClockSample, duration_ns: u64) -> Result<Lease> {
         let next = Lease {
             valid_until_ns: clock
                 .lower_ns
                 .checked_add(duration_ns)
-                .ok_or("lease reclaim overflow")?,
+                .ok_or("lease extension overflow")?,
             last_lower_ns: clock.lower_ns,
             ..old
         };
         if next.valid_until_ns <= clock.upper_ns {
             return Err("lease extension cannot cover clock uncertainty".into());
         }
-        Self::write(&mut file, &next, self.maximum_bytes)?;
+        Self::write(file, &next, self.maximum_bytes)?;
         Ok(next)
     }
     pub fn guard(

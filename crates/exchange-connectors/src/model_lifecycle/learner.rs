@@ -105,7 +105,7 @@ impl Publication {
 }
 
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
-    fingerprint(&("control-learner-v73", policy, binding))
+    fingerprint(&("control-learner-v74", policy, binding))
 }
 
 // ---------------------------------------------------------------- market statistics
@@ -151,12 +151,69 @@ struct MarketStatistics {
     depth_levels: DepthLevelStatistics,
 }
 
+/// One committed WAL record. The Core applies a frame's facts internally,
+/// so the observer sees the wrapper once, at its own receipt clock.
+#[derive(Clone, Copy)]
+enum StayInput<'a> {
+    Idle,
+    Interrupt,
+    Receipt { at: u64, trade: Option<&'a mm_core::facts::PublicTrade> },
+}
+
+impl<'a> StayInput<'a> {
+    fn of(before: &State, after: &State, event: &'a Event, sequence: u64) -> Self {
+        if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
+            || after.clock_ns < before.clock_ns
+            || before.book.invalid.is_some() || after.book.invalid.is_some()
+            || before.public_sources.values().any(|source| source.identified_gap())
+            || after.public_sources.values().any(|source| source.identified_gap())
+        {
+            return Self::Interrupt;
+        }
+        let (at, trade) = match event {
+            Event::PublicTrade(trade) => (trade.receive_ns, Some(trade)),
+            Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) => {
+                match crate::session::LearningReceipt::from_history(before, frame, after.clock_ns, after, sequence) {
+                    Ok(None) => return Self::Idle,
+                    Ok(Some(batch)) if batch.training_exclusion.is_none() && batch.causal_gap.is_none() => {}
+                    _ => return Self::Interrupt,
+                }
+                if !frame.batch_trade_time_qualified(before.last_public_trade.as_ref())
+                    || before.source_epochs.get(&frame.source).is_some_and(|epoch| *epoch != frame.epoch)
+                {
+                    return Self::Interrupt;
+                }
+                let Ok(trade) = frame.joint_aggregate_trade() else { return Self::Interrupt };
+                (frame.receive_ns, trade)
+            }
+            _ => return Self::Idle,
+        };
+        if after.public_sources.values().any(|cursor| cursor.last_receive_ns > at)
+            || after.book.receive_ns > at || after.current_depth_until_ns(after.clock_ns).is_none()
+        {
+            return Self::Interrupt;
+        }
+        Self::Receipt { at, trade }
+    }
+}
+
+/// The predictable state for the next positive receipt interval. A tie
+/// replaces this state after counting the mark on the original interval.
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct StayLeft {
+    at: u64,
+    until: u64,
+    sequence: u64,
+    memory: Vec<Vec<f64>>,
+    features: Vec<f64>,
+}
+
 #[derive(Default, Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct ConditionExposureStatistics {
-    // Identity of the packet that can still receive simultaneous labels.
     #[serde(deserialize_with = "Option::deserialize")]
-    endpoint_ns: Option<u64>,
+    left: Option<StayLeft>,
     parameters_sha256: Option<String>,
     /// The most recent covered stay-time points under these parameters,
     /// oldest first. When the calibration memory budget is reached the
@@ -176,99 +233,100 @@ struct ConditionExposureStatistics {
 }
 
 impl ConditionExposureStatistics {
-    /// The channel of a public trade this transition excited into the
-    /// installed market memory (exactly one more trade on the same model).
-    fn excited_channel(before: &State, after: &State, event: &Event) -> Option<usize> {
-        let Event::PublicTrade(trade) = event else { return None };
-        let (Some(model), Some(market), Some(next_market)) = (
-            after.model.as_deref(), before.market.as_deref(), after.market.as_deref(),
-        ) else { return None };
-        (market.model_sha256 == next_market.model_sha256 && next_market.trades == market.trades.checked_add(1)?)
-            .then(|| model.market.channel_for_aggressor(trade.side).ok())
-            .flatten()
+    fn observed_levels(law: &MarketLaw, state: &State) -> Option<usize> {
+        let [MarketFeature::Intercept, MarketFeature::DepthImbalance { levels }] = law.features.as_slice()
+            else { return None };
+        if (state.active_orders().len() != 0 || state.pending_commands().next().is_some())
+            && crate::learning_window::own_ambiguous_within(state, *levels).ok()?
+        {
+            return None;
+        }
+        Some(*levels)
     }
 
-    fn record(&mut self, before: &State, after: &State, event: &Event) {
-        let channel = Self::excited_channel(before, after, event);
-        if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
-            || after.clock_ns < before.clock_ns
-            || before.book.invalid.is_some()
-            || after.book.invalid.is_some()
-            || before.public_sources.values().any(|source| source.identified_gap())
-            || after.public_sources.values().any(|source| source.identified_gap())
-        {
-            self.complete = false;
-            self.endpoint_ns = None;
-            return;
-        }
+    fn record(&mut self, before: &State, after: &State, input: StayInput<'_>, sequence: u64) {
         let (Some(model), Some(next_model), Some(market), Some(next_market)) = (
             before.model.as_deref(), after.model.as_deref(),
             before.market.as_deref(), after.market.as_deref(),
         ) else {
-            self.complete = false;
-            self.endpoint_ns = None;
+            *self = Self::default();
             return;
         };
-        if market.degraded.is_some() || next_market.degraded.is_some()
+        if matches!(input, StayInput::Interrupt)
+            || market.degraded.is_some() || next_market.degraded.is_some()
             || before.model_unavailable.is_some() || after.model_unavailable.is_some()
             || (!std::ptr::eq(model, next_model) && !model.market.shares_memory_basis(&next_model.market))
         {
-            self.complete = false;
-            self.endpoint_ns = None;
+            *self = Self::default();
             return;
         }
-        // A same-basis switch preserves both h and its predictable
-        // covariates. Carry the observed stays and any open endpoint
-        // across the switch, then score them under the new parameters.
-        let parameters_sha256 = &next_model.market.parameters_sha256;
+        let law = &next_model.market;
         if self.parameters_sha256.as_ref() == Some(&model.market.parameters_sha256)
-            && model.market.parameters_sha256 != *parameters_sha256
+            && model.market.parameters_sha256 != law.parameters_sha256
         {
-            self.parameters_sha256 = Some(parameters_sha256.clone());
+            self.parameters_sha256 = Some(law.parameters_sha256.clone());
         }
-        if after.clock_ns == before.clock_ns {
-            if self.complete && self.endpoint_ns == Some(after.clock_ns)
-                && self.parameters_sha256.as_ref() == Some(parameters_sha256)
-                && let Some(channel) = channel
-            {
+        let StayInput::Receipt { at, trade } = input else { return };
+        let channel = trade.and_then(|trade| law.channel_for_aggressor(trade.side).ok());
+        let mut memory = next_market.memory.clone();
+        let Ok(time) = law.model_time(at) else {
+            *self = Self::default();
+            return;
+        };
+        if channel.is_some() != trade.is_some()
+            || market.trades.checked_add(u64::from(trade.is_some())) != Some(next_market.trades)
+            || time < memory.time || (time > memory.time && memory.advance(&law.parameters, time).is_err())
+            || next_market.features.iter().any(|value| !value.is_finite())
+            || Self::observed_levels(law, after).is_none()
+        {
+            *self = Self::default();
+            return;
+        }
+        self.receipt(law, after, sequence, at, memory.h, next_market.features.clone(), channel);
+    }
+
+    fn receipt(
+        &mut self, law: &MarketLaw, state: &State, sequence: u64, at: u64,
+        memory: Vec<Vec<f64>>, features: Vec<f64>, channel: Option<usize>,
+    ) {
+        let Some(until) = state.current_depth_until_ns(state.clock_ns) else {
+            *self = Self::default();
+            return;
+        };
+        let budget = state.calibration_index_budget_bytes() as usize;
+        let left = StayLeft { at, until, sequence, memory, features };
+        let bytes = Self::memory_bytes(&left.memory, &left.features);
+        if bytes > budget {
+            *self = Self::default();
+            return;
+        }
+        if !self.complete || self.parameters_sha256.as_ref() != Some(&law.parameters_sha256)
+            || self.left.as_ref().is_none_or(|prior| at < prior.at || at >= prior.until)
+        {
+            *self = Self {
+                parameters_sha256: Some(law.parameters_sha256.clone()), left: Some(left),
+                complete: true, ..Self::default()
+            };
+            return;
+        }
+        let Some(prior) = self.left.replace(left) else { return };
+        if at == prior.at {
+            if let Some(channel) = channel {
                 self.count_same_instant(channel);
             }
             return;
         }
-        // A failed interval closes this sample. Start a new contiguous
-        // sample instead of mixing through a gap or poisoning the law forever.
-        if !self.complete || self.parameters_sha256.as_deref() != Some(parameters_sha256) {
-            *self = Self { parameters_sha256: Some(parameters_sha256.clone()), complete: true, ..Self::default() };
-        }
-        let mut memory = market.memory.clone();
-        let Ok(time) = model.market.model_time(before.clock_ns) else {
-            self.complete = false;
-            return;
-        };
-        if time < memory.time || (time > memory.time && memory.advance(&model.market.parameters, time).is_err()) {
-            self.complete = false;
-            return;
-        }
-        let features = market.features.clone();
-        if features.iter().any(|value| !value.is_finite()) {
-            self.complete = false;
-            return;
-        }
-        let seconds = (after.clock_ns - before.clock_ns) as f64 / 1e9;
         self.add_stay(
-            memory.h, features, seconds, model.market.parameters.channels.len(), channel,
-            after.calibration_index_budget_bytes() as usize,
+            prior.memory, prior.features, (at - prior.at) as f64 / 1e9,
+            law.parameters.channels.len(), channel, budget - bytes,
         );
-        self.endpoint_ns = self.complete.then_some(after.clock_ns);
     }
 
-    /// One more event of `channel` at an instant the clock did not pass,
-    /// counted with the newest point. False when there is none to count
-    /// it with.
-    fn count_same_instant(&mut self, channel: usize) -> bool {
-        let Some(count) = self.points.back_mut().and_then(|last| last.events.get_mut(channel)) else { return false };
-        *count = count.saturating_add(1);
-        true
+    /// Count a simultaneous event on the newest point, if present.
+    fn count_same_instant(&mut self, channel: usize) {
+        if let Some(count) = self.points.back_mut().and_then(|last| last.events.get_mut(channel)) {
+            *count = count.saturating_add(1);
+        }
     }
 
     /// A stay of `seconds` at intensity memory `memory` and covariates
@@ -341,6 +399,11 @@ impl ConditionExposureStatistics {
     }
 
     fn restore_budget(&mut self, budget: usize) {
+        let bytes = self.left.as_ref().map_or(0, |left| Self::memory_bytes(&left.memory, &left.features));
+        let Some(budget) = budget.checked_sub(bytes) else {
+            *self = Self::default();
+            return;
+        };
         self.retained_bytes = self.points.iter().map(Self::point_bytes).fold(0usize, usize::saturating_add);
         while self.retained_bytes > budget {
             let Some(old) = self.points.pop_front() else { break };
@@ -348,14 +411,17 @@ impl ConditionExposureStatistics {
         }
         self.points.shrink_to_fit();
         self.covered_seconds = self.points.iter().map(|p| p.seconds).sum();
-        if self.points.is_empty() { self.endpoint_ns = None; }
+    }
+
+    fn memory_bytes(memory: &Vec<Vec<f64>>, features: &Vec<f64>) -> usize {
+        memory.capacity().saturating_mul(std::mem::size_of::<Vec<f64>>())
+            .saturating_add(memory.iter().map(Vec::capacity).fold(features.capacity(), usize::saturating_add)
+                .saturating_mul(std::mem::size_of::<f64>()))
     }
 
     fn point_bytes(point: &mm_core::control::model::ConditionExposurePoint) -> usize {
         std::mem::size_of::<mm_core::control::model::ConditionExposurePoint>()
-            .saturating_add(point.memory.capacity().saturating_mul(std::mem::size_of::<Vec<f64>>()))
-            .saturating_add(point.memory.iter().map(Vec::capacity).fold(point.features.capacity(), usize::saturating_add)
-                .saturating_mul(std::mem::size_of::<f64>()))
+            .saturating_add(Self::memory_bytes(&point.memory, &point.features))
             .saturating_add(point.events.capacity().saturating_mul(std::mem::size_of::<u64>()))
     }
 
@@ -472,9 +538,9 @@ impl CandidateExposure {
     }
 
     /// Form the memory from the retained trades of `state`.
-    fn form(law: &MarketLaw, state: &State) -> Option<mm_core::joint::hawkes::Memory> {
+    fn form(law: &MarketLaw, state: &State, at: u64) -> Option<mm_core::joint::hawkes::Memory> {
         if state.model.is_some() {
-            return mm_core::joint::hawkes::Memory::empty(&law.parameters, law.model_time(state.clock_ns).ok()?).ok();
+            return mm_core::joint::hawkes::Memory::empty(&law.parameters, law.model_time(at).ok()?).ok();
         }
         let lot = state.config.contract.units().lot;
         let mut trades = state.public_trade_bridge.trades.iter().map(|(_, trade)| trade)
@@ -490,102 +556,63 @@ impl CandidateExposure {
         Some(memory)
     }
 
-    fn record(&mut self, before: &State, after: &State, event: &Event) {
+    fn interrupt(&mut self) {
+        self.memory = None;
+        self.first_stay_ns = None;
+        self.prefix = OmittedPrefix::default();
+        self.exposure = ConditionExposureStatistics::default();
+    }
+
+    fn record(&mut self, before: &State, after: &State, input: StayInput<'_>, sequence: u64) {
         let Some(law) = &self.law else { return };
-        let broken = matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
-            || after.clock_ns < before.clock_ns
-            || before.book.invalid.is_some() || after.book.invalid.is_some()
-            || before.public_sources.values().any(|source| source.identified_gap())
-            || after.public_sources.values().any(|source| source.identified_gap());
-        if broken {
-            // A trade may be missing: the memory is formed again from the
-            // retained trades, and its stays restart a new sample.
-            self.memory = None;
-            self.first_stay_ns = None;
-            self.exposure.complete = false;
-            return;
-        }
-        if self.memory.is_none() {
-            match Self::form(law, after) {
-                Some(memory) => {
-                    self.memory = Some(memory);
-                    self.prefix = OmittedPrefix::of(law, after);
-                    self.first_stay_ns = None;
-                    self.exposure.complete = false;
-                }
-                None => return,
-            }
-            return;
+        let (at, trade) = match input {
+            StayInput::Idle => return,
+            StayInput::Interrupt => return self.interrupt(),
+            StayInput::Receipt { at, trade } => (at, trade),
+        };
+        let formed = self.memory.is_none();
+        if formed {
+            // The cold bridge already contains the new trade. With an
+            // installed law only the prefix BEFORE this receipt is omitted.
+            let origin = if after.model.is_some() { before } else { after };
+            let Some(memory) = Self::form(law, origin, at) else { return };
+            self.memory = Some(memory);
+            self.prefix = OmittedPrefix::of(law, origin);
         }
         let Some(memory) = &mut self.memory else { return };
-        let covered = self.first_stay_ns.is_some() || self.prefix.covered(law, before.clock_ns);
-        let (Ok(start), Ok(end)) = (law.model_time(before.clock_ns), law.model_time(after.clock_ns)) else {
-            self.memory = None;
-            return;
-        };
-        if start < memory.time || (start > memory.time && memory.advance(&law.parameters, start).is_err()) {
-            self.memory = None;
-            return;
+        let Ok(end) = law.model_time(at) else { return self.interrupt() };
+        if end < memory.time || (end > memory.time && memory.advance(&law.parameters, end).is_err()) {
+            return self.interrupt();
         }
-        let channel = match event {
-            Event::PublicTrade(trade) => law.channel_for_aggressor(trade.side).ok(),
-            _ => None,
-        };
-        // Project the candidate's own feature depth at the left cut.
-        // Waiting for it to be installed before collecting its first stay
-        // would make a change in the imbalance depth impossible.
-        let features = (covered && end > start)
-            .then(|| Self::features(law, before, after.clock_ns)).flatten();
-        if let Some(features) = features {
-            if !self.exposure.complete || self.exposure.parameters_sha256.as_deref() != Some(law.parameters_sha256.as_str()) {
-                self.exposure = ConditionExposureStatistics {
-                    parameters_sha256: Some(law.parameters_sha256.clone()), complete: true, ..Default::default()
-                };
-            }
-            self.first_stay_ns.get_or_insert(before.clock_ns);
-            self.exposure.add_stay(
-                memory.h.clone(), features, (after.clock_ns - before.clock_ns) as f64 / 1e9,
-                law.parameters.channels.len(), channel, after.calibration_index_budget_bytes() as usize,
-            );
-            self.exposure.endpoint_ns = self.exposure.complete.then_some(after.clock_ns);
-        } else if end > start {
-            self.exposure.complete = false;
-            self.exposure.endpoint_ns = None;
-            self.first_stay_ns = None;
-        } else if let Some(channel) = channel
-            && after.clock_ns == before.clock_ns
-            && self.exposure.complete && self.exposure.endpoint_ns == Some(after.clock_ns)
-            && covered
-        {
-            self.exposure.count_same_instant(channel);
-        }
-        if let Event::PublicTrade(trade) = event
-            && let Some(channel) = channel
-        {
+        // Keep exciting h while the omitted prefix decays.
+        let mut channel = None;
+        if (!formed || after.model.is_some()) && let Some(trade) = trade {
+            let Ok(index) = law.channel_for_aggressor(trade.side) else { return self.interrupt() };
             let lot = after.config.contract.units().lot;
-            let excited = end >= memory.time
-                && memory.advance(&law.parameters, end).is_ok()
-                && lot > 0 && trade.quantity > 0 && trade.quantity % lot == 0
-                && memory.excite(&law.parameters, channel,
-                    &mm_core::joint::hawkes::Mark { quantity: trade.quantity / lot, offset: 0 }).is_ok();
-            if !excited {
-                self.memory = None;
-                self.exposure.complete = false;
+            if lot <= 0 || trade.quantity <= 0 || trade.quantity % lot != 0
+                || memory.excite(&law.parameters, index,
+                    &mm_core::joint::hawkes::Mark { quantity: trade.quantity / lot, offset: 0 }).is_err()
+            {
+                return self.interrupt();
             }
+            channel = Some(index);
+        }
+        if self.first_stay_ns.is_none() && !self.prefix.covered(law, at) { return; }
+        let Some(features) = Self::features(law, after) else {
+            self.exposure = ConditionExposureStatistics::default();
+            self.first_stay_ns = None;
+            return;
+        };
+        self.exposure.receipt(law, after, sequence, at, memory.h.clone(), features, channel);
+        if self.exposure.points.is_empty() {
+            self.first_stay_ns = self.exposure.left.as_ref().map(|left| left.at);
         }
     }
 
-    fn features(law: &MarketLaw, state: &State, end_ns: u64) -> Option<Vec<f64>> {
-        if state.current_depth_until_ns(state.clock_ns)? < end_ns {
-            return None;
-        }
-        let [MarketFeature::Intercept, MarketFeature::DepthImbalance { levels }] = law.features.as_slice()
-            else { return None };
-        if state.active_orders().len() != 0 && crate::learning_window::own_ambiguous_within(state, *levels).ok()? {
-            return None;
-        }
+    fn features(law: &MarketLaw, state: &State) -> Option<Vec<f64>> {
+        let levels = ConditionExposureStatistics::observed_levels(law, state)?;
         let own = state.own_displayed_bounds().ok()?;
-        let imbalance = mm_core::control::market::depth_imbalance(&state.book, *levels, own).ok()??;
+        let imbalance = mm_core::control::market::depth_imbalance(&state.book, levels, own).ok()??;
         imbalance.is_finite().then(|| vec![1.0, imbalance])
     }
 }
@@ -1143,9 +1170,17 @@ impl MarketStatistics {
         }
     }
 
-    fn observe(&mut self, before: &State, after: &State, event: &Event) {
-        self.condition_exposure.record(before, after, event);
-        self.candidate_exposure.record(before, after, event);
+    fn observe(&mut self, before: &State, after: &State, event: &Event, sequence: u64) {
+        // A retransmission ignored by Core supplies no additional print,
+        // depth removal, ticker shift or stay, even at an equal timestamp.
+        if let Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) = event
+            && before.source_sequences.get(&frame.source) == after.source_sequences.get(&frame.source)
+        {
+            return;
+        }
+        let input = StayInput::of(before, after, event, sequence);
+        self.condition_exposure.record(before, after, input, sequence);
+        self.candidate_exposure.record(before, after, input, sequence);
         self.depth_levels.observe(before, after, event);
         self.level_removal.observe(before, after, event);
         let budget = after.calibration_index_budget_bytes() as usize;
@@ -3210,16 +3245,7 @@ impl OperatingWindows {
         })?;
         self.maker_notional_atoms = maker_notional?;
         let Some(start) = self.window_start_ns else {
-            self.window_start_ns = Some(now_ns);
-            self.start_economic_wealth = economic_wealth;
-            self.start_trades = after.ledger.trade_count();
-            self.attempted_requests = 0;
-            self.maker_notional_atoms = 0;
-            self.capital_seconds = Some(Interval::point(0.0));
-            self.exposure = after.execution_settled().then(|| WindowExposure::start(after, now_ns))
-                .transpose()?.flatten();
-            self.boundary = Some(WindowBoundary::of(after));
-            return Ok(());
+            return self.start_window(after, now_ns, economic_wealth);
         };
         // Diagnostic window: it ends at the next real release, model or
         // ordinary Funding boundary (`WindowBoundary`), or as soon as its
@@ -3259,6 +3285,12 @@ impl OperatingWindows {
             capital_mean,
         });
         self.completed_count = self.completed_count.saturating_add(1);
+        self.start_window(after, now_ns, economic_wealth)
+    }
+
+    fn start_window(
+        &mut self, after: &State, now_ns: u64, economic_wealth: Option<mm_core::engine::EconomicWealth>,
+    ) -> Result<()> {
         self.window_start_ns = Some(now_ns);
         self.start_economic_wealth = economic_wealth;
         self.start_trades = after.ledger.trade_count();
@@ -3801,7 +3833,7 @@ impl LearnerState {
         for track in self.execution.tracks.values_mut() {
             track.resting_ns = None;
         }
-        self.statistics.observe(state, state, &interruption);
+        self.statistics.observe(state, state, &interruption, cut.0);
         self.inventory_exits.observe(state, state, &interruption);
         self.windows.interrupt();
         self.previous = Some(cut);
@@ -3991,7 +4023,7 @@ impl LearnerState {
             self.latest_zero_time_observation = Some(observation);
         }
         self.previous = Some((sequence, hash));
-        self.statistics.observe(before, after, event);
+        self.statistics.observe(before, after, event, sequence);
         if authorization.is_some() {
             if let Err(reason) = self.windows.observe(before, after, event, money_scale) {
                 self.windows.interrupt();
@@ -4259,26 +4291,30 @@ fn queue_filter_budget_at(
     let slice_ns = resource_pressure::queue_filter_share_ns(other_apply_p99_ns);
     // Each probe times itself on this thread's CPU clock: entries formed
     // over the time spent, complete or not.
-    let timed = |probe: &mut dyn FnMut(&mut dyn FnMut() -> bool) -> mm_core::Result<(u64, bool)>| -> Option<(u64, u64)> {
+    let timed = |probe: &mut dyn FnMut(&mut dyn FnMut() -> bool) -> mm_core::Result<(u64, bool)>| -> Option<(u64, u64, bool)> {
         let (slice_ns, started) = (slice_ns?, thread_cpu_ns()?);
         let mut stop = || thread_cpu_ns().is_none_or(|now| now.saturating_sub(started) >= slice_ns);
-        let (units, _) = probe(&mut stop).ok()?;
-        Some((units, thread_cpu_ns()?.saturating_sub(started)))
+        let (units, complete) = probe(&mut stop).ok()?;
+        Some((units, thread_cpu_ns()?.saturating_sub(started), complete))
     };
     // The tracked orders' own expansions; with none (cold start: no
     // budget, no track) the Core's order-free probe at the book's best
     // prices, at the published public layer's p̃ at the best price for one
     // lot, as the hot path uses it now.
     let measured = states.and_then(|states| {
-        timed(&mut |stop| state.execution.queue_filter_work(states, stop)).filter(|(units, _)| *units > 0).or_else(|| {
-            let allocation = state.model.as_ref()
-                .and_then(|model| model.execution.service.public.as_ref())
-                .and_then(|law| law.probability(mm_core::control::model::ServiceCondition {
-                    side: 0, distance_ticks: 0, order_lots: 1, ordinary_lots: 1,
-                }))
-                .unwrap_or(mm_core::control::model::PUBLIC_FIFO_ALLOCATION);
-            timed(&mut |stop| state.queue_filter_probe(allocation, states, stop))
-        })
+        let (units, cpu_ns, complete) = timed(&mut |stop| state.execution.queue_filter_work(states, stop))?;
+        if units > 0 { return Some((units, cpu_ns)); }
+        // Only an empty completed scan is a cold start. A refused or
+        // failed measurement cannot be replaced by a synthetic order.
+        if !complete { return None; }
+        let allocation = state.model.as_ref()
+            .and_then(|model| model.execution.service.public.as_ref())
+            .and_then(|law| law.probability(mm_core::control::model::ServiceCondition {
+                side: 0, distance_ticks: 0, order_lots: 1, ordinary_lots: 1,
+            }))
+            .unwrap_or(mm_core::control::model::PUBLIC_FIFO_ALLOCATION);
+        timed(&mut |stop| state.queue_filter_probe(allocation, states, stop))
+            .map(|(units, cpu_ns, _)| (units, cpu_ns))
     });
     if let Some((units, cpu_ns)) = measured {
         resource_pressure::record_queue_filter_probe(units, cpu_ns);
@@ -4701,7 +4737,9 @@ impl ControlSolver {
                 && stats.parameters_sha256.as_ref() == Some(&held.market.parameters_sha256)
                 && (prior.points.is_empty() || !prior.complete || due
                     || (state.applicable_installed_control(state.clock_ns).is_err() && (rotated || stats.covered_seconds >= 2.0 * prior.covered_seconds)))
-                && through.sequence > prior.through.sequence
+                // Renewal can reprice the existing law without restamping
+                // unchanged evidence at a newer installation or private cut.
+                && stats.left.as_ref().is_some_and(|left| left.sequence > prior.through.sequence)
             {
                 let mut market = held.market.clone();
                 market.conditional_exposure = stats.publication(&market.parameters_sha256, through);

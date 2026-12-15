@@ -87,7 +87,11 @@ pub use mm_core::engine::ACCOUNT_RESTRICTED_HALT;
 
 /// Restriction code in the already parsed body of a complete response.
 pub(crate) fn account_restriction(body: &Value) -> Option<i64> {
-    body.get("code")?.as_i64().filter(|code| BINANCE_ACCOUNT_RESTRICTED.contains(code))
+    body.get("code")?.as_i64().filter(is_account_restricted)
+}
+
+pub(crate) fn is_account_restricted(code: &i64) -> bool {
+    BINANCE_ACCOUNT_RESTRICTED.contains(code)
 }
 
 pub fn classify(binding: &Binding, operation: Operation, response: &Response) -> Verdict {

@@ -496,26 +496,39 @@ fn leaf_multipliers(leaves: &ConditionLeaves, law: &Parameters, work: &mut dyn S
     if leaves.leaves.iter().flat_map(|leaf| &leaf.points).any(|point| point.events.len() != channels) {
         return Err("condition exposure requires all channel counts".into());
     }
-    // Per-label Poisson offsets are not packet compensators.
-    if law.packet_sizes.last().is_some_and(|p| p.0 > 1) { return Ok(ones); }
+    // A compound receipt is one arrival with several labels. Fit a
+    // common clock multiplier against the sum of marked compensators.
+    // This preserves the conditional label probabilities and packet law.
+    let compound = law.packet_sizes.last().is_some_and(|p| p.0 > 1);
+    let clocks = if compound { 1 } else { channels };
     crate::control::inventory::reserve_solver_buffers(work, &[
-        (channels, std::mem::size_of::<Vec<(u64, f64, f64)>>()),
-        (cells, std::mem::size_of::<(u64, f64, f64)>()),
+        (clocks, std::mem::size_of::<Vec<(u64, f64, f64)>>()),
+        (clocks.saturating_mul(leaves.leaves.len()), std::mem::size_of::<(u64, f64, f64)>()),
     ])?;
-    let mut counts = vec![vec![(0u64, 0.0f64, 1.0f64); leaves.leaves.len()]; channels];
+    let mut counts = vec![vec![(0u64, 0.0f64, 1.0f64); leaves.leaves.len()]; clocks];
     for (index, leaf) in leaves.leaves.iter().enumerate() {
         for point in &leaf.points {
-            let exposure = &point.exposure;
-            if exposure.len() != channels {
+            work.charge(channels)?;
+            if point.exposure.len() != channels {
                 return Err("base compensator has the wrong channel count".into());
             }
-            for channel in 0..channels {
-                let entry = &mut counts[channel][index];
-                entry.0 = entry.0.checked_add(point.events[channel]).ok_or("event count overflow")?;
-                entry.1 += exposure[channel];
-                if !exposure[channel].is_finite() || exposure[channel] < 0.0 || !entry.1.is_finite() {
+            for (channel, &exposure) in point.exposure.iter().enumerate() {
+                let observed = point.events[channel];
+                if observed > 0 && exposure == 0.0 {
+                    return Err("Unknown: event observed outside channel support".into());
+                }
+                let entry = &mut counts[if compound { 0 } else { channel }][index];
+                entry.1 += exposure;
+                if !exposure.is_finite() || exposure < 0.0 || !entry.1.is_finite() {
                     return Err("Unknown: invalid cumulative channel exposure".into());
                 }
+                if !compound {
+                    entry.0 = entry.0.checked_add(observed).ok_or("event count overflow")?;
+                }
+            }
+            if compound && point.events.iter().any(|&n| n > 0) {
+                let entry = &mut counts[0][index];
+                entry.0 = entry.0.checked_add(1).ok_or("packet count overflow")?;
             }
         }
     }
@@ -530,7 +543,15 @@ fn leaf_multipliers(leaves: &ConditionLeaves, law: &Parameters, work: &mut dyn S
         let Some(strength) = crate::joint::calibration::shared_strength(counts) else { continue };
         for (index, &(n, exposure, mean)) in counts.iter().enumerate() {
             if exposure > 0.0 {
-                multipliers[index][channel] = (strength * mean + n as f64) / (strength + exposure);
+                let factor = (strength * mean + n as f64) / (strength + exposure);
+                if !(factor > 0.0 && factor.is_finite()) {
+                    return Err("Unknown: unrepresentable condition intensity multiplier".into());
+                }
+                if compound {
+                    multipliers[index].fill(factor);
+                } else {
+                    multipliers[index][channel] = factor;
+                }
             }
         }
     }

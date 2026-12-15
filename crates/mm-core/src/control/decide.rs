@@ -17,11 +17,8 @@ use super::pipeline::{CommandPhases, StageCut, Staged, core_cut_state};
 use super::publication::{ReleasedTable, ValueRead};
 use super::reference::{CandidateDomain, Domain, RelativeCommand, SizeRule, materialize};
 use super::select::{Candidate, CandidateKind, CandidateLabelStyle, ControlInputs, JointLeg, OmissionCode};
-use super::value::action_difference_error;
 use crate::Result;
 use crate::joint::control::{Action, Command, OrderKey, Plan};
-
-const EPS: f64 = f64::EPSILON;
 
 /// The laws a decision stages with, shared by the release exposure and
 /// the decision itself.
@@ -36,45 +33,23 @@ pub(crate) struct DecisionLaw<'a> {
 /// its numerical error.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PlanValue {
-    common: Option<super::publication::CommonRead>,
-    pub q: f64,
-    /// The projection weights of S_a on the table's rows.
-    pub weights: Vec<(usize, f64)>,
-    /// Span error of the values read (E_V).
-    pub span_error: f64,
-    /// The staged law's unresolved mass times the span of the values read.
-    pub truncation: f64,
-    /// Independent enclosure error of the branch utility reads.
-    pub rounding: f64,
-}
-
-/// Branch cash has already shifted both moments before utility. A request
-/// consumes quota but never adds a cash amount to dimensionless utility.
-pub(crate) fn score(staged: &Staged, read: ValueRead) -> Result<PlanValue> {
-    if staged.states.is_empty() {
-        return Err("Unknown: economic plan has no staged state".into());
-    }
-    let q = read.value;
-    // An exact staged law needs no bound on unrelated rows. In
-    // particular 0 * infinity must not turn a finite read into NaN.
-    let truncation = if staged.error == 0.0 { 0.0 } else { Interval::point(staged.error).scale(read.span)?.upper };
-    if !(q.is_finite() && truncation.is_finite() && truncation >= 0.0) {
-        return Err("Unknown: numerically unresolved: the plan's value is not finite".into());
-    }
-    Ok(PlanValue { common: read.common, q, weights: read.weights, span_error: read.span_error, truncation, rounding: 0.0 })
+    common: super::publication::CommonRead,
+    q: Interval,
+    /// Staged total variation times the reachable utility oscillation.
+    truncation: f64,
 }
 
 fn score_published(staged: &Staged, reader: &super::publication::ReleasedReader<'_>) -> Result<PlanValue> {
     score_read(staged, reader.read_with_wealth(&staged.states, staged.error != 0.0 && !staged.support_only))
 }
 
-pub(crate) fn score_read(staged: &Staged, result: Result<(ValueRead, f64)>) -> Result<PlanValue> {
-    let (mut read, enclosure) = result?;
+pub(crate) fn score_read(staged: &Staged, result: Result<ValueRead>) -> Result<PlanValue> {
+    let mut read = result?;
     if staged.support_only && staged.error > 0.0 {
         // TV bounds changes of expectation by TV * oscillation on the
         // common support. Every staged branch has strictly positive mass.
         // Unrelated inventory rows cannot be reached by a recoupling.
-        let atoms = &read.common.as_ref().ok_or("Unknown: missing support reads")?.atoms;
+        let atoms = &read.common.atoms;
         if atoms.len() != staged.states.len() {
             return Err("Unknown: incomplete staged support".into());
         }
@@ -82,9 +57,14 @@ pub(crate) fn score_read(staged: &Staged, result: Result<(ValueRead, f64)>) -> R
             .ok_or("Unknown: empty staged support")?;
         read.span = Interval::point(range.upper).sub(Interval::point(range.lower))?.upper;
     }
-    let mut value = score(staged, read)?;
-    value.rounding = enclosure;
-    Ok(value)
+    // An exact conditional law does not depend on any cross-row span.
+    let truncation = if staged.error == 0.0 { 0.0 } else {
+        Interval::point(staged.error).scale(read.span)?.upper
+    };
+    if !(truncation.is_finite() && truncation >= 0.0) {
+        return Err("Unknown: numerically unresolved: invalid staged utility error".into());
+    }
+    Ok(PlanValue { common: read.common, q: read.value, truncation })
 }
 
 fn coupled_difference(left: &[super::publication::Payoff], right: &[super::publication::Payoff])
@@ -132,30 +112,22 @@ fn coupled_difference(left: &[super::publication::Payoff], right: &[super::publi
     Ok(Some(out))
 }
 
-/// A(a) = Q(a) − Q(a0) and ε_num(a, a0) (§2, §5.1: ‖w_a − w_0‖₁ E_V / 2
-/// plus every other arithmetic bound of both reads), pure.
+/// Keep both outward utility endpoints through subtraction. On shared
+/// physical rows intersect with the coupled difference before applying
+/// the two staged TV bounds exactly once.
 pub(crate) fn advantage(plan: &PlanValue, baseline: &PlanValue) -> Result<(f64, f64)> {
-    let span_error = plan.span_error.max(baseline.span_error);
-    let independent = Interval::point(plan.rounding).add(Interval::point(baseline.rounding))?.upper;
-    let other = Interval::point(plan.truncation).add(Interval::point(baseline.truncation))?
-        .add(Interval::point(independent))?
-        .add(Interval::point(plan.q.abs()).add(Interval::point(baseline.q.abs()))?.scale(4.0 * EPS)?)?.upper;
-    let error = action_difference_error(&plan.weights, &baseline.weights, span_error, other)?;
-    let center = plan.q - baseline.q;
-    if span_error == 0.0
-        && let (Some(a), Some(b)) = (&plan.common, &baseline.common)
-        && std::sync::Arc::ptr_eq(&a.scope, &b.scope)
-        && let Some(bound) = coupled_difference(&a.atoms, &b.atoms)?
+    let mut range = plan.q.sub(baseline.q)?;
+    let (a, b) = (&plan.common, &baseline.common);
+    if std::sync::Arc::ptr_eq(&a.scope, &b.scope)
+        && let Some(paired) = coupled_difference(&a.atoms, &b.atoms)?
     {
-        let tv = Interval::point(plan.truncation).add(Interval::point(baseline.truncation))?.upper;
-        let paired = bound.add(Interval::new(-tv, tv)?)?;
-        let ordinary = Interval::point(center).add(Interval::new(-error, error)?)?;
-        let both = Interval::new(ordinary.lower.max(paired.lower), ordinary.upper.min(paired.upper))?;
-        let mid = both.midpoint();
-        let offset = both.sub(Interval::point(mid))?;
-        return Ok((mid, offset.upper.max(-offset.lower)));
+        range = Interval::new(range.lower.max(paired.lower), range.upper.min(paired.upper))?;
     }
-    Ok((center, error))
+    let tv = Interval::point(plan.truncation).add(Interval::point(baseline.truncation))?.upper;
+    let range = range.add(Interval::new(-tv, tv)?)?;
+    let center = range.midpoint().clamp(range.lower, range.upper);
+    let offset = range.sub(Interval::point(center))?;
+    Ok((center, offset.upper.max(-offset.lower)))
 }
 
 /// One valued plan.
@@ -220,7 +192,6 @@ pub(crate) struct Coverage {
     pub sides: [SideCoverage; 2],
 }
 
-/// Candidates not valued, with the reason.
 /// Passes of the release over each exposed branch after the enumeration
 /// (`publication::build`): the ordinary generator, the disposal
 /// generator, the boundary certification, the moment propagation and the
@@ -234,7 +205,7 @@ pub(crate) struct Selection {
     /// The baseline first.
     pub valued: Vec<Valued>,
     pub omitted: Vec<(Candidate, String)>,
-    /// Index into `valued` of the largest positive B; None: the baseline.
+    /// Index of the first certified positive plan, or None to keep the baseline.
     pub choice: Option<usize>,
     /// The resource that ended the enumeration before every plan was
     /// visited: the plans valued before it keep their B.
@@ -753,6 +724,11 @@ fn visit_staged(
             }
         }
         let was_valued = visit(staged, plan, &stage_cuts, work)?;
+        // A compatible winner runs ahead of the rotating domain. If it
+        // alone consumed the prefix, the cursor would never advance.
+        if building_release && stop.get() == Some(PREFIX_END) && previous.as_deref() == Some(plan) {
+            stop.set(None);
+        }
         // The visitor separately admits any retained Core plan. A live
         // streaming scan retains only Keep and its first positive winner.
         // Release construction retains every successfully staged law.
@@ -927,54 +903,66 @@ impl Exposure {
     /// candidate and promote a challenger whose sign or ranking is open.
     /// Every candidate is revalued under the current law after expansion.
     pub(crate) fn prioritize(&mut self, table: &ReleasedTable, now: u64, required: Option<f64>,
-        prior_count: usize, same_rows: bool, work: &mut dyn SolverWork,
+        work: &mut dyn SolverWork,
     ) -> Result<(bool, Option<usize>)> {
-        let Ok(reader) = table.reader(now) else { return Ok((false, None)) };
-        if self.candidates.is_empty() || self.baseline.is_empty() { return Ok((false, None)); }
-        let cost = self.baseline.iter().chain(self.candidates.iter().flatten())
-            .fold(0usize, |n,s| n.saturating_add(s.states.len()));
-        if cost >= work.remaining() { return Ok((false, None)); }
-        let volume_pass = required.is_some() && prior_count.max(1).ilog2() % 2 == 1
-            && cost.saturating_mul(2) < work.remaining();
-        work.charge(if volume_pass { cost.saturating_mul(2) } else { cost })?;
-        let Ok(keep) = self.baseline.iter().map(|s| score_published(s, &reader)).collect::<Result<Vec<_>>>()
-            else { return Ok((false, None)) };
-        super::inventory::reserve_solver_items::<Refinement>(work, self.candidates.len())?;
-        let mut hints = Vec::with_capacity(self.candidates.len());
-        let target = required.filter(|_| volume_pass).map(|r| reader.volume_target(r));
-        let mut bounds = Vec::with_capacity(keep.len());
-        for candidate in &self.candidates {
-            let start = std::time::Instant::now();
-            bounds.clear();
-            for (s,k) in candidate.iter().zip(&keep) {
-                let Ok(pair) = score_published(s, &reader).and_then(|p| advantage(&p,k)) else { break };
-                bounds.push(pair);
+        super::inventory::with_workspace(work, |_| 0, |work| {
+            let Ok(reader) = table.reader(now) else { return Ok((false, None)) };
+            if self.candidates.is_empty() || self.baseline.is_empty() { return Ok((false, None)); }
+            let cost = self.baseline.iter().chain(self.candidates.iter().flatten())
+                .fold(0usize, |n,s| n.saturating_add(s.states.len()));
+            // Hints may consume only work beyond the outstanding graph passes.
+            let outstanding = (cost as u128).saturating_mul(RELEASE_PASSES_PER_BRANCH);
+            if work.remaining() as u128 <= outstanding + cost as u128 { return Ok((false, None)); }
+            work.charge(cost)?;
+            let Ok(keep) = self.baseline.iter().map(|s| score_published(s, &reader)).collect::<Result<Vec<_>>>()
+                else { return Ok((false, None)) };
+            let before = work.refusals();
+            if let Err(reason) = super::inventory::reserve_solver_items::<Refinement>(work, self.candidates.len()) {
+                if work.refused_since(before) {
+                    work.recovered();
+                    return Ok((false, None));
+                }
+                return Err(reason);
             }
-            let interval = (bounds.len() == keep.len() && candidate.len() == keep.len())
-                .then(|| least(&bounds).ok()).flatten()
-                .and_then(|(a, e)| score_interval(a, e).ok())
-                .map(|v| (v.lower, v.upper));
-            hints.push(Refinement {
-                interval, read_ns: u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX), volume: 0.,
-            });
-        }
-        // Do not read notional at all when a positive proposal exists.
-        if let Some(target) = target
-            && !hints.iter().any(|h| h.interval.is_some_and(|(lo,_)| lo > 0.))
-            && let Some(base) = self.baseline.iter().map(|s| reader.maker(s)).collect::<Option<Vec<_>>>()
-        {
-            for (hint, candidate) in hints.iter_mut().zip(&self.candidates) {
-                if hint.priority(0.) == 0. || candidate.len() != base.len() { continue; }
-                let gain = candidate.iter().zip(&base).try_fold(f64::INFINITY, |gain, (s,k)| {
-                    Some(gain.min(reader.maker(s)?.lower.min(target) - k.upper))
+            let mut hints = Vec::with_capacity(self.candidates.len());
+            let target = required.map(|r| reader.volume_target(r));
+            let mut bounds = Vec::with_capacity(keep.len());
+            for candidate in &self.candidates {
+                let start = std::time::Instant::now();
+                bounds.clear();
+                for (s,k) in candidate.iter().zip(&keep) {
+                    let Ok(pair) = score_published(s, &reader).and_then(|p| advantage(&p,k)) else { break };
+                    bounds.push(pair);
+                }
+                let interval = (bounds.len() == keep.len() && candidate.len() == keep.len())
+                    .then(|| least(&bounds).ok()).flatten()
+                    .and_then(|(a, e)| score_interval(a, e).ok())
+                    .map(|v| (v.lower, v.upper));
+                hints.push(Refinement {
+                    interval, read_ns: u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX), volume: 0.,
                 });
-                hint.volume = gain.unwrap_or(0.).max(0.) / hint.read_ns.max(1) as f64;
             }
-        }
-        Ok(self.schedule(&hints, same_rows))
+            // Do not read notional at all when a positive proposal exists.
+            if let Some(target) = target
+                && work.remaining() as u128 > outstanding + cost as u128
+                && !hints.iter().any(|h| h.interval.is_some_and(|(lo,_)| lo > 0.))
+            {
+                work.charge(cost)?;
+                let Some(base) = self.baseline.iter().map(|s| reader.maker(s)).collect::<Option<Vec<_>>>()
+                    else { return Ok(self.schedule(&hints)) };
+                for (hint, candidate) in hints.iter_mut().zip(&self.candidates) {
+                    if hint.priority(0.) == 0. || candidate.len() != base.len() { continue; }
+                    let gain = candidate.iter().zip(&base).try_fold(f64::INFINITY, |gain, (s,k)| {
+                        Some(gain.min(reader.maker(s)?.lower.min(target) - k.upper))
+                    });
+                    hint.volume = gain.unwrap_or(0.).max(0.) / hint.read_ns.max(1) as f64;
+                }
+            }
+            Ok(self.schedule(&hints))
+        })
     }
 
-    fn schedule(&mut self, hints: &[Refinement], same_rows: bool) -> (bool, Option<usize>) {
+    fn schedule(&mut self, hints: &[Refinement]) -> (bool, Option<usize>) {
         debug_assert_eq!(self.candidates.len(), hints.len());
         debug_assert_eq!(self.proposals.len(), hints.len());
         let mut best = 0.;
@@ -990,30 +978,18 @@ impl Exposure {
         let mut missing = None;
         let mut volume = 0.;
         let mut promoted = None;
-        let mut n = 0;
-        for (i,&h) in hints.iter().enumerate() {
-            // Defer only from this refinement graph. With no alternatives
-            // keep one fresh comparison; a stale table never proves NoQuote.
-            if same_rows && h.interval.is_some_and(|(_,hi)| hi <= 0.) { continue; }
-            if h.interval.is_none() { missing.get_or_insert(n); }
+        // An old nonpositive upper bound is not a certificate at this
+        // cut. Reorder whole proposals without dropping any support.
+        for (i, &h) in hints.iter().enumerate() {
+            if h.interval.is_none() { missing.get_or_insert(i); }
             if h.priority(best) > priority {
                 priority = h.priority(best);
-                next = Some(n);
+                next = Some(i);
             }
             if best == 0. && h.volume > volume {
-                promoted = Some(n);
+                promoted = Some(i);
                 volume = h.volume;
             }
-            if leader == Some(i) { leader = Some(n); }
-            self.candidates.swap(i, n);
-            self.proposals.swap(i, n);
-            n += 1;
-        }
-        n = n.max(1).min(hints.len());
-        if n < hints.len() {
-            self.candidates.truncate(n);
-            self.proposals.truncate(n);
-            self.ended.get_or_insert_with(|| "Anytime: nonpositive alternatives deferred".into());
         }
         let economic = leader.or(next).or(missing);
         // Moving the economic leader to the front shifts every earlier
@@ -1184,10 +1160,9 @@ impl Selector {
     fn region_dominated(&self, side: Option<usize>, cuts: &[StageCut], reader: &super::publication::ReleasedReader<'_>) -> bool {
         self.baseline.len() == cuts.len() && self.baseline.iter().zip(cuts).any(|(baseline, cut)| {
             let Some((wealth, error)) = cut.zero_reward_support() else { return false };
-            if error != 0.0 || baseline.span_error != 0.0 { return false; }
+            if error != 0.0 { return false; }
             let Some(continuation) = reader.score_upper(side, wealth) else { return false };
-            Interval::point(continuation).sub(Interval::point(baseline.q))
-                .and_then(|v| v.add(Interval::point(baseline.rounding)))
+            Interval::point(continuation).sub(baseline.q)
                 .and_then(|v| v.add(Interval::point(baseline.truncation)))
                 .is_ok_and(|bound| bound.upper <= 0.0)
         })
@@ -1233,8 +1208,6 @@ impl Selector {
             if cuts.is_empty() {
                 return Err("the first candidate is not the baseline".into());
             }
-            let weights = cuts.iter().map(|value| value.weights.len()).sum();
-            super::inventory::reserve_solver_items::<(usize, f64)>(work, weights)?;
             self.baseline_seen = true;
             self.baseline = cuts;
             // Self-comparison is a zero placeholder.

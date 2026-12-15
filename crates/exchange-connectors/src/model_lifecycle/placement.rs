@@ -216,14 +216,12 @@ mod host {
 
 fn plan() -> &'static Plan {
     PLAN.get_or_init(|| {
-        {
-            let Some(allowed) = host::allowed() else {
-                return Plan { placement: Placement::unpinned(PlacementReason::TopologyUnreadable, 0, 0), sets: None };
-            };
-            let interrupts = host::interrupts();
-            let (placement, sets) = decide(&allowed, &host::topology, &|cpu| interrupts.get(&cpu).copied().unwrap_or(0));
-            Plan { placement, sets }
-        }
+        let Some(allowed) = host::allowed() else {
+            return Plan { placement: Placement::unpinned(PlacementReason::TopologyUnreadable, 0, 0), sets: None };
+        };
+        let interrupts = host::interrupts();
+        let (placement, sets) = decide(&allowed, &host::topology, &|cpu| interrupts.get(&cpu).copied().unwrap_or(0));
+        Plan { placement, sets }
     })
 }
 

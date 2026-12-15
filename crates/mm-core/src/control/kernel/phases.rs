@@ -38,7 +38,7 @@ pub(crate) struct Posterior {
     pub phases: Vec<f64>,
     /// P(unanswered by the age), the age-0 atom included.
     pub survival: f64,
-    /// Total-variation bound of the normalized posterior's truncation and
+    /// L1 bound of the normalized posterior's truncation and
     /// rounding.
     pub error: f64,
 }
@@ -105,6 +105,9 @@ impl PhaseLaw {
             }
         };
         let mut immediate = [0.0; 3];
+        if points[0].seconds == 0.0 && points[0].point > 0.0 && chosen.first() != Some(&0.0) {
+            return Err("Unknown: a delayed command interval cannot absorb an immediate answer".into());
+        }
         let mut phases = Vec::with_capacity(chosen.len() + 1);
         let mut kept_breakpoints = Vec::with_capacity(chosen.len());
         let mut start: f64 = 0.0;
@@ -145,14 +148,17 @@ impl PhaseLaw {
             if after == 0.0 && offset_mass <= mass * (start.next_up() - start) {
                 return Err("Unknown: command phase residence unresolved at clock precision".into());
             }
-            let stay = after.mul_add(width, offset_mass.max(0.0)) / survival;
+            if offset_mass < 0.0 {
+                return Err("Unknown: command answer mean precedes the start of its phase".into());
+            }
+            let stay = after.mul_add(width, offset_mass) / survival;
             if !(stay.is_finite() && stay > 0.0) {
                 return Err("command phase has no positive mean stay".into());
             }
             let answered = mass / survival;
             phases.push(Phase {
                 answer: shares.map(|share| answered * share / stay),
-                advance: (1.0 - answered) / stay,
+                advance: (after / survival) / stay,
             });
             kept_breakpoints.push(end);
             resolved = through;
@@ -169,6 +175,11 @@ impl PhaseLaw {
         } else if let Some(last) = phases.last_mut() {
             last.advance = 0.0;
         }
+        if phases.iter().any(|phase| !phase.advance.is_finite()
+            || !phase.answer.iter().fold(phase.advance, |sum, rate| sum + rate).is_finite())
+        {
+            return Err("Unknown: command phase rate exceeds clock precision".into());
+        }
         Ok(Self { immediate, phases, breakpoints: kept_breakpoints })
     }
 
@@ -177,99 +188,117 @@ impl PhaseLaw {
     /// phase (the age-0 atom is excluded by the conditioning). `survival`
     /// includes the atom.
     pub(crate) fn unanswered_posterior(&self, age: f64, work: &mut dyn crate::control::inventory::SolverWork) -> Result<Posterior> {
-        if self.phases.is_empty() {
-            return Err("invalid command age or empty phase law".into());
+        if self.phases.is_empty() || !age.is_finite() || age < 0.0 {
+            return Err("Unknown: invalid command age or empty delayed law".into());
         }
         crate::control::inventory::with_workspace(work,
             |posterior: &Posterior| crate::control::inventory::vec_heap(&posterior.phases), |work| {
-                crate::control::inventory::reserve_solver_items::<f64>(work, self.phases.len())?;
-                let mut entry = vec![0.0; self.phases.len()];
-                entry[0] = 1.0;
-                let mut posterior = self.propagate(&entry, age, work)?;
+                let mut posterior = self.sweep(age, work)?;
                 posterior.survival *= 1.0 - self.immediate.iter().sum::<f64>();
+                if !(posterior.survival > 0.0) {
+                    return Err("Unknown: no surviving command at this age".into());
+                }
                 Ok(posterior)
             })
     }
 
-    /// No observable answer for `seconds` from the hidden phase belief
-    /// `from`: p ← p exp(ΔD₀)/(p exp(ΔD₀)1), D₀ the sub-generator of no
-    /// answer (−total rate on the diagonal, ageing on the superdiagonal);
-    /// `survival` is the normalizer p exp(ΔD₀)1, the likelihood of the
-    /// silence. Computed by uniformization, P = I + D₀/Λ with Λ the largest
-    /// total rate, v = Σ_n Pois(n; ΛΔ) pPⁿ; the Poisson mass past the last
-    /// term bounds the omitted part (every pPⁿ has mass at most one). A zero
-    /// normalizer is a law that does not support the fact.
-    pub(crate) fn propagate(&self, from: &[f64], seconds: f64, work: &mut dyn crate::control::inventory::SolverWork) -> Result<Posterior> {
+    /// Conditional on no answer, the phase chain starts in phase zero.
+    /// P = I + D₀/Λ is substochastic. Keep directed bounds for the
+    /// transition probabilities, Poisson weights and accumulated mass.
+    fn sweep(&self, age: f64, work: &mut dyn crate::control::inventory::SolverWork) -> Result<Posterior> {
+        use crate::control::interval::Interval;
+        use crate::control::inventory::reserve_solver_items;
         let k = self.phases.len();
-        if !(seconds.is_finite() && seconds >= 0.0) || k == 0 || from.len() != k
-            || from.iter().any(|p| !(p.is_finite() && *p >= 0.0))
-        {
-            return Err("invalid command age or phase belief".into());
+        reserve_solver_items::<f64>(work, k)?;
+        let mut phases = vec![0.0; k];
+        if age == 0.0 {
+            phases[0] = 1.0;
+            return Ok(Posterior { phases, survival: 1.0, error: 0.0 });
         }
-        let start: f64 = from.iter().sum();
-        if !(start > 0.0) {
-            return Err("command phase belief has no mass".into());
+        let zero = Interval::point(0.);
+        let one = Interval::point(1.);
+        work.charge(k)?;
+        if k == 1 {
+            // No possible phase advance. The sole state remains certain
+            // given survival, including at ages far beyond the mean.
+            let hazard = Interval::sum(self.phases[0].answer.map(Interval::point))?;
+            let survival = hazard.scale(-age)?.exp()?.probability()?.midpoint();
+            phases[0] = 1.0;
+            return Ok(Posterior { phases, survival, error: 0.0 });
         }
-        crate::control::inventory::with_workspace(work,
-            |posterior: &Posterior| crate::control::inventory::vec_heap(&posterior.phases), |work| {
-            crate::control::inventory::reserve_solver_items::<[f64; 2]>(work, k)?;
-            let current: Vec<f64> = from.iter().map(|p| p / start).collect();
-            let totals: Vec<f64> = self.phases.iter().map(|phase| phase.answer.iter().sum::<f64>() + phase.advance).collect();
-            let rate = totals.iter().fold(0.0_f64, |most, total| most.max(*total));
-            if seconds == 0.0 || rate == 0.0 {
-                return Ok(Posterior { phases: current, survival: 1.0, error: 0.0 });
-            }
-            let mean = rate * seconds;
-            self.sweep(current, &totals, rate, mean, work)
-        })
-    }
-
-    fn sweep(
-        &self, mut current: Vec<f64>, totals: &[f64], rate: f64, mean: f64,
-        work: &mut dyn crate::control::inventory::SolverWork,
-    ) -> Result<Posterior> {
-        let k = current.len();
+        reserve_solver_items::<[Interval; 4]>(work, k)?;
+        let mut transitions = Vec::with_capacity(k);
+        let mut rate = 0.0_f64;
+        for phase in &self.phases {
+            let advance = Interval::point(phase.advance);
+            let total = Interval::sum(phase.answer.map(Interval::point))?.add(advance)?;
+            rate = rate.max(total.upper);
+            transitions.push([total, advance]);
+        }
+        if rate == 0.0 {
+            phases[0] = 1.0;
+            return Ok(Posterior { phases, survival: 1.0, error: 0.0 });
+        }
+        let lambda = Interval::point(rate);
+        for [stay, advance] in &mut transitions {
+            *stay = one.sub(stay.div_positive(lambda)?)?.probability()?;
+            *advance = advance.div_positive(lambda)?.probability()?;
+        }
+        let mean = rate * age;
+        // Coupling clocks with means μ and μ+δ changes the L1 law by
+        // at most 2(1-exp(-|δ|)) ≤ 2|δ|. Killing at an answer contracts it.
+        let clock_error = lambda.scale(age)?.sub(Interval::point(mean))?;
+        let clock_error = Interval::point((-clock_error.lower).max(clock_error.upper)).scale(2.)?;
         let mut tails = crate::control::value::PoissonTails::admitted(mean, work)?;
-        crate::control::inventory::reserve_solver_items::<[f64; 2]>(work, k)?;
-        let mut accumulated = vec![0.0; k];
-        let mut next = vec![0.0; k];
-        let mut n: u64 = 0;
+        let mut current = vec![zero; k];
+        current[0] = one;
+        let mut accumulated = vec![zero; k];
+        let mut n = 0u64;
         loop {
             work.charge(k)?;
-            let (weight, _) = tails.pmf(n);
+            let weight = crate::control::value::reward_moments::poisson_weight(&tails, n)?;
             let tail = tails.advance()?;
             for (target, value) in accumulated.iter_mut().zip(&current) {
-                *target += weight * value;
+                *target = target.weighted(weight, *value)?.probability()?;
             }
-            let mass: f64 = accumulated.iter().sum();
-            let omitted = tail.survival + tail.survival_error;
-            if (n as f64) >= mean && (omitted <= f64::EPSILON * mass || omitted < f64::MIN_POSITIVE) {
-                if !(mass > 0.0) {
-                    return Err("command answer law does not support an unanswered command at this age".into());
+            let omitted = Interval::point(tail.survival).add(Interval::point(tail.survival_error))?.upper;
+            if n as f64 >= mean {
+                let kept = Interval::sum(accumulated.iter().copied())?;
+                if omitted <= f64::EPSILON * kept.lower || omitted < f64::MIN_POSITIVE {
+                    let mut distance = clock_error.add(Interval::point(omitted))?;
+                    for (target, bound) in phases.iter_mut().zip(&accumulated) {
+                        *target = bound.midpoint();
+                        let delta = bound.sub(Interval::point(*target))?;
+                        distance = distance.add(Interval::point((-delta.lower).max(delta.upper)))?;
+                    }
+                    let sum = Interval::sum(phases.iter().copied().map(Interval::point))?;
+                    if sum.lower <= 0.0 || kept.lower <= 0.0 {
+                        return Err("Unknown: unresolved command survival at this age".into());
+                    }
+                    // If ||x-y||₁ ≤ d then the normalized vectors differ
+                    // by at most 2d/||y||₁. Add the rounding error of
+                    // normalizing the midpoint vector itself. StageCut
+                    // converts the combined L1 bound to TV exactly once.
+                    let mut error = distance.scale(2.)?.div_positive(sum)?;
+                    let mass = sum.midpoint();
+                    if !(mass > 0.0) {
+                        return Err("Unknown: command posterior normalization underflows".into());
+                    }
+                    for value in &mut phases {
+                        let normalized = Interval::point(*value).div_positive(sum)?.probability()?;
+                        *value /= mass;
+                        let delta = normalized.sub(Interval::point(*value))?;
+                        error = error.add(Interval::point((-delta.lower).max(delta.upper)))?;
+                    }
+                    return Ok(Posterior { phases, survival: mass.min(1.0), error: error.upper.min(2.0) });
                 }
-                let rounding = 8.0 * f64::EPSILON * (n as f64 + 1.0);
-                for value in &mut accumulated { *value /= mass; }
-                return Ok(Posterior {
-                    phases: accumulated,
-                    survival: mass,
-                    // Total variation. With q the kept terms (mass m) and u
-                    // the omitted ones (u ≥ 0, mass U ≤ `omitted`), the true
-                    // posterior is (q + u)/(m + U) and
-                    //   ‖q/m − (q + u)/(m + U)‖₁ ≤ 2U/(m + U),
-                    // so TV = ½‖·‖₁ ≤ U/(m + U) ≤ omitted/m; the rounding of
-                    // the sums adds half its L1 bound.
-                    error: (omitted / mass + rounding / 2.0).min(1.0),
-                });
             }
-            // current ← current P.
-            next.fill(0.0);
-            for phase in 0..k {
-                next[phase] += current[phase] * (1.0 - totals[phase] / rate);
-                if phase + 1 < k {
-                    next[phase + 1] += current[phase] * self.phases[phase].advance / rate;
-                }
+            // Reverse iteration keeps both predecessor values intact.
+            for i in (0..k).rev() {
+                let mut next = current[i].mul(transitions[i][0])?;
+                if i > 0 { next = next.weighted(transitions[i - 1][1], current[i - 1])?; }
+                current[i] = next.probability()?;
             }
-            std::mem::swap(&mut current, &mut next);
             n = n.checked_add(1).ok_or("uniformization step overflow")?;
         }
     }
@@ -417,16 +446,23 @@ impl PhaseLaw {
         incumbent: usize, samples: &[(f64, Option<usize>)], work: &mut dyn crate::control::inventory::SolverWork,
     ) -> Result<Vec<(usize, Vec<f64>)>> {
         let installed = candidates.get(incumbent).ok_or("no incumbent phase candidate")?;
-        let base = Self::of(law, operation, Some(installed))?.sample_scores(samples, work)?;
+        let score = |points: &[f64], work: &mut dyn crate::control::inventory::SolverWork| {
+            use crate::control::inventory::{with_workspace, vec_heap, reserve_solver_items};
+            with_workspace(work, vec_heap, |work| {
+                reserve_solver_items::<Phase>(work, points.len().saturating_add(1))?;
+                reserve_solver_items::<f64>(work, points.len())?;
+                Self::of(law, operation, Some(points))?.sample_scores(samples, work)
+            })
+        };
+        let base = score(installed, work)?;
         crate::control::inventory::reserve_solver_items::<(usize, Vec<f64>)>(work, candidates.len())?;
         let mut differences = Vec::with_capacity(candidates.len());
         // Refinement splits a residence interval or isolates the atom at zero.
         // Keep only the current law and stop constructing laws on refusal.
         for (index, candidate) in candidates.iter().enumerate() {
             if index == incumbent { continue; }
-            let phases = Self::of(law, operation, Some(candidate))?;
             let refused = work.refusals();
-            let mut scores = match phases.sample_scores(samples, work) {
+            let mut scores = match score(candidate, work) {
                 Ok(scores) => scores,
                 Err(_) if !differences.is_empty() && work.refused_since(refused) => { work.recovered(); break },
                 Err(reason) => return Err(reason),
@@ -451,11 +487,11 @@ impl Posterior {
             return Err("invalid command observation likelihood".into());
         }
         let total: f64 = self.phases.iter().zip(likelihood).map(|(p, l)| p * l).sum();
-        if !(total > 0.0) {
+        if !(total > 0.0 && total.is_finite()) {
             return Err("Unknown: the command phase law does not support the observed fact".into());
         }
         for (p, l) in self.phases.iter_mut().zip(likelihood) {
-            *p *= l / total;
+            *p = (*p * l) / total;
         }
         Ok(total)
     }

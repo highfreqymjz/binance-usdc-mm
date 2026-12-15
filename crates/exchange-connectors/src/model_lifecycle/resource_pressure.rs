@@ -336,23 +336,19 @@ impl MemoryWindow {
 /// Measured host/cgroup headroom less active solver reservations.
 /// Unavailable when the sample has expired or reports memory pressure.
 pub(crate) fn unreserved_memory_headroom() -> Option<u64> {
-    {
-        let window = memory_window();
-        (elapsed_ms() < window.expires_ms && !window.pressured)
-            .then_some(window.solver_room()?)
-    }
+    let window = memory_window();
+    (elapsed_ms() < window.expires_ms && !window.pressured)
+        .then_some(window.solver_room()?)
 }
 
 /// Fresh generation and measured queue headroom. A stale observation
 /// cannot increase the queues' previously granted entitlement.
 pub(crate) fn ingress_memory() -> Option<(u64, u64)> {
-    {
-        let window = memory_window();
-        if window.pressured || window.headroom == Some(0) {
-            return Some((window.generation, 0));
-        }
-        (elapsed_ms() < window.expires_ms).then_some((window.generation, window.headroom?))
+    let window = memory_window();
+    if window.pressured || window.headroom == Some(0) {
+        return Some((window.generation, 0));
     }
+    (elapsed_ms() < window.expires_ms).then_some((window.generation, window.headroom?))
 }
 
 
@@ -570,49 +566,47 @@ pub(crate) fn check_solver_memory(additional_bytes: usize) -> mm_core::Result<()
     // A background solver stands still here while the event thread has a
     // backlog; the decision worker and the event thread pass straight on.
     super::background::yield_to_foreground();
-    {
-        let requested = u64::try_from(additional_bytes)
-            .map_err(|_| "inventory allocation size exceeds host address space")?;
-        return SOLVER_RESERVED.with(|reserved| {
-            let (generation, peak, total) = reserved.get().ok_or("Unknown: missing solver reservation")?;
-            let mut window = memory_window();
-            if let Some(cause) = limit_shortage(&window) {
-                drop(window);
-                super::background::note_stopped(cause);
-                return Err(match cause {
-                    Shortage::Unobserved => "Unknown: solver unavailable: the host resource observation is stale or unavailable",
-                    Shortage::CpuQuota => "Unknown: solver unavailable: the cgroup CPU quota throttles the Trader",
-                    _ => "Unknown: solver unavailable under memory pressure",
-                }.into());
-            }
-            // Every admission since the last observation is summed: none of
-            // them is in the measured headroom yet, and a solve that keeps
-            // its buffers (condition segments, rows) holds all of them.
-            // Charging only the largest let many small retained buffers
-            // pass one by one until the host OOM-killed the Trader (Tokyo,
-            // 2026-12-13 17:15, 1.6 GB anonymous RSS on the learning
-            // thread). The next observation measures what is actually
-            // live, freed temporaries included, and starts a new sum.
-            let prior = if generation == window.generation { peak } else { 0 };
-            let next = prior.checked_add(requested).ok_or("solver reservation size overflow")?;
-            if requested >= window.solver_room().unwrap_or(0) {
-                drop(window);
-                super::background::note_stopped(Shortage::Memory);
-                return Err("Unknown: solver buffer exceeds current memory headroom".into());
-            }
-            if window.live_bytes == 0 {
-                window.live_ceiling = window.solver_headroom.unwrap_or(0);
-            }
-            // Admission bounds both totals by live_ceiling.
-            window.live_bytes += requested;
-            window.solver_bytes += requested;
-            if let Some(pending) = &mut window.during_sample {
-                *pending = pending.saturating_add(requested);
-            }
-            reserved.set(Some((window.generation, next, total + requested)));
-            Ok(())
-        });
-    }
+    let requested = u64::try_from(additional_bytes)
+        .map_err(|_| "inventory allocation size exceeds host address space")?;
+    SOLVER_RESERVED.with(|reserved| {
+        let (generation, peak, total) = reserved.get().ok_or("Unknown: missing solver reservation")?;
+        let mut window = memory_window();
+        if let Some(cause) = limit_shortage(&window) {
+            drop(window);
+            super::background::note_stopped(cause);
+            return Err(match cause {
+                Shortage::Unobserved => "Unknown: solver unavailable: the host resource observation is stale or unavailable",
+                Shortage::CpuQuota => "Unknown: solver unavailable: the cgroup CPU quota throttles the Trader",
+                _ => "Unknown: solver unavailable under memory pressure",
+            }.into());
+        }
+        // Every admission since the last observation is summed: none of
+        // them is in the measured headroom yet, and a solve that keeps
+        // its buffers (condition segments, rows) holds all of them.
+        // Charging only the largest let many small retained buffers
+        // pass one by one until the host OOM-killed the Trader (Tokyo,
+        // 2026-12-13 17:15, 1.6 GB anonymous RSS on the learning
+        // thread). The next observation measures what is actually
+        // live, freed temporaries included, and starts a new sum.
+        let prior = if generation == window.generation { peak } else { 0 };
+        let next = prior.checked_add(requested).ok_or("solver reservation size overflow")?;
+        if requested >= window.solver_room().unwrap_or(0) {
+            drop(window);
+            super::background::note_stopped(Shortage::Memory);
+            return Err("Unknown: solver buffer exceeds current memory headroom".into());
+        }
+        if window.live_bytes == 0 {
+            window.live_ceiling = window.solver_headroom.unwrap_or(0);
+        }
+        // Admission bounds both totals by live_ceiling.
+        window.live_bytes += requested;
+        window.solver_bytes += requested;
+        if let Some(pending) = &mut window.during_sample {
+            *pending = pending.saturating_add(requested);
+        }
+        reserved.set(Some((window.generation, next, total + requested)));
+        Ok(())
+    })
 }
 
 /// Why the host cannot take routine background work now, from what the
@@ -620,20 +614,19 @@ pub(crate) fn check_solver_memory(additional_bytes: usize) -> mm_core::Result<()
 /// or memory (a measured stall, an enforced boundary, or the solver
 /// reservations at the measured headroom).
 pub(super) fn host_shortage() -> Option<Shortage> {
-    {
-        start_observer();
-        limit_shortage(&memory_window())
-    }
+    start_observer();
+    limit_shortage(&memory_window())
 }
 
 /// Which reading refuses any solver buffer now.
 fn limit_shortage(window: &MemoryWindow) -> Option<Shortage> {
     if elapsed_ms() >= window.expires_ms || window.solver_headroom.is_none() {
         Some(Shortage::Unobserved)
+    } else if window.solver_room().unwrap_or(0) == 0 {
+        // Replay may ignore CPU throttling, never simultaneous memory pressure.
+        Some(Shortage::Memory)
     } else if CPU_THROTTLED.load(SeqCst) {
         Some(Shortage::CpuQuota)
-    } else if window.solver_room().unwrap_or(0) == 0 {
-        Some(Shortage::Memory)
     } else {
         None
     }
@@ -654,18 +647,16 @@ pub(super) struct Cpu {
     pub quota_ppm: Option<u64>,
 }
 
-/// `None` off Linux, before two samples, or while the observation is stale.
+/// `None` before two samples or while the observation is stale.
 pub(super) fn cpu() -> Option<Cpu> {
-    {
-        let cpus = CPUS.load(SeqCst);
-        (cpus != 0 && elapsed_ms() < memory_window().expires_ms).then(|| Cpu {
-            cpus,
-            steal_ppm: STEAL_PPM.load(SeqCst),
-            process_ppm: PROCESS_PPM.load(SeqCst),
-            learning_ppm: LEARNING_PPM.load(SeqCst),
-            quota_ppm: CPU_QUOTA_PPM.load(SeqCst).checked_sub(1),
-        })
-    }
+    let cpus = CPUS.load(SeqCst);
+    (cpus != 0 && elapsed_ms() < memory_window().expires_ms).then(|| Cpu {
+        cpus,
+        steal_ppm: STEAL_PPM.load(SeqCst),
+        process_ppm: PROCESS_PPM.load(SeqCst),
+        learning_ppm: LEARNING_PPM.load(SeqCst),
+        quota_ppm: CPU_QUOTA_PPM.load(SeqCst).checked_sub(1),
+    })
 }
 
 /// What the last observation read besides the CPU rates, each on its own:
@@ -682,17 +673,15 @@ pub(super) struct Host {
 }
 
 pub(super) fn host() -> Host {
-    {
-        let window = memory_window();
-        let stale = elapsed_ms() >= window.expires_ms || window.headroom.is_none();
-        Host {
-            memory_headroom_bytes: if stale { None } else { window.headroom },
-            memory_pressured: window.pressured,
-            cpu_throttled: CPU_THROTTLED.load(SeqCst),
-            io_stalled_ppm: IO_SOME_PPM.load(SeqCst).checked_sub(1).zip(IO_FULL_PPM.load(SeqCst).checked_sub(1))
-                .filter(|_| !stale),
-            stale,
-        }
+    let window = memory_window();
+    let stale = elapsed_ms() >= window.expires_ms || window.headroom.is_none();
+    Host {
+        memory_headroom_bytes: if stale { None } else { window.headroom },
+        memory_pressured: window.pressured,
+        cpu_throttled: CPU_THROTTLED.load(SeqCst),
+        io_stalled_ppm: IO_SOME_PPM.load(SeqCst).checked_sub(1).zip(IO_FULL_PPM.load(SeqCst).checked_sub(1))
+            .filter(|_| !stale),
+        stale,
     }
 }
 
@@ -707,26 +696,20 @@ pub(super) fn calibration_index_budget() -> u32 {
 /// The number of observations made; a status built at one is current
 /// until the next.
 pub(super) fn samples() -> u64 {
-    {
-        SAMPLES.load(SeqCst)
-    }
+    SAMPLES.load(SeqCst)
 }
 
 /// The calling thread is the learning thread: read its CPU time with the
 /// process's.
 pub(super) fn register_learning_thread() {
-    {
-        // SAFETY: `gettid` takes no arguments and cannot fail.
-        let tid = unsafe { libc::syscall(libc::SYS_gettid) };
-        LEARNING_TID.store(u64::try_from(tid).unwrap_or(0), SeqCst);
-    }
+    // SAFETY: `gettid` takes no arguments and cannot fail.
+    let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+    LEARNING_TID.store(u64::try_from(tid).unwrap_or(0), SeqCst);
 }
 
 /// CPU time the learning thread has consumed, at the last observation.
 pub(super) fn learning_thread_cpu_ns() -> Option<u64> {
-    {
-        LEARNING_CPU_NS.load(SeqCst).checked_sub(1)
-    }
+    LEARNING_CPU_NS.load(SeqCst).checked_sub(1)
 }
 
 fn elapsed_ms() -> u64 {
@@ -734,20 +717,16 @@ fn elapsed_ms() -> u64 {
 }
 
 /// The cumulative counters of the last observation, as the run log
-/// reports them; `None` off Linux or before the first observation.
+/// reports them; `None` before the first observation.
 pub(crate) fn sample() -> Option<crate::runlog::ResourceSample> {
-    {
-        start_observer();
-        *CUMULATIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
+    start_observer();
+    *CUMULATIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The largest resident size observed since the last call.
 pub(crate) fn take_rss_window_peak() -> Option<u64> {
-    {
-        start_observer();
-        Some(RSS_WINDOW_PEAK.swap(0, SeqCst)).filter(|&peak| peak != 0)
-    }
+    start_observer();
+    Some(RSS_WINDOW_PEAK.swap(0, SeqCst)).filter(|&peak| peak != 0)
 }
 
 pub(crate) use mm_core::control::inventory::thread_cpu_ns;

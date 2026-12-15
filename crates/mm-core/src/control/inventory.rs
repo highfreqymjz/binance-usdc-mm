@@ -318,6 +318,8 @@ pub(crate) fn with_workspace<T>(
     let result = compute(work);
     let output = result.as_ref().map_or(0, retained);
     let reserved = work.held_bytes().saturating_sub(before);
+    // Some in-place transformations retain input storage admitted
+    // before this scope. Only this scope's own debits can be returned.
     work.release_scratch(reserved.saturating_sub(output));
     result
 }
@@ -348,8 +350,14 @@ pub(crate) fn tree_bytes<K, V>(len: usize) -> u64 {
     if len == 0 {
         return 0;
     }
-    let node = 11 * (std::mem::size_of::<K>() + std::mem::size_of::<V>())
-        + 12 * std::mem::size_of::<usize>() + std::mem::size_of::<usize>() + 2 * std::mem::size_of::<u16>();
+    // Include padding between the header, the two element arrays
+    // and the child array, including the final alignment of the node.
+    let alignment = align_of::<K>().max(align_of::<V>()).max(align_of::<usize>());
+    let padded = |size: usize| size.checked_next_multiple_of(alignment).unwrap_or(usize::MAX);
+    let node = padded(size_of::<usize>() + 2 * size_of::<u16>())
+        .saturating_add(padded(11usize.saturating_mul(size_of::<K>())))
+        .saturating_add(padded(11usize.saturating_mul(size_of::<V>())))
+        .saturating_add(padded(12 * size_of::<usize>()));
     let nodes = len / 5 + 1;
     u64::try_from(nodes.saturating_mul(node)).unwrap_or(u64::MAX)
 }

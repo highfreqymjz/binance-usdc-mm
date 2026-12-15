@@ -29,7 +29,6 @@ pub mod facts;
 pub mod input;
 
 pub mod fencing;
-pub mod handoff;
 pub mod recovery;
 
 

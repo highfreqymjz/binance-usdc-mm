@@ -23,19 +23,19 @@ use std::collections::BTreeMap;
 /// whole answer (status, result and rateLimits; no key material is sent or
 /// returned). Err when no answer with rate limits arrives within `timeout`.
 pub fn read_ws_rate_limits(timeout: std::time::Duration, max_message: usize) -> crate::Result<serde_json::Value> {
-    use crate::network::command::{CommandPongWindow, Incoming, Transport};
+    use crate::network::command::{self, CommandPongWindow, Incoming};
     let deadline = std::time::Instant::now().checked_add(timeout).ok_or("ws-fapi read deadline overflow")?;
     let mut feed = crate::network::command::connect(timeout, max_message).map_err(|error| format!("ws-fapi connect: {error:?}"))?;
     let request = serde_json::json!({ "id": "limits", "method": "session.status" }).to_string();
-    Transport::send_text(&mut feed, &request).map_err(|error| format!("ws-fapi write: {error:?}"))?;
-    Transport::flush(&mut feed)?;
+    command::send_text(&mut feed, &request).map_err(|error| format!("ws-fapi write: {error:?}"))?;
+    command::flush(&mut feed)?;
     let mut pongs = CommandPongWindow::default();
     let answer = loop {
         if std::time::Instant::now() >= deadline {
-            Transport::close(&mut feed);
+            command::close(&mut feed);
             return Err("ws-fapi session.status unanswered within the timeout".into());
         }
-        match Transport::receive(&mut feed).map_err(|error| format!("ws-fapi read: {error:?}"))? {
+        match command::receive(&mut feed).map_err(|error| format!("ws-fapi read: {error:?}"))? {
             Some(Incoming::Text(text)) => {
                 let value: serde_json::Value = serde_json::from_str(&text).map_err(|_| "non-JSON ws-fapi answer")?;
                 if value["id"] == "limits" {
@@ -43,22 +43,22 @@ pub fn read_ws_rate_limits(timeout: std::time::Duration, max_message: usize) -> 
                 }
             }
             // The socket answers pings itself (tungstenite queues the pong).
-            Some(Incoming::Ping(_)) => {
+            Some(Incoming::Ping) => {
                 if let Err(reason) = pongs.admit() {
-                    Transport::abort(&mut feed);
+                    command::abort(&mut feed);
                     return Err(reason);
                 }
-                Transport::flush(&mut feed)?;
+                command::flush(&mut feed)?;
             }
             Some(Incoming::Closed) => return Err("ws-fapi connection closed before the answer".into()),
             // Nothing waiting: a one-off deployment read, not a hot path.
             None => {
-                Transport::flush(&mut feed)?;
+                command::flush(&mut feed)?;
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
     };
-    Transport::close(&mut feed);
+    command::close(&mut feed);
     if !answer["rateLimits"].is_array() {
         return Err("ws-fapi answer carries no rateLimits".into());
     }
@@ -106,7 +106,7 @@ pub(crate) fn response_of(event: Option<CommandEvent>) -> crate::Result<Response
     let mut retry_after_seconds = None;
     let (status, body, rate_limits) = match event {
         Some(CommandEvent::Accepted { result, rate_limits, .. }) => (200, result, rate_limits),
-        Some(CommandEvent::Rejected { status, code, msg, rate_limits, .. }) => {
+        Some(CommandEvent::ErrorResponse { status, code, msg, rate_limits, .. }) => {
             (status, serde_json::json!({ "code": code, "msg": msg }), rate_limits)
         }
         Some(CommandEvent::Throttled { status, code, rate_limits, retry_after_seconds: retry, .. }) => {
@@ -120,14 +120,24 @@ pub(crate) fn response_of(event: Option<CommandEvent>) -> crate::Result<Response
         Some(other) => return Err(format!("{UNKNOWN_PREFIX}: unexpected event {other:?}")),
         None => return Err(format!("{UNKNOWN_PREFIX}: no answer by the completion deadline")),
     };
-    Ok(Response {
+    let mut response = Response {
         complete: true,
         status,
         body: serde_json::to_vec(&body).map_err(|error| error.to_string())?,
         retry_after_seconds,
-        counters: counters_of(&rate_limits)?,
+        counters: BTreeMap::new(),
         derived: None,
-    })
+    };
+    match counters_of(&rate_limits) {
+        Ok(used) => response.counters = used,
+        Err(reason) => {
+            // Bad counters supply no usage credit. A separate venue
+            // restriction still has to reach the account owner.
+            let (_, throttle, restriction) = response.usage();
+            if throttle.is_none() && restriction.is_none() { return Err(reason); }
+        }
+    }
+    Ok(response)
 }
 
 /// The venue's counts in `rate_limits`, by the counter dimension the budget

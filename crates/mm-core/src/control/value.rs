@@ -11,11 +11,6 @@ mod price_quotient;
 pub(crate) mod reward_moments;
 const EPS: f64 = f64::EPSILON;
 
-fn gamma_bound(terms: usize) -> f64 {
-    let k = terms as f64 * EPS;
-    k / (1.0 - k)
-}
-
 /// ln Γ(z) for z ≥ 1 (Lanczos, g = 7, nine terms) with an absolute
 /// error bound: the approximation's 1e−15 relative accuracy on Γ plus the
 /// rounding of its largest terms. Returns (value, absolute error bound).
@@ -359,29 +354,4 @@ impl TailTable {
         let p = self.probability[(m - self.left) as usize];
         (p, (self.normalization + self.rounding(self.right)) * (1.0 + 4.0 * EPS))
     }
-}
-
-/// |Ã − A_model| ≤ ‖w_a − w_0‖₁ E_V / 2 + E_other (§5.1): the numerical
-/// error of an action difference read at the same node of one table.
-pub(crate) fn action_difference_error(
-    action: &[(usize, f64)],
-    baseline: &[(usize, f64)],
-    span_error: f64,
-    other: f64,
-) -> Result<f64> {
-    if !(span_error.is_finite() && span_error >= 0.0 && other.is_finite() && other >= 0.0) {
-        return Err("invalid action error inputs".into());
-    }
-    if span_error == 0.0 { return Ok(other * (1.0 + 4.0 * EPS)); }
-    let mut difference = std::collections::BTreeMap::<usize, f64>::new();
-    for &(row, weight) in action {
-        *difference.entry(row).or_insert(0.0) += weight;
-    }
-    for &(row, weight) in baseline {
-        *difference.entry(row).or_insert(0.0) -= weight;
-    }
-    let l1: f64 = difference.values().map(|value| value.abs()).sum();
-    // Rounding of the l1 sum itself, outward.
-    let l1 = l1 * (1.0 + gamma_bound(difference.len() + 1));
-    Ok((l1 * span_error / 2.0 + other) * (1.0 + 4.0 * EPS))
 }

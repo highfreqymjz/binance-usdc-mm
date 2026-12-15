@@ -19,8 +19,6 @@
 //!   unit too little of it.
 //! - `memory`: a measured memory stall, an enforced cgroup boundary, or no
 //!   headroom left for solver buffers.
-//! - `deadline`: the unit's CPU need does not fit inside its solve budget
-//!   even on a whole core.
 //! - `unobserved`: the host observation is stale, so nothing is known.
 //!
 //! No rule here has a tuned constant. All rates are measured over the last
@@ -66,15 +64,14 @@ pub enum Shortage {
     Steal,
     CpuQuota,
     Memory,
-    Deadline,
     Unobserved,
 }
 
-const CAUSES: usize = 7;
+const CAUSES: usize = 6;
 
 impl Shortage {
     const ALL: [Self; CAUSES] = [
-        Self::IngressBacklog, Self::ForegroundCpu, Self::Steal, Self::CpuQuota, Self::Memory, Self::Deadline,
+        Self::IngressBacklog, Self::ForegroundCpu, Self::Steal, Self::CpuQuota, Self::Memory,
         Self::Unobserved,
     ];
 
@@ -85,7 +82,6 @@ impl Shortage {
             Self::Steal => "steal",
             Self::CpuQuota => "cpu_quota",
             Self::Memory => "memory",
-            Self::Deadline => "deadline",
             Self::Unobserved => "unobserved",
         }
     }
@@ -134,15 +130,6 @@ impl Kind {
             Self::LearningStatus => "learning_status",
         }
     }
-}
-
-/// What a unit needs to be worth starting: the CPU time its last completed
-/// run took and the wall time its solver may spend
-/// (`ResourceLimitedWork::budget`).
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Need {
-    pub cpu_ns: u64,
-    pub budget_ns: u64,
 }
 
 type Counters<const N: usize> = [AtomicU64; N];
@@ -275,10 +262,12 @@ fn observation_lag_ns() -> Option<u64> {
 /// observation thread reading the WAL, statistics being formed again)
 /// yields: it replays real observations, so it waits only while memory is
 /// short or the host is not observed, never for CPU.
-pub(crate) fn wait_for_replay() {
+pub(crate) fn wait_for_replay(stopped: &std::sync::atomic::AtomicBool) -> bool {
     while resource_pressure::host_shortage().is_some_and(|cause| matches!(cause, Shortage::Memory | Shortage::Unobserved)) {
+        if stopped.load(SeqCst) { return false; }
         std::thread::sleep(resource_pressure::OBSERVATION_INTERVAL);
     }
+    !stopped.load(SeqCst)
 }
 
 /// Time the event thread has been behind in all, through now.
@@ -372,46 +361,24 @@ fn rate_of(cpu: resource_pressure::Cpu, behind_ppm: u64) -> Rate {
     Rate { delivered, spare, unquoted, obtainable, cpu }
 }
 
-/// Why a background unit may not start now, if it may not.
-///
-/// With a `need`, the unit must complete inside its budget at the rate
-/// measured now. The cause is the first of these it would have fitted
-/// without: the event thread's time behind, the cgroup CPU quota, the
-/// foreground's CPU demand, the host's steal; if it fits none of these
-/// ways, its own need exceeds its budget.
-pub(crate) fn shortage(need: Option<Need>) -> Option<Shortage> {
+/// Attribute a completely exhausted CPU share to the first limiting resource.
+pub(crate) fn shortage() -> Option<Shortage> {
     if let Some(cause) = resource_pressure::host_shortage() {
         return Some(cause);
     }
-    rate_shortage(&background_rate()?, need)
-}
-
-/// `shortage` at a measured rate.
-fn rate_shortage(rate: &Rate, need: Option<Need>) -> Option<Shortage> {
-    let cause_of = |fits: &dyn Fn(u64) -> bool| {
-        if fits(rate.spare) {
-            Shortage::IngressBacklog
-        } else if fits(rate.unquoted) {
-            Shortage::CpuQuota
-        } else if fits(rate.delivered) {
-            Shortage::ForegroundCpu
-        } else if fits(1_000_000) {
-            Shortage::Steal
-        } else {
-            Shortage::Deadline
-        }
-    };
-    if rate.obtainable == 0 {
-        // Nothing is left at all: named by what took the last of it. On a
-        // whole core any unit obtains something, so `deadline` cannot be it.
-        return Some(cause_of(&|rate| rate != 0));
+    let rate = background_rate()?;
+    if rate.obtainable != 0 {
+        return None;
     }
-    let need = need?;
-    // Wall time to deliver `cpu_ns` of CPU at `rate` millionths of a core.
-    let completes_at = |rate: u64| {
-        rate != 0 && u128::from(need.cpu_ns) * 1_000_000 < u128::from(need.budget_ns) * u128::from(rate)
-    };
-    (!completes_at(rate.obtainable)).then(|| cause_of(&completes_at))
+    Some(if rate.spare != 0 {
+        Shortage::IngressBacklog
+    } else if rate.unquoted != 0 {
+        Shortage::CpuQuota
+    } else if rate.delivered != 0 {
+        Shortage::ForegroundCpu
+    } else {
+        Shortage::Steal
+    })
 }
 
 /// Record that a unit of `kind` was not started for `cause`. Returns whether
@@ -455,33 +422,57 @@ fn slot() -> Option<MutexGuard<'static, ()>> {
     }
 }
 
+/// Release before waking the waiting fit. Otherwise a short first
+/// window can expire while the worker sleeps until the next host sample.
+pub(crate) struct CheckpointSlot(Option<MutexGuard<'static, ()>>);
+
+impl Drop for CheckpointSlot {
+    fn drop(&mut self) {
+        drop(self.0.take());
+        wake_learner();
+    }
+}
+
 /// The slot for one rebuildable job, when nothing is short and no other job
 /// holds it. Never waits: the event thread takes routine checkpoints here.
-pub(crate) fn try_checkpoint_slot() -> Option<MutexGuard<'static, ()>> {
-    if let Some(cause) = shortage(None) {
+pub(crate) fn try_checkpoint_slot() -> Option<CheckpointSlot> {
+    if let Some(cause) = shortage() {
         note_deferred(Kind::Checkpoint, cause);
         return None;
     }
     let slot = slot()?;
     note_admitted(Kind::Checkpoint);
-    Some(slot)
+    Some(CheckpointSlot(Some(slot)))
 }
 
 
-/// The learning thread waits its turn for a job it must still run: a fit
-/// that has an adoption state waiting, or the replay of observations
-/// deferred for it. `yields_to_foreground` is false for the replay of real
-/// observations, which waits only for memory and a current host reading.
-pub(crate) fn wait_for_slot(kind: Kind, yields_to_foreground: bool) -> MutexGuard<'static, ()> {
+/// Recheck the owning host and the fit deadline even when checkpoint
+/// I/O holds the slot. Catch-up needs memory but has no fit deadline.
+pub(crate) fn wait_for_slot(
+    kind: Kind, stopped: &std::sync::atomic::AtomicBool, deadline: Option<Instant>,
+) -> Option<MutexGuard<'static, ()>> {
+    let pause = || {
+        let interval = resource_pressure::OBSERVATION_INTERVAL;
+        std::thread::park_timeout(deadline.map_or(interval, |at| interval.min(at.saturating_duration_since(Instant::now()))));
+    };
     let mut causes = Vec::new();
-    loop {
-        let cause = if yields_to_foreground {
-            shortage(None)
+    let guard = loop {
+        if stopped.load(SeqCst) || deadline.is_some_and(|at| Instant::now() >= at) {
+            note_admitted(kind);
+            JOB_WAITING_SINCE_NS.store(0, SeqCst);
+            return None;
+        }
+        let cause = if matches!(kind, Kind::PublicFit) {
+            shortage()
         } else {
             resource_pressure::host_shortage()
                 .filter(|cause| matches!(cause, Shortage::Memory | Shortage::Unobserved))
         };
-        let Some(cause) = cause else { break };
+        let Some(cause) = cause else {
+            if let Some(guard) = slot() { break guard; }
+            pause();
+            continue;
+        };
         if note_deferred(kind, cause) {
             if causes.is_empty() {
                 note(kind, format!("background {} deferred: {} ({})", kind.name(), cause.name(), describe()));
@@ -490,8 +481,8 @@ pub(crate) fn wait_for_slot(kind: Kind, yields_to_foreground: bool) -> MutexGuar
         }
         let _ = JOB_WAITING_SINCE_NS.compare_exchange(0, elapsed_ns().saturating_add(1), SeqCst, SeqCst);
         // The inputs of the refusal change with the next host observation.
-        std::thread::sleep(resource_pressure::OBSERVATION_INTERVAL);
-    }
+        pause();
+    };
     note_admitted(kind);
     if let Some(since) = JOB_WAITING_SINCE_NS.swap(0, SeqCst).checked_sub(1)
         && !causes.is_empty()
@@ -501,7 +492,7 @@ pub(crate) fn wait_for_slot(kind: Kind, yields_to_foreground: bool) -> MutexGuar
             kind.name(), elapsed_ns().saturating_sub(since) / 1_000_000, causes.join(", "),
         ));
     }
-    lock(&SLOT)
+    Some(guard)
 }
 
 use resource_pressure::thread_cpu_ns;
@@ -604,7 +595,6 @@ pub struct Causes {
     pub steal: u64,
     pub cpu_quota: u64,
     pub memory: u64,
-    pub deadline: u64,
     pub unobserved: u64,
 }
 
@@ -617,7 +607,6 @@ impl Causes {
             steal: count(Shortage::Steal),
             cpu_quota: count(Shortage::CpuQuota),
             memory: count(Shortage::Memory),
-            deadline: count(Shortage::Deadline),
             unobserved: count(Shortage::Unobserved),
         }
     }

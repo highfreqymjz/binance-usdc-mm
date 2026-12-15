@@ -10,7 +10,6 @@ use mm_core::{
     contracts::Contract,
     engine::{CommandStatus, Engine, Event, Receipt, ReceiptOutcome, State},
     fencing::Authority,
-    handoff::{self, MonotonicClock},
     joint::{
         control::{Action, Command},
         controller::fingerprint,
@@ -287,13 +286,18 @@ pub(crate) fn record_restrictions(engine: &mut Engine, response: &Response) -> R
     apply_restrictions(engine, throttle, restriction, upper_server_ms)
 }
 
-fn apply_restrictions(engine: &mut Engine, throttle: Option<crate::rest::Throttle>,
-    restriction: Option<i64>, upper_server_ms: u64) -> Result<()> {
-    if restriction.is_some()
-        && !engine.state().halted.contains(crate::outcome::ACCOUNT_RESTRICTED_HALT)
-    {
+pub(crate) fn restrict_account(engine: &mut Engine) -> Result<()> {
+    if !engine.state().halted.contains(crate::outcome::ACCOUNT_RESTRICTED_HALT) {
         engine.apply(Event::Trip { reason: crate::outcome::ACCOUNT_RESTRICTED_HALT.into() })?;
         engine.commit_pending()?;
+    }
+    Ok(())
+}
+
+fn apply_restrictions(engine: &mut Engine, throttle: Option<crate::rest::Throttle>,
+    restriction: Option<i64>, upper_server_ms: u64) -> Result<()> {
+    if restriction.is_some() {
+        restrict_account(engine)?;
     }
     if let Some(throttle) = throttle {
         engine.apply(Event::RequestThrottled {
@@ -547,7 +551,7 @@ struct WsWriter {
     term: u64,
     watchdog: Option<crate::watchdog::Readiness>,
     increasing: bool,
-    clock: Box<dyn MonotonicClock + Send>,
+    clock: crate::driver::Clock,
     before: u64,
     maximum_admission_ns: u64,
     timeout_ns: u64,
@@ -636,7 +640,7 @@ impl WsWriter {
                         params: std::mem::take(&mut self.params),
                         deadline_ns: limit_deadline,
                     };
-                    let sent = self.commands.send_validated(write, &mut || {
+                    let sent = self.commands.send_validated(write, || {
                         let handoff_now = self.clock.now_ns()?;
                         let handoff_sample = self.clock.fencing_sample()?;
                         if !final_window(
@@ -684,21 +688,20 @@ impl WsWriter {
         }
         let due = std::time::Instant::now() >= completion_deadline;
         match &self.sent {
-            Some(request) => match self.commands.take(request) {
+            Some(request) => match self.commands.take(request, due) {
                 Some(event) => {
                     // The IO thread stamps receipt on the same service clock
                     // as the handoff. Polling delay is not exchange latency.
                     use crate::network::command::CommandEvent;
                     let received = match &event {
                         CommandEvent::Accepted { receive_ns, .. }
-                        | CommandEvent::Rejected { receive_ns, .. }
+                        | CommandEvent::ErrorResponse { receive_ns, .. }
                         | CommandEvent::Throttled { receive_ns, .. } => Some(*receive_ns),
                         _ => None,
                     };
                     Some(crate::command_link::response_of(Some(event)).map(|response| (response, received)))
                 }
                 None if due => {
-                    self.commands.abandon(request);
                     Some(crate::command_link::response_of(None).map(|response| (response, None)))
                 }
                 None => None,
@@ -744,14 +747,14 @@ pub struct AsyncDispatch {
 }
 impl AsyncDispatch {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn start<C: MonotonicClock + Clone + Send + 'static>(
+    pub(crate) fn start(
         engine: &mut Engine,
         binding: &Binding,
         id: u64,
         client: &Client,
         credentials: &Credentials,
         options: DispatchOptions<'_>,
-        clock: &mut C,
+        clock: &crate::driver::Clock,
         authority_path: std::path::PathBuf,
         watchdog: Option<crate::watchdog::Readiness>,
         paused: bool,
@@ -892,7 +895,7 @@ impl AsyncDispatch {
                     term: options.term,
                     watchdog,
                     increasing,
-                    clock: Box::new(clock.clone()),
+                    clock: clock.clone(),
                     before,
                     maximum_admission_ns: options.maximum_admission_ns,
                     timeout_ns,
@@ -908,7 +911,7 @@ impl AsyncDispatch {
                 Wire::Rest(request) => {
                     let client = client.clone();
                     let credentials = credentials.clone();
-                    let mut worker_clock = clock.clone();
+                    let worker_clock = clock.clone();
                     let owner = options.owner.to_owned();
                     let term = options.term;
                     let maximum_admission_ns = options.maximum_admission_ns;
@@ -1148,7 +1151,7 @@ impl AsyncDispatch {
     pub fn is_finished(&self) -> bool {
         self.finished
     }
-    pub fn poll(&mut self, engine: &mut Engine) -> Result<Option<handoff::Outcome>> {
+    pub(crate) fn poll(&mut self, engine: &mut Engine) -> Result<Option<DispatchOutcome>> {
         if self.finished {
             return Ok(None);
         }
@@ -1183,7 +1186,12 @@ impl AsyncDispatch {
         let result = match polled {
             Ok(result) => result,
             Err(std::sync::mpsc::TryRecvError::Empty) => {
-                if std::time::Instant::now() < self.completion_deadline {
+                // WsWriter owns expiry and retires its own waiter. If
+                // record_sent crossed the deadline, poll it again instead
+                // of reporting a stalled thread and leaking that waiter.
+                if matches!(&self.writer, Writer::Ws(_))
+                    || std::time::Instant::now() < self.completion_deadline
+                {
                     return Ok(None);
                 }
                 // A lost/stalled worker must not suspend protection forever.
@@ -1204,7 +1212,7 @@ impl AsyncDispatch {
             }
         };
         self.finished = true;
-        let mut response = None;
+        let mut response_hash = None;
         let uncertainty = match result {
             Ok((raw, receive_ns)) => {
                 self.response_ns = receive_ns;
@@ -1215,7 +1223,7 @@ impl AsyncDispatch {
                     // counters or a command receipt derive facts from it.
                     engine.apply(Event::TransportResponse {
                         command_id: self.id,
-                        payload: payload.clone(),
+                        payload,
                     })?;
                     let late = std::time::Instant::now() >= self.completion_deadline;
                     if late {
@@ -1232,10 +1240,7 @@ impl AsyncDispatch {
                     } else {
                         Some("order write requires private/query reconciliation".into())
                     };
-                    response = Some(handoff::Response {
-                        evidence_hash,
-                        payload,
-                    });
+                    response_hash = Some(evidence_hash);
                     uncertainty
                 } else {
                     record_restrictions(engine, &raw)?;
@@ -1278,15 +1283,23 @@ impl AsyncDispatch {
                 command_id: self.id,
             })?;
         }
-        Ok(Some(handoff::Outcome {
+        Ok(Some(DispatchOutcome {
             command_id: self.id,
             sent: self.handoff.load(std::sync::atomic::Ordering::Acquire) == WRITE_STARTED
                 && !self.not_sent.load(std::sync::atomic::Ordering::Acquire),
-            response,
+            response_hash,
             uncertainty,
         }))
     }
 }
+/// The WAL owns the response bytes. The log only needs the receipt binding.
+pub(crate) struct DispatchOutcome {
+    pub command_id: u64,
+    pub sent: bool,
+    pub response_hash: Option<String>,
+    pub uncertainty: Option<String>,
+}
+
 impl Drop for AsyncDispatch {
     fn drop(&mut self) {
         self.cancel_unsent();

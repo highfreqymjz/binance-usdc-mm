@@ -54,13 +54,6 @@ pub struct PublicLearning {
 }
 
 impl PublicLearning {
-    /// Nothing else is configured: the public fit's decay floor is the
-    /// observed receipt clock resolution, a measured quantity, never an
-    /// operator-supplied execution timescale.
-    pub fn validate(&self) -> Result<()> {
-        Ok(())
-    }
-
     /// The window spec, its Mark support derived from the exchange's price
     /// rules (`MarketSupport::of_limits`).
     pub(crate) fn spec(&self, limits: &mm_core::rules::LimitRules) -> Result<crate::learning_window::Spec> {
@@ -76,7 +69,7 @@ impl PublicLearning {
 /// Identity of a learner's contract with its Trader: its checkpoints and its
 /// WAL retention acknowledgement belong to exactly this policy and binding.
 pub(crate) fn identity(policy: &PublicLearning, binding: &Binding) -> Result<String> {
-    mm_core::joint::controller::fingerprint(&("public-market-learner-v16", policy, binding))
+    mm_core::joint::controller::fingerprint(&("public-market-learner-v17", policy, binding))
 }
 
 /// A fitted law of the public aggressor stream with the evidence it came
@@ -504,7 +497,11 @@ pub(super) struct PublicState {
     /// depends on the result. The gate, service and Mark statistics advance
     /// once, on this state, independent of whether that fit succeeds.
     #[serde(skip)]
-    deferred: Vec<DeferredScore>,
+    // Checkpoint snapshots clone the state but discard in-flight work.
+    // Share the buffer until that snapshot releases its reference.
+    deferred: Arc<Vec<DeferredScore>>,
+    #[serde(skip)]
+    deferred_lost: bool,
     #[serde(skip)]
     adopting: bool,
     fits_started: u64,
@@ -560,7 +557,7 @@ pub(super) struct FitJob {
     /// before the cut (ns).
     window_ns: u64,
     /// When the fit's search must end (`with_budget`).
-    deadline: Option<std::time::Instant>,
+    pub(super) deadline: Option<std::time::Instant>,
 }
 
 impl FitJob {
@@ -594,10 +591,10 @@ pub(super) struct CatchUp {
 
 impl CatchUp {
     /// `between` runs between replayed operations, as in `FitJob::run`.
-    pub(super) fn run(self, between: &mut dyn FnMut()) -> Result<(Scored, Parameters)> {
+    pub(super) fn run(self, stopped: &std::sync::atomic::AtomicBool, between: &mut dyn FnMut()) -> Result<(Scored, Parameters)> {
         let Self { mut trainer, mut learned, operations } = self;
         let parameters = trainer.candidate.parameters.clone();
-        replay_deferred(&mut trainer, &parameters, &mut learned, operations, between)?;
+        replay_deferred(&mut trainer, &parameters, &mut learned, operations, stopped, between)?;
         Ok((trainer, learned))
     }
 }
@@ -606,7 +603,7 @@ impl CatchUp {
 /// seen had it existed when each record came.
 fn replay_deferred(
     trainer: &mut Scored, parameters: &Parameters, learned: &mut Parameters, operations: Vec<DeferredScore>,
-    between: &mut dyn FnMut(),
+    stopped: &std::sync::atomic::AtomicBool, between: &mut dyn FnMut(),
 ) -> Result<()> {
     for operation in operations {
         between();
@@ -614,7 +611,7 @@ fn replay_deferred(
         // not observed, never for CPU, so the deferred records the
         // observation thread keeps adding for this trainer stay bounded by
         // the time the replay itself takes.
-        super::background::wait_for_replay();
+        if !super::background::wait_for_replay(stopped) { return Err("public replay stopped".into()); }
         match operation {
             DeferredScore::Observe { event, ordinal, sequence } => trainer.score.observe(
                 parameters, &event, ordinal, sequence, Some(learned),
@@ -644,6 +641,8 @@ struct Status<'a> {
     window_breaks: std::collections::BTreeMap<String, u64>,
     window_aggressor_events: [u64; 2],
     fit_running: bool,
+    deferred_operations: usize,
+    deferred_lost: bool,
     fits_started: u64,
     fits_refused: u64,
     parameter_publications: u64,
@@ -684,9 +683,31 @@ struct DepthLevelsReport {
 }
 
 impl PublicState {
-    fn interrupt_scores(&mut self) -> Result<()> {
+    // The trial must see every operation after its fit cut, including
+    // interruptions. Never qualify a trainer on a truncated replay.
+    fn defer(&mut self, operation: DeferredScore, state: &State) {
+        if self.deferred_lost { return; }
+        let pending = Arc::make_mut(&mut self.deferred);
+        if super::learner::reserve_observation(pending, state.calibration_index_budget_bytes() as usize) {
+            pending.push(operation);
+        } else {
+            self.deferred = Arc::default();
+            self.deferred_lost = true;
+        }
+    }
+
+    fn refuse_fit(&mut self, reason: String) {
+        self.adopting = false;
+        self.deferred = Arc::default();
+        self.deferred_lost = false;
+        self.refit_at = self.fitted_at.saturating_add(self.fit_read.max(1));
+        self.fits_refused = self.fits_refused.saturating_add(1);
+        self.last_refusal = Some(reason);
+    }
+
+    fn interrupt_scores(&mut self, state: &State) -> Result<()> {
         if self.adopting {
-            self.deferred.push(DeferredScore::Interrupt);
+            self.defer(DeferredScore::Interrupt, state);
             return Ok(());
         }
         if let Some((trainer, learned)) = &mut self.trainer {
@@ -789,7 +810,7 @@ impl PublicState {
                     self.mark_discount = Some(forgetting);
                     self.trainer = None;
                     self.qualified = false;
-                    self.runs.clear();
+                    self.runs = Default::default();
                     self.refit_at = 0;
                     self.held = 0;
                     self.aggressors = [0; 2];
@@ -803,9 +824,9 @@ impl PublicState {
             self.collected = self.collected.saturating_add(1);
             let ordinal = self.run_serial;
             if self.adopting {
-                self.deferred.push(DeferredScore::Observe {
+                self.defer(DeferredScore::Observe {
                     event: event.clone(), ordinal, sequence: batch.record_sequence,
-                });
+                }, state);
             } else if let Some((trainer, learned)) = &mut self.trainer {
                 trainer.score.observe(
                     &trainer.candidate.parameters,
@@ -819,12 +840,11 @@ impl PublicState {
                 }
             }
             if windowing {
-                // Under a memory shortage the window does not grow: the
-                // oldest record leaves for this one.
-                let bound = matches!(
-                    super::resource_pressure::host_shortage(),
-                    Some(super::background::Shortage::Memory | super::background::Shortage::Unobserved)
-                ).then_some(self.held);
+                // A failed or repeatedly rejected fit must not grow
+                // its next input indefinitely. Retain the rolling suffix,
+                // including the correct covariate at its left boundary.
+                let bound = state.calibration_index_budget_bytes() as usize
+                    / (size_of::<PublicEvent>() + size_of::<PublicRun>());
                 let run = self
                     .runs
                     .back_mut()
@@ -834,13 +854,11 @@ impl PublicState {
                     *count += observed;
                 }
                 Arc::make_mut(&mut run.events).push_back(event);
-                if let Some(bound) = bound {
-                    self.evict_beyond(bound);
-                }
+                self.evict_beyond(bound);
             }
         }
         if !coverage_open {
-            self.interrupt_scores()?;
+            self.interrupt_scores(state)?;
             self.official_mark.interrupt(batch.record_sequence, "public conditioning coverage closed");
             self.official_mark.interrupt_trades_for_receipt(batch);
         }
@@ -910,7 +928,7 @@ impl PublicState {
                         oldest.start_covariates = Some(event.covariates);
                     }
                     self.held -= 1;
-                    self.window_evicted += 1;
+                    self.window_evicted = self.window_evicted.saturating_add(1);
                     for (count, observed) in
                         self.aggressors.iter_mut().zip(event.aggressor_counts())
                     {
@@ -949,9 +967,10 @@ impl PublicState {
             if let Some(gate) = &mut self.gate {
                 gate.end(reason);
             }
-            return self.interrupt_scores();
+            return self.interrupt_scores(after);
         }
         if let Event::EvidenceApplied { frame, applied_ns, .. } = event
+            && before.source_sequences.get(&frame.source) != after.source_sequences.get(&frame.source)
             && let Some(batch) = LearningReceipt::from_history(before, frame, *applied_ns, after, sequence)?
         {
             self.consume(
@@ -1040,7 +1059,8 @@ impl PublicState {
     pub(super) fn committed_at(&self, cut: CoreWatermark) -> Result<Self> {
         let mut committed = self.clone();
         committed.adopting = false;
-        committed.deferred.clear();
+        committed.deferred = Arc::default();
+        committed.deferred_lost = false;
         committed.official_mark = self.official_mark.committed_at(cut)?;
         Ok(committed)
     }
@@ -1079,7 +1099,8 @@ impl PublicState {
         self.fit_read = runs.iter().map(|run| run.events.len() as u64).sum();
         self.fits_started += 1;
         self.adopting = true;
-        self.deferred.clear();
+        self.deferred_lost = false;
+        self.deferred = Arc::default();
         Some(FitJob {
             policy: policy.clone(),
             contract: contract.into(),
@@ -1109,16 +1130,16 @@ impl PublicState {
                 if !self.adopting {
                     return Err("public fit result lacks its adoption state".into());
                 }
+                if self.deferred_lost {
+                    self.refuse_fit("public fit exceeded deferred observation budget".into());
+                    return Ok(None);
+                }
                 let learned = trainer.candidate.parameters.clone();
                 trainer.score.filter.enable_learning(&learned);
-                Ok(Some(CatchUp { trainer, learned, operations: std::mem::take(&mut self.deferred) }))
+                Ok(Some(CatchUp { trainer, learned, operations: Arc::unwrap_or_clone(std::mem::take(&mut self.deferred)) }))
             }
             Err(reason) => {
-                self.adopting = false;
-                self.deferred.clear();
-                self.refit_at = self.fitted_at.saturating_add(self.fit_read.max(1));
-                self.fits_refused += 1;
-                self.last_refusal = Some(reason);
+                self.refuse_fit(reason);
                 Ok(None)
             }
         }
@@ -1128,16 +1149,20 @@ impl PublicState {
     /// out: the rest are replayed here, in WAL order. The fitted law is
     /// published and goes on prospective trial (`publish`); the window stays
     /// until the trial ends.
-    pub(super) fn adopt(&mut self, caught_up: Result<(Scored, Parameters)>) -> Result<()> {
+    pub(super) fn adopt(&mut self, caught_up: Result<(Scored, Parameters)>, stopped: &std::sync::atomic::AtomicBool) -> Result<()> {
         if !std::mem::take(&mut self.adopting) {
             return Err("public fit result lacks its adoption state".into());
         }
-        let deferred = std::mem::take(&mut self.deferred);
+        if self.deferred_lost {
+            self.refuse_fit("public catch-up exceeded deferred observation budget".into());
+            return Ok(());
+        }
+        let deferred = Arc::unwrap_or_clone(std::mem::take(&mut self.deferred));
         let (mut trainer, mut learned) = caught_up?;
         let candidate = trainer.candidate.clone();
         // The last deferred operations, on the host thread: nothing waits
         // on the learning thread here.
-        replay_deferred(&mut trainer, &candidate.parameters, &mut learned, deferred, &mut || {})?;
+        replay_deferred(&mut trainer, &candidate.parameters, &mut learned, deferred, stopped, &mut || {})?;
         self.last_decision = Some(format!(
             "published warmup law {} fitted through record {}; its prospective trial runs",
             candidate.parameters_sha256, candidate.trained_through.sequence
@@ -1281,7 +1306,7 @@ impl PublicState {
             if ratio > 0.0 {
                 newly_qualified = true;
                 self.qualified = true;
-                self.runs.clear();
+                self.runs = Default::default();
                 self.held = 0;
                 self.aggressors = [0; 2];
                 self.last_decision = Some(format!(
@@ -1638,6 +1663,8 @@ impl PublicState {
                 window_breaks: breaks.into_iter().collect(),
                 window_aggressor_events: self.aggressors,
                 fit_running,
+                deferred_operations: self.deferred.len(),
+                deferred_lost: self.deferred_lost,
                 fits_started: self.fits_started,
                 fits_refused: self.fits_refused,
                 parameter_publications: self.parameter_publications,

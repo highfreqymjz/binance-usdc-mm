@@ -45,9 +45,8 @@
 //! total-variation distance, ½ of the L1 distance between the law used and
 //! the conditional law it stands for, in probability units; it becomes an
 //! economic error only when multiplied by the span of the values it weights
-//! (USDC): ½‖p̃ − p‖₁ · span(V), which enters ε_num (`decide`). A value error
-//! (`span_error` of the release) is already in USDC. The number of
-//! probability atoms is never fixed: the conversion is what bounds it.
+//! (dimensionless utility). The reader carries both utility endpoints
+//! through subtraction. A staged law contributes TV × span(V) once.
 //!
 //! # Epochs (§6.2)
 //!

@@ -1081,7 +1081,6 @@ impl ConfigFile {
             ));
         }
         if let Some(public) = &self.public_learning {
-            public.validate()?;
             public.spec(&self.core.contract.limits)?;
         }
         if let Some(policy) = &self.model_lifecycle {
@@ -1384,7 +1383,7 @@ pub(crate) fn run_stoppable(
         std::sync::mpsc::Receiver<Result<mm_core::engine::CheckpointFile>>,
         Instant,
         std::time::Duration,
-        Option<std::sync::MutexGuard<'static, ()>>,
+        Option<crate::model_lifecycle::background::CheckpointSlot>,
         std::sync::Arc<std::sync::Mutex<Option<mm_core::engine::CheckpointArchives>>>,
     )> = None;
     if let Some(origin) = &resumed_from {
@@ -1502,16 +1501,6 @@ pub(crate) fn run_stoppable(
         driver.set_waker(service_waker.clone());
         // The ordinary command connection: its setup requests (handshake,
         // logon) are admitted by the broker as protection.
-        let setup_broker = broker.clone();
-        let setup_budget: crate::network::command::SetupBudget = Arc::new(move |request| {
-            let kind = match request {
-                crate::network::command::SetupRequest::Handshake => mm_core::service::Kind::WsCommandHandshake,
-                crate::network::command::SetupRequest::SessionLogon => mm_core::service::Kind::WsCommandLogon,
-            };
-            let permit = setup_broker.authorize(kind)?;
-            permit.check()?;
-            Ok(permit)
-        });
         // Without a command connection the Trader still runs: ordinary
         // commands are not admitted, protection keeps its REST path.
         let started = crate::auth::command_signing(config.command_key)
@@ -1522,7 +1511,7 @@ pub(crate) fn run_stoppable(
                     max_message: config.maximum_record_bytes,
                 },
                 service_waker.clone(),
-                setup_budget,
+                broker.clone(),
             ));
         if let Err(reason) = started {
             driver.command_connection_unavailable(reason);
@@ -1655,6 +1644,14 @@ pub(crate) fn run_stoppable(
     // after that (`declared_public`), so no successor's record and no later
     // overload precedes the declaration.
     let mut overloaded_public: Option<u32> = None;
+    let overload_log = |connection: u32, journaled: u64, sequence: u64, detail: &str| {
+        Log::new(Category::Connection, Reason::ReconnectIngressOverload)
+            .stream(false)
+            .epoch(connection.into())
+            .wal_seq(sequence)
+            .value("backlog_journaled", journaled)
+            .detail(detail)
+    };
     let mut overload_open: Option<(u32, u64)> = None;
     // Declare the gap of the open overload: what follows its last queued
     // record was not observed. The worker may then resubscribe.
@@ -1670,14 +1667,7 @@ pub(crate) fn run_stoppable(
                     "public ingress overload: connection {connection} not observed after its last queued record ({})",
                     ingress_bytes.describe(),
                 ));
-                runlog.emit(
-                    Log::new(Category::Connection, Reason::ReconnectIngressOverload)
-                        .stream(false)
-                        .epoch(connection.into())
-                        .wal_seq(engine.wal_sequence())
-                        .value("backlog_journaled", journaled)
-                        .detail(PUBLIC_OVERLOAD_HALT),
-                );
+                runlog.emit(overload_log(connection, journaled, engine.wal_sequence(), PUBLIC_OVERLOAD_HALT));
                 failures += 1;
             }
         };
@@ -1840,14 +1830,7 @@ pub(crate) fn run_stoppable(
                 // this break: its remaining backlog is shed with the rest.
                 if let Some((connection, journaled)) = overload_open.take() {
                     declared_public.request(connection);
-                    runlog.emit(
-                        Log::new(Category::Connection, Reason::ReconnectIngressOverload)
-                            .stream(false)
-                            .epoch(connection.into())
-                            .wal_seq(engine.wal_sequence())
-                            .value("backlog_journaled", journaled)
-                            .detail(CLOCK_JUMP),
-                    );
+                    runlog.emit(overload_log(connection, journaled, engine.wal_sequence(), CLOCK_JUMP));
                 }
                 session.disconnect_public(&mut engine, CLOCK_JUMP)?;
                 engine.apply(Event::ClockDiscontinuity {
@@ -2599,14 +2582,9 @@ pub(crate) fn run_stoppable(
             for (mark, ns) in crate::stage_marks::finish() {
                 latency.record(Stage::of_mark(mark), ns);
             }
-            if let Some(Ok(step)) = &tick {
-                crate::runlog::note_step(&runlog, step, engine.state());
-            }
-            // A venue response was applied (ACK, rejection, cancel result):
-            // the next command of the plan and the decision the changed
-            // orders call for start in the next turn, which follows at once
-            // instead of after the idle park (K7 refill).
-            if matches!(&tick, Some(Ok(crate::session::Step::Sent(_)))) {
+            // A command completion can immediately unblock the next send.
+            if let Some(Ok(Some(outcome))) = &tick {
+                crate::runlog::note_dispatch(&runlog, outcome, engine.state());
                 service_waker.wake();
             }
             if let Some(driver) = &mut driver {
@@ -2687,10 +2665,17 @@ pub(crate) fn run_stoppable(
                 // turns/s, each rebuilding the status snapshot and statting
                 // the stop file: 0.31 vCPU with no model on the Tokyo host
                 // (perf, 2026-11-26), more than its sustained CPU baseline.
-                // Every deadline the loop serves (health and lease TTLs in
-                // seconds) is far coarser than IDLE_PARK.
+                // A partial candidate scan can request a review sooner
+                // than the idle park. Subtract the rest of this turn too.
+                // A receipt still in flight constrains the logical clock.
+                let park = if quiet == Some(now) {
+                    session.next_review_ns().map_or(IDLE_PARK, |at| {
+                        let current = base_ns.saturating_add(u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                        IDLE_PARK.min(Duration::from_nanos(at.saturating_sub(current)))
+                    })
+                } else { IDLE_PARK };
                 let mut disconnected = false;
-                service_waker.park(IDLE_PARK, || match ingress.poll() {
+                service_waker.park(park, || match ingress.poll() {
                     Ok(()) => true,
                     Err(mpsc::TryRecvError::Empty) => false,
                     Err(mpsc::TryRecvError::Disconnected) => {
@@ -2714,14 +2699,7 @@ pub(crate) fn run_stoppable(
         declared_public.request(connection);
         // Stopping: what the connection did not deliver is not observed by
         // this run either; the next run's subscription starts afresh.
-        runlog.emit(
-            Log::new(Category::Connection, Reason::ReconnectIngressOverload)
-                .stream(false)
-                .epoch(connection.into())
-                .wal_seq(engine.wal_sequence())
-                .value("backlog_journaled", journaled)
-                .detail("service stopping"),
-        );
+        runlog.emit(overload_log(connection, journaled, engine.wal_sequence(), "service stopping"));
     }
     stop.store(true, Ordering::Relaxed);
     status_stop.store(true, Ordering::Relaxed);

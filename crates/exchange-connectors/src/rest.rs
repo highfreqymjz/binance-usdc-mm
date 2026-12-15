@@ -380,6 +380,9 @@ impl Client {
         {
             return Err("invalid listen key".into());
         }
+        if existing.is_some_and(|active| active != key) {
+            return Err("listen key changed during renewal".into());
+        }
         Ok(key.into())
     }
     /// One public `GET /fapi/v1/time` and the local wall times (ms) at which

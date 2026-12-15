@@ -265,20 +265,13 @@ pub(crate) struct CommonRead {
     pub atoms: Vec<Payoff>,
 }
 
-/// One value read: Σ_j w_j V_j and the weights (for the action
-/// difference error), with the span bound of the values read.
+/// Expected dimensionless utility and the conditional atoms used for
+/// coupling reads of the same physical state.
 #[derive(Clone, Debug)]
 pub(crate) struct ValueRead {
-    pub common: Option<CommonRead>,
-    pub value: f64,
-    pub weights: Vec<(usize, f64)>,
-    pub span_error: f64,
-    /// Span of the values over the available rows at the nodes read
-    /// (USDC). A compressed or unresolved state law moves the read by at
-    /// most (L1 probability error)·span/2 (maintainer 12-09): the L1 error
-    /// is dimensionless and kept apart from the value's span error; an
-    /// unresolved mass e renormalized away is an L1 error of 2e, so e·span.
-    /// Counted once in ε_num, by the reader of the plan's law.
+    pub common: CommonRead,
+    pub value: Interval,
+    /// Oscillation of utility for a staged total-variation error.
     pub span: f64,
 }
 
@@ -667,7 +660,7 @@ impl ReleasedMoments {
     /// (charged to the plan before pairing identical branches); `span` bounds every row at the wealths read, for the
     /// staged law's unresolved mass.
     fn read_law(&self, scope: &Arc<()>, states: &[Branch], needs_span: bool, window: &TimeWindow,
-        project: impl Fn(&ModelState) -> Option<usize>) -> Result<(ValueRead, f64)> {
+        project: impl Fn(&ModelState) -> Option<usize>) -> Result<ValueRead> {
         let mut total = Interval::point(0.0);
         let mut value = Interval::point(0.0);
         let mut wealths: Option<Interval> = None;
@@ -702,10 +695,7 @@ impl ReleasedMoments {
             .then(a.wealth.lower.total_cmp(&b.wealth.lower))
             .then(a.cash.lower.total_cmp(&b.cash.lower)));
         for atom in &mut atoms { atom.mass = atom.mass.div_positive(total)?.probability()?; }
-        let common = Some(CommonRead { scope: scope.clone(), atoms });
-        let midpoint = value.midpoint();
-        let offset = value.sub(Interval::point(midpoint))?;
-        let half = offset.upper.max(-offset.lower);
+        let common = CommonRead { scope: scope.clone(), atoms };
         // Only a positive unresolved probability needs a cross-row span.
         // An exact staged law depends on its own support alone. Keep an
         // uncomputed bound infinite so it cannot justify any later truncation.
@@ -714,7 +704,7 @@ impl ReleasedMoments {
         } else {
             f64::INFINITY
         };
-        Ok((ValueRead { common, value: midpoint, weights: Vec::new(), span_error: 0.0, span }, half))
+        Ok(ValueRead { common, value, span })
     }
 
     fn validate(&self, rows: usize) -> Result<()> {
@@ -1127,7 +1117,7 @@ impl ReleasedReader<'_> {
 
     pub(crate) fn volume_target(&self, rate: f64) -> f64 { rate * self.window.remaining }
 
-    pub(crate) fn read_with_wealth(&self, states: &[Branch], needs_span: bool) -> Result<(ValueRead, f64)> {
+    pub(crate) fn read_with_wealth(&self, states: &[Branch], needs_span: bool) -> Result<ValueRead> {
         self.piece.moments.read_law(&self.scope, states, needs_span, &self.window, |state| self.table.project(state))
     }
 }

@@ -1151,7 +1151,7 @@ fn response_error(error: impl std::fmt::Display) -> String {
 #[derive(Clone, Debug)]
 struct NodeRow {
     packed: Option<(Arc<Vec<crate::control::value::reward_moments::RewardEdge>>, i64)>,
-    truncated: bool,
+    liquidation_exit: bool,
     /// Marked cash aggregated per successor as generated (`RewardEdge`).
     reward_marks: BTreeMap<usize, crate::control::value::reward_moments::RewardEdge>,
     cash_flow: Interval,
@@ -1166,17 +1166,42 @@ struct NodeRow {
 }
 
 impl NodeRow {
+    /// One accumulator per distinct successor, including monetary
+    /// self-marks. Marks that share a target only add to its moments.
+    fn admit_target(&self, source: usize, target: usize, monetary: bool, work: &mut dyn SolverWork) -> Result<()> {
+        use crate::control::inventory::reserve_tree_entry;
+        use crate::control::value::reward_moments::RewardEdge;
+        if monetary && !self.reward_marks.contains_key(&target) {
+            reserve_tree_entry(work, &self.reward_marks)?;
+            // The packed mark survives the temporary aggregation trees.
+            work.reserve_memory(std::mem::size_of::<RewardEdge>())?;
+        }
+        if target != source && !self.entries.contains_key(&target) {
+            reserve_tree_entry(work, &self.entries)?;
+            let mut bytes = std::mem::size_of::<(usize, f64)>();
+            if !monetary {
+                bytes += std::mem::size_of::<(usize, f64)>();
+                if let Some(tilt) = self.tilt.as_deref() {
+                    reserve_tree_entry(work, &tilt.entries)?;
+                    bytes += 4 * std::mem::size_of::<(usize, f64)>();
+                }
+            }
+            work.reserve_memory(bytes)?;
+        }
+        Ok(())
+    }
+
     /// The scratch trees last for one expansion only. A stencil is
     /// shared iff translation maps its entire marked support bijectively
     /// onto this actual row with identical R,D,S and cash evidence. The
     /// current flow, totals and resource vector remain anchor-specific.
-    fn pack(&mut self, index: usize, states: &Representatives, built: &[BuiltRow]) {
+    fn pack(&mut self, index: usize, states: &Representatives, built: &[BuiltRow], work: &mut dyn SolverWork) {
         let here = &states.nodes[index];
         let template = (|| {
-            if self.truncated || here.family == index || self.reward_marks.is_empty() { return None; }
+            if self.liquidation_exit || here.family == index || self.reward_marks.is_empty() { return None; }
             let base = built.get(here.family)?.as_ref().ok()?;
             let (marks, shift) = base.packed.as_ref()?;
-            if base.truncated || *shift != 0 || marks.len() != self.reward_marks.len() { return None; }
+            if base.liquidation_exit || *shift != 0 || marks.len() != self.reward_marks.len() { return None; }
             let offset = here.back.ticks.checked_sub(states.nodes[here.family].back.ticks)?;
             if states.translated_target(here.family, offset)? != index { return None; }
             for mark in marks.iter() {
@@ -1189,9 +1214,12 @@ impl NodeRow {
             }
             Some((Arc::clone(marks), offset))
         })();
-        self.entries.clear();
+        let scratch = crate::control::inventory::btree_heap(&self.entries)
+            .saturating_add(crate::control::inventory::btree_heap(&self.reward_marks));
+        self.entries = BTreeMap::new();
         let marks = std::mem::take(&mut self.reward_marks);
         self.packed = Some(template.unwrap_or_else(|| (Arc::new(marks.into_values().collect()), 0)));
+        work.release_scratch(scratch);
     }
 
     fn take_marks(&mut self, states: &Representatives)
@@ -1212,7 +1240,7 @@ impl NodeRow {
     fn empty() -> Self {
         Self {
             packed: None,
-            truncated: false,
+            liquidation_exit: false,
             reward_marks: BTreeMap::new(),
             cash_flow: Interval::point(0.0),
             entries: BTreeMap::new(),
@@ -1260,7 +1288,7 @@ fn node_row(
         // First entry into liquidation is an exit from the ordinary law.
         // Its incoming rate and cash stay on the predecessor. The venue
         // settlement certificate is evaluated by boundary_certificates.
-        row.truncated = true;
+        row.liquidation_exit = true;
         return Ok(row);
     }
     // The law reads the physical state alone (the Funding cursor moves
@@ -1272,8 +1300,8 @@ fn node_row(
     let predicted = if let Some((known, rate)) = &race {
         if !rate.is_finite() || *rate <= 0.0 { return Err("Unknown: invalid censored packet rate".into()); }
         use crate::control::value::reward_moments::RewardEdge;
-        work.reserve_memory(2 * std::mem::size_of::<(usize, RewardEdge)>() + 2 * std::mem::size_of::<(usize, (f64, f64))>())?;
         let target = representatives.register(&ModelState { print_exit: true, ..*state }, Some((work, true)))?;
+        row.admit_target(index, target, true, work)?;
         // The continuation includes the entire unknown jump (including
         // possible execution). Its cash must not also be charged here.
         let mut edge = RewardEdge::new(target);
@@ -1312,25 +1340,12 @@ fn node_row(
         scratch.admit(events.iter().map(|event| event.marks.len()).max().unwrap_or(0), work)?;
         row.tilt = Some(Box::default());
     }
-    // Work and memory are admitted per mark below so a refusal preserves
-    // the completed row prefix.
-    // A unique mark can occupy both the ordered accumulator and final CSR.
-    let entry_bytes = 2 * std::mem::size_of::<(usize, (f64, f64))>();
-    let tilt_bytes = if respond { 5 * std::mem::size_of::<(usize, f64)>() } else { 0 };
-    let stopped_bytes = if counting.is_some_and(|counting| counting.stop == StopRule::FirstPrintOrShift) {
-        std::mem::size_of::<Option<Interval>>()
-    } else {
-        0
-    };
-    'event_pass: for (position, event) in events.iter().enumerate() {
+    // The caller owns recovery. A refused mark invalidates this whole
+    // row, including its partial CSR, resource totals and cash moments.
+    for (position, event) in events.iter().enumerate() {
         let rate = predicted.hawkes.as_ref().and_then(|(first, rates)|
             rates.get(position.checked_sub(*first)?)).copied().unwrap_or(event.rate);
-        let refused = work.refusals();
-        if let Err(error) = work.charge(event.marks.len().saturating_add(1)) {
-            if !work.refused_since(refused) { return Err(error); }
-            row.truncated = true;
-            break 'event_pass;
-        }
+        work.charge(event.marks.len().saturating_add(1))?;
         if !(rate.is_finite() && rate >= 0.0) {
             return Err("invalid predicted event rate".into());
         }
@@ -1353,12 +1368,7 @@ fn node_row(
             if flux == 0.0 {
                 return Err("Unknown: positive joint mark intensity underflows".into());
             }
-            let refused = work.refusals();
-            if let Err(error) = work.charge(mark.changes.len().saturating_add(1)) {
-                if !work.refused_since(refused) { return Err(error); }
-                row.truncated = true;
-                break 'event_pass;
-            }
+            work.charge(mark.changes.len().saturating_add(1))?;
             let physical = physical_successor(state, mark, policy, economics, counting, predicted.shift)?;
             let mut successor = value_successor(state, physical)?;
             successor.reward.validate()?;
@@ -1368,14 +1378,6 @@ fn node_row(
             let actual_target = successor.state;
             if counting.is_none() {
                 successor.state = policy.continuation_state(successor.state);
-            }
-            let entry_bytes = entry_bytes + tilt_bytes + stopped_bytes;
-            let refused = work.refusals();
-            if let Err(error) = work.reserve_memory(entry_bytes) {
-                if !work.refused_since(refused) { return Err(error); }
-                work.recovered();
-                row.truncated = true;
-                break 'event_pass;
             }
             let stopped = counting.filter(|counting| counting.stop == StopRule::FirstPrintOrShift && is_public_event(mark));
             // Only the pre-admitted final slot needs a separate lookup.
@@ -1399,13 +1401,10 @@ fn node_row(
                     }
                 }
             };
+            row.admit_target(index, target, retain_rewards, work)?;
             let weight = Interval::point(rate).scale(mark.probability)?;
             if retain_rewards {
                 use crate::control::value::reward_moments::RewardEdge;
-                if !row.reward_marks.contains_key(&target) {
-                    // One aggregate per successor, entry and node counted.
-                    work.reserve_memory(std::mem::size_of::<(usize, RewardEdge)>().saturating_mul(2))?;
-                }
                 let edge = row.reward_marks.entry(target).or_insert_with(|| RewardEdge::new(target));
                 edge.absorb_weighted(flux, weight, successor.reward.profit)?;
                 if successor.maker.lower < 0.0 { return Err("negative Maker notional".into()); }
@@ -1519,7 +1518,6 @@ impl PriorRows {
     fn restore(&self, from: &ModelState, index: usize, current: &mut Representatives,
         work: &mut dyn SolverWork,
     ) -> Result<Option<NodeRow>> {
-        use crate::control::value::reward_moments::RewardEdge;
         let Some(i) = self.representatives.index(from) else { return Ok(None) };
         if self.rows.status[i] != RowStatus::Built || self.representatives.nodes[i].state() != *from {
             return Ok(None);
@@ -1532,10 +1530,9 @@ impl PriorRows {
         row.reward = self.rows.reward[i];
         row.cash_flow = prior.flow;
         for mut edge in prior.marks.iter().copied() {
-            work.reserve_memory(2 * std::mem::size_of::<(usize, RewardEdge)>()
-                + 2 * std::mem::size_of::<(usize, (f64, f64))>())?;
             let state = self.representatives.nodes[edge.target].state();
             let j = current.register(&state, Some((work, true)))?;
+            row.admit_target(index, j, true, work)?;
             edge.target = j;
             // The ordinary operator never consumes the X/tilt blocks.
             if j != index { row.entries.insert(j, (edge.rate, 0.0)); }
@@ -1557,7 +1554,6 @@ pub enum ExpansionStop {
     ProjectedMemory,
     RefusedWork,
     RefusedMemory,
-    TruncatedRow,
 }
 
 impl From<crate::control::inventory::ResourceRefusal> for ExpansionStop {
@@ -1819,7 +1815,8 @@ impl RowAssembly {
             };
             let row = match result {
                 Ok(row) => Ok(row),
-                Err(_) if work.refused_since(refused) => {
+                Err(error) if work.refused_since(refused) => {
+                    if !retain_rewards { return Err(error); }
                     self.stop = work.refusals().since(refused).map(ExpansionStop::from);
                     work.recovered();
                     break;
@@ -1827,9 +1824,7 @@ impl RowAssembly {
                 Err(error) if unknown(&error) => Err(RowStatus::Missing(error)),
                 Err(error) => return Err(error),
             };
-            let truncated = row.as_ref().is_ok_and(|row| row.truncated)
-                && !state.core.liquidation(economics.pricing.contract)?;
-            if sample && row.is_ok() && !truncated {
+            if sample && row.as_ref().is_ok_and(|row| !row.liquidation_exit) {
                 priced_rows += 1;
             }
             if retain_rewards {
@@ -1935,7 +1930,7 @@ impl RowAssembly {
             }
             let row = row.map(|mut completed| {
                 if retain_rewards {
-                    completed.pack(index, representatives, built);
+                    completed.pack(index, representatives, built, work);
                 }
                 Box::new(completed)
             });
@@ -1945,14 +1940,13 @@ impl RowAssembly {
                 built.push(row);
             }
             next += 1;
-            if truncated {
-                self.stop = Some(ExpansionStop::TruncatedRow);
-                break;
-            }
         }
         let nodes = representatives.nodes.len();
         if retain_rewards && nodes > built.len() {
-            reserve_solver_items::<BuiltRow>(work, nodes - built.len())?;
+            // A failed row may already have registered successors. Only
+            // reserve their Unbuilt slots here, even after the deadline.
+            work.reserve_memory((nodes - built.len()).checked_mul(std::mem::size_of::<BuiltRow>())
+                .ok_or("unbuilt row storage overflow")?)?;
         }
         built.resize_with(nodes, || Err(RowStatus::Unbuilt));
         self.fastest = fastest;
@@ -1963,7 +1957,7 @@ impl RowAssembly {
         if retain_rewards {
             self.interrupted = built[first..].iter().zip(&representatives.nodes[first..]).any(|(row, node)| {
                 let unfinished = match row {
-                    Ok(row) => row.truncated,
+                    Ok(row) => row.liquidation_exit,
                     Err(status) => matches!(status, RowStatus::Unbuilt),
                 };
                 unfinished && !policy.wealth_is_final(&node.state().core)
@@ -1986,9 +1980,20 @@ impl RowAssembly {
         built.resize_with(nodes, || Err(RowStatus::Unbuilt));
         // Absorbing stopped rows, by counted value.
         let codes: Vec<usize> = if counting.is_some_and(|c| c.stop == StopRule::FirstPrintOrShift) {
-            built.iter().flatten()
-                .flat_map(|row| row.entries.range(STOPPED..).map(|(&target, _)| target))
-                .collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+            let mut codes = BTreeMap::<usize, ()>::new();
+            for row in built.iter().flatten() {
+                for (&target, _) in row.entries.range(STOPPED..) {
+                    if !codes.contains_key(&target) {
+                        crate::control::inventory::reserve_tree_entry(work, &codes)?;
+                        codes.insert(target, ());
+                    }
+                }
+            }
+            reserve_solver_items::<(usize, [u64; 2], Option<Interval>)>(work, codes.len())?;
+            let bytes = crate::control::inventory::btree_heap(&codes);
+            let sorted = codes.into_keys().collect();
+            work.release_scratch(bytes);
+            sorted
         } else {
             Vec::new()
         };
@@ -2027,7 +2032,7 @@ impl RowAssembly {
         let absorbing = (0..rows.stopped.len()).map(|_| Ok(Box::new(NodeRow::empty())));
         for row in built.into_iter().chain(absorbing) {
             let (mut row, status) = match row {
-                Ok(row) if row.truncated => (*row, RowStatus::Unbuilt),
+                Ok(row) if row.liquidation_exit => (*row, RowStatus::Unbuilt),
                 Ok(row) => (*row, RowStatus::Built),
                 Err(status) => (NodeRow::empty(), status),
             };
@@ -2162,6 +2167,12 @@ impl JointRows {
     /// The second column identifies one reachable uncertified dependency
     /// per refused root. Reuse the reverse-graph fill cursor for it.
     pub(crate) fn certified(&self, boundary: &[bool], work: &mut dyn SolverWork) -> Result<(Vec<bool>, Vec<usize>)> {
+        crate::control::inventory::with_workspace(work, |(mask, cause): &(Vec<bool>, Vec<usize>)| {
+            crate::control::inventory::vec_heap(mask).saturating_add(crate::control::inventory::vec_heap(cause))
+        }, |work| self.reverse_certification(boundary, work))
+    }
+
+    fn reverse_certification(&self, boundary: &[bool], work: &mut dyn SolverWork) -> Result<(Vec<bool>, Vec<usize>)> {
         let n = self.len();
         if boundary.len() != n {
             return Err("boundary certificate mask does not match the rows".into());
@@ -2220,18 +2231,24 @@ impl JointRows {
     /// Funding cursor without rebuilding it. Work and memory are admitted
     /// first; a counting extension's couplings are not restricted.
     pub(crate) fn restrict(&self, keep: &[usize], work: &mut dyn SolverWork) -> Result<Self> {
+        crate::control::inventory::with_workspace(work, Self::heap_bytes, |work| self.restrict_rows(keep, work))
+    }
+
+    fn restrict_rows(&self, keep: &[usize], work: &mut dyn SolverWork) -> Result<Self> {
         let n = self.len();
         if keep.windows(2).any(|pair| pair[0] >= pair[1]) || keep.last().is_some_and(|&last| last >= n)
             || self.price_increment.is_some() || self.tilt_response.is_some() || !self.stopped.is_empty()
         {
             return Err("invalid generator restriction".into());
         }
+        reserve_solver_items::<Option<usize>>(work, n)?;
+        reserve_solver_items::<usize>(work, keep.len().saturating_add(1))?;
         let mut position = vec![None; n];
         for (k, &row) in keep.iter().enumerate() {
             position[row] = Some(k);
         }
         let entries: usize = keep.iter().map(|&row| self.row_start[row + 1] - self.row_start[row]).sum();
-        work.charge(entries.saturating_add(keep.len()))?;
+        work.charge(n.saturating_add(entries).saturating_add(keep.len()))?;
         reserve_solver_items::<(usize, f64)>(work, entries)?;
         reserve_solver_items::<(f64, Interval, ValueVector, RowStatus, Option<Interval>)>(work, keep.len())?;
         let mut out = JointRows {
@@ -2265,6 +2282,9 @@ impl JointRows {
             out.diagonal.push(if built { self.diagonal[row] } else { 0.0 });
             out.reward.push(self.reward[row]);
             out.components.push(self.components[row].clone());
+            if let RowStatus::Missing(reason) = &self.status[row] {
+                work.reserve(reason.len())?;
+            }
             out.status.push(self.status[row].clone());
             out.boundary_value.push(self.boundary_value[row]);
         }
@@ -2273,6 +2293,8 @@ impl JointRows {
             let mut restricted = Vec::with_capacity(keep.len());
             for &row in keep {
                 let source = &rewards[row];
+                work.charge(source.marks.len())?;
+                reserve_solver_items::<crate::control::value::reward_moments::RewardEdge>(work, source.marks.len())?;
                 let mut marks = Vec::with_capacity(source.marks.len());
                 for mark in &source.marks {
                     let mut mark = mark.clone();
@@ -2297,6 +2319,16 @@ impl JointRows {
             .saturating_add(vec_heap(&self.components)).saturating_add(vec_heap(&self.status))
             .saturating_add(vec_heap(&self.boundary_value))
             .saturating_add(vec_heap(&self.stopped));
+        for status in &self.status {
+            if let RowStatus::Missing(reason) = status {
+                bytes = bytes.saturating_add(crate::control::inventory::string_heap(reason));
+            }
+        }
+        for status in &self.status {
+            if let RowStatus::Missing(reason) = status {
+                bytes = bytes.saturating_add(crate::control::inventory::string_heap(reason));
+            }
+        }
         if let Some(rewards) = &self.reward_rows {
             bytes = bytes.saturating_add(vec_heap(rewards));
             for row in rewards {

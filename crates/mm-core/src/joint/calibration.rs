@@ -27,24 +27,36 @@ pub fn exposure_integral(law: &Parameters, memory: &[Vec<f64>], features: &[f64]
     Memory::stay_compensators(law, memory, features, seconds)
 }
 
-/// ln Γ(a + n) − ln Γ(a): the exact log sum for few events, lgamma beyond.
-fn ln_rising(a: f64, n: u64) -> f64 {
+/// log((a)_n / a^n). Subtracting two large lgamma values can lose
+/// every digit when a+n rounds to a. For large a use the difference
+/// of Stirling expansions with log1p. At a >= 16 the first omitted
+/// term, 691/(360360 a^11), is below binary64 unit roundoff.
+fn log_rising_ratio(a: f64, n: u64) -> f64 {
     if n < 64 {
-        (0..n).map(|j| (a + j as f64).ln()).sum()
-    } else {
-        libm::lgamma(a + n as f64) - libm::lgamma(a)
+        return (0..n).map(|j| (j as f64 / a).ln_1p()).sum();
     }
+    let count = n as f64;
+    if a < 16.0 {
+        return libm::lgamma(a + count) - libm::lgamma(a) - count * a.ln();
+    }
+    let correction = |x: f64| {
+        let inv = x.recip();
+        let z = inv * inv;
+        inv * (1.0 / 12.0 + z * (-1.0 / 360.0 + z * (1.0 / 1260.0
+            + z * (-1.0 / 1680.0 + z / 1188.0))))
+    };
+    (a + count - 0.5).mul_add((count / a).ln_1p(), -count)
+        + (correction(a + count) - correction(a))
 }
 
-/// ln of the negative binomial predictive of n events over base exposure b
-/// with Gamma(a, β) multiplier, including the −ln n! term.
-pub fn predictive_log_probability(a: f64, beta: f64, n: u64, b: f64) -> f64 {
-    let n_f = n as f64;
-    let mut l = ln_rising(a, n) - libm::lgamma(n_f + 1.0) - a * (b / beta).ln_1p();
-    if n > 0 {
-        l += n_f * (b.ln() - (beta + b).ln());
-    }
-    l
+/// Log predictive probability for the frozen Gamma–Poisson clock.
+fn predictive_log_probability(a: f64, beta: f64, n: u64, b: f64) -> f64 {
+    let count = n as f64;
+    let offset = (b / beta).ln_1p();
+    let zero = -a * offset;
+    if n == 0 { return zero; }
+    log_rising_ratio(a, n) + count * ((a / beta).ln() + b.ln() - offset)
+        + zero - libm::lgamma(count + 1.0)
 }
 
 /// The shared strength s of sibling multipliers c_i ~ Gamma(s m_i, s) with
@@ -63,7 +75,7 @@ pub fn shared_strength(siblings: &[(u64, f64, f64)]) -> Option<f64> {
     }
     let poisson = |&(n, b, m): &(u64, f64, f64)| {
         let mean = m * b;
-        if mean == 0.0 { 0.0 } else { n as f64 * mean.ln() - mean - libm::lgamma(n as f64 + 1.0) }
+        if n == 0 { -mean } else { n as f64 * mean.ln() - mean - libm::lgamma(n as f64 + 1.0) }
     };
     let at = |tau: f64| -> f64 {
         siblings.iter().map(|s| {
@@ -91,7 +103,7 @@ pub fn shared_strength(siblings: &[(u64, f64, f64)]) -> Option<f64> {
     }
     let tau = ((low + high) / 2.0).exp();
     let magnitude: f64 = siblings.iter().map(|&(n, b, m)| {
-        n as f64 * (m * b).ln().abs() + m * b + libm::lgamma(n as f64 + 1.0)
+        if n == 0 { m * b } else { n as f64 * (m * b).ln().abs() + m * b + libm::lgamma(n as f64 + 1.0) }
     }).sum::<f64>().max(1.0);
     (at(tau) - base > 64.0 * f64::EPSILON * magnitude).then_some(1.0 / tau)
 }

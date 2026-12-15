@@ -496,14 +496,13 @@ impl PublicCursor {
     /// them is still history evidence of that id. They precede the new
     /// origin (`origin_sequence`), so they do not break the history after it. No posterior may span this
     /// call; the kernel retires the model epoch in the same transaction.
-    pub fn rebase_origin(&mut self) -> bool {
+    pub fn rebase_origin(&mut self) {
         if !self.can_rebase_origin() {
-            return false;
+            return;
         }
         self.gap = Some(PublicGap::InitialHistory);
         self.history_incomplete = true;
         self.origin_sequence = self.native_sequence;
-        true
     }
     pub fn can_rebase_origin(&self) -> bool {
         matches!(self.gap, Some(
@@ -708,7 +707,7 @@ impl Frame {
         {
             return Err("aggregate trade differs from canonical source watermark".into());
         }
-        trade.native_range()?;
+        trade.validate_native_range()?;
         Ok(Some(trade))
     }
 

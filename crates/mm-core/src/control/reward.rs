@@ -569,10 +569,9 @@ impl MakerFee {
     /// Valuation of one identified execution in settlement money. The
     /// official interval encloses schedule rounding. The added historical
     /// mean is a conditional expectation input per unit of notional.
-    pub fn execution(&self, price_atoms: i64, quantity_atoms: i64) -> Option<Interval> {
-        let official = self.official_execution(price_atoms, quantity_atoms)?;
+    fn fee_per_atom(&self, price_atoms: i64) -> Option<Interval> {
+        let official = self.official_execution(price_atoms, 1)?;
         let notional_atoms = i128::from(price_atoms)
-            .checked_mul(i128::from(quantity_atoms))?
             .checked_mul(self.notional_multiplier)?;
         let money_units = if self.finer > 1 {
             self.units_per_money.checked_div(self.finer)?
@@ -620,7 +619,7 @@ impl MakerFee {
     /// every execution partition, plus the same historical mean correction.
     /// floor(mx) >= m floor(x) and ceil(mx) <= m ceil(x) for integer m.
     pub fn split_lot(&self, price_ticks: i64) -> Option<Interval> {
-        self.execution(price_ticks.checked_mul(self.tick_atoms)?, 1)?
+        self.fee_per_atom(price_ticks.checked_mul(self.tick_atoms)?)?
             .mul(Interval::from_integer(i128::from(self.lot_atoms))).ok()
     }
 }

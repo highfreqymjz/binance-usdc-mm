@@ -353,13 +353,14 @@ impl PublicTrade {
             && self.normal_quantity.is_none_or(|quantity| (0..=self.quantity).contains(&quantity))
     }
 
-    pub(crate) fn native_range(&self) -> Result<(u64, u64)> {
+    pub(crate) fn validate_native_range(&self) -> Result<()> {
         self.trade_ids
             .filter(|(first, last)| {
                 first <= last
                     && self.valid_amount()
                     && matches!(self.side, -1 | 1)
             })
+            .map(|_| ())
             .ok_or_else(|| "invalid canonical aggregate trade payload".into())
     }
 }

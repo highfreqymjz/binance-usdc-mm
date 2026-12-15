@@ -55,11 +55,16 @@ impl RewardMoments {
             return Err("Unknown: no strictly positive current economic wealth".into());
         }
         self.validate()?;
+        // E[C] lies in the intersection of the propagated mean and
+        // [-sqrt(E[C²]), sqrt(E[C²])]. Applying the utility envelope to
+        // infeasible endpoints can hide a certified sign after merging.
+        let radius = Interval::point(self.second.upper).sqrt()?.upper;
+        let feasible = self.mean.clamp(-radius, radius)?;
         // u(mean*r) - variance*r²/2 is concave in r = 1/W.
         // The lower bound increases in mean, including below zero.
         let at = |w: f64| -> Result<f64> {
             let w = Interval::point(w);
-            let mean = Interval::point(self.mean.lower).div_positive(w)?;
+            let mean = Interval::point(feasible.lower).div_positive(w)?;
             let second = Interval::point(self.second.upper).div_positive(w)?.div_positive(w)?;
             let quadratic = mean.sub(second.scale(0.5)?)?;
             if mean.lower <= 0.0 { return Ok(quadratic.lower); }
@@ -67,7 +72,7 @@ impl RewardMoments {
             Ok(quadratic.lower.max(finite_utility(mean)?.sub(variance.scale(0.5)?)?.lower))
         };
         let lower = at(wealth.lower)?.min(at(wealth.upper)?);
-        let upper = finite_utility(self.mean.div_positive(wealth)?)?.upper;
+        let upper = finite_utility(feasible.div_positive(wealth)?)?.upper;
         Interval::new(lower, upper)
     }
 
@@ -343,6 +348,15 @@ pub(crate) fn uniformize(
 /// Rows that reach (or are) a row whose terminal is None: reverse
 /// reachability over the marked edges, O(rows + edges).
 pub(crate) fn uncertified(
+    rows: &[RewardRow],
+    terminal: &[Option<RewardMoments>],
+    work: &mut dyn crate::control::inventory::SolverWork,
+) -> Result<Vec<bool>> {
+    crate::control::inventory::with_workspace(work, crate::control::inventory::vec_heap,
+        |work| reverse_unknown(rows, terminal, work))
+}
+
+fn reverse_unknown(
     rows: &[RewardRow],
     terminal: &[Option<RewardMoments>],
     work: &mut dyn crate::control::inventory::SolverWork,

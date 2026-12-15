@@ -6,7 +6,7 @@ use crate::{
     daemon::{ConfigFile, Report},
     driver::Clock,
 };
-use mm_core::{engine::Engine, fencing::Authority, handoff::MonotonicClock};
+use mm_core::{engine::Engine, fencing::Authority};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -447,7 +447,7 @@ pub fn run(
         .lease_ms
         .checked_mul(1_000_000)
         .ok_or("lease overflow")?;
-    let mut clock = Clock {
+    let clock = Clock {
         origin: Instant::now(),
         base_ns: 0,
         epoch: execution.clock_epoch.clone(),

@@ -7,7 +7,7 @@
 | 入口 | 数据流 | 责任边界 |
 | --- | --- | --- |
 | Real | `deploy/bin/mm-mkconfig.py` 生成配置，`mm-real-run` 启动进程。CLI 读取批准配置，`daemon::run → run_claimed → run_stoppable` | 服务身份、目录占用、引擎绑定 |
-| 新建与恢复 | `Engine::create` 或 `resume_with_handback`，恢复涉及 `checkpoint.rs`、`journal::Scan` 和 `RecordReader` | 分段日志校验、状态重放、未决订单交接 |
+| 新建与恢复 | `Engine::create` 或 `resume_with_handback`，恢复涉及 `checkpoint.rs`、`journal::Scan` 和 `RecordReader` | 分段日志校验、状态重放、未决订单交接。保留检查点时由 `Engine::verify_checkpoint_anchor` 验证文件和对应日志位置 |
 | 行情与私有流 | `stream::run → daemon::Ingress → Session::{public_decoded_at, private_decoded_at}` | `market.rs`、`private.rs` 解码，接收时刻随事件进入会话 |
 | 状态提交 | `Engine::apply → commit_payload`，核心 `State::apply_frame → apply_scoped` | 订单、账户账本和经营账本分别见 `orders.rs`、`ledger.rs`、`operating_ledger.rs` |
 | 账户恢复与刷新 | `Driver::tick_with_ingress → Recovery::step / Refresh::step → RecoveryTransport::{account_read, poll_read}` | `service.rs` 的 `AsyncReads` 管理读请求，`reconcile.rs` 核账。普通轻量读取走 WS，失败返回 WS_READ_FAILED。完整对账与看门狗保留独立 REST 读取职责 |
@@ -15,18 +15,25 @@
 ## 学习、决策和执行
 
 1. **学习状态**　`model_lifecycle/host.rs` 启动或恢复学习任务。`Learning::observe → LearnerState::observe`，公开流估计和联合拟合见 `public_learner.rs`、`joint` 下的 fitting、hawkes、online 模块。学习检查点与交易日志分开管理。
-2. **模型发布**　从 `ControlSolver::solve` 跟到核心 `control/publication::build`。事件生成、状态转移和联合成交见 `control/kernel`。滚动求解由 `publication/rolling::solve` 进入 `uniformize_grid_with`，有限期尾值见 `local::finite_tail`。连接层 `model_lifecycle::tick` 经 `Engine::install_model` 和 `switch_model` 管理发布。
-3. **报价决策**　`Session::tick_model` 和 `submit_cut` 交接决策快照。后台从 `State::decide` 进入 `control/select::optimize_live_quotes` 和 `control/decide::decide_over_support`。结果回到会话后由 `Engine::commit_decision` 提交，`apply_decision` 更新状态。
+2. **模型发布**　从 `ControlSolver::solve` 跟到核心 `control/publication::build`。`ProductionLaw::predict` 提供事件预测。事件生成、状态转移和联合成交见 `control/kernel`。滚动求解由 `publication/rolling::solve` 进入 `uniformize_grid_with`，有限期尾值见 `local::finite_tail`。连接层 `model_lifecycle::tick` 经 `Engine::install_model` 和 `switch_model` 管理发布。
+3. **报价决策**　`Session::tick_model` 和 `submit_cut` 交接决策快照。后台从 `State::decide` 进入 `control/select::optimize_live_quotes` 和 `control/decide::decide_over_support`。实盘扫描按提案顺序保留基线和首个优势下界严格为正的候选，覆盖范围随决策记录。结果回到会话后由 `Engine::commit_decision` 提交，`apply_decision` 更新状态。
 4. **命令发送**　`Driver::start_dispatch → AsyncDispatch::start`。在 `execution.rs` 查看引擎绑定、意图、发送许可与 `await_attempt`、`send_permitted`，在 `network/command.rs` 查看 `CommandIo::send_validated`。普通写命令走 WS。
 5. **结果回流**　`CommandChannel::answer → command_link::response_of → AsyncDispatch::poll`。命令响应、私有订单事件和后续对账分别见 `outcome.rs`、`private.rs`、`reconcile.rs`。查未决责任时需同时追踪三条路径。
 6. **退出与接管**　正常退出见 `daemon::exit_before_stop` 与 `Driver::safe_exit`。独立服务 `mm-watchdog-run` 从 Watchdog 进入 `watchdog::run → run_claimed`。这两条路径处理实际订单和账户责任。
+
+## 交易所接入
+
+- 私有流使用 `/private/ws/{listenKey}`，直接解码 `protocol::private::Event`，由 `private::decode` 形成账户与订单证据。续期响应必须返回当前订阅的密钥。
+- 公开流走组合订阅，`protocol::market` 处理外层流名和数据。两条流的帧格式各自固定。
+- REST 在 `auth::form` 编码后签名。WS 命令在 `network/command.rs` 按参数名排序后签名。两者共享 `auth::hmac_hex`。使用 Ed25519 的会话仍走独立登录流程。
+- 完整账户对账中，`reconcile::open_algo_orders` 只接受顶层数组。结构错误会中止本次核账，不能视为没有挂单。
 
 ## 运维入口
 
 | CLI 模式 | 查阅位置 |
 | --- | --- |
 | Status、Control、ClearHalt | `main.rs` 各分支、`status_server.rs`、`control.rs` |
-| WsLimits、Query | `main.rs` 查询分支、连接层请求预算和交易所查询 |
+| WsLimits、Query | `main.rs` 查询分支、`Client::prepare_query` 生成请求，`Client::query` 将实际发送的请求与响应一并返回给 CLI |
 | WalVerify、WalExposure | `Engine::verify_offline`、日志及敞口读取分支 |
 | OperatingReport | `operating_report::run`、核心经营账本 |
 | Versions、ValidateExecution | 版本输出和执行配置校验分支 |

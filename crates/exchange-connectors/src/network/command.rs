@@ -120,19 +120,6 @@ pub(crate) struct Handoff {
     pub sent_ns: u64,
 }
 
-/// A request the channel makes on its own: the WebSocket handshake (5
-/// weight) and `session.logon` (2 weight), both on the WS IP weight
-/// (general info). The caller's budget hook prices and admits them before
-/// they leave (protection footprint, never IncreaseRisk).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SetupRequest {
-    Handshake,
-    SessionLogon,
-}
-
-/// Admits a setup request before it leaves; Err refuses it.
-pub(crate) type SetupBudget = std::sync::Arc<dyn Fn(SetupRequest) -> std::result::Result<crate::broker::Permit, String> + Send + Sync>;
-
 /// Why a write was not sent. Nothing left the process for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NotSent {
@@ -148,7 +135,7 @@ pub(crate) enum NotSent {
     /// The socket took no byte of the frame (its write buffer was full or
     /// the connection was already closed).
     Transport(String),
-    /// The budget hook refused a setup request (`SetupRequest`).
+    /// The broker refused a setup request.
     Budget(String),
 }
 
@@ -165,8 +152,8 @@ pub(crate) struct RateLimit {
 /// Why the outcome of a sent request is unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UnknownCause {
-    /// The venue answered -1007 or -1006: execution status unknown.
-    Timeout(i64),
+    /// A success envelope with neither a result nor a venue error.
+    InvalidResponse,
     /// The request's deadline passed without an answer. A later answer is
     /// still reported when it arrives.
     DeadlinePassed,
@@ -183,7 +170,9 @@ pub(crate) enum CommandEvent {
     /// `after_unknown`: the request had been reported Unknown (deadline)
     /// before this answer arrived.
     Accepted { epoch: u64, request_id: String, command_id: u64, attempt: u64, receive_ns: u64, result: Value, rate_limits: Vec<RateLimit>, after_unknown: bool },
-    Rejected { epoch: u64, request_id: String, command_id: u64, attempt: u64, receive_ns: u64, status: u16, code: i64, msg: String, rate_limits: Vec<RateLimit>, after_unknown: bool },
+    /// Includes -1007 and -1006. Their counters are evidence, but the
+    /// execution outcome remains unknown to the order classifier.
+    ErrorResponse { epoch: u64, request_id: String, command_id: u64, attempt: u64, receive_ns: u64, status: u16, code: i64, msg: String, rate_limits: Vec<RateLimit>, after_unknown: bool },
     Throttled { epoch: u64, request_id: String, command_id: u64, attempt: u64, receive_ns: u64, status: u16, code: i64, retry_after_seconds: Option<u64>, rate_limits: Vec<RateLimit>, after_unknown: bool },
     Unknown { epoch: u64, request_id: String, command_id: u64, attempt: u64, cause: UnknownCause },
     /// The session's key or permissions were revoked: nothing is sent again
@@ -194,23 +183,13 @@ pub(crate) enum CommandEvent {
     EpochStarted { epoch: u64, receive_ns: u64, setup_ns: u64 },
     /// The answer to the channel's own `session.logon`, with the rate
     /// limits the venue reported, for the caller's budget reconciliation.
-    SessionAnswered { receive_ns: u64, status: u16, rate_limits: Vec<RateLimit>, services: [Option<u64>; 2] },
+    SessionAnswered { receive_ns: u64, status: u16, code: Option<i64>, rate_limits: Vec<RateLimit>, services: [u64; 2] },
     /// A setup request the budget hook refused: nothing left for it.
-    SetupRefused { request: SetupRequest, reason: String },
+    SetupRefused { request: mm_core::service::Kind, reason: String },
     /// A connection ended; its unanswered requests were reported Unknown.
     /// `epoch` is None for a successor that never became ready (its logon
     /// was refused or it closed first): it had no epoch and sent nothing.
     EpochEnded { epoch: Option<u64>, receive_ns: u64, reason: String },
-}
-
-/// What became of a frame handed to the socket.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Written {
-    /// Written through.
-    Sent,
-    /// Taken into the write buffer (the nonblocking socket would block):
-    /// it leaves on a later flush. It is sent.
-    Buffered,
 }
 
 /// Why a frame write failed.
@@ -223,70 +202,56 @@ pub(crate) enum WriteError {
     MaybeWritten(String),
 }
 
-/// Nonblocking command frames and automatic pong handling.
-pub(crate) trait Transport {
-    fn send_text(&mut self, text: &str) -> std::result::Result<Written, WriteError>;
-    /// Send what the write buffer holds; a socket that would block is no error.
-    fn flush(&mut self) -> std::result::Result<(), String>;
-    /// The next frame, or None when none is waiting.
-    fn receive(&mut self) -> std::result::Result<Option<Incoming>, String>;
-    fn close(&mut self);
-    fn abort(&mut self);
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Incoming {
     Text(String),
-    Ping(Vec<u8>),
+    Ping,
     Closed,
 }
 
-impl Transport for Feed {
-    fn send_text(&mut self, text: &str) -> std::result::Result<Written, WriteError> {
-        match self.send(tungstenite::Message::text(text)) {
-            Ok(()) => Ok(Written::Sent),
-            // The message is in tungstenite's write buffer; a later flush
-            // sends it (tungstenite `WebSocket::send`, `WouldBlock`).
-            Err(error) if super::pending(&error) => Ok(Written::Buffered),
-            // Refused before anything was buffered.
-            Err(error @ (tungstenite::Error::WriteBufferFull(_)
-                | tungstenite::Error::AlreadyClosed
-                | tungstenite::Error::ConnectionClosed)) => Err(WriteError::NotTaken(error.to_string())),
-            Err(error) => Err(WriteError::MaybeWritten(error.to_string())),
-        }
+pub(crate) fn send_text(feed: &mut Feed, text: &str) -> std::result::Result<(), WriteError> {
+    match feed.send(tungstenite::Message::text(text)) {
+        Ok(()) => Ok(()),
+        // The message is in tungstenite's write buffer; a later flush
+        // sends it (tungstenite `WebSocket::send`, `WouldBlock`).
+        Err(error) if super::pending(&error) => Ok(()),
+        // Refused before anything was buffered.
+        Err(error @ (tungstenite::Error::WriteBufferFull(_)
+            | tungstenite::Error::AlreadyClosed
+            | tungstenite::Error::ConnectionClosed)) => Err(WriteError::NotTaken(error.to_string())),
+        Err(error) => Err(WriteError::MaybeWritten(error.to_string())),
     }
-    fn flush(&mut self) -> std::result::Result<(), String> {
-        match tungstenite::WebSocket::flush(self) {
-            Ok(()) => Ok(()),
-            Err(error) if super::pending(&error) => Ok(()),
+}
+pub(crate) fn flush(feed: &mut Feed) -> std::result::Result<(), String> {
+    match tungstenite::WebSocket::flush(feed) {
+        Ok(()) => Ok(()),
+        Err(error) if super::pending(&error) => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+pub(crate) fn receive(feed: &mut Feed) -> std::result::Result<Option<Incoming>, String> {
+    loop {
+        return match feed.read() {
+            Ok(tungstenite::Message::Text(text)) => Ok(Some(Incoming::Text(text.as_str().to_owned()))),
+            Ok(tungstenite::Message::Ping(_)) => Ok(Some(Incoming::Ping)),
+            Ok(tungstenite::Message::Close(_)) => Ok(Some(Incoming::Closed)),
+            // Pongs and binary frames carry nothing for this channel.
+            Ok(_) => continue,
+            Err(error) if super::pending(&error) => Ok(None),
+            Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => Ok(Some(Incoming::Closed)),
             Err(error) => Err(error.to_string()),
-        }
-    }
-    fn receive(&mut self) -> std::result::Result<Option<Incoming>, String> {
-        loop {
-            return match self.read() {
-                Ok(tungstenite::Message::Text(text)) => Ok(Some(Incoming::Text(text.as_str().to_owned()))),
-                Ok(tungstenite::Message::Ping(payload)) => Ok(Some(Incoming::Ping(payload.to_vec()))),
-                Ok(tungstenite::Message::Close(_)) => Ok(Some(Incoming::Closed)),
-                // Pongs and binary frames carry nothing for this channel.
-                Ok(_) => continue,
-                Err(error) if super::pending(&error) => Ok(None),
-                Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => Ok(Some(Incoming::Closed)),
-                Err(error) => Err(error.to_string()),
-            };
-        }
-    }
-    fn close(&mut self) {
-        let _ = tungstenite::WebSocket::close(self, None);
-    }
-    fn abort(&mut self) {
-        use std::net::Shutdown;
-        let _ = match &self.get_mut().sock {
-            super::Socket::Startup { stream, .. } => stream.shutdown(Shutdown::Both),
-            super::Socket::Polling(stream) => stream.shutdown(Shutdown::Both),
         };
     }
-
+}
+pub(crate) fn close(feed: &mut Feed) {
+    let _ = tungstenite::WebSocket::close(feed, None);
+}
+pub(crate) fn abort(feed: &mut Feed) {
+    use std::net::Shutdown;
+    let _ = match &feed.get_mut().sock {
+        super::Socket::Startup { stream, .. } => stream.shutdown(Shutdown::Both),
+        super::Socket::Polling(stream) => stream.shutdown(Shutdown::Both),
+    };
 }
 
 /// Open the production command connection (handshake only; the logon, if
@@ -367,14 +332,10 @@ struct Connection {
     transport: Feed,
     in_flight: BTreeMap<String, InFlight>,
     next_sequence: u64,
-    /// When the handshake started (monotonic), and when the connection
-    /// became ready to send.
+    /// When the handshake started (monotonic).
     started_ns: u64,
-    ready_ns: Option<u64>,
     /// The id of the logon request awaiting its answer.
-    logon: Option<String>,
-    logon_permit: Option<crate::broker::Permit>,
-    handshake_id: Option<u64>,
+    logon: Option<(String, u64, crate::broker::Permit)>,
     /// Why its logon was refused, if it was.
     refused: Option<String>,
     /// The last ping the venue sent, or the handshake start before the
@@ -441,15 +402,15 @@ impl CommandChannel {
     /// becomes ready it takes over sending and the earlier connection
     /// drains. `wall_ms`: UTC milliseconds for the logon timestamp.
     pub(crate) fn adopt(&mut self, mut transport: Feed, started_ns: u64, now_ns: u64, wall_ms: u64,
-        handshake_id: Option<u64>, logon_permit: Option<crate::broker::Permit>) -> std::result::Result<(), NotSent> {
+        handshake_id: u64, logon_permit: Option<crate::broker::Permit>) -> std::result::Result<(), NotSent> {
         if self.revoked {
-            Transport::close(&mut transport);
+            close(&mut transport);
             return Err(NotSent::AuthRevoked);
         }
         if let Some(mut earlier) = self.pending.take() {
-            Transport::close(&mut earlier.transport);
+            close(&mut earlier.transport);
         }
-        let mut connection = Connection { epoch: None, transport, in_flight: BTreeMap::new(), next_sequence: 0, started_ns, ready_ns: None, logon: None, logon_permit, handshake_id, refused: None, last_ping_ns: started_ns, pongs: CommandPongWindow::default(), aborted: false };
+        let mut connection = Connection { epoch: None, transport, in_flight: BTreeMap::new(), next_sequence: 0, started_ns, logon: None, refused: None, last_ping_ns: started_ns, pongs: CommandPongWindow::default(), aborted: false };
         match &self.signing {
             Signing::Ed25519 { api_key, signer } => {
                 let mut params = BTreeMap::from([
@@ -462,17 +423,16 @@ impl CommandChannel {
                 let id = format!("{}-logon-{}", self.run, self.logons);
                 self.logons += 1;
                 let frame = frame(&id, "session.logon", &params);
-                if let Some(permit) = &connection.logon_permit {
-                    permit.check().map_err(NotSent::Budget)?;
-                }
-                match connection.transport.send_text(&frame) {
+                let permit = logon_permit.ok_or_else(|| NotSent::Budget("missing session logon permit".into()))?;
+                permit.check().map_err(NotSent::Budget)?;
+                match send_text(&mut connection.transport, &frame) {
                     Ok(_) => {}
                     Err(WriteError::NotTaken(error) | WriteError::MaybeWritten(error)) => {
-                        Transport::close(&mut connection.transport);
+                        close(&mut connection.transport);
                         return Err(NotSent::Transport(error));
                     }
                 }
-                connection.logon = Some(id);
+                connection.logon = Some((id, handshake_id, permit));
                 self.pending = Some(connection);
             }
             Signing::Hmac(_) => self.ready(connection, now_ns),
@@ -500,7 +460,6 @@ impl CommandChannel {
         let epoch = self.epochs;
         self.epochs += 1;
         connection.epoch = Some(epoch);
-        connection.ready_ns = Some(now_ns);
         let setup_ns = now_ns.saturating_sub(connection.started_ns);
         self.last_setup_ns = Some(setup_ns);
         self.events.push_back(CommandEvent::EpochStarted { epoch, receive_ns: now_ns, setup_ns });
@@ -545,7 +504,7 @@ impl CommandChannel {
         if now_ns >= write.deadline_ns {
             return Err(NotSent::Invalid("command deadline expired before socket handoff".into()));
         }
-        let written = connection.transport.send_text(&text);
+        let written = send_text(&mut connection.transport, &text);
         if let Err(WriteError::NotTaken(error)) = written {
             // Nothing was taken: the write did not happen. A closed
             // connection ends; a full buffer keeps it.
@@ -584,19 +543,19 @@ impl CommandChannel {
             }
         }
         if let Some(mut current) = self.current.take() {
+            // Readiness and the timer can wake the same poll. An answer
+            // first observed at or past its deadline is already late.
+            self.expire(&mut current, now_ns);
             match self.read(&mut current, now_ns).and_then(|()| Self::alive(&current, now_ns, self.orders_limit)) {
-                Ok(()) => {
-                    self.expire(&mut current, now_ns);
-                    self.current = Some(current);
-                }
+                Ok(()) => self.current = Some(current),
                 Err(reason) => self.end(current, now_ns, reason, UnknownCause::Disconnected),
             }
         }
         let draining = std::mem::take(&mut self.draining);
         for mut connection in draining {
+            self.expire(&mut connection, now_ns);
             match self.read(&mut connection, now_ns).and_then(|()| Self::alive(&connection, now_ns, None)) {
                 Ok(()) => {
-                    self.expire(&mut connection, now_ns);
                     // Done once every request is answered or past its deadline.
                     if connection.in_flight.values().all(|request| request.reported) {
                         self.end(connection, now_ns, "rotated: requests in flight settled".into(), UnknownCause::EpochEnded);
@@ -643,12 +602,12 @@ impl CommandChannel {
     /// buffered (a command frame that would have blocked, automatic pongs).
     fn read(&mut self, connection: &mut Connection, now_ns: u64) -> std::result::Result<(), String> {
         loop {
-            match connection.transport.receive()? {
+            match receive(&mut connection.transport)? {
                 None => break,
                 Some(Incoming::Closed) => return Err("closed by the venue".into()),
-                Some(Incoming::Ping(_)) => {
+                Some(Incoming::Ping) => {
                     if let Err(reason) = connection.pongs.admit() {
-                        connection.transport.abort();
+                        abort(&mut connection.transport);
                         connection.aborted = true;
                         return Err(reason);
                     }
@@ -657,7 +616,7 @@ impl CommandChannel {
                 Some(Incoming::Text(text)) => self.answer(connection, &text, now_ns),
             }
         }
-        Transport::flush(&mut connection.transport)
+        flush(&mut connection.transport)
     }
 
     /// One response frame.
@@ -665,7 +624,9 @@ impl CommandChannel {
         let Ok(response) = serde_json::from_str::<Value>(text) else { return };
         let status = response.get("status").and_then(Value::as_u64).and_then(|s| u16::try_from(s).ok()).unwrap_or(0);
         let rate_limits = rate_limits(&response);
-        let error = response.get("error");
+        let result = response.get("result").filter(|value| !value.is_null());
+        let error = response.get("error").filter(|value| !value.is_null())
+            .or_else(|| result.filter(|value| value.get("code").and_then(Value::as_i64).is_some_and(|code| code < 0)));
         let code = error.and_then(|e| e.get("code")).and_then(Value::as_i64);
         // WS retryAfter denotes a server timestamp in milliseconds.
         // Prefer the venue's own timestamp when it accompanies the error.
@@ -683,14 +644,13 @@ impl CommandChannel {
             self.events.push_back(CommandEvent::AuthRevoked { epoch: connection.epoch, receive_ns: now_ns, code: code.unwrap_or(0), msg: msg.clone() });
         }
         let Some(id) = response.get("id").and_then(Value::as_str).map(str::to_owned) else { return };
-        if connection.logon.as_deref() == Some(id.as_str()) {
-            connection.logon = None;
-            let permit = connection.logon_permit.take();
-            let services = [connection.handshake_id.take(), permit.as_ref().map(crate::broker::Permit::id)];
+        if let Some((_, handshake, permit)) = connection.logon.take_if(|(pending, _, _)| *pending == id) {
+            let services = [handshake, permit.id()];
             let throttle = if status != 418 && matches!(code, Some(-1003 | -1015 | -1008)) { 429 } else { status };
-            crate::broker::finish(permit, status == 200, Some(throttle), retry_after_seconds);
-            self.events.push_back(CommandEvent::SessionAnswered { receive_ns: now_ns, status, rate_limits: rate_limits.clone(), services });
-            if status != 200 {
+            let accepted = status == 200 && error.is_none() && result.is_some_and(Value::is_object);
+            permit.finish(accepted, Some(throttle), retry_after_seconds);
+            self.events.push_back(CommandEvent::SessionAnswered { receive_ns: now_ns, status, code, rate_limits, services });
+            if !accepted {
                 // A refused logon leaves nothing to send on: `poll` ends it.
                 connection.refused = Some(format!("logon refused: {code:?} {msg}"));
             }
@@ -702,16 +662,18 @@ impl CommandChannel {
         if let Some(limit) = rate_limits.iter().filter(|limit| limit.kind == "ORDERS").map(|limit| limit.limit).max() {
             self.orders_limit = Some(self.orders_limit.map_or(limit, |known| known.max(limit)));
         }
-        let event = match (status, code) {
-            (200, _) => CommandEvent::Accepted {
+        let event = match (status, code, result) {
+            (200, None, Some(result)) if error.is_none() => CommandEvent::Accepted {
                 epoch, request_id, command_id, attempt, receive_ns: now_ns,
-                result: response.get("result").cloned().unwrap_or(Value::Null), rate_limits, after_unknown,
+                result: result.clone(), rate_limits, after_unknown,
             },
-            (_, Some(code @ (-1007 | -1006))) => CommandEvent::Unknown { epoch, request_id, command_id, attempt, cause: UnknownCause::Timeout(code) },
-            (418 | 429, code) | (_, code @ Some(-1003 | -1015 | -1008)) => CommandEvent::Throttled {
+            (200, None, _) => CommandEvent::Unknown {
+                epoch, request_id, command_id, attempt, cause: UnknownCause::InvalidResponse,
+            },
+            (418 | 429, code, _) | (_, code @ Some(-1003 | -1015 | -1008), _) => CommandEvent::Throttled {
                 epoch, request_id, command_id, attempt, receive_ns: now_ns, status, code: code.unwrap_or(0), retry_after_seconds, rate_limits, after_unknown,
             },
-            (_, code) => CommandEvent::Rejected {
+            (_, code, _) => CommandEvent::ErrorResponse {
                 epoch, request_id, command_id, attempt, receive_ns: now_ns, status, code: code.unwrap_or(0), msg, rate_limits, after_unknown,
             },
         };
@@ -721,7 +683,7 @@ impl CommandChannel {
     /// End a connection: its unanswered requests are Unknown with `cause`.
     fn end(&mut self, mut connection: Connection, now_ns: u64, reason: String, cause: UnknownCause) {
         if !connection.aborted {
-            Transport::close(&mut connection.transport);
+            close(&mut connection.transport);
         }
         for (request_id, request) in std::mem::take(&mut connection.in_flight) {
             if let Some(epoch) = connection.epoch
@@ -818,7 +780,7 @@ pub(crate) struct CommandIo {
     shared: std::sync::Arc<(std::sync::Mutex<Shared>, std::sync::Condvar)>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     interrupt: std::sync::Arc<mio::Waker>,
-    clock: std::sync::Arc<dyn Fn() -> u64 + Send + Sync>,
+    clock: crate::driver::Clock,
 }
 
 const INTERRUPT: mio::Token = mio::Token(0);
@@ -830,9 +792,9 @@ impl CommandIo {
         signing: Signing,
         run: &str,
         policy: ConnectPolicy,
-        clock: std::sync::Arc<dyn Fn() -> u64 + Send + Sync>,
+        clock: crate::driver::Clock,
         waker: crate::wake::Waker,
-        setup_budget: SetupBudget,
+        broker: std::sync::Arc<crate::broker::Broker>,
     ) -> std::result::Result<Self, String> {
         let channel = CommandChannel::new(signing, run)?;
         let poll = mio::Poll::new().map_err(|error| error.to_string())?;
@@ -842,14 +804,14 @@ impl CommandIo {
             std::sync::Condvar::new(),
         ));
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (thread_shared, thread_stop, thread_clock) = (std::sync::Arc::clone(&shared), std::sync::Arc::clone(&stop), std::sync::Arc::clone(&clock));
+        let (thread_shared, thread_stop, thread_clock) = (std::sync::Arc::clone(&shared), std::sync::Arc::clone(&stop), clock.clone());
         std::thread::Builder::new()
             .name("ws-fapi-commands".into())
             .spawn({
                 let interrupt = std::sync::Arc::clone(&interrupt);
                 move || {
                     crate::model_lifecycle::placement::leave_event_core();
-                    io_loop(poll, thread_shared, thread_stop, thread_clock, policy, waker, setup_budget, interrupt)
+                    io_loop(poll, thread_shared, thread_stop, thread_clock, policy, waker, broker, interrupt)
                 }
             })
             .map_err(|error| format!("command IO thread: {error}"))?;
@@ -869,19 +831,19 @@ impl CommandIo {
     /// `validate_capability_costs` checks), charged at the Attempt before
     /// `send`; this channel keeps no balance of its own.
     pub(crate) fn send(&self, write: CommandWrite) -> std::result::Result<Handoff, NotSent> {
-        self.send_validated(write, &mut || Ok(()))
+        self.send_validated(write, || Ok(()))
     }
 
     /// Revalidate the caller's authority window after locking and signing,
     /// immediately before the transport takes the frame.
     pub(crate) fn send_validated(
-        &self, write: CommandWrite, validate: &mut dyn FnMut() -> crate::Result<()>,
+        &self, write: CommandWrite, validate: impl FnOnce() -> crate::Result<()>,
     ) -> std::result::Result<Handoff, NotSent> {
         let mut shared = self.lock();
         let wall_ms = crate::rest::system_wall_ms().map_err(NotSent::Invalid)?;
         let handoff = shared.channel.send_with_clock(write, wall_ms, || {
             validate().map_err(NotSent::Invalid)?;
-            Ok((self.clock)())
+            self.clock.now_ns().map_err(NotSent::Invalid)
         })?;
         shared.waiting.insert(handoff.request_id.clone(), None);
         drop(shared);
@@ -913,19 +875,15 @@ impl CommandIo {
         }
     }
 
-    /// The first event of the request `handoff` names if it has arrived,
-    /// without waiting (the service thread's poll of an ordinary write).
-    pub(crate) fn take(&self, handoff: &Handoff) -> Option<CommandEvent> {
+    /// Check for an answer and retire an expired waiter under one lock.
+    /// An answer racing expiry either returns here or reaches the session
+    /// queue, so even a late throttle reaches the account owner.
+    pub(crate) fn take(&self, handoff: &Handoff, expired: bool) -> Option<CommandEvent> {
         let mut shared = self.lock();
-        let event = shared.waiting.get_mut(&handoff.request_id).and_then(Option::take)?;
-        shared.waiting.remove(&handoff.request_id);
-        Some(event)
-    }
-
-    /// Stop awaiting `handoff`: a later event of the request goes to the
-    /// session queue.
-    pub(crate) fn abandon(&self, handoff: &Handoff) {
-        self.lock().waiting.remove(&handoff.request_id);
+        if expired || shared.waiting.get(&handoff.request_id).is_some_and(Option::is_some) {
+            return shared.waiting.remove(&handoff.request_id).flatten();
+        }
+        None
     }
 
     /// The next session event (epoch started or ended, revocation, late
@@ -952,12 +910,13 @@ fn io_loop(
     mut poll: mio::Poll,
     shared: std::sync::Arc<(std::sync::Mutex<Shared>, std::sync::Condvar)>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    clock: std::sync::Arc<dyn Fn() -> u64 + Send + Sync>,
+    clock: crate::driver::Clock,
     policy: ConnectPolicy,
     waker: crate::wake::Waker,
-    setup_budget: SetupBudget,
+    broker: std::sync::Arc<crate::broker::Broker>,
     interrupt: std::sync::Arc<mio::Waker>,
 ) {
+    let now = || clock.now_ns().unwrap_or(u64::MAX);
     type Handshake = std::sync::mpsc::Receiver<std::result::Result<
         (Feed, u64, Option<crate::broker::Permit>), ConnectError>>;
     let session = shared.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).channel.signing.session();
@@ -983,7 +942,7 @@ fn io_loop(
         }
     };
     while !stop.load(std::sync::atomic::Ordering::Acquire) {
-        let now_ns = clock();
+        let now_ns = now();
         // A handshake that finished on its helper thread.
         if let Some((started_ns, handshake)) = &connecting {
             let started_ns = *started_ns;
@@ -1003,8 +962,8 @@ fn io_loop(
                 match registered {
                     Ok((feed, id, permit)) => {
                         next_token += 1;
-                        let wall_ms = crate::rest::system_wall_ms().unwrap_or(0);
-                        let adopted = lock().channel.adopt(feed, started_ns, clock(), wall_ms, Some(id), permit);
+                        let adopted = crate::rest::system_wall_ms().map_err(NotSent::Invalid)
+                            .and_then(|wall_ms| lock().channel.adopt(feed, started_ns, now(), wall_ms, id, permit));
                         match adopted {
                             Ok(()) => failures = 0,
                             Err(NotSent::AuthRevoked) => {
@@ -1023,7 +982,7 @@ fn io_loop(
                         // No network failure. Recheck at the ordinary first
                         // retry interval without growing the outage backoff.
                         retry_at = super::reconnect_delay(None, 0).map(|delay|
-                            clock().saturating_add(u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX)));
+                            now().saturating_add(u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX)));
                     }
                     Err(error) => {
                         if let Some(reason) = back_off(Some(&error), now_ns, &mut failures, &mut retry_at) {
@@ -1049,31 +1008,31 @@ fn io_loop(
             // thread or under its channel mutex. The old epoch still serves.
             let (sender, receiver) = std::sync::mpsc::channel();
             let wake = std::sync::Arc::clone(&interrupt);
-            let budget = std::sync::Arc::clone(&setup_budget);
+            let broker = std::sync::Arc::clone(&broker);
             let events = std::sync::Arc::clone(&shared);
             let notify = waker.clone();
             let spawned = std::thread::Builder::new().name("ws-fapi-connect".into()).spawn(move || {
                 crate::model_lifecycle::placement::leave_event_core();
-                let admit = |request| budget(request).map_err(|reason| {
+                let admit = |request| broker.authorize(request).map_err(|reason| {
                     events.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
                         .session.push_back(CommandEvent::SetupRefused { request, reason: reason.clone() });
                     notify.wake();
                     ConnectError::Transport(reason)
                 });
-                let result = admit(SetupRequest::Handshake).and_then(|permit| {
+                let result = admit(mm_core::service::Kind::WsCommandHandshake).and_then(|permit| {
                     let id = permit.id();
                     let result = permit.check().map_err(ConnectError::Transport).and_then(|_| connect_feed(policy));
                     let throttle = result.as_ref().err().and_then(ConnectError::throttle);
                     permit.finish(result.is_ok(), throttle.map(|t| t.0), throttle.and_then(|t| t.1));
                     let feed = result?;
-                    let logon = session.then(|| admit(SetupRequest::SessionLogon)).transpose()?;
+                    let logon = session.then(|| admit(mm_core::service::Kind::WsCommandLogon)).transpose()?;
                     Ok((feed, id, logon))
                 });
                 let _ = sender.send(result);
                 let _ = wake.wake();
             });
             match spawned {
-                Ok(_) => connecting = Some((clock(), receiver)),
+                Ok(_) => connecting = Some((now(), receiver)),
                 Err(error) => {
                     let error = ConnectError::Transport(format!("handshake thread: {error}"));
                     if let Some(reason) = back_off(Some(&error), now_ns, &mut failures, &mut retry_at) {
@@ -1088,20 +1047,20 @@ fn io_loop(
         if let Some(at) = retry_at {
             next = Some(next.map_or(at, |known| known.min(at)));
         }
-        let timeout = next.map(|at| std::time::Duration::from_nanos(at.saturating_sub(clock())));
+        let timeout = next.map(|at| std::time::Duration::from_nanos(at.saturating_sub(now())));
         if poll.poll(&mut events, timeout).is_err() {
             continue;
         }
         let mut out = Vec::new();
         let mut shared = lock();
-        shared.channel.poll(clock(), &mut out);
+        shared.channel.poll(now(), &mut out);
         if out.is_empty() {
             continue;
         }
         for event in out {
             let id = match &event {
                 CommandEvent::Accepted { request_id, .. }
-                | CommandEvent::Rejected { request_id, .. }
+                | CommandEvent::ErrorResponse { request_id, .. }
                 | CommandEvent::Throttled { request_id, .. }
                 | CommandEvent::Unknown { request_id, .. } => Some(request_id.clone()),
                 _ => None,

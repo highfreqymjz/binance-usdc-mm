@@ -499,24 +499,15 @@ pub(crate) fn order_generation(
             }
             Action::Amend { key, new_generation, price, .. } if key.id == order_id => {
                 first_generation = Some(first_generation.map_or(key.generation, |old: u64| old.min(key.generation)));
-                match intent.status {
-                    CommandStatus::Confirmed => {
-                        let receipt = intent.receipt.as_ref()?;
-                        if receipt.outcome != ReceiptOutcome::Accepted {
-                            continue;
-                        }
-                        amendments.push((receipt.effective_ms.or(receipt.placed_ms)?, key.generation, *new_generation, intent.previous_price, *price));
-                    }
-                    CommandStatus::Attempted | CommandStatus::Unknown => {
-                        let Some(receipt) = intent.receipt.as_ref().filter(|receipt| {
-                            receipt.outcome == ReceiptOutcome::Accepted
-                        }) else {
-                            return None;
-                        };
-                        amendments.push((receipt.effective_ms.or(receipt.placed_ms)?, key.generation, *new_generation, intent.previous_price, *price));
-                    }
-                    CommandStatus::Rejected | CommandStatus::Abandoned | CommandStatus::Waiting | CommandStatus::Prepared => {}
+                let receipt = match intent.status {
+                    CommandStatus::Confirmed | CommandStatus::Attempted | CommandStatus::Unknown => intent.receipt.as_ref()?,
+                    CommandStatus::Rejected | CommandStatus::Abandoned | CommandStatus::Waiting | CommandStatus::Prepared => continue,
+                };
+                if receipt.outcome != ReceiptOutcome::Accepted {
+                    if intent.status == CommandStatus::Confirmed { continue; }
+                    return None;
                 }
+                amendments.push((receipt.effective_ms.or(receipt.placed_ms)?, key.generation, *new_generation, intent.previous_price, *price));
             }
             _ => {}
         }

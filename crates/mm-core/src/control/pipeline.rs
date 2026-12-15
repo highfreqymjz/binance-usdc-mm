@@ -510,8 +510,8 @@ pub(crate) struct Staged {
     /// Probability error of `states` as a total-variation distance (½ L1;
     /// probability units). A value read over the law moves by at most this
     /// times the span of the values read (utility units), the economic error the
-    /// decision carries into ε_num (`decide`: `error · span(V)`). Kept apart
-    /// from the value table's own span error (utility units).
+    /// decision carries into ε_num (`decide`: `error · span(V)`). Value reads carry their own
+    /// outward-rounded utility intervals.
     pub error: f64,
 }
 
@@ -604,7 +604,7 @@ pub(crate) struct StageCut {
     /// rounding and dependence unidentified by the observed marginals.
     probability_tv: f64,
     retained_mismatch: f64,
-    exact_marginals: bool,
+    phase_support_complete: bool,
     /// The posterior of the answer phase of the Core's reduction in flight
     /// and unanswered at the cut, (phase, mass); the single atom (0, 1)
     /// otherwise. Included in the same coupling bound as ordinary commands.
@@ -613,7 +613,7 @@ pub(crate) struct StageCut {
 
 /// One side's conditional law at the cut: (lots ahead, unreported own
 /// fill, phase, mass).
-type SideAtom = (Option<u64>, u64, u8, f64);
+type SideAtom = (Option<u64>, u64, u8, [f64; 2]);
 
 struct SideLaw {
     queue: Option<Vec<(u64, u64, f64)>>,
@@ -626,7 +626,7 @@ impl SideLaw {
         let phases = self.phases.as_deref().unwrap_or(&[(0, 1.0)]);
         queue.iter().flat_map(move |&(ahead, fill, qm)| {
             let ahead = self.queue.is_some().then_some(ahead);
-            phases.iter().map(move |&(phase, pm)| (ahead, fill, phase, qm * pm))
+            phases.iter().map(move |&(phase, pm)| (ahead, fill, phase, [qm, pm]))
         })
     }
 
@@ -635,9 +635,9 @@ impl SideLaw {
     }
 }
 
-fn joint_atoms(sides: &[SideLaw; 2]) -> impl Iterator<Item = ([Option<u64>; 2], [u64; 2], [u8; 2], f64)> + '_ {
+fn joint_atoms(sides: &[SideLaw; 2]) -> impl Iterator<Item = ([Option<u64>; 2], [u64; 2], [u8; 2], [f64; 4])> + '_ {
     sides[0].atoms().flat_map(move |(b, bf, bp, bm)| {
-        sides[1].atoms().map(move |(a, af, ap, am)| ([b, a], [bf, af], [bp, ap], bm * am))
+        sides[1].atoms().map(move |(a, af, ap, am)| ([b, a], [bf, af], [bp, ap], [bm[0], bm[1], am[0], am[1]]))
     })
 }
 
@@ -723,7 +723,7 @@ impl StageCut {
         // bound of each normalized posterior's truncation and rounding.
         let ages = in_flight_ages(cut, &obligations)?;
         let mut phase_laws: [Option<Vec<(u8, f64)>>; 2] = [None, None];
-        let mut probability_l1 = 0.0;
+        let mut probability_l1 = Interval::point(0.0);
         let mut reduce_phase = vec![(0u8, 1.0)];
         if let Some(reduce) = obligations.reduce.filter(|reduce| reduce.executed.is_none()) {
             let reduction = cut.reductions.iter().find(|reduction| reduction.command_id == reduce.command.id)
@@ -732,7 +732,7 @@ impl StageCut {
                 .ok_or("Unknown: a reduction in flight has no durable send time")?;
             let age = cut.now_ns.checked_sub(sent).ok_or("reduction send follows the cut")? as f64 / 1e9;
             let posterior = phases.of(joint_fill::CommandKind::Reduce)?.unanswered_posterior(age, work)?;
-            probability_l1 += posterior.error;
+            probability_l1 = probability_l1.add(Interval::point(posterior.error))?;
             reduce_phase = posterior.phases.iter().enumerate()
                 .filter(|(_, mass)| **mass > 0.0)
                 .map(|(phase, mass)| Ok((u8::try_from(phase).map_err(|_| "reduction phase overflow")?, *mass)))
@@ -742,7 +742,7 @@ impl StageCut {
             let (Some(age), Some(command)) = (ages[side], obligations.pending[side]) else { continue };
             let law = phases.of(command.kind)?;
             let posterior = law.unanswered_posterior(age, work)?;
-            probability_l1 += posterior.error;
+            probability_l1 = probability_l1.add(Interval::point(posterior.error))?;
             phase_laws[side] = Some(posterior.phases.iter().enumerate()
                 .filter(|(_, mass)| **mass > 0.0)
                 .map(|(phase, mass)| Ok((u8::try_from(phase).map_err(|_| "command phase overflow")?, *mass)))
@@ -759,18 +759,19 @@ impl StageCut {
                 .ok_or("Unknown: a working order has no FIFO belief at the cut")?;
             // The joint (A, U) law; the hidden fill is min(Q, U).
             let mut count = 0usize;
-            let mut total = 0.0;
+            let mut total = Interval::point(0.0);
             for (_, _, mass) in belief.joint_atoms() {
                 work.charge(1)?;
                 if !mass.is_finite() || mass < 0.0 { return Err("invalid FIFO probability".into()); }
                 count += 1;
-                total += mass;
+                total = total.add(Interval::point(mass))?;
             }
             super::inventory::reserve_solver_items::<(u64, u64, f64)>(work, count)?;
-            if !(total.is_finite() && (total - 1.0).abs() <= 64.0 * f64::EPSILON * count.max(1) as f64) {
+            let delta = total.sub(Interval::point(1.0))?;
+            queue_l1[side] = delta.upper.max(-delta.lower);
+            if total.lower <= 0.0 || queue_l1[side] > 64.0 * f64::EPSILON * count.max(1) as f64 {
                 return Err("Core FIFO belief is not normalized".into());
             }
-            queue_l1[side] = (total - 1.0).abs();
             let remaining = u64::try_from(order.remaining_lots).map_err(|_| "negative remaining lots")?;
             let mut merged = Vec::new();
             merged.try_reserve_exact(count).map_err(|_| {
@@ -782,24 +783,35 @@ impl StageCut {
                 merged.push((ahead, fill, mass));
             }
             merged.sort_unstable_by_key(|&(ahead, fill, _)| (ahead, fill));
-            merged.dedup_by(|a, b| {
-                if (a.0, a.1) == (b.0, b.1) {
-                    b.2 += a.2;
-                    true
-                } else { false }
-            });
+            // Capping unreported fills at the remaining lots can merge
+            // distinct atoms. Carry the rounding of each merge into L1.
+            let mut kept = 0usize;
+            for i in 0..merged.len() {
+                let (ahead, fill, mass) = merged[i];
+                if kept > 0 && (merged[kept - 1].0, merged[kept - 1].1) == (ahead, fill) {
+                    let slot = &mut merged[kept - 1].2;
+                    let sum = Interval::point(*slot).add(Interval::point(mass))?;
+                    *slot += mass;
+                    let residual = sum.sub(Interval::point(*slot))?;
+                    queue_l1[side] = Interval::point(queue_l1[side])
+                        .add(Interval::point(residual.upper.max(-residual.lower)))?.upper;
+                } else {
+                    merged[kept] = (ahead, fill, mass);
+                    kept += 1;
+                }
+            }
+            merged.truncate(kept);
             Ok(Some(merged))
         };
         let [bid_phases, ask_phases] = phase_laws;
         let (bid_queue, ask_queue) = (queue(0)?, queue(1)?);
         let sides = [side_law(bid_queue, bid_phases, work)?, side_law(ask_queue, ask_phases, work)?];
-        probability_l1 += queue_l1[0] + queue_l1[1];
+        let phase_support_complete = probability_l1.upper == 0.0;
+        for l1 in queue_l1 { probability_l1 = probability_l1.add(Interval::point(l1))?; }
         let (dependence, retained_mismatch) = dependence_tv(&sides, &reduce_phase, work)?;
-        let probability_tv = if dependence == 0. { probability_l1 / 2. } else {
-            Interval::point(dependence).add(Interval::point(probability_l1 / 2.))?.upper
-        }.min(1.);
+        let probability_tv = Interval::point(dependence).add(probability_l1.scale(0.5)?)?.upper.min(1.);
         Ok(Self { wealth: cut.economic_wealth, obligations, sides, probability_tv, retained_mismatch, reduce_phase,
-            exact_marginals: probability_l1 == 0.0 })
+            phase_support_complete })
     }
 
     pub(crate) fn stage(
@@ -868,12 +880,12 @@ impl StageCut {
         // bounds. Only the merged law is held; its growth is admitted entry
         // by entry at its real type (`reserve_tree_entry`).
         type Key = (ModelState, [u64; 2]);
-        let mut merged: std::collections::BTreeMap<Key, (Interval, f64)> = std::collections::BTreeMap::new();
+        let mut merged: std::collections::BTreeMap<Key, (Interval, Interval)> = std::collections::BTreeMap::new();
         let per_atom = sends.len().saturating_add(1);
         for &(reduce_phase, reduce_mass) in &self.reduce_phase {
-        for (ahead, fill, phase, mass) in joint_atoms(&self.sides) {
-            let mass = mass * reduce_mass;
-            if !(mass > 0.0 && mass.is_finite()) {
+        for (ahead, fill, phase, factors) in joint_atoms(&self.sides) {
+            let mass = factors.into_iter().try_fold(Interval::point(reduce_mass), Interval::scale)?;
+            if mass.lower <= 0.0 {
                 return Err("Unknown: invalid staged probability".into());
             }
             work.charge(per_atom)?;
@@ -946,10 +958,10 @@ impl StageCut {
             }
             let state = ModelState { print_exit: false, core, phase, funding_cursor: 0 };
             immediate_answers_into(0, state, cash, mass, sent_now, phases, cut, send_ns, work, &mut |state, cash, mass, work| {
-                if !(mass > 0.0 && mass.is_finite()) { return Err("Unknown: invalid immediate answer mass".into()); }
+                if mass.lower <= 0.0 { return Err("Unknown: invalid immediate answer mass".into()); }
                 let key = (state, [cash.lower.to_bits(), cash.upper.to_bits()]);
                 if let Some(entry) = merged.get_mut(&key) {
-                    entry.1 += mass;
+                    entry.1 = entry.1.add(mass)?;
                 } else {
                     super::inventory::reserve_tree_entry(work, &merged)?;
                     merged.insert(key, (cash, mass));
@@ -958,8 +970,8 @@ impl StageCut {
             })?;
         }
         }
-        let total: f64 = merged.values().map(|(_, mass)| mass).sum();
-        if !(total > 0.0 && total.is_finite()) {
+        let total = merged.values().try_fold(Interval::point(0.0), |sum, (_, mass)| sum.add(*mass))?;
+        if total.lower <= 0.0 {
             return Err("staged state law has no mass".into());
         }
         super::inventory::reserve_solver_items::<Branch>(work, merged.len())?;
@@ -967,12 +979,24 @@ impl StageCut {
         states.try_reserve_exact(merged.len()).map_err(|_| {
             super::inventory::allocation_refused(work, "staged branch allocation failed")
         })?;
-        for ((state, _), (cash, mass)) in merged {
-            let mass = mass / total;
-            if mass == 0.0 { return Err("Unknown: normalized probability underflows".into()); }
+        // The reader normalizes the stored points again. Bound the
+        // distance to both normalizations, even if the f64 sum looks exact.
+        let mut l1 = Interval::point(0.0);
+        let mut stored = Interval::point(0.0);
+        let singleton = merged.len() == 1;
+        for ((state, _), (cash, weight)) in merged {
+            let share = if singleton { Interval::point(1.0) } else { weight.div_positive(total)?.probability()? };
+            let mass = share.midpoint().clamp(share.lower, share.upper);
+            if mass <= 0.0 { return Err("Unknown: normalized probability underflows".into()); }
+            let delta = share.sub(Interval::point(mass))?;
+            l1 = l1.add(Interval::point(delta.upper.max(-delta.lower)))?;
+            stored = stored.add(Interval::point(mass))?;
             states.push(Branch { state, wealth: cut.economic_wealth, cash, mass });
         }
-        Ok(Staged { states, error, support_only: self.exact_marginals })
+        let delta = stored.sub(Interval::point(1.0))?;
+        l1 = l1.add(Interval::point(delta.upper.max(-delta.lower)))?;
+        error = Interval::point(error).add(l1.scale(0.5)?)?.upper.min(1.0);
+        Ok(Staged { states, error, support_only: self.phase_support_complete })
     }
 }
 
@@ -1035,11 +1059,11 @@ fn hidden_basis(
 /// order and every resulting (state, cash, mass) goes to `sink`, so the
 /// staged law never holds the expanded product as a list.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn immediate_answers_into(
-    side: usize, state: ModelState, cash: Interval, mass: f64, sent_now: [Option<joint_fill::PendingCommand>; 2],
+fn immediate_answers_into(
+    side: usize, state: ModelState, cash: Interval, mass: Interval, sent_now: [Option<joint_fill::PendingCommand>; 2],
     phases: &CommandPhases<'_>, cut: &ControlInputs<'_>, send_ns: [u64; 2],
     work: &mut dyn super::inventory::SolverWork,
-    sink: &mut dyn FnMut(ModelState, Interval, f64, &mut dyn super::inventory::SolverWork) -> Result<()>,
+    sink: &mut dyn FnMut(ModelState, Interval, Interval, &mut dyn super::inventory::SolverWork) -> Result<()>,
 ) -> Result<()> {
     let Some(side) = (side..2).find(|&side| sent_now[side].is_some()) else {
         return sink(state, cash, mass, work);
@@ -1054,7 +1078,7 @@ pub(crate) fn immediate_answers_into(
     let branches = usize::from(answered < 1.0) + law.immediate.iter().filter(|&&mass| mass > 0.0).count();
     work.charge(branches)?;
     if answered < 1.0 {
-        immediate_answers_into(side + 1, state, cash, mass * (1.0 - answered), sent_now, phases, cut, send_ns, work, sink)?;
+        immediate_answers_into(side + 1, state, cash, mass.scale(1.0 - answered)?, sent_now, phases, cut, send_ns, work, sink)?;
     }
     for (outcome, &probability) in law.immediate.iter().enumerate() {
         if probability == 0.0 {
@@ -1116,7 +1140,7 @@ pub(crate) fn immediate_answers_into(
                 // visible remainder and ahead bound before row projection.
                 track_own_levels(cut, &mut answered_state.core)?;
                 super::kernel::generator::Observable::observe(&state.core, &mut answered_state.core, cut.tick_atoms);
-                immediate_answers_into(side + 1, answered_state, answered_cash, mass * probability * certain,
+                immediate_answers_into(side + 1, answered_state, answered_cash, mass.scale(probability)?.scale(certain)?,
                     sent_now, phases, cut, send_ns, work, sink)?;
                 continue;
             }
@@ -1125,7 +1149,7 @@ pub(crate) fn immediate_answers_into(
         let mut answered_state = state;
         answered_state.core.apply_change(send_ns, joint_fill::Change::Resolve { side, command: command.id, effect })?;
         super::kernel::generator::Observable::observe(&state.core, &mut answered_state.core, cut.tick_atoms);
-        immediate_answers_into(side + 1, answered_state, cash, mass * probability, sent_now, phases, cut, send_ns, work, sink)?;
+        immediate_answers_into(side + 1, answered_state, cash, mass.scale(probability)?, sent_now, phases, cut, send_ns, work, sink)?;
     }
     Ok(())
 }

@@ -188,31 +188,6 @@ pub fn reads_commission(binding: &Binding) -> bool {
 /// positions, ordinary/algo orders, mark, account/symbol configuration and
 /// Binance quantitative-trading status.
 pub const LIGHT_QUERIES_PER_REFRESH: u64 = 8;
-pub trait Io {
-    fn query(
-        &mut self,
-        engine: &mut Engine,
-        binding: &Binding,
-        query: Query,
-        client_id: Option<&str>,
-    ) -> Result<Response>;
-    fn page(
-        &mut self,
-        engine: &mut Engine,
-        binding: &Binding,
-        pager: &mut Pager,
-    ) -> Result<Vec<Value>>;
-    fn funding_page(
-        &mut self,
-        engine: &mut Engine,
-        binding: &Binding,
-        pager: &mut FundingPager,
-    ) -> Result<()>;
-    fn now_ns(&mut self) -> Result<u64>;
-    /// Ordinary light reads use ws-fapi. Emergency supervision and full
-    /// reconciliations use their independent REST paths.
-    fn account_read(&mut self, engine: &mut Engine, binding: &Binding, query: Query) -> Result<Response>;
-}
 /// The answers of one wave of reads, by position; a tolerated refusal is
 /// an answer too.
 type Answers = Vec<Option<std::result::Result<Response, String>>>;
@@ -226,7 +201,7 @@ type Answers = Vec<Option<std::result::Result<Response, String>>>;
 fn read_wave(
     engine: &mut Engine,
     binding: &Binding,
-    io: &mut impl Io,
+    io: &mut crate::driver::RecoveryTransport<'_>,
     queries: &[(Query, Option<String>)],
     answers: &mut Answers,
     tolerate: impl Fn(&str) -> bool,
@@ -234,11 +209,11 @@ fn read_wave(
     read_wave_routed(engine, binding, io, queries, answers, tolerate, false)
 }
 /// `read_wave`; with `light`, the account and position reads go by
-/// `Io::account_read` (a light refresh).
+/// `RecoveryTransport::account_read` (a light refresh).
 fn read_wave_routed(
     engine: &mut Engine,
     binding: &Binding,
-    io: &mut impl Io,
+    io: &mut crate::driver::RecoveryTransport<'_>,
     queries: &[(Query, Option<String>)],
     answers: &mut Answers,
     tolerate: impl Fn(&str) -> bool,
@@ -477,11 +452,11 @@ impl Recovery {
     }
     /// One step of the cycle: the reads of the current wave are sent or
     /// collected.
-    pub fn step(
+    pub(crate) fn step(
         &mut self,
         engine: &mut Engine,
         session: &mut Session,
-        io: &mut impl Io,
+        io: &mut crate::driver::RecoveryTransport<'_>,
     ) -> Result<Progress> {
         let entered = (self.stage, io.now_ns().unwrap_or(0));
         let result = self.step_reads(engine, session, io);
@@ -522,7 +497,7 @@ impl Recovery {
         &mut self,
         engine: &mut Engine,
         session: &mut Session,
-        io: &mut impl Io,
+        io: &mut crate::driver::RecoveryTransport<'_>,
     ) -> Result<Progress> {
         let now = io.now_ns()?;
         if self.policy.cycle_expired(self.started_ns, now)? {
@@ -921,7 +896,7 @@ impl Recovery {
         engine: &mut Engine,
         session: &mut Session,
         binding: &Binding,
-        io: &mut impl Io,
+        io: &mut crate::driver::RecoveryTransport<'_>,
     ) -> Result<()> {
         match self.stage {
             Stage::Proof => {
@@ -1067,9 +1042,8 @@ impl Recovery {
                             rules,
                             r.body_sha256(),
                             now,
-                            Some(valid_until),
-                        )?;
-                        Ok(())
+                            valid_until,
+                        )
                     })();
                     if let Err(reason) = validated {
                         engine.apply(Event::AuthorityUnavailable {
@@ -1630,11 +1604,11 @@ impl Refresh {
         Ok(RefreshProgress::Escalate(reason))
     }
     /// One step: the reads of the current wave are sent or collected.
-    pub fn step(
+    pub(crate) fn step(
         &mut self,
         engine: &mut Engine,
         session: &mut Session,
-        io: &mut impl Io,
+        io: &mut crate::driver::RecoveryTransport<'_>,
     ) -> Result<RefreshProgress> {
         let result = self.step_reads(engine, session, io);
         // In-flight or budget waits keep the old bounded expiry, and so does
@@ -1642,7 +1616,7 @@ impl Refresh {
         // a missing read says nothing about the account, the next light
         // refresh retries it, and the grant still lapses on its own expiry.
         // Anything else invalidates the grant and requires full recovery.
-        // The account and position reads are two snapshots (ws-fapi or REST, `Io::account_read`) taken a few
+        // The account and position reads are two snapshots (ws-fapi or REST, `RecoveryTransport::account_read`) taken a few
         // milliseconds apart: a fill booked between them makes them
         // disagree. Nothing is wrong with the account and nothing was
         // renewed; fresh reads are taken at the usual cadence. A quoting
@@ -1672,7 +1646,7 @@ impl Refresh {
         &mut self,
         engine: &mut Engine,
         session: &mut Session,
-        io: &mut impl Io,
+        io: &mut crate::driver::RecoveryTransport<'_>,
     ) -> Result<RefreshProgress> {
         let now = io.now_ns()?;
         if self.policy.cycle_expired(self.started_ns, now)? {

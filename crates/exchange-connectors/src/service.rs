@@ -7,7 +7,6 @@ use crate::{
 };
 use mm_core::{
     engine::{Engine, Event},
-    handoff::MonotonicClock,
     joint::controller::fingerprint,
     service::{Attempt, Kind},
 };
@@ -311,7 +310,7 @@ impl AsyncReads {
         client: &Client,
         credentials: &Credentials,
         options: DispatchOptions<'_>,
-        clock: &mut impl MonotonicClock,
+        clock: &crate::driver::Clock,
         write: Option<WriteAuthority>,
     ) -> Result<Response> {
         let request_hash = fingerprint(wire)?;
@@ -395,7 +394,7 @@ impl AsyncReads {
                     if std::time::Instant::now() >= deadline {
                         Err("read admission expired".into())
                     } else {
-                        let _guard = if let Some(mut proof) = write {
+                        let _guard = if let Some(proof) = write {
                             let authority = mm_core::fencing::Authority::open(
                                 &proof.path,
                                 proof.maximum_bytes,
@@ -518,7 +517,7 @@ impl AsyncReads {
         io: &std::sync::Arc<crate::network::command::CommandIo>,
         timeout: std::time::Duration,
         options: DispatchOptions<'_>,
-        clock: &mut impl MonotonicClock,
+        clock: &crate::driver::Clock,
     ) -> Result<Response> {
         use crate::network::command::{CommandWrite, WsMethod};
         if !matches!(method, WsMethod::AccountStatus | WsMethod::AccountPosition) {
@@ -607,7 +606,7 @@ impl AsyncReads {
         engine: &mut Engine,
         request_hash: &str,
         options: &DispatchOptions<'_>,
-        clock: &mut impl MonotonicClock,
+        clock: &crate::driver::Clock,
     ) -> Result<Option<Response>> {
         // An abandoned read keeps its slot until its worker has ended.
         let mut ended = false;

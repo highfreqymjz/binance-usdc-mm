@@ -10,7 +10,6 @@ use crate::{
 };
 use mm_core::{
     engine::{DecisionRecord, Engine, Event, Receipt, ReceiptOutcome, Work},
-    handoff::Outcome,
     input::Frame,
     joint::control::{Action, OrderKey},
     orders::Pending,
@@ -45,6 +44,7 @@ pub struct Session {
     decision_notes: RefCell<Vec<DecisionNote>>,
     /// When the review now waiting for its search was first seen due.
     decision_due_ns: std::cell::Cell<Option<u64>>,
+    next_review_ns: std::cell::Cell<Option<u64>>,
     economic_blocker: RefCell<Option<String>>,
     decision_worker: DecisionWorkerSlot,
     /// Decisions evaluated, those that chose a candidate, those that ended
@@ -390,6 +390,7 @@ impl Session {
             service_clock: None,
             decision_notes: RefCell::new(Vec::new()),
             decision_due_ns: std::cell::Cell::new(None),
+            next_review_ns: std::cell::Cell::new(None),
             economic_blocker: RefCell::new(None),
             decision_worker: DecisionWorkerSlot::default(),
             decisions: std::cell::Cell::new(0),
@@ -538,7 +539,7 @@ impl Session {
             return;
         }
         let message = format!("{prefix}{reason}");
-        eprintln!("decision blocked: {}", message.chars().take(400).collect::<String>());
+        // The transition is already emitted through the bounded run log.
         *blocker = Some(message.clone());
         self.decision_notes.borrow_mut().push(DecisionNote {
             sequence: engine.state().sequence,
@@ -559,6 +560,23 @@ impl Session {
         });
     }
 
+    /// Both the initial and refill paths must keep an earlier scheduler
+    /// wake and report a scheduling failure through the same channel.
+    fn review_due(&self, engine: &Engine, trigger: Option<&str>, now_ns: u64) -> Result<bool> {
+        self.next_review_ns.set(None);
+        match engine.next_work(now_ns, engine.state().next_command_id()?) {
+            Ok(Work::Decide { .. }) => return Ok(true),
+            Ok(Work::WaitUntil { at_ns }) if at_ns > now_ns => self.next_review_ns.set(Some(at_ns)),
+            Ok(_) => {}
+            Err(reason) => self.record_unknown_with_prefix(engine, trigger, now_ns, "Unknown: scheduler: ", &reason),
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn next_review_ns(&self) -> Option<u64> {
+        self.next_review_ns.get()
+    }
+
     /// The decision at this cut (final design §9, §14.2, §14.3): protection
     /// first, then the controller when a review is due. The decision is a
     /// journaled record; a refusal is a note, never a fabricated action.
@@ -573,7 +591,10 @@ impl Session {
         let ingress_receive_ns = source.and_then(|source| source.ingress_receive_ns);
         // A turn that does not reach a due review (a blocker, no review due)
         // ends the wait measured for the next decision.
-        let due_before = if evaluate_economics { self.decision_due_ns.take() } else { None };
+        let due_before = if evaluate_economics {
+            self.next_review_ns.set(None);
+            self.decision_due_ns.take()
+        } else { None };
         let Some(config) = &self.model else {
             if evaluate_economics {
                 self.record_statistical_unknown(engine, trigger, now_ns, "Unknown: model lifecycle is unavailable");
@@ -633,15 +654,7 @@ impl Session {
             }
             return Ok(());
         }
-        let id = state.next_command_id()?;
-        match engine.next_work(now_ns, id) {
-            Ok(Work::Decide { .. }) => {}
-            Ok(_) => return Ok(()),
-            Err(reason) => {
-                self.record_unknown_with_prefix(engine, trigger, now_ns, "Unknown: scheduler: ", &reason);
-                return Ok(());
-            }
-        }
+        if !self.review_due(engine, trigger, now_ns)? { return Ok(()); }
         self.economic_blocker.borrow_mut().take();
         crate::stage_marks::stamp(crate::stage_marks::Mark::Observe);
         let due_ns = due_before.unwrap_or(now_ns);
@@ -803,9 +816,7 @@ impl Session {
         // current cut, or a fill, terminal state or other effective change
         // arrived while it was searched, a decision is due now. Value the
         // current cut at once instead of waiting for the next event.
-        let id = engine.state().next_command_id()?;
-        if matches!(engine.next_work(now_ns, id), Ok(Work::Decide { .. }))
-            && engine.state().model.is_some()
+        if engine.state().model.is_some() && self.review_due(engine, trigger, now_ns)?
             && let Some(worker) = self.decision_worker.0.borrow_mut().as_mut()
             && !worker.busy
         {
@@ -858,14 +869,6 @@ impl Session {
                 .ok_or_else(|| "health ttl overflow".into()),
         }
     }
-    /// Production adapters use this shared boundary.
-    pub fn canonical(&mut self, engine: &mut Engine, frame: Frame, apply_ns: u64) -> Result<u64> {
-        // Canonical frames share the same persistent deployment identity as
-        // decoded public/private input. Do not let this public entry point
-        // apply evidence before the adapter binding has been checked and WALed.
-        self.binding.bind_engine(engine)?;
-        self.apply_frame(engine, frame, apply_ns, false, false)
-    }
     fn apply_frame(
         &mut self,
         engine: &mut Engine,
@@ -909,11 +912,10 @@ impl Session {
         if private_frame {
             crate::stage_marks::stamp(crate::stage_marks::Mark::Private);
         }
+        self.refresh_health(engine, apply_ns)?;
         if metadata_only || unsupported_query {
-            self.refresh_health(engine, apply_ns)?;
             return Ok(sequence);
         }
-        self.refresh_health(engine, apply_ns)?;
         if self.defer_economic_review {
             self.pending_review_source = Some(source);
             self.observe_model(engine, None, apply_ns, false)?;
@@ -927,24 +929,19 @@ impl Session {
     /// canonical authority observation. `rules` and `evidence_hash` (the
     /// reply body's) were derived from the reply by the worker that read it;
     /// here they are compared with the kernel's order bound and the clock,
-    /// and committed. Validity is supplied by the actual request/freshness
-    /// contract: an unbounded or unknown expiry is recorded as unknown,
-    /// never permission to quote.
-    pub fn official_rules_at(
+    /// and committed. Recovery checks the request expiry before admission.
+    pub(crate) fn official_rules_at(
         &mut self,
         engine: &mut Engine,
         rules: &crate::instrument::OfficialRules,
         evidence_hash: String,
         receive_ns: u64,
-        valid_until_ns: Option<u64>,
-    ) -> Result<u64> {
+        valid_until_ns: u64,
+    ) -> Result<()> {
         let endpoint = "/fapi/v1/exchangeInfo";
         let validated = (|| {
             let max_open_orders = rules.max_num_orders.clone()?
                 .ok_or("exchangeInfo lacks MAX_NUM_ORDERS")?;
-            if valid_until_ns.is_some_and(|until| until <= receive_ns) {
-                return Err("official rules validity already expired at receipt".into());
-            }
             Ok((rules.limits.clone()?, max_open_orders))
         })();
         let (rate_limits, max_open_orders) = match validated {
@@ -971,13 +968,14 @@ impl Session {
             receive_ns,
             request_started_ns: None,
             wall_time_ns: None,
-            valid_until_ns,
+            valid_until_ns: Some(valid_until_ns),
             clock_offset_ms: None,
             accounting_time_policy: None,
             rate_limits,
             max_open_orders: Some(max_open_orders),
         };
-        self.canonical(
+        self.binding.bind_engine(engine)?;
+        self.apply_frame(
             engine,
             Frame {
                 epoch: 1,
@@ -992,7 +990,10 @@ impl Session {
                 facts: vec![mm_core::input::Fact::AuthorityObservation(observation)],
             },
             receive_ns.max(engine.state().clock_ns),
-        )
+            false,
+            false,
+        )?;
+        Ok(())
     }
     /// One public frame as the stream worker decoded it (`stream::Body`):
     /// duplicates, the connection epoch and the book's sequence are checked
@@ -2083,13 +2084,6 @@ fn correlated_cancelled_amendment(
         match_command = Some((command_id, order.order.total, order.order.filled));
     }
     Ok(match_command)
-}
-
-#[derive(Debug, Serialize)]
-pub enum Step {
-    Progress,
-    Sent(Outcome),
-    NeedsEvidence(Work),
 }
 
 /// A decision record with its journal encoding.

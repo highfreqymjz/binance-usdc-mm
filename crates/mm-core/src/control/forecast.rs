@@ -102,7 +102,7 @@ fn fill_effect(from: &ModelState, changes: &[Change], shift: Option<super::kerne
 /// is added. θ, 1/(lot·tick), comes from the window-level fit of matured
 /// private labels against their frozen exposure response; with θ = 0 the
 /// law is unchanged.
-pub(crate) fn tilt_fill_marks(state: &ModelState, marks: &mut [JointMark], theta: [f64; 2], tick_atoms: i64) -> Result<()> {
+pub(crate) fn tilt_fill_marks(state: &ModelState, marks: &mut [JointMark], theta: [f64; 2], tick_atoms: i64, work: &mut dyn SolverWork) -> Result<()> {
     if theta.iter().any(|value| !value.is_finite()) {
         return Err("invalid fill price tilt".into());
     }
@@ -111,7 +111,8 @@ pub(crate) fn tilt_fill_marks(state: &ModelState, marks: &mut [JointMark], theta
     }
     // Per mark: its fill group and exponent θ·S.
     let mut tilted: Vec<([u64; 2], f64)> = Vec::new();
-    tilted.try_reserve_exact(marks.len()).map_err(|_| "solver resource exhausted: tilt exponents")?;
+    super::inventory::reserve_solver_items::<([u64; 2], f64)>(work, marks.len())?;
+    tilted.try_reserve_exact(marks.len()).map_err(|_| super::inventory::allocation_refused(work, "tilt exponents"))?;
     for mark in marks.iter() {
         let (next, sides) = fill_effect(state, &mark.changes, None)?;
         let exponent = if mark.probability > 0.0 && sides != [0; 2] {
@@ -126,22 +127,22 @@ pub(crate) fn tilt_fill_marks(state: &ModelState, marks: &mut [JointMark], theta
         };
         tilted.push((sides, exponent));
     }
-    let mut groups: BTreeMap<[u64; 2], (f64, f64)> = BTreeMap::new();
+    let mut groups: BTreeMap<[u64; 2], (f64, f64, f64)> = BTreeMap::new();
     for (mark, &(group, exponent)) in marks.iter().zip(&tilted) {
         if mark.probability > 0.0 && group != [0; 2] {
-            let entry = groups.entry(group).or_insert((0.0, f64::NEG_INFINITY));
+            if !groups.contains_key(&group) { super::inventory::reserve_tree_entry(work, &groups)?; }
+            let entry = groups.entry(group).or_insert((0.0, f64::NEG_INFINITY, 0.0));
             entry.0 += mark.probability;
             entry.1 = entry.1.max(exponent);
         }
     }
-    let mut weights: BTreeMap<[u64; 2], f64> = BTreeMap::new();
     for (mark, &(group, exponent)) in marks.iter().zip(&tilted) {
-        if let Some(&(_, largest)) = groups.get(&group).filter(|_| mark.probability > 0.0) {
-            *weights.entry(group).or_insert(0.0) += mark.probability * (exponent - largest).exp();
+        if mark.probability > 0.0 && let Some((_, largest, weight)) = groups.get_mut(&group) {
+            *weight += mark.probability * (exponent - *largest).exp();
         }
     }
     for (mark, &(group, exponent)) in marks.iter_mut().zip(&tilted) {
-        if let (Some(&(mass, largest)), Some(&weight)) = (groups.get(&group), weights.get(&group))
+        if let Some(&(mass, largest, weight)) = groups.get(&group)
             && mark.probability > 0.0
         {
             if !(weight.is_finite() && weight > 0.0) {
@@ -167,18 +168,22 @@ pub(crate) struct TiltScratch {
 impl TiltScratch {
     /// Room for `marks` marks, admitted by the solver memory budget.
     pub(crate) fn admit(&mut self, marks: usize, work: &mut dyn SolverWork) -> Result<()> {
-        if self.slopes.capacity() >= marks {
-            return Ok(());
+        fn grow<T>(buffer: &mut Vec<T>, marks: usize, work: &mut dyn SolverWork) -> Result<()> {
+            if buffer.capacity() >= marks { return Ok(()); }
+            let old = super::inventory::vec_heap(buffer);
+            super::inventory::reserve_solver_items::<T>(work, marks)?;
+            // try_reserve_exact takes an increment relative to len,
+            // including entries still present from the preceding event.
+            if buffer.try_reserve_exact(marks - buffer.len()).is_err() {
+                work.release_scratch((marks * size_of::<T>()) as u64);
+                return Err(super::inventory::allocation_refused(work, "tilt scratch allocation failed"));
+            }
+            work.release_scratch(old);
+            Ok(())
         }
-        super::inventory::reserve_solver_items::<([f64; 2], ([u64; 2], [f64; 2]), ([u64; 2], f64, [f64; 2]))>(work, marks)?;
-        for reserved in [
-            self.slopes.try_reserve_exact(marks),
-            self.statistics.try_reserve_exact(marks),
-            self.groups.try_reserve_exact(marks),
-        ] {
-            reserved.map_err(|_| super::inventory::allocation_refused(work, "solver resource exhausted: tilt slopes"))?;
-        }
-        Ok(())
+        grow(&mut self.slopes, marks, work)?;
+        grow(&mut self.statistics, marks, work)?;
+        grow(&mut self.groups, marks, work)
     }
 }
 
@@ -290,11 +295,18 @@ pub(crate) fn queue_states(staged: &[super::pipeline::Branch], orders: &[(usize,
 /// (`ForecastRefusal`) when it cannot be formed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fill_forecast(
-    law: &super::kernel::market_events::ProductionLaw<'_>, staged: impl ExactSizeIterator<Item = (ModelState, f64)>, orders: &[(usize, OrderKey, u64)], seconds: f64,
+    law: &super::kernel::market_events::ProductionLaw<'_>, staged: impl ExactSizeIterator<Item = (ModelState, f64)> + Clone, orders: &[(usize, OrderKey, u64)], seconds: f64,
     economics: &RowEconomics<'_>, response: bool, work: &mut dyn SolverWork,
 ) -> std::result::Result<JointStepForecast, ForecastFailure> {
     let refused = work.refusals();
-    let solved = solve(law, staged, orders, seconds, economics, response, work);
+    let solved = super::inventory::with_workspace(work, |forecast: &JointStepForecast| {
+        use super::inventory::vec_heap;
+        forecast.orders.iter().fold(vec_heap(&forecast.orders), |bytes, order| {
+            bytes.saturating_add(order.trace.as_ref().map_or(0, |trace| vec_heap(&trace.levels)))
+        })
+    }, |work| {
+        solve(law, staged, orders, seconds, economics, response, work)
+    });
     solved.map_err(|message| {
         let refusal = refusal_since(work, refused);
         // The forecast is Unknown with its cause: the refusal is dealt with
@@ -317,7 +329,7 @@ fn refusal_since(work: &dyn SolverWork, refused: super::inventory::Refusals) -> 
 
 #[allow(clippy::too_many_arguments)]
 fn solve(
-    law: &super::kernel::market_events::ProductionLaw<'_>, staged: impl ExactSizeIterator<Item = (ModelState, f64)>, orders: &[(usize, OrderKey, u64)], seconds: f64,
+    law: &super::kernel::market_events::ProductionLaw<'_>, staged: impl ExactSizeIterator<Item = (ModelState, f64)> + Clone, orders: &[(usize, OrderKey, u64)], seconds: f64,
     economics: &RowEconomics<'_>, response: bool, work: &mut dyn SolverWork,
 ) -> Result<JointStepForecast> {
     if !(seconds.is_finite() && seconds > 0.0) || staged.len() == 0 || orders.is_empty() || orders.len() > 2
@@ -344,21 +356,39 @@ fn solve(
     // generator the release solves, its identity anchored on the counted
     // generations): the queue's progress towards a fill, the counts and the
     // stopping state are exact coordinates, never aggregated.
-    let mut representatives = Representatives::priced(economics, Some(counting))?;
-    for (state, mass) in staged {
-        if !(mass.is_finite() && mass > 0.0) {
-            return Err("invalid fill forecast starting mass".into());
-        }
-        let counts = counting.targets.map(|target| target.map(|_| 0));
-        let point = ModelState::normalized_counts(state.core, state.phase, counts);
-        representatives.add_exposure(point, mass, work)?;
-    }
-    // Admission already sums equal points. Only this prefix precedes row expansion.
-    let start_len = representatives.len();
-    let start_total: f64 = representatives.nodes.iter().map(|node| node.exposure).sum();
-    if !(start_total > 0.0 && start_total.is_finite()) {
-        return Err("invalid fill forecast total mass".into());
-    }
+    // Each build owns its search frontier and its law caches. In
+    // particular a failed tilt extension cannot donate states, partially
+    // constructed rows or outstanding debits to the ordinary retry.
+    type Graph = (Representatives, super::kernel::generator::JointRows, usize, f64);
+    let build = |target, work: &mut dyn SolverWork| {
+        super::inventory::with_workspace(work, |(states, rows, ..): &Graph| {
+            states.heap_bytes().saturating_add(rows.heap_bytes())
+        }, |work| {
+            let resolutions = super::kernel::market_events::TradeResolutions::default();
+            let boundaries = super::kernel::market_events::BoundaryMemo::default();
+            let mut local = *law;
+            local.resolutions = Some(&resolutions);
+            local.boundaries = Some(&boundaries);
+            local.predictions = None;
+            let mut representatives = Representatives::priced(economics, Some(counting))?;
+            for (state, mass) in staged.clone() {
+                if !(mass.is_finite() && mass > 0.0) {
+                    return Err("invalid fill forecast starting mass".into());
+                }
+                let counts = counting.targets.map(|target| target.map(|_| 0));
+                let point = ModelState::normalized_counts(state.core, state.phase, counts);
+                representatives.add_exposure(point, mass, work)?;
+            }
+            // Admission already sums equal points. Only this prefix precedes row expansion.
+            let start_len = representatives.len();
+            let start_total: f64 = representatives.nodes.iter().map(|node| node.exposure).sum();
+            if !(start_total > 0.0 && start_total.is_finite()) {
+                return Err("invalid fill forecast total mass".into());
+            }
+            let rows = build_rows(&mut representatives, &local, &Held, economics, Some(target), work)?;
+            Ok((representatives, rows, start_len, start_total))
+        })
+    };
     // The response is an addition to the moments: when its rows, its chain
     // or its resolution cannot be had, the moments are formed without it
     // and the cause is kept (`response_refusal`). A refusal it met is dealt
@@ -374,7 +404,7 @@ fn solve(
     let mut rows = None;
     if response {
         let refused = work.refusals();
-        match build_rows(&mut representatives, law, &Held, economics, Some(counting.with_tilt_response()), work) {
+        match build(counting.with_tilt_response(), work) {
             Ok(built) => rows = Some(built),
             Err(_) if work.refused_since(refused) => response_refusal = Some(decline(work, refused)),
             // An error only the response meets: the rows without it.
@@ -384,87 +414,78 @@ fn solve(
             Err(error) => return Err(error),
         }
     }
-    let rows = match rows {
-        Some(rows) => rows,
-        None => build_rows(&mut representatives, law, &Held, economics, Some(counting), work)?,
+    let (representatives, rows, start_len, start_total) = match rows {
+        Some(graph) => graph,
+        None => build(counting, work)?,
     };
-    // Generator construction can populate persistent event-law caches.
-    // From here only the compressed traces and order moments escape.
-    super::inventory::with_workspace(work, |forecast: &JointStepForecast| {
-        use super::inventory::vec_heap;
-        forecast.orders.iter().fold(vec_heap(&forecast.orders), |bytes, order| {
-            bytes.saturating_add(order.trace.as_ref().map_or(0, |trace| vec_heap(&trace.levels)))
-        })
-    }, |work| {
-        // Per order: 1{F > 0}, F, F²; for two orders 1{both}, F_b F_a.
-        // The input check guarantees that the second order, if present,
-        // is on the opposite side. Keep columns in caller order.
-        let first = orders[0].0;
-        let [(any, lots, squared), (other_any, other_lots, other_squared)] =
-            [first, 1 - first].map(|side| (
-                move |pair: [u64; 2]| f64::from(u8::from(pair[side] > 0)),
-                move |pair: [u64; 2]| pair[side] as f64,
-                move |pair: [u64; 2]| (pair[side] as f64) * (pair[side] as f64),
-            ));
-        let both = |pair: [u64; 2]| f64::from(u8::from(pair[0] > 0 && pair[1] > 0));
-        let product = |pair: [u64; 2]| pair[0] as f64 * pair[1] as f64;
-        let columns: [&dyn Fn([u64; 2]) -> f64; 8] = [
-            &any, &lots, &squared, &other_any, &other_lots, &other_squared, &both, &product,
-        ];
-        let functionals = if orders.len() == 1 { &columns[..3] } else { &columns[..] };
-        // The probability column of each order traced at the start
-        // distribution: its value at any horizon up to the label endpoint
-        // (`FillTrace`), the survival of a step an own command ends earlier.
-        super::inventory::reserve_solver_items::<(usize, f64)>(work, start_len)?;
-        let trace_start: Vec<_> = representatives.nodes[..start_len].iter().enumerate()
-            .map(|(row, node)| (row, node.exposure / start_total)).collect();
-        let trace = Some(TraceRequest { start: &trace_start, columns: &[0, 3][..orders.len()] });
-        // (available, u, w, ∂w per side) of the counted functionals.
-        let mut chain = None;
-        if rows.tilt_response.is_some() {
-            // The response solved to the same level as the companion itself.
-            let refused = work.refusals();
-            match count_functionals_with_response(&representatives, &rows, functionals, seconds,
-                trace, work)
-            {
-                Ok(solved) => chain = Some(solved),
-                Err(_) => response_refusal = Some(decline(work, refused)),
-            }
+    // Per order: 1{F > 0}, F, F²; for two orders 1{both}, F_b F_a.
+    // The input check guarantees that the second order, if present,
+    // is on the opposite side. Keep columns in caller order.
+    let first = orders[0].0;
+    let [(any, lots, squared), (other_any, other_lots, other_squared)] =
+        [first, 1 - first].map(|side| (
+            move |pair: [u64; 2]| f64::from(u8::from(pair[side] > 0)),
+            move |pair: [u64; 2]| pair[side] as f64,
+            move |pair: [u64; 2]| (pair[side] as f64) * (pair[side] as f64),
+        ));
+    let both = |pair: [u64; 2]| f64::from(u8::from(pair[0] > 0 && pair[1] > 0));
+    let product = |pair: [u64; 2]| pair[0] as f64 * pair[1] as f64;
+    let columns: [&dyn Fn([u64; 2]) -> f64; 8] = [
+        &any, &lots, &squared, &other_any, &other_lots, &other_squared, &both, &product,
+    ];
+    let functionals = if orders.len() == 1 { &columns[..3] } else { &columns[..] };
+    // The probability column of each order traced at the start
+    // distribution: its value at any horizon up to the label endpoint
+    // (`FillTrace`), the survival of a step an own command ends earlier.
+    super::inventory::reserve_solver_items::<(usize, f64)>(work, start_len)?;
+    let trace_start: Vec<_> = representatives.nodes[..start_len].iter().enumerate()
+        .map(|(row, node)| (row, node.exposure / start_total)).collect();
+    let trace = Some(TraceRequest { start: &trace_start, columns: &[0, 3][..orders.len()] });
+    // (available, u, w, ∂w per side) of the counted functionals.
+    let mut chain = None;
+    if rows.tilt_response.is_some() {
+        // The response solved to the same level as the companion itself.
+        let refused = work.refusals();
+        match count_functionals_with_response(&representatives, &rows, functionals, seconds,
+            trace, work)
+        {
+            Ok(solved) => chain = Some(solved),
+            Err(_) => response_refusal = Some(decline(work, refused)),
         }
-        let (available, value, companion, companion_response, error, traced) = match chain {
-            Some(solved) => (solved.available, solved.value, solved.companion, Some(solved.companion_response), solved.errors[0], solved.trace),
-            None => {
-                let solved = count_functionals(&representatives, &rows, functionals, seconds, trace, work)?;
-                (solved.available, solved.value, solved.companion, None, solved.value_error, solved.trace)
-            }
+    }
+    let (available, value, companion, companion_response, error, traced) = match chain {
+        Some(solved) => (solved.available, solved.value, solved.companion, Some(solved.companion_response), solved.errors[0], solved.trace),
+        None => {
+            let solved = count_functionals(&representatives, &rows, functionals, seconds, trace, work)?;
+            (solved.available, solved.value, solved.companion, None, solved.value_error, solved.trace)
+        }
+    };
+    if trace_start.iter().any(|&(row, _)| row >= available.len() || !available[row]) {
+        return Err("Unknown: a fill forecast start state has no counted moment".into());
+    }
+    let read = |table: &[Vec<f64>], column: usize| trace_start.iter().map(|&(row, mass)| mass * table[column][row]).sum::<f64>();
+    let applied_tilt = companion_response.is_some().then_some(law.fill_tilt);
+    super::inventory::reserve_solver_items::<FillForecastMoments>(work, orders.len())?;
+    let mut forecasts = Vec::with_capacity(orders.len());
+    for k in 0..orders.len() {
+        let trace = match &traced {
+            Some(t) => super::select::FillTrace::compressed(t.rate, t.steps.get(k).ok_or("missing fill trace column")?, error, work)?,
+            None => None,
         };
-        if trace_start.iter().any(|&(row, _)| row >= available.len() || !available[row]) {
-            return Err("Unknown: a fill forecast start state has no counted moment".into());
-        }
-        let read = |table: &[Vec<f64>], column: usize| trace_start.iter().map(|&(row, mass)| mass * table[column][row]).sum::<f64>();
-        let applied_tilt = companion_response.is_some().then_some(law.fill_tilt);
-        super::inventory::reserve_solver_items::<FillForecastMoments>(work, orders.len())?;
-        let mut forecasts = Vec::with_capacity(orders.len());
-        for k in 0..orders.len() {
-            let trace = match &traced {
-                Some(t) => super::select::FillTrace::compressed(t.rate, t.steps.get(k).ok_or("missing fill trace column")?, error, work)?,
-                None => None,
-            };
-            forecasts.push(FillForecastMoments {
-                applied_tilt,
-                probability: read(&value, 3 * k),
-                lots: read(&value, 3 * k + 1),
-                lots_squared: read(&value, 3 * k + 2),
-                lot_mark_ticks: read(&companion, 3 * k + 1),
-                lot_mark_sensitivity: companion_response.as_ref().map(|by_side| [0, 1].map(|side| read(&by_side[side], 3 * k + 1))),
-                error,
-                trace,
-            });
-        }
-        Ok(JointStepForecast {
-            orders: forecasts,
-            joint: (orders.len() == 2).then(|| (read(&value, 6), read(&value, 7))),
-            response_refusal,
-        })
+        forecasts.push(FillForecastMoments {
+            applied_tilt,
+            probability: read(&value, 3 * k),
+            lots: read(&value, 3 * k + 1),
+            lots_squared: read(&value, 3 * k + 2),
+            lot_mark_ticks: read(&companion, 3 * k + 1),
+            lot_mark_sensitivity: companion_response.as_ref().map(|by_side| [0, 1].map(|side| read(&by_side[side], 3 * k + 1))),
+            error,
+            trace,
+        });
+    }
+    Ok(JointStepForecast {
+        orders: forecasts,
+        joint: (orders.len() == 2).then(|| (read(&value, 6), read(&value, 7))),
+        response_refusal,
     })
 }

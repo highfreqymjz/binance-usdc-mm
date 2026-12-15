@@ -891,7 +891,7 @@ impl Writer {
         self.config.maximum_file_bytes.min(self.reserve_floor() / 2)
     }
     fn run(&mut self, rx: mpsc::Receiver<Message>) {
-        self.prune(0);
+        drop(self.prune(0));
         let mut open = true;
         while open {
             let first = match rx.recv_timeout(Duration::from_millis(200)) {
@@ -928,7 +928,7 @@ impl Writer {
                 {
                     self.file = None;
                 }
-                self.prune(0);
+                drop(self.prune(0));
             }
         }
     }
@@ -1059,13 +1059,11 @@ impl Writer {
         }
     }
     fn open(&mut self) {
-        if !self.prune(self.config.maximum_file_bytes) {
-            return;
-        }
+        let Some(_directory) = self.prune(self.config.maximum_file_bytes) else { return };
         let path = self
             .config
             .directory
-            .join(format!("{}{:06}.ndjson", self.prefix, self.file_index));
+            .join(format!("{}{:020}-cap{}.ndjson", self.prefix, self.file_index, self.config.maximum_file_bytes));
         self.file_index += 1;
         if let Some(file) = self.create(&path) {
             self.file = Some((file, path, 0, Instant::now()));
@@ -1074,11 +1072,11 @@ impl Writer {
         }
     }
     fn open_summary(&mut self, day: u64) {
-        if !self.prune(self.summary_segment_bytes()) { return; }
+        let Some(_directory) = self.prune(self.summary_segment_bytes()) else { return };
         let path = self
             .config
             .directory
-            .join(format!("{}{:06}.ndjson", self.summary_prefix, self.summary_index));
+            .join(format!("{}{:020}-cap{}.ndjson", self.summary_prefix, self.summary_index, self.summary_segment_bytes()));
         self.summary_index += 1;
         if let Some(file) = self.create(&path) {
             self.summary = Some(SummarySegment { file, path, bytes: 0, day });
@@ -1102,27 +1100,21 @@ impl Writer {
             self.summary = None;
         }
     }
-    /// Debug segments rotate at most each second and expire after the
-    /// configured trailing window (one segment of granularity). Summary
-    /// segments do not expire by age. Over the byte budget the oldest
-    /// summary segments go first, then unexpired debug segments: the debug
-    /// class is small and bounded by its window, so the pressure is the
-    /// summary class reaching the budget, and the trailing debug window
-    /// stays whole.
-    fn prune(&mut self, opening: u64) -> bool {
+    /// Serialize directory accounting through creation and acquisition
+    /// of the segment lock. Only the writer thread waits here. Existing
+    /// writers can continue appending up to the cap in their filenames.
+    fn prune(&mut self, opening: u64) -> Option<std::fs::File> {
+        let directory = std::fs::File::open(&self.config.directory)
+            .and_then(|dir| { dir.lock()?; Ok(dir) })
+            .inspect_err(|_| self.write_failure()).ok()?;
+        self.flush();
         let current = self.file.as_ref().map(|(_, p, _, _)| p.clone());
         let current_summary = self.summary.as_ref().map(|segment| segment.path.clone());
         let Ok(dir) = std::fs::read_dir(&self.config.directory) else {
             self.write_failure();
-            return false;
+            return None;
         };
-        // Reserve the entire remaining capacity of both open segments.
-        // Flush first so metadata includes buffered bytes.
-        self.flush();
-        let debug = self.file.as_ref().map_or(0, |(_, _, n, _)| self.config.maximum_file_bytes.saturating_sub(*n));
-        let summary = self.summary.as_ref().map_or(0, |s| self.summary_segment_bytes().saturating_sub(s.bytes));
-        let reserve_floor = self.config.maximum_total_bytes.saturating_sub(opening)
-            .saturating_sub(debug).saturating_sub(summary);
+        let reserve_floor = self.config.maximum_total_bytes.checked_sub(opening)?;
         let mut incomplete = false;
         // name, path, bytes, summary, removable, expired
         let mut files: Vec<(String, PathBuf, u64, bool, bool, bool)> = dir
@@ -1141,20 +1133,40 @@ impl Writer {
                     }
                 };
                 let path = e.path();
-                if name.starts_with(SUMMARY_PREFIX) {
-                    let removable = Some(&path) != current_summary.as_ref();
-                    return Some((name, path, meta.len(), true, removable, false));
+                let summary = name.starts_with(SUMMARY_PREFIX);
+                let own = current_summary.as_ref() == Some(&path) || current.as_ref() == Some(&path);
+                let cap = if summary { self.summary_segment_bytes() } else { self.config.maximum_file_bytes };
+                if own { return Some((name, path, cap.max(meta.len()), summary, false, false)); }
+                let mut len = meta.len();
+                // A different process may have buffered bytes or may
+                // close between stat and the lock probe. Re-read the
+                // closed size under the lock in the latter case.
+                if opening != 0 && !name.starts_with(&self.prefix) && !name.starts_with(&self.summary_prefix) {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW)
+                        .open(&path).inspect_err(|_| incomplete = true).ok()?;
+                    match file.try_lock() {
+                        Ok(()) => len = file.metadata().inspect_err(|_| incomplete = true).ok()?.len(),
+                        Err(std::fs::TryLockError::WouldBlock) => {
+                            let other_cap = name.strip_suffix(".ndjson")?.rsplit_once("-cap")
+                                .and_then(|(_, value)| value.parse::<u64>().ok()).unwrap_or(cap);
+                            return Some((name, path, len.max(other_cap), summary, false, false));
+                        }
+                        Err(_) => { incomplete = true; return None; }
+                    }
                 }
-                let elapsed = meta.modified().ok().and_then(|m| m.elapsed().ok());
-                let expired = elapsed
-                    .is_some_and(|e| e >= Duration::from_millis(self.config.debug_window_ms));
-                let removable = Some(&path) != current.as_ref();
-                Some((name, path, meta.len(), false, removable, expired))
+                let expired = !summary && meta.modified().ok().and_then(|m| m.elapsed().ok())
+                    .is_some_and(|age| age >= Duration::from_millis(self.config.debug_window_ms));
+                Some((name, path, len, summary, true, expired))
             })
             .collect();
         // Names order each class by start time and segment index.
         files.sort();
-        if incomplete { self.write_failure(); return false; }
+        if incomplete { self.write_failure(); return None; }
+        // If active segments alone exclude the opening, pruning
+        // historical summaries cannot make it possible.
+        let active = files.iter().filter(|f| !f.4).fold(0u64, |sum, f| sum.saturating_add(f.2));
+        if active > reserve_floor { self.write_failure(); return None; }
         let mut total = files.iter().fold(0u64, |sum, f| sum.saturating_add(f.2));
         let passes: [fn(bool, bool) -> bool; 3] = [
             |summary, expired| !summary && expired,
@@ -1190,7 +1202,7 @@ impl Writer {
             }
         }
         if total > reserve_floor && opening > 0 { self.write_failure(); }
-        total <= reserve_floor
+        (total <= reserve_floor).then_some(directory)
     }
     fn write_failure(&mut self) {
         self.stats.write_errors += 1;
@@ -1474,15 +1486,13 @@ struct Batches {
 
 /// Process-wide resident-memory high-water mark normalized to bytes.
 pub(crate) fn peak_rss_bytes() -> Option<u64> {
-    {
-        let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
-        // getrusage initializes the complete record on successful return.
-        if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
-            return None;
-        }
-        let peak = u64::try_from(unsafe { usage.assume_init() }.ru_maxrss).ok()?;
-        return peak.checked_mul(1024);
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // getrusage initializes the complete record on successful return.
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
+        return None;
     }
+    let peak = u64::try_from(unsafe { usage.assume_init() }.ru_maxrss).ok()?;
+    peak.checked_mul(1024)
 }
 
 /// One reading of the resource counters, cumulative, made by the host
@@ -1983,15 +1993,12 @@ impl Connections {
 }
 
 /// Logs completed transport outcomes and rejected or unknown commands.
-pub fn note_step(log: &RunLog, step: &crate::session::Step, state: &mm_core::engine::State) {
+pub(crate) fn note_dispatch(log: &RunLog, outcome: &crate::execution::DispatchOutcome, state: &mm_core::engine::State) {
     use mm_core::engine::CommandStatus as S;
-    let crate::session::Step::Sent(outcome) = step else {
-        return;
-    };
     let intent = state.commands.get(&outcome.command_id);
-    let ack = outcome.response.as_ref().is_some_and(|response| {
+    let ack = outcome.response_hash.as_deref().is_some_and(|hash| {
         intent.and_then(|intent| intent.receipt.as_ref()).is_some_and(|receipt| {
-            receipt.outcome.confirms_command() && receipt.evidence == response.evidence_hash
+            receipt.outcome.confirms_command() && receipt.evidence == hash
         })
     });
     log.emit(Event::new(Category::Command, Reason::CommandDispatchFinished)

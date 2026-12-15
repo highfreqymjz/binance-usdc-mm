@@ -102,14 +102,6 @@ pub enum Class {
     /// hard limit.
     Safety,
 }
-trait DurableWrite: Write + Send {
-    fn durable_sync(&mut self) -> std::io::Result<()>;
-}
-impl DurableWrite for File {
-    fn durable_sync(&mut self) -> std::io::Result<()> {
-        self.sync_all()
-    }
-}
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
@@ -805,7 +797,7 @@ impl Default for GroupCommit {
 pub struct Journal {
     /// The active segment, until the durability worker takes it over
     /// (`Journal::flusher`); from then on the worker alone writes it.
-    file: Option<Box<dyn DurableWrite>>,
+    file: Option<File>,
     flusher: Option<Flusher>,
     /// Called by the durability worker after each fsync it completes.
     durable_waker: Option<DurableWaker>,
@@ -882,7 +874,7 @@ enum FlushJob {
     Write(Vec<u8>),
     /// The active segment was rotated (every earlier range is durable):
     /// later ranges belong to this file.
-    Replace(Box<dyn DurableWrite>),
+    Replace(File),
 }
 #[derive(Default)]
 struct FlushProgress {
@@ -914,7 +906,7 @@ struct Flusher {
     counted_fsyncs: u64,
 }
 impl Flusher {
-    fn start(mut file: Box<dyn DurableWrite>, waker: Option<DurableWaker>) -> Result<Self> {
+    fn start(mut file: File, waker: Option<DurableWaker>) -> Result<Self> {
         let (jobs, inbox) = mpsc::channel::<FlushJob>();
         let progress = Arc::new((
             Mutex::new(FlushProgress { waker, ..FlushProgress::default() }),
@@ -985,7 +977,7 @@ impl Flusher {
                                     Err(_) => break,
                                 }
                             }
-                            let result = result.and_then(|()| file.durable_sync());
+                            let result = result.and_then(|()| file.sync_all());
                             // After a failure nothing later may be written:
                             // the chain on disk ends at the last fsync.
                             if !publish(ranges, started, result) {
@@ -1059,7 +1051,7 @@ impl Journal {
         self.max_record
     }
     fn segmented_writer(
-        file: Box<dyn DurableWrite>,
+        file: File,
         Start { next, hash }: Start,
         max_record: usize,
         path: PathBuf,
@@ -1151,7 +1143,7 @@ impl Journal {
         sync_directory(directory(path))?;
         let anchor = file.try_clone().map_err(err)?;
         Ok(Self::segmented_writer(
-            Box::new(file),
+            file,
             Start {
                 next,
                 hash: previous,
@@ -1353,9 +1345,9 @@ impl Journal {
                 .jobs
                 .as_ref()
                 .ok_or("journal flush worker stopped")?
-                .send(FlushJob::Replace(Box::new(file)))
+                .send(FlushJob::Replace(file))
                 .map_err(|_| "journal flush worker stopped")?,
-            None => self.file = Some(Box::new(file)),
+            None => self.file = Some(file),
         }
         self.active = index;
         self.active_first = self.next;
@@ -1763,7 +1755,7 @@ impl Journal {
         let active = scan.segments[scan.current].0;
         Ok((
             Self::segmented_writer(
-                Box::new(scan.file),
+                scan.file,
                 Start {
                     next: scan.next,
                     hash: scan.hash,
