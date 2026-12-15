@@ -31,10 +31,6 @@ TimeoutStopSec=330
 KillMode=control-group
 # No automatic restart: the independent watchdog handles failure takeover.
 Restart=no
-RestartSec=30
-RestartSteps=5
-RestartMaxDelaySec=600
-RestartPreventExitStatus=3 75 77 78
 LimitNOFILE=65536
 UMask=0027
 

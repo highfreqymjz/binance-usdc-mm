@@ -18,10 +18,11 @@ import json
 import os
 import sys
 import tempfile
+import time
 
 RELEASE = Path(__file__).resolve().parents[1]
 BINARY = str(RELEASE / "bin/exchange-connectors")
-import time
+
 
 class Refused(Exception):
     pass

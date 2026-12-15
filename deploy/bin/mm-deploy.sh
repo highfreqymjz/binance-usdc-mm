@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Operate the one market-making instance on HOST. Run on the operator host.
 #
-#   bash mm-deploy.sh install HOST OUT_DIR --toolchain VERSION [cross-build options]
-#   bash mm-deploy.sh deploy  HOST OUT_DIR --toolchain VERSION [cross-build options]
+#   bash mm-deploy.sh install HOST
+#   bash mm-deploy.sh update  HOST
 #   bash mm-deploy.sh start   HOST
 #   bash mm-deploy.sh status  HOST [--handoff STAGED_RELEASE_SHA256]
 #   bash mm-deploy.sh stop    HOST
@@ -474,7 +474,7 @@ install_first() {
 preflight() {
   local old new source
   [[ -f $dir/config.json && -L /opt/mm/current ]] ||
-    { echo "deploy requires an initialized instance" >&2; exit 78; }
+    { echo "update requires an initialized instance" >&2; exit 78; }
   source=$(realpath -e /opt/mm/current)
   [[ $source =~ ^/opt/mm/releases/[0-9a-f]{64}$ ]] || exit 78
   python3 -I "$source/bin/mm-release-manifest.py" "$source" --expected "${source##*/}" \
@@ -639,7 +639,7 @@ case $operation in
   status) do_status ;;
   # A takeover is handed back before the install, which runs with every mm
   # unit stopped. The trap remains armed from handback through startup.
-  deploy)
+  update)
     preflight "$1"
     do_stop
     if [[ -e $dir/emergency/core.wal || -f $dir/handback.pending ]]; then
@@ -666,15 +666,19 @@ case $operation in
   start|stop)
     (( $# == 0 )) || usage
     server "$operation" ;;
-  install|deploy)
-    (( $# >= 2 )) || usage
-    out=$1
-    shift
-    for arg in "$@"; do
-      case $arg in --out|-h|--help) echo "invalid build argument: $arg" >&2; exit 64;; esac
-    done
-    # Always a full release from this source: never old binaries under new scripts.
-    release=$(bash "$here/mm-release-build.sh" --out "$out" "$@")
+  install|update)
+    (( $# == 0 )) || usage
+    platform=$(ssh -o BatchMode=yes "$host" 'set -eu
+      test "$(uname -s)" = Linux
+      test -d /run/systemd/system
+      for tool in python3 rsync busctl flock systemctl sudo; do command -v "$tool" >/dev/null; done
+      printf "%s %s" "$(uname -m)" "$(getconf GNU_LIBC_VERSION)"')
+    [[ $platform =~ ^(x86_64|aarch64)[[:space:]]glibc[[:space:]]([0-9]+[.][0-9]+)$ ]] ||
+      { echo "unsupported target platform" >&2; exit 78; }
+    triple=${BASH_REMATCH[1]}-unknown-linux-gnu
+    glibc=${BASH_REMATCH[2]}
+    out=$here/../../target/mm-releases
+    release=$(bash "$here/mm-release-build.sh" "$triple" "$glibc")
     [[ $release =~ ^[0-9a-f]{64}$ ]] || { echo 'invalid build result' >&2; exit 1; }
     dest=$(bash "$here/mm-release-upload.sh" "$out/$release" "$host")
     [[ $dest =~ ^/var/tmp/mm-upload\.[A-Za-z0-9]{10}/[0-9a-f]{64}$ && ${dest##*/} == "$release" ]] || exit 1

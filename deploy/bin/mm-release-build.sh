@@ -1,44 +1,16 @@
 #!/usr/bin/env bash
-# Build one immutable Linux release with a native or explicit Zig cross
-# toolchain (IMPLEMENTATION_STATUS #408: release build bound to its source;
-# deploy/README.md). Never build on the live server.
-#
-# usage: mm-release-build.sh --out DIR --toolchain VERSION
-#        [--target-dir DIR] [--cross-zig --target TRIPLE --glibc-version X.Y]
-#
-# Produces DIR/<release_sha>/ with bin/exchange-connectors,
-# the deploy launchers and manifest.json:
-#   source commit, clean-tree flag, Cargo.lock sha256, rustc version, target
-#   triple, binary sha256s, built_at.
-# release_sha is the sha256 of manifest.json. Dynamic exchange facts are not
-# part of a release: the service queries them at start.
+# Internal release build. The operator supplies only the target host.
 set -euo pipefail
+[[ $# == 2 ]] || exit 64
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-out=
-toolchain=
-target=${CARGO_TARGET_DIR:-$repo/target}
-triple=
-cross=0
-glibc=
-while (($#)); do
-  case $1 in
-    --out) out=$2; shift ;;
-    --toolchain) toolchain=$2; shift ;;
-    --target-dir) target=$2; shift ;;
-    --target) triple=$2; shift ;;
-    --cross-zig) cross=1 ;;
-    --glibc-version) glibc=$2; shift ;;
-    -h | --help) sed -n '2,13p' "$0"; exit 0 ;;
-    *) echo "mm-release-build: unknown option $1" >&2; exit 64 ;;
-  esac
-  shift
-done
-[[ -n $out ]] || { echo "mm-release-build: --out is required" >&2; exit 64; }
-[[ $toolchain =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]] || { echo "mm-release-build: --toolchain requires an exact Rust version" >&2; exit 64; }
-if [[ $cross == 0 && $(uname -s) != Linux ]]; then
-  echo "mm-release-build: non-Linux hosts require explicit --cross-zig --target and --glibc-version" >&2
-  exit 1
-fi
+toolchain=$(cat "$repo/deploy/rust-version")
+triple=$1
+glibc=$2
+[[ $toolchain =~ ^[0-9]+[.][0-9]+[.][0-9]+$ &&
+   $triple =~ ^(x86_64|aarch64)-unknown-linux-gnu$ && $glibc =~ ^[0-9]+[.][0-9]+$ ]] || exit 64
+target=$repo/target
+out=$target/mm-releases
+cross=1
 sha() { python3 -I -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"; }
 commit=$(git -C "$repo" rev-parse HEAD)
 clean=true
@@ -49,19 +21,12 @@ compiler=$(rustc +"$toolchain" -V)
 build_command=build
 zig_version=
 zigbuild_version=
-if [[ $cross == 1 ]]; then
-  [[ $triple =~ ^(x86_64|aarch64)-unknown-linux-gnu$ && $glibc =~ ^[0-9]+[.][0-9]+$ ]] || { echo "mm-release-build: cross build requires a GNU Linux target and explicit glibc X.Y" >&2; exit 64; }
+if [[ $host == "$triple" && $(getconf GNU_LIBC_VERSION) == "glibc $glibc" ]]; then
+  cross=0
+else
   zig_version=$(zig version)
   zigbuild_version=$(cargo-zigbuild --version)
   build_command=zigbuild
-else
-  [[ -z $triple || $triple == "$host" ]] || { echo "mm-release-build: non-host target requires --cross-zig" >&2; exit 64; }
-  triple=$host
-  [[ $triple =~ ^(x86_64|aarch64)-unknown-linux-gnu$ ]] || { echo "mm-release-build: native release requires a GNU Linux host" >&2; exit 1; }
-  actual_glibc=$(getconf GNU_LIBC_VERSION)
-  actual_glibc=${actual_glibc#glibc }
-  [[ -z $glibc || $glibc == "$actual_glibc" ]] || { echo "mm-release-build: native glibc differs from requested ABI" >&2; exit 1; }
-  glibc=$actual_glibc
 fi
 sysroot=$(rustc +"$toolchain" --print sysroot)
 readobj="$sysroot/lib/rustlib/$host/bin/llvm-readobj"

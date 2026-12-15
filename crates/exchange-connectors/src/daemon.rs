@@ -1153,7 +1153,9 @@ pub(crate) fn run_claimed(
     // Learning observes every record from here on; the statistics are first
     // formed through the head just committed.
     // An emergency takeover never waits on a statistics rebuild.
-    let learning = if config.model_lifecycle.is_some() && !execution.emergency_only {
+    // An emergency writer resumes execution obligations, never a quotation policy.
+    let quote_policy = config.model_lifecycle.as_ref().filter(|_| !execution.emergency_only);
+    let learning = if quote_policy.is_some() {
         Some(crate::model_lifecycle::host::Host::start(Arc::new(config.clone()), &mut engine)?)
     } else {
         None
@@ -1170,7 +1172,7 @@ pub(crate) fn run_claimed(
     // remains reconciliation-locked until historical evidence is restored.
     let mut session = Session::new(config.binding.clone(), &engine)?;
     session.defer_economic_review();
-    let mut lifecycle = if let Some(policy) = &config.model_lifecycle {
+    let mut lifecycle = if let Some(policy) = quote_policy {
         let mut lifecycle = crate::model_lifecycle::Lifecycle::start(
             policy.clone(),
             &config.binding,
@@ -1188,14 +1190,14 @@ pub(crate) fn run_claimed(
     let startup_wall_ns = crate::rest::system_wall_ns()?;
     let base_ns = absolute_clock_base(engine.state().clock_ns, startup_wall_ns)?;
     let model_status = match (engine.state().model.as_ref(), &lifecycle) {
-        (Some(model), _) => format!(
+        (_, None) => "EmergencyOnly".to_string(),
+        (Some(model), Some(_)) => format!(
             "ModelConfigured {}; decisions require a control snapshot and current facts",
             model.sha256()?
         ),
         (None, Some(_)) => {
             "ModelWarming: the model lifecycle installs the learning host's release".to_string()
         }
-        (None, None) => "ModelUnavailable: no model lifecycle configured".to_string(),
     };
     let (runlog, runlog_guard) = crate::runlog::open(
         &config.runlog,
@@ -1321,7 +1323,6 @@ pub(crate) fn run_claimed(
     let stop = Arc::new(AtomicBool::new(false));
     // One bounded queue per stream, so a full public queue never refuses a
     // private record; the two are taken in receive order (`Ingress`).
-    crate::model_lifecycle::resource_pressure::start_observer();
     let (tx_public, rx_public) = mpsc::channel();
     let (tx_private, rx_private) = mpsc::channel();
     // Receive stamps read by the public and private stream workers and not
@@ -2394,24 +2395,6 @@ pub(crate) fn run_claimed(
                 let reviewed = session.tick_model(&mut engine, at);
                 emit_decision_notes(&runlog, &mut session, engine.state(), &mut operating, &mut latency);
                 reviewed?;
-            }
-            // Without a lifecycle nothing else gives a public source whose
-            // stream resumed after a hole its new history origin, and every
-            // later batch would carry that gap: a public learner would never
-            // accept a record again. With no model installed there is no
-            // posterior the hole could invalidate (the lifecycle applies the
-            // same event under the same condition).
-            if serving
-                && lifecycle.is_none()
-                && engine.state().model.is_none()
-                && engine
-                    .state()
-                    .public_sources
-                    .values()
-                    .any(mm_core::input::PublicCursor::can_rebase_origin)
-            {
-                let now_ns = quiet.unwrap_or(0).max(engine.state().clock_ns);
-                engine.apply(Event::PublicHistoryOrigin { now_ns })?;
             }
             // Safety, leases, deadman, recovery and timeouts are served every
             // loop iteration under bounded ingress; they do not wait for a quiet

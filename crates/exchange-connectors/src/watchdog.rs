@@ -424,10 +424,9 @@ pub fn run(
             .checked_mul(1_000_000)
             .ok_or("watchdog readiness interval overflow")?,
     )?;
-    let emergency_core_exists = emergency_wal
+    let resume_emergency = emergency_wal
         .try_exists()
         .map_err(|e| format!("inspect emergency core WAL: {e}"))?;
-    let resume_emergency = emergency_core_exists;
     if !resume_emergency {
         primary_readable(&config, maximum_source_records)?;
     }
