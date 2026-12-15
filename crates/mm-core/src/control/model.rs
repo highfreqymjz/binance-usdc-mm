@@ -993,14 +993,17 @@ impl TouchDepthLaw {
     /// The new level's lots on `side` after a move of its best, conditioned
     /// on at least `minimum` lots (an own order already at the new best
     /// shows that many external lots ahead of it). Unknown without mass.
-    pub fn after(&self, side: usize, improved: bool, minimum: u64) -> Result<Vec<(u64, f64)>> {
-        let law = self.after_shift.get(side).ok_or("invalid touch depth side")?[usize::from(!improved)]
-            .iter().filter(|(lots, _)| *lots >= minimum).copied().collect::<Vec<_>>();
-        let total: f64 = law.iter().map(|(_, probability)| probability).sum();
-        if !(total > 0.0) {
+    pub(crate) fn conditioned(&self, side: usize, improved: bool, minimum: u64,
+        work: &mut dyn super::inventory::SolverWork,
+    ) -> Result<(&[(u64, f64)], f64)> {
+        let all = &self.after_shift.get(side).ok_or("invalid touch depth side")?[usize::from(!improved)];
+        let law = &all[all.partition_point(|(lots, _)| *lots < minimum)..];
+        work.charge(law.len().max(1))?;
+        let total = law.iter().map(|(_, p)| p).sum::<f64>();
+        if !total.is_finite() || total <= 0.0 {
             return Err("Unknown: no observed new best level of this kind".into());
         }
-        Ok(law.into_iter().map(|(lots, probability)| (lots, probability / total)).collect())
+        Ok((law, total))
     }
 }
 
@@ -1020,12 +1023,108 @@ pub struct DisposalDepthLaw {
     pub forgetting_per_second: f64,
 }
 
+/// Immutable once published. Only the measured law is serialized.
+/// Rebuild the derived support exactly once on restore, then share it
+/// across simultaneous model snapshots and local valuation attempts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DisposalDepthSide(std::sync::Arc<IndexedDepth>);
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct DisposalDepthSide {
-    pub probability: Vec<f64>,
-    /// Enclosures of the measured sweep cost given the fill outcomes.
-    pub cost_support: SweepCostSupport,
+struct MeasuredDepth {
+    probability: Vec<f64>,
+    cost_support: SweepCostSupport,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(transparent)]
+struct IndexedDepth {
+    measured: MeasuredDepth,
+    #[serde(skip)]
+    positive: Vec<DepthPoint>,
+    #[serde(skip)]
+    maximum_cost: f64,
+}
+
+#[derive(Debug, PartialEq)]
+struct DepthPoint {
+    lots: usize,
+    tail: f64,
+    moment_before: f64,
+}
+
+impl PartialEq for IndexedDepth {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other) || self.measured == other.measured
+    }
+}
+
+impl<'de> Deserialize<'de> for IndexedDepth {
+    fn deserialize<D: serde::Deserializer<'de>>(reader: D) -> std::result::Result<Self, D::Error> {
+        Self::build(MeasuredDepth::deserialize(reader)?).map_err(serde::de::Error::custom)
+    }
+}
+
+impl IndexedDepth {
+    fn build(measured: MeasuredDepth) -> Result<Self> {
+        let mass = &measured.probability;
+        let support = &measured.cost_support;
+        if mass.is_empty() || support.covered.len() != mass.len() || support.partial.len() != mass.len()
+            || support.maximum_request_lots >= mass.len()
+            || mass.iter().any(|p| !p.is_finite() || *p < 0.0)
+            || (mass.iter().sum::<f64>() - 1.0).abs() > 1e-9
+        { return Err("invalid disposal depth cells".into()); }
+        let mut maximum_cost = 0.0_f64;
+        for cost in support.covered.iter().chain(&support.partial).flatten() {
+            cost.validate()?;
+            if cost.lower < 0.0 { return Err("negative disposal cost".into()); }
+            maximum_cost = maximum_cost.max(cost.upper);
+        }
+        let mut positive = Vec::new();
+        positive.try_reserve_exact(mass.iter().filter(|p| **p > 0.0).count())
+            .map_err(|_| "disposal support allocation failed")?;
+        let mut moment = 0.0;
+        for (lots, &p) in mass.iter().enumerate().filter(|(_, p)| **p > 0.0) {
+            positive.push(DepthPoint { lots, tail: 0.0, moment_before: moment });
+            moment += lots as f64 * p;
+        }
+        // Never form a rare full fill by subtracting a near-one CDF.
+        let mut tail = 0.0;
+        for point in positive.iter_mut().rev() {
+            tail += mass[point.lots];
+            point.tail = tail;
+        }
+        Ok(Self { measured, positive, maximum_cost })
+    }
+}
+
+impl DisposalDepthSide {
+    pub fn new(probability: Vec<f64>, cost_support: SweepCostSupport) -> Result<Self> {
+        IndexedDepth::build(MeasuredDepth { probability, cost_support })
+            .map(|index| Self(std::sync::Arc::new(index)))
+    }
+
+    pub(crate) fn maximum_cost(&self) -> f64 { self.0.maximum_cost }
+
+    pub(crate) fn full_cost(&self, count: usize) -> Option<Interval> {
+        let cost = &self.0.measured.cost_support;
+        if count > cost.maximum_request_lots || self.0.positive.first()?.lots < count { return None; }
+        cost.covered.get(count).copied().flatten()
+    }
+
+    /// E[min(D, lots)] with the censored last cell counted at K. This
+    /// is a lower bound beyond K, only used to plan calendar coverage.
+    pub(crate) fn capped_mean(&self, lots: u64) -> f64 {
+        let points = &self.0.positive;
+        let split = points.partition_point(|p| (p.lots as u64) < lots);
+        if let Some(p) = points.get(split) {
+            p.moment_before + lots as f64 * p.tail
+        } else {
+            let last = points.last().expect("validated positive depth mass");
+            last.moment_before + last.lots as f64 * last.tail
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1035,13 +1134,10 @@ pub struct SweepCostSupport {
     pub covered: Vec<Option<Interval>>,
     /// Costs for filled d when D = d, by d.
     pub partial: Vec<Option<Interval>>,
-    /// Earlier observations censored at a smaller K leave support
-    /// unresolved for any request strictly above this threshold.
+    /// Largest sweep with measured depth resolution.
     pub maximum_request_lots: usize,
 }
 
-/// The outcome law of one reduce-only sweep of `lots`: P(filled = f) and
-/// a cost enclosure (ticks from the mid, summed over filled lots) given f.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SweepOutcome {
     pub filled_lots: u64,
@@ -1056,57 +1152,35 @@ impl DisposalDepthLaw {
         {
             return Err("invalid disposal depth law basis".into());
         }
-        for side in self.sides.iter().flatten() {
-            let cells = side.probability.len();
-            let total: f64 = side.probability.iter().sum();
-            let support = &side.cost_support;
-            if support.covered.len() != cells || support.partial.len() != cells
-                || support.maximum_request_lots >= cells
-                || support.covered.iter().chain(&support.partial).flatten()
-                    .any(|cost| cost.validate().is_err() || cost.lower < 0.0)
-            {
-                return Err("invalid disposal cost support".into());
-            }
-            if cells == 0 || side.probability.iter().any(|value| !(value.is_finite() && *value >= 0.0))
-                || (total - 1.0).abs() > 1e-9
-            {
-                return Err("invalid disposal depth side".into());
-            }
-        }
+        // Both construction and deserialization validate each immutable side.
         Ok(())
     }
 
-    /// The sweep of `lots` on `side`: f = min(lots, D). Lots beyond the
-    /// tracked K are Unknown (the law says only D ≥ K there).
-    pub fn sweep(&self, side: usize, lots: u64) -> Result<Vec<SweepOutcome>> {
-        let law = self.sides.get(side).ok_or("invalid sweep side")?.as_ref()
-            .ok_or("Unknown: no disposal depth law on the reducing side")?;
-        let lots_index = usize::try_from(lots).map_err(|_| "sweep size overflow")?;
-        let support = &law.cost_support;
-        if lots_index > support.maximum_request_lots {
+    /// Only positive partials and one tail. A single outcome can cover
+    /// arbitrarily many displayed lots without allocating per-lot marks.
+    pub(crate) fn sweep(&self, side: usize, lots: u64)
+        -> Result<impl ExactSizeIterator<Item = Result<SweepOutcome>> + '_>
+    {
+        let law = &self.sides.get(side).ok_or("invalid sweep side")?.as_ref()
+            .ok_or("Unknown: no disposal depth law on the reducing side")?.0;
+        let count = usize::try_from(lots).map_err(|_| "sweep size overflow")?;
+        let support = &law.measured.cost_support;
+        if count > support.maximum_request_lots {
             return Err("Unknown: sweep exceeds measured cost support".into());
         }
-        let cost = |cells: &[Option<Interval>], count: usize| -> Result<Interval> {
-            if count == 0 {
-                Ok(Interval::point(0.0))
+        let split = law.positive.partition_point(|p| p.lots < count);
+        let n = split + usize::from(split < law.positive.len());
+        Ok(law.positive[..n].iter().map(move |point| {
+            let (filled, probability, costs) = if point.lots < count {
+                (point.lots, law.measured.probability[point.lots], &support.partial)
             } else {
-                cells.get(count).copied().flatten().ok_or_else(|| {
-                    "Unknown: sweep lacks a cost enclosure for its fill outcome".into()
-                })
-            }
-        };
-        let mut outcomes = Vec::with_capacity(lots_index + 1);
-        for d in 0..lots_index {
-            let probability = law.probability[d];
-            if probability > 0.0 {
-                outcomes.push(SweepOutcome { filled_lots: d as u64, probability, cost_ticks: cost(&support.partial, d)? });
-            }
-        }
-        let full: f64 = law.probability[lots_index..].iter().sum();
-        if full > 0.0 {
-            outcomes.push(SweepOutcome { filled_lots: lots, probability: full, cost_ticks: cost(&support.covered, lots_index)? });
-        }
-        Ok(outcomes)
+                (count, point.tail, &support.covered)
+            };
+            let cost_ticks = if filled == 0 { Interval::point(0.0) } else {
+                costs[filled].ok_or("Unknown: sweep lacks a cost enclosure for its fill outcome")?
+            };
+            Ok(SweepOutcome { filled_lots: filled as u64, probability, cost_ticks })
+        }))
     }
 }
 
@@ -1581,6 +1655,16 @@ impl ConfirmationLatencyLaw {
 }
 
 impl ExecutionLaw {
+    pub(crate) fn check_depth_units(&self, tick: i64, lot: i64) -> Result<()> {
+        if tick <= 0 || lot <= 0
+            || self.disposal_depth.as_ref().is_some_and(|law| law.tick_atoms != tick || law.lot_atoms != lot)
+            || self.touch_depth.as_ref().is_some_and(|law| law.lot_atoms != lot)
+        {
+            return Err("execution depth measurements disagree with contract units".into());
+        }
+        Ok(())
+    }
+
     /// Keep a validated law installed when fresh evidence leaves its execution
     /// parameters and applicability unchanged.
     pub fn same_execution_parameters(&self, other: &Self) -> bool {
@@ -1594,10 +1678,8 @@ impl ExecutionLaw {
             && self.evidence.touch_exposure_seconds == other.evidence.touch_exposure_seconds
     }
 
-    /// The laws that change only with own orders: the command laws (their
-    /// shares are in `ConfirmationLatencyLaw::basis`), fill-price residual,
-    /// and booked-fee correction. The public queue removal law is not one of
-    /// them: its rate and evidence move with every ticker. Its rate is
+    /// Compare command, execution, depth and fee predictions. The
+    /// queue-removal rate and evidence move with every ticker. Its rate is
     /// compared in `same_execution_parameters`, and the learner keeps a model
     /// whose removal law moved only there with its private ahead odds equal.
     /// Comparing the whole law here rebuilt and switched the model at every
@@ -1643,6 +1725,8 @@ impl ExecutionLaw {
         if let Some(delay) = &self.report_delay {
             delay.validate()?;
         }
+        if let Some(depth) = &self.disposal_depth { depth.validate()?; }
+        if let Some(touch) = &self.touch_depth { touch.validate()?; }
         self.fee_residual.validate()?;
         self.price_residual.validate()?;
         if !self.evidence.exposure_seconds.is_finite()

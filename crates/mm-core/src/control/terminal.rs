@@ -133,16 +133,9 @@ pub(super) fn covered_closeout_cash(
             else { return Ok(None) };
         let Some(evidence) = law.sides[opposite].as_ref() else { return Ok(None) };
         let Ok(count) = usize::try_from(lots) else { return Ok(None) };
-        if count > evidence.cost_support.maximum_request_lots {
-            return Ok(None);
-        }
-        work.charge(count.max(1))?;
-        // The same cost enclosure used by the execution kernel applies
-        // here only if every supported depth outcome covers the full size.
-        if evidence.probability.get(..count).is_none_or(|partial| partial.iter().any(|&p| p > 0.0)) {
-            return Ok(None);
-        }
-        let Some(cost) = evidence.cost_support.covered.get(count).copied().flatten() else { return Ok(None) };
+        work.charge(1)?;
+        // All positive depth outcomes must cover the requested size.
+        let Some(cost) = evidence.full_cost(count) else { return Ok(None) };
         cost
     };
     let (change, _) = economics.pricing.taker_reduction(Some(x), side, lots, cost_ticks)?;
@@ -252,26 +245,10 @@ pub fn disposal_action(
     })
 }
 
-/// What a touch-limit IOC Reduce does on reaching the venue: one branch of
-/// its outcome law (`touch_limit_fill`).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct TouchFill {
-    /// Lots executed, at the opposite best and, past an improved best, at
-    /// the next non-empty level behind it within the limit.
-    pub filled_lots: u64,
-    /// Σ over filled lots of the distance from the mid X to the execution
-    /// price, in ticks: the `cost_ticks` of `Change::Reduction`. A point
-    /// when every price is known; an enclosure when lots filled at a level
-    /// whose price is known only to lie between the best and the limit.
-    /// The official taker fee is added on top by the taker reduction
-    /// economics (`EventPricing::taker_reduction`), never omitted.
-    pub cost_ticks: Interval,
-}
-
 /// The outcome law of a touch-limit IOC at the effect state: `side` 1 sells
 /// into the bids, 0 buys from the asks, at `limit_ticks` or better;
 /// `touch_lots` are the external lots at the best [bid, ask]. Branches
-/// `(probability, fill)` sum to one.
+/// carry probabilities summing to one.
 ///
 /// - The opposite best no longer reaches the limit: nothing fills, all
 ///   `lots` expire.
@@ -283,7 +260,7 @@ pub struct TouchFill {
 ///   (the new best is the first non-empty level), so the depth within the
 ///   limit is the new best level and, behind it, the next non-empty level,
 ///   at the latest the old best at the limit. Its external lots D are drawn
-///   once from `behind_best`, the law of the level a best reveals when it
+///   once from the opposite touch law, the law of the level a best reveals when it
 ///   moves back (the joint event law's touch depth law on that side, the
 ///   generator's own source of new best levels); the order takes min(rest,
 ///   D) there and the rest expires — no further levels (a lower bound of
@@ -308,12 +285,12 @@ pub struct TouchFill {
 /// draws the new best from the same touch depth law, independently of the
 /// level just drawn here, so one depth is drawn twice, as for a market
 /// sweep (`reduction_marks`).
-pub fn touch_limit_fill(
+pub(crate) fn touch_limit_fill<'a>(
     side: usize, lots: u64, limit_ticks: i64, economic_bbo_atoms: Option<[i64; 2]>,
     touch_lots: [Option<u64>; 2], tick_atoms: i64,
-    behind_best: &dyn Fn() -> crate::Result<Vec<(u64, f64)>>,
+    touch: Option<&'a super::model::TouchDepthLaw>,
     work: &mut dyn super::inventory::SolverWork,
-) -> crate::Result<Vec<(f64, TouchFill)>> {
+) -> crate::Result<impl ExactSizeIterator<Item = crate::Result<super::model::SweepOutcome>> + use<'a>> {
     if side > 1 || lots == 0 || limit_ticks <= 0 || tick_atoms <= 0 {
         return Err("invalid touch-limit reduction".into());
     }
@@ -325,17 +302,15 @@ pub fn touch_limit_fill(
     // Ticks from the best back to the limit: negative when the best no
     // longer reaches it.
     let behind = if side == 1 { (bid - limit) / tick_atoms } else { (limit - ask) / tick_atoms };
-    if behind < 0 {
-        return Ok(vec![(1.0, TouchFill { filled_lots: 0, cost_ticks: Interval::point(0.0) })]);
-    }
-    let available = touch_lots[1 - side]
-        .ok_or("Unknown: the touch-limit reduction lacks the opposite touch depth")?;
+    let available = if behind < 0 { 0 } else {
+        touch_lots[1 - side].ok_or("Unknown: the touch-limit reduction lacks the opposite touch depth")?
+    };
     // A lot at the best is half a spread from X. Work in integer
     // half-ticks until the final outward conversion, including the
     // intervals for levels behind an improved touch.
     let spread = i128::from((ask - bid) / tick_atoms);
     let at_best = lots.min(available);
-    let cost = |take: u64, distance: i64| -> crate::Result<Interval> {
+    let cost = move |take: u64, distance: i64| -> crate::Result<Interval> {
         let half_ticks = i128::from(take).checked_mul(2 * i128::from(distance))
             .and_then(|extra| extra.checked_add(i128::from(at_best + take) * spread))
             .ok_or("touch-limit cost overflow")?;
@@ -343,21 +318,21 @@ pub fn touch_limit_fill(
         Interval::new(bounds.lower * 0.5, bounds.upper * 0.5)
     };
     let rest = lots - at_best;
-    if rest == 0 || behind == 0 {
-        return Ok(vec![(1.0, TouchFill {
-            filled_lots: at_best, cost_ticks: cost(0, 0)?,
-        })]);
-    }
-    let law = behind_best()?;
-    work.charge(law.len())?;
-    let merged = usize::try_from(rest.saturating_add(1)).unwrap_or(usize::MAX).min(law.len());
-    work.reserve(merged.saturating_mul(size_of::<(u64, f64)>() + size_of::<(f64, TouchFill)>()))?;
-    let mut by_take: std::collections::BTreeMap<u64, f64> = std::collections::BTreeMap::new();
-    for &(depth, share) in &law {
-        *by_take.entry(depth.min(rest)).or_insert(0.0) += share;
-    }
-    by_take.into_iter().map(|(take, probability)| {
-        let cost_ticks = cost(take, 1)?.hull(cost(take, behind)?);
-        Ok((probability, TouchFill { filled_lots: at_best + take, cost_ticks }))
-    }).collect()
+    // The observed support is strictly ordered. Every level at or
+    // beyond saturation gives the same outcome. Merge only that suffix.
+    let (law, total): (&[(u64, f64)], f64) = if rest > 0 && behind > 0 {
+        touch.ok_or("Unknown: no touch depth law for the levels up to a reduction's limit")?
+            .conditioned(1 - side, false, 0, work)?
+    } else { (&[], 1.0) };
+    let split = law.partition_point(|(depth, _)| *depth < rest);
+    let full = law[split..].iter().map(|(_, p)| p).sum::<f64>() / total;
+    let count = if law.is_empty() { 1 } else { split + usize::from(split < law.len()) };
+    Ok((0..count).map(move |i| {
+        let (take, probability) = if law.is_empty() { (0, 1.0) }
+            else if i < split { (law[i].0, law[i].1 / total) }
+            else { (rest, full) };
+        let cost_ticks = if take == 0 { cost(0, 0)? }
+            else { cost(take, 1)?.hull(cost(take, behind)?) };
+        Ok(super::model::SweepOutcome { filled_lots: at_best + take, cost_ticks, probability })
+    }))
 }

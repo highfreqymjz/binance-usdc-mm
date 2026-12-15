@@ -195,12 +195,8 @@ impl PriceGrowth {
         if let Some(depth) = depth {
             if depth.tick_atoms != tick { return Ok(None); }
             for side in depth.sides.iter().flatten() {
-                let law = &side.cost_support;
-                work.charge(law.covered.len().saturating_add(law.partial.len()))?;
-                for cost in law.covered.iter().chain(&law.partial).flatten() {
-                    cost.validate()?;
-                    worst = worst.max(cost.lower.abs()).max(cost.upper.abs());
-                }
+                work.charge(1)?;
+                worst = worst.max(side.maximum_cost());
             }
         }
         if worst.ceil() >= i64::MAX as f64 { return Ok(None); }
@@ -1129,10 +1125,12 @@ impl<'a> ProductionLaw<'a> {
         model: &'a crate::control::model::Model,
         mark: &'a crate::control::mark_risk::OfficialMarkRiskEvidence,
         tick_atoms: i64,
+        lot_atoms: i64,
         partition: &crate::control::condition::ConditionPartition,
         cache: Option<&ConditionCache>,
         work: &mut dyn SolverWork,
     ) -> Result<OwnedProductionLaw<'a>> {
+        model.execution.check_depth_units(tick_atoms, lot_atoms)?;
         if !model.built_through.covers(&model.market.conditional_exposure.through) {
             return Err("Unknown: condition exposure is outside the frozen model cut".into());
         }
@@ -1419,66 +1417,63 @@ pub(crate) fn reduction_marks(
             changes.push(Change::LevelRemove { side: 1 - side, lots: filled.min(available) });
         }
     };
-    let executed: Vec<JointMark> = if requested.price_ticks != 0 {
-        // The level behind the opposite best: the law of the level a
-        // best of that side reveals when it moves back.
-        let behind_best = || -> Result<Vec<(u64, f64)>> {
-            touch.ok_or("Unknown: no touch depth law for the levels up to a reduction's limit")?
-                .after(1 - side, false, 0)
-        };
-        crate::control::terminal::touch_limit_fill(
-            side, lots, requested.price_ticks, state.core.economic_bbo_atoms, state.core.touch_lots, tick_atoms,
-            &behind_best, work,
-        )?.into_iter().map(|(probability, fill)| {
-            let mut changes = Vec::with_capacity(2);
-            changes.push(Change::Reduction { side, command: command.id, filled_lots: fill.filled_lots, cost_ticks: fill.cost_ticks });
-            take_touch(fill.filled_lots, &mut changes);
-            mark(probability, changes)
-        }).collect()
+    // Consume both IOC laws in one pass, reserving the final marks and
+    // their change vectors before allocation. Zero fills end at answer.
+    let emit = |outcomes: &mut dyn ExactSizeIterator<Item = Result<crate::control::model::SweepOutcome>>,
+                work: &mut dyn SolverWork| -> Result<Vec<JointMark>> {
+        use crate::control::inventory::{allocation_refused, reserve_solver_buffers};
+        let immediate = report.map(|law| law.immediate_share());
+        let split = immediate.is_some_and(|p| p > 0.0 && p < 1.0);
+        let bound = outcomes.len().checked_mul(if split { 2 } else { 1 })
+            .ok_or("reduction mark count overflow")?;
+        work.charge(bound)?;
+        reserve_solver_buffers(work, &[(bound, size_of::<JointMark>() + 3 * size_of::<Change>())])?;
+        let mut marks = Vec::new();
+        marks.try_reserve_exact(bound).map_err(|_| allocation_refused(work, "reduction marks"))?;
+        for outcome in outcomes {
+            let outcome = outcome?;
+            let filled = outcome.filled_lots;
+            let mut append = |share: f64, receipt: bool| -> Result<()> {
+                let mut changes = Vec::new();
+                changes.try_reserve_exact(3).map_err(|_| allocation_refused(work, "reduction changes"))?;
+                changes.push(Change::Reduction {
+                    side, command: command.id, filled_lots: filled, cost_ticks: outcome.cost_ticks,
+                });
+                take_touch(filled, &mut changes);
+                if receipt { changes.push(Change::Receipt { side, command: command.id }); }
+                let mut event = mark(outcome.probability * share, changes);
+                if filled != 0 && !receipt {
+                    event.observed = event.changes.iter().any(|change| matches!(change,
+                        Change::LevelRemove { .. } | Change::EconomicBbo(_)));
+                }
+                marks.push(event);
+                Ok(())
+            };
+            if filled == 0 {
+                append(1.0, false)?;
+            } else {
+                let p = immediate.ok_or("Unknown: no fill report clock for an executed reduction")?;
+                if p > 0.0 { append(p, true)?; }
+                if p < 1.0 { append(1.0 - p, false)?; }
+            }
+        }
+        Ok(marks)
+    };
+    if requested.price_ticks != 0 {
+        let mut outcomes = crate::control::terminal::touch_limit_fill(
+            side, lots, requested.price_ticks, state.core.economic_bbo_atoms, state.core.touch_lots,
+            tick_atoms, touch, work,
+        )?;
+        emit(&mut outcomes, work)
     } else {
         let law = disposal.ok_or("Unknown: no disposal depth law for a protective reduction")?;
         if law.tick_atoms != tick_atoms {
             return Err("disposal depth law is in another tick basis".into());
         }
-        // Order side 0 buys from the asks (law side 1); 1 sells into the bids
-        // (law side 0). A sweep through the tracked best empties it, and the
-        // best moves away one observed step with the new level drawn from
-        // the touch depth law: the lots a deeper sweep took beyond the best
-        // are not removed from that drawn level (declared: the levels beyond
-        // the best are not state coordinates; the sweep's price is in its
-        // cost).
-        law.sweep(1 - side, lots)?.into_iter().map(|outcome| {
-            let mut changes = vec![Change::Reduction {
-                side, command: command.id, filled_lots: outcome.filled_lots, cost_ticks: outcome.cost_ticks,
-            }];
-            take_touch(outcome.filled_lots, &mut changes);
-            mark(outcome.probability, changes)
-        }).collect()
-    };
-    let mut marks = Vec::with_capacity(executed.len() * 2);
-    for executed in executed {
-        let filled = executed.changes.iter().any(|change| matches!(change, Change::Reduction { filled_lots, .. } if *filled_lots > 0));
-        if !filled {
-            marks.push(executed);
-            continue;
-        }
-        let law = report.ok_or("Unknown: no fill report clock for an executed reduction")?;
-        let immediate = law.immediate_share();
-        if immediate > 0.0 {
-            let mut now = executed.clone();
-            now.probability *= immediate;
-            now.changes.push(Change::Receipt { side, command: command.id });
-            marks.push(now);
-        }
-        if immediate < 1.0 {
-            let mut later = executed;
-            later.probability *= 1.0 - immediate;
-            later.observed = later.changes.iter().any(|change| matches!(change,
-                Change::LevelRemove { .. } | Change::EconomicBbo(_)));
-            marks.push(later);
-        }
+        // The swept best is removed. The fresh level drawn by completion
+        // is independent of deeper swept quantities absent from the state.
+        emit(&mut law.sweep(1 - side, lots)?, work)
     }
-    Ok(marks)
 }
 
 /// The report of an executed reduction still in flight, at the report
@@ -2653,7 +2648,9 @@ impl ProductionLaw<'_> {
                 // lot (whole lots rounded up): only an own order there holds
                 // a level of no external lots.
                 let minimum = next.orders[side].filter(|order| order.price_ticks == after[side]).map_or(1, |order| order.ahead);
-                for (lots, probability) in law.after(side, improved, minimum)? {
+                let (levels, total) = law.conditioned(side, improved, minimum, work)?;
+                for &(lots, share) in levels {
+                    let probability = share / total;
                     let mut expanded = mark.clone();
                     expanded.probability *= probability;
                     expanded.changes.push(Change::LevelSet { side, lots });

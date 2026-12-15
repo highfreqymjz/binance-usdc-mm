@@ -3198,7 +3198,7 @@ pub(crate) fn live_support(
         return Err("Unknown: local horizon exceeds fee validity".into());
     }
     let owned = super::kernel::market_events::ProductionLaw::from_model(
-        model, mark, tick, &table.condition_partition, None, work)?;
+        model, mark, tick, cut.contract.units().lot, &table.condition_partition, None, work)?;
     let law = owned.as_law();
     if law.phases != &table.command_phases { return Err("Unknown: command phases changed".into()); }
     let reference = ReferencePolicy {

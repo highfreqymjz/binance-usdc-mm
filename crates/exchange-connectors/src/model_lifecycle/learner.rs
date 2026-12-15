@@ -3826,6 +3826,7 @@ impl LearnerState {
         let budget = state.calibration_index_budget_bytes() as usize;
         self.statistics.trim_market_indexes(budget);
         self.exit_depth.trim(budget);
+        self.touch_depth.trim(budget);
         self.execution.commands.phase_budget(budget);
         self.statistics.condition_exposure.restore_budget(budget);
         self.statistics.candidate_exposure.exposure.restore_budget(budget);
@@ -3868,6 +3869,7 @@ impl LearnerState {
             self.execution.consume(record);
         }
         self.exit_depth.interrupt();
+        self.touch_depth.interrupt();
         self.execution.queue_removal.interrupt_unobserved_span();
         // Immature decision labels are interrupted, never zeros; matured
         // sufficient statistics stay and nothing is consumed twice. A fee
@@ -4071,9 +4073,12 @@ impl LearnerState {
             || matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
         {
             self.exit_depth.interrupt();
+            self.touch_depth.interrupt();
         }
-        if !depth_gap { self.exit_depth.observe(before, after); }
-        self.touch_depth.observe(after);
+        if !depth_gap {
+            self.exit_depth.observe(before, after);
+            self.touch_depth.observe(after);
+        }
         self.report_delay.observe(before, after, event)?;
         if let Some(observation) = ZeroTimeObservation::from_transition(previous, sequence, hash, before, event, after) {
             self.latest_zero_time_observation = Some(observation);
@@ -4303,6 +4308,9 @@ struct Status<'a> {
     /// forecasts per reducing side, the touch law's moves per side.
     exit_depth_censored: exit_value::ExitCensoring,
     touch_depth_censored: [u64; 2],
+    touch_depth_retained: [[usize; 2]; 2],
+    touch_depth_expired: u64,
+    touch_depth_budget_refusals: u64,
     inventory_exits: &'a InventoryExitStatistics,
     latest_zero_time_observation: Option<&'a ZeroTimeObservation>,
     published_model: Option<&'a str>,
@@ -5413,6 +5421,9 @@ impl ControlSolver {
                 exit_depth_scores: current.exit_depth.score(),
                 exit_depth_censored: current.exit_depth.censored(),
                 touch_depth_censored: current.touch_depth.censored(),
+                touch_depth_retained: current.touch_depth.retained(),
+                touch_depth_expired: current.touch_depth.expired(),
+                touch_depth_budget_refusals: current.touch_depth.budget_refusals(),
                 inventory_exits: &current.inventory_exits,
                 latest_zero_time_observation: current.latest_zero_time_observation.as_ref(),
                 published_model: last_publication.as_ref().map(|p| p.model_sha256.as_str()),

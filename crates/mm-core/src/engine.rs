@@ -3307,7 +3307,7 @@ impl State {
         let partition = if projection.is_some() { &coarse } else { proposed };
         let law_started = std::time::Instant::now();
         let refused_before = work.refusals();
-        let mut law = kernel::market_events::ProductionLaw::from_model(model, mark, tick, partition, Some(&self.condition_cache), work)
+        let mut law = kernel::market_events::ProductionLaw::from_model(model, mark, tick, contract.units().lot, partition, Some(&self.condition_cache), work)
             .map_err(|reason| format!("{reason} (stage event law after {} ns, {} exposure stays, {} leaves)",
                 law_started.elapsed().as_nanos(), model.market.conditional_exposure.points.len(), partition.boxes.len()))?;
         // Monetary rows still require full identity. Only the physical
@@ -3938,6 +3938,8 @@ impl State {
 
     /// The installed model binds the current instrument and money contract.
     pub(crate) fn check_model_contract(&self, model: &Model) -> Result<()> {
+        let units = self.config.contract.units();
+        model.execution.check_depth_units(units.tick, units.lot)?;
         if model.contract_sha256 != self.contract_identity()? {
             return Err("model money-contract identity does not match current contract".into());
         }
@@ -5084,10 +5086,11 @@ impl State {
         // residual inventory still needs the terminal cash certificate.
         let (lattice, _) = self.funded_continuation_domain(now_ns)?;
         let lots = lattice.start().unsigned_abs().max(lattice.end().unsigned_abs()).max(1);
+        let units = self.config.contract.units();
+        model.execution.check_depth_units(units.tick, units.lot)?;
         let rounds = model.execution.disposal_depth.as_ref().into_iter()
             .flat_map(|depth| depth.sides.iter().flatten())
-            .map(|side| side.probability.iter().enumerate()
-                .map(|(n, p)| (n as u64).min(lots) as f64 * p).sum::<f64>())
+            .map(|side| side.capped_mean(lots))
             .filter(|amount| amount.is_finite() && *amount > 0.0)
             .map(|amount| (lots as f64 / amount).ceil())
             .fold(1.0_f64, f64::max);

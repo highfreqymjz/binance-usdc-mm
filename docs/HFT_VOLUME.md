@@ -152,3 +152,7 @@
 ### 处置深度观测
 
 `exit_depth_censored` 中 `requested_lots` 为资金可达的历史最大需求，`admitted_lots` 为当前采集宽度，`measured_lots` 为两侧已建表宽度，空值表示尚未建表。宽度表示观测上限，实际成交仍受覆盖和排队限制。`width_changes` 记录新宽度开始计时的次数，`budget_limited_records` 按受限记录计数，`allocation_refusals` 记录分配失败，`unchanged_prefix_updates` 记录核对价量后复用成本的盘口更新。分辨率变化前后的分布样本量不能直接相加。
+
+### 触价移动观测
+
+`touch_depth_retained` 按买、卖两侧分别给出改善、退让窗口的有效样本数。`touch_depth_expired` 累计正常滚动或预算收缩淘汰的观测，`touch_depth_budget_refusals` 记录缺少可用容量而未接纳的移动，`touch_depth_censored` 按侧记录挂量归属不清的移动。预算按四个窗口的观测、不同手数及其频数、发布概率项计算元素容量，持久化树节点和并发快照额外占用内存。比较不同时段时应同时查看窗口长度和淘汰量。

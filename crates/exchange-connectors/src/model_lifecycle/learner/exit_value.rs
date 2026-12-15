@@ -242,10 +242,10 @@ impl ExitDepthLaw {
             if !(total > 0.0 && total.is_finite()) {
                 return None;
             }
-            Some(mm_core::control::model::DisposalDepthSide {
-                probability: side.seconds.iter().map(|mass| mass / total).collect(),
-                cost_support: side.cost_support.clone()?,
-            })
+            mm_core::control::model::DisposalDepthSide::new(
+                side.seconds.iter().map(|mass| mass / total).collect(),
+                side.cost_support.clone()?,
+            ).ok()
         });
         let law = mm_core::control::model::DisposalDepthLaw {
             tick_atoms, lot_atoms, sides, forgetting_per_second: self.rate,

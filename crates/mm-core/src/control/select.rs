@@ -1085,7 +1085,7 @@ pub(crate) fn fill_forecasts_of_decision(
     let mark = continuation.official_mark_risk.as_ref()
         .ok_or("Unknown: the release lacks its Official Mark risk evidence")?;
     let law = super::kernel::market_events::ProductionLaw::from_model(
-        model, mark, inputs.tick_atoms, &table.condition_partition, Some(condition_cache), work,
+        model, mark, inputs.tick_atoms, inputs.contract.units().lot, &table.condition_partition, Some(condition_cache), work,
     )?;
     // The law the decision valued (`Decision::chosen_states`); staged
     // here only for a decision that did not keep it.
