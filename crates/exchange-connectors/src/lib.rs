@@ -142,7 +142,7 @@ pub mod command_link;
 /// The Trader's model lifecycle: install the model and control snapshot the
 /// independent control Learner publishes; retire and recover epochs.
 pub mod model_lifecycle;
-/// Read-only operating-period reconciliation between two flat cuts.
+/// Read-only operating-period reconciliation from opening inventory to a flat close.
 pub mod operating_report;
 /// Quote coverage, gap attribution, latency, resources and booked
 /// economics of the running Trader, per window (#408).

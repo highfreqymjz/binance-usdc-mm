@@ -44,6 +44,7 @@
 //! until an observation sees the orders, the commands, the position or the
 //! gates change, or its review passes.
 
+use crate::operating_report::release::{Clock as ReleaseClock, InventoryRelease};
 use crate::{
     execution::SendTrace,
     runlog::{Category, Event, Latency, Reason, ResourceSample, RunLog, SegmentQuantiles, Stage},
@@ -867,6 +868,8 @@ struct Valuation {
 /// The current window and the run so far, for the status snapshot.
 #[derive(Debug, Clone, Serialize)]
 pub struct OperatingStatus {
+    pub window_inventory_release: Option<InventoryRelease>,
+    pub run_inventory_release: Option<InventoryRelease>,
     /// Totals of the current window so far, by the field names of the
     /// `operating_window` run log record. A field left out is zero.
     pub window: BTreeMap<&'static str, i128>,
@@ -951,6 +954,8 @@ pub struct OperatingMetrics {
     /// exchange-proven effect is not read yet (`note_effects`): at most the
     /// commands in flight.
     awaiting_effect: Vec<(u64, u64)>,
+    release_window: Option<ReleaseClock>,
+    release_run: Option<ReleaseClock>,
     wealth_window: Wealth,
     wealth_run: Wealth,
     resources_window: Resources,
@@ -994,6 +999,8 @@ impl OperatingMetrics {
             revalued_in_turn: false,
             inputs_pending: false,
             decidable: false,
+            release_window: Some(ReleaseClock::new(now_ns, position)),
+            release_run: Some(ReleaseClock::new(now_ns, position)),
             wealth_window: wealth,
             wealth_run: wealth,
             resources_window: resources,
@@ -1061,6 +1068,10 @@ impl OperatingMetrics {
             self.inputs_pending = true;
             self.sequence = state.sequence;
             self.book(state, latency);
+            if self.position != state.ledger.position || state.operating_ledger.first_unprojected_sequence.is_some() {
+                self.release_window = None;
+                self.release_run = None;
+            }
             self.note_requests(state);
             self.note_effects(state, now_ns, latency);
         }
@@ -1415,9 +1426,10 @@ impl OperatingMetrics {
     fn book(&mut self, state: &State, latency: &mut Latency) {
         let mut through = self.booked_through;
         let mut added = Economics::default();
-        let mut fills = Vec::new();
         let read = state.operating_ledger.visit_bookings_after(self.booked_through, |sequence, batch| {
             through = Some(sequence);
+            let prior = self.position;
+            let mut fills = 0usize;
             for trade in &batch.trades {
                 added.fees_18 = added.fees_18.saturating_add(trade.fee_delta_18);
                 if !trade.newly_booked {
@@ -1435,7 +1447,15 @@ impl OperatingMetrics {
                     }
                     continue;
                 }
-                fills.push((trade.trade_id, batch.receive_ns));
+                fills += 1;
+                match state.ledger.recorded_trade(trade.trade_id) {
+                    Some(fill) => self.fill(state, fill.side, fill.quantity, fill.price, batch.receive_ns, latency),
+                    None => {
+                        self.release_window = None;
+                        self.release_run = None;
+                        self.each(|totals| totals.unresolved_fills += 1);
+                    }
+                }
                 added.fills += 1;
                 added.gross_cash_18 = added.gross_cash_18.saturating_add(trade.gross_cash_18);
                 // A buy pays cash: its gross execution cash is negative.
@@ -1451,6 +1471,16 @@ impl OperatingMetrics {
                 }
                 self.each(|totals| totals.economics.classify(trade.maker, trade.notional_atoms, false));
             }
+            if fills != 0 {
+                // Only the net change of an indivisible batch starts or
+                // ends a spell. The FIFO attribution above remains per fill.
+                let net = i128::from(self.position) - i128::from(prior);
+                for slot in [&mut self.release_window, &mut self.release_run] {
+                    if let Some(clock) = slot && clock.batch(batch.receive_ns, net, fills).is_err() {
+                        *slot = None;
+                    }
+                }
+            }
             for booking in &batch.cash {
                 if booking.capital {
                     added.capital_18 = added.capital_18.saturating_add(booking.amount_18);
@@ -1463,18 +1493,14 @@ impl OperatingMetrics {
             }
         });
         if read.is_err() {
+            self.release_window = None;
+            self.release_run = None;
             self.each(|totals| totals.booking_read_errors += 1);
         }
         if through == self.booked_through {
             return;
         }
         self.booked_through = through;
-        for (trade_id, booked_ns) in fills {
-            match state.ledger.recorded_trade(trade_id) {
-                Some(trade) => self.fill(state, trade.side, trade.quantity, trade.price, booked_ns, latency),
-                None => self.each(|totals| totals.unresolved_fills += 1),
-            }
-        }
         self.each(|totals| {
             let e = &mut totals.economics;
             e.fills += added.fills;
@@ -2085,6 +2111,10 @@ impl OperatingMetrics {
     pub fn status(&self, state: &State, latency: &Latency, log: &RunLog) -> OperatingStatus {
         let now = self.now(state, log);
         OperatingStatus {
+            window_inventory_release: self.release_window.clone()
+                .and_then(|clock| clock.finish(self.last_ns, state.ledger.position).ok()),
+            run_inventory_release: self.release_run.clone()
+                .and_then(|clock| clock.finish(self.last_ns, state.ledger.position).ok()),
             window: Self::summary(&self.window, self.window_open_ns, &self.wealth_window, &self.resources_window, &now)
                 .into_iter()
                 .collect(),
@@ -2114,7 +2144,12 @@ impl OperatingMetrics {
         // What the window ran: the service identity record, the model and
         // the control snapshot of the decision in force.
         let decision = state.last_decision.as_ref();
+        let booked_inventory_release = self.release_window.take()
+            .and_then(|clock| clock.finish(self.last_ns, state.ledger.position).ok());
+        self.release_window = state.operating_ledger.first_unprojected_sequence.is_none()
+            .then(|| ReleaseClock::new(self.last_ns, state.ledger.position));
         event = event.diagnostic(serde_json::json!({
+            "booked_inventory_release": booked_inventory_release,
             "requests": self.requests(state),
             "service_identity": state.service_identity,
             "model_sha256": decision.map(|record| &record.decision.model_sha256),

@@ -7,6 +7,7 @@
 //! read at that cut; venue-flagged Maker notional, the realized rates per
 //! elapsed second, and what cannot be attributed.
 mod outcomes;
+pub(crate) mod release;
 mod volume;
 use crate::Result;
 use mm_core::joint::controller::Identity;
@@ -17,6 +18,10 @@ use std::path::Path;
 #[derive(Serialize)]
 pub struct Report {
     pub post_outcomes: outcomes::PostOutcomes,
+    /// Same two cuts as capital_mean_money. Position only, no claim about
+    /// outstanding commands or exchange-time inventory between receipts.
+    pub booked_inventory_release: Option<release::InventoryRelease>,
+    pub inventory_release_error: Option<String>,
     pub execution_volume: volume::Volume,
     /// WAL deltas in recording order, including late changes to pre-period fills.
     pub execution_changes: Vec<ExecutionChange>,
@@ -277,7 +282,10 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding, evidence: Opt
         &closing_anchor.chain_sha256, evidence)?;
     let mut execution_changes = Vec::new();
     let mut bookings = BTreeMap::<u64, TradeBooking>::new();
+    let mut release = Ok::<_, String>(release::Clock::new(opening.completed_ns, opening.position));
     projection.visit_bookings(|sequence, batch| {
+        let before = booked_fills;
+        let mut net = 0i128;
         if sequence <= opening_sequence || sequence > closing_sequence {
             return Err("operating booking is outside the closing reconciliation range".into());
         }
@@ -309,6 +317,11 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding, evidence: Opt
                 }
                 continue;
             }
+            if !matches!(fill.side, -1 | 1) || fill.quantity <= 0 {
+                return Err("invalid booked fill side or quantity".into());
+            }
+            net = net.checked_add(i128::from(fill.side) * i128::from(fill.quantity))
+                .ok_or("booking batch inventory overflow")?;
             booked_fills += 1;
             cash.gross_cash_18 = trade.gross_cash_18;
             gross_18 = gross_18
@@ -319,6 +332,11 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding, evidence: Opt
             if cash.initial.replace((trade.notional_atoms, trade.maker)).is_some() {
                 return Err("operating ledger contains a duplicate initial trade booking".into());
             }
+        }
+        if booked_fills != before && let Ok(clock) = &mut release
+            && let Err(reason) = clock.batch(batch.receive_ns, net, booked_fills - before)
+        {
+            release = Err(reason);
         }
         if batch.cash.iter().any(|booking| booking.capital) {
             growth = growth.zip(batch.capital_boundary).and_then(|((base, accumulated), boundary)| {
@@ -349,6 +367,14 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding, evidence: Opt
         }
         Ok(())
     })?;
+    let (booked_inventory_release, inventory_release_error) =
+        match release.and_then(|clock| clock.finish(closing.completed_ns, closing.position)) {
+            Ok(summary) => (Some(summary), None),
+            Err(reason) => {
+                unresolved.push("inventory release could not be reconciled on the local booking clock");
+                (None, Some(reason))
+            }
+        };
     for (notional, maker) in bookings.values().filter_map(|booking| booking.initial) {
         match maker {
             Some(true) => {
@@ -406,6 +432,7 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding, evidence: Opt
     )?;
     Ok(Report {
         post_outcomes: outcomes::summarize(&commands)?,
+        booked_inventory_release, inventory_release_error,
         execution_volume, execution_changes, venue_net_equity_change_18, venue_minus_ledger_pnl_18,
         booked_notional_rate: booked_notional as f64 / atoms_scale / elapsed,
         identity: closing_state.config.contract.identity.clone(),
