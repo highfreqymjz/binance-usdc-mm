@@ -27,9 +27,9 @@ bash deploy/bin/mm-deploy.sh stop tokyo
 ```
 
 - 首次安装只准备系统账户、目录、程序和两个 systemd 单元。安装后在目标机准备 `/etc/mm/mm.env`，属主和组为 `mm:mm`，权限为 `0600`。使用普通 KEY=VALUE 行，设置 `VENUE=binance`、`SYMBOL=SOLUSDC`、`ENVIRONMENT=live` 和账户凭据。REST 使用 `BINANCE_API_KEY`、`BINANCE_API_SECRET`。使用 Ed25519 会话时按签名配置提供 `BINANCE_ED25519_API_KEY` 和 `BINANCE_ED25519_PRIVATE_KEY_PATH`。密钥留在主机上。
-- `start` 会启动实盘。首次启动读取交易所信息和包内 `live.json`，生成实例配置。恢复时沿用配置和账本。尾部处理策略由配置确定。
+- `start` 会启动实盘。首次启动读取交易所信息和包内 `live.json`，生成实例配置。恢复时沿用配置和账本。尾部处理策略由配置确定。仅空目录初始化会获得一次性建账标记，启动器在建账前消耗标记。启动中断后若主 WAL 与标记均缺失，须核实初始化和历史证据，禁止手工补标记。
 - `status` 展示已安装 Git SHA、服务、本次运行最近快照的年龄、交易授权、保护、账户、学习、报价和延迟。快照有独立水位。缺测值保留为空，历史快照不能证明当前交易资格。报价下界使用效用单位，财富变动包含估值变化。
-- `update` 在干净工作区构建，上传并复核内容。运行文件相同则保持服务原状。有变化时先用目标程序读取现有配置与已验证的账本切面，通过后安全停机、交还并复核最终账本，再切换和启动。升级可能触发撤单和平仓。拒绝恢复时不清空状态。详见[运行手册](../docs/OPERATIONS.md)。
+- `update` 在干净工作区构建，上传并复核内容。Git SHA 和运行文件均相同则保持服务原状，不重复安装。有变化时先用目标程序读取现有配置与已验证的账本切面，通过后安全停机、交还并复核最终账本，再切换和启动。升级可能触发撤单和平仓。拒绝恢复时不清空状态。详见[运行手册](../docs/OPERATIONS.md)。
 - `stop` 请求撤单、只减仓退出和核账。没有本次干净平仓凭据时保留独立保护。
 
 本地需要 Git、SSH、rsync、Python 3、项目 [Rust 工具链](rust-version)、llvm-tools、目标标准库与离线 Cargo 依赖。脚本探测目标架构和 glibc，跨平台或 glibc 不同时还需要 Zig 和 cargo-zigbuild。构建输出位于 `target/mm-releases`。目标机需要 x86_64 或 aarch64 Linux、glibc、systemd、busctl、Bash、Python 3、rsync、flock、用户管理工具和非交互 sudo。发布摘要用于完整性检查，软件版本使用 Git SHA。

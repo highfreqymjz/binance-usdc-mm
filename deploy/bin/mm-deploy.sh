@@ -347,7 +347,7 @@ verify_instance() {
 }
 
 check_env() {
-  [[ -f $env && ! -L $env && $(stat -c %U:%G:%a "$env") == mm:mm:600 ]] || { echo "missing $env (VENUE, SYMBOL, ENVIRONMENT=live, credentials)" >&2; exit 78; }
+  [[ -f $env && ! -L $env && $(stat -c %U:%G:%a "$env") == mm:mm:600 ]] || { echo "require regular $env owned by mm:mm with mode 0600" >&2; exit 78; }
 }
 
 do_start() {
@@ -523,26 +523,34 @@ preflight() {
   [[ $source =~ ^/opt/mm/releases/[0-9a-f]{64}$ ]] || exit 78
   python3 -I "$source/bin/mm-release-manifest.py" "$source" --expected "${source##*/}" \
     --machine "$(uname -m)" --production >/dev/null
-  stage_release "$1"
-  check_instance "$staged/bin"
   # Build timestamps and elapsed seconds change on a rebuild. Compare the
   # verified runtime file digests, including policy, launcher and unit files.
   local change
-  change=$(python3 -I - "$source" "$staged" <<'PYFILES'
-import json, pathlib, sys
+  change=$(python3 -I - "$source" "$1" <<'PYFILES'
+import hashlib, json, pathlib, sys
 def runtime(root):
-    files = json.loads((pathlib.Path(root) / "manifest.json").read_bytes())["files"]
-    return {k:v for k,v in files.items() if k != "build-provenance.json"}
+    # The upload was verified over SSH. Rebind the comparison to that exact
+    # manifest before deciding whether a permanent installation is needed.
+    root = pathlib.Path(root)
+    raw = (root / "manifest.json").read_bytes()
+    if hashlib.sha256(raw).hexdigest() != root.name:
+        sys.exit("release identity changed during preflight")
+    manifest = json.loads(raw)
+    files = manifest["files"]
+    return manifest["source_commit"], {k:v for k,v in files.items() if k != "build-provenance.json"}
 print("same" if runtime(sys.argv[1]) == runtime(sys.argv[2]) else "changed")
 PYFILES
   )
   if [[ $change == same ]]; then
+    check_instance "$source/bin"
     verify_instance
     echo "runtime unchanged; services and ledger untouched"
     do_status
     exit 0
   fi
   [[ $change == changed ]] || exit 78
+  stage_release "$1"
+  check_instance "$staged/bin"
   if [[ -e $dir/emergency/core.wal ]]; then
     recovery_check "$dir/emergency/core.wal"
   else
