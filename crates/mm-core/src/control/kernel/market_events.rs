@@ -81,9 +81,8 @@ impl ShiftLaw {
 /// the weighted pairs over their weighted covered receipt intervals (the
 /// venue's discrete update clock read as an exponential clock of the same
 /// mean: the declared clock approximation), and each closing basis
-/// 2M − (bid + ask) has its weighted share. While pairs without a closing
-/// BBO weigh more than the rounding of the weighted sum, the law is Unknown,
-/// never a basis imputed from another receipt.
+/// 2M − (bid + ask) has its weighted share. The learner censors gaps before
+/// forming either the arrival clock or the conditional distribution.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub(crate) struct MarkUpdateLaw {
     pub rate: f64,
@@ -95,19 +94,11 @@ pub(crate) struct MarkUpdateLaw {
 impl MarkUpdateLaw {
     pub(crate) fn of(statistics: Option<&crate::control::mark_risk::MarkUpdateStatistics>) -> Result<Self> {
         let statistics = statistics.ok_or("Unknown: no Official Mark receipt pairs")?;
+        statistics.validate(statistics.through_sequence)?;
         let based: f64 = statistics.bases.iter().map(|(_, weight)| weight).sum();
         let rate = statistics.weight / statistics.seconds;
-        if !rate.is_finite() || rate <= 0.0 || !based.is_finite()
-            || !statistics.without_basis.is_finite() || statistics.without_basis < 0.0
-            || statistics.bases.iter().any(|&(_, w)| !w.is_finite() || w < 0.0)
-        {
-            return Err("Unknown: invalid Official Mark update law".into());
-        }
-        if statistics.without_basis > 64.0 * f64::EPSILON * statistics.weight * (statistics.bases.len() as f64 + 2.0) {
-            return Err("Unknown: an Official Mark receipt without its BBO".into());
-        }
-        if !(statistics.seconds.is_finite() && statistics.seconds > 0.0 && based > 0.0) {
-            return Err("Unknown: Official Mark receipts cover no time".into());
+        if !rate.is_finite() || rate <= 0.0 {
+            return Err("Unknown: invalid Official Mark update rate".into());
         }
         Ok(Self {
             rate,
@@ -1412,7 +1403,7 @@ pub(crate) fn reduction_marks(
     // The filled lots leave the tracked opposite best; a best they empty
     // drops to zero external lots and the completion of the event's levels
     // moves it away by the shift law and sets the new level
-    // (`Levels::complete`), so no lots remain at a price that holds none.
+    // (`ProductionLaw::complete`), so no lots remain at a price that holds none.
     let take_touch = |filled: u64, changes: &mut Vec<Change>| {
         if let Some(available) = state.core.touch_lots[1 - side]
             && filled > 0
@@ -1549,12 +1540,7 @@ fn saturated_tail(
                 let weight = mass * probability.midpoint();
                 if weight > 0.0 {
                     total += weight;
-                    if marks.len() == marks.capacity() {
-                        let extra = marks.capacity().max(1);
-                        crate::control::inventory::reserve_solver_items::<(crate::joint::response::AlignedTradeMark, Interval)>(work, extra)?;
-                        marks.try_reserve_exact(extra)
-                            .map_err(|_| crate::control::inventory::allocation_refused(work, "tail marks"))?;
-                    }
+                    crate::control::inventory::reserve_push(work, &mut marks, "tail marks")?;
                     marks.push((*mark, Interval::point(weight)));
                 }
             }
@@ -1826,6 +1812,8 @@ impl ProductionLaw<'_> {
                 return Err("Unknown: trade quantity range has uncovered joint mark mass".into());
             }
             if resolved_mass == 0. {
+                drop(tail);
+                work.release_scratch(tail_bytes);
                 out.push(PredictedEvent { rate: 0., marks: Vec::new() });
                 continue;
             }
@@ -1838,7 +1826,6 @@ impl ProductionLaw<'_> {
             // print through the whole own order and level, the tail of the
             // range) merge in `predict` instead of being enumerated apart.
             let mut event_marks: Vec<JointMark> = Vec::new();
-            let mut reserved_marks = 0u64;
             for (entry, (_lots, shares, mass)) in resolved.enumerate() {
                 let share = mass / resolved_mass;
                 let tail = tail_entry.filter(|(index, ..)| *index == entry).map(|(_, from, mass)| (from, mass));
@@ -1892,12 +1879,7 @@ impl ProductionLaw<'_> {
                     let required = event_marks.len().checked_add(service.len()).ok_or("service mark count overflow")?;
                     if required > event_marks.capacity() {
                         let capacity = required.max(event_marks.capacity().saturating_mul(2));
-                        // Both buffers may be live during reallocation.
-                        crate::control::inventory::reserve_solver_items::<JointMark>(work, capacity)?;
-                        event_marks.try_reserve_exact(capacity - event_marks.len())
-                            .map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: trade marks"))?;
-                        work.release_scratch(reserved_marks);
-                        reserved_marks = (capacity * std::mem::size_of::<JointMark>()) as u64;
+                        crate::control::inventory::grow_buffer(work, &mut event_marks, capacity, "trade marks")?;
                     }
                     // Serve + OwnLevelRemove + LevelRemove + EconomicBbo.
                     crate::control::inventory::reserve_solver_items::<[Change; 4]>(work, service.len())?;
@@ -2345,19 +2327,28 @@ impl ProductionLaw<'_> {
     /// the law's immediate share (the report carries the cumulative executed
     /// quantity, so it reports every unreported fill of the side), and is
     /// delayed otherwise.
-    fn report_split(&self, state: &ModelState, mark: JointMark, out: &mut Vec<JointMark>) -> Result<()> {
+    fn report_split(&self, state: &ModelState, mark: JointMark, out: &mut Vec<JointMark>, work: &mut dyn SolverWork, original_len: usize) -> Result<()> {
+        let mut emit = |mark: JointMark| -> Result<()> {
+            work.charge(1)?;
+            // An unchanged mark moves the input buffer. All branches
+            // that clone it append a level change or an immediate report.
+            if mark.changes.len() > original_len {
+                crate::control::inventory::reserve_solver_items::<Change>(work, mark.changes.capacity())?;
+            }
+            crate::control::inventory::reserve_push(work, out, "display and fill report support")?;
+            out.push(mark);
+            Ok(())
+        };
         // A reduction's execution is split by its own report (`reduction_marks`).
         if mark.changes.iter().any(|change| matches!(change, Change::Reduction { .. })) {
-            out.push(mark);
-            return Ok(());
+            return emit(mark);
         }
         let next = state_after_mark(state, &mark)?;
         let filled: Vec<usize> = (0..2).filter(|&side| {
             next.unreported[side].map(|unreported| unreported.lots) > state.core.unreported[side].map(|unreported| unreported.lots)
         }).collect();
         if filled.is_empty() {
-            out.push(mark);
-            return Ok(());
+            return emit(mark);
         }
         let law = self.report.ok_or("Unknown: no fill report clock")?;
         let immediate = law.immediate_share();
@@ -2379,7 +2370,7 @@ impl ProductionLaw<'_> {
             }
             variants = split;
         }
-        out.extend(variants);
+        for variant in variants { emit(variant)?; }
         Ok(())
     }
 
@@ -2511,36 +2502,10 @@ impl ProductionLaw<'_> {
     /// or was filled) moves away by the shift law's moves of that side
     /// alone, with the new level from the worsened law. Probabilities
     /// multiply; the mark keeps its rate.
-    fn complete(&self, state: &ModelState, mark: JointMark, out: &mut Vec<JointMark>, depth: u8) -> Result<()> {
-        Levels { touch: self.touch, shift: self.shift, tick_atoms: self.tick_atoms }.complete(state, mark, out, depth)
-    }
-}
-
-/// Apply the economic changes needed to resolve reports and displayed depth.
-fn state_after_mark(state: &ModelState, mark: &JointMark) -> Result<super::joint_fill::State> {
-    let mut next = state.core;
-    for &change in &mark.changes {
-        if let Change::EconomicBbo(bbo) = change {
-            next.economic_bbo_atoms = bbo;
-        } else if !matches!(change, Change::OfficialMark { .. }) {
-            next.apply_change([0; 2], change)?;
-        }
-    }
-    Ok(next)
-}
-
-/// The public laws that complete a mark's displayed levels.
-pub(crate) struct Levels<'a> {
-    pub touch: Option<&'a crate::control::model::TouchDepthLaw>,
-    pub shift: &'a std::result::Result<ShiftLaw, String>,
-    pub tick_atoms: i64,
-}
-
-impl Levels<'_> {
-    pub(crate) fn complete(&self, state: &ModelState, mark: JointMark, out: &mut Vec<JointMark>, depth: u8) -> Result<()> {
+    fn complete(&self, state: &ModelState, mark: JointMark, out: &mut Vec<JointMark>, depth: u8, work: &mut dyn SolverWork, original_len: usize) -> Result<()> {
+        work.charge(mark.changes.len().saturating_add(1))?;
         if state.core.touch_lots == [None; 2] && state.core.own_level == [None; 2] {
-            out.push(mark);
-            return Ok(());
+            return self.report_split(state, mark, out, work, original_len);
         }
         let next = state_after_mark(state, &mark)?;
         let before = bbo_ticks(state, self.tick_atoms, "a displayed level")?;
@@ -2566,7 +2531,7 @@ impl Levels<'_> {
                     } else {
                         handed.changes.push(Change::OwnLevelSet { side, level: Some(level) });
                     }
-                    return self.complete(state, handed, out, depth);
+                    return self.complete(state, handed, out, depth, work, original_len);
                 }
                 if let (Some(price), Some(lots)) = (next.own_level_price(side), next.touch_lots[side])
                     && price == before[side] && beyond(side, price, after[side])
@@ -2575,7 +2540,7 @@ impl Levels<'_> {
                     handed.changes.push(Change::OwnLevelSet {
                         side, level: Some(super::joint_fill::OwnLevel { price_ticks: price, lots }),
                     });
-                    return self.complete(state, handed, out, depth);
+                    return self.complete(state, handed, out, depth, work, original_len);
                 }
             }
             if state.core.touch_lots[side].is_none() {
@@ -2593,7 +2558,7 @@ impl Levels<'_> {
                     let mut expanded = mark.clone();
                     expanded.probability *= probability;
                     expanded.changes.push(Change::LevelSet { side, lots });
-                    self.complete(state, expanded, out, depth)?;
+                    self.complete(state, expanded, out, depth, work, original_len)?;
                 }
                 return Ok(());
             }
@@ -2625,14 +2590,26 @@ impl Levels<'_> {
                     let mut expanded = mark.clone();
                     expanded.probability *= share / total;
                     expanded.changes.push(Change::EconomicBbo(Some(bbo_atoms(moved, self.tick_atoms)?)));
-                    self.complete(state, expanded, out, depth + 1)?;
+                    self.complete(state, expanded, out, depth + 1, work, original_len)?;
                 }
                 return Ok(());
             }
         }
-        out.push(mark);
-        Ok(())
+        self.report_split(state, mark, out, work, original_len)
     }
+}
+
+/// Apply the economic changes needed to resolve reports and displayed depth.
+fn state_after_mark(state: &ModelState, mark: &JointMark) -> Result<super::joint_fill::State> {
+    let mut next = state.core;
+    for &change in &mark.changes {
+        if let Change::EconomicBbo(bbo) = change {
+            next.economic_bbo_atoms = bbo;
+        } else if !matches!(change, Change::OfficialMark { .. }) {
+            next.apply_change([0; 2], change)?;
+        }
+    }
+    Ok(next)
 }
 
 /// The own price behind the best that `side`'s best cannot move past: a
@@ -3034,9 +3011,7 @@ impl ProductionLaw<'_> {
         use crate::control::value::reward_moments::RewardMoments;
         // A stopped packet is an internal boundary, never a fresh cut.
         if state.print_exit { return Ok(None); }
-        if crate::control::terminal::wealth_is_final(&state.core)
-            && state.core.unreported.iter().all(Option::is_none)
-        {
+        if crate::control::terminal::settled_wealth_is_final(&state.core) {
             return RewardMoments::deterministic(Interval::point(0.)).map(Some);
         }
         let Some(price) = self.growth else { return Ok(None) };
@@ -3099,7 +3074,7 @@ impl ProductionLaw<'_> {
         let horizon = window.duration;
         horizon.validate()?;
         if horizon.lower < 0.0 { return Err("negative first exit horizon".into()); }
-        if crate::control::terminal::wealth_is_final(&state.core) && state.core.unreported.iter().all(Option::is_none) {
+        if crate::control::terminal::settled_wealth_is_final(&state.core) {
             return Ok(Some(BoundaryCertificate { moments: RewardMoments::deterministic(Interval::point(0.0))? }));
         }
         let Some(mut growth) = self.committed_boundary(state, window, release, work)? else { return Ok(None) };
@@ -3284,15 +3259,11 @@ impl ProductionLaw<'_> {
         self.reports(state, out)?;
         // Every mark's displayed levels and fill reports, completed in place.
         let mut marks = Vec::new();
-        let mut completed = Vec::new();
         for event in &mut out[first..] {
             marks.clear();
             for mark in std::mem::take(&mut event.marks) {
-                completed.clear();
-                self.complete(state, mark, &mut completed, 0)?;
-                for mark in completed.drain(..) {
-                    self.report_split(state, mark, &mut marks)?;
-                }
+                let original_len = mark.changes.len();
+                self.complete(state, mark, &mut marks, 0, work, original_len)?;
             }
             event.marks = std::mem::take(&mut marks);
             crate::control::inventory::with_workspace(work, |_| 0,

@@ -589,20 +589,6 @@ pub fn validate_execution_freshness(execution: &crate::driver::Config) -> Result
 ///   Binance USD-M request-weight pool the same reserve (`binance_request_load::check`):
 ///   the configured budget charges every read the same `query` cost, the
 ///   venue does not.
-/// Retain the deployed admission split for the network timeout and
-/// durable hand-off. Changing it also changes the minimum protection lease.
-/// This protocol reserve is neither a performance target nor a quote clock.
-pub fn network_timeout_ms(admission_ms: u64) -> Result<u64> {
-    const ADMISSION_COMPUTE_RESERVE_MS: u64 = 5;
-    let decision = ADMISSION_COMPUTE_RESERVE_MS;
-    admission_ms.checked_sub(decision)
-        .and_then(|rest| rest.checked_sub(crate::rest::DELIVERY_SCHEDULING_MARGIN_MS))
-        .filter(|network| *network > 0)
-        .ok_or_else(|| format!(
-            "execution.maximum_admission_ms ({admission_ms}) leaves no network time after the \
-             decision share ({decision} ms) and the durable/hand-off share \
-             ({} ms)", crate::rest::DELIVERY_SCHEDULING_MARGIN_MS))
-}
 /// The one network timing contract (closeout contract §3.3), derived from
 /// the configured admission, health and cycle bounds, the venue's routes and
 /// the request budget's official limits; nothing about it is configured.
@@ -2783,13 +2769,6 @@ pub(crate) fn run_stoppable(
     report_incident_failure(engine.state().sequence);
     report
 }
-/// Longest one turn drains ingress before it serves the clock, the driver and
-/// the deadlines again.
-const MAXIMUM_DRAIN: Duration = Duration::from_millis(50);
-/// Longest idle park of the service loop between turns without evidence.
-const IDLE_PARK: Duration = Duration::from_millis(5);
-/// Shortest interval between two published status snapshots.
-const STATUS_INTERVAL: Duration = Duration::from_millis(50);
 /// The start of a stop (stop file or duration): this run's own
 /// `shutdown_requested` halt, which no reconciliation of this run may clear
 /// (only the halt the previous run left may be cleared that way), and the

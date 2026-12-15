@@ -240,6 +240,8 @@ pub struct ReleaseSolve {
     retried: bool,
     touch: Option<[i64; 4]>,
     external_touch: Touch,
+    condition_leaf: usize,
+    order_root: Option<String>,
     // Scheduling evidence only. Never authorizes use of a prior value.
     booked_trades: usize,
     retry_cursor: Option<[u64; 4]>,
@@ -265,10 +267,12 @@ pub struct ReleaseSolve {
 impl ReleaseSolve {
     /// Scheduling only. The ticker and the depth excluding own orders
     /// are distinct inputs to staging, and a round trip may end flat.
-    pub fn matches_root(&self, state: &State) -> bool {
+    pub fn matches_root(&self, state: &State, table: &crate::control::publication::ReleasedTable) -> bool {
         self.booked_trades == state.ledger.trade_count()
             && self.touch == state.last_ticker.as_ref().map(|x| [x.bid, x.bid_quantity, x.ask, x.ask_quantity])
             && state.external_touch().is_ok_and(|touch| touch == self.external_touch)
+            && state.release_order_root().is_ok_and(|root| root == self.order_root)
+            && state.release_condition_leaf(table).is_ok_and(|leaf| leaf == self.condition_leaf)
     }
 
     /// Keep only the proposal order of a refused expansion. Its rows,
@@ -3352,10 +3356,12 @@ impl State {
         // Keep the comparison window for one repricing. Continuous
         // changes must still allow the next breadth pass or rotation.
         let touch = self.last_ticker.as_ref().map(|x| [x.bid,x.bid_quantity,x.ask,x.ask_quantity]);
+        let order_root = self.release_order_root()?;
         let reprice = rolling && settlements.is_empty() && same_bookings
             && incumbent.is_some_and(|old| (!old.solve.repriced || (old.solve.stages.reserved_for_change && !old.solve.retried))
                 && old.solve.ordinary_cache.as_ref().is_some_and(|c| c.carry.is_some()
-                    && (c.identity != row_identity || touch != old.solve.touch || cut.touch != old.solve.external_touch)));
+                    && (c.identity != row_identity || touch != old.solve.touch || cut.touch != old.solve.external_touch
+                        || condition != old.solve.condition_leaf || order_root != old.solve.order_root)));
         // After a successful breadth pass, spend the next compatible
         // renewal on its unresolved frontier before widening again.
         let refine_frontier = incumbent.is_some_and(|old| same_bookings && old.solve.widened
@@ -3531,7 +3537,7 @@ impl State {
             first_missing, unbuilt_rows,
             ordinary_cache, widened, repriced: reprice, touch, external_touch: cut.touch.clone(),
             retried: reprice && incumbent.is_some_and(|old| old.solve.repriced),
-            booked_trades, retry_cursor: None, exit_proofs,
+            condition_leaf: condition, order_root, booked_trades, retry_cursor: None, exit_proofs,
             level_law_atoms, canonical_states, physical_states, generator_nonzeros,
             representation_bytes, table_bytes, currently_covered_states,
             baseline_valued, candidates_valued, candidates_total, exposure_complete, stages,
@@ -6249,6 +6255,29 @@ impl State {
             .map_err(Into::into)
     }
 
+    /// Scheduling only. A fresh reconciliation sweep alone does not change
+    /// the outstanding generations or the pending-command support.
+    pub fn release_order_root(&self) -> Result<Option<String>> {
+        if self.active_orders().len() == 0 && self.pending_commands().next().is_none() {
+            return Ok(None);
+        }
+        self.execution_fingerprint(&()).map(Some)
+    }
+
+    /// Project the same decayed excitation and features as the live reader.
+    /// This is a scheduling key, never a substitute for the live law checks.
+    pub fn release_condition_leaf(&self, table: &crate::control::publication::ReleasedTable) -> Result<usize> {
+        let boxes = &table.condition_partition.boxes;
+        if boxes.len() == 1 && boxes[0].lower.iter().chain(&boxes[0].upper).all(Option::is_none) {
+            return Ok(0);
+        }
+        let model = self.model.as_deref().ok_or("no installed model")?;
+        let market = self.market.as_deref().ok_or("no market state")?;
+        let memory = Self::decayed_memory(model, market, self.clock_ns)?;
+        let rates = crate::control::condition::intensities(&model.market.parameters, &memory, &market.features)?;
+        table.condition_partition.project(&rates)
+    }
+
     fn execution_fingerprint(&self, sweep: &impl Serialize) -> Result<String> {
         let orders = SerializeIterator(self.active_orders().map(|(id, order)| (
             *id, order.generation, order.price, order.order.total, order.order.filled,
@@ -7656,13 +7685,7 @@ impl State {
                 limits,
                 command_costs,
             } => {
-                let fresh = crate::request_budget::ManagedRequests::new(
-                    *version,
-                    limits.clone(),
-                    command_costs.clone(),
-                )?;
-                self.requests.budget.reconfigure(*version, limits.clone())?;
-                self.requests.command_costs = fresh.command_costs;
+                self.requests.reconfigure(*version, limits, command_costs)?;
                 self.health = None;
                 self.safety.health = None;
             }
@@ -9473,7 +9496,7 @@ pub struct Engine {
     before_fact: Option<BeforeFact>,
     /// In-process learning: sees every accepted record once, in WAL order,
     /// with the states before and after it (never journaled).
-    observer: Option<Box<dyn CommitObserver>>,
+    observer: Option<CommitObserver>,
     checkpoint_requested: bool,
 }
 /// The single writer's learning entry (final design §1): every accepted
@@ -9481,9 +9504,8 @@ pub struct Engine {
 /// chain order. Called on the event thread after the record joins the
 /// chain, which gives up the event: the observer hands it on and does no
 /// learning work on this thread.
-pub trait CommitObserver: Send {
-    fn observe(&mut self, sequence: u64, chain_hash: [u8; 32], event: Event, after: &Arc<State>);
-}
+type CommitObserver = Box<dyn FnMut(u64, [u8; 32], Event, &Arc<State>) + Send>;
+
 /// When the engine writes kernel checkpoints and how many it keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -10568,9 +10590,9 @@ impl Engine {
     /// name: its result trails the head by the solve's own duration.
     pub const APPENDED_CUTS: usize = 1 << 17;
 
-    /// Attach (or detach) the in-process learning observer.
-    pub fn set_observer(&mut self, observer: Option<Box<dyn CommitObserver>>) {
-        self.observer = observer;
+    /// Attach the in-process learning observer.
+    pub fn set_observer(&mut self, observer: impl FnMut(u64, [u8; 32], Event, &Arc<State>) + Send + 'static) {
+        self.observer = Some(Box::new(observer));
     }
     /// The current state, shared: an immutable snapshot for background work.
     pub fn shared_state(&self) -> Arc<State> {
@@ -11349,7 +11371,7 @@ impl Engine {
         lap(4);
         self.state = Arc::new(next);
         if let Some(observer) = &mut self.observer {
-            observer.observe(sequence, hash, event, &self.state);
+            observer(sequence, hash, event, &self.state);
         }
         lap(5);
         if started.elapsed() >= std::time::Duration::from_millis(200) {

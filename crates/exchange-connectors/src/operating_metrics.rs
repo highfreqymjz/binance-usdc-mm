@@ -72,106 +72,84 @@ enum Quote {
     Resting,
 }
 
-/// Causes of a side without an order, in order of precedence: the primary
-/// cause of an interval is the first one that holds.
-#[derive(Clone, Copy)]
-#[repr(usize)]
-enum Gap {
+macro_rules! gap_fields {
+    ($($(#[$attr:meta])* $variant:ident => $cause:literal,)+) => {
+        /// The first applicable cause is primary. The others are concurrent.
+        #[derive(Clone, Copy)]
+        #[repr(usize)]
+        enum Gap {
+            $($(#[$attr])* $variant,)+
+        }
+        const GAP_COUNT: usize = [$($cause),+].len();
+        const GAP_FIELDS: [[(&str, &str); GAP_COUNT]; 2] = [
+            [$((concat!("ask_gap_", $cause, "_ns"), concat!("ask_with_", $cause, "_ns"))),+],
+            [$((concat!("bid_gap_", $cause, "_ns"), concat!("bid_with_", $cause, "_ns"))),+],
+        ];
+    };
+}
+gap_fields! {
     /// The mandate does not authorize quoting this side.
-    SideNotAuthorized,
+    SideNotAuthorized => "side_not_authorized",
     /// No complete flat reconciliation has opened the operating period.
-    PeriodNotOpen,
+    PeriodNotOpen => "period_not_open",
     /// The book is invalid or its feed is not usable.
-    FeedGap,
+    FeedGap => "feed",
     /// Private or account facts are missing, unusable or unconfirmed, or an
     /// authority source (exchange rules, server clock) is faulted.
-    AccountGap,
+    AccountGap => "account",
     /// A halt is latched.
-    Halted,
+    Halted => "halted",
     /// The venue rate-limit cooldown blocks every request.
-    RequestCooldown,
+    RequestCooldown => "request_cooldown",
     /// The deadman is not armed or its renewal is due: the engine schedules
     /// the renewal before any decision.
-    Deadman,
+    Deadman => "deadman",
     /// No usable model: none installed, faulted, unavailable or expired.
-    ModelUnavailable,
+    ModelUnavailable => "model_unavailable",
     /// No control snapshot is installed.
-    ControlMissing,
+    ControlMissing => "control_missing",
     /// The installed control snapshot does not cover now or its review expired.
-    ControlExpired,
+    ControlExpired => "control_expired",
     /// A command is prepared or in flight (one command per decision).
-    CommandInFlight,
+    CommandInFlight => "command_in_flight",
     /// A review is due and its record is not applied yet: the search is
     /// queued or running, or its result waits for the event thread.
-    DecisionPending,
+    DecisionPending => "decision_pending",
     /// No applied decision stands for the current orders and no review is
     /// due: the engine has scheduled nothing to decide. Not a compute gap.
-    NoReviewDue,
+    NoReviewDue => "no_review_due",
     /// The last decision left prices of this side unvalued at its deadline,
     /// or stopped before reaching the side.
-    SearchUncovered,
+    SearchUncovered => "search_uncovered",
     /// The last decision ended Unknown, was refused, or reported no scan.
-    DecisionUnknown,
+    DecisionUnknown => "decision_unknown",
     /// The last decision generated a post of this side and left it out (not
     /// legal, not admitted, or its inputs failed), or chose a candidate
     /// that prepared no command.
-    CandidateRefused,
+    CandidateRefused => "candidate_refused",
     /// Every post price of this side in reach had no legal quantity (the
     /// inventory room is below the venue minimum) and none was valued.
-    NoLegalQuantity,
+    NoLegalQuantity => "no_legal_quantity",
     /// The last decision generated no post price of this side.
-    NoCandidate,
+    NoCandidate => "no_candidate",
     /// The last decision valued a post of this side whose B sign its
     /// numerical error leaves open (Â + ε > 0 ≥ Â − ε, or an empirical
     /// error), and kept the baseline (`LiveStatus::numerical_unresolved_posts`,
     /// final design §6.3 数值未分辨). Before `EvaluatedNoAction`: a side
     /// whose valued posts include an unresolved one was not shown to have
     /// no positive B.
-    NumericallyUnresolved,
+    NumericallyUnresolved => "numerically_unresolved",
     /// The last decision valued this side's post prices, or excluded them
     /// by the proven upper bound, and kept the baseline: no positive B.
-    EvaluatedNoAction,
+    EvaluatedNoAction => "evaluated_no_action",
     /// A retained omission of a post of this side has no applicable law or
     /// value (`OmissionCode::UnvaluedModel` on a `Candidate` whose joint
     /// legs post this side). Last in precedence: a side that also had
     /// valued posts without a positive B is primarily `EvaluatedNoAction`,
     /// and this stays concurrent. The decision retains at most four
     /// omissions, so this is a lower bound.
-    ConditionMissing,
+    ConditionMissing => "condition_missing",
 }
-const GAP_COUNT: usize = 21;
-macro_rules! gap_fields {
-    ($($cause:literal),*) => {
-        [
-            [$((concat!("ask_gap_", $cause, "_ns"), concat!("ask_with_", $cause, "_ns"))),*],
-            [$((concat!("bid_gap_", $cause, "_ns"), concat!("bid_with_", $cause, "_ns"))),*],
-        ]
-    };
-}
-/// Per side and cause: the primary total and the concurrent total.
-const GAP_FIELDS: [[(&str, &str); GAP_COUNT]; 2] = gap_fields!(
-    "side_not_authorized",
-    "period_not_open",
-    "feed",
-    "account",
-    "halted",
-    "request_cooldown",
-    "deadman",
-    "model_unavailable",
-    "control_missing",
-    "control_expired",
-    "command_in_flight",
-    "decision_pending",
-    "no_review_due",
-    "search_uncovered",
-    "decision_unknown",
-    "candidate_refused",
-    "no_legal_quantity",
-    "no_candidate",
-    "numerically_unresolved",
-    "evaluated_no_action",
-    "condition_missing"
-);
 /// The no-quote reasons of the final design §6.3 that a structured cause
 /// gives today, plus the empty time no structured cause names: 无正 B、真实
 /// 非法、条件缺失、V 不适用、数值未分辨、计算预算、未决责任、保护. Each side's

@@ -12,7 +12,7 @@ import struct
 import sys
 
 REQUIRED = {
-    "bin/exchange-connectors", "abi.json", "build-provenance.json",
+    "bin/exchange-connectors", "live.json", "abi.json", "build-provenance.json",
     *("bin/" + name for name in (
         "mm-real-run",
         "mm-real-stop", "mm-watchdog-run", "mm-watchdog-stop",

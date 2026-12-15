@@ -72,11 +72,25 @@ impl PriceQuotient {
         rows: &[RewardRow], terminal: &[RewardMoments], indicator: Option<&[f64]>,
         work: &mut dyn SolverWork,
     ) -> Result<Self> {
+        use crate::control::inventory::{vec_heap, with_workspace};
+        with_workspace(work, |result: &Self| {
+            result.families.iter().fold(vec_heap(&result.index).saturating_add(vec_heap(&result.families)),
+                |bytes, family| bytes.saturating_add(vec_heap(&family.cash)))
+        }, |work| Self::build_inner(rows, terminal, indicator, work))
+    }
+
+    fn build_inner(
+        rows: &[RewardRow], terminal: &[RewardMoments], indicator: Option<&[f64]>,
+        work: &mut dyn SolverWork,
+    ) -> Result<Self> {
         let n = rows.len();
-        reserve_solver_items::<(usize, [(u64, usize); 2])>(work, n)?;
+        reserve_solver_items::<(usize, usize, (u64, usize))>(work, n)?;
         let mut index = vec![usize::MAX; n];
         let mut families = Vec::<Family>::new();
-        let mut candidates = std::collections::HashMap::with_capacity(n);
+        // At most one anchor per input row. Keep the complete hash in
+        // each link so bucket collisions cannot hide another anchor.
+        let mut heads = vec![usize::MAX; n];
+        let mut candidates = vec![(0u64, usize::MAX); n];
         for (i, row) in rows.iter().enumerate() {
             let Some((Some([bid, ask]), lots)) = row.price else { continue };
             work.charge(1 + row.marks.len())?;
@@ -85,8 +99,18 @@ impl PriceQuotient {
             for e in &row.marks {
                 (e.rate.to_bits(), e.rate_bounds.lower.to_bits(), e.rate_bounds.upper.to_bits(), e.target == i, e.common_cash.is_some()).hash(&mut hash);
             }
-            let source = *candidates.entry(hash.finish()).or_insert(i);
-            if i == source { continue; }
+            let hash = hash.finish();
+            let head = &mut heads[hash as usize % n];
+            let mut source = *head;
+            while source != usize::MAX && candidates[source].0 != hash {
+                work.charge(1)?;
+                source = candidates[source].1;
+            }
+            if source == usize::MAX {
+                candidates[i] = (hash, *head);
+                *head = i;
+                continue;
+            }
             let base = &rows[source];
             let Some(d) = displacement(base, row).filter(|&d| d != 0) else { continue };
             if base.marks.len() != row.marks.len()
@@ -123,21 +147,21 @@ impl PriceQuotient {
                 Slopes { a1, b1, b2 }
             };
             if id == usize::MAX {
-                if families.len() == families.capacity() {
-                    let more = families.len().max(1);
-                    reserve_solver_items::<Family>(work, more)?;
-                    families.try_reserve_exact(more).map_err(|_| "price family allocation failed")?;
-                }
+                crate::control::inventory::reserve_push(work, &mut families, "price family allocation failed")?;
                 reserve_solver_items::<Interval>(work, base.marks.len())?;
-                let cash = base.marks.iter().zip(&row.marks).map(|(a, b)|
-                    cash_slope(a, b, d).ok_or("lost affine cash certificate")
-                ).collect::<std::result::Result<Vec<_>, _>>()?;
+                let mut cash = Vec::with_capacity(base.marks.len());
+                for (a, b) in base.marks.iter().zip(&row.marks) {
+                    cash.push(cash_slope(a, b, d).ok_or("lost affine cash certificate")?);
+                }
                 index[source] = families.len();
                 families.push(Family { source, example: i, cash, flow, varying: false, current: initial, next: Slopes::zero() });
             } else if families[id].current != initial || families[id].flow != flow { continue; }
             index[i] = index[source];
         }
-        drop(candidates);
+        let scratch = crate::control::inventory::vec_heap(&candidates)
+            .saturating_add(crate::control::inventory::vec_heap(&heads));
+        drop((candidates, heads));
+        work.release_scratch(scratch);
         // Reverse dependencies compute the closed subset in one pass
         // over member edges plus one visit per invalidated dependency.
         let count = families.len();
@@ -159,11 +183,7 @@ impl PriceQuotient {
                 }
                 if dep != id && parents[dep].last() != Some(&id) {
                     let list = &mut parents[dep];
-                    if list.len() == list.capacity() {
-                        let more = list.len().max(1);
-                        reserve_solver_items::<usize>(work, more)?;
-                        list.try_reserve_exact(more).map_err(|_| "price dependency allocation failed")?;
-                    }
+                    crate::control::inventory::reserve_push(work, list, "price dependency allocation failed")?;
                     list.push(id);
                 }
             }

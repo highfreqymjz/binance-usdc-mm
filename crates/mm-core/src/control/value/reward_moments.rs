@@ -534,7 +534,7 @@ fn reward_partition(
     use std::hash::{Hash, Hasher};
     let n = rows.len();
     if n < 2 { return Ok(None); }
-    reserve_solver_items::<([usize; 4], [(u64, usize); 2])>(work, n)?;
+    reserve_solver_items::<[usize; 5]>(work, n)?;
     reserve_solver_items::<(usize, bool, bool)>(work, n)?;
     let mut child = vec![usize::MAX; n];
     let mut split = vec![false; n];
@@ -543,11 +543,11 @@ fn reward_partition(
     let mut next = vec![0; n];
     let mut representatives = Vec::with_capacity(n);
     let mut links = vec![usize::MAX; n];
-    let mut heads = std::collections::HashMap::<u64, usize>::with_capacity(n);
+    let mut heads = vec![usize::MAX; n];
     let bits = |x: Interval| (x.lower.to_bits(), x.upper.to_bits());
     let mut classes = 0;
     loop {
-        heads.clear();
+        heads.fill(usize::MAX);
         representatives.clear();
         child.fill(usize::MAX);
         split.fill(false);
@@ -589,9 +589,10 @@ fn reward_partition(
                 parent.hash(&mut hash);
                 for edge in signature(i) { edge.0.hash(&mut hash); }
             }
-            let head = heads.entry(hash.finish()).or_insert(usize::MAX);
+            let head = &mut heads[hash.finish() as usize % n];
             let mut j = *head;
             while j != usize::MAX {
+                work.charge(1)?;
                 let equivalent = if classes == 0 {
                     key(i) == key(j)
                 } else {
@@ -639,7 +640,11 @@ fn uniformize_certified(
 ) -> Result<(Vec<(Vec<Option<RewardMoments>>, PoissonMomentError)>, Option<Vec<Option<SideColumns>>>)> {
     use crate::control::inventory::reserve_solver_items;
     stages.certified_rows = stages.certified_rows.saturating_add(rows.len());
-    let (grid, probability) = if let Some((map, sources)) = reward_partition(rows, &terminal, indicator, work)? {
+    use crate::control::inventory::{vec_heap, with_workspace};
+    let partition = with_workspace(work, |partition: &Option<(Vec<usize>, Vec<usize>)>| {
+        partition.as_ref().map_or(0, |(map, sources)| vec_heap(map).saturating_add(vec_heap(sources)))
+    }, |work| reward_partition(rows, &terminal, indicator, work))?;
+    let (grid, probability) = if let Some((map, sources)) = partition {
         work.charge(map.len().saturating_mul(times.len()))?;
         if let Some(index) = &mut physical {
             for row in index {

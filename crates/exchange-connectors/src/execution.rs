@@ -145,10 +145,7 @@ fn prepare(binding: &Binding, state: &State, intent: &mm_core::engine::Intent) -
 
 /// The parameters of a durable command, named as both transports name them.
 fn command_parameters(binding: &Binding, state: &State, command: &Command) -> Result<BTreeMap<String, String>> {
-    if let Action::Post { side, price, lots, .. } = &command.action {
-        if !matches!(side, -1 | 1) {
-            return Err("invalid wire side".into());
-        }
+    if let Action::Post { price, lots, .. } = &command.action {
         let units = binding.contract.units();
         binding.contract.limits.check(
             price.checked_mul(units.tick).ok_or("wire price overflow")?,
@@ -193,7 +190,7 @@ fn command_parameters(binding: &Binding, state: &State, command: &Command) -> Re
             p.insert("newClientOrderId".into(), binding.client_id(key.id)?);
             p.insert("type".into(), "LIMIT".into());
             p.insert("timeInForce".into(), "GTX".into());
-            order_fields(&mut p, binding, *side, qty(*lots)?, Some(price(*limit)?));
+            order_fields(&mut p, binding, *side, qty(*lots)?, Some(price(*limit)?))?;
         }
         Action::Amend {
             key,
@@ -214,7 +211,7 @@ fn command_parameters(binding: &Binding, state: &State, command: &Command) -> Re
                 i8::try_from(order.order.side).map_err(|_| "invalid side")?,
                 qty(*total_lots)?,
                 Some(price(*limit)?),
-            );
+            )?;
         }
         Action::Reduce { side, lots, limit } => {
             if (limit.is_some() && !caps.reduce_only_limit)
@@ -241,7 +238,7 @@ fn command_parameters(binding: &Binding, state: &State, command: &Command) -> Re
                 *side,
                 qty(*lots)?,
                 limit.map(price).transpose()?,
-            );
+            )?;
         }
     }
     Ok(p)
@@ -252,12 +249,13 @@ fn order_fields(
     side: i8,
     qty: String,
     price: Option<String>,
-) {
+) -> Result<()> {
     p.insert(
         "side".into(),
         match side {
             1 => "BUY",
-            _ => "SELL",
+            -1 => "SELL",
+            _ => return Err("invalid wire side".into()),
         }
         .into(),
     );
@@ -266,6 +264,7 @@ fn order_fields(
     if let Some(price) = price {
         p.insert("price".into(), price);
     }
+    Ok(())
 }
 pub struct DispatchOptions<'a> {
     pub accounting_time: TimeRange,
@@ -395,7 +394,7 @@ pub(crate) fn receipt_of(
 ) -> Result<Receipt> {
     use crate::outcome::{Operation, Verdict, classify};
     let action = &state.commands.get(&id).ok_or("unknown command")?.command.action;
-    match classify(binding, Operation::of(action), response) {
+    match classify(binding, Operation::of(action, id), response) {
         Verdict::NotExecuted(rule) => Ok(refusal(id, evidence_hash.into(), Some(rule))),
         // An immediate order is only complete with its executions and final
         // state; the acknowledgement alone would leave it looking live.

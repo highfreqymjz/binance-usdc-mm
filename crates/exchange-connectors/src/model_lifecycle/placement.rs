@@ -72,18 +72,13 @@ struct Core {
     outside: usize,
 }
 
-/// The decision from read values, a pure function: `allowed` CPU numbers,
-/// `topology(cpu)` = (package, core id, siblings), `interrupts(cpu)`.
-fn decide(
-    allowed: &[u32],
-    topology: &dyn Fn(u32) -> Option<(u32, u32, Vec<u32>)>,
-    interrupts: &dyn Fn(u32) -> u64,
-) -> (Placement, Option<(u32, Vec<u32>)>) {
+fn decide(allowed: &[u32]) -> Plan {
+    let interrupts = host::interrupts();
     let count = allowed.len() as u32;
     let mut cores: Vec<Core> = Vec::new();
     for &cpu in allowed {
-        let Some((package, core, siblings)) = topology(cpu) else {
-            return (Placement::unpinned(PlacementReason::TopologyUnreadable, count, 0), None);
+        let Some((package, core, siblings)) = host::topology(cpu) else {
+            return Plan { placement: Placement::unpinned(PlacementReason::TopologyUnreadable, count, 0), sets: None };
         };
         match cores.iter_mut().find(|known| known.package == package && known.core == core) {
             Some(known) => known.threads.push(cpu),
@@ -99,9 +94,9 @@ fn decide(
     let whole: Vec<&Core> = cores.iter().filter(|core| core.outside == 0).collect();
     let physical = whole.len() as u32;
     if whole.len() < 2 {
-        return (Placement::unpinned(PlacementReason::TooFewPhysicalCores, count, physical), None);
+        return Plan { placement: Placement::unpinned(PlacementReason::TooFewPhysicalCores, count, physical), sets: None };
     }
-    let load = |core: &Core| core.threads.iter().map(|&cpu| interrupts(cpu)).fold(0u64, u64::saturating_add);
+    let load = |core: &Core| core.threads.iter().filter_map(|cpu| interrupts.get(cpu).copied()).fold(0u64, u64::saturating_add);
     let chosen = whole.iter().min_by(|a, b| load(a).cmp(&load(b)).then(a.threads[0].cmp(&b.threads[0])))
         .expect("at least two whole cores");
     let event = chosen.threads[0];
@@ -114,7 +109,7 @@ fn decide(
         idle_siblings: (chosen.threads.len() - 1) as u32,
         other_cpus: others.len() as u32,
     };
-    (placement, Some((event, others)))
+    Plan { placement, sets: Some((event, others)) }
 }
 
 /// The plan: the reported placement and, when pinned, the event CPU and
@@ -178,10 +173,6 @@ mod host {
     /// Interrupts per CPU since boot: the header names the CPU columns.
     pub(super) fn interrupts() -> BTreeMap<u32, u64> {
         let Ok(text) = std::fs::read_to_string("/proc/interrupts") else { return BTreeMap::new() };
-        parse_interrupts(&text)
-    }
-
-    pub(super) fn parse_interrupts(text: &str) -> BTreeMap<u32, u64> {
         let mut lines = text.lines();
         let Some(header) = lines.next() else { return BTreeMap::new() };
         let columns: Vec<u32> = header.split_whitespace()
@@ -219,9 +210,7 @@ fn plan() -> &'static Plan {
         let Some(allowed) = host::allowed() else {
             return Plan { placement: Placement::unpinned(PlacementReason::TopologyUnreadable, 0, 0), sets: None };
         };
-        let interrupts = host::interrupts();
-        let (placement, sets) = decide(&allowed, &host::topology, &|cpu| interrupts.get(&cpu).copied().unwrap_or(0));
-        Plan { placement, sets }
+        decide(&allowed)
     })
 }
 

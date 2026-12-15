@@ -192,7 +192,7 @@ impl ReactivePolicy for AbsorbingContinuation<'_> {
     fn finite_commitment(&self) -> bool { true }
 
     fn wealth_is_final(&self, state: &super::kernel::joint_fill::State) -> bool {
-        super::terminal::wealth_is_final(state) && state.unreported.iter().all(Option::is_none)
+        super::terminal::settled_wealth_is_final(state)
     }
 
     fn continuation_state(&self, state: ModelState) -> ModelState {
@@ -238,31 +238,6 @@ impl ReactivePolicy for AbsorbingContinuation<'_> {
             }
         }
         Ok(changes)
-    }
-}
-
-/// The venue's legal sizes of a reference command at a model state
-/// (§6.1 legal domain): at least the venue's least order at the price
-/// (tick, lot, minimum quantity and notional, `Contract::minimum_post_lots`)
-/// and at most its largest order (`LimitRules::max_quantity`), in lots.
-/// An Amend's total includes what the order already filled, which a model
-/// state does not carry: the same least size is required of the
-/// replacement's remainder, a restriction of the legal domain, never an
-/// illegal size. The mandate's Post capacity and the inventory room are
-/// the domain's own bounds (`reference::Domain::maximum_inventory_lots`).
-pub(crate) struct VenueSizes<'a> {
-    pub contract: &'a crate::contracts::Contract,
-    pub tick_atoms: i64,
-}
-
-impl super::reference::SizeRule for VenueSizes<'_> {
-    fn sizes(&self, _side: usize, price_ticks: i64, _amend: bool) -> Result<(u64, u64)> {
-        let price_atoms = price_ticks.checked_mul(self.tick_atoms).ok_or("reference command price overflow")?;
-        let least = u64::try_from(self.contract.minimum_post_lots(price_atoms)?)
-            .map_err(|_| "negative venue minimum lots")?.max(1);
-        let lot = self.contract.units().lot;
-        let most = u64::try_from(self.contract.limits.max_quantity / lot).map_err(|_| "negative venue maximum lots")?;
-        Ok((least, most))
     }
 }
 

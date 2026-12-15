@@ -438,22 +438,30 @@ fn run_cli(cli: Cli) -> Result<()> {
             std::thread::sleep(Duration::from_millis((*interval_ms).max(1)));
         },
         Mode::WsLimits { state_dir } => {
+            use exchange_connectors::binance_request_load as load;
             exchange_connectors::network::arm(state_dir)?;
             let requested_ms = exchange_connectors::rest::system_wall_ms()?;
             let answer = exchange_connectors::command_link::read_ws_rate_limits(
                 Duration::from_millis(cli.timeout_ms), cli.maximum_bytes,
             )?;
+            let windows = load::parse_ws_rate_limits(&answer["rateLimits"])?;
+            let limits: std::collections::BTreeMap<_, _> = windows.iter()
+                .filter(|(key, _)| key.starts_with(load::WS_WEIGHT_PREFIX))
+                .map(|(key, (limit, _))| (key.clone(), limit.clone())).collect();
+            if limits.is_empty() {
+                return Err("WebSocket API answer has no REQUEST_WEIGHT window".into());
+            }
             write_json(
                 &mut std::io::stdout().lock(),
                 &serde_json::json!({
                     "schema": "mm-ws-limits-v1",
                     "venue": cli.venue, "environment": cli.environment,
                     "status": answer["status"], "rate_limits": answer["rateLimits"],
-                    "counters": exchange_connectors::binance_request_load::parse_ws_rate_limits(&answer["rateLimits"])?
-                        .into_iter().map(|(dimension, (_, used))| (dimension, used))
-                        .collect::<std::collections::BTreeMap<_, _>>(),
-                    // This read's own cost in the WebSocket API weight pool.
-                    "weight_spent": {"handshake": 5, "session.status": 2},
+                    "counters": load::ws_counters(&windows),
+                    "command_costs": load::initial_costs(&limits),
+                    "limits": limits,
+                    "weight_spent": {"handshake": load::WS_HANDSHAKE.ip_weight,
+                                     "session.status": load::WS_SESSION_STATUS.ip_weight},
                     "requested_at_ms": requested_ms, "received_at_ms": exchange_connectors::rest::system_wall_ms()?,
                 }),
             )
@@ -497,6 +505,26 @@ fn run_cli(cli: Cli) -> Result<()> {
                 && payload["result"] != "error"
                 && !payload["code"].as_i64().is_some_and(|code| code < 0);
             let normalized = match (accepted, query, money_decimals) {
+                (true, Query::Instruments, _) => {
+                    use exchange_connectors::binance_request_load as load;
+                    let spec = exchange_connectors::protocol::metadata::compile(&payload, &cli.symbol, 1)?;
+                    if spec.status != "TRADING" {
+                        return Err("instrument is not trading".into());
+                    }
+                    let mut limits = load::parse_limits(&payload)?;
+                    // USD-M connection attempts per IP and inbound messages per socket.
+                    // Sharing one message window across links covers each individual socket.
+                    use mm_core::request_budget::Limit;
+                    limits.insert("ws-connect-local".into(), Limit { window_ms: 300_000, capacity: 300 });
+                    limits.insert("ws-message-local".into(), Limit { window_ms: 1_000, capacity: 10 });
+                    Some(serde_json::json!({
+                        "rules": spec.rules, "market_rules": spec.market_rules,
+                        "settlement_currency": spec.margin_asset, "price_band": spec.percent_price,
+                        "liquidation_fee_18": spec.liquidation_fee_18,
+                        "limits": limits, "command_costs": load::initial_costs(&limits),
+                        "maximum_ban_ms": mm_core::request_budget::DOCUMENTED_MAXIMUM_BAN_MS,
+                    }))
+                }
                 (true, Query::Commission, _) => {
                     let (maker, taker) =
                         exchange_connectors::fees::commission_for_symbol(&cli.symbol, &r.body)?;

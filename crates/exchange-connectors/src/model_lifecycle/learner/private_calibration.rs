@@ -798,6 +798,37 @@ impl Atom {
     }
 }
 
+/// Own admissions until the clock's local buffers have dropped. A
+/// successful output transfers its debit to the enclosing solver scope.
+struct ClockScratch(u64);
+
+impl ClockScratch {
+    fn reserve<T>(&mut self, n: usize) -> Result<()> {
+        let bytes = n.checked_mul(size_of::<T>()).ok_or("clock allocation overflow")?;
+        crate::model_lifecycle::resource_pressure::check_solver_memory(bytes)?;
+        self.0 += bytes as u64;
+        Ok(())
+    }
+
+    fn before_push<T>(&mut self, rows: &mut Vec<T>) -> Result<()> {
+        if rows.len() < rows.capacity() { return Ok(()); }
+        let old = rows.capacity();
+        let next = old.checked_mul(2).ok_or("clock capacity overflow")?.max(1);
+        self.reserve::<T>(next)?;
+        rows.try_reserve_exact(next - old).map_err(|e| e.to_string())?;
+        let released = (old * size_of::<T>()) as u64;
+        crate::model_lifecycle::resource_pressure::release_solver_scratch(released);
+        self.0 -= released;
+        Ok(())
+    }
+}
+
+impl Drop for ClockScratch {
+    fn drop(&mut self) {
+        crate::model_lifecycle::resource_pressure::release_solver_scratch(self.0);
+    }
+}
+
 /// A step law from its pieces, thinned: a point is kept once the law has
 /// risen by `step` since the last kept one, and the last step always.
 /// Returns the points and the largest rise skipped between two kept points
@@ -809,8 +840,9 @@ impl Atom {
 /// The sums are taken about the first piece's mean, so the variance does
 /// not cancel against the square of a large time.
 fn thin(
-    atoms: impl Iterator<Item = Atom>, step: f64, admit: fn(usize) -> Result<()>,
+    atoms: impl Iterator<Item = Atom>, step: f64,
 ) -> Result<(Vec<ConfirmationLatencyPoint>, f64)> {
+    let mut output = ClockScratch(0);
     let mut atoms = atoms.peekable();
     let mut points: Vec<ConfirmationLatencyPoint> = Vec::new();
     let (mut cumulative, mut held, mut thinning) = (0.0_f64, 0.0_f64, 0.0_f64);
@@ -818,6 +850,7 @@ fn thin(
     // Σ m (c − origin) and Σ m (s² + (c − origin)²).
     let (mut origin, mut mass, mut first, mut second) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
     while let Some(seconds) = atoms.peek().map(|atom| atom.seconds) {
+        if !seconds.is_finite() || seconds < 0.0 { return Err("invalid command clock time".into()); }
         // The law just before this time, then at it.
         let left = cumulative;
         while let Some(atom) = atoms.next_if(|atom| atom.seconds == seconds) {
@@ -843,16 +876,13 @@ fn thin(
             } else {
                 (seconds, 0.0)
             };
-            if points.len() == points.capacity() {
-                let extra = points.len().max(1);
-                admit(extra.saturating_mul(std::mem::size_of::<ConfirmationLatencyPoint>()))?;
-                points.try_reserve_exact(extra).map_err(|e| e.to_string())?;
-            }
+            output.before_push(&mut points)?;
             points.push(ConfirmationLatencyPoint { seconds, point: value, mean_seconds, variance });
             held = value;
             (mass, first, second) = (0.0, 0.0, 0.0);
         }
     }
+    output.0 = 0;
     Ok((points, thinning))
 }
 
@@ -1196,7 +1226,6 @@ impl CommandCalibration {
         let base_weight = 1.0 / (1.0 + own.matured[copy].value);
         let levels = (self.channel.count.saturating_add(own.count) as f64).sqrt().ceil().max(1.0);
         let step = 1.0 / levels;
-        use crate::model_lifecycle::resource_pressure::check_solver_memory;
         use std::{cmp::Reverse, collections::BinaryHeap};
         let local = if self.local.is_empty() { &[(0.0, 1.0)][..] } else { &self.local.atoms[..] };
         let local_total = if self.local.is_empty() { 1.0 } else { self.local.total };
@@ -1218,21 +1247,7 @@ impl CommandCalibration {
         // the channel hazard, the first request uses the own hazard.
         // Declared before the streams so their buffers drop before the
         // admission is returned, including on every early error.
-        struct Scratch(u64);
-        impl Scratch {
-            fn reserve<T>(&mut self, n: usize) -> Result<()> {
-                let bytes = n.checked_mul(std::mem::size_of::<T>()).ok_or("clock allocation overflow")?;
-                check_solver_memory(bytes)?;
-                self.0 += bytes as u64;
-                Ok(())
-            }
-        }
-        impl Drop for Scratch {
-            fn drop(&mut self) {
-                crate::model_lifecycle::resource_pressure::release_solver_scratch(self.0);
-            }
-        }
-        let mut scratch = Scratch(0);
+        let mut scratch = ClockScratch(0);
         scratch.reserve::<[f64; 2]>(channel.len())?;
         let mut before = 0.0;
         let increments: Vec<_> = channel.iter().map(|&(_, weight)| {
@@ -1245,10 +1260,7 @@ impl CommandCalibration {
         while remaining * base_weight > step && !channel.is_empty() {
             let next = remaining * query_tail;
             if next >= remaining { return Err("Unknown: command timeout mass does not decrease".into()); }
-            if rounds.len() == rounds.capacity() {
-                scratch.reserve::<f64>(rounds.len())?;
-                rounds.try_reserve_exact(rounds.len()).map_err(|e| e.to_string())?;
-            }
+            scratch.before_push(&mut rounds)?;
             rounds.push(remaining);
             remaining = next;
         }
@@ -1303,7 +1315,7 @@ impl CommandCalibration {
         // within the base law's weight, the own clocks within their own.
         let base_gap = base_weight * (self.local.gap() + self.channel.gap());
         let own_gap = |sketch: &ClockSketch| base_weight * sketch.total * sketch.gap();
-        let (resolved, resolved_thinning) = thin(resolved, step, check_solver_memory)?;
+        let (resolved, resolved_thinning) = thin(resolved, step)?;
         let tail_seconds = tail_seconds.map(|tail| resolved.last().map_or(tail, |last| tail.max(last.seconds)));
         Ok(AnswerClock {
             resolved,
@@ -3236,6 +3248,16 @@ impl DecisionLabels {
     fn prune_pending(&mut self) {
         let before = self.unplaced_fills.len();
         self.unplaced_fills.retain(|fill| self.labels.iter().any(|label| label.covers_order(fill.order_id)));
+        // Release exceptional backlogs without resizing on every settlement.
+        if self.labels.capacity() / 2 > self.labels.len().max(8) {
+            self.labels.shrink_to_fit();
+        }
+        if self.unplaced_fills.capacity() / 2 > self.unplaced_fills.len().max(8) {
+            self.unplaced_fills.shrink_to_fit();
+        }
+        if self.truncated.capacity() / 2 > self.truncated.len().max(8) {
+            self.truncated.shrink_to_fit();
+        }
         self.counts.fills_outside_labels = self.counts.fills_outside_labels
             .saturating_add((before - self.unplaced_fills.len()) as u64);
     }

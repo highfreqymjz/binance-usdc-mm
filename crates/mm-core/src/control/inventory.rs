@@ -371,6 +371,30 @@ pub(crate) fn reserve_tree_entry<K, V>(work: &mut dyn SolverWork, map: &std::col
     work.reserve(usize::try_from(extra).map_err(|_| "tree allocation overflow")?)
 }
 
+/// Grow a buffer whose whole capacity is already charged to this work.
+/// The allocator may hold both allocations until the copy finishes.
+pub(crate) fn grow_buffer<T>(
+    work: &mut dyn SolverWork, buffer: &mut Vec<T>, capacity: usize, reason: &str,
+) -> Result<()> {
+    if capacity <= buffer.capacity() { return Ok(()); }
+    let previous = vec_heap(buffer);
+    let requested = capacity.checked_mul(size_of::<T>()).ok_or("solver buffer size overflow")?;
+    work.reserve(requested)?;
+    if buffer.try_reserve_exact(capacity - buffer.len()).is_err() {
+        work.release_scratch(requested as u64);
+        return Err(allocation_refused(work, reason));
+    }
+    work.release_scratch(previous);
+    Ok(())
+}
+
+/// Admit a push without giving Vec a second, implicit growth policy.
+pub(crate) fn reserve_push<T>(work: &mut dyn SolverWork, buffer: &mut Vec<T>, reason: &str) -> Result<()> {
+    if buffer.len() < buffer.capacity() { return Ok(()); }
+    let capacity = buffer.len().checked_mul(2).ok_or("solver capacity overflow")?.max(1);
+    grow_buffer(work, buffer, capacity, reason)
+}
+
 pub(crate) fn reserve_solver_items<T>(work: &mut dyn SolverWork, count: usize) -> Result<()> {
     reserve_solver_buffers(work, &[(count, std::mem::size_of::<T>())])
 }

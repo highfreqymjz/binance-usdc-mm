@@ -13,7 +13,7 @@ pub(crate) use evidence_checkpoint::LimitedWriter;
 pub(crate) mod host;
 
 /// Persistent own-evidence format used by the operator's cold switch.
-pub const LEARNING_CHECKPOINT: &str = "trader-learning-v30.json.gz";
+pub const LEARNING_CHECKPOINT: &str = "trader-learning-v31.json.gz";
 pub(crate) mod resource_pressure;
 
 use crate::{

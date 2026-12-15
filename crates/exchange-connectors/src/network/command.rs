@@ -139,15 +139,7 @@ pub(crate) enum NotSent {
     Budget(String),
 }
 
-/// One rate limit the venue reported with a response, verbatim.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RateLimit {
-    pub kind: String,
-    pub interval: String,
-    pub interval_num: u64,
-    pub limit: u64,
-    pub count: u64,
-}
+type RateLimits = crate::Result<crate::binance_request_load::WsWindows>;
 
 /// Why the outcome of a sent request is unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,11 +161,11 @@ pub(crate) enum UnknownCause {
 pub(crate) enum CommandEvent {
     /// `after_unknown`: the request had been reported Unknown (deadline)
     /// before this answer arrived.
-    Accepted { epoch: u64, request_id: String, command_id: u64, attempt: u64, receive_ns: u64, result: Value, rate_limits: Vec<RateLimit>, after_unknown: bool },
+    Accepted { epoch: u64, request_id: String, command_id: u64, attempt: u64, receive_ns: u64, result: Value, rate_limits: RateLimits, after_unknown: bool },
     /// Includes -1007 and -1006. Their counters are evidence, but the
     /// execution outcome remains unknown to the order classifier.
-    ErrorResponse { epoch: u64, request_id: String, command_id: u64, attempt: u64, receive_ns: u64, status: u16, code: i64, msg: String, rate_limits: Vec<RateLimit>, after_unknown: bool },
-    Throttled { epoch: u64, request_id: String, command_id: u64, attempt: u64, receive_ns: u64, status: u16, code: i64, retry_after_seconds: Option<u64>, rate_limits: Vec<RateLimit>, after_unknown: bool },
+    ErrorResponse { epoch: u64, request_id: String, command_id: u64, attempt: u64, receive_ns: u64, status: u16, code: i64, msg: String, rate_limits: RateLimits, after_unknown: bool },
+    Throttled { epoch: u64, request_id: String, command_id: u64, attempt: u64, receive_ns: u64, status: u16, code: i64, retry_after_seconds: Option<u64>, rate_limits: RateLimits, after_unknown: bool },
     Unknown { epoch: u64, request_id: String, command_id: u64, attempt: u64, cause: UnknownCause },
     /// The session's key or permissions were revoked: nothing is sent again
     /// until the operator acts.
@@ -183,7 +175,7 @@ pub(crate) enum CommandEvent {
     EpochStarted { epoch: u64, receive_ns: u64, setup_ns: u64 },
     /// The answer to the channel's own `session.logon`, with the rate
     /// limits the venue reported, for the caller's budget reconciliation.
-    SessionAnswered { receive_ns: u64, status: u16, code: Option<i64>, rate_limits: Vec<RateLimit>, services: [u64; 2] },
+    SessionAnswered { receive_ns: u64, status: u16, code: Option<i64>, rate_limits: RateLimits, services: [u64; 2] },
     /// A setup request the budget hook refused: nothing left for it.
     SetupRefused { request: mm_core::service::Kind, reason: String },
     /// A connection ended; its unanswered requests were reported Unknown.
@@ -422,7 +414,7 @@ impl CommandChannel {
                 params.insert("signature".into(), base64::engine::general_purpose::STANDARD.encode(signature));
                 let id = format!("{}-logon-{}", self.run, self.logons);
                 self.logons += 1;
-                let frame = frame(&id, "session.logon", &params);
+                let frame = frame(&id, "session.logon", params)?;
                 let permit = logon_permit.ok_or_else(|| NotSent::Budget("missing session logon permit".into()))?;
                 permit.check().map_err(NotSent::Budget)?;
                 match send_text(&mut connection.transport, &frame) {
@@ -499,7 +491,7 @@ impl CommandChannel {
         let Some(connection) = self.current.as_mut() else { return Err(NotSent::NoConnection) };
         let epoch = connection.epoch.expect("a sending connection has its epoch");
         let request_id = format!("{}-{epoch}-{}", self.run, connection.next_sequence);
-        let text = frame(&request_id, write.method.name(), &params);
+        let text = frame(&request_id, write.method.name(), params)?;
         let now_ns = clock()?;
         if now_ns >= write.deadline_ns {
             return Err(NotSent::Invalid("command deadline expired before socket handoff".into()));
@@ -623,7 +615,7 @@ impl CommandChannel {
     fn answer(&mut self, connection: &mut Connection, text: &str, now_ns: u64) {
         let Ok(response) = serde_json::from_str::<Value>(text) else { return };
         let status = response.get("status").and_then(Value::as_u64).and_then(|s| u16::try_from(s).ok()).unwrap_or(0);
-        let rate_limits = rate_limits(&response);
+        let rate_limits = crate::binance_request_load::parse_ws_rate_limits(&response["rateLimits"]);
         let result = response.get("result").filter(|value| !value.is_null());
         let error = response.get("error").filter(|value| !value.is_null())
             .or_else(|| result.filter(|value| value.get("code").and_then(Value::as_i64).is_some_and(|code| code < 0)));
@@ -659,7 +651,10 @@ impl CommandChannel {
         let Some(epoch) = connection.epoch else { return };
         let Some(request) = connection.in_flight.remove(&id) else { return };
         let (request_id, command_id, attempt, after_unknown) = (id, request.command_id, request.attempt, request.reported);
-        if let Some(limit) = rate_limits.iter().filter(|limit| limit.kind == "ORDERS").map(|limit| limit.limit).max() {
+        if let Ok(windows) = &rate_limits
+            && let Some(limit) = windows.iter().filter(|(name, _)| name.starts_with("x-mbx-order-count-"))
+                .filter_map(|(_, (limit, used))| used.map(|_| limit.capacity)).max()
+        {
             self.orders_limit = Some(self.orders_limit.map_or(limit, |known| known.max(limit)));
         }
         let event = match (status, code, result) {
@@ -698,20 +693,24 @@ impl CommandChannel {
     }
 }
 
-fn frame(id: &str, method: &str, params: &BTreeMap<String, String>) -> String {
-    serde_json::json!({ "id": id, "method": method, "params": params }).to_string()
-}
-
-fn rate_limits(response: &Value) -> Vec<RateLimit> {
-    response.get("rateLimits").and_then(Value::as_array).map(|rows| {
-        rows.iter().filter_map(|row| Some(RateLimit {
-            kind: row.get("rateLimitType")?.as_str()?.to_owned(),
-            interval: row.get("interval")?.as_str()?.to_owned(),
-            interval_num: row.get("intervalNum")?.as_u64()?,
-            limit: row.get("limit")?.as_u64()?,
-            count: row.get("count")?.as_u64()?,
-        })).collect()
-    }).unwrap_or_default()
+fn frame(id: &str, method: &str, params: BTreeMap<String, String>) -> std::result::Result<String, NotSent> {
+    // The signature uses sorted text, while ws-fapi requires JSON integers
+    // for INT parameters and exact decimal strings for price and quantity.
+    let mut wire = serde_json::Map::new();
+    for (name, value) in params {
+        let field = match name.as_str() {
+            "timestamp" | "recvWindow" | "modifyId" => {
+                let number = value.parse::<i64>().map_err(|_| NotSent::Invalid(format!("invalid {name}")))?;
+                if number.to_string() != value {
+                    return Err(NotSent::Invalid(format!("noncanonical {name}")));
+                }
+                Value::from(number)
+            }
+            _ => Value::String(value),
+        };
+        wire.insert(name, field);
+    }
+    Ok(serde_json::json!({ "id": id, "method": method, "params": wire }).to_string())
 }
 
 /// The next instant (monotonic ns) the channel has something to do without
@@ -811,7 +810,14 @@ impl CommandIo {
                 let interrupt = std::sync::Arc::clone(&interrupt);
                 move || {
                     crate::model_lifecycle::placement::leave_event_core();
-                    io_loop(poll, thread_shared, thread_stop, thread_clock, policy, waker, broker, interrupt)
+                    if let Err(reason) = io_loop(
+                        poll, &thread_shared, thread_stop, thread_clock, policy, &waker, broker, interrupt,
+                    ) {
+                        thread_shared.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .halted.get_or_insert(reason);
+                        // The driver reads the same failing clock on its next turn.
+                        waker.wake();
+                    }
                 }
             })
             .map_err(|error| format!("command IO thread: {error}"))?;
@@ -822,7 +828,7 @@ impl CommandIo {
         self.shared.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Send one write on the caller's thread (see `CommandChannel::send`);
+    /// Send one write on the caller's thread (see `CommandChannel::send_with_clock`);
     /// its first event is then awaited with `wait`. The caller must call
     /// `wait` for every Handoff (an event never awaited stays in the
     /// waiting table), and admits the write first: the ORDERS and weight
@@ -908,19 +914,18 @@ impl Drop for CommandIo {
 #[allow(clippy::too_many_arguments)]
 fn io_loop(
     mut poll: mio::Poll,
-    shared: std::sync::Arc<(std::sync::Mutex<Shared>, std::sync::Condvar)>,
+    shared: &std::sync::Arc<(std::sync::Mutex<Shared>, std::sync::Condvar)>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     clock: crate::driver::Clock,
     policy: ConnectPolicy,
-    waker: crate::wake::Waker,
+    waker: &crate::wake::Waker,
     broker: std::sync::Arc<crate::broker::Broker>,
     interrupt: std::sync::Arc<mio::Waker>,
-) {
-    let now = || clock.now_ns().unwrap_or(u64::MAX);
+) -> crate::Result<()> {
     type Handshake = std::sync::mpsc::Receiver<std::result::Result<
         (Feed, u64, Option<crate::broker::Permit>), ConnectError>>;
     let session = shared.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).channel.signing.session();
-    let (lock, arrived) = &*shared;
+    let (lock, arrived) = shared.as_ref();
     let lock = || lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut events = mio::Events::with_capacity(8);
     let mut next_token = 1usize;
@@ -942,7 +947,7 @@ fn io_loop(
         }
     };
     while !stop.load(std::sync::atomic::Ordering::Acquire) {
-        let now_ns = now();
+        let now_ns = clock.now_ns()?;
         // A handshake that finished on its helper thread.
         if let Some((started_ns, handshake)) = &connecting {
             let started_ns = *started_ns;
@@ -962,8 +967,9 @@ fn io_loop(
                 match registered {
                     Ok((feed, id, permit)) => {
                         next_token += 1;
+                        let adopted_ns = clock.now_ns()?;
                         let adopted = crate::rest::system_wall_ms().map_err(NotSent::Invalid)
-                            .and_then(|wall_ms| lock().channel.adopt(feed, started_ns, now(), wall_ms, id, permit));
+                            .and_then(|wall_ms| lock().channel.adopt(feed, started_ns, adopted_ns, wall_ms, id, permit));
                         match adopted {
                             Ok(()) => failures = 0,
                             Err(NotSent::AuthRevoked) => {
@@ -981,8 +987,9 @@ fn io_loop(
                     Err(ConnectError::Transport(reason)) if crate::driver::budget_refused(&reason) => {
                         // No network failure. Recheck at the ordinary first
                         // retry interval without growing the outage backoff.
+                        let refused_ns = clock.now_ns()?;
                         retry_at = super::reconnect_delay(None, 0).map(|delay|
-                            now().saturating_add(u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX)));
+                            refused_ns.saturating_add(u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX)));
                     }
                     Err(error) => {
                         if let Some(reason) = back_off(Some(&error), now_ns, &mut failures, &mut retry_at) {
@@ -1009,7 +1016,7 @@ fn io_loop(
             let (sender, receiver) = std::sync::mpsc::channel();
             let wake = std::sync::Arc::clone(&interrupt);
             let broker = std::sync::Arc::clone(&broker);
-            let events = std::sync::Arc::clone(&shared);
+            let events = std::sync::Arc::clone(shared);
             let notify = waker.clone();
             let spawned = std::thread::Builder::new().name("ws-fapi-connect".into()).spawn(move || {
                 crate::model_lifecycle::placement::leave_event_core();
@@ -1021,7 +1028,7 @@ fn io_loop(
                 });
                 let result = admit(mm_core::service::Kind::WsCommandHandshake).and_then(|permit| {
                     let id = permit.id();
-                    let result = permit.check().map_err(ConnectError::Transport).and_then(|_| connect_feed(policy));
+                    let result = permit.check().map_err(ConnectError::Transport).and_then(|_| connect(policy.timeout, policy.max_message));
                     let throttle = result.as_ref().err().and_then(ConnectError::throttle);
                     permit.finish(result.is_ok(), throttle.map(|t| t.0), throttle.and_then(|t| t.1));
                     let feed = result?;
@@ -1032,7 +1039,7 @@ fn io_loop(
                 let _ = wake.wake();
             });
             match spawned {
-                Ok(_) => connecting = Some((now(), receiver)),
+                Ok(_) => connecting = Some((clock.now_ns()?, receiver)),
                 Err(error) => {
                     let error = ConnectError::Transport(format!("handshake thread: {error}"));
                     if let Some(reason) = back_off(Some(&error), now_ns, &mut failures, &mut retry_at) {
@@ -1047,13 +1054,14 @@ fn io_loop(
         if let Some(at) = retry_at {
             next = Some(next.map_or(at, |known| known.min(at)));
         }
-        let timeout = next.map(|at| std::time::Duration::from_nanos(at.saturating_sub(now())));
+        let before_poll = clock.now_ns()?;
+        let timeout = next.map(|at| std::time::Duration::from_nanos(at.saturating_sub(before_poll)));
         if poll.poll(&mut events, timeout).is_err() {
             continue;
         }
         let mut out = Vec::new();
         let mut shared = lock();
-        shared.channel.poll(now(), &mut out);
+        shared.channel.poll(clock.now_ns()?, &mut out);
         if out.is_empty() {
             continue;
         }
@@ -1074,8 +1082,5 @@ fn io_loop(
         arrived.notify_all();
         waker.wake();
     }
-}
-
-fn connect_feed(policy: ConnectPolicy) -> std::result::Result<Feed, ConnectError> {
-    connect(policy.timeout, policy.max_message)
+    Ok(())
 }

@@ -100,14 +100,7 @@ fn record(trace: &mut Option<Trace>, request: Option<TraceRequest<'_>>, u: &[Vec
     let (Some(trace), Some(request)) = (trace.as_mut(), request) else { return Ok(()) };
     for (steps, &column) in trace.steps.iter_mut().zip(request.columns) {
         let values = u.get(column).ok_or("trace column outside the system")?;
-        if steps.len() == steps.capacity() {
-            let old = steps.capacity();
-            let capacity = old.max(1).checked_add(old).ok_or("trace capacity overflow")?;
-            reserve_solver_items::<f64>(work, capacity)?;
-            steps.try_reserve_exact(capacity - old)
-                .map_err(|_| crate::control::inventory::allocation_refused(work, "count trace allocation failed"))?;
-            work.release_scratch((old * std::mem::size_of::<f64>()) as u64);
-        }
+        crate::control::inventory::reserve_push(work, steps, "count trace allocation failed")?;
         steps.push(request.start.iter().map(|&(row, mass)| mass * values.get(row).copied().unwrap_or(0.0)).sum());
     }
     Ok(())

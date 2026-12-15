@@ -262,8 +262,12 @@ fn observation_lag_ns() -> Option<u64> {
 /// observation thread reading the WAL, statistics being formed again)
 /// yields: it replays real observations, so it waits only while memory is
 /// short or the host is not observed, never for CPU.
+pub(super) fn replay_blocked() -> bool {
+    matches!(resource_pressure::host_shortage(), Some(Shortage::Memory | Shortage::Unobserved))
+}
+
 pub(crate) fn wait_for_replay(stopped: &std::sync::atomic::AtomicBool) -> bool {
-    while resource_pressure::host_shortage().is_some_and(|cause| matches!(cause, Shortage::Memory | Shortage::Unobserved)) {
+    while replay_blocked() {
         if stopped.load(SeqCst) { return false; }
         std::thread::sleep(resource_pressure::OBSERVATION_INTERVAL);
     }

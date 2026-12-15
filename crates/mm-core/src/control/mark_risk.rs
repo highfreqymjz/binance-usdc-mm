@@ -27,23 +27,19 @@ pub struct MarkReceiptPair {
     pub exact_atoms: [i128; 2],
     /// The economic BBO (price atoms) current at the closing receipt: the
     /// Mark's basis to the BBO mid there, 2M − (bid + ask), anchors the
-    /// forward Mark law of the joint generator. None where no economic
-    /// BBO was current.
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub closing_bbo_atoms: Option<[i64; 2]>,
+    /// forward Mark law of the joint generator.
+    pub closing_bbo_atoms: [i64; 2],
 }
 
 impl MarkReceiptPair {
-    /// The closing Mark's basis to the BBO mid there, 2M − (bid + ask), in
-    /// units of 10^-MARK_EXACT_SCALE atoms, quantized up to whole atoms
-    /// (`quantized_basis`); None without a BBO.
-    pub fn basis(&self) -> Result<Option<i128>> {
-        let Some([bid, ask]) = self.closing_bbo_atoms else { return Ok(None) };
+    /// Whole-atom upper enclosure of the closing doubled basis.
+    pub fn basis(&self) -> Result<i128> {
+        let [bid, ask] = self.closing_bbo_atoms;
         let scale = 10_i128.pow(u32::from(crate::facts::MARK_EXACT_SCALE));
         let mid = (i128::from(bid) + i128::from(ask)).checked_mul(scale).ok_or("Official Mark basis overflow")?;
         self.exact_atoms[1].checked_mul(2).and_then(|mark| mark.checked_sub(mid))
             .ok_or_else(|| "Official Mark basis overflow".into())
-            .and_then(quantized_basis).map(Some)
+            .and_then(quantized_basis)
     }
 
     /// The pair's duration, seconds.
@@ -75,18 +71,14 @@ pub fn quantized_basis(basis: i128) -> Result<i128> {
 /// MarkUpdateLaw`), each pair weighted exp(−η·age) at the published
 /// forgetting rate η: the weight of the pairs, their weighted duration, the
 /// weight of each closing basis 2M − (bid + ask) (10^-MARK_EXACT_SCALE
-/// atoms) quantized up to whole atoms (`quantized_basis`), and the weight of
-/// pairs that closed without an economic BBO. A basis whose weight falls
-/// below the rounding of the pairs' weight leaves. Its size is the number
-/// of whole-atom bases seen within the retained weight: the basis range in
-/// atoms, not the number of pairs.
+/// atoms) quantized up to whole atoms within one covered BBO epoch.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MarkUpdateStatistics {
+    pub covered_from: u64,
     pub weight: f64,
     pub seconds: f64,
     pub bases: Vec<(i128, f64)>,
-    pub without_basis: f64,
     /// η (1/s) the weights are discounted at, learned by the Learner from
     /// the forward log score of the law on each new pair
     /// (`learning::ForgettingRate`).
@@ -99,13 +91,13 @@ impl MarkUpdateStatistics {
     pub fn validate(&self, through: u64) -> Result<()> {
         let finite = |value: f64| value.is_finite() && value >= 0.0;
         let based: f64 = self.bases.iter().map(|(_, weight)| weight).sum();
-        if !(finite(self.weight) && self.weight > 0.0 && finite(self.seconds) && finite(self.without_basis)
+        if !(finite(self.weight) && self.weight > 0.0 && finite(self.seconds) && self.seconds > 0.0 && based.is_finite() && based > 0.0
             && finite(self.forgetting_per_second))
             || self.bases.iter().any(|(_, weight)| !(weight.is_finite() && *weight > 0.0))
             || self.bases.windows(2).any(|pair| pair[0].0 >= pair[1].0)
             || self.bases.iter().any(|(basis, _)| basis.rem_euclid(10_i128.pow(u32::from(crate::facts::MARK_EXACT_SCALE))) != 0)
-            || based + self.without_basis > self.weight * (1.0 + 64.0 * f64::EPSILON * (self.bases.len() as f64 + 2.0))
-            || self.through_sequence == 0 || self.through_sequence > through
+            || (based - self.weight).abs() > self.weight * 64.0 * f64::EPSILON * (self.bases.len() as f64 + 2.0)
+            || self.covered_from == 0 || self.covered_from >= self.through_sequence || self.through_sequence > through
         {
             return Err("invalid Official Mark update statistics".into());
         }

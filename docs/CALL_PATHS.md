@@ -38,4 +38,11 @@
 | OperatingReport | `operating_report::run`、核心经营账本 |
 | Versions、ValidateExecution | 版本输出和执行配置校验分支 |
 
+## 回调、策略与宏
+
+- `Engine::set_observer` 注册 `model_lifecycle/host.rs` 的 `commit_observer`。引擎按提交顺序传递事件和状态。队列满时，观察线程从 WAL 补读。
+- `Driver::check_clock` 调用 `ClockCheck::poll` 和 `start`。准入回调经 `Driver::admit_stream` 持久化请求，工作线程在票据有效期内调用 `measure`。
+- `cut_domain` 把当前订单的成交量、剩余量和两侧容量交给 `CandidateDomain::of` 的数量回调。策略分派见 `ReactivePolicy` 的 `Held`、`ReferencePolicy`、`DisposalPolicy` 和 `AbsorbingContinuation` 实现。
+- `runlog.rs` 的 `latency_stages!` 同时定义阶段、直方图顺序和日志字段，`segment!` 生成分位数字段。`operating_metrics.rs` 的 `gap_fields!` 按优先级生成缺报原因和买卖两侧的主因、并发原因字段。`daemon.rs` 的 `declare_overload_gap!` 在积压处理分支记录数据缺口。
+
 静态追踪时还需查看 Cargo 功能开关、trait 实现、导入别名、宏、回调和部署脚本。单凭同名调用数或没有直接调用者，无法证明某个函数可删。

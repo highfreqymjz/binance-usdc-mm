@@ -11,7 +11,7 @@
 //! reconciliation proves it. Nothing is resent and nothing falls back to
 //! REST.
 
-use crate::network::command::{CommandEvent, RateLimit};
+use crate::network::command::CommandEvent;
 use crate::rest::Response;
 use std::collections::BTreeMap;
 
@@ -26,7 +26,7 @@ pub fn read_ws_rate_limits(timeout: std::time::Duration, max_message: usize) -> 
     use crate::network::command::{self, CommandPongWindow, Incoming};
     let deadline = std::time::Instant::now().checked_add(timeout).ok_or("ws-fapi read deadline overflow")?;
     let mut feed = crate::network::command::connect(timeout, max_message).map_err(|error| format!("ws-fapi connect: {error:?}"))?;
-    let request = serde_json::json!({ "id": "limits", "method": "session.status" }).to_string();
+    let request = serde_json::json!({ "id": "limits", "method": crate::binance_request_load::WS_SESSION_STATUS.method }).to_string();
     command::send_text(&mut feed, &request).map_err(|error| format!("ws-fapi write: {error:?}"))?;
     command::flush(&mut feed)?;
     let mut pongs = CommandPongWindow::default();
@@ -62,8 +62,6 @@ pub fn read_ws_rate_limits(timeout: std::time::Duration, max_message: usize) -> 
     if !answer["rateLimits"].is_array() {
         return Err("ws-fapi answer carries no rateLimits".into());
     }
-    // The same parser the runtime calibrates with.
-    crate::binance_request_load::parse_ws_rate_limits(&answer["rateLimits"])?;
     Ok(answer)
 }
 
@@ -128,8 +126,8 @@ pub(crate) fn response_of(event: Option<CommandEvent>) -> crate::Result<Response
         counters: BTreeMap::new(),
         derived: None,
     };
-    match counters_of(&rate_limits) {
-        Ok(used) => response.counters = used,
+    match rate_limits {
+        Ok(windows) => response.counters = crate::binance_request_load::ws_counters(&windows),
         Err(reason) => {
             // Bad counters supply no usage credit. A separate venue
             // restriction still has to reach the account owner.
@@ -138,17 +136,4 @@ pub(crate) fn response_of(event: Option<CommandEvent>) -> crate::Result<Response
         }
     }
     Ok(response)
-}
-
-/// The venue's counts in `rate_limits`, by the counter dimension the budget
-/// books them under (`binance_request_load::parse_ws_rate_limits`): the
-/// WebSocket API's own weight pool, and the account order counts shared
-/// with REST.
-pub(crate) fn counters_of(rate_limits: &[RateLimit]) -> crate::Result<BTreeMap<String, u64>> {
-    let rows: Vec<serde_json::Value> = rate_limits.iter().map(|limit| serde_json::json!({
-        "rateLimitType": limit.kind, "interval": limit.interval, "intervalNum": limit.interval_num,
-        "limit": limit.limit, "count": limit.count,
-    })).collect();
-    Ok(crate::binance_request_load::parse_ws_rate_limits(&serde_json::Value::Array(rows))?
-        .into_iter().map(|(dimension, (_, count))| (dimension, count)).collect())
 }

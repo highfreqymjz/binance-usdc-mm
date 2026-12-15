@@ -168,22 +168,10 @@ pub(crate) struct TiltScratch {
 impl TiltScratch {
     /// Room for `marks` marks, admitted by the solver memory budget.
     pub(crate) fn admit(&mut self, marks: usize, work: &mut dyn SolverWork) -> Result<()> {
-        fn grow<T>(buffer: &mut Vec<T>, marks: usize, work: &mut dyn SolverWork) -> Result<()> {
-            if buffer.capacity() >= marks { return Ok(()); }
-            let old = super::inventory::vec_heap(buffer);
-            super::inventory::reserve_solver_items::<T>(work, marks)?;
-            // try_reserve_exact takes an increment relative to len,
-            // including entries still present from the preceding event.
-            if buffer.try_reserve_exact(marks - buffer.len()).is_err() {
-                work.release_scratch((marks * size_of::<T>()) as u64);
-                return Err(super::inventory::allocation_refused(work, "tilt scratch allocation failed"));
-            }
-            work.release_scratch(old);
-            Ok(())
-        }
-        grow(&mut self.slopes, marks, work)?;
-        grow(&mut self.statistics, marks, work)?;
-        grow(&mut self.groups, marks, work)
+        use super::inventory::grow_buffer;
+        grow_buffer(work, &mut self.slopes, marks, "tilt slope allocation")?;
+        grow_buffer(work, &mut self.statistics, marks, "tilt statistics allocation")?;
+        grow_buffer(work, &mut self.groups, marks, "tilt group allocation")
     }
 }
 

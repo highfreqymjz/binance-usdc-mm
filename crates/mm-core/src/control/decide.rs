@@ -15,7 +15,7 @@ use super::kernel::generator::{ModelState, Observable};
 use super::kernel::joint_fill::{Change, CommandKind};
 use super::pipeline::{CommandPhases, StageCut, Staged, core_cut_state};
 use super::publication::{ReleasedTable, ValueRead};
-use super::reference::{CandidateDomain, Domain, RelativeCommand, SizeRule, materialize};
+use super::reference::{CandidateDomain, Domain, RelativeCommand, materialize};
 use super::select::{Candidate, CandidateKind, CandidateLabelStyle, ControlInputs, JointLeg, OmissionCode};
 use crate::Result;
 use crate::joint::control::{Action, Command, OrderKey, Plan};
@@ -246,9 +246,7 @@ fn candidate_heap_bytes(candidate: &Candidate) -> usize {
 fn reserve_selection_entry<T>(entries: &mut Vec<T>, extra: usize, work: &mut dyn SolverWork) -> Result<()> {
     if entries.len() == entries.capacity() {
         let capacity = entries.capacity().checked_mul(2).unwrap_or(usize::MAX).max(4);
-        let additional = capacity.checked_sub(entries.len()).ok_or("selection capacity overflow")?;
-        super::inventory::reserve_solver_items::<T>(work, capacity)?;
-        entries.try_reserve_exact(additional).map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: retained search results"))?;
+        super::inventory::grow_buffer(work, entries, capacity, "retained search results")?;
     }
     work.reserve(extra)
 }
@@ -323,41 +321,6 @@ fn working_order<'a>(cut: &'a ControlInputs<'_>, id: u64, generation: u64) -> Re
         .ok_or_else(|| "an amendment names no Core order generation".into())
 }
 
-/// The legal sizes at the cut (§6.1): the venue's least order at the price
-/// (tick, lot, minimum quantity and notional, `Contract::minimum_post_lots`;
-/// for an Amend the replacement's total, less the lots the order already
-/// filled) and the mandate's Post capacity per side (for an Amend, added to
-/// the order's remaining lots).
-struct CutSizes<'a, 'b> {
-    cut: &'a ControlInputs<'b>,
-    /// Lots the working order of each side has filled, and its remaining.
-    filled: [u64; 2],
-    remaining: [u64; 2],
-}
-
-impl SizeRule for CutSizes<'_, '_> {
-    /// The venue's rule (`release::VenueSizes`, the one the release's
-    /// reference reactions use) narrowed by the cut: the mandate's Post
-    /// capacity, and for an Amend the order's fills, which count in the
-    /// venue's total (least and most both less what it filled).
-    fn sizes(&self, side: usize, price_ticks: i64, amend: bool) -> Result<(u64, u64)> {
-        let venue = super::release::VenueSizes { contract: self.cut.contract, tick_atoms: self.cut.tick_atoms };
-        let (least, most) = venue.sizes(side, price_ticks, amend)?;
-        let capacity = if side == 0 { self.cut.bid_lots } else { self.cut.ask_lots };
-        let capacity = capacity.map_or(0, |lots| u64::try_from(lots.max(0)).unwrap_or(0));
-        if amend {
-            // The replacement may add the side's Post capacity to what the
-            // order has left.
-            let filled = self.filled[side];
-            return Ok((
-                least.saturating_sub(filled).max(1),
-                self.remaining[side].saturating_add(capacity).min(most.saturating_sub(filled)),
-            ));
-        }
-        Ok((least, capacity.min(most)))
-    }
-}
-
 /// Whether the cut's request windows admit a plan sent now: their
 /// remaining admissions per operation (§6.1 request quota;
 /// `ControlInputs::admitted`, Unknown when the windows cannot be read).
@@ -379,7 +342,7 @@ fn quota_admits(cut: &ControlInputs<'_>, plan: &Plan) -> Result<bool> {
 
 /// Whether the mandate permits a plan's commands: the Amend and Cancel
 /// permissions (no economic Reduce). Sizes and capacities are the
-/// enumeration's (`CutSizes`); the engine's quote gate checks the rest
+/// enumeration's (`cut_domain`); the engine's quote gate checks the rest
 /// through `legal`.
 fn mandate_permits(cut: &ControlInputs<'_>, plan: &Plan) -> bool {
     plan.commands.iter().all(|command| match &command.action {
@@ -421,9 +384,27 @@ fn cut_domain(cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, work: &mut dyn Sol
     // remaining or filled lots never authorize an ordinary amendment.
     let working = [1i8, -1].map(|side| cut.orders.iter()
         .find(|order| order.side == side && !order.reduce_only && order.resting && order.remaining_lots > 0));
-    let filled = working.map(|order| order.map_or(0, |order| u64::try_from(order.filled_lots.max(0)).unwrap_or(0)));
-    let remaining = working.map(|order| order.map_or(0, |order| u64::try_from(order.remaining_lots.max(0)).unwrap_or(0)));
-    let domain = CandidateDomain::of(&observed, &law.domain, cut.tick_atoms, &CutSizes { cut, filled, remaining }, work)?;
+    let filled = working.map(|order| order.map_or(0, |order| order.filled_lots.max(0) as u64));
+    let remaining = working.map(|order| order.map_or(0, |order| order.remaining_lots.max(0) as u64));
+    // The venue bounds total lots. An amendment requests remaining lots,
+    // so subtract fills from both limits and add capacity to the live remainder.
+    let sizes = |side: usize, price_ticks: i64, amend: bool| -> Result<(u64, u64)> {
+        let price_atoms = price_ticks.checked_mul(cut.tick_atoms).ok_or("reference command price overflow")?;
+        let least = u64::try_from(cut.contract.minimum_post_lots(price_atoms)?)
+            .map_err(|_| "negative venue minimum lots")?.max(1);
+        let most = u64::try_from(cut.contract.limits.max_quantity / cut.contract.units().lot)
+            .map_err(|_| "negative venue maximum lots")?;
+        let capacity = if side == 0 { cut.bid_lots } else { cut.ask_lots };
+        let capacity = capacity.map_or(0, |lots| lots.max(0) as u64);
+        if amend {
+            return Ok((
+                least.saturating_sub(filled[side]).max(1),
+                remaining[side].saturating_add(capacity).min(most.saturating_sub(filled[side])),
+            ));
+        }
+        Ok((least, capacity.min(most)))
+    };
+    let domain = CandidateDomain::of(&observed, &law.domain, cut.tick_atoms, sizes, work)?;
     Ok((observed, domain, filled))
 }
 

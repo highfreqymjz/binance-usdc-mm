@@ -28,7 +28,39 @@ pub struct Config {
     pub clock_epoch: String,
     pub lease_ms: u64,
     pub maximum_admission_ms: u64,
+    pub scheduling: Scheduling,
 }
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Scheduling {
+    pub decision_ms: u64,
+    pub delivery_margin_ms: u64,
+    pub maximum_drain_ms: u64,
+    pub idle_park_ms: u64,
+    pub status_interval_ms: u64,
+    pub exclusive_window_lookahead_ms: u64,
+    pub renewal_retry_ms: u64,
+}
+
+impl Config {
+    pub(crate) fn network_timeout_ms(&self) -> Result<u64> {
+        let s = &self.scheduling;
+        if [s.decision_ms, s.delivery_margin_ms, s.maximum_drain_ms, s.idle_park_ms,
+            s.status_interval_ms, s.exclusive_window_lookahead_ms, s.renewal_retry_ms].contains(&0)
+        {
+            return Err("execution.scheduling intervals must be positive".into());
+        }
+        if s.maximum_drain_ms > s.delivery_margin_ms || s.idle_park_ms > s.delivery_margin_ms {
+            return Err("drain and idle intervals must fit the delivery margin".into());
+        }
+        self.maximum_admission_ms.checked_sub(s.decision_ms)
+            .and_then(|left| left.checked_sub(s.delivery_margin_ms))
+            .filter(|timeout| *timeout > 0)
+            .ok_or_else(|| "admission leaves no network time after decision and delivery".into())
+    }
+}
+
 #[derive(Clone)]
 pub struct Clock {
     pub origin: Instant,
@@ -218,7 +250,7 @@ impl Driver {
     ) -> Result<Self> {
         if config.owner.is_empty()
             || config.clock_epoch.is_empty()
-            || config.maximum_admission_ms < timeout_ms
+            || config.network_timeout_ms()? != timeout_ms
             || config.lease_ms
                 <= config
                     .maximum_admission_ms
@@ -227,17 +259,8 @@ impl Driver {
         {
             return Err("invalid driver lease/write bounds".into());
         }
-        // The admission bound is split by responsibility
-        // (`daemon::network_timeout_ms`): network, durable record and
-        // hand-off, and the decision. A live decision on the event thread may
-        // spend only the decision share, within the lease renewal third; a
-        // split leaving it nothing is refused, never run with a zero budget.
-        let decision_ms = config.maximum_admission_ms.checked_sub(timeout_ms)
-            .and_then(|rest| rest.checked_sub(crate::rest::DELIVERY_SCHEDULING_MARGIN_MS))
-            .filter(|decision| *decision > 0)
-            .ok_or("execution.maximum_admission_ms leaves no decision share after the \
-                    network timeout and the durable/hand-off share")?;
-        let ceiling = decision_ms.min(config.lease_ms / 3).saturating_mul(1_000_000);
+        let ceiling = config.scheduling.decision_ms.checked_mul(1_000_000)
+            .ok_or("decision budget overflow")?;
         mm_core::control::select::EVENT_THREAD_COMPUTE_BUDGET_NS.with(|budget| budget.set(ceiling));
         crate::model_lifecycle::resource_pressure::set_application_ceiling(ceiling);
         let client = Client::new(
@@ -246,13 +269,11 @@ impl Driver {
         let credentials = Credentials::from_env()?;
         // Startup has no network side channel. The first server clock read
         // uses the same durable admission/raw/proof path as periodic checks.
-        let mut check = crate::clock_check::ClockCheck::new(
+        let clock_check = Some(crate::clock_check::ClockCheck::new(
             timeout_ms,
             config.maximum_admission_ms,
             Instant::now(),
-        )?;
-        check.request_now(Instant::now());
-        let clock_check = Some(check);
+        )?);
         let clock = Clock {
             origin,
             base_ns,
@@ -575,8 +596,8 @@ impl Driver {
                     if code.as_ref().is_some_and(crate::outcome::is_account_restricted) {
                         crate::execution::restrict_account(engine)?;
                     }
-                    match crate::command_link::counters_of(rate_limits) {
-                        Ok(counters) => self.session_counters.push((*services, counters)),
+                    match rate_limits {
+                        Ok(windows) => self.session_counters.push((*services, crate::binance_request_load::ws_counters(windows))),
                         Err(reason) => self.runlog.emit(Event::new(Category::Connection, Reason::CommandSessionAnswered)
                             .detail(&format!("unreadable rateLimits: {reason}"))),
                     }
@@ -594,7 +615,7 @@ impl Driver {
             // answer cannot settle an order or release request capacity.
             // Its account-wide restrictions still precede the next send.
             if let CommandEvent::ErrorResponse { rate_limits, .. } | CommandEvent::Throttled { rate_limits, .. } = &mut event {
-                rate_limits.clear();
+                *rate_limits = Ok(std::collections::BTreeMap::new());
                 let raw = crate::command_link::response_of(Some(event))?;
                 crate::execution::record_restrictions(engine, &raw)?;
             }
@@ -635,7 +656,7 @@ impl Driver {
         self.runlog.fault(Reason::EmergencyPlanPrepared, residual, engine.state());
     }
     pub fn admit_stream(
-        &mut self,
+        &self,
         engine: &mut Engine,
         kind: mm_core::service::Kind,
     ) -> Result<crate::broker::Ticket> {
@@ -767,10 +788,8 @@ impl Driver {
         let Some(mut check) = self.clock_check.take() else {
             return Ok(());
         };
-        let client = self.client.clone();
-        let request_clock = self.clock.clone();
         let result = check
-            .poll(engine, || self.clock.now_ns())
+            .poll(engine, &self.clock)
             .and_then(|done| match done {
                 Some(outcome) => Ok(Some(outcome)),
                 None if allow_start => check.start(
@@ -778,25 +797,8 @@ impl Driver {
                     now,
                     wall_ms,
                     |engine| self.admit_stream(engine, Kind::QueryWeighted { weight: 1 }),
-                    move || {
-                        let request_started_ns = request_clock.now_ns()?;
-                        let (response, sent_ms, received_ms) =
-                            client.binance_server_time()?;
-                        let receive_ns = request_clock.now_ns()?;
-                        // Sample UTC after the monotonic receipt: an arbitrary
-                        // scheduler pause may widen, never understate, the T bound.
-                        let anchor_wall_ns = crate::rest::system_wall_ms()?
-                            .checked_mul(1_000_000)
-                            .ok_or("clock anchor wall overflow")?;
-                        Ok(crate::clock_check::Measured {
-                            response,
-                            sent_ms,
-                            received_ms,
-                            request_started_ns,
-                            receive_ns,
-                            anchor_wall_ns,
-                        })
-                    },
+                    &self.client,
+                    &self.clock,
                 ),
                 None => Ok(None),
             });
@@ -808,7 +810,7 @@ impl Driver {
                     .checked_sub(*lower)
                     .and_then(|v| u64::try_from(v).ok())
                     .ok_or("clock round trip overflow")?;
-                crate::rest::check_delivery_budget(self.delivery_budget_ms, round_trip)?;
+                crate::rest::check_delivery_budget(self.delivery_budget_ms, round_trip, self.config.scheduling.delivery_margin_ms)?;
                 self.initial_clock_verified = true;
             }
             Ok(outcome)
@@ -975,6 +977,9 @@ impl Driver {
         self.note_emergency(engine, step.commands, step.exit.tier, step.exit.residual_reason.as_deref());
         Ok(true)
     }
+    fn route_ready(&self, intent: &mm_core::engine::Intent) -> bool {
+        !intent.is_ordinary() || (self.command_io.is_some() && self.command_sending.is_some())
+    }
     fn safe_exit(
         &mut self,
         engine: &mut Engine,
@@ -986,10 +991,10 @@ impl Driver {
         let prepared = engine
             .state()
             .pending_commands()
-            .find(|(id, _)| engine.state().safety_sendable(*id, now))
+            .find(|(id, intent)| self.route_ready(intent) && engine.state().safety_sendable(*id, now))
             .map(|(id, _)| id);
         if let Some(command_id) = prepared {
-            match self.start_dispatch(engine, session, command_id, time, timestamp, false) {
+            match self.start_dispatch(engine, session, command_id, time, timestamp) {
                 Ok(()) => return Ok(true),
                 Err(reason) if budget_refused(&reason) || reason == crate::execution::WRITE_NOT_COVERED => {
                     // The intent may expire while ingress or accounting catches
@@ -1188,14 +1193,16 @@ impl Driver {
     }
     fn start_dispatch(
         &mut self, engine: &mut Engine, session: &Session, command_id: u64,
-        time: TimeRange, timestamp: u64, ordinary_channel: bool,
+        time: TimeRange, timestamp: u64,
     ) -> Result<()> {
         let options = self.config.dispatch_options(&self.authority, self.term, self.maximum_bytes, time, timestamp)?;
         let mut dispatch = crate::execution::AsyncDispatch::start(
             engine, &session.binding, command_id, &self.client, &self.credentials, options,
             &self.clock, self.config.authority.clone(), self.watchdog.clone(),
             self.dispatch_paused, self.waker.clone(),
-            if ordinary_channel { self.command_io.as_ref() } else { None },
+            // A safety-priority cancel can still be an economic order.cancel.
+            // The durable intent alone selects the wire and its request pool.
+            self.command_io.as_ref(),
         )?;
         dispatch.bind_decision_ingress(session.take_command_receive_ns(command_id));
         self.hold.bind(&dispatch);
@@ -1434,7 +1441,9 @@ impl Driver {
                 if kind != Kind::Deadman {
                     return Ok(());
                 }
-                self.renewal_deferred_until_ns = self.clock.now_ns()?.checked_add(RENEWAL_RETRY_NS)
+                let retry_ns = self.config.scheduling.renewal_retry_ms.checked_mul(1_000_000)
+                    .ok_or("renewal retry duration overflow")?;
+                self.renewal_deferred_until_ns = self.clock.now_ns()?.checked_add(retry_ns)
                     .ok_or("protective service retry overflow")?;
                 self.note_renewal_lost(engine, &reason);
             }
@@ -1547,7 +1556,7 @@ impl Driver {
         // ahead too, or a later range finds no baseline for its window.
         let opened = TimeRange {
             lower_ms: time.lower_ms,
-            upper_ms: time.upper_ms.checked_add(EXCLUSIVE_WINDOW_LOOKAHEAD_MS)
+            upper_ms: time.upper_ms.checked_add(self.config.scheduling.exclusive_window_lookahead_ms)
                 .ok_or("exclusive window lookahead overflow")?,
         };
         if budget.needs_exclusive_windows(opened, proof.exclusive_since_ms)? {
@@ -1623,8 +1632,8 @@ impl Driver {
                 }
                 Work::CancelAllVenue { algo }
                     if cfg!(feature = "live-orders")
-                        && !engine.state().pending_commands().any(|(id, _)| {
-                            engine.state().safety_sendable(id, now)
+                        && !engine.state().pending_commands().any(|(id, intent)| {
+                            self.route_ready(intent) && engine.state().safety_sendable(id, now)
                         }) =>
                 {
                     Some(if algo { Kind::CancelAllAlgoOrders } else { Kind::CancelAllOrders })
@@ -1853,7 +1862,7 @@ impl Driver {
         let safety_command = engine
             .state()
             .pending_commands()
-            .find(|(id, _)| engine.state().safety_sendable(*id, now))
+            .find(|(id, intent)| self.route_ready(intent) && engine.state().safety_sendable(*id, now))
             .map(|(id, _)| id);
         let id = engine.state().next_command_id()?;
         let work = safety_command.map_or_else(
@@ -1862,6 +1871,9 @@ impl Driver {
         )?;
         match work {
             mm_core::engine::Work::Submit { command_id } => {
+                if engine.state().commands.get(&command_id).is_some_and(|intent| !self.route_ready(intent)) {
+                    return Ok(None);
+                }
                 let increases_risk = engine.state().commands.get(&command_id).is_some_and(|i| {
                     matches!(
                         i.command.action,
@@ -1891,9 +1903,13 @@ impl Driver {
                 } else {
                     (timestamp, time)
                 };
-                match self.start_dispatch(engine, session, command_id, time, timestamp, true) {
+                match self.start_dispatch(engine, session, command_id, time, timestamp) {
                     Ok(()) => {}
-                    Err(reason) if !increases_risk && budget_refused(&reason) => {
+                    // Shared usage can change between selection and Attempt.
+                    // Only an unadmitted command can wait for a fresh check.
+                    Err(reason) if budget_refused(&reason)
+                        && engine.state().commands.get(&command_id).is_some_and(|intent|
+                            intent.status == mm_core::engine::CommandStatus::Prepared) => {
                         return Ok(None);
                     }
                     Err(reason) => {
@@ -1952,10 +1968,6 @@ impl Driver {
 /// about 80 ms apart, 964–1039 ms).
 pub(crate) const RECOVERY_READS_IN_FLIGHT: usize =
     crate::auto_recovery::LIGHT_QUERIES_PER_REFRESH as usize;
-/// How far past a turn's accounting range its exclusive windows are opened.
-const EXCLUSIVE_WINDOW_LOOKAHEAD_MS: u64 = 2_000;
-/// Pause before a renewal the request budget refused is tried again.
-const RENEWAL_RETRY_NS: u64 = 100_000_000;
 /// The request budget refused a request before anything was recorded:
 /// shared capacity or tokens exhausted, a throttle cooldown, a counter
 /// update past the capacity.

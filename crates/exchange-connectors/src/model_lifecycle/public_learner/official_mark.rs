@@ -26,6 +26,7 @@ struct Observation {
     residual: Option<mm_core::facts::SubAtoms>,
     epoch: u64,
     connection: Option<u32>,
+    bbo_epoch: Option<u64>,
     market_basis_sha256: String,
     coordinates: [f64; COORDINATES],
 }
@@ -438,6 +439,7 @@ struct ReceiptForgetting {
     forgetting: mm_core::learning::ForgettingRate,
     copies: [ReceiptCopy; mm_core::learning::CANDIDATES],
     discounted_ns: Option<u64>,
+    covered_from: Option<u64>,
     /// The record of the latest pair taken.
     through_sequence: u64,
 }
@@ -449,8 +451,6 @@ struct ReceiptCopy {
     seconds: mm_core::learning::Discounted,
     /// (basis, its discounted pairs), by basis.
     bases: Vec<(i128, mm_core::learning::Discounted)>,
-    /// The discounted pairs that closed without an economic BBO.
-    without_basis: mm_core::learning::Discounted,
 }
 
 /// The block's one member.
@@ -460,21 +460,17 @@ impl ReceiptCopy {
     fn discount(&mut self, rho: f64, seconds: f64) {
         self.pairs.discount(rho, seconds);
         self.seconds.discount(rho, seconds);
-        self.without_basis.discount(rho, seconds);
         for (_, count) in &mut self.bases {
             count.discount(rho, seconds);
         }
-        // A basis whose weight is below the rounding of the pairs' weight
-        // no longer moves the law's shares: it leaves, so the statistics
-        // hold the bases of the retained weight only.
-        let negligible = f64::EPSILON * self.pairs.value;
-        self.bases.retain(|(_, count)| count.value > negligible);
+        // Keep all representable positive mass in the covered epoch.
+        self.bases.retain(|(_, count)| count.value > 0.0);
     }
 
     /// The forward label of a pair of `duration` seconds closing at `basis`
     /// under this copy: (∂ℓ/∂η, Gauss–Newton curvature, ℓ along the
     /// first-order path in η). None before the copy holds a pair.
-    fn label(&self, duration: f64, basis: Option<i128>) -> Option<(f64, f64, impl Fn(f64) -> f64 + use<>)> {
+    fn label(&self, duration: f64, basis: i128) -> Option<(f64, f64, impl Fn(f64) -> f64 + use<>)> {
         let (n, dn, s, ds) = (self.pairs.value, self.pairs.d_value, self.seconds.value, self.seconds.d_value);
         if !(n > 0.0 && s > 0.0) {
             return None;
@@ -483,7 +479,7 @@ impl ReceiptCopy {
         let d_rate = (dn * s - n * ds) / (s * s);
         // The basis part only where the copy gives the basis mass: a new
         // basis has no finite forward loss and moves no η.
-        let share = basis.and_then(|basis| self.bases.iter().find(|(held, _)| *held == basis))
+        let share = self.bases.iter().find(|(held, _)| *held == basis)
             .map(|(_, count)| (count.value, count.d_value)).filter(|(count, _)| *count > 0.0);
         let mut gradient = (duration - 1.0 / rate) * d_rate;
         let mut information = (d_rate / rate).powi(2);
@@ -510,17 +506,12 @@ impl ReceiptCopy {
         (gradient.is_finite() && information.is_finite()).then_some((gradient, information, loss))
     }
 
-    fn add(&mut self, duration: f64, basis: Option<i128>) {
+    fn add(&mut self, duration: f64, basis: i128) {
         self.pairs.add(1.0);
         self.seconds.add(duration);
-        if basis.is_none() {
-            self.without_basis.add(1.0);
-        }
-        if let Some(basis) = basis {
-            match self.bases.binary_search_by_key(&basis, |(held, _)| *held) {
-                Ok(index) => self.bases[index].1.add(1.0),
-                Err(index) => self.bases.insert(index, (basis, mm_core::learning::Discounted { value: 1.0, d_value: 0.0 })),
-            }
+        match self.bases.binary_search_by_key(&basis, |(held, _)| *held) {
+            Ok(index) => self.bases[index].1.add(1.0),
+            Err(index) => self.bases.insert(index, (basis, mm_core::learning::Discounted { value: 1.0, d_value: 0.0 })),
         }
     }
 }
@@ -529,6 +520,7 @@ impl ReceiptForgetting {
     /// Score `pair` by every copy, learn η from it, then add it.
     fn observe(&mut self, pair: &MarkReceiptPair) -> Result<()> {
         let now_ns = pair.receive_ns[1];
+        self.covered_from.get_or_insert(pair.sequences[0]);
         self.through_sequence = self.through_sequence.max(pair.sequences[1]);
         let (duration, basis) = (pair.seconds(), pair.basis()?);
         let elapsed = self.discounted_ns.filter(|last| now_ns > *last).map(|last| (now_ns - last) as f64 / 1e9);
@@ -561,11 +553,13 @@ impl ReceiptForgetting {
     fn statistics(&self) -> Option<mm_core::control::mark_risk::MarkUpdateStatistics> {
         let candidate = self.forgetting.publishing(RECEIPT_MEMBER);
         let copy = &self.copies[candidate];
-        (copy.pairs.value > 0.0).then(|| mm_core::control::mark_risk::MarkUpdateStatistics {
-            weight: copy.pairs.value,
+        let covered_from = self.covered_from?;
+        (copy.pairs.value > 0.0 && copy.seconds.value > 0.0).then(|| mm_core::control::mark_risk::MarkUpdateStatistics {
+            covered_from,
+            // Form the total from the same disjoint counts used for shares.
+            weight: copy.bases.iter().map(|(_, count)| count.value).sum(),
             seconds: copy.seconds.value,
             bases: copy.bases.iter().map(|(basis, count)| (*basis, count.value)).collect(),
-            without_basis: copy.without_basis.value,
             forgetting_per_second: self.forgetting.per_second(candidate),
             through_sequence: self.through_sequence,
         })
@@ -590,6 +584,7 @@ pub(in crate::model_lifecycle) struct Learning {
     /// The Mark update law's discounted statistics and their η
     /// (`ReceiptForgetting`).
     receipt_forgetting: ReceiptForgetting,
+    censored_bbo_pairs: u64,
     observed_updates: u64,
     baseline_updates: u64,
     covered_increments: u64,
@@ -1827,6 +1822,7 @@ pub(super) struct Status<'a> {
     /// (`mark_risk::quantized_basis`) and their weight W.
     mark_update_bases: usize,
     mark_update_weight: f64,
+    censored_bbo_pairs: u64,
     trade_attribution: &'a AttributionCounts,
 }
 
@@ -1835,8 +1831,9 @@ impl Learning {
     /// published η (`ReceiptForgetting::statistics`); None before the first
     /// pair. A pair after the cut would be look-ahead: refused.
     pub(in crate::model_lifecycle) fn mark_update_statistics(
-        &self, sequence: u64,
+        &self, state: &State, sequence: u64,
     ) -> Result<Option<mm_core::control::mark_risk::MarkUpdateStatistics>> {
+        if self.covered_mark_start(state).is_none() { return Ok(None); }
         let statistics = self.receipt_forgetting.statistics();
         if let Some(statistics) = &statistics {
             statistics.validate(sequence)?;
@@ -1883,6 +1880,17 @@ impl Learning {
         (counts.nodes_attributed, counts.basis_resets)
     }
 
+    /// One scheduling change per lost or newly identified covered clock.
+    pub(in crate::model_lifecycle) fn covered_mark_start(&self, state: &State) -> Option<u64> {
+        let epoch = self.previous.as_ref()?.bbo_epoch?;
+        let cursor = state.public_sources.get(mm_core::input::PublicStream::BookTicker.source())?;
+        if cursor.epoch != epoch || cursor.identified_gap() { return None; }
+        let law = &self.receipt_forgetting;
+        let copy = &law.copies[law.forgetting.publishing(RECEIPT_MEMBER)];
+        if copy.seconds.value <= 0.0 || copy.pairs.value <= 0.0 { return None; }
+        law.covered_from
+    }
+
     pub(in crate::model_lifecycle) fn receipt_sequence(&self) -> Option<u64> {
         self.last_observation_sequence
     }
@@ -1904,6 +1912,7 @@ impl Learning {
             });
         let learned = self.receipt_forgetting.statistics();
         Status {
+            censored_bbo_pairs: self.censored_bbo_pairs,
             mark_update_bases: learned.as_ref().map_or(0, |statistics| statistics.bases.len()),
             mark_update_weight: learned.as_ref().map_or(0.0, |statistics| statistics.weight),
             trade_attribution: &self.trade_impacts.attribution,
@@ -1933,6 +1942,7 @@ impl Learning {
         if self.through.as_ref().is_some_and(|cut| sequence <= cut.sequence) {
             return;
         }
+        self.receipt_forgetting = ReceiptForgetting::default();
         // A break on the Official Mark clock does not break independent
         // depth or aggregate-trade receipt history.
         self.response_open.clear();
@@ -2194,6 +2204,10 @@ impl Learning {
             mm_core::input::Fact::PublicObservation(value) if value.stream == mm_core::input::PublicStream::Mark => Some(value),
             _ => None,
         });
+        let bbo = batch.applied_state.economic_bbo_at(mark.receive_ns)?
+            .map(|ticker| [ticker.bid, ticker.ask]);
+        let bbo_epoch = bbo.and_then(|_| batch.applied_state.public_sources
+            .get(mm_core::input::PublicStream::BookTicker.source()).map(|cursor| cursor.epoch));
         let qualified = (|| {
             if let Some(reason) = batch.training_exclusion.as_ref().or(batch.causal_gap.as_ref()) {
                 return Err(reason.clone());
@@ -2209,7 +2223,7 @@ impl Learning {
                 return Err("Official-Mark receipt clock unresolved".into());
             }
             let (market_basis_sha256, coordinates) = coordinates?;
-            Ok(Observation { record_sequence: batch.record_sequence,
+            Ok(Observation { record_sequence: batch.record_sequence, bbo_epoch,
                 receive_ns: mark.receive_ns, price_atoms: mark.price_atoms, residual: mark.residual,
                 epoch: observation.epoch, connection: observation.connection, market_basis_sha256, coordinates })
         })();
@@ -2245,14 +2259,21 @@ impl Learning {
                 let tick = batch.applied_state.config.contract.units().tick;
                 let exact_atoms = [previous.exact_atoms()?, current.exact_atoms()?];
                 let change = change_ticks(exact_atoms[1], exact_atoms[0], tick)?;
-                let pair = MarkReceiptPair {
-                    sequences: [previous.record_sequence, current.record_sequence],
-                    receive_ns: [previous.receive_ns, current.receive_ns],
-                    exact_atoms,
-                    closing_bbo_atoms: batch.applied_state.economic_bbo_at(current.receive_ns)
-                        .ok().flatten().map(|ticker| [ticker.bid, ticker.ask]),
-                };
-                self.receipt_forgetting.observe(&pair)?;
+                // The Mark clock and the basis share the same observed
+                // exposure. Never span a missing endpoint or a ticker reset.
+                if let Some(closing_bbo_atoms) = bbo
+                    && current.bbo_epoch.is_some() && current.bbo_epoch == previous.bbo_epoch
+                {
+                    self.receipt_forgetting.observe(&MarkReceiptPair {
+                        sequences: [previous.record_sequence, current.record_sequence],
+                        receive_ns: [previous.receive_ns, current.receive_ns],
+                        exact_atoms, closing_bbo_atoms,
+                    })?;
+                } else {
+                    self.censored_bbo_pairs = self.censored_bbo_pairs.checked_add(1)
+                        .ok_or("Mark basis censor count overflow")?;
+                    self.receipt_forgetting = ReceiptForgetting::default();
+                }
                 let observed = [duration as f64 / 1e9, change, change * change];
                 if let Some(frozen) = &mut self.frozen {
                     if batch.record_sequence <= frozen.trained_through_sequence {

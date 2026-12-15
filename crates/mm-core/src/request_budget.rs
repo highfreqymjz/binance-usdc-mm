@@ -120,14 +120,6 @@ pub struct ThrottlePolicy {
     pub margin_ms: u64,
     pub maximum_ms: u64,
 }
-impl Default for ThrottlePolicy {
-    fn default() -> Self {
-        Self {
-            margin_ms: 5_000,
-            maximum_ms: DOCUMENTED_MAXIMUM_BAN_MS,
-        }
-    }
-}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestBudget {
     pub token_buckets: BTreeMap<String, TokenBucket>,
@@ -171,28 +163,6 @@ fn validate_limits(version: u64, limits: &BTreeMap<String, Limit>) -> Result<()>
     Ok(())
 }
 impl RequestBudget {
-    pub fn new(
-        version: u64,
-        limits: BTreeMap<String, Limit>,
-    ) -> Result<Self> {
-        validate_limits(version, &limits)?;
-        Ok(Self {
-            token_buckets: BTreeMap::new(),
-            token_states: BTreeMap::new(),
-            version,
-            last_serial: 0,
-            limits,
-            protected: Costs::new(),
-            usage: imbl::OrdMap::new(),
-            reservations: imbl::OrdMap::new(),
-            retirement_index: imbl::OrdSet::new(),
-            latest_server_lower_ms: 0,
-            blocked_until_ms: 0,
-            throttle: ThrottlePolicy::default(),
-            throttle_streak: 0,
-            ready: false,
-        })
-    }
     /// Validate the full persisted accounting graph at a recovery boundary.
     /// Ordinary transactions maintain these relations incrementally.
     pub(crate) fn validate_restored(&mut self) -> Result<()> {
@@ -1087,7 +1057,7 @@ impl RequestBudget {
             }
         }
     }
-    pub fn reconfigure(&mut self, version: u64, limits: BTreeMap<String, Limit>) -> Result<()> {
+    fn reconfigure(&mut self, version: u64, limits: BTreeMap<String, Limit>) -> Result<()> {
         validate_limits(version, &limits)?;
         if version <= self.version
             || limits.len() != self.limits.len()
@@ -1133,12 +1103,12 @@ impl ManagedRequests {
         })
     }
 
-    pub fn new(
+    pub(crate) fn reconfigure(
+        &mut self,
         version: u64,
-        limits: BTreeMap<String, Limit>,
-        command_costs: BTreeMap<String, Costs>,
-    ) -> Result<Self> {
-        let budget = RequestBudget::new(version, limits)?;
+        limits: &BTreeMap<String, Limit>,
+        command_costs: &BTreeMap<String, Costs>,
+    ) -> Result<()> {
         for kind in ["place", "cancel", "ws_cancel", "amend", "reduce"] {
             let costs = command_costs
                 .get(kind)
@@ -1146,15 +1116,14 @@ impl ManagedRequests {
             if costs.is_empty()
                 || costs
                     .iter()
-                    .any(|(k, v)| !budget.limits.contains_key(k) || *v == 0)
+                    .any(|(k, v)| !limits.contains_key(k) || *v == 0)
             {
                 return Err("invalid command capability costs".into());
             }
         }
-        Ok(Self {
-            budget,
-            command_costs,
-        })
+        self.budget.reconfigure(version, limits.clone())?;
+        self.command_costs.clone_from(command_costs);
+        Ok(())
     }
 
     /// Conservative upper bound on command attempts over a finite operating

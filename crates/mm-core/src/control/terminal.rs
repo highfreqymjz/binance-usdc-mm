@@ -18,6 +18,10 @@ pub(super) fn wealth_is_final(state: &State) -> bool {
     state.inventory == 0 && !has_opening_obligation(state)
 }
 
+pub(super) fn settled_wealth_is_final(state: &State) -> bool {
+    wealth_is_final(state) && state.unreported.iter().all(Option::is_none)
+}
+
 fn has_opening_obligation(state: &State) -> bool {
     state.orders.iter().any(Option::is_some)
         || state.deferred.iter().any(|waiting| {

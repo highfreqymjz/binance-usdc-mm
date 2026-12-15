@@ -48,7 +48,7 @@ struct MemoryWindow {
     pressured: bool,
     /// Debits against the current reading only.
     solver_bytes: u64,
-    /// Gross admissions during the observer's unlocked host reads. They
+    /// Outstanding debits during the observer's unlocked host reads. They
     /// may be newer than the sampled cgroup or MemAvailable value.
     during_sample: Option<u64>,
     /// The first admission fixes an independent ceiling for overlapping
@@ -101,9 +101,32 @@ static LEARNING_CPU_NS: AtomicU64 = AtomicU64::new(0);
 static SAMPLES: AtomicU64 = AtomicU64::new(0);
 
 use std::cell::Cell;
+#[derive(Clone, Copy, Default)]
+struct SolverReservation {
+    generation: u64,
+    recent: u64,
+    during_sample: u64,
+    total: u64,
+}
+
+impl SolverReservation {
+    // Only debits made while the observer was reading the host carry
+    // into its new window. A second completed reading covers them too.
+    fn refresh(&mut self, window: &MemoryWindow) {
+        if self.generation != window.generation {
+            self.recent = if self.generation.checked_add(1) == Some(window.generation) {
+                self.during_sample
+            } else {
+                0
+            };
+            self.during_sample = 0;
+            self.generation = window.generation;
+        }
+    }
+}
+
 thread_local! {
-    // Last sample, admissions in that sample, total held by this scope.
-    static SOLVER_RESERVED: Cell<Option<(u64, u64, u64)>> = const { Cell::new(None) };
+    static SOLVER_RESERVED: Cell<Option<SolverReservation>> = const { Cell::new(None) };
 }
 
 /// Driver admission/lease ceiling, including during the first window.
@@ -525,11 +548,11 @@ pub(crate) fn with_solver_memory<T>(compute: impl FnOnce() -> T) -> T {
     struct Reservation;
     impl Drop for Reservation {
         fn drop(&mut self) {
-            if let Some((_, _, total)) = SOLVER_RESERVED.with(|slot| slot.take()) {
+            if let Some(reservation) = SOLVER_RESERVED.with(|slot| slot.take()) {
                 // A table, prediction cache or decision may escape the
                 // solver. End its scope charge but do not spend those
                 // pages again before a fresh host reading.
-                { memory_window().live_bytes -= total; }
+                { memory_window().live_bytes -= reservation.total; }
             }
         }
     }
@@ -537,7 +560,7 @@ pub(crate) fn with_solver_memory<T>(compute: impl FnOnce() -> T) -> T {
         if reserved.get().is_some() {
             None
         } else {
-            reserved.set(Some((0, 0, 0)));
+            reserved.set(Some(SolverReservation::default()));
             Some(Reservation)
         }
     });
@@ -549,15 +572,19 @@ pub(crate) fn with_solver_memory<T>(compute: impl FnOnce() -> T) -> T {
 /// alone cannot identify which pages were sampled.
 pub(crate) fn release_solver_scratch(bytes: u64) {
     SOLVER_RESERVED.with(|reserved| {
-        let Some((generation, recent, total)) = reserved.get() else { return };
-        let Some(left) = total.checked_sub(bytes) else { return };
+        let Some(mut scope) = reserved.get() else { return };
+        let Some(left) = scope.total.checked_sub(bytes) else { return };
         let mut window = memory_window();
-        let remaining_recent = recent.min(left);
+        scope.refresh(&window);
         window.live_bytes -= bytes;
-        if generation == window.generation {
-            window.solver_bytes -= recent - remaining_recent;
+        window.solver_bytes -= scope.recent.saturating_sub(left);
+        if let Some(pending) = &mut window.during_sample {
+            *pending -= scope.during_sample.saturating_sub(left);
         }
-        reserved.set(Some((generation, remaining_recent, left)));
+        scope.total = left;
+        scope.recent = scope.recent.min(left);
+        scope.during_sample = scope.during_sample.min(left);
+        reserved.set(Some(scope));
     });
 }
 
@@ -569,7 +596,7 @@ pub(crate) fn check_solver_memory(additional_bytes: usize) -> mm_core::Result<()
     let requested = u64::try_from(additional_bytes)
         .map_err(|_| "inventory allocation size exceeds host address space")?;
     SOLVER_RESERVED.with(|reserved| {
-        let (generation, peak, total) = reserved.get().ok_or("Unknown: missing solver reservation")?;
+        let mut scope = reserved.get().ok_or("Unknown: missing solver reservation")?;
         let mut window = memory_window();
         if let Some(cause) = limit_shortage(&window) {
             drop(window);
@@ -588,8 +615,7 @@ pub(crate) fn check_solver_memory(additional_bytes: usize) -> mm_core::Result<()
         // 2026-12-13 17:15, 1.6 GB anonymous RSS on the learning
         // thread). The next observation measures what is actually
         // live, freed temporaries included, and starts a new sum.
-        let prior = if generation == window.generation { peak } else { 0 };
-        let next = prior.checked_add(requested).ok_or("solver reservation size overflow")?;
+        scope.refresh(&window);
         if requested >= window.solver_room().unwrap_or(0) {
             drop(window);
             super::background::note_stopped(Shortage::Memory);
@@ -602,9 +628,12 @@ pub(crate) fn check_solver_memory(additional_bytes: usize) -> mm_core::Result<()
         window.live_bytes += requested;
         window.solver_bytes += requested;
         if let Some(pending) = &mut window.during_sample {
-            *pending = pending.saturating_add(requested);
+            *pending += requested;
+            scope.during_sample += requested;
         }
-        reserved.set(Some((window.generation, next, total + requested)));
+        scope.recent += requested;
+        scope.total += requested;
+        reserved.set(Some(scope));
         Ok(())
     })
 }

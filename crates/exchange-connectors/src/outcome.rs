@@ -19,14 +19,14 @@ use serde_json::Value;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
     Place,
-    Amend,
+    Amend { modify_id: u64 },
     Cancel,
 }
 impl Operation {
-    pub fn of(action: &Action) -> Self {
+    pub fn of(action: &Action, command_id: u64) -> Self {
         match action {
             Action::Post { .. } | Action::Reduce { .. } => Self::Place,
-            Action::Amend { .. } => Self::Amend,
+            Action::Amend { .. } => Self::Amend { modify_id: command_id },
             Action::Cancel { .. } => Self::Cancel,
         }
     }
@@ -116,7 +116,7 @@ fn binance(binding: &Binding, operation: Operation, status: u16, v: &Value, h: S
         let listed = BINANCE_REQUEST_REFUSED.contains(&code)
             || match operation {
                 Operation::Place => BINANCE_NOT_PLACED.contains(&code),
-                Operation::Amend => BINANCE_NOT_AMENDED.contains(&code),
+                Operation::Amend { .. } => BINANCE_NOT_AMENDED.contains(&code),
                 Operation::Cancel => false,
             };
         let throttled = code == BINANCE_THROTTLED && status == 503 && operation == Operation::Place;
@@ -128,6 +128,13 @@ fn binance(binding: &Binding, operation: Operation, status: u16, v: &Value, h: S
     }
     if !(200..300).contains(&status) {
         return Verdict::Unknown(format!("binance http {status}"));
+    }
+    // order.modify echoes the supplied modifyId. The client order id
+    // alone is stable across all generations of the order.
+    if let Operation::Amend { modify_id } = operation
+        && v.get("modifyId").and_then(Value::as_u64) != Some(modify_id)
+    {
+        return Verdict::Unknown("amendment acknowledgement lacks matching modifyId".into());
     }
     let Ok(bytes) = serde_json::to_vec(v) else {
         return Verdict::Unknown("binance order unreadable".into());

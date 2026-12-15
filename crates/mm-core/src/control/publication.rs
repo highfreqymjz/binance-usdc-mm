@@ -1625,11 +1625,7 @@ fn moment_disposal(
             match inputs.law.boundary_certificate(&next, remaining, inputs, work) {
                 Ok(Some(cert)) => {
                     cert.validate()?;
-                    if deferred.len() == deferred.capacity() {
-                        let more = deferred.len().max(1);
-                        reserve_solver_items::<(usize, RewardMoments)>(work, more)?;
-                        deferred.try_reserve_exact(more).map_err(|_| "switch boundary allocation failed")?;
-                    }
+                    super::inventory::reserve_push(work, &mut deferred, "switch boundary allocation failed")?;
                     deferred.push((i, cert.moments));
                     continue;
                 }
@@ -2146,8 +2142,7 @@ fn ordinary_moment_piece(
                 if boundary[i].is_some() { return true; }
                 if !marked[i].marks.is_empty() { return false; }
                 let state = physical(i);
-                super::terminal::wealth_is_final(&state.core)
-                    && state.core.unreported.iter().all(Option::is_none)
+                super::terminal::settled_wealth_is_final(&state.core)
             }).collect();
             super::local::finite_tail(marked, &settled, time, &terminal_moments, tolerance, work)?
         };

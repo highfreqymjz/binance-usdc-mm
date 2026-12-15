@@ -268,7 +268,7 @@ do_start() {
     install -d -o mm -g mm -m 0750 "$dir"
     symbol=$(as_mm printenv SYMBOL)
     venue=$(as_mm printenv VENUE)
-    as_mm python3 -I "$bin/mm-mkconfig.py" --venue "$venue" --symbol "$symbol" --out "$dir"
+    as_mm python3 -I "$bin/mm-mkconfig.py" --policy "$bin/../live.json" --venue "$venue" --symbol "$symbol" --out "$dir"
   fi
   if [[ -e $dir/emergency/core.wal || -f $dir/handback.pending ]]; then
     handback

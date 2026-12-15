@@ -69,7 +69,7 @@ impl PublicLearning {
 /// Identity of a learner's contract with its Trader: its checkpoints and its
 /// WAL retention acknowledgement belong to exactly this policy and binding.
 pub(crate) fn identity(policy: &PublicLearning, binding: &Binding) -> Result<String> {
-    mm_core::joint::controller::fingerprint(&("public-market-learner-v17", policy, binding))
+    mm_core::joint::controller::fingerprint(&("public-market-learner-v18", policy, binding))
 }
 
 /// A fitted law of the public aggressor stream with the evidence it came
@@ -504,6 +504,9 @@ pub(super) struct PublicState {
     deferred_lost: bool,
     #[serde(skip)]
     adopting: bool,
+    /// A completed packet changed the law since the last host pass.
+    #[serde(skip)]
+    publication_changed: bool,
     fits_started: u64,
     fits_refused: u64,
     parameter_publications: u64,
@@ -843,18 +846,24 @@ impl PublicState {
                 // A failed or repeatedly rejected fit must not grow
                 // its next input indefinitely. Retain the rolling suffix,
                 // including the correct covariate at its left boundary.
-                let bound = state.calibration_index_budget_bytes() as usize
-                    / (size_of::<PublicEvent>() + size_of::<PublicRun>());
-                let run = self
-                    .runs
-                    .back_mut()
-                    .ok_or("public window has no open run")?;
-                self.held += 1;
-                for (count, observed) in self.aggressors.iter_mut().zip(event.aggressor_counts()) {
-                    *count += observed;
+                let bound = Self::window_limit(state);
+                if bound == 0 {
+                    self.window_evicted = self.window_evicted.saturating_add(1);
+                    self.runs = Default::default();
+                } else {
+                    // Evict before pushing. A full power-of-two deque would
+                    // otherwise double its allocation on the first rollover.
+                    self.evict_beyond(bound - 1);
+                    let run = self
+                        .runs
+                        .back_mut()
+                        .ok_or("public window has no open run")?;
+                    self.held += 1;
+                    for (count, observed) in self.aggressors.iter_mut().zip(event.aggressor_counts()) {
+                        *count += observed;
+                    }
+                    Arc::make_mut(&mut run.events).push_back(event);
                 }
-                Arc::make_mut(&mut run.events).push_back(event);
-                self.evict_beyond(bound);
             }
         }
         if !coverage_open {
@@ -909,6 +918,35 @@ impl PublicState {
         Ok(())
     }
 
+    fn window_limit(state: &State) -> usize {
+        state.calibration_index_budget_bytes() as usize / (size_of::<PublicEvent>() + size_of::<PublicRun>())
+    }
+
+    fn reduce_budget(&mut self, state: &State) {
+        let bound = Self::window_limit(state);
+        if bound == 0 {
+            self.window_evicted = self.window_evicted.saturating_add(self.held as u64);
+            self.runs = Default::default();
+            self.held = 0;
+            self.aggressors = [0; 2];
+        } else {
+            self.evict_beyond(bound);
+            self.runs.shrink_to_fit();
+            for run in &mut self.runs {
+                if let Some(events) = Arc::get_mut(&mut run.events) {
+                    events.shrink_to_fit();
+                }
+            }
+        }
+        let limit = state.calibration_index_budget_bytes() as usize / size_of::<DeferredScore>();
+        if self.deferred.len() > limit {
+            self.deferred = Arc::default();
+            self.deferred_lost = true;
+        } else if self.deferred.capacity() > limit && let Some(rows) = Arc::get_mut(&mut self.deferred) {
+            rows.shrink_to_fit();
+        }
+    }
+
     /// The oldest window records leave until `bound` remain. What remains of
     /// their run begins where the last one that left ended, as a sequence
     /// observed from there.
@@ -954,7 +992,9 @@ impl PublicState {
         event: &Event,
         after: &Arc<State>,
     ) -> Result<()> {
-        self.position = Some((sequence, hash));
+        if after.calibration_index_budget_bytes() < before.calibration_index_budget_bytes() {
+            self.reduce_budget(after);
+        }
         let coverage_break = match event {
             Event::Restart => Some("canonical_restart"),
             Event::BookInvalid { .. } => Some("canonical_book_invalid"),
@@ -962,6 +1002,7 @@ impl PublicState {
             _ => None,
         };
         if let Some(reason) = coverage_break {
+            self.position = Some((sequence, hash));
             self.official_mark.interrupt(sequence, reason);
             self.official_mark.interrupt_trades();
             if let Some(gate) = &mut self.gate {
@@ -973,13 +1014,33 @@ impl PublicState {
             && before.source_sequences.get(&frame.source) != after.source_sequences.get(&frame.source)
             && let Some(batch) = LearningReceipt::from_history(before, frame, *applied_ns, after, sequence)?
         {
+            // Only a later public receipt closes the preceding packet.
+            // A host pass can end between two equal-time marks. Selecting
+            // a law there would irrevocably qualify or refute a partial
+            // packet and could change the prediction of its own next mark.
+            // Keep the previous WAL cut until selection is complete.
+            if batch.training_exclusion.is_none() && batch.causal_gap.is_none()
+                && frame.receive_ns > self.last_receive_ns
+                && let Some((seed, learned)) = &mut self.trainer
+                && let Ok(next) = mm_core::control::model::model_time(spec.time_origin_ns, frame.receive_ns)
+                && seed.score.filter.stats.memory.as_ref().is_none_or(|memory| next > memory.time)
+            {
+                seed.score.filter.finish_learning_interval(learned)?;
+                let changed = self.publish()?;
+                self.publication_changed |= changed;
+            }
             self.consume(
                 spec,
                 &batch,
                 !frame.batch_trade_time_qualified(before.last_public_trade.as_ref()),
             )?;
         }
+        self.position = Some((sequence, hash));
         Ok(())
+    }
+
+    pub(super) fn take_publication_changed(&mut self) -> bool {
+        std::mem::take(&mut self.publication_changed)
     }
 
     pub(super) fn position(&self) -> Option<&(u64, [u8; 32])> {
@@ -1004,18 +1065,26 @@ impl PublicState {
                 if seed.score.failure.is_some() || stats.unsupported_events > 0 ||
                     !stats.log_likelihood().is_finite() { return None; }
                 if seed.score.ordinal.is_none() { return None; }
-                // The first fit can collect market stays while on trial.
-                // It is due for review immediately at its own observation
-                // cut. This adds neither forward evidence nor qualification.
+                // A closed packet can select the fit or its reduction even
+                // when the optimizer declined its update. Keep its real
+                // anchor and add no renewal span for that declined step.
                 if !stats.channels.iter().any(|channel| channel.events > 0)
                     || seed.score.filter.completed_learning_exposure().is_none()
                 {
-                    return (!self.qualified && candidate.prospective.is_none()
-                        && candidate.parameters_sha256 == seed.candidate.parameters_sha256
-                        && seed.fitted_through_ns <= now_ns)
-                        .then_some(seed.fitted_through_ns);
+                    let incumbent = self.incumbent.as_ref()?;
+                    let anchor = if incumbent.reduction_exposure_seconds.is_some() {
+                        incumbent.reduction_receipt_ns?
+                    } else if candidate.parameters_sha256 == seed.candidate.parameters_sha256 {
+                        seed.fitted_through_ns
+                    } else {
+                        return None;
+                    };
+                    return (anchor > candidate.time_origin_ns && anchor <= now_ns).then_some(anchor);
                 }
                 if !(stats.exposure_seconds.is_finite() && stats.exposure_seconds > 0.0) { return None; }
+                // Reopening a run sets the memory clock but scores no
+                // interval. It cannot roll a pre-gap review into the future.
+                if stats.at_initial_boundary { return None; }
                 let observed = stats.time.filter(|time| time.is_finite() && *time >= 0.0)?;
                 let at = candidate.time_origin_ns.checked_add((observed * 1e9).round() as u64)?;
                 // Only accepted, closed intervals support renewal. The
@@ -1058,6 +1127,12 @@ impl PublicState {
     /// for the checkpoint written with the Core checkpoint at that cut.
     pub(super) fn committed_at(&self, cut: CoreWatermark) -> Result<Self> {
         let mut committed = self.clone();
+        // The worker and its result do not survive checkpoint recovery.
+        if committed.adopting {
+            committed.fitted_at = 0;
+            committed.fit_read = 0;
+            committed.refit_at = 0;
+        }
         committed.adopting = false;
         committed.deferred = Arc::default();
         committed.deferred_lost = false;
@@ -1068,7 +1143,9 @@ impl PublicState {
     /// The warmup fit, when no fitted law is on trial or qualified, none is
     /// running, and the window holds a record the last fit did not read.
     /// The observations from its cut on are kept for the trainer it may seed.
-    pub(super) fn start_fit(&mut self, policy: &PublicLearning, contract: &str, instrument: &str) -> Option<FitJob> {
+    pub(super) fn start_fit(
+        &mut self, policy: &PublicLearning, contract: &str, instrument: &str, next_ns: u64,
+    ) -> Option<FitJob> {
         // The fit's own necessary condition: it identifies no law with fewer
         // than two events of each aggressor channel.
         let [buys, sells] = self.aggressors;
@@ -1082,6 +1159,10 @@ impl PublicState {
         {
             return None;
         }
+        if next_ns <= self.last_receive_ns { return None; }
+        let next = mm_core::control::model::model_time(policy.time_origin_ns, next_ns).ok()?;
+        let last = self.runs.iter().rev().find_map(|run| run.events.back())?;
+        if next <= last.end { return None; }
         let (sequence, hash) = self.position?;
         let runs = self.window();
         let last_run_serial = self
@@ -1220,7 +1301,7 @@ impl PublicState {
     /// `statistics::departure_identified`): the moment estimate of a
     /// positive between-estimate variance; at or below it the law in force
     /// is the shrinkage estimate.
-    pub(super) fn publish(&mut self) -> Result<bool> {
+    fn publish(&mut self) -> Result<bool> {
         let (Some((seed, _)), Some((sequence, hash))) = (&self.trainer, &self.position) else {
             return Ok(false);
         };
@@ -1240,6 +1321,11 @@ impl PublicState {
             return self.refute_trial(reason).map(|()| true);
         }
         let prospective = self.prospective_evidence(&cut)?;
+        // Silence contributes a compensator, but cannot qualify an
+        // adaptive replacement before any prospective trade was scored.
+        if !self.qualified && prospective.is_none() {
+            return Ok(false);
+        }
         let mut newly_qualified = false;
         if !self.qualified && let Some(evidence) = &prospective {
             let ratio = evidence.log_likelihood - evidence.poisson_log_likelihood;
@@ -1300,7 +1386,9 @@ impl PublicState {
                 self.parameter_publications += 1;
                 return Ok(true);
             }
-            if ratio == 0.0 && reduced {
+            // A tie leaves the current trial law in force. The Wald test
+            // compares parameter estimates only after the trial is won.
+            if ratio == 0.0 {
                 return Ok(false);
             }
             if ratio > 0.0 {
@@ -1633,7 +1721,7 @@ impl PublicState {
             .collect();
         breaks.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         breaks.truncate(16);
-        serde_json::to_vec(
+        super::learner::encode_status(
             &Status {
                 depth_levels: DepthLevelsReport {
                     in_force: self.depth_levels.in_force,
@@ -1687,7 +1775,7 @@ impl PublicState {
                 },
                 economic_qualification: "none: public market dynamics only; no own fill, queue, exit or wealth is identified here",
             },
-        ).map_err(|error| error.to_string())
+        )
     }
 }
 

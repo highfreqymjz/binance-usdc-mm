@@ -100,6 +100,7 @@ trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/bin" "$stage/systemd"
 install -m 0755 "$target/$triple/release/exchange-connectors" "$stage/bin/exchange-connectors"
 build_elapsed=$((SECONDS - build_started))
+install -m 0644 "$repo/deploy/live.json" "$stage/live.json"
 for f in mm-real-run mm-real-stop mm-watchdog-run mm-watchdog-stop mm-mkconfig.py mm-release-manifest.py mm-release-install.sh; do
   install -m 0755 "$repo/deploy/bin/$f" "$stage/bin/$f"
 done

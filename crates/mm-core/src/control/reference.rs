@@ -199,7 +199,7 @@ impl ReactivePolicy for ReferencePolicy {
     fn finite_commitment(&self) -> bool { true }
 
     fn wealth_is_final(&self, state: &super::kernel::joint_fill::State) -> bool {
-        super::terminal::wealth_is_final(state) && state.unreported.iter().all(Option::is_none)
+        super::terminal::settled_wealth_is_final(state)
     }
 
     fn continuation_state(&self, state: super::kernel::generator::ModelState) -> super::kernel::generator::ModelState {
@@ -260,16 +260,6 @@ impl<'a> Domain<'a> {
         Some((queue, [bid_depth as u64, ask_depth as u64]))
     }
 
-}
-
-/// The legal sizes of a command at a price (§6.1 legal domain): the least
-/// and the greatest lots the venue (tick, lot, minimum quantity and
-/// notional) and the mandate (Post capacity) admit for `side` at
-/// `price_ticks`; `amend` for a replacement of the side's working order,
-/// whose lots are its remaining quantity. The enumeration intersects it
-/// with the inventory room of the domain.
-pub(crate) trait SizeRule {
-    fn sizes(&self, side: usize, price_ticks: i64, amend: bool) -> Result<(u64, u64)>;
 }
 
 /// One passive price of a side with its legal sizes (`minimum > maximum`:
@@ -443,7 +433,8 @@ pub(crate) struct CandidateDomain {
 
 impl CandidateDomain {
     pub(crate) fn of(
-        observed: &Observable, domain: &Domain<'_>, tick_atoms: i64, sizes: &dyn SizeRule, work: &mut dyn SolverWork,
+        observed: &Observable, domain: &Domain<'_>, tick_atoms: i64,
+        sizes: impl Fn(usize, i64, bool) -> Result<(u64, u64)>, work: &mut dyn SolverWork,
     ) -> Result<Self> {
         let best = best_ticks(observed, tick_atoms)?;
         let spread = best[1] - best[0];
@@ -493,7 +484,7 @@ impl CandidateDomain {
             out.levels.try_reserve_exact(count).map_err(|_| crate::control::inventory::allocation_refused(work, "solver resource exhausted: candidate levels"))?;
             for improve_ticks in tracked.into_iter().chain(deep).chain(0..spread) {
                 let Ok(price_ticks) = price(best, side, improve_ticks) else { continue };
-                let (least, most) = sizes.sizes(side, price_ticks, amend)?;
+                let (least, most) = sizes(side, price_ticks, amend)?;
                 let minimum = least.max(1);
                 if most > room {
                     out.sizes_beyond_room = out.sizes_beyond_room.saturating_add(most - room.max(minimum - 1));

@@ -105,122 +105,66 @@ const fn binance(endpoint: &'static str, cost: u64) -> Read {
     Read { endpoint, cost }
 }
 
-/// Parse authoritative limits, retaining the same dimensions as Binance's
-/// response counters. Unknown types/intervals cannot silently escape tracking.
-/// `root` is the parsed exchangeInfo reply.
-pub fn parse_limits(root: &serde_json::Value) -> Result<BTreeMap<String, Limit>> {
-    #[derive(Deserialize)]
-    struct Response {
-        #[serde(rename = "rateLimits")]
-        rate_limits: Vec<Row>,
-    }
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Row {
-        rate_limit_type: String,
-        interval: String,
-        interval_num: u64,
-        limit: u64,
-    }
-    let response = Response::deserialize(root)
-        .map_err(|e| format!("invalid exchangeInfo rateLimits: {e}"))?;
-    if response.rate_limits.is_empty() || response.rate_limits.len() > 64 {
-        return Err("exchangeInfo rateLimits absent or excessive".into());
-    }
-    let mut limits = BTreeMap::new();
-    for row in response.rate_limits {
-        let prefix = match row.rate_limit_type.as_str() {
-            "REQUEST_WEIGHT" => "x-mbx-used-weight-",
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RateWindow {
+    rate_limit_type: String,
+    interval: String,
+    interval_num: u64,
+    limit: u64,
+}
+
+impl RateWindow {
+    fn dimension(self, weight_prefix: Option<&str>) -> Result<(String, Limit)> {
+        let prefix = match self.rate_limit_type.as_str() {
+            "REQUEST_WEIGHT" => weight_prefix.ok_or("unexpected weight window on order endpoint")?,
             "ORDERS" => "x-mbx-order-count-",
-            other => return Err(format!("unsupported exchangeInfo rate limit type {other}")),
+            other => return Err(format!("unsupported rate limit type {other}")),
         };
-        let (unit, milliseconds) = match row.interval.as_str() {
-            "SECOND" => ("s", 1_000u64),
+        let (unit, milliseconds) = match self.interval.as_str() {
+            "SECOND" => ("s", 1_000),
             "MINUTE" => ("m", 60_000),
             "HOUR" => ("h", 3_600_000),
             "DAY" => ("d", 86_400_000),
-            other => {
-                return Err(format!(
-                    "unsupported exchangeInfo rate limit interval {other}"
-                ));
-            }
+            other => return Err(format!("unsupported rate limit interval {other}")),
         };
-        if row.interval_num == 0 || row.limit == 0 {
-            return Err("zero exchangeInfo rate limit interval or capacity".into());
+        if self.interval_num == 0 || self.limit == 0 {
+            return Err("zero rate limit interval or capacity".into());
         }
-        let window_ms = row
-            .interval_num
-            .checked_mul(milliseconds)
-            .ok_or("exchangeInfo rate limit interval overflow")?;
-        let dimension = format!("{prefix}{}{unit}", row.interval_num);
-        if limits
-            .insert(
-                dimension.clone(),
-                Limit {
-                    window_ms,
-                    capacity: row.limit,
-                },
-            )
-            .is_some()
-        {
-            return Err(format!(
-                "duplicate exchangeInfo rate limit dimension {dimension}"
-            ));
+        let window_ms = self.interval_num.checked_mul(milliseconds).ok_or("rate limit interval overflow")?;
+        Ok((format!("{prefix}{}{unit}", self.interval_num), Limit { window_ms, capacity: self.limit }))
+    }
+}
+
+fn rest_windows(rows: Vec<RateWindow>, weight_prefix: Option<&str>) -> Result<BTreeMap<String, Limit>> {
+    let mut limits = BTreeMap::new();
+    for row in rows {
+        let (dimension, limit) = row.dimension(weight_prefix)?;
+        if limits.insert(dimension.clone(), limit).is_some() {
+            return Err(format!("duplicate rate limit dimension {dimension}"));
         }
     }
+    Ok(limits)
+}
+
+pub fn parse_limits(root: &serde_json::Value) -> Result<BTreeMap<String, Limit>> {
+    let rows = Vec::<RateWindow>::deserialize(root.get("rateLimits").ok_or("missing exchangeInfo rateLimits")?)
+        .map_err(|e| format!("invalid exchangeInfo rateLimits: {e}"))?;
+    if rows.is_empty() || rows.len() > 64 {
+        return Err("exchangeInfo rateLimits absent or excessive".into());
+    }
+    let limits = rest_windows(rows, Some("x-mbx-used-weight-"))?;
     pools_from_limits(&limits, &BTreeMap::new())?;
     Ok(limits)
 }
 
-/// Parse the account-specific `/fapi/v1/rateLimit/order` response into the
-/// same counter dimensions used by Binance's `X-MBX-ORDER-COUNT-*` headers.
 pub fn parse_order_rate_limits(raw: &[u8]) -> Result<BTreeMap<String, Limit>> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Row {
-        rate_limit_type: String,
-        interval: String,
-        interval_num: u64,
-        limit: u64,
-    }
-
-    let rows: Vec<Row> = serde_json::from_slice(raw)
+    let rows: Vec<RateWindow> = serde_json::from_slice(raw)
         .map_err(|e| format!("invalid Binance order rate limits: {e}"))?;
     if rows.is_empty() || rows.len() > 16 {
         return Err("Binance order rate limits absent or excessive".into());
     }
-
-    let mut limits = BTreeMap::new();
-    for row in rows {
-        if row.rate_limit_type != "ORDERS" || row.interval_num == 0 || row.limit == 0 {
-            return Err("invalid Binance user order rate limit".into());
-        }
-        let (unit, milliseconds) = match row.interval.as_str() {
-            "SECOND" => ("s", 1_000u64),
-            "MINUTE" => ("m", 60_000u64),
-            "HOUR" => ("h", 3_600_000u64),
-            "DAY" => ("d", 86_400_000u64),
-            other => return Err(format!("unsupported order rate limit interval {other}")),
-        };
-        let window_ms = row
-            .interval_num
-            .checked_mul(milliseconds)
-            .ok_or("Binance order rate limit interval overflow")?;
-        let dimension = format!("x-mbx-order-count-{}{unit}", row.interval_num);
-        if limits
-            .insert(
-                dimension.clone(),
-                Limit {
-                    window_ms,
-                    capacity: row.limit,
-                },
-            )
-            .is_some()
-        {
-            return Err(format!("duplicate Binance order rate limit {dimension}"));
-        }
-    }
-    Ok(limits)
+    rest_windows(rows, None)
 }
 
 /// Require local admission budgets to cover every account-specific order
@@ -315,37 +259,56 @@ pub fn validate_budget(live: &BTreeMap<String, Limit>, requests: &ManagedRequest
     }
     Ok(())
 }
+fn capability_costs(dimension: &str) -> &'static [(&'static str, u64)] {
+    if dimension.starts_with("x-mbx-used-weight-") {
+        &[
+            ("query", 1),
+            ("cancel", 1),
+            ("deadman", 10),
+            ("public_read", 20),
+            ("listen_key", 1),
+        ]
+    } else if dimension.starts_with("x-mbx-order-count-") {
+        &[("place", 1), ("amend", 1), ("reduce", 1)]
+    } else if dimension.starts_with(WS_WEIGHT_PREFIX) {
+        // The WebSocket API's own weight: its commands and setup, and a
+        // REST cancel, which the venue counts against the same limit
+        // ("REST single/batch order place/modify/cancel requests are
+        // counted against the same limit as WebSocket API requests").
+        &[
+            ("cancel", WS_ORDER_CANCEL.ip_weight),
+            ("ws_cancel", WS_ORDER_CANCEL.ip_weight),
+            ("ws_command_handshake", WS_HANDSHAKE.ip_weight),
+            ("ws_command_logon", WS_SESSION_LOGON.ip_weight),
+            ("ws_order_status", WS_ORDER_STATUS.ip_weight),
+            ("ws_account_read", WS_ACCOUNT_READ),
+        ]
+    } else if dimension == "ws-connect-local" {
+        &[("ws_connect", 1)]
+    } else if dimension == "ws-message-local" {
+        &[("ws_message", 1)]
+    } else {
+        &[]
+    }
+}
+
+/// Provision from the same endpoint costs used for live admission checks.
+pub fn initial_costs(limits: &BTreeMap<String, Limit>) -> BTreeMap<String, mm_core::request_budget::Costs> {
+    let mut costs = BTreeMap::new();
+    for dimension in limits.keys() {
+        for &(kind, cost) in capability_costs(dimension) {
+            costs.entry(kind.to_owned()).or_insert_with(BTreeMap::new).insert(dimension.clone(), cost);
+        }
+    }
+    costs
+}
+
 /// Runtime capability costs may be stricter than the endpoint contract but
 /// must charge every live shared window. Query costs are raised per wire by
 /// QueryWeighted; mutations/stream capabilities keep their configured costs.
 pub fn validate_capability_costs(requests: &ManagedRequests) -> Result<()> {
     for dimension in requests.budget.limits.keys() {
-        let required: &[(&str, u64)] = if dimension.starts_with("x-mbx-used-weight-") {
-            &[
-                ("cancel", 1),
-                ("deadman", 10),
-                ("public_read", 20),
-                ("listen_key", 1),
-            ]
-        } else if dimension.starts_with("x-mbx-order-count-") {
-            &[("place", 1), ("amend", 1), ("reduce", 1)]
-        } else if dimension.starts_with(WS_WEIGHT_PREFIX) {
-            // The WebSocket API's own weight: its commands and setup, and a
-            // REST cancel, which the venue counts against the same limit
-            // ("REST single/batch order place/modify/cancel requests are
-            // counted against the same limit as WebSocket API requests").
-            &[
-                ("cancel", WS_ORDER_CANCEL.ip_weight),
-                ("ws_cancel", WS_ORDER_CANCEL.ip_weight),
-                ("ws_command_handshake", WS_HANDSHAKE.ip_weight),
-                ("ws_command_logon", WS_SESSION_LOGON.ip_weight),
-                ("ws_order_status", WS_ORDER_STATUS.ip_weight),
-                ("ws_account_read", WS_ACCOUNT_READ),
-            ]
-        } else {
-            continue;
-        };
-        for (kind, floor) in required {
+        for (kind, floor) in capability_costs(dimension) {
             if requests
                 .command_costs
                 .get(*kind)
@@ -825,54 +788,30 @@ pub fn check_ws_light(
     }
     Ok(())
 }
-/// The counter dimension of one rate-limit row: REQUEST_WEIGHT rows of the
-/// WebSocket API in its own pool, ORDERS rows in the shared UID counters.
-fn ws_dimension(rate_limit_type: &str, interval: &str, interval_num: u64) -> Result<(String, u64)> {
-    let prefix = match rate_limit_type {
-        "REQUEST_WEIGHT" => WS_WEIGHT_PREFIX,
-        "ORDERS" => "x-mbx-order-count-",
-        other => return Err(format!("unsupported WebSocket API rate limit type {other}")),
-    };
-    let (unit, milliseconds) = match interval {
-        "SECOND" => ("s", 1_000u64),
-        "MINUTE" => ("m", 60_000),
-        "HOUR" => ("h", 3_600_000),
-        "DAY" => ("d", 86_400_000),
-        other => return Err(format!("unsupported WebSocket API rate limit interval {other}")),
-    };
-    if interval_num == 0 {
-        return Err("zero WebSocket API rate limit interval".into());
-    }
-    let window_ms = interval_num.checked_mul(milliseconds).ok_or("WebSocket API rate limit interval overflow")?;
-    Ok((format!("{prefix}{interval_num}{unit}"), window_ms))
-}
+pub const WS_SESSION_STATUS: WsCost = WsCost { method: "session.status", ip_weight: 2 };
 
-/// The `rateLimits` array of one WebSocket API response: each window's
-/// limit and the venue's current count in it, by counter dimension.
-pub fn parse_ws_rate_limits(rate_limits: &serde_json::Value) -> Result<BTreeMap<String, (Limit, u64)>> {
+/// A missing count carries no usage credit. Capacity is still binding.
+pub type WsWindows = BTreeMap<String, (Limit, Option<u64>)>;
+
+pub fn parse_ws_rate_limits(rate_limits: &serde_json::Value) -> Result<WsWindows> {
     #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
     struct Row {
-        rate_limit_type: String,
-        interval: String,
-        interval_num: u64,
-        limit: u64,
+        #[serde(flatten)]
+        window: RateWindow,
         count: Option<u64>,
     }
     let rows = Vec::<Row>::deserialize(rate_limits)
         .map_err(|e| format!("invalid WebSocket API rateLimits: {e}"))?;
     let mut windows = BTreeMap::new();
     for row in rows {
-        if row.limit == 0 {
-            return Err("zero WebSocket API rate limit capacity".into());
-        }
-        let (dimension, window_ms) = ws_dimension(&row.rate_limit_type, &row.interval, row.interval_num)?;
-        if windows.insert(dimension.clone(), (Limit { window_ms, capacity: row.limit }, row.count)).is_some() {
+        let (dimension, limit) = row.window.dimension(Some(WS_WEIGHT_PREFIX))?;
+        if windows.insert(dimension.clone(), (limit, row.count)).is_some() {
             return Err(format!("duplicate WebSocket API rate limit dimension {dimension}"));
         }
     }
-    // Capacity alone is not evidence of usage. Omit only unobserved
-    // counters after validating the complete set of dimensions.
-    Ok(windows.into_iter().filter_map(|(key, (limit, count))|
-        count.map(|used| (key, (limit, used)))).collect())
+    Ok(windows)
+}
+
+pub fn ws_counters(windows: &WsWindows) -> BTreeMap<String, u64> {
+    windows.iter().filter_map(|(key, (_, count))| count.map(|used| (key.clone(), used))).collect()
 }

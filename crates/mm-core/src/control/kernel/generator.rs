@@ -1827,7 +1827,11 @@ impl RowAssembly {
             if sample && row.as_ref().is_ok_and(|row| !row.liquidation_exit) {
                 priced_rows += 1;
             }
-            if retain_rewards {
+            // Once node_row succeeds, all departures and their cash are
+            // known. A refusal while ranking the successors must stop
+            // exploration without discarding this completed source row.
+            let scheduled = (|| -> Result<()> {
+                if !retain_rewards { return Ok(()); }
                 let added = representatives.nodes.len() - first - reach.len();
                 if added > 0 {
                     reserve_solver_items::<(Frontier, (u8, u64, usize), BuiltRow)>(work, added)?;
@@ -1927,6 +1931,12 @@ impl RowAssembly {
                         priority.insert(reach[target - first].key(target));
                     }
                 }
+                Ok(())
+            })();
+            if let Err(error) = scheduled {
+                let Some(reason) = work.refusals().since(refused) else { return Err(error) };
+                self.stop = Some(ExpansionStop::from(reason));
+                work.recovered();
             }
             let row = row.map(|mut completed| {
                 if retain_rewards {
@@ -1939,6 +1949,7 @@ impl RowAssembly {
             } else {
                 built.push(row);
             }
+            if self.stop.is_some() { break; }
             next += 1;
         }
         let nodes = representatives.nodes.len();
@@ -1960,7 +1971,7 @@ impl RowAssembly {
                     Ok(row) => row.liquidation_exit,
                     Err(status) => matches!(status, RowStatus::Unbuilt),
                 };
-                unfinished && !policy.wealth_is_final(&node.state().core)
+                unfinished && !node.shape.print_exit && !policy.wealth_is_final(&node.state().core)
                     && !matches!(node.state().core.liquidation(economics.pricing.contract), Ok(true))
             });
         }
@@ -2118,7 +2129,13 @@ impl RowAssembly {
         }
         if counting.is_none() {
             for (index, node) in representatives.nodes.iter().enumerate() {
-                if matches!(rows.status[index], RowStatus::Unbuilt) && policy.wealth_is_final(&node.state().core) {
+                if !matches!(rows.status[index], RowStatus::Unbuilt) { continue; }
+                // A policy can stop before visiting a print registered by
+                // another policy, a calendar map, or its last source row.
+                // Keep the stopped-packet zero-moment check in every case.
+                if node.shape.print_exit {
+                    rows.status[index] = RowStatus::StoppedPrint;
+                } else if policy.wealth_is_final(&node.state().core) {
                     if retain_rewards && rows.row_start[index] == rows.row_start[index + 1]
                         && rows.reward_rows.as_ref().is_some_and(|reward| reward[index].marks.is_empty())
                     {

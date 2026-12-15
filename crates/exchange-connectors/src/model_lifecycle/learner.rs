@@ -57,7 +57,7 @@ pub(super) fn publish_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     sync_directory(path.parent().ok_or("status directory missing")?)
 }
 
-fn encode_status(data: &impl Serialize) -> Result<Vec<u8>> {
+pub(super) fn encode_status(data: &impl Serialize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     serde_json::to_writer(
         super::evidence_checkpoint::LimitedWriter::new(&mut bytes, MAX_CONTROL_BYTES), data,
@@ -3357,7 +3357,7 @@ fn local_mark_risk(
         Ok((response, rejected)) => (Some(response), rejected),
         Err(reason) => (None, Some(reason)),
     };
-    let mark_updates = official_mark.mark_update_statistics(through.sequence)?;
+    let mark_updates = official_mark.mark_update_statistics(state, through.sequence)?;
     let law = fingerprint(&(
         "local-conditional-price-response-v8", &law, &price_response,
         &price_response_unavailable, &mark_updates,
@@ -4372,7 +4372,7 @@ pub(super) enum Awaits {
 /// built and the observations its operator status reports.
 #[derive(Default)]
 pub(super) struct ControlSolver {
-    pub(super) pending_status: Option<Vec<u8>>,
+    pub(super) pending_status: Option<Result<Vec<u8>>>,
     /// What the last solve's refusal waits for, if no later cut can change it.
     awaits: Option<Awaits>,
     /// The candidate model with its journal encoding and identity: it is
@@ -5027,7 +5027,10 @@ impl ControlSolver {
             // After restart an absent solve cannot prove an unchanged root.
             let reprice_root = last_snapshot.is_some_and(|s| s.continuation.released.is_some())
                 && solve_cut.as_ref().is_some_and(|(_, _, state)|
-                    incumbent.as_ref().is_none_or(|old| !old.solve.matches_root(state)));
+                    incumbent.as_ref().is_none_or(|old| !old.solve.matches_root(state, old.table))
+                    || last_snapshot.and_then(|s| s.continuation.official_mark_risk.as_ref())
+                        .and_then(|risk| risk.mark_updates.as_ref()).map(|law| law.covered_from)
+                        != official_mark.covered_mark_start(state));
             let successor_due = expanding || renewal_due || reprice_root;
             let serving = still_applicable && !successor_due;
             if serving { current.last_refusal = None; }
@@ -5262,7 +5265,7 @@ impl ControlSolver {
             last_publication.as_ref().and_then(|p| p.snapshot_sha256.as_ref()) == Some(key));
         let rows = published_solve.map(|(_, solve)| solve.row_diagnostics());
         self.release_metrics = published_solve.map(|(_, solve)| solve.metrics());
-        self.pending_status = encode_status(
+        self.pending_status = Some(encode_status(
             &Status {
                 release_attempt,
                 published_coverage: self.release_metrics,
@@ -5311,7 +5314,7 @@ impl ControlSolver {
                 statistics_began_without_history: current.began_without_history.as_deref(),
                 last_refusal: current.last_refusal.as_deref(),
             },
-        ).map_err(|error| eprintln!("learner status encoding failed: {error}")).ok();
+        ));
         }
         Ok(())
         })();
