@@ -556,6 +556,44 @@ fn continue_saved(
     Ok((learning, recovery))
 }
 
+/// A handback can replace the active WAL multiple times before the
+/// learner next checkpoints. Authenticate the exact missing links using
+/// immutable emergency archives. These records prove ancestry only:
+/// they are never counted as observations or promoted into Core.
+fn archived_ancestry(
+    config: &ConfigFile, mut next: (u64, [u8; 32]), first: (u64, [u8; 32]),
+) -> Result<bool> {
+    use mm_core::journal::Journal;
+    let root = crate::daemon::state_dir(config).join("archive");
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut sources = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if !entry.file_name().to_string_lossy().starts_with("handback-")
+            || !entry.file_type().map_err(|e| e.to_string())?.is_dir() { continue; }
+        let dir = entry.path().join("emergency");
+        let path = dir.join("core.wal");
+        if dir.is_symlink() || path.is_symlink() || !path.is_file() { continue; }
+        let start = Journal::reader(&path, config.maximum_record_bytes)?.head();
+        if start.0 < first.0 { sources.push((start, path)); }
+    }
+    sources.sort_unstable();
+    for (start, path) in sources {
+        if start.0 > next.0 { break; }
+        let mut reader = Journal::reader(&path, config.maximum_record_bytes)?;
+        while reader.head().0 < next.0 && reader.verify_successor()? {}
+        if reader.head() != next { continue; }
+        while reader.head().0 < first.0 && reader.verify_successor()? {}
+        next = reader.head();
+        if next.0 == first.0 { return Ok(next == first); }
+    }
+    Ok(false)
+}
+
 /// Only a missing checkpoint starts a new learner. Never skip a failed
 /// observation by retrying at a later cut with partially observed history.
 fn restore(config: &Arc<ConfigFile>, head: (u64, [u8; 32])) -> Result<(Learning, Formed, State)> {
@@ -601,7 +639,7 @@ fn restore(config: &Arc<ConfigFile>, head: (u64, [u8; 32])) -> Result<(Learning,
             }
             true
         } else {
-            false
+            archived_ancestry(config, (cut + 1, expected), first)?
         };
         let (mut learning, recovery, state, actual) = if !exact && anchor == cut {
             // The learning checkpoint can be newer than the last Core
