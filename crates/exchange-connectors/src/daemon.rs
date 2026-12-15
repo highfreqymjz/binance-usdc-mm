@@ -610,7 +610,7 @@ pub fn validate_execution_freshness(execution: &crate::driver::Config) -> Result
 ///   completion bound without a frame (`silence_timeout_ms = p + timeout`).
 pub fn derive_network_timing(config: &mut ConfigFile) -> Result<()> {
     let admission = config.execution.maximum_admission_ms;
-    config.timeout_ms = network_timeout_ms(admission)?;
+    config.timeout_ms = config.execution.network_timeout_ms()?;
     let recovery = &config.execution.recovery;
     let slack = recovery.health_ttl_ms
         .checked_sub(recovery.maximum_cycle_ms.checked_mul(2).ok_or("cycle overflow")?)
@@ -1192,6 +1192,10 @@ pub(crate) fn run_stoppable(
     // starts (`placement`).
     crate::model_lifecycle::placement::begin();
     let execution = &config.execution;
+    let schedule = &execution.scheduling;
+    let maximum_drain = Duration::from_millis(schedule.maximum_drain_ms);
+    let idle_park = Duration::from_millis(schedule.idle_park_ms);
+    let status_interval = Duration::from_millis(schedule.status_interval_ms);
     let watchdog_configuration_hash = crate::watchdog::configuration_hash(&config)?;
     // A resumed WAL's deployment binding is part of its persisted identity.
     // Inspect it read-only before recovery can repair a torn tail, quarantine
@@ -1836,7 +1840,7 @@ pub(crate) fn run_stoppable(
             }
             // Bounded by the drain time like ingress, not by a record count.
             let serving = Instant::now();
-            while serving.elapsed() < MAXIMUM_DRAIN {
+            while serving.elapsed() < maximum_drain {
                 if driver.as_ref().is_some_and(|d| d.mutation_inflight()) {
                     break;
                 }
@@ -1882,10 +1886,10 @@ pub(crate) fn run_stoppable(
             // publish unit; it never touches Engine, so it cannot block the hot
             // path. The control socket read timeout was shortened to 10 ms so
             // a local status viewer cannot hold up market processing.
-            // At most every STATUS_INTERVAL: the snapshot is a diagnostic
+            // At most every status_interval: the snapshot is a diagnostic
             // copy of committed state, and rebuilding it on every turn was a
             // large share of the loop's CPU.
-            if last_status.is_none_or(|at: Instant| at.elapsed() >= STATUS_INTERVAL) {
+            if last_status.is_none_or(|at: Instant| at.elapsed() >= status_interval) {
                 let runtime = crate::status_server::RuntimeStatus {
                     request_waits: driver.as_ref().map(|driver| driver.request_waits(engine.state(), broker.message_wait_ms())
                         .unwrap_or_else(|reason| vec![serde_json::json!({"reason": reason})])).unwrap_or_default(),
@@ -1924,7 +1928,7 @@ pub(crate) fn run_stoppable(
                 last_status = Some(Instant::now());
             }
             // Drain a bounded batch of ingress records per turn. The batch is
-            // bounded by MAXIMUM_DRAIN so a continuously full queue cannot starve
+            // bounded by maximum_drain so a continuously full queue cannot starve
             // the safety/lease driver tick: the driver runs every loop iteration,
             // not only when the ingress queue is empty.
             let mut drained = 0usize;
@@ -1971,8 +1975,8 @@ pub(crate) fn run_stoppable(
                     // Use this turn's mean cost only to yield early.
                     // It is not a guarantee about the next record.
                     let observed_per_record = elapsed / drained as u32;
-                    if elapsed >= MAXIMUM_DRAIN
-                        || observed_per_record >= MAXIMUM_DRAIN.saturating_sub(elapsed)
+                    if elapsed >= maximum_drain
+                        || observed_per_record >= maximum_drain.saturating_sub(elapsed)
                     {
                         drain_cut = true;
                         break;
@@ -2655,11 +2659,11 @@ pub(crate) fn run_stoppable(
                 // than the idle park. Subtract the rest of this turn too.
                 // A receipt still in flight constrains the logical clock.
                 let park = if quiet == Some(now) {
-                    session.next_review_ns().map_or(IDLE_PARK, |at| {
+                    session.next_review_ns().map_or(idle_park, |at| {
                         let current = base_ns.saturating_add(u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX));
-                        IDLE_PARK.min(Duration::from_nanos(at.saturating_sub(current)))
+                        idle_park.min(Duration::from_nanos(at.saturating_sub(current)))
                     })
-                } else { IDLE_PARK };
+                } else { idle_park };
                 let mut disconnected = false;
                 service_waker.park(park, || match ingress.poll() {
                     Ok(()) => true,

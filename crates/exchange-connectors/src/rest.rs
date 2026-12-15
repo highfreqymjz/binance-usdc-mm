@@ -195,32 +195,12 @@ pub fn binance_clock_outside(offset: (i64, i64)) -> Result<bool> {
     Ok(upper <= -BINANCE_AHEAD_MS
         || lower >= i64::try_from(BINANCE_RECV_WINDOW_MS).map_err(|_| "overflow")?)
 }
-/// What a deadman receipt needs on top of one network round trip before the
-/// kernel sees it: the durable attempt record, the worker thread handing the
-/// response back, and the service loop polling it between ingress batches.
-pub const DELIVERY_SCHEDULING_MARGIN_MS: u64 = 100;
-/// Whether `core.safety_policy.delivery_budget_ms` can confirm a deadman
-/// receipt over a link whose measured round trip is `round_trip_ms` (the
-/// startup clock query, connection set-up included): the budget must cover
-/// one round trip plus `DELIVERY_SCHEDULING_MARGIN_MS`. A smaller budget
-/// can never confirm a renewal, so the service would never arm; it is
-/// refused with a suggestion of twice the round trip plus the margin, which
-/// leaves room for jitter.
-pub fn check_delivery_budget(delivery_budget_ms: u64, round_trip_ms: u64) -> Result<()> {
-    let minimum = round_trip_ms.saturating_add(DELIVERY_SCHEDULING_MARGIN_MS);
+/// A receipt needs a network round trip and the configured durable hand-off margin.
+pub(crate) fn check_delivery_budget(delivery_budget_ms: u64, round_trip_ms: u64, margin_ms: u64) -> Result<()> {
+    let minimum = round_trip_ms.checked_add(margin_ms).ok_or("delivery bound overflow")?;
     if delivery_budget_ms < minimum {
-        let suggested = round_trip_ms
-            .saturating_mul(2)
-            .saturating_add(DELIVERY_SCHEDULING_MARGIN_MS)
-            .div_ceil(50)
-            .saturating_mul(50);
         return Err(format!(
-            "core.safety_policy.delivery_budget_ms ({delivery_budget_ms}) is below the measured \
-             round trip to the venue ({round_trip_ms} ms) plus {DELIVERY_SCHEDULING_MARGIN_MS} ms \
-             scheduling margin ({minimum} ms): no deadman receipt could be confirmed in time. \
-             Suggested: delivery_budget_ms = {suggested} (2 x round trip + margin), with \
-             renewal_interval_ms + 2 x max(renewal_interval_ms, delivery_budget_ms) + \
-             delivery_budget_ms <= countdown_ms"
+            "delivery budget {delivery_budget_ms} ms cannot cover measured round trip {round_trip_ms} ms and delivery margin {margin_ms} ms"
         ));
     }
     Ok(())
