@@ -142,7 +142,7 @@ pub struct WarmupEvidence {
 
 /// The mark law's bins (final design §3, §7: no fixed bins). Each fit
 /// builds the bins of every count from its window's trade quantities,
-/// nested and decided by the data (`fitting::mark_edges_family`). The count
+/// nested and decided by the data (`fitting::mark_hierarchy`). The count
 /// is chosen on prospective evidence: the trades that entered the window
 /// after the previous fit scored it (`scored_through_ns`) are scored once
 /// by the mark laws each count fits on the quantities before, per channel,
@@ -164,65 +164,7 @@ pub struct MarkBins {
     pub scored_through_ns: Option<u64>,
 }
 
-impl MarkBins {
-    /// The bins of the fit of `runs`, from the bins in force: the
-    /// prospective trades scored and accumulated, the count chosen, laid on
-    /// the window's own nested bins.
-    fn select(&self, runs: &[PublicRun], per_second: f64) -> Result<Self> {
-        let trades: Vec<(u64, usize, i64)> = runs.iter().flat_map(|run| run.events.iter())
-            .filter_map(|event| event.trade.map(|trade| (event.receive_ns, usize::from(trade.side < 0), trade.lots)))
-            .filter(|(_, _, lots)| *lots >= 1)
-            .collect();
-        let quantities: Vec<i64> = trades.iter().map(|trade| trade.2).collect();
-        let family = fitting::mark_edges_family(&quantities)?;
-        let mut next = self.clone();
-        let mut in_force = if self.edges.is_empty() { family.len() } else { self.edges.len() };
-        if let Some(through) = self.scored_through_ns.filter(|_| !self.edges.is_empty()) {
-            let (before, after): (Vec<&(u64, usize, i64)>, Vec<&(u64, usize, i64)>) = trades.iter().partition(|trade| trade.0 <= through);
-            if !before.is_empty() && !after.is_empty() {
-                let earlier = fitting::mark_edges_family(&before.iter().map(|trade| trade.2).collect::<Vec<_>>())?;
-                let incumbent = in_force.clamp(1, earlier.len()) - 1;
-                // Fit each competing partition only on the pre-score
-                // trades. Reuse the split and keep only one competitor at
-                // a time instead of a second quadratic table of mark laws.
-                let mut quantities = [Vec::new(), Vec::new()];
-                for trade in before {
-                    quantities[trade.1].push(trade.2);
-                }
-                let laws = |edges: &[i64]| -> Result<_> {
-                    Ok([fitting::mark_law(&quantities[0], edges)?, fitting::mark_law(&quantities[1], edges)?])
-                };
-                let current = laws(&earlier[incumbent])?;
-                let score = |law: &mm_core::joint::hawkes::MarkLaw, quantity: i64| {
-                    law.log_probability(&mm_core::joint::hawkes::Mark { quantity, offset: 0 })
-                };
-                let reference: Vec<_> = after.iter().map(|trade| score(&current[trade.1], trade.2)).collect();
-                let mut differences = Vec::with_capacity(after.len());
-                for (index, edges) in earlier.iter().enumerate().filter(|(index, _)| *index != incumbent) {
-                    let channel_laws = laws(edges)?;
-                    differences.clear();
-                    differences.extend(after.iter().zip(&reference)
-                        .map(|(trade, baseline)| (trade.0, score(&channel_laws[trade.1], trade.2) - baseline)));
-                    if differences.iter().all(|(_, difference)| difference.is_finite()) {
-                        let gain = next.gains.entry(index + 1).or_default();
-                        for &(at_ns, difference) in &differences {
-                            gain.add(at_ns, difference, per_second);
-                        }
-                    }
-                }
-                let leading = next.gains.iter().filter(|(_, gain)| gain.established())
-                    .max_by(|a, b| a.1.sum.total_cmp(&b.1.sum)).map(|(count, _)| *count);
-                if let Some(count) = leading {
-                    in_force = count;
-                    next.gains.clear();
-                }
-            }
-        }
-        next.edges = family[in_force.clamp(1, family.len()) - 1].clone();
-        next.scored_through_ns = trades.iter().map(|trade| trade.0).max().max(self.scored_through_ns);
-        Ok(next)
-    }
-}
+mod mark_partitions;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2034,7 +1976,10 @@ fn fit(
     let window_ns = receipts().max().zip(receipts().min()).map_or(0, |(last, first)| last.saturating_sub(first));
     let window_sha256 =
         mm_core::joint::controller::fingerprint(&(WINDOW_FORMAT, policy.time_origin_ns, &runs))?;
-    let mark_bins = mark_bins.select(&runs, mark_forgetting_per_second)?;
+    let mark_bins = super::resource_pressure::with_solver_memory(|| {
+        mark_bins.select(&runs, mark_forgetting_per_second,
+            || cancelled.load(std::sync::atomic::Ordering::Acquire))
+    })?;
     let cpu_started = super::resource_pressure::thread_cpu_ns();
     let fitted = fit_public_market(
         &runs,

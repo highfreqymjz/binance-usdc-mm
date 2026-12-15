@@ -354,7 +354,7 @@ pub(crate) fn btree_heap<K, V>(map: &std::collections::BTreeMap<K, V>) -> u64 {
     tree_bytes::<K, V>(map.len())
 }
 
-pub(crate) fn tree_bytes<K, V>(len: usize) -> u64 {
+pub fn tree_bytes<K, V>(len: usize) -> u64 {
     if len == 0 {
         return 0;
     }

@@ -412,7 +412,7 @@ impl ClassKey {
         if lots == 0 {
             return Some(0);
         }
-        marks.bins.iter().position(|bin| bin.offset == 0 && bin.lower <= lots && lots <= bin.upper)
+        marks.bin_index(0, lots)
             .or_else(|| (lots >= marks.tail_start && marks.tail_offset == 0).then_some(marks.bins.len()))
             .map(|index| index + 1)
     }

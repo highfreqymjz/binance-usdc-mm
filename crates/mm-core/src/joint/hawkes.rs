@@ -78,9 +78,7 @@ impl MarkLaw {
             if b.lower <= 0
                 || b.upper < b.lower
                 || b.upper >= self.tail_start
-                || self.bins[..i]
-                    .iter()
-                    .any(|a| a.offset == b.offset && a.lower <= b.upper && b.lower <= a.upper)
+                || (i > 0 && (self.bins[i - 1].offset, self.bins[i - 1].upper) >= (b.offset, b.lower))
             {
                 return Err("overlapping/invalid mark bins".into());
             }
@@ -91,17 +89,19 @@ impl MarkLaw {
         }
         Ok(())
     }
+    /// Validated finite bins are ordered by offset, then quantity.
+    pub fn bin_index(&self, offset: i64, quantity: i64) -> Option<usize> {
+        let i = self.bins.partition_point(|b| (b.offset, b.upper) < (offset, quantity));
+        self.bins.get(i).filter(|b| b.offset == offset && b.lower <= quantity).map(|_| i)
+    }
+
     pub fn log_probability(&self, mark: &Mark) -> f64 {
         if mark.quantity >= self.tail_start && mark.offset == self.tail_offset {
             return self.tail_probability.ln()
                 + self.tail_success.ln()
                 + (mark.quantity - self.tail_start) as f64 * (-self.tail_success).ln_1p();
         }
-        self.bins
-            .iter()
-            .find(|b| {
-                b.offset == mark.offset && b.lower <= mark.quantity && mark.quantity <= b.upper
-            })
+        self.bin_index(mark.offset, mark.quantity).map(|i| &self.bins[i])
             .map_or(f64::NEG_INFINITY, |b| {
                 b.probability.ln() - ((b.upper - b.lower + 1) as f64).ln()
             })

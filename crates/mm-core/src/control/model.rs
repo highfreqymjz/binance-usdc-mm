@@ -1338,23 +1338,26 @@ pub struct ScoreGain {
 impl ScoreGain {
     /// One sample's difference at `at_ns`, at forgetting rate `per_second`.
     pub fn add(&mut self, at_ns: u64, difference: f64, per_second: f64) {
-        let rate = if per_second.is_finite() && per_second > 0.0 { per_second } else { 0.0 };
-        let weight = if at_ns >= self.at_ns {
-            let rho = (-rate * (at_ns - self.at_ns) as f64 / 1e9).exp();
-            self.weight *= rho;
-            self.weight_squared *= rho * rho;
-            self.sum *= rho;
-            self.squares *= rho;
-            self.at_ns = at_ns;
-            1.0
-        } else {
-            (-rate * (self.at_ns - at_ns) as f64 / 1e9).exp()
-        };
-        self.samples = self.samples.saturating_add(1);
-        self.weight += weight;
-        self.weight_squared += weight * weight;
-        self.sum += weight * difference;
-        self.squares += weight * difference * difference;
+        self.merge_at(Self {
+            samples: 1, weight: 1., weight_squared: 1., sum: difference,
+            squares: difference * difference, at_ns,
+        }, per_second);
+    }
+
+    /// Combine sufficient statistics discounted to each block's own
+    /// receipt clock. A block can represent one trade or a whole window.
+    pub fn merge_at(&mut self, other: Self, per_second: f64) {
+        let rate = if per_second.is_finite() && per_second > 0. { per_second } else { 0. };
+        let end = self.at_ns.max(other.at_ns);
+        let discount = |at| if at == end { 1. } else { (-rate * ((end - at) as f64 / 1e9)).exp() };
+        let left = discount(self.at_ns);
+        let right = discount(other.at_ns);
+        self.samples = self.samples.saturating_add(other.samples);
+        self.weight = left * self.weight + right * other.weight;
+        self.weight_squared = left * left * self.weight_squared + right * right * other.weight_squared;
+        self.sum = left * self.sum + right * other.sum;
+        self.squares = left * self.squares + right * other.squares;
+        self.at_ns = end;
     }
 
     /// The effective number of samples, W²/W₂.

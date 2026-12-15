@@ -1830,9 +1830,7 @@ impl OnlineFilter {
                     .ok_or("learning channel mismatch")?;
                 *count = count.checked_add(1).ok_or("learning count overflow")?;
                 let marks = &parameters.channels[channel].marks;
-                let category = marks.bins.iter().position(|bin| {
-                    bin.offset == 0 && bin.lower <= lots && lots <= bin.upper
-                });
+                let category = marks.bin_index(0, lots);
                 if let Some(category) = category {
                     let count = group.mark_counts[channel]
                         .get_mut(category)

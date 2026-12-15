@@ -117,7 +117,7 @@ pub fn mark_law(quantities: &[i64], edges: &[i64]) -> Result<MarkLaw> {
         }
     }
     let total: f64 = counts.iter().sum();
-    let mut bins = Vec::new();
+    let mut bins = Vec::with_capacity(edges.len());
     let mut lower = 1;
     for (i, e) in edges.iter().enumerate() {
         bins.push(MarkBin {
@@ -145,81 +145,134 @@ pub fn mark_law(quantities: &[i64], edges: &[i64]) -> Result<MarkLaw> {
     law.validate()?;
     Ok(law)
 }
-/// The bin edges of a mark law for every bin count the quantities allow,
-/// nested and decided by the data (final design §3, §7: no fixed bins).
-/// The finest has a bin at every observed quantity, its tail at the
-/// largest; each next removes the one edge whose merge of two adjacent
-/// bins (or of the last bin into the tail) loses the least log likelihood
-/// of the quantities under `mark_law` — the bins' smoothed counts per lot
-/// and the tail's geometric law. Every merge shares the change of the
-/// smoothing's denominator, so the bins' terms decide among bin merges.
-/// Element k − 1 holds k edges; the last element is the finest.
-pub fn mark_edges_family(quantities: &[i64]) -> Result<Vec<Vec<i64>>> {
-    let mut counts = std::collections::BTreeMap::<i64, f64>::new();
-    for &quantity in quantities {
-        if quantity < 1 {
-            return Err("a mark quantity below one lot".into());
+/// A nested mark partition. A merge removes the right bin's start
+/// and adds it to the left bin. Indices always refer to the finest
+/// partition, including index zero for the bin starting at one lot.
+pub struct MarkHierarchy {
+    pub finest: Vec<i64>,
+    pub merges: Vec<(usize, usize)>,
+}
+
+impl MarkHierarchy {
+    pub fn edges(&self, count: usize) -> Result<Vec<i64>> {
+        if count == 0 || count > self.finest.len() || self.finest.len() - count > self.merges.len() {
+            return Err("unavailable mark partition".into());
         }
-        *counts.entry(quantity).or_default() += 1.0;
-    }
-    let distinct: Vec<i64> = counts.keys().copied().collect();
-    let Some(&largest) = distinct.last() else { return Err("no mark quantity".into()) };
-    // The finest edges: every observed quantity above the smallest, the
-    // tail at the largest (at least 2, the smallest edge a law takes).
-    let mut edges: Vec<i64> = distinct.iter().copied().skip(1).collect();
-    if edges.is_empty() {
-        edges.push(largest.max(2));
-    }
-    // A bin [lower, upper] and the data in it: (lower, width, count).
-    let bins_of = |edges: &[i64]| -> Vec<(i64, f64, f64)> {
-        let mut lower = 1;
-        edges.iter().map(|&edge| {
-            let count = counts.range(lower..edge).map(|(_, count)| count).sum();
-            let bin = (lower, (edge - lower) as f64, count);
-            lower = edge;
-            bin
-        }).collect()
-    };
-    let bin_term = |width: f64, count: f64| if count > 0.0 { count * ((count + 0.5).ln() - width.ln()) } else { 0.0 };
-    // The tail from `start`: its count's term and the geometric law of the
-    // excess over `start`, as `mark_law` smooths it.
-    let tail_term = |start: i64| -> f64 {
-        let (mut n, mut excess) = (0.0, 0.0);
-        for (&quantity, &count) in counts.range(start..) {
-            n += count;
-            excess += count * (quantity - start) as f64;
+        let mut live = vec![true; self.finest.len()];
+        for &(_, right) in self.merges.iter().take(self.finest.len() - count) {
+            live[right - 1] = false;
         }
-        let success = (n + 0.5) / (n + excess + 1.0);
-        let geometric = if n > 0.0 { n * success.ln() + excess * (-success).ln_1p() } else { 0.0 };
-        if n > 0.0 { n * (n + 0.5).ln() + geometric } else { geometric }
-    };
-    let mut family = vec![edges.clone()];
-    while edges.len() > 1 {
-        let bins = bins_of(&edges);
-        let mut best: Option<(f64, usize)> = None;
-        for removed in 0..edges.len() {
-            let change = if removed + 1 < edges.len() {
-                // Merge bin `removed` with the next one.
-                let (a, b) = (bins[removed], bins[removed + 1]);
-                bin_term(a.1 + b.1, a.2 + b.2) - bin_term(a.1, a.2) - bin_term(b.1, b.2)
-            } else {
-                // The last bin joins the tail, which starts at its lower end.
-                let last = bins[removed];
-                if last.0 < 2 {
-                    continue;
-                }
-                tail_term(last.0) - tail_term(edges[removed]) - bin_term(last.1, last.2)
-            };
-            if best.is_none_or(|(top, _)| change > top) {
-                best = Some((change, removed));
+        let mut selected = Vec::with_capacity(count);
+        selected.extend(self.finest.iter().zip(live).filter_map(|(&edge, keep)| keep.then_some(edge)));
+        Ok(selected)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MarkGroup {
+    start: i64,
+    end: Option<i64>,
+    count: u64,
+    excess: u128,
+}
+
+impl MarkGroup {
+    fn join(self, right: Self) -> Self {
+        Self {
+            start: self.start, end: right.end, count: self.count + right.count,
+            excess: self.excess + right.excess + (right.start - self.start) as u128 * u128::from(right.count),
+        }
+    }
+
+    // All options remove one edge, so their changes in the normalization
+    // denominator agree. Only the two affected terms enter the priority.
+    fn term(self) -> f64 {
+        let n = self.count as f64;
+        if n == 0. { return 0.; }
+        match self.end {
+            Some(end) => n * ((n + 0.5).ln() - ((end - self.start) as f64).ln()),
+            None => {
+                let excess = self.excess as f64;
+                let success = (n + 0.5) / (n + excess + 1.);
+                n * (n + 0.5).ln() + n * success.ln() + excess * (-success).ln_1p()
             }
         }
-        let Some((_, removed)) = best else { break };
-        edges.remove(removed);
-        family.push(edges.clone());
     }
-    family.reverse();
-    Ok(family)
+}
+
+/// Upper bound for the live histogram, merge groups and priority set.
+/// The caller separately budgets the finest edges and merge sequence.
+pub fn mark_frontier_bytes(distinct: usize) -> u64 {
+    use crate::control::inventory::tree_bytes;
+    let histogram = tree_bytes::<i64, u64>(distinct);
+    let frontier = tree_bytes::<(u64, std::cmp::Reverse<usize>), ()>(distinct);
+    tree_bytes::<usize, MarkGroup>(distinct).saturating_add(histogram.max(frontier))
+}
+
+/// Store only the adjacent merges needed to reach the requested count.
+/// An ordered frontier holds one live entry per edge. Deterministic ties
+/// favor the smallest price-independent quantity boundary.
+pub fn mark_hierarchy(
+    quantities: impl IntoIterator<Item = i64>, minimum: usize, cancelled: impl Fn() -> bool,
+) -> Result<MarkHierarchy> {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::cmp::Reverse;
+    let mut counts = BTreeMap::<i64, u64>::new();
+    for q in quantities {
+        if cancelled() { return Err("mark partition superseded".into()); }
+        if q < 1 { return Err("a mark quantity below one lot".into()); }
+        *counts.entry(q).or_default() += 1;
+    }
+    let Some((&smallest, _)) = counts.first_key_value() else { return Err("no mark quantity".into()) };
+    let mut finest = Vec::with_capacity(counts.len().saturating_sub(1).max(1));
+    finest.extend(counts.keys().skip(1).copied());
+    if finest.is_empty() { finest.push(smallest.max(2)); }
+    let steps = finest.len().saturating_sub(minimum.max(1));
+    let mut merges = Vec::with_capacity(steps);
+    if steps == 0 { return Ok(MarkHierarchy { finest, merges }); }
+    let mut groups = BTreeMap::new();
+    let mut start = 1;
+    for i in 0..=finest.len() {
+        let end = finest.get(i).copied();
+        let q = if i == 0 { smallest } else { start };
+        let count = counts[&q];
+        groups.insert(i, MarkGroup {
+            start, end, count, excess: (q - start) as u128 * u128::from(count),
+        });
+        if let Some(edge) = end { start = edge; }
+    }
+    drop(counts);
+    let key = |left: MarkGroup, right: MarkGroup, index: usize| {
+        let gain = left.join(right).term() - left.term() - right.term();
+        // Monotone unsigned key for a finite IEEE 754 value. Normalize
+        // signed zero so the index alone breaks ties.
+        let bits = if gain == 0. { 0 } else { gain.to_bits() };
+        let ordered = if gain < 0. { !bits } else { bits ^ (1u64 << 63) };
+        (ordered, Reverse(index))
+    };
+    let mut frontier = BTreeSet::new();
+    for i in 0..finest.len() {
+        frontier.insert(key(groups[&i], groups[&(i + 1)], i));
+    }
+    for _ in 0..steps {
+        if cancelled() { return Err("mark partition superseded".into()); }
+        let (_, Reverse(i)) = frontier.pop_last().ok_or("missing mark merge")?;
+        let (&j, &right) = groups.range(i+1..).next().ok_or("missing adjacent mark group")?;
+        let left = groups[&i];
+        let merged = left.join(right);
+        if let Some((&prev, &group)) = groups.range(..i).next_back() {
+            frontier.remove(&key(group, left, prev));
+            frontier.insert(key(group, merged, prev));
+        }
+        if let Some((_, &group)) = groups.range(j+1..).next() {
+            frontier.remove(&key(right, group, j));
+            frontier.insert(key(merged, group, i));
+        }
+        groups.remove(&j);
+        groups.insert(i, merged);
+        merges.push((i, j));
+    }
+    Ok(MarkHierarchy { finest, merges })
 }
 fn exact_events(events: &[(f64, usize, i64)]) -> Vec<ExactEvent> {
     events
