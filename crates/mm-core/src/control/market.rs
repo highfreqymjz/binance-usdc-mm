@@ -143,7 +143,8 @@ impl MarketState {
             MarketFeature::DepthImbalance { levels } => Some(*levels),
             MarketFeature::Intercept => None,
         }).max().unwrap_or(0);
-        let ambiguous = ambiguous_depth(book, own_displayed, certain, observed.max(1));
+        let depth = DepthView::new(book, own_displayed, certain);
+        let ambiguous = depth.as_ref().is_some_and(|view| view.ambiguous(observed.max(1)));
         if ambiguous {
             if let Some(flow) = &mut self.flow { flow.suspend(); }
             if observed > 0 {
@@ -158,7 +159,8 @@ impl MarketState {
             match feature {
                 MarketFeature::Intercept => features.push(1.0),
                 MarketFeature::DepthImbalance { levels } => {
-                    let Some(value) = depth_imbalance(book, *levels, own_displayed)? else {
+                    if *levels == 0 { return Err("depth imbalance needs at least one level".into()); }
+                    let Some(value) = depth.as_ref().and_then(|d| d.imbalance(*levels)).flatten() else {
                         self.degrade("depth imbalance unavailable");
                         return Ok(());
                     };
@@ -168,7 +170,8 @@ impl MarketState {
         }
         if !ambiguous {
             super::flow::Flow::observe(
-                &mut self.flow, book, own_displayed, features.get(1).copied().unwrap_or_default(),
+                &mut self.flow, book, depth.as_ref().and_then(DepthView::best),
+                features.get(1).copied().unwrap_or_default(),
             );
         }
         self.features = Some(features);
@@ -194,17 +197,14 @@ pub fn depth_imbalance(
     if levels == 0 {
         return Err("depth imbalance needs at least one level".into());
     }
-    let mut value = None;
-    walk_depth(book, own_displayed, own_displayed, levels, |n, total| {
-        if n == levels {
-            value = total.and_then(imbalance);
-        }
-    });
-    Ok(value)
+    let Some(depth) = DepthView::new(book, own_displayed, own_displayed) else {
+        return Ok(None);
+    };
+    Ok(depth.imbalance(levels).flatten())
 }
 
 /// External cumulative imbalance at dyadic scales plus the installed
-/// scale. The book itself remains full depth. Never infer a missing level.
+/// scale. Missing coverage has no entry. Ambiguous coverage has None.
 pub fn depth_imbalances(
     book: &Book,
     own_displayed: &BTreeMap<(i64, i64), i128>,
@@ -212,91 +212,136 @@ pub fn depth_imbalances(
     installed: usize,
 ) -> BTreeMap<usize, Option<f64>> {
     let mut out = BTreeMap::new();
-    walk_depth(book, own_displayed, certain, usize::MAX, |levels, total| {
-        if levels.is_power_of_two() || levels == installed {
-            out.insert(levels, total.and_then(imbalance));
-        }
-    });
+    let Some(depth) = DepthView::new(book, own_displayed, certain) else { return out };
+    let mut k = 1usize;
+    while let Some(value) = depth.imbalance(k) {
+        out.insert(k, value);
+        let Some(next) = k.checked_mul(2) else { break };
+        k = next;
+    }
+    if installed > 0 && !installed.is_power_of_two()
+        && let Some(value) = depth.imbalance(installed)
+    {
+        out.insert(installed, value);
+    }
     out
 }
 
-fn imbalance([b, a]: [i128; 2]) -> Option<f64> {
-    (b + a > 0).then(|| (b - a) as f64 / (b + a) as f64)
+type Display = BTreeMap<(i64, i64), i128>;
+
+struct Adjustment {
+    external_rank: usize,
+    skipped: usize,
+    deducted: i128,
 }
 
-// A displayed price occupied solely by us is not an external level.
-// An uncertain price consumes an unknown rank. All deeper cumulative
-// observations on that side then lack an identified external quantity.
-fn external_levels<'a>(
-    side: i64,
-    prices: impl Iterator<Item = (&'a i64, &'a i64)> + 'a,
-    upper: &'a BTreeMap<(i64, i64), i128>,
-    certain: &'a BTreeMap<(i64, i64), i128>,
-) -> impl Iterator<Item = Option<(i64, i128)>> + 'a {
-    let has_own = !upper.is_empty() || !certain.is_empty();
-    prices.filter_map(move |(&price, &quantity)| {
-        let mut external = i128::from(quantity);
-        if has_own {
-            let key = (side, price);
-            let own = upper.get(&key);
-            if own != certain.get(&key) {
-                return Some(None);
+struct SideDepth<'a> {
+    tree: &'a crate::facts::Levels,
+    descending: bool,
+    boundary: i64,
+    changes: Vec<Adjustment>,
+    ambiguous_from: Option<usize>,
+}
+
+impl<'a> SideDepth<'a> {
+    fn new(
+        tree: &'a crate::facts::Levels, side: i64, boundary: i64,
+        upper: &Display, certain: &Display,
+    ) -> Self {
+        let descending = side > 0;
+        let mut view = Self {
+            tree, descending, boundary, changes: Vec::new(), ambiguous_from: None,
+        };
+        if upper.is_empty() && certain.is_empty() { return view; }
+        // Only our own displayed prices can change raw ranks. Walk these
+        // few keys in touch order. A wholly owned price advances the raw
+        // prefix without advancing the external rank. Several consecutive
+        // owned prices therefore share the rank of the next external one.
+        let mut skipped = 0;
+        let mut deducted = 0;
+        let mut add = |key: &(i64, i64)| {
+            let price = key.1;
+            if !view.covered(price) { return; }
+            let Some((raw, quantity)) = tree.rank(price, descending) else { return };
+            let external_rank = raw - skipped;
+            let amount = upper.get(key);
+            if amount != certain.get(key) {
+                view.ambiguous_from.get_or_insert(external_rank);
+                return;
             }
-            external -= own.copied().unwrap_or_default();
+            let owned = amount.copied().unwrap_or_default().clamp(0, i128::from(quantity));
+            deducted += owned;
+            skipped += usize::from(owned == i128::from(quantity));
+            view.changes.push(Adjustment { external_rank, skipped, deducted });
+        };
+        let range = (side, i64::MIN)..=(side, i64::MAX);
+        // Valid lower bounds are a subset of upper. A missing upper
+        // still censors the observed rank instead of inventing liquidity.
+        let mut high = upper.range(range.clone());
+        let mut low = certain.range(range);
+        fn next<'a>(
+            entries: &mut std::collections::btree_map::Range<'a, (i64, i64), i128>, descending: bool,
+        ) -> Option<&'a (i64, i64)> {
+            let (key, _) = if descending { entries.next_back()? } else { entries.next()? };
+            Some(key)
         }
-        (external > 0).then_some(Some((price, external)))
-    })
+        let mut a = next(&mut high, descending);
+        let mut b = next(&mut low, descending);
+        while let Some(key) = match (a, b) {
+            (Some(x), Some(y)) => Some(if descending { x.max(y) } else { x.min(y) }),
+            _ => a.or(b),
+        } {
+            add(key);
+            if a == Some(key) { a = next(&mut high, descending); }
+            if b == Some(key) { b = next(&mut low, descending); }
+        }
+        view
+    }
+    fn covered(&self, price: i64) -> bool {
+        if self.descending { price >= self.boundary } else { price <= self.boundary }
+    }
+    fn ambiguous(&self, k: usize) -> bool {
+        self.ambiguous_from.is_some_and(|n| n <= k)
+    }
+    fn prefix(&self, k: usize) -> Option<(i64, i128)> {
+        let n = self.changes.partition_point(|item| item.external_rank <= k);
+        let (skip, removed) = n.checked_sub(1)
+            .map(|i| (self.changes[i].skipped, self.changes[i].deducted))
+            .unwrap_or_default();
+        let (price, size) = self.tree.prefix(k.checked_add(skip)?, self.descending)?;
+        self.covered(price).then_some((price, size - removed))
+    }
 }
 
-fn covered_levels<'a>(
-    book: &'a Book,
-    upper: &'a BTreeMap<(i64, i64), i128>,
-    certain: &'a BTreeMap<(i64, i64), i128>,
-) -> Option<(
-    impl Iterator<Item = Option<(i64, i128)>> + 'a,
-    impl Iterator<Item = Option<(i64, i128)>> + 'a,
-)> {
-    let coverage = book.coverage.as_ref().filter(|_| book.invalid.is_none())?;
-    let bids = book.bids.iter().rev().take_while(move |(price, _)| **price >= coverage.bid_floor);
-    let asks = book.asks.iter().take_while(move |(price, _)| **price <= coverage.ask_ceiling);
-    Some((external_levels(1, bids, upper, certain), external_levels(-1, asks, upper, certain)))
+struct DepthView<'a>(SideDepth<'a>, SideDepth<'a>);
+impl<'a> DepthView<'a> {
+    fn new(book: &'a Book, upper: &Display, certain: &Display) -> Option<Self> {
+        let coverage = book.coverage.as_ref().filter(|_| book.invalid.is_none())?;
+        Some(Self(
+            SideDepth::new(&book.bids, 1, coverage.bid_floor, upper, certain),
+            SideDepth::new(&book.asks, -1, coverage.ask_ceiling, upper, certain),
+        ))
+    }
+    fn ambiguous(&self, levels: usize) -> bool {
+        self.0.ambiguous(levels) || self.1.ambiguous(levels)
+    }
+    fn best(&self) -> Option<[(i64, i128); 2]> {
+        if self.ambiguous(1) { return None; }
+        Some([self.0.prefix(1)?, self.1.prefix(1)?])
+    }
+    fn imbalance(&self, levels: usize) -> Option<Option<f64>> {
+        let (_, bid) = self.0.prefix(levels)?;
+        let (_, ask) = self.1.prefix(levels)?;
+        if self.ambiguous(levels) || bid <= 0 || ask <= 0 { return Some(None); }
+        Some(Some((bid - ask) as f64 / (bid + ask) as f64))
+    }
 }
 
 pub fn ambiguous_depth(
-    book: &Book,
-    upper: &BTreeMap<(i64, i64), i128>,
-    certain: &BTreeMap<(i64, i64), i128>,
-    levels: usize,
+    book: &Book, upper: &Display, certain: &Display, levels: usize,
 ) -> bool {
-    if upper == certain { return false; }
-    let Some((bids, asks)) = covered_levels(book, upper, certain) else { return false };
-    bids.take(levels).chain(asks.take(levels)).any(|level| level.is_none())
-}
-
-pub(super) fn external_best(
-    book: &Book,
-    own: &BTreeMap<(i64, i64), i128>,
-) -> Option<[(i64, i128); 2]> {
-    let (mut bids, mut asks) = covered_levels(book, own, own)?;
-    Some([bids.next()??, asks.next()??])
-}
-
-fn walk_depth(
-    book: &Book,
-    own_displayed: &BTreeMap<(i64, i64), i128>,
-    certain: &BTreeMap<(i64, i64), i128>,
-    limit: usize,
-    mut observe: impl FnMut(usize, Option<[i128; 2]>),
-) {
-    let Some((bids, asks)) = covered_levels(book, own_displayed, certain) else { return };
-    let mut total = Some([0i128; 2]);
-    for (index, (bid, ask)) in bids.zip(asks).take(limit).enumerate() {
-        total = match (total, bid, ask) {
-            (Some([b, a]), Some((_, x)), Some((_, y))) => Some([b + x, a + y]),
-            _ => None,
-        };
-        observe(index + 1, total);
-    }
+    upper != certain && DepthView::new(book, upper, certain)
+        .is_some_and(|depth| depth.ambiguous(levels))
 }
 
 /// What the one-step kernel reads of the public market at a decision: the
@@ -383,19 +428,27 @@ impl Touch {
             .bids
             .iter()
             .rev()
-            .filter(|(p, _)| **p >= coverage.bid_floor)
+            .take_while(|(p, _)| **p >= coverage.bid_floor)
             .map(|(p, q)| (*p, external(1, *p, *q)))
             .filter(|(_, q)| *q > 0);
         let mut asks = book
             .asks
             .iter()
-            .filter(|(p, _)| **p <= coverage.ask_ceiling)
+            .take_while(|(p, _)| **p <= coverage.ask_ceiling)
             .map(|(p, q)| (*p, external(-1, *p, *q)))
             .filter(|(_, q)| *q > 0);
         let (bid, bid_depth) = bids.next().ok_or("no external bid within coverage")?;
         let (ask, ask_depth) = asks.next().ok_or("no external ask within coverage")?;
-        let (bid_next, bid_next_depth) = bids.next().unwrap_or((coverage.bid_floor - tick, 0));
-        let (ask_next, ask_next_depth) = asks.next().unwrap_or((coverage.ask_ceiling + tick, 0));
+        let bid_next = bids.next();
+        let ask_next = asks.next();
+        // At a coverage edge the missing level sits one tick beyond
+        // the boundary. Form the distance without overflowing price atoms.
+        let gap = |distance: i128| -> Result<i64> {
+            i64::try_from((distance / i128::from(tick)).max(1))
+                .map_err(|_| "external gap exceeds tick range".into())
+        };
+        let bid_edge = bid_next.map_or(i128::from(coverage.bid_floor) - i128::from(tick), |x| i128::from(x.0));
+        let ask_edge = ask_next.map_or(i128::from(coverage.ask_ceiling) + i128::from(tick), |x| i128::from(x.0));
         if bid % tick != 0 || ask % tick != 0 || bid >= ask {
             return Err("crossed or off-tick external touch".into());
         }
@@ -404,10 +457,10 @@ impl Touch {
             ask_ticks: ask / tick,
             depth_lots: [bid_depth, ask_depth],
             next_gap_ticks: [
-                ((bid - bid_next) / tick).max(1),
-                ((ask_next - ask) / tick).max(1),
+                gap(i128::from(bid) - bid_edge)?,
+                gap(ask_edge - i128::from(ask))?,
             ],
-            next_depth_lots: [bid_next_depth, ask_next_depth],
+            next_depth_lots: [bid_next.map_or(0, |x| x.1), ask_next.map_or(0, |x| x.1)],
             mark_ticks,
             mark_floor_ticks: mark.floor_ticks(tick)?,
             margin_mark_atoms: mark.margin_atoms()?,

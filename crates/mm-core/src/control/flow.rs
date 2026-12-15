@@ -3,7 +3,6 @@
 use crate::facts::{Book, PublicTrade};
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 const FEATURES: usize = 11;
 
@@ -162,10 +161,10 @@ impl Flow {
     pub(crate) fn observe(
         slot: &mut Option<Self>,
         book: &Book,
-        own: &BTreeMap<(i64, i64), i128>,
+        best: Option<[(i64, i128); 2]>,
         depth: f64,
     ) {
-        let Some([(bid, x), (ask, y)]) = super::market::external_best(book, own) else {
+        let Some([(bid, x), (ask, y)]) = best else {
             *slot = None;
             return;
         };
