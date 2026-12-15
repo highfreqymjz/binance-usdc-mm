@@ -332,6 +332,10 @@ use super::inventory::{string_heap, vec_heap};
 /// reader (same policy, time, and model). Equal moments are not a key.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Payoff {
+    /// The pre-sort position and inverse permutation share the existing
+    /// buffer. The latter indexes the atom at this *slot's* input ordinal.
+    pub origin: usize,
+    pub by_origin: usize,
     pub row: usize,
     pub wealth: Interval,
     pub cash: Interval,
@@ -849,7 +853,7 @@ impl ReleasedMoments {
                 MomentRead::Value(read, moments) => {
                     total = total.add(Interval::point(*mass))?;
                     value = value.add(read.scale(*mass)?)?;
-                    atoms.push(Payoff { row, wealth, cash: *cash, second: moments.second,
+                    atoms.push(Payoff { origin: atoms.len(), by_origin: 0, row, wealth, cash: *cash, second: moments.second,
                         mass: Interval::point(*mass), utility: read });
                 }
                 MomentRead::Unknown(reason) => return Err(reason),
@@ -860,6 +864,10 @@ impl ReleasedMoments {
             .then(a.wealth.lower.total_cmp(&b.wealth.lower))
             .then(a.cash.lower.total_cmp(&b.cash.lower)));
         for atom in &mut atoms { atom.mass = atom.mass.div_positive(total)?.probability()?; }
+        for i in 0..atoms.len() {
+            let origin = atoms[i].origin;
+            atoms[origin].by_origin = i;
+        }
         let common = CommonRead { scope: scope.clone(), atoms };
         // Only a positive unresolved probability needs a cross-row span.
         // An exact staged law depends on its own support alone. Keep an

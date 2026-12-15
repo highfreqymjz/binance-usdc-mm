@@ -18,77 +18,64 @@ struct Sample {
     b: f64,
 }
 
-fn propose(samples: &mut [Sample], wealth: f64) -> u64 {
+/// Finite-utility difference u(x+d)-u(x), avoiding subtraction of two
+/// nearly equal logs or two large negative quadratics.
+fn change(x: f64, d: f64) -> f64 {
+    if x >= 0. && x + d >= 0. {
+        (d / (1. + x)).ln_1p()
+    } else if x <= 0. && x + d <= 0. {
+        d * (1. - x - 0.5 * d)
+    } else {
+        let u = |v: f64| if v >= 0. { v.ln_1p() } else { v - 0.5 * v * v };
+        u(x+d) - u(x)
+    }
+}
+
+/// A positive slope dropping to zero preserves concavity. Only a negative
+/// payoff saturating can make the marginal gain jump upwards. Search each
+/// such region on the integer grid, including both sides of every break.
+/// No quantity grid or Cartesian product is allocated. The work already
+/// admitted for proposal scans bounds the number of whole-support passes.
+/// Interrupted proposals retain the best fully evaluated point only.
+fn propose(samples: &mut [Sample], wealth: f64, mut scans: usize) -> u64 {
+    if samples.is_empty() || !(wealth.is_finite() && wealth > 0.) { return 0; }
     samples.sort_unstable_by_key(|s| s.cap);
-    let mut linear = 0.;
-    let mut square = 0.;
-    let mut fixed = 0.;
-    let mut best = (0., 0u64, 0u64, 0u64);
-    // Descend through saturation points. Above cap the branch contributes
-    // only its constant payoff. Below it C=a+b*n. Ignore the common C(0).
+    let maximum = samples.last().unwrap().cap;
+    let mut best = (0.,0);
+    let mut start = 0;
     for s in samples.iter() {
-        let x = s.b * s.cap as f64;
-        fixed += s.weight * x * (wealth - s.a - x * 0.5);
+        if s.cap <= start || (s.b >= 0. && s.cap < maximum) { continue; }
+        let (mut lo,mut hi) = (start,s.cap);
+        while lo < hi {
+            if scans <= 1 { return best.1; }
+            scans -= 1;
+            let mid = lo + (hi-lo)/2;
+            let gain: f64 = samples.iter().filter(|m| m.cap > mid).map(|m| {
+                let x = m.b.mul_add(mid as f64,m.a) / wealth;
+                m.weight * change(x,m.b/wealth)
+            }).sum();
+            if !gain.is_finite() { return best.1; }
+            if gain > 0. { lo = mid + 1; } else { hi = mid; }
+        }
+        if scans == 0 { return best.1; }
+        scans -= 1;
+        let value: f64 = samples.iter().map(|m| {
+            m.weight * change(m.a/wealth,(m.b/wealth)*(lo.min(m.cap) as f64))
+        }).sum();
+        if value.is_finite() && value > best.0 { best = (value,lo); }
+        start = s.cap;
     }
-    for i in (0..samples.len()).rev() {
-        let s = samples[i];
-        let x = s.b * s.cap as f64;
-        fixed -= s.weight * x * (wealth - s.a - x * 0.5);
-        linear += s.weight * s.b * (wealth - s.a);
-        square += s.weight * s.b * s.b;
-        let lo = if i == 0 { 0 } else { samples[i - 1].cap };
-        if lo == s.cap {
-            continue;
-        }
-        let vertex = if square > 0. {
-            linear / square
-        } else if linear > 0. {
-            s.cap as f64
-        } else {
-            lo as f64
-        };
-        for n in [lo, s.cap, vertex.floor() as u64, vertex.ceil() as u64] {
-            if n < lo || n > s.cap {
-                continue;
-            }
-            let v = fixed + n as f64 * (linear - 0.5 * square * n as f64);
-            if v.is_finite() && v > best.0 {
-                best = (v, n, lo, s.cap);
-            }
-        }
-    }
-    if best.1 == 0 {
-        return 0;
-    }
-    // Refine only the leading segment under the actual finite utility.
-    // Saturated branches have zero slope throughout its interior.
-    let (mut lo, mut hi) = (best.2, best.3);
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let mut gain = 0.;
-        for s in samples.iter().filter(|s| s.cap >= best.3) {
-            let x = (s.a + s.b * mid as f64) / wealth;
-            let d = s.b / wealth;
-            gain += s.weight
-                * if x >= 0. && x + d >= 0. {
-                    (d / (1. + x)).ln_1p()
-                } else if x <= 0. && x + d <= 0. {
-                    d * (1. - x - 0.5 * d)
-                } else {
-                    let u = |v: f64| if v >= 0. { v.ln_1p() } else { v - 0.5 * v * v };
-                    u(x + d) - u(x)
-                };
-        }
-        if !gain.is_finite() {
-            return best.1;
-        }
-        if gain > 0. {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    lo
+    best.1
+}
+
+fn service_ceiling(side: usize, offset: i64, ordinary: Option<i64>, ahead: u64, capacity: u64) -> u64 {
+    if offset == 0 {
+        ordinary.and_then(|l| u64::try_from(l).ok()).unwrap_or(0).saturating_sub(ahead).min(capacity)
+    } else if (side == 0 && offset < 0) || (side == 1 && offset > 0) {
+        // A strict sweep reaches the whole touch, even when the final
+        // print at a worse price has fewer lots than the queue ahead.
+        capacity
+    } else { 0 }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -229,28 +216,32 @@ pub(crate) fn hints(
                         && channel_rates.get(*i).is_some_and(|r| *r > 0.)
                 })
         };
+        let capacity = [cut.bid_lots,cut.ask_lots][side].unwrap_or(0).max(0) as u64;
         let cash = |mark: &crate::joint::response::AlignedTradeMark| {
             let jump = 0.5 * (mark.bid_change_ticks as f64 + mark.ask_change_ticks as f64);
             let a = cut.inventory_lots as f64 * jump * cut.money_per_lot_tick;
             let b = (spread + sign * jump) * cut.money_per_lot_tick - cost.midpoint();
-            let cap = if mark.price_offset_ticks == 0 {
-                mark.ordinary_lots
-                    .and_then(|l| u64::try_from(l).ok())
-                    .unwrap_or(0)
-                    .saturating_sub(ahead)
-            } else {
-                0
-            };
+            let cap = service_ceiling(side,mark.price_offset_ticks,mark.ordinary_lots,ahead,capacity);
             (cap, a, b)
         };
         let n = channels()
             .flat_map(|(_, g)| g.iter())
             .fold(0usize, |n, c| n.saturating_add(c.aligned_marks.len()));
-        if n == 0 {
+        if n == 0 || capacity == 0 {
             supported = false;
             continue;
         }
-        let visits = n.saturating_mul(n.ilog2() as usize + u64::BITS as usize + 8);
+        // Binary search on a u64 segment takes at most 64 probes,
+        // plus one cash score. Reserve linearithmic work even when every
+        // observed service amount is a different saturation knot.
+        let per_segment = capacity.ilog2() as usize + 2;
+        let available = (work.remaining() / n).saturating_sub(n.ilog2() as usize + 8);
+        let scans = per_segment.saturating_mul(n.ilog2() as usize + 1).min(available);
+        if scans < per_segment {
+            supported = false;
+            continue;
+        }
+        let visits = n.saturating_mul(n.ilog2() as usize + scans + 8);
         let bytes = n.saturating_mul(std::mem::size_of::<Sample>());
         if visits > work.remaining() || work.memory_left().is_some_and(|m| m < bytes as u64) {
             supported = false;
@@ -290,8 +281,8 @@ pub(crate) fn hints(
                         }
                     }
                 }
-                let hint = propose(&mut samples, wealth.midpoint());
-                if hint == 0 {
+                let hint = propose(&mut samples, wealth.midpoint(), scans);
+                if samples.is_empty() {
                     supported = false;
                     return Ok(0);
                 }
@@ -306,7 +297,9 @@ pub(crate) fn hints(
                             continue;
                         }
                         let (cap, mut a, mut b) = cash(mark);
-                        if cap < hint {
+                        // At zero take the right derivative. A side with no
+                        // standalone improvement can hedge the other leg.
+                        if cap < hint.max(1) {
                             bounds[side][0] = bounds[side][0].max(cap);
                             a += cap as f64 * b;
                             b = 0.;
@@ -356,4 +349,42 @@ pub(crate) fn hints(
         );
     }
     Ok(hints)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn execution_ceiling_tracks_sweeps_and_fifo() {
+        for side in 0..2 {
+            let sweep = if side == 0 { -1 } else { 1 };
+            assert_eq!(service_ceiling(side,sweep,Some(1),100,17),17);
+            assert_eq!(service_ceiling(side,-sweep,Some(200),100,17),0);
+            assert_eq!(service_ceiling(side,0,Some(106),100,17),6);
+            assert_eq!(service_ceiling(side,0,Some(101),100,0),0);
+        }
+    }
+
+    #[test]
+    fn utility_search_matches_small_exhaustive_grid() {
+        for a in [-12.,0.,7.] {
+            for b in [-5.,-0.25,0.,1.,9.] {
+                for cap in 1..=12 {
+                    let mut sample = [
+                        Sample{cap, weight:0.4, a,b},
+                        Sample{cap: 4,weight:0.25,a:-a,b:-2.},
+                        Sample{cap: 9,weight:0.3,a:1.,b:3.},
+                        Sample{cap: 12,weight:0.05,a:0.,b:0.5},
+                    ];
+                    let n = propose(&mut sample,10.,usize::MAX);
+                    let value = |k:u64| sample.iter().map(|s|{
+                        let x = (s.a + s.b*k.min(s.cap) as f64)/10.;
+                        s.weight * if x>=0. {x.ln_1p()} else {x-0.5*x*x}
+                    }).sum::<f64>();
+                    for k in 0..=12 { assert!(value(n) >= value(k)-1e-12); }
+                }
+            }
+        }
+    }
 }

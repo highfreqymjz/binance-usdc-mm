@@ -1386,7 +1386,7 @@ fn node_row(
     scratch: &mut crate::control::forecast::TiltScratch,
     final_slot: &mut bool,
     retain_rewards: bool,
-    flat_race: bool,
+    projected_ns: Option<u64>,
     compress_redraw: bool,
 ) -> Result<NodeRow> {
     let mut row = NodeRow::empty();
@@ -1407,7 +1407,7 @@ fn node_row(
     // only at calendar boundaries): one prediction serves every cursor.
     let physical = PhysicalState::of(state);
     let race = if retain_rewards && counting.is_none() && law.censored_post(state, work)? {
-        Some(law.opening_race(state, work, flat_race, compress_redraw)?)
+        Some(law.opening_race(state, work, projected_ns, compress_redraw)?)
     } else { None };
     let predicted = if let Some((known, rate)) = &race {
         if !rate.is_finite() || *rate < 0.0 { return Err("Unknown: invalid censored packet rate".into()); }
@@ -1493,7 +1493,7 @@ fn node_row(
                 // terminal test reads the state as the mark left it.
                 let actual_target = successor.state;
                 if mark.cash_exit {
-                    if !retain_rewards || counting.is_some() || !(flat_race || compress_redraw) {
+                    if !retain_rewards || counting.is_some() || !(projected_ns.is_some() || compress_redraw) {
                         return Err("marked exit outside opening valuation".into());
                     }
                     successor.state.print_exit = true;
@@ -1964,7 +1964,7 @@ impl RowAssembly {
             };
             let result = match restored {
                 Ok(Some(row)) => { self.reused += 1; Ok(row) }
-                Ok(None) => node_row(representatives, index, &state, law, policy, economics, counting, work, &mut prediction, &mut scratch, &mut final_slot, retain_rewards, eligible && self.integrate_depth, eligible && self.first_frontier && !self.widened),
+                Ok(None) => node_row(representatives, index, &state, law, policy, economics, counting, work, &mut prediction, &mut scratch, &mut final_slot, retain_rewards, self.shared_horizon_ns.filter(|_| eligible && self.integrate_depth), eligible && self.first_frontier && !self.widened),
                 Err(error) => Err(error),
             };
             if result.is_err() { work.release_scratch(size_of::<NodeRow>() as u64); }

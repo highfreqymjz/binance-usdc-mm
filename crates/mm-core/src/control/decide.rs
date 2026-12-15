@@ -35,6 +35,8 @@ pub(crate) struct DecisionLaw<'a> {
 /// its numerical error.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PlanValue {
+    source: Option<std::sync::Arc<()>>,
+    probability_tv: f64,
     common: super::publication::CommonRead,
     q: Interval,
     /// Staged total variation times the reachable utility oscillation.
@@ -66,7 +68,8 @@ pub(crate) fn score_read(staged: &Staged, result: Result<ValueRead>) -> Result<P
     if !(truncation.is_finite() && truncation >= 0.0) {
         return Err("Unknown: numerically unresolved: invalid staged utility error".into());
     }
-    Ok(PlanValue { common: read.common, q: read.value, truncation })
+    let source = staged.source.clone().filter(|_| staged.states.len() == read.common.atoms.len());
+    Ok(PlanValue { source, probability_tv: staged.error, common: read.common, q: read.value, truncation })
 }
 
 fn coupled_difference(left: &[super::publication::Payoff], right: &[super::publication::Payoff])
@@ -114,6 +117,42 @@ fn coupled_difference(left: &[super::publication::Payoff], right: &[super::publi
     Ok(Some(out))
 }
 
+/// A send changes the physical row even if it has not yet affected the
+/// market. Integrate conditional differences on the original cut instead
+/// of paying twice for the same unidentified queue/phase dependence.
+/// This couples only the shared past. Distinct future laws retain both
+/// conditional enclosures, even if their numerical moments happen to agree.
+fn cut_difference(plan: &PlanValue, keep: &PlanValue) -> Result<Option<Interval>> {
+    let (Some(a), Some(b)) = (&plan.source, &keep.source) else { return Ok(None) };
+    let (left, right) = (&plan.common.atoms, &keep.common.atoms);
+    if !std::sync::Arc::ptr_eq(a,b) || !std::sync::Arc::ptr_eq(&plan.common.scope, &keep.common.scope)
+        || left.len() != right.len() || left.is_empty() { return Ok(None); }
+    let mut sum = Interval::point(0.);
+    let mut support: Option<Interval> = None;
+    for (i, slot) in left.iter().enumerate() {
+        let x = &left[slot.by_origin];
+        let y = &right[right[i].by_origin];
+        if x.origin != i || y.origin != i || x.mass != y.mass { return Ok(None); }
+        let mut delta = x.utility.sub(y.utility)?;
+        if x.row == y.row {
+            let paired = if x.cash == y.cash && x.wealth == y.wealth
+                && x.cash.lower == x.cash.upper && x.wealth.lower == x.wealth.upper {
+                Interval::point(0.)
+            } else {
+                super::local::paired_seconds(x.second, y.second, x.cash.sub(y.cash)?, x.wealth, y.wealth)?
+            };
+            delta = Interval::new(delta.lower.max(paired.lower),delta.upper.min(paired.upper))?;
+        }
+        support = Some(support.map_or(delta, |s| s.hull(delta)));
+        sum = sum.add(x.mass.mul(delta)?)?;
+    }
+    let hull = support.ok_or("empty common support")?;
+    let radius = Interval::point(hull.upper).sub(Interval::point(hull.lower))?
+        .scale(plan.probability_tv.max(keep.probability_tv))?.upper;
+    let range = sum.add(Interval::new(-radius,radius)?)?;
+    Ok(Some(Interval::new(range.lower.max(hull.lower),range.upper.min(hull.upper))?))
+}
+
 /// Keep both outward utility endpoints through subtraction. On shared
 /// physical rows intersect with the coupled difference before applying
 /// the two staged TV bounds exactly once.
@@ -126,7 +165,10 @@ pub(crate) fn advantage(plan: &PlanValue, baseline: &PlanValue) -> Result<(f64, 
         range = Interval::new(range.lower.max(paired.lower), range.upper.min(paired.upper))?;
     }
     let tv = Interval::point(plan.truncation).add(Interval::point(baseline.truncation))?.upper;
-    let range = range.add(Interval::new(-tv, tv)?)?;
+    let mut range = range.add(Interval::new(-tv, tv)?)?;
+    if let Some(delta) = cut_difference(plan, baseline)? {
+        range = Interval::new(range.lower.max(delta.lower), range.upper.min(delta.upper))?;
+    }
     center_radius(range)
 }
 
@@ -1439,4 +1481,58 @@ pub(crate) fn advantage_interval(valued: &Valued) -> Result<Interval> {
 /// Use the same outward endpoints for scheduling, selection and the WAL.
 pub(super) fn score_interval(center: f64, radius: f64) -> Result<Interval> {
     Interval::point(center).add(Interval::new(-radius, radius)?)
+}
+
+#[cfg(test)]
+mod cut_tests {
+    use super::*;
+    use super::super::publication::{CommonRead, Payoff};
+    use std::sync::Arc;
+
+    fn plan(scope: &Arc<()>, source: &Arc<()>, swapped: bool, bonus: f64) -> PlanValue {
+        // Same two latent queues. In the candidate their physical sort
+        // order reverses. The common unknown law can be any mixture.
+        let mut atoms = Vec::new();
+        for i in 0..2 {
+            let origin = if swapped { 1-i } else { i };
+            let value = origin as f64 * 0.5 + bonus;
+            atoms.push(Payoff { origin, by_origin: origin,
+                row: i + 2 * usize::from(swapped), utility: Interval::point(value),
+                cash: Interval::point(0.), second: Interval::point(4.),
+                wealth: Interval::point(1.), mass: Interval::point(0.5) });
+        }
+        PlanValue { source: Some(source.clone()), probability_tv: 1.,
+            common: CommonRead { scope: scope.clone(), atoms },
+            q: Interval::point(0.25+bonus), truncation: 0.5 }
+    }
+
+    #[test]
+    fn common_cut_cancels_only_shared_mixture_uncertainty() {
+        let scope = Arc::new(());
+        let source = Arc::new(());
+        let keep = plan(&scope,&source,false,0.);
+        for bonus in [0.125, -0.125, 0.] {
+            let candidate = plan(&scope,&source,true,bonus);
+            let (v,e) = advantage(&candidate,&keep).unwrap();
+            let d = score_interval(v,e).unwrap();
+            assert!(d.contains(bonus) && d.width() < 1e-12);
+        }
+        let other = plan(&scope,&Arc::new(()),true,0.125);
+        assert!(cut_difference(&other,&keep).unwrap().is_none());
+        let other = plan(&Arc::new(()),&source,true,0.125);
+        assert!(cut_difference(&other,&keep).unwrap().is_none());
+    }
+
+    #[test]
+    fn unmatched_future_and_mass_are_not_cancelled() {
+        let scope = Arc::new(());
+        let source = Arc::new(());
+        let keep = plan(&scope,&source,false,0.);
+        let mut candidate = plan(&scope,&source,true,0.);
+        candidate.common.atoms[1].utility = Interval::new(-0.5,0.25).unwrap();
+        let d = cut_difference(&candidate,&keep).unwrap().unwrap();
+        assert!(d.contains(-0.5) && d.contains(0.25));
+        candidate.common.atoms[0].mass = Interval::point(0.25);
+        assert!(cut_difference(&candidate,&keep).unwrap().is_none());
+    }
 }

@@ -27,6 +27,7 @@
 //! capital reads it.
 
 mod conditional;
+mod fifo_window;
 mod packet;
 
 use std::sync::Arc;
@@ -1895,9 +1896,22 @@ impl ProductionLaw<'_> {
     }
 
     fn trades(&self, state: &ModelState, row: &ConditionRow, out: &mut Vec<PredictedEvent>,
-        mut stopped: Option<&mut Vec<f64>>, projected: bool, work: &mut dyn SolverWork) -> Result<()> {
+        mut stopped: Option<&mut Vec<f64>>, projected_ns: Option<u64>, work: &mut dyn SolverWork) -> Result<()> {
         let ConditionRow::Built { trades, .. } = row else { unreachable!() };
         let bbo = bbo_ticks(state, self.tick_atoms, "a trade's marks")?;
+        let projected = projected_ns.is_some();
+        // A packet shares one latent queue. Do not multiply per-label
+        // guarantees when several labels can serve it simultaneously.
+        let mut exposure = [None; 2];
+        if let Some(ns) = projected_ns && self.market.packet_sizes.last().is_none_or(|p| p.0 == 1) {
+            for (side, slot) in exposure.iter_mut().enumerate() {
+                if let Some(order) = state.core.orders[side] {
+                    let (joins, deaths) = self.level_rates(side)?;
+                    let odds = self.queue.ok_or("missing FIFO removal law")?.ahead_odds;
+                    *slot = Some(fifo_window::Exposure::new(order.ahead,order.remaining,ns,joins,deaths,odds)?);
+                }
+            }
+        }
         for (index, transition) in trades.iter().enumerate().filter(|(_, transition)| transition.rate > 0.0) {
             let resting = match self.aggressor.get(transition.channel) {
                 Some(1) => 1,
@@ -1955,6 +1969,7 @@ impl ProductionLaw<'_> {
                 // entire prefix on each append makes a linear support
                 // look quadratic and can exhaust the first Post row.
                 let begin = event_marks.len();
+                let mut censored = 0.;
                 for (mark, probability) in &shares.marks {
                     let driver = event_marks.len() + 1;
                     if probability.width() > 64.0 * f64::EPSILON {
@@ -1967,13 +1982,14 @@ impl ProductionLaw<'_> {
                     if next[0] <= 0 || next[1] <= next[0] { continue; }
                     let ordinary = u64::try_from(mark.ordinary_lots.ok_or("Unknown: no ordinary lots of a print")?)
                         .map_err(|_| "negative ordinary lots")?;
-                    // After integrating silent queue births/deaths, the
-                    // representative is not the queue at a print. Same-price
-                    // service with an active order can change the fill and
-                    // the BBO clamp. Censor this whole quantity class. A
-                    // strict trade-through serves every possible queue.
-                    if projected && ordinary > 0 && state.core.orders[resting]
-                        .is_some_and(|order| order.price_ticks == print_ticks)
+                    let same = projected && ordinary > 0 && state.core.orders[resting]
+                        .is_some_and(|order| order.price_ticks == print_ticks);
+                    // If a held remainder could cross the projected price,
+                    // normalisation itself can depend on the unseen queue.
+                    // Never take a favourable subset of such a class.
+                    if same && (exposure[resting].is_none()
+                        || (resting == 0 && next[1] <= print_ticks)
+                        || (resting == 1 && next[0] >= print_ticks))
                     {
                         event_marks.truncate(begin);
                         unresolved_share += share;
@@ -2127,8 +2143,17 @@ impl ProductionLaw<'_> {
                         if probability.midpoint() > 0. && probability.midpoint() * service_probability == 0. {
                             return Err("Unknown: conditional service probability underflow".into());
                         }
+                        let raw = probability.midpoint() * service_probability;
+                        let retained = if same {
+                            let floor = exposure[resting].ok_or("missing FIFO exposure")?.retained(served)?;
+                            if floor == 1. { raw } else {
+                                Interval::point(raw).scale(floor)?.lower.max(0.)
+                            }
+                        } else { raw };
+                        censored += raw - retained;
+                        if retained == 0. { continue; }
                         event_marks.push(JointMark { cash_exit: false, driver, demand_delta: [mark.bid_change_ticks, mark.ask_change_ticks],
-                            probability: probability.midpoint() * service_probability,
+                            probability: retained,
                             changes,
                             condition: transition.successor,
                             phase: None,
@@ -2147,9 +2172,12 @@ impl ProductionLaw<'_> {
                 if !(identified > 0.0) {
                     return Err("Unknown: no identified print of this trade quantity carries a mark".into());
                 }
-                identified_share += share;
+                let class = identified + censored;
+                if !(class > 0. && class.is_finite()) { return Err("invalid FIFO class mass".into()); }
+                identified_share += share * (identified / class);
+                unresolved_share += share * (censored / class);
                 for mark in marks {
-                    let mass = mark.probability * (share / identified);
+                    let mass = mark.probability * (share / class);
                     if mark.probability > 0. && share > 0. && mass == 0. {
                         return Err("Unknown: unresolved print intensity".into());
                     }
@@ -3418,10 +3446,10 @@ impl ProductionLaw<'_> {
     }
 
     pub(crate) fn opening_race(&self, state: &ModelState, work: &mut dyn SolverWork,
-        projected: bool, compress_redraw: bool,
+        projected_ns: Option<u64>, compress_redraw: bool,
     ) -> Result<(super::generator::Prediction, f64)> {
         let mut events = Vec::new();
-        let (_, rate) = self.predict_clocks(state, &mut events, work, true, projected, compress_redraw)?;
+        let (_, rate) = self.predict_clocks(state, &mut events, work, true, projected_ns, compress_redraw)?;
         Ok((super::generator::Prediction { hawkes: None,
             events: Arc::new(events), shift: None }, rate))
     }
@@ -3585,16 +3613,17 @@ impl ProductionLaw<'_> {
     }
 
     fn predict_state(&self, state: &ModelState, out: &mut Vec<PredictedEvent>, work: &mut dyn SolverWork) -> Result<usize> {
-        self.predict_clocks(state, out, work, false, false, false).map(|v| v.0)
+        self.predict_clocks(state, out, work, false, None, false).map(|v| v.0)
     }
 
-    fn predict_clocks(&self, state: &ModelState, out: &mut Vec<PredictedEvent>, work: &mut dyn SolverWork, opening: bool, projected: bool, compress_redraw: bool) -> Result<(usize, f64)> {
+    fn predict_clocks(&self, state: &ModelState, out: &mut Vec<PredictedEvent>, work: &mut dyn SolverWork, opening: bool, projected_ns: Option<u64>, compress_redraw: bool) -> Result<(usize, f64)> {
         if state.print_exit { return Err("Unknown: stopped packet has no point law".into()); }
         let row = self.condition.get(state.core.market).ok_or("unknown public condition leaf")?;
         let ConditionRow::Built { trades, .. } = row else {
             return Err("Unknown: no observed exposure in this public condition".into());
         };
         let first = out.len();
+        let projected = projected_ns.is_some();
         if (projected || compress_redraw) && (!opening || !self.silent_depth(state)) {
             return Err("invalid opening projection".into());
         }
@@ -3617,7 +3646,7 @@ impl ProductionLaw<'_> {
             crate::control::inventory::reserve_solver_items::<f64>(work, trades.len())?;
             gaps.reserve_exact(trades.len());
         }
-        self.trades(state, row, out, opening.then_some(&mut gaps), projected, work)?;
+        self.trades(state, row, out, opening.then_some(&mut gaps), projected_ns, work)?;
         let labels = trades.iter().filter(|t| t.rate > 0.).enumerate()
             .map(|(i, t)| (t.channel, if opening { gaps[i] } else { 0. }));
         // The packet power tables are temporary. The resulting event

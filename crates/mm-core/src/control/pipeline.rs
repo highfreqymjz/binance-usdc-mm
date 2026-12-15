@@ -491,6 +491,7 @@ pub(crate) struct Branch {
 /// S_a: the normalized post-submission state law with cash recorded per branch.
 #[derive(Clone, Debug)]
 pub(crate) struct Staged {
+    pub source: Option<std::sync::Arc<()>>,
     /// With exact marginals, dependence can only redistribute mass
     /// among the enumerated product atoms, including immediate answers.
     pub support_only: bool,
@@ -579,6 +580,9 @@ pub(crate) fn stage(
 ///   booked cash at the Maker fee, the unreported record and the netting
 ///   of an Amend in flight). The entire (A, U) law is one factor.
 pub(crate) struct StageCut {
+    /// Identity of this exact pre-action quadrature, including both FIFO
+    /// coordinates and the reduction posterior. Never inferred from rates.
+    source: std::sync::Arc<()>,
     wealth: Option<Interval>,
     /// Obligations: the Core's orders, commands in flight, deferred intents,
     /// inventory (lots) and BBO (atoms) as one model state; its `market` is
@@ -800,7 +804,8 @@ impl StageCut {
         for l1 in queue_l1 { probability_l1 = probability_l1.add(Interval::point(l1))?; }
         let (dependence, retained_mismatch) = dependence_tv(&sides, &reduce_phase, work)?;
         let probability_tv = Interval::point(dependence).add(probability_l1.scale(0.5)?)?.upper.min(1.);
-        Ok(Self { wealth: cut.economic_wealth, obligations, sides, probability_tv, retained_mismatch, reduce_phase,
+        work.reserve_memory(std::mem::size_of::<[usize; 2]>())?;
+        Ok(Self { source: std::sync::Arc::new(()), wealth: cut.economic_wealth, obligations, sides, probability_tv, retained_mismatch, reduce_phase,
             phase_support_complete })
     }
 
@@ -837,7 +842,10 @@ impl StageCut {
         // Add the newly sent requests to the same coupling as outstanding
         // requests. A simultaneous response and a delayed one may share a
         // connection. Keep the most diffuse coordinate across all factors.
-        let mut direct = self.sides.iter().all(SideLaw::no_hidden_fill);
+        // A hidden fill is determined by the common pre-action atom and
+        // does not add an independent draw. Only an immediate command
+        // answer may branch or merge the original ordered support.
+        let mut direct = true;
         let mut retained = self.retained_mismatch;
         let mut error = self.probability_tv;
         for &(side, command) in sends.iter().flatten() {
@@ -865,8 +873,8 @@ impl StageCut {
         // by entry at its real type (`reserve_tree_entry`).
         type Key = (ModelState, [u64; 2]);
         let mut merged: std::collections::BTreeMap<Key, (Interval, Interval)> = std::collections::BTreeMap::new();
-        // Without fills or immediate effects, queue and phase coordinates
-        // survive unchanged. Write directly to the output, keeping only
+        // Without immediate effects, each original atom has one
+        // deterministic outcome, including any hidden fill. Write directly to the output, keeping only
         // interval masses alongside it instead of a second tree of states.
         let mut states = Vec::<Branch>::new();
         let mut weights = Vec::<Interval>::new();
@@ -1004,7 +1012,8 @@ impl StageCut {
         let delta = stored.sub(Interval::point(1.0))?;
         l1 = l1.add(Interval::point(delta.upper.max(-delta.lower)))?;
         error = Interval::point(error).add(l1.scale(0.5)?)?.upper.min(1.0);
-        Ok(Staged { states, error, support_only: self.phase_support_complete })
+        let source = (direct && self.phase_support_complete).then(|| self.source.clone());
+        Ok(Staged { states, error, source, support_only: self.phase_support_complete })
     }
 }
 
