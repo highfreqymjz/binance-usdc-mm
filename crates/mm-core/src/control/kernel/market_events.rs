@@ -2835,6 +2835,43 @@ fn merge_identical(marks: &mut Vec<JointMark>, work: &mut dyn SolverWork) -> Res
     Ok(())
 }
 
+fn stop_double_redraw(event: &mut PredictedEvent, best: [i64; 2]) -> Result<f64> {
+    normalize(&event.marks)?;
+    let mut lost = 0.;
+    event.marks.retain(|mark| {
+        let redraw = mark.changes.iter().any(|change| matches!(change,
+            Change::EconomicBbo(Some(next)) if next[0] != best[0] && next[1] != best[1]));
+        if redraw { lost += mark.probability; }
+        !redraw
+    });
+    if lost == 0. { return Ok(0.); }
+    let kept: f64 = event.marks.iter().map(|m| m.probability).sum();
+    let stopped = event.rate * (lost / (lost + kept));
+    let rate = event.rate * (kept / (lost + kept));
+    if !(stopped > 0. && stopped.is_finite()) || (kept > 0. && rate == 0.) {
+        return Err("Unknown: double redraw intensity out of range".into());
+    }
+    event.rate = rate;
+    if kept == 0. { event.marks.clear(); }
+    else { for m in &mut event.marks { m.probability /= kept; } }
+    Ok(stopped)
+}
+
+#[cfg(test)]
+#[test]
+fn double_redraw_conserves_clock_and_preserves_one_sided_marks() {
+    let mark = |next, probability| JointMark { driver: 0, demand_delta: [0; 2], probability,
+        changes: vec![Change::EconomicBbo(Some(next))], condition: 0, phase: None, observed: true };
+    let mut event = PredictedEvent { rate: 8., marks: vec![mark([8,10],0.25), mark([9,11],0.75)] };
+    assert_eq!(stop_double_redraw(&mut event,[9,10]).unwrap(), 0.);
+    assert_eq!(stop_double_redraw(&mut event,[9,12]).unwrap(), 2.);
+    assert_eq!(event.rate,6.);
+    assert_eq!(event.marks[0].probability,1.);
+    assert_eq!(stop_double_redraw(&mut event,[10,12]).unwrap(), 6.);
+    assert_eq!(event.rate,0.);
+    assert!(event.marks.is_empty());
+}
+
 fn normalize(marks: &[JointMark]) -> Result<()> {
     let total: f64 = marks.iter().map(|mark| mark.probability).sum();
     if !(total > 0.0) || (total - 1.0).abs() > 64.0 * f64::EPSILON * marks.len().max(1) as f64 {
@@ -3183,7 +3220,7 @@ impl ProductionLaw<'_> {
         // Even a completely observed external print can cross a quote
         // held by our own remainder. The actual race determines whether
         // any mass stops. A zero exit rate creates no boundary.
-        Ok(resting || self.gap_support(state, work)?.missing(state))
+        Ok(resting || c.touch_lots.iter().all(Option::is_some) || self.gap_support(state, work)?.missing(state))
     }
 
     pub(crate) fn opening_race(&self, state: &ModelState, work: &mut dyn SolverWork) -> Result<(super::generator::Prediction, f64)> {
@@ -3398,6 +3435,17 @@ impl ProductionLaw<'_> {
         work.release_scratch(gap_bytes);
         let trade_end = out.len();
         stopped += self.shifts(state, out, opening)?;
+        if opening && state.core.touch_lots.iter().all(Option::is_some) {
+            // Both new best depths would be drawn independently. Stop
+            // before their Cartesian product, on the entire joint mark.
+            // Only the opening cash solver has a full jump certificate.
+            // Count/forecast paths still require the complete law.
+            let best = state.core.economic_bbo_atoms.ok_or("Unknown: no opening touch")?;
+            for event in &mut out[first_trade..] {
+                work.charge(event.marks.len())?;
+                stopped += stop_double_redraw(event, best)?;
+            }
+        }
         if state.core.official_mark_exact_atoms.is_some() {
             let law = self.mark.as_ref().map_err(|reason| unknown(reason))?;
             let bbo = state.core.economic_bbo_atoms.ok_or("Unknown: no identified BBO for an Official Mark update")?;
@@ -3409,6 +3457,7 @@ impl ProductionLaw<'_> {
         // Every mark's displayed levels and fill reports, completed in place.
         let mut marks = Vec::new();
         for event in &mut out[first..] {
+            if opening && event.rate == 0. && event.marks.is_empty() { continue; }
             marks.clear();
             for mark in std::mem::take(&mut event.marks) {
                 let original_len = mark.changes.len();
@@ -3446,6 +3495,7 @@ impl ProductionLaw<'_> {
                 for m in &mut event.marks { m.probability /= kept; }
             }
         }
+        if opening { out.retain(|event| event.rate > 0.); }
         Ok((first_trade, stopped))
     }
 }

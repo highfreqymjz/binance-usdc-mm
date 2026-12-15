@@ -2121,6 +2121,10 @@ impl DecisionWorker {
     /// `waker`: called when a result is ready, so the event thread applies
     /// it at once instead of at its next turn for another reason.
     fn start(waker: Option<crate::wake::Waker>, clock: Option<DecisionClock>) -> Result<Self> {
+        // Driver sets a thread-local ceiling on the writer. A newly
+        // spawned thread otherwise gets u64::MAX and can spend half the
+        // entire market freshness window on an already superseded cut.
+        let ceiling = mm_core::control::select::EVENT_THREAD_COMPUTE_BUDGET_NS.with(std::cell::Cell::get);
         let (jobs, inbox) = std::sync::mpsc::channel::<DecisionJob>();
         let (outbox, results) = std::sync::mpsc::channel();
         std::thread::Builder::new()
@@ -2140,7 +2144,8 @@ impl DecisionWorker {
                     // expires. Queueing already spent counts against it.
                     let now_ns = clock.and_then(DecisionClock::now_ns).unwrap_or(cut_ns).max(cut_ns);
                     let budget = if state.model.is_some() {
-                        state.market_applicable_until_ns(cut_ns).saturating_sub(now_ns) / 2
+                        let freshness = state.market_applicable_until_ns(cut_ns).saturating_sub(now_ns);
+                        ceiling.saturating_sub(now_ns - cut_ns).min(freshness / 2)
                     } else {
                         0
                     };

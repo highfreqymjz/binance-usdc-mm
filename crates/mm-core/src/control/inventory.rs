@@ -277,7 +277,11 @@ impl SolverWork for ResourceLimitedWork {
         charged
     }
     fn reserve(&mut self, additional_bytes: usize) -> Result<()> {
-        self.clock(1)?;
+        // A large batched work charge can move the next sampled
+        // check far past an expensive allocation. Recheck the actual
+        // deadline before growing the workspace. Final bookkeeping
+        // retains its explicit memory-only path.
+        self.check_time().inspect_err(|_| self.refuse(ResourceRefusal::Work))?;
         self.reserve_memory(additional_bytes)
     }
     fn reserve_memory(&mut self, additional_bytes: usize) -> Result<()> {
