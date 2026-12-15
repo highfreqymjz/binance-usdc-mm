@@ -44,6 +44,9 @@ pub struct PublishedSnapshot {
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct RuntimeStatus {
+    pub invocation_id: Option<String>,
+    pub emergency_only: bool,
+    pub watchdog_check: Option<(u64,bool)>,
     pub request_waits: Vec<serde_json::Value>,
     pub ingress_records: u64,
     pub retained_wal_bytes: u64,

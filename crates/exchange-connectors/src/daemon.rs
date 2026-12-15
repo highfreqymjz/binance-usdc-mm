@@ -1238,6 +1238,7 @@ pub(crate) fn run_claimed(
         crate::operating_metrics::OperatingMetrics::new(engine.state(), base_ns, &runlog);
     // The operating status is a diagnostic copy: rebuilt once a second, as
     // often as `status.json` is written, not at every status publication.
+    let invocation_id = std::env::var("INVOCATION_ID").ok();
     let mut operating_status: Option<(Instant, Arc<crate::operating_metrics::OperatingStatus>)> = None;
     // Start of the previous driver tick (`Stage::DriverGap`).
     let mut last_driver_tick: Option<Instant> = None;
@@ -1754,6 +1755,12 @@ pub(crate) fn run_claimed(
             // large share of the loop's CPU.
             if last_status.is_none_or(|at: Instant| at.elapsed() >= status_interval) {
                 let runtime = crate::status_server::RuntimeStatus {
+                    invocation_id: invocation_id.clone(),
+                    emergency_only: execution.emergency_only,
+                    watchdog_check: driver.as_ref().and_then(|d| d.watchdog_check),
+                    invocation_id: std::env::var("INVOCATION_ID").ok(),
+                    emergency_only: execution.emergency_only,
+                    watchdog_check: driver.as_ref().and_then(|driver| driver.watchdog_check),
                     request_waits: driver.as_ref().map(|driver| broker.message_wait_ms().and_then(|wait| driver.request_waits(engine.state(), wait))
                         .unwrap_or_else(|reason| vec![serde_json::json!({"reason": reason})])).unwrap_or_default(),
                     ingress_records: records,
@@ -1779,7 +1786,7 @@ pub(crate) fn run_claimed(
                     operating: match &operating_status {
                         Some((at, status)) if at.elapsed() < file_interval => status.clone(),
                         _ => {
-                            let status = Arc::new(operating.status(engine.state(), &latency, &runlog));
+                            let status = Arc::new(operating.status(engine.state(), &latency, &runlog, execution.emergency_only));
                             operating_status = Some((Instant::now(), status.clone()));
                             status
                         }

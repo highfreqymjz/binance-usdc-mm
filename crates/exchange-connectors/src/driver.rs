@@ -170,6 +170,8 @@ pub struct Driver {
     waker: Option<crate::wake::Waker>,
     watchdog: Option<crate::watchdog::Readiness>,
     watchdog_seen: bool,
+    // Diagnostic only. Never reuse this sample to authorize a send.
+    pub(crate) watchdog_check: Option<(u64, bool)>,
     config: Config,
     authority: Authority,
     term: u64,
@@ -370,6 +372,7 @@ impl Driver {
             waker: None,
             watchdog,
             watchdog_seen: false,
+            watchdog_check: None,
             config,
             authority,
             term,
@@ -1658,6 +1661,8 @@ impl Driver {
                     false
                 }
             };
+        self.watchdog_check = (!protection_pending && !self.config.emergency_only)
+            .then_some((now, watchdog_ready));
         // A watchdog seen ready again lets the next complete reconciliation
         // release a `watchdog_unavailable` latched by a transient miss; one
         // that stays unavailable keeps it, and with it every new risk off.
