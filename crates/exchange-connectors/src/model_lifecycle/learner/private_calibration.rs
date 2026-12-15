@@ -1903,11 +1903,11 @@ impl DecisionLabel {
                 Some(order.generation) == self.generation && order.order.terminal && order.order.filled == 0)
     }
 
-    fn command_resolved(&self, state: &State) -> bool {
+    fn command_resolved(&self, state: &State, refused_post: bool) -> bool {
         use mm_core::engine::CommandStatus;
         self.command_id.is_none_or(|id| state.commands.get(&id).is_some_and(|intent| {
             intent.status == CommandStatus::Confirmed
-                || (intent.status == CommandStatus::Rejected && (self.action != LabelAction::Post || self.refused_post(state)))
+                || (intent.status == CommandStatus::Rejected && (self.action != LabelAction::Post || refused_post))
         }))
     }
 
@@ -2673,20 +2673,6 @@ impl DecisionLabels {
         }
     }
 
-    fn fill_history_covers(
-        label: &DecisionLabel,
-        entry: &super::queue_entry::EntryFeedback,
-        state: &State,
-    ) -> bool {
-        let (Some(closed), Some(clock)) = (label.closed.as_ref(), label.execution_clock) else {
-            return false;
-        };
-        let Some([first_ms, end_ms]) = clock.history_window_ms(label.decided_ns, closed.observed_ns) else {
-            return false;
-        };
-        end_ms > first_ms && entry.decision_fills_cover(state, first_ms, end_ms - 1)
-    }
-
     fn settled_generation(state: &State, order_id: u64, generation: Option<u64>) -> mm_core::Result<Option<mm_core::engine::SettledNativeTerminal>> {
         let Some(generation) = generation else { return Ok(None) };
         let key = mm_core::joint::control::OrderKey { id: order_id, generation };
@@ -2721,32 +2707,24 @@ impl DecisionLabels {
         }
     }
 
-    fn label_generations_settled(label: &DecisionLabel, state: &State) -> mm_core::Result<bool> {
-        if !label.refused_post(state) && Self::settled_generation(
-            state, label.order_id, Self::label_execution_generation(label, state),
-        )?.is_none() {
-            return Ok(false);
+    /// One terminal lookup per exposed generation. None means the set
+    /// is not settled; Some(true) proves zero cumulative fills on both.
+    fn settled_without_fills(label: &DecisionLabel, state: &State, refused_post: bool) -> mm_core::Result<Option<bool>> {
+        let mut empty = true;
+        if !refused_post {
+            let generation = Self::label_execution_generation(label, state);
+            let Some(terminal) = Self::settled_generation(state, label.order_id, generation)? else {
+                return Ok(None);
+            };
+            empty = terminal.filled == 0;
         }
         if let Some(other) = &label.other {
-            return Ok(Self::settled_generation(state, other.order_id, other.generation)?.is_some());
+            let Some(terminal) = Self::settled_generation(state, other.order_id, other.generation)? else {
+                return Ok(None);
+            };
+            empty &= terminal.filled == 0;
         }
-        Ok(true)
-    }
-
-    fn generation_unfilled(state: &State, order_id: u64, generation: Option<u64>) -> mm_core::Result<bool> {
-        Ok(Self::settled_generation(state, order_id, generation)?.is_some_and(|terminal| terminal.filled == 0))
-    }
-
-    fn label_generations_unfilled(label: &DecisionLabel, state: &State) -> mm_core::Result<bool> {
-        if !label.refused_post(state) && !Self::generation_unfilled(
-            state, label.order_id, Self::label_execution_generation(label, state),
-        )? {
-            return Ok(false);
-        }
-        if let Some(other) = &label.other {
-            return Self::generation_unfilled(state, other.order_id, other.generation);
-        }
-        Ok(true)
+        Ok(Some(empty))
     }
 
     /// Check the venue-committed generation against the frozen exposure.
@@ -2755,14 +2733,14 @@ impl DecisionLabels {
     /// Reconstruct settled cumulative bookings when the learner missed WAL
     /// records. The latest terminal certifies the full order identity set;
     /// each execution still needs frozen-cut, endpoint and generation proof.
-    fn recover_settled_fills(&mut self, index: usize, state: &State) -> mm_core::Result<bool> {
+    fn recover_settled_fills(&mut self, index: usize, state: &State, refused_post: bool) -> mm_core::Result<bool> {
         let label = &self.labels[index];
         let lot = state.config.contract.units().lot;
         if lot <= 0 {
             return Ok(false);
         }
         let orders = [
-            (!label.refused_post(state)).then_some(label.order_id),
+            (!refused_post).then_some(label.order_id),
             label.other.as_ref().map(|other| other.order_id),
         ];
         let budget = state.calibration_index_budget_bytes() as usize;
@@ -2930,7 +2908,7 @@ impl DecisionLabels {
         }
     }
 
-    fn mature(&mut self, label: DecisionLabel, cash: [Option<Interval>;2], state: &State, cut: (u64, [u8; 32]), queue_forgetting: &mut Forgetting) {
+    fn mature(&mut self, label: DecisionLabel, refused: bool, cash: [Option<Interval>;2], state: &State, cut: (u64, [u8; 32]), queue_forgetting: &mut Forgetting) {
         for evidence in &mut self.sides {
             if let Some(link) = &mut evidence.last_consumed {
                 link.record_maturity(&label, cash, cut.0);
@@ -2957,7 +2935,6 @@ impl DecisionLabels {
                 }
             }
         }
-        let refused = label.refused_post(state);
         if let Some(key) = label.post_forecast()
             && label.closed.as_ref().is_some_and(|c| c.fills_final && !c.needs_history && !c.clock_interrupted
                 && c.observed_ns == label.endpoint_ns && c.competing_commands.is_empty())
@@ -3334,36 +3311,43 @@ impl DecisionLabels {
         let mut index = 0;
         while index < self.labels.len() {
             let label = &mut self.labels[index];
-            if label.closed.as_ref().is_some_and(|closed| closed.competing_commands.is_empty()) {
-                for forecast in [&mut label.corrected, &mut label.base].into_iter().flatten() {
-                    forecast.trace = None;
-                }
-            }
-            let Some(closed) = label.closed.as_ref().filter(|closed| {
-                closed.competing_commands.is_empty() && label.command_sent_by_end(state, closed.observed_ns)
-                    && label.command_resolved(state)
-            }) else {
+            let Some(closed) = label.closed.as_ref().filter(|closed| closed.competing_commands.is_empty()) else {
                 index += 1;
                 continue;
             };
-            let history = Self::fill_history_covers(label, entry, state);
-            let no_fills = label.filled_lots == 0
-                && label.other.as_ref().is_none_or(|other| other.filled_lots == 0)
-                && Self::label_generations_unfilled(label, state)?;
-            let terminal_settled = Self::label_generations_settled(label, state)?;
-            let clock_covers_step = label.execution_clock.is_some_and(|clock| {
-                clock.history_window_ms(label.decided_ns, closed.observed_ns).is_some()
-            });
-            // On a continuous WAL, Core terminal settlement guarantees the
-            // executions were booked and seen by this learner. After a gap,
-            // a complete history, cumulative zero or the recovered settled
-            // order's booking identities must certify quantity.
-            let terminal_complete = !closed.needs_history
-                && terminal_settled && clock_covers_step;
+            for forecast in [&mut label.corrected, &mut label.base].into_iter().flatten() {
+                forecast.trace = None;
+            }
+            let refused = label.refused_post(state);
+            if !label.command_sent_by_end(state, closed.observed_ns) || !label.command_resolved(state, refused) {
+                index += 1;
+                continue;
+            }
             let needs_history = closed.needs_history;
-            let ready = closed.fills_final || no_fills || history || terminal_complete;
-            let recovered = !ready && needs_history && clock_covers_step
-                && self.recover_settled_fills(index, state)?;
+            let (fills_final, cannot_order) = if closed.fills_final {
+                (true, false)
+            } else {
+                let window = label.execution_clock.and_then(|clock| {
+                    clock.history_window_ms(label.decided_ns, closed.observed_ns)
+                });
+                let history = window.is_some_and(|[start, end]| {
+                    end > start && entry.decision_fills_cover(state, start, end - 1)
+                });
+                if history {
+                    (true, false)
+                } else {
+                    // A cumulative zero needs no time ordering. Positive
+                    // terminal quantity needs clock coverage and, after a
+                    // gap, reconstruction from native booking identities.
+                    let settlement = Self::settled_without_fills(label, state, refused)?;
+                    let zero = settlement == Some(true) && label.filled_lots == 0
+                        && label.other.as_ref().is_none_or(|other| other.filled_lots == 0);
+                    let continuous = !needs_history && settlement.is_some();
+                    let ready = zero || (continuous && window.is_some())
+                        || (needs_history && window.is_some() && self.recover_settled_fills(index, state, refused)?);
+                    (ready, continuous && !ready)
+                }
+            };
             let uncertain_fill = if self.unplaced_fills.is_empty() {
                 false
             } else {
@@ -3387,13 +3371,13 @@ impl DecisionLabels {
             }
             // An authoritative refusal conflicting with a newly placed
             // execution cannot be scored as either a zero or a fill.
-            if !self.labels[index].command_resolved(state) {
+            // Only a newly attributed fill can invalidate the refusal
+            // proof. Commands are immutable throughout this observation.
+            if refused && (self.labels[index].filled_lots != 0 || !self.labels[index].fills.is_empty()) {
                 self.counts.rejected = self.counts.rejected.saturating_add(1);
                 self.censor(index, state)?;
                 continue;
             }
-            let fills_final = ready || recovered;
-            let cannot_order = !needs_history && terminal_settled && !fills_final;
             if cannot_order {
                 let count = &mut self.counts.unmatched_at_horizon;
                 *count = count.saturating_add(1);
@@ -3413,7 +3397,7 @@ impl DecisionLabels {
             let label = self.labels.remove(index).expect("closed label");
             let version = label.version;
             self.finish_pair(index, &label);
-            self.mature(label, cash, state, cut, queue_forgetting);
+            self.mature(label, refused, cash, state, cut, queue_forgetting);
             self.retire_version(version);
         }
         self.prune_pending();
