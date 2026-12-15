@@ -7,21 +7,185 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// ψ(x) for x > 0: the recurrence ψ(x) = ψ(x + 1) − 1/x up to x ≥ 6,
-/// then the asymptotic series ln x − 1/(2x) − Σ B_{2k}/(2k x^{2k}) to
-/// x^{−12}, whose truncation is below 1e-16 there.
-fn digamma(mut x: f64) -> Result<f64> {
-    if !(x.is_finite() && x > 0.0) {
-        return Err("digamma outside (0, ∞)".into());
+// For d=a+s >= 16 use Euler-Maclaurin on [a,a+n), averaged
+// over n integer quantities. Through B12 the next digamma
+// remainder is <= 1/(12*d^14). Compute the integral as a/d +
+// (s/d)*(1-log1p(x)/x) so very large scales do not erase g.
+fn bin_strength(first: i64, count: i64, s: f64) -> f64 {
+    let mut head = 0.;
+    let mut used = 0;
+    while used < count && (count <= 16 || (first + used) as f64 + s < 16.) {
+        let q = (first + used) as f64;
+        head += q / (q + s);
+        used += 1;
     }
-    let mut shift = 0.0;
-    while x < 6.0 {
-        shift -= 1.0 / x;
-        x += 1.0;
+    if used == count {
+        return head / count as f64;
     }
-    let inverse = 1.0 / (x * x);
-    let series = inverse * (1.0 / 12.0 - inverse * (1.0 / 120.0 - inverse * (1.0 / 252.0 - inverse * (1.0 / 240.0 - inverse * (1.0 / 132.0)))));
-    Ok(shift + x.ln() - 0.5 / x - series)
+    let a = (first + used) as f64;
+    let n = (count - used) as f64;
+    let d = a + s;
+    let x = n / d;
+    let log = x.ln_1p();
+    let integral = if x <= 0.5 {
+        // Alternating series, 53 powers suffice at x <= 1/2.
+        let mut sum = 0.;
+        for i in (1..=f64::MANTISSA_DIGITS).rev() {
+            sum = x * (1. / f64::from(i + 1) - sum);
+        }
+        sum
+    } else {
+        1. - log / x
+    };
+    let mut correction = -0.5 / (d + n);
+    let inv = 1. / d;
+    let mut power = inv;
+    for (k, c) in [
+        1. / 12.,
+        -1. / 120.,
+        1. / 252.,
+        -1. / 240.,
+        1. / 132.,
+        -691. / 32760.,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        correction += c * power * (-2. * (k + 1) as f64 * log).exp_m1() / n;
+        power *= inv * inv;
+    }
+    let average = a / d + (s / d) * (integral + correction);
+    (head + n * average) / count as f64
+}
+#[test]
+fn uniform_excitation_is_stable_on_wide_bins() {
+    for n in [1, 16, 17, 18, 100, 100_001] {
+        for a in [1, 16, 1000, 1_000_000_000] {
+            for scale in [0.25, 16., 1e6, 1e20, 1e200] {
+                let mut expected = 0.;
+                let mut carry = 0.;
+                for i in 0..n {
+                    let q = (a + i) as f64;
+                    let value = q / (q + scale) - carry;
+                    let next = expected + value;
+                    carry = (next - expected) - value;
+                    expected = next;
+                }
+                let ratio = bin_strength(a, n, scale) * n as f64 / expected;
+                assert!((ratio - 1.).abs() < 4e-15, "{a} {n} {scale} {ratio}");
+            }
+        }
+    }
+}
+// With Q = a + N, P(N=n) = p(1-p)^n, put d = a+s and y=d*t.
+// Integrate E[Q exp(-(Q+s)t)] over t >= 0 by the geometric generating
+// function. The integrand apart from exp(-y) is positive and decreasing.
+// Consequently the relative remainder past L is <= exp(-L). The first
+// pole is at d*log(1-p) <= -d*p. Double panels from min(1,d*p) to keep
+// it at least a panel width away. No work proportional to E[N].
+fn tail_strength(a: f64, s: f64, p: f64) -> f64 {
+    let d = a + s;
+    let r = 1.0 - p;
+    // When geometric weights decay by at least a factor two
+    // per step, sum directly. Bound the remaining strength by
+    // min(1, E[Q | N>=n] / d) times the surviving probability.
+    if r <= 0.5 {
+        let mut sum = 0.;
+        let mut carry = 0.;
+        let mut survival = 1.;
+        for n in 0..=f64::MAX_EXP {
+            let q = a + f64::from(n);
+            let term = survival * p * (q / (q + s)) - carry;
+            let next = sum + term;
+            carry = (next - sum) - term;
+            sum = next;
+            survival *= r;
+            if survival * ((q + 1. + r / p) / d).min(1.) <= f64::EPSILON * sum {
+                return sum;
+            }
+        }
+        return sum;
+    }
+    // If p*d is subnormal, E[s/(Q+s)] <= p*d*(-ln p)/(1-p)
+    // from Q >= 1+N, smaller than half an ulp at one.
+    if d * p < f64::MIN_POSITIVE {
+        return 1.;
+    }
+    // Positive nodes and weights of the symmetric 16-point Gauss rule.
+    const RULE: [(f64, f64); 8] = [
+        (0.09501250983763744, 0.1894506104550685),
+        (0.2816035507792589, 0.1826034150449236),
+        (0.4580167776572274, 0.16915651939500254),
+        (0.6178762444026438, 0.14959598881657673),
+        (0.755404408355003, 0.12462897125553387),
+        (0.8656312023878318, 0.09515851168249279),
+        (0.9445750230732326, 0.06225352393864789),
+        (0.9894009349916499, 0.027152459411754095),
+    ];
+    let limit = -(f64::EPSILON / 4.).ln();
+    let mut left = 0.;
+    let mut right = (d * p).min(1.);
+    let mut sum = 0.;
+    let mut carry = 0.;
+    while left < limit {
+        let half = (right - left) * 0.5;
+        let mid = left + half;
+        for (node, w) in RULE {
+            for y in [mid - half * node, mid + half * node] {
+                let t = -y / d;
+                let den = p - r * t.exp_m1();
+                let value = w
+                    * (-y).exp()
+                    * (p / den)
+                    * (half * (a / d) + (half / den) * (r * t.exp() / d));
+                let corrected = value - carry;
+                let next = sum + corrected;
+                carry = (next - sum) - corrected;
+                sum = next;
+            }
+        }
+        left = right;
+        right = (2. * right).min(limit);
+    }
+    sum
+}
+#[cfg(test)]
+mod strength_checks {
+    use super::tail_strength;
+    #[test]
+    fn geometric_tail_matches_direct_moments_and_extreme_scales() {
+        for a in [1., 7., 10_000.] {
+            for s in [0.25, 1., 25., 1e8, 1e20] {
+                for p in [0.001, 0.01, 0.1, 0.5, 0.95, 0.99999] {
+                    let mut expected = 0.;
+                    let mut weight = p;
+                    let mut comp = 0.;
+                    for i in 0..50_000 {
+                        let q = a + i as f64;
+                        let add = weight * (q / (q + s)) - comp;
+                        let next = expected + add;
+                        comp = (next - expected) - add;
+                        expected = next;
+                        weight *= 1. - p;
+                        if weight == 0. {
+                            break;
+                        }
+                    }
+                    let actual = tail_strength(a, s, p);
+                    assert!(
+                        (actual / expected - 1.).abs() < 2e-13,
+                        "a={a} s={s} p={p} estimate={actual} reference={expected}"
+                    );
+                }
+            }
+        }
+        for p in [1e-25, 1e-120, 1e-290, 1e-308] {
+            let value = tail_strength(1., 1. / p, p);
+            // Exponential limit, 1-e E1(1).
+            assert!((value - 0.4036526376768059).abs() < 3e-14, "{p} {value}");
+        }
+        assert!((tail_strength(1., 1., 1e-30) - 1.).abs() < 2e-15);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -215,10 +379,8 @@ impl MarkLaw {
 
     /// E[g(Q)] for g(q) = q/(q + s) (`Channel::excitation_strength`) under
     /// this law, every offset together (g reads the quantity only). A bin
-    /// is uniform over its quantities: Σ_{q=a}^{b} s/(q + s) =
-    /// s(ψ(b + s + 1) − ψ(a + s)). The tail Q = start + n, n ~ Geometric(p),
-    /// is summed term by term until the remainder, at most (1 − p)^N times
-    /// the next term's s/(start + N + s), is below ε times the sum.
+    /// is uniform over its quantities. Integrate long geometric tails
+    /// using their generating function instead of walking every lot.
     pub fn mean_strength(&self, scale: f64) -> Result<f64> {
         self.validate()?;
         if !(scale.is_finite() && scale > 0.0) {
@@ -227,41 +389,10 @@ impl MarkLaw {
         let mut mean = 0.0;
         for bin in self.bins.iter().filter(|bin| bin.probability > 0.0) {
             let count = bin.upper - bin.lower + 1;
-            let width = count as f64;
-            // A narrow bin is summed term by term (compensated, error of a
-            // few ulps); the digamma difference, whose own error is ~1e-13,
-            // only for a bin too wide to sum.
-            let complement = if count <= DIRECT_STRENGTH_TERMS {
-                let (mut sum, mut carry) = (0.0_f64, 0.0_f64);
-                for q in bin.lower..=bin.upper {
-                    let term = scale / (q as f64 + scale);
-                    let next = sum + term;
-                    carry += if sum.abs() >= term.abs() { (sum - next) + term } else { (term - next) + sum };
-                    sum = next;
-                }
-                sum + carry
-            } else {
-                scale * (digamma(bin.upper as f64 + scale + 1.0)? - digamma(bin.lower as f64 + scale)?)
-            };
-            mean += bin.probability * (1.0 - complement / width);
+            mean += bin.probability * bin_strength(bin.lower, count, scale);
         }
         if self.tail_probability > 0.0 {
-            let p = self.tail_success;
-            let survive = 1.0 - p;
-            let mut weight = p;
-            let mut n = 0u64;
-            let mut complement = 0.0;
-            loop {
-                let term = scale / (self.tail_start as f64 + n as f64 + scale);
-                complement += weight * term;
-                weight *= survive;
-                n += 1;
-                let remainder = weight / p * scale / (self.tail_start as f64 + n as f64 + scale);
-                if remainder <= f64::EPSILON * complement || weight == 0.0 {
-                    break;
-                }
-            }
-            mean += self.tail_probability * (1.0 - complement);
+            mean += self.tail_probability * tail_strength(self.tail_start as f64, scale, self.tail_success);
         }
         if !(mean.is_finite() && (0.0..=1.0 + 1e-12).contains(&mean)) {
             return Err("mean excitation strength is not a probability-weighted strength".into());
@@ -839,6 +970,3 @@ impl MarkContext {
     }
 
 }
-
-/// The widest mark bin `MarkLaw::mean_strength` sums term by term.
-const DIRECT_STRENGTH_TERMS: i64 = 1 << 16;
