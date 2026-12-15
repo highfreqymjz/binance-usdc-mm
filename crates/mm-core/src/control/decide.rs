@@ -28,6 +28,8 @@ pub(crate) struct SideCoverage {
 /// counts"). Plan counts saturate at u64::MAX.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Coverage {
+    pub reference_lots: i64,
+    pub matched_rows: usize,
     /// Plans of the covered legal domain: Keep, one-sided, non-crossing pairs.
     pub plans: u64,
     /// Plans the enumeration reached (valued or omitted with a reason).
@@ -591,6 +593,21 @@ fn proposal(c: &ControlInputs<'_>, a: Proposal, b: BookCut) -> Result<Candidate>
         risk_increasing: risk,
     })
 }
+fn charge_refinement(
+    work: &mut dyn SolverWork,
+    result: &mut Selection,
+    paths: usize,
+) -> Result<()> {
+    let before = work.refusals();
+    work.charge(paths).inspect_err(|_| {
+        if result.choice.is_some()
+            && work.refusals().since(before) == Some(super::inventory::ResourceRefusal::Work)
+        {
+            work.recovered();
+            result.stopped_positive = true;
+        }
+    })
+}
 pub(crate) fn select(
     surface: &Surface,
     c: &ControlInputs<'_>,
@@ -610,14 +627,34 @@ pub(crate) fn select(
         valued_count: 1,
         ..Default::default()
     };
-    let mut proposals = [vec![None], vec![None]];
-    for s in 0..2 {
+    // Freeze one common lot coordinate across both sides. Each price
+    // still owns its exchange minimum, capacity and first-lot economics.
+    let mut limits = [[None; GRID]; 2];
+    let mut prices: [Vec<Leg>; 2] = Default::default();
+    let mut floor = 0i64;
+    let mut room = i64::MAX;
+    let mut liquidity = i64::MAX;
+    let mut candidates = Vec::new();
+    let single = |s: usize, leg: Move| {
+        let mut pair = [None; 2];
+        pair[s] = Some(leg);
+        pair
+    };
+    let order = if c.inventory_lots > 0 || (c.inventory_lots == 0 && c.ask_first) {
+        [1, 0]
+    } else {
+        [0, 1]
+    };
+    for s in order {
         let stats = &mut result.coverage.sides[s];
         if cut.old[s].is_some() && c.cancel_allowed {
-            proposals[s].push(Some(Move {
-                change: true,
-                ..Default::default()
-            }))
+            candidates.push(single(
+                s,
+                Move {
+                    change: true,
+                    ..Default::default()
+                },
+            ))
         }
         if c.protective {
             continue;
@@ -669,78 +706,72 @@ pub(crate) fn select(
                     .ok_or("Unknown: price fee")?
                     .upper
             };
-            let sizes = cut.q.sizes(s, k, min, cap, fee, cut.e);
-            if sizes.is_empty() {
+            let leg = Leg { k, n: min, fee };
+            work.charge(cut.q.paths())?;
+            let Some((max_service, first)) = cut.q.first_marginal(s, leg, cut.e) else {
+                stats.uncovered += 1;
+                continue;
+            };
+            if max_service == 0 && cut.old[s].is_none() {
                 stats.uncovered += 1;
                 continue;
             }
-            for n in sizes {
-                if cut.old[s].is_some_and(|l| l.k == k && l.n == n) {
-                    continue;
-                }
-                proposals[s].push(Some(Move::post(Leg { k, n, fee })))
-            }
+            floor = floor.max(min);
+            room = room.min(cap);
+            liquidity = liquidity.min(b.depth[s]);
+            prices[s].push(leg);
+            limits[s][k] = Some((leg, cap, first));
         }
     }
-    // Solve each price pair once. Keep the two coordinates coupled.
-    let mut extra = Vec::new();
-    {
-        // A single posterior mode for the local derivative proposal keeps
-        // its cost independent of FIFO atom count. Admission and ranking
-        // always integrate the entire joint posterior in Cut::integrate.
-        let mut old = [None; 2];
-        for (s, item) in old.iter_mut().enumerate() {
-            if let Some(leg) = cut.old[s] {
-                let &(ahead, _) = cut.queue[s]
-                    .iter()
-                    .max_by(|x, y| x.1.total_cmp(&y.1))
-                    .ok_or("Unknown: empty FIFO posterior")?;
-                *item = Some((leg, ahead));
-            }
-        }
-        let bounds: [[Option<(Leg, i64)>; GRID]; 2] = std::array::from_fn(|s| {
-            std::array::from_fn(|k| {
-                let mut it = proposals[s]
-                    .iter()
-                    .filter_map(|p| p.and_then(|p| p.new))
-                    .filter(|l| l.k == k);
-                let lo = it.next()?;
-                Some((lo, it.next_back().unwrap_or(lo).n))
-            })
-        });
-        for i in 0..GRID {
-            for j in 0..GRID {
-                let (Some((x, u)), Some((y, v))) = (bounds[0][i], bounds[1][j]) else {
+    // A position or working order supplies a natural size proposal.
+    // Empty books of our own start at the common exchange minimum.
+    let anchor = cut
+        .old
+        .iter()
+        .flatten()
+        .map(|l| l.n)
+        .max()
+        .unwrap_or(0)
+        .max(c.inventory_lots.saturating_abs());
+    let reference = anchor.max(floor).min(room).min(liquidity.max(floor));
+    result.coverage.reference_lots = reference;
+    result.coverage.matched_rows = cut.q.paths();
+    let unchanged = |s: usize, l: Leg| cut.old[s].is_some_and(|o| o.k == l.k && o.n == l.n);
+    // Each price is queried at the common size and its own legal floor.
+    // If a common lot is infeasible on one side, retain its minimum.
+    for size in [Some(reference), None] {
+        for idx in 0..prices[0].len().max(prices[1].len()) {
+            for s in order {
+                let Some(&leg) = prices[s].get(idx) else {
                     continue;
                 };
-                if b.px(0, i) >= b.px(1, j) {
+                let n = size.unwrap_or(leg.n);
+                if n < leg.n || (size.is_none() && reference == n) {
                     continue;
                 }
-                if u == x.n && v == y.n {
-                    continue;
-                }
-                work.charge(cut.q.paths())?;
-                for [p, q] in cut.q.joint_sizes([x, y], [u, v], old, cut.e) {
-                    if cut.old[0].is_some_and(|l| l.k == i && l.n == p)
-                        || cut.old[1].is_some_and(|l| l.k == j && l.n == q)
-                    {
-                        continue;
-                    }
-                    let pair = [
-                        Some(Move::post(Leg { n: p, ..x })),
-                        Some(Move::post(Leg { n: q, ..y })),
-                    ];
-                    if !proposals[0].contains(&pair[0]) || !proposals[1].contains(&pair[1]) {
-                        extra.push(pair)
-                    }
+                let l = Leg { n, ..leg };
+                if !unchanged(s, l) {
+                    candidates.push(single(s, Move::post(l)));
                 }
             }
         }
     }
-    let count = proposals[0].len() * proposals[1].len() + extra.len();
-    result.coverage.plans = count as u64;
-    result.coverage.pairs =
-        ((proposals[0].len() - 1) * (proposals[1].len() - 1) + extra.len()) as u64;
+    // Freeze a conservative family size before reading gains. Per price
+    // there are at most reference, minimum, stationary, service endpoint,
+    // inventory zero, old remainder and capacity. Only one leading price
+    // pair can add four joint lattice neighbours and eight new singles.
+    let widths =
+        [0, 1].map(|s| prices[s].len() + usize::from(cut.old[s].is_some() && c.cancel_allowed));
+    let count = 1
+        + candidates.len()
+        + 5 * (prices[0].len() + prices[1].len())
+        + widths[0] * widths[1]
+        + if !prices[0].is_empty() && !prices[1].is_empty() {
+            12
+        } else {
+            0
+        };
+    result.coverage.plans = 1;
     result.coverage.valued = 1;
     let mut seen = [[false; GRID]; 2];
     if c.now_ns.saturating_add(cut.horizon + cut.release)
@@ -749,183 +780,279 @@ pub(crate) fn select(
         return Err("Unknown: fee schedule changes within execution horizon".into());
     }
     let mut singles: [Vec<(Move, bool)>; 2] = [Vec::new(), Vec::new()];
-    let order = if c.ask_first { [1, 0] } else { [0, 1] };
-    // Compare both withdrawals first, then alternate sides so one long
-    // quantity list cannot starve the opposite touch.
-    let lists = &proposals;
-    let individual = (1..lists[0].len().max(lists[1].len())).flat_map(|i| {
-        order.into_iter().filter_map(move |s| {
-            let &p = lists[s].get(i)?;
-            let mut pair = [None; 2];
-            pair[s] = p;
-            Some(pair)
-        })
-    });
-    let pairs = proposals[0]
-        .iter()
-        .skip(1)
-        .flat_map(|&x| proposals[1].iter().skip(1).map(move |&y| [x, y]));
     let mut volume: f64 = 0.;
     let mut capacity = [None; 3];
+    let mut rank = [[f64::NEG_INFINITY; GRID]; 2];
+    let mut promising = [[false; GRID]; 2];
+    let mut best_leg: [[Option<(Move, f64)>; GRID + 1]; 2] = [[None; GRID + 1]; 2];
     result.coverage.visited = 1;
-    'search: for [bid, ask] in individual.chain(extra).chain(pairs) {
-        if result.choice.is_some()
-            && (work.remaining() == 0
-                || work.time_left().is_some_and(|t| {
-                    t <= work.elapsed() / u32::try_from(result.coverage.visited).unwrap_or(u32::MAX)
-                }))
-        {
-            result.stopped_positive = true;
-            break;
-        }
-        result.coverage.visited += 1;
-
-        let a = [bid, ask];
-        // Individual proposals precede every pair. A failed or unidentified
-        // single cannot become admissible by retrying it on the same cut.
-        let single = (bid.is_some() != ask.is_some()).then(|| {
-            let s = usize::from(bid.is_none());
-            singles[s].push((a[s].unwrap(), false));
-            s
-        });
-        let candidate = proposal(c, a, b)?;
-        if !mandate_permits(c, &candidate.plan)
-            || candidate.plan.commands.len() > c.request_headroom as usize
-            || !quota_admits(c, &candidate.plan, &mut capacity)?
-        {
-            result.coverage.quota_refused += 1;
-            result.coverage.refused += 1;
-            continue;
-        }
-        let before = work.refusals();
-        // A later candidate cannot invalidate a fully priced and admitted
-        // plan. Only a work stop is recoverable here. Allocation failures
-        // still abort; the commit and dispatch deadlines remain independent.
-        let finish = |work: &mut dyn SolverWork, result: &mut Selection| {
-            if result.choice.is_some()
-                && work.refusals().since(before) == Some(super::inventory::ResourceRefusal::Work)
-            {
-                work.recovered();
-                result.stopped_positive = true;
-                result.coverage.visited -= 1;
-                true
-            } else {
-                false
-            }
-        };
-        if let Err(reason) = legal(&candidate, work) {
-            if finish(work, &mut result) {
-                break;
-            }
-            if work.refused_since(before) {
-                return Err(reason);
-            }
-            result.coverage.refused += 1;
-            continue;
-        }
-        if bid.is_some() && ask.is_some() {
-            let mut safe = true;
-            for s in 0..2 {
-                let leg = a[s].unwrap();
-                let ok = if let Some((_, ok)) = singles[s].iter().find(|(p, _)| *p == leg) {
-                    *ok
-                } else {
-                    let mut one = [None; 2];
-                    one[s] = Some(leg);
-                    let plan = proposal(c, one, b)?;
-                    let ok = match legal(&plan, work).and_then(|_| cut.score(one, count, work)) {
-                        Ok((interval, _)) => interval.lower > 0.,
-                        Err(_) if finish(work, &mut result) => break 'search,
-                        Err(reason) if work.refused_since(before) => return Err(reason),
-                        Err(_) => false,
-                    };
-                    singles[s].push((leg, ok));
-                    ok
-                };
-                if !ok {
-                    safe = false;
-                    break;
+    'search: for phase in 0..3 {
+        if phase == 1 {
+            for s in order {
+                prices[s].sort_by(|x, y| rank[s][y.k].total_cmp(&rank[s][x.k]));
+                for &leg in &prices[s] {
+                    let k = leg.k;
+                    let (_, cap, first) = limits[s][k].unwrap();
+                    let reducing =
+                        (s == 1 && c.inventory_lots > 0) || (s == 0 && c.inventory_lots < 0);
+                    if !promising[s][k] && first <= 0. && !reducing && cut.old[s].is_none() {
+                        continue;
+                    }
+                    if cap == leg.n {
+                        continue;
+                    }
+                    if let Err(reason) = charge_refinement(work, &mut result, cut.q.paths()) {
+                        if result.stopped_positive {
+                            break 'search;
+                        }
+                        return Err(reason);
+                    }
+                    let mut sizes = cut.q.sizes(s, k, leg.n, cap, leg.fee, cut.e);
+                    if let Some(old) = cut.old[s] {
+                        sizes.push(old.n);
+                    }
+                    if reducing {
+                        sizes.push(c.inventory_lots.saturating_abs());
+                    }
+                    sizes.push(cap);
+                    sizes.sort_unstable();
+                    sizes.dedup();
+                    for n in sizes {
+                        if n <= leg.n || n > cap || n == reference {
+                            continue;
+                        }
+                        let l = Leg { n, ..leg };
+                        if !unchanged(s, l) {
+                            candidates.push(single(s, Move::post(l)));
+                        }
+                    }
                 }
             }
-            if !safe {
+        }
+        if phase == 2 {
+            // One admitted size per price, plus the separately priced
+            // cancel. Do not multiply the two sides' quantity lists.
+            let mut leaders = [Vec::new(), Vec::new()];
+            for s in 0..2 {
+                leaders[s].extend(best_leg[s].iter().flatten().copied());
+                leaders[s].sort_by(|x, y| y.1.total_cmp(&x.1));
+            }
+            let mut leading = None;
+            for &(bid, _) in &leaders[0] {
+                for &(ask, _) in &leaders[1] {
+                    if let (Some(x), Some(y)) = (bid.new, ask.new) {
+                        if b.px(0, x.k) >= b.px(1, y.k) {
+                            continue;
+                        }
+                        leading.get_or_insert([x, y]);
+                    }
+                    candidates.push([Some(bid), Some(ask)]);
+                }
+            }
+            if let Some(legs) = leading {
+                let bounds = [0, 1].map(|s| limits[s][legs[s].k].unwrap());
+                let min = bounds.map(|v| v.0);
+                let max = bounds.map(|v| v.1);
+                if min.map(|l| l.n) != max {
+                    if let Err(reason) = charge_refinement(work, &mut result, cut.q.paths()) {
+                        if result.stopped_positive {
+                            break 'search;
+                        }
+                        return Err(reason);
+                    }
+                    let old = [0, 1].map(|s| {
+                        cut.old[s].and_then(|l| {
+                            cut.queue[s]
+                                .iter()
+                                .max_by(|x, y| x.1.total_cmp(&y.1))
+                                .map(|&(z, _)| (l, z))
+                        })
+                    });
+                    for lots in cut.q.joint_sizes(min, max, old, cut.e) {
+                        let pair = [0, 1].map(|s| Leg {
+                            n: lots[s],
+                            ..min[s]
+                        });
+                        if pair != legs && !(0..2).any(|s| unchanged(s, pair[s])) {
+                            candidates.push(pair.map(|l| Some(Move::post(l))));
+                        }
+                    }
+                }
+            }
+            result.coverage.pairs = candidates.len() as u64;
+        }
+        result.coverage.plans += candidates.len() as u64;
+        for [bid, ask] in candidates.drain(..) {
+            if result.choice.is_some()
+                && (work.remaining() == 0
+                    || work.time_left().is_some_and(|t| {
+                        t <= work.elapsed()
+                            / u32::try_from(result.coverage.visited).unwrap_or(u32::MAX)
+                    }))
+            {
+                result.stopped_positive = true;
+                break;
+            }
+            result.coverage.visited += 1;
+
+            let a = [bid, ask];
+            // Individual proposals precede every pair. A failed or unidentified
+            // single cannot become admissible by retrying it on the same cut.
+            let single = (bid.is_some() != ask.is_some()).then(|| {
+                let s = usize::from(bid.is_none());
+                singles[s].push((a[s].unwrap(), false));
+                s
+            });
+            let candidate = proposal(c, a, b)?;
+            if !mandate_permits(c, &candidate.plan)
+                || candidate.plan.commands.len() > c.request_headroom as usize
+                || !quota_admits(c, &candidate.plan, &mut capacity)?
+            {
+                result.coverage.quota_refused += 1;
                 result.coverage.refused += 1;
                 continue;
             }
-        }
-        let (score, moments) = match cut.score(a, count, work) {
-            Ok(v) => v,
-            Err(reason) => {
+            let before = work.refusals();
+            // A later candidate cannot invalidate a fully priced and admitted
+            // plan. Only a work stop is recoverable here. Allocation failures
+            // still abort; the commit and dispatch deadlines remain independent.
+            let finish = |work: &mut dyn SolverWork, result: &mut Selection| {
+                if result.choice.is_some()
+                    && work.refusals().since(before)
+                        == Some(super::inventory::ResourceRefusal::Work)
+                {
+                    work.recovered();
+                    result.stopped_positive = true;
+                    result.coverage.visited -= 1;
+                    true
+                } else {
+                    false
+                }
+            };
+            if let Err(reason) = legal(&candidate, work) {
                 if finish(work, &mut result) {
                     break;
                 }
                 if work.refused_since(before) {
                     return Err(reason);
                 }
-                result.model_unidentified = true;
-                result.omitted_count += 1;
-                if result.omitted.is_empty() {
-                    result.omitted.push((candidate, reason))
-                }
+                result.coverage.refused += 1;
                 continue;
             }
-        };
-        let Interval { lower, upper } = score;
-        if let Some(s) = single {
-            singles[s].last_mut().unwrap().1 = lower > 0.;
-        }
-        if bid.is_some() && ask.is_some() {
-            result.coverage.pairs_valued += 1
-        }
-        result.valued_count += 1;
-        result.coverage.valued += 1;
-        for s in 0..2 {
-            if let Some(l) = a[s].and_then(|m| m.new) {
-                if !seen[s][l.k] {
-                    seen[s][l.k] = true;
-                    result.coverage.sides[s].valued += 1
+            if bid.is_some() && ask.is_some() {
+                let mut safe = true;
+                for s in 0..2 {
+                    let leg = a[s].unwrap();
+                    let ok = if let Some((_, ok)) = singles[s].iter().find(|(p, _)| *p == leg) {
+                        *ok
+                    } else {
+                        let mut one = [None; 2];
+                        one[s] = Some(leg);
+                        let plan = proposal(c, one, b)?;
+                        let ok = match legal(&plan, work).and_then(|_| cut.score(one, count, work))
+                        {
+                            Ok((interval, _)) => interval.lower > 0.,
+                            Err(_) if finish(work, &mut result) => break 'search,
+                            Err(reason) if work.refused_since(before) => return Err(reason),
+                            Err(_) => false,
+                        };
+                        singles[s].push((leg, ok));
+                        ok
+                    };
+                    if !ok {
+                        safe = false;
+                        break;
+                    }
                 }
-                if lower <= 0. && upper > 0. {
-                    result.numerical_unresolved_posts[1 - s] = true
+                if !safe {
+                    result.coverage.refused += 1;
+                    continue;
                 }
             }
-        }
-        if lower <= 0. && upper > 0. {
-            result.numerical_unresolved = true
-        }
-        let turnover = moments.maker_notional;
-        let v = Valued { candidate, score };
-        let best = result.valued.last().unwrap().score.lower;
-        if lower > best
-            || (best > 0.
-                && lower == best
-                && c.volume_rate.is_some_and(|v| v > 0.)
-                && volume.is_finite()
-                && turnover.is_finite()
-                && turnover > volume)
-        {
-            volume = turnover;
-            result.diagnostics = [
-                turnover,
-                moments.waiting,
-                moments.exposure,
-                moments.remaining,
-            ]
-            .iter()
-            .all(|v| v.is_finite() && *v >= 0.)
-            .then_some(super::select::QuoteDiagnostics {
-                maker_notional: turnover,
-                release_wait_seconds: moments.waiting,
-                inventory_lots_squared_seconds: moments.exposure,
-                terminal_lots: moments.remaining,
-            });
-            if let Some(old) = result.valued.get(1) {
-                result.runner_up_upper = result.runner_up_upper.max(old.score.upper)
+            let (score, moments) = match cut.score(a, count, work) {
+                Ok(v) => v,
+                Err(reason) => {
+                    if finish(work, &mut result) {
+                        break;
+                    }
+                    if work.refused_since(before) {
+                        return Err(reason);
+                    }
+                    result.model_unidentified = true;
+                    result.omitted_count += 1;
+                    if result.omitted.is_empty() {
+                        result.omitted.push((candidate, reason))
+                    }
+                    continue;
+                }
+            };
+            let Interval { lower, upper } = score;
+            if let Some(s) = single {
+                singles[s].last_mut().unwrap().1 = lower > 0.;
+                let leg = a[s].unwrap();
+                let k = leg.new.map_or(GRID, |l| l.k);
+                if k < GRID && phase == 0 {
+                    rank[s][k] = rank[s][k].max(lower);
+                    promising[s][k] |= moments.gain > 0.;
+                }
+                if lower > 0. && best_leg[s][k].is_none_or(|(_, v)| lower > v) {
+                    best_leg[s][k] = Some((leg, lower));
+                }
             }
-            result.valued.truncate(1);
-            result.valued.push(v);
-            result.choice = Some(1)
-        } else {
-            result.runner_up_upper = result.runner_up_upper.max(upper)
+            if bid.is_some() && ask.is_some() {
+                result.coverage.pairs_valued += 1
+            }
+            result.valued_count += 1;
+            result.coverage.valued += 1;
+            for s in 0..2 {
+                if let Some(l) = a[s].and_then(|m| m.new) {
+                    if !seen[s][l.k] {
+                        seen[s][l.k] = true;
+                        result.coverage.sides[s].valued += 1
+                    }
+                    if lower <= 0. && upper > 0. {
+                        result.numerical_unresolved_posts[1 - s] = true
+                    }
+                }
+            }
+            if lower <= 0. && upper > 0. {
+                result.numerical_unresolved = true
+            }
+            let turnover = moments.maker_notional;
+            let v = Valued { candidate, score };
+            let best = result.valued.last().unwrap().score.lower;
+            if lower > best
+                || (best > 0.
+                    && lower == best
+                    && c.volume_rate.is_some_and(|v| v > 0.)
+                    && volume.is_finite()
+                    && turnover.is_finite()
+                    && turnover > volume)
+            {
+                volume = turnover;
+                result.diagnostics = [
+                    turnover,
+                    moments.waiting,
+                    moments.exposure,
+                    moments.remaining,
+                ]
+                .iter()
+                .all(|v| v.is_finite() && *v >= 0.)
+                .then_some(super::select::QuoteDiagnostics {
+                    maker_notional: turnover,
+                    release_wait_seconds: moments.waiting,
+                    inventory_lots_squared_seconds: moments.exposure,
+                    terminal_lots: moments.remaining,
+                });
+                if let Some(old) = result.valued.get(1) {
+                    result.runner_up_upper = result.runner_up_upper.max(old.score.upper)
+                }
+                result.valued.truncate(1);
+                result.valued.push(v);
+                result.choice = Some(1)
+            } else {
+                result.runner_up_upper = result.runner_up_upper.max(upper)
+            }
         }
     }
     if result.coverage.sides.iter().any(|s| s.uncovered > 0) {

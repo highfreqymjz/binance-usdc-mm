@@ -1340,6 +1340,8 @@ pub(crate) fn optimize_live_quotes(
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LiveScanCoverage {
+    pub reference_lots: i64,
+    pub matched_rows: usize,
     pub peak_reserved_bytes: u64,
     pub local_rows: usize,
     /// Differences from the publication touch. The surface uses the live cut.
@@ -1383,6 +1385,8 @@ impl LiveScanCoverage {
             uncovered: side.uncovered,
         };
         Self {
+            reference_lots: coverage.reference_lots,
+            matched_rows: coverage.matched_rows,
             peak_reserved_bytes,
             local_rows,
             bbo_changed: (priced.bid_ticks, priced.ask_ticks) != (live.bid_ticks, live.ask_ticks),

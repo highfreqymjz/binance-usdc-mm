@@ -1220,6 +1220,30 @@ impl Query<'_> {
         }
         out
     }
+    // Linear scan at a common price-comparison scale. This first-lot
+    // mark is only a reason to refine. Final scoring always includes
+    // the actual joint release and the full queue posterior.
+    pub fn first_marginal(&self, s: usize, leg: Leg, e: Economics) -> Option<(i64, f64)> {
+        let mut max = 0;
+        let mut marginal = 0.;
+        for &(row, w) in &self.rows {
+            let l = row.leg[s][leg.k];
+            if l.outside {
+                return None;
+            }
+            let Some(z) = l.queue else { continue };
+            let d = l.late.fill(z as f64) as i64;
+            if d <= 0 {
+                continue;
+            }
+            max = max.max(d);
+            let y =
+                sign(s) as f64 * (row.end.mid() - row.start.px(s, leg.k) as f64) * e.tick - leg.fee;
+            let carry = e.inventory as f64 * (row.end.mid() - row.start.mid()) * e.tick;
+            marginal += w * y * (1. - (carry + 0.5 * y) / e.wealth);
+        }
+        marginal.is_finite().then_some((max, marginal))
+    }
     pub fn sizes(
         &self,
         s: usize,
