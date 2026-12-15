@@ -232,7 +232,7 @@ mod conditional_tests {
     #[test]
     fn driver_mass_and_slope() {
         let base = [(0,0.1),(1,0.2),(1,0.3),(4,0.4)].map(|(driver,probability)|
-            JointMark {driver, demand_delta: [0; 2], probability, changes: vec![], condition:0, phase:None, observed:true});
+            JointMark {cash_exit: false, driver, demand_delta: [0; 2], probability, changes: vec![], condition:0, phase:None, observed:true});
         let eval = |x:f64| {
             let mut m = base.clone();
             conditional_tilt(&mut m[1..3],&mut [0.,x]).unwrap();

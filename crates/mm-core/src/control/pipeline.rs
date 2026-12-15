@@ -956,7 +956,7 @@ impl StageCut {
             if let Some(reduce) = &mut core.reduce {
                 reduce.phase = reduce_phase;
             }
-            let state = ModelState { print_exit: false, core, phase, funding_cursor: 0 };
+            let state = ModelState { print_exit: false, resolved_exit: false, core, phase, funding_cursor: 0 };
             if direct {
                 states.push(Branch { state, wealth: cut.economic_wealth, cash, mass: 0. });
                 weights.push(mass);

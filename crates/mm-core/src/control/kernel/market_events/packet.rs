@@ -121,7 +121,7 @@ impl Impact {
             return Ok(None);
         }
         changes.push(Change::EconomicBbo(Some(next)));
-        Ok(Some(JointMark { driver: 0, demand_delta: [0; 2],
+        Ok(Some(JointMark { cash_exit: false, driver: 0, demand_delta: [0; 2],
             probability,
             changes,
             condition: core.market,

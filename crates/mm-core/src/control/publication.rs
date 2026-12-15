@@ -270,6 +270,12 @@ pub struct ReleaseStages {
     pub ordinary_missing_rows: usize,
     /// First packet exits, counted separately from decision roots.
     pub stopped_print_rows: usize,
+    /// Right-limit first event boundaries and the subset with actual model
+    /// executions. These are graph rows, never account fills.
+    #[serde(default, skip_serializing_if = "no_rows")]
+    pub marked_cash_exits: usize,
+    #[serde(default, skip_serializing_if = "no_rows")]
+    pub marked_fill_exits: usize,
     /// Paired own fills behind the report clock at this cut.
     pub fill_report_samples: u64,
     /// Aggregate and private ping counts, only for a transport prediction.
@@ -313,6 +319,8 @@ pub struct ReleaseStages {
     pub horizons: u32,
     pub table_ns: u64,
 }
+
+fn no_rows(x: &usize) -> bool { *x == 0 }
 
 fn elapsed_ns(started: std::time::Instant) -> u64 {
     u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
@@ -2802,7 +2810,16 @@ pub(crate) fn build(
                 stages.ordinary_diagonal_nonzeros += usize::from(departure > 0.0);
                 stages.maximum_exit_per_second = stages.maximum_exit_per_second.max(departure);
             }
-            RowStatus::StoppedPrint => stages.stopped_print_rows += 1,
+            RowStatus::StoppedPrint => {
+                stages.stopped_print_rows += 1;
+                if let Some(node) = shared.representatives.nodes.get(i) {
+                    let s = node.state();
+                    if s.resolved_exit {
+                        stages.marked_cash_exits += 1;
+                        stages.marked_fill_exits += usize::from(s.core.unreported.iter().any(Option::is_some));
+                    }
+                }
+            }
             RowStatus::Missing(_) => stages.ordinary_missing_rows += 1,
             RowStatus::Unbuilt => {}
         }

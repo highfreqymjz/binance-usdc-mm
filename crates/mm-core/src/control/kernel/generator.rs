@@ -47,8 +47,12 @@ use std::sync::Arc;
 #[serde(deny_unknown_fields)]
 pub(crate) struct ModelState {
     /// Absorbing exit at a public packet with no identified successor.
-    /// The other coordinates are its *left* limit, never a new live state.
+    /// The other coordinates are the left limit unless resolved_exit is set.
     pub print_exit: bool,
+    /// Right limit, with incoming execution cash already booked. No depth
+    /// or receipt draw from this absorbing coordinate is admissible.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resolved_exit: bool,
     pub core: State,
     pub phase: [u8; 2],
     pub funding_cursor: usize,
@@ -58,18 +62,18 @@ pub(crate) struct ModelState {
 /// between calendar segments and does not change the event prediction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct PhysicalState {
-    print_exit: bool,
+    print_exit: bool, resolved_exit: bool,
     core: State,
     phase: [u8; 2],
 }
 
 impl PhysicalState {
     fn of(state: &ModelState) -> Self {
-        Self { print_exit: state.print_exit, core: state.core, phase: state.phase }
+        Self { print_exit: state.print_exit, resolved_exit: state.resolved_exit, core: state.core, phase: state.phase }
     }
 
     fn prediction_state(self) -> ModelState {
-        ModelState { print_exit: self.print_exit, core: self.core, phase: self.phase, funding_cursor: 0 }
+        ModelState { print_exit: self.print_exit, resolved_exit: self.resolved_exit, core: self.core, phase: self.phase, funding_cursor: 0 }
     }
 }
 
@@ -79,7 +83,7 @@ impl ModelState {
     /// key.
     fn physical_state(self, anchors: &[OrderKey]) -> PhysicalState {
         PhysicalState {
-            print_exit: self.print_exit,
+            print_exit: self.print_exit, resolved_exit: self.resolved_exit,
             core: canonical_generations(self.core, anchors),
             phase: self.phase,
         }
@@ -96,7 +100,7 @@ impl ModelState {
         core.time = 0;
         core.fills = counts.map(|count| count.unwrap_or(0));
         core.sent_ns = [None; 2];
-        Self { print_exit: false, core, phase, funding_cursor: 0 }
+        Self { print_exit: false, resolved_exit: false, core, phase, funding_cursor: 0 }
     }
 
     /// Remove transient clocks and forecast counts, keeping the Funding cursor.
@@ -104,6 +108,7 @@ impl ModelState {
         let mut normalized = Self::normalized(self.core, self.phase);
         normalized.funding_cursor = self.funding_cursor;
         normalized.print_exit = self.print_exit;
+        normalized.resolved_exit = self.resolved_exit;
         normalized
     }
 
@@ -111,7 +116,7 @@ impl ModelState {
     /// counting anchors (`canonical_generations`): the form a canonical
     /// representation and a release table index it by.
     pub(crate) fn canonical(&self) -> Self {
-        Self { print_exit: self.print_exit, core: canonical_generations(self.core, &identity_anchors(None)), phase: self.phase, funding_cursor: self.funding_cursor }
+        Self { print_exit: self.print_exit, resolved_exit: self.resolved_exit, core: canonical_generations(self.core, &identity_anchors(None)), phase: self.phase, funding_cursor: self.funding_cursor }
     }
 
     /// The counted fills of each side without the frozen bit, and whether
@@ -435,6 +440,9 @@ impl Observable {
 /// the Trader observes it (a public stream message or a private report).
 #[derive(Clone, Debug)]
 pub(crate) struct JointMark {
+    /// Apply the mark and book execution before stopping, without drawing
+    /// post-event depths, report delays or another policy action.
+    pub cash_exit: bool,
     /// Positive ordinal of the external print before private service,
     /// depth and receipt splitting. Local to this event. Zero means
     /// unidentifiable (including compounded packets), hence no tilt.
@@ -583,7 +591,7 @@ impl Node {
             self.back.state_in_units(self.shape.core, self.lot_unit)
                 .expect("immutable price anchor verified before admission")
         };
-        ModelState { print_exit: self.shape.print_exit, core, phase: self.shape.phase, funding_cursor: self.funding_cursor }
+        ModelState { print_exit: self.shape.print_exit, resolved_exit: self.shape.resolved_exit, core, phase: self.shape.phase, funding_cursor: self.funding_cursor }
     }
 
     pub(crate) fn counts(&self) -> [u64; 2] { self.shape.core.fills }
@@ -1140,7 +1148,7 @@ fn physical_successor(
     let phase = mark.phase.unwrap_or(from.phase);
     next.market = mark.condition;
     let mut installed = None;
-    if mark.observed && !next.liquidation(economics.pricing.contract)? {
+    if !mark.cash_exit && mark.observed && !next.liquidation(economics.pricing.contract)? {
         Observable::observe(&from.core, &mut next, economics.tick_atoms);
         let view = Observable::of(&ModelState::normalized(next, phase));
         let reactions = policy.react(&view)?;
@@ -1231,7 +1239,7 @@ fn value_successor(
     from: &ModelState,
     PhysicalSuccessor { state: physical, reward, maker, x_increment }: PhysicalSuccessor,
 ) -> Result<Successor> {
-    let state = ModelState { print_exit: false, core: physical.core, phase: physical.phase, funding_cursor: from.funding_cursor };
+    let state = ModelState { print_exit: false, resolved_exit: false, core: physical.core, phase: physical.phase, funding_cursor: from.funding_cursor };
     Ok(Successor { state, reward, maker, x_increment })
 }
 
@@ -1379,6 +1387,7 @@ fn node_row(
     final_slot: &mut bool,
     retain_rewards: bool,
     flat_race: bool,
+    compress_redraw: bool,
 ) -> Result<NodeRow> {
     let mut row = NodeRow::empty();
     if counting.is_none() && retain_rewards && policy.wealth_is_final(&state.core) {
@@ -1398,7 +1407,7 @@ fn node_row(
     // only at calendar boundaries): one prediction serves every cursor.
     let physical = PhysicalState::of(state);
     let race = if retain_rewards && counting.is_none() && law.censored_post(state, work)? {
-        Some(if flat_race { law.flat_race(state, work)? } else { law.opening_race(state, work)? })
+        Some(law.opening_race(state, work, flat_race, compress_redraw)?)
     } else { None };
     let predicted = if let Some((known, rate)) = &race {
         if !rate.is_finite() || *rate < 0.0 { return Err("Unknown: invalid censored packet rate".into()); }
@@ -1483,7 +1492,18 @@ fn node_row(
                 // The disposal's continuation renames the reached state; the
                 // terminal test reads the state as the mark left it.
                 let actual_target = successor.state;
-                if counting.is_none() {
+                if mark.cash_exit {
+                    if !retain_rewards || counting.is_some() || !(flat_race || compress_redraw) {
+                        return Err("marked exit outside opening valuation".into());
+                    }
+                    successor.state.print_exit = true;
+                    successor.state.resolved_exit = true;
+                    // The future commitment envelope is independent of
+                    // queue coordinates. Never reuse a representative depth.
+                    successor.state.core.touch_lots = [None; 2];
+                    successor.state.core.ahead_bound = [None; 2];
+                    for order in successor.state.core.orders.iter_mut().flatten() { order.ahead = 0; }
+                } else if counting.is_none() {
                     successor.state = policy.continuation_state(successor.state);
                 }
                 let stopped = counting.filter(|counting| counting.stop == StopRule::FirstPrintOrShift && is_public_event(mark));
@@ -1944,7 +1964,7 @@ impl RowAssembly {
             };
             let result = match restored {
                 Ok(Some(row)) => { self.reused += 1; Ok(row) }
-                Ok(None) => node_row(representatives, index, &state, law, policy, economics, counting, work, &mut prediction, &mut scratch, &mut final_slot, retain_rewards, eligible && self.integrate_depth),
+                Ok(None) => node_row(representatives, index, &state, law, policy, economics, counting, work, &mut prediction, &mut scratch, &mut final_slot, retain_rewards, eligible && self.integrate_depth, eligible && self.first_frontier && !self.widened),
                 Err(error) => Err(error),
             };
             if result.is_err() { work.release_scratch(size_of::<NodeRow>() as u64); }
