@@ -5,15 +5,15 @@
 交易运行目标为 GNU Linux（x86_64、aarch64）。其他系统可用发布脚本交叉构建 Linux 目标，交易进程依赖 Linux 的资源观测、CPU 亲和性与进程身份接口。
 
 1. 真实条件事件：QR-Hawkes、FIFO 队列信念、成交条件价格响应、命令竞争与资本。
-2. 用这些事件构造条件联合稀疏生成元。
-3. 流式初始信念与局部现金矩前推，未结责任按真实库存续值处理。
+2. 为当前责任和候选构造稀疏转移。滚动发布只交付决策根行。
+3. 当前状态未命中时，在同一预算和经济时窗内尝试局部求解。未结责任按真实库存续值处理。
 4. 同一财富、共同时间比较已估合法联合计划，优先严格正优势。30 天 1 亿美元目标用于机会搜索和等优决胜，申请与周保级分开。
 5. 权威 Diff → 复验 → durable Attempt → ws-fapi 发送。
 6. 真实反馈回到 Trader 内在线校准。
 
 普通交易执行走长连接 USDⓈ-M ws-fapi；行情和私有事实优先最快的官方等价流；必要的初始化、历史核账和独立保护仍用 REST。设计文件不授权部署或发单。
 
-- [数学与算法规范](docs/FINAL_SYSTEM_DESIGN.md) · [基础设施不变量](docs/SYSTEM_INVARIANTS.md) · [实施现状、发布阻塞与 v1.x 后续优化](docs/IMPLEMENTATION_STATUS.md)
+- [数学与算法规范](docs/FINAL_SYSTEM_DESIGN.md) · [基础设施不变量](docs/SYSTEM_INVARIANTS.md) · [源码变更与验收状态](docs/IMPLEMENTATION_STATUS.md)
 - [部署](deploy/README.md) · [运行和恢复](docs/OPERATIONS.md) · [Agent 规则](AGENTS.md)
 - [当前交接与总任务 #406](https://github.com/highfreqymjz/binance-usdc-mm/issues/406) · [实盘生产验收 #408](https://github.com/highfreqymjz/binance-usdc-mm/issues/408) · [工程与 RSI #409](https://github.com/highfreqymjz/binance-usdc-mm/issues/409)
 

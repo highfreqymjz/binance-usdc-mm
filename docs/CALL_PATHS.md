@@ -20,6 +20,12 @@
 
 ## 学习、决策和执行
 
+- 全簿由 `facts::Book` 维护。`learning_window::Assembler` 按深度树、覆盖、代际、自有量上下界缓存一个采样结果。`depth_levels::DepthLevels` 先评分再更新。`MarketState::observe_book_frontier → flow::Flow` 排列两侧访问次序。
+- `State::release_from_facts → sizing::hints → reference::SideDomain::priority → decide::exposure` 形成联合支持。价格响应和 FIFO 使用同一外部成交标记。单笔包保留驱动组，复合包由 `market_events::packet::compose` 合并需求。
+- `publication::SharedOrdinary → local::finite_tail → absorption::escape` 验证库存尾部。非单调事件和迟报保留在联合算子内。有限时间传播保留真实日历边界。
+- `select::optimize_live_quotes` 在缓存没有提供有效替代方案并存在缺行时，调用 `publication::live_support`。同一预算内重建当前支持，重新执行 `decide_over_support`。局部结果随决策使用，不替换后台模型。紧急保护独立执行。
+
+
 1. **学习状态**　`model_lifecycle/host.rs` 启动或恢复学习任务。`Learning::observe → LearnerState::observe`，公开流估计和联合拟合见 `public_learner.rs`、`joint` 下的 fitting、hawkes、online 模块。学习检查点与交易日志分开管理。
 2. **模型发布**　从 `ControlSolver::solve` 跟到核心 `control/publication::build`。`ProductionLaw::predict` 提供事件预测。事件生成、状态转移和联合成交见 `control/kernel`。滚动求解由 `publication/rolling::solve` 进入 `uniformize_grid_with`，有限期尾值见 `local::finite_tail`。连接层 `model_lifecycle::tick` 经 `Engine::install_model` 和 `switch_model` 管理发布。
 3. **报价决策**　`Session::tick_model` 和 `submit_cut` 交接决策快照。后台从 `State::decide` 进入 `control/select::optimize_live_quotes` 和 `control/decide::decide_over_support`。实盘扫描按提案顺序保留基线和首个优势下界严格为正的候选，覆盖范围随决策记录。结果回到会话后由 `Engine::commit_decision` 提交，`apply_decision` 更新状态。
