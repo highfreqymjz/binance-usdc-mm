@@ -328,19 +328,9 @@ pub(super) fn occupation(
         alive.add(reached)?.upper.min(1.),
     )?;
     report.unresolved_at_horizon = [unresolved.lower, unresolved.upper];
-    let integral = |rate: f64| -> Result<I> {
-        if rate == 0. {
-            return Ok(horizon);
-        }
-        one.sub(survival_at(rate)?)?
-            .div_positive(I::point(rate))?
-            .max(zero)
-            .min(horizon)
-    };
     let held = I::new(
-        integral(upper_rate)?.lower,
-        integral(lower_rate)?
-            .upper
+        truncated_clock(horizon, I::point(upper_rate))?.1.lower,
+        truncated_clock(horizon, I::point(lower_rate))?.1.upper
             .min(report.max_expected_seconds_upper),
     )?;
     report.restricted_seconds = [held.lower, held.upper];
@@ -458,9 +448,23 @@ fn first_change(
         )?);
         held = held.max(first);
         second = second.max(first_second);
-        // Only a transient change can add time beyond the first jump.
-        held_upper = held_upper.max(first.add(moved.mul(horizon)?)?.min(horizon));
-        second_upper = second_upper.max(first_second.add(moved.mul(square)?)?.min(square));
+        // A transient first jump at u can add at most T-u and
+        // T²-u². Its type is independent of u in this homogeneous row.
+        // Integrate the residual, never charge the pre-jump time twice.
+        let fraction = if transient.upper == 0. {
+            zero
+        } else if rate.lower > 0. {
+            transient.div_positive(rate)?.probability()?
+        } else {
+            I::new(0., 1.)?
+        };
+        let extend = |observed: I, cap: I| -> Result<I> {
+            let residual = cap.sub(observed)?.max(zero);
+            let extra = fraction.mul(residual)?.min(moved.mul(cap)?);
+            Ok(observed.add(extra)?.min(cap))
+        };
+        held_upper = held_upper.max(extend(first, horizon)?);
+        second_upper = second_upper.max(extend(first_second, square)?);
         if let Some(amount) = notional(row, contract, scale)? {
             max_cost = max_cost.max(amount);
             if let Some(value) = capital {
@@ -470,6 +474,11 @@ fn first_change(
             capital = None;
         }
     }
+    let (time, time_squared) = restricted_moments(
+        horizon, alive,
+        I::new(held.lower, held_upper.upper)?,
+        I::new(second.lower, second_upper.upper)?,
+    )?;
     Ok(Window {
         horizon_seconds: [horizon.lower, horizon.upper],
         survival: [alive.lower, alive.upper],
@@ -479,10 +488,10 @@ fn first_change(
             [0.; 2]
         },
         unresolved_at_horizon: [unresolved.lower, unresolved.upper],
-        restricted_seconds: [held.lower, held_upper.upper],
-        restricted_second_seconds_squared: [second.lower, second_upper.upper],
+        restricted_seconds: [time.lower, time.upper],
+        restricted_second_seconds_squared: [time_squared.lower, time_squared.upper],
         restricted_notional_seconds: match capital {
-            Some(value) => Some([value.lower, max_cost.mul(held_upper)?.upper]),
+            Some(value) => Some([value.lower, max_cost.mul(time)?.upper]),
             None => None,
         },
     })
@@ -507,37 +516,82 @@ pub(super) fn window(
     result
 }
 
+// For 0 <= L <= T, surviving at T witnesses L=T. Jensen and
+// L² <= T L bound both moments. Each inequality also holds for their
+// separate maxima because the maps are nondecreasing on [0,T].
+fn restricted_moments(horizon: I, alive: I, mean: I, second: I) -> Result<(I, I)> {
+    let square = horizon.square()?;
+    let mut mean = mean.clamp(horizon.mul(alive)?.lower.max(0.), horizon.upper)?;
+    let second = second.clamp(
+        mean.square()?.lower.max(square.mul(alive)?.lower).max(0.),
+        horizon.mul(mean)?.upper.min(square.upper),
+    )?;
+    let lower = if horizon.lower > 0. {
+        second.div_positive(horizon)?.lower
+    } else {
+        0.
+    };
+    mean = mean.clamp(lower, second.sqrt()?.upper)?;
+    Ok((mean, second))
+}
+
 /// Survival and the first two raw moments of min(J, horizon) for an
 /// exponential clock. A zero rate leaves the full waiting horizon.
-fn truncated_clock(horizon: I, rate: I) -> Result<(I, I, I)> {
+pub(super) fn truncated_clock(horizon: I, rate: I) -> Result<(I, I, I)> {
+    horizon.validate()?;
+    rate.validate()?;
+    if horizon.lower < 0. || rate.lower < 0. {
+        return Err("negative release time or hazard".into());
+    }
     let one = I::point(1.);
     let zero = I::point(0.);
-    let stay = horizon.mul(rate)?.scale(-1.)?.exp()?.probability()?;
-    let first = if rate.upper == 0. {
-        horizon
-    } else {
-        one.sub(stay)?
-            .div_positive(rate)?
-            .max(horizon.mul(stay)?)
-            .max(zero)
-            .min(horizon)
-    };
-    // E[min(J,T)^2] = 2 (E[min(J,T)] - T exp(-rT)) / r.
-    // Intersect with Jensen and the no-change witness at tiny rT.
     let square = horizon.square()?;
-    let first_second = if rate.upper == 0. {
-        square
-    } else {
-        first
-            .sub(horizon.mul(stay)?)?
-            .scale(2.)?
-            .div_positive(rate)?
-            .max(stay.mul(square)?)
-            .max(first.square()?)
-            .min(square)
-    };
-
-    Ok((stay, first, first_second))
+    if rate.upper == 0. || horizon.upper == 0. {
+        return Ok((one, horizon, square));
+    }
+    let hazard = horizon.mul(rate)?.max(zero);
+    if hazard.upper <= 0.125 {
+        // Integrate exp(-x u), u in [0,1], directly. For term
+        // a_k=(-x)^k/k!, the normalized moments have coefficients
+        // a_k/(k+1) and 2*a_k/(k+2). All three alternating series
+        // decrease in magnitude. The odd and even partial sums bracket
+        // their limits even when x is too small to distinguish S from 1.
+        let x = zero.sub(hazard)?;
+        let mut term = one;
+        let mut sum = [one; 3];
+        let mut odd = sum;
+        for k in 1..=14 {
+            term = term.mul(x)?.div_positive(I::point(f64::from(k)))?;
+            sum[0] = sum[0].add(term)?;
+            sum[1] = sum[1].add(term.div_positive(I::point(f64::from(k + 1)))?)?;
+            sum[2] = sum[2].add(term.scale(2.)?.div_positive(I::point(f64::from(k + 2)))?)?;
+            if k == 13 { odd = sum; }
+        }
+        let bound = |k: usize| I::new(odd[k].lower, sum[k].upper)?.probability();
+        return Ok((
+            bound(0)?,
+            horizon.mul(bound(1)?)?.max(zero).min(horizon),
+            square.mul(bound(2)?)?.max(zero).min(square),
+        ));
+    }
+    if rate.lower == 0. {
+        // Monotone in the rate, with an exact no-jump upper endpoint.
+        let (s, a, d) = truncated_clock(horizon, I::point(rate.upper))?;
+        return Ok((s.hull(one), a.hull(horizon), d.hull(square)));
+    }
+    let stay = zero.sub(hazard)?.exp()?.probability()?;
+    let first = one.sub(stay)?
+        .div_positive(rate)?
+        .max(horizon.mul(stay)?)
+        .max(zero)
+        .min(horizon);
+    let second = first.sub(horizon.mul(stay)?)?
+        .scale(2.)?
+        .div_positive(rate)?
+        .max(stay.mul(square)?)
+        .max(first.square()?)
+        .min(square);
+    Ok((stay, first, second))
 }
 
 /// Uniform bounds, valid for every transient entry row of the first
@@ -704,7 +758,12 @@ impl Calendar {
             // No transient row can be started in this piece. Preserve
             // any certified boundary as unresolved at entry.
             out.survival = zero;
-            out.first_boundary = if out.boundary_rows == 0 { zero } else { one };
+            out.first_boundary = match (out.boundary_rows, out.settled_rows) {
+                (0, 0) => return Err("empty release calendar".into()),
+                (0, _) => zero,
+                (_, 0) => one,
+                _ => I::new(0., 1.)?,
+            };
             out.unresolved = out.first_boundary;
             return Ok(out);
         };
@@ -724,10 +783,15 @@ impl Calendar {
             .sub(settled)?
             .sub(stay.mul(one.sub(suffix.unresolved)?)?)?
             .probability()?;
-        out.unresolved = I::new(
-            open.lower.max(complement.lower),
-            open.upper.min(complement.upper),
-        )?;
+        // These bands enclose every entry, not separate row maxima.
+        // On each path an unresolved exit and survival are disjoint.
+        let total = out.survival.add(out.first_boundary)?;
+        out.unresolved = open.clamp(complement.lower, complement.upper)?
+            .clamp(total.lower, total.upper)?;
+        let alive = out.unresolved.sub(out.first_boundary)?;
+        out.survival = out.survival.clamp(alive.lower, alive.upper)?;
+        let boundary_mass = out.unresolved.sub(out.survival)?;
+        out.first_boundary = out.first_boundary.clamp(boundary_mass.lower, boundary_mass.upper)?;
         out.restricted_seconds = held
             .add(stay.mul(suffix.restricted_seconds)?)?
             .min(out.seconds);
@@ -735,6 +799,9 @@ impl Calendar {
         out.restricted_second_seconds_squared = second
             .add(stay.mul(suffix.restricted_second_seconds_squared.add(cross)?)?)?
             .min(out.seconds.square()?);
+        (out.restricted_seconds, out.restricted_second_seconds_squared) = restricted_moments(
+            out.seconds, out.survival, out.restricted_seconds, out.restricted_second_seconds_squared,
+        )?;
         out.restricted_notional_seconds = match (costs, suffix.restricted_notional_seconds) {
             (Some(cost), Some(later)) if priced => Some(cost.mul(held)?.add(stay.mul(later)?)?),
             _ => None,

@@ -41,15 +41,15 @@ pub(super) fn buffer<T: Clone>(n: usize, value: T, work: &mut dyn SolverWork) ->
 /// One transient row with fixed successors. Real self marks accrue
 /// until the first departure. Conditional on no departure by t, a fresh
 /// continuation has the same law, independent of past self marks.
-struct Exit {
+pub(crate) struct Exit {
     rate: I,
     drift: I,
-    limit: Cash,
+    forcing: Cash,
     open: I,
     maker: I,
 }
 
-fn exit(i: usize, row: &Row, ends: &[Cash], indicator: Option<&[f64]>) -> Result<Exit> {
+pub(crate) fn exit(i: usize, row: &Row, ends: &[Cash], indicator: Option<&[f64]>) -> Result<Exit> {
     let (mut rate, mut drift, mut mean, mut second) = (z(), row.flow, row.flow, z());
     let (mut open, mut maker) = (z(), z());
     for e in &row.marks {
@@ -70,54 +70,44 @@ fn exit(i: usize, row: &Row, ends: &[Cash], indicator: Option<&[f64]>) -> Result
             }
         }
     }
-    let mean = mean.div_positive(rate)?;
-    let second = second
-        .add(drift.mul(mean)?.scale(2.)?)?
-        .div_positive(rate)?
-        .max(z());
     Ok(Exit {
         rate,
         drift,
-        limit: Cash { mean, second },
-        open: open.div_positive(rate)?,
-        maker: maker.div_positive(rate)?,
+        forcing: Cash { mean, second },
+        open,
+        maker,
     })
 }
 
-/// Exact finite-calendar solution, including S(t) times the *actual*
-/// terminal responsibility. The embedded fixed point is algebra only.
-/// No assumption of trading permission or constant rates beyond t.
-pub(crate) fn one_exit(
-    i: usize,
-    row: &Row,
-    ends: &[Cash],
-    indicator: Option<&[f64]>,
-    t: I,
-) -> Result<(Cash, SideColumns)> {
-    let end = ends[i];
-    let g = I::point(indicator.map_or(0., |x| x[i]));
-    if t.upper == 0. {
-        return Ok((end, [g, z()]));
+impl Exit {
+    // Only the infinite jump-chain proposal divides by the departure
+    // rate. Its caller has already established a strictly positive rate.
+    fn limit(&self) -> Result<Cash> {
+        let mean = self.forcing.mean.div_positive(self.rate)?;
+        let second = self.forcing.second
+            .add(self.drift.mul(mean)?.scale(2.)?)?
+            .div_positive(self.rate)?
+            .max(z());
+        Ok(Cash { mean, second })
     }
-    let x = exit(i, row, ends, indicator)?;
-    let stay = z().sub(x.rate.mul(t)?)?.exp()?.probability()?;
-    let leave = one().sub(stay)?.probability()?;
-    let mean = end.mean.mul(stay)?.add(x.limit.mean.mul(leave)?)?;
-    let cross = end
-        .mean
-        .sub(x.limit.mean)?
-        .mul(x.drift)?
-        .mul(t)?
-        .mul(stay)?
-        .scale(2.)?;
-    let second = end
-        .second
-        .mul(stay)?
-        .add(x.limit.second.mul(leave)?)?
-        .add(cross)?
-        .max(z());
-    let open = g.mul(stay)?.add(x.open.mul(leave)?)?.probability()?;
-    Ok((Cash { mean, second }, [open, x.maker.mul(leave)?.max(z())]))
+
+    /// Fixed successors over a finite calendar. With forcing F,G and
+    /// self drift d, m' = F-rm and v' = G+2dm-rv. Integrate directly:
+    /// the convolution of S with S is t*S and that of S with A is D/2.
+    /// No large eventual value or cancellation against a terminal tail.
+    pub(crate) fn at(&self, end: Cash, g: I, t: I) -> Result<(Cash, SideColumns)> {
+        if t.upper == 0. { return Ok((end, [g, z()])); }
+        let (stay, held, second_time) = super::absorption::truncated_clock(t, self.rate)?;
+        let mean = end.mean.mul(stay)?.add(self.forcing.mean.mul(held)?)?;
+        let twice_convolution = t.mul(stay)?.mul(end.mean)?.scale(2.)?
+            .add(second_time.mul(self.forcing.mean)?)?;
+        let second = end.second.mul(stay)?
+            .add(self.forcing.second.mul(held)?)?
+            .add(self.drift.mul(twice_convolution)?)?
+            .max(z());
+        let open = g.mul(stay)?.add(self.open.mul(held)?)?.probability()?;
+        Ok((Cash { mean, second }, [open, self.maker.mul(held)?.max(z())]))
+    }
 }
 
 // For a finite terminal cut, the stationary solution is only a proposal.
@@ -256,7 +246,7 @@ fn solve_tail(
     for &i in &order {
         if settled[i] { continue; }
         work.charge(1 + rows[i].marks.len())?;
-        let v = exit(i, &rows[i], &current, None)?.limit;
+        let v = exit(i, &rows[i], &current, None)?.limit()?;
         current[i] = v;
     }
     loop {
@@ -267,7 +257,7 @@ fn solve_tail(
                 continue;
             }
             work.charge(row.marks.len())?;
-            let c = exit(i, row, &current, None)?.limit;
+            let c = exit(i, row, &current, None)?.limit()?;
             // A certified exit can be a wide interval. Its physical width
             // is not iteration error. Bound the distance of both endpoints
             // from the previous interval using directed rounding.

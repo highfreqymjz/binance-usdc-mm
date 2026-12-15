@@ -221,16 +221,19 @@ struct RewardRates {
 }
 
 impl RewardRates {
-    fn collect(index: usize, row: &RewardRow, count: usize) -> Result<(Self, f64)> {
+    fn collect(index: usize, row: &RewardRow, rows: &[RewardRow]) -> Result<(Self, f64, bool)> {
         row.flow.validate()?;
         let zero = Interval::point(0.0);
         let mut rates = Self { maker: zero, exit: zero, diagonal: row.flow, first: row.flow, second: zero };
         let mut off_diagonal = zero;
+        let mut fixed = true;
         for edge in &row.marks {
-            edge.validate(count)?;
+            edge.validate(rows.len())?;
             if edge.target == index {
                 rates.diagonal = rates.diagonal.add(edge.first)?;
             } else {
+                let next = &rows[edge.target];
+                fixed &= next.marks.is_empty() && next.flow == zero;
                 rates.exit = rates.exit.add(edge.rate_bounds)?;
                 off_diagonal = off_diagonal.add(Interval::point(magnitude(edge.first)))?;
             }
@@ -239,7 +242,7 @@ impl RewardRates {
             rates.second = rates.second.add(edge.second)?;
         }
         let norm = off_diagonal.add(Interval::point(magnitude(rates.diagonal)))?.upper;
-        Ok((rates, norm))
+        Ok((rates, norm, fixed))
     }
 
     /// With L = 0 the augmented generator is nilpotent of order three.
@@ -790,7 +793,17 @@ fn propagate(
     reserve_solver_items::<RewardMoments>(work, workspace)?;
     reserve_solver_items::<(GridPoint, Vec<RewardMoments>, PoissonMomentError)>(work, times.len())?;
     reserve_solver_items::<RewardRates>(work, count)?;
-    let mut rates = Vec::with_capacity(count);
+    // All these payloads have been charged above. Allocation refusal
+    // must return through the same budget as the sparse solver.
+    fn allocated<T>(n: usize, work: &mut dyn crate::control::inventory::SolverWork) -> Result<Vec<T>> {
+        let mut out = Vec::new();
+        out.try_reserve_exact(n).map_err(|_| crate::control::inventory::allocation_refused(
+            work, "reward moment grid allocation refused",
+        ))?;
+        Ok(out)
+    }
+    let mut rates = allocated(count, work)?;
+    let mut fixed_successors = true;
     let mut coupling = 0.0_f64;
     let mut variance = 0.0_f64;
     let mut cost = count;
@@ -800,7 +813,9 @@ fn propagate(
         if end.second.upper < 0.0 {
             return Err("negative terminal second moment".into());
         }
-        let (summary, norm) = RewardRates::collect(index, row, count)?;
+        work.charge(1 + row.marks.len())?;
+        let (summary, norm, fixed) = RewardRates::collect(index, row, rows)?;
+        fixed_successors &= fixed;
         coupling = coupling.max(norm);
         variance = variance.max(magnitude(summary.second));
         rates.push(summary);
@@ -808,61 +823,42 @@ fn propagate(
             .checked_add(row.marks.len())
             .ok_or("reward moment work overflow")?;
     }
-    work.charge(cost)?;
     let rate = rates.iter().map(|row| row.exit.upper).fold(0.0, f64::max);
     stages.quotient_rows = stages.quotient_rows.saturating_add(count);
     stages.propagation_rate = stages.propagation_rate.max(rate);
-    if rate == 0.0 || times.iter().all(|time| time.upper == 0.0) {
-        let columns = if let Some(g) = indicator {
+    // A zero horizon needs no transitions. Otherwise direct integration
+    // is valid only when every distinct successor is a fixed input.
+    let immediate = times.iter().all(|time| time.upper == 0.0);
+    if fixed_successors || immediate {
+        // Aggregate fixed-successor cash once per row, independent of
+        // the number of requested calendar points. Keep just one row's
+        // forcing on the stack, with no second graph-sized cache.
+        let mut grid = allocated(times.len(), work)?;
+        for &t in times {
+            grid.push((allocated(count, work)?, inherited.shifted(t.scale(coupling)?)?));
+        }
+        let mut columns = if indicator.is_some() {
             reserve_solver_items::<SideColumns>(work, count)?;
-            let t = times[times.len()-1];
-            Some(g.iter().zip(&rates).map(|(&v,r)| Ok([Interval::point(v), r.maker.mul(t)?]))
-                .collect::<Result<Vec<_>>>()?)
+            Some(allocated(count, work)?)
         } else { None };
-        return times
-            .iter()
-            .map(|&seconds| {
-                work.charge(count)?;
-                let moments = rates
-                    .iter()
-                    .zip(&terminal)
-                    .map(|(row, end)| row.stationary(*end, seconds))
-                    .collect::<Result<_>>()?;
-                let flow = Interval::point(coupling).mul(seconds)?;
-                Ok((moments, inherited.shifted(flow)?))
-            })
-            .collect::<Result<Vec<_>>>()
-            .map(|grid| (grid, columns));
-    }
-
-    // A local first-exit graph has no need for a Poisson grid. Every
-    // successor must be a fixed input; a missing terminal has already
-    // excluded the entire dependent component in uncertified().
-    if rows.iter().enumerate().all(|(i,row)| {
-        rates[i].exit.upper == 0.0
-            || (rates[i].exit.lower > 0.0 && row.marks.iter().all(|e| e.target == i
-                || (rows[e.target].marks.is_empty() && rows[e.target].flow == Interval::point(0.0))))
-    }) {
-        let mut grid = Vec::with_capacity(times.len());
-        let mut columns = None;
-        for (k, &t) in times.iter().enumerate() {
-            work.charge(cost)?;
-            if indicator.is_some() && k + 1 == times.len() {
-                reserve_solver_items::<SideColumns>(work, count)?;
-                columns = Some(Vec::with_capacity(count));
-            }
-            let mut values = Vec::with_capacity(count);
-            for (i,row) in rows.iter().enumerate() {
-                let (cash, side) = if rates[i].exit.upper == 0.0 {
-                    let g = Interval::point(indicator.map_or(0.0, |values| values[i]));
-                    (rates[i].stationary(terminal[i], t)?, [g, rates[i].maker.mul(t)?])
-                } else {
-                    crate::control::local::one_exit(i, row, &terminal, indicator, t)?
+        for (i, row) in rows.iter().enumerate() {
+            let changing = !immediate && rates[i].exit.upper > 0.;
+            let edges = if changing { row.marks.len() } else { 0 };
+            work.charge(edges.checked_add(times.len()).ok_or("first-exit grid work overflow")?)?;
+            let forcing = if !changing {
+                None
+            } else {
+                Some(crate::control::local::exit(i, row, &terminal, indicator)?)
+            };
+            let g = Interval::point(indicator.map_or(0.0, |values| values[i]));
+            for (k, &t) in times.iter().enumerate() {
+                let (cash, side) = match &forcing {
+                    Some(input) => input.at(terminal[i], g, t)?,
+                    None => (rates[i].stationary(terminal[i], t)?, [g, rates[i].maker.mul(t)?]),
                 };
-                values.push(cash);
-                if let Some(out) = &mut columns { out.push(side); }
+                grid[k].0.push(cash);
+                if k + 1 == times.len() && let Some(out) = &mut columns { out.push(side); }
             }
-            grid.push((values,inherited.shifted(t.scale(coupling)?)?));
         }
         return Ok((grid, columns));
     }
