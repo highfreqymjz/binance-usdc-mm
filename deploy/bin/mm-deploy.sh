@@ -104,7 +104,7 @@ if type(head) is not int or head <= 0 or report["torn_tail"] is not None or not 
 print(head, report["head_sha256"])'
 }
 
-handback_exposure() {
+verify_exposure() {
   sudo -n -u mm "$bin/exchange-connectors" --venue "$(as_mm printenv VENUE)" \
       --environment live --symbol "$(as_mm printenv SYMBOL)" \
       --maximum-bytes "$(record_bound)" wal-exposure --wal "$1" | python3 -I -c '
@@ -112,7 +112,10 @@ import json, sys
 e = json.load(sys.stdin)
 print(e, file=sys.stderr)
 flat = all(type(e.get(k)) is int and e[k] == 0 for k in ("position", "live_orders", "pending_commands"))
-sys.exit(0 if e.get("position_confirmed") is True and flat else 1)'
+# A closed epoch is verified against its last reconciliation below.
+# Handback still requires a currently confirmed position.
+confirmed = e.get("position_confirmed")
+sys.exit(0 if flat and (confirmed is True or (sys.argv[1] == "closed" and confirmed is False)) else 1)' "$2"
 }
 
 handback_fail() {
@@ -220,7 +223,7 @@ handback() {
   # emergency ledger still holds would be unprotected for that time. The
   # watchdog's authorized exit (cancel, reduce-only) is finished first; until
   # then it keeps protecting and the start is refused.
-  handback_exposure "$dir/emergency/core.wal" ||
+  verify_exposure "$dir/emergency/core.wal" handback ||
     handback_fail "the watchdog ledger still holds inventory, live orders or unresolved commands; it keeps protecting until they are closed"
   head=${identity%% *}
   if [[ ! -f $marker || -e $archive/emergency ]]; then
@@ -470,7 +473,7 @@ retire_ledger() {
      -f $dir/core.wal && ! -L $dir/core.wal ]] || return 3
   local head
   head=$(handback_verify "$dir/core.wal") || return 3
-  handback_exposure "$dir/core.wal" || return 3
+  verify_exposure "$dir/core.wal" closed || return 3
   if [[ $1 == check ]]; then
     retired_head=$head
   else
@@ -485,7 +488,9 @@ def read(name):
         return json.load(f)
 r, c = read("report.json"), read("config.json")
 if (r.get("clean_shutdown") is not True or type(r.get("position")) is not int or r["position"] != 0
-        or r.get("halted") not in ([], ["shutdown_requested"])
+        or not {"shutdown_requested", "private_connection_lost"} <= set(r["halted"])
+        or set(r["halted"]) - {"shutdown_requested", "private_connection_lost", "watchdog_unavailable"}
+        or r.get("failures") != 0
         or c["core_wal"] != os.path.join(directory, "core.wal")
         or r["deployment"] != c["binding"]["deployment"]):
     sys.exit("unsettled, halted or mismatched instance")
@@ -505,10 +510,54 @@ for name in sorted(os.listdir(fd)):
     targets.append(name)
 if not targets or targets[0] != "core.wal":
     sys.exit("missing WAL")
+# Trader tears down the private connection *after* reconciliation.
+# Authenticate the complete suffix at the verified head. No intervening
+# order, account change, execution or emergency takeover is admissible.
+import collections, hashlib
+tail = collections.deque(maxlen=6)
+for name in reversed(targets):
+    if name != "core.wal" and ".seg" not in name:
+        continue
+    frames = collections.deque(maxlen=6)
+    with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)) as wal:
+        wal.seek(48)
+        while length := wal.read(4):
+            size = int.from_bytes(length, "little")
+            if len(length) != 4 or not 0 < size <= c["maximum_record_bytes"]:
+                sys.exit("invalid closed WAL frame")
+            body = wal.read(size)
+            digest = wal.read(32)
+            if len(body) != size or len(digest) != 32:
+                sys.exit("short closed WAL frame")
+            frames.append((body, digest.hex()))
+    tail.extendleft(reversed(list(frames)[-(6-len(tail)):]))
+    if len(tail) == 6:
+        break
+sequence, expected = head.split()
+events = []
+for body, digest in reversed(tail):
+    row = json.loads(body)
+    if (hashlib.sha256(body).hexdigest() != expected or digest != expected
+            or row["sequence"] != int(sequence) - len(events)):
+        sys.exit("closed WAL suffix does not match verified head")
+    expected = row["previous_hash"]
+    events.append(row["payload"])
+recon, history, health, book, trip, stop = reversed(events)
+account = recon["Reconciliation"]
+frame = history["EvidenceFrame"]
+if (any(account[k] is not True for k in ("complete_orders", "complete_cash", "complete_fills"))
+        or account["position"] != 0 or account["orders"] != []
+        or frame["source"] != "recovery/history"
+        or any(list(fact) != ["FundingHistory"] for fact in frame["facts"])
+        or health["Health"]["reconciled_position"] != 0
+        or health["Health"]["facts_version"] + 4 != r["core_sequence"]
+        or book != {"BookInvalid": {"reason": "service_stopped"}}
+        or trip != {"Trip": {"reason": "private_connection_lost"}}
+        or stop != {"ServiceStopped": {"clean": True}}):
+    sys.exit("missing final flat reconciliation or unexpected shutdown sequence")
 if mode == "archive":
     # Retain the closing account report independently of report.json,
     # which is overwritten at the next shutdown. No WAL bytes are copied.
-    import hashlib
     archive = "closed-" + hashlib.sha256(head.encode()).hexdigest() + ".json"
     receipt = dict(head=head, report=r)
     try:
