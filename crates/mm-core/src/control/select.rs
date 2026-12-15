@@ -998,6 +998,8 @@ fn candidate_label(kind: &CandidateKind) -> String {
 thread_local! {
     /// Installed once on the dedicated worker that owns the host reservation.
     pub static DECISION_SCRATCH_RELEASE: std::cell::Cell<Option<fn(u64)>> = const { std::cell::Cell::new(None) };
+    /// Fresh host headroom net of all solver reservations.
+    pub static DECISION_HEADROOM: std::cell::Cell<Option<fn() -> Option<u64>>> = const { std::cell::Cell::new(None) };
     /// Host budget on the calling thread, including the worker's freshness limit.
     pub static EVENT_THREAD_COMPUTE_BUDGET_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
 }
@@ -1166,6 +1168,9 @@ pub(crate) fn optimize_live_quotes(
     if let Some(release) = DECISION_SCRATCH_RELEASE.get() {
         work = work.with_scratch_release(release);
     }
+    if let Some(headroom) = DECISION_HEADROOM.get() {
+        work = work.with_headroom(headroom);
+    }
     let only_wait = inputs.only_wait_is_admissible()?;
     let duration_ns = room_ns;
     let review_ns = inputs.now_ns + duration_ns;
@@ -1286,14 +1291,15 @@ pub(crate) fn optimize_live_quotes(
         // always wins immediately. Preserve a legal cached Keep on refusal.
         let missing = match &cached {
             Ok(s) => s.choice.is_none() && s.valued_count <= 1 &&
-                (s.model_unidentified || s.search_ended.as_deref() == Some(super::decide::UNSUPPORTED_POSTS)
+                (s.coverage.bounded > 0 || s.model_unidentified || s.search_ended.as_deref() == Some(super::decide::UNSUPPORTED_POSTS)
                     || s.omitted.iter().any(|(_, why)| why.starts_with("Unknown:"))),
-            Err(reason) => reason.starts_with("Unknown: a decision state"),
+            Err(reason) => reason.starts_with("Unknown: a decision state")
+                || reason.starts_with("Unknown: value of row "),
         };
         let mut local_rows = 0;
         let mut local_failure = None;
         let mut selection = cached;
-        if missing && table.rolling {
+        if missing && !inputs.protective {
             use super::inventory::SolverWork;
             let before = work.refusals();
             let attempt = (|| -> Result<_> {
@@ -1326,11 +1332,12 @@ pub(crate) fn optimize_live_quotes(
             _ => OmissionCode::SearchBudgetEnded,
         });
         decision.live_scan = Some(LiveScanCoverage::of(
-            &selection.coverage, &table.valuation_touch, &inputs.touch,
+            &selection.coverage, if local_rows > 0 { &inputs.touch } else { &table.valuation_touch }, &inputs.touch,
             stop_code == Some(OmissionCode::SearchBudgetEnded),
             u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
         ));
         if let Some(scan) = &mut decision.live_scan {
+            scan.peak_reserved_bytes = Some(work.peak_bytes());
             scan.local_rows = local_rows;
             scan.local_failure = local_failure;
         }
@@ -1425,6 +1432,8 @@ pub(crate) fn optimize_live_quotes(
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LiveScanCoverage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_reserved_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "no_local_rows")]
     pub local_rows: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1473,7 +1482,7 @@ impl LiveScanCoverage {
             covered_depth_ticks: side.covered_depth_ticks,
         };
         Self {
-            local_rows: 0, local_failure: None,
+            peak_reserved_bytes: None, local_rows: 0, local_failure: None,
             bbo_changed: (priced.bid_ticks, priced.ask_ticks) != (live.bid_ticks, live.ask_ticks),
             depth_changed: priced.depth_lots != live.depth_lots || priced.next_gap_ticks != live.next_gap_ticks
                 || priced.next_depth_lots != live.next_depth_lots,

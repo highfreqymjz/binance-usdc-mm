@@ -108,13 +108,6 @@ impl PublicServiceLaw {
         Ok(())
     }
 
-    /// p̃ of the cell at (side, ordinary lots), the prior 1 without a cell
-    /// or an identified strength.
-    fn share(&self, side: usize, ordinary_lots: u64) -> f64 {
-        self.probability(ServiceCondition { side, distance_ticks: 0, order_lots: 1, ordinary_lots })
-            .unwrap_or(PUBLIC_FIFO_ALLOCATION)
-    }
-
     /// Whether the later public layer `later` refutes this installed one
     /// (the evidence-driven refresh of the published model):
     /// a strength identified only in `later` refutes it; otherwise, over the
@@ -133,15 +126,21 @@ impl PublicServiceLaw {
             (None, Some(_)) => return Ok(true),
             _ => {}
         }
-        let mut keys: Vec<(usize, u64)> = self.cells.iter().chain(&later.cells)
-            .map(|cell| (cell.side, cell.ordinary_lots)).collect();
-        keys.sort_unstable();
-        keys.dedup();
+        // Both ledgers are sorted and unique. A merge join avoids a
+        // duplicate key vector and a linear rescan per later cell.
+        let key = |c: &PublicServiceCell| (c.side, c.ordinary_lots);
+        let share = |law: &Self, cell: Option<&PublicServiceCell>| {
+            law.strength.zip(cell).map_or(PUBLIC_FIFO_ALLOCATION,
+                |(s,c)| ((s + c.served) / (s + c.ordinary)).min(1.))
+        };
+        let (mut old, mut new) = (self.cells.iter().peekable(), later.cells.iter().peekable());
         let (mut statistic, mut degrees) = (0.0, 0usize);
-        for (side, lots) in keys {
-            let (installed, current) = (self.share(side, lots), later.share(side, lots));
-            let blocks = later.cells.iter().find(|cell| (cell.side, cell.ordinary_lots) == (side, lots))
-                .map_or(0.0, |cell| cell.effective_blocks);
+        while let Some(k) = old.peek().map(|c| key(c)).into_iter()
+            .chain(new.peek().map(|c| key(c))).min() {
+            let a = old.next_if(|c| key(c) == k);
+            let b = new.next_if(|c| key(c) == k);
+            let (installed, current) = (share(self, a), share(later, b));
+            let blocks = b.map_or(0., |cell| cell.effective_blocks);
             let variance = current * (1.0 - current) / blocks;
             if variance.is_finite() && variance > 0.0 {
                 statistic += (current - installed).powi(2) / variance;
@@ -198,16 +197,20 @@ impl ConditionalServiceLaw {
     /// touch), ascending: at every other quantity `allocation_probability`
     /// is the structural prior `PUBLIC_FIFO_ALLOCATION`.
     pub fn allocated_quantities(
-        &self, side: usize, distance_ticks: i64, order_lots: u64,
+        &self, side: usize, distance_ticks: i64, order_lots: u64, minimum: u64,
     ) -> impl Iterator<Item = u64> + '_ {
         // validate() establishes strict order in each source. Merge their
         // matching subsequences directly, visiting a shared quantity once.
-        let mut private = self.rows.iter()
-            .filter(move |row| (row.condition.side, row.condition.distance_ticks, row.condition.order_lots)
+        let start = ServiceCondition { side, distance_ticks, order_lots, ordinary_lots: minimum };
+        let first = self.rows.partition_point(|r| r.condition < start);
+        let mut private = self.rows[first..].iter()
+            .take_while(move |row| (row.condition.side, row.condition.distance_ticks, row.condition.order_lots)
                 == (side, distance_ticks, order_lots))
             .map(|row| row.condition.ordinary_lots).peekable();
-        let mut public = self.public.as_ref().filter(|law| law.strength.is_some() && distance_ticks == 0)
-            .into_iter().flat_map(|law| &law.cells).filter(move |cell| cell.side == side)
+        let cells = self.public.as_ref().filter(|law| law.strength.is_some() && distance_ticks == 0)
+            .map_or(&[][..], |law| law.cells.as_slice());
+        let first = cells.partition_point(|c| (c.side, c.ordinary_lots) < (side, minimum));
+        let mut public = cells[first..].iter().take_while(move |c| c.side == side)
             .map(|cell| cell.ordinary_lots).peekable();
         std::iter::from_fn(move || match (private.peek(), public.peek()) {
             (Some(a), Some(b)) if a == b => { public.next(); private.next() }
@@ -242,6 +245,9 @@ pub(crate) fn service_distribution(n:u64,p:f64,cap:u64,work:&mut dyn crate::cont
     }
     let cap=cap.min(n);
     let deterministic=p==0. || p==1. || cap==0;
+    if !deterministic && (n as f64 * (-p).ln_1p()).exp() == 0. {
+        return Err("Unknown: unresolved service lower tail".into());
+    }
     let len=if deterministic {1} else {usize::try_from(cap+1).map_err(|_|"service support overflow")?};
     work.charge(len)?;
     crate::control::inventory::reserve_solver_items::<(u64,f64)>(work,len)?;
@@ -250,7 +256,31 @@ pub(crate) fn service_distribution(n:u64,p:f64,cap:u64,work:&mut dyn crate::cont
     weights.try_reserve_exact(len).map_err(|_|crate::control::inventory::allocation_refused(work,"service support"))?;
     weights.extend((0..=cap).map(|k|(k,0.)));
     let mode=(((n as f64+1.)*p).floor() as u64).min(n);
-    weights[mode.min(cap) as usize].1=1.;
+    if mode >= cap {
+        // Sum the smaller side. Here the saturation probability is
+        // substantial, so subtraction never cancels a rare service tail.
+        // O(cap) even when the modal print is millions of lots away.
+        let mut log_mass = n as f64 * (-p).ln_1p();
+        let odds = p.ln() - (-p).ln_1p();
+        let mut sum = 0.;
+        let mut correction = 0.;
+        for k in 0..cap {
+            let mass = log_mass.exp();
+            if !(mass > 0. && mass.is_finite()) {
+                return Err("Unknown: unresolved service lower tail".into());
+            }
+            weights[k as usize].1 = mass;
+            let y = mass - correction;
+            let next = sum + y;
+            correction = (next - sum) - y;
+            sum = next;
+            log_mass += ((n-k) as f64).ln() - ((k+1) as f64).ln() + odds;
+        }
+        if !(sum < 1.) { return Err("Unknown: service complement unresolved".into()); }
+        weights[cap as usize].1 = 1. - sum;
+        return Ok(weights);
+    }
+    weights[mode as usize].1=1.;
     let mut w=1.;
     for k in mode..n {
         work.charge(1)?;
@@ -268,6 +298,8 @@ pub(crate) fn service_distribution(n:u64,p:f64,cap:u64,work:&mut dyn crate::cont
     let total=weights.iter().map(|e|e.1).sum::<f64>();
     if !total.is_finite() || total<=0. {return Err("Unknown: invalid service mass".into());}
     for (_,mass) in &mut weights {*mass/=total;}
-    weights.retain(|e|e.1>0.);
+    if weights.iter().any(|e| !(e.1 > 0. && e.1.is_finite())) {
+        return Err("Unknown: conditional FIFO support underflows".into());
+    }
     Ok(weights)
 }

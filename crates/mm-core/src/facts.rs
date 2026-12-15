@@ -595,7 +595,7 @@ impl SweepPrefix {
 
 impl Book {
     /// The depth and coverage consumed by the execution queue projection.
-    pub(crate) fn shares_queue_depth(&self, other: &Self) -> bool {
+    pub fn shares_queue_depth(&self, other: &Self) -> bool {
         let limits = |book: &Self| {
             book.coverage.as_ref().map(|c| (c.bid_floor, c.ask_ceiling))
         };

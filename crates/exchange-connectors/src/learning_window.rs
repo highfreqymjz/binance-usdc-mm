@@ -4,7 +4,7 @@
 //! names capital, a horizon or an exit: the window qualifies no action.
 use crate::Result;
 use mm_core::{
-    control::{market::depth_imbalance, model::{MarketSupport, model_time}},
+    control::model::{MarketSupport, model_time},
     joint::hawkes::EventKind,
 };
 use serde::{Deserialize, Serialize};
@@ -126,10 +126,23 @@ fn count(map: &mut BTreeMap<String, u64>, key: &str) {
     *map.entry(key.to_owned()).or_default() += 1;
 }
 
+// One persistent book root. Own bounds are part of the key because
+// private receipts can reclassify displayed lots without a depth event.
+#[derive(Clone)]
+struct DepthSample {
+    book: mm_core::facts::Book,
+    levels: usize,
+    own: BTreeMap<(i64, i64), i128>,
+    certain: BTreeMap<(i64, i64), i128>,
+    values: BTreeMap<usize, Option<f64>>,
+}
+
 /// Applies the receipt gates to committed public batches and keeps the
 /// coverage boundary: a batch the gates refuse ends the run.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Assembler {
+    #[serde(skip)]
+    depth: Option<Arc<DepthSample>>,
     spec: Spec,
     /// Book levels per side of the depth imbalance covariate in force
     /// (the public learner's choice, `public_learner::DepthLevels`).
@@ -153,6 +166,7 @@ impl Assembler {
             return Err("the depth imbalance needs at least one level".into());
         }
         Ok(Self {
+            depth: None,
             spec,
             levels,
             last_time: None,
@@ -334,11 +348,18 @@ impl Assembler {
             return Err("backward public observation time".into());
         }
         self.last_time = Some(time);
-        let imbalance = depth_imbalance(&state.book, self.levels, own)?
+        let certain = state.own_displayed_certain()?;
+        if !self.depth.as_ref().is_some_and(|last| last.levels == self.levels
+            && last.book.epoch == state.book.epoch && last.book.shares_queue_depth(&state.book)
+            && &last.own == own && &last.certain == certain) {
+            self.depth = Some(Arc::new(DepthSample {
+                book: state.book.clone(), levels: self.levels, own: own.clone(), certain: certain.clone(),
+                values: mm_core::control::market::depth_imbalances(&state.book, own, certain, self.levels),
+            }));
+        }
+        let imbalances = self.depth.as_ref().ok_or("depth sample unavailable")?.values.clone();
+        let imbalance = imbalances.get(&self.levels).copied().flatten()
             .ok_or("traded market depth imbalance unavailable")?;
-        // Every covered level count, for the selection of the count
-        // (`public_learner::DepthLevels`); the gate reads the one in force.
-        let imbalances = mm_core::control::market::depth_imbalances(&state.book, own, self.levels);
         let continues = self.public_start.is_some();
         let start = *self.public_start.get_or_insert(time);
         if !continues {

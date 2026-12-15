@@ -18,7 +18,7 @@ struct Impact {
 }
 
 impl Impact {
-    fn of(mark: &JointMark, bbo: [i64; 2], condition: usize) -> Result<Self> {
+    fn of(mark: &JointMark, tick: i64, condition: usize) -> Result<Self> {
         if mark.condition != condition || !mark.observed || mark.phase.is_some() {
             return Err("Unknown: joint packet projection not closed".into());
         }
@@ -28,7 +28,12 @@ impl Impact {
                 Change::Serve { side, lots, .. } => x.service[side] = lots,
                 Change::LevelRemove { side, lots } => x.touch[side] = lots,
                 Change::OwnLevelRemove { side, lots } => x.away[side] = lots,
-                Change::EconomicBbo(Some(next)) => x.delta = [next[0] - bbo[0], next[1] - bbo[1]],
+                Change::EconomicBbo(Some(_)) => {
+                    for i in 0..2 {
+                        x.delta[i] = mark.demand_delta[i].checked_mul(tick)
+                            .ok_or("Unknown: compound price offset overflow")?;
+                    }
+                }
                 _ => return Err("Unknown: unsupported simultaneous trade change".into()),
             }
         }
@@ -116,7 +121,7 @@ impl Impact {
             return Err("Unknown: joint packet impact outside the book".into());
         }
         changes.push(Change::EconomicBbo(Some(next)));
-        Ok(JointMark { driver: 0,
+        Ok(JointMark { driver: 0, demand_delta: [0; 2],
             probability,
             changes,
             condition: core.market,
@@ -200,7 +205,13 @@ pub(super) fn compose(
     let rho = law.shared_direction;
     let mut single = Distribution::new();
     let mut grouped = BTreeMap::<usize, (f64, Distribution)>::new();
-    for event in events.drain(start..) {
+    // A singleton is independent of shared_direction. Preserve each
+    // external driver and the full per-driver execution support for tilt.
+    let singles = law.packet_sizes.first().filter(|x| x.0 == 1).map_or(0, |x| x.1);
+    let share = singles as f64 / den as f64;
+    let compound = (den - singles) as f64 / den as f64;
+    let mut single_missing = 0.;
+    for event in &mut events[start..] {
         let (i, missing) = labels.next().ok_or("missing packet channel")?;
         let mut conditional = if rho > 0. {
             let cell = grouped.entry(i).or_default();
@@ -210,23 +221,33 @@ pub(super) fn compose(
             None
         };
         if missing > 0. {
+            single_missing += missing * share;
             put(&mut single, stop, missing / rate, work)?;
             if let Some(d) = conditional.as_deref_mut() {
                 put(d, stop, missing, work)?;
             }
         }
         work.charge(event.marks.len())?;
-        for m in event.marks {
+        for m in &event.marks {
             if m.probability == 0. {
                 continue;
             }
-            let x = Impact::of(&m, bbo, core.market)?;
+            let x = Impact::of(m, tick, core.market)?;
             put(&mut single, x, m.probability * (event.rate / rate), work)?;
             if let Some(d) = conditional.as_deref_mut() {
                 put(d, x, m.probability * event.rate, work)?;
             }
         }
+        if share > 0. && event.rate > 0. && event.rate * share == 0. {
+            return Err("Unknown: singleton clock underflows".into());
+        }
+        event.rate *= share;
     }
+    let mut index = 0;
+    events.retain(|e| {
+        index += 1;
+        index <= start || e.rate > 0.
+    });
     if labels.next().is_some() {
         return Err("unused packet channel".into());
     }
@@ -239,6 +260,7 @@ pub(super) fn compose(
         put(&mut power, Impact::default(), 1., work)?;
         let mut size = 0;
         for &(k, n) in &law.packet_sizes {
+            if k == 1 { continue; }
             while size < k {
                 work.charge(
                     power
@@ -294,15 +316,15 @@ pub(super) fn compose(
         });
     }
     let known = if missing == 0. {
-        1.
+        compound
     } else {
         all.values().sum::<f64>()
     };
-    if (missing + known - 1.).abs() > 64. * f64::EPSILON * (all.len() + 1) as f64 {
+    if (missing + known - compound).abs() > 64. * f64::EPSILON * (all.len() + 1) as f64 * compound {
         return Err("Unknown: packet mass does not close".into());
     }
     if known == 0. {
-        return Ok(rate);
+        return Ok(rate.mul_add(missing, single_missing));
     }
     reserve_solver_items::<(JointMark, [Change; 7])>(work, all.len())?;
     let mut marks = all
@@ -310,9 +332,13 @@ pub(super) fn compose(
         .map(|(x, p)| x.mark(state, bbo, tick, p / known))
         .collect::<Result<Vec<_>>>()?;
     normalize(&mut marks)?;
-    let stopped = rate * missing;
+    let stopped = rate.mul_add(missing, single_missing);
     if (missing > 0. && stopped == 0.) || rate * known == 0. {
         return Err("Unknown: packet hazard underflows".into());
+    }
+    if events.len() == events.capacity() {
+        reserve_solver_items::<PredictedEvent>(work, 1)?;
+        events.try_reserve_exact(1).map_err(|_| crate::control::inventory::allocation_refused(work, "compound event"))?;
     }
     events.push(PredictedEvent {
         rate: rate * known,

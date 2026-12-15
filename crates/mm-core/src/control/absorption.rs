@@ -42,6 +42,105 @@ pub(super) fn order(
     Ok(order)
 }
 
+/// Prove a contraction without forming powers of the transition matrix.
+/// In each BFS layer bound the chance of taking a step to an earlier
+/// layer from below. The product is a uniform probability of exiting
+/// within k changes of state. Self events have already been integrated.
+pub(super) fn escape(
+    rows: &[Row],
+    settled: &[bool],
+    rates: &[I],
+    work: &mut dyn SolverWork,
+) -> Result<(usize, I)> {
+    let n = rows.len();
+    let marks = rows
+        .iter()
+        .try_fold(0usize, |v, r| v.checked_add(r.marks.len()))
+        .ok_or("escape edge count overflow")?;
+    let visits = n.saturating_add(marks).saturating_mul(4);
+    let words = n.saturating_mul(3).saturating_add(1).saturating_add(marks);
+    if work.remaining() < visits.saturating_add(words)
+        || work
+            .memory_left()
+            .is_some_and(|b| b < words.saturating_mul(std::mem::size_of::<usize>()) as u64)
+    {
+        return Err("Unknown: prefer calendar over escape graph".into());
+    }
+    work.charge(visits)?;
+    let mut start = buffer(n + 1, 0usize, work)?;
+    let mut queue = buffer(n, 0usize, work)?;
+    let mut layer = buffer(n, usize::MAX, work)?;
+    let mut tail = 0;
+    for (i, row) in rows.iter().enumerate() {
+        if settled[i] {
+            layer[i] = 0;
+            queue[tail] = i;
+            tail += 1;
+        }
+        for edge in &row.marks {
+            if edge.target != i && edge.rate_bounds.lower > 0. {
+                start[edge.target] += 1;
+            }
+        }
+    }
+    // Cumulative ends become starts as incoming slots are filled.
+    for i in 1..=n {
+        start[i] = start[i]
+            .checked_add(start[i - 1])
+            .ok_or("escape offsets overflow")?;
+    }
+    let mut from = buffer(start[n], 0usize, work)?;
+    for (i, row) in rows.iter().enumerate() {
+        for edge in &row.marks {
+            if edge.target != i && edge.rate_bounds.lower > 0. {
+                start[edge.target] -= 1;
+                from[start[edge.target]] = i;
+            }
+        }
+    }
+    let mut head = 0;
+    let mut k = 0;
+    let mut exit = I::point(1.);
+    while head < tail {
+        let end = tail;
+        let mut least = 1.0_f64;
+        for row in head..end {
+            let target = queue[row];
+            for &i in &from[start[target]..start[target + 1]] {
+                if layer[i] != usize::MAX {
+                    continue;
+                }
+                layer[i] = k + 1;
+                queue[tail] = i;
+                tail += 1;
+                let mut mass = I::point(0.);
+                for e in &rows[i].marks {
+                    if layer[e.target] <= k {
+                        mass = mass.add(e.rate_bounds)?;
+                    }
+                }
+                least = least.min(mass.div_positive(rates[i])?.lower);
+            }
+        }
+        if end == tail {
+            break;
+        }
+        head = end;
+        k += 1;
+        exit = exit.scale(least)?;
+        if exit.lower <= 0. {
+            return Err("Unknown: escape bound underflows".into());
+        }
+    }
+    if tail != n || k == 0 {
+        return Err("Unknown: closed class or unsupported exit".into());
+    }
+    Ok((
+        k,
+        I::from_integer(k as i128).div_positive(I::point(exit.lower))?,
+    ))
+}
+
 pub(super) fn occupation(
     rows: &[Row],
     settled: &[bool],

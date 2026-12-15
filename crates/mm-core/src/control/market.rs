@@ -182,23 +182,37 @@ pub fn depth_imbalance(
 
 /// External cumulative imbalance at dyadic scales plus the installed
 /// scale. The book itself remains full depth. Never infer a missing level.
-pub fn depth_imbalances(book: &Book, own_displayed: &BTreeMap<(i64, i64), i128>, installed: usize)
+pub fn depth_imbalances(book: &Book, own_displayed: &BTreeMap<(i64, i64), i128>,
+    certain: &BTreeMap<(i64, i64), i128>, installed: usize)
     -> BTreeMap<usize, Option<f64>>
 {
     let mut out = BTreeMap::new();
     let (Some(coverage), None) = (&book.coverage, &book.invalid) else { return out };
-    let own = |side: i64, price: i64| own_displayed.get(&(side, price)).copied().unwrap_or(0);
-    let bids = book.bids.iter().rev().take_while(|(price, _)| **price >= coverage.bid_floor)
-        .map(|(&price, &quantity)| (i128::from(quantity) - own(1, price)).max(0));
-    let asks = book.asks.iter().take_while(|(price, _)| **price <= coverage.ask_ceiling)
-        .map(|(&price, &quantity)| (i128::from(quantity) - own(-1, price)).max(0));
-    let (mut bid, mut ask) = (0i128, 0i128);
-    for (index, (b, a)) in bids.zip(asks).enumerate() {
-        bid += b;
-        ask += a;
+    let bids = book.bids.iter().rev().take_while(|(price, _)| **price >= coverage.bid_floor);
+    let asks = book.asks.iter().take_while(|(price, _)| **price <= coverage.ask_ceiling);
+    let mut total = [0i128; 2];
+    let mut known = true;
+    let has_own = !own_displayed.is_empty() || !certain.is_empty();
+    for (index, (bid, ask)) in bids.zip(asks).enumerate() {
+        if known {
+            for (i, (&price, &quantity)) in [bid, ask].into_iter().enumerate() {
+                let key = (if i == 0 { 1 } else { -1 }, price);
+                let mut q = i128::from(quantity);
+                if has_own {
+                    let upper = own_displayed.get(&key);
+                    if upper != certain.get(&key) {
+                        known = false;
+                        break;
+                    }
+                    q = (q - upper.copied().unwrap_or_default()).max(0);
+                }
+                total[i] += q;
+            }
+        }
         let levels = index + 1;
         if levels.is_power_of_two() || levels == installed {
-            out.insert(levels, (bid + ask > 0).then(|| (bid - ask) as f64 / (bid + ask) as f64));
+            let [b,a] = total;
+            out.insert(levels, (known && b + a > 0).then(|| (b - a) as f64 / (b + a) as f64));
         }
     }
     out

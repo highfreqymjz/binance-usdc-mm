@@ -439,6 +439,9 @@ pub(crate) struct JointMark {
     /// depth and receipt splitting. Local to this event. Zero means
     /// unidentifiable (including compounded packets), hence no tilt.
     pub driver: usize,
+    /// External price displacement in ticks before the FIFO projection.
+    /// Read only when combining simultaneous trade labels.
+    pub demand_delta: [i64; 2],
     pub probability: f64,
     pub changes: Vec<Change>,
     pub condition: usize,

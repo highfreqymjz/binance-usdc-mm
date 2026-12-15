@@ -147,8 +147,7 @@ fn solve_tail(
         return Err("invalid continuation shape".into());
     }
     let mut rates = buffer(n, z(), work)?;
-    let mut live = buffer(n, z(), work)?;
-    let mut survival = buffer(n, z(), work)?;
+    let mut depth_by_row = buffer(n, 0usize, work)?;
     let mut current = buffer(n, empty_cash(), work)?;
     let mut next = buffer(n, empty_cash(), work)?;
     let mut beta = 0f64;
@@ -186,10 +185,7 @@ fn solve_tail(
     // ||(Id-P)^-1||∞ <= k/(1-||P^k||∞). The transient matrix
     // omits self transitions, retaining their cash in the forcing.
     let order = super::absorption::order(rows, settled, work)?;
-    // Reuse the live scratch as an integer path length. A zero transient
-    // successor hasn't been solved yet, so fall back to the general proof.
-    let mut gain = None;
-    live.fill(z());
+    // A transient successor at depth zero needs the cyclic proof.
     let mut longest = 0usize;
     let mut triangular = true;
     for &i in &order {
@@ -198,44 +194,23 @@ fn solve_tail(
         let mut depth = 1usize;
         for edge in &rows[i].marks {
             if edge.target == i || settled[edge.target] { continue; }
-            let d = live[edge.target].lower as usize;
+            let d = depth_by_row[edge.target];
             if d == 0 { triangular = false; break; }
             depth = depth.max(d + 1);
         }
         if !triangular { break; }
         longest = longest.max(depth);
-        live[i] = I::point(depth as f64);
+        depth_by_row[i] = depth;
     }
-    if triangular && longest > 0 {
-        // P^longest = 0. No need to visit every edge once per layer.
-        gain = Some((longest, I::from_integer(longest as i128)));
+    let bytes = super::inventory::vec_heap(&depth_by_row);
+    drop(depth_by_row);
+    work.release_scratch(bytes);
+    let (k, g) = if triangular && longest > 0 {
+        (longest, I::from_integer(longest as i128))
     } else {
-        for (x, closed) in live.iter_mut().zip(settled) {
-            *x = if *closed { z() } else { one() };
-        }
-    }
-    for k in 1..=if gain.is_some() { 0 } else { n } {
-        work.charge(n)?;
-        let mut alpha = 0f64;
-        for (i, row) in rows.iter().enumerate() {
-            if settled[i] {
-                continue;
-            }
-            work.charge(row.marks.len())?;
-            let mut p = z();
-            for e in &row.marks {
-                if e.target != i { p = p.add(live[e.target].mul(e.rate_bounds)?)?; }
-            }
-            survival[i] = p.div_positive(rates[i])?.probability()?;
-            alpha = alpha.max(survival[i].upper);
-        }
-        if alpha < 1.0 {
-            gain = Some((k, I::from_integer(k as i128).div_positive(one().sub(I::point(alpha))?)?));
-            break;
-        }
-        std::mem::swap(&mut live, &mut survival);
-    }
-    let (k, g) = gain.ok_or("Unknown: absorption unproved")?;
+        super::inventory::with_workspace(work, |_| 0, |work|
+            super::absorption::escape(rows, settled, &rates, work))?
+    };
     let survival_upper;
     let correction = {
         // v = sum_{j<k} P^j 1 satisfies 1 <= v <= k and Qv <= -slowest/g v.

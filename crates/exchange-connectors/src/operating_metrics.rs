@@ -356,6 +356,20 @@ struct Totals {
     decisions_inverted_ingress_clock: u64,
     decisions_blocked: u64,
     decisions_uncovered: u64,
+    decision_peak_reserved_bytes: u64,
+    local_reads: u64,
+    local_rows: u64,
+    local_refusals: u64,
+    local_unknown: u64,
+    observed_print_atoms: i128,
+    ordinary_print_atoms: i128,
+    available_print_atoms: i128,
+    resting_print_atoms: i128,
+    print_gaps: u64,
+    unclassified_print_atoms: i128,
+    paired_entry_atom_ns: i128,
+    paired_entry_atoms: i128,
+    holding_clock_errors: u64,
     /// The decisions' live status (`LiveStatus`, final design §2/§6.3): a
     /// positive B was chosen; the chosen one with the whole legal domain
     /// valued and its ranking proven; ranking unproven; search incomplete;
@@ -603,6 +617,23 @@ impl Totals {
         put("decisions_refused", i128::from(self.decisions_refused));
         put("decisions_superseded", i128::from(self.decisions_superseded));
         put("decisions_blocked", i128::from(self.decisions_blocked));
+        put("decision_peak_reserved_bytes", i128::from(self.decision_peak_reserved_bytes));
+        put("local_reads", i128::from(self.local_reads));
+        put("local_rows", i128::from(self.local_rows));
+        put("local_refusals", i128::from(self.local_refusals));
+        put("local_unknown", i128::from(self.local_unknown));
+        put("observed_print_atoms", self.observed_print_atoms);
+        put("ordinary_print_atoms", self.ordinary_print_atoms);
+        put("available_print_atoms", self.available_print_atoms);
+        put("resting_print_atoms", self.resting_print_atoms);
+        put("unclassified_print_atoms", self.unclassified_print_atoms);
+        put("print_gaps", i128::from(self.print_gaps));
+        put("paired_entry_atom_ns", self.paired_entry_atom_ns);
+        put("paired_entry_atoms", self.paired_entry_atoms);
+        if self.paired_entry_atoms > 0 && self.holding_clock_errors == 0 {
+            put("paired_notional_weighted_holding_ns", self.paired_entry_atom_ns / self.paired_entry_atoms);
+        }
+        put("holding_clock_errors", i128::from(self.holding_clock_errors));
         put("decisions_uncovered", i128::from(self.decisions_uncovered));
         put("decisions_positive_b", i128::from(self.decisions_positive_b));
         put("decisions_positive_b_proven", i128::from(self.decisions_positive_b_proven));
@@ -856,6 +887,7 @@ struct Valued {
 }
 
 pub struct OperatingMetrics {
+    last_print: Option<u64>,
     last_ns: u64,
     held: Held,
     window: Totals,
@@ -919,6 +951,7 @@ impl OperatingMetrics {
         let (position, open_lots) = Self::anchor(state);
         let wealth = Self::wealth_of(state, position, &open_lots);
         let mut metrics = Self {
+            last_print: state.last_public_trade.as_ref().map(|p| p.trade_id),
             last_ns: now_ns,
             held: Held::default(),
             window: Totals::default(),
@@ -985,6 +1018,34 @@ impl OperatingMetrics {
         self.each(|totals| totals.accrue(&held, dt));
         let changed = state.sequence != self.sequence;
         if changed {
+            // Attribute each observed aggregate once to the PREVIOUS
+            // exposure. Batched state advances can skip prints. Count
+            // breaks explicitly and never infer the missing volume.
+            if let Some(print) = &state.last_public_trade
+                && self.last_print != Some(print.trade_id) {
+                let gap = self.last_print.is_some_and(|id| id.checked_add(1) != Some(print.trade_id));
+                self.last_print = Some(print.trade_id);
+                let contract = &state.config.contract;
+                let total = contract.notional(print.price, print.quantity).ok();
+                let ordinary = print.normal_quantity.and_then(|q| contract.notional(print.price, q).ok());
+                let resting = if print.side > 0 { ASK } else { BID };
+                self.each(|t| {
+                    t.print_gaps += u64::from(gap || total.is_none());
+                    let Some(total) = total else { return };
+                    t.observed_print_atoms = t.observed_print_atoms.saturating_add(total);
+                    let Some(ordinary) = ordinary else {
+                        t.unclassified_print_atoms = t.unclassified_print_atoms.saturating_add(total);
+                        return;
+                    };
+                    t.ordinary_print_atoms = t.ordinary_print_atoms.saturating_add(ordinary);
+                    if !gap && held.authorized && !held.feed_gap && !held.account_gap {
+                        t.available_print_atoms = t.available_print_atoms.saturating_add(ordinary);
+                        if held.valued && held.quotes[resting] == Quote::Resting {
+                            t.resting_print_atoms = t.resting_print_atoms.saturating_add(ordinary);
+                        }
+                    }
+                });
+            }
             self.inputs_pending = true;
             self.sequence = state.sequence;
             self.book(state, latency);
@@ -1283,6 +1344,14 @@ impl OperatingMetrics {
                     match opened_ns {
                         Some(opened_ns) => {
                             let held_ns = booked_ns.saturating_sub(opened_ns);
+                            if let Some(weighted) = booked_ns.checked_sub(opened_ns)
+                                .and_then(|dt| entry.checked_mul(i128::from(dt)))
+                                .and_then(|x| closed.paired_entry_atom_ns.checked_add(x)) {
+                                closed.paired_entry_atom_ns = weighted;
+                                closed.paired_entry_atoms = closed.paired_entry_atoms.saturating_add(entry);
+                            } else {
+                                closed.holding_clock_errors += 1;
+                            }
                             closed.closed_lots += take;
                             closed.closed_lot_ns = closed.closed_lot_ns.saturating_add(u128::from(take) * u128::from(held_ns));
                             closed.paired_buy_notional_atoms += buy;
@@ -1312,6 +1381,15 @@ impl OperatingMetrics {
             totals.opened_lots += left;
             totals.closed_lots += closed.closed_lots;
             totals.closed_lot_ns = totals.closed_lot_ns.saturating_add(closed.closed_lot_ns);
+            totals.holding_clock_errors += closed.holding_clock_errors;
+            match (totals.paired_entry_atom_ns.checked_add(closed.paired_entry_atom_ns),
+                totals.paired_entry_atoms.checked_add(closed.paired_entry_atoms)) {
+                (Some(weighted), Some(amount)) => {
+                    totals.paired_entry_atom_ns = weighted;
+                    totals.paired_entry_atoms = amount;
+                }
+                _ => totals.holding_clock_errors += 1,
+            }
             totals.paired_buy_notional_atoms += closed.paired_buy_notional_atoms;
             totals.paired_sell_notional_atoms += closed.paired_sell_notional_atoms;
             totals.paired_spread_atoms += closed.paired_spread_atoms;
@@ -1704,6 +1782,16 @@ impl OperatingMetrics {
                 Choice::Unknown(_) => totals.decisions_unknown += 1,
             }
             totals.decisions_uncovered += u64::from(scan.prices_uncovered > 0);
+            totals.decision_peak_reserved_bytes = totals.decision_peak_reserved_bytes.max(scan.peak_reserved_bytes.unwrap_or(0));
+            totals.local_reads += u64::from(scan.local_rows > 0);
+            totals.local_rows = totals.local_rows.saturating_add(scan.local_rows as u64);
+            if let Some(reason) = scan.local_failure {
+                if reason == mm_core::control::select::OmissionCode::SearchBudgetEnded {
+                    totals.local_refusals += 1;
+                } else {
+                    totals.local_unknown += 1;
+                }
+            }
             match decision.live_status {
                 Some(status) => {
                     totals.decisions_positive_b += u64::from(status.positive_economic_advantage);

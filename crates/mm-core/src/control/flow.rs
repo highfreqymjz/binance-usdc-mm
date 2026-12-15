@@ -14,6 +14,11 @@ pub(crate) struct Flow {
     lots: [i128; 2],
     since: [u64; 2],
     joint_since: u64,
+    joint_completed: u64,
+    joint_duration: u128,
+    recent_xy: [f64; 6],
+    recent_xx: [f64; 6],
+    recent_error: [f64; 6],
     // Observed lifetime starts at the first observation, not at the
     // unknown entry time of a level present in the opening snapshot.
     completed: [u64; 2],
@@ -92,6 +97,11 @@ impl Flow {
                 lots,
                 since: [ns; 2],
                 joint_since: ns,
+                joint_completed: 0,
+                joint_duration: 0,
+                recent_xy: [0.; 6],
+                recent_xx: [0.; 6],
+                recent_error: [0.; 6],
                 completed: [0; 2],
                 duration: [0; 2],
                 features,
@@ -114,6 +124,14 @@ impl Flow {
             - i128::from(f.price[0])
             - i128::from(f.price[1]))
         .signum() as f64;
+        // Compare unforgotten sufficient statistics with a model
+        // discounted by observed joint BBO lifetime. Both are scored
+        // against the same next batch before seeing its outcome.
+        let rho = if f.joint_duration == 0 {
+            1.
+        } else {
+            (-((ns - f.ns) as f64) * (f.joint_completed - 1) as f64 / f.joint_duration as f64).exp()
+        };
         f.null_error += movement * movement;
         for (i, &x) in f.features.iter().enumerate() {
             let forecast = if f.xx[i] > 0. {
@@ -121,6 +139,14 @@ impl Flow {
             } else {
                 0.
             };
+            let recent = if f.recent_xx[i] > 0. {
+                (x * f.recent_xy[i] / f.recent_xx[i]).clamp(-1., 1.)
+            } else {
+                0.
+            };
+            f.recent_error[i] += (movement - recent).powi(2);
+            f.recent_xy[i] = f.recent_xy[i] * rho + x * movement;
+            f.recent_xx[i] = f.recent_xx[i] * rho + x * x;
             f.squared_error[i] += (movement - forecast).powi(2);
             f.xy[i] += x * movement;
             f.xx[i] += x * x;
@@ -145,13 +171,19 @@ impl Flow {
                 }
                 f.completed[s] = f.completed[s].saturating_add(1);
                 f.since[s] = ns;
-                f.joint_since = ns;
             }
             let age = (ns - f.since[s]) as f64;
             if f.duration[s] > 0 {
                 let mean = f.duration[s] as f64 / (f.completed[s] - 1) as f64;
                 features[4 + s] = age / (age + mean);
             }
+        }
+        if price != f.price {
+            if f.joint_completed > 0 {
+                f.joint_duration += u128::from(ns - f.joint_since);
+            }
+            f.joint_completed = f.joint_completed.saturating_add(1);
+            f.joint_since = ns;
         }
         let scale = total + (f.lots[0] + f.lots[1]) as f64;
         features[2] = ofi as f64 / scale;
@@ -164,10 +196,20 @@ impl Flow {
     }
 
     pub(crate) fn ask_first(&self) -> bool {
-        let winner = (0..self.xx.len())
-            .filter(|&i| self.xx[i] > 0. && self.squared_error[i] < self.null_error)
-            .min_by(|&i, &j| self.squared_error[i].total_cmp(&self.squared_error[j]));
-        winner.is_some_and(|i| self.features[i] * self.xy[i] < 0.)
+        let mut loss = self.null_error;
+        let mut signal = 0.;
+        for i in 0..self.xx.len() {
+            for (error, xy, xx) in [
+                (self.squared_error[i], self.xy[i], self.xx[i]),
+                (self.recent_error[i], self.recent_xy[i], self.recent_xx[i]),
+            ] {
+                if xx > 0. && error < loss {
+                    loss = error;
+                    signal = self.features[i] * xy;
+                }
+            }
+        }
+        signal < 0.
     }
 }
 #[cfg(test)]

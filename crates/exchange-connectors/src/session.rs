@@ -2129,6 +2129,9 @@ impl DecisionWorker {
                 // Linux nice is per thread: the event thread goes first.
                 crate::model_lifecycle::lower_priority();
                 use crate::model_lifecycle::resource_pressure::{check_solver_memory, with_solver_memory};
+                mm_core::control::select::DECISION_HEADROOM.set(Some(
+                    crate::model_lifecycle::resource_pressure::unreserved_memory_headroom,
+                ));
                 mm_core::control::select::DECISION_SCRATCH_RELEASE.set(Some(
                     crate::model_lifecycle::resource_pressure::release_solver_scratch,
                 ));

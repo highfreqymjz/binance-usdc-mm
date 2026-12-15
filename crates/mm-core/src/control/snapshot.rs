@@ -8,7 +8,9 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Quote advantage and ranking margins use the final published continuation.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 141;
+// The value operator and price response conditioning changed. Legacy
+// snapshots can still be decoded for replay but cannot authorize sends.
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 142;
 
 /// One settlement on the committed decision clock: its signed rate as a
 /// point law and its support.
@@ -138,18 +140,9 @@ pub struct LocalContinuation {
     /// covers the continuation's validity.
     #[serde(deserialize_with = "Option::deserialize")]
     pub released: Option<super::publication::ReleasedTable>,
-    /// The measured b_state of this release (final design §7,
-    /// d_mem = ⌊B/b_state⌋): the bytes admitted through the release's
-    /// resource budget (`ResourceLimitedWork::admitted_bytes`) per
-    /// published table state (its leaves). Actual basis: the admissions of
-    /// the whole release, every solve of its partition refinement and its
-    /// disposal segment summed (not a peak), over the published states only
-    /// (the disposal rows are solved, not published), so it usually
-    /// overstates the per-state memory several times and d_mem is
-    /// conservative. It is not a constructed upper bound: the allocation of
-    /// the published table itself (`PublishedValue::table`) is not admitted
-    /// through the budget, and §7's double buffer is not counted. None
-    /// without a release (the exact settled flat policy solves nothing).
+    /// Peak simultaneous solver reservations per delivered row. Includes
+    /// transient work, excludes independent resident state. Diagnostic
+    /// only, never a substitute for host admission or an RSS bound.
     #[serde(deserialize_with = "Option::deserialize")]
     pub solve_bytes_per_state: Option<f64>,
 }
@@ -575,6 +568,6 @@ impl ControlSnapshot {
     /// `lead_ns` the measured solve and delivery cost (no fixed fraction of
     /// H). This is a scheduling trigger. Installation must still check H.
     pub fn renewal_due(&self, now_ns: u64, lead_ns: u64) -> bool {
-        self.valid_until_ns.saturating_sub(now_ns) <= lead_ns
+        self.schema_version != SNAPSHOT_SCHEMA_VERSION || self.valid_until_ns.saturating_sub(now_ns) <= lead_ns
     }
 }

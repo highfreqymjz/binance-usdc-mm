@@ -39,6 +39,42 @@ pub(crate) struct FundingSettlement {
     pub point_rate: f64,
 }
 
+pub(crate) fn calendar(
+    funding: &super::snapshot::HorizonFundingEvidence, now_ns: u64,
+    rolling: bool, work: &mut dyn SolverWork,
+) -> Result<Vec<FundingSettlement>> {
+    // Cursor zero is the committed cut. Its release calendar starts
+    // after that cut and contains only boundaries through T_g.
+    // Both schedules are latest first. Preserve the certified order
+    // and reject invalid input before pricing rather than sorting it.
+    let count = funding.settlements.len().checked_add(funding.disposal.len())
+        .ok_or("Funding calendar size overflow")?;
+    if rolling && count != 0 {
+        return Err("a rolling release has a Funding settlement before its disposal cutoff".into());
+    }
+    if count != 0 {
+        reserve_solver_items::<FundingSettlement>(work, count)?;
+    }
+    let mut settlements = Vec::with_capacity(count);
+    let mut previous = now_ns;
+    for settlement in funding.settlements.iter().rev().chain(funding.disposal.iter().rev()) {
+        work.charge(1)?;
+        if settlement.earliest_ns <= previous || settlement.latest_ns < settlement.earliest_ns
+            || settlement.latest_ns > funding.disposal_cutoff_ns
+        {
+            return Err("Unknown: unordered or uncovered Funding window in the release".into());
+        }
+        settlements.push(FundingSettlement {
+            at_ns: settlement.latest_ns,
+            window_ns: settlement.latest_ns - settlement.earliest_ns,
+            rate: settlement.rate,
+            point_rate: settlement.point_rate,
+        });
+        previous = settlement.latest_ns;
+    }
+    Ok(settlements)
+}
+
 pub(crate) struct ReleaseInputs<'a> {
     pub first_frontier: bool,
     pub protective: bool,
@@ -3046,10 +3082,12 @@ pub(crate) fn live_support(
 ) -> Result<ReleasedTable> {
     let table = continuation.released.as_ref().ok_or("Unknown: missing operating mandate")?;
     let funding = continuation.funding_evidence.as_ref().ok_or("Unknown: missing Funding evidence")?;
-    if !table.rolling || !funding.settlements.is_empty() || !funding.disposal.is_empty()
-        || exposure.baseline.is_empty() || exposure.candidates.is_empty() {
-        return Err("Unknown: no homogeneous local support".into());
+    if exposure.baseline.is_empty() || exposure.candidates.is_empty() {
+        return Err("Unknown: no admissible local support".into());
     }
+    // Calendar releases keep absolute breakpoints. A window already
+    // reached needs fresh reconciled facts, never an inferred payment.
+    let settlements = calendar(funding, cut.now_ns, table.rolling, work)?;
     let shift = continuation.calendar_shift_ns(cut.now_ns);
     let advance = |t: u64| t.checked_add(shift).ok_or("local calendar overflow");
     let bridge_ns = advance(table.bridge_ns)?;
@@ -3083,7 +3121,7 @@ pub(crate) fn live_support(
         baseline: &exposure.baseline, candidates: &exposure.candidates, publication_reserve_ns: 0,
         refine_ranking: false, incumbent: None, same_bookings: false, wealth,
         exposure_ended: exposure.ended.as_deref(), now_ns: cut.now_ns, operating_end_ns,
-        bridge_ns, cutoff_ns, funding: &[], budget, rolling: true, reference: &reference,
+        bridge_ns, cutoff_ns, funding: &settlements, budget, rolling: table.rolling, reference: &reference,
     };
     reference_wealth(&inputs)?;
     let mut shared = SharedOrdinary::build(&inputs, work)?;

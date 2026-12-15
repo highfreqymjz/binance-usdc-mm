@@ -1349,6 +1349,7 @@ struct MarketInputs {
     model: Arc<Model>,
     book: crate::facts::Book,
     own_displayed: Arc<BTreeMap<(i64, i64), i128>>,
+    certain: Arc<BTreeMap<(i64, i64), i128>>,
     gap: bool,
 }
 
@@ -1357,6 +1358,8 @@ impl MarketInputs {
         Arc::ptr_eq(&self.model, &other.model)
             && self.book.shares_queue_depth(&other.book)
             && Arc::ptr_eq(&self.own_displayed, &other.own_displayed)
+            && Arc::ptr_eq(&self.certain, &other.certain)
+            && self.book.epoch == other.book.epoch
             && self.gap == other.gap
     }
 }
@@ -3249,35 +3252,7 @@ impl State {
         if bridge_ns <= now_ns {
             return Err("Unknown: the release's validity ends at its cut".into());
         }
-        // Cursor zero is the committed cut. Its release calendar starts
-        // after that cut and contains only boundaries through T_g.
-        // Both schedules are latest first. Preserve the certified order
-        // and reject invalid input before pricing rather than sorting it.
-        let count = funding.settlements.len().checked_add(funding.disposal.len())
-            .ok_or("Funding calendar size overflow")?;
-        if rolling && count != 0 {
-            return Err("a rolling release has a Funding settlement before its disposal cutoff".into());
-        }
-        if count != 0 {
-            crate::control::inventory::reserve_solver_items::<publication::FundingSettlement>(work, count)?;
-        }
-        let mut settlements = Vec::with_capacity(count);
-        let mut previous = now_ns;
-        for settlement in funding.settlements.iter().rev().chain(funding.disposal.iter().rev()) {
-            work.charge(1)?;
-            if settlement.earliest_ns <= previous || settlement.latest_ns < settlement.earliest_ns
-                || settlement.latest_ns > funding.disposal_cutoff_ns
-            {
-                return Err("Unknown: unordered or uncovered Funding window in the release".into());
-            }
-            settlements.push(publication::FundingSettlement {
-                at_ns: settlement.latest_ns,
-                window_ns: settlement.latest_ns - settlement.earliest_ns,
-                rate: settlement.rate,
-                point_rate: settlement.point_rate,
-            });
-            previous = settlement.latest_ns;
-        }
+        let settlements = publication::calendar(funding, now_ns, rolling, work)?;
         let parameters = &model.market.parameters;
         // Learner owns partition selection. Evidence without identifiable
         // regimes projects onto a single box.
@@ -3377,7 +3352,7 @@ impl State {
         // the previous solve could only price Keep.
         // A cold start should include the first single legs and their
         // joint plan, even if neither single leg has positive advantage.
-        // Renewal still expands the prefix, with no permanent plan cap.
+        // Renewals rotate complete supports. Never accumulate the size lattice.
         let sides = decision_law.domain.quote_sides.iter().filter(|&&enabled| enabled).count();
         let shell = (1usize << sides).saturating_sub(1).max(1);
         // After a booking the inventory/wealth root changed, even on
@@ -3397,24 +3372,13 @@ impl State {
                         || condition != old.solve.condition_leaf || order_root != old.solve.order_root)));
         // After a successful breadth pass, spend the next compatible
         // renewal on its unresolved frontier before widening again.
-        let refine_frontier = incumbent.is_some_and(|old| same_bookings && old.solve.widened
+        let refine_frontier = incumbent.is_some_and(|old| same_bookings && !old.solve.widened
             && old.solve.stages.unresolved_candidates > 0
             && old.solve.ordinary_cache.as_ref().is_some_and(|c| c.identity == row_identity));
-        let prefix = incumbent.map_or(shell, |old| {
-            let solve = old.solve;
-            let progress = if !reprice && !refine_frontier && same_bookings && solve.baseline_valued && solve.stages.positive_candidates == 0 {
-                // Count decisions, not graph rows. One candidate may reach
-                // many stopped packets and many candidates can share one.
-                // Do not widen on unresolved censored reads alone.
-                let blocked = solve.stages.stopped_unresolved_candidates;
-                solve.candidates_valued.saturating_sub(blocked).min(solve.candidates_total)
-            } else { 0 };
-            solve.candidates_total.saturating_add(progress).max(shell)
-        });
-        // When widening a compatible unresolved window, keep its old
-        // support in the new problem. Advancing the cursor here used to
-        // throw away precisely the rows whose uncertainty needed work.
-        // If breadth stalls, rotate so a partial prefix cannot starve others.
+        // Keep at most one proposal per enabled nonempty subset of
+        // sides plus the incumbent. The saved cursor covers the remaining
+        // lots over successive solves, even if every proposal was valued.
+        let prefix = shell.saturating_add(usize::from(previous_winner.is_some()));
         let search_start = incumbent.filter(|_| same_bookings).and_then(|old| {
             // The refused attempt's cursor cannot replace the incumbent
             // support on a mandatory repricing pass.
@@ -3422,9 +3386,8 @@ impl State {
             if old.solve.retry_cursor.is_some() {
                 return old.solve.retry_cursor;
             }
-            if (refine_frontier || prefix > old.solve.candidates_total) && old.solve.stages.unresolved_candidates > 0
+            if refine_frontier && old.solve.stages.unresolved_candidates > 0
                 && old.solve.ordinary_cache.as_ref().is_some_and(|c| c.identity == row_identity)
-                && (refine_frontier || !old.solve.exposure_complete)
                 && old.solve.candidates_total >= shell
             {
                 old.table.search_start
@@ -3475,9 +3438,8 @@ impl State {
         let prior_values = incumbent.filter(|_| same_bookings && graph_identity.is_some())
             .and_then(|old| old.solve.ordinary_cache.as_ref());
         let prior_rows = prior_values.filter(|cache| Some(&cache.identity) == graph_identity.as_ref());
-        let widened = same_bookings && prior_rows.is_some_and(|cache| cache.carry.is_some())
-            && incumbent.is_some_and(|old| exposure.candidates.len() > old.solve.candidates_total
-                && old.table.search_start == search_start && old.solve.stages.unresolved_candidates > 0);
+        let widened = refine_frontier && prior_rows.is_some()
+            && incumbent.is_some_and(|old| old.table.search_start == search_start);
         let inputs = publication::ReleaseInputs {
             first_frontier: false,
             protective: self.exit_tier() == ExitTier::Reduce,
@@ -4115,6 +4077,7 @@ impl State {
         }
         let inputs = MarketInputs {
             own_displayed: self.own_displayed_index()?.totals.clone(),
+            certain: self.own_displayed_index()?.certain.clone(),
             book: self.book.clone(),
             gap: self.has_model_input_gap() || self.has_depth_gap(),
             model,
@@ -4132,6 +4095,7 @@ impl State {
             market.degrade("identified public trade history or depth gap");
         } else {
             market.observe_book(&inputs.model.market, &inputs.book, &inputs.own_displayed)?;
+            if inputs.own_displayed != inputs.certain { market.flow = None; }
         }
         self.market_inputs = Some(inputs);
         Ok(())
@@ -8396,6 +8360,9 @@ impl State {
                     return Err("model switch lacks covered market memory".into());
                 }
                 market.advance(previous_law, *now_ns)?;
+                if previous_law.features != model.market.features {
+                    market.flow = None;
+                }
                 market.model_sha256 = model.sha256()?;
                 self.model_epoch = self.model_epoch.checked_add(1).ok_or("model epoch overflow")?;
                 self.model = Some(Arc::clone(model));
