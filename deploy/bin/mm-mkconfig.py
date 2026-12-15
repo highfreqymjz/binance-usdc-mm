@@ -4,10 +4,15 @@
 usage: mm-mkconfig.py --venue binance --symbol SOLUSDC [--bin PATH]
                       --out DIR --policy PATH
 
-First installation only. Read operating bounds from the release policy.
+Without upgrade flags, provision a fresh instance. Upgrade modes validate
+the existing instance offline using the incoming release's CLI.
 The runtime normalizes exchange filters, costs, limits and account evidence.
 """
 import argparse
+import hashlib
+from pathlib import Path
+import runpy
+import stat
 import re
 import shutil
 import subprocess
@@ -78,33 +83,103 @@ def bootstrap(limits, last_rest, ws):
             "readings": [reading(last_rest["source"], last_rest["counters"]), reading(ws, ws["counters"])]}
 
 
-def publish_config(directory, config, binary, venue, symbol):
-    target = os.path.join(directory, "config.json")
-    with tempfile.NamedTemporaryFile(mode="w", dir=directory, prefix=".config-", delete=False) as output:
-        temp_path = output.name
-        try:
-            json.dump(config, output, indent=1)
-            output.write("\n")
-            output.flush()
-            os.fchmod(output.fileno(), 0o640)
-            os.fsync(output.fileno())
-            check = subprocess.run([binary, "--venue", venue, "--environment", "live",
-                                    "--symbol", symbol, "--maximum-bytes", str(os.fstat(output.fileno()).st_size),
-                                    "validate-execution", "--config", temp_path], stdout=subprocess.PIPE)
-            if check.returncode:
-                raise Refused("runtime rejected the generated configuration")
-            try:
-                os.link(temp_path, target)
-            except FileExistsError as error:
-                raise Refused(f"{target} already exists") from error
-        finally:
-            if os.path.lexists(temp_path):
-                os.unlink(temp_path)
-    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+def validate_config(binary, venue, symbol, path, size):
+    check = subprocess.run([binary, "--venue", venue, "--environment", "live",
+                            "--symbol", symbol, "--maximum-bytes", str(size),
+                            "validate-execution", "--config", path], stdout=subprocess.PIPE)
+    if check.returncode:
+        raise Refused("runtime rejected the instance configuration")
+
+
+def sync_directory(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def publish_config(directory, config, binary, venue, symbol):
+    target = os.path.join(directory, "config.json")
+    with tempfile.NamedTemporaryFile(mode="w", dir=directory, prefix=".config-") as output:
+        json.dump(config, output, indent=1, allow_nan=False)
+        output.write("\n")
+        output.flush()
+        os.fchmod(output.fileno(), 0o640)
+        os.fsync(output.fileno())
+        validate_config(binary, venue, symbol, output.name, os.fstat(output.fileno()).st_size)
+        try:
+            os.link(output.name, target)
+        except FileExistsError as error:
+            raise Refused(f"{target} already exists") from error
+    sync_directory(directory)
+
+
+# Only deployment understands removed fields. The running service accepts
+# exactly the current schema and never substitutes a first-install config.
+RETIRED_SCHEDULING = {
+    "maximum_drain_ms", "idle_park_ms", "status_interval_ms", "exclusive_window_lookahead_ms",
+    "renewal_retry_ms", "stream_read_batch", "watchdog_poll_ms",
+}
+
+
+def upgrade(args, directory):
+    release = Path(__file__).resolve().parents[1]
+    manifest = runpy.run_path(str(release / "bin/mm-release-manifest.py"))
+    if (Path(args.bin).resolve() != release / "bin/exchange-connectors"
+            or Path(args.policy).resolve() != release / "live.json"
+            or os.path.realpath(directory) != directory):
+        raise Refused("upgrade requires the installed release and an unaliased instance")
+    path = Path(directory) / "config.json"
+    info = path.lstat()
+    original = manifest["approved_config"](release, path)
+    config = json.loads(original, object_pairs_hook=manifest["unique_object"])
+    policy = json.loads((release / "live.json").read_bytes(), object_pairs_hook=manifest["unique_object"])
+    execution = config["execution"]
+    if any(Path(config[key]).parent != path.parent for key in ("core_wal", "stop_file")):
+        raise Refused("instance paths disagree with deployment")
+    if "scheduling" not in execution:
+        execution["scheduling"] = policy["scheduling"]
+        changed = True
+    else:
+        schedule = execution["scheduling"]
+        if not isinstance(schedule, dict):
+            raise Refused("invalid execution.scheduling")
+        changed = bool(RETIRED_SCHEDULING.intersection(schedule))
+        for field in RETIRED_SCHEDULING:
+            schedule.pop(field, None)
+    if set(execution["scheduling"]) != set(policy["scheduling"]):
+        raise Refused("incomplete or unknown scheduling fields")
+    candidate = (json.dumps(config, indent=1, allow_nan=False) + "\n").encode() if changed else original
+    if len(candidate) > policy["maximum_record_bytes"]:
+        raise Refused("upgraded config exceeds the launcher's byte bound")
+    # Bind both the input and exact reviewed output across the stop.
+    token = hashlib.sha256(original).hexdigest() + ":" + hashlib.sha256(candidate).hexdigest()
+    if args.apply_upgrade is not None and args.apply_upgrade != token:
+        raise Refused("instance configuration changed since preflight")
+    if changed and (info.st_nlink != 1 or info.st_uid != os.geteuid() or info.st_gid != os.getegid()):
+        raise Refused("cannot safely replace a linked or differently owned config")
+    if not changed:
+        validate_config(args.bin, args.venue, args.symbol, path, len(original))
+        if manifest["approved_config"](release, path) != original:
+            raise Refused("config changed during validation")
+        return token
+    with tempfile.NamedTemporaryFile(dir=directory, prefix=".upgrade-", delete=False) as output:
+        temp = Path(output.name)
+        try:
+            output.write(candidate)
+            output.flush()
+            os.fchmod(output.fileno(), stat.S_IMODE(info.st_mode))
+            os.fsync(output.fileno())
+            validate_config(args.bin, args.venue, args.symbol, temp, len(candidate))
+            if manifest["approved_config"](release, path) != original or path.lstat().st_ctime_ns != info.st_ctime_ns:
+                raise Refused("config changed during validation")
+            if args.apply_upgrade is not None:
+                os.replace(temp, path)
+                sync_directory(directory)
+        finally:
+            temp.unlink(missing_ok=True)
+    return token
 
 
 # Binance USDⓈ-M reports trade commissions with 8 decimal places.
@@ -244,9 +319,15 @@ def main(argv=None):
     ap.add_argument("--bin", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "exchange-connectors"), help="installed runtime executable")
     ap.add_argument("--out", required=True)
     ap.add_argument("--policy", required=True, help="release live policy JSON")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--check-upgrade", action="store_true", help="validate an existing instance offline")
+    mode.add_argument("--apply-upgrade", metavar="DIGEST_PAIR", help="publish the checked config while stopped")
     a = ap.parse_args(argv)
     try:
         out = os.path.abspath(a.out)
+        if a.check_upgrade or a.apply_upgrade is not None:
+            print(upgrade(a, out))
+            return 0
         os.makedirs(out, mode=0o750, exist_ok=True)
         print(json.dumps(prepare_live(a, out), indent=1))
     except Refused as e:

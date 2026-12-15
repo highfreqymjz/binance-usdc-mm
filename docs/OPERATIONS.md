@@ -8,7 +8,7 @@
 
 **配置格式。** 当前版本需要显式提供 WAL 尾部策略和分段大小、执行模式、启动额度读数、节流参数及完整日志配置。首次安装使用同版 `mm-mkconfig.py`。已有实例缺字段时拒绝加载，保留原账本、授权和未结责任。学习检查点只接受 v34（内部 schema 14）。
 
-**执行调度配置。** 发布包根目录的 [live.json](../deploy/live.json) 纳入发布清单校验。`mm-deploy.sh start` 仅在首次初始化时通过 `--policy` 传入该文件。已有实例升级前需在原配置的 `execution` 下显式提供 `scheduling`，字段与同版发布策略的 `scheduling` 一致。保留原有身份、历史起点、授权和 WAL，不用首次初始化覆盖旧实例。更新后按新文件摘要核对 Trader 和 Watchdog 的配置。
+**执行调度配置。** 首次安装由发布包的 [live.json](../deploy/live.json) 和交易所读数生成配置。已有实例使用 `mm-deploy.sh update`。部署脚本在停机前用目标版本的 `validate-execution` 离线校验候选配置，记录原文件与候选文件的 SHA-256。切换前复核原文件，切换后由同版脚本再次核验两份摘要。需要修改时，仅在 Trader 和 Watchdog 均停止后原子替换。旧配置若完全没有 `execution.scheduling`，部署脚本从已核验的发布策略导入整段。已有该段则保留仍有效的实例值，删除已退役字段。缺少部分必需字段、出现未知字段或摘要改变都会中止。配置转换不访问交易所，不改账户、授权、历史起点或 WAL。
 
 | 字段 | 用途 |
 | --- | --- |
@@ -16,7 +16,7 @@
 | `maximum_unconverged_cycles`、`maximum_recovery_backoff_ms` | 账户快照持续不一致时的停机阈值和退避上限 |
 | `watchdog_maximum_source_records` | 接管时允许读取的源日志记录上限 |
 
-升级时删除旧版的批量、等待、状态刷新、窗口提前量、续期重试和看门狗轮询字段。行情按连接数、心跳期限和实际帧耗时分配读取时间，主循环按剩余交付时间和本轮记录耗时让出。请求窗口覆盖准入期限，续期服从交易所冷却和计费窗口。看门狗按预检与租约期限唤醒。状态文件与运行日志共用发布周期。状态套接字只接受同版客户端发送的标准请求帧。
+部署脚本自动删除旧版的批量、等待、状态刷新、窗口提前量、续期重试和看门狗轮询字段。行情按连接数、心跳期限和实际帧耗时分配读取时间，主循环按剩余交付时间和本轮记录耗时让出。请求窗口覆盖准入期限，续期服从交易所冷却和计费窗口。看门狗按预检与租约期限唤醒。状态文件与运行日志共用发布周期。状态套接字只接受同版客户端发送的标准请求帧。
 
 **升级时的接口变化。** 启动器传递本次核验的配置长度。直接运行命令时，在子命令前按输入类型传入 `--maximum-bytes`，网络或本地套接字还需 `--timeout-ms`。配置文件使用核验时的字节数，WAL 使用实例的 `maximum_record_bytes`。查询交易所须提供 `--state-dir`，监视须提供 `--interval-ms`。控制命令须提供 `--input`，只接受 Trip 或 TripReduce。读取状态用 `status`。状态计算失败时文件和套接字都报告错误，不能把错误当作空仓证明。
 
@@ -216,7 +216,7 @@ watchdog 预检、状态检查和 WAL 分叉使用同一检查点书签读取逻
 | `bash deploy/bin/mm-deploy.sh stop HOST` | 撤单、reduce-only 清仓至零、核账后停机。仅本次 systemd 调用的可信 receipt、干净且平仓且无接管才停 Watchdog，否则保持保护；已停止/失败且 Watchdog 正在接管的实例按现有 switch/handback 规则处理。 |
 | `bash deploy/bin/mm-deploy.sh restart HOST` | stop 后 start。 |
 | `bash deploy/bin/mm-deploy.sh status HOST` | 当前发布、服务、内存与最近停机报告。 |
-| `bash deploy/bin/mm-deploy.sh update HOST OUT_DIR --toolchain VERSION` | 从干净源码构建、上传并校验，先在目标机预装，再比较新旧持久版本。Core 状态格式不匹配时在停机前退出。模型或快照升级仅在本次停机回执匹配、旧程序严格验链、确认空仓且零挂单零在途、无交还及其他停机责任后才切换。切换后复核同一 WAL 头，锁定并删除已退役的主日志、分段及检查点，最后同步目录。保留账户配置和核账身份。旧格式不交给新程序。相同版本继续原 WAL，拒绝降级。按新程序声明的文件名清理过期学习缓存。 |
+| `bash deploy/bin/mm-deploy.sh update HOST OUT_DIR --toolchain VERSION` | 从干净源码构建、上传并校验，在目标机预装后核对持久格式，并在停机前用目标程序校验已有实例的配置。Core 状态格式不匹配时在停机前退出。模型或快照升级仅在本次停机回执匹配、旧程序严格验链、确认空仓且零挂单零在途、无交还及其他停机责任后才切换。切换后复核同一 WAL 头，锁定并删除已退役的主日志、分段及检查点，最后同步目录。保留账户配置和核账身份。旧格式不交给新程序。相同版本继续原 WAL，拒绝降级。按新程序声明的文件名清理过期学习缓存。 |
 
 人工解除停机统一用 `clear-halt`：`compliance --state-dir DIR --sha256 SHA256` 封存复核过的合规文件；`request-cooldown --config CONFIG --blocked-until-ms MS --note NOTE` 在停机且持有 WAL 写锁时解除匹配的冷却；`operator --config CONFIG --halt REASON --confirm-halt REASON --note NOTE` 仅解除 `external_algo_order` 或 `margin_call`，解除后重新核账。
 

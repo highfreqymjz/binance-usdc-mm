@@ -32,11 +32,11 @@ bash deploy/bin/mm-deploy.sh status  "$TARGET_HOST"
 bash deploy/bin/mm-deploy.sh update  "$TARGET_HOST" "$BUILD_OUTPUT" --toolchain "$RUST_VERSION"
 ```
 
-- `start`：首次启动在 `/var/lib/mm/mm` 由 `mm-mkconfig.py --policy` 读取发布包的 [live.json](live.json) 和交易所证据生成配置（新实例，inception 取首次账户配置请求的时间，双边报价，停止时 reduce-only 处置）；之后的启动恢复同一 WAL 与状态。旧实例需要在原配置中补齐 [execution.scheduling](../docs/OPERATIONS.md)，缺字段时拒绝加载。存在 `emergency/core.wal` 或 `handback.pending` 时由启动脚本执行可续交还：验证应急 WAL/checkpoint、复制并核对 head、保留旧账本、交还旧写入租约后恢复核账；不手工删除 WAL，不在责任未明时强行启动。
+- `start`：首次启动在 `/var/lib/mm/mm` 由 `mm-mkconfig.py --policy` 读取发布包的 [live.json](live.json) 和交易所证据生成配置（新实例，inception 取首次账户配置请求的时间，双边报价，停止时 reduce-only 处置）；之后的启动恢复同一 WAL 与状态。已有实例由同版部署脚本处理 [execution.scheduling](../docs/OPERATIONS.md)，无需手改配置或重建实例。存在 `emergency/core.wal` 或 `handback.pending` 时由启动脚本执行可续交还：验证应急 WAL/checkpoint、复制并核对 head、保留旧账本、交还旧写入租约后恢复核账；不手工删除 WAL，不在责任未明时强行启动。
 - `stop`：撤单、reduce-only 清仓至零、核账后退出；仅本次 systemd 调用的可信停止 receipt、干净且平仓且无接管才停止 Watchdog，否则保留保护。
-- `restart`：stop 后 start。
+- `restart` 在停机前校验配置。交还完成后复核摘要，按需更新调度字段，再启动服务。
 - `status`：当前发布、两个服务的状态/CPU/内存与最近停机报告。
-- `update` 从干净源码构建、上传并校验，先在目标机预装，再比较新旧持久版本。Core 状态格式不匹配时在停机前退出。模型或快照升级仅在本次停机回执匹配、旧程序严格验链、确认空仓且零挂单零在途、无交还及其他停机责任后才切换。切换后复核同一 WAL 头，锁定并删除已退役的主日志、分段及检查点，最后同步目录。保留账户配置和核账身份。旧格式不交给新程序。相同版本继续原 WAL，拒绝降级。按新程序声明的文件名清理过期学习缓存。
+- `update` 从干净源码构建、上传并校验，在目标机预装后核对持久格式，用待发布程序离线校验配置。仅当原配置与候选配置都和预检摘要一致时才发布变更。Core 状态格式不匹配时在停机前退出。模型或快照升级仅在本次停机回执匹配、旧程序严格验链、确认空仓且零挂单零在途、无交还及其他停机责任后才切换。切换后复核同一 WAL 头，锁定并删除已退役的主日志、分段及检查点，最后同步目录。保留账户配置和核账身份。旧格式不交给新程序。相同版本继续原 WAL，拒绝降级。按新程序声明的文件名清理过期学习缓存。
 
 ### 启动与交还的失败语义
 

@@ -51,6 +51,7 @@ if [[ $1 != status ]]; then
   flock -n 9 || { echo "another mm operation is in progress" >&2; exit 75; }
 fi
 protect_on_exit=0
+checked_config=
 restore_protection() {
   local rc=$?
   trap - EXIT
@@ -265,17 +266,56 @@ handback() {
   echo "watchdog takeover handed back at record $head; primary segments archived in $archive"
 }
 
+# Always run the release's own parser as the service user. No live discovery
+# is performed for an existing config, including on a cold restart.
+instance_config() {
+  local release_bin=$1 venue symbol
+  shift
+  venue=$(as_mm printenv VENUE)
+  symbol=$(as_mm printenv SYMBOL)
+  [[ $(as_mm printenv ENVIRONMENT) == live ]] || { echo "ENVIRONMENT must be live" >&2; return 78; }
+  as_mm python3 -I "$release_bin/mm-mkconfig.py" --policy "$release_bin/../live.json" \
+      --venue "$venue" --symbol "$symbol" --out "$dir" "$@"
+}
+
+check_instance() {
+  checked_config=$(instance_config "$1" --check-upgrade)
+  [[ $checked_config =~ ^[0-9a-f]{64}:[0-9a-f]{64}$ ]] || { echo "invalid config preflight result" >&2; return 78; }
+}
+
+verify_instance() {
+  local current
+  current=$(as_mm sha256sum -- "$dir/config.json")
+  [[ ${current%% *} == "${checked_config%:*}" ]] || { echo "config changed since preflight" >&2; return 78; }
+}
+
+apply_instance() {
+  local unit state
+  for unit in "$real" "$watchdog"; do
+    state=$(systemctl show --property=ActiveState --value "$unit")
+    [[ $state == inactive || $state == failed ]] || { echo "cannot replace config while $unit is $state" >&2; return 78; }
+  done
+  instance_config "$1" --apply-upgrade "$checked_config" >/dev/null
+}
+
 do_start() {
   protect_on_exit=1
   [[ -f $env ]] || { echo "missing $env (VENUE, SYMBOL, ENVIRONMENT=live, credentials)" >&2; exit 78; }
   if [[ ! -f $dir/config.json ]]; then
     install -d -o mm -g mm -m 0750 "$dir"
-    symbol=$(as_mm printenv SYMBOL)
-    venue=$(as_mm printenv VENUE)
-    as_mm python3 -I "$bin/mm-mkconfig.py" --policy "$bin/../live.json" --venue "$venue" --symbol "$symbol" --out "$dir"
+    instance_config "$bin"
+  elif [[ -z $checked_config ]]; then
+    check_instance "$bin"
   fi
   if [[ -e $dir/emergency/core.wal || -f $dir/handback.pending ]]; then
     handback
+  fi
+  if [[ -n $checked_config ]]; then
+    if [[ ${checked_config%:*} != "${checked_config#*:}" ]]; then
+      apply_instance "$bin"
+    else
+      verify_instance
+    fi
   fi
   start_primary
   systemctl start "$watchdog"
@@ -367,7 +407,7 @@ do_status() {
 
 # Versions of the persistent formats of a binary, as one JSON line.
 versions() {
-  "$1" --venue binance --environment live --symbol VERSIONS versions
+  "$1" --venue "$(as_mm printenv VENUE)" --environment live --symbol "$(as_mm printenv SYMBOL)" versions
 }
 
 # Compare the installed bytes before interrupting either authority.
@@ -501,6 +541,9 @@ stage_release() {
   outgoing=$bin
   if [[ $state == existing ]]; then outgoing=$(realpath -e -- "$bin"); fi
   read -r checkpoint reset_learning retire <<< "$result"
+  if [[ $state == existing ]]; then
+    check_instance "$staged/bin"
+  fi
 }
 
 operation=$1
@@ -508,7 +551,10 @@ shift
 case $operation in
   start) do_start ;;
   stop) do_stop ;;
-  restart) do_stop; do_start ;;
+  restart)
+    if [[ -f $dir/config.json ]]; then check_instance "$bin"; fi
+    do_stop
+    do_start ;;
   status) do_status ;;
   # A takeover is handed back before the install, which runs with every mm
   # unit stopped. The trap remains armed from handback through startup.
@@ -520,7 +566,12 @@ case $operation in
       handback
     fi
     retire_ledger check
+    if [[ -n $checked_config ]]; then verify_instance; fi
     bash "$staged/bin/mm-release-install.sh" --release "$staged" --switch
+    if [[ -n $checked_config ]]; then
+      apply_instance "$staged/bin"
+      checked_config="${checked_config#*:}:${checked_config#*:}"
+    fi
     cleanup_learning "$checkpoint" "$reset_learning"
     bin="$outgoing" retire_ledger delete
     do_start ;;
