@@ -2394,12 +2394,19 @@ impl JointRows {
     /// The second column identifies one reachable uncertified dependency
     /// per refused root. Reuse the reverse-graph fill cursor for it.
     pub(crate) fn certified(&self, boundary: &[bool], work: &mut dyn SolverWork) -> Result<(Vec<bool>, Vec<usize>)> {
-        crate::control::inventory::with_workspace(work, |(mask, cause): &(Vec<bool>, Vec<usize>)| {
-            crate::control::inventory::vec_heap(mask).saturating_add(crate::control::inventory::vec_heap(cause))
-        }, |work| self.reverse_certification(boundary, work))
+        self.certified_with(boundary, |_| true, work)
     }
 
-    fn reverse_certification(&self, boundary: &[bool], work: &mut dyn SolverWork) -> Result<(Vec<bool>, Vec<usize>)> {
+    /// A built row can still lack an endpoint or violate the assumptions
+    /// of a particular operator. Invalidate only its reverse closure.
+    pub(crate) fn certified_with(&self, boundary: &[bool], built: impl Fn(usize) -> bool,
+        work: &mut dyn SolverWork) -> Result<(Vec<bool>, Vec<usize>)> {
+        crate::control::inventory::with_workspace(work, |(mask, cause): &(Vec<bool>, Vec<usize>)| {
+            crate::control::inventory::vec_heap(mask).saturating_add(crate::control::inventory::vec_heap(cause))
+        }, |work| self.reverse_certification(boundary, built, work))
+    }
+
+    fn reverse_certification(&self, boundary: &[bool], built: impl Fn(usize) -> bool, work: &mut dyn SolverWork) -> Result<(Vec<bool>, Vec<usize>)> {
         let n = self.len();
         if boundary.len() != n {
             return Err("boundary certificate mask does not match the rows".into());
@@ -2428,7 +2435,7 @@ impl JointRows {
         let mut certified = vec![true; n];
         let mut stack = Vec::with_capacity(n);
         stack.extend((0..n).filter(|&i| match self.status[i] {
-            RowStatus::Built => false,
+            RowStatus::Built => !built(i),
             RowStatus::Unbuilt | RowStatus::StoppedPrint => !boundary[i],
             RowStatus::Missing(_) => true,
         }));

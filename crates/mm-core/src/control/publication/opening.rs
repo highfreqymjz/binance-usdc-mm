@@ -43,13 +43,13 @@ struct Phase {
 }
 
 struct Values {
-    scores: Vec<I>,
+    scores: Vec<Option<I>>,
     second: I,
 }
 
 fn evaluate(
     rows: &[Row],
-    ends: &[Cash],
+    ends: &[Option<Cash>],
     wealth: I,
     duration: I,
     work: &mut dyn SolverWork,
@@ -58,11 +58,14 @@ fn evaluate(
         return Err("invalid opening support".into());
     }
     duration.validate()?;
-    let mut scores = buffer(rows.len(), zero(), work)?;
+    let mut scores = buffer(rows.len(), None, work)?;
     let mut slots = buffer(rows.len(), None, work)?;
     let mut count = 0usize;
     let mut links = 0usize;
     for (i, row) in rows.iter().enumerate() {
+        if ends[i].is_none() {
+            continue;
+        }
         work.charge(row.marks.len() + 1)?;
         if row.flow != zero() {
             return Err("nonzero pre-exit running cash".into());
@@ -73,6 +76,9 @@ fn evaluate(
         }
         for e in &row.marks {
             e.validate(rows.len())?;
+            if ends[e.target].is_none() {
+                return Err("opening certification omitted a reachable successor".into());
+            }
             if !rows[e.target].marks.is_empty() {
                 if e.first != zero() || e.second != zero() {
                     return Err("paid transient opening".into());
@@ -91,10 +97,14 @@ fn evaluate(
     let mut hull = zero();
     let mut second = zero();
     for (i, row) in rows.iter().enumerate() {
+        if ends[i].is_none() {
+            continue;
+        }
         work.charge(row.marks.len() + 1)?;
-        let terminal = ends[i].utility(wealth)?;
-        scores[i] = terminal;
-        second = second.hull(ends[i].second);
+        let end = ends[i].ok_or("missing opening terminal")?;
+        let terminal = end.utility(wealth)?;
+        scores[i] = Some(terminal);
+        second = second.hull(end.second);
         if row.marks.is_empty() {
             continue;
         }
@@ -109,7 +119,7 @@ fn evaluate(
             if let Some(target) = slots[e.target] {
                 moves.push((target, e.rate_bounds));
             } else {
-                let cash = conditional(e, ends[e.target])?;
+                let cash = conditional(e, ends[e.target].ok_or("missing opening successor")?)?;
                 let utility = cash.utility(wealth)?;
                 second = second.hull(cash.second);
                 hull = hull.hull(utility);
@@ -130,7 +140,7 @@ fn evaluate(
     if moves.is_empty() {
         for p in &phases {
             let (stay, held, _) = crate::control::absorption::truncated_clock(duration, p.rate)?;
-            scores[p.root] = p.terminal.mul(stay)?.weighted(held, p.paid)?;
+            scores[p.root] = Some(p.terminal.mul(stay)?.weighted(held, p.paid)?);
         }
         return Ok(Values { scores, second });
     }
@@ -180,10 +190,11 @@ fn evaluate(
         {
             for ((p, sum), [value, survival]) in phases.iter().zip(&sums).zip(&current) {
                 let error = timing.add(span.mul(tail)?.mul(*survival)?)?.upper;
-                scores[p.root] = sum
-                    .weighted(tail, *value)?
-                    .add(I::new(-error, error)?)?
-                    .clamp(hull.lower, hull.upper)?;
+                scores[p.root] = Some(
+                    sum.weighted(tail, *value)?
+                        .add(I::new(-error, error)?)?
+                        .clamp(hull.lower, hull.upper)?,
+                );
             }
             break;
         }
@@ -224,75 +235,75 @@ impl Cut {
         if !project_opening(inputs) || !continuous_reference(inputs) {
             return Err("Unknown: unsupported opening calendar".into());
         }
-        for stage in inputs
-            .baseline
-            .iter()
-            .chain(inputs.candidates.iter().flatten())
-        {
-            work.charge(stage.states.len() + 1)?;
-            if (stage.error != 0. && !stage.support_only)
-                || stage
-                    .states
-                    .iter()
-                    .any(|b| b.cash != zero() || b.wealth != Some(inputs.wealth))
-            {
-                return Err("Unknown: unsupported opening wealth or mass".into());
-            }
-        }
         let rows = shared.rows.reward_rows()?;
         let physical = &shared.representatives;
-        if rows.len() != physical.len() {
+        if rows.len() != physical.len() || rows.len() != shared.rows.status.len() {
             return Err("Unknown: opening rows incomplete".into());
         }
-        let mut readable = 0;
+        // A first-exit certificate never substitutes for a missing command
+        // phase. Propagate missing evidence through the generator's CSR.
+        let boundary = boundary_certificates(inputs, &shared.rows, physical, inputs.now_ns, work)?;
+        let at_end = boundary_window(inputs, inputs.operating_end_ns)?;
+        let mut ends = buffer(rows.len(), None, work)?;
+        let mut complete = true;
         for (i, row) in rows.iter().enumerate() {
             work.charge(1 + row.marks.len())?;
             let node = &physical.nodes[i];
             let state = node.state();
             let built = shared.rows.status[i] == RowStatus::Built;
-            if node.exposure > 0. {
-                if !built {
-                    return Err("Unknown: unbuilt opening root".into());
-                }
-                readable += 1;
-            }
-            if !built && inputs.law.silent_depth(&state) {
-                return Err("Unknown: incomplete opening command chain".into());
-            }
-            if matches!(shared.rows.status[i], RowStatus::Missing(_))
+            let silent = inputs.law.silent_depth(&state);
+            if (!built && (silent || !row.marks.is_empty()))
+                || matches!(shared.rows.status[i], RowStatus::Missing(_))
                 || row.flow != zero()
-                || (built && !row.settled && !inputs.law.silent_depth(&state))
+                || (built && !row.settled && !silent)
                 || row.marks.iter().any(|e| {
-                    !rows[e.target].marks.is_empty() && (e.first != zero() || e.second != zero())
+                    rows.get(e.target).is_none_or(|r| {
+                        !r.marks.is_empty() && (e.first != zero() || e.second != zero())
+                    })
                 })
             {
-                return Err("Unknown: unsupported opening transition".into());
+                complete = false;
+                continue;
+            }
+            let cert = if built {
+                let before = work.refusals();
+                match inputs
+                    .law
+                    .boundary_certificate(&state, at_end, inputs, work)
+                {
+                    Err(reason)
+                        if reason.starts_with("Unknown:") && !work.refused_since(before) =>
+                    {
+                        None
+                    }
+                    other => other?,
+                }
+            } else {
+                boundary[i]
+            };
+            if let Some(cert) = cert {
+                cert.validate()?;
+                ends[i] = Some(cert.moments);
+            } else {
+                complete = false;
             }
         }
-        // Preserve the ordinary endpoint for survivors, the first-exit
-        // envelope for stopped marks and the same no-free-settlement rule.
-        let boundary = boundary_certificates(inputs, &shared.rows, physical, inputs.now_ns, work)?;
-        let at_end = boundary_window(inputs, inputs.operating_end_ns)?;
-        reserve_solver_items::<Cash>(work, rows.len())?;
-        let mut ends = Vec::with_capacity(rows.len());
-        for (i, b) in boundary.iter().enumerate() {
-            work.charge(1)?;
-            let cert = if shared.rows.status[i] == RowStatus::Built {
-                inputs
-                    .law
-                    .boundary_certificate(&physical.nodes[i].state(), at_end, inputs, work)?
-            } else {
-                *b
-            };
-            let Some(cert) = cert else {
-                drop_buffer(work, ends);
-                drop_buffer(work, boundary);
-                return Err("Unknown: uncertified opening boundary".into());
-            };
-            cert.validate()?;
-            ends.push(cert.moments);
-        }
         drop_buffer(work, boundary);
+        if !complete {
+            let mut valid = buffer(rows.len(), false, work)?;
+            for (v, end) in valid.iter_mut().zip(&ends) {
+                *v = end.is_some();
+            }
+            let (keep, cause) = shared.rows.certified_with(&valid, |i| valid[i], work)?;
+            drop_buffer(work, valid);
+            drop_buffer(work, cause);
+            for (end, ok) in ends.iter_mut().zip(&keep) {
+                if !ok {
+                    *end = None;
+                }
+            }
+            drop_buffer(work, keep);
+        }
         let duration = disposal_duration(inputs.now_ns, inputs.operating_end_ns)?;
         let mut values = with_workspace(
             work,
@@ -302,20 +313,39 @@ impl Cut {
         drop_buffer(work, ends);
         // Continuous memory and the projected law share a mandate. Cover
         // both at each physical root, without a second valuation pass.
-        if let Some(counts) = merged {
-            let window = boundary_window(inputs, inputs.now_ns)?;
-            for (i, node) in physical.nodes.iter().enumerate() {
-                work.charge(1)?;
-                if node.exposure <= 0. {
+        let mut readable = 0;
+        let window = boundary_window(inputs, inputs.now_ns)?;
+        for (i, node) in physical.nodes.iter().enumerate() {
+            work.charge(1)?;
+            if node.exposure <= 0. || shared.rows.status[i] != RowStatus::Built {
+                values.scores[i] = None;
+                continue;
+            }
+            let Some(score) = values.scores[i] else {
+                continue;
+            };
+            if let Some(counts) = merged {
+                let before = work.refusals();
+                let bound =
+                    match inputs
+                        .law
+                        .merged_root(&node.state(), window, inputs, counts, work)
+                    {
+                        Err(reason)
+                            if reason.starts_with("Unknown:") && !work.refused_since(before) =>
+                        {
+                            None
+                        }
+                        other => other?,
+                    };
+                let Some(bound) = bound else {
+                    values.scores[i] = None;
                     continue;
-                }
-                let bound = inputs
-                    .law
-                    .merged_root(&node.state(), window, inputs, counts, work)?
-                    .ok_or("Unknown: missing opening continuous memory bound")?;
-                values.scores[i] = values.scores[i].hull(bound.utility(inputs.wealth)?);
+                };
+                values.scores[i] = Some(score.hull(bound.utility(inputs.wealth)?));
                 values.second = values.second.hull(bound.second);
             }
+            readable += 1;
         }
         Ok(Self {
             representatives: Arc::clone(physical),
@@ -359,7 +389,8 @@ impl Cut {
                 cash: b.cash,
                 second: self.values.second,
                 mass: I::point(b.mass),
-                utility: self.values.scores[row],
+                utility: self.values.scores[row]
+                    .ok_or("Unknown: uncertified opening dependency")?,
             });
         }
         ValueRead::mix(&self.scope, atoms, f64::INFINITY)
@@ -393,7 +424,7 @@ mod tests {
     fn solve(rows: &[Row], cash: &[f64], t: f64) -> Values {
         let ends = cash
             .iter()
-            .map(|&x| Cash::deterministic(I::point(x)).unwrap())
+            .map(|&x| Some(Cash::deterministic(I::point(x)).unwrap()))
             .collect::<Vec<_>>();
         evaluate(
             rows,
@@ -422,7 +453,7 @@ mod tests {
                 cash: zero(),
                 second: values.second,
                 mass: I::point(1.),
-                utility: values.scores[row],
+                utility: values.scores[row].unwrap(),
             };
             score_read(&staged, ValueRead::mix(&scope, vec![payoff], f64::INFINITY)).unwrap()
         };
@@ -525,6 +556,75 @@ mod tests {
                 reference: &reference,
             };
             let mut work = 10_000_000usize;
+            if pending {
+                // The two-sided Post can reach a short fill after both
+                // commands resolve. A bid-only Post cannot. Invalidate
+                // only that exit and its complete reverse closure.
+                let mut bid = state;
+                bid.core.pending[1] = None;
+                let both = stage(state);
+                let single = stage(bid);
+                let batch = [vec![both.clone()], vec![single.clone()]];
+                let mixed = ReleaseInputs {
+                    candidates: &batch,
+                    ..inputs
+                };
+                let mut graph = SharedOrdinary::build(&mixed, &mut work).unwrap();
+                let full = Cut::build(&graph, &mixed, None, &mut work).unwrap();
+                let before = full.read(&single, now).unwrap().value;
+                assert!(full.read(&both, now).is_ok());
+                let lost = graph
+                    .representatives
+                    .nodes
+                    .iter()
+                    .position(|node| {
+                        let s = node.state();
+                        s.print_exit
+                            && s.core.inventory < 0
+                            && s.core.pending.iter().all(Option::is_none)
+                    })
+                    .unwrap();
+                Arc::get_mut(&mut graph.rows).unwrap().status[lost] =
+                    RowStatus::Missing("missing short continuation".into());
+                let partial = Cut::build(&graph, &mixed, None, &mut work).unwrap();
+                assert_eq!(partial.len(), 2);
+                assert!(partial.read(&baseline[0], now).is_ok());
+                assert!(partial.read(&both, now).is_err());
+                let select = |cut: &Cut| {
+                    use crate::control::decide::{Exposure, LocalScan};
+                    let plans = LocalScan::staged_posts(&[
+                        baseline[0].clone(),
+                        both.clone(),
+                        single.clone(),
+                    ]);
+                    let exposure = Exposure {
+                        proposals: vec![],
+                        baseline: baseline.to_vec(),
+                        candidates: batch.to_vec(),
+                        wealth: Some(wealth),
+                        ended: None,
+                        interrupted: false,
+                    };
+                    plans.read(exposure, cut, now, &mut 1_000_000usize)
+                };
+                let selection = select(&partial).unwrap();
+                assert_eq!(selection.valued_count, 2);
+                assert_eq!(selection.omitted_count, 1);
+                assert!(selection.choice.is_none());
+                let after = partial.read(&single, now).unwrap().value;
+                assert!(after.lower <= before.upper && after.upper >= before.lower);
+                let mut joint = single.clone();
+                joint.states.extend_from_slice(&both.states);
+                assert!(partial.read(&joint, now).is_err());
+                joint.states[1].mass = 0.;
+                assert_eq!(partial.read(&joint, now).unwrap().value, after);
+                let keep = graph.representatives.index(&idle).unwrap();
+                Arc::get_mut(&mut graph.rows).unwrap().status[keep] =
+                    RowStatus::Missing("missing Keep".into());
+                let lost_keep = Cut::build(&graph, &mixed, None, &mut work).unwrap();
+                assert!(lost_keep.read(&baseline[0], now).is_err());
+                assert!(matches!(select(&lost_keep),Err(e) if e.starts_with("Unknown:")));
+            }
             let graph = SharedOrdinary::build(&inputs, &mut work).unwrap();
             let rows = graph.rows.reward_rows().unwrap();
             let root = graph.representatives.index(&state).unwrap();
@@ -688,7 +788,14 @@ mod tests {
             second: I::new(0., 400.).unwrap(),
         };
         let bound = paired(
-            &evaluate(&rows, &ends, I::point(100.), I::point(0.1), &mut 10000usize).unwrap(),
+            &evaluate(
+                &rows,
+                &ends.map(Some),
+                I::point(100.),
+                I::point(0.1),
+                &mut 10000usize,
+            )
+            .unwrap(),
         );
         for payoff in [-22., 100. * 0.2_f64.ln_1p()] {
             assert!(
@@ -704,7 +811,7 @@ mod tests {
         assert!(
             evaluate(
                 &rows,
-                &[Cash::deterministic(zero()).unwrap(); 3],
+                &[Some(Cash::deterministic(zero()).unwrap()); 3],
                 I::point(100.),
                 I::point(0.1),
                 &mut 1000usize

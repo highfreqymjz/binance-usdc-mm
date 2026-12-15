@@ -1108,6 +1108,35 @@ pub(crate) struct LocalScan {
 }
 
 impl LocalScan {
+    #[cfg(test)]
+    pub(crate) fn staged_posts(stages: &[Staged]) -> Self {
+        let mut scan = Self::new();
+        for stage in stages {
+            let mut plan = Plan::default();
+            let mut legs = Vec::new();
+            for (i, pending) in stage.states[0].state.core.pending.iter().enumerate() {
+                let Some(post) = pending else { continue };
+                assert_eq!(post.kind, CommandKind::Post);
+                let order = post.replacement.unwrap();
+                let side = if i == 0 { 1 } else { -1 };
+                let lots = i64::try_from(order.lots).unwrap();
+                legs.push(JointLeg::Post { side, price_ticks: order.price_ticks, lots });
+                plan.commands.push(Command { id: post.id, action: Action::Post {
+                    key: post.key, side, price: order.price_ticks, lots,
+                }});
+            }
+            plan.validate().unwrap();
+            let keep = plan.commands.is_empty();
+            scan.plans.push(Candidate {
+                label_style: if keep { CandidateLabelStyle::Wait } else { CandidateLabelStyle::Action },
+                kind: if keep { CandidateKind::Keep } else { CandidateKind::Joint { legs } },
+                plan, risk_increasing: !keep,
+            });
+        }
+        scan.coverage.valued = stages.len() as u64;
+        scan
+    }
+
     pub(super) fn new() -> Self {
         Self { plans: Vec::new(), selector: Selector::new(), coverage: Coverage::default() }
     }
