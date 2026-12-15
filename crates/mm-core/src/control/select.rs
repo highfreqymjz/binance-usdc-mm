@@ -413,11 +413,10 @@ impl Omission {
 #[serde(deny_unknown_fields)]
 pub struct Evaluated {
     pub candidate: Candidate,
-    /// J(a) − J(Keep/Wait): the candidate's total advantage over the
-    /// baseline on the common finite-horizon objective, money. Never a rate.
-    /// A point when every command outcome has a point law; otherwise its
-    /// envelope over the support of the unknown outcome masses, each end
-    /// paired with the baseline under the same masses
+    /// Dimensionless expected utility difference against Keep/Wait.
+    /// Multiply by the common positive cut wealth to express it in money.
+    /// Includes numerical enclosures even when command masses are known.
+    /// Unknown delivery laws retain the envelope of matched scenarios
     /// (`Decision::outcome_support`).
     pub score: Interval,
     pub elapsed_seconds: Interval,
@@ -838,7 +837,7 @@ pub struct Decision {
     pub live_status: Option<LiveStatus>,
 }
 
-/// A live winner's action-difference interval under the shared declared
+/// A live winner's dimensionless utility difference under the shared declared
 /// model, including local successor support and its numerical enclosure.
 /// The action is admissible only when the lower endpoint is positive.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

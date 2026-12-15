@@ -1489,6 +1489,15 @@ mod cut_tests {
     use super::super::publication::{CommonRead, Payoff};
     use std::sync::Arc;
 
+    #[test]
+    fn unknown_delivery_retains_adverse_single_leg_even_with_positive_joint() {
+        let stages = [0.008, -0.001, 0.002];
+        let (a,e) = delivery_bounds(&stages,&[0.],|v,k| Ok((*v-*k,0.)),|e|e).unwrap();
+        let envelope = score_interval(a,e).unwrap();
+        assert!(envelope.contains(stages[0]) && envelope.contains(stages[1]));
+        assert!(envelope.lower < 0. && envelope.upper > 0.);
+    }
+
     fn plan(scope: &Arc<()>, source: &Arc<()>, swapped: bool, bonus: f64) -> PlanValue {
         // Same two latent queues. In the candidate their physical sort
         // order reverses. The common unknown law can be any mixture.

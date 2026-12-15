@@ -1291,3 +1291,35 @@ fn finite_remainder_preserves_recurrent_chain() {
     assert!(side.unwrap().iter().all(|s| s[0].contains(1./3.)));
     assert!(stages.poisson_steps < 200);
 }
+
+#[test]
+fn equal_cash_moments_can_reverse_utility_against_keep() {
+    // Both distributions have mean m and variance 1e-4. A two-moment
+    // reader must cover both signs, even with exact continuation cash.
+    let m = 0.0000497;
+    let exact = |a, b, p: f64| {
+        finite_utility(Interval::point(m + a)).unwrap().scale(p).unwrap()
+            .add(finite_utility(Interval::point(m + b)).unwrap().scale(1. - p).unwrap()).unwrap()
+    };
+    let left = exact(-0.01, 0.01, 0.5);
+    let right = exact(-0.005, 0.02, 0.8);
+    assert!(left.upper < 0. && right.lower > 0.);
+    let envelope = RewardMoments {
+        mean: Interval::point(m),
+        second: Interval::point(m*m + 0.0001),
+    }.utility(Interval::point(1.)).unwrap();
+    assert!(envelope.lower <= left.lower && right.upper <= envelope.upper);
+}
+
+#[test]
+fn conditional_continuation_preserves_cash_cross_term() {
+    let branch = |a, h| RewardMoments::deterministic(Interval::point(h)).unwrap()
+        .shifted(Interval::point(a)).unwrap();
+    // Identical marginals for stage cash and continuation, different pairing.
+    for sign in [-1., 1.] {
+        let paired = branch(sign,sign);
+        let offset = branch(sign,-sign);
+        assert!(paired.second.contains(4.) && offset.second.contains(0.));
+        assert!(paired.second.lower > offset.second.upper);
+    }
+}
