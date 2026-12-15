@@ -330,6 +330,14 @@ pub(crate) fn vec_heap<T>(vector: &Vec<T>) -> u64 {
     u64::try_from(vector.capacity().saturating_mul(std::mem::size_of::<T>())).unwrap_or(u64::MAX)
 }
 
+/// Release only a uniquely owned vector whose full capacity was
+/// admitted to this solver. Nested allocations have separate owners.
+pub(crate) fn drop_buffer<T>(work: &mut dyn SolverWork, buffer: Vec<T>) {
+    let held = vec_heap(&buffer);
+    drop(buffer);
+    work.release_scratch(held);
+}
+
 /// Heap bytes of a String's buffer, exact.
 pub(crate) fn string_heap(text: &String) -> u64 {
     u64::try_from(text.capacity()).unwrap_or(u64::MAX)

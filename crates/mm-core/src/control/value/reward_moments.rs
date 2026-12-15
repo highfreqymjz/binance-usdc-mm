@@ -194,6 +194,9 @@ impl RewardEdge {
 
 #[derive(Clone, Debug)]
 pub struct RewardRow {
+    /// Policy-final physical row. A zero inventory alone does not
+    /// establish this while orders or unreported trades remain.
+    pub(crate) settled: bool,
     /// Absolute BBO and signed lots. A change of anchor is never an
     /// invisible jump, even if the current cash happens to be zero.
     pub price: Option<(Option<[i64; 2]>, i64)>,
@@ -340,9 +343,10 @@ pub(crate) fn uniformize(
     stages: &mut crate::control::publication::ReleaseStages,
     work: &mut dyn crate::control::inventory::SolverWork,
 ) -> Result<(Vec<Option<RewardMoments>>, PoissonMomentError)> {
-    uniformize_grid_with(generator, terminal, &[seconds], tolerance, inherited, None, stages, work)?.0
-        .pop()
-        .ok_or("missing reward moment result".into())
+    let (mut nodes, _) = uniformize_grid_with(generator, terminal, &[seconds], tolerance, inherited, None, stages, work)?;
+    let result = nodes.pop();
+    crate::control::inventory::drop_buffer(work, nodes);
+    result.ok_or("missing reward moment result".into())
 }
 
 /// Rows that reach (or are) a row whose terminal is None: reverse

@@ -9,7 +9,7 @@ mod rolling;
 pub(crate) use rolling::Carry;
 use std::sync::Arc;
 use super::interval::Interval;
-use super::inventory::{SolverWork, reserve_solver_items};
+use super::inventory::{SolverWork, drop_buffer, grow_buffer, reserve_solver_items};
 use super::kernel::generator::{
     JointRows, ModelState, Observable, Representatives,
     RowEconomics,
@@ -211,6 +211,9 @@ pub struct ReleaseStages {
     pub release_window: Option<super::absorption::Window>,
     #[serde(skip_serializing_if="Option::is_none")]
     pub disposal_window: Option<super::absorption::Window>,
+    /// Calendar-wide release at the same nominal Funding epochs used by cash.
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub calendar_release: Option<super::absorption::Calendar>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub expansion_stop: Option<super::kernel::generator::ExpansionStop>,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -1567,6 +1570,7 @@ struct ContinuationStrip {
     destinations: Arc<Vec<Option<usize>>>,
     rows: JointRows,
     end: DisposalMomentCut,
+    end_calendar: Option<super::absorption::Calendar>,
     tolerance: super::value::reward_moments::RewardMoments,
 }
 
@@ -1691,10 +1695,6 @@ fn moment_disposal(
     if continuous_reference(inputs) {
         return inventory_end(inputs, ordinary, ordinary_rows, work, stages);
     }
-    let boundaries = || inputs.funding.iter().enumerate().filter(|(_, event)| {
-        event.at_ns > inputs.bridge_ns && event.at_ns <= inputs.cutoff_ns
-    });
-
     let cursor = inputs.funding.partition_point(|event| event.at_ns <= inputs.bridge_ns);
     let at_settlement = cursor > 0 && inputs.funding[cursor - 1].at_ns == inputs.bridge_ns;
     let reference = reference_wealth(inputs)?;
@@ -1705,6 +1705,9 @@ fn moment_disposal(
         stages.reused_continuations = stages.reused_continuations.saturating_add(1);
         let (moments, poisson) = uniformize(&saved.rows, &saved.end.moments,
             disposal_duration(inputs.bridge_ns, saved.end_ns)?, saved.tolerance, saved.end.poisson, stages, work)?;
+        stages.calendar_release = super::absorption::calendar(saved.end_calendar,
+            saved.rows.reward_rows()?, |_| false, disposal_duration(inputs.bridge_ns,saved.end_ns)?,
+            false, inputs.contract, work);
         let physical = DisposalMomentCut {
             moments: Arc::new(moments), poisson, timing_path_cash: saved.end.timing_path_cash, timing_mean_cash: saved.end.timing_mean_cash,
         };
@@ -1784,23 +1787,23 @@ fn moment_disposal(
     let minimum_wealth = reference.lower;
     // Split only for time propagation and Funding. Never turn a
     // numerical cut into a cancellation or a protective reduction.
-    let mut cuts: Vec<(u64, Option<(usize, &FundingSettlement)>)> = boundaries()
-        .map(|(ordinal, event)| (event.at_ns, Some((ordinal, event))))
-        .collect();
+    let last = inputs.funding.partition_point(|e| e.at_ns <= inputs.cutoff_ns);
+    let events = inputs.funding.get(cursor..last).ok_or("reversed disposal calendar")?;
     let at = inputs.operating_end_ns;
-    if !inputs.protective && inputs.bridge_ns < at && at < inputs.cutoff_ns
-        && !cuts.iter().any(|&(cut, _)| cut == at)
-    {
-        let index = cuts.partition_point(|&(cut, _)| cut < at);
-        cuts.insert(index, (at, None));
-    }
-    let first_end = cuts.first().map_or(inputs.cutoff_ns, |cut| cut.0);
+    let split = events.partition_point(|e| e.at_ns < at);
+    let insert = !inputs.protective && inputs.bridge_ns < at && at < inputs.cutoff_ns
+        && events.get(split).is_none_or(|event| event.at_ns != at);
+    let timed = |index: usize| (events[index].at_ns, Some((cursor + index, &events[index])));
+    let cuts = (0..split).map(timed)
+        .chain(insert.then_some((at, None)))
+        .chain((split..events.len()).map(timed));
+    let first_end = cuts.clone().next().map_or(inputs.cutoff_ns, |cut| cut.0);
     // A moving settlement window can cross a different H. Never reuse
     // its timing certificate without repeating that overlap check.
-    let reusable = deferred.is_empty() && !at_settlement && cuts.iter().all(|(_, event)| event.is_none_or(|(_, e)| e.window_ns == 0));
-    let segment_count = cuts.len().checked_add(1).ok_or("disposal segment count overflow")?;
-    reserve_solver_items::<DisposalRewardSegment>(work, segment_count)?;
-    let mut segments = Vec::with_capacity(segment_count);
+    let reusable = deferred.is_empty() && !at_settlement && events.iter().all(|event| event.window_ns == 0);
+    let segment_count = events.len().checked_add(1 + usize::from(insert)).ok_or("disposal segment count overflow")?;
+    let mut segments = Vec::<DisposalRewardSegment>::new();
+    grow_buffer(work, &mut segments, segment_count, "disposal calendar allocation failed")?;
     let mut piece_start = inputs.bridge_ns;
     let mut timing_path_cash = Interval::point(0.0);
     let mut timing_mean_cash = Interval::point(0.0);
@@ -1827,8 +1830,8 @@ fn moment_disposal(
         let boundary = boundary_certificates(inputs, &rows, &physical, piece_start, work)?;
         let (certified, _) = certified_rows(&rows, &boundary, false, work)?;
         let mut next = Representatives::priced(inputs.economics, None)?;
-        reserve_solver_items::<Option<(usize, Interval)>>(work, physical.len())?;
-        let mut funding = Vec::with_capacity(physical.len());
+        let mut funding = Vec::new();
+        grow_buffer(work, &mut funding, physical.len(), "Funding jump allocation failed")?;
         let mut timing_range: Option<Interval> = None;
         for (index, node) in physical.nodes.iter().enumerate() {
             work.charge(1)?;
@@ -1874,8 +1877,7 @@ fn moment_disposal(
         // After the final jump, keep the Maker obligations. A deadline
         // with no time left cannot certify an outstanding generation.
         let left = boundary_window(inputs, piece_start)?;
-        reserve_solver_items::<Option<RewardMoments>>(work, physical.len())?;
-        moments.reserve_exact(physical.len());
+        grow_buffer(work, &mut moments, physical.len(), "terminal moment allocation failed")?;
         for node in &physical.nodes {
             let state = node.state();
             let before = work.refusals();
@@ -1899,8 +1901,7 @@ fn moment_disposal(
         )?;
         let boundary = boundary_certificates(inputs, &rows, &physical, piece_start, work)?;
         let (certified, _) = certified_rows(&rows, &boundary, false, work)?;
-        reserve_solver_items::<Option<RewardMoments>>(work, physical.len())?;
-        moments.reserve_exact(physical.len());
+        grow_buffer(work, &mut moments, physical.len(), "terminal moment allocation failed")?;
         for (index, node) in physical.nodes.iter().enumerate() {
             work.charge(1)?;
             // A boundary row's terminal is set from its certificate below.
@@ -1923,14 +1924,16 @@ fn moment_disposal(
                 certified[i] && (m.is_some() || boundary[i].is_some()))
         {
             reserve_solver_items::<bool>(work, physical.len())?;
-            final_settlement = Some(physical.nodes.iter()
-                .enumerate().map(|(i, node)| boundary[i].is_some() || super::terminal::settled_wealth_is_final(&node.state().core)).collect::<Vec<_>>());
+            final_settlement = Some(rows.reward_rows()?.iter()
+                .enumerate().map(|(i, row)| boundary[i].is_some() || row.settled).collect::<Vec<_>>());
         }
         segments.push(DisposalRewardSegment {
             rows, duration: disposal_duration(piece_start, inputs.cutoff_ns)?, funding: Vec::new(),
             boundary, certified,
         });
     }
+    let end_ns = if inputs.protective && !physical.nodes.is_empty() { inputs.cutoff_ns } else { piece_start };
+    stages.calendar_release = Some(super::absorption::Calendar::end(end_ns));
     for segment in &segments {
         stages.disposal_states = stages.disposal_states.saturating_add(segment.rows.status.len());
         stages.disposal_edges = stages.disposal_edges.saturating_add(segment.rows.column.len());
@@ -1945,12 +1948,13 @@ fn moment_disposal(
         second: Interval::point(delta.mul(wealth)?.mul(wealth)?.lower),
     };
     let mut poisson = super::value::reward_moments::PoissonMomentError::default();
+    let calendar_storage = vec_heap(&segments);
     for (index, segment) in segments.into_iter().enumerate().rev() {
         if !segment.funding.is_empty() {
-            reserve_solver_items::<Option<RewardMoments>>(work, segment.funding.len())?;
-            let mut jumped_moments = Vec::with_capacity(segment.funding.len());
+            let mut jumped_moments = Vec::new();
+            grow_buffer(work, &mut jumped_moments, segment.funding.len(), "Funding moments allocation failed")?;
             let mut cash_hull = zero;
-            for transition in segment.funding {
+            for &transition in &segment.funding {
                 work.charge(1)?;
                 let Some((target, cash)) = transition else {
                     jumped_moments.push(None);
@@ -1959,9 +1963,11 @@ fn moment_disposal(
                 jumped_moments.push(moments[target].map(|after: RewardMoments| after.shifted(cash)).transpose()?);
                 cash_hull = cash_hull.hull(cash);
             }
+            drop_buffer(work, moments);
             moments = jumped_moments;
             poisson = poisson.shifted(cash_hull)?;
         }
+        drop_buffer(work, segment.funding);
         apply_boundary(&segment.boundary, &segment.certified, &mut moments, work)?;
         let fixed = final_settlement.take();
         let accelerated = if let Some(settled) = fixed.as_ref() {
@@ -1971,31 +1977,46 @@ fn moment_disposal(
             Some(values) => (values, poisson),
             None => uniformize(&segment.rows, &moments, segment.duration, tolerance, poisson, stages, work)?,
         };
-        if stages.disposal_absorption.is_none() && let Some(settled) = fixed {
-            stages.disposal_window = super::absorption::window(segment.rows.reward_rows()?,
-                &settled, segment.duration, inputs.contract, &segment.boundary, work);
+        if let Some(settled) = fixed {
+            if stages.disposal_absorption.is_none() {
+                stages.disposal_window = super::absorption::window(segment.rows.reward_rows()?,
+                    &settled, segment.duration, inputs.contract, &segment.boundary, work);
+            }
+            drop_buffer(work, settled);
         }
+        let end_calendar = stages.calendar_release;
+        stages.calendar_release = super::absorption::calendar(end_calendar, segment.rows.reward_rows()?,
+            |i| segment.boundary[i].is_some() || !segment.certified[i],
+            segment.duration, false, inputs.contract, work);
+        drop_buffer(work, segment.boundary);
+        drop_buffer(work, segment.certified);
         if index == 0 && reusable && segment.rows.status.iter().all(|status|
             *status == super::kernel::generator::RowStatus::Built)
         {
             *strip = Some(ContinuationStrip {
-                cursor, absorbing: absorbs(inputs), end_ns: first_end, seeds,
+                cursor, absorbing: absorbs(inputs), end_ns: first_end, seeds, end_calendar,
                 destinations: Arc::clone(&destinations), rows: segment.rows, tolerance,
                 end: DisposalMomentCut { moments: Arc::new(moments), poisson, timing_path_cash, timing_mean_cash },
             });
+        } else {
+            drop_buffer(work, moments);
         }
         (moments, poisson) = propagated;
     }
+    work.release_scratch(calendar_storage);
     if !deferred.is_empty() {
+        if let Some(clock) = &mut stages.calendar_release { clock.defer(deferred.len()); }
         stages.certified_switch_boundaries = stages.certified_switch_boundaries.saturating_add(deferred.len());
         if seeds == 0 { seeds = deferred.len(); }
         let map = Arc::get_mut(&mut destinations).ok_or("shared deferred switch destinations")?;
-        reserve_solver_items::<Option<RewardMoments>>(work, deferred.len())?;
-        moments.try_reserve_exact(deferred.len()).map_err(|_| "switch moment allocation failed")?;
+        let total = moments.len().checked_add(deferred.len()).ok_or("switch moment size overflow")?;
+        grow_buffer(work, &mut moments, total, "switch moment allocation failed")?;
+        let storage = vec_heap(&deferred);
         for (i, value) in deferred {
             map[i] = Some(moments.len());
             moments.push(Some(value));
         }
+        work.release_scratch(storage);
     }
     let physical = DisposalMomentCut { moments: Arc::new(moments), poisson, timing_path_cash, timing_mean_cash };
     disposal_read(physical, destinations, seeds, reference, work)
@@ -2318,10 +2339,7 @@ fn ordinary_moment_piece(
         let settled = {
             reserve_solver_items::<bool>(work, kept.len())?;
             (0..kept.len()).map(|i| {
-                if boundary[i].is_some() { return true; }
-                if !marked[i].marks.is_empty() { return false; }
-                let state = physical(i);
-                super::terminal::settled_wealth_is_final(&state.core)
+                boundary[i].is_some() || marked[i].settled
             }).collect::<Vec<_>>()
         };
         stages.absorption = None;
@@ -2572,6 +2590,12 @@ fn ordinary_moment_piece(
     if !interpolation_error.is_finite() {
         return Ok(None);
     }
+    // When H is only an observation boundary the same generator
+    // continues through T. Count that physical interval just once.
+    let continuous = continuous_reference(inputs);
+    let clock = if continuous { disposal_duration(start_ns, inputs.operating_end_ns)? } else { duration };
+    stages.calendar_release = super::absorption::calendar(stages.calendar_release, marked,
+        |i| boundary[i].is_some() || missing[i], clock, !continuous && later.is_none(), inputs.contract, work);
     let start = if start_ns > inputs.now_ns {
         let boundary = moment_nodes.last().ok_or("missing calendar boundary")?;
         Some(OrdinaryMomentCut {
@@ -3062,6 +3086,7 @@ impl SharedOrdinary {
         let tail_budget = if inputs.rolling {
             inputs.budget.min((inputs.budget * inputs.budget).max(f64::EPSILON.sqrt()))
         } else { inputs.budget };
+        stages.calendar_release = Some(super::absorption::Calendar::end(candidate.operating_end_ns));
         let disposal_started = std::time::Instant::now();
         let disposal = moment_disposal(&candidate, &representatives, &self.rows, tail_budget, &mut self.strip, work, stages);
         stages.disposal_ns = stages.disposal_ns.saturating_add(elapsed_ns(disposal_started));
@@ -3073,6 +3098,11 @@ impl SharedOrdinary {
         stages.propagation_ns = stages.propagation_ns.saturating_add(elapsed_ns(propagation_started));
         let pieces = evaluated.map_err(|reason| format!("{reason} (ordinary propagation)"))?
             .ok_or("Unknown: ordinary reward moments not certified")?;
+        stages.calendar_release = stages.calendar_release.and_then(|mut report| {
+            if report.transient_rows == 0 { return None; }
+            report.finish(inputs.now_ns, inputs.funding).ok()?;
+            Some(report)
+        });
         for piece in &pieces {
             stages.time_nodes = stages.time_nodes.saturating_add(piece.moments.nodes.len());
         }

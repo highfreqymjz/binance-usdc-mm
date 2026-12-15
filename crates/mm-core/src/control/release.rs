@@ -95,7 +95,7 @@ fn after_ordinary(mut state: ModelState) -> ModelState {
 
 impl ReactivePolicy for DisposalPolicy<'_> {
     fn wealth_is_final(&self, state: &super::kernel::joint_fill::State) -> bool {
-        super::terminal::wealth_is_final(state)
+        super::terminal::settled_wealth_is_final(state)
     }
 
     fn continuation_state(&self, state: ModelState) -> ModelState {

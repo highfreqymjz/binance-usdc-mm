@@ -125,3 +125,9 @@
 `proved_post_refusals_scored` 单列已提交、回执证实零成交且进入执行预测评分的新单拒绝数。它们属于已发送计划的成交预测分母，未进入 `post_outcomes` 中以确认挂单为分母的成交率。证据不足的拒单及未知发送不作为零成交评分。
 
 同一结束帧只构造一个按价格、主动方向和交易编号排序的成交范围索引。多个标签共享读取。检查点反序列化可能展开共享结构，`print_checkpoint_capacity_bytes` 按各标签独占数组容量求和，仅代表数组负载。容量不足影响的标签记入 `print_storage_censored`。索引中的交易编号区间内部仍不证明唯一归属。
+
+## 跨日历释放区间
+
+`stages.calendar_release` 按最终入选的候选报告从 `start_ns` 到 `through_ns` 的连续时段。`pieces` 为反向传递的段数，`funding_events` 为期间结算次数，`uncertain_funding_epochs` 为名义时刻有偏移窗口的次数。报告使用名义时间，不能用它推断实际结算毫秒级次序。缺段、算术不一致或没有可读瞬态行时不报数。
+
+`survival` 表示一直留在已建模瞬态内的概率范围，`first_boundary` 表示先到达未解边界的概率范围，`unresolved` 同时覆盖两项。`restricted_seconds`、`restricted_second_seconds_squared` 和 `restricted_notional_seconds` 分别以秒、秒平方、结算货币乘秒计。所有区间覆盖初始段各瞬态入口，行数仅描述初始段。它们和单段最慢行报告的统计对象不同。截止时仍在险的路径不算结清。区间不代表逐单精确分布或实际退出成本。

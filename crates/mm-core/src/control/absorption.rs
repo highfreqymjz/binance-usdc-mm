@@ -444,12 +444,8 @@ fn first_change(
                 transient = transient.add(edge.rate_bounds)?;
             }
         }
-        let stay = horizon.mul(rate)?.scale(-1.)?.exp()?.probability()?;
-        let first = if rate.upper == 0. {
-            horizon
-        } else {
-            one.sub(stay)?.div_positive(rate)?.max(zero).min(horizon)
-        };
+        let (stay, first, first_second) = truncated_clock(horizon, rate)?;
+        let square = horizon.square()?;
         let stopped = stop.mul(first)?.probability()?;
         let moved = transient.mul(first)?.probability()?;
         let fixed_mass = exit.add(stop)?.mul(first)?.probability()?;
@@ -460,20 +456,6 @@ fn first_change(
             stay.add(stopped)?.lower,
             one.sub(exit.mul(first)?)?.upper.min(1.),
         )?);
-        // E[min(J,T)^2] = 2 (E[min(J,T)] - T exp(-rT)) / r.
-        // Intersect with Jensen and the no-change witness at tiny rT.
-        let square = horizon.square()?;
-        let first_second = if rate.upper == 0. {
-            square
-        } else {
-            first
-                .sub(horizon.mul(stay)?)?
-                .scale(2.)?
-                .div_positive(rate)?
-                .max(stay.mul(square)?)
-                .max(first.square()?)
-                .min(square)
-        };
         held = held.max(first);
         second = second.max(first_second);
         // Only a transient change can add time beyond the first jump.
@@ -523,4 +505,268 @@ pub(super) fn window(
         work.recovered();
     }
     result
+}
+
+/// Survival and the first two raw moments of min(J, horizon) for an
+/// exponential clock. A zero rate leaves the full waiting horizon.
+fn truncated_clock(horizon: I, rate: I) -> Result<(I, I, I)> {
+    let one = I::point(1.);
+    let zero = I::point(0.);
+    let stay = horizon.mul(rate)?.scale(-1.)?.exp()?.probability()?;
+    let first = if rate.upper == 0. {
+        horizon
+    } else {
+        one.sub(stay)?
+            .div_positive(rate)?
+            .max(horizon.mul(stay)?)
+            .max(zero)
+            .min(horizon)
+    };
+    // E[min(J,T)^2] = 2 (E[min(J,T)] - T exp(-rT)) / r.
+    // Intersect with Jensen and the no-change witness at tiny rT.
+    let square = horizon.square()?;
+    let first_second = if rate.upper == 0. {
+        square
+    } else {
+        first
+            .sub(horizon.mul(stay)?)?
+            .scale(2.)?
+            .div_positive(rate)?
+            .max(stay.mul(square)?)
+            .max(first.square()?)
+            .min(square)
+    };
+
+    Ok((stay, first, first_second))
+}
+
+/// Uniform bounds, valid for every transient entry row of the first
+/// piece. Unlike Window these are not intervals for a maximum.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Calendar {
+    pub pieces: usize,
+    pub start_ns: u64,
+    pub through_ns: u64,
+    pub funding_events: usize,
+    pub uncertain_funding_epochs: usize,
+    pub seconds: I,
+    pub survival: I,
+    pub first_boundary: I,
+    pub unresolved: I,
+    pub restricted_seconds: I,
+    pub restricted_second_seconds_squared: I,
+    pub restricted_notional_seconds: Option<I>,
+    pub transient_rows: usize,
+    pub boundary_rows: usize,
+    pub settled_rows: usize,
+}
+
+impl Calendar {
+    pub(super) fn end(through_ns: u64) -> Self {
+        let one = I::point(1.);
+        let zero = I::point(0.);
+        Self {
+            pieces: 0,
+            start_ns: through_ns,
+            through_ns,
+            funding_events: 0,
+            uncertain_funding_epochs: 0,
+            seconds: zero,
+            survival: one,
+            first_boundary: zero,
+            unresolved: one,
+            restricted_seconds: zero,
+            restricted_second_seconds_squared: zero,
+            restricted_notional_seconds: Some(zero),
+            transient_rows: 0,
+            boundary_rows: 0,
+            settled_rows: 0,
+        }
+    }
+
+    /// Only summarize a contiguous suffix reaching the current cut.
+    pub(super) fn finish(
+        &mut self,
+        now_ns: u64,
+        events: &[super::publication::FundingSettlement],
+    ) -> Result<()> {
+        let elapsed = self
+            .through_ns
+            .checked_sub(now_ns)
+            .ok_or("release clock regressed")?;
+        let expected = I::from_integer(i128::from(elapsed)).div_positive(I::point(1e9))?;
+        if self.seconds.lower > expected.upper || expected.lower > self.seconds.upper {
+            return Err("non-contiguous inventory calendar".into());
+        }
+        self.start_ns = now_ns;
+        for event in events
+            .iter()
+            .filter(|e| e.at_ns > now_ns && e.at_ns <= self.through_ns)
+        {
+            self.funding_events += 1;
+            self.uncertain_funding_epochs += usize::from(event.window_ns != 0);
+        }
+        Ok(())
+    }
+
+    /// Deferred switch seeds have a certified cash continuation but
+    /// no represented time path. Stop their local clock at the switch.
+    pub(super) fn defer(&mut self, n: usize) {
+        self.boundary_rows = self.boundary_rows.saturating_add(n);
+    }
+
+    fn entry(mut self, switch: bool) -> Self {
+        let zero = I::point(0.);
+        let one = I::point(1.);
+        // A Funding jump shifts cash, never order identity or quantity.
+        // Switching policies can abandon an unsent opening obligation.
+        let may_settle = switch && (self.settled_rows != 0 || self.pieces == 0);
+        if self.boundary_rows != 0 {
+            self.first_boundary = self.first_boundary.hull(one);
+            self.unresolved = self.unresolved.hull(one);
+        }
+        if may_settle {
+            self.first_boundary = self.first_boundary.hull(zero);
+            self.unresolved = self.unresolved.hull(zero);
+        }
+        if may_settle || self.boundary_rows != 0 {
+            self.survival = self.survival.hull(zero);
+            self.restricted_seconds = self.restricted_seconds.hull(zero);
+            self.restricted_second_seconds_squared =
+                self.restricted_second_seconds_squared.hull(zero);
+            self.restricted_notional_seconds =
+                self.restricted_notional_seconds.map(|h| h.hull(zero));
+        }
+        self
+    }
+
+    /// Conditional on no exit at u, the instantaneous exit hazard
+    /// is a convex mixture of the corresponding row rates. No assumption
+    /// of independence between the delivery state and the next band.
+    fn prepend(
+        self,
+        rows: &[Row],
+        boundary: impl Fn(usize) -> bool,
+        time: I,
+        switch: bool,
+        contract: &Contract,
+        work: &mut dyn SolverWork,
+    ) -> Result<Self> {
+        let suffix = self.entry(switch);
+        let mut out = Self::end(self.through_ns);
+        out.seconds = time.add(self.seconds)?;
+        out.pieces = self
+            .pieces
+            .checked_add(1)
+            .ok_or("release piece count overflow")?;
+        let money = money_scale(contract)?;
+        let zero = I::point(0.);
+        let one = I::point(1.);
+        let mut rates: Option<[I; 3]> = None;
+        let mut costs: Option<I> = None;
+        let mut priced = true;
+        for (i, row) in rows.iter().enumerate() {
+            work.charge(row.marks.len().saturating_add(1))?;
+            if boundary(i) {
+                out.boundary_rows += 1;
+                continue;
+            }
+            if row.settled {
+                if !row.marks.is_empty() || row.flow != zero {
+                    return Err("nonabsorbing settlement in calendar".into());
+                }
+                out.settled_rows += 1;
+                continue;
+            }
+            out.transient_rows += 1;
+            let mut hit = zero;
+            let mut done = zero;
+            for edge in &row.marks {
+                edge.validate(rows.len())?;
+                if boundary(edge.target) {
+                    hit = hit.add(edge.rate_bounds)?;
+                } else if rows[edge.target].settled {
+                    done = done.add(edge.rate_bounds)?;
+                }
+            }
+            let here = [done.add(hit)?, hit, done];
+            rates = Some(match rates {
+                None => here,
+                Some(old) => std::array::from_fn(|j| old[j].hull(here[j])),
+            });
+            if let Some(cost) = notional(row, contract, money)? {
+                costs = Some(costs.map_or(cost, |prior| prior.hull(cost)));
+            } else {
+                priced = false;
+            }
+        }
+        let Some([exit, hit, done]) = rates else {
+            // No transient row can be started in this piece. Preserve
+            // any certified boundary as unresolved at entry.
+            out.survival = zero;
+            out.first_boundary = if out.boundary_rows == 0 { zero } else { one };
+            out.unresolved = out.first_boundary;
+            return Ok(out);
+        };
+        let lo = truncated_clock(time, I::point(exit.upper))?;
+        let hi = truncated_clock(time, I::point(exit.lower.max(0.)))?;
+        let stay = I::new(lo.0.lower, hi.0.upper)?;
+        let held = I::new(lo.1.lower, hi.1.upper)?;
+        let second = I::new(lo.2.lower, hi.2.upper)?;
+        let stopped = hit.mul(held)?.probability()?;
+        let settled = done.mul(held)?.probability()?;
+        out.survival = stay.mul(suffix.survival)?.probability()?;
+        out.first_boundary = stopped
+            .add(stay.mul(suffix.first_boundary)?)?
+            .probability()?;
+        let open = stopped.add(stay.mul(suffix.unresolved)?)?.probability()?;
+        let complement = one
+            .sub(settled)?
+            .sub(stay.mul(one.sub(suffix.unresolved)?)?)?
+            .probability()?;
+        out.unresolved = I::new(
+            open.lower.max(complement.lower),
+            open.upper.min(complement.upper),
+        )?;
+        out.restricted_seconds = held
+            .add(stay.mul(suffix.restricted_seconds)?)?
+            .min(out.seconds);
+        let cross = time.mul(suffix.restricted_seconds)?.scale(2.)?;
+        out.restricted_second_seconds_squared = second
+            .add(stay.mul(suffix.restricted_second_seconds_squared.add(cross)?)?)?
+            .min(out.seconds.square()?);
+        out.restricted_notional_seconds = match (costs, suffix.restricted_notional_seconds) {
+            (Some(cost), Some(later)) if priced => Some(cost.mul(held)?.add(stay.mul(later)?)?),
+            _ => None,
+        };
+        Ok(out)
+    }
+}
+
+/// A missing suffix invalidates the whole report for this horizon.
+/// Never change a certified monetary value on a diagnostic failure.
+pub(super) fn calendar(
+    suffix: Option<Calendar>,
+    rows: &[Row],
+    boundary: impl Fn(usize) -> bool,
+    time: I,
+    switch: bool,
+    contract: &Contract,
+    work: &mut dyn SolverWork,
+) -> Option<Calendar> {
+    let suffix = suffix?;
+    let visits = rows
+        .iter()
+        .fold(rows.len(), |n, r| n.saturating_add(r.marks.len()));
+    if work.remaining() < visits {
+        return None;
+    }
+    let before = work.refusals();
+    let report = suffix
+        .prepend(rows, boundary, time, switch, contract, work)
+        .ok();
+    if work.refused_since(before) {
+        work.recovered();
+    }
+    report
 }

@@ -2265,11 +2265,11 @@ impl RowAssembly {
                 }
             }
             if let Some(rewards) = &mut rows.reward_rows {
+                let physical = representatives.nodes.get(rewards.len()).map(|node| node.state());
                 rewards.push(crate::control::value::reward_moments::RewardRow {
-                    price: representatives.nodes.get(rewards.len()).map(|node| {
-                        let state = node.state();
-                        (state.core.economic_bbo_atoms, state.core.inventory)
-                    }),
+                    settled: physical.as_ref().is_some_and(|state|
+                        !state.print_exit && policy.wealth_is_final(&state.core)),
+                    price: physical.map(|state| (state.core.economic_bbo_atoms, state.core.inventory)),
                     flow: row.cash_flow,
                     marks,
                 });
@@ -2307,6 +2307,7 @@ impl RowAssembly {
             for (reward, status) in rewards.iter_mut().zip(&rows.status) {
                 if *status != RowStatus::Built {
                     *reward = crate::control::value::reward_moments::RewardRow {
+                        settled: reward.settled,
                         price: reward.price,
                         flow: Interval::point(0.0),
                         marks: Vec::new(),
@@ -2470,7 +2471,7 @@ impl JointRows {
                     mark.target = position[mark.target].ok_or("generator restriction drops a marked successor")?;
                     marks.push(mark);
                 }
-                restricted.push(crate::control::value::reward_moments::RewardRow { price: source.price, flow: source.flow, marks });
+                restricted.push(crate::control::value::reward_moments::RewardRow { settled: source.settled, price: source.price, flow: source.flow, marks });
             }
             out.reward_rows = Some(restricted);
         }

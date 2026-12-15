@@ -14,7 +14,7 @@ use serde::Serialize;
 /// The venue position is flat and no unresolved command can create
 /// inventory. Receipts and reports remain operational obligations, but
 /// their already executed economics are in the state's wealth.
-pub(super) fn wealth_is_final(state: &State) -> bool {
+fn wealth_is_final(state: &State) -> bool {
     state.inventory == 0 && !has_opening_obligation(state)
 }
 
@@ -36,7 +36,7 @@ fn has_opening_obligation(state: &State) -> bool {
 /// reward has already used the path's actual wealth. The unit coordinate
 /// here represents every positive wealth with an identical zero continuation.
 pub(super) fn disposal_continuation(state: ModelState) -> ModelState {
-    if !wealth_is_final(&state.core) {
+    if !settled_wealth_is_final(&state.core) {
         return state;
     }
     let core = State {
