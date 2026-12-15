@@ -70,7 +70,7 @@ pub fn read_ws_rate_limits(timeout: std::time::Duration, max_message: usize) -> 
 /// What an identity check (`order.status` of an ordinary command whose
 /// outcome is unknown, `Driver::verify_identities`) books: the receipt of the
 /// order the venue reports when the command is still unknown, the answer is
-/// a 200 with an order the outcome rules accept, and that order matches the
+/// a complete 200 with one valid order record, and that order matches the
 /// command (`reconcile::receipt`); None leaves the command to
 /// reconciliation — no order, a refusal, an order that does not show the
 /// command's effect (an amendment whose order is unchanged), or a command
@@ -81,13 +81,15 @@ pub(crate) fn identity_receipt(
     query_started_ns: u64,
 ) -> Option<mm_core::engine::Receipt> {
     let intent = state.commands.get(&command_id)?;
-    if intent.status != mm_core::engine::CommandStatus::Unknown || response.status != 200 {
+    if intent.status != mm_core::engine::CommandStatus::Unknown || !response.complete || response.status != 200 {
         return None;
     }
-    match crate::outcome::classify(binding, crate::outcome::Operation::of(&intent.command.action), response) {
-        crate::outcome::Verdict::Accepted(order) => crate::reconcile::receipt(binding, state, command_id, &order, query_started_ns).ok(),
-        _ => None,
-    }
+    // order.status describes the order at query time. A Post or Amend
+    // may already have filled or expired by then. The immediate write
+    // classifier requires a live ACK and would discard such evidence.
+    let orders = crate::reconcile::order_status(binding, &response.body).ok()?;
+    let [order] = orders.as_slice() else { return None };
+    crate::reconcile::receipt(binding, state, command_id, order, query_started_ns).ok()
 }
 
 /// Why a written request has no booked answer: the Core keeps its command

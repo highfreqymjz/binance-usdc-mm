@@ -516,13 +516,6 @@ fn reward_partition(
     rows: &[RewardRow], ends: &[RewardMoments], indicator: Option<&[f64]>,
     work: &mut dyn crate::control::inventory::SolverWork,
 ) -> Result<Option<(Vec<usize>, Vec<usize>)>> {
-    refine_rewards(rows, ends, indicator, work, true)
-}
-
-fn refine_rewards(
-    rows: &[RewardRow], ends: &[RewardMoments], indicator: Option<&[f64]>,
-    work: &mut dyn crate::control::inventory::SolverWork, incremental: bool,
-) -> Result<Option<(Vec<usize>, Vec<usize>)>> {
     use crate::control::inventory::reserve_solver_items;
     use std::hash::{Hash, Hasher};
     let n = rows.len();
@@ -606,7 +599,7 @@ fn refine_rewards(
         }
         if representatives.len() == n { return Ok(None); }
         if representatives.len() == classes { return Ok(Some((next, representatives))); }
-        if incremental && classes != 0 {
+        if classes != 0 {
             // An unsplit class with no edges into a split class sees only
             // an injective renaming of its old signature. Include internal
             // zero-cash edges here: a split can make them observable.

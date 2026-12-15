@@ -2131,7 +2131,6 @@ impl DecisionWorker {
             .name("decision".into())
             .spawn(move || {
                 // Linux nice is per thread: the event thread goes first.
-                #[cfg(target_os = "linux")]
                 crate::model_lifecycle::lower_priority();
                 use crate::model_lifecycle::resource_pressure::{check_solver_memory, with_solver_memory};
                 mm_core::control::select::DECISION_SCRATCH_RELEASE.set(Some(

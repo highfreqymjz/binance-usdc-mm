@@ -35,8 +35,6 @@ pub enum PlacementReason {
     TooFewPhysicalCores,
     /// The allowed set or the topology could not be read.
     TopologyUnreadable,
-    /// Not a Linux target: the operating system places every thread.
-    Unsupported,
     /// The event thread could not be pinned (`sched_setaffinity` refused).
     PinRefused,
 }
@@ -64,7 +62,6 @@ impl Placement {
 }
 
 /// One physical core: its allowed hardware threads, ascending.
-#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Core {
     package: u32,
@@ -75,7 +72,6 @@ struct Core {
     outside: usize,
 }
 
-#[cfg(target_os = "linux")]
 /// The decision from read values, a pure function: `allowed` CPU numbers,
 /// `topology(cpu)` = (package, core id, siblings), `interrupts(cpu)`.
 fn decide(
@@ -125,14 +121,12 @@ fn decide(
 /// the CPUs every other thread runs on.
 struct Plan {
     placement: Placement,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     sets: Option<(u32, Vec<u32>)>,
 }
 
 static PLAN: OnceLock<Plan> = OnceLock::new();
 static PIN_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-#[cfg(target_os = "linux")]
 mod host {
     use std::collections::BTreeMap;
 
@@ -222,7 +216,6 @@ mod host {
 
 fn plan() -> &'static Plan {
     PLAN.get_or_init(|| {
-        #[cfg(target_os = "linux")]
         {
             let Some(allowed) = host::allowed() else {
                 return Plan { placement: Placement::unpinned(PlacementReason::TopologyUnreadable, 0, 0), sets: None };
@@ -231,10 +224,6 @@ fn plan() -> &'static Plan {
             let (placement, sets) = decide(&allowed, &host::topology, &|cpu| interrupts.get(&cpu).copied().unwrap_or(0));
             Plan { placement, sets }
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            Plan { placement: Placement::unpinned(PlacementReason::Unsupported, 0, 0), sets: None }
-        }
     })
 }
 
@@ -242,17 +231,13 @@ fn plan() -> &'static Plan {
 /// placement and moves the calling thread off the event core, so every
 /// thread it spawns inherits the other CPUs.
 pub(crate) fn begin() {
-    #[cfg(target_os = "linux")]
     if let Some((_, others)) = &plan().sets {
         host::set_affinity(others);
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = plan();
 }
 
 /// Called by the event thread as its loop starts: pins it to the event CPU.
 pub(crate) fn enter_event_thread() {
-    #[cfg(target_os = "linux")]
     if let Some((event, _)) = &plan().sets
         && !host::set_affinity(&[*event])
     {
@@ -263,7 +248,6 @@ pub(crate) fn enter_event_thread() {
 /// Called first by every thread the event thread spawns: such a thread
 /// would inherit the event CPU; it runs on the other CPUs instead.
 pub(crate) fn leave_event_core() {
-    #[cfg(target_os = "linux")]
     if let Some((_, others)) = &plan().sets {
         host::set_affinity(others);
     }

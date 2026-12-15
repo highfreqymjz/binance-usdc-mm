@@ -277,6 +277,35 @@ pub struct DispatchOptions<'a> {
     pub term: u64,
     pub timestamp_ms: u64,
 }
+/// Late or unusable evidence can impose restrictions. It cannot settle
+/// a throttle, attest account health or offset a reserved request.
+pub(crate) fn record_restrictions(engine: &mut Engine, response: &Response) -> Result<()> {
+    let (_, throttle, restriction) = response.usage();
+    if throttle.is_none() && restriction.is_none() { return Ok(()); }
+    let upper_server_ms = crate::rest::system_wall_ms()?
+        .saturating_add(crate::clock_check::uncertainty_ms(engine.state()));
+    apply_restrictions(engine, throttle, restriction, upper_server_ms)
+}
+
+fn apply_restrictions(engine: &mut Engine, throttle: Option<crate::rest::Throttle>,
+    restriction: Option<i64>, upper_server_ms: u64) -> Result<()> {
+    if restriction.is_some()
+        && !engine.state().halted.contains(crate::outcome::ACCOUNT_RESTRICTED_HALT)
+    {
+        engine.apply(Event::Trip { reason: crate::outcome::ACCOUNT_RESTRICTED_HALT.into() })?;
+        engine.commit_pending()?;
+    }
+    if let Some(throttle) = throttle {
+        engine.apply(Event::RequestThrottled {
+            upper_server_ms,
+            retry_after_ms: throttle.retry_after_ms,
+            ban: throttle.ban,
+        })?;
+        engine.commit_pending()?;
+    }
+    Ok(())
+}
+
 /// What a response says about the venue's request limits, booked before
 /// anything else: a rate-limit answer blocks every further request until its
 /// cooldown ends, and reported usage counters (Binance `X-MBX-*` headers)
@@ -289,14 +318,14 @@ pub(crate) fn record_usage(
     time: TimeRange,
     request: Option<String>,
 ) -> Result<()> {
-    if let Some(throttle) = response.throttle() {
-        engine.apply(Event::RequestThrottled {
-            upper_server_ms: time.upper_ms,
-            retry_after_ms: throttle.retry_after_ms,
-            ban: throttle.ban,
-        })?;
-        engine.commit_pending()?;
-    } else if (200..300).contains(&response.status) {
+    let (accepted, throttle, restriction) = response.usage();
+    apply_restrictions(engine, throttle, restriction, time.upper_ms)?;
+    if !time.upper_ms.checked_sub(time.lower_ms)
+        .is_some_and(|span| span <= mm_core::request_budget::MAXIMUM_ACCOUNTING_RANGE_MS)
+    {
+        return Ok(());
+    }
+    if accepted {
         settle_throttle(engine, time.lower_ms)?;
     }
     let limits = &engine.state().requests.budget.limits;
@@ -304,7 +333,9 @@ pub(crate) fn record_usage(
         .counters
         .iter()
         .filter(|(name, _)| {
-            limits.get(*name).map(|l| l.window_ms) == crate::rest::counter_window_ms(name)
+            limits.get(*name).is_some_and(|limit| {
+                crate::rest::counter_window_ms(name) == Some(limit.window_ms)
+            })
         })
         .map(|(name, used)| (name.clone(), *used))
         .collect();
@@ -341,15 +372,6 @@ pub(crate) fn settle(
     evidence_hash: &str,
     receive_ns: Option<u64>,
 ) -> Option<String> {
-    use crate::outcome::account_restriction;
-    // The account itself is restricted: no write can succeed, so the
-    // account's trading health ends here, beside the command's own
-    // (unknown) outcome; only a complete reconciliation clears it.
-    if let Some(code) = account_restriction(response) {
-        if let Err(reason) = engine.apply(Event::Trip { reason: crate::outcome::ACCOUNT_RESTRICTED_HALT.into() }) {
-            return Some(format!("binance account restricted ({code}); halt not recorded: {reason}"));
-        }
-    }
     let state = engine.state();
     state.commands.get(&id)?;
     receipt_of(binding, state, id, response, evidence_hash)
@@ -664,7 +686,15 @@ impl WsWriter {
         match &self.sent {
             Some(request) => match self.commands.take(request) {
                 Some(event) => {
-                    let received = self.clock.now_ns().ok();
+                    // The IO thread stamps receipt on the same service clock
+                    // as the handoff. Polling delay is not exchange latency.
+                    use crate::network::command::CommandEvent;
+                    let received = match &event {
+                        CommandEvent::Accepted { receive_ns, .. }
+                        | CommandEvent::Rejected { receive_ns, .. }
+                        | CommandEvent::Throttled { receive_ns, .. } => Some(*receive_ns),
+                        _ => None,
+                    };
                     Some(crate::command_link::response_of(Some(event)).map(|response| (response, received)))
                 }
                 None if due => {
@@ -1187,8 +1217,13 @@ impl AsyncDispatch {
                         command_id: self.id,
                         payload: payload.clone(),
                     })?;
-                    record_usage(engine, &raw, self.accounting_time, Some(format!("core/{}", self.id)))?;
-                    let uncertainty = if std::time::Instant::now() >= self.completion_deadline {
+                    let late = std::time::Instant::now() >= self.completion_deadline;
+                    if late {
+                        record_restrictions(engine, &raw)?;
+                    } else {
+                        record_usage(engine, &raw, self.accounting_time, Some(format!("core/{}", self.id)))?;
+                    }
+                    let uncertainty = if late {
                         Some("order response arrived outside bounded completion window".into())
                     } else if !raw.complete {
                         Some("incomplete order response requires reconciliation".into())
@@ -1203,6 +1238,7 @@ impl AsyncDispatch {
                     });
                     uncertainty
                 } else {
+                    record_restrictions(engine, &raw)?;
                     Some("order response outside bounded evidence contract".into())
                 }
             }

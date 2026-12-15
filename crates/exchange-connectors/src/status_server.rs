@@ -276,7 +276,6 @@ pub(crate) fn spawn_file_writer(
     stop: Arc<AtomicBool>,
 ) -> std::io::Result<thread::JoinHandle<()>> {
     thread::Builder::new().name("status-file".into()).spawn(move || {
-        #[cfg(target_os = "linux")]
         crate::model_lifecycle::lower_priority();
         let mut written: Option<u64> = None;
         while !stop.load(Ordering::Relaxed) {

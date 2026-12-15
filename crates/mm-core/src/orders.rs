@@ -12,7 +12,7 @@ pub enum Pending {
     UnknownAmend { new_total: i64 },
 }
 /// Most orders finish with zero or one execution. Keep those identities inline.
-/// The serialized map and ordered range queries are identical for all sizes.
+/// The serialized map and iteration order are identical for all sizes.
 #[derive(Debug, Clone, PartialEq, Default)]
 enum OrderTrades {
     #[default]
@@ -33,21 +33,17 @@ impl OrderTrades {
         }
     }
 
-    fn range(&self, first: u64, last: u64) -> impl Iterator<Item = (u64, i64)> + '_ {
+    fn iter(&self) -> impl Iterator<Item = (u64, i64)> + '_ {
         let single = match self {
-            Self::Single(id, qty) if (first..=last).contains(id) => Some((*id, *qty)),
+            Self::Single(id, qty) => Some((*id, *qty)),
             _ => None,
         };
         let many = match self {
-            Self::Multiple(map) if first <= last => Some(map.range(first..=last)),
+            Self::Multiple(map) => Some(map.iter()),
             _ => None,
         };
         let settled = match self {
-            Self::Settled(rows) if first <= last => {
-                let start = rows.partition_point(|row| row.0 < first);
-                let end = rows.partition_point(|row| row.0 <= last);
-                &rows[start..end]
-            }
+            Self::Settled(rows) => &rows[..],
             _ => &[],
         };
         single.into_iter().chain(many.into_iter().flatten().map(|(&id, &qty)| (id, qty)))
@@ -73,7 +69,7 @@ impl OrderTrades {
 
 impl Serialize for OrderTrades {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        serializer.collect_map(self.range(0, u64::MAX))
+        serializer.collect_map(self.iter())
     }
 }
 
@@ -132,7 +128,7 @@ impl TryFrom<StoredOrder> for Order {
         {
             return Err("invalid recovered order quantity, side or amendment".into());
         }
-        let booked = order.trades.range(0, u64::MAX).try_fold(0_i64, |sum, (_, qty)| {
+        let booked = order.trades.iter().try_fold(0_i64, |sum, (_, qty)| {
             if qty <= 0 { return Err("nonpositive recovered execution quantity"); }
             sum.checked_add(qty).ok_or("recovered order execution quantity overflow")
         })?;
@@ -171,8 +167,8 @@ impl Order {
     pub(crate) fn trade_quantity(&self, id: u64) -> Option<i64> {
         self.trades.get(id)
     }
-    pub fn trades_in(&self, first: u64, last: u64) -> impl Iterator<Item = (u64, i64)> + '_ {
-        self.trades.range(first, last)
+    pub fn trades(&self) -> impl Iterator<Item = (u64, i64)> + '_ {
+        self.trades.iter()
     }
 
     pub fn fill(&mut self, id: u64, qty: i64) -> Result<i64> {

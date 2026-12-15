@@ -9,7 +9,6 @@
 
 use super::background::Shortage;
 
-#[cfg(target_os = "linux")]
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -26,14 +25,11 @@ use std::{
 pub(super) const OBSERVATION_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 /// A reading older than this many observation intervals is not current:
 /// the observer itself did not get to run, and nothing is claimed from it.
-#[cfg(target_os = "linux")]
 const MAXIMUM_MISSED_OBSERVATIONS: u32 = 4;
 
-#[cfg(target_os = "linux")]
 static OBSERVER_START: Once = Once::new();
 /// Published together so a reader cannot spend a new headroom reading
 /// against the previous observation's generation. No I/O under this lock.
-#[cfg(target_os = "linux")]
 struct MemoryWindow {
     generation: u64,
     /// Measured host/cgroup headroom: what the ingress queues are admitted
@@ -62,63 +58,46 @@ struct MemoryWindow {
     expires_ms: u64,
 }
 
-#[cfg(target_os = "linux")]
 static MEMORY: std::sync::Mutex<MemoryWindow> = std::sync::Mutex::new(MemoryWindow {
     generation: 0, headroom: None, solver_headroom: None, pressured: false, solver_bytes: 0, during_sample: None, live_bytes: 0, live_ceiling: 0, expires_ms: 0,
 });
 
-#[cfg(target_os = "linux")]
 fn memory_window() -> std::sync::MutexGuard<'static, MemoryWindow> {
     MEMORY.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-#[cfg(target_os = "linux")]
 static CPU_THROTTLED: AtomicBool = AtomicBool::new(false);
 /// The tightest cgroup CPU quota over this process's hierarchy (`cpu.max`),
 /// in millionths of a core, plus one; 0 where no level sets one.
-#[cfg(target_os = "linux")]
 static CPU_QUOTA_PPM: AtomicU64 = AtomicU64::new(0);
 /// Share of the last observation interval in which some task, and every
 /// task, waited for I/O (`/proc/pressure/io` totals), in millionths, plus
 /// one; 0 while not measured.
-#[cfg(target_os = "linux")]
 static IO_SOME_PPM: AtomicU64 = AtomicU64::new(0);
-#[cfg(target_os = "linux")]
 static IO_FULL_PPM: AtomicU64 = AtomicU64::new(0);
 /// The cumulative readings of the last observation, for the run log.
-#[cfg(target_os = "linux")]
 static CUMULATIVE: std::sync::Mutex<Option<crate::runlog::ResourceSample>> = std::sync::Mutex::new(None);
 /// The largest resident size observed since the run log last took it.
-#[cfg(target_os = "linux")]
 static RSS_WINDOW_PEAK: AtomicU64 = AtomicU64::new(0);
 /// Resident size at the previous observation (0 before the first).
-#[cfg(target_os = "linux")]
 static LAST_RSS: AtomicU64 = AtomicU64::new(0);
 /// The largest growth of the resident size over one observation interval
 /// beyond the solver bytes admitted in that interval, over the run: the
 /// measured concurrent demand outside solver admission. A solver buffer
 /// touched later than admitted, or larger than reserved, also lands here,
 /// which can only lower the solver's share (the safe direction).
-#[cfg(target_os = "linux")]
 static UNADMITTED_GROWTH_PEAK: AtomicU64 = AtomicU64::new(0);
 /// CPU readings of the last observation interval; `CPUS` is 0 until two
 /// samples of `/proc/stat` and `/proc/self/stat` exist.
-#[cfg(target_os = "linux")]
 static CPUS: AtomicU64 = AtomicU64::new(0);
-#[cfg(target_os = "linux")]
 static STEAL_PPM: AtomicU64 = AtomicU64::new(0);
-#[cfg(target_os = "linux")]
 static PROCESS_PPM: AtomicU64 = AtomicU64::new(0);
-#[cfg(target_os = "linux")]
 static LEARNING_PPM: AtomicU64 = AtomicU64::new(0);
 /// Kernel thread id of the learning thread; 0 until it registers.
-#[cfg(target_os = "linux")]
 static LEARNING_TID: AtomicU64 = AtomicU64::new(0);
 /// CPU time of the learning thread since it started, plus one; 0 unread.
-#[cfg(target_os = "linux")]
 static LEARNING_CPU_NS: AtomicU64 = AtomicU64::new(0);
 /// Incremented by every observation.
-#[cfg(target_os = "linux")]
 static SAMPLES: AtomicU64 = AtomicU64::new(0);
 
 use std::cell::Cell;
@@ -343,7 +322,6 @@ pub(crate) fn apply_besides_queue_filter_ns(apply_ns: u64, units: u64) -> Option
     Some(apply_ns.saturating_sub(filter_ns.min(u64::MAX as f64) as u64))
 }
 
-#[cfg(target_os = "linux")]
 impl MemoryWindow {
     fn solver_room(&self) -> Option<u64> {
         // Resident buffers already reduce measured availability. Bound
@@ -358,23 +336,16 @@ impl MemoryWindow {
 /// Measured host/cgroup headroom less active solver reservations.
 /// Unavailable when the sample has expired or reports memory pressure.
 pub(crate) fn unreserved_memory_headroom() -> Option<u64> {
-    #[cfg(target_os = "linux")]
     {
         let window = memory_window();
         (elapsed_ms() < window.expires_ms && !window.pressured)
             .then_some(window.solver_room()?)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let measured = measured_memory_headroom()?;
-        Some(native_reservations().room(measured))
     }
 }
 
 /// Fresh generation and measured queue headroom. A stale observation
 /// cannot increase the queues' previously granted entitlement.
 pub(crate) fn ingress_memory() -> Option<(u64, u64)> {
-    #[cfg(target_os = "linux")]
     {
         let window = memory_window();
         if window.pressured || window.headroom == Some(0) {
@@ -382,44 +353,8 @@ pub(crate) fn ingress_memory() -> Option<(u64, u64)> {
         }
         (elapsed_ms() < window.expires_ms).then_some((window.generation, window.headroom?))
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        // Native observation at every admission.
-        Some((0, measured_memory_headroom().unwrap_or(0)))
-    }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn measured_memory_headroom() -> Option<u64> {
-    #[cfg(target_os = "macos")]
-    {
-        // Count only currently free pages. No entitlement to reclaimable
-        // caches or to the installed physical memory is assumed.
-        use std::sync::OnceLock;
-        static HOST: OnceLock<libc::mach_port_t> = OnceLock::new();
-        // SAFETY: the process owns this host send right for its lifetime.
-        #[allow(deprecated)] // libc exposes this Darwin ABI but recommends an additional binding crate.
-        let port = *HOST.get_or_init(|| unsafe { libc::mach_host_self() });
-        let mut info = std::mem::MaybeUninit::<libc::vm_statistics64>::uninit();
-        let mut count = libc::HOST_VM_INFO64_COUNT;
-        // SAFETY: HOST_VM_INFO64 writes the matching structure, checked
-        // for both return code and number of words before reading.
-        let result = unsafe {
-            libc::host_statistics64(port, libc::HOST_VM_INFO64, info.as_mut_ptr().cast(), &mut count)
-        };
-        if result != libc::KERN_SUCCESS || count != libc::HOST_VM_INFO64_COUNT {
-            return None;
-        }
-        // SAFETY: successful full write above; sysconf takes no pointer.
-        let free = unsafe { info.assume_init().free_count };
-        let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
-        u64::from(free).checked_mul(page)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        None
-    }
-}
 
 /// Sustained throughput budget under the driver's protection ceiling.
 /// During startup the ceiling alone bounds probes. No positive remainder
@@ -571,7 +506,6 @@ pub(crate) fn queue_filter_budget(
 
 /// Start once during initialization, before the numerical allocation path.
 pub(crate) fn start_observer() {
-    #[cfg(target_os = "linux")]
     OBSERVER_START.call_once(|| {
         let mut counters = Counters::default();
         observe_resources(&mut counters);
@@ -589,29 +523,6 @@ pub(crate) fn start_observer() {
     });
 }
 
-// A native observation is current at each admission, but simultaneous
-// reservations can still cover pages no thread has touched yet.
-#[cfg(not(target_os = "linux"))]
-#[derive(Default)]
-struct NativeReservations {
-    held: u64,
-    ceiling: u64,
-}
-
-#[cfg(not(target_os = "linux"))]
-fn native_reservations() -> std::sync::MutexGuard<'static, NativeReservations> {
-    static LIVE: std::sync::Mutex<NativeReservations> =
-        std::sync::Mutex::new(NativeReservations { held: 0, ceiling: 0 });
-    LIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-#[cfg(not(target_os = "linux"))]
-impl NativeReservations {
-    fn room(&self, measured: u64) -> u64 {
-        if self.held == 0 { measured } else { measured.min(self.ceiling.saturating_sub(self.held)) }
-    }
-}
-
 /// Each outer solver retains its admissions until scope exit, including
 /// across observations. Nested calls share the same reservation.
 pub(crate) fn with_solver_memory<T>(compute: impl FnOnce() -> T) -> T {
@@ -622,10 +533,7 @@ pub(crate) fn with_solver_memory<T>(compute: impl FnOnce() -> T) -> T {
                 // A table, prediction cache or decision may escape the
                 // solver. End its scope charge but do not spend those
                 // pages again before a fresh host reading.
-                #[cfg(target_os = "linux")]
                 { memory_window().live_bytes -= total; }
-                #[cfg(not(target_os = "linux"))]
-                { native_reservations().held -= total; }
             }
         }
     }
@@ -644,7 +552,6 @@ pub(crate) fn with_solver_memory<T>(compute: impl FnOnce() -> T) -> T {
 /// the remaining bytes to the newest generation, since byte counts
 /// alone cannot identify which pages were sampled.
 pub(crate) fn release_solver_scratch(bytes: u64) {
-    #[cfg(target_os = "linux")]
     SOLVER_RESERVED.with(|reserved| {
         let Some((generation, recent, total)) = reserved.get() else { return };
         let Some(left) = total.checked_sub(bytes) else { return };
@@ -656,13 +563,6 @@ pub(crate) fn release_solver_scratch(bytes: u64) {
         }
         reserved.set(Some((generation, remaining_recent, left)));
     });
-    #[cfg(not(target_os = "linux"))]
-    SOLVER_RESERVED.with(|reserved| {
-        let Some((_, _, total)) = reserved.get() else { return };
-        let Some(left) = total.checked_sub(bytes) else { return };
-        native_reservations().held -= bytes;
-        reserved.set(Some((0, 0, left)));
-    });
 }
 
 /// Check the estimated buffer against concurrent solver demand without host I/O.
@@ -670,7 +570,6 @@ pub(crate) fn check_solver_memory(additional_bytes: usize) -> mm_core::Result<()
     // A background solver stands still here while the event thread has a
     // backlog; the decision worker and the event thread pass straight on.
     super::background::yield_to_foreground();
-    #[cfg(target_os = "linux")]
     {
         let requested = u64::try_from(additional_bytes)
             .map_err(|_| "inventory allocation size exceeds host address space")?;
@@ -714,22 +613,6 @@ pub(crate) fn check_solver_memory(additional_bytes: usize) -> mm_core::Result<()
             Ok(())
         });
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let measured = measured_memory_headroom().ok_or("Unknown: no native memory reading")?;
-        SOLVER_RESERVED.with(|reserved| {
-            let (_, _, total) = reserved.get().ok_or("Unknown: missing solver reservation")?;
-            let mut live = native_reservations();
-            let requested = additional_bytes as u64;
-            if requested >= live.room(measured) {
-                return Err("Unknown: solver allocation lacks measured headroom".into());
-            }
-            if live.held == 0 { live.ceiling = measured; }
-            live.held += requested;
-            reserved.set(Some((0, 0, total + requested)));
-            Ok(())
-        })
-    }
 }
 
 /// Why the host cannot take routine background work now, from what the
@@ -737,19 +620,13 @@ pub(crate) fn check_solver_memory(additional_bytes: usize) -> mm_core::Result<()
 /// or memory (a measured stall, an enforced boundary, or the solver
 /// reservations at the measured headroom).
 pub(super) fn host_shortage() -> Option<Shortage> {
-    #[cfg(target_os = "linux")]
     {
         start_observer();
         limit_shortage(&memory_window())
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
 }
 
 /// Which reading refuses any solver buffer now.
-#[cfg(target_os = "linux")]
 fn limit_shortage(window: &MemoryWindow) -> Option<Shortage> {
     if elapsed_ms() >= window.expires_ms || window.solver_headroom.is_none() {
         Some(Shortage::Unobserved)
@@ -779,7 +656,6 @@ pub(super) struct Cpu {
 
 /// `None` off Linux, before two samples, or while the observation is stale.
 pub(super) fn cpu() -> Option<Cpu> {
-    #[cfg(target_os = "linux")]
     {
         let cpus = CPUS.load(SeqCst);
         (cpus != 0 && elapsed_ms() < memory_window().expires_ms).then(|| Cpu {
@@ -789,10 +665,6 @@ pub(super) fn cpu() -> Option<Cpu> {
             learning_ppm: LEARNING_PPM.load(SeqCst),
             quota_ppm: CPU_QUOTA_PPM.load(SeqCst).checked_sub(1),
         })
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
     }
 }
 
@@ -810,7 +682,6 @@ pub(super) struct Host {
 }
 
 pub(super) fn host() -> Host {
-    #[cfg(target_os = "linux")]
     {
         let window = memory_window();
         let stale = elapsed_ms() >= window.expires_ms || window.headroom.is_none();
@@ -822,10 +693,6 @@ pub(super) fn host() -> Host {
                 .filter(|_| !stale),
             stale,
         }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        Host::default()
     }
 }
 
@@ -840,20 +707,14 @@ pub(super) fn calibration_index_budget() -> u32 {
 /// The number of observations made; a status built at one is current
 /// until the next.
 pub(super) fn samples() -> u64 {
-    #[cfg(target_os = "linux")]
     {
         SAMPLES.load(SeqCst)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        0
     }
 }
 
 /// The calling thread is the learning thread: read its CPU time with the
 /// process's.
 pub(super) fn register_learning_thread() {
-    #[cfg(target_os = "linux")]
     {
         // SAFETY: `gettid` takes no arguments and cannot fail.
         let tid = unsafe { libc::syscall(libc::SYS_gettid) };
@@ -863,17 +724,11 @@ pub(super) fn register_learning_thread() {
 
 /// CPU time the learning thread has consumed, at the last observation.
 pub(super) fn learning_thread_cpu_ns() -> Option<u64> {
-    #[cfg(target_os = "linux")]
     {
         LEARNING_CPU_NS.load(SeqCst).checked_sub(1)
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
 }
 
-#[cfg(target_os = "linux")]
 fn elapsed_ms() -> u64 {
     super::background::elapsed_ns() / 1_000_000
 }
@@ -881,34 +736,23 @@ fn elapsed_ms() -> u64 {
 /// The cumulative counters of the last observation, as the run log
 /// reports them; `None` off Linux or before the first observation.
 pub(crate) fn sample() -> Option<crate::runlog::ResourceSample> {
-    #[cfg(target_os = "linux")]
     {
         start_observer();
         *CUMULATIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
     }
 }
 
 /// The largest resident size observed since the last call.
 pub(crate) fn take_rss_window_peak() -> Option<u64> {
-    #[cfg(target_os = "linux")]
     {
         start_observer();
         Some(RSS_WINDOW_PEAK.swap(0, SeqCst)).filter(|&peak| peak != 0)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
     }
 }
 
 pub(crate) use mm_core::control::inventory::thread_cpu_ns;
 
 /// What the observer keeps between samples.
-#[cfg(target_os = "linux")]
 #[derive(Default)]
 struct Counters {
     /// `nr_throttled` of each cgroup directory's `cpu.stat`, and the summed
@@ -925,7 +769,6 @@ struct Counters {
 }
 
 /// Cumulative CPU counters at one instant.
-#[cfg(target_os = "linux")]
 struct CpuSample {
     at: Instant,
     /// Jiffies of the aggregate `cpu` line: all states, and steal.
@@ -941,7 +784,6 @@ struct CpuSample {
 /// `/proc/stat`. The aggregate line is `cpu user nice system idle iowait irq
 /// softirq steal guest guest_nice`; guest time is already inside user and
 /// nice.
-#[cfg(target_os = "linux")]
 fn host_cpu() -> Option<(u64, u64, u64, u64)> {
     let text = std::fs::read_to_string("/proc/stat").ok()?;
     let mut fields = text.lines().next()?.strip_prefix("cpu ")?.split_whitespace();
@@ -957,7 +799,6 @@ fn host_cpu() -> Option<(u64, u64, u64, u64)> {
 }
 
 /// User and system CPU time of this process, all threads.
-#[cfg(target_os = "linux")]
 fn process_cpu_ns() -> Option<u64> {
     // SAFETY: `getrusage` fills the whole record when it returns 0.
     let usage = unsafe {
@@ -975,7 +816,6 @@ fn process_cpu_ns() -> Option<u64> {
 /// process's threads. The command name may contain spaces and parentheses;
 /// the fields counted here follow its closing one (state is field 3,
 /// `utime` 14, `stime` 15).
-#[cfg(target_os = "linux")]
 fn task_ticks(path: &str) -> Option<u64> {
     let text = std::fs::read_to_string(path).ok()?;
     let mut fields = text.get(text.rfind(')')? + 1..)?.split_whitespace().skip(11);
@@ -985,7 +825,6 @@ fn task_ticks(path: &str) -> Option<u64> {
 /// `(some, full)` `total=` stall times of a pressure file, microseconds.
 /// The CPU file of the host has no meaningful `full` line on every kernel;
 /// its `some` is what is read.
-#[cfg(target_os = "linux")]
 fn pressure_totals(path: &Path) -> Option<(u64, Option<u64>)> {
     let text = std::fs::read_to_string(path).ok()?;
     let total = |kind: &str| text.lines().find_map(|line| {
@@ -998,7 +837,6 @@ fn pressure_totals(path: &Path) -> Option<(u64, Option<u64>)> {
 
 /// Reads the host's CPU counters; returns the cumulative host and process
 /// readings for the run log.
-#[cfg(target_os = "linux")]
 fn observe_cpu(previous: &mut Option<CpuSample>, cumulative: &mut crate::runlog::ResourceSample) {
     use crate::runlog::ResourceSample;
     let at = Instant::now();
@@ -1064,7 +902,6 @@ fn observe_cpu(previous: &mut Option<CpuSample>, cumulative: &mut crate::runlog:
     *previous = Some(sample);
 }
 
-#[cfg(target_os = "linux")]
 fn observe_resources(counters: &mut Counters) {
     use crate::runlog::ResourceSample;
     let observed_ms = elapsed_ms();
@@ -1175,7 +1012,6 @@ fn observe_resources(counters: &mut Counters) {
 }
 
 /// What one observation reads of the cgroup hierarchy (`cgroup_pressure`).
-#[cfg(target_os = "linux")]
 struct Cgroup {
     /// The advertised memory hierarchy and its finite limits were readable.
     memory_visible: bool,
@@ -1198,7 +1034,6 @@ struct Cgroup {
 }
 
 /// The cgroup hierarchy of this process.
-#[cfg(target_os = "linux")]
 fn cgroup_pressure(counters: &mut Counters) -> Cgroup {
     let mut headroom: Option<u64> = None;
     let mut cpu_quota_ppm: Option<u64> = None;
@@ -1311,7 +1146,6 @@ fn cgroup_pressure(counters: &mut Counters) -> Cgroup {
     Cgroup { pressured, memory_visible, cpu_throttled: throttled_now, headroom, cpu_quota_ppm }
 }
 
-#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hierarchy {
     Unified,
@@ -1322,7 +1156,6 @@ enum Hierarchy {
 /// Match each controller to its own membership, including hybrid hosts.
 /// Keep the widest visible ancestry across bind mounts. Missing access to
 /// an advertised memory hierarchy cannot establish host-only headroom.
-#[cfg(target_os = "linux")]
 fn cgroup_directories() -> (BTreeMap<PathBuf, Hierarchy>, bool) {
     let mut directories = BTreeMap::new();
     let (Ok(members), Ok(mounts)) = (
@@ -1384,7 +1217,6 @@ fn cgroup_directories() -> (BTreeMap<PathBuf, Hierarchy>, bool) {
     (directories, memory_visible.or(unified_visible).unwrap_or(true))
 }
 
-#[cfg(target_os = "linux")]
 fn mount_path(field: &str) -> PathBuf {
     // mountinfo escapes whitespace and backslashes with three octal digits.
     PathBuf::from(field.replace("\\040", " ").replace("\\011", "\t")

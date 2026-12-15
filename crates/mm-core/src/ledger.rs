@@ -326,13 +326,14 @@ impl Ledger {
     pub fn capital_event_count(&self) -> usize {
         self.capital_events.len() + self.archived_capital_count
     }
-    pub fn new(symbol: String, cash: i128) -> Self {
-        Self {
-            symbol,
-            opening_cash: cash,
+    pub fn with_contract(contract: &crate::contracts::Contract) -> Result<Self> {
+        contract.validate()?;
+        Ok(Self {
+            symbol: contract.identity.instrument.clone(),
+            opening_cash: 0,
             position: 0,
-            cash_product_atoms: cash,
-            notional_multiplier: 1,
+            cash_product_atoms: 0,
+            notional_multiplier: contract.notional_multiplier()?,
             trades: OrdMap::new(),
             archived_trades: Index::default(),
             complete_trades: imbl::OrdSet::new(),
@@ -347,14 +348,7 @@ impl Ledger {
             cash_residual_total: 0,
             capital_total: 0,
             capital_residual_total: 0,
-        }
-    }
-    /// Exact linear contract multiplier, expressed in this ledger's money atoms.
-    pub fn with_contract(contract: &crate::contracts::Contract, cash: i128) -> Result<Self> {
-        contract.validate()?;
-        let mut ledger = Self::new(contract.identity.instrument.clone(), cash);
-        ledger.notional_multiplier = contract.notional_multiplier()?;
-        Ok(ledger)
+        })
     }
     /// Reports can complete missing metadata and fees without rebooking position.
     pub fn trade(&mut self, t: Trade) -> Result<i64> {

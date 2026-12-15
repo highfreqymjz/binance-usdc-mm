@@ -27,10 +27,7 @@ pub fn configuration_hash(config: &ConfigFile) -> Result<String> {
 fn executable_hash() -> Result<String> {
     // On Linux current_exe can name an unlinked old image after replacement;
     // /proc/self/exe continues to identify the actual running image.
-    #[cfg(target_os = "linux")]
     let path = PathBuf::from("/proc/self/exe");
-    #[cfg(not(target_os = "linux"))]
-    let path = std::env::current_exe().map_err(|e| e.to_string())?;
     let file = File::open(path).map_err(|e| e.to_string())?;
     let metadata = file.metadata().map_err(|e| e.to_string())?;
     if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAXIMUM_EXECUTABLE_BYTES {

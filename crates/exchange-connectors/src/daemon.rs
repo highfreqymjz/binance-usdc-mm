@@ -643,8 +643,10 @@ pub fn derive_network_timing(config: &mut ConfigFile) -> Result<()> {
         .checked_add(1).ok_or("route count overflow")?;
     let reserve = crate::binance_request_load::standing_reserve(core, &core.requests, 2)?;
     let pools = crate::binance_request_load::pools_from_limits(&core.requests.budget.limits, &reserve)?;
-    let light = crate::binance_request_load::cost(crate::binance_request_load::Work::Light,
-        *pools.first().ok_or("no request-weight pool to size the light refresh on")?);
+    if pools.is_empty() {
+        return Err("no request-weight pool to size the light refresh on".into());
+    }
+    let light = crate::binance_request_load::cost(crate::binance_request_load::Work::Light);
     let a = pools.iter().map(|pool| {
         let allowed = crate::binance_request_load::background_allowance(pool.capacity, pool.reserved);
         light as f64 * pool.window_ms as f64 / allowed.max(1) as f64
@@ -1985,9 +1987,7 @@ pub(crate) fn run_stoppable(
                         break;
                     }
                     if !checkpoint_contended {
-                        match crate::model_lifecycle::background::try_slot(
-                            crate::model_lifecycle::background::Kind::Checkpoint, None,
-                        ) {
+                        match crate::model_lifecycle::background::try_checkpoint_slot() {
                             Some(slot) => {
                                 checkpoint_slot = Some(slot);
                                 checkpoint_cut = true;
@@ -2324,7 +2324,6 @@ pub(crate) fn run_stoppable(
                         .spawn(move || {
                             // Linux nice is per-thread; other Unix targets may
                             // lower the whole Trader process with setpriority.
-                            #[cfg(target_os = "linux")]
                             crate::model_lifecycle::lower_priority();
                             let _unit = crate::model_lifecycle::background::Unit::begin(
                                 crate::model_lifecycle::background::Kind::Checkpoint,

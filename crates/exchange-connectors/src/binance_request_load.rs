@@ -607,7 +607,7 @@ pub fn reads(work: Work) -> &'static [Read] {
     }
 }
 /// Cost of one work item in any current REQUEST_WEIGHT window.
-pub fn cost(work: Work, _pool: Pool) -> u64 {
+pub fn cost(work: Work) -> u64 {
     work_cost_with_floor(work, 0)
 }
 /// Actual weighted service admission keeps any stricter configured cost floor.
@@ -671,22 +671,22 @@ fn scheduler_loads(
             parts.push((
                 Work::Light,
                 per_window(window, policy.refresh_ms),
-                cost(Work::Light, pool),
+                cost(Work::Light),
             ));
             parts.push((
                 Work::Full,
                 per_window(window, light.full_spacing_ms),
-                cost(Work::Full, pool),
+                cost(Work::Full),
             ));
             if commission {
                 parts.push((
                     Work::Commission,
                     per_window(window, light.commission_refresh_ms),
-                    cost(Work::Commission, pool),
+                    cost(Work::Commission),
                 ));
             }
             if let Some(interval) = renewal_interval_ms {
-                parts.push((Work::Deadman, per_window(window, interval), cost(Work::Deadman, pool)));
+                parts.push((Work::Deadman, per_window(window, interval), cost(Work::Deadman)));
             }
             let total = parts
                 .iter()

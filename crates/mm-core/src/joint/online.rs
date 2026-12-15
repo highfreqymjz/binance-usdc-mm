@@ -1553,7 +1553,6 @@ impl OnlineFilter {
         clock: &str,
         memory: Memory,
         covariates: &[f64],
-        watermark: u64,
     ) -> Result<Self> {
         memory.validate(parameters)?;
         let mut features = Vec::with_capacity(covariates.len() + 1);
@@ -1562,7 +1561,6 @@ impl OnlineFilter {
         parameters.baseline(&features)?;
         let mut filter = Self::new(parameters, clock)?;
         filter.stats.time = Some(memory.time);
-        filter.stats.watermark = watermark;
         filter.stats.covered_intervals = 1;
         filter.stats.memory = Some(memory);
         filter.stats.features = features;

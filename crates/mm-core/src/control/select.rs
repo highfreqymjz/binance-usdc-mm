@@ -1276,14 +1276,15 @@ pub(crate) fn optimize_live_quotes(
         // holds a conditional belief over (FIFO position, command phase) is
         // integrated in the staged law S_a instead (max E[Q], not E[max Q]).
         let (support, cuts) = inventory_cuts(inputs, &mut work)?;
-        let selection = super::decide::decide_over_support(&cuts, &decision_law, table, previous_winner, &legal, true, &mut work)?;
+        let selection = super::decide::decide_over_support(&cuts, &decision_law, table, previous_winner, &legal, &mut work)?;
         let stop_code = selection.search_ended.as_deref().map(|reason| match reason {
             super::decide::POSITIVE_END => OmissionCode::PositiveBoundReached,
             super::decide::UNSUPPORTED_POSTS => OmissionCode::UnvaluedModel,
             _ => OmissionCode::SearchBudgetEnded,
         });
         decision.live_scan = Some(LiveScanCoverage::of(
-            &selection.coverage, stop_code == Some(OmissionCode::SearchBudgetEnded),
+            &selection.coverage, &table.valuation_touch, &inputs.touch,
+            stop_code == Some(OmissionCode::SearchBudgetEnded),
             u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
         ));
         if support != [0, 0] {
@@ -1377,6 +1378,10 @@ pub(crate) fn optimize_live_quotes(
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LiveScanCoverage {
+    /// Differences from the actual table being read. These never veto a plan.
+    pub bbo_changed: bool,
+    pub depth_changed: bool,
+    pub mark_changed: bool,
     /// Next sparse tuple on resource interruption. Only an ordering hint.
     #[serde(deserialize_with = "Option::deserialize")]
     pub next_post: Option<usize>,
@@ -1407,13 +1412,19 @@ pub struct LiveScanCoverage {
 }
 
 impl LiveScanCoverage {
-    fn of(coverage: &super::decide::Coverage, budget_ended: bool, elapsed_ns: u64) -> Self {
+    fn of(coverage: &super::decide::Coverage, priced: &Touch, live: &Touch,
+        budget_ended: bool, elapsed_ns: u64) -> Self {
         let post = |side: &super::decide::SideCoverage| PostSideCoverage {
             prices: side.prices, valued: side.valued, no_legal_quantity: side.no_legal_quantity, uncovered: side.uncovered,
             refused: side.refused, lawless: side.lawless, sizes_beyond_room: side.sizes_beyond_room,
             covered_depth_ticks: side.covered_depth_ticks,
         };
         Self {
+            bbo_changed: (priced.bid_ticks, priced.ask_ticks) != (live.bid_ticks, live.ask_ticks),
+            depth_changed: priced.depth_lots != live.depth_lots || priced.next_gap_ticks != live.next_gap_ticks
+                || priced.next_depth_lots != live.next_depth_lots,
+            mark_changed: priced.mark_ticks != live.mark_ticks || priced.mark_floor_ticks != live.mark_floor_ticks
+                || priced.margin_mark_atoms != live.margin_mark_atoms,
             next_post: coverage.next_post,
             plans_domain: coverage.plans,
             plans_visited: coverage.visited,
@@ -1490,7 +1501,7 @@ fn order_fill_forecasts(
     states: &[super::pipeline::Branch],
     targets: [Option<(crate::joint::control::OrderKey, i64, u64)>; 2],
     [bid, ask]: [i64; 2],
-    corrected: &dyn super::kernel::generator::EventLaw, base: &dyn super::kernel::generator::EventLaw,
+    corrected: &super::kernel::market_events::ProductionLaw<'_>, base: &super::kernel::market_events::ProductionLaw<'_>,
     economics: &super::kernel::generator::RowEconomics<'_>, seconds: f64, endpoint_ns: u64,
     work: &mut dyn super::inventory::SolverWork,
 ) -> Result<FillForecastOutcome> {
@@ -1506,7 +1517,7 @@ fn order_fill_forecasts(
     let orders: Vec<_> = working.iter().map(|&(side, key, _, lots)| (side, key, lots)).collect();
     // The corrected (production) law's forecast carries the tilt response
     // the private price tilt is fitted against; the base law's does not.
-    let solve = |law: &dyn super::kernel::generator::EventLaw, response: bool, work: &mut dyn super::inventory::SolverWork| {
+    let solve = |law: &super::kernel::market_events::ProductionLaw<'_>, response: bool, work: &mut dyn super::inventory::SolverWork| {
         let staged = states.iter().map(|branch| (branch.state, branch.mass));
         super::forecast::fill_forecast(law, staged, &orders, seconds, economics, response, work)
     };

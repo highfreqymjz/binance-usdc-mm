@@ -282,7 +282,6 @@ pub(crate) fn wait_for_replay() {
 }
 
 /// Time the event thread has been behind in all, through now.
-#[cfg(target_os = "linux")]
 fn behind_total_ns() -> u64 {
     let open = BEHIND_SINCE_NS.load(SeqCst).checked_sub(1).map_or(0, |since| elapsed_ns().saturating_sub(since));
     BEHIND_TOTAL_NS.load(SeqCst).saturating_add(open)
@@ -290,7 +289,6 @@ fn behind_total_ns() -> u64 {
 
 /// The host observer closes an observation interval of `interval_ns`:
 /// `behind_before_ns` is `observe_interval`'s previous return value.
-#[cfg(target_os = "linux")]
 pub(super) fn observe_interval(behind_before_ns: u64, interval_ns: u64) -> u64 {
     let total = behind_total_ns();
     let behind = total.saturating_sub(behind_before_ns).min(interval_ns);
@@ -306,7 +304,6 @@ pub(crate) fn enter_learning_thread() {
     if let Some(earlier) = lock(&LEARNER).replace(std::thread::current()) {
         earlier.unpark();
     }
-    #[cfg(target_os = "linux")]
     super::lower_priority();
     resource_pressure::register_learning_thread();
 }
@@ -436,7 +433,6 @@ pub(crate) fn note_deferred(kind: Kind, cause: Shortage) -> bool {
 /// cause (`BackgroundStatus::stopped`). Only background threads run units:
 /// the event thread and the decision worker are refused the same resource
 /// without any unit of theirs being stopped, so nothing is counted there.
-#[cfg(target_os = "linux")]
 pub(crate) fn note_stopped(cause: Shortage) {
     if BACKGROUND_THREAD.with(Cell::get) {
         STOPPED[cause as usize].fetch_add(1, SeqCst);
@@ -461,13 +457,13 @@ fn slot() -> Option<MutexGuard<'static, ()>> {
 
 /// The slot for one rebuildable job, when nothing is short and no other job
 /// holds it. Never waits: the event thread takes routine checkpoints here.
-pub(crate) fn try_slot(kind: Kind, need: Option<Need>) -> Option<MutexGuard<'static, ()>> {
-    if let Some(cause) = shortage(need) {
-        note_deferred(kind, cause);
+pub(crate) fn try_checkpoint_slot() -> Option<MutexGuard<'static, ()>> {
+    if let Some(cause) = shortage(None) {
+        note_deferred(Kind::Checkpoint, cause);
         return None;
     }
     let slot = slot()?;
-    note_admitted(kind);
+    note_admitted(Kind::Checkpoint);
     Some(slot)
 }
 

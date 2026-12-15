@@ -4,7 +4,7 @@
 
 值班以[最终设计](FINAL_SYSTEM_DESIGN.md)、[同版验收](IMPLEMENTATION_STATUS.md#生产流水线与证据分级)和已安装发布为准。恢复及历史账务依赖的 WAL 按实际水位保存。
 
-**价值发布切换。** State 228、Model 67、Snapshot 136、公开候选 36、在线统计 14，学习检查点 v29。State 版本不同时部署预检会在停机前拒绝切换，原 WAL 保留。缺少当前合同字段的旧数据拒绝恢复。模型或快照升级仅在本次停机回执匹配、旧程序严格验链、确认空仓且零挂单零在途、无交还及其他停机责任后才切换。切换后复核同一 WAL 头，锁定并删除已退役的主日志、分段及检查点，最后同步目录。保留账户配置和核账身份。旧格式不交给新程序。相同版本继续原 WAL，拒绝降级。状态检查点格式或版本不符、读取不可用时停止恢复，不跳过该文件改读更旧的检查点。同版损坏恢复仍须验证日志链并重建至已提交头。升级前应独立保留成交、核账及授权使用证据，禁止以重建日志重置授权。
+**价值发布切换。** State 229、Model 67、Snapshot 137、公开候选 36、在线统计 14，学习检查点 v29。State 版本不同时部署预检会在停机前拒绝切换，原 WAL 保留。缺少当前合同字段的旧数据拒绝恢复。模型或快照升级仅在本次停机回执匹配、旧程序严格验链、确认空仓且零挂单零在途、无交还及其他停机责任后才切换。切换后复核同一 WAL 头，锁定并删除已退役的主日志、分段及检查点，最后同步目录。保留账户配置和核账身份。旧格式不交给新程序。相同版本继续原 WAL，拒绝降级。状态检查点格式或版本不符、读取不可用时停止恢复，不跳过该文件改读更旧的检查点。同版损坏恢复仍须验证日志链并重建至已提交头。升级前应独立保留成交、核账及授权使用证据，禁止以重建日志重置授权。
 
 **配置格式。** 当前版本需要显式提供 WAL 尾部策略和分段大小、执行模式、启动额度读数、节流参数及完整日志配置。首次安装使用同版 `mm-mkconfig.py`。已有实例缺字段时拒绝加载，保留原账本、授权和未结责任。学习检查点只接受 v29（内部 schema 9）。
 
@@ -235,6 +235,12 @@ exchange-connectors --venue binance --environment live --symbol "$SYMBOL" \
 
 ### 交接验收与问题定位
 当前 #903 修复正常 handback 路径租约等待，#902 允许有已验证 checkpoint 的 retention；不是所有恢复分支已验收。中断/失败重试时应急 WAL 可能增长，必须重新核实 head 与 checkpoint 的连接；所有分支检查旧 writer lease 和唯一发送者。Core/快照格式不兼容时不得归档尚未安全结清的接管责任。无人工删除应急 WAL。具体剩余任务见 #408。
+
+### 持续运行时的容量与日志
+
+- 运行日志的 `maximum_file_bytes` 至少为 1024 字节，`maximum_total_bytes` 至少比它多 2048 字节。摘要单段上限为单文件上限与剩余额度一半的较小值。诊断对象超过 16 KiB 时仅保留关联序号和 `diagnostic_oversize` 标志。完整行超过段上限仍会丢弃。目录读写失败后按维护周期重试，核对丢弃和持久化错误计数。共享目录的文件锁保护活跃段，各进程的剩余空间预留独立。
+- 学习状态中的 `dropped_background_notes` 记录后台说明队列丢弃量。检查 `touch_budget_interruptions`、`labels_budget_refused`、`truncated_budget_refused` 和 `traces_refused`，区分容量不足、标签尚未成熟与真实零成交。交易命令的效果时延缺证计入 `effects_unproven`。
+- 运行窗口用 `roles_awaiting` 和 `roles_spilled` 查看等待成交角色更正的总数和文件索引条数。学习状态对应手续费的指标为 `fees_awaiting` 和 `fees_spilled`。文件索引分批迁移，旧快照释放后才能回收旧段。未结身份持续增加仍需磁盘空间。核对 `booking_read_errors` 和磁盘余量，避免将缺证窗口当作完整统计。
 
 日常诊断先核实实际运行 SHA，查看现有 status、model_lifecycle.json、control-learner.json、public-learner.json、runlog、journal；按 request_waits→各 feed/clock→账户/保护→public scorer exposure→release stages/last_refusal→control installs→baseline/candidate coverage→decisions→Desired/Attempt/Effect→Fill/refill/labels 追查首个失败。系统活着或模型不断安装不能证明可发单；无正 B 与 Unknown、未覆盖、非法分开。过载先查处理吞吐、积压时间和真实 stage 成本，不只重启或扩大队列。所有性能/经营研究、冷升级和反馈记录按 [实施状态](IMPLEMENTATION_STATUS.md) 与 [RSI §6.4](FINAL_SYSTEM_DESIGN.md)。
 

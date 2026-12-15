@@ -53,7 +53,7 @@ pub(crate) fn command_signing(venue: crate::Venue, key: CommandKey) -> Result<cr
         }
     }
 }
-pub fn encode(s: &str) -> String {
+fn encode(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
@@ -70,4 +70,24 @@ pub fn form(params: &BTreeMap<String, String>) -> String {
         .map(|(k, v)| format!("{}={}", encode(k), encode(v)))
         .collect::<Vec<_>>()
         .join("&")
+}
+
+pub(crate) fn hmac_hex(payload: &str, secret: &[u8]) -> Result<String> {
+    use hmac::{Hmac, Mac};
+    if secret.is_empty() {
+        return Err("invalid signing input".into());
+    }
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret).map_err(|e| e.to_string())?;
+    mac.update(payload.as_bytes());
+    Ok(mm_core::journal::hex(&mac.finalize().into_bytes()))
+}
+
+/// Sign exactly the URL-encoded query bytes sent over REST.
+pub(crate) fn signed_query(params: &BTreeMap<String, String>, secret: &[u8]) -> Result<String> {
+    if params.contains_key("signature") {
+        return Err("invalid signing input".into());
+    }
+    let payload = form(params);
+    let hex = hmac_hex(&payload, secret)?;
+    Ok(format!("{payload}&signature={hex}"))
 }

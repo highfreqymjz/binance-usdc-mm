@@ -929,7 +929,6 @@ impl PublicState {
     /// One committed record, in WAL order, with the states around it.
     pub(super) fn observe(
         &mut self,
-        _policy: &PublicLearning,
         spec: &crate::learning_window::Spec,
         sequence: u64,
         hash: [u8; 32],
@@ -1676,18 +1675,10 @@ struct HawkesChannelPlan {
 struct HawkesPlan {
     channels: [HawkesChannelPlan; 2],
     mark_edges: Vec<i64>,
-    execution_latency_seconds: Option<f64>,
 }
 
-/// The Hawkes plan of the public aggressor stream: both aggressor channels,
-/// the given trade-size bins and the deployment latency that bounds the
-/// decay. The public Learner produces the committed market law used by the
-/// release builder.
-fn aggressor_hawkes_plan(trade_lots: &[i64], execution_latency_seconds: Option<f64>) -> Result<HawkesPlan> {
-    if execution_latency_seconds.is_some_and(|latency| !latency.is_finite() || latency <= 0.0) {
-        return Err("execution latency must be a positive measured duration (s)".into());
-    }
-    Ok(HawkesPlan {
+fn aggressor_hawkes_plan(trade_lots: &[i64]) -> HawkesPlan {
+    HawkesPlan {
         channels: [
             HawkesChannelPlan {
                 kind: EventKind::ConsumeAsk,
@@ -1699,8 +1690,7 @@ fn aggressor_hawkes_plan(trade_lots: &[i64], execution_latency_seconds: Option<f
             },
         ],
         mark_edges: trade_lots.to_vec(),
-        execution_latency_seconds,
-    })
+    }
 }
 /// Fit marked counts on covered receive-time intervals.
 struct PublicMarketFit {
@@ -1716,11 +1706,10 @@ fn fit_public_market(
     runs: &[crate::learning_window::PublicRun],
     last_run_open: bool,
     trade_lots: &[i64],
-    execution_latency_seconds: Option<f64>,
     deadline: Option<std::time::Instant>,
     between: &mut dyn FnMut(),
 ) -> Result<PublicMarketFit> {
-    let plan = aggressor_hawkes_plan(trade_lots, execution_latency_seconds)?;
+    let plan = aggressor_hawkes_plan(trade_lots);
     let mut windows = Vec::new();
     let mut endpoints = Vec::new();
     let mut receive_times = Vec::new();
@@ -1793,7 +1782,7 @@ fn fit_public_market(
         mark_edges: plan.mark_edges.clone(),
         time_resolution,
         covariates: mm_core::control::model::MARKET_COVARIATES,
-        execution_latency: plan.execution_latency_seconds.unwrap_or(time_resolution),
+        execution_latency: time_resolution,
     };
     // The fit stands still between objective evaluations while the event
     // thread has a backlog.
@@ -1882,7 +1871,6 @@ fn fit(
         &runs,
         last_run_serial.is_some(),
         &mark_bins.edges,
-        None,
         deadline,
         between,
     )?;
@@ -1936,7 +1924,6 @@ fn fit(
             ONLINE_CLOCK,
             memory,
             &covariates,
-            0,
         )?,
         None => OnlineFilter::new(&candidate.parameters, ONLINE_CLOCK)?,
     };

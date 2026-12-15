@@ -466,8 +466,6 @@ pub struct PendingTrades<V> {
     hot: std::collections::BTreeMap<u64, V>,
     overflow: Index<u64, V>,
     draining: Index<u64, V>,
-    // Restoring a checkpoint already rewrites just the reachable leaves.
-    #[serde(skip)]
     appended: usize,
 }
 

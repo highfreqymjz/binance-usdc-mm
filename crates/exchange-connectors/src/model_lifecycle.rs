@@ -296,7 +296,6 @@ impl StatusWriter {
         std::thread::Builder::new()
             .name("lifecycle-status".into())
             .spawn(move || {
-                #[cfg(target_os = "linux")]
                 lower_priority();
                 while woken.recv().is_ok() {
                     let latest = pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
@@ -341,7 +340,6 @@ fn sync_directory(directory: &Path) -> Result<()> {
         .map_err(|e| format!("{}: {e}", directory.display()))
 }
 
-#[cfg(target_os = "linux")]
 pub(crate) fn lower_priority() {
     placement::leave_event_core();
     unsafe {

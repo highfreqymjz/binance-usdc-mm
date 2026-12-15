@@ -865,8 +865,6 @@ pub(in crate::model_lifecycle) struct IdentifiedService {
     /// Ordinary-order quantity of the print (`nq`) in whole contract lots
     /// (venue quantity atoms ÷ lot, the same lots the Hawkes classes use).
     pub ordinary_lots: i64,
-    /// The venue's aggregate trade id (Binance aggTrade `a`).
-    pub aggregate_trade_id: u64,
     /// The individual trade ids the aggregate covers (aggTrade `f`, `l`),
     /// when the venue reported them.
     pub trade_ids: Option<(u64, u64)>,
@@ -1163,7 +1161,7 @@ impl TradeImpacts {
         }
         self.push_event(IdentifiedEvent::Service(IdentifiedService {
             transaction_ms: trade.ms, receive_ns: trade.receive_ns, resting_side: side, price_ticks: best_before,
-            ordinary_lots, aggregate_trade_id: trade.trade_id, trade_ids: trade.trade_ids,
+            ordinary_lots, trade_ids: trade.trade_ids,
             touch_before_atoms: quantities_before[side], touch_after_atoms: quantities_at[side],
         }));
     }

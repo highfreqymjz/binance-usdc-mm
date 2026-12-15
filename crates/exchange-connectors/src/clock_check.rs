@@ -348,13 +348,18 @@ impl ClockCheck {
                 (measured.sent_ms.checked_sub(uncertainty), measured.received_ms.checked_add(uncertainty))
             }
         };
-        if let (Some(lower_ms), Some(upper_ms)) = (lower_ms, upper_ms) && lower_ms <= upper_ms {
+        if !pending.retired && sampled < pending.deadline
+            && let (Some(lower_ms), Some(upper_ms)) = (lower_ms, upper_ms)
+            && lower_ms <= upper_ms
+        {
             crate::execution::record_usage(
                 engine,
                 response,
                 mm_core::request_budget::TimeRange { lower_ms, upper_ms },
                 Some(format!("service/{id}")),
             )?;
+        } else {
+            crate::execution::record_restrictions(engine, response)?;
         }
         if engine.state().services.contains_key(&id) {
             engine.apply(Event::ServiceResult {

@@ -802,22 +802,19 @@ impl Book {
     /// own quantity at every old/new price. The result retains any unfilled
     /// quantity and only describes this book cut.
     pub(crate) fn sweep_prefix(
-        &self, side: i8, quantity: i64, limit: Option<i64>, own: &BTreeMap<(i64, i64), i128>,
+        &self, side: i8, quantity: i64, own: &BTreeMap<(i64, i64), i128>,
     ) -> Result<SweepPrefix> {
         if self.invalid.is_some() || ![-1, 1].contains(&side) || quantity <= 0
-            || limit.is_some_and(|price| price <= 0)
         {
             return Err("invalid sweep request/book".into());
         }
         let c = self.coverage.as_ref().ok_or("missing sweep coverage")?;
         if side > 0 {
-            let ceiling = limit.map_or(c.ask_ceiling, |price| price.min(c.ask_ceiling));
             Self::sweep_prefix_levels(side, quantity,
-                self.asks.iter().take_while(|(price, _)| **price <= ceiling), own)
+                self.asks.iter().take_while(|(price, _)| **price <= c.ask_ceiling), own)
         } else {
-            let floor = limit.map_or(c.bid_floor, |price| price.max(c.bid_floor));
             Self::sweep_prefix_levels(side, quantity,
-                self.bids.iter().rev().take_while(|(price, _)| **price >= floor), own)
+                self.bids.iter().rev().take_while(|(price, _)| **price >= c.bid_floor), own)
         }
     }
 

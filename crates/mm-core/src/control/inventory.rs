@@ -94,22 +94,15 @@ pub(crate) fn allocation_refused(work: &mut dyn SolverWork, message: &str) -> St
 /// what a stage of a solve needed, apart from the time it waited for the
 /// host or for the foreground (final design §7: CPU and steal measured
 /// apart).
-/// `None` where the platform has no per-thread CPU clock.
+/// Returns None when the thread CPU clock cannot be read.
 pub fn thread_cpu_ns() -> Option<u64> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        // SAFETY: `time` is a valid out-pointer for the duration of the call.
-        let time = unsafe {
-            let mut time: libc::timespec = std::mem::zeroed();
-            (libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) == 0).then_some(time)
-        }?;
-        u64::try_from(time.tv_sec).ok()?.checked_mul(1_000_000_000)?
-            .checked_add(u64::try_from(time.tv_nsec).ok()?)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        None
-    }
+    // SAFETY: time is a valid out-pointer for the duration of the call.
+    let time = unsafe {
+        let mut time: libc::timespec = std::mem::zeroed();
+        (libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) == 0).then_some(time)
+    }?;
+    u64::try_from(time.tv_sec).ok()?.checked_mul(1_000_000_000)?
+        .checked_add(u64::try_from(time.tv_nsec).ok()?)
 }
 
 /// A plain work counter, for unbounded budgets and numerical callers that

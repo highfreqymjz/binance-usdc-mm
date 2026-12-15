@@ -71,13 +71,17 @@ impl Impact {
             next[side] = bbo[side]
                 .checked_add(self.delta[side])
                 .ok_or("packet price overflow")?;
-            let mut touch = self.touch[side];
+            // The last external touch lot survives a retained best unless
+            // our own order is actually at that price. A deeper order
+            // cannot hold up an otherwise empty best.
+            let mut touch = self.touch[side].min(core.touch_lots[side].unwrap_or(0).saturating_sub(1));
             let mut away = self.away[side];
+            let mut serve = None;
             if let Some(order) = core.orders[side] {
                 let lots = self.service[side];
                 let price_ticks = order.price_ticks;
                 if lots > 0 {
-                    changes.push(Change::Serve {
+                    serve = Some(Change::Serve {
                         side,
                         price_ticks,
                         lots,
@@ -94,12 +98,12 @@ impl Impact {
                 } else if let Some(level) = core.own_level[side] {
                     away = external.min(level.lots);
                 }
-            } else {
-                touch = touch.min(core.touch_lots[side].unwrap_or(0).saturating_sub(1));
             }
             if away > 0 {
                 changes.push(Change::OwnLevelRemove { side, lots: away });
             }
+            // A full fill can retire the tracked own level immediately.
+            changes.extend(serve);
             if touch > 0 && next[side] == bbo[side] {
                 changes.push(Change::LevelRemove { side, lots: touch });
             }

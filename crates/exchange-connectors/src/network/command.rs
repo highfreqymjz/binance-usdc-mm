@@ -329,13 +329,6 @@ fn payload(params: &BTreeMap<String, String>) -> String {
     params.iter().map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>().join("&")
 }
 
-fn hmac_hex(payload: &str, secret: &[u8]) -> std::result::Result<String, String> {
-    use hmac::{Hmac, Mac};
-    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret).map_err(|error| error.to_string())?;
-    mac.update(payload.as_bytes());
-    Ok(mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect())
-}
-
 /// A request sent and not yet answered.
 #[derive(Debug, Clone)]
 struct InFlight {
@@ -541,7 +534,7 @@ impl CommandChannel {
         params.insert("recvWindow".into(), crate::rest::BINANCE_RECV_WINDOW_MS.to_string());
         if let Signing::Hmac(credentials) = &self.signing {
             params.insert("apiKey".into(), credentials.key.clone());
-            let signature = hmac_hex(&payload(&params), &credentials.secret).map_err(NotSent::Invalid)?;
+            let signature = crate::auth::hmac_hex(&payload(&params), &credentials.secret).map_err(NotSent::Invalid)?;
             params.insert("signature".into(), signature);
         }
         let Some(connection) = self.current.as_mut() else { return Err(NotSent::NoConnection) };

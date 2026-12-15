@@ -172,45 +172,7 @@ impl Valued {
     pub(crate) fn bound(&self) -> f64 {
         advantage_interval(self).map_or(f64::NEG_INFINITY, |v| v.lower)
     }
-
-    fn upper(&self) -> f64 {
-        advantage_interval(self).map_or(f64::INFINITY, |v| v.upper)
-    }
 }
-
-/// The selection rule of §2, shared by the live decision and the
-/// release's reference reactions: given each candidate's (A, ε) against
-/// the same baseline, in a stable legal order, the index of the first
-/// candidate of the largest positive B = A − ε; None: the baseline stands.
-/// Every B is computed before the largest is taken, so a candidate whose
-/// error leaves its B nonpositive never blocks another's positive B; a
-/// NaN B is never positive. Pure.
-///
-/// Ties of the largest B go to the earlier candidate in the search order
-/// (`reference::CandidateDomain::for_each_from`): after the baseline, the
-/// live decision visits the previous winner first where it is still
-/// compatible (`previous_plan`), then the release proposal, so a tie keeps
-/// the previous winner (§2 "并列按稳定合法顺序/保留现任处理"; final design "联合报价搜索"
-/// "仍相容上一赢家与参考计划优先"). The order is a proposal priority,
-/// never an economic threshold.
-pub(crate) fn choose_by_advantage(items: impl IntoIterator<Item = (f64, f64)>) -> Option<usize> {
-    let mut best: Option<(usize, f64)> = None;
-    for (index, (advantage, error)) in items.into_iter().enumerate() {
-        let Ok(interval) = score_interval(advantage, error) else { continue };
-        let bound = interval.lower;
-        if bound > 0.0 && best.is_none_or(|(_, top)| bound > top) {
-            best = Some((index, bound));
-        }
-    }
-    best.map(|(index, _)| index)
-}
-
-/// a* (§2) over the valued plans of a decision, the baseline at index 0
-/// (`choose_by_advantage` over the plans after it).
-pub(crate) fn choose(valued: &[Valued]) -> Option<usize> {
-    choose_by_advantage(valued.iter().skip(1).map(|plan| (plan.advantage, plan.error))).map(|index| index + 1)
-}
-
 /// What became of one side's passive prices in the enumeration.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SideCoverage {
@@ -483,7 +445,7 @@ impl StagedPlan {
 fn cut_domain(cut: &ControlInputs<'_>, law: &DecisionLaw<'_>, work: &mut dyn SolverWork) -> Result<(Observable, CandidateDomain, [u64; 2])> {
     let (mut core, _) = core_cut_state(cut)?;
     core.market = law.condition;
-    let observed = Observable::of(&ModelState::normalized(core, [0; 2], None));
+    let observed = Observable::of(&ModelState::normalized(core, [0; 2]));
     // The protective reduction has its own slot in core_cut_state. Its
     // remaining or filled lots never authorize an ordinary amendment.
     let working = [1i8, -1].map(|side| cut.orders.iter()
@@ -1194,22 +1156,14 @@ pub(crate) fn least(bounds: &[(f64, f64)]) -> Result<(f64, f64)> {
 struct Selector {
     selection: Selection,
     baseline: Vec<PlanValue>,
-    incumbent: f64,
     baseline_seen: bool,
-    /// Keep only the baseline, the current best and the aggregates (the
-    /// live decision); otherwise every valued and omitted plan (a release's
-    /// own-cut comparison reads them plan by plan).
-    streaming: bool,
-    /// The last `retain_valued` made its plan the retained best.
-    replaced: bool,
 }
 
 impl Selector {
-
-    fn with_retention(streaming: bool) -> Self {
+    fn new() -> Self {
         Self {
             selection: Selection { runner_up_upper: f64::NEG_INFINITY, ..Selection::default() },
-            baseline: Vec::new(), incumbent: 0.0, baseline_seen: false, streaming, replaced: false,
+            baseline: Vec::new(), baseline_seen: false,
         }
     }
 
@@ -1224,44 +1178,6 @@ impl Selector {
         }
     }
 
-    /// A valued plan after the baseline: aggregates, then retained in
-    /// full or, streaming, only while it is the best by the rule of
-    /// `finish` (the plan it displaces and every plan not retained count
-    /// toward `runner_up_upper`).
-    fn retain_valued(&mut self, valued: Valued, work: &mut dyn SolverWork) -> Result<()> {
-        let unresolved = valued.upper() > 0.0 && valued.bound() <= 0.0;
-        if unresolved {
-            self.note_unresolved(&valued.candidate);
-        }
-        if !self.streaming {
-            reserve_selection_entry(&mut self.selection.valued, candidate_heap_bytes(&valued.candidate), work)?;
-            self.selection.valued.push(valued);
-            return Ok(());
-        }
-        let better = match self.selection.valued.get(1) {
-            Some(best) => valued.bound() > 0.0 && valued.bound() > best.bound(),
-            None => valued.bound() > 0.0,
-        };
-        let upper = Valued::upper;
-        self.replaced = better;
-        if better {
-            // A refusal here ends the scan but preserves the previous
-            // winner and the exact staged states recorded alongside it.
-            let bytes = candidate_heap_bytes(&valued.candidate);
-            if let Some(best) = self.selection.valued.get_mut(1) {
-                work.reserve(bytes)?;
-                let displaced = std::mem::replace(best, valued);
-                self.selection.runner_up_upper = self.selection.runner_up_upper.max(upper(&displaced));
-            } else {
-                reserve_selection_entry(&mut self.selection.valued, bytes, work)?;
-                self.selection.valued.push(valued);
-            }
-        } else {
-            self.selection.runner_up_upper = self.selection.runner_up_upper.max(upper(&valued));
-        }
-        Ok(())
-    }
-
     // All plans share the same inventory support. Their advantage is
     // the minimum over cuts, so one certified upper bound suffices.
     // Bound the full difference, including uncertainty of the baseline.
@@ -1273,7 +1189,7 @@ impl Selector {
             Interval::point(continuation).sub(Interval::point(baseline.q))
                 .and_then(|v| v.add(Interval::point(baseline.rounding)))
                 .and_then(|v| v.add(Interval::point(baseline.truncation)))
-                .is_ok_and(|bound| bound.upper <= self.incumbent)
+                .is_ok_and(|bound| bound.upper <= 0.0)
         })
     }
 
@@ -1286,7 +1202,7 @@ impl Selector {
             self.selection.runner_up_upper = f64::INFINITY;
         }
         // Streaming: the first omission of each kind is the evidence.
-        if self.streaming && self.selection.omitted.iter().any(|(_, held)| OmissionCode::candidate(held) == code) {
+        if self.selection.omitted.iter().any(|(_, held)| OmissionCode::candidate(held) == code) {
             return Ok(());
         }
         let extra = candidate_heap_bytes(&candidate) + reason.capacity();
@@ -1353,57 +1269,37 @@ impl Selector {
                 return Ok(false);
             }
         };
-        self.retain_valued(Valued { candidate, advantage, error }, work)?;
+        // The first positive lower bound ends the scan. Only Keep and
+        // the winning candidate survive it.
+        let interval = score_interval(advantage, error)?;
+        if interval.lower > 0.0 {
+            reserve_selection_entry(&mut self.selection.valued, candidate_heap_bytes(&candidate), work)?;
+            self.selection.choice = Some(self.selection.valued.len());
+            self.selection.valued.push(Valued { candidate, advantage, error });
+        } else {
+            if interval.upper > 0.0 {
+                self.note_unresolved(&candidate);
+            }
+            self.selection.runner_up_upper = self.selection.runner_up_upper.max(interval.upper);
+        }
         self.selection.valued_count = self.selection.valued_count.saturating_add(1);
-        self.incumbent = self.incumbent.max(score_interval(advantage, error)?.lower);
         Ok(true)
     }
 
     fn finish(mut self, search_ended: Option<String>, coverage: Coverage) -> Selection {
-        self.selection.choice = choose(&self.selection.valued);
-        // Retained in full: the runner-up from the plans not chosen.
-        if !self.streaming {
-            let chosen = self.selection.choice;
-            self.selection.runner_up_upper = self.selection.valued.iter().enumerate().skip(1)
-                .filter(|(index, _)| Some(*index) != chosen)
-                .map(|(_, plan)| plan.upper())
-                .fold(f64::NEG_INFINITY, f64::max);
-        }
         self.selection.search_ended = search_ended;
         self.selection.coverage = coverage;
         self.selection
     }
 }
 
-/// `decide` at a cut whose inventory is known only within the support
-/// the `cuts` enumerate (one cut per inventory, all else equal): each
-/// plan is legal and valued at every one, against the baseline at the
-/// same inventory, and keeps the least B (`least`). Every legal lots is
-/// valued (module doc); a release's own-cut decision's selections are
-/// compared plan by plan across condition partitions
-/// (`action_difference_change`).
+/// Compare plans with Keep over the entire inventory support in stable proposal order.
 pub(crate) fn decide_over_support(
     cuts: &[ControlInputs<'_>],
     law: &DecisionLaw<'_>,
     table: &ReleasedTable,
     previous: Option<&Candidate>,
     legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>,
-    send_now: bool,
-    work: &mut dyn SolverWork,
-) -> Result<Selection> {
-    search(cuts, law, table, previous, legal, send_now, send_now, work)
-}
-
-// Exhaustive comparisons still check live quota when send_now is true.
-// Only the production live scan uses anytime termination and retention.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn search(
-    cuts: &[ControlInputs<'_>],
-    law: &DecisionLaw<'_>,
-    table: &ReleasedTable,
-    previous: Option<&Candidate>,
-    legal: &dyn Fn(&Candidate, &mut dyn SolverWork) -> Result<()>,
-    send_now: bool, anytime: bool,
     work: &mut dyn SolverWork,
 ) -> Result<Selection> {
     let cut = cuts.first().ok_or("a decision needs a cut")?;
@@ -1414,19 +1310,11 @@ pub(super) fn search(
         return Err("the inventories of an unbooked support are cuts of different times".into());
     }
     let reader = table.reader(cut.now_ns)?;
-    // The live decision streams (it sends one plan and records the
-    // baseline, the choice and counts); a release's own-cut decision keeps
-    // every plan for its plan-by-plan comparison.
-    let mut selector = Selector::with_retention(anytime);
-    // The live scan stops on its first positive. A comparison already
-    // visiting multiple positives may break an exact tie, never delay it.
-    let target = cut.volume_rate.filter(|_| !anytime).map(|r| reader.volume_target(r));
-    let mut behind = false;
-    let mut leader: Option<(usize, f64, Option<Interval>)> = None;
+    let mut selector = Selector::new();
     let region_dominated = std::cell::Cell::new(false);
     let pending_dominated = std::cell::Cell::new([false; 2]);
     let stop = std::cell::Cell::new(None);
-    let (ended, coverage) = visit_staged(&mut table.search_start.unwrap_or_default(), cuts, law, Some(table), previous, legal, send_now, work, &stop, &region_dominated, &pending_dominated, &mut |plan, _, stage_cuts, work| {
+    let (ended, coverage) = visit_staged(&mut table.search_start.unwrap_or_default(), cuts, law, Some(table), previous, legal, true, work, &stop, &region_dominated, &pending_dominated, &mut |plan, _, stage_cuts, work| {
         match plan.omitted() {
             Ok((candidate, reason)) => {
                 selector.omit(candidate, reason, work)?;
@@ -1444,31 +1332,9 @@ pub(super) fn search(
                     .map(|staged| score_published(staged, &reader))
                     .collect::<Vec<_>>();
                 let baseline = candidate.plan.commands.is_empty();
-                selector.replaced = false;
                 let valued = selector.push_admitted(candidate, values, work, scratch)?;
-                if let Some(target) = target && valued {
-                    let index = selector.selection.valued.len() - 1;
-                    let bound = selector.selection.valued[index].bound();
-                    if baseline || (behind && bound > 0. && leader.is_none_or(|(_,top,_)| bound >= top))
-                    {
-                        let cost = staged.iter().fold(0usize, |n, s| n.saturating_add(s.states.len()));
-                        let volume = if cost >= work.remaining() { None } else {
-                            work.charge(cost)?;
-                            staged.iter().try_fold(None::<Interval>, |range, stage| {
-                                let v = reader.maker(stage)?;
-                                Some(Some(range.map_or(v, |r| r.hull(v))))
-                            }).flatten()
-                        };
-                        if baseline {
-                            behind = volume.is_some_and(|v| v.upper < target);
-                        } else if leader.is_none_or(|(_,top,old)| bound > top
-                            || (bound == top && volume.zip(old).is_some_and(|(a,b)| a.lower > b.upper)))
-                        {
-                            leader = Some((index, bound, volume));
-                        }
-                    }
-                }
-                if selector.streaming && (baseline || selector.replaced) {
+                let won = selector.selection.choice.is_some();
+                if baseline || won {
                     let first = staged.into_iter().next().map(|stage| stage.states);
                     if baseline {
                         selector.selection.baseline_states = first;
@@ -1476,9 +1342,9 @@ pub(super) fn search(
                         selector.selection.best_states = first;
                     }
                 }
-                if anytime && valued && selector.replaced {
+                if won {
                     stop.set(Some(POSITIVE_END));
-                } else if anytime && valued && baseline {
+                } else if valued && baseline {
                     region_dominated.set(selector.region_dominated(None, stage_cuts, &reader));
                     pending_dominated.set([0, 1].map(|side| selector.region_dominated(Some(side), stage_cuts, &reader)));
                 }
@@ -1486,16 +1352,7 @@ pub(super) fn search(
             }
         }
     })?;
-    let mut selection = selector.finish(ended, coverage);
-    if let (Some(first), Some((winner, bound, _))) = (selection.choice, leader)
-        && winner != first && selection.valued[first].bound() == bound
-    {
-        selection.choice = Some(winner);
-        selection.runner_up_upper = selection.valued.iter().enumerate().skip(1)
-            .filter(|(i,_)| *i != winner).map(|(_,v)| v.upper())
-            .fold(f64::NEG_INFINITY, f64::max);
-    }
-    Ok(selection)
+    Ok(selector.finish(ended, coverage))
 }
 
 /// The advantage interval of a valued plan as the decision records it.

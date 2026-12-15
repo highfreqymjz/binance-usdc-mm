@@ -20,7 +20,7 @@
 
 use super::inventory::SolverWork;
 use super::kernel::generator::{
-    CountTarget, Counting, EventLaw, ModelState, Observable, ReactivePolicy, Representatives, RowEconomics, StopRule,
+    CountTarget, Counting, ModelState, Observable, ReactivePolicy, Representatives, RowEconomics, StopRule,
     build_rows,
 };
 use super::kernel::joint_fill::Change;
@@ -85,7 +85,7 @@ fn fill_effect(from: &ModelState, changes: &[Change], shift: Option<super::kerne
         }
     }
     next.market = from.core.market;
-    Ok((ModelState::normalized(next, from.phase, None), sides))
+    Ok((ModelState::normalized(next, from.phase), sides))
 }
 
 /// The private fill-price tilt of one event's joint mark law (final
@@ -290,7 +290,7 @@ pub(crate) fn queue_states(staged: &[super::pipeline::Branch], orders: &[(usize,
 /// (`ForecastRefusal`) when it cannot be formed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fill_forecast(
-    law: &dyn EventLaw, staged: impl ExactSizeIterator<Item = (ModelState, f64)>, orders: &[(usize, OrderKey, u64)], seconds: f64,
+    law: &super::kernel::market_events::ProductionLaw<'_>, staged: impl ExactSizeIterator<Item = (ModelState, f64)>, orders: &[(usize, OrderKey, u64)], seconds: f64,
     economics: &RowEconomics<'_>, response: bool, work: &mut dyn SolverWork,
 ) -> std::result::Result<JointStepForecast, ForecastFailure> {
     let refused = work.refusals();
@@ -317,7 +317,7 @@ fn refusal_since(work: &dyn SolverWork, refused: super::inventory::Refusals) -> 
 
 #[allow(clippy::too_many_arguments)]
 fn solve(
-    law: &dyn EventLaw, staged: impl ExactSizeIterator<Item = (ModelState, f64)>, orders: &[(usize, OrderKey, u64)], seconds: f64,
+    law: &super::kernel::market_events::ProductionLaw<'_>, staged: impl ExactSizeIterator<Item = (ModelState, f64)>, orders: &[(usize, OrderKey, u64)], seconds: f64,
     economics: &RowEconomics<'_>, response: bool, work: &mut dyn SolverWork,
 ) -> Result<JointStepForecast> {
     if !(seconds.is_finite() && seconds > 0.0) || staged.len() == 0 || orders.is_empty() || orders.len() > 2
@@ -442,7 +442,7 @@ fn solve(
             return Err("Unknown: a fill forecast start state has no counted moment".into());
         }
         let read = |table: &[Vec<f64>], column: usize| trace_start.iter().map(|&(row, mass)| mass * table[column][row]).sum::<f64>();
-        let applied_tilt = companion_response.is_some().then(|| law.fill_tilt().map_or([0.0; 2], |tilt| tilt.theta));
+        let applied_tilt = companion_response.is_some().then_some(law.fill_tilt);
         super::inventory::reserve_solver_items::<FillForecastMoments>(work, orders.len())?;
         let mut forecasts = Vec::with_capacity(orders.len());
         for k in 0..orders.len() {

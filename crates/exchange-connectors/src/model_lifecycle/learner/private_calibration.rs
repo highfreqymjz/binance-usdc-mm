@@ -2205,6 +2205,8 @@ pub(super) struct LabelCounts {
     unordered_command_effect: u64,
     /// Forecast traces not kept with their label under a memory shortage.
     traces_refused: u64,
+    labels_budget_refused: u64,
+    truncated_budget_refused: u64,
     unexecuted_labels: u64,
     /// The Post was rejected; its venue answer is unknown (abandoned).
     rejected: u64,
@@ -2234,6 +2236,14 @@ pub(super) struct LabelCounts {
     front_service_labels: u64,
     front_service_shortfall_lots: i64,
     front_service_excess_lots: i64,
+}
+
+// Only checkpoints walk unresolved trade identities. A status read must
+// not scan the backing file or log individual fee labels.
+#[derive(Serialize)]
+struct FeeStatus<'a> {
+    schedule_scores: &'a [FeeScheduleScore],
+    forgetting: &'a Forgetting,
 }
 
 /// Fees by the identity of the trade (final design §12): the fee per lot
@@ -2675,7 +2685,7 @@ impl DecisionLabels {
                 return Ok(false);
             }
             let mut quantity = 0_i64;
-            for (id, amount) in managed.order.trades_in(0, u64::MAX) {
+            for (id, amount) in managed.order.trades() {
                 let Some(trade) = state.ledger.lookup_trade(id)? else {
                     return Ok(false);
                 };
@@ -2907,7 +2917,11 @@ impl DecisionLabels {
         self.settle_label_fees(index, state, false)?;
         let label = self.drop_label(index);
         if label.generation.is_some() && label.other.as_ref().is_none_or(|other| other.generation.is_some()) {
-            self.truncated.push(CensoredStep::freeze(label, effect_ns));
+            if super::reserve_observation(&mut self.truncated, state.calibration_index_budget_bytes() as usize) {
+                self.truncated.push(CensoredStep::freeze(label, effect_ns));
+            } else {
+                self.counts.truncated_budget_refused = self.counts.truncated_budget_refused.saturating_add(1);
+            }
         }
         Ok(())
     }
@@ -2944,7 +2958,7 @@ impl DecisionLabels {
             let Some(clock) = step.execution_clock.filter(|c| c.history_window_ms(step.decided_ns, upper).is_some())
                 else { uncertain = true; continue };
             let mut quantity = 0i64;
-            for (trade_id, lots) in order.trades_in(0, u64::MAX) {
+            for (trade_id, lots) in order.trades() {
                 let Some(trade) = state.ledger.lookup_trade(trade_id)? else {
                     uncertain = true;
                     continue;
@@ -3491,12 +3505,27 @@ impl DecisionLabels {
                 Some(Action::Reduce { .. }) => continue,
                 None => (LabelAction::Keep, frozen.generation, None),
             };
+            let budget = before.calibration_index_budget_bytes() as usize;
+            let limit = budget / size_of::<DecisionLabel>();
+            if self.labels.len() >= limit || (self.labels.len() == self.labels.capacity()
+                && self.labels.try_reserve_exact(self.labels.len().max(1).min(limit - self.labels.len())).is_err())
+            {
+                self.counts.labels_budget_refused = self.counts.labels_budget_refused.saturating_add(1);
+                continue;
+            }
             // Each main order occurs once. Move its survival traces only
             // after overlap, action and joint-side checks have succeeded.
             let frozen = &mut forecasts[main];
             let (mut corrected, mut base) = (frozen.corrected.take(), frozen.base.take());
-            // Only a competing write can consume the survival curves.
-            if matches!(
+            // Admit the two survival curves together, including the
+            // capacity still held by earlier open decisions.
+            let trace_bytes = |pair: [&Option<Forecast>; 2]| pair.into_iter().flatten()
+                .filter_map(|f| f.trace.as_ref())
+                .map(|t| t.levels.capacity() * size_of::<(u32, f64)>()).sum::<usize>();
+            let remaining = self.labels.iter().fold(budget, |left, label| {
+                left.saturating_sub(trace_bytes([&label.base, &label.corrected]))
+            });
+            if trace_bytes([&base, &corrected]) > remaining || matches!(
                 crate::model_lifecycle::resource_pressure::host_shortage(),
                 Some(crate::model_lifecycle::background::Shortage::Memory | crate::model_lifecycle::background::Shortage::Unobserved)
             ) {
@@ -3945,7 +3974,8 @@ impl DecisionLabels {
             trace_entry_bytes: std::mem::size_of::<(u32, f64)>(),
             partial_fill: &self.classes[1],
             full_fill_right_censored: &self.classes[2],
-            fees: &self.fees,
+            fees: FeeStatus { schedule_scores: &self.fees.schedule_scores, forgetting: &self.fees.forgetting },
+            fees_spilled: self.fees.awaiting.spilled(),
             fees_awaiting: self.fees.awaiting.len(),
             price_tilt: self.price.status(),
             service: self.service.status(queue_forgetting),
@@ -4074,7 +4104,8 @@ pub(super) struct DecisionLabelStatus<'a> {
     trace_entry_bytes: usize,
     partial_fill: &'a ClassScores,
     full_fill_right_censored: &'a ClassScores,
-    fees: &'a FeeScores,
+    fees: FeeStatus<'a>,
+    fees_spilled: usize,
     fees_awaiting: usize,
     price_tilt: super::price_tilt::PriceTiltStatus,
     service: super::service::ServiceStatus,

@@ -85,14 +85,9 @@ impl ModelState {
         }
     }
 
-    /// Strip the coordinates that are not state axes. With a counting
-    /// extension the counted fills of the target generation stay.
-    pub(crate) fn normalized(core: State, phase: [u8; 2], counted: Option<(usize, u64)>) -> Self {
-        let mut counts = [None; 2];
-        if let Some((side, count)) = counted {
-            counts[side] = Some(count);
-        }
-        Self::normalized_counts(core, phase, counts)
+    /// Strip clocks and fill counts for an uncounted state.
+    pub(crate) fn normalized(core: State, phase: [u8; 2]) -> Self {
+        Self::normalized_counts(core, phase, [None; 2])
     }
 
     /// `normalized` with the counted fills of each side (`Counting`): a
@@ -106,7 +101,7 @@ impl ModelState {
 
     /// Remove transient clocks and forecast counts, keeping the Funding cursor.
     pub(crate) fn without_transient(self) -> Self {
-        let mut normalized = Self::normalized(self.core, self.phase, None);
+        let mut normalized = Self::normalized(self.core, self.phase);
         normalized.funding_cursor = self.funding_cursor;
         normalized.print_exit = self.print_exit;
         normalized
@@ -371,8 +366,8 @@ impl Observable {
     /// so at the cut (`pipeline::core_cut_state`) its bound is converted by
     /// subtracting the order's own displayed remainder.
     pub(crate) fn observe(before: &State, core: &mut State, tick_atoms: i64) {
-        let seen_before = Self::of(&ModelState::normalized(*before, [0; 2], None)).orders;
-        let view = Self::of(&ModelState::normalized(*core, [0; 2], None));
+        let seen_before = Self::of(&ModelState::normalized(*before, [0; 2])).orders;
+        let view = Self::of(&ModelState::normalized(*core, [0; 2]));
         // The known remainder: a shown order's; under a Cancel or Amend in
         // flight, the last one less the fills reported since (every fill
         // waits unreported until its report, `Change::Report`, or the
@@ -452,58 +447,6 @@ pub(crate) struct Prediction {
     pub hawkes: Option<(usize, Arc<[f64]>)>,
     pub events: std::sync::Arc<Vec<PredictedEvent>>,
     pub shift: Option<super::joint_fill::PriceShift>,
-}
-
-/// The prediction interface (final design §1 `predict`): every event
-/// channel at a representative state with its rate, joint mark law and
-/// successor rule. An Err that starts with "Unknown" marks the row as
-/// unavailable; it does not stop the other rows.
-pub(crate) trait EventLaw {
-    /// A successor outside the estimable depth domain. Only eligible
-    /// for first exit when a separate, queue-independent cash envelope
-    /// exists. Direct decision seeds always need their own event law.
-    fn beyond_depth_support(&self, _state: &ModelState) -> bool { false }
-
-    /// Before any exposure becomes executable the whole remaining cash
-    /// can sometimes be enclosed without identifying a point trade law.
-    fn censored_post(&self, _state: &ModelState, _work: &mut dyn SolverWork) -> Result<bool> { Ok(false) }
-
-    fn sparse_frontier(&self, _state: &ModelState, _work: &mut dyn SolverWork) -> Result<bool> { Ok(false) }
-
-    /// Known competing clocks and the first unresolved packet hazard.
-    /// Only the stopped cash-moment graph can consume this projection.
-    fn opening_race(&self, _state: &ModelState, _work: &mut dyn SolverWork) -> Result<Option<(Prediction, f64)>> { Ok(None) }
-
-    fn predict(&self, state: &ModelState, contract: &crate::contracts::Contract, work: &mut dyn SolverWork) -> Result<Prediction>;
-    fn disposal_depth(&self) -> Option<&super::super::model::DisposalDepthLaw> {
-        None
-    }
-    /// The private fill price tilt this law's marks already carry
-    /// (`forecast::tilt_fill_marks`): the point a tilt response is taken
-    /// at. None: the marks carry none (θ⁰ = 0).
-    fn fill_tilt(&self) -> Option<FillTilt> {
-        None
-    }
-    /// The ETFSP boundary certificate of an unbuilt physical state over
-    /// every remaining time in [0, `horizon`] seconds
-    /// (`reward_moments::BoundaryCertificate`). None: the state has no
-    /// certified continuation, and every row reaching it stays Unknown.
-    /// The rolling reference guarantees a Maker continuation through T.
-    fn boundary_certificate(
-        &self, _state: &ModelState, _window: crate::control::publication::BoundaryWindow,
-        _release: &crate::control::publication::ReleaseInputs<'_>,
-        _work: &mut dyn SolverWork,
-    ) -> Result<Option<crate::control::value::reward_moments::BoundaryCertificate>> {
-        Ok(None)
-    }
-}
-
-/// A law's private fill price tilt θ⁰ (own bids, own asks; 1/(lot·tick))
-/// and the tick (atoms) its statistic S = f·ΔM is counted in.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct FillTilt {
-    pub theta: [f64; 2],
-    pub tick_atoms: i64,
 }
 
 /// The frozen reference policy: after an observed event, the command
@@ -1124,7 +1067,7 @@ fn physical_successor(
     next.market = mark.condition;
     if mark.observed && !next.liquidation(economics.pricing.contract)? {
         Observable::observe(&from.core, &mut next, economics.tick_atoms);
-        let view = Observable::of(&ModelState::normalized(next, phase, None));
+        let view = Observable::of(&ModelState::normalized(next, phase));
         for change in policy.react(&view)? {
             if !matches!(change, Change::Send { .. } | Change::Abandon { .. }) {
                 return Err("reference policy may only send or abandon command intents".into());
@@ -1296,7 +1239,7 @@ fn node_row(
     representatives: &mut Representatives,
     index: usize,
     state: &ModelState,
-    law: &dyn EventLaw,
+    law: &super::market_events::ProductionLaw<'_>,
     policy: &dyn ReactivePolicy,
     economics: &RowEconomics<'_>,
     counting: Option<Counting>,
@@ -1324,7 +1267,7 @@ fn node_row(
     // only at calendar boundaries): one prediction serves every cursor.
     let physical = PhysicalState::of(state);
     let race = if retain_rewards && counting.is_none() && law.censored_post(state, work)? {
-        law.opening_race(state, work)?
+        Some(law.opening_race(state, work)?)
     } else { None };
     let predicted = if let Some((known, rate)) = &race {
         if !rate.is_finite() || *rate <= 0.0 { return Err("Unknown: invalid censored packet rate".into()); }
@@ -1363,9 +1306,7 @@ fn node_row(
     let respond = counting.is_some_and(|counting| counting.tilt_response);
     if respond {
         // The statistic is counted in the tick the law tilted with.
-        if let Some(tilt) = law.fill_tilt()
-            && tilt.tick_atoms != economics.tick_atoms
-        {
+        if law.tick_atoms != economics.tick_atoms {
             return Err(response_error("the law's fill price tilt is in another tick"));
         }
         scratch.admit(events.iter().map(|event| event.marks.len()).max().unwrap_or(0), work)?;
@@ -1507,7 +1448,7 @@ fn node_row(
 /// (`JointRows::stopped`).
 pub(crate) fn build_rows(
     representatives: &mut Representatives,
-    law: &dyn EventLaw,
+    law: &super::market_events::ProductionLaw<'_>,
     policy: &dyn ReactivePolicy,
     economics: &RowEconomics<'_>,
     counting: Option<Counting>,
@@ -1523,20 +1464,17 @@ pub(crate) fn build_rows(
 /// or reuse a working reservation, never assume a new wallet deposit.
 pub(crate) fn build_reward_rows(
     representatives: &mut Representatives,
-    law: &dyn EventLaw,
+    law: &super::market_events::ProductionLaw<'_>,
     policy: &dyn ReactivePolicy,
     economics: &RowEconomics<'_>,
     horizon_ns: u64,
-    disposal_horizon_ns: Option<u64>,
-    support_ends: &[usize],
     local_floor: Option<usize>,
     boundary_width: BoundaryWidth<'_>,
     work: &mut dyn SolverWork,
 ) -> Result<JointRows> {
     let mut rows = RowAssembly::default();
     rows.local_floor = local_floor;
-    rows.expand_reward(representatives, law, policy, economics, horizon_ns, disposal_horizon_ns,
-        support_ends, boundary_width, work)?;
+    rows.expand_reward(representatives, law, policy, economics, horizon_ns, None, &[], boundary_width, work)?;
     rows.finish(representatives, policy, work)
 }
 
@@ -1664,7 +1602,7 @@ impl RowAssembly {
     }
 
     pub(crate) fn expand_reward(
-        &mut self, representatives: &mut Representatives, law: &dyn EventLaw,
+        &mut self, representatives: &mut Representatives, law: &super::market_events::ProductionLaw<'_>,
         policy: &dyn ReactivePolicy, economics: &RowEconomics<'_>, horizon_ns: u64,
         disposal_horizon_ns: Option<u64>, support_ends: &[usize],
         boundary_width: BoundaryWidth<'_>, work: &mut dyn SolverWork,
@@ -1676,7 +1614,7 @@ impl RowAssembly {
     fn expand(
         &mut self,
         representatives: &mut Representatives,
-        law: &dyn EventLaw,
+        law: &super::market_events::ProductionLaw<'_>,
         policy: &dyn ReactivePolicy,
         economics: &RowEconomics<'_>,
         counting: Option<Counting>,

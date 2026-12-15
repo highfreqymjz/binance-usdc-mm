@@ -70,6 +70,14 @@ impl MonotonicClock for Clock {
         })
     }
 }
+struct IdentityCheck {
+    service: u64,
+    command_id: u64,
+    sent_ns: u64,
+    lower_ms: u64,
+    answer: std::sync::mpsc::Receiver<Result<crate::rest::Response>>,
+}
+
 pub struct Driver {
     bootstrap_proof: Option<crate::bootstrap::Proof>,
     recovery: Option<crate::auto_recovery::Recovery>,
@@ -143,9 +151,7 @@ pub struct Driver {
     /// Why there is no ordinary command connection (its key or its start
     /// failed): ordinary commands are not admitted, protection runs as ever.
     command_unavailable: Option<String>,
-    /// Identity checks in flight: (service id, command id, when it was
-    /// sent, answer).
-    verifications: Vec<(u64, u64, u64, std::sync::mpsc::Receiver<Result<crate::rest::Response>>)>,
+    verifications: Vec<IdentityCheck>,
     identity_workers: crate::service::TaskPool,
     clock: Clock,
     last_renew: Instant,
@@ -362,13 +368,17 @@ impl Driver {
         // The session answers' counts, by the path every answer takes.
         for (services, counters) in std::mem::take(&mut self.session_counters) {
             let used: std::collections::BTreeMap<_, _> = counters.into_iter()
-                .filter(|(name, _)| engine.state().requests.budget.limits.contains_key(name)).collect();
+                .filter(|(name, _)| engine.state().requests.budget.limits.get(name)
+                    .is_some_and(|limit| crate::rest::counter_window_ms(name) == Some(limit.window_ms))).collect();
+            if used.is_empty() { continue; }
+            let upper_ms = crate::rest::system_wall_ms()?
+                .saturating_add(crate::clock_check::uncertainty_ms(engine.state()));
             // The same inclusive session counter can cover both setup
             // requests. Reconcile by exact durable id, never by a pseudo-id.
             for id in services.into_iter().flatten() {
                 let request = format!("service/{id}");
                 let Some(reservation) = engine.state().requests.budget.reservations.get(&request) else { continue };
-                let range = TimeRange { lower_ms: reservation.interval.lower_ms, upper_ms: time.upper_ms };
+                let range = TimeRange { lower_ms: reservation.interval.lower_ms, upper_ms };
                 if range.upper_ms < range.lower_ms || range.upper_ms - range.lower_ms > mm_core::request_budget::MAXIMUM_ACCOUNTING_RANGE_MS {
                     continue;
                 }
@@ -379,13 +389,27 @@ impl Driver {
         // Answers first.
         let mut index = 0;
         while index < self.verifications.len() {
-            let answer = match self.verifications[index].3.try_recv() {
+            let answer = match self.verifications[index].answer.try_recv() {
                 Ok(answer) => Some(answer),
                 Err(std::sync::mpsc::TryRecvError::Empty) => { index += 1; continue; }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
             };
-            let (service, command_id, sent_ns, _) = self.verifications.remove(index);
+            let IdentityCheck { service, command_id, sent_ns, lower_ms, .. } = self.verifications.remove(index);
             let response = answer.and_then(|answer| answer.ok());
+            // A status query owns a service reservation, independent of
+            // the original write. Even a late answer can restrict trading.
+            if let Some(raw) = &response {
+                // The admission interval includes a future network timeout.
+                // Bound this observation by the actual collection time.
+                let upper_ms = crate::rest::system_wall_ms()?
+                    .saturating_add(crate::clock_check::uncertainty_ms(engine.state()));
+                crate::execution::record_usage(engine, raw,
+                    TimeRange { lower_ms, upper_ms }, Some(format!("service/{service}")))?;
+                stepped = true;
+            }
+            if !engine.state().services.contains_key(&service) {
+                continue;
+            }
             let evidence = response.as_ref()
                 .map(|response| serde_json::to_vec(response).map(|bytes| crate::hash(&bytes)))
                 .transpose().map_err(|error| error.to_string())?;
@@ -413,7 +437,7 @@ impl Driver {
         self.verify_unknown = false;
         let unknown: Vec<u64> = engine.state().commands.iter()
             .filter(|(id, intent)| intent.status == mm_core::engine::CommandStatus::Unknown && intent.is_ordinary()
-                && !self.verifications.iter().any(|(_, command, _, _)| command == *id))
+                && !self.verifications.iter().any(|check| check.command_id == **id))
             .map(|(id, _)| *id)
             .collect();
         for command_id in unknown {
@@ -471,7 +495,9 @@ impl Driver {
                 let _ = sender.send(answer);
                 if let Some(waker) = &waker { waker.wake(); }
             }, self.verifications.len() + 1)?;
-            self.verifications.push((service, command_id, now, receiver));
+            self.verifications.push(IdentityCheck {
+                service, command_id, sent_ns: now, lower_ms: time.lower_ms, answer: receiver,
+            });
         }
         Ok(stepped)
     }
@@ -928,14 +954,7 @@ impl Driver {
     /// Journals the derived protective command or bound disposal flow. A
     /// refused step (e.g. command capacity held by UNKNOWN intents) is left
     /// for recovery to unblock; it must not stop the service mid-exit.
-    fn plan_exit(&mut self, engine: &mut Engine, now: u64, bound_only: bool) -> Result<bool> {
-        if bound_only {
-            // At T the exit plan is derived (its errors surface) but not
-            // journaled: the protection round journals it.
-            let id = engine.state().next_command_id()?;
-            engine.state().exit_plan(now, id)?;
-            return Ok(false);
-        }
+    fn plan_exit(&mut self, engine: &mut Engine, now: u64) -> Result<bool> {
         let admission_ns = self.config.maximum_admission_ms
             .checked_mul(1_000_000).ok_or("admission overflow")?;
         let Some(step) = journal_exit_step(engine, now, admission_ns)? else {
@@ -980,7 +999,7 @@ impl Driver {
             return Ok(Some(crate::session::Step::Progress));
         }
         Ok(self
-            .plan_exit(engine, now, false)?
+            .plan_exit(engine, now)?
             .then_some(crate::session::Step::Progress))
     }
     /// Whether a due deadman renewal may be sent now: admitted at `now`, it
@@ -1934,7 +1953,7 @@ impl Driver {
                 Ok(crate::session::Step::Progress)
             }
             mm_core::engine::Work::Emergency { plan, .. } if !plan.commands.is_empty() => {
-                self.plan_exit(engine, now, false)?;
+                self.plan_exit(engine, now)?;
                 Ok(crate::session::Step::Progress)
             }
             other => Ok(crate::session::Step::NeedsEvidence(other)),

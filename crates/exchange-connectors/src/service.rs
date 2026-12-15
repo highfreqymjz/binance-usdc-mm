@@ -630,7 +630,10 @@ impl AsyncReads {
                     index += 1;
                     continue;
                 }
-                Ok((Ok(answer), _)) => persist_response(engine, pending.kind, answer.record)?,
+                Ok((Ok(answer), _)) => {
+                    persist_response(engine, pending.kind, answer.record)?;
+                    crate::execution::record_restrictions(engine, &answer.response)?;
+                }
                 Ok((Err(_), _)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
             }
             self.pending.remove(index);
@@ -690,7 +693,11 @@ impl AsyncReads {
             match result {
                 Ok(Answer { response, record }) => {
                     persist_response(engine, pending.kind, record)?;
-                    if !engine.state().services.contains_key(&pending.id) {
+                    let retired = !engine.state().services.contains_key(&pending.id);
+                    if retired || arrived >= pending.completion_deadline {
+                        crate::execution::record_restrictions(engine, &response)?;
+                    }
+                    if retired {
                         return Err("service response arrived after its reservation retired".into());
                     }
                     if arrived >= pending.completion_deadline {

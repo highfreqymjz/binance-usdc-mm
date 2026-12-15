@@ -13,7 +13,7 @@ The runtime fetches public exchangeInfo using the instance network guard.
 
 Units (price_decimals, quantity_decimals, tick, lot) and limits are derived
 exactly from Binance rules, the same way the service checks them
-(crates/exchange-connectors/src/instrument.rs, crates/exchange-connectors/src/adapter.rs):
+(crates/exchange-connectors/src/instrument.rs):
   money_decimals is raised to price + quantity decimals when the instance's
            is smaller (the service refuses a scale that cannot represent price x
            quantity exactly).

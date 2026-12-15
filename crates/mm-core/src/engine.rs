@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 228;
+pub const STATE_VERSION: u32 = 229;
 /// Longest operator note of an operator event (`Event::ClearRequestCooldown`).
 pub const MAXIMUM_OPERATOR_NOTE_CHARS: usize = 1000;
 /// Halt latched when a venue write response reports an account restriction.
@@ -1892,7 +1892,7 @@ impl State {
     /// without building another index over historical executions.
     pub(crate) fn validate_execution_ownership(&self) -> Result<()> {
         let mut remaining = self.orders.values().try_fold(0usize, |count, managed| {
-            count.checked_add(managed.order.trades_in(0, u64::MAX).count())
+            count.checked_add(managed.order.trades().count())
                 .ok_or("recovered execution count overflow")
         })?;
         self.ledger.visit_executions(|trade| {
@@ -2192,7 +2192,7 @@ impl State {
         // The strategy ledger records self-financing gains and losses only.
         // Account equity and operating capital come from reconciled exchange
         // facts of the dedicated account.
-        let ledger = Ledger::with_contract(&config.contract, 0)?;
+        let ledger = Ledger::with_contract(&config.contract)?;
         let requests = config.requests.clone();
         let safety = crate::safety::Safety::new(config.safety_policy.clone())?;
         let book = crate::facts::Book::new(*config.contract.units())?;
@@ -3502,7 +3502,7 @@ impl State {
         drop(law);
         drop(memo);
         let carry = published.pieces.first_mut().and_then(|p| p.carry.take());
-        let mut table = published.take_table(tick, partition, command_phases, work)?;
+        let mut table = published.take_table(tick, &cut.touch, partition, command_phases, work)?;
         table.expansion_pending = interrupted || stages.coverage_interrupted;
         table.search_start = search_start;
         table.proposal = proposal;
@@ -11111,11 +11111,8 @@ impl Engine {
         }
     }
     pub fn apply(&mut self, event: Event) -> Result<u64> {
-        self.apply_from(event, None)
-    }
-    fn apply_from(&mut self, event: Event, assessed: Option<&Arc<State>>) -> Result<u64> {
         self.check_wal_risk_headroom()?;
-        self.commit_from(event, assessed, CommitMode::Standard)
+        self.commit(event)
     }
     fn check_wal_risk_headroom(&mut self) -> Result<()> {
         // One maximum frame early, so the halt is durable before any Risk
@@ -12515,7 +12512,7 @@ impl ExitDepth {
         if position == 0 { return Ok((0, reference)); }
         let side = if position > 0 { -1 } else { 1 };
         let quantity = position.checked_abs().ok_or("exit quantity overflow")?;
-        let build = |limit: i64| state.book.sweep_prefix(side, limit, None, state.own_displayed_bounds()?)
+        let build = |limit: i64| state.book.sweep_prefix(side, limit, state.own_displayed_bounds()?)
             .map_err(|reason| format!("Unknown: exit liability: {reason}"));
         // The whole-book prefix is the cut's (`State::exit_prefix_cache`);
         // only a quantity-limited one is this reader's own.

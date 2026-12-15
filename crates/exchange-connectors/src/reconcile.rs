@@ -177,7 +177,7 @@ fn matched_receipt(
         Action::Amend { .. } if !order.terminal && order.filled == managed.order.filled => {
             let mut time = order.updated_ms.filter(|&ms| ms > 0);
             if let Some(update) = time {
-                for (trade_id, _) in managed.order.trades_in(0, u64::MAX) {
+                for (trade_id, _) in managed.order.trades() {
                     let fill = state.ledger.lookup_trade(trade_id)?;
                     if !fill.as_ref().and_then(|t| t.execution_ms).is_some_and(|ms| ms > 0 && ms < update) {
                         time = None;
@@ -304,7 +304,6 @@ pub fn open_algo_orders(binding: &Binding, bytes: &[u8]) -> Result<u64> {
     let root: Value = serde_json::from_slice(bytes).map_err(|_| "invalid open algo orders JSON")?;
     let rows = root
         .as_array()
-        .or_else(|| root["orders"].as_array())
         .ok_or("missing open algo order array")?;
     let symbol = &binding.contract.identity.instrument;
     let mut count = 0u64;

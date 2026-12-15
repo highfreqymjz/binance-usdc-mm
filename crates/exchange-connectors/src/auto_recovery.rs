@@ -592,6 +592,14 @@ impl Recovery {
                     return Ok(Progress::Pending);
                 }
 
+                // A heartbeat proves transport overlap, not that the reads
+                // still describe the account. An intervening private event
+                // may change orders or margin with identical position/cash.
+                // Do not clear its refresh latch using a pre-event snapshot.
+                if self.watermarks_before.as_ref() != Some(&account_cursors(engine.state())) {
+                    self.stage = Stage::Done;
+                    return Ok(Progress::AccountChanged);
+                }
                 let before = binance_account::decode(
                     binding,
                     &self
@@ -629,12 +637,13 @@ impl Recovery {
                 }
                 let mut orders = binance_history_facts::orders(binding, &self.order_rows)?;
                 for found in &self.lookup_orders {
-                    if !orders
-                        .iter()
-                        .any(|o| o.exchange_order_id == found.exchange_order_id)
-                    {
-                        orders.push(found.clone());
+                    // Lookups are issued only for missing client IDs.
+                    // Reusing a known exchange ID would join another
+                    // client's executions to an unrelated order.
+                    if orders.iter().any(|o| o.exchange_order_id == found.exchange_order_id) {
+                        return Err("individual lookup conflicts with exchange order history".into());
                     }
+                    orders.push(found.clone());
                 }
                 // An order the open orders listed that a later read has
                 // terminal changed during the reads: nothing is committed.
@@ -695,7 +704,13 @@ impl Recovery {
                 // position or order since inception, the whole wallet is the
                 // capital it opens with. Booked once, as a capital event.
                 let state = engine.state();
-                if state.ledger.trade_count() == 0
+                if self.history_start_ms == Some(self.policy.inception_ms)
+                    // Commission and realized P&L are deliberately excluded
+                    // from cash facts. Their presence still contradicts an
+                    // empty trade history; never capitalize them as deposits.
+                    && !self.cash_rows.iter().any(|row| row["asset"].as_str()
+                        == Some(binding.contract.identity.settlement_currency.as_str()))
+                    && state.ledger.trade_count() == 0
                     && state.ledger.cash_event_count() == 0
                     && state.ledger.position == 0
                     && state.orders.is_empty()
@@ -1093,7 +1108,7 @@ impl Recovery {
             }
             Stage::AccountBefore => {
                 if self.watermarks_before.is_none() {
-                    self.watermarks_before = Some(private_cursors(engine.state()));
+                    self.watermarks_before = Some(account_cursors(engine.state()));
                 }
                 let queries = [(Query::Account, None), (Query::Positions, None)];
                 let done = read_wave(engine, binding, io, &queries, &mut self.before, |_| false)?;
@@ -2016,6 +2031,13 @@ fn merge_active(
     mut orders: Vec<crate::private::Order>,
     active: &[crate::private::Order],
 ) -> Result<Option<Vec<crate::private::Order>>> {
+    // The open-orders read preceded history. A later live record that
+    // was absent from that read is the opposite race to a later terminal.
+    // Neither direction establishes a coherent cut.
+    let active_ids: BTreeSet<_> = active.iter().map(|o| o.exchange_order_id.as_str()).collect();
+    if orders.iter().any(|o| !o.terminal && !active_ids.contains(o.exchange_order_id.as_str())) {
+        return Ok(None);
+    }
     for active in active {
         if orders.iter().any(|o| {
             o.terminal

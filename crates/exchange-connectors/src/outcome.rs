@@ -85,12 +85,8 @@ const BINANCE_ACCOUNT_RESTRICTED: &[i64] = &[-2017, -4109, -4192, -4402];
 /// that the restriction ended and releases it before a fresh reconciliation.
 pub use mm_core::engine::ACCOUNT_RESTRICTED_HALT;
 
-/// The account-restriction code a complete write response carries, if any.
-pub fn account_restriction(response: &Response) -> Option<i64> {
-    if !response.complete {
-        return None;
-    }
-    let body = serde_json::from_slice::<Value>(&response.body).ok()?;
+/// Restriction code in the already parsed body of a complete response.
+pub(crate) fn account_restriction(body: &Value) -> Option<i64> {
     body.get("code")?.as_i64().filter(|code| BINANCE_ACCOUNT_RESTRICTED.contains(code))
 }
 

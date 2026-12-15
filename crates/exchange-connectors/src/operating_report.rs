@@ -507,7 +507,7 @@ fn command_rows(
         let mut fills = Vec::new();
         let (mut gross, mut fees) = (0i128, 0i128);
         if creates && let Some(order) = order {
-            for (trade_id, _) in order.order.trades_in(0, u64::MAX) {
+            for (trade_id, _) in order.order.trades() {
                 let trade = state.ledger.lookup_trade(trade_id)?.ok_or("order execution missing from the ledger")?;
                 let &TradeBooking { gross_cash_18, fee_18, .. } = bookings
                     .get(&trade_id)

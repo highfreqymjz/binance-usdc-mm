@@ -1639,20 +1639,16 @@ impl Journal {
         if (record.sequence, record.previous_hash) != self.head() || record.frame_hash != hash {
             return Err("takeover frame does not continue the destination chain".into());
         }
-        self.stage_frame(body, hash, Class::Routine, false)?;
+        let resulting_bytes = self.admit(body.len(), Class::Routine, false)?;
+        self.pending.reserve(body.len() + FRAMING as usize);
+        self.pending.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        self.pending.extend_from_slice(body);
+        self.pending.extend_from_slice(&hash);
+        self.account(body.len(), hash, resulting_bytes)?;
         if self.commit_due() {
             self.commit()?;
         }
         Ok(())
-    }
-
-    fn stage_frame(&mut self, bytes: &[u8], hash: [u8; 32], class: Class, allow_rotation: bool) -> Result<u64> {
-        let resulting_bytes = self.admit(bytes.len(), class, allow_rotation)?;
-        self.pending.reserve(bytes.len() + FRAMING as usize);
-        self.pending.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-        self.pending.extend_from_slice(bytes);
-        self.pending.extend_from_slice(&hash);
-        self.account(bytes.len(), hash, resulting_bytes)
     }
 
     /// Whether a record of `length` bytes may join the chain now: the

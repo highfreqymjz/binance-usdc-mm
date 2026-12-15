@@ -37,6 +37,8 @@ pub struct Derived {
     /// Complete, 2xx, and a JSON body that is not an error object.
     pub accepted: bool,
     pub throttle: Option<Throttle>,
+    /// Account-wide restriction in a complete venue response.
+    pub restriction: Option<i64>,
     /// Of a `/fapi/v1/exchangeInfo` reply read for a binding.
     pub rules: Option<crate::instrument::OfficialRules>,
 }
@@ -61,7 +63,7 @@ mod body_bytes {
         })
     }
 }
-/// A rate-limited response (`Response::throttle`).
+/// A rate-limited response (`Response::usage`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Throttle {
     pub retry_after_ms: Option<u64>,
@@ -90,13 +92,22 @@ impl Response {
             ban: self.status == 418,
         })
     }
-    /// What a rate-limited response asks for: its `Retry-After` in ms, and
-    /// whether it is an IP ban (HTTP 418). The cooldown itself is the
-    /// kernel's (`Event::RequestThrottled`, `request_budget::ThrottlePolicy`).
-    pub fn throttle(&self) -> Option<Throttle> {
+    /// Both the read worker and an unprocessed command answer use these
+    /// rules. Error codes remain failures even in a 2xx envelope.
+    fn usage_of(&self, parsed: Option<&serde_json::Value>) -> (bool, Option<Throttle>, Option<i64>) {
+        let throttle = self.throttle_of(parsed);
+        let restriction = parsed.filter(|_| self.complete).and_then(crate::outcome::account_restriction);
+        let accepted = self.complete && (200..300).contains(&self.status) && throttle.is_none()
+            && parsed.is_some_and(|v| v["result"] != "error" && v.get("error").is_none()
+                && !v.get("code").and_then(serde_json::Value::as_i64).is_some_and(|code| code < 0));
+        (accepted, throttle, restriction)
+    }
+    /// Use the worker's evidence when available. Parse an inline reply
+    /// once for all account and request-budget decisions.
+    pub(crate) fn usage(&self) -> (bool, Option<Throttle>, Option<i64>) {
         match &self.derived {
-            Some(derived) => derived.throttle,
-            None => self.throttle_of(serde_json::from_slice(&self.body).ok().as_ref()),
+            Some(d) => (d.accepted, d.throttle, d.restriction),
+            None => self.usage_of(serde_json::from_slice(&self.body).ok().as_ref()),
         }
     }
     /// `crate::hash` of the body: the worker's when it derived one.
@@ -112,14 +123,12 @@ impl Response {
     pub fn derive(&mut self, rules: Option<&crate::execution::Binding>) {
         let parsed =
             serde_json::from_slice::<serde_json::Value>(&self.body).map_err(|e| e.to_string());
+        let (accepted, throttle, restriction) = self.usage_of(parsed.as_ref().ok());
         let derived = Derived {
             body_sha256: crate::hash(&self.body),
-            accepted: self.complete
-                && (200..300).contains(&self.status)
-                && parsed
-                    .as_ref()
-                    .is_ok_and(|v| v["result"] != "error" && v.get("error").is_none()),
-            throttle: self.throttle_of(parsed.as_ref().ok()),
+            accepted,
+            throttle,
+            restriction,
             rules: rules.map(|binding| crate::instrument::official_rules(binding, &parsed)),
         };
         self.derived = Some(Arc::new(derived));
@@ -564,7 +573,7 @@ impl Client {
             params.insert("timestamp".into(), timestamp_ms.to_string());
             params.insert("recvWindow".into(), BINANCE_RECV_WINDOW_MS.to_string());
             headers.push(("X-MBX-APIKEY", c.key.clone()));
-            crate::protocol::signed_query(&params, &c.secret)?
+            crate::auth::signed_query(&params, &c.secret)?
         };
         Ok((encoded, headers))
     }

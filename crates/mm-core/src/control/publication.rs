@@ -11,7 +11,7 @@ use std::sync::Arc;
 use super::interval::Interval;
 use super::inventory::{SolverWork, reserve_solver_items};
 use super::kernel::generator::{
-    EventLaw, JointRows, ModelState, Observable, Representatives,
+    JointRows, ModelState, Observable, Representatives,
     RowEconomics,
 };
 
@@ -47,7 +47,7 @@ pub(crate) struct ReleaseInputs<'a> {
     pub prior_rows: Option<&'a Arc<super::kernel::generator::PriorRows>>,
     pub market_clock_ns: Option<u64>,
     pub track_volume: bool,
-    pub law: &'a dyn EventLaw,
+    pub law: &'a super::kernel::market_events::ProductionLaw<'a>,
     pub economics: &'a RowEconomics<'a>,
     /// The disposal's economics: the same, with the taker schedule its
     /// reduce-only market reduction pays.
@@ -370,7 +370,7 @@ impl PublishedValue {
     /// Transfer the selected solution to the table the WAL and live
     /// decisions consume.
     pub(crate) fn take_table(
-        &mut self, tick_atoms: i64,
+        &mut self, tick_atoms: i64, valuation_touch: &super::market::Touch,
         condition_partition: &super::condition::ConditionPartition,
         command_phases: [Result<super::kernel::phases::PhaseLaw>; 3],
         work: &mut dyn SolverWork,
@@ -410,6 +410,7 @@ impl PublishedValue {
             work.charge(count.saturating_mul(2).saturating_add(slots.saturating_mul(slots.max(1).ilog2() as usize + 2)))?;
         }
         let table = ReleasedTable {
+            valuation_touch: valuation_touch.clone(),
             expansion_pending: false,
             merged_memory_mass: self.merged_memory_mass,
             pending_posts: Default::default(),
@@ -451,6 +452,8 @@ impl PublishedValue {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReleasedTable {
+    /// Diagnostic provenance only. Individual states still have to project.
+    pub(crate) valuation_touch: super::market::Touch,
     /// Resource truncation, distinct from unavailable market evidence.
     pub(crate) expansion_pending: bool,
     /// Maximum integrated excitation certified at a merged root.
@@ -1691,7 +1694,7 @@ fn moment_disposal(
             }
         }
         let rows = super::kernel::generator::build_reward_rows(
-            &mut physical, inputs.law, switch.as_ref(), economics, at_ns - piece_start, None, &[],
+            &mut physical, inputs.law, switch.as_ref(), economics, at_ns - piece_start,
             local_floor(inputs), &mut boundary_width(inputs, boundary_window(inputs, piece_start)?), work,
         )?;
         // Per row: a row reaching a Missing row or an unbuilt row without
@@ -1766,7 +1769,7 @@ fn moment_disposal(
         }
     } else if !physical.nodes.is_empty() {
         let rows = super::kernel::generator::build_reward_rows(
-            &mut physical, inputs.law, switch.as_ref(), inputs.disposal_economics, inputs.cutoff_ns - piece_start, None, &[],
+            &mut physical, inputs.law, switch.as_ref(), inputs.disposal_economics, inputs.cutoff_ns - piece_start,
             local_floor(inputs), &mut boundary_width(inputs, boundary_window(inputs, piece_start)?), work,
         )?;
         let boundary = boundary_certificates(inputs, &rows, &physical, piece_start, work)?;
@@ -1780,7 +1783,7 @@ fn moment_disposal(
             let cash = if built && certified[index] {
                 super::terminal::covered_closeout_cash(
                     &node.state(), inputs.contract, inputs.disposal_economics, inputs.cutoff_ns,
-                    inputs.law.disposal_depth(), work,
+                    inputs.law.disposal, work,
                 )?
             } else {
                 None

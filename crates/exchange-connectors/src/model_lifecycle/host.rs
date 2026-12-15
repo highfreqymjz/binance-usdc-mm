@@ -211,10 +211,9 @@ impl Learning {
                 return Err("learning record does not follow its observed WAL cut".into());
             }
         }
-        let policy = self.config.public_learning.as_ref().ok_or("learning requires the public policy")?;
         self.control.track_candidate(self.public.incumbent(), before);
         self.control.observe(&self.config, sequence, hash, before, event, after)?;
-        self.public.observe(policy, &self.spec, sequence, hash, before, event, after)?;
+        self.public.observe(&self.spec, sequence, hash, before, event, after)?;
         if let Event::EvidenceFrame(frame) | Event::EvidenceApplied { frame, .. } = event
             && before.source_sequences.get(&frame.source) != after.source_sequences.get(&frame.source)
         {
@@ -227,9 +226,8 @@ impl Learning {
     /// state is `state`, were not observed: both statistics close what was
     /// open the way a restart closes it and stand at `cut`.
     fn resume_after_gap(&mut self, saved: (u64, [u8; 32]), cut: (u64, [u8; 32]), state: &Arc<State>) -> Result<()> {
-        let policy = self.config.public_learning.as_ref().ok_or("learning requires the public policy")?;
         self.control.resume_after_gap(&self.config, saved, cut, state)?;
-        self.public.observe(policy, &self.spec, cut.0, cut.1, state, &Event::Restart, state)
+        self.public.observe(&self.spec, cut.0, cut.1, state, &Event::Restart, state)
     }
 
     fn observe(&mut self, sequence: u64, hash: [u8; 32], before: &Arc<State>, event: &Event, after: &Arc<State>) {
@@ -760,6 +758,9 @@ struct Dependencies {
     mark_receipt: Option<u64>,
     /// The held review time, once new scored evidence can advance it.
     due_review: Option<u64>,
+    /// A fit on another feature or decay basis can become eligible
+    /// without a parameter change, trade, or change in the touch.
+    candidate_stays: bool,
     /// Physical prices and quantities, independent of receipt time.
     touch: Option<[i64; 4]>,
     external_touch: Option<mm_core::control::market::Touch>,
@@ -801,6 +802,8 @@ impl Dependencies {
                 (candidate.parameters_sha256.clone(), candidate.time_origin_ns,
                     candidate.imbalance_levels, candidate.prospective.is_some())
             }),
+            candidate_stays: learning.public.incumbent().is_some_and(|candidate|
+                learning.control.has_candidate_stays(candidate, state)),
             mark_receipt: learning.public.official_mark().receipt_sequence(),
             due_review: pending.map(|p| p.model.review_at_ns)
                 .or_else(|| state.model.as_ref().map(|m| m.review_at_ns))
@@ -831,6 +834,7 @@ impl Dependencies {
         [
             (self.incumbent != later.incumbent, "market_law"),
             (self.model_available != later.model_available, "model_availability"),
+            (!self.candidate_stays && later.candidate_stays, "candidate_stays"),
             (later.due_review.is_some() && self.due_review != later.due_review, "market_review"),
             (self.booked_trades != later.booked_trades, "booked_trades"),
             (self.touch != later.touch || self.external_touch != later.external_touch, "touch"),
@@ -889,14 +893,10 @@ impl Reference {
     }
 
     fn pending<'a>(state: &State, release: Option<&'a Publication>) -> Option<&'a ControlSnapshot> {
-        let now_ns = state.clock_ns;
-        release.and_then(|release| Some((release, release.snapshot.as_deref()?)))
-            .filter(|(release, snapshot)| {
-                state.control.as_deref().is_none_or(|control| control != *snapshot)
-                    && state.check_control_publication_order(snapshot, now_ns).is_ok()
-                    && state.check_control_applicability(&release.model, snapshot, now_ns).is_ok()
-            })
-            .map(|(_, snapshot)| snapshot)
+        let release = release?;
+        let snapshot = release.snapshot.as_deref()?;
+        if state.control.as_deref() == Some(snapshot) { return None; }
+        release.applicable_snapshot(state)
     }
 }
 
@@ -980,6 +980,7 @@ enum Outcome {
         touch_evaluated: Option<super::learner::TouchEvidence>,
         /// `ControlSolver::unreleased_model` after the pass.
         unreleased_model: Option<String>,
+        renewal_deferred_candidate: bool,
         /// The command outcome counts this solve reconciled on its copy of
         /// the statistics of this learning generation.
         reconciliation: Option<CommandReconciliation>,
@@ -1108,6 +1109,7 @@ impl LearningThread {
                     measured,
                     touch_evaluated: solver.touch_evidence_evaluated(),
                     unreleased_model: solver.unreleased_model().map(str::to_owned),
+                    renewal_deferred_candidate: solver.renewal_deferred_candidate(),
                     reconciliation: solver.take_reconciliation(),
                     phases: statistics.take_phase_progress(),
                     exit_depth_required: solver.take_exit_depth_required(),
@@ -1610,7 +1612,7 @@ impl Driver {
             }
             Outcome::Solved {
                 generation, publication, refusal, awaits, measured,
-                touch_evaluated, unreleased_model, reconciliation, phases, exit_depth_required, release_refresh, release_metrics,
+                touch_evaluated, unreleased_model, renewal_deferred_candidate, reconciliation, phases, exit_depth_required, release_refresh, release_metrics,
             } => {
                 self.solving = false;
                 if generation != self.generation || self.learning.failure.is_some() {
@@ -1631,6 +1633,13 @@ impl Driver {
                 }
                 self.touch_evaluated = touch_evaluated;
                 self.unreleased_model = unreleased_model;
+                if renewal_deferred_candidate && self.unreleased_model.is_some() {
+                    // This pass read the predecessor, so its refusal is not
+                    // evidence against attempting the ready successor.
+                    self.unreleased_model_tried = None;
+                    self.awaiting = None;
+                    self.status.solve_awaits = None;
+                }
                 if std::mem::take(&mut self.renewing) {
                     let wall_ns = u64::try_from(measured.wall.as_nanos()).unwrap_or(u64::MAX);
                     self.status.reference.last_renewal_pass_ns = Some(wall_ns);
@@ -1841,6 +1850,8 @@ impl Driver {
                 // domain even while the preceding root awaits public data.
                 Some(last) if awaiting && last.dependencies.booked_trades != dependencies.booked_trades =>
                     Some("booked_trades"),
+                Some(last) if awaiting && !last.dependencies.candidate_stays && dependencies.candidate_stays =>
+                    Some("candidate_stays"),
                 // A refusal that only a new attributed trade can answer is
                 // not retried on every parameter, wealth or Mark change: each
                 // retry was a full pass reaching the same refusal.

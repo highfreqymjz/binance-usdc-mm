@@ -1145,6 +1145,12 @@ impl OperatingMetrics {
             unproven += u64::from(settled);
             !settled
         });
+        if self.awaiting_effect.capacity() > state.calibration_index_budget_bytes() as usize / size_of::<(u64, u64)>() {
+            let limit = state.calibration_index_budget_bytes() as usize / size_of::<(u64, u64)>();
+            unproven += self.awaiting_effect.len().saturating_sub(limit) as u64;
+            self.awaiting_effect.truncate(limit);
+            self.awaiting_effect.shrink_to_fit();
+        }
         if proven + unproven > 0 {
             self.each(|totals| {
                 totals.effects_proven += proven;
@@ -1857,7 +1863,15 @@ impl OperatingMetrics {
         if let Some(intent) = intent
             && matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. })
         {
-            self.awaiting_effect.push((trace.command_id, send_ns));
+            if crate::model_lifecycle::learner::reserve_observation(
+                &mut self.awaiting_effect, state.calibration_index_budget_bytes() as usize,
+            ) {
+                self.awaiting_effect.push((trace.command_id, send_ns));
+            } else {
+                // This is only a latency label. Preserve the command and
+                // count the missing measurement in its send window.
+                self.each(|totals| totals.effects_unproven += 1);
+            }
         }
         let Some(Action::Post { key, side, .. }) = intent.map(|intent| &intent.command.action) else {
             return;
@@ -1880,6 +1894,9 @@ impl OperatingMetrics {
     fn now(&self, state: &State, log: &RunLog) -> Now {
         let mut levels = vec![
             ("position_lots", i128::from(state.ledger.position)),
+            ("effects_awaiting", self.awaiting_effect.len() as i128),
+            ("roles_awaiting", self.pending_roles.len() as i128),
+            ("roles_spilled", self.pending_roles.spilled() as i128),
             // The ledger books only inside an open operating period.
             (
                 "ledger_projecting",
