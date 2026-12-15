@@ -30,60 +30,81 @@ pub struct Broker {
     sender: SyncSender<Message>,
     completed: std::sync::mpsc::Sender<Message>,
     timeout: Duration,
-    local_messages: Option<Mutex<MessageWindow>>,
+    local_messages: Mutex<MessageWindow>,
 }
 
-struct MessageWindow {
+pub(crate) struct MessageWindow {
     duration: Duration,
     capacity: u64,
     sends: std::collections::VecDeque<Instant>,
 }
 
 impl MessageWindow {
-    fn from_requests(requests: &mm_core::request_budget::ManagedRequests) -> Option<Self> {
-        let dimension = "ws-message-local";
-        let costs = requests.command_costs.get("ws_message")?;
-        let cost = *costs.get(dimension)?;
-        if costs.len() != 1 || cost == 0
-            || requests.command_costs.iter().any(|(kind, costs)| kind != "ws_message" && costs.contains_key(dimension))
-            || requests.budget.token_buckets.contains_key(dimension)
-        {
-            return None;
-        }
-        let limit = requests.budget.limits.get(dimension)?;
-        let capacity = limit.capacity.checked_sub(*requests.budget.protected.get(dimension).unwrap_or(&0))? / cost;
-        let duration = Duration::from_millis(limit.window_ms);
-        Some(Self {
-            duration, capacity, sends: Default::default(),
-        })
+    pub(crate) fn new(limit: mm_core::request_budget::Limit) -> Self {
+        Self { duration: Duration::from_millis(limit.window_ms), capacity: limit.capacity, sends: Default::default() }
     }
 
-    fn debit(&mut self) -> Result<()> {
-        let now = Instant::now();
-        // Per-connection windows have no prior frames on fresh sockets.
-        // The shared rolling deque still covers every socket of this run.
+    pub(crate) fn local_limit(requests: &mm_core::request_budget::ManagedRequests) -> Result<mm_core::request_budget::Limit> {
+        let dimension = "ws-message-local";
+        let operation = Kind::WsMessage.cost_key();
+        let costs = requests.command_costs.get(operation).ok_or("missing WebSocket message costs")?;
+        let cost = *costs.get(dimension).ok_or("missing local WebSocket message cost")?;
+        if costs.len() != 1 || cost == 0
+            || requests.command_costs.iter().any(|(kind, costs)| kind != operation && costs.contains_key(dimension))
+            || requests.budget.token_buckets.contains_key(dimension)
+        {
+            return Err("WebSocket messages require a dedicated rolling window".into());
+        }
+        let limit = requests.budget.limits.get(dimension).ok_or("missing local WebSocket message window")?;
+        let capacity = match requests.budget.protected.get(dimension) {
+            Some(reserved) => limit.capacity.checked_sub(*reserved).ok_or("message reserve exceeds capacity")?,
+            None => limit.capacity,
+        } / cost;
+        if capacity == 0 || limit.window_ms == 0 { return Err("unusable WebSocket message window".into()); }
+        Ok(mm_core::request_budget::Limit { capacity, window_ms: limit.window_ms })
+    }
+
+    /// Optional probes leave a slot for a mandatory pong on the connection.
+    fn check_slot(&mut self, now: Instant, reserve_pong: bool) -> Result<()> {
         while self.sends.front().is_some_and(|at| now.duration_since(*at) >= self.duration) {
             self.sends.pop_front();
         }
-        if self.sends.len() as u64 >= self.capacity { return Err("WebSocket message window full".into()); }
+        if self.sends.len() as u64 + u64::from(reserve_pong) >= self.capacity {
+            return Err("WebSocket message window full".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn debit(&mut self, reserve_pong: bool) -> Result<()> {
+        let now = Instant::now();
+        self.check_slot(now, reserve_pong)?;
         self.sends.push_back(now);
         Ok(())
     }
 }
 
 impl Broker {
-    pub fn new(sender: SyncSender<Message>, completed: std::sync::mpsc::Sender<Message>, timeout: Duration, requests: &mm_core::request_budget::ManagedRequests) -> Arc<Self> {
-        Arc::new(Self { sender, completed, timeout, local_messages: MessageWindow::from_requests(requests).map(Mutex::new) })
+    pub fn new(sender: SyncSender<Message>, completed: std::sync::mpsc::Sender<Message>, timeout: Duration, requests: &mm_core::request_budget::ManagedRequests) -> Result<Arc<Self>> {
+        let local_messages = Mutex::new(MessageWindow::new(MessageWindow::local_limit(requests)?));
+        Ok(Arc::new(Self { sender, completed, timeout, local_messages }))
     }
-    pub(crate) fn message_wait_ms(&self) -> Option<u64> {
-        let window = self.local_messages.as_ref()?.lock().ok()?;
-        let wait = if (window.sends.len() as u64) < window.capacity {
-            0
-        } else {
-            u64::try_from(window.duration.saturating_sub(window.sends.front()?.elapsed())
-                .as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
-        };
-        Some(wait)
+    pub(crate) fn message_wait_ms(&self) -> Result<u64> {
+        let window = self.local_messages.lock().map_err(|_| "WebSocket message accounting unavailable")?;
+        if (window.sends.len() as u64) < window.capacity { return Ok(0); }
+        let oldest = window.sends.front().ok_or("empty saturated WebSocket message window")?;
+        u64::try_from(window.duration.saturating_sub(oldest.elapsed()).as_nanos().div_ceil(1_000_000))
+            .map_err(|_| "WebSocket message wait overflow".into())
+    }
+    pub(crate) fn message(&self, connection: &mut MessageWindow, probe: bool) -> Result<()> {
+        // A refused probe consumed neither window. Admit both against
+        // one monotonic sample before charging either one.
+        let mut local = self.local_messages.lock().map_err(|_| "WebSocket message accounting unavailable")?;
+        let now = Instant::now();
+        connection.check_slot(now, probe)?;
+        local.check_slot(now, false)?;
+        connection.sends.push_back(now);
+        local.sends.push_back(now);
+        Ok(())
     }
     pub fn authorize(&self, kind: Kind) -> Result<Permit> {
         let (tx, rx) = sync_channel(1);
@@ -159,17 +180,8 @@ impl Drop for Permit {
         }
     }
 }
-pub fn permit(broker: &Broker, kind: Kind) -> Result<Option<Permit>> {
-    if kind == Kind::WsMessage && let Some(window) = &broker.local_messages {
-        window.lock().map_err(|_| "WebSocket message accounting unavailable")?.debit()?;
-        return Ok(None);
-    }
+pub fn permit(broker: &Broker, kind: Kind) -> Result<Permit> {
     let permit = broker.authorize(kind)?;
     permit.check()?;
-    Ok(Some(permit))
-}
-pub fn finish(permit: Option<Permit>, ok: bool, status: Option<u16>, retry: Option<u64>) {
-    if let Some(p) = permit {
-        p.finish(ok, status, retry);
-    }
+    Ok(permit)
 }

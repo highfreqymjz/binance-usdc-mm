@@ -23,13 +23,16 @@ use std::collections::BTreeMap;
 /// whole answer (status, result and rateLimits; no key material is sent or
 /// returned). Err when no answer with rate limits arrives within `timeout`.
 pub fn read_ws_rate_limits(timeout: std::time::Duration, max_message: usize) -> crate::Result<serde_json::Value> {
-    use crate::network::command::{self, CommandPongWindow, Incoming};
+    use crate::network::command::{self, Incoming};
     let deadline = std::time::Instant::now().checked_add(timeout).ok_or("ws-fapi read deadline overflow")?;
     let mut feed = crate::network::command::connect(timeout, max_message).map_err(|error| format!("ws-fapi connect: {error:?}"))?;
+    let mut poll = mio::Poll::new().map_err(|e| e.to_string())?;
+    crate::network::register(&poll, &mut feed, mio::Token(0))?;
+    let mut events = mio::Events::with_capacity(1);
     let request = serde_json::json!({ "id": "limits", "method": crate::binance_request_load::WS_SESSION_STATUS.method }).to_string();
     command::send_text(&mut feed, &request).map_err(|error| format!("ws-fapi write: {error:?}"))?;
     command::flush(&mut feed)?;
-    let mut pongs = CommandPongWindow::default();
+    let mut pongs = command::command_pongs();
     let answer = loop {
         if std::time::Instant::now() >= deadline {
             command::close(&mut feed);
@@ -44,7 +47,7 @@ pub fn read_ws_rate_limits(timeout: std::time::Duration, max_message: usize) -> 
             }
             // The socket answers pings itself (tungstenite queues the pong).
             Some(Incoming::Ping) => {
-                if let Err(reason) = pongs.admit() {
+                if let Err(reason) = pongs.debit(false) {
                     command::abort(&mut feed);
                     return Err(reason);
                 }
@@ -54,7 +57,8 @@ pub fn read_ws_rate_limits(timeout: std::time::Duration, max_message: usize) -> 
             // Nothing waiting: a one-off deployment read, not a hot path.
             None => {
                 command::flush(&mut feed)?;
-                std::thread::sleep(std::time::Duration::from_millis(1));
+                poll.poll(&mut events, Some(deadline.saturating_duration_since(std::time::Instant::now())))
+                    .map_err(|e| format!("ws-fapi readiness: {e}"))?;
             }
         }
     };

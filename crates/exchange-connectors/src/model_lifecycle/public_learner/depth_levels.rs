@@ -69,10 +69,6 @@ impl Default for DepthLevels {
     }
 }
 
-fn sigmoid(x: f64) -> f64 {
-    if x >= 0.0 { 1.0 / (1.0 + (-x).exp()) } else { let e = x.exp(); e / (1.0 + e) }
-}
-
 impl DepthLevels {
     /// The candidates the selection holds now.
     pub(crate) fn candidates(&self) -> usize {
@@ -115,15 +111,20 @@ impl DepthLevels {
             }
         }
         self.uncovered = self.uncovered.saturating_add(uncovered.len() as u64);
-        // The count in force left: the covered count with the largest
-        // accumulated gain over it comes in force, else the largest covered
-        // count still a candidate, else one level (always covered when any
-        // level is). The evidence starts over, as at any change.
+        // Compare only surviving, observable candidates. A break without
+        // a scored alternative starts a new run at the observed depth.
         if covered > 0 && self.in_force > covered {
-            let next = self.gains.iter().filter(|(levels, _)| **levels <= covered)
-                .max_by(|a, b| a.1.sum.total_cmp(&b.1.sum)).map(|(levels, _)| *levels)
-                .or_else(|| self.candidates.keys().rev().copied().find(|&levels| levels <= covered))
-                .unwrap_or(1);
+            let next = self.candidates.keys().copied()
+                .filter(|&levels| levels <= covered && imbalances[levels - 1].is_some())
+                .filter_map(|levels| self.gains.get(&levels).map(|gain| (levels, gain.sum)))
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(levels, _)| levels);
+            let next = match next {
+                Some(levels) => levels,
+                None => imbalances.iter().enumerate().rev()
+                    .find_map(|(index, value)| (value.is_some() && !self.dropped.contains(&(index + 1))).then_some(index + 1))
+                    .ok_or("no observable depth candidate after coverage loss")?,
+            };
             self.in_force = next;
             self.gains.clear();
             self.changes = self.changes.saturating_add(1);
@@ -136,8 +137,9 @@ impl DepthLevels {
                 continue;
             }
             let weights = parameters.channels.iter().map(|channel| {
-                [channel.weights.first().copied().unwrap_or(0.0), channel.weights.get(1).copied().unwrap_or(0.0)]
-            }).collect();
+                <[f64; 2]>::try_from(channel.weights.as_slice())
+                    .map_err(|_| "depth candidate requires intercept and imbalance weights".to_owned())
+            }).collect::<Result<Vec<_>>>()?;
             self.candidates.insert(levels, Candidate { weights, information: vec![[0.0; 3]; channels] });
         }
         // Under a memory shortage the largest counts leave first.
@@ -174,7 +176,7 @@ impl DepthLevels {
             let mut score = 0.0;
             for (index, channel_law) in parameters.channels.iter().enumerate() {
                 let w = candidate.weights[index];
-                let s = sigmoid(w[0] + w[1] * x);
+                let s = mm_core::joint::numeric::sigmoid(w[0] + w[1] * x);
                 let base = channel_law.cap * s;
                 let slope = channel_law.cap * s * (1.0 - s);
                 let excited = excitation.as_ref().map_or(0.0, |rates| rates[index]);

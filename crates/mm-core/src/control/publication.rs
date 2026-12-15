@@ -95,8 +95,8 @@ pub(crate) struct ReleaseInputs<'a> {
 pub(crate) struct PublishedPiece {
     /// Only the initial cut uses these indices, before table compaction.
     refused_dependencies: Vec<usize>,
-    /// Reachable stopped prints, indexed by the compact moment row.
-    stopped_dependencies: Vec<bool>,
+    /// Reachable ordinary exits, indexed by the compact moment row.
+    boundary_dependencies: Vec<BoundaryReach>,
     pub(crate) carry: Option<Carry>,
     pub start_ns: u64,
     pub end_ns: u64,
@@ -224,6 +224,9 @@ pub struct ReleaseStages {
     pub stopped_print_rows: usize,
     /// Paired own fills behind the report clock at this cut.
     pub fill_report_samples: u64,
+    /// Aggregate and private ping counts, only for a transport prediction.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub report_stream_probes: Option<[u64; 2]>,
     pub relative_structures: usize,
     /// Positive off-diagonal entries of L. Cash-bearing self marks
     /// contribute to the moment equations, never to L's departure rate.
@@ -246,11 +249,12 @@ pub struct ReleaseStages {
     pub disposal_edges: usize,
     pub time_nodes: usize,
     pub positive_candidates: usize,
-    /// Lower bound exactly zero. These remain ineligible for submission.
+    /// Lower bound exactly zero. This supplementary count overlaps the
+    /// unresolved count when the upper bound is positive.
     pub zero_lower_candidates: usize,
-    /// Strict straddles only (lower < 0 < upper).
+    /// Strict improvement remains possible (lower <= 0 < upper).
     pub unresolved_candidates: usize,
-    /// Strict straddles with a stopped print reachable from this plan.
+    /// Unresolved plans with a stopped print reachable from this plan.
     pub stopped_unresolved_candidates: usize,
     /// Negative lower bound with nonpositive upper bound.
     pub nonpositive_candidates: usize,
@@ -310,7 +314,7 @@ impl PublishedValue {
                 .map(|node| vec_heap(&node.moments)).fold(0u64, u64::saturating_add);
             bytes = bytes.saturating_add(piece.moments.heap_bytes().saturating_sub(shared))
                 .saturating_add(vec_heap(&piece.refused_dependencies))
-                .saturating_add(vec_heap(&piece.stopped_dependencies));
+                .saturating_add(vec_heap(&piece.boundary_dependencies));
         }
         drop(self);
         work.release_scratch(bytes);
@@ -1993,10 +1997,12 @@ fn ordinary_rows(
     }
 }
 
+use super::value::reward_moments::BoundaryReach;
+
 struct OrdinaryMomentCut {
     // Sorted global row numbers in the same frozen representation.
     rows: Arc<Vec<usize>>,
-    stopped_dependencies: Vec<bool>,
+    boundary_dependencies: Vec<BoundaryReach>,
     physical: DisposalMomentCut,
 }
 
@@ -2101,10 +2107,13 @@ fn ordinary_moment_piece(
     let marked = rows.reward_rows()?;
     reserve_solver_items::<Option<RewardMoments>>(work, kept.len())?;
     let mut terminal_moments = Vec::with_capacity(kept.len());
-    let mut stopped_dependencies = if stages.stopped_print_rows > 0 {
-        reserve_solver_items::<bool>(work, kept.len())?;
-        rows.status.iter().map(|status| matches!(status, super::kernel::generator::RowStatus::StoppedPrint))
-            .collect::<Vec<_>>()
+    let mut boundary_dependencies = if stages.stopped_print_rows > 0 || stages.expansion_stop.is_some() {
+        use super::kernel::generator::RowStatus;
+        reserve_solver_items::<BoundaryReach>(work, kept.len())?;
+        rows.status.iter().map(|status| BoundaryReach {
+            stopped_print: matches!(status, RowStatus::StoppedPrint),
+            unbuilt: matches!(status, RowStatus::Unbuilt) && stages.expansion_stop.is_some(),
+        }).collect::<Vec<_>>()
     } else { Vec::new() };
     reserve_solver_items::<Option<Interval>>(work, settlements.len())?;
     let mut settlement_ranges = vec![None::<Interval>; settlements.len()];
@@ -2140,8 +2149,8 @@ fn ordinary_moment_piece(
             terminal_moments.push(None);
             continue;
         };
-        if let Some(later) = later && !stopped_dependencies.is_empty() {
-            stopped_dependencies[index] = later.stopped_dependencies[target];
+        if let Some(later) = later && !boundary_dependencies.is_empty() {
+            boundary_dependencies[index] = later.boundary_dependencies[target];
         }
         terminal_moments.push(after.moments[target].map(|moments: RewardMoments| moments.shifted(funding_cash)).transpose()?);
     }
@@ -2225,7 +2234,7 @@ fn ordinary_moment_piece(
     let missing = super::value::reward_moments::uncertified_with_sources(
         marked, &terminal_moments, work,
         (start_ns == inputs.now_ns).then_some((kept.as_slice(), refused_dependencies.as_mut_slice())),
-        (!stopped_dependencies.is_empty()).then_some(stopped_dependencies.as_mut_slice()),
+        (!boundary_dependencies.is_empty()).then_some(boundary_dependencies.as_mut_slice()),
     )?;
     for (index, row) in marked.iter().enumerate() {
         if missing[index] {
@@ -2421,7 +2430,7 @@ fn ordinary_moment_piece(
         let boundary = moment_nodes.last().ok_or("missing calendar boundary")?;
         Some(OrdinaryMomentCut {
             rows: kept,
-            stopped_dependencies: std::mem::take(&mut stopped_dependencies),
+            boundary_dependencies: std::mem::take(&mut boundary_dependencies),
             physical: DisposalMomentCut {
                 moments: Arc::clone(&boundary.moments), poisson: boundary.poisson, timing_path_cash, timing_mean_cash,
             },
@@ -2446,7 +2455,7 @@ fn ordinary_moment_piece(
     });
     Ok(Some((PublishedPiece {
         refused_dependencies,
-        stopped_dependencies,
+        boundary_dependencies,
         carry, start_ns, end_ns, moments: released, reference_wealth,
         interpolation_error, enclosure,
         reward: EnclosureTerm { moment_errors: Some(errors), row: None, reward_lower: None, reward_upper: None,
@@ -2550,8 +2559,8 @@ pub(crate) fn build(
                 stages.ordinary_edges += outgoing;
                 // Monetary CSR omits only the true self mark. Every
                 // aggregated monetary mark has a strictly positive rate.
-                stages.ordinary_self_marks += monetary[i].marks.len().checked_sub(outgoing)
-                    .ok_or("monetary generator and sparse transitions differ")?;
+                stages.ordinary_self_marks += usize::from(monetary[i].marks
+                    .binary_search_by_key(&i, |mark| mark.target).is_ok());
                 let departure = -shared.rows.diagonal[i];
                 stages.ordinary_diagonal_nonzeros += usize::from(departure > 0.0);
                 stages.maximum_exit_per_second = stages.maximum_exit_per_second.max(departure);
@@ -2610,9 +2619,9 @@ pub(crate) fn build(
                 let started = std::time::Instant::now();
                 let coverage = candidate_coverage(&candidate, inputs, work, &mut stages, &shared.rows.status);
                 if let Some(first) = candidate.pieces.last_mut() {
-                    let bytes = vec_heap(&first.refused_dependencies).saturating_add(vec_heap(&first.stopped_dependencies));
+                    let bytes = vec_heap(&first.refused_dependencies).saturating_add(vec_heap(&first.boundary_dependencies));
                     drop(std::mem::take(&mut first.refused_dependencies));
-                    drop(std::mem::take(&mut first.stopped_dependencies));
+                    drop(std::mem::take(&mut first.boundary_dependencies));
                     work.release_scratch(bytes);
                 }
                 stages.coverage_ns = stages.coverage_ns.saturating_add(elapsed_ns(started));
@@ -2705,7 +2714,7 @@ fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>, work: 
     let scope = Arc::new(());
     let Ok(window) = moments.window(remaining) else { return (false, 0) };
     let root = std::cell::Cell::new(None);
-    let stopped = std::cell::Cell::new(false);
+    let reachable = std::cell::Cell::new(BoundaryReach::default());
     let score = |stage: &Staged| {
         root.set(None);
         let failure = std::cell::Cell::new(Failure::Valuation);
@@ -2716,8 +2725,8 @@ fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>, work: 
                     return None;
                 };
                 if let Some(index) = moments.rows[i] {
-                    if piece.stopped_dependencies.get(index) == Some(&true) {
-                        stopped.set(true);
+                    if let Some(&reach) = piece.boundary_dependencies.get(index) {
+                        reachable.set(reachable.get().union(reach));
                     }
                 } else {
                     root.set(Some(i));
@@ -2748,6 +2757,14 @@ fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>, work: 
     }
     if baseline.is_empty() { return (false, 0); }
     metrics.first_coverage_failure = None;
+    // The baseline is also a dependency of each advantage. A second
+    // refinement needs actual progress, or it would keep installing the
+    // same unresolved frontier without any new observation.
+    let baseline_reach = reachable.get();
+    let advancing = inputs.incumbent.is_none_or(|prior| {
+        !inputs.same_bookings || inputs.widened || inputs.reprice
+            || moments.rows.iter().flatten().count() > prior.covered_rows_at(inputs.now_ns)
+    });
     let mut priced = 0;
     let mut bounds = Vec::with_capacity(baseline.len());
     for (position, stages) in inputs.candidates.iter().enumerate() {
@@ -2758,7 +2775,7 @@ fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>, work: 
             break;
         }
         root.set(None);
-        stopped.set(false);
+        reachable.set(BoundaryReach::default());
         let result = (|| {
             if stages.len() != baseline.len() { return Err(Failure::Staging); }
             bounds.clear();
@@ -2793,14 +2810,16 @@ fn candidate_coverage(value: &PublishedValue, inputs: &ReleaseInputs<'_>, work: 
                     metrics.leading_candidate = Some(position);
                 }
                 metrics.best_lower_bound = Some(metrics.best_lower_bound.map_or(lower, |b| b.max(lower)));
+                if lower == 0.0 { metrics.zero_lower_candidates += 1; }
                 if lower > 0.0 {
                     metrics.positive_candidates += 1;
-                } else if lower == 0.0 {
-                    metrics.zero_lower_candidates += 1;
                 } else if upper > 0.0 {
                     metrics.unresolved_candidates += 1;
-                    metrics.stopped_unresolved_candidates += usize::from(stopped.get());
-                } else {
+                    metrics.stopped_unresolved_candidates += usize::from(baseline_reach.stopped_print || reachable.get().stopped_print);
+                    if advancing && (baseline_reach.unbuilt || reachable.get().unbuilt) {
+                        metrics.coverage_interrupted = true;
+                    }
+                } else if lower < 0.0 {
                     metrics.nonpositive_candidates += 1;
                 }
             }

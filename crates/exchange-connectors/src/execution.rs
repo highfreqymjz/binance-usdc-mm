@@ -1151,9 +1151,6 @@ impl AsyncDispatch {
         }
         revoked
     }
-    pub fn is_finished(&self) -> bool {
-        self.finished
-    }
     pub(crate) fn poll(&mut self, engine: &mut Engine) -> Result<Option<DispatchOutcome>> {
         if self.finished {
             return Ok(None);

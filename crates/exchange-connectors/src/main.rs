@@ -5,7 +5,6 @@ use exchange_connectors::{
     rest::{Client, Query},
 };
 use serde::Serialize;
-use std::os::unix::net::UnixStream;
 use std::{
     io::Write,
     path::PathBuf,
@@ -65,7 +64,7 @@ enum Mode {
         #[arg(long)]
         socket: PathBuf,
         #[arg(long)]
-        input: Option<PathBuf>,
+        input: PathBuf,
     },
     /// Read-only status query: connect the instance status socket, print the
     /// latest published core status snapshot and exit. The viewer never gains
@@ -295,7 +294,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             watch: false,
             ..
         } => {
-            let status = read_status_socket(socket, cli.maximum_bytes, Duration::from_millis(cli.timeout_ms))?;
+            let status = exchange_connectors::status_server::read(socket, cli.maximum_bytes, Duration::from_millis(cli.timeout_ms))?;
             write_json(&mut std::io::stdout().lock(), &status)
         }
         Mode::Status {
@@ -323,7 +322,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 }
             });
             loop {
-                match read_status_socket(socket, cli.maximum_bytes, Duration::from_millis(cli.timeout_ms)).and_then(|value| {
+                match exchange_connectors::status_server::read(socket, cli.maximum_bytes, Duration::from_millis(cli.timeout_ms)).and_then(|value| {
                     serde_json::from_value::<mm_core::status::Status>(value).map_err(|reason| reason.to_string())
                 }) {
                     Ok(status) => {
@@ -348,7 +347,7 @@ fn run_cli(cli: Cli) -> Result<()> {
         }
         Mode::Control { socket, input } => {
             use std::io::Read;
-            let request = if let Some(input) = input {
+            let request = {
                 let mut bytes = Vec::new();
                 std::fs::File::open(input)
                     .map_err(|e| e.to_string())?
@@ -359,10 +358,10 @@ fn run_cli(cli: Cli) -> Result<()> {
                     return Err("control input exceeds byte bound".into());
                 }
                 serde_json::from_slice(&bytes).map_err(|e| e.to_string())?
-            } else {
-                exchange_connectors::control::Request::Status
             };
-            let reply = exchange_connectors::control::request(socket, &request, cli.maximum_bytes)?;
+            let reply = exchange_connectors::control::request(
+                socket, &request, cli.maximum_bytes, Duration::from_millis(cli.timeout_ms),
+            )?;
             write_json(&mut std::io::stdout().lock(), &reply)
         }
         Mode::Real {
@@ -394,6 +393,9 @@ fn run_cli(cli: Cli) -> Result<()> {
             let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             let status: serde_json::Value =
                 serde_json::from_slice(&bytes).map_err(|_| "invalid status.json")?;
+            if status.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
+                return Err(status["error"].as_str().ok_or("status error missing")?.to_owned());
+            }
             write_json(&mut std::io::stdout().lock(), &status)?;
             if !*watch {
                 break Ok(());
@@ -640,41 +642,6 @@ fn print_learner_recovery(path: &std::path::Path) {
             let value = field(key).filter(|v| !v.is_null()).map(ToString::to_string);
             println!("  {key}: {}", value.as_deref().unwrap_or("Unknown"));
         }
-    }
-}
-
-fn read_status_socket(socket: &std::path::Path, maximum_bytes: usize, timeout: Duration) -> Result<serde_json::Value> {
-    use std::io::{BufRead, Read};
-
-    let mut stream =
-        UnixStream::connect(socket).map_err(|e| format!("status socket connect: {e}"))?;
-    stream
-        .set_write_timeout(Some(timeout))
-        .map_err(|e| e.to_string())?;
-    stream
-        .set_read_timeout(Some(timeout))
-        .map_err(|e| e.to_string())?;
-    stream
-        .write_all(exchange_connectors::status_server::STATUS_REQUEST)
-        .map_err(|e| e.to_string())?;
-    let mut reply = Vec::new();
-    std::io::BufReader::new(stream)
-        .take((maximum_bytes as u64).saturating_add(1))
-        .read_until(b'\n', &mut reply)
-        .map_err(|e| e.to_string())?;
-    if reply.len() > maximum_bytes {
-        return Err("status response exceeds byte bound".into());
-    }
-    let mut envelope: serde_json::Value =
-        serde_json::from_slice(&reply).map_err(|e| format!("invalid status response: {e}"))?;
-    match envelope["ok"].as_bool() {
-        Some(true) if envelope["status"].is_object() => Ok(envelope["status"].take()),
-        Some(false) => {
-            let reason = envelope["error"].as_str().ok_or("missing status error")?;
-            let stale = envelope["stale"].as_bool().ok_or("missing status freshness")?;
-            Err(format!("status not available (stale={stale}): {reason}"))
-        }
-        _ => Err("invalid status response envelope".into()),
     }
 }
 

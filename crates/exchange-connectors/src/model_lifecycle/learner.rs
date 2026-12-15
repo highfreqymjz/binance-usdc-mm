@@ -105,7 +105,7 @@ impl Publication {
 }
 
 pub(super) fn identity(policy: &Policy, binding: &Binding) -> Result<String> {
-    fingerprint(&("control-learner-v75", policy, binding))
+    fingerprint(&("control-learner-v76", policy, binding))
 }
 
 // ---------------------------------------------------------------- market statistics
@@ -1994,7 +1994,7 @@ pub(super) struct ExecutionInputs {
     service_revision: u64,
     disposal_depth_revision: u64,
     touch_depth_revision: u64,
-    report_delay_revision: [u64; 3],
+    report_delay_revision: (u64, bool),
     depth_levels_revision: u64,
     best_level_evidence: [[u64; 2]; 4],
     /// Matured window labels of the fill price tilt, per side.
@@ -2325,7 +2325,7 @@ impl ExecutionStatistics {
             service_revision: self.labels.service_revision(),
             disposal_depth_revision: 0,
             touch_depth_revision: 0,
-            report_delay_revision: [0; 3],
+            report_delay_revision: (0, false),
             depth_levels_revision: 0,
             best_level_evidence: [[0; 2]; 4],
             price_residual_labels: self.labels.price_residual_law().labels,
@@ -4791,7 +4791,20 @@ impl ControlSolver {
                 .and_then(|mut law| {
                     law.disposal_depth = current.exit_depth.published();
                     law.touch_depth = current.touch_depth.published();
-                    law.report_delay = current.report_delay.published()?;
+                    // A first usable pair of stream clocks and every own
+                    // report take effect immediately. Refit the transport
+                    // approximation with the public market, not on every
+                    // heartbeat while the ordinary graph is being built.
+                    let frozen = previous_model
+                        .filter(|prior| revised_market.is_none()
+                            && prior.schema_version == mm_core::control::model::MODEL_SCHEMA_VERSION
+                            && current.report_delay.reports() == 0)
+                        .and_then(|prior| prior.execution.report_delay.as_ref())
+                        .filter(|law| law.reports() == 0);
+                    law.report_delay = match frozen {
+                        Some(clock) => Some(clock.clone()),
+                        None => current.report_delay.published()?,
+                    };
                     // The public FIFO service layer the private rows are
                     // the exceptions to (`ConditionalServiceLaw::public`),
                     // read with the Official Mark snapshot of this job.

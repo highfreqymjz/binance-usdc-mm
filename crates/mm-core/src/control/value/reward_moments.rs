@@ -355,6 +355,21 @@ pub(crate) fn uncertified(
     uncertified_with_sources(rows, terminal, work, None, None)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct BoundaryReach {
+    pub stopped_print: bool,
+    pub unbuilt: bool,
+}
+
+impl BoundaryReach {
+    pub(crate) fn union(self, other: Self) -> Self {
+        Self {
+            stopped_print: self.stopped_print || other.stopped_print,
+            unbuilt: self.unbuilt || other.unbuilt,
+        }
+    }
+}
+
 /// Carry the original physical row of the missing terminal back through
 /// the same reverse pass that excludes its predecessors. Projected row
 /// numbers have no meaning in the release diagnostics. Stopped prints
@@ -363,10 +378,10 @@ pub(crate) fn uncertified_with_sources(
     rows: &[RewardRow], terminal: &[Option<RewardMoments>],
     work: &mut dyn crate::control::inventory::SolverWork,
     sources: Option<(&[usize], &mut [usize])>,
-    stopped: Option<&mut [bool]>,
+    exits: Option<&mut [BoundaryReach]>,
 ) -> Result<Vec<bool>> {
     crate::control::inventory::with_workspace(work, crate::control::inventory::vec_heap,
-        |work| reverse_unknown(rows, terminal, work, sources, stopped))
+        |work| reverse_unknown(rows, terminal, work, sources, exits))
 }
 
 fn reverse_unknown(
@@ -374,16 +389,16 @@ fn reverse_unknown(
     terminal: &[Option<RewardMoments>],
     work: &mut dyn crate::control::inventory::SolverWork,
     mut sources: Option<(&[usize], &mut [usize])>,
-    stopped: Option<&mut [bool]>,
+    exits: Option<&mut [BoundaryReach]>,
 ) -> Result<Vec<bool>> {
     use crate::control::inventory::reserve_solver_items;
     let n = rows.len();
     if terminal.len() != n { return Err("invalid terminal coverage".into()); }
-    if stopped.as_ref().is_some_and(|mask| mask.len() != n) {
-        return Err("invalid stopped print projection".into());
+    if exits.as_ref().is_some_and(|mask| mask.len() != n) {
+        return Err("invalid ordinary boundary projection".into());
     }
-    let stopped = stopped.filter(|mask| mask.iter().any(|&hit| hit));
-    if stopped.is_none() && terminal.iter().all(Option::is_some) {
+    let exits = exits.filter(|mask| mask.iter().any(|&hit| hit != BoundaryReach::default()));
+    if exits.is_none() && terminal.iter().all(Option::is_some) {
         work.charge(n)?;
         reserve_solver_items::<bool>(work, n)?;
         return Ok(vec![false; n]);
@@ -438,14 +453,27 @@ fn reverse_unknown(
             }
         }
     }
-    if let Some(stopped) = stopped {
-        work.charge(n.saturating_add(edges))?;
-        stack.extend((0..n).filter(|&i| stopped[i]));
+    if let Some(exits) = exits {
+        // Two monotone flags, each can arrive once per row. Reuse the
+        // fill cursor for stack membership to keep at most n entries.
+        work.charge(n.saturating_add(edges).saturating_mul(2))?;
+        fill.fill(0);
+        for (i, reach) in exits.iter().enumerate() {
+            if *reach != BoundaryReach::default() {
+                stack.push(i);
+                fill[i] = 1;
+            }
+        }
         while let Some(j) = stack.pop() {
+            fill[j] = 0;
             for &i in &source[incoming[j]..incoming[j + 1]] {
-                if !stopped[i] {
-                    stopped[i] = true;
-                    stack.push(i);
+                let reach = exits[i].union(exits[j]);
+                if reach != exits[i] {
+                    exits[i] = reach;
+                    if fill[i] == 0 {
+                        stack.push(i);
+                        fill[i] = 1;
+                    }
                 }
             }
         }

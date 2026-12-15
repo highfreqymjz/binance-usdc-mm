@@ -143,7 +143,7 @@ impl ReportDelayStatistics {
 
     pub(super) fn reports(&self) -> u64 { self.reports }
 
-    pub(super) fn revision(&self) -> [u64; 3] {
-        [self.reports, self.probes[0], self.probes[1]]
+    pub(super) fn revision(&self) -> (u64, bool) {
+        (self.reports, self.probes.iter().all(|&n| n > 0))
     }
 }

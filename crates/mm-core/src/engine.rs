@@ -3320,6 +3320,12 @@ impl State {
         let with_condition = |stages: publication::ReleaseStages| publication::ReleaseStages {
             first_packet_survival_gap,
             fill_report_samples: model.execution.report_delay.as_ref().map_or(0, |law| law.reports()),
+            report_stream_probes: match &model.execution.report_delay {
+                Some(crate::control::model::ReportDelayLaw::StreamRace {
+                    aggregate_probes, private_probes, ..
+                }) => Some([*aggregate_probes, *private_probes]),
+                _ => None,
+            },
             first_packet_horizon_ns: Some(first_packet_horizon_ns),
             event_law_ns: law_ns,
             condition_stays: leaves.stays.len(),

@@ -854,6 +854,8 @@ impl Reference {
 /// The last pass started: its cut, its inputs and what the reference could
 /// serve then.
 struct Solved {
+    /// Built rows before an explicit expansion of this same observation.
+    expanding_from: Option<usize>,
     source_cut: u64,
     cut: (u64, [u8; 32]),
     dependencies: Dependencies,
@@ -1833,8 +1835,10 @@ impl Driver {
                         Reference::Serving if last.reference == Reference::Serving
                             && last.source_cut == self.learning.source_cut
                             && self.status.release_metrics.is_some_and(|m| m.candidates_valued == 0
-                                && m.stages.graph_blocked_candidates == m.candidates_total
-                                && m.stages.next_search.is_none()) => None,
+                                && m.stages.next_search.is_none()
+                                && (m.stages.graph_blocked_candidates == m.candidates_total
+                                    || (m.stages.graph_blocked_candidates + m.stages.unbuilt_candidate_roots == m.candidates_total
+                                        && last.expanding_from.is_some_and(|built| m.stages.ordinary_built_rows <= built)))) => None,
                         Reference::Serving if installed.as_ref().is_ok_and(|control|
                             control.continuation.released.as_ref().is_some_and(|table| table.needs_expansion())
                             && Reference::pending(&state, self.latest.as_deref()).is_none()) => Some("expansion"),
@@ -1891,7 +1895,12 @@ impl Driver {
                     self.learning.note_snapshot(started);
                     self.jobs.send(Job::Solve(self.generation, Box::new(job))).map_err(|_| "learning thread stopped")?;
                     self.solving = true;
-                    self.solved = Some(Solved { source_cut: self.learning.source_cut, cut, dependencies, reference });
+                    let expanding_from = self.status.release_metrics
+                        .filter(|_| trigger == "expansion")
+                        .map(|metrics| metrics.stages.ordinary_built_rows);
+                    self.solved = Some(Solved {
+                        expanding_from, source_cut: self.learning.source_cut, cut, dependencies, reference,
+                    });
                     self.unreleased_model_tried = self.unreleased_model.clone();
                     self.awaiting = None;
                 }

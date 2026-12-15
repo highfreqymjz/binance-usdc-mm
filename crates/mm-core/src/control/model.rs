@@ -1603,7 +1603,7 @@ impl ExecutionLaw {
         // Compare the functions read by the kernel. Observation counts
         // stay on the frozen law for recovery checks (missing_from), and
         // advance independently in the learner's evidence checkpoint.
-        let delay = |law: &ReportDelayLaw| (law.immediate_share(), law.rate());
+        let delay = |law: &ReportDelayLaw| (law.reports() > 0, law.immediate_share(), law.rate());
         self.evidence.closed_residence() == other.evidence.closed_residence()
             && self.service.public == other.service.public
             && self.service.rows.len() == other.service.rows.len()

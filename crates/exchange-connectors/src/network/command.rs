@@ -298,23 +298,8 @@ struct InFlight {
 
 /// Binance USDⓈ-M WebSocket API: at most five ping/pong frames per
 /// second. The command client only responds to venue pings.
-#[derive(Default)]
-pub(crate) struct CommandPongWindow(VecDeque<std::time::Instant>);
-
-impl CommandPongWindow {
-    pub(crate) fn admit(&mut self) -> crate::Result<()> {
-        let now = std::time::Instant::now();
-        while self.0.front().is_some_and(|sent| {
-            now.saturating_duration_since(*sent) >= std::time::Duration::from_secs(1)
-        }) {
-            self.0.pop_front();
-        }
-        if self.0.len() >= 5 {
-            return Err("Binance command connection ping/pong window full".into());
-        }
-        self.0.push_back(now);
-        Ok(())
-    }
+pub(crate) fn command_pongs() -> crate::broker::MessageWindow {
+    crate::broker::MessageWindow::new(mm_core::request_budget::Limit { window_ms: 1_000, capacity: 5 })
 }
 
 struct Connection {
@@ -331,7 +316,7 @@ struct Connection {
     /// The last ping the venue sent, or the handshake start before the
     /// first one (`PONG_DEADLINE_NS`).
     last_ping_ns: u64,
-    pongs: CommandPongWindow,
+    pongs: crate::broker::MessageWindow,
     /// Socket already shut down because a refused automatic pong may be queued.
     aborted: bool,
 }
@@ -396,7 +381,7 @@ impl CommandChannel {
         if let Some(mut earlier) = self.pending.take() {
             close(&mut earlier.transport);
         }
-        let mut connection = Connection { epoch: None, transport, in_flight: BTreeMap::new(), next_sequence: 0, started_ns, logon: None, last_ping_ns: started_ns, pongs: CommandPongWindow::default(), aborted: false };
+        let mut connection = Connection { epoch: None, transport, in_flight: BTreeMap::new(), next_sequence: 0, started_ns, logon: None, last_ping_ns: started_ns, pongs: command_pongs(), aborted: false };
         match &self.signing {
             Signing::Ed25519 { api_key, signer } => {
                 let mut params = BTreeMap::from([
@@ -589,7 +574,7 @@ impl CommandChannel {
                 None => break,
                 Some(Incoming::Closed) => return Err("closed by the venue".into()),
                 Some(Incoming::Ping) => {
-                    if let Err(reason) = connection.pongs.admit() {
+                    if let Err(reason) = connection.pongs.debit(false) {
                         abort(&mut connection.transport);
                         connection.aborted = true;
                         return Err(reason);

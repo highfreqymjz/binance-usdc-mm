@@ -669,7 +669,7 @@ impl Driver {
             return Err("request budget bootstrap not complete".into());
         }
         if !self.initial_clock_verified && !matches!(kind, Kind::PublicRead | Kind::WsConnect |
-            Kind::WsMessage | Kind::WsCommandHandshake | Kind::QueryWeighted { weight: 1 }) {
+            Kind::WsCommandHandshake | Kind::QueryWeighted { weight: 1 }) {
             return Err("initial server clock authority unavailable".into());
         }
         let time = self.accounting_policy(engine.state())?.range(crate::rest::system_wall_ms()?)?;
@@ -1223,7 +1223,7 @@ impl Driver {
     }
     /// Read-only diagnostics for the same possible windows as admission.
     /// A reset estimate is a server timestamp, never a grant of credit.
-    pub(crate) fn request_waits(&self, state: &mm_core::engine::State, message_wait_ms: Option<u64>) -> Result<Vec<serde_json::Value>> {
+    pub(crate) fn request_waits(&self, state: &mm_core::engine::State, message_wait_ms: u64) -> Result<Vec<serde_json::Value>> {
         let budget = &state.requests.budget;
         let policy = self.accounting_policy(state)?;
         let time = policy.range(crate::rest::system_wall_ms()?)?;
@@ -1233,7 +1233,8 @@ impl Driver {
                 "until_server_ms": budget.blocked_until_ms, "remaining_ms": budget.blocked_until_ms - time.lower_ms}));
         }
         for (pool, limit) in &budget.limits {
-            if pool == "ws-message-local" && let Some(delay) = message_wait_ms {
+            if pool == "ws-message-local" {
+                let delay = message_wait_ms;
                 if delay > 0 {
                     waits.push(serde_json::json!({"pool": pool, "operation": "ws_message",
                         "reason": "rolling message capacity", "remaining_ms": delay,

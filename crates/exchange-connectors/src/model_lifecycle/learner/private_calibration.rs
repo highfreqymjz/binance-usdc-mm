@@ -542,8 +542,8 @@ impl OwnClock {
 /// venue within the request timeout T (the actual network timeout of the
 /// order-entry client), or, past it, settled by a query of the order by
 /// its identity (final design §3 命令, final design "Binance 连接": 已发未决命令先按
-/// 身份查证). An abandoned observation keeps
-/// unresolved mass in R. The unknown obligation is carried until settled.
+/// 身份查证). Unknown obligations are carried until settled. Local withdrawals
+/// before Attempt supply no venue observation.
 ///
 /// Base law (final design §6, cold start): the observed response clock of
 /// other real requests on the same order-entry channel, here the round
@@ -589,9 +589,8 @@ impl OwnClock {
 /// Outcome: which outcome (applied, rejected, the order terminated by an
 /// amendment) is a share among the settled commands, the same at every
 /// time and on either branch (a model assumption the status states),
-/// F_c = p_c·R. No public observation gives the shares a base law: before
-/// an operation's first answer they are Unknown, no outcome incidence is
-/// published, and only the bare clocks are, with
+/// F_c = p_c·R. Before the first answer, only the stated Post and Cancel
+/// structural hypotheses identify shares. Amend retains the bare clock with
 /// `CommandLawBasis::outcome_share_known` false (final design §6: the base
 /// law gives the response clock only; the outcome keeps the support of the
 /// venue's rules).
@@ -1053,7 +1052,10 @@ impl CommandCalibration {
         };
         let follow_up_ns = record["confirmation_receive_ns"].as_u64()
             .unwrap_or(at_ns);
-        let Some(follow_up) = follow_up_ns.checked_sub(sent).map(seconds) else { return };
+        // Equal timestamps do not identify an instantaneous socket
+        // response. Keep the outcome above, omit just the unresolved
+        // time measurement from the continuous command clock.
+        let Some(follow_up) = follow_up_ns.checked_sub(sent).filter(|&ns| ns > 0).map(seconds) else { return };
         let local_ns = sent - decided;
         self.local.insert(seconds(local_ns));
         // A terminal private observation can stop tracking the write before
@@ -1061,6 +1063,7 @@ impl CommandCalibration {
         let timeout = self.request_timeout_ns.map(seconds);
         let direct = record["direct_response_receive_ns"].as_u64()
             .and_then(|received| received.checked_sub(sent))
+            .filter(|&ns| ns > 0)
             .map(seconds)
             .filter(|delay| timeout.is_none_or(|timeout| *delay <= timeout));
         let local_seconds = seconds(local_ns);
@@ -1474,7 +1477,7 @@ pub(super) struct CommandCalibrationStatus {
     phase_unscored: u64,
     phase_capacity_bytes: usize,
     matured: [u64; 3],
-    /// Refused Cancels (the order left in the book) and abandoned ones:
+    /// Refused Cancels (the order left in the book):
     /// the first refused Cancel ends the structural hypothesis.
     cancel_refusals: u64,
     cancel_rejection_source: ShareSource,

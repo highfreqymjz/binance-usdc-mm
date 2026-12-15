@@ -538,7 +538,7 @@ pub fn deadman_request_load(core: &mm_core::engine::Config) -> Result<()> {
         let renewals = crate::binance_request_load::per_window(limit.window_ms, interval)?;
         if cost.saturating_mul(renewals) > limit.capacity / 2 {
             return Err(format!(
-                "deadman renewals every {interval} ms cost up to {} of {dimension}'s {} per \
+                "deadman renewals every {interval} ms cost up to {} of ws-message-local's {} per \
                  {} ms, more than half",
                 cost.saturating_mul(renewals),
                 limit.capacity,
@@ -638,19 +638,15 @@ pub fn derive_network_timing(config: &mut ConfigFile) -> Result<()> {
         return Err("no request-weight pool to size the light refresh on".into());
     }
     let light = crate::binance_request_load::cost(crate::binance_request_load::Work::Light);
-    let a = pools.iter().map(|pool| {
+    let mut a = 0.0_f64;
+    for pool in &pools {
         let allowed = crate::binance_request_load::background_allowance(pool.capacity, pool.reserved);
-        light as f64 * pool.window_ms as f64 / allowed.max(1) as f64
-    }).fold(0.0_f64, f64::max);
-    let dimension = "ws-message-local";
-    let messages = core.requests.budget.limits.get(dimension)
-        .ok_or("the WebSocket message window (ws-message-local) is not in the request budget")?;
-    let each = core.requests.command_costs.get(mm_core::service::Kind::WsMessage.cost_key())
-        .and_then(|costs| costs.get(dimension)).copied()
-        .ok_or("missing WebSocket message cost")?;
-    let per_ping = links.checked_mul(each).ok_or("ping cost overflow")?;
-    let b = per_ping as f64 * messages.window_ms as f64 / messages.capacity.max(1) as f64;
-    let share = if a + b > 0.0 { b.sqrt() / (a.sqrt() + b.sqrt()) } else { 0.5 };
+        if allowed == 0 || pool.window_ms == 0 { return Err("no budget for light refresh".into()); }
+        a = a.max(light as f64 * pool.window_ms as f64 / allowed as f64);
+    }
+    let messages = crate::broker::MessageWindow::local_limit(&core.requests)?;
+    let b = links as f64 * messages.window_ms as f64 / messages.capacity as f64;
+    let share = b.sqrt() / (a.sqrt() + b.sqrt());
     let ping = ((slack as f64 * share).floor() as u64).clamp(1, slack - 1)
         .min(recovery.maximum_cycle_ms.saturating_sub(1))
         .min(core.safety_policy.health_ttl_ms.saturating_sub(1))
@@ -658,10 +654,10 @@ pub fn derive_network_timing(config: &mut ConfigFile) -> Result<()> {
     if ping == 0 {
         return Err("execution.recovery.maximum_cycle_ms and the feed health leave no ping interval".into());
     }
-    let pings = (messages.window_ms / ping).saturating_add(1).saturating_mul(per_ping);
+    let pings = messages.window_ms.div_ceil(ping).checked_mul(links).ok_or("ping load overflow")?;
     if pings > messages.capacity {
         return Err(format!(
-            "pings every {ping} ms on {links} links take {pings} of {dimension}'s {} per {} ms",
+            "pings every {ping} ms on {links} links take {pings} of ws-message-local's {} per {} ms",
             messages.capacity, messages.window_ms));
     }
     config.ping_interval_ms = ping;
@@ -1111,6 +1107,7 @@ pub(crate) fn exit_before_stop(
     engine: &mut Engine,
     session: &mut Session,
     deadline: Instant,
+    poll_interval: Duration,
     now_ns: impl Fn() -> Result<u64>,
 ) -> StopExitOutcome {
     let mut steps = 0u64;
@@ -1131,7 +1128,7 @@ pub(crate) fn exit_before_stop(
             return StopExitOutcome::Failed { steps, reason };
         }
         // The send runs on its own worker; poll it without spinning.
-        std::thread::sleep(Duration::from_millis(1));
+        std::thread::sleep(poll_interval.min(deadline.saturating_duration_since(Instant::now())));
     }
 }
 pub(crate) fn run_claimed(
@@ -1319,7 +1316,7 @@ pub(crate) fn run_claimed(
     let mut operating_status: Option<(Instant, Arc<crate::operating_metrics::OperatingStatus>)> = None;
     // Start of the previous driver tick (`Stage::DriverGap`).
     let mut last_driver_tick: Option<Instant> = None;
-    watch.observe(&runlog, engine.state(), base_ns);
+    watch.observe(&runlog, engine.state(), base_ns, status_interval);
     // Read-only status for operators (final design §15.7): a Core snapshot
     // written atomically at most once a second, by its own thread from the
     // snapshot the loop publishes; readers never touch the process or its
@@ -1347,7 +1344,7 @@ pub(crate) fn run_claimed(
     let control = config
         .control_socket
         .as_ref()
-        .map(|p| crate::control::Server::bind(p, config.maximum_record_bytes))
+        .map(|p| crate::control::Server::bind(p, config.maximum_record_bytes, idle_park))
         .transpose()?;
     // Shared status snapshot: the main loop publishes into it, the status
     // socket server only reads. Never touches Engine from the status path.
@@ -1415,7 +1412,7 @@ pub(crate) fn run_claimed(
         budget_tx, completed_tx,
         Duration::from_millis(config.timeout_ms),
         &engine.state().requests,
-    );
+    )?;
     let stop = Arc::new(AtomicBool::new(false));
     // One bounded queue per stream, so a full public queue never refuses a
     // private record; the two are taken in receive order (`Ingress`).
@@ -1640,7 +1637,7 @@ pub(crate) fn run_claimed(
                 )
                 .ok_or_else(|| "stop exit clock overflow".to_string())
         };
-        let outcome = exit_before_stop(exit, engine, session, deadline, clock);
+        let outcome = exit_before_stop(exit, engine, session, deadline, idle_park, clock);
         let event = match &outcome {
             StopExitOutcome::Settled { steps } => {
                 Log::new(Category::Emergency, Reason::StopExitSettled).value("steps", *steps)
@@ -1840,7 +1837,7 @@ pub(crate) fn run_claimed(
             // large share of the loop's CPU.
             if last_status.is_none_or(|at: Instant| at.elapsed() >= status_interval) {
                 let runtime = crate::status_server::RuntimeStatus {
-                    request_waits: driver.as_ref().map(|driver| driver.request_waits(engine.state(), broker.message_wait_ms())
+                    request_waits: driver.as_ref().map(|driver| broker.message_wait_ms().and_then(|wait| driver.request_waits(engine.state(), wait))
                         .unwrap_or_else(|reason| vec![serde_json::json!({"reason": reason})])).unwrap_or_default(),
                     ingress_records: records,
                     retained_wal_bytes: engine.retained_wal_bytes(),
@@ -1871,9 +1868,9 @@ pub(crate) fn run_claimed(
                         }
                     },
                 };
-                crate::status_server::publish(&status_shared, now, runtime, || {
-                    mm_core::status::snapshot(&engine.state(), now)
-                });
+                crate::status_server::publish(
+                    &status_shared, now, runtime, mm_core::status::snapshot(engine.state(), now),
+                );
                 last_status = Some(Instant::now());
             }
             // Drain a bounded batch of ingress records per turn. The batch is
@@ -2552,7 +2549,7 @@ pub(crate) fn run_claimed(
                 public_gate.store(driver.stream_ready(engine.state(), false), Ordering::Relaxed);
                 private_gate.store(driver.stream_ready(engine.state(), true), Ordering::Relaxed);
             }
-            watch.observe(&runlog, engine.state(), now);
+            watch.observe(&runlog, engine.state(), now, status_interval);
             if let Some(driver) = &mut driver
                 && driver.unsent_dispatch()
             {
@@ -2656,7 +2653,7 @@ pub(crate) fn run_claimed(
         engine.apply(Event::Trip {
             reason: "private_connection_lost".into(),
         })?;
-        watch.observe(&runlog, engine.state(), engine.state().clock_ns);
+        watch.observe(&runlog, engine.state(), engine.state().clock_ns, status_interval);
         // Final order state transitions and stop-exit records are evidence too.
         eprintln!("shutdown: committing final evidence, elapsed_ms={}",
             shutdown_teardown_started.elapsed().as_millis());
@@ -2707,7 +2704,7 @@ pub(crate) fn run_claimed(
     );
     let window = operating.close_window(engine.state(), &runlog);
     latency.flush(&runlog, Some(window));
-    watch.observe(&runlog, engine.state(), engine.state().clock_ns);
+    watch.observe(&runlog, engine.state(), engine.state().clock_ns, status_interval);
     crate::runlog::exit(
         &runlog,
         runlog_guard,
@@ -2973,7 +2970,7 @@ pub fn clear_request_cooldown(
                     .value("blocked_until_ms", blocked_until_ms)
                     .detail(&detail),
             );
-            let _ = guard.finish(Duration::from_secs(2));
+            let _ = guard.finish();
         }
         Err(reason) => eprintln!("run log unavailable: {reason}"),
     }
@@ -3051,7 +3048,7 @@ pub fn clear_operator_halt(
                     .wal_seq(wal_seq)
                     .detail(&format!("cleared {halt}: {note}")),
             );
-            let _ = guard.finish(Duration::from_secs(2));
+            let _ = guard.finish();
         }
         Err(reason) => eprintln!("run log unavailable: {reason}"),
     }

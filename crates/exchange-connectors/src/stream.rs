@@ -14,7 +14,6 @@ use crate::{
 };
 use std::{
     cell::Cell,
-    collections::VecDeque,
     sync::{
         Arc,
         Mutex,
@@ -292,9 +291,7 @@ impl Keepalive {
                     let renewed = (|| -> Result<()> {
                         let ticket = crate::broker::permit(&broker, mm_core::service::Kind::ListenKey)?;
                         let result = client.binance_listen_key(&credentials, Some(&key), |status, retry, counters| {
-                            if let Some(permit) = ticket {
-                                permit.finish_counted(status == 200, Some(status), retry, counters);
-                            }
+                            ticket.finish_counted(status == 200, Some(status), retry, counters);
                         });
                         result.map(|_| ())
                     })();
@@ -328,30 +325,6 @@ pub const BINANCE_CONNECTION_LIFETIME_REASON: &str = "planned Binance connection
 /// Binance USDⓈ-M WebSocket Market Streams, Connect: at most ten
 /// client messages per second on one connection. These feed URLs carry
 /// subscriptions in the path, leaving client ping/pong as normal writes.
-const BINANCE_STREAM_MESSAGES_PER_SECOND: usize = crate::binance_request_load::WS_MESSAGE_LIMIT.capacity as usize;
-
-#[derive(Default)]
-struct StreamMessageWindow {
-    admitted: VecDeque<Instant>,
-}
-
-impl StreamMessageWindow {
-    fn admit(&mut self, now: Instant, answering_ping: bool) -> Result<()> {
-        while self.admitted.front().is_some_and(|sent| {
-            now.saturating_duration_since(*sent) >= Duration::from_millis(crate::binance_request_load::WS_MESSAGE_LIMIT.window_ms)
-        }) {
-            self.admitted.pop_front();
-        }
-        // Leave room for a server ping before sending an optional probe.
-        let limit = BINANCE_STREAM_MESSAGES_PER_SECOND - usize::from(!answering_ping);
-        if self.admitted.len() >= limit {
-            return Err("Binance stream connection message window full".into());
-        }
-        self.admitted.push_back(now);
-        Ok(())
-    }
-}
-
 /// One WebSocket of a worker session and its liveness clocks.
 struct Link {
     feed: network::Feed,
@@ -361,7 +334,7 @@ struct Link {
     last_ping: Instant,
     probe: Option<(u64, Instant)>,
     pending_since: Option<Instant>,
-    messages: StreamMessageWindow,
+    messages: crate::broker::MessageWindow,
 }
 /// The production session: the venue's REST client (depth snapshots and
 /// Binance listen keys), the account credentials from the environment for
@@ -468,9 +441,7 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                     crate::broker::permit(&options.broker, mm_core::service::Kind::ListenKey)?;
                 let key = client.binance_listen_key(credentials.as_ref().ok_or("missing credentials")?, None,
                     |status, retry_after_seconds, counters| {
-                        if let Some(permit) = ticket {
-                            permit.finish_counted(status == 200, Some(status), retry_after_seconds, counters);
-                        }
+                        ticket.finish_counted(status == 200, Some(status), retry_after_seconds, counters);
                         if matches!(status, 418 | 429) {
                             failure = Some(network::ConnectError::Throttled { status, retry_after_seconds });
                         }
@@ -494,8 +465,7 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                     cli.maximum_bytes,
                 );
                 let throttle = result.as_ref().err().and_then(|e| e.throttle());
-                crate::broker::finish(
-                    ticket,
+                ticket.finish(
                     result.is_ok(),
                     throttle.map(|t| t.0),
                     throttle.and_then(|t| t.1),
@@ -517,7 +487,7 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                     last_ping: Instant::now(),
                     probe: None,
                     pending_since: None,
-                    messages: StreamMessageWindow::default(),
+                    messages: crate::broker::MessageWindow::new(crate::binance_request_load::WS_MESSAGE_LIMIT),
                 });
             }
             // The venue's lifetime runs from the connect, not the snapshot.
@@ -529,10 +499,8 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                     crate::broker::permit(&options.broker, mm_core::service::Kind::PublicRead)?;
                 let book = Client::prepare_query(Query::Book, symbol, None, None, None)?;
                 let (_, snapshot) = client.query(book, None, crate::rest::system_wall_ms()?)?;
-                if let Some(permit) = ticket {
-                    permit.finish_counted(snapshot.complete, Some(snapshot.status),
+                ticket.finish_counted(snapshot.complete, Some(snapshot.status),
                         snapshot.retry_after_seconds, snapshot.counters.clone());
-                }
                 if matches!(snapshot.status, 418 | 429) {
                     failure = Some(network::ConnectError::Throttled {
                         status: snapshot.status,
@@ -658,13 +626,8 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                             tungstenite::Message::Ping(_) => {
                                 // tungstenite queued the pong while reading;
                                 // write it now (Binance: within 10 minutes).
-                                link.messages.admit(Instant::now(), true)?;
-                                let ticket = crate::broker::permit(
-                                    &options.broker,
-                                    mm_core::service::Kind::WsMessage,
-                                )?;
+                                options.broker.message(&mut link.messages, false)?;
                                 let result = feed.flush();
-                                crate::broker::finish(ticket, result.is_ok(), None, None);
                                 if let Err(e) = result
                                     && !network::pending(&e)
                                 {
@@ -705,16 +668,12 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                         // sent: skip it and try again next interval. The
                         // silence timeout still ends a dead connection. On
                         // Tokyo Live one slow WAL fsync dropped both streams.
-                        let ticket = link.messages.admit(Instant::now(), false).and_then(|()| {
-                            crate::broker::permit(&options.broker, mm_core::service::Kind::WsMessage)
-                        });
-                        match ticket {
-                            Ok(ticket) => {
+                        match options.broker.message(&mut link.messages, true) {
+                            Ok(()) => {
                                 let sent = Instant::now();
                                 let nonce = sent.saturating_duration_since(started).as_nanos() as u64;
                                 let result = link.feed.send(tungstenite::Message::Ping(nonce.to_be_bytes().to_vec().into()));
                                 if result.is_ok() { link.probe = Some((nonce, sent)); }
-                                crate::broker::finish(ticket, result.is_ok(), None, None);
                                 if result.is_err() {
                                     return Err("websocket ping failed: websocket write incomplete; \
                                         reconnect without replaying mutation".into());

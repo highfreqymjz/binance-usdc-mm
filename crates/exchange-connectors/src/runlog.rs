@@ -750,12 +750,14 @@ pub struct Guard {
     shared: Arc<Shared>,
     tx: SyncSender<Message>,
     done: mpsc::Receiver<Stats>,
+    flush_window: Duration,
 }
 impl Guard {
     /// Closes the log after queued records. Bounded: a stuck disk cannot hold
     /// up process exit; the writer thread is then detached.
-    pub fn finish(self, wait: Duration) -> Option<Stats> {
-        let deadline = Instant::now() + wait;
+    pub fn finish(self) -> Option<Stats> {
+        // One publication window to drain the queue, another to close the files.
+        let deadline = Instant::now().checked_add(self.flush_window)?.checked_add(self.flush_window)?;
         loop {
             match self.tx.try_send(Message::Close) {
                 Ok(()) | Err(TrySendError::Disconnected(_)) => break,
@@ -820,6 +822,7 @@ pub fn start(
             shared,
             tx,
             done,
+            flush_window: Duration::from_millis(config.maximum_file_age_ms),
         },
     ))
 }
@@ -1724,14 +1727,14 @@ fn gate_of(state: &mm_core::engine::State, now_ns: u64) -> (Reason, Option<&str>
     (Reason::GateOpen, None)
 }
 impl Watch {
-    pub fn observe(&mut self, log: &RunLog, state: &mm_core::engine::State, now_ns: u64) {
+    pub fn observe(&mut self, log: &RunLog, state: &mm_core::engine::State, now_ns: u64, interval: Duration) {
         if !log.enabled() {
             return;
         }
         // Event-driven, plus a slow re-check for time-based expiry.
         let due = self
             .last_check
-            .is_none_or(|t| t.elapsed() >= Duration::from_millis(100));
+            .is_none_or(|t| t.elapsed() >= interval);
         if self.started && state.sequence == self.sequence && !due {
             return;
         }
@@ -1901,7 +1904,7 @@ pub fn exit(
         log.fault(reason, detail, state);
     }
     if let Some(guard) = guard {
-        if guard.finish(Duration::from_secs(2)).is_none() {
+        if guard.finish().is_none() {
             eprintln!("run log final flush is unverified");
         }
     }

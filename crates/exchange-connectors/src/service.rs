@@ -332,6 +332,10 @@ impl AsyncReads {
             let timeout_ns = read_timeout_ns(&options, client.timeout())?;
             let now = clock.now_ns()?;
             let admitted_at = std::time::Instant::now();
+            let deadline = admitted_at.checked_add(std::time::Duration::from_nanos(options.maximum_admission_ns))
+                .ok_or("read deadline overflow")?;
+            let completion_deadline = deadline.checked_add(std::time::Duration::from_nanos(timeout_ns))
+                .ok_or("service completion deadline overflow")?;
             let guard = options.authority.guard(
                 options.owner,
                 options.term,
@@ -385,11 +389,6 @@ impl AsyncReads {
             let maximum_response_bytes = options.maximum_response_bytes;
             let wire = wire.clone();
             let timestamp = options.timestamp_ms;
-            let deadline = admitted_at
-                .checked_add(std::time::Duration::from_nanos(
-                    options.maximum_admission_ns,
-                ))
-                .ok_or("read deadline overflow")?;
             let (sender, receiver) = std::sync::mpsc::sync_channel(1);
             let permit = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
             let worker_permit = permit.clone();
@@ -498,9 +497,7 @@ impl AsyncReads {
                 id,
                 request_hash,
                 accounting_time: options.accounting_time,
-                completion_deadline: deadline
-                    .checked_add(std::time::Duration::from_nanos(timeout_ns))
-                    .ok_or("service completion deadline overflow")?,
+                completion_deadline,
                 receiver,
                 permit,
             });
@@ -548,14 +545,6 @@ impl AsyncReads {
         let guard = options.authority.guard(options.owner, options.term, &clock.fencing_sample()?, timeout_ns)?;
         let id = engine.state().last_service_id.checked_add(1).ok_or("service id overflow")?;
         let kind = Kind::WsAccountRead;
-        engine.apply(Event::ServiceAttempt(Attempt {
-            id,
-            kind,
-            request_hash: request_hash.clone(),
-            now_ns: now,
-            accounting_time: options.accounting_time,
-        }))?;
-        drop(guard);
         let deadline = admitted_at
             .checked_add(std::time::Duration::from_nanos(options.maximum_admission_ns))
             .ok_or("read deadline overflow")?;
@@ -569,6 +558,14 @@ impl AsyncReads {
             params,
             deadline_ns: now.checked_add(timeout_ns).ok_or("read deadline overflow")?,
         };
+        engine.apply(Event::ServiceAttempt(Attempt {
+            id,
+            kind,
+            request_hash: request_hash.clone(),
+            now_ns: now,
+            accounting_time: options.accounting_time,
+        }))?;
+        drop(guard);
         let maximum_response_bytes = options.maximum_response_bytes;
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         let permit = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
@@ -645,8 +642,8 @@ impl AsyncReads {
                     continue;
                 }
                 Ok((Ok(answer), _)) => {
-                    persist_response(engine, pending.kind, answer.record)?;
                     crate::execution::record_restrictions(engine, &answer.response)?;
+                    persist_response(engine, pending.kind, answer.record)?;
                 }
                 Ok((Err(_), _)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
             }
@@ -719,15 +716,28 @@ impl AsyncReads {
             self.completed_id = Some(pending.id);
             match result {
                 Ok(Answer { response, record, channel_timing }) => {
+                    if record.is_err() {
+                        crate::execution::record_restrictions(engine, &response)?;
+                    }
                     persist_response(engine, pending.kind, record)?;
                     let retired = !engine.state().services.contains_key(&pending.id);
-                    if retired || arrived >= pending.completion_deadline {
+                    let complete = response.derived.as_ref().is_some_and(|d| d.accepted);
+                    // A successful WS account read has its own correlated
+                    // transport timestamp. Never substitute worker wakeup
+                    // time for missing or out-of-window venue evidence.
+                    let late = if pending.kind == Kind::WsAccountRead && complete {
+                        channel_timing.is_none()
+                    } else {
+                        arrived >= pending.completion_deadline
+                    };
+                    if retired || late {
                         crate::execution::record_restrictions(engine, &response)?;
                     }
                     if retired {
+                        if pending.kind.is_query() { return Err(QUERY_LATE.into()); }
                         return Err("service response arrived after its reservation retired".into());
                     }
-                    if arrived >= pending.completion_deadline {
+                    if late {
                         engine.apply(Event::ServiceResult {
                             id: pending.id,
                             evidence_hash: None,
@@ -757,7 +767,6 @@ impl AsyncReads {
                         pending.accounting_time,
                         Some(format!("service/{}", pending.id)),
                     )?;
-                    let complete = response.derived.as_ref().is_some_and(|d| d.accepted);
                     if complete && let Some(timing) = channel_timing {
                         engine.apply(Event::WsAccountAnswered {
                             id: pending.id,
