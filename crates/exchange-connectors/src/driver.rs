@@ -1487,6 +1487,7 @@ impl Driver {
             self.hold_bound = true;
         }
         self.note_command_session(engine)?;
+        self.reads.collect_abandoned(engine)?;
         let protection_ready = self.protect_requests(engine)?;
         if self.dispatch.is_none()
             && !self.protection.write_pending()
@@ -1785,6 +1786,9 @@ impl Driver {
                             self.refresh = Some(refresh)
                         }
                         crate::auto_recovery::RefreshProgress::Retry => {
+                            // The account pair can disagree while other
+                            // requests from this wave are still in flight.
+                            self.reads.abandon(engine)?;
                             self.note_refresh(engine, crate::runlog::Reason::RecoveryAbandoned,
                                 Some("account activity during light refresh; retry on fresh reads"));
                         }
@@ -1798,6 +1802,7 @@ impl Driver {
                             );
                         }
                         crate::auto_recovery::RefreshProgress::Escalate(reason) => {
+                            self.reads.abandon(engine)?;
                             self.full_required = true;
                             self.last_recovery_ns = 0;
                             self.note_refresh(
@@ -1854,6 +1859,7 @@ impl Driver {
                         self.note_recovery(engine, crate::runlog::Reason::RecoveryCompleted);
                     }
                     crate::auto_recovery::Progress::AccountChanged => {
+                        self.reads.abandon(engine)?;
                         // Retried after a growing delay, not at once: a
                         // difference that persists (e.g. an order the venue
                         // closed without a record recovery can read) would

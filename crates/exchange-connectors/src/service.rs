@@ -481,13 +481,17 @@ impl AsyncReads {
             if !kind.reads_only() {
                 engine.commit_pending()?;
             }
-            std::thread::Builder::new()
+            if std::thread::Builder::new()
                 .name("recovery-read".into())
                 .spawn(move || {
                     crate::model_lifecycle::placement::leave_event_core();
                     worker()
                 })
-                .map_err(|_| "unable to start recovery read worker")?;
+                .is_err()
+            {
+                engine.apply(Event::ServiceResult { id, evidence_hash: None })?;
+                return Err("unable to start recovery read worker".into());
+            }
             self.pending.push(PendingRead {
                 abandoned: false,
                 kind,
@@ -606,7 +610,10 @@ impl AsyncReads {
             });
             let _ = sender.send((answer, arrived));
         };
-        self.dispatch_ws(worker)?;
+        if let Err(reason) = self.dispatch_ws(worker) {
+            engine.apply(Event::ServiceResult { id, evidence_hash: None })?;
+            return Err(reason);
+        }
         self.pending.push(PendingRead {
             abandoned: false,
             kind,
@@ -620,16 +627,9 @@ impl AsyncReads {
         Err(READ_PENDING.into())
     }
 
-    /// The read `request_hash` names, when one is in flight: its answer
-    /// (committed, its counts booked, its service result recorded), or
-    /// `READ_PENDING`. Ok(None): none is in flight and a new one may start.
-    fn settle(
-        &mut self,
-        engine: &mut Engine,
-        request_hash: &str,
-        options: &DispatchOptions<'_>,
-        clock: &crate::driver::Clock,
-    ) -> Result<Option<Response>> {
+    /// A discarded wave may still report a throttle or account lock.
+    /// Collect it even if no new recovery cycle is due yet.
+    pub(crate) fn collect_abandoned(&mut self, engine: &mut Engine) -> Result<bool> {
         // An abandoned read keeps its slot until its worker has ended.
         let mut ended = false;
         let mut index = 0;
@@ -653,7 +653,20 @@ impl AsyncReads {
             self.pending.remove(index);
             ended = true;
         }
-        if ended || self.pending.iter().any(|p| p.abandoned) {
+        Ok(ended)
+    }
+
+    /// The read `request_hash` names, when one is in flight: its answer
+    /// (committed, its counts booked, its service result recorded), or
+    /// `READ_PENDING`. Ok(None): none is in flight and a new one may start.
+    fn settle(
+        &mut self,
+        engine: &mut Engine,
+        request_hash: &str,
+        options: &DispatchOptions<'_>,
+        clock: &crate::driver::Clock,
+    ) -> Result<Option<Response>> {
+        if self.collect_abandoned(engine)? || self.pending.iter().any(|p| p.abandoned) {
             return Err(READ_PENDING.into());
         }
         let slot = self

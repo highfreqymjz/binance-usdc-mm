@@ -2053,6 +2053,15 @@ impl ProductionLaw<'_> {
         Ok(())
     }
 
+    pub(super) fn command_law(&self, kind: CommandKind) -> Result<&PhaseLaw> {
+        let operation = match kind {
+            CommandKind::Post | CommandKind::Reduce => 0,
+            CommandKind::Cancel => 1,
+            CommandKind::Amend { .. } => 2,
+        };
+        self.phases[operation].as_ref().map_err(|reason| unknown(reason))
+    }
+
     fn commands(&self, state: &ModelState, out: &mut Vec<PredictedEvent>, work: &mut dyn SolverWork) -> Result<()> {
         for side in 0..2 {
             let Some(command) = state.core.pending[side] else { continue };
@@ -2060,12 +2069,7 @@ impl ProductionLaw<'_> {
             if command.kind == CommandKind::Reduce {
                 return Err("Unknown: a reduction in flight outside the reduction slot".into());
             }
-            let operation = match command.kind {
-                CommandKind::Post | CommandKind::Reduce => 0,
-                CommandKind::Cancel => 1,
-                CommandKind::Amend { .. } => 2,
-            };
-            let law = self.phases[operation].as_ref().map_err(|reason| unknown(reason))?;
+            let law = self.command_law(command.kind)?;
             let phase = usize::from(state.phase[side]);
             let current = law.phases.get(phase).ok_or("command phase outside its law")?;
             let mut answered = state.phase;

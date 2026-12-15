@@ -2230,7 +2230,7 @@ impl ExecutionStatistics {
                     return;
                 }
                 // A later effect-time revision is not a second answer.
-                if matches!(status, "Confirmed" | "Rejected" | "Abandoned") {
+                if matches!(status, "Confirmed" | "Rejected") {
                     let action = &record["resolved_command"]["action"];
                     if let Some(operation) = ["Post", "Cancel", "Amend"].iter()
                         .position(|name| action.get(*name).is_some())

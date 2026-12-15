@@ -995,6 +995,7 @@ fn reuses_opening_reserve(view: &Observable, change: Change, economics: &RowEcon
 fn physical_successor(
     from: &ModelState,
     mark: &JointMark,
+    law: &super::market_events::ProductionLaw<'_>,
     policy: &dyn ReactivePolicy,
     economics: &RowEconomics<'_>,
     counting: Option<Counting>,
@@ -1085,6 +1086,15 @@ fn physical_successor(
             }
             if policy.finite_commitment() && !reuses_opening_reserve(&view, change, economics)? {
                 continue;
+            }
+            // Phase zero is conditional on still being unanswered.
+            // The cut branches on immediate answers separately. Here a
+            // reactive answer could itself trigger another send in the
+            // same jump, so assigning its mass to phase zero is invalid.
+            if let Change::Send { command, .. } = change
+                && law.command_law(command.kind)?.immediate.iter().any(|&mass| mass > 0.0)
+            {
+                return Err("Unknown: reactive send requires a simultaneous answer law".into());
             }
             apply(&mut next, change, &mut reward, &mut counted)?;
         }
@@ -1380,7 +1390,7 @@ fn node_row(
                 return Err("Unknown: positive joint mark intensity underflows".into());
             }
             work.charge(mark.changes.len().saturating_add(1))?;
-            let physical = physical_successor(state, mark, policy, economics, counting, predicted.shift)?;
+            let physical = physical_successor(state, mark, law, policy, economics, counting, predicted.shift)?;
             let mut successor = value_successor(state, physical)?;
             successor.reward.validate()?;
             let scored = successor.reward.profit;

@@ -608,13 +608,6 @@ pub(super) struct CommandCalibration {
     /// one categorical law over amended, terminated the order (0) and
     /// rejected (1).
     post_rejection: Information,
-    /// Sent Posts the Core gave up without a definitive answer. The Core
-    /// gives up only commands never sent (Waiting, Prepared): a sent one is
-    /// carried as Unknown until a query settles it (final design §3 命令,
-    /// final design "Binance 连接"), so the answered Posts are every sent Post and their share is
-    /// the share of a new Post. One such record would break that, and the
-    /// rejection share is then Unknown (its outcome is not observed).
-    posts_unanswered_after_attempt: u64,
     cancel_rejection: Information,
     amend_outcomes: OutcomeShares,
     /// The answered Posts and amendments the shares have consumed, each
@@ -630,11 +623,8 @@ pub(super) struct CommandCalibration {
     local: ClockSketch,
     /// Post, Cancel, Amend: the matured decision commands.
     own: [OwnClock; 3],
-    /// Cancels the venue refused with the order left in the book (status
-    /// Rejected), and Cancels the Core gave up (Abandoned): the evidence
-    /// against `ShareSource::StructuralNoCancelRefusal`.
+    /// Cancel refusals with the order left in the book.
     cancel_refusals: u64,
-    cancel_abandoned: u64,
     /// Posts the venue refused for a reason other than crossing: the
     /// evidence against `ShareSource::StructuralNoPostRefusal`.
     post_refusals: u64,
@@ -693,7 +683,7 @@ const POST_STRUCTURAL_HYPOTHESIS: &str = concat!(
     "economic BBO, so the residual rejection share is zero: -1003/-1015 are excluded by the request budget's admission, ",
     "-1021/-1102/-1111/-1116/-1117 are defects of the request, the price/quantity/notional filters and the price band ",
     "are checked before Send, -2018/-2019 by the funded margin lattice, -2025 by at most one own order a side; ",
-    "-2010/-4400 and any other refusal end the hypothesis, as does a Post given up after Send",
+    "-2010/-4400 and any other refusal end the hypothesis",
 );
 /// Whether a rejected Post's receipt is a crossing refusal: the venue's
 /// post-only rule, which the generator resolves at arrival, not a share.
@@ -1046,29 +1036,22 @@ impl CommandCalibration {
             (record["certificate"]["checked_ns"].as_u64(), record["attempted_ns"].as_u64()) else { return };
         let seconds = |ns: u64| ns as f64 / 1e9;
         let at_ns = record["clock_ns"].as_u64().unwrap_or(0);
-        let answer = match record["status"].as_str() {
-            Some("Confirmed" | "Rejected") => true,
-            Some("Abandoned") => false,
+        // Only answered attempts mature here. Abandoned intents never
+        // reached the socket. Unknown attempts retain their liability in
+        // Core until resolved and contribute no fabricated outcome.
+        let rejected = match record["status"].as_str() {
+            Some("Confirmed") => false,
+            Some("Rejected") => true,
             _ => return,
         };
-        if operation == 0 && !answer {
-            self.posts_unanswered_after_attempt = self.posts_unanswered_after_attempt.saturating_add(1);
-        }
-        if operation == 1 && answer {
-            bernoulli(&mut self.cancel_rejection, &mut self.outcome_forgetting, 1, at_ns, record["status"].as_str() == Some("Rejected"));
-        }
         if operation == 1 {
-            match record["status"].as_str() {
-                Some("Rejected") => self.cancel_refusals = self.cancel_refusals.saturating_add(1),
-                Some("Abandoned") => self.cancel_abandoned = self.cancel_abandoned.saturating_add(1),
-                _ => {}
-            }
+            bernoulli(&mut self.cancel_rejection, &mut self.outcome_forgetting, 1, at_ns, rejected);
+            self.cancel_refusals = self.cancel_refusals.saturating_add(u64::from(rejected));
         }
         let Some(sent) = record["sent_ns"].as_u64().filter(|&sent| decided <= attempted && attempted <= sent) else {
             return;
         };
         let follow_up_ns = record["confirmation_receive_ns"].as_u64()
-            .filter(|_| answer)
             .unwrap_or(at_ns);
         let Some(follow_up) = follow_up_ns.checked_sub(sent).map(seconds) else { return };
         let local_ns = sent - decided;
@@ -1077,7 +1060,6 @@ impl CommandCalibration {
         // the command response is observed. Its elapsed time censors that clock.
         let timeout = self.request_timeout_ns.map(seconds);
         let direct = record["direct_response_receive_ns"].as_u64()
-            .filter(|_| answer)
             .and_then(|received| received.checked_sub(sent))
             .map(seconds)
             .filter(|delay| timeout.is_none_or(|timeout| *delay <= timeout));
@@ -1093,7 +1075,7 @@ impl CommandCalibration {
         // The own clocks are members 3..6 of the clock block (the hazard
         // ratios are 0..3).
         self.own[operation].insert(
-            at_ns, &mut self.clock_forgetting, 3 + operation as u64, answer.then_some(local_seconds + follow_up), direct.is_some(),
+            at_ns, &mut self.clock_forgetting, 3 + operation as u64, Some(local_seconds + follow_up), direct.is_some(),
         );
         let exposure = direct.unwrap_or_else(|| timeout.map_or(follow_up, |timeout| follow_up.min(timeout)));
         if self.channel.is_empty() {
@@ -1142,8 +1124,7 @@ impl CommandCalibration {
         };
         let (rejection, termination) = match operation {
             0 => (known(&self.post_rejection, 0)
-                .or(self.structural_no_post_refusal().then_some(0.0))
-                .filter(|_| self.posts_unanswered_after_attempt == 0), Some(0.0)),
+                .or(self.structural_no_post_refusal().then_some(0.0)), Some(0.0)),
             1 => (known(&self.cancel_rejection, 1).or(self.structural_no_cancel_refusal().then_some(0.0)), Some(0.0)),
             _ => match self.amend_outcomes.shares(&self.outcome_forgetting, 2) {
                 Some([termination, rejection]) => (Some(rejection), Some(termination)),
@@ -1165,9 +1146,9 @@ impl CommandCalibration {
 
     /// Whether the Post's residual rejection share is the structural zero
     /// (`ShareSource::StructuralNoPostRefusal`): no answered Post yet, none
-    /// refused for a reason other than crossing, none given up after Send.
+    /// refused for a reason other than crossing.
     fn structural_no_post_refusal(&self) -> bool {
-        self.post_refusals == 0 && self.posts_unanswered_after_attempt == 0
+        self.post_refusals == 0
             && self.post_rejection.estimate((0.0, 0.0), &self.outcome_forgetting, 0).is_none()
     }
 
@@ -1451,7 +1432,6 @@ impl CommandCalibration {
             phase_capacity_bytes: self.sample_capacity() * Self::SAMPLE_BYTES,
             matured: std::array::from_fn(|operation| self.own_samples(operation)),
             cancel_refusals: self.cancel_refusals,
-            cancel_abandoned: self.cancel_abandoned,
             cancel_rejection_source: self.rejection_source(1, self.shares(1).0),
             cancel_structural_hypothesis: CANCEL_STRUCTURAL_HYPOTHESIS,
             post_refusals: self.post_refusals,
@@ -1478,7 +1458,6 @@ impl CommandCalibration {
                 forward: self.hazard_forward[operation],
             }),
             post_rejection: self.post_rejection.published((0.0, 0.0), &self.outcome_forgetting, 0),
-            posts_unanswered_after_attempt: self.posts_unanswered_after_attempt,
             cancel_rejection: self.cancel_rejection.published((0.0, 0.0), &self.outcome_forgetting, 1),
             amend_outcomes: self.amend_outcomes.status(&self.outcome_forgetting, 2),
             clock_forgetting: self.clock_forgetting.status(),
@@ -1498,7 +1477,6 @@ pub(super) struct CommandCalibrationStatus {
     /// Refused Cancels (the order left in the book) and abandoned ones:
     /// the first refused Cancel ends the structural hypothesis.
     cancel_refusals: u64,
-    cancel_abandoned: u64,
     cancel_rejection_source: ShareSource,
     cancel_structural_hypothesis: &'static str,
     /// Posts refused for a reason other than crossing: the first ends the
@@ -1512,7 +1490,6 @@ pub(super) struct CommandCalibrationStatus {
     /// operation's own matured commands (final design §6).
     delay_law: [CommandDelayLawStatus; 3],
     post_rejection: CalibrationInformation,
-    posts_unanswered_after_attempt: u64,
     cancel_rejection: CalibrationInformation,
     /// Amended, terminated (`outcomes[0]`), rejected (`outcomes[1]`).
     amend_outcomes: OutcomeSharesStatus,
