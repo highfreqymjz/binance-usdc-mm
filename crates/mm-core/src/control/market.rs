@@ -14,7 +14,6 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MarketState {
-    pub(crate) flow: Option<super::flow::Flow>,
     pub model_sha256: String,
     /// Hawkes memory on the model clock (seconds since its origin).
     pub memory: Memory,
@@ -41,19 +40,12 @@ pub struct MarketState {
     pub omitted_prehistory_from_ns: Option<u64>,
 }
 impl MarketState {
-    pub fn flow_metrics(&self, out: &mut Vec<(&'static str, i128)>) {
-        if let Some(flow) = &self.flow {
-            flow.metrics(out);
-        }
-    }
-
     /// A state formed at `now_ns` from rest: the memory is empty until real
     /// trades excite it, and the covariates are unobserved (degraded) until
     /// `observe_book` runs.
     pub fn new(model: &Model, model_sha256: String, now_ns: u64) -> Result<Self> {
         let time = model.model_time(now_ns)?;
         Ok(Self {
-            flow: None,
             model_sha256,
             memory: Memory::empty(&model.market.parameters, time)?,
             features: None,
@@ -123,9 +115,6 @@ impl MarketState {
                 offset: 0,
             },
         )?;
-        if let Some(flow) = &mut self.flow {
-            flow.print(trade);
-        }
         self.last_trade_receive_ns = Some(trade.receive_ns);
         self.trades = self.trades.saturating_add(1);
         Ok(())
@@ -144,15 +133,11 @@ impl MarketState {
             MarketFeature::Intercept => None,
         }).max().unwrap_or(0);
         let depth = DepthView::new(book, own_displayed, certain);
-        let ambiguous = depth.as_ref().is_some_and(|view| view.ambiguous(observed.max(1)));
-        if ambiguous {
-            if let Some(flow) = &mut self.flow { flow.suspend(); }
-            if observed > 0 {
-                self.features = None;
-                self.degraded = self.omitted_prehistory_from_ns
-                    .map(|_| "initial depth attribution unavailable".into());
-                return Ok(());
-            }
+        if observed > 0 && depth.as_ref().is_some_and(|view| view.ambiguous(observed)) {
+            self.features = None;
+            self.degraded = self.omitted_prehistory_from_ns
+                .map(|_| "initial depth attribution unavailable".into());
+            return Ok(());
         }
         let mut features = Vec::with_capacity(law.features.len());
         for feature in &law.features {
@@ -168,19 +153,12 @@ impl MarketState {
                 }
             }
         }
-        if !ambiguous {
-            super::flow::Flow::observe(
-                &mut self.flow, book, depth.as_ref().and_then(DepthView::best),
-                features.get(1).copied().unwrap_or_default(),
-            );
-        }
         self.features = Some(features);
         self.initialize_prehistory(law)?;
         self.degraded = None;
         Ok(())
     }
     pub fn degrade(&mut self, reason: impl Into<String>) {
-        self.flow = None;
         self.features = None;
         self.degraded = Some(reason.into());
     }
@@ -324,10 +302,6 @@ impl<'a> DepthView<'a> {
     }
     fn ambiguous(&self, levels: usize) -> bool {
         self.0.ambiguous(levels) || self.1.ambiguous(levels)
-    }
-    fn best(&self) -> Option<[(i64, i128); 2]> {
-        if self.ambiguous(1) { return None; }
-        Some([self.0.prefix(1)?, self.1.prefix(1)?])
     }
     fn imbalance(&self, levels: usize) -> Option<Option<f64>> {
         let (_, bid) = self.0.prefix(levels)?;

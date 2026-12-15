@@ -623,6 +623,8 @@ pub(super) struct CommandCalibration {
     local: ClockSketch,
     /// Post, Cancel, Amend: the matured decision commands.
     own: [OwnClock; 3],
+    /// Count answers independently of clock eligibility and discounting.
+    cancel_answers: u64,
     /// Cancel refusals with the order left in the book.
     cancel_refusals: u64,
     /// Posts the venue refused for a reason other than crossing: the
@@ -675,11 +677,11 @@ const CANCEL_STRUCTURAL_HYPOTHESIS: &str = concat!(
     "with share zero: of the venue's error codes only -1003/-1015 (rate limits, excluded by the request budget's ",
     "admission) and -1021/-1102/-1111 (defects of the request) refuse with the order left in the book ",
     "(outcome::BINANCE_REQUEST_REFUSED); -2011/-2013 are terminal; every other code leaves the command unknown, ",
-    "and no decision is made until a query settles it; ends with the first refused Cancel observed",
+    "and no decision is made until a query settles it; ends with the first answered Cancel",
 );
 const POST_STRUCTURAL_HYPOTHESIS: &str = concat!(
-    "before the first residual Post refusal, on a healthy channel with the request admitted, the venue refuses a ",
-    "post-only Post only by crossing (-5022), and the generator resolves crossing at the order's arrival against the ",
+    "before the first answered Post, on a healthy channel with the request admitted, the venue refuses a ",
+    "post-only Post only by crossing (-5022), and the conditional sample resolves crossing at the order's arrival against the ",
     "economic BBO, so the residual rejection share is zero: -1003/-1015 are excluded by the request budget's admission, ",
     "-1021/-1102/-1111/-1116/-1117 are defects of the request, the price/quantity/notional filters and the price band ",
     "are checked before Send, -2018/-2019 by the funded margin lattice, -2025 by at most one own order a side; ",
@@ -728,6 +730,29 @@ struct HazardForward {
     log_likelihood_gain: f64,
     /// Matured timed commands while no channel round trip was held.
     without_base: u64,
+}
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PostMemory {
+    rate: Forgetting,
+    // One observed and one frozen expected mass with identical time weights.
+    cells: std::collections::BTreeMap<u64, [Information;2]>,
+}
+
+impl PostMemory {
+    fn update(&mut self, published: &mut mm_core::control::model::PostRisk,
+        (side,h,p): (usize,u64,f64), outcome: usize, now: u64) {
+        if side >= 2 || !h.is_power_of_two() || !(0.0..=1.).contains(&p) { return; }
+        let key = u64::from(h.trailing_zeros()) * 2 + side as u64;
+        let [actual, expected] = self.cells.entry(key).or_default();
+        expected.discount(now, &mut self.rate, key);
+        expected.adjust(1.,p);
+        bernoulli(actual,&mut self.rate,key,now,outcome == 0);
+        let i = self.rate.publishing(key);
+        let a = actual.copies[i];
+        published.observe(side,h,outcome,[a.information,a.vector,expected.copies[i].vector]);
+    }
 }
 
 fn bernoulli_score(estimate: Option<f64>, outcome: bool) -> (f64, f64) {
@@ -846,7 +871,9 @@ fn thin(
             cumulative += atom.mass;
         }
         let value = cumulative.min(1.0);
-        if value - held >= step || atoms.peek().is_none() {
+        // The execution surface uses the first absolute median crossing.
+        // Preserve it even when a coarser retained law would skip it.
+        if value - held >= step || (left < 0.5 && value >= 0.5) || atoms.peek().is_none() {
             thinning = thinning.max(left.min(1.0) - held);
             let (mean_seconds, variance) = if mass > 0.0 {
                 let apart = first / mass;
@@ -1016,7 +1043,12 @@ impl CommandCalibration {
         };
         let posts = beyond(outcomes.posts, &mut self.consumed.posts);
         let rejections = beyond(outcomes.post_rejections, &mut self.consumed.post_rejections);
-        self.post_rejection.adjust(posts, rejections.min(posts));
+        self.post_refusals = self.post_refusals.max(self.consumed.post_rejections);
+        // Counts can be recounted from a different retained prefix. A refusal
+        // without its denominator must not be converted into an acceptance.
+        if rejections <= posts {
+            self.post_rejection.adjust(posts, rejections);
+        }
         let amends = beyond(outcomes.amends, &mut self.consumed.amends);
         let terminations = beyond(outcomes.amend_terminations, &mut self.consumed.amend_terminations);
         let rejections = beyond(outcomes.amend_rejections, &mut self.consumed.amend_rejections);
@@ -1045,6 +1077,7 @@ impl CommandCalibration {
             _ => return,
         };
         if operation == 1 {
+            self.cancel_answers = self.cancel_answers.saturating_add(1);
             bernoulli(&mut self.cancel_rejection, &mut self.outcome_forgetting, 1, at_ns, rejected);
             self.cancel_refusals = self.cancel_refusals.saturating_add(u64::from(rejected));
         }
@@ -1118,50 +1151,25 @@ impl CommandCalibration {
         self.own[operation].count
     }
 
-    /// The rejection share and, for an amendment, the termination share
-    /// among the answers of `operation`: None (Unknown) before its first
-    /// answer. Their sum is at most one by construction (each a share of
-    /// one law); a sum above one (binary64 rounding only) is not published.
-    fn shares(&self, operation: usize) -> (Option<f64>, Option<f64>) {
-        let known = |share: &Information, key: u64| {
-            share.estimate((0.0, 0.0), &self.outcome_forgetting, key).map(|value| value.clamp(0.0, 1.0))
-        };
-        let (rejection, termination) = match operation {
-            0 => (known(&self.post_rejection, 0)
-                .or(self.structural_no_post_refusal().then_some(0.0)), Some(0.0)),
-            1 => (known(&self.cancel_rejection, 1).or(self.structural_no_cancel_refusal().then_some(0.0)), Some(0.0)),
-            _ => match self.amend_outcomes.shares(&self.outcome_forgetting, 2) {
-                Some([termination, rejection]) => (Some(rejection), Some(termination)),
-                None => (None, None),
+    /// Estimate and provenance come from one read. Once an operation
+    /// has answered, discounting cannot put it back into cold start.
+    fn shares(&self, operation: usize) -> (Option<f64>, Option<f64>, ShareSource) {
+        let missing = (None, None, ShareSource::Unknown);
+        let (estimate, first, structural) = match operation {
+            0 => (&self.post_rejection, self.consumed.posts == 0 && self.post_refusals == 0,
+                  ShareSource::StructuralNoPostRefusal),
+            1 => (&self.cancel_rejection, self.cancel_answers == 0 && self.cancel_refusals == 0,
+                  ShareSource::StructuralNoCancelRefusal),
+            2 => return match self.amend_outcomes.shares(&self.outcome_forgetting, 2) {
+                Some([t, r]) if t + r <= 1. => (Some(r), Some(t), ShareSource::OwnAnswers),
+                _ => missing,
             },
+            _ => return missing,
         };
-        match rejection.zip(termination) {
-            Some((rejection, termination)) if rejection + termination > 1.0 => (None, None),
-            _ => (rejection, termination),
-        }
-    }
-
-    /// Whether the Cancel's rejection share is the structural zero
-    /// (`ShareSource::StructuralNoCancelRefusal`): no answered Cancel yet and
-    /// no refused one ever observed.
-    fn structural_no_cancel_refusal(&self) -> bool {
-        self.cancel_refusals == 0 && self.cancel_rejection.estimate((0.0, 0.0), &self.outcome_forgetting, 1).is_none()
-    }
-
-    /// Whether the Post's residual rejection share is the structural zero
-    /// (`ShareSource::StructuralNoPostRefusal`): no answered Post yet, none
-    /// refused for a reason other than crossing.
-    fn structural_no_post_refusal(&self) -> bool {
-        self.post_refusals == 0
-            && self.post_rejection.estimate((0.0, 0.0), &self.outcome_forgetting, 0).is_none()
-    }
-
-    fn rejection_source(&self, operation: usize, rejection: Option<f64>) -> ShareSource {
-        match rejection {
-            None => ShareSource::Unknown,
-            Some(_) if operation == 0 && self.structural_no_post_refusal() => ShareSource::StructuralNoPostRefusal,
-            Some(_) if operation == 1 && self.structural_no_cancel_refusal() => ShareSource::StructuralNoCancelRefusal,
-            Some(_) => ShareSource::OwnAnswers,
+        match estimate.estimate((0., 0.), &self.outcome_forgetting, operation as u64) {
+            Some(r) if r.is_finite() => (Some(r.clamp(0., 1.)), Some(0.), ShareSource::OwnAnswers),
+            None if first => (Some(0.), Some(0.), structural),
+            _ => missing,
         }
     }
 
@@ -1226,7 +1234,7 @@ impl CommandCalibration {
         }).collect();
         scratch.reserve::<f64>(1)?;
         let mut rounds = vec![1.0];
-        while remaining * base_weight > step && !channel.is_empty() {
+        while remaining * base_weight > step.min(0.5) && !channel.is_empty() {
             let next = remaining * query_tail;
             if next >= remaining { return Err("Unknown: command timeout mass does not decrease".into()); }
             scratch.before_push(&mut rounds)?;
@@ -1309,7 +1317,7 @@ impl CommandCalibration {
         };
         for operation in 0..3 {
             let clock = self.clock(operation)?;
-            let (rejection, termination) = self.shares(operation);
+            let (rejection, termination, rejection_source) = self.shares(operation);
             let known = rejection.zip(termination);
             if let Some((rejection, termination)) = known {
                 let copies = if operation == 2 { 3 } else { 2 };
@@ -1333,7 +1341,7 @@ impl CommandCalibration {
                 outcome_share_known: known.is_some(),
                 rejection_share: rejection,
                 termination_share: if operation == 2 { termination } else { None },
-                rejection_source: self.rejection_source(operation, rejection),
+                rejection_source,
             };
             law.answered[operation] = clock.resolved;
             law.answered_tail_seconds[operation] = clock.tail_seconds;
@@ -1435,11 +1443,12 @@ impl CommandCalibration {
             phase_unscored: self.phase_unscored,
             phase_capacity_bytes: self.sample_capacity() * Self::SAMPLE_BYTES,
             matured: std::array::from_fn(|operation| self.own_samples(operation)),
+            cancel_answers: self.cancel_answers,
             cancel_refusals: self.cancel_refusals,
-            cancel_rejection_source: self.rejection_source(1, self.shares(1).0),
+            cancel_rejection_source: self.shares(1).2,
             cancel_structural_hypothesis: CANCEL_STRUCTURAL_HYPOTHESIS,
             post_refusals: self.post_refusals,
-            post_rejection_source: self.rejection_source(0, self.shares(0).0),
+            post_rejection_source: self.shares(0).2,
             post_structural_hypothesis: POST_STRUCTURAL_HYPOTHESIS,
             timed: std::array::from_fn(|operation| self.timed(operation)),
             delay_law: std::array::from_fn(|operation| CommandDelayLawStatus {
@@ -1480,6 +1489,7 @@ pub(super) struct CommandCalibrationStatus {
     matured: [u64; 3],
     /// Refused Cancels (the order left in the book):
     /// the first refused Cancel ends the structural hypothesis.
+    cancel_answers: u64,
     cancel_refusals: u64,
     cancel_rejection_source: ShareSource,
     cancel_structural_hypothesis: &'static str,
@@ -2618,6 +2628,7 @@ pub(super) struct DecisionLabels {
     /// Those of them scored as right-censored (`OwnActionCensored`).
     own_action_censored: OwnActionCensored,
     pub(super) post_risk: mm_core::control::model::PostRisk,
+    post_memory: PostMemory,
     fees: FeeScores,
     /// The conditional price response of own fills, both sides.
     price: super::price_tilt::PriceTilt,
@@ -2940,7 +2951,7 @@ impl DecisionLabels {
                 && c.observed_ns == label.endpoint_ns && c.competing_commands.is_empty())
         {
             let outcome = if label.filled_lots > 0 { 0 } else if refused { 2 } else { 3 };
-            self.post_risk.observe(key, outcome);
+            self.post_memory.update(&mut self.post_risk,key,outcome,state.clock_ns);
         }
         if refused {
             self.counts.proved_post_refusals_scored = self.counts.proved_post_refusals_scored.saturating_add(1);
@@ -3163,7 +3174,7 @@ impl DecisionLabels {
                 Ok(CensoredOutcome::Pending) => return true,
                 Ok(CensoredOutcome::Observed(filled)) => {
                     if let Some(key) = step.post {
-                        self.post_risk.observe(key, if filled { 0 } else { 1 });
+                        self.post_memory.update(&mut self.post_risk,key,if filled { 0 } else { 1 },state.clock_ns);
                     }
                     let censored = &mut self.own_action_censored;
                     censored.labels = censored.labels.saturating_add(1);

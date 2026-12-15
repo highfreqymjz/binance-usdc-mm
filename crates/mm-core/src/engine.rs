@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 241;
+pub const STATE_VERSION: u32 = 243;
 mod diagnostics;
 mod market_evidence;
 pub use market_evidence::DepthEvidence;
@@ -1488,6 +1488,8 @@ pub struct State {
     /// The last committed decision and the review it is held to.
     #[serde(deserialize_with = "required_option")]
     pub last_decision: Option<Arc<DecisionRecord>>,
+    /// Alternation advances only on an applied flat scan, never on ingress.
+    flat_ask_first: bool,
     /// The analytic Hawkes memory of a retired epoch, kept for the next
     /// model whose exponential basis, mark maps and channel identities are
     /// the same (final design §11): only the baseline, excitation weights or
@@ -2171,6 +2173,7 @@ impl State {
             previous_market_cut_receipt: None,
             control_withdrawn_through_ns: None,
             last_decision: None,
+            flat_ask_first: false,
             feedback_cancel_ttl_ns,
             protective_cancel_ttl_ns: None,
             model_epoch: 0,
@@ -3647,9 +3650,10 @@ impl State {
             }
             return Ok(());
         };
+        let own = self.own_displayed_index()?;
         let inputs = MarketInputs {
-            own_displayed: self.own_displayed_index()?.totals.clone(),
-            certain: self.own_displayed_index()?.certain.clone(),
+            own_displayed: Arc::clone(&own.totals),
+            certain: Arc::clone(&own.certain),
             book: self.book.clone(),
             gap: self.has_model_input_gap() || self.has_depth_gap(),
             model,
@@ -3679,18 +3683,14 @@ impl State {
                 else { "ambiguous" });
         } else if fresh && inputs.book.receive_ns > self.surface.current().at {
             let observation = (|| -> std::result::Result<_, &'static str> {
-                let (h, lag, release) = crate::control::decide::timing(&inputs.model).map_err(|_| "timing")?;
                 let memory = Self::decayed_memory(&inputs.model, market, self.clock_ns).map_err(|_| "features")?;
-                let mut b = crate::control::decide::observation(
+                crate::control::decide::observation(
                     &inputs.book, inputs.book.receive_ns, &inputs.model,
                     &memory,
                     market.features.as_deref().ok_or("features")?,
+                    self.control.as_ref().map(|c| i64::from(c.continuation.maximum_gross_lots)),
                     &inputs.own_displayed,
-                ).map_err(|_| "observation")?;
-                b.flow_features = market.flow.as_ref()
-                    .and_then(|flow| flow.coordinates(&inputs.book))
-                    .ok_or("flow")?;
-                Ok((b, h, lag, release))
+                ).map_err(|_| "observation")
             })();
             if let Ok((b, h, lag, release)) = observation {
                 self.surface.observe(b, h, lag, release, |side, tick| {
@@ -4066,9 +4066,6 @@ impl State {
         let next_order_id = self.next_order_id()?;
         let economic_bbo = self.economic_bbo_at(now_ns)?;
         let scope = self.depth_evidence_at(now_ns, economic_bbo);
-        let aligned_depth = scope.full();
-        let aligned_touch = scope.touch();
-        let depth_refusal = (!scope.usable()).then(|| scope.reason());
         let features = self.cut_features(model, market, economic_bbo, scope)?;
         let economic_wealth = account.funded_account.as_ref().map(|_| {
             self.economic_equity_at_account(economic_bbo)
@@ -4076,7 +4073,7 @@ impl State {
         }).transpose()?;
         Ok(ControlInputs {
             protective: self.exit_tier() == ExitTier::Reduce,
-            ask_first: market.flow.as_ref().is_some_and(|f| f.ask_first()),
+            ask_first: self.flat_ask_first,
             volume_rate: self.config.volume_progress.as_ref().and_then(|v| v.required_rate(self, now_ns)),
             now_ns,
             economic_wealth,
@@ -4087,10 +4084,7 @@ impl State {
             inventory_lots,
             touch,
             economic_bbo,
-            depth_class: scope.class() as u8,
-            aligned_depth,
-            aligned_touch,
-            depth_refusal,
+            depth: scope,
             book: &self.book,
             contract,
             tick_atoms: units.tick,
@@ -5156,6 +5150,11 @@ impl State {
                     None
                 };
             }
+        }
+        if self.ledger.position == 0
+            && record.decision.live_scan.as_ref().is_some_and(|scan| !scan.candidates.is_empty())
+        {
+            self.flat_ask_first = !self.flat_ask_first;
         }
         self.last_decision = Some(Arc::clone(record));
         Ok(())

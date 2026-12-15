@@ -787,6 +787,70 @@ fn dyadic(drift: &[f64], n: usize, step_seconds: f64, doublings: usize) -> Resul
     Ok((nodes, defect))
 }
 
+/// Diagnostic only. Integrate the affine mean-memory equation at fixed
+/// book covariates by appending a constant coordinate to h. Unlike pure
+/// decay, the drift includes every generation of future marked jumps.
+/// The three execution clocks are dyadic nanoseconds, so one propagation
+/// supplies all three integrals.
+pub(crate) fn conditional_marks(
+    law: &Parameters, memory: &[Vec<f64>], mu: &[f64], clocks: [u64; 3],
+) -> Result<[[f64; 2]; 3]> {
+    let k = law.beta.len();
+    if law.channels.len() != 2 || mu.len() != 2 || memory.len() != 2 || k == 0
+        || memory.iter().any(|h| h.len() != k) || clocks.iter().any(|t| !t.is_power_of_two())
+    {
+        return Err("missing two-channel memory or execution clocks".into());
+    }
+    let mult = law.packet_mean()?;
+    let last = 2 * k;
+    let n = last + 1;
+    // Do not exceed one existing valuation workspace for diagnostic matrices.
+    let bytes = n.saturating_mul(n).saturating_mul(std::mem::size_of::<f64>());
+    let budget = crate::control::surface::SCRATCH_BYTES;
+    if bytes > budget / 12 { return Err("conditional flow workspace unavailable".into()); }
+    let mut drift = vec![0.; n*n];
+    for (j, channel) in law.channels.iter().enumerate() {
+        let strength = mult * channel.marks.mean_strength(channel.mark_scale)?;
+        for (b, &beta) in law.beta.iter().enumerate() {
+            let row = j*k + b;
+            let gain = beta * strength;
+            drift[row*n + row] -= beta;
+            drift[row*n + last] = gain * mu[j];
+            for (col, a) in law.excitation[j].iter().flatten().enumerate() {
+                drift[row*n + col] += gain * a;
+            }
+        }
+    }
+    let norm = drift.chunks_exact(n).map(|r| r.iter().map(|x| x.abs()).sum::<f64>())
+        .fold(0_f64, f64::max);
+    let max_power = clocks.into_iter().map(u64::trailing_zeros).max().unwrap();
+    let offsets = clocks.map(|t| (max_power - t.trailing_zeros()) as usize);
+    let mut levels = *offsets.iter().max().unwrap();
+    let mut step = (1u64 << max_power) as f64 * 1e-9 * 0.5_f64.powi(levels as i32);
+    while norm * step > 0.5 && step > 0. {
+        levels += 1;
+        step *= 0.5;
+    }
+    if !norm.is_finite() || step <= 0. || bytes.saturating_mul(12 + 2*levels) > budget {
+        return Err("conditional flow refinement unavailable".into());
+    }
+    let (nodes, _) = dyadic(&drift, n, step, levels)?;
+    let mut counts = [[0.; 2]; 3];
+    let mut integrated = vec![0.; last];
+    for (out, offset) in counts.iter_mut().zip(offsets) {
+        let phi = &nodes[levels - offset].1;
+        for (h, row) in integrated.iter_mut().zip(phi.chunks_exact(n)) {
+            *h = row[last] + row.iter().zip(memory.iter().flatten()).map(|(x,y)| x*y).sum::<f64>();
+        }
+        for (i, value) in out.iter_mut().enumerate() {
+            *value = mult * (mu[i] * phi[last*n + last] + law.excitation[i].iter().flatten()
+                .zip(&integrated).map(|(a,h)| a*h).sum::<f64>());
+            if !value.is_finite() || *value < 0. { return Err("invalid conditional mark count".into()); }
+        }
+    }
+    Ok(counts)
+}
+
 fn multiply(a: &[f64], b: &[f64], n: usize) -> Vec<f64> {
     let mut out = vec![0.0; n * n];
     for i in 0..n {
@@ -990,4 +1054,49 @@ fn many_exact_prints_preserve_a_point_share() {
     let share = Interval::point(409.6).div_positive(sum).unwrap();
     assert!(share.lower <= 0.5 && share.upper >= 0.5);
     assert!(share.width() <= 64.0 * f64::EPSILON);
+}
+
+#[cfg(test)]
+mod conditional_flow_tests {
+    use super::conditional_marks;
+    use crate::joint::hawkes::{Channel, EventKind, MarkBin, MarkLaw, Parameters};
+
+    fn parameters() -> Parameters {
+        let marks = MarkLaw {
+            bins: vec![MarkBin { lower: 1, upper: 3, offset: 0, probability: 0.5 }],
+            tail_start: 4, tail_probability: 0.5, tail_success: 0.5, tail_offset: 0,
+            fit_events: 2., fit_tail_events: 1.,
+        };
+        Parameters {
+            packet_sizes: vec![(2, 1)], shared_direction: 0., beta: vec![1.],
+            excitation: vec![vec![vec![0.]; 2]; 2],
+            channels: [EventKind::ConsumeAsk, EventKind::ConsumeBid].map(|kind| Channel {
+                kind, cap: 4., weights: vec![0., 0.], mark_scale: 9., marks: marks.clone(),
+            }).to_vec(),
+        }
+    }
+
+    #[test]
+    fn geometric_mean_and_poisson_packet_counts() {
+        let p = parameters();
+        assert_eq!(p.channels[0].marks.mean_lots().unwrap(), 3.5);
+        let clocks = [1 << 27, 1 << 29, 1 << 30];
+        let m = conditional_marks(&p, &[vec![2.], vec![1.]], &[1., 2.], clocks).unwrap();
+        for (counts, ns) in m.into_iter().zip(clocks) {
+            let seconds = ns as f64 * 1e-9;
+            assert_eq!(counts, [2. * seconds, 4. * seconds]);
+        }
+    }
+
+    #[test]
+    fn directed_future_excitation_survives_zero_initial_memory() {
+        let mut p = parameters();
+        p.excitation[0][1][0] = 0.25;
+        let m = conditional_marks(&p, &[vec![0.], vec![0.]], &[1., 1.], [1 << 30; 3]).unwrap();
+        let t = (1u64 << 30) as f64 * 1e-9;
+        let strength = p.channels[1].marks.mean_strength(9.).unwrap();
+        let expected = 2. * t + strength * (t + (-t).exp_m1());
+        assert!((m[0][0] - expected).abs() < 64. * f64::EPSILON * expected);
+        assert_eq!(m[0][1], 2. * t);
+    }
 }

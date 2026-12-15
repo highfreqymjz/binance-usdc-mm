@@ -333,7 +333,7 @@ struct Totals {
     responses: [u64; 5],
     depth_reason_ns: BTreeMap<&'static str, u64>,
     depth_ns: [u64; 5],
-    scans: [u64; 31],
+    scans: [u64; 32],
     depth_scans: [u64; 5],
     peak_weight_ppm: u64,
     latest_scan: Option<mm_core::control::select::ScanEvidence>,
@@ -368,6 +368,8 @@ struct Totals {
     unknown_settlement: u64,
     unknown_clock_proof: u64,
     unknown_path: u64,
+    unknown_command_clock: u64,
+    unknown_command_outcome: u64,
     unknown_other: u64,
 
     decisions_refused: u64,
@@ -416,6 +418,11 @@ struct Totals {
     scan_pair_crossed: u64,
     scan_terminal_unavailable: u64,
     scan_score_unavailable: u64,
+    scan_insufficient_support: u64,
+    scan_single_block: u64,
+    scan_blocks_sum: u64,
+    scan_block_ess_milli_sum: u64,
+    scan_weighted: u64,
     scan_legal_refused: u64,
     scan_positive_gain: u64,
     scan_mandate_refused: u64,
@@ -598,7 +605,7 @@ impl Totals {
         }
         for (name, value) in ["partial_depth_scans", "exit_uncovered", "matched_paths_sum",
             "ess_milli_sum", "scans_with_matches", "excluded_horizon", "excluded_release",
-            "excluded_lag", "excluded_spread", "missing_post", "missing_cancel", "missing_amend",
+            "excluded_lag", "excluded_spread", "excluded_working_price", "missing_post", "missing_cancel", "missing_amend",
             "post_time_unknown", "cancel_time_unknown", "amend_time_unknown",
             "post_outcome_unknown", "cancel_outcome_unknown", "amend_outcome_unknown",
             "depth_omitted_bid", "depth_omitted_ask", "pair_leaders_bid", "pair_leaders_ask",
@@ -690,6 +697,8 @@ impl Totals {
         put("unknown_settlement", i128::from(self.unknown_settlement));
         put("unknown_clock_proof", i128::from(self.unknown_clock_proof));
         put("unknown_path", i128::from(self.unknown_path));
+        put("unknown_command_clock", self.unknown_command_clock.into());
+        put("unknown_command_outcome", self.unknown_command_outcome.into());
         put("unknown_other", i128::from(self.unknown_other));
 
         put("decisions_refused", i128::from(self.decisions_refused));
@@ -730,6 +739,11 @@ impl Totals {
         put("scan_pair_crossed", i128::from(self.scan_pair_crossed));
         put("scan_terminal_unavailable", i128::from(self.scan_terminal_unavailable));
         put("scan_score_unavailable", i128::from(self.scan_score_unavailable));
+        put("scan_single_block", self.scan_single_block.into());
+        put("scan_blocks_sum", self.scan_blocks_sum.into());
+        put("scan_block_ess_milli_sum", self.scan_block_ess_milli_sum.into());
+        put("scan_weighted", self.scan_weighted.into());
+        put("scan_insufficient_support", i128::from(self.scan_insufficient_support));
         put("scan_legal_refused", i128::from(self.scan_legal_refused));
         put("scan_positive_gain", i128::from(self.scan_positive_gain));
         put("scan_mandate_refused", i128::from(self.scan_mandate_refused));
@@ -1957,7 +1971,12 @@ impl OperatingMetrics {
             if decision.live_scan.is_some() {
                 let e = scan.evidence;
                 totals.latest_scan = Some(e);
-                let [h, r, l, spread] = e.match_excluded;
+                totals.scan_insufficient_support = totals.scan_insufficient_support.saturating_add(e.insufficient_support);
+                totals.scan_single_block += u64::from(e.time_blocks == 1);
+                totals.scan_weighted += u64::from(e.weighted_paths > 0);
+                totals.scan_blocks_sum = totals.scan_blocks_sum.saturating_add(e.time_blocks);
+                totals.scan_block_ess_milli_sum = totals.scan_block_ess_milli_sum.saturating_add(e.block_effective_milli);
+                let [h, r, l, spread, working] = e.match_excluded;
                 let [post, cancel, amend] = e.operation_missing;
                 let [pt, ct, at] = e.timing_missing.map(u64::from);
                 let [po, co, ao] = e.outcome_missing.map(u64::from);
@@ -1965,9 +1984,9 @@ impl OperatingMetrics {
                 if let Some(count) = totals.depth_scans.get_mut(usize::from(e.depth_class)) {
                     *count = count.saturating_add(1);
                 }
-                let values: [u64; 31] = [
+                let values: [u64; 32] = [
                     matches!(e.depth_class, 2..=4).into(), e.exit_uncovered, e.matched, e.effective_milli,
-                    (e.matched > 0).into(), h, r, l, spread, post, cancel, amend, pt, ct, at, po, co, ao,
+                    (e.matched > 0).into(), h, r, l, spread, working, post, cancel, amend, pt, ct, at, po, co, ao,
                     e.depth_omitted[0], e.depth_omitted[1], e.pair_leaders[0], e.pair_leaders[1],
                     e.pair_blocked[0], e.pair_blocked[1], sum(e.single_illegal), sum(e.single_unknown),
                     sum(e.single_nonpositive), sum(e.single_uncertain),
@@ -1984,11 +2003,16 @@ impl OperatingMetrics {
                 Choice::Unknown(ref reason) => {
                     totals.decisions_unknown += 1;
                     let cause = match reason.as_str() {
+                        "Unknown: no latency observations" | "Unknown: no command times"
+                        | "Unknown: latency support" | "Unknown: operation has no response clock" =>
+                            &mut totals.unknown_command_clock,
+                        "Unknown: command rejection share" | "Unknown: amendment termination share" =>
+                            &mut totals.unknown_command_outcome,
                         "Unknown: depth behind ticker time" =>
                             &mut totals.unknown_ticker_ahead,
                         "Unknown: execution crosses funding settlement" => &mut totals.unknown_settlement,
                         "Unknown: execution exceeds exchange clock proof" => &mut totals.unknown_clock_proof,
-                        r if r.starts_with("Unknown: path ") => &mut totals.unknown_path,
+                        r if r.starts_with("Unknown: path ") || r.starts_with("Unknown: insufficient effective") => &mut totals.unknown_path,
                         r if r.starts_with("Unknown: depth ") || r.starts_with("Unknown: surface ") =>
                             &mut totals.unknown_depth_other,
                         _ => &mut totals.unknown_other,
@@ -2253,7 +2277,6 @@ impl OperatingMetrics {
             levels.push(("unpaired_mtm_18", unpaired));
         }
         state.surface_metrics(&mut levels);
-        if let Some(market) = &state.market { market.flow_metrics(&mut levels); }
         let required_atoms_per_second = state.config.volume_progress.as_ref()
             .and_then(|v| v.required_rate(state, self.last_ns))
             .map(|rate| rate * 10_f64.powi(i32::from(state.config.contract.money_decimals)))

@@ -30,6 +30,7 @@ pub(crate) struct SideCoverage {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Coverage {
     pub candidates: Vec<[i64; 5]>,
+    pub candidate_values_pico: Vec<Option<[i64; 3]>>,
     pub reference_lots: i64,
     pub matched_rows: usize,
     pub pair_nonpositive_leg: u64,
@@ -149,89 +150,89 @@ use super::{
     surface::{Action as Move, BookCut, Economics, GRID, KeepValue, Leg, Query, Score, Surface},
 };
 fn median_answer(points: &[super::model::ConfirmationLatencyPoint]) -> Option<f64> {
-    let total = points.last()?.point;
-    if !total.is_finite() || total <= 0. { return None; }
-    points.iter().find(|p| p.point >= total * 0.5)
-        .map(|p| p.seconds).filter(|seconds| seconds.is_finite() && *seconds > 0.)
+    // R is an absolute cumulative incidence. Unresolved tail mass is
+    // not evidence of an earlier answer. The publisher keeps this knot.
+    let i = points.partition_point(|p| p.point < 0.5);
+    let p = points.get(i)?;
+    ((0.5..=1.).contains(&p.point) && p.seconds.is_finite() && p.seconds > 0.)
+        .then_some(p.seconds)
 }
 
-pub(crate) fn timing(model: &Model) -> Result<(u64, u64, u64)> {
-    observed_timing(model, &mut [false; 3])
-}
-
-fn observed_timing(model: &Model, missing: &mut [bool; 3]) -> Result<(u64, u64, u64)> {
-    // Share the same median observations with operation eligibility.
-    let law = model.execution.confirmation_latency.as_ref();
-    let medians: [Option<f64>; 3] = std::array::from_fn(|i| {
-        law.and_then(|clock| median_answer(&clock.answered[i]))
-    });
-    *missing = medians.map(|v| v.is_none());
-    if law.is_none() {
-        return Err("Unknown: no latency observations".into());
-    }
-    let lag = medians.into_iter().flatten().reduce(f64::max)
-        .ok_or("Unknown: no command times")?;
-    let (beta, slow) = model
-        .market
-        .parameters
-        .beta
-        .iter()
-        .map(|&v| (v, v))
-        .reduce(|(fast, slow), (v, _)| (fast.max(v), slow.min(v)))
-        .ok_or("Unknown: no memory rate")?;
-    let bucket = |seconds: f64| {
-        ((seconds * 1e9).ceil() as u64)
-            .checked_next_power_of_two()
-            .ok_or("time bucket overflow")
+#[cfg(test)]
+#[test]
+fn truncated_answer_mass_does_not_move_the_median() {
+    let point = |seconds, point| super::model::ConfirmationLatencyPoint {
+        seconds, point, mean_seconds: seconds, variance: 0.,
     };
-    let l = bucket(lag)?;
-    let h = bucket((std::f64::consts::LN_2 / beta).max(2. * lag))?;
-    let release = bucket((std::f64::consts::LN_2 / slow).max(2. * lag))?;
-    if h <= l || h.checked_add(release).is_none() {
-        return Err("Unknown: latency support".into());
-    }
-    Ok((h, l, release))
+    let law = [point(0.001, 0.2), point(0.002, 0.4), point(0.004, 0.5), point(0.008, 0.7)];
+    assert_eq!(median_answer(&law[..2]), None);
+    assert_eq!(median_answer(&law), Some(0.004));
 }
-fn pressure(m: &Model, memory: &[Vec<f64>], features: &[f64]) -> Result<(f64, [f64; 12])> {
-    use crate::joint::hawkes::EventKind::*;
-    let params = &m.market.parameters;
+
+fn command_clocks(model: &Model) -> [Option<u64>; 3] {
+    let law = model.execution.confirmation_latency.as_ref();
+    std::array::from_fn(|i| {
+        let seconds = median_answer(&law?.answered[i])?;
+        ((seconds * 1e9).ceil() as u64).checked_next_power_of_two()
+    })
+}
+
+/// QR law coordinates shared by frozen samples and current decisions.
+/// Positive signs denote buys consuming the ask. The packet multiplicity
+/// is common to both directions and cancels in the two pressure ratios.
+fn condition_cut(
+    b: &mut BookCut, m: &Model, memory: &[Vec<f64>], features: &[f64],
+    clocks: [Option<u64>; 3],
+) -> Result<(u64,u64,u64)> {
+    let law = &m.market;
+    let params = &law.parameters;
     let rates = super::condition::intensities(params, memory, features)?;
-    let mut imbalance = 0.;
-    let mut flow = 0.;
-    let mut channels = [0.; 12];
-    for (channel, r) in params.channels.iter().zip(rates) {
-        let index = match channel.kind {
-            ConsumeBid => 0,
-            ConsumeAsk => 1,
-            AddBid => 2,
-            AddAsk => 3,
-            RemoveBid => 4,
-            RemoveAsk => 5,
-            ReferenceUp => 6,
-            ReferenceDown => 7,
-            MarkUp => 8,
-            MarkDown => 9,
-        };
-        channels[index] += r;
-        let amount = r * channel.mark_scale;
-        if index < 2 {
-            channels[10 + index] += amount
+    let buy = law.channel_for_aggressor(1)?;
+    let sell = law.channel_for_aggressor(-1)?;
+    let total = rates[buy] + rates[sell];
+    let lots = |i: usize| -> Result<f64> { Ok(rates[i] * params.channels[i].marks.mean_lots()?) };
+    let (buy_lots, sell_lots) = (lots(buy)?, lots(sell)?);
+    let packet = params.packet_mean()?;
+    let lag = clocks[0].ok_or("Unknown: no passive placement clock")?;
+    // Wait for one market packet after placement. For inventory, measure
+    // the time to serve the external touch plus one lot in either direction.
+    // These are observation windows, never guarantees of a fill.
+    let window = |seconds: f64| -> Result<u64> {
+        if !seconds.is_finite() || seconds <= 0. { return Err("Unknown: no service clock".into()); }
+        lag.checked_add((seconds * 1e9).ceil() as u64)
+            .and_then(u64::checked_next_power_of_two).ok_or_else(|| "Unknown: clock overflow".into())
+    };
+    let horizon_ns = window(total.recip())?;
+    let release = window(((b.depth[0] as f64 + 1.) / (sell_lots * packet))
+        .max((b.depth[1] as f64 + 1.) / (buy_lots * packet)))?;
+    b.cancel = clocks[1].filter(|&t| t < horizon_ns);
+    b.amend = clocks[2].filter(|&t| t < horizon_ns);
+    let h = horizon_ns as f64 * 1e-9;
+    if total <= 0. || buy_lots + sell_lots <= 0. || h <= 0. {
+        return Err("Unknown: no conditional aggressor mass".into());
+    }
+    // Average signed contribution of existing memory through the holding
+    // horizon. This term excludes jumps after the cut.
+    let mut carry = 0.;
+    for (k, &beta) in params.beta.iter().enumerate() {
+        let z = beta * h;
+        let weight = if z == 0. { 1. } else { -(-z).exp_m1() / z };
+        for (j, source) in memory.iter().enumerate() {
+            carry += (params.excitation[buy][j][k] - params.excitation[sell][j][k])
+                * source[k] * weight;
         }
-        let direction = match channel.kind {
-            ConsumeBid | RemoveBid | AddAsk | ReferenceDown | MarkDown => -1.,
-            ConsumeAsk | RemoveAsk | AddBid | ReferenceUp | MarkUp => 1.,
-        };
-        imbalance += direction * amount;
-        flow += amount;
     }
-    let value = imbalance / flow.max(f64::EPSILON);
-    if !value.is_finite() {
-        return Err("Unknown: nonfinite channel pressure".into());
-    }
-    if channels.iter().any(|v| !v.is_finite() || *v < 0.) {
-        return Err("Unknown: channel rate".into());
-    }
-    Ok((value, channels.map(f64::ln_1p)))
+    let [_, imbalance] = features else { return Err("Unknown: QR depth coordinate".into()) };
+    let x = [
+        (rates[buy] - rates[sell]) / total,
+        (packet * total).ln_1p(),
+        (buy_lots - sell_lots) / (buy_lots + sell_lots),
+        carry / total,
+        *imbalance,
+    ];
+    if x.iter().any(|v| !v.is_finite()) { return Err("Unknown: nonfinite QR coordinate".into()); }
+    b.qr = x;
+    Ok((horizon_ns, lag, release))
 }
 pub(crate) fn observation(
     book: &crate::facts::Book,
@@ -239,17 +240,16 @@ pub(crate) fn observation(
     m: &Model,
     memory: &[Vec<f64>],
     features: &[f64],
+    gross_lots: Option<i64>,
     own: &std::collections::BTreeMap<(i64, i64), i128>,
-) -> Result<BookCut> {
-    let (pressure, channels) = pressure(m, memory, features)?;
+) -> Result<(BookCut,u64,u64,u64)> {
     let mut b = BookCut {
         at,
-        pressure,
-        channels,
         ..Default::default()
     };
     for s in 0..2 {
-        let mut index = 0;
+        let mut remaining = gross_lots.filter(|&n| n > 0).unwrap_or(i64::MAX);
+        let mut levels = Vec::new();
         let mut add = |(&price, &size): (&i64, &i64)| -> Result<bool> {
             if price % book.units.tick != 0 || size % book.units.lot != 0 {
                 return Err("Unknown: depth off contract lattice".into());
@@ -260,13 +260,14 @@ pub(crate) fn observation(
                     .copied()
                     .unwrap_or(0);
             if q > 0 {
-                b.levels[s][index] = (
-                    price / book.units.tick,
-                    i64::try_from(q).map_err(|_| "level overflow")? / book.units.lot,
-                );
-                index += 1
+                let lots = i64::try_from(q).map_err(|_| "level overflow")? / book.units.lot;
+                if lots <= 0 || q % i128::from(book.units.lot) != 0 {
+                    return Err("Unknown: external quantity off lattice".into());
+                }
+                levels.push((price/book.units.tick,lots));
+                remaining = remaining.saturating_sub(lots);
             }
-            Ok(index == super::surface::DEPTH)
+            Ok(remaining <= 0)
         };
         if s == 0 {
             for v in book.bids.iter().rev() {
@@ -281,16 +282,19 @@ pub(crate) fn observation(
                 }
             }
         }
-        (b.price[s], b.depth[s]) = b.levels[s][0];
+        (b.price[s], b.depth[s]) = *levels.first().ok_or("Unknown: no external depth")?;
+        b.levels[s] = std::sync::Arc::new(levels);
         if b.depth[s] <= 0 {
             return Err("Unknown: no external depth".into());
         }
     }
-    let depth = b
-        .levels
-        .map(|side| side.iter().map(|(_, q)| *q as f64).sum::<f64>());
-    b.imbalance = (depth[0] - depth[1]) / (depth[0] + depth[1]);
-    Ok(b)
+    for (&(side, price), &amount) in own {
+        if amount > 0 && price % book.units.tick == 0 {
+            b.bind_working(usize::from(side < 0), price / book.units.tick);
+        }
+    }
+    let (h,lag,release) = condition_cut(&mut b,m,memory,features,command_clocks(m))?;
+    Ok((b,h,lag,release))
 }
 struct Cut<'a> {
     horizon: u64,
@@ -317,16 +321,23 @@ fn prepare<'a>(
     evidence: &mut ScanEvidence,
 ) -> Result<Cut<'a>> {
     let clock = m.execution.confirmation_latency.as_ref();
+    evidence.termination_missing = clock.is_none_or(|law| law.basis[2].termination_share.is_none());
     for i in 0..3 {
         evidence.outcome_missing[i] = clock.is_none_or(|law| {
             law.basis[i].rejection_share.is_none() || (i == 2 && law.basis[i].termination_share.is_none())
         });
         if let Some(law) = clock {
+            evidence.answer_mass_ppm[i] = law.answered[i].last()
+                .map(|p| (p.point * 1e6).round() as u64);
+            evidence.clock_source[i] = law.basis[i].source;
+            evidence.rejection_source[i] = law.basis[i].rejection_source;
             evidence.channel_samples[i] = law.basis[i].channel_samples;
             evidence.own_samples[i] = law.basis[i].own_samples;
         }
     }
-    let (h, l, release) = observed_timing(m, &mut evidence.timing_missing)?;
+    let clocks = command_clocks(m);
+    evidence.operation_ns = clocks;
+    evidence.timing_missing = clocks.map(|t| t.is_none());
     if c.official_mark.price_atoms <= 0
         || c.official_mark.receive_ns > c.now_ns
         || c.isolated_basis.is_some_and(|[lo, hi]| lo > hi)
@@ -336,27 +347,11 @@ fn prepare<'a>(
     // A native top may only narrow public support when its update
     // follows a continuous depth cut. Final Maker checks still require
     // the independently validated depth and execution evidence.
-    if let Some(reason) = c.depth_refusal {
-        return Err(reason.into());
+    if !c.depth.usable() {
+        return Err(c.depth.reason().into());
     }
     let top = c.economic_bbo.ok_or("Unknown: depth has no current consistent ticker")?;
-    let end = c.now_ns.checked_add(h).and_then(|t| t.checked_add(release))
-        .ok_or("Unknown: execution horizon overflows clock")?;
-    if end >= c.earliest_funding_ns {
-        return Err("Unknown: execution crosses funding settlement".into());
-    }
-    if end >= c.funding_review_limit_ns {
-        return Err("Unknown: execution exceeds exchange clock proof".into());
-    }
-    if fee_until_ns.is_some_and(|until| end >= until) {
-        return Err("Unknown: fee schedule changes within execution horizon".into());
-    }
     let mut b = surface.current();
-    (b.pressure, b.channels) = pressure(
-        m,
-        &c.memory_h,
-        c.features.as_deref().ok_or("Unknown: features")?,
-    )?;
     if b.at == 0 {
         return Err("Unknown: surface lacks active depth cut".into());
     }
@@ -366,8 +361,8 @@ fn prepare<'a>(
     if b.price != [c.touch.bid_ticks, c.touch.ask_ticks] {
         return Err("Unknown: surface depth price mismatch".into());
     }
-    if !c.aligned_depth {
-        // Keep Flow and multi-level imbalance at their observation watermarks.
+    if !c.depth.full() {
+        // Keep multi-level QR imbalance at its own observation watermark.
         // Replace executable prices and sizes atomically. Never carry stale
         // deep capacity into the initial inventory sweep.
         for (s, (price, size)) in [(top.bid, top.bid_quantity), (top.ask, top.ask_quantity)]
@@ -385,30 +380,72 @@ fn prepare<'a>(
                 .filter(|&lots| lots > 0).ok_or("Unknown: no external quantity at native touch")?;
             b.price[s] = ticks;
             b.depth[s] = external;
-            b.levels[s].fill((0, 0));
+            b.levels[s] = Default::default();
             // A native observation can condition the path distribution
             // without proving that this quantity is still executable.
             // The starting sweep reads levels, never the conditioning size.
-            if c.aligned_touch[s] {
-                b.levels[s][0] = (ticks, external);
+            if c.depth.touch()[s] {
+                b.levels[s] = std::sync::Arc::new(vec![(ticks, external)]);
             }
         }
     }
-    let mut exclusions = [0; 4];
-    let window = surface.window(b, h, l, release, &mut exclusions);
+    b.working = [None; 2];
+    b.resting = [false; 2];
+    for order in c.orders.iter().filter(|o| o.resting && !o.reduce_only && o.remaining_lots > 0) {
+        b.bind_working(usize::from(order.side < 0), order.price_ticks);
+    }
+    let (h,l,release) = condition_cut(&mut b,m,&c.memory_h,
+        c.features.as_deref().ok_or("Unknown: features")?,clocks)?;
+    evidence.clocks_ns = Some([l,h,release]);
+    evidence.timing_missing = clocks.map(|t| t.is_none_or(|v| v >= h));
+    let end = c.now_ns.checked_add(h).and_then(|t| t.checked_add(release))
+        .ok_or("Unknown: execution horizon overflows clock")?;
+    if end >= c.earliest_funding_ns {
+        return Err("Unknown: execution crosses funding settlement".into());
+    }
+    if end >= c.funding_review_limit_ns {
+        return Err("Unknown: execution exceeds exchange clock proof".into());
+    }
+    if fee_until_ns.is_some_and(|until| end >= until) {
+        return Err("Unknown: fee schedule changes within execution horizon".into());
+    }
+    let mut exclusions = [0; 5];
+    let x = Surface::coordinates(&b);
+    if taker.is_some() {
+        let values = x.map(|v| (v * 1e9).round());
+        evidence.features_nano = values.iter().all(|v| v.abs() < i64::MAX as f64)
+            .then(|| values.map(|v| v as i64));
+    }
+    let window = surface.window_at(b, h, l, release, &mut exclusions, x);
     evidence.match_excluded = exclusions.map(|count| count as u64);
     // One matched path is evidence of coverage even when variance
     // cannot be estimated. Weighted support is reported separately.
     evidence.matched = surface.len().saturating_sub(exclusions.iter().sum()) as u64;
-    let mut q = window?;
+    let mut q = window.map_err(|reason| {
+        if reason.starts_with("Unknown: insufficient effective") {
+            evidence.insufficient_support += 1;
+        }
+        reason
+    })?;
+    let movement = (q.move_ticks() * 1e6).round();
+    evidence.path_move_microticks = (movement.abs() < i64::MAX as f64).then_some(movement as i64);
     evidence.weighted_paths = q.paths() as u64;
     evidence.effective_milli = (q.effective_paths() * 1e3).round() as u64;
     evidence.max_weight_ppm = (q.max_weight() * 1e6).round() as u64;
+    evidence.time_blocks = q.time_blocks() as u64;
+    evidence.block_effective_milli = (q.effective_blocks() * 1e3).round() as u64;
+    // No command tilt can create another occupied block. Forecasts can
+    // still use the matched rows without certifying economic uncertainty.
+    if taker.is_some() && q.time_blocks() < 2 {
+        evidence.insufficient_support += 1;
+        return Err("Unknown: insufficient effective blocks".into());
+    }
     let e = Economics {
         wealth: c.economic_wealth.ok_or("Unknown: wealth")?.lower,
         tick: c.money_per_lot_tick,
         inventory: c.inventory_lots,
     };
+    let b = &q.b;
     let mut old = [None; 2];
     let mut queue = [vec![(0, 1.)], vec![(0, 1.)]];
     for o in c.orders.iter().filter(|o| o.remaining_lots > 0) {
@@ -416,10 +453,10 @@ fn prepare<'a>(
         if !o.resting || o.command_pending || o.reduce_only || old[s].is_some() {
             return Err("Unknown: unresolved existing order".into());
         }
-        let k = (0..GRID)
+        let k = (0..GRID + usize::from(b.working[s].is_some()))
             .find(|&k| b.px(s, k) == o.price_ticks)
             .ok_or("Unknown: working price outside evidence")?;
-        if !c.aligned_depth && !(c.aligned_touch[s] && o.price_ticks == b.price[s])
+        if !c.depth.full() && !(c.depth.touch()[s] && o.price_ticks == b.price[s])
             && !o.queue_track.as_ref().is_some_and(|track| track.reached)
         {
             evidence.depth_omitted[s] += 1;
@@ -436,30 +473,44 @@ fn prepare<'a>(
         let belief = o.queue_ahead.as_ref().ok_or("Unknown: FIFO posterior")?;
         belief.validate()?;
         queue[s].clear();
+        work.charge(q.paths())?;
+        let ceiling = q.rank_ceiling(s, k);
+        let mut tail = 0.;
         for (z, u, w) in belief.joint_atoms() {
-            if u > 0 || queue[s].len() >= super::surface::SUPPORT {
-                return Err("Unknown: unreported fill or FIFO workspace".into());
+            work.charge(1)?;
+            if u > 0 { return Err("Unknown: unreported fill".into()); }
+            evidence.fifo_atoms[s] += 1;
+            if z >= ceiling {
+                tail += w;
+                continue;
             }
+            work.reserve_memory(std::mem::size_of::<(i64, f64)>())?;
+            queue[s].try_reserve(1).map_err(|_| "Unknown: FIFO rank allocation")?;
             queue[s].push((z, w));
         }
+        if tail > 0. {
+            queue[s].try_reserve(1).map_err(|_| "Unknown: FIFO tail allocation")?;
+            queue[s].push((ceiling, tail));
+        }
+        evidence.fifo_classes[s] = queue[s].len() as u64;
     }
-    if queue[0].len().saturating_mul(queue[1].len()) > super::surface::SUPPORT {
-        return Err("Unknown: joint FIFO work limit".into());
-    }
+    let ranks = queue[0].len().checked_mul(queue[1].len()).ok_or("Unknown: FIFO product overflow")?;
+    let n = ranks.checked_mul(q.paths()).ok_or("Unknown: FIFO path product overflow")?;
     let law = m
         .execution
         .confirmation_latency
         .as_ref()
         .ok_or("Unknown: command law")?;
     let baseline = if let Some(taker) = taker {
+        let levels = q.fee_levels();
+        work.charge(levels)?;
+        work.reserve(levels.saturating_mul(std::mem::size_of::<f64>()))?;
         q.price_fees(e, maker, taker)
             .ok_or_else(|| {
                 if e.inventory != 0 { evidence.exit_uncovered += 1; }
                 "Unknown: fee lattice or starting depth"
             })?;
-        // Both dimensions are bounded by SUPPORT before allocation.
-        let n = queue[0].len() * queue[1].len() * q.paths();
-        work.reserve(n * std::mem::size_of::<KeepValue>())?;
+        work.reserve(n.checked_mul(std::mem::size_of::<KeepValue>()).ok_or("Unknown: Keep byte overflow")?)?;
         let mut cache = Vec::new();
         cache.try_reserve_exact(n).map_err(|_| {
             work.refuse(super::inventory::ResourceRefusal::Memory);
@@ -579,7 +630,7 @@ impl Cut<'_> {
             } else {
                 0
             };
-            // The common market horizon may use any measured command clock;
+            // The common market horizon uses the Post clock;
             // executing an operation requires its own published clock.
             if !self.timed[i] {
                 return Err("Unknown: operation has no response clock".into());
@@ -632,6 +683,7 @@ impl Cut<'_> {
                 used += 1;
             }
         }
+        let cancel_trace = a.map(|p| p.is_some_and(|op| op.new.is_none()));
         let mut result = Score::default();
         let mut variance = 0.;
         for (i, &(z0, p0)) in self.queue[0].iter().enumerate() {
@@ -649,6 +701,7 @@ impl Cut<'_> {
                     }
                     let actions = std::array::from_fn(|s| {
                         let mut v = a[s].unwrap_or_default();
+                        v.cancel_trace = baseline.is_none() && cancel_trace[s];
                         v.old = self.old[s].map(|l| (l, [z0, z1][s]));
                         v
                     });
@@ -674,6 +727,9 @@ impl Cut<'_> {
                         conditional += p * r * score.gain;
                         result.gain += w * score.gain;
                         result.error += w * score.error;
+                        result.sampling += w * score.sampling;
+                        result.stress += w * score.stress;
+                        result.marked_gain += w * score.marked_gain;
                         result.waiting += w * score.waiting;
                         result.exposure += w * score.exposure;
                         result.remaining += w * score.remaining;
@@ -695,11 +751,12 @@ impl Cut<'_> {
                 variance += p0 * p1 * conditional * conditional;
             }
         }
-        result.error += (variance - result.gain * result.gain).max(0.).sqrt();
+        result.fifo = (variance - result.gain * result.gain).max(0.).sqrt();
+        result.error += result.fifo;
         Ok(result)
     }
 }
-fn proposal(c: &ControlInputs<'_>, a: Proposal, b: BookCut) -> Result<Candidate> {
+fn proposal(c: &ControlInputs<'_>, a: Proposal, b: &BookCut) -> Result<Candidate> {
     let mut commands = vec![];
     let mut legs = vec![];
     let mut next = c.next_order_id;
@@ -801,10 +858,17 @@ fn charge_refinement(
         }
     })
 }
+fn attribution(score: &Score) -> Option<[i64;7]> {
+    let values = [score.gain, score.sampling, score.fifo,
+        (score.error - score.fifo - score.sampling).max(0.),
+        score.marked_gain, score.stress, score.remaining].map(|x| (x*1e12).round());
+    values.iter().all(|x| x.abs() < i64::MAX as f64).then(|| values.map(|x| x as i64))
+}
 fn record_moments(evidence: &mut ScanEvidence, score: &Score) {
     let values = [score.raw_cash, score.fees_paid, score.release_cost, score.net_cash, score.error];
     evidence.economics = values.iter().all(|v| v.is_finite() && (v * 1e12).abs() < i64::MAX as f64)
         .then(|| values.map(|v| (v * 1e12).round() as i64));
+    evidence.attribution_pico = attribution(score);
     let probabilities = [score.fills[0], score.fills[1], score.joint];
     evidence.fills_ppm = probabilities.iter().all(|p| p.is_finite() && (0.0..=1.0).contains(p))
         .then(|| probabilities.map(|v| (v * 1e6).round() as u64));
@@ -824,7 +888,7 @@ pub(crate) fn select(
     let fees = super::reward::FeeCut::new(c.contract, c.now_ns)?;
     let (maker, taker) = fees.valuation(&m.execution.fee_residual)?;
     let mut cut = prepare(surface, c, m, maker, Some(taker), fees.until_ns, work, evidence)?;
-    let b = cut.q.b;
+    let b = cut.q.b.clone();
     *result = Selection {
         valued: vec![Valued {
             candidate: keep,
@@ -837,6 +901,7 @@ pub(crate) fn select(
     // Freeze one common lot coordinate across both sides. Each price
     // still owns its exchange minimum, capacity and first-lot economics.
     let mut limits = [[None; GRID]; 2];
+    let mut profiles: [[super::surface::ServiceProfile; GRID];2] = Default::default();
     let mut prices: [Vec<Leg>; 2] = Default::default();
     let mut floor = 0i64;
     let mut room = i64::MAX;
@@ -900,9 +965,7 @@ pub(crate) fn select(
             stats.prices += 1;
             // Improving inside the spread has a known empty public queue.
             // At the native touch require that side's own rank evidence.
-            let inside = price > b.price[0] && price < b.price[1];
-            if !c.aligned_depth && !inside && !(price == b.price[s] && c.aligned_touch[s])
-            {
+            if !c.depth.permits(s, price, b.price) {
                 evidence.depth_omitted[s] += 1;
                 stats.uncovered += 1;
                 continue;
@@ -917,7 +980,8 @@ pub(crate) fn select(
             let fee = if k == 0 { touch_fee } else { fee_at(price)? };
             let leg = Leg { k, n: min, fee };
             work.charge(cut.q.paths())?;
-            let Some((max_service, first)) = cut.q.first_marginal(s, leg, cut.e) else {
+            work.reserve(cut.q.paths() * std::mem::size_of::<(i64,f64,f64,f64,f64)>())?;
+            let Some((max_service, first, profile)) = cut.q.service_profile(s,leg,cap,cut.e) else {
                 stats.uncovered += 1;
                 continue;
             };
@@ -938,6 +1002,7 @@ pub(crate) fn select(
             } else {
                 cap
             };
+            profiles[s][k] = profile;
             limits[s][k] = Some((leg, refine_cap, first));
         }
     }
@@ -989,9 +1054,14 @@ pub(crate) fn select(
         } else {
             0
         };
+    evidence.family_bound = count as u64;
     // Reserve at the predeclared family bound. No path or posterior is
     // copied into a decision. One fixed-width record per proposal.
-    work.reserve(count * std::mem::size_of::<[i64; 5]>())?;
+    work.reserve(count * (std::mem::size_of::<[i64; 5]>() + std::mem::size_of::<Option<[i64; 3]>>()))?;
+    result.coverage.candidate_values_pico.try_reserve_exact(count).map_err(|_| {
+        work.refuse(super::inventory::ResourceRefusal::Memory);
+        "Unknown: candidate cash diagnostics workspace"
+    })?;
     result.coverage.candidates.try_reserve_exact(count).map_err(|_| {
         work.refuse(super::inventory::ResourceRefusal::Memory);
         "Unknown: proposal diagnostics workspace"
@@ -1028,7 +1098,7 @@ pub(crate) fn select(
                         }
                         return Err(reason);
                     }
-                    let mut sizes = cut.q.sizes(s, k, leg.n, cap, leg.fee, cut.e);
+                    let mut sizes = std::mem::take(&mut profiles[s][k]).sizes(leg.n,cut.e);
                     if let Some(old) = cut.old[s] {
                         sizes.push(old.n);
                     }
@@ -1137,6 +1207,7 @@ pub(crate) fn select(
             // Zero marks interrupted work. Positive is an economic
             // result, never an indication that an order was sent.
             result.coverage.candidates.push([bk, bn, ak, an, 0]);
+            result.coverage.candidate_values_pico.push(None);
             // Individual proposals precede every pair. A failed or unidentified
             // single cannot become admissible by retrying it on the same cut.
             let single = (bid.is_some() != ask.is_some()).then(|| {
@@ -1144,7 +1215,7 @@ pub(crate) fn select(
                 singles[s].push((a[s].unwrap(), None));
                 s
             });
-            let candidate = proposal(c, a, b)?;
+            let candidate = proposal(c, a, &b)?;
             if !mandate_permits(c, &candidate.plan) {
                 result.coverage.candidates[index][4] = 1;
                 if let Some(s) = single { evidence.single_illegal[s] += 1; }
@@ -1191,6 +1262,7 @@ pub(crate) fn select(
                 result.coverage.refused += 1;
                 continue;
             }
+            evidence.legal += 1;
             // Safety and identifiability precede joint valuation. Economic
             // eligibility for sequential dispatch is checked after valuation.
             let mut independently_positive = true;
@@ -1203,7 +1275,7 @@ pub(crate) fn select(
                     } else {
                         let mut one = [None; 2];
                         one[s] = Some(leg);
-                        let plan = proposal(c, one, b)?;
+                        let plan = proposal(c, one, &b)?;
                         if !mandate_permits(c, &plan.plan)
                             || plan.plan.commands.len() > c.request_headroom as usize
                             || !quota_admits(c, &plan.plan, &mut capacity)?
@@ -1261,7 +1333,17 @@ pub(crate) fn select(
                         evidence.exit_uncovered += 1;
                         result.coverage.terminal_unavailable += 1;
                     } else {
-                        result.coverage.candidates[index][4] = 6;
+                        result.coverage.candidates[index][4] = match reason.as_str() {
+                            r if r.starts_with("Unknown: insufficient effective") => {
+                                evidence.insufficient_support += 1;
+                                11
+                            }
+                            "Unknown: operation has no response clock" => 12,
+                            "Unknown: command rejection share" => 13,
+                            "Unknown: amendment termination share" => 14,
+                            "Unknown: entry queue coverage" => 15,
+                            _ => 6,
+                        };
                         result.coverage.score_unavailable += 1;
                     }
                     result.omitted_count += 1;
@@ -1272,6 +1354,10 @@ pub(crate) fn select(
                 }
             };
             let Interval { lower, upper } = score;
+            let values = [moments.net_cash, moments.gain, moments.error].map(|v| (v * 1e12).round());
+            result.coverage.candidate_values_pico[index] = values.iter()
+                .all(|v| v.is_finite() && v.abs() < i64::MAX as f64)
+                .then(|| values.map(|v| v as i64));
             if lower > 0. {
                 result.coverage.candidates[index][4] = 9;
                 result.coverage.positive_gain += 1;
@@ -1287,6 +1373,7 @@ pub(crate) fn select(
                 }
                 if lower > best_rejected {
                     best_rejected = lower;
+                    evidence.rejected_attribution_pico = attribution(&moments);
                     result.coverage.rejected_index = Some(index);
                     if cut.e.inventory == 0 && cut.old == [None, None] {
                         let scaled = [
@@ -1440,7 +1527,10 @@ pub(crate) fn forecasts(
     let endpoint = c.now_ns.checked_add(h).ok_or("forecast time")?;
     for o in orders.iter_mut() {
         let s = usize::from(o.side < 0);
-        let lag = cut.q.b.entry_lag(s, cut.lag);
+        let cancel = matches!(o.change,ForecastChange::Cancel);
+        let lag = if cancel {
+            cut.q.b.cancel.ok_or("Unknown: no cancel clock")?
+        } else { cut.q.b.entry_lag(s,cut.lag) };
         o.endpoint_ns = endpoint;
         let moments = |v: &Score, tilt| FillForecastMoments {
             probability: v.fills[s].clamp(0., 1.),
@@ -1451,11 +1541,11 @@ pub(crate) fn forecasts(
             applied_tilt: Some(tilt),
             error: 0.,
             trace: Some(super::select::FillTrace {
-                levels: vec![
-                    (lag, v.cumulative[s][0]),
-                    (lag + (h - lag) / 2, v.cumulative[s][1]),
-                    (h, v.fills[s]),
-                ],
+                levels: if cancel || h - lag < 2 {
+                    vec![(lag,v.cumulative[s][0]),(h,v.fills[s])]
+                } else {
+                    vec![(lag,v.cumulative[s][0]),(lag+(h-lag)/2,v.cumulative[s][1]),(h,v.fills[s])]
+                },
             }),
         };
         o.base = base.as_ref().map(|v| moments(v, [0.; 2]));

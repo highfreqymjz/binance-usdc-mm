@@ -25,12 +25,8 @@ pub struct ControlInputs<'a> {
     pub inventory_lots: i64,
     pub touch: Touch,
     pub(crate) economic_bbo: Option<&'a crate::facts::Ticker>,
-    /// The current native top and live prints are covered by this L2 cut.
-    pub(crate) depth_class: u8,
-    pub(crate) aligned_depth: bool,
-    pub(crate) aligned_touch: [bool; 2],
-    pub(crate) depth_refusal: Option<&'static str>,
-
+    /// Same side-specific evidence policy as the independent send check.
+    pub(crate) depth: crate::engine::DepthEvidence,
     pub book: &'a crate::facts::Book,
     pub contract: &'a crate::contracts::Contract,
     pub tick_atoms: i64,
@@ -1090,21 +1086,13 @@ pub(crate) fn optimize_live_quotes(
             && inputs.request_headroom > 0
             && inputs.admitted(CommandOperation::Cancel)? > 0
         {
-            let mut book = surface.current();
-            // The cancellation grid must use the same touch as pricing.
-            // Losing a deeper rank alone does not prove an adverse move.
-            if !inputs.aligned_depth && inputs.depth_refusal.is_none() && inputs.tick_atoms > 0
-                && let Some(top) = inputs.economic_bbo
-            {
-                book.price = [top.bid / inputs.tick_atoms, top.ask / inputs.tick_atoms];
-            }
+            // A proposal grid is never evidence that a resting generation
+            // lost its queue. Only a missing or invalid posterior is.
             if let Some(o) = inputs.orders.iter().find(|o| {
                 if o.remaining_lots <= 0 || !o.resting || o.reduce_only || o.command_pending {
                     return false;
                 }
-                let s = usize::from(o.side < 0);
                 o.queue_ahead.as_ref().is_none_or(|q| q.validate().is_err())
-                    || !(0..super::surface::GRID).any(|k| book.px(s, k) == o.price_ticks)
             }) {
                 let key = OrderKey {
                     id: o.order_id,
@@ -1168,7 +1156,13 @@ pub(crate) fn optimize_live_quotes(
             quote_legal(&candidate.plan, review_ns, w)?;
             check_reachable(&working.propose(inputs, candidate)?)
         };
-        let mut evidence = ScanEvidence { depth_class: inputs.depth_class, ..Default::default() };
+        let mut evidence = ScanEvidence {
+            depth_class: inputs.depth.class() as u8,
+            aligned_touch: inputs.depth.touch(),
+            depth_receive_ns: inputs.book.receive_ns,
+            ticker_receive_ns: inputs.economic_bbo.map(|t| t.receive_ns),
+            ..Default::default()
+        };
         let mut selection = super::decide::Selection::default();
         let outcome = super::decide::select(
             surface,
@@ -1279,6 +1273,21 @@ pub(crate) fn optimize_live_quotes(
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScanEvidence {
+    /// Decision cut, not the asynchronously sampled operator report.
+    pub aligned_touch: [bool; 2],
+    pub depth_receive_ns: u64,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub ticker_receive_ns: Option<u64>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub clocks_ns: Option<[u64; 3]>,
+    pub operation_ns: [Option<u64>; 3],
+    /// Seven nonconstant coordinates in Surface order, times 1e9.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub features_nano: Option<[i64; 7]>,
+    pub answer_mass_ppm: [Option<u64>; 3],
+    pub clock_source: [super::model::CommandLawSource; 3],
+    pub rejection_source: [super::model::ShareSource; 3],
+    pub termination_missing: bool,
     pub timing_missing: [bool; 3],
     pub outcome_missing: [bool; 3],
     pub channel_samples: [u64; 3],
@@ -1294,16 +1303,32 @@ pub struct ScanEvidence {
     /// 0 unavailable, 1 aligned, 2 ticker ahead, 3 service ahead, 4 both.
     pub depth_class: u8,
     pub exit_uncovered: u64,
-    /// Sequential exclusions by execution horizon, release, latency, spread.
-    pub match_excluded: [u64; 4],
+    pub insufficient_support: u64,
+    /// Midpoint movement under the common path measure before private tilting.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub path_move_microticks: Option<i64>,
+    /// Sequential exclusions by horizon, release, lag, spread and working price.
+    pub match_excluded: [u64; 5],
     pub matched: u64,
     pub weighted_paths: u64,
+    pub fifo_atoms: [u64; 2],
+    pub fifo_classes: [u64; 2],
     pub effective_milli: u64,
+    pub time_blocks: u64,
+    pub block_effective_milli: u64,
     pub max_weight_ppm: u64,
     /// Selected plan or highest lower-bound rejected plan. First four
     /// coordinates are money (gross, fee, release, net), last is utility error.
     #[serde(deserialize_with = "Option::deserialize")]
     pub economics: Option<[i64; 5]>,
+    pub family_bound: u64,
+    pub legal: u64,
+    /// Utility gain, sampling, FIFO, search increment, marked gain,
+    /// terminal sweep cash cost and residual lots, each scaled by 1e12.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub attribution_pico: Option<[i64;7]>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub rejected_attribution_pico: Option<[i64;7]>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub fills_ppm: Option<[u64; 3]>,
 }
@@ -1317,6 +1342,9 @@ pub struct LiveScanCoverage {
     /// [bid grid, bid lots, ask grid, ask lots, outcome]. Grid -1 is
     /// unchanged, 0 cancel, positive values are one-based grid indices.
     pub candidates: Vec<[i64; 5]>,
+    /// Same index as candidates. Net cash, utility gain over Keep, error.
+    /// Missing for unpriced proposals or values outside the reporting range.
+    pub candidate_values_pico: Vec<Option<[i64; 3]>>,
     pub pair_nonpositive_leg: u64,
     pub pair_positive_blocked: u64,
     pub pair_crossed: u64,
@@ -1388,6 +1416,7 @@ impl LiveScanCoverage {
             legal_refused: coverage.legal_refused,
             positive_gain: coverage.positive_gain,
             candidates: std::mem::take(&mut coverage.candidates),
+            candidate_values_pico: std::mem::take(&mut coverage.candidate_values_pico),
             evidence: ScanEvidence::default(),
             no_service: coverage.no_service,
             mandate_refused: coverage.mandate_refused,

@@ -350,6 +350,19 @@ impl MarkLaw {
     }
 
 
+    /// First moment in lots under the validated mark law. Each finite
+    /// interval is uniform. The geometric tail counts failures before success.
+    pub fn mean_lots(&self) -> Result<f64> {
+        let finite: f64 = self.bins.iter().map(|bin|
+            bin.probability * (bin.lower as f64 + bin.upper as f64) * 0.5
+        ).sum();
+        let tail = if self.tail_probability > 0. {
+            self.tail_probability * (self.tail_start as f64 + (1. - self.tail_success) / self.tail_success)
+        } else { 0. };
+        let mean = finite + tail;
+        if mean.is_finite() && mean > 0. { Ok(mean) } else { Err("invalid mark mean in lots".into()) }
+    }
+
     /// E[g(Q)] for g(q) = q/(q + s) (`Channel::excitation_strength`) under
     /// this law, every offset together (g reads the quantity only). A bin
     /// is uniform over its quantities. Integrate long geometric tails

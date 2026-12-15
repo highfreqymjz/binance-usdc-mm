@@ -22,9 +22,15 @@ impl DepthEvidence {
         if !self.usable { return 0; }
         1 + usize::from(!self.book_matches) + 2 * usize::from(self.pending != [false; 2])
     }
-    pub(super) fn permits(self, side: usize, price: i64, top: [i64; 2]) -> bool {
-        self.full() || self.usable && ((top[0] < price && price < top[1])
-            || (self.touch[side] && price == top[side]))
+    pub(crate) fn permits(self, side: usize, price: i64, top: [i64; 2]) -> bool {
+        if !self.usable || side > 1 || price <= 0 || top[0] <= 0 || top[1] <= top[0] {
+            return false;
+        }
+        if (side == 0 && price >= top[1]) || (side == 1 && price <= top[0]) {
+            return false;
+        }
+        self.full() || (top[0] < price && price < top[1])
+            || (self.touch[side] && price == top[side])
     }
 
     fn resolve(
@@ -94,7 +100,6 @@ impl State {
 
     pub fn surface_metrics(&self, out: &mut Vec<(&'static str, i128)>) {
         self.surface.metrics(out);
-        out.push(("surface_storage_bytes", crate::control::surface::STORAGE_BYTES as i128));
     }
 
     pub fn scale_metrics(&self) -> serde_json::Value { self.surface.scale_metrics() }
@@ -123,6 +128,8 @@ fn rank_requires_matching_side_and_unserved_cut() {
     assert!(resolve((8, 20), (9, 19), [None; 2], both).is_err());
     assert!(resolve((8, 20), (8, 20), [None; 2], [true, false]).is_err());
     let partial = resolve((8, 20), (9, 21), [None, Some(22)], both).unwrap();
+    assert!(!partial.permits(0, 13, [10, 13]));
+    assert!(!partial.permits(1, 10, [10, 13]));
     assert!(partial.permits(0, 10, [10, 13]));
     assert!(!partial.permits(1, 13, [10, 13]));
     assert!(!partial.permits(0, 9, [10, 13]));

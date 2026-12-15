@@ -10,7 +10,7 @@ pub use service::{ConditionalServiceLaw, PUBLIC_FIFO_ALLOCATION, PublicServiceCe
 
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 76;
+pub const MODEL_SCHEMA_VERSION: u32 = 78;
 
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -389,8 +389,8 @@ impl MarketLaw {
         {
             return Err("market law weights do not match its covariates".into());
         }
-        if self.channel_for_aggressor(1).is_err() || self.channel_for_aggressor(-1).is_err() {
-            return Err("market law lacks an aggressor channel".into());
+        if self.parameters.channels.len() != 2 || self.channel_for_aggressor(1).is_err() || self.channel_for_aggressor(-1).is_err() {
+            return Err("production market law requires exactly ConsumeBid and ConsumeAsk".into());
         }
         self.trained_through.validate()?;
         if let Some(q) = &self.qualification {
@@ -798,47 +798,54 @@ pub enum CommandOperation {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PostRisk {
-    cells: [std::collections::BTreeMap<u64, ([u64; 4], f64)>; 2],
+    cells: [std::collections::BTreeMap<u64, PostCell>; 2],
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PostCell {
+    counts: [u64;4],
+    mass: f64,
+    fills: f64,
+    expected: f64,
 }
 
 impl PostRisk {
-    pub fn observe(&mut self, (side, h, p): (usize, u64, f64), outcome: usize) {
-        if side >= 2 || outcome >= 4 || !h.is_power_of_two() || !(0.0..=1.0).contains(&p) {
-            return;
-        }
-        let (counts, expected) = self.cells[side].entry(h).or_default();
-        if let Some(n) = counts[outcome].checked_add(1) {
-            counts[outcome] = n;
-            *expected += p;
-        }
+    pub fn observe(&mut self, side: usize, h: u64, outcome: usize, [mass,fills,expected]: [f64;3]) {
+        let cell = self.cells[side].entry(h).or_default();
+        cell.counts[outcome] = cell.counts[outcome].saturating_add(1);
+        cell.mass = mass;
+        cell.fills = fills;
+        cell.expected = expected;
     }
 
     pub fn revision(&self) -> u64 {
-        self.cells.iter().flat_map(|m| m.values()).flat_map(|(n,_)| n)
+        self.cells.iter().flat_map(|m| m.values()).flat_map(|cell| &cell.counts)
             .copied().fold(0, u64::saturating_add)
     }
 
     pub fn covers(&self, old: &Self) -> bool {
-        (0..2).all(|s| old.cells[s].iter().all(|(h,(counts,_))|
-            self.cells[s].get(h).is_some_and(|(new,_)| (0..4).all(|i| new[i] >= counts[i]))))
+        (0..2).all(|s| old.cells[s].iter().all(|(h,cell)|
+            self.cells[s].get(h).is_some_and(|new| (0..4).all(|i| new.counts[i] >= cell.counts[i]))))
     }
 
     // Relative odds against the *frozen public* forecast, with identical
     // Jeffreys half-counts on observed and expected frequencies.
     pub fn shift(&self, h: u64) -> [f64; 2] {
         std::array::from_fn(|s| {
-            let Some((counts, expected)) = self.cells[s].get(&h) else { return 0. };
-            let n = counts.iter().map(|v| *v as f64).sum::<f64>();
+            let Some(cell) = self.cells[s].get(&h) else { return 0. };
+            let n = cell.mass;
             let log_odds = |v: f64| (v + 0.5).ln() - (n - v + 0.5).ln();
-            log_odds(counts[0] as f64) - log_odds(*expected)
+            log_odds(cell.fills) - log_odds(cell.expected)
         })
     }
 
     fn validate(&self) -> Result<()> {
         for rows in &self.cells {
-            for (h, (counts, expected)) in rows {
-                let n = counts.iter().map(|v| *v as f64).sum::<f64>();
-                if !h.is_power_of_two() || n <= 0. || !(0.0..=n).contains(expected) {
+            for (h, cell) in rows {
+                if !h.is_power_of_two() || cell.counts == [0;4] || !cell.mass.is_finite()
+                    || cell.mass <= 0. || !(0.0..=cell.mass).contains(&cell.fills)
+                    || !(0.0..=cell.mass).contains(&cell.expected) {
                     return Err("invalid post competing risks".into());
                 }
             }
@@ -1188,8 +1195,8 @@ pub struct CommandLawBasis {
     /// Send was measured and shifts the law from the decision cut. Zero:
     /// no send delay has been measured, and the law starts at Send.
     pub local_samples: u64,
-    /// Whether the outcome shares are known (the operation has an answer
-    /// of its own). False: only the answer clock (`answered`) is published
+    /// Whether the published outcome shares have an identified source.
+    /// False: only the answer clock (`answered`) is published
     /// and the outcome keeps the support the venue's rules give it.
     pub outcome_share_known: bool,
     /// The share of answers that were rejections (discounted rejections
@@ -1219,19 +1226,18 @@ pub enum ShareSource {
     /// the request budget's admission, or a defect of the request itself,
     /// which stops the service; every other error leaves the command
     /// unknown and blocks every decision until a query settles it) and the
-    /// venue's published error codes. It ends with the first refused Cancel
-    /// observed.
+    /// venue's published error codes. It ends with the first answered Cancel.
     StructuralNoCancelRefusal,
     /// A post-only Post of a healthy channel with its request admitted,
-    /// before its first residual refusal: the structural hypothesis that the
+    /// before its first answer: the structural hypothesis that the
     /// venue refuses it only by crossing (-5022), with residual share zero.
-    /// Crossing is not part of this share: the generator resolves it at the
-    /// order's arrival against the economic BBO (`market_events`), so a
+    /// Crossing is not part of this share: the surface resolves it at the
+    /// order's arrival against each conditional book, so a
     /// crossing refusal is the applied branch meeting a moved book. Every
     /// other refusal code is excluded before Send by this system's own
     /// checks (contract filters and price band, the request budget's
     /// admission, the funded margin lattice, at most one own order a side)
-    /// or is a defect of the request; the first residual refusal observed
+    /// or is a defect of the request. The first answered Post
     /// ends the hypothesis and the share is then estimated from the answers.
     StructuralNoPostRefusal,
 }
@@ -1530,10 +1536,26 @@ impl ConfirmationLatencyLaw {
         {
             return Err("invalid command law basis".into());
         }
-        if (0..3).any(|operation| !self.basis[operation].outcome_share_known
-            && (!self.operations[operation].is_empty() || self.rejected[operation].is_some()))
-        {
-            return Err("command outcome law published without its shares".into());
+        for (i, basis) in self.basis.iter().enumerate() {
+            let identified = match basis.rejection_source {
+                ShareSource::Unknown => basis.rejection_share.is_none() && basis.termination_share.is_none(),
+                ShareSource::OwnAnswers => basis.rejection_share.is_some() && (i == 2) == basis.termination_share.is_some(),
+                ShareSource::StructuralNoPostRefusal => i == 0 && basis.rejection_share == Some(0.) && basis.termination_share.is_none(),
+                ShareSource::StructuralNoCancelRefusal => i == 1 && basis.rejection_share == Some(0.) && basis.termination_share.is_none(),
+            };
+            if !identified || basis.outcome_share_known != basis.rejection_share.is_some()
+                || self.rejected[i].is_some() != basis.outcome_share_known
+                || (i == 2 && self.amend_terminated.is_some() != basis.outcome_share_known)
+                || (!basis.outcome_share_known && !self.operations[i].is_empty())
+            {
+                return Err("command outcome shares disagree with their operation or evidence".into());
+            }
+            let valid_clock = match basis.source {
+                CommandLawSource::Missing => self.answered[i].is_empty(),
+                CommandLawSource::ChannelResponseClock => basis.channel_samples > 0 && basis.own_samples == 0,
+                CommandLawSource::CalibratedChannelResponseClock => basis.channel_samples > 0 && basis.own_samples > 0,
+            };
+            if !valid_clock { return Err("command clock disagrees with its evidence".into()); }
         }
         for points in self.laws() {
             for point in points {
