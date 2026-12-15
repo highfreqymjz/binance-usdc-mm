@@ -2440,15 +2440,21 @@ struct MaturedPrice {
 #[derive(Clone, Serialize, Deserialize)]
 struct Consumption {
     sample: MaturedPrice,
+    #[serde(deserialize_with = "Option::deserialize")]
+    first_keep: Option<DecisionRead>,
+    intervening_keeps: u64,
+    plan: DecisionRead,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DecisionRead {
     decision_sequence: u64,
     epochs: mm_core::control::snapshot::EpochTrace,
     execution_through: Watermark,
     applied: mm_core::control::model::FillPriceResidualLaw,
     advantage: Interval,
-    first_keep_sequence: Option<u64>,
-    intervening_keeps: u64,
     commands: Vec<CommandEvidence>,
-    // Only the most recent consumed decision per side is retained.
     // A missing entry is never interpreted as a zero fill.
     matured_outcomes: [Option<ConsumedOutcome>; 2],
 }
@@ -2465,7 +2471,7 @@ struct ConsumedOutcome {
     execution_cash_at_maturity: Option<Interval>,
 }
 
-impl Consumption {
+impl DecisionRead {
     fn record_maturity(&mut self, label: &DecisionLabel, cash: [Option<Interval>; 2], sequence: u64) {
         if self.decision_sequence != label.decision_sequence || self.commands.len() > 2
             || label.submission != [0, 1].map(|i| self.commands.get(i).map(|cmd| cmd.id))
@@ -2504,7 +2510,8 @@ struct SideEvidence {
     pending: Option<MaturedPrice>,
     /// Keep proves a read but does not write an order. Keep one link
     /// until an authorized plan actually reaches the command pipeline.
-    first_keep_sequence: Option<u64>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    first_keep: Option<DecisionRead>,
     pending_keeps: u64,
     linked_plans: u64,
     last_consumed: Option<Consumption>,
@@ -2589,22 +2596,25 @@ impl SideEvidence {
         if !sample.included_in(side, through, &record.epochs.value_through, &applied)
             || record.epochs.model_sha256 != record.decision.model_sha256
         { return; }
-        if record.plan.commands.is_empty() {
-            self.first_keep_sequence.get_or_insert(sequence);
-            self.pending_keeps = self.pending_keeps.saturating_add(1);
-            return;
-        }
-        self.linked_plans = self.linked_plans.saturating_add(1);
-        self.last_consumed = Some(Consumption {
-            first_keep_sequence: self.first_keep_sequence.take(),
-            intervening_keeps: std::mem::take(&mut self.pending_keeps),
-            sample: self.pending.take().expect("pending sample"),
+        let read = || DecisionRead {
             decision_sequence: sequence, epochs: record.epochs.clone(), execution_through: through.clone(),
             applied, advantage: record.decision.evaluated[chosen].score,
             matured_outcomes: [None, None],
             commands: record.plan.commands.iter().map(|c| CommandEvidence {
                 id: c.id, action: c.action.clone(), receipt: None, attempted_ns: None, sent_ns: None, status: None,
             }).collect(),
+        };
+        if record.plan.commands.is_empty() {
+            self.first_keep.get_or_insert_with(read);
+            self.pending_keeps = self.pending_keeps.saturating_add(1);
+            return;
+        }
+        self.linked_plans = self.linked_plans.saturating_add(1);
+        self.last_consumed = Some(Consumption {
+            first_keep: self.first_keep.take(),
+            intervening_keeps: std::mem::take(&mut self.pending_keeps),
+            sample: self.pending.take().expect("pending sample"),
+            plan: read(),
         });
     }
 }
@@ -2921,8 +2931,15 @@ impl DecisionLabels {
 
     fn mature(&mut self, label: DecisionLabel, refused: bool, cash: [Option<Interval>;2], state: &State, cut: (u64, [u8; 32]), queue_forgetting: &mut Forgetting) {
         for evidence in &mut self.sides {
+            // A Keep label can mature on either side of the first command.
+            if let Some(keep) = &mut evidence.first_keep {
+                keep.record_maturity(&label, cash, cut.0);
+            }
             if let Some(link) = &mut evidence.last_consumed {
-                link.record_maturity(&label, cash, cut.0);
+                if let Some(keep) = &mut link.first_keep {
+                    keep.record_maturity(&label, cash, cut.0);
+                }
+                link.plan.record_maturity(&label, cash, cut.0);
             }
         }
         if !label.endpoint_interrupted
@@ -3818,7 +3835,7 @@ impl DecisionLabels {
         }
         for side in &mut self.sides {
             if let Some(link) = &mut side.last_consumed {
-                for cmd in &mut link.commands {
+                for cmd in &mut link.plan.commands {
                     if let Some(intent) = after.commands.get(&cmd.id) {
                         cmd.attempted_ns = intent.attempted_ns;
                         cmd.sent_ns = intent.sent_ns;

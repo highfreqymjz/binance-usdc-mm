@@ -459,6 +459,12 @@ fn fee_calibration_requires_the_frozen_identity() {
     assert!(fee.with_fee_residual_law(&law).is_err());
     law.schedule = Some(fee.schedule_identity());
     assert_eq!(fee.with_fee_residual_law(&law).unwrap(), fee);
+    law.observed_mean_rate = Interval::point(0.00001);
+    let cut = FeeCut { maker: fee, until_ns: None, taker_rate: 200 };
+    let (maker, taker) = cut.valuation(&law).unwrap();
+    assert_eq!(maker.fee_residual_rate, law.observed_mean_rate);
+    assert_eq!(taker, MakerFee { rate_millibp: 200, ..fee });
+    assert!((FeeCut { taker_rate: -1, ..cut }).valuation(&law).is_err());
     law.schedule.as_mut().unwrap().version = 1;
     assert!(fee.with_fee_residual_law(&law).is_err());
     let mut old = serde_json::to_value(fee.schedule_identity()).unwrap();
