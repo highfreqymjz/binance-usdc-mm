@@ -12,6 +12,7 @@ struct Impact {
     // absorbs the entire packet, including every other label's effect.
     stopped: bool,
     service: [u64; 2],
+    swept: [bool; 2],
     touch: [u64; 2],
     away: [u64; 2],
     delta: [i64; 2],
@@ -22,7 +23,7 @@ impl Impact {
         if mark.condition != condition || !mark.observed || mark.phase.is_some() {
             return Err("Unknown: joint packet projection not closed".into());
         }
-        let mut x = Self::default();
+        let mut x = Self { swept: mark.swept, ..Self::default() };
         for &c in &mark.changes {
             match c {
                 Change::Serve { side, lots, .. } => x.service[side] = lots,
@@ -48,6 +49,7 @@ impl Impact {
             });
         }
         for i in 0..2 {
+            self.swept[i] |= rhs.swept[i];
             self.service[i] = self.service[i]
                 .saturating_add(rhs.service[i])
                 .min(caps.service[i]);
@@ -121,7 +123,7 @@ impl Impact {
             return Ok(None);
         }
         changes.push(Change::EconomicBbo(Some(next)));
-        Ok(Some(JointMark { cash_exit: false, driver: 0, demand_delta: [0; 2],
+        Ok(Some(JointMark { cash_exit: false, swept: self.swept, driver: 0, demand_delta: [0; 2],
             probability,
             changes,
             condition: core.market,
@@ -332,4 +334,15 @@ pub(super) fn compose(
         marks,
     });
     Ok(stopped)
+}
+
+#[test]
+fn compound_service_aggregates_once_and_preserves_strict_sweeps() {
+    let caps = Impact { service: [9,8], ..Impact::default() };
+    let a = Impact { service: [2,1], ..Impact::default() };
+    let b = Impact { service: [2,8], swept: [false,true], ..Impact::default() };
+    let total = a.add(b,&caps).unwrap();
+    assert_eq!(total.service,[4,8]);
+    assert_eq!(total.swept,[false,true]);
+    assert!(total == b.add(a,&caps).unwrap());
 }

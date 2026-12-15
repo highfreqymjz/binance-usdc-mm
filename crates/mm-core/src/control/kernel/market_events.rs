@@ -129,7 +129,7 @@ impl MarkUpdateLaw {
     fn event(&self, bbo: [i64; 2], condition: usize) -> Result<PredictedEvent> {
         let mut marks = Vec::with_capacity(self.bases.len());
         self.visit(bbo, |exact_atoms, share| {
-            marks.push(JointMark { cash_exit: false, driver: 0, demand_delta: [0; 2],
+            marks.push(JointMark { cash_exit: false, swept: [false; 2], driver: 0, demand_delta: [0; 2],
                 probability: share,
                 changes: vec![Change::OfficialMark { exact_atoms }],
                 condition,
@@ -678,12 +678,15 @@ struct GrowthKey {
 
 /// Largest integer expansion of the price envelope certified free of
 /// liquidation, or None if even the starting band cannot be certified.
-/// The caller excludes fee or funding debits to surviving collateral.
+/// Funding must be absent. Debit all fees to each surviving lot. This
+/// deliberately overcharges multi-lot positions but remains valid after
+/// any sequence of pro-rata reductions, additions and reversals.
 /// The bound is per LOT, in integer settlement atoms, as in collateral_fill.
 /// A partial reduction preserves an integer per-lot lower bound even after
 /// flooring. A reversal resets the basis before the new opening.
 fn solvent_radius(
     contract: &crate::contracts::Contract, basis_low: i128, q: i64, peak: i64, floor: i64, cap: i64,
+    debit: impl Fn(i64) -> Option<i128>,
 ) -> Option<i64> {
     let lot = contract.units().lot;
     let leverage = i128::from(contract.account_policy.leverage);
@@ -699,7 +702,7 @@ fn solvent_radius(
         if lo <= 0 || contract.notional(hi, peak).ok()? >= first.cap { return Some(false); }
         let low = contract.notional(lo, lot).ok()?;
         let high = contract.notional(hi, lot).ok()?;
-        let requirement = crate::risk::maintenance(high, &contract.maintenance).ok()?;
+        let requirement = crate::risk::maintenance(high, &contract.maintenance).ok()?.checked_add(debit(hi)?)?;
         // At most n * ceil(rate * high) maintenance for n lots.
         let margin = low / leverage;
         let mut long = margin.checked_sub(high)?;
@@ -1408,7 +1411,7 @@ impl ProductionLaw<'_> {
         }
         let law = self.phases[0].as_ref().map_err(|reason| unknown(reason))?;
         let current = law.phases.get(usize::from(reduce.phase)).ok_or("reduction phase outside its law")?;
-        let mark = |changes: Vec<Change>, observed: bool| JointMark { cash_exit: false, driver: 0, demand_delta: [0; 2],
+        let mark = |changes: Vec<Change>, observed: bool| JointMark { cash_exit: false, swept: [false; 2], driver: 0, demand_delta: [0; 2],
             probability: 1.0, changes, condition: state.core.market, phase: None, observed,
         };
         let accept = current.answer[0] + current.answer[1];
@@ -1475,7 +1478,7 @@ pub(crate) fn reduction_marks(
     let requested = command.replacement.ok_or("joint reduction lacks its size")?;
     let reducible = if side == 1 { state.core.inventory.max(0) } else { state.core.inventory.min(0) };
     let lots = requested.lots.min(reducible.unsigned_abs());
-    let mark = |probability: f64, changes: Vec<Change>| JointMark { cash_exit: false, driver: 0, demand_delta: [0; 2],
+    let mark = |probability: f64, changes: Vec<Change>| JointMark { cash_exit: false, swept: [false; 2], driver: 0, demand_delta: [0; 2],
         probability, changes, condition: state.core.market, phase: None, observed: true,
     };
     // A competing execution can exhaust the position before the IOC
@@ -1577,7 +1580,7 @@ pub(crate) fn reduction_settlement(
     let Some(rate) = law.rate() else {
         return Err("an executed reduction awaits a report the law always gives at once".into());
     };
-    Ok(Some(PredictedEvent { rate, marks: vec![JointMark { cash_exit: false, driver: 0, demand_delta: [0; 2],
+    Ok(Some(PredictedEvent { rate, marks: vec![JointMark { cash_exit: false, swept: [false; 2], driver: 0, demand_delta: [0; 2],
         probability: 1.0,
         changes: vec![Change::Receipt { side, command: command.id }],
         condition: state.core.market,
@@ -1900,18 +1903,6 @@ impl ProductionLaw<'_> {
         let ConditionRow::Built { trades, .. } = row else { unreachable!() };
         let bbo = bbo_ticks(state, self.tick_atoms, "a trade's marks")?;
         let projected = projected_ns.is_some();
-        // A packet shares one latent queue. Do not multiply per-label
-        // guarantees when several labels can serve it simultaneously.
-        let mut exposure = [None; 2];
-        if let Some(ns) = projected_ns && self.market.packet_sizes.last().is_none_or(|p| p.0 == 1) {
-            for (side, slot) in exposure.iter_mut().enumerate() {
-                if let Some(order) = state.core.orders[side] {
-                    let (joins, deaths) = self.level_rates(side)?;
-                    let odds = self.queue.ok_or("missing FIFO removal law")?.ahead_odds;
-                    *slot = Some(fifo_window::Exposure::new(order.ahead,order.remaining,ns,joins,deaths,odds)?);
-                }
-            }
-        }
         for (index, transition) in trades.iter().enumerate().filter(|(_, transition)| transition.rate > 0.0) {
             let resting = match self.aggressor.get(transition.channel) {
                 Some(1) => 1,
@@ -1969,7 +1960,6 @@ impl ProductionLaw<'_> {
                 // entire prefix on each append makes a linear support
                 // look quadratic and can exhaust the first Post row.
                 let begin = event_marks.len();
-                let mut censored = 0.;
                 for (mark, probability) in &shares.marks {
                     let driver = event_marks.len() + 1;
                     if probability.width() > 64.0 * f64::EPSILON {
@@ -1987,8 +1977,7 @@ impl ProductionLaw<'_> {
                     // If a held remainder could cross the projected price,
                     // normalisation itself can depend on the unseen queue.
                     // Never take a favourable subset of such a class.
-                    if same && (exposure[resting].is_none()
-                        || (resting == 0 && next[1] <= print_ticks)
+                    if same && ((resting == 0 && next[1] <= print_ticks)
                         || (resting == 1 && next[0] >= print_ticks))
                     {
                         event_marks.truncate(begin);
@@ -2144,16 +2133,12 @@ impl ProductionLaw<'_> {
                             return Err("Unknown: conditional service probability underflow".into());
                         }
                         let raw = probability.midpoint() * service_probability;
-                        let retained = if same {
-                            let floor = exposure[resting].ok_or("missing FIFO exposure")?.retained(served)?;
-                            if floor == 1. { raw } else {
-                                Interval::point(raw).scale(floor)?.lower.max(0.)
-                            }
-                        } else { raw };
-                        censored += raw - retained;
-                        if retained == 0. { continue; }
-                        event_marks.push(JointMark { cash_exit: false, driver, demand_delta: [mark.bid_change_ticks, mark.ask_change_ticks],
-                            probability: retained,
+                        if raw == 0. { continue; }
+                        let mut swept = [false; 2];
+                        swept[resting] = projected && state.core.orders[resting]
+                            .is_some_and(|order| beyond(resting,print_ticks,order.price_ticks));
+                        event_marks.push(JointMark { cash_exit: false, swept, driver, demand_delta: [mark.bid_change_ticks, mark.ask_change_ticks],
+                            probability: raw,
                             changes,
                             condition: transition.successor,
                             phase: None,
@@ -2172,12 +2157,9 @@ impl ProductionLaw<'_> {
                 if !(identified > 0.0) {
                     return Err("Unknown: no identified print of this trade quantity carries a mark".into());
                 }
-                let class = identified + censored;
-                if !(class > 0. && class.is_finite()) { return Err("invalid FIFO class mass".into()); }
-                identified_share += share * (identified / class);
-                unresolved_share += share * (censored / class);
+                identified_share += share;
                 for mark in marks {
-                    let mass = mark.probability * (share / class);
+                    let mass = mark.probability * (share / identified);
                     if mark.probability > 0. && share > 0. && mass == 0. {
                         return Err("Unknown: unresolved print intensity".into());
                     }
@@ -2249,7 +2231,7 @@ impl ProductionLaw<'_> {
             }
             kept += share;
             changes.push(Change::EconomicBbo(Some(bbo_atoms(next, self.tick_atoms)?)));
-            marks.push(JointMark { cash_exit: false, driver: 0, demand_delta: [0; 2], probability: share, changes,
+            marks.push(JointMark { cash_exit: false, swept: [false; 2], driver: 0, demand_delta: [0; 2], probability: share, changes,
                 condition: state.core.market, phase: None, observed: true,
             });
         }
@@ -2304,7 +2286,7 @@ impl ProductionLaw<'_> {
             }
             if rate > 0.0 {
                 let (from_ahead, _) = super::joint_fill::lot_removal_split(order.ahead, 0, law.ahead_odds)?;
-                out.push(PredictedEvent { rate, marks: vec![JointMark { cash_exit: false, driver: 0, demand_delta: [0; 2],
+                out.push(PredictedEvent { rate, marks: vec![JointMark { cash_exit: false, swept: [false; 2], driver: 0, demand_delta: [0; 2],
                     probability: from_ahead,
                     changes: vec![Change::RemoveAhead { side, price_ticks: order.price_ticks, lots: 1 }],
                     condition: state.core.market,
@@ -2344,7 +2326,7 @@ impl ProductionLaw<'_> {
             if state.core.awaiting_receipt[side].is_some() {
                 let rate: f64 = current.answer.iter().sum();
                 if rate > 0.0 {
-                    out.push(PredictedEvent { rate, marks: vec![JointMark { cash_exit: false, driver: 0, demand_delta: [0; 2],
+                    out.push(PredictedEvent { rate, marks: vec![JointMark { cash_exit: false, swept: [false; 2], driver: 0, demand_delta: [0; 2],
                         probability: 1.0,
                         changes: vec![Change::Receipt { side, command: command.id }],
                         condition: state.core.market,
@@ -2367,7 +2349,7 @@ impl ProductionLaw<'_> {
                             if let Some(largest) = self.level_law_atoms {
                                 largest.fetch_max(law.len(), std::sync::atomic::Ordering::Relaxed);
                             }
-                            let marks = law.into_iter().map(|(changes, probability)| JointMark { cash_exit: false, driver: 0, demand_delta: [0; 2],
+                            let marks = law.into_iter().map(|(changes, probability)| JointMark { cash_exit: false, swept: [false; 2], driver: 0, demand_delta: [0; 2],
                                 probability, changes, condition: state.core.market, phase: Some(answered), observed: true,
                             }).collect();
                             out.push(PredictedEvent { rate, marks });
@@ -2375,7 +2357,7 @@ impl ProductionLaw<'_> {
                         }
                         _ => unreachable!(),
                     };
-                    out.push(PredictedEvent { rate, marks: vec![JointMark { cash_exit: false, driver: 0, demand_delta: [0; 2],
+                    out.push(PredictedEvent { rate, marks: vec![JointMark { cash_exit: false, swept: [false; 2], driver: 0, demand_delta: [0; 2],
                         probability: 1.0,
                         changes: vec![Change::Resolve { side, command: command.id, effect }],
                         condition: state.core.market,
@@ -2387,7 +2369,7 @@ impl ProductionLaw<'_> {
             if current.advance > 0.0 {
                 let mut phases = state.phase;
                 phases[side] = u8::try_from(phase + 1).map_err(|_| "command phase overflow")?;
-                out.push(PredictedEvent { rate: current.advance, marks: vec![JointMark { cash_exit: false, driver: 0, demand_delta: [0; 2],
+                out.push(PredictedEvent { rate: current.advance, marks: vec![JointMark { cash_exit: false, swept: [false; 2], driver: 0, demand_delta: [0; 2],
                     probability: 1.0, changes: Vec::new(), condition: state.core.market, phase: Some(phases), observed: false,
                 }] });
             }
@@ -2570,7 +2552,7 @@ impl ProductionLaw<'_> {
             }
             let law = self.report.ok_or("Unknown: no fill report clock")?;
             let rate = law.rate().ok_or("an unreported fill under a law whose reports all come with the print")?;
-            out.push(PredictedEvent { rate, marks: vec![JointMark { cash_exit: false, driver: 0, demand_delta: [0; 2],
+            out.push(PredictedEvent { rate, marks: vec![JointMark { cash_exit: false, swept: [false; 2], driver: 0, demand_delta: [0; 2],
                 probability: 1.0, changes: vec![Change::Report { side }], condition: state.core.market, phase: None, observed: true,
             }] });
         }
@@ -2658,7 +2640,7 @@ impl ProductionLaw<'_> {
             let Some(level) = state.core.touch_lots[side] else { continue };
             let (addition, removal) = self.level_rates(side)?;
             let bbo = bbo_ticks(state, self.tick_atoms, "a displayed level")?;
-            let mark = |changes: Vec<Change>| JointMark { cash_exit: false, driver: 0, demand_delta: [0; 2],
+            let mark = |changes: Vec<Change>| JointMark { cash_exit: false, swept: [false; 2], driver: 0, demand_delta: [0; 2],
                 probability: 1.0, changes, condition: state.core.market, phase: None, observed: true,
             };
             if addition > 0.0 {
@@ -2713,7 +2695,7 @@ impl ProductionLaw<'_> {
             if !(removal.is_finite() && removal >= 0.0 && addition.is_finite() && addition >= 0.0) {
                 return Err("depth level rates are not rates".into());
             }
-            let mark = |changes: Vec<Change>| JointMark { cash_exit: false, driver: 0, demand_delta: [0; 2],
+            let mark = |changes: Vec<Change>| JointMark { cash_exit: false, swept: [false; 2], driver: 0, demand_delta: [0; 2],
                 probability: 1.0, changes, condition: state.core.market, phase: None, observed: true,
             };
             if addition > 0.0 {
@@ -2978,12 +2960,57 @@ fn merge_identical(marks: &mut Vec<JointMark>, work: &mut dyn SolverWork) -> Res
     Ok(())
 }
 
-/// Stop on the right of the known joint print, before any independent
-/// depth redraw. A vacated price can move again; it is not a known close.
-/// In an explicit FIFO row let complete() resolve that move. In a projected
-/// row even the last external lot may be hidden, so retain the full jump.
+/// A filled order can leave an empty touch. When the projected queue
+/// hides whether the last external lot survives, keep both possibilities.
+/// A single outward move has the same expansion bound as a cancellation.
+fn vacancy_side(core: &super::joint_fill::State, tick: i64) -> Option<usize> {
+    let best = core.economic_bbo_atoms?;
+    (0..2).find(|&side| core.orders[side].is_none()
+        && core.unreported[side].is_some_and(|r| r.view.price_ticks.checked_mul(tick) == Some(best[side])))
+}
+
+fn vacancy_support(law: &ShiftLaw, best: [i64;2], work: &mut dyn SolverWork) -> Result<[bool;2]> {
+    let mut seen = [false;2];
+    work.charge(law.marks.len())?;
+    for &([bid,ask], mass) in &law.marks {
+        if mass <= 0. { continue; }
+        if bid < 0 && ask == 0 {
+            if best[0].saturating_add(bid) <= 0 { return Ok([false;2]); }
+            seen[0] = true;
+        }
+        if ask > 0 && bid == 0 {
+            if best[1].checked_add(ask).is_none() { return Ok([false;2]); }
+            seen[1] = true;
+        }
+    }
+    Ok(seen)
+}
+
+/// All labels in a packet see ONE queue per side. The compound operator
+/// has already aggregated service before clipping. Apply the FIFO bound
+/// exactly once per side, and use the union bound across the two sides.
+fn packet_retained(mark: &JointMark, exposure: &[Option<fifo_window::Exposure>;2]) -> Result<f64> {
+    let mut floor = [1.;2];
+    let mut seen = [false;2];
+    for change in &mark.changes {
+        if let Change::Serve { side, lots, .. } = *change {
+            if seen[side] { return Err("unaggregated packet service".into()); }
+            seen[side] = true;
+            if !mark.swept[side] {
+                floor[side] = exposure[side].ok_or("missing FIFO exposure")?.retained(lots)?;
+            }
+        }
+    }
+    if floor[0] == 1. { return Ok(floor[1]); }
+    if floor[1] == 1. { return Ok(floor[0]); }
+    Ok(Interval::point(floor[0]).sub(Interval::point(1.).sub(Interval::point(floor[1]))?)?.lower.max(0.))
+}
+
+/// Stop after the identified execution and before independent redraws.
+/// Explicit rows still use complete() for known vacancies. Projected
+/// rows require one supported outward move or retain the left limit.
 fn mark_cash_exits(state: &ModelState, event: &mut PredictedEvent,
-    projected: bool, work: &mut dyn SolverWork,
+    projected: bool, away: [bool;2], tick: i64, exposure: &[Option<fifo_window::Exposure>;2], work: &mut dyn SolverWork,
 ) -> Result<f64> {
     if event.rate == 0. && event.marks.is_empty() { return Ok(0.); }
     normalize(&event.marks)?;
@@ -2996,13 +3023,25 @@ fn mark_cash_exits(state: &ModelState, event: &mut PredictedEvent,
         }
         let next = state_after_mark(state, mark)?;
         let after = next.economic_bbo_atoms.ok_or("public mark lost best")?;
+        if projected {
+            let floor = packet_retained(mark, exposure)?;
+            if floor < 1. {
+                let retained = Interval::point(mark.probability).scale(floor)?.lower.max(0.);
+                lost += mark.probability - retained;
+                mark.probability = retained;
+            }
+        }
         let vacated = (0..2).any(|i| before[i] == after[i] && next.orders[i].is_none()
             && (next.touch_lots[i] == Some(0) || (projected && state.core.orders[i].is_some())));
-        if vacated && projected {
+        let supported = projected && vacancy_side(&next,tick).is_some_and(|i|
+            away[i] && before[i] == after[i] && state.core.orders[i].is_some()
+            && !(before[1-i] == after[1-i] && next.orders[1-i].is_none()
+                && (next.touch_lots[1-i] == Some(0) || state.core.orders[1-i].is_some())));
+        if vacated && projected && !supported {
             lost += mark.probability;
             mark.probability = 0.;
         } else {
-            mark.cash_exit = !vacated && (projected || before != after);
+            mark.cash_exit = supported || (!vacated && (projected || before != after));
         }
     }
     if lost == 0. { return Ok(0.); }
@@ -3010,8 +3049,14 @@ fn mark_cash_exits(state: &ModelState, event: &mut PredictedEvent,
     let kept = event.marks.iter().map(|m| m.probability).sum::<f64>();
     let stopped = event.rate * (lost / (kept + lost));
     let rate = event.rate * (kept / (kept + lost));
-    if !(stopped.is_finite() && stopped > 0.) || (kept > 0. && rate == 0.) {
-        return Err("Unknown: vacated price intensity out of range".into());
+    if stopped == 0. || rate == 0. {
+        // The complete original clock is representable. Retain it on
+        // the unknown branch if either positive child would underflow.
+        event.marks.clear();
+        return Ok(std::mem::replace(&mut event.rate, 0.));
+    }
+    if !stopped.is_finite() || !rate.is_finite() {
+        return Err("Unknown: projected intensity out of range".into());
     }
     event.rate = rate;
     for m in &mut event.marks { m.probability /= kept; }
@@ -3043,7 +3088,7 @@ fn stop_double_redraw(event: &mut PredictedEvent, best: [i64; 2]) -> Result<f64>
 #[cfg(test)]
 #[test]
 fn double_redraw_conserves_clock_and_preserves_one_sided_marks() {
-    let mark = |next, probability| JointMark { cash_exit: false, driver: 0, demand_delta: [0; 2], probability,
+    let mark = |next, probability| JointMark { cash_exit: false, swept: [false; 2], driver: 0, demand_delta: [0; 2], probability,
         changes: vec![Change::EconomicBbo(Some(next))], condition: 0, phase: None, observed: true };
     let mut event = PredictedEvent { rate: 8., marks: vec![mark([8,10],0.25), mark([9,11],0.75)] };
     assert_eq!(stop_double_redraw(&mut event,[9,10]).unwrap(), 0.);
@@ -3228,10 +3273,16 @@ impl ProductionLaw<'_> {
         // closes the entire position. collateral_fill resets the basis at
         // zero. The fee is cash, never a debit to surviving collateral.
         let single = passive_only && peak == contract.units().lot;
-        let radius = if rate == 0.0 && release.economics.pricing.maker_fee.exact_zero()
-            && (taker.exact_zero() || single) && clearance > 0
-        {
-            basis_low.and_then(|low| solvent_radius(contract, low, q, peak, floor, cap))
+        let maker = release.economics.pricing.maker_fee;
+        let radius = if rate == 0.0 && clearance > 0 && basis_low.is_some() && floor > 0 {
+            work.charge(floor.ilog2() as usize + 2)?;
+            let debit = |price| {
+                let unit = Interval::from_integer(contract.notional(price, 1).ok()?).div_positive(money).ok()?;
+                let passive = maker.collateral_debit(price, unit, money, opening, false)?;
+                if single { return Some(passive); }
+                passive.checked_add(taker.collateral_debit(price, unit, money, reduced, true)?)
+            };
+            basis_low.and_then(|low| solvent_radius(contract, low, q, peak, floor, cap, debit))
         } else { None };
         // Without forced closure the first protective reduction reserves
         // every same-side remainder and refuses any opposite commitment.
@@ -3327,7 +3378,7 @@ impl ProductionLaw<'_> {
         // and a fill cannot consume the same lot. A protective execution
         // retires the remaining unit, so its subsequent vacate cannot
         // reprice any inventory. Retain the full bound after any shift.
-        let no_shift = if window.single_switch && passive_only && touch
+        let no_shift = if window.single_switch && passive_only && touch && maker.exact_zero()
             && growth.static_print && peak == contract.units().lot
             && radius.is_some_and(|r| i128::from(r) >= (fills + reduction_limit) * i128::from(growth.answer_step))
         {
@@ -3487,6 +3538,14 @@ impl ProductionLaw<'_> {
             return Ok(Some(BoundaryCertificate { moments: RewardMoments::deterministic(Interval::point(0.0))? }));
         }
         let Some(mut growth) = self.committed_boundary(state, window, release, work)? else { return Ok(None) };
+        if state.resolved_exit && vacancy_side(&state.core,self.tick_atoms).is_some() {
+            // Already paid execution cash at the pre-completion mid.
+            // Include zero or one outward completion now, even at t=0.
+            // The running range bound covers repricing AND fee expansion.
+            growth.flat = false;
+            growth.lower = Interval::point(growth.lower).sub(Interval::point(growth.answer_slope))?.lower;
+            growth.upper = Interval::point(growth.upper).add(Interval::point(growth.answer_slope))?.upper;
+        }
         if state.print_exit && !state.resolved_exit {
             if !self.censored_post(state, work)? { return Ok(None); }
             // The packet has already occurred. Charge one complete
@@ -3668,8 +3727,24 @@ impl ProductionLaw<'_> {
         let trade_end = out.len();
         stopped += self.shifts(state, out, opening)?;
         if projected || compress_redraw {
+            // A packet shares one latent queue. Do not multiply per-label
+            // guarantees when several labels can serve it simultaneously.
+            let mut exposure = [None; 2];
+            if let Some(ns) = projected_ns {
+                for (side, slot) in exposure.iter_mut().enumerate() {
+                    if let Some(order) = state.core.orders[side] {
+                        let (joins, deaths) = self.level_rates(side)?;
+                        let odds = self.queue.ok_or("missing FIFO removal law")?.ahead_odds;
+                        *slot = Some(fifo_window::Exposure::new(order.ahead,order.remaining,ns,joins,deaths,odds)?);
+                    }
+                }
+            }
+            let away = if projected && state.core.orders.iter().any(Option::is_some) {
+                vacancy_support(self.shift.as_ref().map_err(|reason| unknown(reason))?,
+                    bbo_ticks(state,self.tick_atoms,"opening vacancy")?,work)?
+            } else { [false;2] };
             for event in &mut out[first_trade..] {
-                stopped += mark_cash_exits(state, event, projected, work)?;
+                stopped += mark_cash_exits(state, event, projected, away, self.tick_atoms, &exposure, work)?;
             }
         } else if opening && state.core.touch_lots.iter().all(Option::is_some) {
             // Both new best depths would be drawn independently. Stop
@@ -3692,7 +3767,7 @@ impl ProductionLaw<'_> {
                 work.charge(law.bases.len())?;
                 law.visit(bbo, |_, _| {})?;
                 out.push(PredictedEvent { rate: law.rate, marks: vec![JointMark {
-                    cash_exit: true, driver: 0, demand_delta: [0; 2], probability: 1.,
+                    cash_exit: true, swept: [false; 2], driver: 0, demand_delta: [0; 2], probability: 1.,
                     changes: vec![], condition: state.core.market, phase: None, observed: false,
                 }] });
             } else {
@@ -3742,6 +3817,11 @@ impl ProductionLaw<'_> {
                 });
                 if lost == 0.0 { continue; }
                 let kept: f64 = event.marks.iter().map(|m| m.probability).sum();
+                if kept == 0. && event.marks.is_empty() {
+                    stopped += rate;
+                    event.rate = 0.;
+                    continue;
+                }
                 if !(kept > 0.0) { return Err("Unknown: no representable print clock".into()); }
                 stopped = rate.mul_add(lost / (kept + lost), stopped);
                 event.rate = rate * (kept / (kept + lost));
@@ -3821,8 +3901,12 @@ mod marked_opening_tests {
         }, [0; 2])
     }
 
+    fn deterministic() -> [Option<fifo_window::Exposure>;2] {
+        [Some(fifo_window::Exposure::new(3,2,0,1.,1.,1.).unwrap());2]
+    }
+
     fn print(service: u64, price: [i64; 2], p: f64) -> JointMark {
-        JointMark { cash_exit: false, driver: 1, demand_delta: [0; 2], probability: p,
+        JointMark { cash_exit: false, swept: [false; 2], driver: 1, demand_delta: [0; 2], probability: p,
             changes: vec![Change::Serve { side: 0, price_ticks: 100, lots: service },
                 Change::EconomicBbo(Some(price))], condition: 0, phase: None, observed: true }
     }
@@ -3833,7 +3917,7 @@ mod marked_opening_tests {
             for service in 0..12 {
                 let state = bid(ahead);
                 let mut event = PredictedEvent { rate: 7., marks: vec![print(service, [100,102], 1.)] };
-                assert_eq!(mark_cash_exits(&state, &mut event, false, &mut 100usize).unwrap(), 0.);
+                assert_eq!(mark_cash_exits(&state, &mut event, false, [false;2], 1, &deterministic(), &mut 100usize).unwrap(), 0.);
                 assert!(event.marks[0].cash_exit);
                 let post = state_after_mark(&state, &event.marks[0]).unwrap();
                 let fill = service.saturating_sub(ahead).min(2);
@@ -3846,10 +3930,61 @@ mod marked_opening_tests {
     }
 
     #[test]
+    fn projected_packet_intersects_sides_without_independence() {
+        let queue = fifo_window::Exposure::new(3,2,100_000_000,1.,0.1,1.).unwrap();
+        let exposure = [Some(queue);2];
+        let p = queue.retained(4).unwrap();
+        assert!(p > 0.5 && p < 1.);
+        let mut m = print(4,[100,101],1.);
+        assert_eq!(packet_retained(&m,&exposure).unwrap(),p);
+        m.changes.push(Change::Serve {side:1,price_ticks:101,lots:4});
+        let both = packet_retained(&m,&exposure).unwrap();
+        assert!(both <= 2.*p-1. && both > 2.*p-1.-1e-12 && both < p*p);
+        m.swept[1] = true;
+        assert_eq!(packet_retained(&m,&exposure).unwrap(),p);
+        m.changes.push(Change::Serve {side:0,price_ticks:100,lots:1});
+        assert!(packet_retained(&m,&exposure).is_err());
+    }
+
+    #[test]
+    fn projected_packet_preserves_total_intensity_and_conditional_fill() {
+        let state = bid(3);
+        let queue = fifo_window::Exposure::new(3,2,100_000_000,1.,0.1,1.).unwrap();
+        let mut e = PredictedEvent { rate:8.,marks:vec![print(4,[100,101],0.75),print(5,[99,101],0.25)] };
+        e.marks[1].swept[0] = true;
+        let lost = mark_cash_exits(&state,&mut e,true,[false;2],1,&[Some(queue),None],&mut 100usize).unwrap();
+        assert!((lost+e.rate-8.).abs()<1e-12);
+        assert!((e.rate*e.marks[0].probability-6.*queue.retained(4).unwrap()).abs()<1e-12);
+        assert!((e.rate*e.marks[1].probability-2.).abs()<1e-12);
+        assert_eq!(state_after_mark(&state,&e.marks[0]).unwrap().inventory,1);
+        assert_eq!(state_after_mark(&state,&e.marks[1]).unwrap().inventory,2);
+    }
+
+    #[test]
+    fn vacancy_keeps_execution_and_does_not_reweight_the_sweep() {
+        let state = bid(3);
+        let mut e = PredictedEvent { rate: 8., marks: vec![
+            print(5,[100,101],0.75), print(5,[99,101],0.25)] };
+        let shift = ShiftLaw { rate: 1., marks: vec![([-1,0],1.)] };
+        let away = vacancy_support(&shift,[100,101],&mut 100usize).unwrap();
+        assert_eq!(away, [true,false]);
+        assert_eq!(mark_cash_exits(&state,&mut e,true,away,1,&deterministic(),&mut 100usize).unwrap(),0.);
+        assert_eq!(e.rate,8.);
+        assert_eq!(e.marks.len(),2);
+        for (i,m) in e.marks.iter().enumerate() {
+            let core = state_after_mark(&state,m).unwrap();
+            assert!(m.cash_exit);
+            assert_eq!(core.inventory,2);
+            assert_eq!(m.probability,[0.75,0.25][i]);
+            assert_eq!(vacancy_side(&core,1),[Some(0),None][i]);
+        }
+    }
+
+    #[test]
     fn projected_vacancy_never_transfers_mass_to_profitable_sweep() {
         let mut e = PredictedEvent { rate: 8., marks: vec![
             print(5,[100,101],0.75), print(5,[99,101],0.25)] };
-        assert_eq!(mark_cash_exits(&bid(3), &mut e, true, &mut 100usize).unwrap(), 6.);
+        assert_eq!(mark_cash_exits(&bid(3), &mut e, true, [false;2], 1, &deterministic(), &mut 100usize).unwrap(), 6.);
         assert_eq!(e.rate,2.);
         assert_eq!(e.marks.len(),1);
         assert_eq!(e.marks[0].probability,1.);
@@ -3862,7 +3997,7 @@ mod marked_opening_tests {
         for good in [1.,9.] {
             let mut e = PredictedEvent { rate: 10., marks: vec![
                 print(2,[100,102],good/10.),print(2,[98,100],(10.-good)/10.)] };
-            assert_eq!(mark_cash_exits(&state, &mut e, false, &mut 100usize).unwrap(),0.);
+            assert_eq!(mark_cash_exits(&state, &mut e, false, [false;2], 1, &deterministic(), &mut 100usize).unwrap(),0.);
             let mut edge = crate::control::value::reward_moments::RewardEdge::new(0);
             for m in &e.marks {
                 assert!(m.cash_exit);

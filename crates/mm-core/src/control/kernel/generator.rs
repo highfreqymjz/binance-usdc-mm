@@ -443,6 +443,9 @@ pub(crate) struct JointMark {
     /// Apply the mark and book execution before stopping, without drawing
     /// post-event depths, report delays or another policy action.
     pub cash_exit: bool,
+    /// Projected opening only. A strict through-print serves the entire
+    /// side for every possible hidden queue, including compound arrivals.
+    pub swept: [bool; 2],
     /// Positive ordinal of the external print before private service,
     /// depth and receipt splitting. Local to this event. Zero means
     /// unidentifiable (including compounded packets), hence no tilt.

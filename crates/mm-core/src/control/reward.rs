@@ -478,6 +478,24 @@ impl MakerFee {
         Interval::point(official.lower.abs().max(official.upper.abs()))
             .add(notional.scale(residual.lower.abs().max(residual.upper.abs()))?)
     }
+    /// Upper bound in integer settlement atoms, including separate rounding
+    /// on each possible partial fill. For a protective sweep the interval
+    /// evaluator also allows one full fee quantum per quantity atom.
+    pub(crate) fn collateral_debit(self, price: i64, unit: Interval, money: Interval,
+        volume: i128, sweep: bool) -> Option<i128>
+    {
+        if volume < 0 { return None; }
+        if volume == 0 || self.exact_zero() { return Some(0); }
+        let mut fee = self.absolute_fee_per_atom(price, unit).ok()?;
+        if sweep {
+            let quantum = Interval::point(1.).div_positive(Interval::from_integer(self.units_per_money)).ok()?;
+            fee = fee.add(quantum).ok()?;
+        }
+        let debit = fee.mul(money).ok()?.upper.ceil();
+        if !(debit >= 0. && debit < i128::MAX as f64) { return None; }
+        (debit as i128).checked_mul(volume)
+    }
+
     /// The fee law of the account's schedule usable at `now_ns`.
     pub fn new(contract: &crate::contracts::Contract, now_ns: u64) -> Result<Self> {
         let fees = contract.fee_schedule.as_ref()
@@ -621,5 +639,35 @@ impl MakerFee {
     pub fn split_lot(&self, price_ticks: i64) -> Option<Interval> {
         self.fee_per_atom(price_ticks.checked_mul(self.tick_atoms)?)?
             .mul(Interval::from_integer(i128::from(self.lot_atoms))).ok()
+    }
+}
+
+#[test]
+fn collateral_debit_encloses_every_split_at_the_fee_lattice() {
+    let money = Interval::point(100_000_000.);
+    for (finer,coarser) in [(1,100),(1,1),(100,1)] {
+        for rate in [-1000,0,1700,5000] {
+            let fee = MakerFee {
+                schedule_version: None, rate_millibp:rate, notional_multiplier:1,
+                tick_atoms:1, lot_atoms:1, finer, coarser, units_per_money:100_000_000*finer/coarser,
+                fee_residual_rate:Interval::point(0.),
+            };
+            let price = 103_497;
+            let unit = Interval::from_integer(price.into()).div_positive(money).unwrap();
+            for sweep in [false,true] {
+                if sweep && rate < 0 { continue; }
+                let debit = fee.collateral_debit(price,unit,money,12,sweep).unwrap();
+                let cost = |n:i64| {
+                    if n == 0 { return 0; }
+                    let amount = if sweep {
+                        fee.sweep_fee(unit.scale(n as f64).unwrap(),n).unwrap()
+                    } else { fee.split_lot(price).unwrap().scale(n as f64).unwrap() };
+                    amount.mul(money).unwrap().upper.ceil().max(0.) as i128
+                };
+                for k in 0..=12 { assert!(cost(k)+cost(12-k)<=debit); }
+                if rate == 0 { assert_eq!(debit,0); }
+                else { assert!(fee.collateral_debit(price,unit,money,i128::MAX,sweep).is_none()); }
+            }
+        }
     }
 }
