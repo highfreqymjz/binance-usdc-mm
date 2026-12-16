@@ -117,19 +117,6 @@ fn quota_admits(
     Ok(allowed)
 }
 
-/// Whether the mandate permits a plan's commands: the Amend and Cancel
-/// permissions (no economic Reduce). Sizes and capacities are the
-/// enumeration's (`cut_domain`); the engine's quote gate checks the rest
-/// through `legal`.
-fn mandate_permits(cut: &ControlInputs<'_>, plan: &Plan) -> bool {
-    plan.commands.iter().all(|command| match &command.action {
-        Action::Post { .. } => true,
-        Action::Amend { .. } => cut.amend_allowed,
-        Action::Cancel { .. } => cut.cancel_allowed,
-        Action::Reduce { .. } => false,
-    })
-}
-
 pub(crate) const POSITIVE_END: &str = "Anytime: positive utility, global ranking incomplete";
 /// Use the same outward endpoints for scheduling, selection and the WAL.
 fn arithmetic_bounds(score: &Score) -> Result<Interval> {
@@ -1415,7 +1402,10 @@ impl Cut {
     }
 }
 
-fn proposal(c: &ControlInputs<'_>, a: Proposal, b: &BookCut, first: usize) -> Result<Candidate> {
+fn proposal(
+    c: &ControlInputs<'_>, a: Proposal, b: &BookCut, first: usize,
+    working: [Option<&super::execution::OrderBelief>; 2],
+) -> Result<Candidate> {
     let count = usize::from(a[0].is_some()) + usize::from(a[1].is_some());
     let mut commands = Vec::with_capacity(count);
     let mut legs = Vec::with_capacity(count);
@@ -1425,10 +1415,7 @@ fn proposal(c: &ControlInputs<'_>, a: Proposal, b: &BookCut, first: usize) -> Re
     for s in [first,1-first] {
         let Some(p) = a[s] else { continue };
         let side = if s == 0 { 1 } else { -1 };
-        let old = c
-            .orders
-            .iter()
-            .find(|o| o.side == side && o.remaining_lots > 0);
+        let old = working[s];
         let (action, leg) = match (old, p.new) {
             (Some(o), None) => (
                 Action::Cancel {
@@ -2017,6 +2004,11 @@ pub(crate) fn select(
         let aligned = if s == 0 { c.inventory_lots } else { c.inventory_lots.saturating_neg() };
         reference.saturating_sub(aligned.max(0))
     });
+    // All proposals and their independent prefixes refer to these same
+    // generations. Dispatch order changes IDs, never the operation type.
+    let working = [1, -1].map(|side| c.orders.iter()
+        .find(|o| o.side == side && o.remaining_lots > 0));
+    let build = |a, first| proposal(c, a, &b, first, working);
     let resting = cut.old;
     let unchanged = |s: usize, l: Leg| resting[s].is_some_and(|o| o.k == l.k && o.n == l.n);
     let cancels = std::mem::take(&mut candidates);
@@ -2302,7 +2294,7 @@ pub(crate) fn select(
                     (!unchanged(s,leg)).then(|| Move::post(leg))
                 });
                 if pair == [None,None] { return Ok(None); }
-                let probe = proposal(c,pair,&b,order[0])?;
+                let probe = build(pair, order[0])?;
                 match legal(&probe,work) {
                     Ok(Some(_)) => Ok(Some(true)),
                     Ok(None) => Ok(None),
@@ -2455,8 +2447,11 @@ pub(crate) fn select(
                 singles[s].push((a[s].unwrap(), Standalone::Unchecked));
                 s
             });
-            let candidate = proposal(c, a, &b, first)?;
-            if !mandate_permits(c, &candidate.plan) {
+            if a.iter().enumerate().any(|(s, leg)| match leg {
+                None => false,
+                Some(m) if m.new.is_none() => !c.cancel_allowed,
+                Some(_) => working[s].is_some() && !c.amend_allowed,
+            }) {
                 row.0[4] = 1;
                 if let Some(s) = single {
                     evidence.single_illegal[s] += 1;
@@ -2548,7 +2543,7 @@ pub(crate) fn select(
                     }
                     result.omitted_count += 1;
                     if result.omitted.is_empty() {
-                        result.omitted.push((candidate, reason))
+                        result.omitted.push((build(a, first)?, reason))
                     }
                     continue;
                 }
@@ -2709,11 +2704,6 @@ pub(crate) fn select(
             // Pending envelopes use the lower endpoint itself. Keep the rate
             // check because a positive gain can underflow on division.
             let improves = score.lower > 0. && rate > 0.;
-            if improves && objective > economic_objective {
-                economic_objective = objective;
-                result.economic = Some(candidate.clone());
-                evidence.economic_gain_pico = fixed(value);
-            }
             let turnover = if moments.bounded { 0. } else { moments.maker_notional };
             let duration = (!moments.unobserved_service.contains(&true)
                 && moments.inventory_lot_seconds.is_finite()).then_some(moments.inventory_lot_seconds);
@@ -2735,7 +2725,8 @@ pub(crate) fn select(
             let trace_value = || if moments.bounded { None } else {
                 fixed(moments.net_cash).zip(fixed(value)).map(|(cash, gain)| [cash, gain])
             };
-            if !wins && !unresolved && !steers_search && result.valued_count > 1 {
+            let economic_best = improves && objective > economic_objective;
+            if !wins && !economic_best && !unresolved && !steers_search && result.valued_count > 1 {
                 if let Some(s) = single {
                     // Pricing survives pruning. A later pair must still prove
                     // the prefix legal before using its standalone evidence.
@@ -2744,6 +2735,14 @@ pub(crate) fn select(
                 row.0[4] = 20; // priced, admission not required
                 row.1 = trace_value();
                 continue;
+            }
+            // Allocate commands only for a retained target or an actual
+            // admission. Pruned standalone moves remain available by value.
+            let candidate = build(a, first)?;
+            if economic_best {
+                economic_objective = objective;
+                result.economic = Some(candidate.clone());
+                evidence.economic_gain_pico = fixed(value);
             }
             // Admission is downstream of pricing. A refused intention
             // cannot displace an already authorized single-side action.
@@ -2811,10 +2810,11 @@ pub(crate) fn select(
                         if prefix_checks[s].contains(&leg) { continue; }
                         let mut one = [None; 2];
                         one[s] = Some(leg);
-                        let plan = proposal(c, one, &b,s)?;
-                        let permitted = mandate_permits(c, &plan.plan)
-                            && quota_admits(c, &plan.plan, &mut capacity)?;
-                        if !permitted || legal(&plan, work).is_err() {
+                        // The pair passed the same permissions and each
+                        // window charges nonnegative additive costs. Prefix
+                        // inventory and margin still require a separate check.
+                        let plan = build(one, s)?;
+                        if legal(&plan, work).is_err() {
                             if finish(work, result) { break 'search; }
                             if work.refused_since(before) { return Err("Unknown: prefix work".into()); }
                             if let Some(entry) = prior { entry.1 = Standalone::Rejected; }
