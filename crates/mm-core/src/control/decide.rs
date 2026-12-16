@@ -428,6 +428,27 @@ pub(crate) fn origin_clocks<'a>(
     condition_cut(b, model, memory, features, command_clocks(model), None, None, minimum, inventory, working).map(|(clocks, _, _)| clocks)
 }
 
+// Pending support is an ordered union of integer intervals. Only the
+// scorer walks the ranks. It checks deadlines and charges visited paths.
+#[derive(Default)]
+struct RankSupport {
+    posterior: Vec<(i64,f64)>,
+    ranges: Vec<(i64,i64)>,
+    range_count: usize,
+}
+impl RankSupport {
+    fn len(&self) -> usize { self.posterior.len() + self.range_count }
+    fn iter(&self) -> impl Iterator<Item=(i64,f64)> + '_ {
+        self.posterior.iter().copied().chain(self.ranges.iter()
+            .flat_map(|&(lo,hi)| (lo..=hi).map(|z| (z,1.))))
+    }
+    fn modal(&self) -> Option<i64> {
+        // Unit support weights break ties at the last rank, as before.
+        self.ranges.last().map(|&(_,hi)| hi).or_else(||
+            self.posterior.iter().max_by(|x,y| x.1.total_cmp(&y.1)).map(|v| v.0))
+    }
+}
+
 struct Cut {
     first: usize,
     pair_handoff: [[f64;3];3],
@@ -440,9 +461,9 @@ struct Cut {
     q: Query,
     e: Economics,
     old: [Option<Leg>; 2],
-    queue: [Vec<(i64, f64)>; 2],
+    queue: [RankSupport; 2],
     robust_fifo: bool,
-    baseline: Option<Vec<KeepValue>>,
+    baseline: Option<RankPages<KeepValue>>,
     branches: BranchValues,
 }
 fn prepare(
@@ -650,7 +671,7 @@ fn prepare(
         ranks.push(atom);
         Ok(())
     };
-    let mut queue = [Vec::new(), Vec::new()];
+    let mut queue = [RankSupport::default(),RankSupport::default()];
     let mut unknown_rank = false;
     for pending in &c.pending {
         let s = usize::from(pending.side < 0);
@@ -738,7 +759,7 @@ fn prepare(
             }
             // The full obligation remains in DesiredState, capital and risk.
             // All ranks and all command outcomes give the same zero fill.
-            push_rank(&mut queue[s], (0, 1.), work)?;
+            push_rank(&mut queue[s].posterior, (0, 1.), work)?;
             continue;
         }
         if o.awaiting_entry() || (evidence.pending_dependency[s] && o.queue_ahead.is_none()) {
@@ -749,20 +770,21 @@ fn prepare(
             // Count the union before allocation. A deep one-price print may
             // be far larger than the order and the solver budget combined.
             let spans = q.locked_rank_changes(s,k,o.remaining_lots)?;
-            let count = spans.clone().fold(1usize, |n,(lo,hi)|
-                n.saturating_add(usize::try_from(hi-lo+1).unwrap_or(usize::MAX)));
+            let (count,intervals) = spans.clone().fold((1usize,1usize), |(n,m),(lo,hi)|
+                (n.saturating_add(usize::try_from(hi-lo+1).unwrap_or(usize::MAX)),m+1));
             if count > work.remaining() / q.paths().max(1) {
                 return Err("Unknown: pending FIFO rank budget".into());
             }
-            work.charge(count)?;
+            work.charge(intervals)?;
             unknown_rank |= count > 1;
-            work.reserve(count.checked_mul(std::mem::size_of::<(i64,f64)>())
-                .ok_or("Unknown: FIFO rank byte overflow")?)?;
-            queue[s].try_reserve_exact(count).map_err(|_| "Unknown: FIFO rank allocation")?;
-            queue[s].push((0,1.));
-            for (lo,hi) in spans {
-                queue[s].extend((lo..=hi).map(|z| (z,1.)));
-            }
+            super::inventory::reserve_solver_items::<(i64,i64)>(work,intervals)?;
+            queue[s].ranges.try_reserve_exact(intervals).map_err(|_| {
+                work.refuse(super::inventory::ResourceRefusal::Memory);
+                "Unknown: FIFO range allocation"
+            })?;
+            queue[s].ranges.push((0,0));
+            queue[s].ranges.extend(spans);
+            queue[s].range_count = count;
             evidence.fifo_classes[s] = count as u64;
             continue;
         }
@@ -780,38 +802,26 @@ fn prepare(
                 tail += w;
                 continue;
             }
-            push_rank(&mut queue[s], (z, w), work)?;
+            push_rank(&mut queue[s].posterior, (z, w), work)?;
         }
         if tail > 0. {
-            push_rank(&mut queue[s], (ceiling, tail), work)?;
+            push_rank(&mut queue[s].posterior, (ceiling, tail), work)?;
         }
         evidence.fifo_classes[s] = queue[s].len() as u64;
     }
     for s in 0..2 {
         if old[s].is_none() {
-            push_rank(&mut queue[s], (0, 1.), work)?;
+            push_rank(&mut queue[s].posterior, (0, 1.), work)?;
         }
     }
     let ranks = queue[0].len().checked_mul(queue[1].len()).ok_or("Unknown: FIFO product overflow")?;
-    let n = ranks.checked_mul(q.paths()).ok_or("Unknown: FIFO path product overflow")?;
+    ranks.checked_mul(q.paths()).ok_or("Unknown: FIFO path product overflow")?;
     let law = m
         .execution
         .confirmation_latency
         .as_ref()
         .ok_or("Unknown: command law")?;
-    let baseline = if taker.is_some() {
-        work.reserve(n.checked_mul(std::mem::size_of::<KeepValue>()).ok_or("Unknown: Keep byte overflow")?)?;
-        let mut cache = Vec::new();
-        cache.try_reserve_exact(n).map_err(|_| {
-            work.refuse(super::inventory::ResourceRefusal::Memory);
-            "Unknown: Keep workspace"
-        })?;
-        work.charge(n)?;
-        cache.resize_with(n, KeepValue::new);
-        Some(cache)
-    } else {
-        None
-    };
+    let baseline = taker.map(|_| RankPages::new(ranks,q.paths()));
     // Use the discounted private information actually behind ahead_odds.
     // Lifetime totals can stay positive after the published fit lost its data.
     let robust_fifo = unknown_rank || ranks > 1 && !m.execution.queue_removal.as_ref()
@@ -844,8 +854,43 @@ type Proposal = [Option<Move>; 2];
 /// submitted plan, determines every path moment at a fixed FIFO rank.
 /// One scan owns one cut, one calibrated law.
 type BranchResult = std::result::Result<Score, &'static str>;
+// A rank is a joint FIFO state. Allocate only reached pages. A single
+// rank's paths stay contiguous so Keep and proposal use identical weights.
+// Never initialize the rank product before checking the solver deadline.
+struct RankPages<T> {
+    pages: Vec<Vec<T>>,
+    ranks: usize,
+    width: usize,
+    per_page: usize,
+}
+impl<T> RankPages<T> {
+    fn new(ranks:usize,width:usize) -> Self {
+        let bytes = width.saturating_mul(std::mem::size_of::<T>()).max(1);
+        Self { pages: Vec::new(), ranks, width, per_page: (16384 / bytes).max(1) }
+    }
+    fn page(&mut self, rank:usize, work:&mut dyn SolverWork) -> Result<(&mut Vec<T>,usize)> {
+        let i = rank / self.per_page;
+        if rank >= self.ranks || i > self.pages.len() || self.width == 0 {
+            return Err("Unknown: nonsequential FIFO workspace".into());
+        }
+        if i == self.pages.len() {
+            let count = (self.ranks - i*self.per_page).min(self.per_page)
+                .checked_mul(self.width).ok_or("Unknown: FIFO page overflow")?;
+            let extra = if self.pages.len() == self.pages.capacity() { i.max(1) } else { 0 };
+            super::inventory::reserve_solver_buffers(work,&[
+                (count,std::mem::size_of::<T>()),(extra,std::mem::size_of::<Vec<T>>())])?;
+            let mut page = Vec::new();
+            if self.pages.try_reserve_exact(extra).is_err() || page.try_reserve_exact(count).is_err() {
+                work.refuse(super::inventory::ResourceRefusal::Memory);
+                return Err("Unknown: FIFO page allocation".into());
+            }
+            self.pages.push(page);
+        }
+        Ok((&mut self.pages[i], (rank % self.per_page)*self.width))
+    }
+}
 #[derive(Default)]
-struct BranchValues(Vec<(Proposal, Vec<BranchResult>)>, Option<usize>);
+struct BranchValues(Vec<(Proposal, RankPages<BranchResult>)>, Option<usize>);
 
 impl BranchValues {
     // The two dispatch sequences are adjacent. Reuse one rank vector
@@ -854,7 +899,7 @@ impl BranchValues {
         if let Some(i) = self.1 {
             if self.0[i].0 != action {
                 self.0[i].0 = action;
-                self.0[i].1.clear();
+                for page in &mut self.0[i].1.pages { page.clear(); }
             }
             return Ok(i);
         }
@@ -866,15 +911,15 @@ impl BranchValues {
         let index = match self.0.iter().position(|(key, _)| *key == action) {
             Some(i) => i,
             None => {
-                work.reserve(ranks.checked_mul(std::mem::size_of::<BranchResult>())
-                    .and_then(|bytes| bytes.checked_add(std::mem::size_of::<(Proposal, Vec<BranchResult>)>()))
-                    .ok_or("Unknown: branch byte overflow")?)?;
-                let mut values = Vec::new();
-                if self.0.try_reserve_exact(1).is_err() || values.try_reserve_exact(ranks).is_err() {
-                    work.refuse(super::inventory::ResourceRefusal::Memory);
-                    return Err("Unknown: branch valuation workspace".into());
+                if self.0.len() == self.0.capacity() {
+                    let extra = self.0.len().max(1);
+                    super::inventory::reserve_solver_items::<(Proposal, RankPages<BranchResult>)>(work,extra)?;
+                    self.0.try_reserve_exact(extra).map_err(|_| {
+                        work.refuse(super::inventory::ResourceRefusal::Memory);
+                        "Unknown: branch valuation workspace"
+                    })?;
                 }
-                self.0.push((action, values));
+                self.0.push((action, RankPages::new(ranks,1)));
                 self.0.len() - 1
             }
         };
@@ -886,17 +931,17 @@ impl BranchValues {
         work: &mut dyn SolverWork,
         compute: impl FnOnce() -> std::result::Result<Score, &'static str>,
     ) -> Result<Score> {
-        let values = &mut self.0[index].1;
+        let (values,offset) = self.0[index].1.page(rank,work)?;
         // Every nonzero branch visits queue pairs in the same order.
         // A depth refusal is intrinsic to the branch. Budget refusals
         // happen before the solve and must never be stored.
-        if rank == values.len() {
+        if offset == values.len() {
             work.charge(paths)?;
             values.push(compute());
         } else {
             work.charge(1)?;
         }
-        values.get(rank).ok_or("Unknown: missing FIFO branch")?.map_err(Into::into)
+        values.get(offset).ok_or("Unknown: missing FIFO branch")?.map_err(Into::into)
     }
 }
 
@@ -1022,13 +1067,18 @@ impl Cut {
         let robust = self.robust_fifo && self.baseline.is_some();
         let mut range = [f64::INFINITY, f64::NEG_INFINITY];
         let mut worst = None::<Interval>;
-        for (i, &(z0, p0)) in self.queue[0].iter().enumerate() {
-            for (j, &(z1, p1)) in self.queue[1].iter().enumerate() {
+        for (i, (z0, p0)) in self.queue[0].iter().enumerate() {
+            for (j, (z1, p1)) in self.queue[1].iter().enumerate() {
                 let rank = i * self.queue[1].len() + j;
-                let baseline = self.baseline.as_ref().map(|cache| {
-                    let start = rank * self.q.paths();
-                    &cache[start..start + self.q.paths()]
-                });
+                let baseline = if let Some(cache) = &mut self.baseline {
+                    let (page,start) = cache.page(rank,work)?;
+                    let end = start+self.q.paths();
+                    if start == page.len() {
+                        work.charge(self.q.paths())?;
+                        page.resize_with(end,KeepValue::new);
+                    }
+                    Some(page.get(start..end).ok_or("Unknown: missing Keep rank")?)
+                } else { None };
                 // Nonzero posterior atoms whose product underflows cannot
                 // be skipped: the branch cache uses dense rank coordinates.
                 if !robust && p0 * p1 == 0. { return Err("Unknown: FIFO probability underflow".into()); }
@@ -1782,8 +1832,7 @@ pub(crate) fn select(
     let mut knot_count = [0; 2];
     // Modal positions are shared proposal inputs. The actual scorer
     // integrates the complete rank law on every price and size.
-    let modal = [0, 1].map(|s| cut.old[s].and_then(|l| cut.queue[s].iter()
-        .max_by(|x, y| x.1.total_cmp(&y.1)).map(|&(z, _)| (l, z))));
+    let modal = [0, 1].map(|s| cut.old[s].and_then(|l| cut.queue[s].modal().map(|z| (l,z))));
     let end = 2 + pairs.len();
     'search: for phase in 0.. {
         if phase == 1 {
@@ -2521,8 +2570,8 @@ fn rejected_post_scales_paired_gain_on_the_same_path_population() {
             horizon: 8, lag: 2, timed: [true; 3],
             outcomes: [(Some(0.),Some(0.));3],
             tilt: [0.;2], post_shift: [0.;2], q, e, old: [None;2],
-            queue: [vec![(0,1.)],vec![(0,1.)]],
-            baseline: Some(vec![KeepValue::new();2]),
+            queue: [vec![(0,1.)],vec![(0,1.)]].map(|posterior| RankSupport { posterior, ..Default::default() }),
+            baseline: Some(RankPages::new(1,2)),
             branches: BranchValues::default(), robust_fifo: false,
         };
         let proposal = [Some(Move::post(Leg { k: 0, n: 2, fee: 0.25 })),None];
@@ -2558,8 +2607,8 @@ fn opening_post_prices_reverse_service_and_terminal_risk() {
             outcomes: [(Some(0.25),Some(0.));3],
             tilt: [0.;2], post_shift: [0.;2], q,
             e: Economics { wealth: 100., tick: 1., inventory: 0 },
-            old: [None;2], queue: [vec![(0,1.)],vec![(0,1.)]],
-            baseline: Some(vec![KeepValue::new();2]),
+            old: [None;2], queue: [vec![(0,1.)],vec![(0,1.)]].map(|posterior| RankSupport { posterior, ..Default::default() }),
+            baseline: Some(RankPages::new(1,2)),
             branches: BranchValues::default(), robust_fifo: false,
         };
         let price = |cut: &mut Cut, fee| {
@@ -2588,8 +2637,8 @@ fn fifo_posterior_and_unidentified_support_use_distinct_economic_values() {
             horizon: 8, lag: 2, timed: [true; 3], outcomes: [(Some(0.),Some(0.));3],
             tilt: [0.;2], post_shift: [0.;2], q,
             e: Economics { wealth: 100., tick: 1., inventory: 0 },
-            old: [Some(old),None], queue: [vec![(0,0.25),(3,0.75)],vec![(0,1.)]],
-            baseline: Some(vec![KeepValue::new();4]),
+            old: [Some(old),None], queue: [vec![(0,0.25),(3,0.75)],vec![(0,1.)]].map(|posterior| RankSupport { posterior, ..Default::default() }),
+            baseline: Some(RankPages::new(2,2)),
             branches: BranchValues::default(), robust_fifo: false,
         };
         let cancel = [Some(Move { change:true, ..Default::default() }),None];
@@ -2612,8 +2661,8 @@ fn both_posts_one_post_and_neither_are_priced_on_the_same_path() {
             horizon: 8, lag: 2, timed: [true; 3], outcomes: [(Some(0.),Some(0.));3],
             tilt: [0.;2], post_shift: [0.;2], q,
             e: Economics { wealth: 100., tick: 1., inventory: 0 },
-            old: [None;2], queue: [vec![(0,1.)],vec![(0,1.)]],
-            baseline: Some(vec![KeepValue::new();2]),
+            old: [None;2], queue: [vec![(0,1.)],vec![(0,1.)]].map(|posterior| RankSupport { posterior, ..Default::default() }),
+            baseline: Some(RankPages::new(1,2)),
             branches: BranchValues::default(), robust_fifo: false,
         };
         let post = Some(Move::post(Leg { k: 0, n: 1, fee: 0. }));
