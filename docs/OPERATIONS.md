@@ -276,3 +276,5 @@ exchange-connectors --venue binance --environment live --symbol "$SYMBOL" \
 发送记录的 `funding.prepaid_order_margin_atoms` 为本次匹配的冻结本金，`added_margin_atoms` 为计算抵扣后仍需由可用余额覆盖的增量要求。数量审计的 `larger_alternative` 仅比较相同价格及相同另一腿下已完成估值且保留在记录中的更大数量，缺失时不能推断其他数量的收益。
 
 成交后提前轻刷新只在新入账记录的费用齐全、仓位确认且无待配对余额回报时申请。读取中发生私人事实变化仍须复核游标，旧快照不授予新权限。缺失回报不阻塞定期核账、异常升级或独立保护。
+
+提前刷新使用虚拟启动时间 v=max(t,v_prev+d)，t 为实际启动时间，d 为常规轻刷新间隔。只有完整新成交可突破实际启动间隔，且 v−t≤d。任意长度 W 的实际窗口所含启动对应到长度至多 W+d 的虚拟窗口，故启动次数至多 floor(W/d)+2。REST、WebSocket 和本地请求各维度按此上界计费，保护预留独立扣除。提前刷新不绕过任何请求的实时授权。

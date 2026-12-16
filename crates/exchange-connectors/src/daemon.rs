@@ -584,7 +584,7 @@ fn release_scope() -> Result<ReleaseScope> {
 ///   `refresh_ms + maximum_cycle_ms + ping_interval_ms + 2 × maximum_admission_ms`
 ///   stays below `health_ttl_ms`. Otherwise renewals are skipped near the
 ///   end of every health period (`Driver::renewal_fits_health`).
-/// - Light refresh starts stay within `per_window(W, refresh_ms)` even
+/// - Light refresh starts stay within `per_window(W, refresh_ms) + 1` even
 ///   when a new booking advances a read. A full cycle starts at most once per
 ///   `full_spacing_ms`. With the deadman renewals they must
 ///   leave every configured budget dimension they are charged to its
@@ -805,7 +805,7 @@ fn validate_execution_timing(config: &ConfigFile) -> Result<()> {
         let mut parts = Vec::new();
         let mut read_cost = 0u64;
         for (work, period) in recovery_work(recovery) {
-            let count = per_window(limit.window_ms, period)?;
+            let count = crate::binance_request_load::scheduled_starts(work, limit.window_ms, period)?;
             let queries = reads(work).len() as u64;
             let each = if dimension.starts_with("x-mbx-used-weight-") {
                 work_cost_with_floor(work, query)

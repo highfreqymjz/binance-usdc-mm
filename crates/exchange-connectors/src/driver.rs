@@ -1140,19 +1140,11 @@ impl Driver {
             start.virtual_ns = now.max(last.virtual_ns.checked_add(refresh)
                 .ok_or("light schedule overflow")?);
             let debt = start.virtual_ns - now;
-            if debt != 0 {
-                // For C = floor(W/d)+1, virtual starts C apart span at least
-                // C*d. Keeping debt strictly below C*d-W makes actual starts
-                // C apart span > W, preserving per_window even across fills.
-                let limits = &state.requests.budget.limits;
-                if limits.is_empty() || limits.values().any(|limit| {
-                    let remainder = (u128::from(limit.window_ms) * 1_000_000
-                        % u128::from(refresh)) as u64;
-                    debt >= refresh - remainder
-                }) {
-                    return Ok(None);
-                }
-            }
+            // Virtual starts are separated by d. Each actual start is
+            // at most d early, so any real interval W maps into W+d.
+            // scheduled_starts budgets the extra read in every pool.
+            // Never borrow another cycle before enough debt is repaid.
+            if debt > refresh { return Ok(None); }
         }
         Ok(Some(Cycle::Light(start)))
     }

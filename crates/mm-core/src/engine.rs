@@ -9368,9 +9368,9 @@ impl State {
                     }
                 }
                 // The account health stays: risk checks compare its free
-                // margin with the margin of every known obligation, so a
-                // snapshot taken before this order is exact and one taken
-                // after it counts the order twice. Fills in the receipt were
+                // margin with every known obligation. Only matching
+                // reconciled generations can offset prepaid principal.
+                // Fills in the receipt were
                 // handled above (`account_refresh_required`). Dropping it
                 // here made every acknowledged Post trigger protective
                 // cancels of the book until the next refresh.

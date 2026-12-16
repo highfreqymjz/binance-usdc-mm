@@ -618,6 +618,13 @@ pub(crate) fn per_window(window_ms: u64, period_ms: u64) -> Result<u64> {
         .ok_or_else(|| "invalid request period or window overflow".into())
 }
 
+/// Post-fill light refreshes may advance by one period. Count that
+/// additional start against the same standing reserves as periodic reads.
+pub(crate) fn scheduled_starts(work: Work, window_ms: u64, period_ms: u64) -> Result<u64> {
+    per_window(window_ms, period_ms)?.checked_add(u64::from(work == Work::Light))
+        .ok_or_else(|| "accelerated refresh count overflow".into())
+}
+
 pub(crate) fn recovery_work(policy: &Policy) -> impl Iterator<Item = (Work, u64)> {
     [(Work::Light, policy.refresh_ms), (Work::Full, policy.light.full_spacing_ms)].into_iter()
 }
@@ -634,7 +641,7 @@ fn scheduler_loads(
             for (work, interval) in recovery_work(policy)
                 .chain(std::iter::once((Work::Deadman, renewal_interval_ms)))
             {
-                parts.push((work, per_window(pool.window_ms, interval)?, cost(work)));
+                parts.push((work, scheduled_starts(work, pool.window_ms, interval)?, cost(work)));
             }
             let total = parts
                 .iter()
@@ -751,7 +758,7 @@ pub fn check_ws_light(
         if !dimension.starts_with(WS_WEIGHT_PREFIX) {
             continue;
         }
-        let refreshes = per_window(limit.window_ms, policy.refresh_ms)?;
+        let refreshes = scheduled_starts(Work::Light, limit.window_ms, policy.refresh_ms)?;
         let total = refreshes.saturating_mul(each);
         let allowed = background_allowance(limit.capacity, reserve.get(dimension).copied().unwrap_or(0));
         if total > allowed {
