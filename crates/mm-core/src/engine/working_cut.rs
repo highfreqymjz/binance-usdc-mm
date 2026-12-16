@@ -152,6 +152,11 @@ impl State {
         let Some(last) = &self.last_decision else {
             return Ok(now_ns);
         };
+        // An elapsed deadline already forces a decision. At the same
+        // timestamp still compare the facts before coalescing events.
+        if now_ns != last.decision.now_ns && now_ns >= last.reevaluate_ns {
+            return Ok(now_ns);
+        }
         // A fill and a market update may share the decision timestamp.
         // Coalesce identical observations only after comparing their state.
         if last.execution_signature != self.execution_signature()?
@@ -163,9 +168,6 @@ impl State {
         }
         if last.decision.now_ns == now_ns {
             return now_ns.checked_add(1).ok_or_else(|| "decision review clock exhausted".into());
-        }
-        if now_ns >= last.reevaluate_ns {
-            return Ok(now_ns);
         }
         Ok(last.reevaluate_ns)
     }

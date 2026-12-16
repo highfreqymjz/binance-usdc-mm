@@ -475,7 +475,7 @@ impl DesiredState {
             CandidateKind::Joint { legs } => self.propose_joint(inputs, candidate, legs),
             &CandidateKind::Cancel { order_id } => {
                 let mut target = self.clone();
-                let index = self.working_order_index(inputs, order_id)?;
+                let (index, _) = self.working_order(inputs, order_id)?;
                 target.orders.remove(index);
                 // The old order remains executable until cancellation is confirmed.
                 Ok(target)
@@ -500,7 +500,7 @@ impl DesiredState {
         for (leg, command) in legs.iter().zip(&candidate.plan.commands) {
             let (quote, extra) = match (leg, &command.action) {
                 (&JointLeg::Cancel { order_id }, Action::Cancel { key }) if key.id == order_id => {
-                    let index = target.working_order_index(inputs, order_id)?;
+                    let (index, _) = target.working_order(inputs, order_id)?;
                     let removed = target.orders.remove(index);
                     let side = usize::from(removed.side > 0);
                     if std::mem::replace(&mut touched[side], true) {
@@ -547,17 +547,8 @@ impl DesiredState {
                         total_lots: t,
                     },
                 ) if key.id == order_id && (price_ticks, total_lots) == (*price, *t) => {
-                    let index = target.working_order_index(inputs, order_id)?;
+                    let (index, filled) = target.working_order(inputs, order_id)?;
                     let previous = target.orders.remove(index);
-                    let filled = inputs
-                        .orders
-                        .iter()
-                        .find(|order| {
-                            order.order_id == order_id
-                                && order.generation == previous.key.generation
-                        })
-                        .ok_or("missing amendment working order")?
-                        .filled_lots;
                     let remaining_lots = total_lots
                         .checked_sub(filled)
                         .ok_or("amendment quantity overflow")?;
@@ -612,7 +603,7 @@ impl DesiredState {
         Ok(target)
     }
 
-    fn working_order_index(&self, inputs: &ControlInputs<'_>, order_id: u64) -> Result<usize> {
+    fn working_order(&self, inputs: &ControlInputs<'_>, order_id: u64) -> Result<(usize, i64)> {
         if inputs
             .pending
             .iter()
@@ -633,6 +624,7 @@ impl DesiredState {
         self.orders
             .iter()
             .position(|quote| quote.key.id == order_id && quote.key.generation == old.generation)
+            .map(|index| (index, old.filled_lots))
             .ok_or_else(|| "target has no matching working order generation".into())
     }
 
@@ -642,33 +634,24 @@ impl DesiredState {
         inputs: &ControlInputs<'_>,
         expected: &Plan,
     ) -> Result<Plan> {
-        let removed: Vec<_> = working
-            .orders
-            .iter()
-            .filter(|quote| !self.orders.contains(quote))
-            .collect();
-        let added: Vec<_> = self
-            .orders
-            .iter()
-            .filter(|quote| !working.orders.contains(quote))
-            .collect();
-        // Per side: nothing, a Post, a Cancel, or an Amend of the same order.
-        let mut actions = Vec::with_capacity(expected.commands.len());
+        // Recover one transition per side without allocating order lists.
+        // Match the two actions independently of their evaluated send order.
+        let mut matched = 0;
         for side in [1i8, -1] {
-            let old: Vec<_> = removed.iter().filter(|quote| quote.side == side).collect();
-            let new: Vec<_> = added.iter().filter(|quote| quote.side == side).collect();
-            match (old.as_slice(), new.as_slice()) {
-                ([], []) => {}
-                ([], [quote]) => actions.push(Action::Post {
-                    key: quote.key.clone(),
-                    side: quote.side,
+            let mut removed = working.orders.iter()
+                .filter(|q| q.side == side && !self.orders.contains(q));
+            let mut added = self.orders.iter()
+                .filter(|q| q.side == side && !working.orders.contains(q));
+            let action = match (removed.next(), added.next()) {
+                (None, None) => continue,
+                (None, Some(quote)) => Action::Post {
+                    key: quote.key,
+                    side,
                     price: quote.price_ticks,
                     lots: quote.remaining_lots,
-                }),
-                ([quote], []) => actions.push(Action::Cancel {
-                    key: quote.key.clone(),
-                }),
-                ([old], [new]) if old.key.id == new.key.id => {
+                },
+                (Some(quote), None) => Action::Cancel { key: quote.key },
+                (Some(old), Some(new)) if old.key.id == new.key.id => {
                     let working_order = inputs
                         .orders
                         .iter()
@@ -676,30 +659,28 @@ impl DesiredState {
                             order.order_id == old.key.id && order.generation == old.key.generation
                         })
                         .ok_or("desired amendment has no working order generation")?;
-                    actions.push(Action::Amend {
-                        key: old.key.clone(),
+                    Action::Amend {
+                        key: old.key,
                         new_generation: new.key.generation,
                         price: new.price_ticks,
-                        total_lots: new
-                            .remaining_lots
-                            .checked_add(working_order.filled_lots)
+                        total_lots: new.remaining_lots.checked_add(working_order.filled_lots)
                             .ok_or("desired amendment total overflow")?,
-                    });
+                    }
                 }
                 _ => return Err("desired order set has no evaluated command transition".into()),
+            };
+            if removed.next().is_some() || added.next().is_some()
+                || !expected.commands.iter().any(|cmd| cmd.action == action)
+            {
+                return Err("desired order transition differs from its evaluated command plan".into());
             }
+            matched += 1;
         }
-        if expected.commands.len() != actions.len()
-            || expected
-                .commands
-                .iter()
-                .any(|command| !actions.contains(&command.action))
-        {
+        if expected.commands.len() != matched {
             return Err("desired order transition differs from its evaluated command plan".into());
         }
-        let plan = expected.clone();
-        plan.validate()?;
-        Ok(plan)
+        expected.validate()?;
+        Ok(expected.clone())
     }
 }
 
@@ -834,7 +815,6 @@ impl Decision {
         score.validate().is_ok()
             && self.advantage.is_some_and(|bound| {
                 bound.lower_bound > 0.0
-                    && bound.lower_bound <= bound.upper_bound
                     && score.lower == bound.lower_bound
                     && bound.upper_bound == score.upper
             })
@@ -856,11 +836,7 @@ impl Decision {
         if working.propose(inputs, &chosen.candidate)? != *desired {
             return Err("desired order set or exposure changed after valuation".into());
         }
-        let plan = desired.plan_from(&working, inputs, &chosen.candidate.plan)?;
-        if plan != chosen.candidate.plan {
-            return Err("desired state differs from the economically evaluated transition".into());
-        }
-        Ok(plan)
+        desired.plan_from(&working, inputs, &chosen.candidate.plan)
     }
 }
 
