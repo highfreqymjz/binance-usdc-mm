@@ -436,6 +436,8 @@ struct Totals {
     joint_quotes: BTreeMap<(&'static str,&'static str,bool),u64>,
     positive_no_resting_ns: u64,
     interval_views: u64,
+    renewal_paths: u64,
+    renewal_query_ns: u64,
     duplicate_origins: u64,
     interval_query_ns: u64,
     flat_authorized_ns: u64,
@@ -894,6 +896,8 @@ impl Totals {
         put("single_resting_ns", i128::from(self.single_resting_ns));
         put("no_resting_ns", i128::from(self.no_resting_ns));
         put("positive_no_resting_ns",i128::from(self.positive_no_resting_ns));
+        put("renewal_paths",self.renewal_paths.into());
+        put("renewal_query_ns",self.renewal_query_ns.into());
         put("interval_views",i128::from(self.interval_views));
         put("duplicate_origins",i128::from(self.duplicate_origins));
         put("interval_query_ns",i128::from(self.interval_query_ns));
@@ -1016,6 +1020,11 @@ impl Totals {
             ("priced_service_move_pico","priced_service_move_missing"),
             ("priced_lot_seconds_pico","priced_lot_seconds_missing"),
             ("priced_residual_pico","priced_residual_missing"),
+            ("priced_avoided_sweep_pico","priced_avoided_sweep_missing"),
+            ("priced_renewal_loss_pico","priced_renewal_loss_missing"),
+            ("priced_renewal_lot_seconds_pico","priced_renewal_lot_seconds_missing"),
+            ("priced_capital_rate_pico","priced_capital_rate_missing"),
+            ("priced_renewal_gain_pico","priced_renewal_gain_missing"),
         ].into_iter().enumerate() {
             put(sum, self.all_priced.sums_pico[i]);
             put(missing, self.all_priced.missing[i].into());
@@ -2447,11 +2456,16 @@ impl OperatingMetrics {
                     totals.positive_cuts.observe([
                         &record.execution_signature, &record.economic_observation,
                         &decision.model_sha256, &decision.basis_sha256,
-                    ], decision.now_ns, e.clocks_ns);
+                    ], decision.now_ns, e.clocks_ns.and_then(|[l,h,r]| {
+                        let span = if e.renewal_paths > 0 { r.checked_mul(2)? } else { r };
+                        Some([l,h,span])
+                    }));
                 }
                 totals.pair_funding_refused = totals.pair_funding_refused.saturating_add(e.pair_funding_refused);
                 totals.latest_scan = Some(e);
                 totals.scan_weighted += u64::from(e.weighted_paths > 0);
+                totals.renewal_paths=totals.renewal_paths.saturating_add(e.renewal_paths);
+                totals.renewal_query_ns=totals.renewal_query_ns.saturating_add(e.renewal_query_ns);
                 totals.interval_views=totals.interval_views.saturating_add(e.interval_views);
                 totals.duplicate_origins=totals.duplicate_origins.saturating_add(e.duplicate_origins);
                 totals.interval_query_ns=totals.interval_query_ns.saturating_add(e.interval_query_ns);

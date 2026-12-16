@@ -272,7 +272,7 @@ fn condition_cut(
     clocks: [Option<u64>; 3], mut opening: Option<&mut super::select::OpeningEvidence>,
     decision: Option<(&Surface, &ControlInputs<'_>, Option<u64>, Option<std::time::Instant>)>,
     minimum: [Option<i64>;2], inventory: i64, working: [Option<(i64,i64)>;2],
-) -> Result<(OriginClocks, Option<(Query, [usize;5])>, [[f64;2];2])> {
+) -> Result<(OriginClocks, Option<(Query, [usize;5])>, [[f64;2];3])> {
     let mut selected = None;
     let law = &m.market;
     let params = &law.parameters;
@@ -335,11 +335,11 @@ fn condition_cut(
     b.qr = super::condition::coordinates(
         counts, lag, horizon_ns, moments, [buy, sell], *imbalance,
     )?;
-    let mut service = [[0.;2];2];
+    let mut service = [[0.;2];3];
     if decision.is_some() {
-        let [_,_,late,carry] = crate::joint::response::conditional_service(params,memory,&base,
+        let [carry,renewal] = crate::joint::response::conditional_carry(params,memory,&base,
             [lag,horizon_ns,release],moments.packet,moments.strength)?;
-        service = [late,carry].map(|flow| [sell,buy].map(|i| flow[i]*moments.lots[i]));
+        service = [counts[2],carry,renewal].map(|flow| [sell,buy].map(|i| flow[i]*moments.lots[i]));
     }
     Ok((((horizon_ns, lag, release),queue),selected,service))
 }
@@ -609,7 +609,7 @@ fn prepare(
     evidence.interval_views=q.rebuilt;
     evidence.duplicate_origins=q.duplicate;
     (evidence.release_identified,evidence.release_eligible)=q.release_coverage();
-    q.service = service;
+    q.service = [service[0],service[1]];
     if q.b.resting.contains(&true) {
         evidence.timing_missing[1] |= q.b.cancel.is_none();
         evidence.timing_missing[2] |= q.b.amend.is_none();
@@ -768,11 +768,20 @@ fn prepare(
         let (levels,bytes) = q.fee_workspace(e.inventory);
         work.charge(levels)?;
         work.reserve(bytes)?;
-        q.price_fees(e, maker, taker).inspect_err(|reason| {
+        q.price_fees(e, maker, taker,c.contract).inspect_err(|reason| {
             if *reason == "Unknown: insufficient starting liquidation depth" {
                 evidence.exit_uncovered += 1;
             }
         })?;
+        if !c.protective && maker.is_free() && c.reductions.is_empty()
+            && let Some(tail) = release.checked_mul(2)
+            && validate_clocks(c.now_ns,l,h,tail,c.funding_review_limit_ns,
+                c.earliest_funding_ns,fee_until_ns).is_ok()
+        {
+            let started = std::time::Instant::now();
+            evidence.renewal_paths = q.renewals(surface, service[2],evidence.locked_side,work)? as u64;
+            evidence.renewal_query_ns = started.elapsed().as_nanos().try_into().unwrap_or(u64::MAX);
+        }
         work.reserve(n.checked_mul(std::mem::size_of::<KeepValue>()).ok_or("Unknown: Keep byte overflow")?)?;
         let mut cache = Vec::new();
         cache.try_reserve_exact(n).map_err(|_| {
@@ -1013,6 +1022,11 @@ impl Cut {
                         let result = if robust { &mut scenario } else { &mut result };
                         result.both_sent_gain += (if robust { both } else { p0*p1*both }) * score.gain;
                         result.inherited_maker += w * score.inherited_maker;
+                        result.renewal_gain += w * score.renewal_gain;
+                        result.avoided_sweep += w * score.avoided_sweep;
+                        result.renewal_loss += w * score.renewal_loss;
+                        result.renewal_lot_seconds += w * score.renewal_lot_seconds;
+                        result.release_lot_seconds += w * score.release_lot_seconds;
                         for g in 0..4 { result.outcomes[g] += w * score.outcomes[g]; }
                         result.add_utility(w, arithmetic_bounds(&score)?)?;
                         result.entry_spread += w * score.entry_spread;
@@ -1236,7 +1250,7 @@ impl super::select::PricedTotals {
         self.positive_hold += u64::from(m.hold_gain > 0.);
         self.positive_marked += u64::from(m.marked_gain > 0.);
         self.positive_final += u64::from(m.gain > 0.);
-        self.lost_to_terminal += u64::from(m.marked_gain > 0. && m.gain <= 0.);
+        self.lost_to_terminal += u64::from(m.marked_gain > 0. && m.gain - m.renewal_gain <= 0.);
         self.lost_to_dispatch += u64::from(m.second_write.is_some() && m.both_sent_gain > 0. && m.gain <= 0.);
         let values = [
             Some(m.entry_spread), Some(m.movement), Some(m.reverse_maker - m.inherited_maker),
@@ -1247,6 +1261,7 @@ impl super::select::PricedTotals {
             complete.then(|| tick * m.service_edge.iter().sum::<f64>()),
             complete.then(|| tick * m.service_move.iter().sum::<f64>()),
             complete.then_some(m.inventory_lot_seconds), Some(m.remaining),
+            Some(m.avoided_sweep), Some(m.renewal_loss), Some(m.renewal_lot_seconds), m.rate, Some(m.renewal_gain),
         ];
         for (i, v) in values.into_iter().enumerate() {
             if let Some(n) = v.and_then(fixed) { self.sums_pico[i] += i128::from(n); }
@@ -1270,6 +1285,8 @@ fn candidate_audit(index: usize, plan: [i64;4], m: &Score, interval: Interval, l
         second_write_pico: m.second_write.and_then(fixed),
         both_sent_gain_pico: m.second_write.and_then(|_| fixed(m.both_sent_gain)),
         executable_gain_pico: fixed(m.gain),
+        capital_rate_pico: m.rate.and_then(fixed),
+        renewal_pico: [m.avoided_sweep,m.renewal_loss,m.renewal_lot_seconds,m.renewal_gain].map(fixed),
         inherited_reverse_pico: ratio(m.carried, m.exit_needed),
         inventory_time_pico: if m.unobserved_service.contains(&true) { None } else {
             fixed(m.occupied_seconds).zip(fixed(m.inventory_lot_seconds)).map(|(t, n)| [t, n])
@@ -1289,7 +1306,7 @@ fn candidate_audit(index: usize, plan: [i64;4], m: &Score, interval: Interval, l
         touch_coverage_pico: None,
         execution_pico: Some([ratio(m.mark[0],m.lots[0]),ratio(-m.mark[1],m.lots[1]),
             fixed(m.exit_needed),ratio(m.reverse_fill,m.exit_needed),ratio(m.reverse_complete,m.exit_needed),
-            fixed(m.marked_gain-m.gain),fixed(m.net_cash-m.keep_cash)]),
+            fixed(m.marked_gain-(m.gain-m.renewal_gain)),fixed(m.net_cash-m.keep_cash)]),
         index, plan, verdict, legs,
         cash_positive: m.net_cash > 0., cash_over_keep: m.net_cash > m.keep_cash,
         gain_positive: m.gain > 0.,
@@ -1699,6 +1716,14 @@ pub(crate) fn select(
     result.coverage.plans = 1;
     result.coverage.valued = 1;
     let mut seen = [[false; GRID]; 2];
+    // All plans use the same H. Only the share of equity tied up by
+    // outstanding inventory delays reuse beyond H. Never charge H twice.
+    let (num,den) = c.contract.initial_margin_rate();
+    let capital_share = (b.mid()*cut.e.tick/cut.e.wealth)*(num as f64/den as f64);
+    let hold_seconds = cut.horizon as f64 * 1e-9;
+    if !(capital_share.is_finite() && capital_share > 0. && hold_seconds > 0.) {
+        return Err("Unknown: capital opportunity clock".into());
+    }
     let mut best_value = 0.;
     let mut economic_value = 0.;
     let mut winning = None;
@@ -1924,7 +1949,7 @@ pub(crate) fn select(
                     false
                 }
             };
-            let (mut score, moments) = match cut.score(a, work) {
+            let (mut score, mut moments) = match cut.score(a, work) {
                 Ok(v) => v,
                 Err(reason) => {
                     if finish(work, result) {
@@ -1972,10 +1997,16 @@ pub(crate) fn select(
                 }
             };
             let mut value = moments.gain;
+            let elapsed = hold_seconds + capital_share *
+                (moments.release_lot_seconds + moments.renewal_lot_seconds);
+            if !elapsed.is_finite() || elapsed < hold_seconds || !(value/elapsed).is_finite() {
+                return Err("Unknown: nonfinite capital opportunity clock".into());
+            }
+            moments.rate = Some(value/elapsed);
             evidence.economic_valued += 1;
             evidence.all_priced.observe(&moments, cut.e.tick);
-            if score.lower > 0. && value > economic_value {
-                economic_value = value;
+            if score.lower > 0. && value/elapsed > economic_value {
+                economic_value = value/elapsed;
                 result.economic = Some(candidate.clone());
                 evidence.economic_gain_pico = fixed(value);
             }
@@ -2114,6 +2145,8 @@ pub(crate) fn select(
                     continue;
                 }
             }
+            let rate = value/elapsed;
+            moments.rate = Some(rate);
             let interaction = if let [Some(bid_gain), Some(ask_gain)] = standalone_gain {
                 let delta = moments.both_sent_gain - (bid_gain + ask_gain);
                 if delta.is_finite() {
@@ -2197,12 +2230,12 @@ pub(crate) fn select(
                 let leg = a[s].unwrap();
                 let k = leg.new.map_or(GRID, |l| l.k);
                 if k < GRID && phase == 0 {
-                    rank[s][k] = rank[s][k].max(value);
+                    rank[s][k] = rank[s][k].max(rate);
                     promising[s][k] |= moments.gain > 0.;
                 }
             } else if let [Some(x), Some(y)] = a.map(|m| m.and_then(|v| v.new)) {
-                if value > joint_rank[x.k][y.k] {
-                    joint_rank[x.k][y.k] = value;
+                if rate > joint_rank[x.k][y.k] {
+                    joint_rank[x.k][y.k] = rate;
                     centers[x.k][y.k] = Some([x.n, y.n]);
                 }
             }
@@ -2234,14 +2267,14 @@ pub(crate) fn select(
             let duration = (!moments.unobserved_service.contains(&true)
                 && moments.inventory_lot_seconds.is_finite()).then_some(moments.inventory_lot_seconds);
             let v = Valued { candidate, score };
-            if value > best_value
-                || (value == best_value
+            if rate > best_value
+                || (rate == best_value
                     && (duration.zip(inventory_time).is_some_and(|(t,prev)| t < prev)
                         || (duration == inventory_time
                             && c.volume_rate.is_some_and(|v| v > 0.)
                             && volume.is_finite() && turnover.is_finite() && turnover > volume)))
             {
-                best_value = value;
+                best_value = rate;
                 winning = Some((a, moments));
                 evidence.funding = funding.ok().flatten();
                 inventory_time = duration;

@@ -812,7 +812,7 @@ struct FlowOperator {
     mult: f64,
     strengths: [f64; 2],
     clocks: [u64; 3],
-    rows: [[Vec<f64>; 2]; 4],
+    rows: [[Vec<f64>; 2]; 5],
 }
 #[derive(Default)]
 struct FlowCache {
@@ -899,7 +899,7 @@ fn flow_operator(law: &Parameters, clocks: [u64; 3], mult: f64, strengths: [f64;
     // or workspace decision should depend on an unused decay frequency.
     if law.excitation.iter().flatten().flatten().all(|a| *a == 0.) {
         let [lag, hold, release] = clocks;
-        let rows = [lag, hold - lag, release - lag, release].map(|ns| {
+        let rows = [lag, hold - lag, release - lag, release, release].map(|ns| {
             std::array::from_fn(|side| {
                 let mut row = vec![0.; n];
                 row[last + side] = mult * (ns as f64 * 1e-9);
@@ -951,13 +951,17 @@ fn flow_operator(law: &Parameters, clocks: [u64; 3], mult: f64, strengths: [f64;
             if level < release { exit[index] += value; }
         }
     }
+    // Propagate the integral over R by H and by H+R separately.
+    // Never subtract nearly equal cumulative Hawkes intensities.
+    let carry = multiply(&nodes[release].1, &nodes[hold].0, n);
+    let renewal = multiply(&carry, &nodes[release].0, n);
     let phases = [
         nodes[lag].1.clone(),
         live,
         multiply(&exit, &nodes[hold].0, n),
-        multiply(&nodes[release].1, &nodes[hold].0, n),
+        carry, renewal,
     ];
-    // Precompose the intensity rows once. New cuts only need six dot products.
+    // Precompose the intensity rows once. New cuts only need dot products.
     let rows = phases.map(|phi| std::array::from_fn(|i| {
         let mut intensity = vec![0.; n];
         for (v, a) in intensity.iter_mut().zip(law.excitation[i].iter().flatten()) {
@@ -977,14 +981,19 @@ fn flow_operator(law: &Parameters, clocks: [u64; 3], mult: f64, strengths: [f64;
 pub(crate) fn conditional_marks(
     law: &Parameters, memory: &[Vec<f64>], mu: &[f64], clocks: [u64; 3], mult: f64, strengths: [f64; 2],
 ) -> Result<[[f64; 2]; 3]> {
-    let [wait, live, late, _] = conditional_service(law,memory,mu,clocks,mult,strengths)?;
-    Ok([wait,live,late])
+    conditional_rows(law,memory,mu,clocks,mult,strengths,0)
 }
 
-/// Fourth interval starts at H, so a survivor pays no second placement lag.
-pub(crate) fn conditional_service(
+/// Carry spans H to H+R, renewal spans H+R to H+2R without another latency.
+pub(crate) fn conditional_carry(
     law: &Parameters, memory: &[Vec<f64>], mu: &[f64], clocks: [u64; 3], mult: f64, strengths: [f64; 2],
-) -> Result<[[f64; 2]; 4]> {
+) -> Result<[[f64; 2]; 2]> {
+    conditional_rows(law,memory,mu,clocks,mult,strengths,3)
+}
+fn conditional_rows<const N: usize>(
+    law: &Parameters, memory: &[Vec<f64>], mu: &[f64], clocks: [u64; 3],
+    mult: f64, strengths: [f64;2], start: usize,
+) -> Result<[[f64; 2]; N]> {
     let k = law.beta.len();
     if law.channels.len() != 2 || mu.len() != 2 || memory.len() != 2 || k == 0
         || memory.iter().flatten().chain(mu).any(|x| !x.is_finite() || *x < 0.)
@@ -996,8 +1005,8 @@ pub(crate) fn conditional_service(
     FLOW.with(|slot| {
         let mut cache = slot.borrow_mut();
         let op = cache.get(law, clocks, mult, strengths)?;
-        let mut counts = [[0.; 2]; 4];
-        for (out, rows) in counts.iter_mut().zip(&op.rows) {
+        let mut counts = [[0.; 2]; N];
+        for (out, rows) in counts.iter_mut().zip(&op.rows[start..start+N]) {
             for (value, row) in out.iter_mut().zip(rows) {
                 *value = row.iter().zip(memory.iter().flatten().chain(mu)).map(|(x,y)| x*y).sum::<f64>();
                 if !value.is_finite() || *value < 0. { return Err("invalid conditional mark count".into()); }

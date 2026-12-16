@@ -1346,8 +1346,8 @@ pub struct PricedTotals {
     pub positive_final: u64,
     pub lost_to_terminal: u64,
     pub lost_to_dispatch: u64,
-    pub sums_pico: [i128; 18],
-    pub missing: [u64; 18],
+    pub sums_pico: [i128; 23],
+    pub missing: [u64; 23],
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1433,6 +1433,8 @@ pub struct ScanEvidence {
     /// Sequential exclusions by horizon, release, lag, spread and working price.
     pub match_excluded: [u64; 5],
     pub interval_views: u64,
+    pub renewal_paths: u64,
+    pub renewal_query_ns: u64,
     pub duplicate_origins: u64,
     pub interval_query_ns: u64,
     pub release_eligible: [u64;2],
@@ -1520,6 +1522,8 @@ pub struct CandidateAudit {
     pub second_write_pico: Option<i64>,
     pub both_sent_gain_pico: Option<i64>,
     pub executable_gain_pico: Option<i64>,
+    pub capital_rate_pico: Option<i64>,
+    pub renewal_pico: [Option<i64>;4],
     /// Both submitted minus both standalone gains. For robust FIFO
     /// conditional gain uses the executable plan's adverse rank.
 

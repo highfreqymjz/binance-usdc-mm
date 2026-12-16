@@ -22,8 +22,14 @@ impl Drop for View {
     }
 }
 #[derive(Debug)]
+struct RenewalView {
+    key: (u64, u64, [i64;2]),
+    end: Weak<Event>,
+    observed: super::Renewal,
+}
+#[derive(Debug)]
 enum Event {
-    Frame(BookCut, Depth, Mutex<Option<View>>),
+    Frame(BookCut, Depth, Mutex<Option<View>>, Mutex<Option<RenewalView>>),
     Trade(u64, usize, i64, i64),
 }
 impl Event {
@@ -37,7 +43,7 @@ impl Event {
         std::mem::size_of::<Self>()
             + std::mem::size_of::<[u128; 2]>()
             + match self {
-                Self::Frame(b, d, _) => b.level_count() * 16 + d.len() * 64,
+                Self::Frame(b, d, ..) => b.level_count() * 16 + d.len() * 64,
                 Self::Trade(..) => 0,
             }
     }
@@ -80,7 +86,7 @@ impl Timeline {
         }
     }
     pub(super) fn frame(&mut self, b: &BookCut, d: Depth) {
-        self.push(Event::Frame(b.clone(), d, Mutex::default()));
+        self.push(Event::Frame(b.clone(), d, Mutex::default(), Mutex::default()));
     }
     pub(super) fn print(&mut self, t: u64, s: usize, p: i64, n: i64) {
         self.push(Event::Trade(t, s, p, n));
@@ -108,6 +114,57 @@ impl Timeline {
         }
         lo
     }
+    // The continuation observation starts strictly after the service
+    // interval [H,H+R). No event contributes to both service windows.
+    pub(super) fn continuation(&self, row: &Sample, deadline: Option<std::time::Instant>,
+        work: &mut dyn crate::control::inventory::SolverWork)
+        -> crate::Result<Option<super::Renewal>>
+    {
+        let Some(start) = row.start.at.checked_add(row.h).and_then(|h| h.checked_add(row.release_ns))
+            else { return Ok(None) };
+        let Some(end) = start.checked_add(row.release_ns) else { return Ok(None) };
+        if self.events.front().is_none_or(|e| e.time() > start)
+            || self.events.back().is_none_or(|e| e.time() < end) { return Ok(None); }
+        let (lo, hi) = (self.index(start), self.index(end));
+        let key = (start,end,row.last.price);
+        let boundary = Arc::downgrade(&self.events[hi]);
+        let mut origin = self.index(row.start.at);
+        while matches!(self.events.get(origin).map(AsRef::as_ref),Some(Event::Trade(t,..)) if *t == row.start.at) {
+            origin += 1;
+        }
+        let cache = match self.events.get(origin).map(AsRef::as_ref) {
+            Some(Event::Frame(b,_,_,cache)) if b.at == row.start.at => Some(cache),
+            _ => None,
+        };
+        if let Some(slot) = cache.and_then(|c| c.try_lock().ok())
+            && let Some(view) = slot.as_ref()
+            && view.key == key && view.end.ptr_eq(&boundary)
+        {
+            work.charge(1)?;
+            return Ok(Some(view.observed));
+        }
+        work.charge(hi-lo+1)?;
+        let mut next = super::Renewal::default();
+        for i in lo..hi {
+            if (i-lo) % 32 == 0 && deadline.is_some_and(|t| std::time::Instant::now() >= t) {
+                return Err("Unknown: conditional execution deadline".into());
+            }
+            match self.events[i].as_ref() {
+                Event::Trade(_,s,p,n) => next.prints[*s].add(*s,*p,row.last.price[*s],*n as f64),
+                Event::Frame(b,..) => {
+                    for side in 0..2 {
+                        let loss = (b.mid()-row.last.mid()) * super::sign(side) as f64;
+                        next.mark_loss[side] = loss;
+                    }
+                }
+            }
+        }
+        for s in 0..2 { next.volume[s] = (self.prefix[hi][s]-self.prefix[lo][s]) as f64; }
+        if let Some(mut slot) = cache.and_then(|c| c.try_lock().ok()) {
+            *slot = Some(RenewalView {key,end:boundary,observed:next});
+        }
+        Ok(Some(next))
+    }
     pub(super) fn interval(
         &self,
         r: &Arc<Sample>,
@@ -126,7 +183,7 @@ impl Timeline {
         while matches!(self.events.get(lo)?.as_ref(),Event::Trade(t,..) if *t==r.start.at) {
             lo += 1
         }
-        let Event::Frame(start, _, cache) = self.events.get(lo)?.as_ref() else {
+        let Event::Frame(start, _, cache, _) = self.events.get(lo)?.as_ref() else {
             return None;
         };
         if start.at != r.start.at {
@@ -180,7 +237,7 @@ impl Timeline {
             }
             match entry.as_ref() {
                 Event::Trade(_, s, p, n) => row.print(t, *s, *p, *n as f64, book.mid()),
-                Event::Frame(frame, depth, _) => {
+                Event::Frame(frame, depth, ..) => {
                     row.depth(t, |s, p| {
                         if let Some(v) = depth.get(&(s, p)) {
                             return *v;

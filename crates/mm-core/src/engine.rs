@@ -6964,7 +6964,11 @@ impl State {
             let cancel = |intent: &Intent| usize::from(matches!(intent.command.action, Action::Cancel { .. }));
             if next.sent_ns.is_none() {
                 let reason=next.resolved_evidence.as_deref().unwrap_or_default();
-                let cause=if first.receipt.as_ref().is_some_and(|r|r.filled>0) { "peer_fill_observed" }
+                let cause=if first.status == CommandStatus::Rejected { "peer_rejected" }
+                    else if matches!(first.command.action, Action::Post { .. })
+                        && first.receipt.as_ref().is_some_and(|r|r.filled>0) { "peer_fill_observed" }
+                    else if reason.contains("book epoch") { "book_changed" }
+                    else if reason.contains("rate limit") || reason.contains("quota") { "request_quota" }
                     else if reason.contains("model") || reason.contains("publication") { "model_or_publication" }
                     else if reason.contains("margin") || reason.contains("equity") || reason.contains("funded") { "funding" }
                     else if reason.contains("inventory") || reason.contains("position") { "inventory" }

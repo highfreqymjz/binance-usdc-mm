@@ -873,6 +873,11 @@ impl Surface {
             b.amend = b.amend.filter(|&t| t == lag || rows.iter().all(|(row,_)|
                 row.start.amend == Some(t)));
         }
+        // Completion order differs from start order across clock labels.
+        // Views now have a common span, so sort once before the linear sweep.
+        if !rows.is_sorted_by_key(|(r,_)| r.start.at) {
+            rows.sort_unstable_by_key(|(r,_)| r.start.at);
+        }
         let support = PathSupport::measure(&rows)?;
         Ok(Query {
             rebuilt,duplicate,deadline:None,
@@ -885,8 +890,18 @@ impl Surface {
         })
     }
 }
+#[derive(Debug,Clone,Copy,Default)]
+struct Renewal {
+    prints: [Print;2],
+    mark_loss: [f64;2],
+    volume: [f64;2],
+    expected: [f64;2],
+    pending: [bool;2],
+}
 #[derive(Default)]
 struct Fees {
+    renewal: Option<Renewal>,
+    fresh_limits: [(i64,i64);2],
     // A bad translated quote is local to that side and execution.
     reverse_unpriced: [bool; 2],
     truncated_fee: [bool; 2],
@@ -903,6 +918,10 @@ struct SweepPoint {
     fee: f64,
 }
 impl Fees {
+    fn can_post(&self, side: usize, lots: f64) -> bool {
+        let (min,max) = self.fresh_limits[side];
+        lots >= min as f64 && lots <= max as f64
+    }
     fn push(&mut self, side: usize, size: i64, marginal: f64, fee: f64) {
         let ladder = &mut self.exit[side];
         let prev = ladder.last().copied().unwrap_or_default();
@@ -1003,6 +1022,12 @@ pub struct Score {
     pub(super) first_side: usize,
     pub(super) second_write: Option<f64>,
     pub(super) inherited_maker: f64,
+    pub(super) renewal_gain: f64,
+    pub(super) avoided_sweep: f64,
+    pub(super) renewal_loss: f64,
+    pub(super) renewal_lot_seconds: f64,
+    pub(super) release_lot_seconds: f64,
+    pub(super) rate: Option<f64>,
     /// Entry spread relative to the decision midpoint, before fees.
     pub entry_spread: f64,
     pub maker_paid: f64,
@@ -1175,6 +1200,11 @@ fn utility_gain(candidate: f64, keep: f64, credit: f64, wealth: f64) -> f64 {
 
 #[derive(Clone, Copy)]
 pub(super) struct PathCash {
+    // Utility anchor is the unresolved branch. Carry the served fraction
+    // separately so nonlinear utility never sees an averaged cash flow.
+    renewal_p: f64,
+    renewal_delta: f64,
+    mark_loss: f64,
     at_hold: f64,
     after_maker: f64,
     net: f64,
@@ -1184,6 +1214,7 @@ pub(super) struct Value {
     anchor: PathCash,
     net: f64,
     marked: f64,
+    renewal_gain: f64,
     du: f64,
     dm: f64,
 }
@@ -1334,8 +1365,8 @@ impl Sample {
             }
             (tail.carry,rank,left,1)
         } else {
-            if !l.identified() { return Err("Unknown: reverse queue coverage"); }
-            (l.late,l.queue.unwrap_or_default() as f64,if l.queue.is_some() { q.abs() } else { 0. },0)
+            if fees.can_post(s,q.abs()) && !l.identified() { return Err("Unknown: reverse queue coverage"); }
+            (l.late,l.queue.unwrap_or_default() as f64,if l.queue.is_some() && fees.can_post(s,q.abs()) { q.abs() } else { 0. },0)
         };
         // D is censored at this price path's observed eligible capacity.
         // No branch invents more prints than the path, even after clearance.
@@ -1355,7 +1386,16 @@ impl Sample {
         let mut tail = log_tail.exp();
         let anchor = self.settle(fills,actions,e,fees,diagnostic.as_deref_mut()
             .map(|d|(d,mass * -log_tail.exp_m1())),Some(0.))?;
-        let mut v = Value { anchor, net: anchor.net, marked: anchor.after_maker, du: 0., dm: 0. };
+        let expected = |x: PathCash| x.net + x.renewal_p*x.renewal_delta;
+        let premium = |x: PathCash| if x.renewal_p == 0. { 0. } else {
+            x.renewal_p * utility_gain(x.net+x.renewal_delta,x.net,initial,e.wealth)
+        };
+        let premium0 = premium(anchor);
+        let adjustment = |x: PathCash, premium: f64| if x.mark_loss == 0. { premium } else {
+            premium + utility_gain(x.net,x.net+x.mark_loss,initial,e.wealth)
+        };
+        let adjustment0 = adjustment(anchor,premium0);
+        let mut v = Value { anchor, net: expected(anchor), marked: anchor.after_maker, du: premium0, dm: 0., renewal_gain: adjustment0 };
         let stop = -(-rate).exp_m1();
         for j in 1..=n as i64 {
             if tail == 0. { break; }
@@ -1366,9 +1406,11 @@ impl Sample {
             tail -= p;
             let cash = self.settle(fills,actions,e,fees,diagnostic.as_deref_mut()
                 .map(|d|(d,mass*p)),Some(j as f64))?;
-            v.net += p*(cash.net-anchor.net);
+            v.net += p*(expected(cash)-expected(anchor));
             v.marked += p*(cash.after_maker-anchor.after_maker);
-            v.du += p*utility_gain(cash.net,anchor.net,initial,e.wealth);
+            let increment = premium(cash);
+            v.du += p*(utility_gain(cash.net,anchor.net,initial,e.wealth) + (increment-premium0));
+            v.renewal_gain += p*(adjustment(cash,increment)-adjustment0);
             v.dm += p*utility_gain(cash.after_maker,anchor.after_maker,initial,e.wealth);
         }
         Ok(v)
@@ -1384,6 +1426,7 @@ impl Sample {
         quantity: Option<f64>,
     ) -> Result<PathCash, &'static str> {
         let mut stress = 0.;
+        let (mut renewal_p,mut adverse,mut extra_lot_seconds) = (0.,0.,0.);
         let m = self.end.mid() - self.start.mid();
         // Net jointly filled lots before marking. A matched bid/ask pair
         // earns the two entry offsets without any directional revaluation.
@@ -1411,8 +1454,10 @@ impl Sample {
                 }
                 (quantity.unwrap_or_else(||tail.carry.fill(rank).min(left)), self.start.px(s, leg.k), leg.fee)
             } else {
-                if !l.identified() { return Err("Unknown: reverse queue coverage"); }
-                let out = quantity.unwrap_or_else(|| l.queue.map_or(0., |z| l.late.fill(z as f64).min(q.abs())));
+                if fees.can_post(s,q.abs()) && !l.identified() { return Err("Unknown: reverse queue coverage"); }
+                let out = if fees.can_post(s,q.abs()) {
+                    quantity.unwrap_or_else(|| l.queue.map_or(0., |z| l.late.fill(z as f64).min(q.abs())))
+                } else { 0. };
                 if out > 0. && fees.reverse_unpriced[s] { return Err("Unknown: terminal fee construction"); }
                 (out, self.end.price[s], fees.maker[s])
             };
@@ -1444,11 +1489,50 @@ impl Sample {
                 terminal_fee = taker_fee;
                 c += terminal_move;
                 stress = sweep;
+                // A still-working, fully covering reverse order at touch.
+                // Do not grant a new order, an overshoot, or a crossed
+                // quote the benefit of an inherited queue. The decision
+                // to carry cannot depend on the subsequent prints.
+                let posted = carry.map_or_else(|| {
+                    if l.queue.is_some() && fees.can_post(s,q.abs()) { q.abs() } else { 0. }
+                }, |(_,left,_)| left);
+                if let Some(next) = &fees.renewal
+                    && !next.pending[s] && residual.signum() == side && posted-out == rest
+                    && price == self.last.price[s] && fee == 0.
+                {
+                    let prints = next.prints[s];
+                    let ahead = if out > 0. { 0. } else { self.last.depth[s] as f64 };
+                    let k = ahead.min(prints.cleared.unwrap_or(prints.at));
+                    let reached = prints.at + prints.through;
+                    let capacity = prints.fill(ahead).min(rest);
+                    if capacity > 0. && next.volume[s] > 0. {
+                        let mu = next.expected[s] * (reached / next.volume[s]);
+                        if !mu.is_finite() || mu < 0. { return Err("Unknown: renewal intensity"); }
+                        // Expected fraction served from the censored geometric tail.
+                        // Concavity bounds utility by the chord between full and
+                        // zero release. This is not a full-fill probability.
+                        if mu > 0. {
+                            let lambda = mu.recip().ln_1p();
+                            renewal_p = ((-(k+1.)*lambda).exp() *
+                                (-capacity*lambda).exp_m1()/(-lambda).exp_m1()/rest).min(1.);
+                        }
+                    }
+                    // Bound credit by avoided liquidation liability.
+                    // Remaining inventory follows the observed signed mark
+                    // change. No worst excursion or additional spread bonus.
+                    adverse = rest * next.mark_loss[s] * e.tick;
+                    extra_lot_seconds = rest * self.release_ns as f64 / 1e9;
+                }
             }
         }
         let after_maker = c;
-        c -= stress;
+        let renewal_delta = stress + adverse;
+        let net = c - renewal_delta;
+        c = net + renewal_p * renewal_delta;
         if let Some((score, w)) = diagnostic {
+            score.avoided_sweep += w * renewal_p * stress;
+            score.renewal_loss += w * (1. - renewal_p) * adverse;
+            score.renewal_lot_seconds += w * extra_lot_seconds;
             if q != 0. {
                 score.exit_needed += w;
                 if let Some((_, rest, out, carried)) = occupancy {
@@ -1457,18 +1541,19 @@ impl Sample {
                     if rest == 0. { score.reverse_complete += w; }
                 }
             }
-            score.stress += w * stress;
+            score.stress += w * (1. - renewal_p) * stress;
             score.entry_spread += w * edge * e.tick;
-            let paid = maker_paid + terminal_fee;
+            let paid = maker_paid + (1. - renewal_p) * terminal_fee;
             score.maker_paid += w * maker_paid;
-            score.terminal_paid += w * terminal_fee;
-            score.movement += w * (q * m * e.tick + terminal_move);
+            score.terminal_paid += w * (1. - renewal_p) * terminal_fee;
+            score.movement += w * (q * m * e.tick + terminal_move - (1. - renewal_p)*adverse);
             score.reverse_maker += w * reverse_maker;
             score.raw_cash += w * gross;
             score.fees_paid += w * paid;
             score.release_cost += w * (gross - paid - c);
             score.net_cash += w * c;
             if let Some(((wait, area, lot_time), rest, _, _)) = occupancy {
+                score.release_lot_seconds += w * lot_time;
                 score.inventory_lot_seconds += w * lot_time;
                 score.occupied_seconds += w * wait;
                 score.waiting += w * wait;
@@ -1476,7 +1561,7 @@ impl Sample {
                 score.remaining += w * rest;
             }
         }
-        c.is_finite().then_some(PathCash { at_hold, after_maker, net: c })
+        c.is_finite().then_some(PathCash { at_hold, after_maker, net, renewal_p, renewal_delta, mark_loss: adverse })
             .ok_or("Unknown: nonfinite terminal cash")
     }
 }
@@ -1638,11 +1723,25 @@ impl Query {
         let n = initial + self.rows.iter().map(|(r,_)| r.last.level_count()).sum::<usize>();
         (n,n.saturating_mul(std::mem::size_of::<SweepPoint>()))
     }
+    pub(super) fn renewals(&mut self, surface: &Surface, expected: [f64;2], pending: [bool;2],
+        work: &mut dyn super::inventory::SolverWork) -> crate::Result<usize> {
+        let mut supported = 0;
+        for ((row,_),fees) in self.rows.iter().zip(&mut self.fees) {
+            if let Some(mut next) = surface.timeline.continuation(row,self.deadline,work)? {
+                next.expected = expected;
+                next.pending = pending;
+                fees.renewal = Some(next);
+                supported += 1;
+            }
+        }
+        Ok(supported)
+    }
     pub fn price_fees(
         &mut self,
         e: Economics,
         maker: super::reward::MakerFee,
         taker: super::reward::MakerFee,
+        contract: &crate::contracts::Contract,
     ) -> Result<(), &'static str> {
         let free_maker = maker.is_free();
         let mut cache = [[(0i64, 0.); FEE_SLOTS]; 2];
@@ -1663,7 +1762,17 @@ impl Query {
             for s in 0..2 {
                 if initial.is_some_and(|side| side != s) { continue; }
                 if initial.is_none() {
-                    match end.price[s].checked_add(shift).filter(|p| *p > 0) {
+                    // A hypothetical fresh reverse is an ordinary Post.
+                    // A surviving order may legally have a smaller remainder.
+                    let px = end.price[s].checked_add(shift).filter(|p| *p > 0);
+                    let rules = &contract.limits;
+                    if let Some(atoms) = px.and_then(|p| p.checked_mul(rules.units.tick))
+                        && atoms >= rules.min_price && (rules.max_price == 0 || atoms <= rules.max_price)
+                        && let Ok(min) = contract.minimum_post_lots(atoms)
+                    {
+                        f.fresh_limits[s] = (min,rules.max_quantity/rules.units.lot);
+                    }
+                    match px {
                         Some(_) if free_maker => {}
                         Some(px) => match fee(0, px) {
                             Some(cost) => f.maker[s] = cost,
@@ -1890,6 +1999,7 @@ impl Query {
                 result.hold_gain += w * utility_gain(cash.anchor.at_hold, k.anchor.at_hold, initial, e.wealth)
                     + dw * utility(k.anchor.at_hold + initial, e.wealth);
                 result.marked_gain += w * marked + dw * (utility(k.anchor.after_maker + initial, e.wealth)+k.dm);
+                result.renewal_gain += w * cash.renewal_gain - wk * k.renewal_gain;
                 result.keep_cash += wk * (k.net + initial);
                 result.gain += w * diff;
                 result.add_utility(w, Interval::point(diff))?;
@@ -2341,7 +2451,7 @@ mod tests {
             support: PathSupport::measure(&rows).unwrap(),
             rows,
             fees: [row,next].map(|r| {
-                let mut fees = Fees::default();
+                let mut fees = Fees { fresh_limits: [(1,i64::MAX);2], ..Fees::default() };
                 for s in 0..2 {
                     for &(px,n) in r.last.levels[s].iter() {
                         fees.push(s,n,(r.last.mid()-px as f64)*sign(s) as f64*E.tick,0.);
@@ -2398,7 +2508,7 @@ mod tests {
         let mut q = query(&a,&b);
         q.fees.clear();
         for _ in 0..2 {
-            let mut fees = Fees::default();
+            let mut fees = Fees { fresh_limits: [(1,i64::MAX);2], ..Fees::default() };
             fees.push(0, 2, 1., 0.);
             q.fees.push(fees);
         }
@@ -2455,7 +2565,7 @@ mod tests {
         for (cut, sign) in cuts.into_iter().zip([1., -1.]) {
             let mut q = surface.window(cut, 8, 2, 8, &mut [0; 5]).unwrap();
             for _ in 0..2 {
-                let mut fees = Fees::default();
+                let mut fees = Fees { fresh_limits: [(1,i64::MAX);2], ..Fees::default() };
                 fees.push(0, 2, 1., 0.);
                 q.fees.push(fees);
             }
@@ -2566,7 +2676,7 @@ mod tests {
         let mut row = sample();
         row.release[1].outside = true;
         row.release[1].queue = None;
-        let mut fees = Fees::default();
+        let mut fees = Fees { fresh_limits: [(1,i64::MAX);2], ..Fees::default() };
         fees.push(0, 2, 1.5, 0.5);
         let price = |r: &Sample| r.cash([(1., -1., 0.), (0., 0., 0.)], E, &fees, None);
         assert_eq!(price(&row).unwrap().net, -0.5);
@@ -2582,7 +2692,7 @@ mod tests {
         row.release[1].queue = Some(0);
         row.release[1].late.at = 1.;
         row.last.price = [98, 100];
-        let mut fees = Fees::default();
+        let mut fees = Fees { fresh_limits: [(1,i64::MAX);2], ..Fees::default() };
         fees.maker[1] = 0.125;
         fees.push(0, 2, 1.5, 0.5);
         let mut score = Score::default();
