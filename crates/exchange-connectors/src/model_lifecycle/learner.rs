@@ -1794,7 +1794,7 @@ pub(super) struct ExecutionInputs {
     depth_levels_revision: u64,
     best_level_evidence: [[u64; 2]; 4],
     /// Matured window labels of the fill price tilt, per side.
-    post_revision: u64,
+    placement_revision: u64,
     price_residual_labels: [u64; 2],
     /// Frozen official identity and the booked evidence for that identity.
     /// A missing schedule is distinct from a schedule with no observations.
@@ -2141,8 +2141,8 @@ impl ExecutionStatistics {
     }
 
     fn missing_from(&self, law: &ExecutionLaw) -> Option<String> {
-        if !self.labels.post_risk.covers(&law.post_risk) {
-            return Some("missing post competing-risk observations".into());
+        if !self.labels.placement_risk.covers(&law.placement_risk) {
+            return Some("missing placement competing-risk observations".into());
         }
         if law.service.rows.iter().any(|installed| {
             self.labels.service_observations_for(installed.condition) < installed.observations
@@ -2215,7 +2215,7 @@ impl ExecutionStatistics {
             return Err("touch statistics lack covered BBO exposure".into());
         }
         Ok(ExecutionLaw {
-            post_risk: self.labels.post_risk.clone(),
+            placement_risk: self.labels.placement_risk.clone(),
             service: self.labels.service_law(&self.queue_removal.forgetting),
             queue_removal,
             fee_residual: self.labels.fee_residual_law(fee_schedule)?,
@@ -3545,7 +3545,7 @@ impl LearnerState {
             depth_levels_revision: self.statistics.depth_levels.revision,
             best_level_evidence: [removal.removed_lots, removal.lot_seconds,
                 removal.added_lots, removal.level_seconds].map(|values| values.map(f64::to_bits)),
-            post_revision: execution.labels.post_risk.revision(),
+            placement_revision: execution.labels.placement_risk.revision(),
             price_residual_labels: execution.labels.price_label_counts(),
             fees: fee_schedule.map(|id| (id, execution.labels.fee_residual_observations_for(Some(id)))),
         }

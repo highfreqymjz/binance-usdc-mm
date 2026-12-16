@@ -2183,17 +2183,17 @@ impl Query {
         }
         Ok(())
     }
-    fn calibrated(&self, a: [Action; 2], tilt: [f64; 2], post_shift: [f64; 2],
+    fn calibrated(&self, a: [Action; 2], tilt: [f64; 2], placement_shift: [f64; 2],
         data: &mut [(usize, Fills, f64); MAX_ROWS]) -> Result<(), &'static str> {
         // Price calibration is conditional on the joint execution class.
         // It must not alter the probability of either fill or their intersection.
         let mut mass = [0_f64; 4];
-        // Apply policy calibration only on new posts. Within each
+        // Apply the matching Post or Amend command correction. Within each
         // command/FIFO branch preserve structural zeros and the joint
-        // odds ratio. Rejected commands and Keep have no post correction.
+        // odds ratio. Rejected commands, terminations and Keep have no placement correction.
         let [x, y] = array::from_fn(|s| {
-            if a[s].old.is_none() && a[s].new.is_some() {
-                post_shift[s]
+            if a[s].change && a[s].new.is_some() {
+                placement_shift[s]
             } else {
                 0.
             }
@@ -2285,7 +2285,7 @@ impl Query {
         a: [Action; 2],
         e: Economics,
         tilt: [f64; 2],
-        post_shift: [f64; 2],
+        placement_shift: [f64; 2],
         // Only valuation needs cash. Each FIFO pair owns its own slice
         // of calibrated Keep masses and cash for the lifetime of this cut.
         baseline: Option<&[KeepValue]>,
@@ -2333,7 +2333,7 @@ impl Query {
                 let _ = cell.set(value);
             }
         }
-        self.calibrated(a, tilt, post_shift, &mut data)?;
+        self.calibrated(a, tilt, placement_shift, &mut data)?;
         let mut mean = [[0.; 2]; 4];
         let mut seen = [0.; 4];
         let mid = self.b.mid();

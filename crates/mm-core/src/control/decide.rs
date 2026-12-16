@@ -473,7 +473,7 @@ struct Cut {
     timed: [bool; 3],
     outcomes: [(Option<f64>, Option<f64>); 3],
     tilt: [f64; 2],
-    post_shift: [f64; 2],
+    placement_shift: [f64; 2],
     q: Query,
     e: Economics,
     old: [Option<Leg>; 2],
@@ -625,12 +625,13 @@ fn prepare(
             evidence.incompatible_origins = surface.incompatible() as u64;
         })?;
     evidence.clocks_ns = Some([l,h,release]);
+    let placement_shift = m.execution.placement_risk.shift(h,b.resting);
     if let Some(o) = &mut evidence.opening {
         o.min_touch_coverage_pico = std::array::from_fn(|s| {
             let volume = o.flow_microlots[0][s]? as f64 * 1e-6;
             fixed(volume / (b.depth[s] as f64 + o.minimum_touch_lots[s]? as f64))
         });
-        o.post_shift_pico = m.execution.post_risk.shift(h).map(fixed);
+        o.placement_shift_pico = placement_shift.map(fixed);
         o.tilt_pico = m.execution.price_residual.tilt.map(fixed);
         o.tilt_labels = m.execution.price_residual.labels;
     }
@@ -870,7 +871,7 @@ fn prepare(
             (law.basis[i].rejection_share, law.basis[i].termination_share)
         }),
         tilt: m.execution.price_residual.tilt,
-        post_shift: m.execution.post_risk.shift(h),
+        placement_shift,
         q,
         e,
         old,
@@ -1150,7 +1151,7 @@ impl Cut {
                         v
                     });
                     let evaluate = || self.q.tilted(
-                        actions, self.e, self.tilt, self.post_shift, baseline,
+                        actions, self.e, self.tilt, self.placement_shift, baseline,
                     );
                     let score = if let Some(slot) = slot {
                         self.branches.value(slot, rank, self.q.paths(), work, evaluate)?
@@ -2224,7 +2225,7 @@ pub(crate) fn select(
                         let post = a[1-s].and_then(|m| m.new).ok_or("Unknown: pending sibling")?;
                         let reject = cut.outcomes[0].0.ok_or("Unknown: command rejection share")?;
                         cut.q.pending_post_bounds(s, old, post, cut.e, cut.tilt,
-                            cut.post_shift[1-s], work)?.scale(1. - reject)
+                            cut.placement_shift[1-s], work)?.scale(1. - reject)
                     })();
                     if work.refused_since(before) {
                         if finish(work, result) { break 'search; }
@@ -2588,12 +2589,12 @@ pub(crate) fn forecasts(
     let score = cut.integrate(a, work)?;
     let applied = cut.tilt;
     cut.tilt = [0.; 2];
-    // A post shift has no effect on an existing order or an idle side.
+    // Only placements use the operation-specific odds adjustment.
     let unchanged = applied == cut.tilt
         && (0..2).all(|s| {
-            cut.post_shift[s] == 0. || cut.old[s].is_some() || a[s].is_none_or(|p| p.new.is_none())
+            cut.placement_shift[s] == 0. || a[s].is_none_or(|p| p.new.is_none())
         });
-    cut.post_shift = [0.; 2];
+    cut.placement_shift = [0.; 2];
     let base = if unchanged {
         Some(score)
     } else {
@@ -2652,7 +2653,7 @@ fn rejected_post_scales_paired_gain_on_the_same_path_population() {
             first: 0, pair_handoff: [[1.;3];3],
             horizon: 8, lag: 2, timed: [true; 3],
             outcomes: [(Some(0.),Some(0.));3],
-            tilt: [0.;2], post_shift: [0.;2], q, e, old: [None;2],
+            tilt: [0.;2], placement_shift: [0.;2], q, e, old: [None;2],
             queue: [vec![(0,1.)],vec![(0,1.)]].map(|posterior| RankSupport { posterior, ..Default::default() }),
             baseline: Some(RankPages::new(1,2)),
             branches: BranchValues::default(), robust_fifo: [false; 2],
@@ -2689,7 +2690,7 @@ fn opening_post_prices_reverse_service_and_terminal_risk() {
             first: 0, pair_handoff: [[1.;3];3],
             horizon: 8, lag: 2, timed: [true; 3],
             outcomes: [(Some(0.25),Some(0.));3],
-            tilt: [0.;2], post_shift: [0.;2], q,
+            tilt: [0.;2], placement_shift: [0.;2], q,
             e: Economics { wealth: 100., tick: 1., inventory: 0 },
             old: [None;2], queue: [vec![(0,1.)],vec![(0,1.)]].map(|posterior| RankSupport { posterior, ..Default::default() }),
             baseline: Some(RankPages::new(1,2)),
@@ -2720,7 +2721,7 @@ fn fifo_posterior_and_unidentified_support_use_distinct_economic_values() {
             capital_share: 0.01,
             first: 0, pair_handoff: [[1.;3];3],
             horizon: 8, lag: 2, timed: [true; 3], outcomes: [(Some(0.),Some(0.));3],
-            tilt: [0.;2], post_shift: [0.;2], q,
+            tilt: [0.;2], placement_shift: [0.;2], q,
             e: Economics { wealth: 100., tick: 1., inventory: 0 },
             old: [Some(old),None], queue: [vec![(0,0.25),(3,0.75)],vec![(0,1.)]].map(|posterior| RankSupport { posterior, ..Default::default() }),
             baseline: Some(RankPages::new(2,2)),
@@ -2745,7 +2746,7 @@ fn both_posts_one_post_and_neither_are_priced_on_the_same_path() {
             capital_share: 0.01,
             first: 0, pair_handoff: [[1.;3];3],
             horizon: 8, lag: 2, timed: [true; 3], outcomes: [(Some(0.),Some(0.));3],
-            tilt: [0.;2], post_shift: [0.;2], q,
+            tilt: [0.;2], placement_shift: [0.;2], q,
             e: Economics { wealth: 100., tick: 1., inventory: 0 },
             old: [None;2], queue: [vec![(0,1.)],vec![(0,1.)]].map(|posterior| RankSupport { posterior, ..Default::default() }),
             baseline: Some(RankPages::new(1,2)),

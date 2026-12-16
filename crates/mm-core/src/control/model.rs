@@ -10,7 +10,7 @@ pub use service::{ConditionalServiceLaw, PUBLIC_FIFO_ALLOCATION, PublicServiceCe
 
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 78;
+pub const MODEL_SCHEMA_VERSION: u32 = 79;
 
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -811,22 +811,23 @@ pub enum CommandOperation {
 /// refusal and no fill at the endpoint. Missing histories have no row.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct PostRisk {
-    cells: [std::collections::BTreeMap<u64, PostCell>; 2],
+pub struct PlacementRisk {
+    // Distinct first-fill processes for Post and Amend on each side.
+    cells: [std::collections::BTreeMap<u64, PlacementCell>; 4],
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PostCell {
+struct PlacementCell {
     counts: [u64;4],
     mass: f64,
     fills: f64,
     expected: f64,
 }
 
-impl PostRisk {
-    pub fn observe(&mut self, side: usize, h: u64, outcome: usize, [mass,fills,expected]: [f64;3]) {
-        let cell = self.cells[side].entry(h).or_default();
+impl PlacementRisk {
+    pub fn observe(&mut self, side: usize, amend: bool, h: u64, outcome: usize, [mass,fills,expected]: [f64;3]) {
+        let cell = self.cells[side + 2*usize::from(amend)].entry(h).or_default();
         cell.counts[outcome] = cell.counts[outcome].saturating_add(1);
         cell.mass = mass;
         cell.fills = fills;
@@ -839,15 +840,15 @@ impl PostRisk {
     }
 
     pub fn covers(&self, old: &Self) -> bool {
-        (0..2).all(|s| old.cells[s].iter().all(|(h,cell)|
+        (0..self.cells.len()).all(|s| old.cells[s].iter().all(|(h,cell)|
             self.cells[s].get(h).is_some_and(|new| (0..4).all(|i| new.counts[i] >= cell.counts[i]))))
     }
 
     // Relative odds against the *frozen public* forecast, with identical
     // Jeffreys half-counts on observed and expected frequencies.
-    pub fn shift(&self, h: u64) -> [f64; 2] {
+    pub fn shift(&self, h: u64, amend: [bool;2]) -> [f64; 2] {
         std::array::from_fn(|s| {
-            let Some(cell) = self.cells[s].get(&h) else { return 0. };
+            let Some(cell) = self.cells[s + 2*usize::from(amend[s])].get(&h) else { return 0. };
             let n = cell.mass;
             let log_odds = |v: f64| (v + 0.5).ln() - (n - v + 0.5).ln();
             log_odds(cell.fills) - log_odds(cell.expected)
@@ -860,7 +861,7 @@ impl PostRisk {
                 if !h.is_power_of_two() || cell.counts == [0;4] || !cell.mass.is_finite()
                     || cell.mass <= 0. || !(0.0..=cell.mass).contains(&cell.fills)
                     || !(0.0..=cell.mass).contains(&cell.expected) {
-                    return Err("invalid post competing risks".into());
+                    return Err("invalid placement competing risks".into());
                 }
             }
         }
@@ -875,7 +876,7 @@ impl PostRisk {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionLaw {
-    pub post_risk: PostRisk,
+    pub placement_risk: PlacementRisk,
     pub service: ConditionalServiceLaw,
     /// How the queue ahead of an own order leaves without a trade. None
     /// (Unknown) until the public depth has covered exposure.
@@ -1695,7 +1696,7 @@ impl ExecutionLaw {
             && (self.fee_residual.observations == 0) == (other.fee_residual.observations == 0)
             && self.fee_residual.schedule == other.fee_residual.schedule
             && self.fee_residual.observed_mean_rate == other.fee_residual.observed_mean_rate
-            && self.post_risk == other.post_risk
+            && self.placement_risk == other.placement_risk
             && self.price_residual.identified == other.price_residual.identified
             && self.price_residual.tilt == other.price_residual.tilt
             && match (&self.confirmation_latency, &other.confirmation_latency) {
@@ -1719,7 +1720,7 @@ impl ExecutionLaw {
         if let Some(depth) = &self.disposal_depth { depth.validate()?; }
         if let Some(touch) = &self.touch_depth { touch.validate()?; }
         self.fee_residual.validate()?;
-        self.post_risk.validate()?;
+        self.placement_risk.validate()?;
         self.price_residual.validate()?;
         if !self.evidence.exposure_seconds.is_finite()
             || self.evidence.exposure_seconds < 0.0

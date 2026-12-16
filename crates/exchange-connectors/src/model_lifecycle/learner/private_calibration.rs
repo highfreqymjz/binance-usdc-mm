@@ -729,24 +729,24 @@ struct HazardForward {
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PostMemory {
+struct PlacementMemory {
     rate: Forgetting,
     // One observed and one frozen expected mass with identical time weights.
     cells: std::collections::BTreeMap<u64, [Information;2]>,
 }
 
-impl PostMemory {
-    fn update(&mut self, published: &mut mm_core::control::model::PostRisk,
-        (side,h,p): (usize,u64,f64), outcome: usize, now: u64) {
+impl PlacementMemory {
+    fn update(&mut self, published: &mut mm_core::control::model::PlacementRisk,
+        (side,amend,h,p): (usize,bool,u64,f64), outcome: usize, now: u64) {
         if side >= 2 || !h.is_power_of_two() || !(0.0..=1.).contains(&p) { return; }
-        let key = u64::from(h.trailing_zeros()) * 2 + side as u64;
+        let key = u64::from(h.trailing_zeros()) * 4 + 2*u64::from(amend) + side as u64;
         let [actual, expected] = self.cells.entry(key).or_default();
         expected.discount(now, &mut self.rate, key);
         expected.adjust(1.,p);
         bernoulli((0.,0.),actual,&mut self.rate,key,now,outcome == 0);
         let i = self.rate.publishing(key);
         let a = actual.copies[i];
-        published.observe(side,h,outcome,[a.information,a.vector,expected.copies[i].vector]);
+        published.observe(side,amend,h,outcome,[a.information,a.vector,expected.copies[i].vector]);
     }
 }
 
@@ -1722,6 +1722,7 @@ struct Closed {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DecisionLabel {
+    predecessor: Option<u64>,
     service_window: ServiceWindow,
     /// The frozen cut and the versions in force at it (`LabelVersion`, by
     /// the decision sequence that first froze them).
@@ -1852,11 +1853,19 @@ struct UnplacedFill {
 enum Delivery { Sent, AwaitingEvidence, Incomplete }
 
 impl DecisionLabel {
-    fn post_forecast(&self) -> Option<(usize, u64, f64)> {
-        if self.action != LabelAction::Post || self.endpoint_interrupted { return None; }
+    fn placement_forecast(&self) -> Option<(usize, bool, u64, f64)> {
+        if self.endpoint_interrupted { return None; }
+        // The frozen command forecast includes the original generation
+        // before amendment and its successor, just like attribute_fill.
+        let amend = match self.action {
+            LabelAction::Post => false,
+            LabelAction::Amend if self.generation.is_some() && self.amend_generation.is_some()
+                && self.generation != self.amend_generation => true,
+            _ => return None,
+        };
         let h = self.endpoint_ns.checked_sub(self.decided_ns)?;
         let p = self.base.as_ref()?.probability;
-        (h.is_power_of_two() && (0.0..=1.0).contains(&p)).then_some((usize::from(self.side < 0), h, p))
+        (h.is_power_of_two() && (0.0..=1.0).contains(&p)).then_some((usize::from(self.side < 0), amend, h, p))
     }
 
     fn covers_order(&self, order_id: u64) -> bool {
@@ -2392,7 +2401,7 @@ struct CensoredStep {
     order_id: u64,
     generation: Option<u64>,
     amend_generation: Option<u64>,
-    post: Option<(usize, u64, f64)>,
+    placement: Option<(usize, bool, u64, f64)>,
     filled: bool,
     base: [Option<(f64, f64)>; 2],
     corrected: [Option<(f64, f64)>; 2],
@@ -2409,7 +2418,7 @@ impl CensoredStep {
         Self {
             decided_ns: label.decided_ns, effect_ns, execution_clock: label.execution_clock,
             order_id: label.order_id, generation: label.generation, amend_generation: label.amend_generation,
-            post: own_cancel.then(|| label.post_forecast()).flatten(),
+            placement: own_cancel.then(|| label.placement_forecast()).flatten(),
             filled: label.filled_lots > 0,
             base: reads(label.base), corrected: reads(label.corrected),
         }
@@ -2639,8 +2648,8 @@ pub(super) struct DecisionLabels {
     truncated: Vec<CensoredStep>,
     /// Those of them scored as right-censored (`OwnActionCensored`).
     own_action_censored: OwnActionCensored,
-    pub(super) post_risk: mm_core::control::model::PostRisk,
-    post_memory: PostMemory,
+    pub(super) placement_risk: mm_core::control::model::PlacementRisk,
+    placement_memory: PlacementMemory,
     fees: FeeScores,
     /// The conditional price response of own fills, both sides.
     price: super::price_tilt::PriceTilt,
@@ -2965,12 +2974,12 @@ impl DecisionLabels {
                 }
             }
         }
-        if let Some(key) = label.post_forecast()
+        if let Some(key) = label.placement_forecast()
             && label.closed.as_ref().is_some_and(|c| c.fills_final && !c.needs_history && !c.clock_interrupted
                 && c.observed_ns == label.endpoint_ns && c.competing_commands.is_empty())
         {
             let outcome = if label.filled_lots > 0 { 0 } else if refused { 2 } else { 3 };
-            self.post_memory.update(&mut self.post_risk,key,outcome,state.clock_ns);
+            self.placement_memory.update(&mut self.placement_risk,key,outcome,state.clock_ns);
         }
         if refused {
             self.counts.proved_post_refusals_scored = self.counts.proved_post_refusals_scored.saturating_add(1);
@@ -3192,8 +3201,8 @@ impl DecisionLabels {
                 }
                 Ok(CensoredOutcome::Pending) => return true,
                 Ok(CensoredOutcome::Observed(filled)) => {
-                    if let Some(key) = step.post {
-                        self.post_memory.update(&mut self.post_risk,key,if filled { 0 } else { 1 },state.clock_ns);
+                    if let Some(key) = step.placement {
+                        self.placement_memory.update(&mut self.placement_risk,key,if filled { 0 } else { 1 },state.clock_ns);
                     }
                     let censored = &mut self.own_action_censored;
                     censored.labels = censored.labels.saturating_add(1);
@@ -3304,6 +3313,28 @@ impl DecisionLabels {
         entry: &super::queue_entry::EntryFeedback,
         queue_forgetting: &mut Forgetting,
     ) -> mm_core::Result<()> {
+        // No identity can be consumed by two complete observations.
+        // Effective amendments have already truncated the predecessor.
+        // If both remain at settlement, retain only the earlier forecast.
+        for i in (0..self.labels.len()).rev() {
+            let next = &self.labels[i];
+            let Some(seq) = next.predecessor else { continue };
+            // WAL-ordered deque, at most two labels from a decision.
+            let start = self.labels.partition_point(|l| l.decision_sequence < seq);
+            let previous = (start..i).take(2).map(|j| &self.labels[j])
+                .find(|l| l.decision_sequence == seq && l.covers_order(next.order_id));
+            let Some(previous) = previous else {
+                self.labels[i].predecessor = None;
+                continue;
+            };
+            if previous.closed.is_some() || next.closed.is_some()
+                || next.command_id.and_then(|id| state.commands.get(&id))
+                    .is_some_and(|intent| intent.status == mm_core::engine::CommandStatus::Rejected)
+            {
+                self.counts.overlapping_decisions = self.counts.overlapping_decisions.saturating_add(1);
+                self.censor(i,state)?;
+            }
+        }
         self.resolve_truncated(state)?;
         let mut available = None;
         let mut index = 0;
@@ -3659,13 +3690,28 @@ impl DecisionLabels {
         for (main, other_index) in groups {
             let frozen = &forecasts[main];
             let order_id = frozen.order_id;
-            let ids = [Some(order_id), other_index.map(|index| forecasts[index].order_id)];
-            if self.labels.iter().any(|label| ids.contains(&Some(label.order_id))
-                || label.other.as_ref().is_some_and(|other| ids.contains(&Some(other.order_id))))
-            {
-                self.counts.overlapping_decisions = self.counts.overlapping_decisions.saturating_add(1);
-                continue;
-            }
+            // Amend reuses the native order id. Its predecessor remains
+            // live until competing_write proves a change of generation.
+            // Keep at most one provisional successor for that generation.
+            let successor = match command_of(order_id).map(|c| &c.action) {
+                Some(Action::Amend { key, new_generation, .. }) if key.generation != *new_generation =>
+                    Some((key,*new_generation)),
+                _ => None,
+            };
+            let mut held = self.labels.iter().filter(|l| l.covers_order(order_id));
+            let predecessor = if let Some(previous) = held.next() {
+                let replaces = successor.is_some_and(|(key,next)| previous.closed.is_none()
+                    && previous.covers_generation(key) && previous.amend_generation != Some(next));
+                if !replaces || held.next().is_some() {
+                    self.counts.overlapping_decisions = self.counts.overlapping_decisions.saturating_add(1);
+                    continue;
+                }
+                Some(previous.decision_sequence)
+            } else { None };
+            // An independently tracked Keep must not consume its fill
+            // twice or suppress the marginal forecast for the placement.
+            let other_index = other_index.filter(|&i| !self.labels.iter()
+                .any(|l| l.covers_order(forecasts[i].order_id)));
             let other = other_index.zip(joint_fill_forecast).and_then(|(index, joint)| {
                 let theirs = &forecasts[index];
                 let their_probability = theirs.corrected.as_ref()?.probability;
@@ -3738,6 +3784,7 @@ impl DecisionLabels {
             // The Core froze the decision review endpoint with the forecast.
             let endpoint_ns = frozen.endpoint_ns;
             self.labels.push_back(DecisionLabel {
+                predecessor,
                 service_window: ServiceWindow::default(),
                 decision_sequence: sequence,
                 core_cut_sequence: record.epochs.core_cut.sequence,
@@ -4135,7 +4182,7 @@ impl DecisionLabels {
             counts: &self.counts,
             paired_gain_zero_partial_full: self.classes.each_ref().map(ClassScores::gain),
             zero_fill: &self.classes[0],
-            post_risk: &self.post_risk,
+            placement_risk: &self.placement_risk,
             own_action_censored: &self.own_action_censored,
             truncated_awaiting_settlement: self.truncated.len(),
             trace_entries: {
@@ -4265,7 +4312,7 @@ pub(super) struct DecisionLabelStatus<'a> {
     zero_fill: &'a ClassScores,
     /// Steps own commands ended, scored as right-censored, and those still
     /// awaiting their generations' settlement.
-    post_risk: &'a mm_core::control::model::PostRisk,
+    placement_risk: &'a mm_core::control::model::PlacementRisk,
     own_action_censored: &'a OwnActionCensored,
     truncated_awaiting_settlement: usize,
     /// The forecast traces the open labels hold: their entries, and the

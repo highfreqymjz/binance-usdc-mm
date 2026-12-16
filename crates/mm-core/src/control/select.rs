@@ -1288,7 +1288,7 @@ pub struct OpeningEvidence {
     /// No sample pooling or horizon selection by P&L.
     pub windows: [Option<WindowService>;2],
     pub min_touch_coverage_pico: [Option<i64>;2],
-    pub post_shift_pico: [Option<i64>;2],
+    pub placement_shift_pico: [Option<i64>;2],
     pub tilt_pico: [Option<i64>;2],
     pub tilt_labels: [u64;2],
     pub path_counts: [u64; 4],
