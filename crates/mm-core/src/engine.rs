@@ -1654,7 +1654,7 @@ pub struct State {
     quote_seed: [Option<(i64, i64)>; 2],
     // Process-local empirical write clocks, including the WAL barrier.
     #[serde(skip)]
-    delivery: Delivery,
+    delivery: Arc<Delivery>,
     #[serde(skip)]
     pair_withdrawals: BTreeMap<String,u64>,
     /// The analytic Hawkes memory of a retired epoch, kept for the next
@@ -6983,7 +6983,7 @@ impl State {
             && i.attempted_ns.is_some()
             && (i.sent_ns.is_some() || i.receipt.as_ref().is_some_and(|r|r.evidence.starts_with("not-sent:")))
         {
-            Delivery::record(&mut self.delivery.single[delivery_op(i)],
+            Delivery::record(&mut Arc::make_mut(&mut self.delivery).single[delivery_op(i)],
                 i.sent_ns.map(|t|t.saturating_sub(i.created_ns)));
         }
         // Resolve only the exact prepared peer. A local non-write is
@@ -7020,7 +7020,7 @@ impl State {
                 let count=self.pair_withdrawals.entry(cause.to_owned()).or_default();
                 *count=count.saturating_add(1);
             }
-            Delivery::record(&mut self.delivery.paired[delivery_op(first)][delivery_op(next)],
+            Delivery::record(&mut Arc::make_mut(&mut self.delivery).paired[delivery_op(first)][delivery_op(next)],
                 next.sent_ns.map(|t| t.saturating_sub(first.created_ns)));
         }
         if let Some(intent) = self.commands.get_mut(&id)
