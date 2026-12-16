@@ -716,11 +716,19 @@ impl Lifecycle {
         self.status.publication_lag_records = engine.committed_watermark().0
             .checked_sub(model.built_through.sequence);
         let installed = engine.state().market.as_ref().map(|market| market.model_sha256.clone());
-        // A Maker intent is certified against the installed model until it is
-        // sent. Switching while one is in flight revokes it (Tokyo SOLUSDC: a
-        // switch about every 5 s). Switch once it has its receipt.
-        if installed.is_some() && engine.state().maker_write_in_flight() {
-            self.status.refusal = Some("model switch waits for an in-flight Maker write".into());
+        // Waiting commands can already carry a working-cut certificate.
+        // Replacing its model before activation invalidates both legs. The
+        // same applies to an economic Cancel until socket handoff. Never
+        // extend the command deadline or delay emergency cancellation.
+        if installed.is_some() && (engine.state().maker_write_in_flight()
+            || engine.state().pending_commands().any(|(_, intent)| {
+                use mm_core::engine::CommandStatus::{Waiting, Prepared, Attempted};
+                intent.prepared_working_cut.is_some()
+                    && intent.sent_ns.is_none() && now_ns < intent.expires_ns
+                    && matches!(intent.status, Waiting | Prepared | Attempted)
+            }))
+        {
+            self.status.refusal = Some("model switch waits for a model-bound write".into());
             return Ok(());
         }
         // A new basis carries its own reconstruction. Resolve the exact
