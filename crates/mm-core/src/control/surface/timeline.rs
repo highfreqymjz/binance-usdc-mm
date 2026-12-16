@@ -177,7 +177,7 @@ impl Timeline {
                         let tail = &mut next.tails[side];
                         match level_quantity(b,depth,side,row.last.price[side]) {
                             Some(q) => tail.pending.observe(Some(q)),
-                            None => tail.carry_outside = true,
+                            None => { tail.carry_gap_at.get_or_insert(tail.carry.at); }
                         }
                         let loss = (b.mid()-row.last.mid()) * super::sign(side) as f64;
                         next.mark_loss[side] = loss;

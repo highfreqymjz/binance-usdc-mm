@@ -811,15 +811,39 @@ impl ExecutionBelief {
                 ordinary_lots: u64::try_from(lots).ok()?,
             }))
         };
-        // A same-price print can alter the removal decomposition or
-        // introduce hidden service. Never use an unfinished depth-only
-        // reduction after that evidence changes.
-        let invalidates = |o: &OrderBelief| o.deferred.is_some()
+        // A strictly later print cannot change a preceding depth-only
+        // integral. Finish it within this print's budget before applying
+        // service once below. Ties, late evidence and incomplete ranks
+        // cannot be treated as a known pre-print queue.
+        let interrupted = |o: &OrderBelief| o.deferred.is_some()
             && o.side == -aggressor && o.price_ticks == price_ticks;
-        if self.orders.values().any(invalidates) {
-            for order in Arc::make_mut(&mut self.orders).values_mut().filter(|o| invalidates(o)) {
-                order.filter_loss.0.get_or_insert("print_during_removal");
-                order.deferred = None;
+        let mut started = None;
+        if self.orders.values().any(interrupted) {
+            started = super::inventory::thread_cpu_ns();
+            for order in Arc::make_mut(&mut self.orders).values_mut().filter(|o| interrupted(o)) {
+                let Some(mut job) = order.deferred.take() else { continue };
+                let before = work.refusals;
+                let later = self.print_ms.is_some_and(|t| t > job.latest_ms());
+                if later && order.resting && ordinary_lots.is_some_and(|n| n > 0)
+                    && service.is_some() && resting_best_ticks.is_some()
+                    && job.can_resume(&mut work)
+                {
+                    let pending = Arc::make_mut(&mut job);
+                    if pending.step(&mut work,1)?
+                        && let ReductionEnd::Settled(track) = pending.finish(self.continuous_prints,&mut work)?
+                    {
+                        order.queue_ahead = Some(track.settled.clone());
+                        order.queue_track = Some(*track);
+                        continue;
+                    }
+                }
+                order.filter_evaluations.0 = order.filter_evaluations.0.saturating_add(1);
+                if work.refusals > before {
+                    order.filter_refusals.0 = order.filter_refusals.0.saturating_add(1);
+                    if order.filter_loss.0.is_none() { order.filter_loss.1 = work.denied; }
+                }
+                order.filter_loss.0.get_or_insert(if later { "print_before_completion" }
+                    else { "print_overlaps_removal" });
             }
         }
         let touched = |order: &OrderBelief| order.resting && order.side == -aggressor
@@ -856,9 +880,10 @@ impl ExecutionBelief {
             }
         }
         if !self.orders.values().any(touched) {
+            self.record_expansion(started, work.charged);
             return Ok(());
         }
-        let started = super::inventory::thread_cpu_ns();
+        let started = started.or_else(super::inventory::thread_cpu_ns);
         for order in Arc::make_mut(&mut self.orders).values_mut().filter(|order| touched(order)) {
             let refusals_before = work.refusals;
             'order: {

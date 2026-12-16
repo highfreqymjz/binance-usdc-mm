@@ -260,7 +260,7 @@ struct QueueTail {
     pending: DepthMinimum,
     // Service at the original price, starting exactly at H.
     carry: Print,
-    carry_outside: bool,
+    carry_gap_at: Option<f64>,
     carry_steps: [(u64, Print); EXPOSURE_STEPS],
     carry_len: usize,
 }
@@ -271,7 +271,7 @@ struct Release {
     volume: [f64;2],
     late: Print,
     queue: Option<i64>,
-    outside: bool,
+    gap_at: Option<f64>,
     observed: Option<i64>,
 }
 impl QueueTail {
@@ -304,8 +304,11 @@ impl QueueTail {
 }
 impl Release {
     fn identified(&self) -> bool {
-        !self.outside || (self.late.at == 0. && self.late.through == 0.)
-            || self.queue == Some(0) || (self.late.rank_cap == Some(0.) && self.queue.is_some())
+        let Some(gap) = self.gap_at else { return true };
+        match self.queue {
+            None => self.late.at == 0. && self.late.through == 0.,
+            Some(rank) => self.late.consumed().min(rank as f64) <= gap,
+        }
     }
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -418,12 +421,16 @@ impl Sample {
                     let px = price(&self.start,s,k);
                     let level = &mut self.leg[s][k];
                     let size = if px == self.end.price[s] { next } else { quantity(s, px) };
-                    level.tail.carry_outside |= size.is_none();
+                    if size.is_none() {
+                        level.tail.carry_gap_at.get_or_insert(level.tail.carry.at);
+                    }
                     level.tail.pending.observe(size);
                     level.observed = size;
                 }
                 if self.exit_arrival {
-                    if next.is_none() { l.outside = true; }
+                    // A known crossing rejection cannot become a live
+                    // order when a later frame loses coverage.
+                    if next.is_none() && l.queue.is_some() { l.gap_at.get_or_insert(l.late.at); }
                     l.pending.observe(next);
                 }
                 l.observed = next;
@@ -498,8 +505,8 @@ impl Sample {
             for s in 0..2 {
                 let l = &mut self.release[s];
                 l.queue = book.ahead(s, self.end.price[s], l.observed);
-                l.outside =
-                    l.queue.is_none() && (book.price[1 - s] - self.end.price[s]) * sign(s) > 0;
+                l.gap_at = (l.queue.is_none()
+                    && (book.price[1 - s] - self.end.price[s]) * sign(s) > 0).then_some(0.);
             }
         }
         if age >= self.h.saturating_add(self.release_ns) {
@@ -1624,8 +1631,8 @@ impl Sample {
                 prints.consumed().min(self.last.depth[side] as f64)
             });
         let extra = carry.rank_cap.unwrap_or(f64::INFINITY).min(carry.at + next);
-        let outside = self.leg[side][k].tail.carry_outside;
-        total.rank_cap.unwrap_or(f64::INFINITY).min(total.at + extra.max(f64::from(outside))).ceil() as i64
+        let boundary = self.leg[side][k].tail.carry_gap_at.map_or(0., |at| at + 1.);
+        total.rank_cap.unwrap_or(f64::INFINITY).min(total.at + extra.max(boundary)).ceil() as i64
     }
     fn fills(&self, actions: [Action; 2]) -> Fills {
         array::from_fn(|s| actions[s].filled(self, s))
@@ -1753,26 +1760,43 @@ impl Sample {
         self.settle(fills, exit, e, fees, diagnostic, (exit.capacity(), 0.), 0.)
     }
 
+    fn rank_renewal<'a>(&self, exit: ExitOrder, q: f64, fees: &'a Fees) -> Option<&'a Renewal> {
+        let s = usize::from(q > 0.);
+        fees.renewal.as_ref().filter(|next| !next.ineligible[s]
+            && exit.posted > 0. && exit.posted <= q.abs() && exit.fee == 0.
+            && exit.price == self.last.price[s] && exit.prints.through == 0.
+            && next.tails[s].carry.consumed() > 0.)
+    }
+
     fn exit_order(&self, fills: Fills, actions: [Action;2], e: Economics, fees: &Fees)
         -> Result<ExitOrder, &'static str> {
         let q = e.inventory as f64 + (fills[0].0 - fills[1].0);
         if q == 0. { return Ok(ExitOrder::default()); }
         let s = usize::from(q > 0.);
         let carry = actions[s].survivor(self, s, fills[s].0);
-        if let Some((leg, posted, rank)) = carry {
+        let (exit, gap) = if let Some((leg, posted, rank)) = carry {
             let tail = &self.leg[s][leg.k].tail;
-            if tail.carry_outside && rank > 0. && tail.carry.at > 0. && tail.carry.rank_cap != Some(0.) {
+            (ExitOrder { carry, prints: tail.carry, rank, posted,
+                price: self.start.px(s,leg.k), fee: leg.fee }, tail.carry_gap_at)
+        } else {
+            let l = &self.release[s];
+            let allowed = fees.can_post(s,q.abs());
+            if allowed && l.queue.is_none() && !l.identified() {
                 return Err("Unknown: reverse queue coverage");
             }
-            return Ok(ExitOrder { carry, prints: tail.carry, rank, posted,
-                price: self.start.px(s, leg.k), fee: leg.fee });
+            (ExitOrder { carry, prints: l.late, rank: l.queue.unwrap_or_default() as f64,
+                posted: if allowed && l.queue.is_some() { q.abs() } else { 0. },
+                price: self.end.price[s], fee: fees.maker[s] }, l.gap_at)
+        };
+        // A missing minimum after g lots cannot lower the cap below g.
+        // Renewal can use residual rank even in the zero-service atom.
+        if let Some(g) = gap && exit.posted > 0. {
+            let cap = if self.rank_renewal(exit,q,fees).is_some() {
+                exit.prints.rank_cap.unwrap_or(exit.rank)
+            } else { exit.prints.consumed() };
+            if exit.rank.min(cap) > g { return Err("Unknown: reverse queue coverage"); }
         }
-        let l = &self.release[s];
-        let allowed = fees.can_post(s,q.abs());
-        if allowed && !l.identified() { return Err("Unknown: reverse queue coverage"); }
-        Ok(ExitOrder { carry, prints: l.late, rank: l.queue.unwrap_or_default() as f64,
-            posted: if allowed && l.queue.is_some() { q.abs() } else { 0. },
-            price: self.end.price[s], fee: fees.maker[s] })
+        Ok(exit)
     }
 
     // Compound service from the projected flow and learned mark law. Condition price reach and FIFO extinction on
@@ -1823,10 +1847,7 @@ impl Sample {
         // When service stops ahead of us, only the projected consumed
         // lots leave the queue. The recorded tape limits that consumption
         // but cannot supply extra service in the zero-event atom.
-        let renewal = fees.renewal.as_ref().filter(|next| !next.ineligible[s]
-            && exit.posted > 0. && exit.posted <= q.abs() && exit.fee == 0.
-            && exit.price == self.last.price[s] && prints.through == 0.
-            && next.tails[s].carry.consumed() > 0.);
+        let renewal = self.rank_renewal(exit,q,fees);
         let ahead = rank.min(prints.consumed());
         let pending = exit.carry.map_or(l.pending, |(leg,_,_)| self.leg[s][leg.k].tail.pending);
         let project = |served: f64| {
@@ -2104,7 +2125,7 @@ impl Query {
         let tail = &row.leg[side][k].tail;
         let prints = tail.carry;
         let physical = prints.consumed().ceil() as i64;
-        if tail.carry_outside || fees.renewal.as_ref().is_some_and(|r| !r.ineligible[side]) {
+        if tail.carry_gap_at.is_some() || fees.renewal.as_ref().is_some_and(|r| !r.ineligible[side]) {
             return Ok(physical);
         }
         let reached = prints.at + prints.through;
@@ -2162,7 +2183,7 @@ impl Query {
             let lo = ((hold - n as f64).floor() as i64).max(0) + 1;
             // A pending side is never eligible for a renewal.
             let mut hi = row.rank_limit(side,k,None);
-            if p.rank_cap.is_none_or(|z| z > p.at) && !level.tail.carry_outside
+            if p.rank_cap.is_none_or(|z| z > p.at) && level.tail.carry_gap_at.is_none()
                 && let Some(fees) = self.fees.get(i)
                 && fees.renewal.as_ref().is_none_or(|r| r.ineligible[side])
             {
@@ -2171,7 +2192,7 @@ impl Query {
             if hi >= lo {
                 spans.push((lo,hi));
             }
-            if level.tail.carry_outside && p.rank_cap.is_none_or(|z| z > p.at) {
+            if level.tail.carry_gap_at.is_some() && p.rank_cap.is_none_or(|z| z > p.at) {
                 spans.push((ceiling + 1, ceiling + 1));
             }
         }
@@ -2295,7 +2316,7 @@ impl Query {
                 next.expected = expected;
                 // A gap at the inherited price invalidates continuation
                 // evidence on that side only. Keep the full sweep there.
-                next.ineligible = std::array::from_fn(|s| pending[s] || next.tails[s].carry_outside);
+                next.ineligible = std::array::from_fn(|s| pending[s] || next.tails[s].carry_gap_at.is_some());
                 if next.ineligible == [true; 2] { continue; }
                 fees.renewal = Some(next);
                 supported += 1;
@@ -3371,7 +3392,7 @@ mod tests {
     #[test]
     fn unknown_release_can_only_use_proven_service() {
         let mut row = sample();
-        row.release[1].outside = true;
+        row.release[1].gap_at = Some(0.);
         row.release[1].queue = None;
         let mut fees = Fees { fresh_limits: [(1,i64::MAX);2], ..Fees::default() };
         fees.push(0, 2, 1.5, 0.5);
