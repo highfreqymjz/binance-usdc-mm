@@ -887,6 +887,7 @@ pub struct Score {
     pub lots2: [f64; 2],
     pub mark: [f64; 2],
     pub joint: f64,
+    pub outcomes: [f64; 4],
     pub cross: f64,
     pub waiting: f64,
     pub exposure: f64,
@@ -1156,6 +1157,50 @@ pub(super) struct ServiceProfile {
 }
 
 impl Query<'_> {
+    /// A live change can take effect anywhere in the path. Only discard
+    /// its timing from valuation when even front-of-queue service over
+    /// the entire path is zero. Missing anchors never certify zero.
+    pub(super) fn no_service_at(&self, side: usize, ticks: i64) -> bool {
+        let Some(k) = (0..self.b.anchors(side)).find(|&k| self.b.px(side,k) == ticks) else {
+            return false;
+        };
+        !self.rows.is_empty() && self.rows.iter().all(|(row, _)| {
+            let level = &row.leg[side][k];
+            self.b.same_anchor(&row.start, k) && !level.outside && level.total.fill(0.) == 0.
+        })
+    }
+    /// For a locked, unchanged leg only the total service enters paired cash.
+    /// Its fill is min(n, V - min(rank, C)), where V includes through prints
+    /// and C is the queue consumed before first extinction. Keep rank zero
+    /// plus every integer where any path changes. Large plateaus cost one
+    /// representative, without assigning an artificial rank distribution.
+    pub(super) fn locked_rank_changes(&self, side: usize, k: usize, n: i64)
+        -> Result<impl Iterator<Item=(i64,i64)> + Clone, &'static str> {
+        let mut spans = [(0_i64,0_i64); MAX_ROWS];
+        let mut used = 0;
+        for (row,_) in &self.rows {
+            let p = row.leg[side][k].total;
+            let volume = p.at + p.through;
+            if !(0.0..=9007199254740991.).contains(&volume) || n <= 0 || n > (1i64 << 53) {
+                return Err("Unknown: pending FIFO rank precision");
+            }
+            let lo = ((volume - n as f64).floor() as i64).max(0) + 1;
+            let hi = p.cleared.unwrap_or(p.at).ceil() as i64;
+            if hi >= lo {
+                spans[used] = (lo,hi);
+                used += 1;
+            }
+        }
+        spans[..used].sort_unstable();
+        let mut last = 0;
+        Ok(spans.into_iter().take(used).filter_map(move |(lo,hi)| {
+            if hi <= last { return None; }
+            let first = lo.max(last + 1);
+            last = hi;
+            Some((first,hi))
+        }))
+    }
+
     /// Past the last possible consumption of original queue, all larger
     /// ranks yield identical fills, including every prefix and rejection.
     /// Through-price volume never depends on the original rank.
@@ -1359,6 +1404,7 @@ impl Query<'_> {
                 return Err("Unknown: invalid conditional path weight");
             }
             if w == 0. { continue; }
+            result.outcomes[g] += w;
             let v = fills.map(|f| f.0);
             let Some(cache) = baseline else {
                 let f = v.map(|n| n * (row.end.mid() - row.start.mid()));
@@ -1944,6 +1990,30 @@ mod tests {
             assert!(sign * score.gain > 0.);
             assert!(sign * score.net_cash > 0.);
         }
+    }
+
+    #[test]
+    fn locked_rank_skips_only_constant_fill_vectors() {
+        let mut a = sample();
+        let mut b = a.clone();
+        b.start.at += a.h + a.release_ns;
+        for n in [1,2,5,10] {
+            for cleared in [None,Some(4.)] {
+                a.leg[0][0].total = Print { at: 7., through: 1., cleared };
+                b.leg[0][0].total = Print { at: 6., through: 0., cleared: None };
+                let q = query(&a,&b);
+                let mut ranks = vec![0];
+                ranks.extend(q.locked_rank_changes(0,0,n).unwrap().flat_map(|(lo,hi)| lo..=hi));
+                let vector = |z: i64| [&a,&b].map(|row| row.leg[0][0].total.fill(z as f64).min(n as f64));
+                let mut dense = (0..=9).map(vector).collect::<Vec<_>>();
+                dense.dedup();
+                assert_eq!(ranks.into_iter().map(vector).collect::<Vec<_>>(),dense);
+            }
+        }
+        a.leg[0][0].total = Print { at: 1e9, ..Default::default() };
+        b.leg[0][0].total = Print::default();
+        let spans = query(&a,&b).locked_rank_changes(0,0,2).unwrap().collect::<Vec<_>>();
+        assert_eq!(spans,[(999999999,1000000000)]);
     }
 
     #[test]

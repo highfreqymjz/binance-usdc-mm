@@ -111,7 +111,7 @@ gap_fields! {
     ControlMissing => "control_missing",
     /// The installed control snapshot does not cover now or its review expired.
     ControlExpired => "control_expired",
-    /// A command is prepared or in flight (one command per decision).
+    /// A command is prepared or in flight.
     CommandInFlight => "command_in_flight",
     /// A review is due and its record is not applied yet: the search is
     /// queued or running, or its result waits for the event thread.
@@ -119,8 +119,11 @@ gap_fields! {
     /// No applied decision stands for the current orders and no review is
     /// due: the engine has scheduled nothing to decide. Not a compute gap.
     NoReviewDue => "no_review_due",
-    /// The last decision left prices of this side unvalued at its deadline,
-    /// or stopped before reaching the side.
+    /// Funding or input evidence can exclude a subset of prices.
+    FundingRefused => "funding_refused",
+    DepthMissing => "depth_missing",
+    FeeMissing => "fee_missing",
+    PathMissing => "path_missing",
     SearchUncovered => "search_uncovered",
     /// The last decision ended Unknown, was refused, or reported no scan.
     DecisionUnknown => "decision_unknown",
@@ -206,7 +209,11 @@ fn gap_class(gap: usize) -> usize {
         classes[Gap::ControlMissing as usize] = VALUE_NOT_APPLICABLE;
         classes[Gap::ControlExpired as usize] = VALUE_NOT_APPLICABLE;
         classes[Gap::DecisionPending as usize] = COMPUTE_BUDGET;
-        classes[Gap::SearchUncovered as usize] = COMPUTE_BUDGET;
+        classes[Gap::FundingRefused as usize] = ILLEGAL;
+        classes[Gap::DepthMissing as usize] = CONDITION_MISSING;
+        classes[Gap::FeeMissing as usize] = CONDITION_MISSING;
+        classes[Gap::PathMissing as usize] = CONDITION_MISSING;
+        classes[Gap::SearchUncovered as usize] = CONDITION_MISSING;
         classes[Gap::CommandInFlight as usize] = PENDING_OBLIGATION;
         classes[Gap::PendingEntry as usize] = PENDING_OBLIGATION;
         classes[Gap::Halted as usize] = PROTECTION;
@@ -248,6 +255,7 @@ struct Held {
     /// Causes that hold for each empty side.
     causes: [u32; 2],
     position_abs: u64,
+    long: bool,
     /// The last turn's drain ended at its bound, not at an empty queue.
     backlog: bool,
     /// The book is invalid or its feed unusable; the private or account
@@ -279,6 +287,8 @@ struct SideTotals {
     concurrent_ns: [u64; GAP_COUNT],
     /// Empty time inside the authorized period with no cause set.
     uncaused_ns: u64,
+    filled_refill_ns: u64,
+    filled_refill_completed: u64,
     refills_after_fill: u64,
     refills_after_cancel: u64,
 }
@@ -416,6 +426,15 @@ struct Totals {
     valued_quote_observable_ns: u64,
     sides: [SideTotals; 2],
     /// Both sides resting; both sides with an order in any state; neither.
+    single_resting_ns: u64,
+    no_resting_ns: u64,
+    flat_authorized_ns: u64,
+    inventory_authorized_ns: u64,
+    flat_both_resting_ns: u64,
+    inventory_both_resting_ns: u64,
+    reverse_resting_ns: u64,
+    reverse_missing_ns: u64,
+    pair_funding_refused: u64,
     both_resting_ns: u64,
     both_present_ns: u64,
     none_present_ns: u64,
@@ -485,7 +504,7 @@ struct Totals {
     scan_pair_quantities_domain: u64,
     scan_pair_quantities_valued: u64,
     scan_pair_nonpositive_leg: u64,
-    scan_pair_positive_blocked: u64,
+    scan_pair_positive_mixed: u64,
     scan_pair_crossed: u64,
     scan_terminal_fee_missing: u64,
     scan_reverse_queue_missing: u64,
@@ -645,6 +664,26 @@ impl Totals {
         let present = held.quotes.map(|quote| quote != Quote::Empty);
         if held.quotes == [Quote::Resting; 2] {
             self.both_resting_ns = self.both_resting_ns.saturating_add(dt);
+        } else if held.quotes.contains(&Quote::Resting) {
+            self.single_resting_ns = self.single_resting_ns.saturating_add(dt);
+        } else {
+            self.no_resting_ns = self.no_resting_ns.saturating_add(dt);
+        }
+        if held.position_abs == 0 {
+            self.flat_authorized_ns = self.flat_authorized_ns.saturating_add(dt);
+            if held.quotes == [Quote::Resting; 2] {
+                self.flat_both_resting_ns = self.flat_both_resting_ns.saturating_add(dt);
+            }
+        } else {
+            self.inventory_authorized_ns = self.inventory_authorized_ns.saturating_add(dt);
+            if held.quotes == [Quote::Resting; 2] {
+                self.inventory_both_resting_ns = self.inventory_both_resting_ns.saturating_add(dt);
+            }
+            if held.quotes[if held.long { ASK } else { BID }] == Quote::Resting {
+                self.reverse_resting_ns = self.reverse_resting_ns.saturating_add(dt);
+            } else {
+                self.reverse_missing_ns = self.reverse_missing_ns.saturating_add(dt);
+            }
         }
         if present == [true; 2] {
             self.both_present_ns = self.both_present_ns.saturating_add(dt);
@@ -730,6 +769,8 @@ impl Totals {
             for (name, ns) in GAP_CLASS_FIELDS[side].iter().zip(classes) {
                 put(name, i128::from(ns));
             }
+            put(if side == ASK { "ask_fill_to_resting_ns" } else { "bid_fill_to_resting_ns" }, totals.filled_refill_ns.into());
+            put(if side == ASK { "ask_fill_to_resting_count" } else { "bid_fill_to_resting_count" }, totals.filled_refill_completed.into());
             put(REFILL_FIELDS[side][0], i128::from(totals.refills_after_fill));
             put(REFILL_FIELDS[side][1], i128::from(totals.refills_after_cancel));
             for (name, count) in POST_FIELDS[side].iter().zip(totals.posts) {
@@ -763,6 +804,15 @@ impl Totals {
         put("changes_merged", i128::from(self.changes_merged));
         put("revaluations", i128::from(self.revaluations));
         put("change_episodes_dropped", i128::from(self.change_episodes_dropped));
+        put("single_resting_ns", i128::from(self.single_resting_ns));
+        put("no_resting_ns", i128::from(self.no_resting_ns));
+        put("flat_authorized_ns", i128::from(self.flat_authorized_ns));
+        put("inventory_authorized_ns", i128::from(self.inventory_authorized_ns));
+        put("flat_both_resting_ns", i128::from(self.flat_both_resting_ns));
+        put("inventory_both_resting_ns", i128::from(self.inventory_both_resting_ns));
+        put("reverse_resting_ns", i128::from(self.reverse_resting_ns));
+        put("reverse_missing_ns", i128::from(self.reverse_missing_ns));
+        put("pair_funding_refused", i128::from(self.pair_funding_refused));
         put("both_resting_ns", i128::from(self.both_resting_ns));
         put("both_present_ns", i128::from(self.both_present_ns));
         put("none_present_ns", i128::from(self.none_present_ns));
@@ -823,7 +873,7 @@ impl Totals {
         put("scan_pair_quantities_domain", i128::from(self.scan_pair_quantities_domain));
         put("scan_pair_quantities_valued", i128::from(self.scan_pair_quantities_valued));
         put("scan_pair_nonpositive_leg", i128::from(self.scan_pair_nonpositive_leg));
-        put("scan_pair_positive_blocked", i128::from(self.scan_pair_positive_blocked));
+        put("scan_pair_positive_mixed", i128::from(self.scan_pair_positive_mixed));
         put("scan_pair_crossed", i128::from(self.scan_pair_crossed));
         put("scan_terminal_fee_missing", i128::from(self.scan_terminal_fee_missing));
         put("scan_reverse_queue_missing", i128::from(self.scan_reverse_queue_missing));
@@ -1040,6 +1090,7 @@ struct Lot {
 /// A side's confirmed order is gone and its next one is not yet resting.
 #[derive(Clone, Copy)]
 struct Refill {
+    after_fill: bool,
     since_ns: u64,
     valued: bool,
     sent: bool,
@@ -1868,6 +1919,10 @@ impl OperatingMetrics {
                 filled[side] = managed.order.filled > 0;
             }
         }
+        let transition = self.held.authorized != authorized
+            || self.held.position_abs != state.ledger.position.unsigned_abs()
+            || self.held.long != (state.ledger.position > 0)
+            || [ASK, BID].iter().any(|&i| (self.sides[i].quote, self.sides[i].order) != seen[i]);
         let mut command_in_flight = false;
         let mut unknown_command = false;
         for (_, intent) in state.pending_commands() {
@@ -1918,7 +1973,7 @@ impl OperatingMetrics {
             if track.confirmed && track.order != order {
                 let filled = ended_filled;
                 if track.refill.is_none() {
-                    track.refill = Some(Refill { since_ns: now_ns, valued: false, sent: false });
+                    track.refill = Some(Refill { after_fill: filled, since_ns: now_ns, valued: false, sent: false });
                 }
                 let totals = [&mut self.window.sides[side], &mut self.run.sides[side]];
                 for totals in totals {
@@ -1934,10 +1989,17 @@ impl OperatingMetrics {
             track.quote = quote;
             if matches!(quote, Quote::Resting | Quote::Unverified | Quote::Changing) {
                 track.confirmed = true;
-                if let Some(refill) = track.refill.take()
-                    && let Some(latency) = latency.as_deref_mut()
-                {
-                    latency.record(Stage::RefillToResting, now_ns.saturating_sub(refill.since_ns));
+            }
+            if quote == Quote::Resting && let Some(refill) = track.refill.take() {
+                let dt = now_ns.saturating_sub(refill.since_ns);
+                if let Some(latency) = latency.as_deref_mut() {
+                    latency.record(Stage::RefillToResting, dt);
+                }
+                if refill.after_fill {
+                    for totals in [&mut self.run.sides[side], &mut self.window.sides[side]] {
+                        totals.filled_refill_completed += 1;
+                        totals.filled_refill_ns = totals.filled_refill_ns.saturating_add(dt);
+                    }
                 }
             }
         }
@@ -2023,11 +2085,39 @@ impl OperatingMetrics {
                 };
             }
         }
+        // Preserve actual observed transitions, including moves to Empty.
+        // The timeline is keyed by local observation time, not trade time.
+        if self.touch_log.enabled() && transition {
+            let side = |i: usize| {
+                let (quote, id) = seen[i];
+                let label = match quote {
+                    Quote::Empty => "empty", Quote::Placing => "placing",
+                    Quote::Changing => "changing", Quote::Unverified => "unverified",
+                    Quote::Resting => "resting",
+                };
+                let order = id.and_then(|id| state.orders.get(&id));
+                serde_json::json!({
+                    "status": label, "order_id": id, "generation": order.map(|o| o.generation),
+                    "price_atoms": order.map(|o| o.price),
+                    "remaining_atoms": order.map(|o| o.order.total - o.order.filled),
+                    "refill_since_ns": self.sides[i].refill.map(|r| r.since_ns),
+                    "after_fill": self.sides[i].refill.map(|r| r.after_fill)
+                })
+            };
+            self.touch_log.emit(Event::new(Category::Operating, Reason::QuoteState)
+                .state_sequence(state.sequence)
+                .diagnostic(serde_json::json!({
+                    "observed_ns": now_ns, "authorized": authorized,
+                    "position_atoms": state.ledger.position,
+                    "bid": side(BID), "ask": side(ASK)
+                })));
+        }
         self.held = Held {
             authorized,
             quotes: [seen[ASK].0, seen[BID].0],
             causes,
             position_abs,
+            long: state.ledger.position > 0,
             backlog: self.held.backlog,
             feed_gap,
             account_gap,
@@ -2126,6 +2216,7 @@ impl OperatingMetrics {
         // so it is the valuation after any order that ended before it.
         for track in &mut self.sides {
             if let Some(refill) = &mut track.refill
+                && record.decision.live_status.is_some()
                 && !refill.valued
             {
                 refill.valued = true;
@@ -2155,6 +2246,7 @@ impl OperatingMetrics {
                         &decision.model_sha256, &decision.basis_sha256,
                     ], decision.now_ns, e.clocks_ns);
                 }
+                totals.pair_funding_refused = totals.pair_funding_refused.saturating_add(e.pair_funding_refused);
                 totals.latest_scan = Some(e);
                 totals.scan_weighted += u64::from(e.weighted_paths > 0);
                 let [h, r, l, spread, working] = e.match_excluded;
@@ -2238,7 +2330,7 @@ impl OperatingMetrics {
             totals.scan_pair_quantities_domain = totals.scan_pair_quantities_domain.saturating_add(scan.pair_quantities_domain);
             totals.scan_pair_quantities_valued = totals.scan_pair_quantities_valued.saturating_add(scan.pair_quantities_valued);
             totals.scan_pair_nonpositive_leg = totals.scan_pair_nonpositive_leg.saturating_add(scan.pair_nonpositive_leg);
-            totals.scan_pair_positive_blocked = totals.scan_pair_positive_blocked.saturating_add(scan.pair_positive_blocked);
+            totals.scan_pair_positive_mixed = totals.scan_pair_positive_mixed.saturating_add(scan.pair_positive_mixed);
             totals.scan_pair_crossed = totals.scan_pair_crossed.saturating_add(scan.pair_crossed);
             totals.scan_terminal_unavailable = totals.scan_terminal_unavailable.saturating_add(scan.terminal_unavailable);
             totals.scan_score_unavailable = totals.scan_score_unavailable.saturating_add(scan.score_unavailable);
@@ -2272,12 +2364,24 @@ impl OperatingMetrics {
         let mut causes = [0u32; 2];
         for side in [ASK, BID] {
             causes[side] = match (&decision.choice, &decision.live_scan) {
+                (Choice::Unknown(reason), _) if reason.contains("unresolved command")
+                    || reason.contains("pending generation") || reason.contains("pending command")
+                    || reason.contains("unresolved delivery") => bit(Gap::CommandInFlight),
+                (Choice::Unknown(reason), _) if reason.contains("depth") => bit(Gap::DepthMissing),
+                (Choice::Unknown(reason), _) if reason.contains("fee") => bit(Gap::FeeMissing),
+                (Choice::Unknown(reason), _) if reason.starts_with("Unknown: path ") => bit(Gap::PathMissing),
                 (Choice::Unknown(_), _) | (Choice::Baseline, None) => bit(Gap::DecisionUnknown),
                 (Choice::PendingEntry, _) => bit(Gap::PendingEntry),
                 (Choice::Candidate(_), _) => bit(Gap::CandidateRefused),
                 (Choice::Baseline, Some(scan)) => {
                     let post = &scan.posts[side];
                     let mut mask = 0;
+                    let s = 1 - side;
+                    let e = &scan.evidence;
+                    if e.funding_refused[s] > 0 { mask |= bit(Gap::FundingRefused); }
+                    if e.fee_omitted[s] > 0 { mask |= bit(Gap::FeeMissing); }
+                    if e.depth_omitted[s] > 0 { mask |= bit(Gap::DepthMissing); }
+                    if e.locked_side[s] { mask |= bit(Gap::CommandInFlight); }
                     // The scan can stop before it reaches a side's prices.
                     if post.uncovered > 0 || (post.prices == 0 && scan.prices_uncovered > 0) {
                         mask |= bit(Gap::SearchUncovered);

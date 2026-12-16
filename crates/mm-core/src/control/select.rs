@@ -468,7 +468,7 @@ pub enum Choice {
     Baseline,
     /// The index into `Decision::evaluated`.
     Candidate(usize),
-    /// Intact FIFO entry in progress. No price was evaluated and no command is authorized.
+    /// Intact FIFO entry in progress. Keep its exposure, issue no command.
     PendingEntry,
     /// The ranking against the baseline is not resolved by the enclosures.
     Unknown(String),
@@ -1125,12 +1125,12 @@ pub(crate) fn optimize_live_quotes(
                 return Ok(());
             }
         }
-        // Let genuinely lost generations above take precedence. During
-        // entry there is no posterior to price a change against. Core
-        // independently rechecks portfolio risk on a no-command decision.
-        if inputs.orders.iter().any(OrderBelief::awaiting_entry) {
+        // One entering queue can still be held across an opposite-side
+        // action. Two entering queues leave no mutable side.
+        let entering = inputs.orders.iter().filter(|o| o.awaiting_entry()).count();
+        if entering > 1 || (entering == 1 && inputs.request_headroom == 0) {
             decision.choice = Choice::PendingEntry;
-            decision.desired_state = None;
+            decision.desired_state = Some(working.clone());
             return Ok(());
         }
         let support = *inputs.unallocated.as_ref().map_err(Clone::clone)?;
@@ -1159,7 +1159,7 @@ pub(crate) fn optimize_live_quotes(
             }
             return Ok(());
         };
-        if support != [0, 0] || !inputs.pending.is_empty() || !inputs.reductions.is_empty() {
+        if support != [0, 0] || !inputs.reductions.is_empty() {
             return Err("Unknown: unresolved delivery or position".into());
         }
         let legal = |candidate: &Candidate, w: &mut dyn super::inventory::SolverWork| {
@@ -1196,6 +1196,13 @@ pub(crate) fn optimize_live_quotes(
         scan.evidence = evidence;
         decision.visited_proposals = scan.plans_visited > 1; // exclude Keep
         decision.live_scan = Some(scan);
+        if entering != 0 && selection.choice.is_none() && (outcome.is_ok()
+            || outcome.as_ref().is_err_and(|e| e.starts_with("Unknown: path ")
+                || e.starts_with("Unknown: existing FIFO") || e.starts_with("Unknown: pending FIFO"))) {
+            decision.choice = Choice::PendingEntry;
+            decision.desired_state = Some(working.clone());
+            return Ok(());
+        }
         outcome?;
         if selection.stopped_positive {
             decision.omissions.push(Omission::text(
@@ -1369,6 +1376,13 @@ pub struct SizeAudit {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScanEvidence {
+    /// Bid, ask. Keep these obligations in both branches, never target them.
+    #[serde(default)]
+    pub locked_side: [bool; 2],
+    #[serde(default)]
+    pub funding_refused: [u64; 2],
+    #[serde(default)]
+    pub pair_funding_refused: u64,
     #[serde(skip)]
     pub funding: Option<FundingAudit>,
     #[serde(skip)]
@@ -1456,12 +1470,15 @@ pub struct ScanEvidence {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all="snake_case")]
 pub enum EconomicVerdict {
-    Nonpositive, Numerical, IndependentLeg, Eligible,
+    Nonpositive, Numerical, Eligible,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CandidateAudit {
+    /// Neither, bid only, ask only, both. Direct masses on shared paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joint_outcomes_pico: Option<[Option<i64>; 4]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_lots_pico: Option<[Option<i64>; 2]>,
     /// Expected taker charge on the remaining terminal sweep alone.
@@ -1490,7 +1507,7 @@ pub struct CandidateAudit {
     /// Bid, ask, both. Same posterior mixture used by the valuation.
     pub fills_pico: [Option<i64>;3],
     pub release_pico: [Option<i64>;5],
-    /// Standalone economic eligibility of each independently sendable leg.
+    /// Standalone gain signs for attribution only.
     pub legs: [Option<bool>;2],
     /// Full-window gain when the other leg never arrives, bid and ask.
     pub standalone_pico: [Option<i64>;2],
@@ -1525,7 +1542,7 @@ pub struct LiveScanCoverage {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub opening_nonpositive: Vec<CandidateAudit>,
     pub pair_nonpositive_leg: u64,
-    pub pair_positive_blocked: u64,
+    pub pair_positive_mixed: u64,
     pub pair_crossed: u64,
     pub terminal_unavailable: u64,
     pub score_unavailable: u64,
@@ -1588,7 +1605,7 @@ impl LiveScanCoverage {
         };
         Self {
             pair_nonpositive_leg: coverage.pair_nonpositive_leg,
-            pair_positive_blocked: coverage.pair_positive_blocked,
+            pair_positive_mixed: coverage.pair_positive_mixed,
             pair_crossed: coverage.pair_crossed,
             terminal_unavailable: coverage.terminal_unavailable,
             score_unavailable: coverage.score_unavailable,
