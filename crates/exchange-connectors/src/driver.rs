@@ -1918,8 +1918,15 @@ impl Driver {
                             self.refresh = Some(refresh)
                         }
                         crate::auto_recovery::RefreshProgress::Retry => {
+                            // A periodic wave can overlap a private order
+                            // or balance acknowledgement after the last
+                            // booking. That cursor change need not book cash.
+                            // Allow the same one-shot retry after that
+                            // conflict, never a retry of the retry. The
+                            // settled predicate and virtual debt still apply.
                             if let Some(start) = self.last_light.as_mut()
-                                && start.reason == LightReason::Booked
+                                && start.booking.is_some()
+                                && matches!(start.reason, LightReason::Booked | LightReason::Periodic)
                             {
                                 start.reason = LightReason::Conflicted;
                             }
