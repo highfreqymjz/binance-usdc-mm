@@ -1789,6 +1789,57 @@ pub struct QueueWindow {
     prints: Vec<Print>,
 }
 
+// Address the exact rank union without materializing its empty tails.
+// One page holds 32 binary64 probabilities. Snapshot clones share pages
+// until a completed row contributes to that page.
+const RANK_PAGE: usize = 32;
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SurvivorMass {
+    low: i64,
+    width: usize,
+    pages: Vec<Option<Arc<[f64; RANK_PAGE]>>>,
+}
+
+impl SurvivorMass {
+    fn new(low: i64, width: usize, work: &mut FilterWork) -> Option<Self> {
+        let count = width.div_ceil(RANK_PAGE);
+        // Full row, accumulator, and normalized output may coexist.
+        work.reserve_scratch(width.checked_mul(3)?.checked_add(count)?, count)?;
+        let mut pages = Vec::new();
+        pages.try_reserve_exact(count).ok()?;
+        pages.resize(count, None);
+        Some(Self { low, width, pages })
+    }
+
+    fn add(&mut self, rank: i64, probability: f64) {
+        if probability == 0. { return; }
+        let offset = (rank-self.low) as usize;
+        let page = self.pages[offset/RANK_PAGE].get_or_insert_with(|| Arc::new([0.;RANK_PAGE]));
+        Arc::make_mut(page)[offset%RANK_PAGE] += probability;
+    }
+
+    fn output_work(&self) -> usize {
+        self.pages.iter().filter(|p| p.is_some()).count().saturating_mul(RANK_PAGE)
+            .saturating_add(self.pages.len())
+    }
+
+    fn atoms(&self) -> Option<QueueMass> {
+        let mut atoms = Vec::new();
+        atoms.try_reserve_exact(self.output_work().min(self.width)).ok()?;
+        for (i, page) in self.pages.iter().enumerate() {
+            let Some(page) = page else { continue };
+            for (j, &p) in page.iter().enumerate() {
+                if p == 0. { continue; }
+                let offset = i*RANK_PAGE+j;
+                if offset >= self.width || !p.is_finite() || p < 0. { return None; }
+                atoms.push((self.low.checked_add(i64::try_from(offset).ok()?)?,p));
+            }
+        }
+        (!atoms.is_empty()).then(|| atoms.into())
+    }
+}
+
 /// One active no-print integral. Subsequent depth facts have no
 /// posterior of their own until all preceding rows have been reduced.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1799,8 +1850,7 @@ struct RemovalReduction {
     // Compact (time, depth, odds) facts only, bounded by history capacity.
     cuts: Vec<(u64, i64, f64)>,
     cursor: usize,
-    low: i64,
-    mass: Vec<f64>,
+    mass: SurvivorMass,
     moments: (f64,f64),
 }
 
@@ -1820,7 +1870,7 @@ impl RemovalReduction {
         if now == self.latest_ms() { return depth == self.latest_depth(); }
         // The completed track charges each retained cut its full rank
         // support, even though immutable atoms are shared.
-        let records = self.mass.len().saturating_add(1)
+        let records = self.mass.width.saturating_add(1)
             .saturating_mul(self.cuts.len().saturating_add(1));
         if !work.has_room(records)
             || self.cuts.try_reserve(1).is_err() { return false; }
@@ -1843,35 +1893,20 @@ impl RemovalReduction {
             || !track.history_has_room(work) { return None; }
         let (low,high) = window.before.survivor_bounds(n,population);
         let width = usize::try_from(high.checked_sub(low)?).ok()?.checked_add(1)?;
-        // A single rank can expand into many survivors. Check actual
-        // gaps between conditional supports, not the output/input ratio.
-        // For sorted a the support is [max(0,a-n), min(a,L-n)].
-        work.admit_cost(0, window.before.atoms.len())?;
-        if window.before.atoms.windows(2).any(|pair| {
-            let end = pair[0].0.min(population - n);
-            (pair[1].0.min(population) - n).max(0) > end.saturating_add(1)
-        }) { return None; }
-        // The original marginal is shared with the closing window.
-        // Reserve the dense output and one row before starting work.
-        work.reserve_scratch(width.checked_mul(2)?, width)?;
-        let mut mass = Vec::new();
-        mass.try_reserve_exact(width).ok()?;
-        mass.resize(width,0.);
-        Some(Self { track: track.clone(), window, cuts: Vec::new(), cursor: 0, low, mass, moments: (0.,0.) })
+        let mass = SurvivorMass::new(low, width, work)?;
+        Some(Self { track: track.clone(), window, cuts: Vec::new(), cursor: 0, mass, moments: (0.,0.) })
     }
 
     fn can_resume(&self, work: &mut FilterWork) -> bool {
-        // Copy-on-write accumulator, final output and the largest row.
-        // A row's support fits inside the union of surviving ranks.
-        let copy = self.mass.len().saturating_add(self.cuts.len()).saturating_add(1);
+        let copy = self.mass.pages.len().saturating_add(self.cuts.len()).saturating_add(1);
         self.track.history_has_room(work) &&
-            work.reserve_scratch(copy.saturating_add(self.mass.len().saturating_mul(2)), copy).is_some()
+            work.reserve_scratch(copy.saturating_add(self.mass.width.saturating_mul(3)), copy).is_some()
     }
 
     fn step(&mut self, work: &mut FilterWork, participants: u64) -> Result<bool> {
         self.advance_rows(work, participants)?;
         Ok(self.cursor == self.window.before.atoms.len() && work.admit_cost(0,
-            self.mass.len().saturating_add(self.cuts.len())).is_some())
+            self.mass.output_work().saturating_add(self.cuts.len())).is_some())
     }
 
     fn advance_rows(&mut self, work: &mut FilterWork, participants: u64) -> Result<()> {
@@ -1882,8 +1917,9 @@ impl RemovalReduction {
         let odds = self.window.frozen_odds.ok_or("deferred queue odds missing")?;
         let start = self.cursor;
         let (low,high) = self.window.before.survivor_bounds(n,population);
-        if start > rows.len() || n <= 0 || n > population || low != self.low
-            || high.checked_sub(low).and_then(|v|v.checked_add(1)) != Some(self.mass.len() as i64)
+        if start > rows.len() || n <= 0 || n > population || low != self.mass.low
+            || high.checked_sub(low).and_then(|v|v.checked_add(1)) != Some(self.mass.width as i64)
+            || self.mass.pages.len() != self.mass.width.div_ceil(RANK_PAGE)
             || !odds.is_finite() || odds <= 0. {
             return Err("invalid pending removal window".into());
         }
@@ -1892,9 +1928,8 @@ impl RemovalReduction {
         // row. Only fully normalized rows may change the accumulator.
         let budget = work.work - reserved;
         let mut left = budget;
-        let low = self.low;
         let done = QueueBelief::remove_rows(&rows[start..],n,population,odds,
-            &mut self.moments, |rank,w| self.mass[(rank-low) as usize] += w, || {
+            &mut self.moments, |rank,w| self.mass.add(rank,w), || {
                 if left == 0 { return false; }
                 left -= 1;
                 true
@@ -1906,13 +1941,9 @@ impl RemovalReduction {
     }
 
     fn finish(&mut self, span: Option<(u64,u64)>, work: &mut FilterWork) -> Result<ReductionEnd> {
-        let mut atoms = Vec::new();
-        if atoms.try_reserve_exact(self.mass.len()).is_err() { return Ok(ReductionEnd::Lost); }
-        atoms.extend(self.mass.iter().enumerate().filter(|(_,p)| **p > 0.)
-            .map(|(i,&p)| (self.low+i as i64,p)));
-        if atoms.is_empty() { return Ok(ReductionEnd::Lost); }
+        let Some(atoms) = self.mass.atoms() else { return Ok(ReductionEnd::Lost) };
         let mut track = self.track.clone();
-        track.settled = QueueBelief { atoms: atoms.into(), beyond: Default::default() };
+        track.settled = QueueBelief { atoms, beyond: Default::default() };
         track.settled.normalize_atoms();
         let (expected_lots,slope_lots) = self.moments;
         track.ahead_removals = self.window.removals_before.plus(AheadRemovals {
@@ -1943,7 +1974,7 @@ impl RemovalReduction {
                     // Never recurse or retain a second accumulator. Each
                     // transfer has consumed at least one complete cut.
                     let tail = &self.cuts[i+1..];
-                    if !work.has_room(next.mass.len().saturating_add(1).saturating_mul(tail.len()))
+                    if !work.has_room(next.mass.width.saturating_add(1).saturating_mul(tail.len()))
                         || next.cuts.try_reserve_exact(tail.len()).is_err()
                     { return Ok(ReductionEnd::Lost); }
                     next.cuts.extend_from_slice(tail);
@@ -2778,7 +2809,7 @@ impl QueueBelief {
     fn remove_rows(rows: &[(i64,f64)], removed: i64, population: i64, odds: f64,
         moments: &mut (f64,f64), mut accumulate: impl FnMut(i64,f64),
         mut visit: impl FnMut() -> bool) -> Result<usize> {
-        let mut weights = Vec::<(i64, f64)>::new();
+        let mut weights = Vec::<f64>::new();
 
         for (index, &(lots, weight)) in rows.iter().enumerate() {
             if !visit() { return Ok(index); }
@@ -2811,7 +2842,12 @@ impl QueueBelief {
             weights.clear();
             // As in binomial(), keep subnormal tails off the rounding plateau.
             const SCALE: f64 = (1u128 << 64) as f64;
-            weights.push((mode, SCALE));
+            // Store only the weights. Track E[K-mode] while generating
+            // both tails. The final displacement pass also computes the
+            // centered variance without subtracting two large moments.
+            let mut total = SCALE;
+            let mut centered = 0.;
+            weights.push(SCALE);
             let mut value = SCALE;
             let mut k = mode;
             while k < most {
@@ -2819,8 +2855,11 @@ impl QueueBelief {
                 value = if odds > 1.0 { value * (shape(k) * odds) } else { (value * shape(k)) * odds };
                 k += 1;
                 if value < f64::MIN_POSITIVE { break; }
-                weights.push((k, value));
+                total += value;
+                centered += (k-mode) as f64 * value;
+                weights.push(value);
             }
+            let split = weights.len();
             value = SCALE;
             k = mode;
             while k > least {
@@ -2828,16 +2867,19 @@ impl QueueBelief {
                 value = if odds < 1.0 { value / (shape(k - 1) * odds) } else { (value / shape(k - 1)) / odds };
                 k -= 1;
                 if value < f64::MIN_POSITIVE { break; }
-                weights.push((k, value));
+                total += value;
+                centered += (k-mode) as f64 * value;
+                weights.push(value);
             }
-            let total: f64 = weights.iter().map(|entry| entry.1).sum();
-            let mean = weights.iter().map(|&(k, value)| k as f64 * value).sum::<f64>() / total;
-            let spread = weights.iter().map(|&(k, value)| (k as f64 - mean).powi(2) * value).sum::<f64>() / total;
-            moments.0 += weight * mean;
-            moments.1 += weight * spread;
-            for &(k, value) in &weights {
-                accumulate(ahead - k, weight * value / total);
+            let offset = centered / total;
+            let mut spread = 0.;
+            let steps = (0..split as i64).chain((1..=(weights.len()-split) as i64).map(|d| -d));
+            for (step, &value) in steps.zip(&weights) {
+                spread += (step as f64 - offset).powi(2) * value;
+                accumulate(ahead - (mode + step), weight * value / total);
             }
+            moments.0 += weight * (mode as f64 + offset);
+            moments.1 += weight * (spread / total);
         }
         Ok(rows.len())
     }
