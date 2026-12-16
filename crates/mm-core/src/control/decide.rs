@@ -204,9 +204,9 @@ fn disjoint_paths_match_only_the_forecast_clocks() {
     let query = surface.window_at(b.clone(), h, lag, release, &mut excluded, x, None, None).unwrap();
     assert_eq!(query.paths(), 2);
     let request = [lag,h,release/2];
-    assert_eq!(surface.supported_clock(&b,request,request,|_,_| true),Some([lag,h,release]));
-    assert_eq!(surface.supported_clock(&b,request,request,|_,_| false),None);
-    assert_eq!(surface.supported_clock(&b,[lag*2,h,release],request,|_,_| true),None);
+    assert_eq!(surface.supported_clocks(&b,request,request,|_,_| true).first().copied(),Some([lag,h,release]));
+    assert_eq!(surface.supported_clocks(&b,request,request,|_,_| false).first().copied(),None);
+    assert_eq!(surface.supported_clocks(&b,[lag*2,h,release],request,|_,_| true).first().copied(),None);
     assert!(surface.window_at(b, h, lag, release / 2, &mut excluded, x, None, None).is_err());
     assert_eq!(excluded[1], 2);
 }
@@ -298,15 +298,20 @@ fn condition_cut(
     // selection for valuation and forward forecasts, before scoring Keep.
     if let Some((surface,c,until,deadline)) = decision
         && c.reductions.is_empty() && c.depth.full()
-        && let Some([_,h,r]) = surface.supported_clock(b,packet,queue.unwrap_or(packet),|h,r|
-            validate_clocks(c.now_ns,lag,h,r,c.funding_review_limit_ns,c.earliest_funding_ns,until).is_ok())
-        && [lag,h,r] != packet
-        && let Ok(next) = crate::joint::response::conditional_marks(params,memory,&base,
-            [lag,h,r],moments.packet,moments.strength)
-        && next[2].iter().all(|&v| v >= moments.packet)
-        && let Ok(qr) = super::condition::coordinates(next,lag,h,moments,[buy,sell],*imbalance)
     {
+      for [_,h,r] in surface.supported_clocks(b,packet,queue.unwrap_or(packet),|h,r|
+            validate_clocks(c.now_ns,lag,h,r,c.funding_review_limit_ns,c.earliest_funding_ns,until).is_ok())
+      {
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return Err("Unknown: conditional execution deadline".into());
+        }
+        let Ok(next) = crate::joint::response::conditional_marks(params,memory,&base,
+            [lag,h,r],moments.packet,moments.strength) else { continue };
+        if !next[2].iter().all(|&v| v >= moments.packet) { continue; }
+        let Ok(qr) = super::condition::coordinates(next,lag,h,moments,[buy,sell],*imbalance)
+            else { continue };
         let mut probe = b.clone();
+        probe.bind_structure([sell,buy].map(|i| next[1][i]*moments.lots[i]),inventory);
         probe.qr = qr;
         probe.cancel = clocks[1].filter(|&t| t < h);
         probe.amend = clocks[2].filter(|&t| t < h);
@@ -318,11 +323,14 @@ fn condition_cut(
             if let (Some(output), Some(input)) = (opening.as_deref_mut(), audit) {
                 output.windows = input.windows;
             }
+            b.structure = q.b.structure;
             selected = Some((q, excluded));
             horizon_ns = h;
             release = r;
             counts = next;
+            break;
         }
+      }
     }
     if let Some(o) = opening {
         o.flow_microlots = [counts[1],counts[2]].map(|flow| [sell,buy].map(|i| {

@@ -205,6 +205,8 @@ impl Timeline {
             && view.boundary.ptr_eq(&boundary)
             && view.source.ptr_eq(&Arc::downgrade(r))
             && [view.row.lag, view.row.h, view.row.release_ns] == key
+            && view.row.start.structure == b.structure
+            && view.row.start.fee_distance == b.fee_distance
             && view.row.start.working == working
             && view.row.start.cancel == cancel
             && view.row.start.amend == amend
@@ -212,7 +214,12 @@ impl Timeline {
             return Some(view.row.clone());
         }
         let mut row = r.alternate(self.law.as_deref()?, key).ok()?;
+        row.start.structure = b.structure;
+        row.start.fee_distance = b.fee_distance;
         row.start.working = working;
+        if (0..2).any(|s| (0..row.start.anchors(s)).any(|k| row.start.px(s,k)<=0)) {
+            return None;
+        }
         row.start.cancel = cancel;
         row.start.amend = amend;
         row.end = Default::default();

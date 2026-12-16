@@ -770,23 +770,24 @@ impl Surface {
         self.window_at(b, h, lag, release_ns, excluded, x, None, None)
     }
     #[allow(clippy::too_many_arguments)]
-    // Select a mature dyadic label using only origin facts. No interpolation,
-    // rescaling of fills or comparison of candidate outcomes across horizons.
-    pub(super) fn supported_clock(&self, b: &BookCut, packet: [u64;3], target: [u64;3],
-        eligible: impl Fn(u64,u64)->bool) -> Option<[u64;3]> {
-        let mut basis = b.clone();
-        basis.resting = [false;2];
+    // Order by distance before accessing any path outcomes. The packet
+    // is handled once by the common window query if no alternate binds.
+    pub(super) fn supported_clocks(&self, b: &BookCut, packet: [u64;3], target: [u64;3],
+        eligible: impl Fn(u64,u64)->bool) -> Vec<[u64;3]> {
         let [lag,min_h,min_r] = packet;
-        if target[0] == lag && target[1] >= min_h && target[2] >= min_r && eligible(target[1],target[2])
-            && self.samples.iter().any(|r| r.projected && self.timeline.covers(r,&basis,target)) {
-            return Some(target);
+        let mut clocks = Vec::with_capacity(self.samples.len()+1);
+        for key in std::iter::once(target).chain(self.samples.iter()
+            .filter(|r| r.projected && r.start.price[1]-r.start.price[0]==b.price[1]-b.price[0])
+            .map(|r| [lag,r.h,r.release_ns])) {
+            let [l,h,r] = key;
+            if key != packet && l == lag && h >= min_h && r >= min_r && eligible(h,r) {
+                clocks.push(key);
+            }
         }
         let distance = |x:u64,y:u64| x.ilog2().abs_diff(y.ilog2());
-        self.samples.iter().filter(|r| r.projected && r.h >= min_h && r.release_ns >= min_r
-            && mismatch(r,&basis,r.h,lag,r.release_ns).is_none()
-            && eligible(r.h,r.release_ns))
-            .map(|r| [lag,r.h,r.release_ns])
-            .min_by_key(|&[_,h,r]| (distance(h,target[1])+distance(r,target[2]),h,r))
+        clocks.sort_unstable_by_key(|&[_,h,r]| (distance(h,target[1])+distance(r,target[2]),h,r));
+        clocks.dedup();
+        clocks
     }
 
     pub(super) fn window_at(&self, mut b: BookCut, h: u64, lag: u64, release_ns: u64, excluded: &mut [usize; 5], x: X, mut opening: Option<&mut super::select::OpeningEvidence>, deadline: Option<std::time::Instant>) -> Result<Query, &'static str> {
@@ -816,16 +817,35 @@ impl Surface {
             let prefix_missing = resting.contains(&true) && (
                 b.amend.is_some_and(|t|t!=lag && Some(t)!=row.start.amend)
                 || b.cancel.is_some_and(|t|t!=lag && Some(t)!=row.start.amend && Some(t)!=row.start.cancel));
-            let view = if mismatch.is_none() && !prefix_missing {
-                row.clone()
-            } else if let Some(view) = self.timeline.interval(row,&b,key,deadline) {
-                view
-            } else if let Some(cause)=mismatch {
+            // Align frozen levels by side and physical offset, including
+            // working orders that occupied a different slot at the origin.
+            let direct = mismatch.is_none() || mismatch == Some(4);
+            let mut aligned = None;
+            let mut missing = false;
+            if direct && !prefix_missing {
+                for side in 0..2 {
+                    for k in 0..b.anchors(side) {
+                        let offset = b.px(side,k)-b.price[side];
+                        if k < row.start.anchors(side) && b.same_anchor(&row.start,side,k) { continue; }
+                        let source = (0..row.start.anchors(side)).find(|&j|
+                            row.start.px(side,j)-row.start.price[side] == offset);
+                        let Some(j) = source else { missing=true; continue };
+                        let dst = aligned.get_or_insert_with(|| row.as_ref().clone());
+                        dst.leg[side][k] = row.leg[side][j];
+                        if k == GRID-1 { dst.start.working[side] = Some(row.start.px(side,j)); }
+                        else if k >= BASE { dst.start.structure[side][k-BASE] = b.structure[side][k-BASE]; }
+                        else if k == 3 { dst.start.fee_distance = b.fee_distance; }
+                    }
+                }
+            }
+            let reconstructed = if !direct || missing || prefix_missing {
+                self.timeline.interval(row,&b,key,deadline)
+            } else { None };
+            let view = reconstructed.or_else(||aligned.map(Arc::new)).unwrap_or_else(||row.clone());
+            if let Some(cause) = self::mismatch(&view,&b,h,lag,release_ns) {
                 excluded[cause] += 1;
                 continue;
-            } else {
-                row.clone()
-            };
+            }
             origins.insert(view.start.at);
             rebuilt+=u64::from(!Arc::ptr_eq(&view,row));
             // Finish counting exclusions even if a matched distance is invalid.
