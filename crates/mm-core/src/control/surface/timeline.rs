@@ -19,7 +19,11 @@ fn level_quantity(frame:&BookCut,depth:&Depth,s:usize,p:i64) -> Option<i64> {
     if (p - far) * super::sign(s) < 0 {
         return None;
     }
-    Some(frame.levels[s].iter().find(|v| v.0 == p).map_or(0, |v| v.1))
+    // The same best-to-worst ladder used by BookCut::visible_depth.
+    // The far bound above distinguishes a covered gap from unknown depth.
+    let levels = &frame.levels[s];
+    let i = levels.partition_point(|&(px,_)| (px-p)*super::sign(s) > 0);
+    Some(levels.get(i).filter(|v| v.0 == p).map_or(0, |v| v.1))
 }
 
 #[derive(Debug)]
@@ -221,7 +225,9 @@ impl Timeline {
         if start.at != r.start.at {
             return None;
         }
-        let mut working = r.start.working;
+        // Only map the requested live offsets. A retired historical
+        // working price is not a candidate in the current decision.
+        let mut working = [None; 2];
         for s in 0..2 {
             if let Some(px) = b.working[s] {
                 let mapped = r.start.price[s].checked_add(px.checked_sub(b.price[s])?)?;
@@ -233,28 +239,59 @@ impl Timeline {
         }
         let cancel = b.cancel.filter(|&t| t < h);
         let amend = b.amend.filter(|&t| t < h);
-        let mut observed = None;
-        if let Ok(slot) = cache.try_lock()
-            && let Some(view) = slot.as_ref()
-            && view.boundary.ptr_eq(&boundary)
-            && Arc::ptr_eq(&view.row.origin_memory, &r.origin_memory)
-            && [view.row.lag, view.row.h, view.row.release_ns] == key
-            && view.row.start.structure == b.structure
-            && view.row.start.fee_distance == b.fee_distance
-            && view.row.start.working == working
-            && view.row.start.cancel == cancel
-            && view.row.start.amend == amend
-        {
-            if view.law.ptr_eq(&Arc::downgrade(self.law.as_ref()?)) {
-                return Some(view.row.clone());
-            }
-            // The exact origin, endpoint, anchors and command boundaries
-            // still identify the same public path under a parameter update.
-            // Only Hawkes coordinates have to be projected again.
-            observed = Some(view.row.clone());
-        }
         let remapped: [bool; 2] = std::array::from_fn(|s|
             b.working[s].is_some() && r.start.working[s] != working[s]);
+        let cached = cache.try_lock().ok().and_then(|slot| {
+            let view = slot.as_ref()?;
+            (view.boundary.ptr_eq(&boundary)
+                && Arc::ptr_eq(&view.row.origin_memory, &r.origin_memory)
+                && [view.row.lag, view.row.h, view.row.release_ns] == key
+                && view.row.start.cancel == cancel
+                && view.row.start.amend == amend)
+                .then(|| (view.row.clone(), view.law.clone()))
+        });
+        if let Some((public, law)) = cached {
+            let current = law.ptr_eq(&Arc::downgrade(self.law.as_ref()?));
+            let exact = public.start.structure == b.structure
+                && public.start.fee_distance == b.fee_distance
+                && public.start.working == working;
+            if exact && current { return Some(public); }
+            // An anchor permutation changes no event or queue evolution.
+            // Read all source slots from the immutable view before replacing
+            // any destination. A missing price requires the full event tape.
+            let mut from = [[0; super::GRID]; 2];
+            let covered = exact || (0..2).all(|s| (0..b.anchors(s)).all(|k| {
+                let Some(j) = (0..public.start.anchors(s)).find(|&j|
+                    public.start.px(s,j) - public.start.price[s] == b.px(s,k) - b.price[s])
+                    else { return false };
+                from[s][k] = j;
+                true
+            }));
+            if covered {
+                let mut projected = if current || (r.projected && [r.lag,r.h,r.release_ns] == key) {
+                    let mut copy = public.as_ref().clone();
+                    if !current {
+                        copy.x = r.x;
+                        copy.start.qr.copy_from_slice(&r.x[..5]);
+                    }
+                    copy
+                } else {
+                    public.alternate(self.law.as_deref()?,key).ok()?.0
+                };
+                if !exact {
+                    projected.start.structure = b.structure;
+                    projected.start.fee_distance = b.fee_distance;
+                    projected.start.working = working;
+                    for s in 0..2 {
+                        for k in 0..b.anchors(s) {
+                            projected.leg[s][k] = public.leg[s][from[s][k]];
+                        }
+                        if remapped[s] && projected.leg[s][super::GRID-1].outside { return None; }
+                    }
+                }
+                return self.store_interval(cache,boundary,projected);
+            }
+        }
         // A prior missing frame is only a search hint. Check the actual
         // frame on this timeline, the new holding span and mapped price.
         // No negative decision survives a change of coverage.
@@ -284,12 +321,6 @@ impl Timeline {
         row.start.structure = b.structure;
         row.start.fee_distance = b.fee_distance;
         row.start.working = working;
-        if let Some(public) = observed {
-            let mut projected = public.as_ref().clone();
-            projected.x = row.x;
-            projected.start.qr = row.start.qr;
-            return self.store_interval(cache,boundary,projected);
-        }
         // Relative price offsets are frozen over the entire interval.
         let mut prices = [[0;super::GRID];2];
         for (s,side) in prices.iter_mut().enumerate() {

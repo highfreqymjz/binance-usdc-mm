@@ -639,10 +639,16 @@ fn prepare(
     }
     let working = service_demand(c.orders.iter(), &b);
     evidence.service_demand = working;
+    // Only build command prefixes that can be consumed on this cut.
+    // Keep the physical clocks intact for timing diagnostics.
+    let mut path_clocks = clocks;
+    let has_order = b.resting.contains(&true);
+    if !has_order || !c.cancel_allowed || evidence.outcome_missing[1] { path_clocks[1] = None; }
+    if !has_order || !c.amend_allowed || evidence.outcome_missing[2] { path_clocks[2] = None; }
     let query_started=std::time::Instant::now();
     let deadline = work.time_left().and_then(|d|query_started.checked_add(d));
     let (((h,l,release),queue_label), selected, service) = condition_cut(&mut b,m,&c.memory_h,
-        c.features.as_deref().or(conditional_features.as_deref()).ok_or("Unknown: features")?,clocks,evidence.opening.as_mut(),
+        c.features.as_deref().or(conditional_features.as_deref()).ok_or("Unknown: features")?,path_clocks,evidence.opening.as_mut(),
         Some((surface,c,fee_until_ns,deadline)),minimum,c.inventory_lots,working)
         .inspect_err(|_| {
             evidence.interval_query_ns = query_started.elapsed().as_nanos().try_into().unwrap_or(u64::MAX);
@@ -660,9 +666,6 @@ fn prepare(
         o.tilt_labels = m.execution.price_residual.labels;
     }
     evidence.timing_missing = clocks.map(|t| t.is_none_or(|v| v >= h));
-    // Disabled operations must not constrain Keep or the other side.
-    if !c.amend_allowed || evidence.outcome_missing[2] { b.amend = None; }
-    if !c.cancel_allowed || evidence.outcome_missing[1] { b.cancel = None; }
     if taker.is_some() {
         let x = Surface::coordinates(&b);
         let values = x.map(|v| (v * 1e9).round());
@@ -672,8 +675,6 @@ fn prepare(
     // The selected window is the sole source of both path and clock evidence.
     let (mut q, exclusions) = selected.ok_or("Unknown: path horizon mismatch")?;
     evidence.queue_window = c.reductions.is_empty() && queue_label == Some([l,h,release]);
-    q.b.cancel = q.b.cancel.filter(|t| Some(*t) == b.cancel);
-    q.b.amend = q.b.amend.filter(|t| Some(*t) == b.amend);
     evidence.match_excluded = exclusions.map(|count| count as u64);
     evidence.incompatible_origins = surface.incompatible() as u64;
     evidence.matched = q.paths() as u64;
