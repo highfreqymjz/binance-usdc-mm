@@ -128,3 +128,37 @@ impl Surface {
         Ok(())
     }
 }
+
+#[test]
+fn queue_change_during_packet_freezes_its_own_origin_once() {
+    use super::{BookCut, fixture_law};
+    let mut surface = Surface::default();
+    let law = fixture_law();
+    surface.bind_market(&law).unwrap();
+    let mut book = BookCut {
+        at: 1,
+        price: [99, 100],
+        depth: [2, 2],
+        ..Default::default()
+    };
+    for (at, queue) in [(1, None), (2, Some([2, 16, 32])), (3, Some([2, 16, 32]))] {
+        book.at = at;
+        book.depth[0] = at as i64 + 1;
+        surface.observe_clocks(
+            book.clone(),
+            Some(((8, 2, 8), queue)),
+            vec![vec![0.]; 2],
+            &law,
+            |s, _| Some(book.depth[s]),
+        );
+    }
+    assert_eq!(surface.started, 2);
+    assert_eq!(surface.additional_labels, 1);
+    assert_eq!(surface.active[0].start.at, 1);
+    let queue = &surface.active[1];
+    assert_eq!((queue.start.at, queue.h, queue.release_ns), (2, 16, 32));
+    assert_eq!(queue.start.depth, [3, 2]);
+    book.at = 50;
+    surface.observe(book, None, vec![], &law, |_, _| Some(2));
+    assert_eq!(surface.matured, 2);
+}

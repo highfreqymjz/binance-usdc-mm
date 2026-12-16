@@ -571,11 +571,21 @@ impl Surface {
         // label. Allocate the next slot to a different exposure instead of
         // letting near-identical, overlapping starts evict disjoint history.
         // Selection reads only origin data, never the unfinished outcome.
-        if starts.len() >= ORIGINS {
+        let covered = |[l,t,r]: [u64;3]| starts.iter().rev().any(|a| {
+            a.projected && mismatch(a, &b, t, l, r).is_none()
+        });
+        let full = starts.len() >= ORIGINS;
+        let primary = !full && !covered(requested);
+        // Queue service can change while the packet clock is unchanged.
+        // Freeze a newly requested queue at this book. Never backdate its
+        // state to the already active packet or add a duplicate packet.
+        let alternate = if starts.len() + usize::from(primary) < ORIGINS {
+            queue.into_iter().chain(self.indexed_clocks.filter(|_| primary))
+                .find(|&c| c != requested && !covered(c))
+        } else { None };
+        if full {
             self.skipped_capacity = self.skipped_capacity.saturating_add(1);
-        } else if starts.iter().rev().any(|a| {
-            a.projected && mismatch(a, &b, h, lag, release_ns).is_none()
-        }) {
+        } else if !primary && alternate.is_none() {
             self.skipped_spacing = self.skipped_spacing.saturating_add(1);
         } else {
             let x = Self::coordinates(&b);
@@ -602,13 +612,11 @@ impl Surface {
             // One additional exact label can share the same initial L2
             // reads. Its queue and terminal cuts evolve separately. No
             // cross-duration interpolation or outcome-dependent admission.
-            let extra = queue.into_iter().chain(self.indexed_clocks).find(|&[l,t,r]| {
-                starts.len()+1 < ORIGINS && !starts.iter().any(|a| {
-                    a.projected && mismatch(a,&b,t,l,r).is_none()
-                })
-            }).and_then(|clocks| sample.alternate(law, clocks).ok());
-            starts.push(sample);
-            self.started = self.started.saturating_add(1);
+            let extra = alternate.and_then(|clocks| sample.alternate(law, clocks).ok());
+            if primary {
+                starts.push(sample);
+                self.started = self.started.saturating_add(1);
+            }
             if let Some(other) = extra {
                 starts.push(other);
                 self.additional_labels = self.additional_labels.saturating_add(1);
