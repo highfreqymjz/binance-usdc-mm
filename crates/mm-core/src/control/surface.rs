@@ -2325,25 +2325,43 @@ impl Query {
         let mut h = [[0.; 2]; 2];
         let mut g = [0.; 2];
         let initial = self.initial;
+        let actions = array::from_fn(|s| Action {
+            old: old[s],
+            amend_ns: old[s].and(self.b.amend),
+            ..Action::post(legs[s])
+        });
         for (&(ref row, w), cost) in self.rows.iter().zip(&self.fees) {
-            let value = |l: [Leg; 2]| {
-                let actions = array::from_fn(|s| Action {
-                    old: old[s],
-                    amend_ns: old[s].and(self.b.amend),
-                    ..Action::post(l[s])
-                });
-                row.value(row.fills(actions),actions,e,cost,self.service,self.initial,1.,self.deadline,None).ok().map(|v|v.net)
-            };
-            let Some(base) = value(legs) else { return corners() };
+            let fills = row.fills(actions);
+            let inventory = e.inventory as f64 + (fills[0].0 - fills[1].0);
+            let mut base = None;
             let mut slopes = [0.; 2];
             for s in 0..2 {
-                if upper[s] > min[s] {
-                    let mut next = legs;
-                    next[s].n += 1;
-                    let Some(v) = value(next) else { return corners() };
-                    slopes[s] = v - base;
+                if upper[s] == min[s] { continue; }
+                let mut next = actions;
+                next[s].new = Some(Leg { n: min[s] + 1, ..legs[s] });
+                let mut changed = fills;
+                changed[s] = next[s].filled(row, s);
+                // At unchanged fills only the surviving reverse order
+                // can change terminal cash. The other side's extra lot
+                // affects capital, which the full scorer prices separately.
+                if changed[s] == fills[s]
+                    && (inventory == 0. || s != usize::from(inventory > 0.)) {
+                    continue;
                 }
+                let anchor = match base {
+                    Some(value) => value,
+                    None => {
+                        let Ok(v) = row.value(fills,actions,e,cost,self.service,initial,1.,self.deadline,None)
+                            else { return corners() };
+                        base = Some(v.net);
+                        v.net
+                    }
+                };
+                let Ok(v) = row.value(changed,next,e,cost,self.service,initial,1.,self.deadline,None)
+                    else { return corners() };
+                slopes[s] = v.net - anchor;
             }
+            let Some(base) = base else { continue; };
             // Gradient and negative Hessian of W * U at the actual
             // lower corner. Positive cash uses log utility curvature.
             let cash = base + initial;
