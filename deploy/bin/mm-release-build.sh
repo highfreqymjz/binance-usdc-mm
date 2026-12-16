@@ -34,6 +34,7 @@ for entry in tree.split(b"\0"):
 if expected != {p for p in root.rglob("*") if p.is_symlink() or not p.is_dir()}:
     raise SystemExit("untracked release input")
 VERIFY
+  [[ $(git -C "$source_repo" rev-parse HEAD) == "$commit" ]]
   git -C "$source_repo" diff --quiet "$commit" -- deploy
 }
 verify_source
@@ -67,10 +68,20 @@ readobj="$sysroot/lib/rustlib/$host/bin/llvm-readobj"
 build_started=$SECONDS
 build_target=$triple
 [[ $cross == 0 ]] || build_target="$triple.$glibc"
-env CARGO_TARGET_DIR="$target" cargo +"$toolchain" "$build_command" --target "$build_target" --locked --offline --release -p exchange-connectors \
-  --bin exchange-connectors --manifest-path "$repo/Cargo.toml"
+# build.rs independently queries Git for the hash and dirty flag.
+# Only the build subprocess sees this private index. Never refresh the
+# developer index or register another checkout.
 stage=$(mktemp -d)
 trap 'rm -rf "$repo" "$stage"' EXIT
+(
+export GIT_DIR=$(git -C "$source_repo" rev-parse --absolute-git-dir)
+export GIT_INDEX_FILE="$stage/build.index" GIT_WORK_TREE="$repo"
+git read-tree "$commit"
+[[ -z $(git status --porcelain) ]] || exit 1
+env CARGO_TARGET_DIR="$target" cargo +"$toolchain" "$build_command" --target "$build_target" --locked --offline --release -p exchange-connectors \
+  --bin exchange-connectors --manifest-path "$repo/Cargo.toml"
+)
+rm -f "$stage/build.index"
 mkdir -p "$stage/bin" "$stage/systemd"
 install -m 0755 "$target/$triple/release/exchange-connectors" "$stage/bin/exchange-connectors"
 build_elapsed=$((SECONDS - build_started))
