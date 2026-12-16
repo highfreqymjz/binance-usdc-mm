@@ -767,7 +767,7 @@ impl Surface {
     #[cfg(test)]
     fn window(&self, b: BookCut, h: u64, lag: u64, release_ns: u64, excluded: &mut [usize; 5]) -> Result<Query, &'static str> {
         let x = Self::coordinates(&b);
-        self.window_at(b, h, lag, release_ns, excluded, x, None)
+        self.window_at(b, h, lag, release_ns, excluded, x, None, None)
     }
     #[allow(clippy::too_many_arguments)]
     // Select a mature dyadic label using only origin facts. No interpolation,
@@ -789,7 +789,7 @@ impl Surface {
             .min_by_key(|&[_,h,r]| (distance(h,target[1])+distance(r,target[2]),h,r))
     }
 
-    pub(super) fn window_at(&self, mut b: BookCut, h: u64, lag: u64, release_ns: u64, excluded: &mut [usize; 5], x: X, mut opening: Option<&mut super::select::OpeningEvidence>) -> Result<Query, &'static str> {
+    pub(super) fn window_at(&self, mut b: BookCut, h: u64, lag: u64, release_ns: u64, excluded: &mut [usize; 5], x: X, mut opening: Option<&mut super::select::OpeningEvidence>, deadline: Option<std::time::Instant>) -> Result<Query, &'static str> {
         let mut rows = Vec::with_capacity(self.len());
         let mut total = 0.;
         *excluded = [0; 5];
@@ -802,6 +802,9 @@ impl Surface {
         let mut origins = std::collections::BTreeSet::new();
         let (mut rebuilt,mut duplicate)=(0,0);
         for row in &self.samples {
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return Err("Unknown: conditional execution deadline");
+            }
             if !row.projected { continue; }
             if let Some(audit) = opening.as_deref_mut()
                 && row.lag == lag && row.start.price[1]-row.start.price[0] == b.price[1]-b.price[0] {
@@ -815,7 +818,7 @@ impl Surface {
                 || b.cancel.is_some_and(|t|t!=lag && Some(t)!=row.start.amend && Some(t)!=row.start.cancel));
             let view = if mismatch.is_none() && !prefix_missing {
                 row.clone()
-            } else if let Some(view) = self.timeline.interval(row,&b,key) {
+            } else if let Some(view) = self.timeline.interval(row,&b,key,deadline) {
                 view
             } else if let Some(cause)=mismatch {
                 excluded[cause] += 1;
@@ -834,6 +837,9 @@ impl Surface {
             }
             minimum = minimum.min(distance);
             rows.push((view, distance));
+        }
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return Err("Unknown: conditional execution deadline");
         }
         if invalid_distance { return Err("Unknown: path kernel mass"); }
         if self.len() == 0 { return Err("Unknown: path sample immature"); }
@@ -931,21 +937,39 @@ struct PathSupport {
 impl PathSupport {
     fn measure(rows: &[(Arc<Sample>, f64)]) -> Result<Self, &'static str> {
         let first = &rows.first().ok_or("Unknown: empty path support")?.0;
-        first.h.checked_add(first.release_ns).filter(|&v| v > 0)
+        let span = first.h.checked_add(first.release_ns).filter(|&v| v > 0)
             .ok_or("Unknown: path horizon overflow")?;
-        let mut previous = first.start.at;
+        // Integral of squared mass on overlapping exposure intervals,
+        // divided by common span. One sweep of sorted starts and ends.
+        let (mut previous, mut left, mut active) = (first.start.at, 0usize, 0_f64);
         let (mut sq, mut max_weight, mut move_ticks) = (0., 0_f64, 0.);
         for (i, (row, weight)) in rows.iter().enumerate() {
             let weight = *weight;
             if row.start.at < previous || i >= MAX_ROWS || !weight.is_finite() || weight <= 0. {
                 return Err("Unknown: path order or mass");
             }
+            while left < i {
+                let end = rows[left].0.start.at.saturating_add(span);
+                if end > row.start.at { break; }
+                sq += active * active * ((end - previous) as f64 / span as f64);
+                active -= rows[left].1;
+                left += 1;
+                previous = end;
+            }
+            if left == i { active = 0.; }
+            sq += active * active * ((row.start.at - previous) as f64 / span as f64);
+            active += weight;
             previous = row.start.at;
             move_ticks += weight * (row.end.mid() - row.start.mid());
-            sq += weight * weight;
             max_weight = max_weight.max(weight);
         }
-        Ok(Self { path_ess: 1. / sq, max_weight, move_ticks })
+        for (row, weight) in &rows[left..] {
+            let end = row.start.at.checked_add(span).ok_or("Unknown: path end overflow")?;
+            sq += active * active * ((end - previous) as f64 / span as f64);
+            active -= weight;
+            previous = end;
+        }
+        Ok(Self { path_ess: (1. / sq).clamp(1., rows.len() as f64), max_weight, move_ticks })
     }
 }
 
@@ -2747,7 +2771,7 @@ mod tests {
         b.at = 49;
         surface.observe(b, None, vec![], &law, |_,_| Some(2));
         let long = &surface.samples[1];
-        let short = surface.timeline.interval(long,&long.start,[2,8,8]).unwrap();
+        let short = surface.timeline.interval(long,&long.start,[2,8,8],None).unwrap();
         assert_eq!((short.start.at,long.start.at),(17,17));
         assert_eq!((short.h,long.h),(8,16));
         assert_eq!((short.leg[0][0].total.at,long.leg[0][0].total.at),(0.,3.));

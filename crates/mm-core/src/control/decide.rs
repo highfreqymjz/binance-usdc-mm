@@ -195,19 +195,19 @@ fn disjoint_paths_match_only_the_forecast_clocks() {
         surface.observe(b.clone(), None, Vec::new(), &crate::control::surface::fixture_law(), |_, _| Some(2));
         b.at += release;
         surface.observe(b.clone(), None, Vec::new(), &crate::control::surface::fixture_law(), |_, _| Some(2));
-        let q = surface.window_at(b.clone(), h, lag, release, &mut [0;5], Surface::coordinates(&b), None).unwrap();
+        let q = surface.window_at(b.clone(), h, lag, release, &mut [0;5], Surface::coordinates(&b), None, None).unwrap();
         assert_eq!(q.paths(), n);
         b.at += 1; // distinct next book update
     }
     let x = Surface::coordinates(&b);
     let mut excluded = [0; 5];
-    let query = surface.window_at(b.clone(), h, lag, release, &mut excluded, x, None).unwrap();
+    let query = surface.window_at(b.clone(), h, lag, release, &mut excluded, x, None, None).unwrap();
     assert_eq!(query.paths(), 2);
     let request = [lag,h,release/2];
     assert_eq!(surface.supported_clock(&b,request,request,|_,_| true),Some([lag,h,release]));
     assert_eq!(surface.supported_clock(&b,request,request,|_,_| false),None);
     assert_eq!(surface.supported_clock(&b,[lag*2,h,release],request,|_,_| true),None);
-    assert!(surface.window_at(b, h, lag, release / 2, &mut excluded, x, None).is_err());
+    assert!(surface.window_at(b, h, lag, release / 2, &mut excluded, x, None, None).is_err());
     assert_eq!(excluded[1], 2);
 }
 
@@ -270,7 +270,7 @@ fn service_demand<'a>(orders: impl Iterator<Item=&'a super::execution::OrderBeli
 fn condition_cut(
     b: &mut BookCut, m: &Model, memory: &[Vec<f64>], features: &[f64],
     clocks: [Option<u64>; 3], mut opening: Option<&mut super::select::OpeningEvidence>,
-    decision: Option<(&Surface, &ControlInputs<'_>, Option<u64>)>,
+    decision: Option<(&Surface, &ControlInputs<'_>, Option<u64>, Option<std::time::Instant>)>,
     minimum: [Option<i64>;2], inventory: i64, working: [Option<(i64,i64)>;2],
 ) -> Result<(OriginClocks, Option<(Query, [usize;5])>, [[f64;2];2])> {
     let mut selected = None;
@@ -296,7 +296,7 @@ fn condition_cut(
     // Use only complete observed intervals with exact event boundaries.
     // No fills, returns or candidate scores enter this choice. Identical
     // selection for valuation and forward forecasts, before scoring Keep.
-    if let Some((surface,c,until)) = decision
+    if let Some((surface,c,until,deadline)) = decision
         && c.reductions.is_empty() && c.depth.full()
         && let Some([_,h,r]) = surface.supported_clock(b,packet,queue.unwrap_or(packet),|h,r|
             validate_clocks(c.now_ns,lag,h,r,c.funding_review_limit_ns,c.earliest_funding_ns,until).is_ok())
@@ -313,7 +313,7 @@ fn condition_cut(
         let x = Surface::coordinates(&probe);
         let mut excluded = [0;5];
         let mut audit = opening.as_deref().copied();
-        if let Ok(q) = surface.window_at(probe,h,lag,r,&mut excluded,x,audit.as_mut())
+        if let Ok(q) = surface.window_at(probe,h,lag,r,&mut excluded,x,audit.as_mut(),deadline)
         {
             if let (Some(output), Some(input)) = (opening.as_deref_mut(), audit) {
                 output.windows = input.windows;
@@ -559,9 +559,10 @@ fn prepare(
     let working = service_demand(c.orders.iter(), &b);
     evidence.service_demand = working;
     let query_started=std::time::Instant::now();
+    let deadline = work.time_left().and_then(|d|query_started.checked_add(d));
     let (((h,l,release),queue_label), selected, service) = condition_cut(&mut b,m,&c.memory_h,
         c.features.as_deref().or(conditional_features.as_deref()).ok_or("Unknown: features")?,clocks,evidence.opening.as_mut(),
-        Some((surface,c,fee_until_ns)),minimum,c.inventory_lots,working)?;
+        Some((surface,c,fee_until_ns,deadline)),minimum,c.inventory_lots,working)?;
     evidence.clocks_ns = Some([l,h,release]);
     if let Some(o) = &mut evidence.opening {
         o.min_touch_coverage_pico = std::array::from_fn(|s| {
@@ -597,7 +598,7 @@ fn prepare(
             exclusions = counts;
             Ok(q)
         }
-        None => surface.window_at(b, h, l, release, &mut exclusions, x, evidence.opening.as_mut()),
+        None => surface.window_at(b, h, l, release, &mut exclusions, x, evidence.opening.as_mut(),deadline),
     };
     evidence.match_excluded = exclusions.map(|count| count as u64);
     evidence.incompatible_origins = surface.incompatible() as u64;

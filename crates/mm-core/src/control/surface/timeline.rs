@@ -4,7 +4,7 @@ use super::{BookCut, HISTORY_BYTES, Sample};
 use crate::control::model::MarketLaw;
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, Weak, atomic::{AtomicUsize, Ordering::Relaxed}},
 };
 
 type Depth = BTreeMap<(usize, i64), Option<i64>>;
@@ -13,6 +13,13 @@ struct View {
     source: Weak<Sample>,
     boundary: Weak<Event>,
     row: Arc<Sample>,
+    allocated: Arc<AtomicUsize>,
+    bytes: usize,
+}
+impl Drop for View {
+    fn drop(&mut self) {
+        self.allocated.fetch_sub(self.bytes, Relaxed);
+    }
 }
 #[derive(Debug)]
 enum Event {
@@ -40,6 +47,7 @@ pub(super) struct Timeline {
     pub(super) law: Option<Arc<MarketLaw>>,
     events: imbl::Vector<Arc<Event>>,
     bytes: usize,
+    cached: Arc<AtomicUsize>,
     totals: [u128; 2],
     prefix: imbl::Vector<[u128; 2]>,
 }
@@ -105,6 +113,7 @@ impl Timeline {
         r: &Arc<Sample>,
         b: &BookCut,
         key: [u64; 3],
+        deadline: Option<std::time::Instant>,
     ) -> Option<Arc<Sample>> {
         if !self.covers(r, b, key) {
             return None;
@@ -160,6 +169,9 @@ impl Timeline {
         row.exit_arrival = false;
         let mut book = start;
         for index in lo..=limit {
+            if (index-lo) % 32 == 0 && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return None;
+            }
             let entry = &self.events[index];
             let t = entry.time();
             row.advance(t, book);
@@ -203,11 +215,18 @@ impl Timeline {
             }
         }
         let row = Arc::new(row);
-        *cache.lock().ok()? = Some(View {
-            source: Arc::downgrade(r),
-            boundary,
-            row: row.clone(),
-        });
+        // Frames and their derived views have independent budgets.
+        // Clones held by overlapping readers share the same reservation.
+        let bytes = row.bytes() + std::mem::size_of::<View>();
+        if let Ok(mut slot) = cache.try_lock() {
+            *slot = None;
+            if self.cached.try_update(Relaxed, Relaxed, |old|
+                old.checked_add(bytes).filter(|&n| n <= HISTORY_BYTES)).is_ok()
+            {
+                *slot = Some(View { source: Arc::downgrade(r), boundary, row: row.clone(),
+                    allocated: Arc::clone(&self.cached), bytes });
+            }
+        }
         Some(row)
     }
 }
