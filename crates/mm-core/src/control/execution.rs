@@ -1361,7 +1361,7 @@ impl QueueEntry {
     #[allow(clippy::too_many_arguments)]
     fn entry_with_joins(
         from: u64, to: u64, effect: u64, initial: i64, joins: i64,
-        groups: [&PrintService<'_>; 2], totals: (i64, i64), work: &mut FilterWork,
+        groups: Option<&[PrintService<'_>; 2]>, totals: (i64, i64), work: &mut FilterWork,
     ) -> Option<Vec<(i64,f64)>> {
         // If original depth covers all service, every ordering is
         // feasible. Only the number of joins before effect matters.
@@ -1378,6 +1378,7 @@ impl QueueEntry {
         // Conditional on the early total, every early prefix is feasible
         // if it fits the starting level. Marginalize all pre-effect join
         // times in one binomial draw at E, even if late service can cross.
+        let groups = groups?;
         let covered = totals.0 <= initial;
         let nodes = groups[0].prints.iter().enumerate()
             .skip(if covered { groups[0].prints.len() } else { 0 })
@@ -1593,17 +1594,34 @@ impl QueueEntry {
         } else {
             // The prints' service is random (`Print`): the window's net change
             // is decomposed for each pair of totals served before and after E.
-            let (Some(early), Some(late)) = (PrintService::new(earlier, work), PrintService::new(later, work))
+            // When all possible service fits in L0, every prefix is
+            // feasible. Even for a change of sign in net additions, the
+            // two totals suffice. Build suffixes only for path constraints.
+            let ordered = if maximum.is_some_and(|v| v <= before_level) {
+                if work.admit(earlier.len().saturating_add(later.len())).is_none() {
+                    return Ok(QueueRest::Unknown);
+                }
+                None
+            } else {
+                let (Some(a),Some(b)) = (PrintService::new(earlier,work),PrintService::new(later,work))
+                    else { return Ok(QueueRest::Unknown) };
+                Some([a,b])
+            };
+            let totals = |index: usize, prints: &[Print], work: &mut FilterWork| -> Option<QueueMass> {
+                if let Some(groups) = ordered.as_ref() {
+                    let group = &groups[index];
+                    work.admit(group.suffix[0].1.len())?;
+                    Some(group.total().collect::<Vec<_>>().into())
+                } else {
+                    Some(Self::rank_sum(0,prints.iter().map(|&(_,n,p)| (1,n,p)),work)?.atoms)
+                }
+            };
+            let (Some(early_totals),Some(late_totals)) = (totals(0,earlier,work),totals(1,later,work))
                 else { return Ok(QueueRest::Unknown) };
-            let late_count = late.total().count();
-            let Some(pairs) = early.total().count().checked_mul(late_count) else { return Ok(QueueRest::Unknown) };
-            // Stream the product. Only the late marginal is materialized.
-            if work.admit_cost(late_count, pairs).is_none() {
-                return Ok(QueueRest::Unknown);
-            }
-            let late_totals: Vec<_> = late.total().collect();
-            for (early_served, early_mass) in early.total() {
-                for &(late_served, late_mass) in &late_totals {
+            let Some(pairs) = early_totals.len().checked_mul(late_totals.len()) else { return Ok(QueueRest::Unknown) };
+            if work.admit_cost(0, pairs).is_none() { return Ok(QueueRest::Unknown); }
+            for &(early_served, early_mass) in early_totals.iter() {
+                for &(late_served, late_mass) in late_totals.iter() {
                     let pair = early_mass * late_mass;
                     if pair == 0. { continue; }
                     let Some(unattributed) = (before_level-after_level)
@@ -1611,7 +1629,7 @@ impl QueueEntry {
                         .filter(|&v| v != i64::MIN) else { return Ok(QueueRest::Unknown) };
                     if unattributed < 0 {
                         let Some(placed) = Self::entry_with_joins(from,to,effective_ms,before_level,
-                            -unattributed,[&early,&late],(early_served,late_served),work)
+                            -unattributed,ordered.as_ref(),(early_served,late_served),work)
                             else { return Ok(QueueRest::Unknown) };
                         if placed.len().checked_mul(2).and_then(|n| work.admit(n)).is_none()
                             || entry.atoms.try_reserve(placed.len()).is_err()
@@ -1933,20 +1951,35 @@ impl QueueWindow {
             let law = QueueBelief::from_joint(prior.chain([(0,REACHED_PAST,passed)]))?;
             return Ok(Some((law,AheadRemovals::default())));
         }
-        // With all external lots ahead and even the maximum service
-        // covered by the fall, rank is deterministic. Linearity gives
-        // E[removals] without enumerating the conditional service paths.
+        // All L external lots are ahead. Conditional on total service S,
+        // C=(F-S)+ cancellations must also be ahead. If C>0, every
+        // prefix consumes at most F<=L. Otherwise service alone moves
+        // the front. Neither ordering nor the cancellation tilt matters.
         if self.before.beyond.is_empty()
             && self.before.atoms.as_slice() == [(self.level_before_lots, 1.0)]
             && (0..=self.level_before_lots).contains(&self.fall_lots)
-            && self.covers(0)
             && self.prints.iter().all(|&(_, n, p)| n >= 0 && (0.0..=1.0).contains(&p))
         {
             if work.admit_cost(1, self.prints.len()).is_none() { return Ok(None); }
-            let expected_lots = self.prints.iter().fold(self.fall_lots as f64,
-                |left, &(_, n, p)| left - n as f64 * p).max(0.);
-            return Ok(Some((QueueBelief::point(self.level_before_lots - self.fall_lots),
-                AheadRemovals { expected_lots, ..Default::default() })));
+            let level = self.level_before_lots;
+            let fall = self.fall_lots;
+            if self.covers(0) {
+                let expected_lots = self.prints.iter().fold(fall as f64,
+                    |left, &(_, n, p)| left - n as f64 * p).max(0.);
+                return Ok(Some((QueueBelief::point(level - fall),
+                    AheadRemovals { expected_lots, ..Default::default() })));
+            }
+            let Some(service) = QueueEntry::rank_sum(0,
+                self.prints.iter().map(|&(_,n,p)| (1,n,p)), work)
+                else { return Ok(None) };
+            if work.admit(service.atoms.len().saturating_mul(2)).is_none() { return Ok(None); }
+            let mut expected_lots = 0.;
+            let law = QueueBelief::from_joint(service.atoms.iter().map(|&(served, mass)| {
+                expected_lots += (fall - served).max(0) as f64 * mass;
+                ((level - fall.max(served)).max(0),
+                    if served > level { REACHED_PAST } else { 0 }, mass)
+            }))?;
+            return Ok(Some((law, AheadRemovals { expected_lots, ..Default::default() })));
         }
         // With deterministic allocation and no unexplained fall, each
         // settled print is a FIFO translation. Only the sum matters.
@@ -2016,8 +2049,41 @@ impl QueueWindow {
             prints.to_mut().sort_by_key(|p| (p.0, p.1));
         }
         let Some(service) = PrintService::new(&prints, work) else { return Ok(None) };
-        service.settle(&self.before, self.level_before_lots, self.fall_lots,
-            (self.from_ms, self.to_ms), odds, service.total(), work)
+        // Split the mixture BEFORE expanding conditional paths. Totals
+        // S>=F have no cancellations, even when other totals do. Only
+        // S<F requires the interleaved service and removal recursion.
+        let fall = self.fall_lots;
+        let mut low = 0.;
+        let mut high = 0.;
+        let mut high_count = 0usize;
+        for (served, mass) in service.total() {
+            if served < fall { low += mass; }
+            else { high += mass; high_count += 1; }
+        }
+        let total = low + high;
+        if !(total.is_finite() && total > 0.) { return Ok(None); }
+        let mut direct = None;
+        if high > 0. {
+            if work.admit(high_count).is_none() { return Ok(None); }
+            let draws = QueueBelief {
+                atoms: service.total().filter(|&(s,_)| s >= fall)
+                    .map(|(s,p)| (s,p/high)).collect::<Vec<_>>().into(),
+                beyond: Default::default(),
+            };
+            direct = self.before.settled_service(&draws, work)?;
+            if direct.is_none() { return Ok(None); }
+        }
+        if low == 0. { return Ok(direct.map(|law| (law,AheadRemovals::default()))); }
+        let Some((removed, exposure)) = service.settle(&self.before, self.level_before_lots, fall,
+            (self.from_ms, self.to_ms), odds,
+            service.total().take_while(|&(s,_)| s < fall).map(|(s,p)| (s,p/low)), work)?
+            else { return Ok(None) };
+        let Some(direct) = direct else { return Ok(Some((removed, exposure))); };
+        let support = removed.joint_len().saturating_add(direct.joint_len());
+        if work.admit(support.saturating_mul(2)).is_none() { return Ok(None); }
+        let joint = removed.joint_atoms().map(|(a,u,p)| (a,u,p*(low/total)))
+            .chain(direct.joint_atoms().map(|(a,u,p)| (a,u,p*(high/total))));
+        Ok(Some((QueueBelief::from_joint(joint)?, exposure.scaled(low/total))))
     }
 }
 
@@ -2098,13 +2164,16 @@ impl PrintService<'_> {
                     }
                     for &(served, weight) in &draws {
                         let key = (remaining - count, service_left - served, population - count - served);
-                        next.extend(after.joint_atoms().map(|(ahead, u, w)| {
+                        next.extend(after.joint_atoms().filter_map(|(ahead, u, w)| {
+                            let mass = branch * weight * w;
+                            if mass == 0. { return None; }
                             let u = if served > ahead { REACHED_PAST } else { u };
-                            (key, (ahead - served).max(0), u, branch * weight * w)
+                            Some((key, (ahead - served).max(0), u, mass))
                         }));
                     }
                 }
             }
+            if next.is_empty() { return Ok(None); }
             next.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             // The regrouping copies every entry into the next states.
             if work.admit(next.len()).is_none() {
