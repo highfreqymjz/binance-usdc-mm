@@ -176,18 +176,22 @@ impl State {
     /// separately revalidate the current model, control and authorization.
     pub fn feedback_review_deadline_ns(&self, id: u64) -> Result<u64> {
         let intent = self.commands.get(&id).ok_or("missing feedback intent")?;
+        if intent.command.id != id { return Err("invalid originating Maker intent".into()); }
+        self.maker_review(intent).map(|(_, _, deadline)| deadline)
+    }
+
+    pub(super) fn maker_review<'a>(&self, intent: &'a Intent) -> Result<(&'a DecisionCertificate, &Model, u64)> {
         let certificate = intent.decision_certificate.as_ref().ok_or("missing Maker certificate")?;
         // apply_decision checks the chosen plan and binds the certificate and
         // its review deadline to this intent in the same durable transition.
-        if intent.command.id != id
-            || !matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. })
+        if !matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. })
             || certificate.checked_ns > intent.created_ns
             || !certificate.risk_increasing
         {
             return Err("invalid originating Maker intent".into());
         }
-        self.model.as_ref().ok_or("no installed model for new risk")?;
-        Ok(intent.expires_ns.min(certificate.expires_ns))
+        let model = self.model.as_deref().ok_or("no installed model for new risk")?;
+        Ok((certificate, model, intent.expires_ns.min(certificate.expires_ns)))
     }
     pub fn safety_sendable(&self, command_id: u64, now: u64) -> bool {
         let Some(intent) = self.commands.get(&command_id) else {

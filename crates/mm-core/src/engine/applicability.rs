@@ -50,17 +50,14 @@ impl State {
     /// an upper bound on the true reset). A reset only adds request
     /// capacity: it never invalidates a decision, but it may make a plan
     /// legal that was not, so a new decision is due then.
-    /// Request windows the cut cannot read leave the next legal change of
-    /// the command set unknown: the decision is Unknown, not one that
-    /// ignores the windows.
-    pub(super) fn next_window_reset_ns(inputs: &crate::control::select::ControlInputs<'_>, now_ns: u64) -> Result<Option<u64>> {
-        let windows = inputs.request_windows.as_ref()
-            .map_err(|reason| format!("Unknown: request windows unavailable at the decision cut: {reason}"))?;
-        Ok(windows.iter()
+    pub(super) fn next_window_reset_ns(inputs: &crate::control::select::ControlInputs<'_>, now_ns: u64) -> Option<u64> {
+        // Reset is a wakeup hint. Only admits_commands can authorize a
+        // request, and it reports unreadable counters as Unknown.
+        inputs.request_windows.as_ref().ok()?.iter()
             .filter(|window| window.state.to_reset_ms > 0
                 && (window.state.remaining < window.state.capacity || window.state.in_flight > 0))
             .map(|window| now_ns.saturating_add(window.state.to_reset_ms.saturating_mul(1_000_000)))
-            .min())
+            .min()
     }
 
     pub(super) fn economic_review_deadline(control: &ControlSnapshot, funding_limit_ns: u64) -> u64 {

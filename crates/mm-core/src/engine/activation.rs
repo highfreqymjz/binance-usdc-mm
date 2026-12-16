@@ -223,7 +223,7 @@ impl State {
             .commands
             .get(&command_id)
             .ok_or("unknown attempted command")?;
-        if intent.status != CommandStatus::Attempted
+        if intent.command.id != command_id || intent.status != CommandStatus::Attempted
             || now_ns >= intent.expires_ns
             || intent.rule_version != self.config.contract.identity.rules_version
         {
@@ -316,24 +316,12 @@ impl State {
     }
     pub(super) fn check_maker_commitment(&self, intent: &Intent, now_ns: u64) -> Result<&Model> {
         self.check_prepared_working_cut(intent)?;
-        if now_ns < intent.created_ns
-            || now_ns >= self.feedback_review_deadline_ns(intent.command.id)?
-        {
+        let (certificate, model, deadline) = self.maker_review(intent)?;
+        if now_ns < intent.created_ns || now_ns >= deadline {
             return Err("Maker attempt is outside its originating feedback review".into());
         }
-        let certificate = intent
-            .decision_certificate
-            .as_ref()
-            .ok_or("risk intent lacks its originating decision certificate")?;
-        let model = self.model.as_deref().ok_or("risk intent lacks its model")?;
         self.check_model_contract(model)?;
-        // A decision evaluated off the event thread is checked at its
-        // evaluation time, no later than the intent, and the intent is
-        // created before the certificate's review ends (`apply_decision`).
-        if !certificate.risk_increasing
-            || certificate.model_sha256 != model.sha256()?
-            || certificate.checked_ns > intent.created_ns
-            || intent.created_ns >= certificate.expires_ns
+        if certificate.model_sha256 != model.sha256()?
             || certificate.expires_ns < intent.expires_ns
         {
             return Err(

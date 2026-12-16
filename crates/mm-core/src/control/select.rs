@@ -67,8 +67,8 @@ pub struct ControlInputs<'a> {
     /// Venue requests still admissible for economic commands at the cut.
     pub request_headroom: u32,
     /// Each fixed request window at the cut and what one economic Post,
-    /// Cancel and Amend costs in it (final design §4). Unknown (Err) without
-    /// the window's server-counter baseline.
+    /// Cancel and Amend costs in it. A missing baseline gives zero
+    /// headroom. Invalid window accounting blocks command admission.
     pub(crate) request_windows: std::result::Result<Vec<RequestWindow>, String>,
     /// Next official Funding settlement on the decision clock.
     pub funding_review_limit_ns: u64,
@@ -1020,9 +1020,7 @@ pub(crate) fn optimize_live_quotes(
         };
         // Loss of support never establishes an economic edge. Withdraw one
         // identified generation while preserving liability through the ACK.
-        if inputs.cancel_allowed
-            && inputs.admits_commands(CommandOperation::Cancel, None)?
-        {
+        if inputs.cancel_allowed {
             // A proposal grid is never evidence that a resting generation
             // lost its queue. Only a missing or invalid posterior is.
             if let Some(o) = inputs.orders.iter().find(|o| {
@@ -1030,7 +1028,7 @@ pub(crate) fn optimize_live_quotes(
                     return false;
                 }
                 !o.awaiting_rank() && o.queue_ahead.as_ref().is_none_or(|q| q.validate().is_err())
-            }) {
+            }) && inputs.admits_commands(CommandOperation::Cancel, None)? {
                 let key = OrderKey {
                     id: o.order_id,
                     generation: o.generation,

@@ -1157,23 +1157,22 @@ impl State {
                 let intent = self
                     .commands
                     .get(command_id)
-                    .ok_or("unknown command")?
-                    .clone();
-                if intent.status != CommandStatus::Prepared
+                    .ok_or("unknown command")?;
+                if intent.command.id != *command_id || intent.status != CommandStatus::Prepared
                     || *now_ns >= intent.expires_ns
                     || intent.rule_version != self.config.contract.identity.rules_version
                 {
                     return Err("stale or already attempted intent".into());
                 }
                 match &intent.command.action {
-                    Action::Cancel { .. } => self.check_cancel_intent(&intent, *now_ns)?,
+                    Action::Cancel { .. } => self.check_cancel_intent(intent, *now_ns)?,
                     Action::Reduce { side, lots, .. } => {
                         let quantity = lots
                             .checked_mul(self.config.contract.units().lot)
                             .ok_or("reduce quantity overflow")?;
                         self.check_reduce(*command_id, *side, quantity)?;
                     }
-                    Action::Post { .. } | Action::Amend { .. } => self.check_maker_send(&intent, *now_ns)?,
+                    Action::Post { .. } | Action::Amend { .. } => self.check_maker_send(intent, *now_ns)?,
                 }
                 self.safety.tick(*now_ns / 1_000_000)?;
                 if matches!(
