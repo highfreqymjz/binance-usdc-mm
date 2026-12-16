@@ -390,14 +390,12 @@ pub(crate) fn queue_filter_ns_per_unit() -> Option<f64> {
     (bits != 0).then(|| f64::from_bits(bits)).filter(|ns| ns.is_finite() && *ns > 0.0)
 }
 
-/// The application time of one record less its queue filter expansion, for
-/// `Stage::ApplyBesidesQueueFilter` (the session records it at the SessionApply
-/// timing point): `apply_ns` − `units` × the measured ns per entry, `units`
-/// the entries that record formed (the difference of the Core's cumulative
-/// count). None before a probe measured the rate.
-pub(crate) fn apply_besides_queue_filter_ns(apply_ns: u64, units: u64) -> Option<u64> {
-    let filter_ns = (units as f64 * queue_filter_ns_per_unit()?).round();
-    Some(apply_ns.saturating_sub(filter_ns.min(u64::MAX as f64) as u64))
+/// Include actual entry, depth and print expansion costs, including
+/// partially completed work. Never wait for the learner on the event thread.
+pub(crate) fn record_live_filter(units: u64, cpu_ns: u64) {
+    if let Ok(mut samples) = QUEUE_FILTER_SAMPLES.try_lock() {
+        samples.since.0.push(cpu_ns, units);
+    }
 }
 
 impl MemoryWindow {

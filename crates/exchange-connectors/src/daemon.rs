@@ -2121,7 +2121,7 @@ pub(crate) fn run_claimed(
                             record.body,
                             stream::Body::Public(_) | stream::Body::Heartbeat { private: false, .. }
                         );
-                        let filter_units_before = engine.state().queue_filter_units_total();
+                        let (units_before, cpu_before) = engine.state().execution.filter_totals();
                         let cpu_start = matches!(&record.body, stream::Body::Public(_))
                             .then(crate::model_lifecycle::resource_pressure::thread_cpu_ns).flatten();
                         let applying = Instant::now();
@@ -2176,13 +2176,15 @@ pub(crate) fn run_claimed(
                         if let Some(start) = cpu_start { operating.note_market_cpu(start); }
                         latency.record(Stage::SessionApply, apply_ns);
                         if public_alive { operating.note_depth(engine.state(), now); }
-                        // The same application less its queue filter
-                        // expansion (the Core's cumulative count of
-                        // entries formed, before and after), once the
-                        // Learner has measured the filter's rate.
-                        let units = engine.state().queue_filter_units_total().saturating_sub(filter_units_before);
-                        if let Some(besides) = crate::model_lifecycle::resource_pressure::apply_besides_queue_filter_ns(apply_ns, units) {
-                            latency.record(Stage::ApplyBesidesQueueFilter, besides);
+                        // Keep scheduler waits and unmeasured work in the
+                        // non-filter budget. Never subtract projected CPU.
+                        let (units, cpu) = engine.state().execution.filter_totals();
+                        let used = cpu.saturating_sub(cpu_before);
+                        if used > 0 && used <= apply_ns && units > units_before {
+                            crate::model_lifecycle::resource_pressure::record_live_filter(units-units_before,used);
+                            latency.record(Stage::ApplyBesidesQueueFilter, apply_ns-used);
+                        } else {
+                            latency.record(Stage::ApplyBesidesQueueFilter, apply_ns);
                         }
                         emit_decision_notes(&runlog, &mut session, engine.state(), &mut operating, &mut latency);
                         if public_alive

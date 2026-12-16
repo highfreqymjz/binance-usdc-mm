@@ -179,6 +179,8 @@ pub struct ExecutionBelief {
     /// forms the same expansions and counts them again.
     #[serde(skip)]
     units_total: RuntimeCount,
+    #[serde(skip)]
+    filter_cpu_ns: RuntimeCount,
 }
 
 /// A runtime counter carried with a state that compares equal whatever its
@@ -334,6 +336,9 @@ impl ExecutionBelief {
             facts.iter().filter(|fact| fact.resting && fact.side == side && fact.price_atoms == price_atoms)
                 .try_fold(0i64, |sum, fact| sum.checked_add(fact.remaining_atoms / lot))
         };
+        // Ordinary depth recording belongs to non-filter apply time.
+        let charged_before = work.charged;
+        let started = if facts.is_empty() { None } else { super::inventory::thread_cpu_ns() };
         let mut seen = std::collections::BTreeSet::new();
         let mut unresolved_ids = std::collections::BTreeSet::new();
         for fact in &facts {
@@ -596,7 +601,7 @@ impl ExecutionBelief {
         self.report_cuts.retain(|cut| seen.contains(&cut.key) || facts.iter().any(|fact|
             fact.order_id == cut.key.id && fact.generation <= cut.key.generation));
         self.depth_rebased = false;
-        self.units_total.0 = self.units_total.0.saturating_add(work.charged);
+        self.record_expansion(started, work.charged - charged_before);
         Ok(())
     }
 
@@ -611,10 +616,18 @@ impl ExecutionBelief {
         self.orders.iter().map(|(key, order)| (key, order.filter_refusals.0, order.filter_evaluations.0))
     }
 
-    /// The work units formed so far (`units_total`): read before and after
-    /// an event, their difference is the event's.
-    pub fn queue_filter_units_total(&self) -> u64 {
-        self.units_total.0
+    // Measurements are runtime metadata only. They cannot change an
+    // expansion or its admission on the current published model.
+    fn record_expansion(&mut self, started: Option<u64>, units: u64) {
+        if units == 0 { return; }
+        let Some(ns) = started.and_then(|t| super::inventory::thread_cpu_ns()?.checked_sub(t))
+            .filter(|&v| v > 0) else { return };
+        self.units_total.0 = self.units_total.0.saturating_add(units);
+        self.filter_cpu_ns.0 = self.filter_cpu_ns.0.saturating_add(ns);
+    }
+
+    pub fn filter_totals(&self) -> (u64,u64) {
+        (self.units_total.0, self.filter_cpu_ns.0)
     }
 
     /// One committed aggregate trade print (final design §6): of its
@@ -684,9 +697,9 @@ impl ExecutionBelief {
             }
         }
         if !self.orders.values().any(touched) {
-            self.units_total.0 = self.units_total.0.saturating_add(work.charged);
             return Ok(());
         }
+        let started = super::inventory::thread_cpu_ns();
         for order in Arc::make_mut(&mut self.orders).values_mut().filter(|order| touched(order)) {
             let refusals_before = work.refusals;
             'order: {
@@ -770,7 +783,7 @@ impl ExecutionBelief {
                 order.filter_refusals.0 = order.filter_refusals.0.saturating_add(1);
             }
         }
-        self.units_total.0 = self.units_total.0.saturating_add(work.charged);
+        self.record_expansion(started, work.charged);
         Ok(())
     }
 
