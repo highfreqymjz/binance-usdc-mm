@@ -639,7 +639,7 @@ impl WsWriter {
                         command_id: self.command_id,
                         attempt: self.attempt.ok_or("ws-fapi write without its Attempt")?,
                         method: self.method,
-                        params: std::mem::take(&mut self.params),
+                        params: self.params.clone(),
                         deadline_ns: limit_deadline.min(self.completion_deadline_ns),
                     };
                     let sent = self.commands.send_validated(write, self.sibling.as_ref(), |handoff_now| {
@@ -661,6 +661,10 @@ impl WsWriter {
                             // check time.
                             sent_ns.store(request.sent_ns, Ordering::Release);
                             self.sent = Some(request);
+                            Ok(())
+                        }
+                        Err(crate::network::command::NotSent::PeerReady) => {
+                            handoff.store(WRITE_PAUSED,Ordering::Release);
                             Ok(())
                         }
                         Err(refused) => {
@@ -755,6 +759,7 @@ impl AsyncDispatch {
         waker: Option<crate::wake::Waker>,
         commands: Option<&std::sync::Arc<crate::network::command::CommandIo>>,
         sibling: Option<(u64, crate::network::command::Handoff)>,
+        group_head: bool,
     ) -> Result<Self> {
         if client.venue != binding.venue || client.environment != binding.environment {
             return Err("transport environment mismatch".into());
@@ -830,7 +835,7 @@ impl AsyncDispatch {
             return Err(WRITE_NOT_COVERED.into());
         }
         let durable_attempt = if increasing || cancel {
-            Some(engine.stage_command_attempt(id, before, options.accounting_time)?)
+            Some(engine.stage_command_attempt(id, before, options.accounting_time,group_head)?)
         } else {
             engine.take_command(id, before, options.accounting_time)?;
             None
@@ -1140,6 +1145,11 @@ impl AsyncDispatch {
         Some((self.id, writer.sent.clone()?))
     }
 
+    pub(crate) fn bind_peer(&self, peer: Option<(u64,crate::network::command::Handoff)>) {
+        if let Writer::Ws(writer) = &self.writer {
+            writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).sibling=peer;
+        }
+    }
     pub(crate) fn awaiting_ws_answer(&self) -> bool {
         self.ws && !self.finished && self.sent_recorded && self.durable_attempt.is_none()
             && self.sent_ns.load(std::sync::atomic::Ordering::Acquire) != 0

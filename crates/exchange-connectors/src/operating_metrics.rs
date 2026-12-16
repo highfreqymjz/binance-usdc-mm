@@ -81,6 +81,7 @@ macro_rules! gap_fields {
         enum Gap {
             $($(#[$attr])* $variant,)+
         }
+        const GAP_NAMES: [&str; GAP_COUNT] = [$($cause),+];
         const GAP_COUNT: usize = [$($cause),+].len();
         const REVERSE_GAP_FIELDS: [&str; GAP_COUNT] = [$(concat!("reverse_gap_", $cause, "_ns")),+];
         const GAP_FIELDS: [[(&str, &str); GAP_COUNT]; 2] = [
@@ -431,6 +432,12 @@ struct Totals {
     /// Both sides resting; both sides with an order in any state; neither.
     single_resting_ns: u64,
     no_resting_ns: u64,
+    // Disjoint wall-time cells (bid, ask, positive applied decision).
+    joint_quotes: BTreeMap<(&'static str,&'static str,bool),u64>,
+    positive_no_resting_ns: u64,
+    interval_views: u64,
+    duplicate_origins: u64,
+    interval_query_ns: u64,
     flat_authorized_ns: u64,
     inventory_authorized_ns: u64,
     flat_both_resting_ns: u64,
@@ -674,6 +681,18 @@ impl Totals {
                 }
             }
         }
+        let state = |side:usize| match held.quotes[side] {
+            Quote::Resting=>"resting",
+            Quote::Unverified=>"unverified",
+            Quote::Placing=>"placing",
+            Quote::Changing=>"changing",
+            Quote::Empty=>GAP_NAMES.get(held.causes[side].trailing_zeros() as usize)
+                .copied().unwrap_or("unattributed"),
+        };
+        if dt>0 {
+            let cell=self.joint_quotes.entry((state(BID),state(ASK),held.positive_b)).or_default();
+            *cell=cell.saturating_add(dt);
+        }
         let present = held.quotes.map(|quote| quote != Quote::Empty);
         if held.quotes == [Quote::Resting; 2] {
             self.both_resting_ns = self.both_resting_ns.saturating_add(dt);
@@ -681,6 +700,9 @@ impl Totals {
             self.single_resting_ns = self.single_resting_ns.saturating_add(dt);
         } else {
             self.no_resting_ns = self.no_resting_ns.saturating_add(dt);
+            if held.positive_b {
+                self.positive_no_resting_ns=self.positive_no_resting_ns.saturating_add(dt);
+            }
         }
         if held.position_abs == 0 {
             self.flat_authorized_ns = self.flat_authorized_ns.saturating_add(dt);
@@ -870,6 +892,10 @@ impl Totals {
         put("change_episodes_dropped", i128::from(self.change_episodes_dropped));
         put("single_resting_ns", i128::from(self.single_resting_ns));
         put("no_resting_ns", i128::from(self.no_resting_ns));
+        put("positive_no_resting_ns",i128::from(self.positive_no_resting_ns));
+        put("interval_views",i128::from(self.interval_views));
+        put("duplicate_origins",i128::from(self.duplicate_origins));
+        put("interval_query_ns",i128::from(self.interval_query_ns));
         put("flat_authorized_ns", i128::from(self.flat_authorized_ns));
         put("inventory_authorized_ns", i128::from(self.inventory_authorized_ns));
         put("flat_both_resting_ns", i128::from(self.flat_both_resting_ns));
@@ -1205,6 +1231,9 @@ pub struct OperatingStatus {
     pub installed_market: serde_json::Value,
     pub depth_evidence: serde_json::Value,
     pub window_depth_unknown_ns: BTreeMap<&'static str, u64>,
+    /// Bid, Ask, applied positive decision, elapsed ns. Each authorized
+    /// nanosecond belongs to exactly one cell, including pending writes.
+    pub run_joint_quotes: Vec<(&'static str,&'static str,bool,u64)>,
     pub run_depth_unknown_ns: BTreeMap<&'static str, u64>,
     pub feature_calibration: serde_json::Value,
     pub latest_scan: Option<mm_core::control::select::ScanEvidence>,
@@ -2390,6 +2419,9 @@ impl OperatingMetrics {
                 totals.pair_funding_refused = totals.pair_funding_refused.saturating_add(e.pair_funding_refused);
                 totals.latest_scan = Some(e);
                 totals.scan_weighted += u64::from(e.weighted_paths > 0);
+                totals.interval_views=totals.interval_views.saturating_add(e.interval_views);
+                totals.duplicate_origins=totals.duplicate_origins.saturating_add(e.duplicate_origins);
+                totals.interval_query_ns=totals.interval_query_ns.saturating_add(e.interval_query_ns);
                 let [h, r, l, spread, working] = e.match_excluded;
                 let [post, cancel, amend] = e.operation_missing;
                 let [pt, ct, at] = e.timing_missing.map(u64::from);
@@ -2586,6 +2618,9 @@ impl OperatingMetrics {
                     "stage": "dispatch", "decision_ingress_ns": trace.decision_ingress_ns,
                     "checked_ns": intent.and_then(|i| i.decision_certificate.as_ref()).map(|c| c.checked_ns),
                     "created_ns": intent.map(|i| i.created_ns), "attempt_ns": trace.attempt_ns,
+                    "origin":intent.map(|i|i.origin),
+                    "decision_sequence":intent.and_then(|i|i.decision_sequence),
+                    "durable_observed_ns":trace.durable_wait_ns.and_then(|dt|trace.attempt_ns.checked_add(dt)),
                     "permit_sample_ns": trace.permit_sample_ns,
                     "durable_wait_ns": trace.durable_wait_ns, "send_ns": trace.send_ns,
                     "response_ns": trace.response_ns, "ws": trace.ws,
@@ -2836,6 +2871,7 @@ impl OperatingMetrics {
             depth_evidence: state.depth_diagnostics(self.last_ns),
             window_depth_unknown_ns: self.window.depth_reason_ns.clone(),
             run_depth_unknown_ns: self.run.depth_reason_ns.clone(),
+            run_joint_quotes: self.run.joint_quotes.iter().map(|(&(b,a,p),&ns)|(b,a,p,ns)).collect(),
             feature_calibration: if emergency { serde_json::Value::Null } else { state.scale_metrics() },
             latest_scan: self.run.latest_scan,
             window_inventory_release: self.release_window.clone()

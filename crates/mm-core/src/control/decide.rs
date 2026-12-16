@@ -272,7 +272,7 @@ fn condition_cut<'a>(
     clocks: [Option<u64>; 3], mut opening: Option<&mut super::select::OpeningEvidence>,
     decision: Option<(&'a Surface, &ControlInputs<'_>, Option<u64>)>,
     minimum: [Option<i64>;2], inventory: i64, working: [Option<(i64,i64)>;2],
-) -> Result<(OriginClocks, Option<(Query<'a>, [usize;5])>)> {
+) -> Result<(OriginClocks, Option<(Query, [usize;5])>, [[f64;2];2])> {
     let mut selected = None;
     let law = &m.market;
     let params = &law.parameters;
@@ -335,7 +335,13 @@ fn condition_cut<'a>(
     b.qr = super::condition::coordinates(
         counts, lag, horizon_ns, moments, [buy, sell], *imbalance,
     )?;
-    Ok((((horizon_ns, lag, release),queue),selected))
+    let mut service = [[0.;2];2];
+    if decision.is_some() {
+        let [_,_,late,carry] = crate::joint::response::conditional_service(params,memory,&base,
+            [lag,horizon_ns,release],moments.packet,moments.strength)?;
+        service = [late,carry].map(|flow| [sell,buy].map(|i| flow[i]*moments.lots[i]));
+    }
+    Ok((((horizon_ns, lag, release),queue),selected,service))
 }
 pub(crate) fn external_book(
     book: &crate::facts::Book,
@@ -405,21 +411,22 @@ pub(crate) fn origin_clocks<'a>(
 ) -> Result<OriginClocks> {
     let working = service_demand(orders, b);
     let minimum = minimum_touch(b,contract);
-    condition_cut(b, model, memory, features, command_clocks(model), None, None, minimum, inventory, working).map(|(clocks, _)| clocks)
+    condition_cut(b, model, memory, features, command_clocks(model), None, None, minimum, inventory, working).map(|(clocks, _, _)| clocks)
 }
 fn first_ask(c: &ControlInputs<'_>) -> bool {
     c.inventory_lots > 0 || (c.inventory_lots == 0 && c.ask_first)
 }
 
-struct Cut<'a> {
-    second: (usize,f64),
+struct Cut {
+    first: usize,
+    pair_handoff: [[f64;2];2],
     horizon: u64,
     lag: u64,
     timed: [bool; 3],
     outcomes: [(Option<f64>, Option<f64>); 3],
     tilt: [f64; 2],
     post_shift: [f64; 2],
-    q: Query<'a>,
+    q: Query,
     e: Economics,
     old: [Option<Leg>; 2],
     queue: [Vec<(i64, f64)>; 2],
@@ -436,7 +443,7 @@ fn prepare<'a>(
     fee_until_ns: Option<u64>,
     work: &mut dyn SolverWork,
     evidence: &mut ScanEvidence,
-) -> Result<Cut<'a>> {
+) -> Result<Cut> {
     let clock = m.execution.confirmation_latency.as_ref();
     evidence.termination_missing = clock.is_none_or(|law| law.basis[2].termination_share.is_none());
     for i in 0..3 {
@@ -551,7 +558,8 @@ fn prepare<'a>(
     }
     let working = service_demand(c.orders.iter(), &b);
     evidence.service_demand = working;
-    let (((h,l,release),queue_label), selected) = condition_cut(&mut b,m,&c.memory_h,
+    let query_started=std::time::Instant::now();
+    let (((h,l,release),queue_label), selected, service) = condition_cut(&mut b,m,&c.memory_h,
         c.features.as_deref().or(conditional_features.as_deref()).ok_or("Unknown: features")?,clocks,evidence.opening.as_mut(),
         Some((surface,c,fee_until_ns)),minimum,c.inventory_lots,working)?;
     evidence.clocks_ns = Some([l,h,release]);
@@ -593,9 +601,14 @@ fn prepare<'a>(
     };
     evidence.match_excluded = exclusions.map(|count| count as u64);
     evidence.incompatible_origins = surface.incompatible() as u64;
-    evidence.matched = surface.len().saturating_sub(exclusions.iter().sum::<usize>()
-        + evidence.incompatible_origins as usize) as u64;
+    evidence.matched = window.as_ref().map_or(0, |q| q.paths() as u64);
+    evidence.interval_query_ns=query_started.elapsed().as_nanos().try_into().unwrap_or(u64::MAX);
     let mut q = window?;
+    q.deadline=work.time_left().and_then(|d|std::time::Instant::now().checked_add(d));
+    evidence.interval_views=q.rebuilt;
+    evidence.duplicate_origins=q.duplicate;
+    (evidence.release_identified,evidence.release_eligible)=q.release_coverage();
+    q.service = service;
     if q.b.resting.contains(&true) {
         evidence.timing_missing[1] |= q.b.cancel.is_none();
         evidence.timing_missing[2] |= q.b.amend.is_none();
@@ -777,7 +790,8 @@ fn prepare<'a>(
         .is_some_and(|law| law.evidence.information.information > 0.);
     evidence.robust_fifo = robust_fifo;
     Ok(Cut {
-        second: (usize::from(!first_ask(c)),c.second_write),
+        first: usize::from(first_ask(c)),
+        pair_handoff: c.pair_handoff,
         robust_fifo,
         branches: BranchValues::default(),
         baseline,
@@ -864,13 +878,17 @@ fn branch_values_share_only_the_same_outcome_and_rank() {
     assert!(cache.value(ask, 0, 7, &mut work, priced).is_ok());
 }
 
-impl Cut<'_> {
+impl Cut {
     fn score(
         &mut self,
         a: Proposal,
         work: &mut dyn SolverWork,
     ) -> Result<(Interval, Score)> {
-        let score = self.integrate(a, work)?;
+        let score = self.integrate(a, work).inspect_err(|why|{
+            if why=="Unknown: conditional execution deadline" && work.time_left().is_some_and(|v|v.is_zero()) {
+                work.refuse(super::inventory::ResourceRefusal::Work);
+            }
+        })?;
         Ok((arithmetic_bounds(&score)?, score))
     }
     fn integrate(&mut self, a: Proposal, work: &mut dyn SolverWork) -> Result<Score> {
@@ -905,10 +923,12 @@ impl Cut<'_> {
             {
                 return Err("Unknown: invalid command outcome probabilities".into());
             }
-            // Conditional on dispatching the first command, an unsent
-            // sibling leaves its old generation untouched, like a refusal.
-            let sent = if s == self.second.0 && a[1-s].is_some() { self.second.1 } else { 1. };
-            if !(0.0..=1.0).contains(&sent) { return Err("Unknown: invalid dispatch law".into()); }
+            // No handoff and a venue refusal both leave the generation
+            // unchanged. Only dispatched amendments can terminate it.
+            let sent = if s != self.first && let Some(first) = a[self.first] {
+                self.pair_handoff[usize::from(first.new.is_none())][usize::from(p.new.is_none())]
+            } else { 1. };
+            if !(0.0..=1.0).contains(&sent) { return Err("Unknown: invalid joint dispatch law".into()); }
             Ok([
                 (Some(p), sent * (1. - unavailable)),
                 (None, (1. - sent) + sent * reject),
@@ -2370,7 +2390,7 @@ fn rejected_post_scales_paired_gain_on_the_same_path_population() {
     super::surface::paired_fixture(|q| {
         let e = Economics { wealth: 100., tick: 1., inventory: 0 };
         let mut cut = Cut {
-            second: (1,1.),
+            first: 0, pair_handoff: [[1.;2];2],
             horizon: 8, lag: 2, timed: [true; 3],
             outcomes: [(Some(0.),Some(0.));3],
             tilt: [0.;2], post_shift: [0.;2], q, e, old: [None;2],
@@ -2382,17 +2402,6 @@ fn rejected_post_scales_paired_gain_on_the_same_path_population() {
         let mut work = 1000usize;
         let (_, all) = cut.score(proposal, &mut work).unwrap();
         assert_eq!(all.fills, [1.,0.]);
-        let pair = [proposal[0];2];
-        cut.second = (1,0.);
-        let (_, first) = cut.score(pair, &mut work).unwrap();
-        assert_eq!(first.gain, all.gain);
-        assert_eq!(first.fills, all.fills);
-        cut.second = (1,1.);
-        let (_, both) = cut.score(pair, &mut work).unwrap();
-        cut.second = (1,0.5);
-        let (_, half_pair) = cut.score(pair, &mut work).unwrap();
-        assert!((half_pair.gain - (both.gain+first.gain)*0.5).abs() < 1e-14);
-        cut.second = (1,1.);
         assert!(all.gain > 0.);
         cut.outcomes[0].0 = Some(0.5);
         let (interval, half) = cut.score(proposal, &mut work).unwrap();
@@ -2417,7 +2426,7 @@ fn rejected_post_scales_paired_gain_on_the_same_path_population() {
 fn opening_post_prices_reverse_service_and_terminal_risk() {
     super::surface::opening_fixture(|q| {
         let mut cut = Cut {
-            second: (1,1.),
+            first: 0, pair_handoff: [[1.;2];2],
             horizon: 8, lag: 2, timed: [true; 3],
             outcomes: [(Some(0.25),Some(0.));3],
             tilt: [0.;2], post_shift: [0.;2], q,
@@ -2448,7 +2457,7 @@ fn fifo_posterior_and_unidentified_support_use_distinct_economic_values() {
     super::surface::opening_fixture(|q| {
         let old = Leg { k: 0, n: 1, fee: 0. };
         let mut cut = Cut {
-            second: (1,1.),
+            first: 0, pair_handoff: [[1.;2];2],
             horizon: 8, lag: 2, timed: [true; 3], outcomes: [(Some(0.),Some(0.));3],
             tilt: [0.;2], post_shift: [0.;2], q,
             e: Economics { wealth: 100., tick: 1., inventory: 0 },
@@ -2472,7 +2481,7 @@ fn fifo_posterior_and_unidentified_support_use_distinct_economic_values() {
 fn both_posts_one_post_and_neither_are_priced_on_the_same_path() {
     super::surface::two_sided_fixture(|q| {
         let mut cut = Cut {
-            second: (1,1.),
+            first: 0, pair_handoff: [[1.;2];2],
             horizon: 8, lag: 2, timed: [true; 3], outcomes: [(Some(0.),Some(0.));3],
             tilt: [0.;2], post_shift: [0.;2], q,
             e: Economics { wealth: 100., tick: 1., inventory: 0 },

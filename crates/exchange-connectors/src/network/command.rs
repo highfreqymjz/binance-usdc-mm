@@ -123,6 +123,9 @@ pub(crate) struct Handoff {
 /// Why a write was not sent. Nothing left the process for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NotSent {
+    /// No signing or write attempted. Consume the peer answer and
+    /// revalidate this still-paused permit against the resulting state.
+    PeerReady,
     /// No connection is ready to send (none yet, or the last one ended).
     NoConnection,
     /// The venue revoked the session's key or permissions (-2015).
@@ -842,6 +845,9 @@ impl CommandIo {
         // thread's last poll. Keep this check and the write under one
         // lock, so no already-received resolution can be skipped.
         let prior = if let Some((command_id, handoff)) = sibling {
+            if shared.waiting.get(&handoff.request_id).is_some_and(Option::is_some) {
+                return Err(NotSent::PeerReady);
+            }
             let pending = shared.channel.current.as_ref()
                 .filter(|(connection, _)| connection.epoch == Some(handoff.epoch))
                 .and_then(|(connection, _)| connection.in_flight.get(&handoff.request_id))

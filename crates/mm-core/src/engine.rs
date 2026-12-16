@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 247;
+pub const STATE_VERSION: u32 = 248;
 mod diagnostics;
 mod market_evidence;
 pub use market_evidence::DepthEvidence;
@@ -340,8 +340,15 @@ pub enum CommandStatus {
     Rejected,
     Abandoned,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum CommandOrigin { Economic, CrossedBook, Protective, SafeExit }
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Intent {
+    pub origin: CommandOrigin,
+    /// Context only for a protective command, never its authorization.
+    pub decision_sequence: Option<u64>,
     /// Originating immutable model/value and decision evidence. Required on
     /// the wire; protective commands explicitly carry None.
     #[serde(deserialize_with = "required_decision_certificate")]
@@ -378,6 +385,7 @@ pub struct Intent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PreparedCut {
+    peer: Option<u64>,
     book: String,
     market: String,
     position: (bool, i64),
@@ -952,6 +960,7 @@ pub enum EventOf<C, M, D, R, F> {
         receive_ns: u64,
     },
     Prepare {
+        origin: CommandOrigin,
         plan: Plan,
         now_ns: u64,
         expires_ns: u64,
@@ -1611,9 +1620,10 @@ pub struct State {
     quote_seed: [Option<(i64, i64)>; 2],
     /// Alternation advances only on an applied flat scan, never on ingress.
     flat_ask_first: bool,
-    // Live session counts conditional on a first write, never venue replies.
+    // Counts by actual first/second operation (quote or cancel) and
+    // handoff result. A mixed plan does not share transport with two Posts.
     #[serde(skip)]
-    pair_writes: [u64;2],
+    pair_handoff: [[[u64; 2]; 2]; 2],
     /// The analytic Hawkes memory of a retired epoch, kept for the next
     /// model whose exponential basis, mark maps and channel identities are
     /// the same (final design §11): only the baseline, excitation weights or
@@ -2301,7 +2311,7 @@ impl State {
             last_decision: None,
             quote_seed: [None; 2],
             flat_ask_first: false,
-            pair_writes: [0;2],
+            pair_handoff: Default::default(),
             feedback_cancel_ttl_ns,
             protective_cancel_ttl_ns: None,
             model_epoch: 0,
@@ -3534,7 +3544,7 @@ impl State {
         Ok(())
     }
 
-    fn prepare(&mut self, plan: &Plan, now: u64, expires: u64) -> Result<()> {
+    fn prepare(&mut self, plan: &Plan, now: u64, expires: u64, origin: CommandOrigin, decision_sequence: Option<u64>) -> Result<()> {
         self.validate_plan_prefix(plan, now, expires)?;
         self.clock_ns = now;
         for command in &plan.commands {
@@ -3560,6 +3570,7 @@ impl State {
             self.commands.insert(
                 command.id,
                 Intent {
+                    origin,decision_sequence,
                     decision_certificate: None,
                     command: command.clone(),
                     status: CommandStatus::Waiting,
@@ -4291,8 +4302,9 @@ impl State {
             previous_quotes: self.quote_seed,
             protective: self.exit_tier() == ExitTier::Reduce,
             ask_first: self.flat_ask_first,
-            second_write: (self.pair_writes[1] as f64 + 0.5)
-                / (self.pair_writes[0] as f64 + self.pair_writes[1] as f64 + 1.),
+            pair_handoff: self.pair_handoff.map(|row| row.map(|[miss, sent]| {
+                (sent as f64 + 0.5) / (miss as f64 + sent as f64 + 1.)
+            })),
             volume_rate: self.config.volume_progress.as_ref().and_then(|v| v.required_rate(self, now_ns)),
             now_ns,
             economic_wealth,
@@ -5324,7 +5336,7 @@ impl State {
                     return Err("missing operating authorization".into());
                 }
                 let deadline = record.review_ns;
-                self.prepare(&record.plan, now_ns, deadline)?;
+                self.prepare(&record.plan, now_ns, deadline, CommandOrigin::Economic, Some(record.sequence))?;
                 if working_transition_cut.is_some() {
                     // Bind the order belief after incorporating this command's own preparation.
                     self.refresh_execution()?;
@@ -5338,7 +5350,11 @@ impl State {
                     if matches!(command.action, Action::Post { .. } | Action::Amend { .. } | Action::Cancel { .. }) {
                         let prepared_working_cut = working_transition_cut
                             .as_ref()
-                            .map(|_| self.prepared_working_cut(command.id))
+                            .map(|_| self.prepared_working_cut(command.id, record.plan.commands.iter()
+                                .find(|c| c.id != command.id && record.plan.commands.len() == 2
+                                    && self.commands.get(&c.id).is_some_and(|i|i.status==CommandStatus::Prepared)
+                                    && self.commands.get(&command.id).is_some_and(|i|i.status==CommandStatus::Prepared))
+                                .map(|c| c.id)))
                             .transpose()?;
                         let intent = self
                             .commands
@@ -6170,31 +6186,37 @@ impl State {
     }
 
 
-    fn prepared_working_cut(&self, command_id: u64) -> Result<PreparedCut> {
-        // Attempt changes this command's status and consumes a request
-        // reservation. Its expiry and hard risk are checked separately.
-        let orders = SerializeIterator(self.active_orders().map(|(id, order)| {
-            (*id, order.generation, order.price, order.order.total, order.order.filled, order.order.pending)
-        }));
-        // A joint plan is valued and prepared atomically. Staging a sibling
-        // for transport is local bookkeeping. Resolution, a changed order,
-        // and attempts from unrelated plans must still invalidate the cut.
-        let joint = self.last_decision.as_ref().filter(|record| {
-            record.plan.commands.iter().any(|command| command.id == command_id)
-        });
-        let other_commands = SerializeIterator(self.pending_commands()
-            .filter(|(id, _)| *id != command_id)
-            .map(|(id, intent)| {
-                let sibling = joint.is_some_and(|record| {
-                    record.plan.commands.iter().any(|command| command.id == id)
-                });
-                let status = if sibling && intent.status == CommandStatus::Attempted {
-                    CommandStatus::Prepared
-                } else {
-                    intent.status
+    fn prepared_working_cut(&self, command_id: u64, peer: Option<u64>) -> Result<PreparedCut> {
+        // Normalize only the acceptance of the exact unfilled sibling Post.
+        // Its price, size, identity and funded liability stay in the cut.
+        let mut accepted = None;
+        if let Some(id) = peer {
+            let other = self.commands.get(&id).ok_or("prepared sibling absent")?;
+            if other.status == CommandStatus::Confirmed {
+                let Action::Post {key,..} = &other.command.action else {
+                    return Err("prepared sibling changed generation or cancelled".into());
                 };
-                (id, status)
-            }));
+                let same = self.commands.get(&command_id).is_some_and(|this|
+                    this.is_ordinary() && this.decision_certificate == other.decision_certificate
+                    && this.created_ns == other.created_ns);
+                if !same || other.sent_ns.is_none()
+                    || !other.receipt.as_ref().is_some_and(|r| r.outcome == ReceiptOutcome::Accepted
+                        && !r.terminal && r.filled == 0)
+                    || !self.orders.get(&key.id).is_some_and(|o| o.generation == key.generation
+                        && o.order.pending == Pending::None && !o.order.terminal && o.order.filled == 0)
+                { return Err("prepared sibling changed exposure".into()); }
+                accepted = Some(key.id);
+            } else if !matches!(other.status,CommandStatus::Prepared|CommandStatus::Attempted) {
+                return Err("prepared sibling no longer available".into());
+            }
+        }
+        let orders = SerializeIterator(self.active_orders().map(|(id, order)| {
+            let pending = if accepted == Some(*id) { Pending::Place } else { order.order.pending };
+            (*id, order.generation, order.price, order.order.total, order.order.filled, pending)
+        }));
+        let other_commands = SerializeIterator(self.pending_commands()
+            .filter(|(id, _)| *id != command_id && Some(*id) != peer)
+            .map(|(id, intent)| (id,intent.status)));
         // What the command means and whether it may be sent: the book's
         // identity and validity, the model, the position, every own order
         // and every other command. The public market's content (book
@@ -6208,6 +6230,7 @@ impl State {
         let market_inputs = self.market.as_ref().map(|market| (&market.model_sha256, &market.degraded));
         use crate::joint::controller::fingerprint;
         Ok(PreparedCut {
+            peer,
             book: fingerprint(&(self.book.epoch, &self.book.invalid))?,
             market: fingerprint(&(market_inputs, self.model_since_ns))?,
             position: (self.position_confirmed, self.ledger.position),
@@ -6216,14 +6239,15 @@ impl State {
             sweep: self.venue_sweep.execution_key(),
             execution: fingerprint(&SerializeIterator(self.execution.orders.values().map(|order| {
                 (order.order_id, order.generation, order.side, order.price_ticks, order.remaining_lots,
-                    order.filled_lots, order.resting, order.command_pending, order.reduce_only)
+                    order.filled_lots, order.resting && accepted != Some(order.order_id),
+                    order.command_pending || accepted == Some(order.order_id), order.reduce_only)
             })))?,
         })
     }
 
     fn check_prepared_working_cut(&self, intent: &Intent) -> Result<()> {
         if let Some(cut) = &intent.prepared_working_cut {
-            cut.verify(&self.prepared_working_cut(intent.command.id)?)?;
+            cut.verify(&self.prepared_working_cut(intent.command.id,cut.peer)?)?;
         } else if intent.decision_certificate.is_some() {
             return Err("ordinary economic command lacks its prepared valuation cut".into());
         }
@@ -6903,17 +6927,21 @@ impl State {
     }
 
     fn remove_pending_command(&mut self, id: u64) {
-        // Consecutive command ids are allocated in wire order. Account once
-        // on retirement; an unresolved transport attempt is not a failed send.
-        if let Some(second) = self.commands.get(&id)
-            && second.has_retired_send_state()
-            && let Some(first) = id.checked_sub(1).and_then(|k| self.commands.get(&k))
-            && first.sent_ns.is_some() && first.decision_certificate.is_some()
-            && first.decision_certificate == second.decision_certificate
-            && (second.sent_ns.is_some() || second.status == CommandStatus::Abandoned
-                || second.receipt.as_ref().is_some_and(|r| r.evidence.starts_with("not-sent:")))
+        // Resolve only the exact prepared peer. A local non-write is
+        // evidence about dispatch, never a negative venue response.
+        // Retirement consumes the peer link exactly once.
+        if let Some(next) = self.commands.get(&id)
+            && next.has_retired_send_state()
+            && let Some(peer) = next.prepared_working_cut.as_ref().and_then(|c| c.peer)
+            && peer < id && next.is_ordinary()
+            && let Some(first) = self.commands.get(&peer)
+            && first.sent_ns.is_some() && first.decision_sequence == next.decision_sequence
+            && first.decision_certificate == next.decision_certificate
+            && (next.sent_ns.is_some() || next.status == CommandStatus::Abandoned
+                || next.receipt.as_ref().is_some_and(|r| r.evidence.starts_with("not-sent:")))
         {
-            let n = &mut self.pair_writes[usize::from(second.sent_ns.is_some())];
+            let cancel = |intent: &Intent| usize::from(matches!(intent.command.action, Action::Cancel { .. }));
+            let n = &mut self.pair_handoff[cancel(first)][cancel(next)][usize::from(next.sent_ns.is_some())];
             *n = n.saturating_add(1);
         }
         if let Some(intent) = self.commands.get_mut(&id)
@@ -7422,7 +7450,7 @@ impl State {
         self.control_cuts_verified = false;
         self.last_decision = None;
         self.flat_ask_first = false;
-        self.pair_writes = [0;2];
+        self.pair_handoff = Default::default();
         self.surface = Default::default();
         self.public_trade_bridge.restart(self.sequence.saturating_add(1));
     }
@@ -8622,7 +8650,7 @@ impl State {
                 self.system_health = Some(health.clone());
             }
             Event::Prepare {
-                plan,
+                origin,plan,
                 now_ns,
                 expires_ns,
             } => {
@@ -8634,7 +8662,10 @@ impl State {
                 {
                     return Err("risk-increasing plans require the unified controller".into());
                 }
-                self.prepare(plan, *now_ns, *expires_ns)?;
+                if !matches!(origin,CommandOrigin::CrossedBook|CommandOrigin::Protective) {
+                    return Err("invalid standalone protection origin".into());
+                }
+                self.prepare(plan,*now_ns,*expires_ns,*origin,self.last_decision.as_ref().map(|d|d.sequence))?;
             }
             Event::SafeExit {
                 exit,
@@ -8654,7 +8685,7 @@ impl State {
                 if expected != *exit || derived != *plan {
                     return Err("safe-exit plan differs from the kernel derivation".into());
                 }
-                self.prepare(plan, *now_ns, *expires_ns)?;
+                self.prepare(plan,*now_ns,*expires_ns,CommandOrigin::SafeExit,self.last_decision.as_ref().map(|d|d.sequence))?;
                 self.last_decision = None;
             }
             Event::RequestCounters { time, counters } => {
@@ -9520,6 +9551,7 @@ impl State {
 pub type BeforeFact = Arc<dyn Fn() + Send + Sync>;
 
 enum CommitMode {
+    GroupHead,
     Standard,
     AsyncAttempt,
 }
@@ -11419,6 +11451,7 @@ impl Engine {
         };
         lap(3);
         let how = match mode {
+            CommitMode::GroupHead => Durability::Staged,
             CommitMode::AsyncAttempt => Durability::Submitted,
             // A model or control install, a model switch on the same memory
             // basis and a decision change no venue state and send nothing
@@ -11532,13 +11565,14 @@ impl Engine {
         command_id: u64,
         now_ns: u64,
         accounting_time: crate::request_budget::TimeRange,
+        group_head: bool,
     ) -> Result<u64> {
         self.check_wal_risk_headroom()?;
         let sequence = self.commit_payload(Event::Attempt {
             command_id,
             now_ns,
             accounting_time,
-        }, CommitMode::AsyncAttempt, &[])?;
+        }, if group_head { CommitMode::GroupHead } else { CommitMode::AsyncAttempt }, &[])?;
         self.taken_commands = self.taken_commands.saturating_add(1);
         Ok(sequence)
     }
@@ -11730,6 +11764,7 @@ impl Engine {
         }
         if !commands.is_empty() {
             self.apply(Event::Prepare {
+                origin:CommandOrigin::CrossedBook,
                 plan: Plan { commands }, now_ns,
                 expires_ns: now_ns.checked_add(cancel_ttl_ns).ok_or("crossed cancel deadline overflow")?,
             })?;
@@ -11752,6 +11787,7 @@ impl Engine {
         let id = self.state.next_command_id()?;
         if let Work::ProtectiveCancel { plan, expires_ns } = self.next_work(now_ns, id)? {
             self.apply(Event::Prepare {
+                origin:CommandOrigin::Protective,
                 plan,
                 now_ns,
                 expires_ns,

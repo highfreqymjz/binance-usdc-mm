@@ -149,6 +149,8 @@ pub struct Driver {
     reads: crate::service::AsyncReads,
     protection: crate::service::AsyncReads,
     dispatch: Option<crate::execution::AsyncDispatch>,
+    // Owns a durable Attempt, never a permit until the first handoff.
+    staged_leg: Option<crate::execution::AsyncDispatch>,
     /// At most one already-sent sibling can wait alongside the only
     /// writable slot. Each owns its own response, accounting and timeout.
     sent_leg: Option<crate::execution::AsyncDispatch>,
@@ -365,6 +367,7 @@ impl Driver {
             verifications: Vec::new(),
             identity_workers: crate::service::TaskPool::new("order-identity"),
             dispatch: None,
+            staged_leg: None,
             sent_leg: None,
             send_trace: None,
             dispatch_paused: false,
@@ -925,6 +928,7 @@ impl Driver {
         Ok(())
     }
     pub fn invalidate_pending(&mut self) {
+        if let Some(task) = &self.staged_leg { task.cancel_unsent(); }
         if let Some(task) = &self.dispatch {
             task.cancel_unsent();
         }
@@ -955,6 +959,23 @@ impl Driver {
         // WS resume is synchronous. Journal delivery before any inbound
         // evidence (including a peer's answer) can close the decision.
         task.record_sent(engine)?;
+        if let Some(peer) = task.ws_handoff()
+            && let Some(mut next) = self.staged_leg.take() {
+            self.sent_leg = self.dispatch.take();
+            next.bind_peer(Some(peer));
+            self.hold.bind(&next);
+            let clock = &self.clock;
+            // No intervening ingress. Sent is already in the Core and both
+            // commands have independent deadlines, budgets and WAL identities.
+            let revoked = next.revalidate(engine, |_| clock.now_ns())?;
+            if let Some(reason) = revoked {
+                use crate::runlog::{Category,Event,Reason};
+                self.runlog.emit(Event::new(Category::Command,Reason::CommandRevokedAfterAttempt)
+                    .command(next.command_id()).state_sequence(engine.state().sequence).detail(&reason));
+            }
+            if next.resume() { next.record_sent(engine)?; }
+            self.dispatch = Some(next);
+        }
         if let Some(waker) = &self.waker { waker.wake(); }
         Ok(true)
     }
@@ -1235,17 +1256,54 @@ impl Driver {
             Some(first.ws_handoff().ok_or(crate::execution::WRITE_NOT_COVERED)?)
         } else { None };
         let options = self.config.dispatch_options(&self.authority, self.term, self.maximum_bytes, time, timestamp)?;
+        let group = (|| {
+            use mm_core::{engine::CommandStatus,joint::control::Action};
+            if self.sent_leg.is_some() || self.config.emergency_only || self.staged_leg.is_some() {return None}
+            let state=engine.state();
+            let record=state.last_decision.as_ref()?;
+            let [a,b]=record.plan.commands.as_slice() else {return None};
+            let next=if a.id==command_id {b} else if b.id==command_id {a} else {return None};
+            let head=state.commands.get(&command_id)?;
+            let peer=state.commands.get(&next.id)?;
+            let compatible=matches!((&head.command.action,&peer.command.action),
+                (Action::Post{..}|Action::Amend{..},Action::Post{..}|Action::Amend{..})
+                | (Action::Cancel{..},Action::Cancel{..}));
+            (compatible && head.is_ordinary() && head.decision_certificate==peer.decision_certificate
+                && head.decision_certificate==record.certificate && head.created_ns==peer.created_ns
+                && peer.status==CommandStatus::Prepared && peer.attempted_ns.is_none()
+                && peer.sent_ns.is_none() && peer.command==*next && self.route_ready(peer)
+                && !peer.no_delivery_window(self.clock.now_ns().ok()?,self.client.timeout().as_nanos().try_into().ok()?))
+                .then_some(next.id)
+        })();
         let mut dispatch = crate::execution::AsyncDispatch::start(
             engine, session.binding(), command_id, &self.client, &self.credentials, options,
             &self.clock, self.config.authority.clone(), self.watchdog.clone(),
             self.dispatch_paused, self.waker.clone(),
             // A safety-priority cancel can still be an economic order.cancel.
             // The durable intent alone selects the wire and its request pool.
-            self.command_io.as_ref(), sibling,
+            self.command_io.as_ref(), sibling, group.is_some(),
         )?;
         dispatch.bind_decision_ingress(session.take_command_receive_ns(command_id));
         self.hold.bind(&dispatch);
         self.dispatch = Some(dispatch);
+        if let Some(next)=group {
+            let options=self.config.dispatch_options(&self.authority,self.term,self.maximum_bytes,time,timestamp)?;
+            let result=crate::execution::AsyncDispatch::start(
+                engine,session.binding(),next,&self.client,&self.credentials,options,
+                &self.clock,self.config.authority.clone(),self.watchdog.clone(),
+                true,self.waker.clone(),self.command_io.as_ref(),None,false);
+            // The second Submitted record normally flushes both. Also
+            // submit the head if the second admission never staged.
+            engine.flush_pending_async()?;
+            match result {
+                Ok(mut peer)=>{
+                    peer.bind_decision_ingress(session.take_command_receive_ns(next));
+                    self.staged_leg=Some(peer);
+                }
+                Err(reason) if reason==crate::execution::WRITE_NOT_COVERED || budget_refused(&reason)=>{}
+                Err(reason)=>return Err(reason),
+            }
+        }
         Ok(())
     }
     fn accounting_policy(&self, state: &mm_core::engine::State) -> Result<mm_core::input::AccountingTimePolicy> {
@@ -1579,7 +1637,7 @@ impl Driver {
         for id in engine.state().expired_attempts(now) {
             // The active writer may already hold a timely answer. Its
             // bounded poll below owns both completion and timeout.
-            if self.dispatch.iter().chain(self.sent_leg.iter()).any(|task| task.command_id() == id) {
+            if self.dispatch.iter().chain(self.sent_leg.iter()).chain(self.staged_leg.iter()).any(|task| task.command_id() == id) {
                 continue;
             }
             engine.apply(mm_core::engine::Event::Timeout { command_id: id })?;
@@ -1598,11 +1656,12 @@ impl Driver {
         {
             self.protection.cancel_unsent();
         }
-        // Consume an available first answer before considering a second
-        // permit. Its resolution invalidates the pending economic cut.
+        // Apply an early answer before granting the still-unsent peer.
+        // A clean ACK may preserve its valuation. A fill or rejection cannot.
         if let Some(first) = &mut self.sent_leg && let Some(outcome) = first.poll(engine)? {
             self.send_trace = Some(first.trace());
             self.sent_leg = None;
+            if let Some(peer)=&self.dispatch { peer.bind_peer(None); }
             self.revalidate_pending(engine, session)?;
             return Ok(Some(outcome));
         }
@@ -1612,7 +1671,13 @@ impl Driver {
         if let Some(task) = &mut self.dispatch {
             if let Some(outcome) = task.poll(engine)? {
                 self.send_trace = Some(task.trace());
-                self.dispatch = None;
+                self.dispatch = self.staged_leg.take();
+                if let Some(peer)=&self.dispatch {
+                    // No successful first handoff. Retire its paused peer
+                    // through the ordinary not-sent receipt path.
+                    peer.cancel_unsent();
+                    self.hold.bind(peer);
+                }
                 return Ok(Some(outcome));
             }
             if self.sent_leg.is_some() || self.config.emergency_only
@@ -2028,6 +2093,7 @@ impl Driver {
             }
             mm_core::engine::Work::ProtectiveCancel { plan, expires_ns } => {
                 engine.apply(mm_core::engine::Event::Prepare {
+                    origin:mm_core::engine::CommandOrigin::Protective,
                     plan,
                     now_ns: now,
                     expires_ns,

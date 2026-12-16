@@ -812,7 +812,7 @@ struct FlowOperator {
     mult: f64,
     strengths: [f64; 2],
     clocks: [u64; 3],
-    rows: [[Vec<f64>; 2]; 3],
+    rows: [[Vec<f64>; 2]; 4],
 }
 #[derive(Default)]
 struct FlowCache {
@@ -899,7 +899,7 @@ fn flow_operator(law: &Parameters, clocks: [u64; 3], mult: f64, strengths: [f64;
     // or workspace decision should depend on an unused decay frequency.
     if law.excitation.iter().flatten().flatten().all(|a| *a == 0.) {
         let [lag, hold, release] = clocks;
-        let rows = [lag, hold - lag, release - lag].map(|ns| {
+        let rows = [lag, hold - lag, release - lag, release].map(|ns| {
             std::array::from_fn(|side| {
                 let mut row = vec![0.; n];
                 row[last + side] = mult * (ns as f64 * 1e-9);
@@ -955,6 +955,7 @@ fn flow_operator(law: &Parameters, clocks: [u64; 3], mult: f64, strengths: [f64;
         nodes[lag].1.clone(),
         live,
         multiply(&exit, &nodes[hold].0, n),
+        multiply(&nodes[release].1, &nodes[hold].0, n),
     ];
     // Precompose the intensity rows once. New cuts only need six dot products.
     let rows = phases.map(|phi| std::array::from_fn(|i| {
@@ -976,6 +977,14 @@ fn flow_operator(law: &Parameters, clocks: [u64; 3], mult: f64, strengths: [f64;
 pub(crate) fn conditional_marks(
     law: &Parameters, memory: &[Vec<f64>], mu: &[f64], clocks: [u64; 3], mult: f64, strengths: [f64; 2],
 ) -> Result<[[f64; 2]; 3]> {
+    let [wait, live, late, _] = conditional_service(law,memory,mu,clocks,mult,strengths)?;
+    Ok([wait,live,late])
+}
+
+/// Fourth interval starts at H, so a survivor pays no second placement lag.
+pub(crate) fn conditional_service(
+    law: &Parameters, memory: &[Vec<f64>], mu: &[f64], clocks: [u64; 3], mult: f64, strengths: [f64; 2],
+) -> Result<[[f64; 2]; 4]> {
     let k = law.beta.len();
     if law.channels.len() != 2 || mu.len() != 2 || memory.len() != 2 || k == 0
         || memory.iter().flatten().chain(mu).any(|x| !x.is_finite() || *x < 0.)
@@ -987,7 +996,7 @@ pub(crate) fn conditional_marks(
     FLOW.with(|slot| {
         let mut cache = slot.borrow_mut();
         let op = cache.get(law, clocks, mult, strengths)?;
-        let mut counts = [[0.; 2]; 3];
+        let mut counts = [[0.; 2]; 4];
         for (out, rows) in counts.iter_mut().zip(&op.rows) {
             for (value, row) in out.iter_mut().zip(rows) {
                 *value = row.iter().zip(memory.iter().flatten().chain(mu)).map(|(x,y)| x*y).sum::<f64>();

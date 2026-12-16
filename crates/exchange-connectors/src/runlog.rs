@@ -2058,7 +2058,16 @@ pub(crate) fn note_dispatch(log: &RunLog, outcome: &crate::execution::DispatchOu
         .command(outcome.command_id)
         .state_sequence(state.sequence)
         .value("transport_started", u8::from(outcome.sent))
-        .value("exchange_ack", u8::from(ack)));
+        .value("exchange_ack", u8::from(ack))
+        .diagnostic(serde_json::json!({
+            "origin": intent.map(|i|i.origin),
+            "decision_sequence": intent.and_then(|i|i.decision_sequence),
+            "decision_sha256": intent.and_then(|i|i.decision_certificate.as_ref()).map(|c|&c.decision_sha256),
+            "action": intent.map(|i|&i.command.action),
+            "prepared_ns": intent.map(|i|i.created_ns),
+            "attempt_ns": intent.and_then(|i|i.attempted_ns),
+            "sent_ns": intent.and_then(|i|i.sent_ns),
+        })));
     let Some(intent) = intent else {
         return;
     };

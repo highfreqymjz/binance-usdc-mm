@@ -22,7 +22,7 @@ pub struct ControlInputs<'a> {
     pub(crate) previous_quotes: [Option<(i64, i64)>; 2],
     pub(crate) protective: bool,
     pub(crate) ask_first: bool,
-    pub(crate) second_write: f64,
+    pub(crate) pair_handoff: [[f64;2];2],
     pub(crate) volume_rate: Option<f64>,
     pub now_ns: u64,
     /// The reconciled economic wealth enclosure (positive) of the cut.
@@ -1417,6 +1417,11 @@ pub struct ScanEvidence {
     pub path_move_microticks: Option<i64>,
     /// Sequential exclusions by horizon, release, lag, spread and working price.
     pub match_excluded: [u64; 5],
+    pub interval_views: u64,
+    pub duplicate_origins: u64,
+    pub interval_query_ns: u64,
+    pub release_eligible: [u64;2],
+    pub release_identified: [u64;2],
     pub matched: u64,
     pub incompatible_origins: u64,
     pub weighted_paths: u64,

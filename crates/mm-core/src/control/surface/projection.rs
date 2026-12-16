@@ -68,7 +68,7 @@ impl Surface {
     }
 
     pub(crate) fn bind_market(&mut self, law: &MarketLaw) -> Result<()> {
-        if self.bound_to(law) {
+        if self.bound_to(law) && self.timeline.law.is_some() {
             return Ok(());
         }
         // Match MarketLaw::shares_memory_basis. Mark probabilities, baseline
@@ -115,6 +115,7 @@ impl Surface {
         for row in Arc::make_mut(&mut self.active) {
             project(row);
         }
+        self.timeline.law = Some(Arc::new(law.clone()));
         self.scale = Arc::new(scale);
         if self.origin_basis != basis {
             self.recent_clocks = None;
