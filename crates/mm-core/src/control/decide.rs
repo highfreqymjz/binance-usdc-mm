@@ -305,7 +305,7 @@ fn condition_cut(
       if !surface.bound_to(law) {
           return Err("Unknown: valuation law differs from projected market".into());
       }
-      if surface.len() == 0 { return Err("Unknown: path sample immature".into()); }
+      if !surface.has_origins() { return Err("Unknown: path sample immature".into()); }
       let domain = if c.reductions.is_empty() {
           surface.supported_clocks(b,packet,queue.unwrap_or(packet),|h,r| valid(h,r).is_ok())
       } else {

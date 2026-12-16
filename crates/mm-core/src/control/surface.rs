@@ -15,7 +15,8 @@ type X = [f64; D];
 // A bounded empirical support, shared across all prices, quantities and actions.
 // These are storage limits, never minimum observations or trade permissions.
 const HISTORY_BYTES: usize = 2 * 1024 * 1024;
-const MAX_ROWS: usize = HISTORY_BYTES / std::mem::size_of::<Sample>();
+// A complete shorter interval can also start at any active origin.
+const MAX_ROWS: usize = HISTORY_BYTES / std::mem::size_of::<Sample>() + ORIGINS;
 const ORIGINS: usize = 16;
 const EXPOSURE_STEPS: usize = 8;
 const FEE_SLOTS: usize = 256;
@@ -106,6 +107,16 @@ impl BookCut {
             self.structure[s] = [largest.1, boundary, reference];
         }
     }
+    // The funded ladder proves sizes and gaps only through its last
+    // retained price. A deeper omitted level is never an empty queue.
+    fn visible_depth(&self, s: usize, k: usize) -> Option<i64> {
+        let px = self.px(s,k);
+        if px == self.price[s] { return Some(self.depth[s]); }
+        if (px-self.price[s])*sign(s) > 0 { return Some(0); }
+        let levels = &self.levels[s];
+        let i = levels.partition_point(|&(p,_)| (p-px)*sign(s) > 0);
+        levels.get(i).map(|&(p,n)| if p == px { n } else { 0 })
+    }
     fn same_anchor(&self, other: &Self, s: usize, k: usize) -> bool {
         self.px(s,k) - self.price[s] == other.px(s,k) - other.price[s]
     }
@@ -171,6 +182,7 @@ impl Print {
 }
 #[derive(Default, Debug, Clone, Copy, Serialize, Deserialize)]
 struct Arrival {
+    unchanged_depth: bool,
     pending: DepthMinimum,
     before: Print,
     mid: Print,
@@ -179,6 +191,12 @@ struct Arrival {
     outside: bool,
 }
 impl Arrival {
+    fn conditional(mut self, visible: Option<i64>) -> Self {
+        if self.unchanged_depth && let Some(depth) = visible {
+            self.queue = Some(depth);
+        }
+        self
+    }
     // Missing L2 can only change how much same-price service was ahead.
     // The complete trade stream bounds any fresh Post by all prints at
     // or through its price after arrival. Keep prefixes for Amend strict:
@@ -201,6 +219,7 @@ impl Arrival {
 }
 #[derive(Default, Debug, Clone, Copy, Serialize, Deserialize)]
 struct Level {
+    depth_changed: bool,
     pending: DepthMinimum,
     tail: QueueTail,
     total: Print,
@@ -415,9 +434,16 @@ impl Sample {
                         if self.arrival[i] { l.entries[i].outside = true; }
                     }
                 }
+                l.depth_changed |= next.is_none() || (age > 0 && next != l.observed);
                 l.pending.observe(next);
                 for (entry,active) in l.entries.iter_mut().zip(self.arrival) {
-                    if active { entry.pending.observe(next); }
+                    // A repeated or growing historical display cannot
+                    // remove lots from a larger live starting queue.
+                    if active && (!entry.unchanged_depth
+                        || next.zip(l.observed).is_some_and(|(new,old)| new < old))
+                    {
+                        entry.pending.observe(next);
+                    }
                 }
                 l.observed = next;
             }
@@ -443,6 +469,11 @@ impl Sample {
                         entry.before = l.total;
                         let px = self.start.px(s,k);
                         entry.queue = book.ahead(s,px,l.observed);
+                        // A latency interval with no local innovation
+                        // preserves the decision's own external queue.
+                        entry.unchanged_depth = !l.depth_changed && l.total.at == 0.
+                            && l.total.through == 0. && entry.queue.is_some()
+                            && entry.queue == l.observed;
                         entry.outside = entry.queue.is_none() && (book.price[1-s]-px)*sign(s)>0;
                     }
                     if mid { entry.mid = l.total; }
@@ -561,7 +592,7 @@ impl super::select::OpeningEvidence {
         for s in 0..2 {
             let Some(min) = self.minimum_touch_lots[s] else { continue };
             let level = row.leg[s][0];
-            let post = level.entries[0];
+            let post = level.entries[0].conditional(self.external_lots.map(|v| v[s]));
             if !post.identified(level.total, false) {
                 stats.entry_unknown[s] += 1;
                 continue;
@@ -620,6 +651,12 @@ impl Surface {
     }
 
     pub(super) fn incompatible(&self) -> usize { self.unprojected }
+    pub(super) fn has_origins(&self) -> bool {
+        !self.samples.is_empty() || !self.active.is_empty()
+    }
+    fn origins(&self) -> impl Iterator<Item=&Sample> {
+        self.samples.iter().map(Arc::as_ref).chain(self.active.iter())
+    }
     pub fn len(&self) -> usize {
         self.samples.len()
     }
@@ -827,7 +864,7 @@ impl Surface {
     pub(super) fn supported_clocks(&self, b: &BookCut, packet: [u64;3], target: [u64;3],
         eligible: impl Fn(u64,u64)->bool) -> Vec<[u64;3]> {
         let [lag,min_h,min_r] = packet;
-        let mut clocks = Vec::with_capacity(self.samples.len()+1);
+        let mut clocks = Vec::with_capacity(self.samples.len()+self.active.len()+2);
         for key in std::iter::once(target).chain(self.samples.iter()
             .filter(|r| r.projected && r.start.price[1]-r.start.price[0]==b.price[1]-b.price[0])
             .map(|r| [lag,r.h,r.release_ns])) {
@@ -842,7 +879,7 @@ impl Surface {
         // the larger reducible phase saves the most elapsed time. Both
         // calendar validity and timeline coverage are monotone in H+R.
         if target != packet && target[0] == lag && target[1] >= min_h && target[2] >= min_r
-            && let Some(origin) = self.samples.iter()
+            && let Some(origin) = self.origins()
                 .filter(|row| row.projected && self.timeline.covers(row,b,packet))
                 .min_by_key(|row| row.start.at)
         {
@@ -864,7 +901,7 @@ impl Surface {
     }
 
     pub(super) fn window_at(&self, mut b: BookCut, h: u64, lag: u64, release_ns: u64, excluded: &mut [usize; 5], x: X, mut opening: Option<&mut super::select::OpeningEvidence>, deadline: Option<std::time::Instant>) -> Result<Query, &'static str> {
-        let mut rows = Vec::with_capacity(self.len());
+        let mut rows = Vec::with_capacity(self.len()+self.active.len());
         *excluded = [0; 5];
         let mut minimum = f64::INFINITY;
         let mut invalid_distance = false;
@@ -942,11 +979,35 @@ impl Surface {
             minimum = minimum.min(distance);
             rows.push((view, distance));
         }
+        // An unfinished source is never itself an outcome. Read only
+        // the requested interval from the event tape, including its end
+        // witness. No unfinished accumulator or future label is reused.
+        for origin in self.active.iter().filter(|r| r.projected) {
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return Err("Unknown: conditional execution deadline");
+            }
+            if origins.contains(&origin.start.at) { duplicate += 1; continue; }
+            let Some(view) = self.timeline.interval(origin,&b,[lag,h,release_ns],deadline)
+                else { continue };
+            if let Some(cause) = mismatch(&view,&b,h,lag,release_ns) {
+                excluded[cause] += 1;
+                continue;
+            }
+            origins.insert(view.start.at);
+            rebuilt += 1;
+            let distance = self.scale.distance(&x,&view.x);
+            if !distance.is_finite() || distance < 0. {
+                invalid_distance = true;
+                continue;
+            }
+            minimum = minimum.min(distance);
+            rows.push((view,distance));
+        }
         if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
             return Err("Unknown: conditional execution deadline");
         }
         if invalid_distance { return Err("Unknown: path kernel mass"); }
-        if self.len() == 0 { return Err("Unknown: path sample immature"); }
+        if self.len() == 0 && rows.is_empty() { return Err("Unknown: path sample immature"); }
         if rows.len() + excluded.iter().sum::<usize>() == 0 { return Err("Unknown: path memory basis mismatch"); }
         if rows.len() + excluded[3] + excluded[4] == 0 { return Err("Unknown: path horizon mismatch"); }
         if rows.len() + excluded[4] == 0 { return Err("Unknown: path spread mismatch"); }
@@ -1305,6 +1366,7 @@ pub struct Score {
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Action {
+    pub(super) visible: Option<i64>,
     pub old: Option<(Leg, i64)>,
     pub change: bool,
     pub termination: bool,
@@ -1315,8 +1377,13 @@ pub struct Action {
     pub new: Option<Leg>,
 }
 impl Action {
+    fn bind_depth(mut self, b: &BookCut, side: usize) -> Self {
+        self.visible = self.new.and_then(|l| b.visible_depth(side,l.k));
+        self
+    }
     pub fn post(l: Leg) -> Self {
         Self {
+            visible: None,
             old: None,
             change: true,
             new: Some(l),
@@ -1332,7 +1399,7 @@ impl Action {
         if self.change {
             let leg = self.new?;
             let level = &row.leg[s][leg.k];
-            let arrival = level.entries[row.slot(self.amend_ns)];
+            let arrival = level.entries[row.slot(self.amend_ns)].conditional(self.visible);
             if let Some(z) = arrival.queue {
                 if self.old.is_some_and(|(old, rank)| {
                     row.leg[s][old.k].entries[row.slot(self.amend_ns)].before.fill(rank as f64)
@@ -1383,7 +1450,7 @@ impl Action {
         {
             let l = &row.leg[s][leg.k];
             if l.entries[slot].queue.is_some() {
-                let add = l.entries[slot].fill(prints(l)).min((leg.n as f64 - f).max(0.));
+                let add = l.entries[slot].conditional(self.visible).fill(prints(l)).min((leg.n as f64 - f).max(0.));
                 entry += add * (row.start.px(s, leg.k) as f64 - row.start.mid());
                 cost += add * leg.fee;
                 f += add;
@@ -1556,7 +1623,7 @@ impl Sample {
                     (px, stream.fill(rank as f64).min(old.n as f64))
                 } else if let Some(new) = replacement && step.age_ns >= entry_time {
                     let px = self.start.px(side, new.k);
-                    let entry = self.leg[side][new.k].entries[slot];
+                    let entry = self.leg[side][new.k].entries[slot].conditional(action.visible);
                     let stream = &mut streams[side][1];
                     stream.add(side, step.price, px, step.lots);
                     let mut since = entry;
@@ -2005,7 +2072,7 @@ impl Query {
     {
         let other = 1 - s;
         let mut action = [Action::default(); 2];
-        action[other] = Action::post(post);
+        action[other] = Action::post(post).bind_depth(&self.b,other);
         let keep = [Action::default(); 2];
         let movement = self.rows.iter().map(|(r, _)| (r.end.mid() - r.start.mid()).abs())
             .fold(0., f64::max);
@@ -2222,7 +2289,7 @@ impl Query {
                     || action.new.is_some_and(|n| {
                         if !self.b.same_anchor(&row.start,s,n.k) { return true; }
                         let level = &row.leg[s][n.k];
-                        !level.entries[row.slot(action.amend_ns)].identified(level.total, action.old.is_some())
+                        !level.entries[row.slot(action.amend_ns)].conditional(action.visible).identified(level.total, action.old.is_some())
                     })
                     || action.old.is_some_and(|(n, _)| !self.b.same_anchor(&row.start,s,n.k) || row.leg[s][n.k].outside)
                 {
@@ -2302,7 +2369,8 @@ impl Query {
         {
             return Err("Unknown: invalid valuation inputs");
         }
-        let a = a.map(|mut p| {
+        let a: [Action;2] = array::from_fn(|s| {
+            let mut p = a[s].bind_depth(&self.b,s);
             p.cancel_ns = self.b.cancel;
             if p.amend_trace || p.old.is_some() && (p.new.is_some() || p.termination) {
                 p.amend_ns = self.b.amend;
@@ -2454,11 +2522,11 @@ impl Query {
         // Reprice every accepted tick and quantity against actual Keep.
         let (mut sum, mut mass) = (0., 0.);
         let mut action = [Action::default(); 2];
-        action[s] = Action::post(Leg { k: 0, n: 1, fee });
+        action[s] = Action::post(Leg { k: 0, n: 1, fee }).bind_depth(&self.b,s);
         for (&(ref r, w), cost) in self.rows.iter().zip(&self.fees) {
             if w == 0. { continue; }
             let level = &r.leg[s][0];
-            if !level.entries[0].identified(level.total, false) { return None; }
+            if !level.entries[0].conditional(action[s].visible).identified(level.total, false) { return None; }
             let fills = r.fills(action);
             if fills[s].0 <= 0. { continue; }
             let keep = r.value(Default::default(),Default::default(),e,cost,self.service,self.initial,1.,self.deadline,None).ok()?;
@@ -2493,7 +2561,7 @@ impl Query {
         let actions = array::from_fn(|s| Action {
             old: old[s],
             amend_ns: old[s].and(self.b.amend),
-            ..Action::post(legs[s])
+            ..Action::post(legs[s]).bind_depth(&self.b,s)
         });
         for (&(ref row, w), cost) in self.rows.iter().zip(&self.fees) {
             let fills = row.fills(actions);
@@ -2601,10 +2669,11 @@ impl Query {
         let mut profile = ServiceProfile::default();
         let mut max = 0;
         let mut first = 0.;
+        let visible = self.b.visible_depth(s,leg.k);
         let (mut unknown, mut positive) = (0., 0.);
         for (i, &(ref row,w)) in self.rows.iter().enumerate() {
             let level = &row.leg[s][leg.k];
-            let entry = level.entries[row.slot(if self.b.resting[s] { self.b.amend } else { None })];
+            let entry = level.entries[row.slot(if self.b.resting[s] { self.b.amend } else { None })].conditional(visible);
             if !self.b.same_anchor(&row.start,s,leg.k) || !entry.identified(level.total, self.b.resting[s]) {
                 audit.unknown_paths += 1;
                 unknown += w;

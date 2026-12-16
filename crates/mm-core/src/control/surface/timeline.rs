@@ -24,7 +24,7 @@ fn level_quantity(frame:&BookCut,depth:&Depth,s:usize,p:i64) -> Option<i64> {
 
 #[derive(Debug)]
 struct View {
-    source: Weak<Sample>,
+    law: Weak<MarketLaw>,
     boundary: Weak<Event>,
     row: Arc<Sample>,
     allocated: Arc<AtomicUsize>,
@@ -199,7 +199,7 @@ impl Timeline {
     }
     pub(super) fn interval(
         &self,
-        r: &Arc<Sample>,
+        r: &Sample,
         b: &BookCut,
         key: [u64; 3],
         deadline: Option<std::time::Instant>,
@@ -233,9 +233,11 @@ impl Timeline {
         }
         let cancel = b.cancel.filter(|&t| t < h);
         let amend = b.amend.filter(|&t| t < h);
-        if let Some(view) = cache.lock().ok()?.as_ref()
+        if let Ok(slot) = cache.try_lock()
+            && let Some(view) = slot.as_ref()
             && view.boundary.ptr_eq(&boundary)
-            && view.source.ptr_eq(&Arc::downgrade(r))
+            && Arc::ptr_eq(&view.row.origin_memory, &r.origin_memory)
+            && view.law.ptr_eq(&Arc::downgrade(self.law.as_ref()?))
             && [view.row.lag, view.row.h, view.row.release_ns] == key
             && view.row.start.structure == b.structure
             && view.row.start.fee_distance == b.fee_distance
@@ -309,7 +311,7 @@ impl Timeline {
             if self.cached.try_update(Relaxed, Relaxed, |old|
                 old.checked_add(bytes).filter(|&n| n <= HISTORY_BYTES)).is_ok()
             {
-                *slot = Some(View { source: Arc::downgrade(r), boundary, row: row.clone(),
+                *slot = Some(View { law: Arc::downgrade(self.law.as_ref()?), boundary, row: row.clone(),
                     allocated: Arc::clone(&self.cached), bytes });
             }
         }
