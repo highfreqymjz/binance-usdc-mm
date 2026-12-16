@@ -1365,10 +1365,17 @@ impl Score {
 
 impl Sample {
     // An uncleared queue can still consume same-price prints after H.
-    fn rank_limit(&self, side: usize, k: usize) -> i64 {
+    fn rank_limit(&self, side: usize, k: usize, renewal: Option<&Renewal>) -> i64 {
         let total = self.leg[side][k].total;
         let carry = self.leg[side][k].tail.carry;
-        let extra = carry.cleared.unwrap_or(carry.at);
+        // A survivor can reach the next service interval only at touch.
+        // Existing clearance absorbs every subsequent difference in rank.
+        let next = renewal.filter(|r| !r.pending[side] && self.start.px(side,k) == self.last.price[side])
+            .map_or(0., |r| {
+                let prints = r.tails[side].carry;
+                prints.cleared.unwrap_or(prints.at).min(self.last.depth[side] as f64)
+            });
+        let extra = carry.cleared.unwrap_or(carry.at + next);
         let outside = self.leg[side][k].tail.carry_outside;
         total.cleared.unwrap_or(total.at + extra.max(f64::from(outside))).ceil() as i64
     }
@@ -1788,7 +1795,8 @@ impl Query {
             }
             let ceiling = p.cleared.unwrap_or(p.at).ceil() as i64;
             let lo = ((hold - n as f64).floor() as i64).max(0) + 1;
-            let hi = row.rank_limit(side,k);
+            // A pending side is never eligible for a renewal.
+            let hi = row.rank_limit(side,k,None);
             if hi >= lo {
                 spans[used] = (lo,hi);
                 used += 1;
@@ -1812,8 +1820,8 @@ impl Query {
     /// ranks yield identical fills, including every prefix and rejection.
     /// Through-price volume never depends on the original rank.
     pub fn rank_ceiling(&self, side: usize, k: usize) -> i64 {
-        self.rows.iter().map(|(r, _)| {
-            r.rank_limit(side, k)
+        self.rows.iter().enumerate().map(|(i,(r, _))| {
+            r.rank_limit(side,k,self.fees.get(i).and_then(|f| f.renewal.as_ref()))
         }).max().unwrap_or(0)
     }
     /// Envelope for one unresolved generation and a fresh opposite Post.
@@ -1849,23 +1857,49 @@ impl Query {
                 fills[s] = (n, n * (row.start.px(s, old.k) as f64 - row.start.mid()), n * old.fee);
                 let mut paired = fills;
                 paired[other] = accepted[other];
-                // Absence after H uses fresh service. A partial fill
-                // exhausts priority ahead. Without a fill, enumerate only
-                // ranks that change the censored conditional service law.
-                let last_rank = if done>0 || level.total.cleared.is_some() { 0 }
-                    else { level.tail.carry.cleared.unwrap_or(level.tail.carry.at) as i64 };
-                let ranks = (0..=last_rank).take_while(|_| remaining>0).map(Some);
-                for rank in std::iter::once(None).chain(ranks) {
-                    work.charge(2)?;
-                    let continuation = |fills: Fills, mut actions: [Action;2]| -> crate::Result<Interval> {
-                        if let Some(z)=rank {
-                            actions[s].old=Some((old,(level.total.at as i64).saturating_add(z)));
-                        }
-                        let v = row.value(fills,actions,e,fees,self.service,self.initial,1.,self.deadline,None)?;
-                        Ok(Interval::point(utility(v.anchor.net+self.initial,e.wealth)+v.du))
-                    };
-                    let gain = wa.mul(continuation(paired, action)?)?
-                        .sub(wk.mul(continuation(fills, keep)?)?)?;
+                // Absence after H uses fresh service. The pending order
+                // only changes the reverse leg when it offsets inventory.
+                // Compute each unaffected side of the comparison once.
+                let needs = |v: Fills| remaining > 0 &&
+                    (e.inventory as f64 + (v[0].0-v[1].0)) * (sign(s) as f64) < 0.;
+                let (depends_a,depends_k) = (needs(paired),needs(fills));
+                let continuation = |fills: Fills, mut actions: [Action;2], rank: Option<i64>| -> crate::Result<Interval> {
+                    if let Some(z)=rank {
+                        actions[s].old=Some((old,(level.total.at as i64).saturating_add(z)));
+                    }
+                    let v = row.value(fills,actions,e,fees,self.service,self.initial,1.,self.deadline,None)?;
+                    Ok(Interval::point(utility(v.anchor.net+self.initial,e.wealth)+v.du))
+                };
+                work.charge(2)?;
+                let base_a = wa.mul(continuation(paired,action,None)?)?;
+                let base_k = wk.mul(continuation(fills,keep,None)?)?;
+                let absent = base_a.sub(base_k)?;
+                range = Some(range.map_or(absent, |r| r.hull(absent)));
+                if !depends_a && !depends_k { continue; }
+                let tail = level.tail.carry;
+                let mut last_rank = if done>0 || level.total.cleared.is_some() { 0 }
+                    else { tail.cleared.unwrap_or(tail.at).ceil() as i64 };
+                // Beyond the largest compound service node every fill is
+                // zero until clearance. Do not collapse unknown coverage
+                // or a further renewal that can distinguish these ranks.
+                if last_rank > 0 && !level.tail.carry_outside
+                    && fees.renewal.as_ref().is_none_or(|next| next.pending[s])
+                {
+                    let reached = tail.at + tail.through;
+                    let volume = row.release[s].volume[1];
+                    if volume.is_finite() && volume >= reached && reached > 0. {
+                        let mu = self.service[1][s] * (reached/volume);
+                        if !mu.is_finite() || mu < 0. { return Err("Unknown: reverse service moment".into()); }
+                        let bound = fees.service_nodes(1,s,mu)?.0.iter()
+                            .map(|(n,_)| n.ceil() as i64).max().unwrap_or(0);
+                        last_rank = last_rank.min(bound);
+                    }
+                }
+                for z in 0..=last_rank {
+                    work.charge(usize::from(depends_a)+usize::from(depends_k))?;
+                    let va = if depends_a { wa.mul(continuation(paired,action,Some(z))?)? } else { base_a };
+                    let vk = if depends_k { wk.mul(continuation(fills,keep,Some(z))?)? } else { base_k };
+                    let gain = va.sub(vk)?;
                     range = Some(range.map_or(gain, |r| r.hull(gain)));
                 }
             }

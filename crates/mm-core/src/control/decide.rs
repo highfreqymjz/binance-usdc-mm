@@ -635,7 +635,6 @@ fn prepare(
         tick: c.money_per_lot_tick,
         inventory: c.inventory_lots,
     };
-    let b = &q.b;
     let mut old = [None; 2];
     // Charge capacity growth, including the merged tail. Charging one
     // atom per push misses Vec's spare capacity and repeats admission
@@ -677,6 +676,32 @@ fn prepare(
             evidence.pending_dependency[s] = true;
         }
     }
+    // Renewal can distinguish ranks which have identical service through
+    // H+R. Bind its actual observation before merging any posterior tail.
+    for order in c.orders.iter().filter(|o| o.awaiting_entry()) {
+        evidence.locked_side[usize::from(order.side < 0)] = true;
+    }
+    if let Some(taker) = taker {
+        let (levels,bytes) = q.fee_workspace(e.inventory);
+        work.charge(levels)?;
+        work.reserve(bytes)?;
+        q.price_fees(e, maker, taker,c.contract).inspect_err(|reason| {
+            if *reason == "Unknown: insufficient starting liquidation depth" {
+                evidence.exit_uncovered += 1;
+            }
+        })?;
+        q.bind_trade_sizes(&m.market)?;
+        if !c.protective && maker.is_free() && c.reductions.is_empty()
+            && let Some(tail) = release.checked_mul(2)
+            && validate_clocks(c.now_ns,l,h,tail,c.funding_review_limit_ns,
+                c.earliest_funding_ns,fee_until_ns).is_ok()
+        {
+            let started = std::time::Instant::now();
+            evidence.renewal_paths = q.renewals(surface, service[2],evidence.locked_side,work)? as u64;
+            evidence.renewal_query_ns = started.elapsed().as_nanos().try_into().unwrap_or(u64::MAX);
+        }
+    }
+    let b = &q.b;
     for o in c.orders.iter().filter(|o| o.remaining_lots > 0) {
         let s = usize::from(o.side < 0);
         if o.reduce_only || old[s].is_some()
@@ -717,7 +742,6 @@ fn prepare(
             continue;
         }
         if o.awaiting_entry() || (evidence.pending_dependency[s] && o.queue_ahead.is_none()) {
-            evidence.locked_side[s] = true;
             work.charge(q.paths())?;
             if taker.is_none() && q.rank_ceiling(s,k) > 0 {
                 return Err("Unknown: pending FIFO has no probability law".into());
@@ -775,25 +799,7 @@ fn prepare(
         .confirmation_latency
         .as_ref()
         .ok_or("Unknown: command law")?;
-    let baseline = if let Some(taker) = taker {
-        let (levels,bytes) = q.fee_workspace(e.inventory);
-        work.charge(levels)?;
-        work.reserve(bytes)?;
-        q.price_fees(e, maker, taker,c.contract).inspect_err(|reason| {
-            if *reason == "Unknown: insufficient starting liquidation depth" {
-                evidence.exit_uncovered += 1;
-            }
-        })?;
-        q.bind_trade_sizes(&m.market)?;
-        if !c.protective && maker.is_free() && c.reductions.is_empty()
-            && let Some(tail) = release.checked_mul(2)
-            && validate_clocks(c.now_ns,l,h,tail,c.funding_review_limit_ns,
-                c.earliest_funding_ns,fee_until_ns).is_ok()
-        {
-            let started = std::time::Instant::now();
-            evidence.renewal_paths = q.renewals(surface, service[2],evidence.locked_side,work)? as u64;
-            evidence.renewal_query_ns = started.elapsed().as_nanos().try_into().unwrap_or(u64::MAX);
-        }
+    let baseline = if taker.is_some() {
         work.reserve(n.checked_mul(std::mem::size_of::<KeepValue>()).ok_or("Unknown: Keep byte overflow")?)?;
         let mut cache = Vec::new();
         cache.try_reserve_exact(n).map_err(|_| {
