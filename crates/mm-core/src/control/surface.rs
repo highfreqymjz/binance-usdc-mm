@@ -1766,6 +1766,14 @@ impl Sample {
         if deadline.is_some_and(|until| std::time::Instant::now() >= until) {
             return Err("Unknown: conditional execution deadline");
         }
+        // Net-zero inventory has no reverse or terminal branch. The
+        // caller still integrates the intra-H inventory and reservation.
+        if e.inventory as f64 + (fills[0].0 - fills[1].0) == 0. {
+            let anchor = self.settle(fills, ExitOrder::default(), e, fees,
+                diagnostic.map(|score| (score,mass)), 0., initial)?;
+            return Ok(Value { anchor, net: anchor.net, marked: anchor.after_maker,
+                du: 0., dm: 0., renewal_gain: 0. });
+        }
         let exit = self.exit_order(fills, actions, e, fees)?;
         let Some(score) = diagnostic else {
             return self.integrate_exit(fills, exit, e, fees, service, initial, deadline, None);
@@ -2073,11 +2081,19 @@ impl Query {
     /// The H fill has a finite integer ramp. After H, even a saturated
     /// observed print has rank-dependent survival under random service.
     /// Include every residual rank up to the first queue extinction.
-    pub(super) fn locked_rank_changes(&self, side: usize, k: usize, n: i64)
-        -> Result<impl Iterator<Item=(i64,i64)> + Clone, &'static str> {
+    pub(super) fn locked_rank_changes(&self, side: usize, k: usize, n: i64, ceiling: Option<i64>,
+        work: &mut dyn super::inventory::SolverWork) -> crate::Result<Vec<(i64,i64)>> {
         // At most one ramp per recorded service step plus the terminal
         // ramp and an uncovered-tail transition for each retained row.
-        let mut spans = Vec::with_capacity(self.rows.len() * (EXPOSURE_STEPS + 2));
+        let capacity = self.rows.len().checked_mul(EXPOSURE_STEPS + 2)
+            .and_then(|n| n.checked_add(1)).ok_or("Unknown: FIFO range overflow")?;
+        super::inventory::reserve_solver_items::<(i64,i64)>(work,capacity)?;
+        let mut spans = Vec::new();
+        spans.try_reserve_exact(capacity).map_err(|_| {
+            work.refuse(super::inventory::ResourceRefusal::Memory);
+            "Unknown: FIFO range allocation"
+        })?;
+        spans.push((0,0));
         for (i,(row,_)) in self.rows.iter().enumerate() {
             let level = &row.leg[side][k];
             let p = level.total;
@@ -2085,7 +2101,7 @@ impl Query {
             let hold = p.at + p.through;
             let total = hold + tail.at + tail.through;
             if !(0.0..=9007199254740991.).contains(&total) || n <= 0 || n > (1i64 << 53) {
-                return Err("Unknown: pending FIFO rank precision");
+                return Err("Unknown: pending FIFO rank precision".into());
             }
             // Equal H fills need not have equal reservation integrals.
             // Mirror attribute_service's cumulative stream. Each prefix
@@ -2120,13 +2136,23 @@ impl Query {
             }
         }
         spans.sort_unstable();
-        let mut last = 0;
-        Ok(spans.into_iter().filter_map(move |(lo,hi)| {
-            if hi <= last { return None; }
-            let first = lo.max(last + 1);
-            last = hi;
-            Some((first,hi))
-        }))
+        // Keep rank zero and the union of all change intervals in
+        // the original buffer. No clone of the owning iterator.
+        let mut used = 1;
+        for i in 1..spans.len() {
+            let (lo,hi) = spans[i];
+            let hi = hi.min(ceiling.unwrap_or(i64::MAX));
+            if lo > hi { break; }
+            let last = &mut spans[used-1].1;
+            if lo <= last.saturating_add(1) {
+                *last = (*last).max(hi);
+            } else {
+                spans[used] = (lo,hi);
+                used += 1;
+            }
+        }
+        spans.truncate(used);
+        Ok(spans)
     }
 
     /// Past the last possible consumption of original queue, all larger
@@ -2436,9 +2462,13 @@ impl Query {
         // of calibrated Keep masses and cash for the lifetime of this cut.
         baseline: Option<&[KeepValue]>,
     ) -> Result<Score, &'static str> {
+        let opening = baseline.is_some() && e.inventory == 0 && self.initial == 0.
+            && a.iter().all(|leg| leg.old.is_none() && leg.amend_ns.is_none()
+                && leg.change == leg.new.is_some() && !leg.termination);
         if !(e.wealth > 0.
             && e.tick.is_finite() && e.tick > 0.
-            && baseline.is_none_or(|k| k.len() == self.rows.len() && self.fees.len() == k.len())
+            && baseline.is_none_or(|k| self.fees.len() == self.rows.len()
+                && (k.len() == self.rows.len() || opening && k.is_empty()))
             && e.wealth.is_finite())
             || a.iter().enumerate().any(|(s,p)| {
                 (p.old.is_some() && (p.new.is_some() || p.termination || p.amend_trace) && self.b.amend.is_none())
@@ -2459,13 +2489,10 @@ impl Query {
         let mut result = Score::default();
         let initial = self.initial;
         let mut data = self.calibration.try_borrow_mut().map_err(|_| "Unknown: nested calibration")?;
-        let opening = baseline.is_some() && e.inventory == 0 && initial == 0.
-            && a.iter().all(|leg| leg.old.is_none() && leg.amend_ns.is_none()
-                && leg.change == leg.new.is_some() && !leg.termination);
         // One Keep law per FIFO pair. Its calibration cannot inherit the
         // candidate's fill classes, post shift or amendment clock.
         // Populate in row order. An interrupted prefix is never a complete law.
-        if let Some(cache) = baseline && cache.last().is_some_and(|cell| cell.get().is_none()) {
+        if !opening && let Some(cache) = baseline && cache.last().is_some_and(|cell| cell.get().is_none()) {
             let keep = a.map(|p| Action { old: p.old, ..Action::default() });
             self.calibrated(keep, tilt, [0.; 2], &mut data)?;
             for ((cell, (row, _)), ((_, fills, weight), fees)) in cache.iter().zip(&self.rows)
@@ -2536,6 +2563,21 @@ impl Query {
             result.maker_notional += w * maker_notional(fills, mid, e.tick);
             let fees = &self.fees[idx];
             let cash = row.value(fills,a,e,fees,self.service,initial,w,self.deadline,Some(&mut result))?;
+            if opening {
+                // U(0) and all Keep cash attributions vanish under any
+                // calibrated measure. Retain the proposal's own weight.
+                let diff = utility(cash.anchor.net,e.wealth) + cash.du;
+                if !diff.is_finite() { return Err("Unknown: nonfinite paired utility"); }
+                result.hold_cash[0] += w * cash.anchor.at_hold;
+                result.released_cash[0] += w * cash.marked;
+                result.hold_gain += w * utility(cash.anchor.at_hold,e.wealth);
+                result.marked_gain += w * (utility(cash.anchor.after_maker,e.wealth) + cash.dm);
+                result.renewal_gain += w * cash.renewal_gain;
+                result.gain += w * diff;
+                result.add_utility(w, Interval::point(diff))?;
+                if diff != 0. { result.signed_mass[usize::from(diff < 0.)] += w; }
+                continue;
+            }
             let (k,wk) = (*cache[idx].get().ok_or("Unknown: missing Keep measure")?)?;
             {
                 let dw = w - wk;
@@ -2608,10 +2650,14 @@ impl Query {
             if !level.entries[0].conditional(action[s].visible).identified(level.total, false) { return None; }
             let fills = r.fills(action);
             if fills[s].0 <= 0. { continue; }
-            let keep = r.value(Default::default(),Default::default(),e,cost,self.service,self.initial,1.,self.deadline,None).ok()?;
             let candidate = r.value(fills,action,e,cost,self.service,self.initial,1.,self.deadline,None).ok()?;
-            sum += w * e.wealth * (utility_gain(candidate.anchor.net,keep.anchor.net,self.initial,e.wealth)
-                + (candidate.du-keep.du));
+            let gain = if e.inventory == 0 && self.initial == 0. {
+                utility(candidate.anchor.net,e.wealth) + candidate.du
+            } else {
+                let keep = r.value(Default::default(),Default::default(),e,cost,self.service,self.initial,1.,self.deadline,None).ok()?;
+                utility_gain(candidate.anchor.net,keep.anchor.net,self.initial,e.wealth) + (candidate.du-keep.du)
+            };
+            sum += w * e.wealth * gain;
             mass += w;
         }
         if mass <= 0. { return None; }
@@ -3206,23 +3252,24 @@ mod tests {
         let mut a = sample();
         let mut b = a.clone();
         b.start.at += a.h + a.release_ns;
+        let mut work = usize::MAX;
         for n in [1,2,5,10] {
             for rank_cap in [None,Some(4.)] {
                 a.leg[0][0].total = Print { at: 7., through: 1., rank_cap };
                 b.leg[0][0].total = Print { at: 6., through: 0., rank_cap: None };
                 let q = query(&a,&b);
-                let mut ranks = vec![0];
-                ranks.extend(q.locked_rank_changes(0,0,n).unwrap().flat_map(|(lo,hi)| lo..=hi));
+                let ranks = q.locked_rank_changes(0,0,n,None,&mut work).unwrap()
+                    .into_iter().flat_map(|(lo,hi)| lo..=hi);
                 let vector = |z: i64| [&a,&b].map(|row| row.leg[0][0].total.fill(z as f64).min(n as f64));
                 let mut dense = (0..=9).map(vector).collect::<Vec<_>>();
                 dense.dedup();
-                assert_eq!(ranks.into_iter().map(vector).collect::<Vec<_>>(),dense);
+                assert_eq!(ranks.map(vector).collect::<Vec<_>>(),dense);
             }
         }
         a.leg[0][0].total = Print { at: 1e9, ..Default::default() };
         b.leg[0][0].total = Print::default();
-        let spans = query(&a,&b).locked_rank_changes(0,0,2).unwrap().collect::<Vec<_>>();
-        assert_eq!(spans,[(999999999,1000000000)]);
+        let spans = query(&a,&b).locked_rank_changes(0,0,2,None,&mut work).unwrap();
+        assert_eq!(spans,[(0,0),(999999999,1000000000)]);
     }
 
     #[test]

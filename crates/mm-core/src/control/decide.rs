@@ -789,24 +789,14 @@ fn prepare(
             // frame has this bound. A still-unconfirmed Post may join
             // behind liquidity arriving after the decision cut.
             let ceiling = if o.awaiting_entry() { o.same_level_ahead_lots } else { None };
-            let spans = q.locked_rank_changes(s,k,o.remaining_lots)?
-                .filter_map(move |(lo,hi)| {
-                    let hi = ceiling.map_or(hi, |limit| hi.min(limit));
-                    (lo <= hi).then_some((lo,hi))
-                });
-            let (count,intervals) = spans.clone().fold((1usize,1usize), |(n,m),(lo,hi)|
-                (n.saturating_add(usize::try_from(hi-lo+1).unwrap_or(usize::MAX)),m+1));
+            let spans = q.locked_rank_changes(s,k,o.remaining_lots,ceiling,work)?;
+            work.charge(spans.len())?;
+            let count = spans.iter().fold(0usize, |n,&(lo,hi)|
+                n.saturating_add(usize::try_from(hi-lo).unwrap_or(usize::MAX)).saturating_add(1));
             if count > work.remaining() / q.paths().max(1) {
                 return Err("Unknown: pending FIFO rank budget".into());
             }
-            work.charge(intervals)?;
-            super::inventory::reserve_solver_items::<(i64,i64)>(work,intervals)?;
-            queue[s].ranges.try_reserve_exact(intervals).map_err(|_| {
-                work.refuse(super::inventory::ResourceRefusal::Memory);
-                "Unknown: FIFO range allocation"
-            })?;
-            queue[s].ranges.push((0,0));
-            queue[s].ranges.extend(spans);
+            queue[s].ranges = spans;
             queue[s].range_count = count;
             evidence.fifo_classes[s] = count as u64;
             continue;
@@ -1127,13 +1117,19 @@ impl Cut {
                 let mass = (if uncertain[outer] { 1. } else { px })
                     * (if uncertain[inner] { 1. } else { py });
                 let baseline = if let Some(cache) = &mut self.baseline {
-                    let (page,start) = cache.page(rank,work)?;
-                    let end = start+self.q.paths();
-                    if start == page.len() {
-                        work.charge(self.q.paths())?;
-                        page.resize_with(end,KeepValue::new);
+                    if self.e.inventory == 0 && self.old == [None, None] {
+                        // A flat book with no incumbent has no Keep cash
+                        // on any path. No rank page or path solve needed.
+                        Some(&[] as &[KeepValue])
+                    } else {
+                        let (page,start) = cache.page(rank,work)?;
+                        let end = start+self.q.paths();
+                        if start == page.len() {
+                            work.charge(self.q.paths())?;
+                            page.resize_with(end,KeepValue::new);
+                        }
+                        Some(page.get(start..end).ok_or("Unknown: missing Keep rank")?)
                     }
-                    Some(page.get(start..end).ok_or("Unknown: missing Keep rank")?)
                 } else { None };
                 // Nonzero posterior atoms whose product underflows cannot
                 // be skipped: the branch cache uses dense rank coordinates.
