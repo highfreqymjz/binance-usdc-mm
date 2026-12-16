@@ -95,7 +95,7 @@ impl State {
             .ok_or("Unknown: depth ticker time absent")?;
         let id = top.native_sequence.ok_or("Unknown: depth ticker sequence absent")?;
         if !self.has_current_depth_coverage() { return Err("Unknown: depth coverage incomplete"); }
-        if self.current_depth_until_ns(now).is_none() { return Err("Unknown: depth transport unavailable"); }
+        if self.depth_transport_until_ns(now).is_none() { return Err("Unknown: depth transport unavailable"); }
         if top.identified_gap() { return Err("Unknown: depth ticker gap"); }
         if top.epoch != depth.epoch { return Err("Unknown: depth epoch mismatch"); }
         if depth.native_sequence != Some(self.book.sequence) { return Err("Unknown: depth sequence mismatch"); }

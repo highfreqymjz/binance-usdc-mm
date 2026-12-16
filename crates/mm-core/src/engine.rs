@@ -3148,7 +3148,6 @@ impl State {
         account: &ControlAccountCut,
     ) -> Result<std::ops::RangeInclusive<i64>> {
         let (low, high) = account.reachable;
-        self.check_account_lattice(account)?;
         let mandate = &self.config.mandate;
         let contract = &self.config.contract;
         let lot = contract.units().lot;
@@ -3610,6 +3609,14 @@ impl State {
     }
 
     fn control_account_cut(&self, now_ns: u64) -> Result<ControlAccountCut> {
+        let account = self.account_obligations(now_ns)?;
+        self.check_account_lattice(&account)?;
+        Ok(account)
+    }
+
+    // A status inquiry may concern a pure cancellation. It needs the
+    // outstanding obligations but does not require a quoting lattice.
+    fn account_obligations(&self, now_ns: u64) -> Result<ControlAccountCut> {
         let obligations = self.execution_obligations()?;
         let reachable = self.reachable_inventory_from(Obligations::of(&obligations))?;
         let funded_account = if self.health.is_some() {
@@ -3805,7 +3812,7 @@ impl State {
             return Err("the last decision's plan is only partly in the Core".into());
         }
         let model = self.model.as_deref().ok_or("no installed model")?;
-        let account = self.control_account_cut(now)?;
+        let account = self.account_obligations(now)?;
         let risk = self.check_model_available()
             .and_then(|_| self.plan_risk_cut(now, account.depth, account.funded_account.map(|(health, _, _)| health)));
         let mut overlay = Vec::new();
@@ -4388,21 +4395,27 @@ impl State {
 
     /// A candidate's two legs share one book overlay and observation time.
     fn support_gate(&self, model: &Model, market: &MakerMarket, obligations: Option<Obligations<'_>>) -> Result<()> {
-        let support = &model.support;
-        let contract = &self.config.contract;
         market.freshness.as_ref().map_err(Clone::clone)?;
         // Both bounds of the own part of the book (§4.3): the market is in
         // the support only if it is whichever way the unconfirmed own
         // orders show (with a prepared plan's orders over the index).
         let (overlay, certain) = obligations.map_or((&[][..], &[][..]), |obligations| (obligations.overlay, obligations.certain));
         let (upper, lower) = self.external_touch_bounds(overlay, certain)?;
-        for touch in std::iter::once(&upper).chain(lower.as_ref()) {
+        self.check_touch_support(model, &upper, lower.as_ref()).map_err(String::from)
+    }
+
+    fn check_touch_support(
+        &self, model: &Model, upper: &Touch, lower: Option<&Touch>,
+    ) -> std::result::Result<(), &'static str> {
+        let support = &model.support;
+        let ceiling = self.config.contract.limits.quote_spread_ceiling_ticks();
+        for touch in std::iter::once(upper).chain(lower) {
             let spread = touch.spread_ticks();
-            if spread <= 0 || spread > contract.limits.quote_spread_ceiling_ticks() {
-                return Err("OutOfDomain: spread outside the model support".into());
+            if spread <= 0 || spread > ceiling {
+                return Err("OutOfDomain: spread outside the model support");
             }
             if touch.mark_floor_ticks < support.minimum_mark_ticks || touch.mark_floor_ticks > support.maximum_mark_ticks {
-                return Err("OutOfDomain: mark outside the model support".into());
+                return Err("OutOfDomain: mark outside the model support");
             }
         }
         Ok(())
@@ -4425,9 +4438,12 @@ impl State {
 
     /// Exclusive depth deadline from the connection carrying the book.
     pub fn current_depth_until_ns(&self, now_ns: u64) -> Option<u64> {
-        if !self.has_current_depth_coverage() || self.book.receive_ns > now_ns {
-            return None;
-        }
+        if !self.has_current_depth_coverage() { return None; }
+        self.depth_transport_until_ns(now_ns)
+    }
+
+    fn depth_transport_until_ns(&self, now_ns: u64) -> Option<u64> {
+        if self.book.receive_ns > now_ns { return None; }
         let health = &self.system_health.as_ref()?.book;
         if !health.is_healthy(now_ns) || health.last_receive_ns.is_none_or(|at| at > now_ns) {
             return None;
@@ -4546,27 +4562,15 @@ impl State {
             .ok_or("Unknown: canonical depth outside current coverage or transport freshness")?;
         let (mark, mark_until) = self.live_mark(now_ns)
             .ok_or("Unknown: canonical Mark outside source or receive freshness")?;
-        let support = &model.support;
         let (touch, lower) = self.external_touch_bounds(&[], &[])?;
-        for touch in std::iter::once(&touch).chain(lower.as_ref()) {
-            let spread = touch.spread_ticks();
-            if spread <= 0
-                || spread > contract.limits.quote_spread_ceiling_ticks()
-                || touch.mark_floor_ticks < support.minimum_mark_ticks
-                || touch.mark_floor_ticks > support.maximum_mark_ticks
-            {
-                return Err("market outside the model support".into());
-            }
-        }
+        self.check_touch_support(model, &touch, lower.as_ref())
+            .map_err(|_| "market outside the model support")?;
         // A background cut and the Trader may have different excitations
         // at the same nanosecond. Read only this cut's immutable memory.
         let memory_h = match checked_memory {
             Some(h) => h,
             None => Self::decayed_memory(model, market, now_ns)?,
         };
-        if self.ledger.position % units.lot != 0 {
-            return Err("position is not a lot multiple".into());
-        }
         let inventory_lots = self.ledger.position / units.lot;
         let money_scale = 10_f64.powi(i32::from(contract.money_decimals));
         let money_per_lot_tick = contract.notional(units.tick, units.lot)? as f64 / money_scale;
@@ -5078,6 +5082,12 @@ impl State {
         Self::decayed_memory(model, market, now_ns).map(Some)
     }
 
+    fn continuation_account(&self, now_ns: u64) -> Result<ControlAccountCut> {
+        let account = self.control_account_cut(now_ns)?;
+        account.funded_account.as_ref().ok_or("Unknown: continuation requires a reconciled private account")?;
+        Ok(account)
+    }
+
     /// The applicability domain of a control snapshot at the current cut.
     ///
     /// A snapshot's validity ends only at structural facts: the operating
@@ -5104,9 +5114,7 @@ impl State {
     ) -> Result<(ControlAccountCut, Option<Vec<Vec<f64>>>)> {
         let memory_h = self.checked_control_memory(model, control, now_ns)?;
         self.check_inventory_funding_current(control, now_ns)?;
-        let account = self.control_account_cut(now_ns)?;
-        self.check_account_lattice(&account)?;
-        account.margin().ok_or("Unknown: continuation requires a reconciled private account")?;
+        let account = self.continuation_account(now_ns)?;
         Ok((account, memory_h))
     }
 
@@ -5120,9 +5128,7 @@ impl State {
     pub fn check_continuation_obligations(
         &self, continuation: &crate::control::snapshot::LocalContinuation, now_ns: u64,
     ) -> Result<()> {
-        let account = self.control_account_cut(now_ns)?;
-        self.check_account_lattice(&account)?;
-        account.margin().ok_or("Unknown: continuation requires a reconciled private account")?;
+        let account = self.continuation_account(now_ns)?;
         self.check_portfolio_at(continuation, &account)
     }
 
