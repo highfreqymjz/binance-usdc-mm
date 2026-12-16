@@ -718,16 +718,15 @@ impl Surface {
         // Queue service can change while the packet clock is unchanged.
         // Freeze a newly requested queue at this book. Never backdate its
         // state to the already active packet or add a duplicate packet.
-        // Keep both the current queue and the preceding packet endpoint
-        // when they differ. They consume the same origin and future events.
-        // Never reserve capacity twice for an identical clock triple.
-        let room = ORIGINS.saturating_sub(starts.len() + usize::from(primary));
-        let queue = queue.filter(|&c| room > 0 && c != requested && !covered(c));
-        let prior = self.indexed_clocks.filter(|&c| room > usize::from(queue.is_some())
-            && c != requested && Some(c) != queue && !covered(c));
+        // A single physical origin owns a single accumulator. Other
+        // horizons are views on the same indexed events, not extra rows.
+        let extra = if primary || full { None } else {
+            queue.filter(|&c| c != requested && !covered(c))
+                .or_else(|| self.indexed_clocks.filter(|&c| c != requested && !covered(c)))
+        };
         if full {
             self.skipped_capacity = self.skipped_capacity.saturating_add(1);
-        } else if !primary && queue.is_none() && prior.is_none() {
+        } else if !primary && extra.is_none() {
             self.skipped_spacing = self.skipped_spacing.saturating_add(1);
         } else {
             let x = Self::coordinates(&b);
@@ -752,12 +751,10 @@ impl Surface {
             };
             sample.depth(b.at, &mut at_price);
             sample.advance(b.at, &b);
-            let extra = [queue, prior].map(|clock| clock.and_then(|clock| sample.alternate(law, clock).ok()));
             if primary {
                 starts.push(sample);
                 self.started = self.started.saturating_add(1);
-            }
-            for other in extra.into_iter().flatten() {
+            } else if let Some(other)=extra.and_then(|clock|sample.alternate(law,clock).ok()) {
                 starts.push(other);
                 self.additional_labels = self.additional_labels.saturating_add(1);
                 self.started = self.started.saturating_add(1);
@@ -820,11 +817,11 @@ impl Surface {
                 row.clone()
             } else if let Some(view) = self.timeline.interval(row,&b,key) {
                 view
-            } else if mismatch.is_none() {
-                row.clone()
-            } else {
-                excluded[mismatch.unwrap()] += 1;
+            } else if let Some(cause)=mismatch {
+                excluded[cause] += 1;
                 continue;
+            } else {
+                row.clone()
             };
             origins.insert(view.start.at);
             rebuilt+=u64::from(!Arc::ptr_eq(&view,row));
@@ -1316,7 +1313,10 @@ impl Sample {
         // No branch invents more prints than the path, even after clearance.
         let n = n.min(prints.fill(rank));
         let reached = prints.at + prints.through;
-        let mu = if n > 0. && reached > 0. && l.volume[i] > 0. {
+        if n > 0. && (l.volume[i] < reached || !l.volume[i].is_finite()) {
+            return Err("Unknown: inconsistent reverse volume");
+        }
+        let mu = if n > 0. && reached > 0. {
             service[i][s] * (reached / l.volume[i])
         } else { 0. };
         if !mu.is_finite() || mu < 0. { return Err("Unknown: reverse service moment"); }
@@ -2165,9 +2165,11 @@ pub(super) fn opening_fixture(run: impl FnOnce(Query)) {
     let mut row = tests::sample();
     row.release[1].queue = Some(0);
     row.release[1].late.at = 1.;
+    row.release[1].volume = [1.;2];
     let mut next = row.clone();
     next.start.at += row.h + row.release_ns;
     let mut q = tests::query(&row,&next);
+    q.service[0][1] = 1.;
     for fees in &mut q.fees { fees.maker[1] = 0.25; }
     run(q)
 }
@@ -2733,15 +2735,15 @@ mod tests {
         surface.observe(b.clone(), Some((8,2,8)), vec![vec![0.];2], &law, |_,_| Some(2));
         b.at = 17;
         surface.observe(b.clone(), Some((16,2,16)), vec![vec![0.];2], &law, |_,_| Some(2));
-        assert_eq!(surface.additional_labels,1);
+        assert_eq!(surface.active.len(),1);
         surface.print(29,0,99,3);
         b.at = 33;
         b.price = [98,100];
         surface.observe(b.clone(), None, vec![], &law, |_,_| Some(2));
         b.at = 49;
         surface.observe(b, None, vec![], &law, |_,_| Some(2));
-        let short = &surface.samples[1];
-        let long = &surface.samples[2];
+        let long = &surface.samples[1];
+        let short = surface.timeline.interval(long,&long.start,[2,8,8]).unwrap();
         assert_eq!((short.start.at,long.start.at),(17,17));
         assert_eq!((short.h,long.h),(8,16));
         assert_eq!((short.leg[0][0].total.at,long.leg[0][0].total.at),(0.,3.));

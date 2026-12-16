@@ -1098,7 +1098,13 @@ impl AsyncDispatch {
         }
         let now = refresh(engine)?;
         let revoked = match self.recheck(engine.state(), now) {
-            Err(reason) if self.cancel_unsent() => Some(reason),
+            Err(reason) if self.cancel_unsent() => {
+                if let Writer::Ws(writer)=&self.writer {
+                    let mut writer=writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    writer.result=Some(Err(reason.clone()));
+                }
+                Some(reason)
+            },
             _ => None,
         };
         self.durable_attempt = None;

@@ -3155,22 +3155,22 @@ impl FundingForecastCalibration {
         &'a self, next_ms: u64, band: u32, step: u64, through: &Watermark, history: &mm_core::facts::FundingHistory,
     ) -> (Vec<f64>, Vec<f64>, Vec<(&'a CommittedFundingForecast, &'a FundingForecastPair)>) {
         let (mut signed, mut absolute, mut evidence) = (Vec::new(), Vec::new(), Vec::new());
-        let Some(last) = history.latest_regular else { return (signed, absolute, evidence) };
+        let Some(last) = history.previous_regular_target_ms(next_ms) else { return (signed, absolute, evidence) };
         let Some(cadence) = history.following_regular_settlement_ms(next_ms).map(|following| following - next_ms)
         else { return (signed, absolute, evidence) };
         let Some(pairs) = self.scored.get(&band) else { return (signed, absolute, evidence) };
         let Some(offset) = step.checked_mul(cadence) else { return (signed, absolute, evidence) };
-        let Some(mut expected) = last.settlement_ms.checked_sub(offset) else { return (signed, absolute, evidence) };
+        let Some(mut expected) = last.checked_sub(offset) else { return (signed, absolute, evidence) };
         // The settled rate of every retained settlement, from any group (one
         // settlement observation is shared by all its pairs).
         let settled = |settlement_ms: u64| self.scored.values().flat_map(|pairs| pairs.iter().rev())
-            .find(|pair| pair.actual.settlement_ms == settlement_ms && through.covers(&pair.actual_through));
+            .find(|pair| pair.forecast.forecast.next_funding_ms == settlement_ms && through.covers(&pair.actual_through));
         let start = expected;
         for pair in pairs.iter().rev()
             .filter(|pair| through.covers(&pair.forecast.through))
-            .skip_while(move |pair| pair.actual.settlement_ms > start)
+            .skip_while(move |pair| pair.forecast.forecast.next_funding_ms > start)
         {
-            if pair.actual.settlement_ms != expected || expected < history.since_ms
+            if pair.forecast.forecast.next_funding_ms != expected || expected < history.since_ms
                 || expected > history.requested_end_ms { break; }
             let Some(actual) = expected.checked_add(offset).and_then(settled) else { break };
             let Ok(error) = actual.actual.rate_interval().and_then(|rate| rate.sub(pair.forecast.forecast.rate_interval()?))
@@ -3354,14 +3354,8 @@ impl FundingForecastCalibration {
                 || before.funding_forecast != after.funding_forecast)
         }) else { return Ok(()) };
         self.positions.retain(|ms, _| *ms >= history.since_ms);
-        // Only the latest regular settlement can still be paired, even
-        // when the next forecast or cadence is not yet available.
-        if let Some(actual) = history.latest_regular {
-            while self.pending.first_key_value().is_some_and(|(&ms, _)| ms < actual.settlement_ms) {
-                self.pending.pop_first();
-                self.skipped_unlabelled = self.skipped_unlabelled.saturating_add(1);
-            }
-        }
+        // The history can arrive before nextFundingTime rolls over.
+        // Do not evict a forecast on the basis of a delayed booking.
         let Some(actual) = history.latest_regular.filter(|actual| {
             self.latest.as_ref().is_none_or(|pair| pair.actual.settlement_ms < actual.settlement_ms)
         }) else { return Ok(()) };
@@ -3373,7 +3367,11 @@ impl FundingForecastCalibration {
         let actual_rate = actual.rate_interval()?;
         let mut paired = false;
         let mut groups_paired = BTreeSet::new();
-        let target_ms = actual.settlement_ms;
+        let Some(target_ms) = history.previous_regular_target_ms(next_ms) else { return Ok(()) };
+        while self.pending.first_key_value().is_some_and(|(&ms, _)| ms < target_ms) {
+            self.pending.pop_first();
+            self.skipped_unlabelled = self.skipped_unlabelled.saturating_add(1);
+        }
         if let Some(bands) = self.pending.get_mut(&target_ms) {
             for (&band, forecast) in bands {
                 if forecast.through.sequence >= sequence {
@@ -3405,10 +3403,10 @@ impl FundingForecastCalibration {
         // join it. The retained history is the venue history's own span.
         self.scored.retain(|band, _| groups_paired.contains(band));
         for pairs in self.scored.values_mut() {
-            let mut expected = actual.settlement_ms;
+            let mut expected = target_ms;
             let mut keep = 0;
             for pair in pairs.iter().rev() {
-                if pair.actual.settlement_ms != expected || expected < history.since_ms { break; }
+                if pair.forecast.forecast.next_funding_ms != expected || expected < history.since_ms { break; }
                 keep += 1;
                 let Some(previous) = expected.checked_sub(cadence) else { break };
                 expected = previous;

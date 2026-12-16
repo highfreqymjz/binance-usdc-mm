@@ -87,10 +87,6 @@ impl Timeline {
             && self.law.is_some()
             && self.events.front().is_some_and(|e| e.time() <= r.start.at)
             && r.start.price[1] - r.start.price[0] == b.price[1] - b.price[0]
-            && (0..2).all(|s| {
-                b.working[s].is_none()
-                    || r.start.working[s].is_some() && r.start.same_anchor(b, s, super::GRID - 1)
-            })
     }
     fn index(&self, at: u64) -> usize {
         let (mut lo, mut hi) = (0, self.events.len());
@@ -127,18 +123,30 @@ impl Timeline {
         if start.at != r.start.at {
             return None;
         }
+        let mut working = r.start.working;
+        for s in 0..2 {
+            if let Some(px) = b.working[s] {
+                let mapped = r.start.price[s].checked_add(px.checked_sub(b.price[s])?)?;
+                if mapped <= 0 {
+                    return None;
+                }
+                working[s] = Some(mapped);
+            }
+        }
         let cancel = b.cancel.filter(|&t| t < h);
         let amend = b.amend.filter(|&t| t < h);
         if let Some(view) = cache.lock().ok()?.as_ref()
             && view.boundary.ptr_eq(&boundary)
             && view.source.ptr_eq(&Arc::downgrade(r))
             && [view.row.lag, view.row.h, view.row.release_ns] == key
+            && view.row.start.working == working
             && view.row.start.cancel == cancel
             && view.row.start.amend == amend
         {
             return Some(view.row.clone());
         }
         let mut row = r.alternate(self.law.as_deref()?, key).ok()?;
+        row.start.working = working;
         row.start.cancel = cancel;
         row.start.amend = amend;
         row.end = Default::default();
@@ -178,7 +186,13 @@ impl Timeline {
                 }
             }
         }
-        if row.last.at == 0 {
+        if row.last.at == 0
+            || (0..2).any(|s| {
+                b.working[s].is_some()
+                    && r.start.working[s] != working[s]
+                    && row.leg[s][super::GRID - 1].outside
+            })
+        {
             return None;
         }
         let hold = r.start.at + h;

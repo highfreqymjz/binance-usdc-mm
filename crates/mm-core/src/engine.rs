@@ -1624,6 +1624,8 @@ pub struct State {
     // handoff result. A mixed plan does not share transport with two Posts.
     #[serde(skip)]
     pair_handoff: [[[u64; 2]; 2]; 2],
+    #[serde(skip)]
+    pair_withdrawals: BTreeMap<String,u64>,
     /// The analytic Hawkes memory of a retired epoch, kept for the next
     /// model whose exponential basis, mark maps and channel identities are
     /// the same (final design §11): only the baseline, excitation weights or
@@ -2312,6 +2314,7 @@ impl State {
             quote_seed: [None; 2],
             flat_ask_first: false,
             pair_handoff: Default::default(),
+            pair_withdrawals: Default::default(),
             feedback_cancel_ttl_ns,
             protective_cancel_ttl_ns: None,
             model_epoch: 0,
@@ -4958,16 +4961,17 @@ impl State {
             .map(|following| following - forecast.next_funding_ms);
         let mut calendar = Vec::<crate::control::snapshot::HorizonFundingSettlement>::new();
         let mut window = (earliest_ns, latest_ns);
+        // Never construct a calendar which check_funding_domain cannot
+        // verify. Without a cadence even the first priced node would
+        // require an unproven successor. Keep disposal before that node.
         let (cutoff_ns, after_disposal) = 'calendar: {
+            let Some(cadence) = cadence else {
+                let end = earliest_ns.checked_sub(1).ok_or("Funding calendar underflow")?;
+                operating_end_ns = operating_end_ns.min(end);
+                break 'calendar (target.min(end), earliest_ns);
+            };
             for steps in 0u64.. {
                 if steps > 0 {
-                    let Some(cadence) = cadence else {
-                        // The next settlement's time is unproven: the
-                        // disposal ends with the last known window.
-                        let last = calendar.last().ok_or("Funding calendar without a first settlement")?.latest_ns;
-                        operating_end_ns = operating_end_ns.min(last);
-                        break 'calendar (last, last.checked_add(1).ok_or("Funding calendar overflow")?);
-                    };
                     let target_ms = forecast.next_funding_ms.checked_add(steps.checked_mul(cadence).ok_or("Funding calendar overflow")?)
                         .ok_or("Funding calendar overflow")?;
                     window = clock.exchange_clock_bounds_ns(target_ms)
@@ -4981,7 +4985,7 @@ impl State {
                     operating_end_ns = window.0.saturating_sub(1);
                     break 'calendar (operating_end_ns, window.0);
                 }
-                let target_ms = forecast.next_funding_ms.checked_add(steps.checked_mul(cadence.unwrap_or(0)).ok_or("Funding calendar overflow")?)
+                let target_ms = forecast.next_funding_ms.checked_add(steps.checked_mul(cadence).ok_or("Funding calendar overflow")?)
                     .ok_or("Funding calendar overflow")?;
                 let Some(prediction) = predictions.get(steps as usize).filter(|prediction| prediction.target_ms == target_ms
                     && crate::control::model::is_sha256(&prediction.evidence_sha256))
@@ -6926,6 +6930,18 @@ impl State {
         })
     }
 
+    /// Unknown delivery never enters a non-delivery cell. The control
+    /// inputs consume only the handoff counts, never reason strings.
+    pub fn peer_delivery_metrics(&self)->serde_json::Value {
+        serde_json::json!({
+            "state_version": STATE_VERSION,
+            "operations": ["quote","cancel"],
+            "outcomes": ["not_sent","sent"],
+            "by_first_second_outcome": self.pair_handoff,
+            "not_sent_reasons": self.pair_withdrawals,
+        })
+    }
+
     fn remove_pending_command(&mut self, id: u64) {
         // Resolve only the exact prepared peer. A local non-write is
         // evidence about dispatch, never a negative venue response.
@@ -6933,14 +6949,31 @@ impl State {
         if let Some(next) = self.commands.get(&id)
             && next.has_retired_send_state()
             && let Some(peer) = next.prepared_working_cut.as_ref().and_then(|c| c.peer)
-            && peer < id && next.is_ordinary()
+            && next.is_ordinary()
             && let Some(first) = self.commands.get(&peer)
-            && first.sent_ns.is_some() && first.decision_sequence == next.decision_sequence
+            && let Some(first_sent)=first.sent_ns
+            && next.sent_ns.is_none_or(|sent| (sent,id)>(first_sent,peer))
+            && first.decision_sequence == next.decision_sequence
             && first.decision_certificate == next.decision_certificate
             && (next.sent_ns.is_some() || next.status == CommandStatus::Abandoned
                 || next.receipt.as_ref().is_some_and(|r| r.evidence.starts_with("not-sent:")))
         {
             let cancel = |intent: &Intent| usize::from(matches!(intent.command.action, Action::Cancel { .. }));
+            if next.sent_ns.is_none() {
+                let reason=next.resolved_evidence.as_deref().unwrap_or_default();
+                let cause=if first.receipt.as_ref().is_some_and(|r|r.filled>0) { "peer_fill_observed" }
+                    else if reason.contains("model") || reason.contains("publication") { "model_or_publication" }
+                    else if reason.contains("margin") || reason.contains("equity") || reason.contains("funded") { "funding" }
+                    else if reason.contains("inventory") || reason.contains("position") { "inventory" }
+                    else if reason.contains("working generation") || reason.contains("sibling") { "working_change" }
+                    else if reason.contains("WAL") { "wal" }
+                    else if reason.contains("expired") || reason.contains("deadline") || reason.contains("window") { "deadline" }
+                    else if reason.contains("ws-fapi") { "transport" }
+                    else if next.attempted_ns.is_none() { "unclassified_before_attempt" }
+                    else { "unclassified_after_attempt" };
+                let count=self.pair_withdrawals.entry(cause.to_owned()).or_default();
+                *count=count.saturating_add(1);
+            }
             let n = &mut self.pair_handoff[cancel(first)][cancel(next)][usize::from(next.sent_ns.is_some())];
             *n = n.saturating_add(1);
         }
@@ -7451,6 +7484,7 @@ impl State {
         self.last_decision = None;
         self.flat_ask_first = false;
         self.pair_handoff = Default::default();
+        self.pair_withdrawals.clear();
         self.surface = Default::default();
         self.public_trade_bridge.restart(self.sequence.saturating_add(1));
     }

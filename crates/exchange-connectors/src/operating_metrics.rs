@@ -1233,6 +1233,7 @@ pub struct OperatingStatus {
     pub window_depth_unknown_ns: BTreeMap<&'static str, u64>,
     /// Bid, Ask, applied positive decision, elapsed ns. Each authorized
     /// nanosecond belongs to exactly one cell, including pending writes.
+    pub peer_delivery: serde_json::Value,
     pub run_joint_quotes: Vec<(&'static str,&'static str,bool,u64)>,
     pub run_depth_unknown_ns: BTreeMap<&'static str, u64>,
     pub feature_calibration: serde_json::Value,
@@ -2871,6 +2872,7 @@ impl OperatingMetrics {
             depth_evidence: state.depth_diagnostics(self.last_ns),
             window_depth_unknown_ns: self.window.depth_reason_ns.clone(),
             run_depth_unknown_ns: self.run.depth_reason_ns.clone(),
+            peer_delivery:state.peer_delivery_metrics(),
             run_joint_quotes: self.run.joint_quotes.iter().map(|(&(b,a,p),&ns)|(b,a,p,ns)).collect(),
             feature_calibration: if emergency { serde_json::Value::Null } else { state.scale_metrics() },
             latest_scan: self.run.latest_scan,

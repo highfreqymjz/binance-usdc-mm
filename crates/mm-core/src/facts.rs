@@ -113,18 +113,27 @@ impl FundingHistory {
         }
     }
 
-    /// Advance the regular calendar from its latest regular settlement.
-    /// Special settlements are retained separately and do not change this
-    /// cadence; an adjusted interval must still agree with the observed one.
+    /// The published interval is a schedule, not a difference between
+    /// an actual ledger timestamp and a scheduled boundary. A delayed
+    /// fundingTime must not shorten every subsequent period.
     pub fn following_regular_settlement_ms(&self, next_ms: u64) -> Option<u64> {
-        if !self.complete {
-            return None;
-        }
-        let interval = next_ms.checked_sub(self.latest_regular?.settlement_ms)?;
-        if interval == 0 || self.adjusted_interval_ms.is_some_and(|adjusted| adjusted != interval) {
-            return None;
-        }
+        if !self.complete || next_ms == 0 { return None; }
+        let interval = match self.adjusted_interval_ms {
+            Some(period) => period,
+            None => next_ms.checked_sub(self.latest_regular?.settlement_ms)?,
+        };
+        if interval == 0 { return None; }
         next_ms.checked_add(interval)
+    }
+
+    /// Map only the latest regular event in the preceding schedule
+    /// interval. An old history page must never label a newer forecast.
+    pub fn previous_regular_target_ms(&self, next_ms: u64) -> Option<u64> {
+        let cadence = self.following_regular_settlement_ms(next_ms)?.checked_sub(next_ms)?;
+        let target = next_ms.checked_sub(cadence)?;
+        let actual = self.latest_regular?.settlement_ms;
+        (self.since_ms <= target && target <= actual && actual < next_ms
+            && actual <= self.requested_end_ms).then_some(target)
     }
 }
 

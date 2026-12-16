@@ -493,7 +493,23 @@ case $operation in
     triple=${BASH_REMATCH[1]}-unknown-linux-gnu
     glibc=${BASH_REMATCH[2]}
     out=$here/../../target/mm-releases
-    release=$(bash "$here/mm-release-build.sh" "$triple" "$glibc")
+    if [[ -n ${MM_RELEASE_ID:-} ]]; then
+      release=$MM_RELEASE_ID
+      [[ $release =~ ^[0-9a-f]{64}$ ]] || exit 1
+      python3 -I "$here/mm-release-manifest.py" "$out/$release" --expected "$release" --machine "${triple%%-*}" --production >/dev/null
+      python3 -I - "$out/$release/manifest.json" "$(git -C "$here" rev-parse refs/heads/main)" "$triple" "$glibc" <<'PIN'
+import json, pathlib, sys
+path, commit, triple, libc = sys.argv[1:]
+manifest = json.loads(pathlib.Path(path).read_bytes())
+if manifest["source_commit"] != commit or manifest["target_triple"] != triple:
+    sys.exit("release does not match committed main and requested host")
+info = json.loads(pathlib.Path(path).with_name("build-provenance.json").read_bytes())
+if info["build_target"] not in (triple, triple+"."+libc):
+    sys.exit("wrong release ABI")
+PIN
+    else
+      release=$(bash "$here/mm-release-build.sh" "$triple" "$glibc")
+    fi
     [[ $release =~ ^[0-9a-f]{64}$ ]] || { echo 'invalid build result' >&2; exit 1; }
     dest=$(bash "$here/mm-release-upload.sh" "$out/$release" "$host")
     [[ $dest =~ ^/var/tmp/mm-upload\.[A-Za-z0-9]{10}/[0-9a-f]{64}$ && ${dest##*/} == "$release" ]] || exit 1
