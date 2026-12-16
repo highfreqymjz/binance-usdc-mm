@@ -598,6 +598,22 @@ impl ExecutionBelief {
                         queue_ahead = track.view(track.others_level_lots, &mut work);
                         queue_track = Some(*track);
                     }
+                    QueueRest::Deferred(mut job) => {
+                        // Only a final effect timestamp can release entry
+                        // history. Otherwise keep waiting for private proof.
+                        queue_ahead = None;
+                        if fact.effect_confirmed {
+                            queue_entry = None;
+                            if job.step(&mut work, participants)? {
+                                queue_track = job.finish(self.continuous_prints, &work);
+                                queue_ahead = queue_track.as_ref().map(|t| t.settled.clone());
+                            } else {
+                                deferred = Some(Arc::from(job));
+                            }
+                        } else {
+                            queue_entering = true;
+                        }
+                    }
                     QueueRest::Waiting => {
                         queue_ahead = None;
                         queue_entering = true;
@@ -1135,6 +1151,7 @@ pub struct QueueEntry {
 }
 
 enum QueueRest {
+    Deferred(Box<RemovalReduction>),
     Placed(Box<QueueTrack>),
     /// No depth update at or after the effect time yet.
     Waiting,
@@ -1482,7 +1499,7 @@ impl QueueEntry {
             printed_lots: self.prints.iter().filter(|print| print.0 > effective_ms).map(|print| print.1).sum(),
             ahead_removals: removals, reached: false, settled, pending_prints: Vec::new(), open_windows: Default::default(), last_window: None,
         };
-        for (before, after) in self.updates.iter().skip(index).zip(self.updates.iter().skip(index + 1)) {
+        for (i, (before, after)) in self.updates.iter().skip(index).zip(self.updates.iter().skip(index + 1)).enumerate() {
             let (level_before, level_now) = (others(before), others(after));
             let window = QueueWindow {
                 frozen_odds: Some(odds_at(after.0)),
@@ -1490,7 +1507,31 @@ impl QueueEntry {
                 level_before_lots: level_before, fall_lots: (level_before - level_now).max(0),
                 from_ms: before.0, to_ms: after.0, prints: lots_in(before.0, after.0).to_vec(),
             };
-            let Some((settled, added)) = window.settle(odds_at(after.0), work)? else { return Ok(QueueRest::Unknown) };
+            let refusals = work.refusals;
+            let Some((settled, added)) = window.settle(odds_at(after.0), work)? else {
+                // The entry bridge is already sealed by the trade watermark.
+                // The remaining tail may contain one unresolved pure removal
+                // followed by unchanged levels. Never omit a later print or
+                // a second change in queue size to fit this representation.
+                if work.refusals == refusals || !window.prints.is_empty()
+                    || !window.before.beyond.is_empty()
+                    || prints.last().is_some_and(|p| p.0 > before.0)
+                {
+                    return Ok(QueueRest::Unknown);
+                }
+                let Some(mut job) = RemovalReduction::start(&track, window, work)
+                    else { return Ok(QueueRest::Unknown) };
+                let tail = index + i + 2;
+                if work.admit(self.updates.len() - tail).is_none() {
+                    return Ok(QueueRest::Unknown);
+                }
+                for cut in self.updates.iter().skip(tail) {
+                    if !job.retain_identity(cut.0, others(cut), odds_at(cut.0), work) {
+                        return Ok(QueueRest::Unknown);
+                    }
+                }
+                return Ok(QueueRest::Deferred(Box::new(job)));
+            };
             track.settled = settled;
             track.settled.cap(level_now);
             track.ahead_removals = window.removals_before.plus(added);
