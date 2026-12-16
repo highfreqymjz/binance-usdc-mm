@@ -1340,7 +1340,6 @@ struct Refill {
 }
 #[derive(Clone, Copy, Default)]
 struct SideTrack {
-    quote: Quote,
     /// The active order of the side, and whether it was seen confirmed.
     order: Option<u64>,
     confirmed: bool,
@@ -1462,8 +1461,6 @@ pub struct OperatingMetrics {
     revalued_in_turn: bool,
     /// The state changed since the last end-of-turn observation.
     inputs_pending: bool,
-    /// Gates open and no command in flight at the last `read`.
-    decidable: bool,
     /// Per request dimension, the largest use of one of its budget windows
     /// seen at an observation of this operating window. The budget drops a
     /// window once it has ended, so the largest is kept here as it is seen.
@@ -1486,14 +1483,15 @@ impl OperatingMetrics {
         let resources = Resources::read(log);
         let (position, open_lots) = Self::anchor(state);
         let wealth = Self::wealth_of(state, position, &open_lots);
+        let depth = state.depth_evidence(now_ns);
         let mut metrics = Self {
             touch_log: log.clone(),
             logged_touch: None,
             last_print: state.last_public_trade.as_ref().map(|p| p.trade_id),
             last_ns: now_ns,
             depth_since_ns: now_ns,
-            depth_class: state.depth_evidence(now_ns).class(),
-            depth_reason: state.depth_evidence(now_ns).reason(),
+            depth_class: depth.class(),
+            depth_reason: depth.reason(),
             held: Held::default(),
             reverse_since: None,
             window: Totals::default(),
@@ -1523,7 +1521,6 @@ impl OperatingMetrics {
             valued: None,
             revalued_in_turn: false,
             inputs_pending: false,
-            decidable: false,
             release_window: Some(ReleaseClock::new(now_ns, position)),
             release_run: Some(ReleaseClock::new(now_ns, position)),
             wealth_window: wealth,
@@ -1541,12 +1538,14 @@ impl OperatingMetrics {
         let dt = now_ns.saturating_sub(self.depth_since_ns);
         let previous = self.depth_class;
         let reason = self.depth_reason;
-        self.each(|t| {
-            t.depth_ns[previous] += dt;
-            if previous == 0 && dt > 0 {
-                *t.depth_reason_ns.entry(reason).or_default() += dt;
-            }
-        });
+        if dt > 0 {
+            self.each(|t| {
+                t.depth_ns[previous] += dt;
+                if previous == 0 {
+                    *t.depth_reason_ns.entry(reason).or_default() += dt;
+                }
+            });
+        }
         self.depth_since_ns = self.depth_since_ns.max(now_ns);
         let current = state.depth_evidence(self.depth_since_ns);
         self.depth_class = current.class();
@@ -1624,7 +1623,9 @@ impl OperatingMetrics {
                 self.last_print = Some(print.trade_id);
                 let contract = &state.config.contract;
                 let total = contract.notional(print.price, print.quantity).ok();
-                let ordinary = print.normal_quantity.and_then(|q| contract.notional(print.price, q).ok());
+                let ordinary = print.normal_quantity.and_then(|q| {
+                    if q == print.quantity { total } else { contract.notional(print.price, q).ok() }
+                });
                 let resting = if print.side > 0 { ASK } else { BID };
                 self.each(|t| {
                     t.print_gaps += u64::from(gap || total.is_none());
@@ -1705,14 +1706,15 @@ impl OperatingMetrics {
     /// A relevant change at the end of a turn (`Totals::relevant_changes`).
     fn note_inputs(&mut self, state: &State, now_ns: u64, latency: &mut Latency) {
         let valued = self.valued.take();
-        let mut previous = self.inputs.take();
+        let prior = self.inputs.take();
+        let mut previous = prior.as_ref();
         // A record applied at the current state in this turn valued every
         // change of the turn before its application, also when its own
         // commands leave nothing decidable at the end of the turn. A change
         // since the last turn end that it did not end as part of an open
         // episode opened and ended at once (latency 0).
         if let Some(Valued { inputs: at_application, current: true }) = &valued
-            && let Some(before) = &previous
+            && let Some(before) = previous
             && before != at_application
         {
             self.each(|totals| totals.relevant_changes += 1);
@@ -1725,9 +1727,9 @@ impl OperatingMetrics {
                 });
                 latency.record(Stage::ChangeToRevaluation, 0);
             }
-            previous = Some(at_application.clone());
+            previous = Some(at_application);
         }
-        if !self.decidable {
+        if !self.gates_open || self.command_in_flight {
             if self.change.take().is_some() {
                 self.each(|totals| totals.change_episodes_dropped += 1);
             }
@@ -1738,7 +1740,7 @@ impl OperatingMetrics {
         };
         let inputs = (execution, economic);
         self.inputs = Some(inputs.clone());
-        if previous.is_none_or(|previous| previous == inputs) {
+        if previous.is_none_or(|previous| previous == &inputs) {
             return;
         }
         self.each(|totals| totals.relevant_changes += 1);
@@ -2228,10 +2230,11 @@ impl OperatingMetrics {
                 });
             }
         }
+        let position_abs = state.ledger.position.unsigned_abs();
         let transition = self.held.authorized != authorized
-            || self.held.position_abs != state.ledger.position.unsigned_abs()
+            || self.held.position_abs != position_abs
             || self.held.long != (state.ledger.position > 0)
-            || [ASK, BID].iter().any(|&i| (self.sides[i].quote, self.sides[i].order) != seen[i]);
+            || [ASK, BID].iter().any(|&i| (self.held.quotes[i], self.sides[i].order) != seen[i]);
         let mut pending_side = [false; 2];
         let mut command_in_flight = false;
         let mut unknown_command = false;
@@ -2248,13 +2251,12 @@ impl OperatingMetrics {
             }
             unknown_command |= intent.status == CommandStatus::Unknown;
         }
-        let position_abs = state.ledger.position.unsigned_abs();
         // A change of the orders, the commands or the position ends what the
         // last decision said: it bound the ones it was applied to.
         if command_in_flight != self.command_in_flight
             || position_abs != self.held.position_abs
             || [ASK, BID].iter().any(|&side| self.sides[side].order != seen[side].1
-                || (self.sides[side].quote == Quote::Empty) != (seen[side].0 == Quote::Empty))
+                || (self.held.quotes[side] == Quote::Empty) != (seen[side].0 == Quote::Empty))
         {
             self.valuation = None;
         }
@@ -2317,7 +2319,6 @@ impl OperatingMetrics {
                 track.confirmed = false;
             }
             track.order = order;
-            track.quote = quote;
             if matches!(quote, Quote::Resting | Quote::Unverified | Quote::Changing) {
                 track.confirmed = true;
             }
@@ -2390,7 +2391,6 @@ impl OperatingMetrics {
         }
         let open = gates == 0;
         self.gates_open = open;
-        self.decidable = open && !command_in_flight;
         if !open || self.valuation.is_some_and(|valuation| now_ns > valuation.review_ns) {
             self.valuation = None;
         }
@@ -2443,20 +2443,20 @@ impl OperatingMetrics {
                     "bid": side(BID), "ask": side(ASK)
                 })));
         }
+        let last = state.last_decision.as_ref();
+        let live = last.filter(|r| r.review_ns > now_ns
+            && state.protective_cancel_ttl_ns.is_none() && state.halted.is_empty());
         self.held = Held {
             // A Keep seed alone is not a completed valuation. Record
             // pre-admission intent only after a real comparison.
-            economic_dual: state.last_decision.as_ref()
-                .filter(|r| r.review_ns > now_ns && state.protective_cancel_ttl_ns.is_none()
-                    && state.halted.is_empty())
+            economic_dual: live
                 .and_then(|r| r.decision.live_scan.as_ref())
                 .filter(|scan| scan.evidence.economic_valued > 0)
                 .and_then(|scan| scan.evidence.economic_quotes)
                 .map(|quotes| quotes.iter().all(Option::is_some)),
-            desired_until_ns: state.last_decision.as_ref().map_or(0, |r| r.review_ns),
-            desired_dual: state.last_decision.as_ref()
-                .filter(|r| r.review_ns > now_ns && state.protective_cancel_ttl_ns.is_none()
-                    && state.halted.is_empty() && matches!(r.decision.choice, Choice::Baseline | Choice::Candidate(_)))
+            desired_until_ns: last.map_or(0, |r| r.review_ns),
+            desired_dual: live
+                .filter(|r| matches!(r.decision.choice, Choice::Baseline | Choice::Candidate(_)))
                 .and_then(|r| r.decision.desired_state.as_ref()).map(|target| target.dual()),
             authorized,
             quotes: [seen[ASK].0, seen[BID].0],
@@ -2574,6 +2574,34 @@ impl OperatingMetrics {
         let scan = decision.live_scan.as_ref().unwrap_or(&empty_scan);
         let omitted = decision.omitted_count() as u64;
         let sends = matches!(decision.choice, Choice::Candidate(_)) && !record.plan.commands.is_empty();
+        // A joint omission can name both sides. Classify it once before
+        // accumulating window and run counters; stop codes have no side.
+        let need_sides = decision.live_scan.is_some()
+            && matches!(decision.choice, Choice::Baseline | Choice::PendingEntry);
+        let mut positive_stop = false;
+        let mut missing_model = [0u32; 2];
+        let mut refused = [0u32; 2];
+        for omission in &decision.omissions {
+            let (masks, cause) = match omission.code {
+                OmissionCode::PositiveBoundReached => {
+                    positive_stop = true;
+                    if !need_sides { break; }
+                    continue;
+                }
+                OmissionCode::UnvaluedModel => (&mut missing_model, Gap::ConditionMissing),
+                OmissionCode::NumericalUnresolved => (&mut refused, Gap::NumericallyUnresolved),
+                OmissionCode::CandidateRejected => (&mut refused, Gap::CandidateRefused),
+            };
+            if need_sides {
+                for side in [ASK, BID] {
+                    if omission.is_post_side(if side == BID { 1 } else { -1 }) {
+                        masks[side] |= bit(cause);
+                    }
+                }
+            }
+        }
+        let fifo_atoms = scan.evidence.fifo_atoms.iter().copied().fold(0u64, u64::saturating_add);
+        let fifo_classes = scan.evidence.fifo_classes.iter().copied().fold(0u64, u64::saturating_add);
         self.each(|totals| {
             totals.decisions += 1;
             if decision.live_scan.is_some() {
@@ -2584,7 +2612,7 @@ impl OperatingMetrics {
                 }
                 for (total, value) in totals.economic_counts.iter_mut().zip([
                     e.positive_cash, scan.positive_gain,
-                    e.fifo_atoms.iter().sum(), e.fifo_classes.iter().sum(),
+                    fifo_atoms, fifo_classes,
                 ]) { *total = total.saturating_add(value); }
                 if scan.positive_gain > 0 {
                     totals.positive_cuts.observe([
@@ -2718,7 +2746,6 @@ impl OperatingMetrics {
             totals.scan_plans_visited = totals.scan_plans_visited.saturating_add(scan.plans_visited);
             totals.scan_plans_refused = totals.scan_plans_refused.saturating_add(scan.plans_refused);
             totals.scan_plans_quota_refused = totals.scan_plans_quota_refused.saturating_add(scan.plans_quota_refused);
-            let positive_stop = decision.omissions.iter().any(|o| o.code == OmissionCode::PositiveBoundReached);
             totals.scan_positive_ended += u64::from(positive_stop);
             totals.scan_elapsed_ns = totals.scan_elapsed_ns.saturating_add(scan.elapsed_ns);
             totals.omissions = totals.omissions.saturating_add(omitted);
@@ -2745,19 +2772,8 @@ impl OperatingMetrics {
                 (Choice::Baseline | Choice::PendingEntry, Some(scan)) => {
                     let post = &scan.posts[side];
                     let mut mask = scan_gap_mask(scan, side, matches!(decision.choice, Choice::PendingEntry));
-                    // Retained omissions of posts of this side, by their
-                    // structured code. Search stops do not name an order side.
-                    let mut model = 0;
-                    for omission in &decision.omissions {
-                        if omission.is_post_side(if side == BID { 1 } else { -1 }) {
-                            match omission.code {
-                                OmissionCode::UnvaluedModel => model = bit(Gap::ConditionMissing),
-                                OmissionCode::NumericalUnresolved => mask |= bit(Gap::NumericallyUnresolved),
-                                OmissionCode::CandidateRejected => mask |= bit(Gap::CandidateRefused),
-                                OmissionCode::PositiveBoundReached => {}
-                            }
-                        }
-                    }
+                    let model = missing_model[side];
+                    mask |= refused[side];
                     if post.no_legal_quantity > 0 && post.valued == 0 {
                         mask |= bit(Gap::NoLegalQuantity);
                     }

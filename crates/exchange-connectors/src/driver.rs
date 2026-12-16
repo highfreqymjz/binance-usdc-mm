@@ -240,6 +240,30 @@ pub(crate) fn journal_exit_step(engine: &mut Engine, now: u64, admission_ns: u64
     Ok(applied.then_some(ExitStep { exit, commands }))
 }
 
+fn is_maker_write(intent: &mm_core::engine::Intent) -> bool {
+    use mm_core::joint::control::Action;
+    matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. })
+}
+
+/// The common identity check for staging a pair and sending its second leg.
+/// Never retain these references across an Attempt or an ingress update.
+fn prepared_pair(
+    state: &mm_core::engine::State, command_id: u64,
+) -> Option<(&mm_core::joint::control::Command, &mm_core::engine::Intent, &mm_core::engine::Intent)> {
+    let record = state.last_decision.as_ref()?;
+    let [a, b] = record.plan.commands.as_slice() else { return None };
+    let (first, next) = if a.id == command_id { (a, b) }
+        else if b.id == command_id { (b, a) } else { return None };
+    let head = state.commands.get(&first.id)?;
+    let peer = state.commands.get(&next.id)?;
+    (peer.command == *next
+        && head.decision_certificate == record.certificate
+        && peer.decision_certificate == record.certificate
+        && peer.status == mm_core::engine::CommandStatus::Prepared
+        && peer.attempted_ns.is_none() && peer.sent_ns.is_none())
+        .then_some((first, head, peer))
+}
+
 impl Driver {
     pub(crate) fn trading_send_counts(&self) -> crate::rest::TradingSendCounts {
         self.client.trading_send_counts()
@@ -1013,6 +1037,12 @@ impl Driver {
     fn route_ready(&self, intent: &mm_core::engine::Intent) -> bool {
         !intent.is_ordinary() || (self.command_io.is_some() && self.command_sending.is_some())
     }
+    fn next_safety_command(&self, state: &mm_core::engine::State, now: u64) -> Option<u64> {
+        state.pending_commands()
+            .find(|(id, intent)| self.route_ready(intent) && state.safety_sendable(*id, now))
+            .map(|(id, _)| id)
+    }
+
     fn safe_exit(
         &mut self,
         engine: &mut Engine,
@@ -1021,12 +1051,7 @@ impl Driver {
         time: TimeRange,
         timestamp: u64,
     ) -> Result<bool> {
-        let prepared = engine
-            .state()
-            .pending_commands()
-            .find(|(id, intent)| self.route_ready(intent) && engine.state().safety_sendable(*id, now))
-            .map(|(id, _)| id);
-        if let Some(command_id) = prepared {
+        if let Some(command_id) = self.next_safety_command(engine.state(), now) {
             match self.start_dispatch(engine, session, command_id, time, timestamp) {
                 Ok(()) => return Ok(true),
                 Err(reason) if budget_refused(&reason) || reason == crate::execution::WRITE_NOT_COVERED => {
@@ -1246,20 +1271,11 @@ impl Driver {
     ) -> Option<u64> {
         use mm_core::engine::CommandStatus;
         if !first.awaiting_ws_answer() { return None; }
-        let decision = state.last_decision.as_ref()?;
-        let certificate = decision.certificate.as_ref()?;
-        let [a, b] = decision.plan.commands.as_slice() else { return None };
-        let (sent, next) = if a.id == first.command_id() { (a, b) }
-            else if b.id == first.command_id() { (b, a) } else { return None };
-        let issued = state.commands.get(&sent.id)?;
-        let pending = state.commands.get(&next.id)?;
-        (issued.status == CommandStatus::Attempted && issued.sent_ns.is_some()
-            && pending.status == CommandStatus::Prepared && pending.attempted_ns.is_none()
-            && pending.sent_ns.is_none() && now < pending.expires_ns && now < issued.expires_ns
-            && &issued.command == sent && &pending.command == next
-            && issued.decision_certificate.as_ref() == Some(certificate)
-            && pending.decision_certificate.as_ref() == Some(certificate))
-            .then_some(next.id)
+        let (sent, issued, pending) = prepared_pair(state, first.command_id())?;
+        (issued.decision_certificate.is_some() && &issued.command == sent
+            && issued.status == CommandStatus::Attempted && issued.sent_ns.is_some()
+            && now < pending.expires_ns && now < issued.expires_ns)
+            .then_some(pending.command.id)
     }
 
     fn withdraw_command(
@@ -1300,23 +1316,16 @@ impl Driver {
         } else { None };
         let options = self.config.dispatch_options(&self.authority, self.term, self.maximum_bytes, time, timestamp)?;
         let group = (|| {
-            use mm_core::{engine::CommandStatus,joint::control::Action};
+            use mm_core::joint::control::Action;
             if self.sent_leg.is_some() || self.config.emergency_only || self.staged_leg.is_some() {return None}
-            let state=engine.state();
-            let record=state.last_decision.as_ref()?;
-            let [a,b]=record.plan.commands.as_slice() else {return None};
-            let next=if a.id==command_id {b} else if b.id==command_id {a} else {return None};
-            let head=state.commands.get(&command_id)?;
-            let peer=state.commands.get(&next.id)?;
+            let (_, head, peer) = prepared_pair(engine.state(), command_id)?;
             let compatible=matches!((&head.command.action,&peer.command.action),
                 (Action::Post{..}|Action::Amend{..},Action::Post{..}|Action::Amend{..})
                 | (Action::Cancel{..},Action::Cancel{..}));
-            (compatible && head.is_ordinary() && head.decision_certificate==peer.decision_certificate
-                && head.decision_certificate==record.certificate && head.created_ns==peer.created_ns
-                && peer.status==CommandStatus::Prepared && peer.attempted_ns.is_none()
-                && peer.sent_ns.is_none() && peer.command==*next && self.route_ready(peer)
+            (compatible && head.is_ordinary() && head.created_ns == peer.created_ns
+                && self.route_ready(peer)
                 && !peer.no_delivery_window(self.clock.now_ns().ok()?,self.client.timeout().as_nanos().try_into().ok()?))
-                .then_some(next.id)
+                .then_some(peer.command.id)
         })();
         let mut dispatch = crate::execution::AsyncDispatch::start(
             engine, session.binding(), command_id, &self.client, &self.credentials, options,
@@ -2049,20 +2058,12 @@ impl Driver {
         if self.config.emergency_only
             && engine.state().pending_commands().any(|(_, i)| {
                 i.status == mm_core::engine::CommandStatus::Prepared
-                    && matches!(
-                        i.command.action,
-                        mm_core::joint::control::Action::Post { .. }
-                            | mm_core::joint::control::Action::Amend { .. }
-                    )
+                    && is_maker_write(i)
             })
         {
             return Err("watchdog cannot submit risk-increasing commands".into());
         }
-        let safety_command = engine
-            .state()
-            .pending_commands()
-            .find(|(id, intent)| self.route_ready(intent) && engine.state().safety_sendable(*id, now))
-            .map(|(id, _)| id);
+        let safety_command = self.next_safety_command(engine.state(), now);
         let id = engine.state().next_command_id()?;
         let work = safety_command.map_or_else(
             || engine.next_work(now, id),
@@ -2075,22 +2076,17 @@ impl Driver {
                 let timeout_ns = u64::try_from(self.client.timeout().as_nanos())
                     .map_err(|_| "command timeout overflow")?;
                 let checked = self.clock.now_ns()?;
-                if engine.state().commands.get(&command_id)
-                    .is_some_and(|intent| intent.no_delivery_window(checked, timeout_ns))
-                {
+                // No state mutation until withdrawal or dispatch. Look up the
+                // intent once here. Dispatch rechecks against its own send clock.
+                let intent = engine.state().commands.get(&command_id);
+                if intent.is_some_and(|i| i.no_delivery_window(checked, timeout_ns)) {
                     self.withdraw_command(engine, command_id, checked, Some(timeout_ns))?;
                     return Ok(None);
                 }
-                if engine.state().commands.get(&command_id).is_some_and(|intent| !self.route_ready(intent)) {
+                if intent.is_some_and(|i| !self.route_ready(i)) {
                     return Ok(None);
                 }
-                let increases_risk = engine.state().commands.get(&command_id).is_some_and(|i| {
-                    matches!(
-                        i.command.action,
-                        mm_core::joint::control::Action::Post { .. }
-                            | mm_core::joint::control::Action::Amend { .. }
-                    )
-                });
+                let increases_risk = intent.is_some_and(is_maker_write);
                 if increases_risk && crate::session::quote_read_only() {
                     self.withdraw_command(engine, command_id, checked, None)?;
                     return Ok(None);

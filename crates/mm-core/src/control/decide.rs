@@ -1612,14 +1612,12 @@ fn economic_verdict(m: &Score, arithmetic: Interval) -> EconomicVerdict {
     else { Eligible }
 }
 
-fn microticks(px:f64) -> Option<i64> {
-    let n=(px*1e6).round();
-    (n.abs()<i64::MAX as f64).then_some(n as i64)
-}
-fn fixed(v: f64) -> Option<i64> {
-    let n = (v * 1e12).round();
+fn scaled(v: f64, scale: f64) -> Option<i64> {
+    let n = (v * scale).round();
     (n.abs() < i64::MAX as f64).then_some(n as i64)
 }
+fn microticks(px: f64) -> Option<i64> { scaled(px, 1e6) }
+fn fixed(v: f64) -> Option<i64> { scaled(v, 1e12) }
 impl super::select::PricedTotals {
     // Stream before legality, quota, trace truncation and winner selection.
     fn observe(&mut self, m: &Score, tick: f64) {
@@ -1661,23 +1659,28 @@ fn release_parts(m: &Score) -> [Option<i64>;5] {
 fn candidate_audit(index: usize, plan: [i64;4], m: &Score, interval: Interval, legs: [Option<bool>;2]) -> CandidateAudit {
     let verdict = economic_verdict(m, interval);
     let ratio = |a: f64, b: f64| if b > 0. { fixed(a / b) } else { None };
-    let mut audit = CandidateAudit {
-        joint_outcomes_pico: Some(m.outcomes.map(fixed)),
-        expected_lots_pico: Some(m.lots.map(fixed)),
-        terminal_paid_pico: fixed(m.terminal_paid),
+    // A bound certifies utility only. Do not estimate point statistics
+    // from its placeholders and then erase them from the audit.
+    let point = !m.bounded;
+    let timed = point && !m.unobserved_service.contains(&true);
+    let gain = fixed(m.gain);
+    CandidateAudit {
+        joint_outcomes_pico: point.then(|| m.outcomes.map(fixed)),
+        expected_lots_pico: point.then(|| m.lots.map(fixed)),
+        terminal_paid_pico: if point { fixed(m.terminal_paid) } else { None },
         standalone_pico: [None;2],
         interaction_pico: None,
         first_side: m.second_write.map(|_| m.first_side as u8),
         second_write_pico: m.second_write.and_then(fixed),
-        both_sent_gain_pico: m.second_write.and_then(|_| fixed(m.both_sent_gain)),
-        executable_gain_pico: fixed(m.gain),
+        both_sent_gain_pico: (point && m.second_write.is_some()).then(|| fixed(m.both_sent_gain)).flatten(),
+        executable_gain_pico: gain,
         capital_rate_pico: m.rate.and_then(fixed),
-        renewal_pico: [m.avoided_sweep,m.renewal_loss,m.renewal_lot_seconds,m.renewal_gain].map(fixed),
-        inherited_reverse_pico: ratio(m.carried, m.exit_needed),
-        inventory_time_pico: if m.unobserved_service.contains(&true) { None } else {
+        renewal_pico: if !point { [None; 4] } else { [m.avoided_sweep,m.renewal_loss,m.renewal_lot_seconds,m.renewal_gain].map(fixed) },
+        inherited_reverse_pico: if point { ratio(m.carried, m.exit_needed) } else { None },
+        inventory_time_pico: if !timed { None } else {
             fixed(m.occupied_seconds).zip(fixed(m.inventory_lot_seconds)).map(|(t, n)| [t, n])
         },
-        hold_exposure_pico: if m.unobserved_service.contains(&true) {
+        hold_exposure_pico: if !timed {
             None
         } else {
             fixed(m.hold_exposure)
@@ -1692,47 +1695,27 @@ fn candidate_audit(index: usize, plan: [i64;4], m: &Score, interval: Interval, l
             Some([microticks(h/n)?,microticks(r/n)?])
         })),
         service_by_side: std::array::from_fn(|i| {
-            if m.unobserved_service[i] || m.lots[i] <= 0. { return None; }
+            if !point || m.unobserved_service[i] || m.lots[i] <= 0. { return None; }
             let ns = (m.service_age_ns[i] / m.lots[i]).round();
             if !ns.is_finite() || ns < 0. || ns >= i64::MAX as f64 { return None; }
             Some([ratio(m.service_edge[i],m.lots[i])?, ratio(m.service_move[i],m.lots[i])?, ns as i64])
         }),
-        signed_fill_mass_pico: Some(m.signed_mass.map(fixed)),
+        signed_fill_mass_pico: point.then(|| m.signed_mass.map(fixed)),
         touch_coverage_pico: None,
-        execution_pico: Some([ratio(m.mark[0],m.lots[0]),ratio(-m.mark[1],m.lots[1]),
+        execution_pico: point.then(|| [ratio(m.mark[0],m.lots[0]),ratio(-m.mark[1],m.lots[1]),
             fixed(m.exit_needed),ratio(m.reverse_fill,m.exit_needed),ratio(m.reverse_complete,m.exit_needed),
             fixed(m.marked_gain-(m.gain-m.renewal_gain)),fixed(m.net_cash-m.keep_cash)]),
         index, plan, verdict, legs,
-        cash_positive: m.net_cash > 0., cash_over_keep: m.net_cash > m.keep_cash,
+        cash_positive: point && m.net_cash > 0., cash_over_keep: point && m.net_cash > m.keep_cash,
         gain_positive: m.gain > 0.,
-        fills_pico: [m.fills[0],m.fills[1],m.joint].map(fixed),
+        fills_pico: if point { [m.fills[0],m.fills[1],m.joint].map(fixed) } else { [None; 3] },
         release_pico: release_parts(m),
-        cash_pico: [m.raw_cash,m.fees_paid,m.release_cost,m.net_cash,m.keep_cash,
-            m.initial_credit,m.entry_spread,m.movement,m.reverse_maker,m.maker_paid,m.stress,m.remaining].map(fixed),
-        utility_pico: [m.gain,m.marked_gain].map(fixed),
+        cash_pico: if !point { [None; 12] } else { [m.raw_cash,m.fees_paid,m.release_cost,m.net_cash,m.keep_cash,
+            m.initial_credit,m.entry_spread,m.movement,m.reverse_maker,m.maker_paid,m.stress,m.remaining].map(fixed) },
+        utility_pico: [gain, if point { fixed(m.marked_gain) } else { None }],
         fifo_range_pico: m.rank_range.map(|range| range.map(fixed)),
         arithmetic_pico: [interval.lower,interval.upper].map(fixed),
-    };
-    if m.bounded {
-        audit.joint_outcomes_pico = None;
-        audit.expected_lots_pico = None;
-        audit.terminal_paid_pico = None;
-        audit.both_sent_gain_pico = None;
-        audit.renewal_pico = [None;4];
-        audit.inherited_reverse_pico = None;
-        audit.inventory_time_pico = None;
-        audit.hold_exposure_pico = None;
-        audit.service_by_side = [None;2];
-        audit.signed_fill_mass_pico = None;
-        audit.execution_pico = None;
-        audit.fills_pico = [None;3];
-        audit.release_pico = [None;5];
-        audit.cash_pico = [None;12];
-        audit.utility_pico[1] = None;
-        audit.cash_positive = false;
-        audit.cash_over_keep = false;
     }
-    audit
 }
 
 #[test]
@@ -2850,10 +2833,9 @@ pub(crate) fn select(
             // diagnostics leave the candidate eligible on the common horizon.
             let rate = moments.rate.unwrap_or(f64::NEG_INFINITY);
             if let Some(slot) = priced_rate.get_mut(index) { *slot = rate; }
-            let values = [moments.net_cash, value].map(|v| (v * 1e12).round());
-            row.1 = (!moments.bounded && values.iter()
-                .all(|v| v.is_finite() && v.abs() < i64::MAX as f64))
-                .then(|| values.map(|v| v as i64));
+            row.1 = if moments.bounded { None } else {
+                fixed(moments.net_cash).zip(fixed(value)).map(|(cash, gain)| [cash, gain])
+            };
             if improves {
                 row.0[4] = 9;
                 result.coverage.positive_gain += 1;

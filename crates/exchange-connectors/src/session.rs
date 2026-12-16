@@ -888,8 +888,9 @@ impl Session {
         // Attempt clears WAL, invalidating both cuts. Serialize only this
         // writer mutation, never valuation, peers in one plan, independent
         // protection or the wait for a venue response after handoff.
-        let handoff_conflict = !quote_read_only()
-            && evaluated.as_ref().is_ok_and(|r| !r.value().plan.commands.is_empty())
+        let has_commands = evaluated.as_ref().is_ok_and(|r| !r.value().plan.commands.is_empty());
+        let preview = has_commands && quote_read_only();
+        let handoff_conflict = has_commands && !preview
             && engine.state().pending_commands().any(|(_,i)| {
                 use mm_core::engine::CommandStatus;
                 i.is_ordinary() && i.prepared_working_cut.is_some() && i.sent_ns.is_none()
@@ -899,14 +900,13 @@ impl Session {
             if handoff_conflict {
                 return Err("economic preparation awaiting prior socket handoff".to_owned());
             }
-            if quote_read_only() && !evaluated.value().plan.commands.is_empty() {
+            if preview {
                 engine.inspect_decision(&evaluated, now_ns)?;
             } else {
                 engine.commit_decision(&evaluated, now_ns)?;
             }
             Ok(std::sync::Arc::clone(evaluated.value()))
         });
-        let preview = quote_read_only() && result.as_ref().is_ok_and(|r| !r.plan.commands.is_empty());
         let applied_at_ns = if result.is_ok() && !preview {
             self.service_clock.and_then(DecisionClock::now_ns)
         } else {

@@ -191,6 +191,8 @@ fn record_decisions(
         let log = |reason| Log::new(Category::Model, reason).wal_seq(note.wal_sequence).state_sequence(note.sequence);
         match &note.record {
             Some(record) => {
+                let read_only = crate::session::quote_read_only();
+                let prepared = if read_only { &[][..] } else { record.plan.commands.as_slice() };
                 let chosen = record.decision.chosen();
                 let baseline = &record.decision.evaluated[record.decision.baseline];
                 let diagnostic = json!({
@@ -226,15 +228,15 @@ fn record_decisions(
                         .collect::<Vec<_>>(),
                     "horizon_seconds": record.decision.review_ns.saturating_sub(record.decision.now_ns) as f64 / 1e9,
                     "review_ns": record.review_ns,
-                    "quote_read_only": crate::session::quote_read_only(),
+                    "quote_read_only": read_only,
                     "proposed_commands": record.plan.commands.len(),
-                    "prepared_commands": if crate::session::quote_read_only() { 0 } else { record.plan.commands.len() },
-                    "prepared_command_ids": record.plan.commands.iter().filter(|_| !crate::session::quote_read_only()).map(|command| command.id).collect::<Vec<_>>(),
+                    "prepared_commands": prepared.len(),
+                    "prepared_command_ids": prepared.iter().map(|command| command.id).collect::<Vec<_>>(),
                     "certificate": record.certificate,
                 });
                 // Command evidence survives rotation of the much larger candidate trace.
                 // A prepared id is not a send or fill. Join those through the ledger.
-                if !record.plan.commands.is_empty() && !crate::session::quote_read_only() && !note.superseded {
+                if !prepared.is_empty() && !note.superseded {
                     let scan = record.decision.live_scan.as_ref();
                     // Keep generation-specific counts with the preparation.
                     // A prior refusal is not proof of the final loss cause.
@@ -1916,6 +1918,7 @@ pub(crate) fn run_claimed(
             // copy of committed state, and rebuilding it on every turn was a
             // large share of the loop's CPU.
             if last_status.is_none_or(|at: Instant| at.elapsed() >= status_interval) {
+                let (decisions, decisions_chosen, decisions_unknown, decision_refusals) = session.decision_counts();
                 let runtime = crate::status_server::RuntimeStatus {
                     invocation_id: invocation_id.clone(),
                     emergency_only: execution.emergency_only,
@@ -1930,11 +1933,11 @@ pub(crate) fn run_claimed(
                     runlog_persistence_errors: runlog.persistence_errors(),
                     last_ingress_lag_ns,
                     maximum_ingress_lag_ns,
-                    decisions: session.decision_counts().0,
-                    decisions_chosen: session.decision_counts().1,
-                    decisions_unknown: session.decision_counts().2,
+                    decisions,
+                    decisions_chosen,
+                    decisions_unknown,
                     blocked_reviews: session.blocked_reviews(),
-                    decision_refusals: session.decision_counts().3,
+                    decision_refusals,
                     economic_candidates: session.economic_candidates(),
                     public_redeliveries: session.public_redeliveries(),
                     trading_sends: driver.as_ref().map_or_else(
@@ -2792,16 +2795,17 @@ pub(crate) fn run_claimed(
             let file = engine.checkpoint_begin()?.write()?;
             engine.checkpoint_finish_through(file, 0)?;
         }
+        let (decisions, decisions_chosen, decisions_unknown, decision_refusals) = session.decision_counts();
         Ok(Report {
             environment: config.binding.environment,
             deployment: config.binding.deployment.clone(),
             repaired_tails,
             clean_shutdown,
-            decisions: session.decision_counts().0,
-            decisions_chosen: session.decision_counts().1,
-            decisions_unknown: session.decision_counts().2,
+            decisions,
+            decisions_chosen,
+            decisions_unknown,
             blocked_reviews: session.blocked_reviews(),
-            decision_refusals: session.decision_counts().3,
+            decision_refusals,
             economic_candidates: session.economic_candidates(),
             trading_sends: driver.as_ref().map_or_else(
                 crate::rest::TradingSendCounts::default,

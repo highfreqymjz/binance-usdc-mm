@@ -3684,7 +3684,7 @@ impl State {
         self.check_risk_from(now_ns, obligations)?;
         self.check_model_available()?;
         self.authority_rate_gate(now_ns)?;
-        self.quote_gate_for_model(&intent.command.action, now_ns, model, Some(obligations))
+        self.quote_gate_for_model([&intent.command.action], now_ns, model, Some(obligations))
     }
 
     /// The candidate-independent part of the funded-exposure gate at one
@@ -4365,8 +4365,7 @@ impl State {
     }
     /// The model's calibrated market support (final design §14.3): a post or
     /// amend outside it is `OutOfDomain`.
-    fn support_gate(&self, model: &Model, action: &Action, now_ns: u64, obligations: Option<Obligations<'_>>) -> Result<()> {
-        let support = &model.support;
+    fn check_quote_quantity(&self, action: &Action) -> Result<()> {
         let (kind, lots) = match action {
             Action::Post { lots, .. } => ("post", *lots),
             Action::Amend { total_lots, .. } => ("amend", *total_lots),
@@ -4378,6 +4377,13 @@ impl State {
                 "OutOfDomain: {kind} of {lots} lots outside the venue order quantity limit"
             ));
         }
+        Ok(())
+    }
+
+    /// A candidate's two legs share one book overlay and observation time.
+    fn support_gate(&self, model: &Model, now_ns: u64, obligations: Option<Obligations<'_>>) -> Result<()> {
+        let support = &model.support;
+        let contract = &self.config.contract;
         if self.current_depth_until_ns(now_ns).is_none() {
             return Err("OutOfDomain: canonical depth outside transport freshness or coverage".into());
         }
@@ -4432,73 +4438,48 @@ impl State {
     /// with every own order that may show removed (the upper bound of
     /// `OwnDisplayedIndex`).
     pub fn external_touch(&self) -> Result<Touch> {
-        self.external_touch_with(&[])
+        let own = self.own_displayed_index()?;
+        self.project_touch::<OwnDisplay>(&own.totals, &own.orders, &[])
     }
 
-
-    /// The external touch with only the own quantity that certainly shows
-    /// removed (the lower bound of `OwnDisplayedIndex`), with a prepared
-    /// plan's orders (`certain`, by order id) in place of the index's: a
-    /// post shows nothing before the venue confirms it, an amended order
-    /// what its amendment leaves certain (`State::certain_display`).
-    fn external_touch_certain(&self, certain: &[(u64, Option<OwnDisplay>)]) -> Result<Touch> {
+    /// Replace only orders affected by this candidate. The upper projection
+    /// includes every executable price. The lower projection allows None
+    /// for unconfirmed posts, cancels and price-changing amendments.
+    fn project_touch<T: Copy + Into<Option<OwnDisplay>>>(
+        &self, totals: &BTreeMap<(i64, i64), i128>,
+        orders: &imbl::OrdMap<u64, OwnDisplay>, overlay: &[(u64, T)],
+    ) -> Result<Touch> {
         let units = self.config.contract.units();
         let mark = self.official_mark.as_ref().ok_or("official mark evidence missing")?;
-        let index = self.own_displayed_index()?;
-        let at = |display: &OwnDisplay, side: i64, price: i64| -> i128 {
-            if display.side == side && display.prices.iter().any(|own| own == price) { display.size } else { 0 }
-        };
         Touch::of_book_with(&self.book, |side, price| {
-            let mut own = index.certain.get(&(side, price)).copied().unwrap_or(0);
-            for (id, display) in certain {
-                if let Some(shown) = index.certain_orders.get(id) {
-                    own -= at(shown, side, price);
+            let at = |display: OwnDisplay| {
+                if display.side == side && display.prices.iter().any(|p| p == price) {
+                    display.size
+                } else {
+                    0
                 }
-                if let Some(display) = display {
-                    own += at(display, side, price);
-                }
+            };
+            let mut own = totals.get(&(side, price)).copied().unwrap_or(0);
+            for &(id, next) in overlay {
+                own -= orders.get(&id).copied().map_or(0, at);
+                own += next.into().map_or(0, at);
             }
             own
         }, mark, units.tick, units.lot)
     }
 
-    /// The external touch with the obligations of a prepared plan's orders
-    /// (`overlay`, by order id) displayed in place of the index's: the
-    /// touch the send boundary reads once the plan is prepared.
-    fn external_touch_with(&self, overlay: &[(u64, OwnDisplay)]) -> Result<Touch> {
-        let units = self.config.contract.units();
-        let mark = self
-            .official_mark
-            .as_ref()
-            .ok_or("official mark evidence missing")?;
-        let index = self.own_displayed_index()?;
-        let at = |display: &OwnDisplay, side: i64, price: i64| -> i128 {
-            if display.side == side && display.prices.iter().any(|own| own == price) { display.size } else { 0 }
-        };
-        Touch::of_book_with(&self.book, |side, price| {
-            let mut own = index.totals.get(&(side, price)).copied().unwrap_or(0);
-            for (id, display) in overlay {
-                if let Some(displayed) = index.orders.get(id) {
-                    own -= at(displayed, side, price);
-                }
-                own += at(display, side, price);
-            }
-            own
-        }, mark, units.tick, units.lot)
-    }
     /// A prepared overlay can separate the bounds even on an empty book
     /// of own orders. Only share the touch for identical displayed totals.
     fn external_touch_bounds(
         &self, overlay: &[(u64, OwnDisplay)], certain: &[(u64, Option<OwnDisplay>)],
     ) -> Result<(Touch, Option<Touch>)> {
-        let upper = self.external_touch_with(overlay)?;
-        if overlay.is_empty() && certain.is_empty() {
-            let index = self.own_displayed_index()?;
-            if index.totals == index.certain {
-                return Ok((upper, None));
-            }
+        let index = self.own_displayed_index()?;
+        let upper = self.project_touch(&index.totals, &index.orders, overlay)?;
+        if overlay.is_empty() && certain.is_empty() && index.totals == index.certain {
+            return Ok((upper, None));
         }
-        Ok((upper, Some(self.external_touch_certain(certain)?)))
+        let lower = self.project_touch(&index.certain, &index.certain_orders, certain)?;
+        Ok((upper, Some(lower)))
     }
 
     fn cut_features(
@@ -5736,19 +5717,36 @@ impl State {
         self.check_model_available()?;
         self.authority_rate_gate(now_ns)?;
         let model = self.model.as_deref().ok_or("OutOfDomain: no model declares a support")?;
-        self.quote_gate_for_model(action, now_ns, model, None)
+        self.quote_gate_for_model([action], now_ns, model, None)
     }
 
-    fn quote_gate_for_model(
+    fn quote_gate_for_model<'a>(
         &self,
-        action: &Action,
+        actions: impl IntoIterator<Item = &'a Action>,
         now_ns: u64,
         model: &Model,
         obligations: Option<Obligations<'_>>,
     ) -> Result<()> {
-        // exchangeInfo was read by the cut's rate gate. Mark freshness in
-        // support_gate reads the official clock, including its own fault.
-        self.support_gate(model, action, now_ns, obligations)?;
+        // Validate each quantity before its leg. The common support is
+        // checked at the first maker only, never on cancel-only paths.
+        let mut checked_support = false;
+        let mut band = None;
+        for action in actions {
+            if !matches!(action, Action::Post { .. } | Action::Amend { .. }) { continue; }
+            self.check_quote_quantity(action)?;
+            if !checked_support {
+                self.support_gate(model, now_ns, obligations)?;
+                checked_support = true;
+            }
+            self.check_quote_leg(action, now_ns, model, obligations, &mut band)?;
+        }
+        Ok(())
+    }
+
+    fn check_quote_leg(
+        &self, action: &Action, now_ns: u64, model: &Model,
+        obligations: Option<Obligations<'_>>, band: &mut Option<[i128; 2]>,
+    ) -> Result<()> {
         let Some((side, ticks)) = self.quote_side_price(action)? else { return Ok(()) };
         if !self.config.mandate.allows_side(side) {
             return Err("risk mandate does not authorize quoting this side".into());
@@ -5767,7 +5765,7 @@ impl State {
         let post = match action { Action::Post { key,.. } => Some(key), _ => None };
         self.passive_quote_eligibility_from(side, price, now_ns, obligations, post.filter(|_|
             model.queue_filter_budget.is_some_and(|budget| budget.states >= 4)))?;
-        self.price_band_gate(side, price, now_ns)
+        self.price_band_gate(side, price, now_ns, band)
     }
     /// Exchange capacities are upper bounds on the configured local budget.
     /// Refresh cannot grant a larger mandate or silently remove a dimension.
@@ -5879,11 +5877,14 @@ impl State {
     }
     /// The venue price band (`State::venue_quote_bounds_atoms`) for a post or amend at its
     /// price, against the official mark as of `now_ns`.
-    fn price_band_gate(&self, side: i64, price_atoms: i64, now_ns: u64) -> Result<()> {
+    fn price_band_gate(&self, side: i64, price_atoms: i64, now_ns: u64, band: &mut Option<[i128; 2]>) -> Result<()> {
         if self.config.contract.price_band.is_none() {
             return Ok(());
         }
-        let [minimum_ask, maximum_bid] = self.venue_quote_bounds_atoms(now_ns)?;
+        let [minimum_ask, maximum_bid] = match *band {
+            Some(bounds) => bounds,
+            None => *band.insert(self.venue_quote_bounds_atoms(now_ns)?),
+        };
         let price = i128::from(price_atoms);
         if side == 0 || price <= 0 {
             return Err("invalid price band check".into());
@@ -6126,11 +6127,7 @@ impl State {
         let Some(risk) = risk else { return Ok(None) };
         let obligations = Obligations { base, overlay, certain };
         work.charge(obligations.len().max(1).saturating_mul(makers))?;
-        for command in &plan.commands {
-            if matches!(command.action, Action::Post { .. } | Action::Amend { .. }) {
-                self.quote_gate_for_model(&command.action, now, model, Some(obligations))?;
-            }
-        }
+        self.quote_gate_for_model(plan.commands.iter().map(|c| &c.action), now, model, Some(obligations))?;
         self.check_risk_at(risk, now, obligations, active).map(Some)
     }
 
