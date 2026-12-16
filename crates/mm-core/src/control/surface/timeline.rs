@@ -1,7 +1,7 @@
 //! One bounded, process-local event tape for all frozen origins. A cached
 //! interval is a prefix reduction, never a rescaled completed observation.
 use super::{BookCut, HISTORY_BYTES, Sample};
-use crate::control::model::MarketLaw;
+use super::projection::Projection;
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, Weak, atomic::{AtomicUsize, Ordering::Relaxed}},
@@ -28,7 +28,7 @@ fn level_quantity(frame:&BookCut,depth:&Depth,s:usize,p:i64) -> Option<i64> {
 
 #[derive(Debug)]
 struct View {
-    law: Weak<MarketLaw>,
+    law: Weak<Projection>,
     boundary: Weak<Event>,
     row: Arc<Sample>,
     allocated: Arc<AtomicUsize>,
@@ -41,7 +41,7 @@ impl Drop for View {
 }
 #[derive(Debug)]
 struct RenewalView {
-    key: (u64, u64, [i64;2]),
+    key: (u64, u64, [i64;2], u64, [i64;2]),
     end: Weak<Event>,
     observed: super::Renewal,
     allocated: Arc<AtomicUsize>,
@@ -65,7 +65,6 @@ impl Event {
     }
     fn bytes(&self) -> usize {
         std::mem::size_of::<Self>()
-            + std::mem::size_of::<[u128; 2]>()
             + match self {
                 Self::Frame(b, d, ..) => b.level_count() * 16 + d.len() * 64,
                 Self::Trade(..) => 0,
@@ -74,35 +73,24 @@ impl Event {
 }
 #[derive(Default, Clone, Debug)]
 pub(super) struct Timeline {
-    pub(super) law: Option<Arc<MarketLaw>>,
+    pub(super) law: Option<Arc<Projection>>,
     events: imbl::Vector<Arc<Event>>,
     bytes: usize,
     cached: Arc<AtomicUsize>,
-    totals: [u128; 2],
-    prefix: imbl::Vector<[u128; 2]>,
 }
 impl Timeline {
     pub(super) fn clear(&mut self) {
         self.bytes = 0;
         self.events = Default::default();
-        self.prefix = Default::default();
-        self.totals = [0; 2];
     }
     fn push(&mut self, e: Event) {
         if self.events.back().is_some_and(|v| v.time() > e.time()) {
             self.clear();
         }
-        // Counts are strictly before the event, so a trade exactly
-        // on a boundary belongs only to the interval starting there.
-        self.prefix.push_back(self.totals);
-        if let Event::Trade(_, side, _, n, _) = &e {
-            self.totals[*side] += *n as u128;
-        }
         self.bytes += e.bytes();
         self.events.push_back(Arc::new(e));
         while self.bytes > HISTORY_BYTES {
             if let Some(old) = self.events.pop_front() {
-                self.prefix.pop_front();
                 self.bytes -= old.bytes();
             } else {
                 break;
@@ -150,7 +138,7 @@ impl Timeline {
         if self.events.front().is_none_or(|e| e.time() > start)
             || self.events.back().is_none_or(|e| e.time() < end) { return Ok(None); }
         let (lo, hi) = (self.index(start), self.index(end));
-        let key = (start,end,row.last.price);
+        let key = (start,end,row.last.price,row.lag,row.last.depth);
         let boundary = Arc::downgrade(&self.events[hi]);
         let mut origin = self.index(row.start.at);
         while matches!(self.events.get(origin).map(AsRef::as_ref),Some(Event::Trade(t,..)) if *t == row.start.at) {
@@ -169,17 +157,37 @@ impl Timeline {
         }
         work.charge(hi-lo+1)?;
         let mut next = super::Renewal::default();
-        for i in lo..hi {
-            if (i-lo) % 32 == 0 && deadline.is_some_and(|t| std::time::Instant::now() >= t) {
+        // A replacement joins behind the displayed quantity at T+L.
+        // Never transfer a prior depth minimum or pre-arrival service.
+        next.entry = row.last.depth.map(Some);
+        for (offset, event) in self.events.focus().narrow(lo..hi).into_iter().enumerate() {
+            if offset % 32 == 0 && deadline.is_some_and(|t| std::time::Instant::now() >= t) {
                 return Err("Unknown: conditional execution deadline".into());
             }
-            match self.events[i].as_ref() {
-                Event::Trade(t,s,p,n,ordered) => next.tails[*s].record_carry(*t-start,*s,*p,row.last.price[*s],*n as f64,*ordered),
+            match event.as_ref() {
+                Event::Trade(t,s,p,n,ordered) => {
+                    next.volume[*s] += *n as f64;
+                    let age = *t-start;
+                    next.tails[*s].record_carry(age,*s,*p,row.last.price[*s],*n as f64,*ordered);
+                    if age < row.lag {
+                        // Need a new depth observation after intervening service.
+                        next.entry[*s] = None;
+                    } else {
+                        next.fresh[*s].record_carry(age,*s,*p,row.last.price[*s],*n as f64,*ordered);
+                    }
+                }
                 Event::Frame(b,depth,..) => {
                     for side in 0..2 {
                         // Once vanished, later displayed size joins behind the survivor.
                         let tail = &mut next.tails[side];
-                        match level_quantity(b,depth,side,row.last.price[side]) {
+                        let size = level_quantity(b,depth,side,row.last.price[side]);
+                        if b.at-start < row.lag {
+                            let passive = (row.last.price[side]-b.price[1-side])*super::sign(side) < 0;
+                            next.entry[side] = size.filter(|_| passive);
+                        } else {
+                            next.fresh[side].pending.observe(size);
+                        }
+                        match size {
                             Some(q) => tail.pending.observe(Some(q)),
                             None => { tail.carry_gap_at.get_or_insert(tail.carry.at); }
                         }
@@ -189,7 +197,6 @@ impl Timeline {
                 }
             }
         }
-        for s in 0..2 { next.volume[s] = (self.prefix[hi][s]-self.prefix[lo][s]) as f64; }
         if let Some(mut slot) = cache.and_then(|c| c.try_lock().ok()) {
             *slot = None;
             let bytes = std::mem::size_of::<RenewalView>();
@@ -256,7 +263,7 @@ impl Timeline {
         let law = Arc::downgrade(self.law.as_ref()?);
         let coordinates = cached.as_ref().filter(|(_, prior)| prior.ptr_eq(&law))
             .map(|(public, _)| public.x);
-        if let Some((public, _)) = cached
+        if let Some((public, _)) = cached.as_ref()
             && public.start.cancel == cancel && public.start.amend == amend
         {
             let current = coordinates.is_some();
@@ -267,7 +274,7 @@ impl Timeline {
                 && (0..2).all(|s| working[s].is_none_or(|p| public.start.working[s] == Some(p))
                     && (super::BASE..super::GRID-1).all(|k| !b.needs_structure(s,k)
                         || b.same_anchor(&public.start,s,k)));
-            if exact && current { return Some(public); }
+            if exact && current { return Some(public.clone()); }
             // An anchor permutation changes no event or queue evolution.
             // Read all source slots from the immutable view before replacing
             // any destination. A missing price requires the full event tape.
@@ -349,12 +356,33 @@ impl Timeline {
             cancel.unwrap_or(lag), h, h+lag, h+x];
         times.sort_unstable();
         let mut next = 0;
+        // Physical queue service depends on price and prefix clocks,
+        // not on a slot number. Replay only uncovered unique prices.
+        // Copy complete columns after advance() has frozen all boundaries.
+        let source = cached.as_ref().map(|(view,_)| view.as_ref()).filter(|v|
+            v.start.cancel == cancel && v.start.amend == amend);
+        let mut active = [0u16;2];
+        let mut copies = [[None; super::GRID];2];
+        for s in 0..2 {
+            for k in 0..row.start.anchors(s) {
+                let px = prices[s][k];
+                if let Some(j) = (0..k).find(|&j| prices[s][j] == px) {
+                    copies[s][k] = Some((false,j));
+                } else if let Some(v) = source
+                    && let Some(j) = (0..v.start.anchors(s)).find(|&j| v.start.px(s,j) == px) {
+                    copies[s][k] = Some((true,j));
+                } else {
+                    active[s] |= 1u16 << k;
+                }
+            }
+        }
         let mut book = start;
-        for index in lo..=limit {
-            if (index-lo) % 32 == 0 && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        // Sequential leaf traversal avoids re-descending the persistent
+        // tree for every event of every overlapping interval.
+        for (offset,entry) in self.events.focus().narrow(lo..=limit).into_iter().enumerate() {
+            if offset % 32 == 0 && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
                 return None;
             }
-            let entry = &self.events[index];
             let t = entry.time();
             let age = t - r.start.at;
             if next < times.len() && age >= times[next] {
@@ -365,21 +393,23 @@ impl Timeline {
                 break;
             }
             match entry.as_ref() {
-                Event::Trade(_, s, p, n, ordered) => row.print_at(t, *s, *p, *n as f64, book.mid(),*ordered,price),
+                Event::Trade(_, s, p, n, ordered) => row.print_at(t, *s, *p, *n as f64, book.mid(),*ordered,price,active),
                 Event::Frame(frame, depth, ..) => {
-                    row.depth_at(t, |s,p| level_quantity(frame,depth,s,p), price);
+                    row.depth_at(t, |s,_,p| level_quantity(frame,depth,s,p),price,active);
                     book = frame;
                 }
             }
         }
         if row.last.at == 0 { return None; }
-        let hold = r.start.at + h;
-        for (i, begin) in [hold + lag, hold].into_iter().enumerate() {
-            let offset = self.index(begin);
-            for s in 0..2 {
-                row.release[s].volume[i] = (self.prefix[limit][s] - self.prefix[offset][s]) as f64;
+        for s in 0..2 {
+            for k in 0..row.start.anchors(s) {
+                if let Some((cached,j)) = copies[s][k] {
+                    row.leg[s][k] = if cached { source?.leg[s][j] } else { row.leg[s][j] };
+                }
             }
         }
+        // print_at already counted [H,H+R) and [H+lag,H+R) on
+        // the same pass as its queue traces, including equal-time prints.
         self.store_interval(cache,boundary,row)
     }
 

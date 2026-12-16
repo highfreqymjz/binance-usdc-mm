@@ -241,6 +241,19 @@ impl ExactSizeIterator for Iter<'_> {}
 impl std::iter::FusedIterator for Iter<'_> {}
 
 impl super::Levels {
+    /// One-based position where a missing price would enter the ladder.
+    /// Used only to invalidate dependent external prefixes.
+    pub(crate) fn insertion_rank(&self, price: i64, descending: bool) -> usize {
+        let mut node = self.map.0.as_deref();
+        let mut rank = 1;
+        while let Some(n) = node {
+            let (first, last) = n.children(descending);
+            if price == n.price { return rank + count(first); }
+            if (price > n.price) == descending { node = first.as_deref(); }
+            else { rank += 1 + count(first); node = last.as_deref(); }
+        }
+        rank
+    }
     /// One-based raw rank and displayed quantity at a particular price.
     pub(crate) fn rank(&self, price: i64, descending: bool) -> Option<(usize, i64)> {
         let mut node = self.map.0.as_deref()?;

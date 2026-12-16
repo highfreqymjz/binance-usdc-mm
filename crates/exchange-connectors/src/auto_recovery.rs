@@ -1480,7 +1480,8 @@ enum RefreshStage {
 /// funding or exchange rules are read, and
 /// nothing is applied to the kernel but the renewed health or the latch.
 /// The invariants: a difference latches `account_refresh_required` and
-/// escalates. Own activity discards the wave without renewal. Other cursor
+/// escalates. A single matched ORDER confirmation can join a read wave
+/// after a new private fence. Other own activity invalidates the reads. Other cursor
 /// changes escalate. A stable wave waits for a private frame
 /// after the reads, as a full cycle does; nothing is renewed while a full
 /// reconciliation is needed (`refresh_refusal`); and the renewed health
@@ -1496,6 +1497,7 @@ pub struct Refresh {
     mark: Option<i64>,
     cursors_before: Option<BTreeMap<String, u64>>,
     transport_after_reads: Option<u64>,
+    delta_joined: bool,
     answers: Answers,
 }
 impl Refresh {
@@ -1510,6 +1512,7 @@ impl Refresh {
             mark: None,
             cursors_before: None,
             transport_after_reads: None,
+            delta_joined: false,
             answers: vec![],
         }
     }
@@ -1539,6 +1542,31 @@ impl Refresh {
             .ok_or("pre-read cursors absent")?;
         let after = account_cursors(engine.state());
         if after != *before {
+            // A delayed balance report can corroborate the already
+            // booked fill. Never cross a second account change or a
+            // fill/order cursor. Fresh reads still supply all margins.
+            let key = "private/ACCOUNT_UPDATE";
+            let state = engine.state();
+            if !self.delta_joined && state.health.is_none() && state.halted.is_empty()
+                && !session.account_update_pending()
+                && let Some(n) = before.get(key).copied().unwrap_or(0).checked_add(1)
+                && after.get(key) == Some(&n)
+                && before.iter().all(|(k,v)| k == key || after.get(k) == Some(v))
+                && after.keys().all(|k| k == key || before.contains_key(k))
+                && let Some(packet) = session.paired_delta(n)
+                && let Some(account) = self.account.observed.as_ref()
+                && binance_account::matches_observation(session.binding(), state, packet, account).is_ok_and(|v| v)
+                && let Some((_,hash)) = state.source_sequences.get(key)
+            {
+                self.hashes.push(hash.clone());
+                self.delta_joined = true;
+                self.cursors_before = Some(after);
+                if matches!(self.stage,RefreshStage::Commit) {
+                    self.transport_after_reads = Some(request_private_cut(engine,session));
+                    return Ok(Some(RefreshProgress::Pending));
+                }
+                return Ok(None);
+            }
             self.stage = RefreshStage::Done;
             let state = engine.state();
             // Own order and fill reports during the reads are a
@@ -1673,6 +1701,10 @@ impl Refresh {
                 }
                 if let Some(progress) = self.read_conflict(engine, session, now)? {
                     return Ok(progress);
+                }
+                if session.account_update_pending() {
+                    self.stage = RefreshStage::Done;
+                    return Ok(RefreshProgress::Retry);
                 }
                 let before = self.cursors_before.as_ref().ok_or("pre-read cursors absent")?;
                 let transport_after = self

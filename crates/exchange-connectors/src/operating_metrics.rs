@@ -254,6 +254,8 @@ fn bit(gap: Gap) -> u32 {
 /// What held between two observations.
 #[derive(Clone, Copy, Default)]
 struct Held {
+    desired_dual: Option<bool>,
+    desired_until_ns: u64,
     authorized: bool,
     quotes: [Quote; 2],
     /// Causes that hold for each empty side.
@@ -433,6 +435,9 @@ struct Totals {
     single_resting_ns: u64,
     no_resting_ns: u64,
     // Disjoint wall-time cells (bid, ask, positive applied decision).
+    dual_by_position: BTreeMap<(bool, &'static str, &'static str, Option<bool>), u64>,
+    desired_dual_ns: u64,
+    desired_known_ns: u64,
     joint_quotes: BTreeMap<(&'static str,&'static str,bool),u64>,
     positive_no_resting_ns: u64,
     interval_views: u64,
@@ -699,6 +704,13 @@ impl Totals {
                 .copied().unwrap_or("unattributed"),
         };
         if dt>0 {
+            let key = (held.position_abs != 0, state(BID), state(ASK), held.desired_dual);
+            let duration = self.dual_by_position.entry(key).or_default();
+            *duration = duration.saturating_add(dt);
+            if let Some(dual) = held.desired_dual {
+                self.desired_known_ns = self.desired_known_ns.saturating_add(dt);
+                if dual { self.desired_dual_ns = self.desired_dual_ns.saturating_add(dt); }
+            }
             let cell=self.joint_quotes.entry((state(BID),state(ASK),held.positive_b)).or_default();
             *cell=cell.saturating_add(dt);
         }
@@ -753,6 +765,7 @@ impl Totals {
         let both = self.both_resting_ns;
         let any = both.saturating_add(self.single_resting_ns);
         for (key,n,d) in [
+            ("desired_dual_ppm",self.desired_dual_ns,self.desired_known_ns),
             ("both_resting_ppm",both,self.authorized_ns),
             ("single_resting_ppm",self.single_resting_ns,self.authorized_ns),
             ("no_resting_ppm",self.no_resting_ns,self.authorized_ns),
@@ -926,6 +939,8 @@ impl Totals {
         put("reverse_refill_count", i128::from(self.reverse_refill_count));
         put("reverse_closed_before_refill", i128::from(self.reverse_closed_before_refill));
         put("pair_funding_refused", i128::from(self.pair_funding_refused));
+        put("desired_dual_ns",i128::from(self.desired_dual_ns));
+        put("desired_known_ns",i128::from(self.desired_known_ns));
         put("both_resting_ns", i128::from(self.both_resting_ns));
         put("both_present_ns", i128::from(self.both_present_ns));
         put("none_present_ns", i128::from(self.none_present_ns));
@@ -1287,6 +1302,8 @@ pub struct OperatingStatus {
     /// Bid, Ask, applied positive decision, elapsed ns. Each authorized
     /// nanosecond belongs to exactly one cell, including pending writes.
     pub peer_delivery: serde_json::Value,
+    /// Inventory held, bid, ask, identified dual intent, elapsed ns.
+    pub run_dual_by_position: Vec<(bool, &'static str, &'static str, Option<bool>, u64)>,
     pub run_joint_quotes: Vec<(&'static str,&'static str,bool,u64)>,
     pub run_depth_unknown_ns: BTreeMap<&'static str, u64>,
     pub feature_calibration: serde_json::Value,
@@ -1512,9 +1529,17 @@ impl OperatingMetrics {
         let now_ns = now_ns.max(state.clock_ns).max(self.last_ns);
         self.note_depth(state, now_ns);
         let dt = now_ns - self.last_ns;
-        self.last_ns = now_ns;
         let held = self.held;
-        self.each(|totals| totals.accrue(&held, dt));
+        let valid = held.desired_until_ns.saturating_sub(self.last_ns).min(dt);
+        self.last_ns = now_ns;
+        self.each(|totals| {
+            if held.desired_dual.is_some() && valid < dt {
+                totals.accrue(&held, valid);
+                totals.accrue(&Held { desired_dual: None, ..held }, dt - valid);
+            } else {
+                totals.accrue(&held, dt);
+            }
+        });
         let changed = state.sequence != self.sequence;
         if changed {
             // Attribute each observed aggregate once to the PREVIOUS
@@ -2340,6 +2365,11 @@ impl OperatingMetrics {
                 })));
         }
         self.held = Held {
+            desired_until_ns: state.last_decision.as_ref().map_or(0, |r| r.review_ns),
+            desired_dual: state.last_decision.as_ref()
+                .filter(|r| r.review_ns > now_ns && state.protective_cancel_ttl_ns.is_none()
+                    && state.halted.is_empty() && matches!(r.decision.choice, Choice::Baseline | Choice::Candidate(_)))
+                .and_then(|r| r.decision.desired_state.as_ref()).map(|target| target.dual()),
             authorized,
             quotes: [seen[ASK].0, seen[BID].0],
             causes,
@@ -2955,6 +2985,8 @@ impl OperatingMetrics {
             window_depth_unknown_ns: self.window.depth_reason_ns.clone(),
             run_depth_unknown_ns: self.run.depth_reason_ns.clone(),
             peer_delivery:state.peer_delivery_metrics(),
+            run_dual_by_position: self.run.dual_by_position.iter()
+                .map(|(&(held,b,a,d),&ns)| (held,b,a,d,ns)).collect(),
             run_joint_quotes: self.run.joint_quotes.iter().map(|(&(b,a,p),&ns)|(b,a,p,ns)).collect(),
             feature_calibration: if emergency { serde_json::Value::Null } else { state.scale_metrics() },
             latest_scan: self.run.latest_scan,
@@ -3065,4 +3097,24 @@ fn continuous_coverage_and_economics_use_matching_units() {
     assert!(out.contains(&("maker_per_resting_second_18",2_000_000_000_000_000_000)));
     assert!(out.contains(&("net_wealth_per_notional_ppb",-1_000_000)));
     assert!(!out.iter().any(|(k,_)| *k=="inventory_both_resting_ppm"));
+}
+
+
+#[test]
+fn dual_time_partitions_authorized_intervals_once() {
+    let mut t = Totals::default();
+    let mut h = Held { desired_dual: Some(true), quotes: [Quote::Resting, Quote::Changing],
+        ..Held::default() };
+    t.accrue(&h, 17);
+    h.authorized = true;
+    t.accrue(&h, 5);
+    h.position_abs = 1;
+    h.quotes[BID] = Quote::Resting;
+    t.accrue(&h, 3);
+    h.desired_dual = None;
+    h.quotes = [Quote::Empty;2];
+    t.accrue(&h, 7);
+    assert_eq!(t.dual_by_position.values().sum::<u64>(), 15);
+    assert_eq!(t.dual_by_position[&(false, "changing", "resting", Some(true))], 5);
+    assert_eq!((t.desired_dual_ns,t.desired_known_ns,t.both_resting_ns), (8,8,3));
 }

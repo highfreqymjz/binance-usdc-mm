@@ -207,7 +207,7 @@ fn disjoint_paths_match_only_the_forecast_clocks() {
     let query = surface.window_at(b.clone(), h, lag, release, &mut excluded, x, None, None).unwrap();
     assert_eq!(query.paths(), 2);
     let request = [lag,h,release/2];
-    assert_eq!(surface.supported_clocks(&b,request,request,|_,_| true).get(1).copied(),Some([lag,h,release]));
+    assert_eq!(surface.supported_clocks(&b,request,request,|_,_| true).first().copied(),Some([lag,h,release]));
     assert_eq!(surface.supported_clocks(&b,request,request,|_,_| false).first().copied(),None);
     assert_eq!(surface.supported_clocks(&b,[lag*2,h,release],request,|_,_| true).first().copied(),None);
     assert!(surface.window_at(b, h, lag, release / 2, &mut excluded, x, None, None).is_err());
@@ -340,7 +340,8 @@ fn condition_cut(
         let mut excluded = [0;5];
         let mut audit = opening.as_deref().copied();
         match surface.window_at(probe,h,lag,r,&mut excluded,x,audit.as_mut(),deadline) {
-          Err("Unknown: conditional execution deadline") => return Err("Unknown: conditional execution deadline".into()),
+          Err(reason @ ("Unknown: conditional execution deadline" | "Unknown: conditional service reconstruction")) =>
+              return Err(reason.into()),
           Err(reason) => { missing.get_or_insert(reason); continue; }
           Ok(q) => {
             if let (Some(output), Some(input)) = (opening.as_deref_mut(), audit) {
@@ -558,7 +559,13 @@ fn prepare(
                 return Err("Unknown: surface lacks active depth cut".into());
             }
         }
-        evidence.conditional_book = c.display_ambiguous;
+        // External quantity is monotone in own display at each price.
+        // Equal endpoint ladders prove equality throughout the funded sweep.
+        // observe_book independently censors ambiguous feature prefixes.
+        let independent = c.display_ambiguous && c.depth.full() && c.features.is_some()
+            && external_book(c.book, c.book.receive_ns, c.ladder_lots, c.display_certain)
+                .is_ok_and(|other| other.levels == b.levels);
+        evidence.conditional_book = c.display_ambiguous && !independent;
         if !native_only && c.features.is_none() && c.display_ambiguous {
             conditional_features = m.market.features.iter().map(|feature| match feature {
                 super::model::MarketFeature::Intercept => Some(1.),
@@ -752,6 +759,13 @@ fn prepare(
             // A dependent child is still local. Reserve its side without
             // assigning venue fills to a command which has never left.
             evidence.locked_side[s] = true;
+            // Waiting has no current venue service. Include the funded
+            // successor in capital through dependency resolution.
+            let total = pending.post.map(|(_,_,n)| n).or(pending.amend.map(|(_,n)| n));
+            if let Some(n) = total {
+                q.pending_amend_remaining[s] = q.pending_amend_remaining[s]
+                    .max(n.saturating_sub(pending.booked_filled_lots).max(0));
+            }
             continue;
         }
         if std::mem::replace(&mut evidence.locked_side[s], true) {
@@ -807,7 +821,8 @@ fn prepare(
                 c.earliest_funding_ns,fee_until_ns).is_ok()
         {
             let started = std::time::Instant::now();
-            evidence.renewal_paths = q.renewals(surface, service[2],evidence.locked_side,work)? as u64;
+            evidence.renewal_paths = q.renewals(surface, service[2],evidence.locked_side,
+                clock.and_then(|law| law.basis[0].rejection_share).map(|r| 1. - r), work)? as u64;
             evidence.renewal_query_ns = started.elapsed().as_nanos().try_into().unwrap_or(u64::MAX);
         }
     }
@@ -1033,7 +1048,7 @@ impl BranchValues {
     fn value(
         &mut self, index: usize, rank: usize, paths: usize,
         work: &mut dyn SolverWork,
-        compute: impl FnOnce() -> std::result::Result<Score, &'static str>,
+        compute: impl FnOnce(&mut dyn SolverWork) -> std::result::Result<Score, &'static str>,
     ) -> Result<Score> {
         let (values,offset) = self.0[index].1.page(rank,work)?;
         // Every nonzero branch visits queue pairs in the same order.
@@ -1041,7 +1056,7 @@ impl BranchValues {
         // happen before the solve and must never be stored.
         if offset == values.len() {
             work.charge(paths)?;
-            let value = compute();
+            let value = compute(work);
             if let Err("Unknown: conditional execution deadline") = value {
                 return Err("Unknown: conditional execution deadline".into());
             }
@@ -1063,11 +1078,11 @@ fn branch_values_share_only_the_same_outcome_and_rank() {
     let ask = cache.slot([None, Some(leg)], 2, &mut work).unwrap();
     assert_eq!(bid, repeated);
     assert_ne!(bid, ask);
-    let priced = || Ok(Score { gain: 2., ..Default::default() });
+    let priced = |_: &mut dyn SolverWork| Ok(Score { gain: 2., ..Default::default() });
     assert_eq!(cache.value(bid, 0, 7, &mut work, priced).unwrap().gain, 2.);
-    assert_eq!(cache.value(repeated, 0, 7, &mut work, || panic!()).unwrap().gain, 2.);
-    assert!(cache.value(bid, 1, 7, &mut work, || Err("depth")).is_err());
-    assert!(cache.value(repeated, 1, 7, &mut work, || panic!()).is_err());
+    assert_eq!(cache.value(repeated, 0, 7, &mut work, |_| panic!()).unwrap().gain, 2.);
+    assert!(cache.value(bid, 1, 7, &mut work, |_| Err("depth")).is_err());
+    assert!(cache.value(repeated, 1, 7, &mut work, |_| panic!()).is_err());
     let mut exhausted = 0usize;
     assert!(cache.value(ask, 0, 7, &mut exhausted, priced).is_err());
     assert!(cache.value(ask, 0, 7, &mut work, priced).is_ok());
@@ -1084,6 +1099,7 @@ impl Cut {
         }
         Ok(rate)
     }
+    #[cfg(test)]
     fn score(
         &mut self,
         a: Proposal,
@@ -1237,14 +1253,22 @@ impl Cut {
                         v.old = self.old[s].map(|l| (l, ranks_by_side[s]));
                         v
                     });
-                    let evaluate = || self.q.tilted(
-                        actions, self.e, self.tilt, self.placement_shift, baseline,
-                    );
+                    let evaluate = |budget: &mut dyn SolverWork| {
+                        if baseline.is_some() && self.q.bounded_post(actions) {
+                            self.q.opening_interval(actions,self.e,self.tilt,self.placement_shift,budget)
+                                .map_err(|reason| if budget.time_left().is_some_and(|d| d.is_zero())
+                                    || reason == "Unknown: conditional execution deadline" {
+                                    "Unknown: conditional execution deadline"
+                                } else { "Unknown: incomplete opening support" })
+                        } else {
+                            self.q.tilted(actions,self.e,self.tilt,self.placement_shift,baseline)
+                        }
+                    };
                     let score = if let Some(slot) = slot {
                         self.branches.value(slot, rank, self.q.paths(), work, evaluate)?
                     } else {
                         work.charge(self.q.paths())?;
-                        evaluate()?
+                        evaluate(work)?
                     };
                     let w = mass * (p * r);
                     if w == 0. { return Err("Unknown: joint execution probability underflow".into()); }
@@ -1596,6 +1620,24 @@ fn record_moments(evidence: &mut ScanEvidence, score: &Score) {
         .then(|| probabilities.map(|v| (v * 1e6).round() as u64));
 }
 
+// Use the conditional answer law only while its survival is identified.
+// Missing dependence is bounded without redistributing its probability.
+fn pending_mixture(applied: Interval, rejected: Interval, share: Option<f64>) -> Result<Interval> {
+    let Some(p) = share else { return Ok(applied.hull(rejected)); };
+    if !(0.0..=1.0).contains(&p) { return Err("Unknown: pending rejection share".into()); }
+    applied.mul(Interval::point(1.).sub(Interval::point(p))?)?.add(rejected.scale(p)?)
+}
+
+#[test]
+fn pending_rejection_has_mass_only_when_identified() {
+    let applied = Interval::point(-1.);
+    let rejected = Interval::point(3.);
+    let mix = pending_mixture(applied, rejected, Some(0.5)).unwrap();
+    assert!(mix.contains(1.) && mix.lower > 0.);
+    assert_eq!(pending_mixture(applied,rejected,None).unwrap(), applied.hull(rejected));
+    assert!(pending_mixture(applied,rejected,Some(f64::NAN)).is_err());
+}
+
 fn funding_refusal(reason: &str) -> bool {
     matches!(reason, "reachable prefix exceeds equity"
         | "contingent loss exceeds authorized resources")
@@ -1782,11 +1824,10 @@ pub(crate) fn select(
                 stats.uncovered += 1;
                 continue;
             };
-            // The new generation needs an identified entry response.
-            // Tail service sizes a surviving order, but cannot establish
-            // its fill-conditional mark in [ACK,H). An old generation's
-            // pre-amend fill cannot establish the successor's mark either.
-            if profile.max_hold == 0 {
+            // An inventory-reducing order can join the queue in H and
+            // first execute during R. Its H forecast remains zero. Reprice
+            // the actual rank, survivor, fees and capital before admission.
+            if max_service == 0 {
                 stats.uncovered += 1;
                 evidence.no_service_by_side[s] += 1;
                 result.coverage.no_service += 1;
@@ -1964,6 +2005,17 @@ pub(crate) fn select(
             }
         }
     }
+    // When only one side is live, completing the book with Keep on
+    // that side takes a single command. Price it before any replacement
+    // of the existing queue, including warm-start and paired amendments.
+    if let [Some(_), None] | [None, Some(_)] = resting {
+        let vacant = usize::from(resting[0].is_some());
+        if let Some(i) = candidates.iter().position(|p| p[1-vacant].is_none()
+            && p[vacant].is_some_and(|m| m.new.is_some())) {
+            let completion = candidates.remove(i);
+            candidates.insert(0, completion);
+        }
+    }
     result.coverage.pairs = seeds.len() as u64;
     candidates.extend(cancels);
     // Bounded diagnostic prefix. The optimizer may visit more rows.
@@ -1983,8 +2035,8 @@ pub(crate) fn select(
     let mut joint_rank = [[f64::NEG_INFINITY; GRID]; GRID];
     let mut admitted = [false; TRACE_ROWS];
     let mut priced_rate = [f64::NEG_INFINITY; TRACE_ROWS];
-    // Either command can be the only leg in force throughout the exposure.
-    // Price that case once, including its own rejection and release branches.
+    // Only cache successful legal prefix checks within this immutable cut.
+    let mut prefix_checks = [Vec::new(), Vec::new()];
     let mut singles: [Vec<(Move, Option<(bool,f64)>)>; 2] = [Vec::new(), Vec::new()];
     let mut volume: f64 = 0.;
     let mut inventory_time = None::<f64>;
@@ -2086,6 +2138,19 @@ pub(crate) fn select(
             });
             match funded {
                 Ok(Some(point)) => {
+                    // The joint funding boundary can be tighter than
+                    // either independent cap. Compare the adjacent refill
+                    // opportunities on each side and together. These are
+                    // proposals only; no residual amount is mandated.
+                    let refill = [0,1].map(|s| point[s].saturating_sub(lo[s]).max(lo[s]));
+                    if refill != point {
+                        sizes.push(refill);
+                        for s in order {
+                            let mut one = point;
+                            one[s] = refill[s];
+                            sizes.push(one);
+                        }
+                    }
                     sizes.push(point);
                     evidence.margin_proposals += 1;
                 }
@@ -2161,9 +2226,9 @@ pub(crate) fn select(
             // Include mixed cancel/quote decisions without requiring either
             // standalone action to make money.
             for s in order {
-                if let Some(&(cancel, Some(_))) = singles[s].iter().find(|(m, _)| m.new.is_none()) {
-                    for &(other, value) in &singles[1-s] {
-                        if value.is_none() || (s == 1 && other.new.is_none()) { continue; }
+                if let Some(&(cancel, _)) = singles[s].iter().find(|(m, _)| m.new.is_none()) {
+                    for &(other, _) in &singles[1-s] {
+                        if s == 1 && other.new.is_none() { continue; }
                         let mut plan = single(s, cancel);
                         plan[1-s] = Some(other);
                         if !candidates.contains(&plan) { candidates.push(plan); }
@@ -2191,7 +2256,7 @@ pub(crate) fn select(
             if result.choice.is_some()
                 && (work.remaining() == 0
                     || work.time_left().is_some_and(|t| {
-                        t <= work.elapsed()
+                        (result.coverage.pairs_valued > 0 || bid.is_none() || ask.is_none()) && t <= work.elapsed()
                             / u32::try_from(result.coverage.visited).unwrap_or(u32::MAX)
                     }))
             {
@@ -2336,37 +2401,112 @@ pub(crate) fn select(
                 if invariant {
                     evidence.pending_invariant += 1;
                 } else {
-                    // In the absence of ACK probabilities, admit a fresh
-                    // sibling only if its entire reachable envelope improves
-                    // on Keep. A rejection is exactly Keep in each branch.
+                    // A locally waiting child is locked and funded but
+                    // has no exchange service. Only a live dependency
+                    // requires conditional outcome integration.
                     let bounds = (|| -> Result<Interval> {
-                        let [pending] = c.pending.as_slice() else {
-                            return Err("Unknown: multiple unresolved generations".into());
-                        };
+                        let mut live = c.pending.iter().filter(|p|
+                            !p.waiting && evidence.pending_dependency[usize::from(p.side < 0)]);
+                        let pending = live.next().ok_or("Unknown: conditional book evidence")?;
                         let s = usize::from(pending.side < 0);
-                        if evidence.conditional_book || pending.amend.is_some()
-                            || pending.waiting || cut.old[1-s].is_some() || a[s].is_some()
-                            || pending.booked_filled_lots != 0
-                        {
-                            return Err("Unknown: pending generation support".into());
+                        if evidence.conditional_book || live.next().is_some() || a[s].is_some() {
+                            return Err("Unknown: no independently writable side".into());
                         }
                         let old = cut.old[s].ok_or("Unknown: pending generation")?;
-                        let post = a[1-s].and_then(|m| m.new).ok_or("Unknown: pending sibling")?;
-                        let reject = cut.outcomes[0].0.ok_or("Unknown: command rejection share")?;
-                        cut.q.pending_post_bounds(s, old, post, cut.e, cut.tilt,
-                            cut.placement_shift[1-s], work)?.scale(1. - reject)
+                        // Previously booked fills are in inventory. At the same
+                        // price the old and reset FIFO share service, with
+                        // distinct residual caps. An exhausted successor is
+                        // already covered by the absence branch.
+                        let successor = if let Some((px, total)) = pending.amend {
+                            let n = total.saturating_sub(pending.booked_filled_lots).max(0);
+                            if n == 0 { None }
+                            else if px == b.px(s, old.k) { Some(Leg { n, ..old }) }
+                            else {
+                                let k = cut.q.supported_anchor(s,px)
+                                    .ok_or("Unknown: pending successor anchor")?;
+                                let fee = maker.split_lot(px).ok_or("Unknown: successor fee")?.upper;
+                                Some(Leg { k, n, fee })
+                            }
+                        } else { None };
+                        let side = 1-s;
+                        let change = a[side].ok_or("Unknown: missing sibling action")?;
+                        let incumbent = cut.old[side];
+                        let kind = if change.new.is_none() { 1 } else if incumbent.is_some() { 2 } else { 0 };
+                        let (reject,terminate) = cut.outcomes[kind];
+                        let reject = reject.ok_or("Unknown: sibling rejection probability")?;
+                        let stop = if kind == 2 { terminate.ok_or("Unknown: sibling termination probability")? } else { 0. };
+                        if !(0.0..=1.).contains(&reject) || !(0.0..=1.-reject).contains(&stop) {
+                            return Err("Unknown: sibling command law".into());
+                        }
+                        let mut conditional = |generation: Leg, next: Option<Leg>| -> Result<Interval> {
+                            let mut integrated = None::<Interval>;
+                            for (rank,weight) in cut.queue[side].iter() {
+                                if weight == 0. { continue; }
+                                let mut envelope = |mut sibling: Move| -> Result<Interval> {
+                                    sibling.old = incumbent.map(|leg|(leg,rank));
+                                    let mut bound = cut.q.pending_action_bounds(s,generation,next,sibling,
+                                        cut.e,cut.tilt,cut.placement_shift[side],work)?;
+                                    if let Some(new) = next && new != generation {
+                                        bound = bound.hull(cut.q.pending_action_bounds(s,new,None,sibling,
+                                            cut.e,cut.tilt,cut.placement_shift[side],work)?);
+                                    }
+                                    Ok(bound)
+                                };
+                                let keep = if incumbent.is_some() { envelope(Move::default())? }
+                                    else { Interval::point(0.) };
+                                // A rejection leaves both actions identical.
+                                let mut gain = Interval::point(0.);
+                                if reject + stop < 1. {
+                                    gain = envelope(change)?.sub(keep)?.scale(1.-reject-stop)?;
+                                }
+                                if stop > 0. {
+                                    let terminal = Move { change:true, termination:true, ..Default::default() };
+                                    gain = gain.add(envelope(terminal)?.sub(keep)?.scale(stop)?)?;
+                                }
+                                integrated = Some(if cut.robust_fifo[side] {
+                                    integrated.map_or(gain,|prior| prior.hull(gain))
+                                } else {
+                                    integrated.unwrap_or(Interval::point(0.)).add(gain.scale(weight)?)?
+                                });
+                            }
+                            integrated.ok_or_else(|| "Unknown: sibling rank support".into())
+                        };
+                        let applied = conditional(old,successor)?;
+                        let op = if pending.post.is_some() { 0 } else if pending.amend.is_some() { 2 } else { 1 };
+                        let share = m.execution.confirmation_latency.as_ref().and_then(|law| {
+                            let basis = &law.basis[op];
+                            let sent = pending.sent_ns?;
+                            if pending.booked_filled_lots != 0 || sent > c.now_ns
+                                || basis.rejection_source != super::model::ShareSource::OwnAnswers
+                                || !basis.outcome_share_known { return None; }
+                            let origin = if basis.local_samples == 0 { sent } else { pending.decision_ns };
+                            let age = c.now_ns.checked_sub(origin)? as f64 * 1e-9;
+                            law.unanswered_rejection(op, age)
+                        });
+                        // A rejected Post never occupied the queue. A rejected
+                        // Cancel/Amend retains the original rank law, already
+                        // integrated in score. Termination and partial service
+                        // remain inside the non-rejection envelope.
+                        let rejected = if op == 0 && share != Some(0.) && pending.booked_filled_lots == 0 {
+                            conditional(Leg { n: 0, ..old },None)?
+                        } else { score };
+                        // A booked Post fill rules out outright rejection.
+                        // Its remaining queue may still terminate or fill.
+                        if op == 0 && pending.booked_filled_lots > 0 { Ok(applied) }
+                        else { pending_mixture(applied, rejected, share) }
                     })();
                     if work.refused_since(before) {
                         if finish(work, result) { break 'search; }
                         return Err("Unknown: pending branch work".into());
                     }
-                    if let Ok(range) = bounds && range.lower > 0. && score.lower > 0. {
-                        score = score.hull(range);
+                    if let Ok(range) = bounds && range.lower > 0. {
+                        score = range;
                         // A pending fill can alter the capital path as well
                         // as cash. Bound all inventory between the two
                         // one-sided extremes over H and both release spans.
                         value = score.lower;
                         let remaining = [0, 1].map(|s| cut.old[s].map_or(0, |x| x.n)
+                            .max(cut.q.pending_amend_remaining[s])
                             .max(a[s].and_then(|x| x.new).map_or(0, |x| x.n)) as f64);
                         let held = cut.e.inventory as f64;
                         let reserved = super::surface::capital_lots(held, remaining);
@@ -2380,7 +2520,8 @@ pub(crate) fn select(
                             + (spans - 1.) * release as f64 * extreme;
                         let upper = (h as f64 + cut.capital_share * lot_ns) * 1e-9;
                         if !upper.is_finite() || upper <= 0. { return Err("Unknown: pending capital envelope".into()); }
-                        rate = rate.min(value/upper);
+                        rate = value/upper;
+                        moments.gain = value;
                         evidence.pending_robust += 1;
                     } else {
                         evidence.pending_deferred += 1;
@@ -2410,8 +2551,10 @@ pub(crate) fn select(
             }
             evidence.legal += 1;
             if let Some(flag) = admitted.get_mut(index) { *flag = true; }
-            // An isolated execution must be legal and priceable. Its sign
-            // is diagnostic only. Command outcome branches own the economics.
+            // integrate_ranks already prices every positive-mass dispatch,
+            // rejection and termination branch. An independent order's
+            // forecast is diagnostic. Its legal prefixes remain mandatory,
+            // even for zero estimated probability.
             let mut legs = [None;2];
             let mut standalone = [None;2];
             let mut standalone_gain = [None; 2];
@@ -2419,35 +2562,29 @@ pub(crate) fn select(
                 let mut safe = true;
                 for s in 0..2 {
                     let leg = a[s].unwrap();
-                    let ok = if let Some((_, ok)) = singles[s].iter().find(|(p, _)| *p == leg) {
-                        *ok
-                    } else {
+                    let priced = singles[s].iter().find(|(p, _)| *p == leg).and_then(|x| x.1);
+                    let Some((positive, gain)) = priced else {
+                        if prefix_checks[s].contains(&leg) { continue; }
                         let mut one = [None; 2];
                         one[s] = Some(leg);
                         let plan = proposal(c, one, &b,s)?;
-                        if !mandate_permits(c, &plan.plan)
-                            || plan.plan.commands.len() > c.request_headroom as usize
-                            || !quota_admits(c, &plan.plan, &mut capacity)?
-                        {
-                            singles[s].push((leg, None));
+                        let permitted = mandate_permits(c, &plan.plan)
+                            && plan.plan.commands.len() <= c.request_headroom as usize
+                            && quota_admits(c, &plan.plan, &mut capacity)?;
+                        if !permitted || legal(&plan, work).is_err() {
+                            if finish(work, result) { break 'search; }
+                            if work.refused_since(before) { return Err("Unknown: prefix work".into()); }
                             evidence.pair_blocked[s] += 1;
                             safe = false;
                             break;
                         }
-                        let ok = match legal(&plan, work).and_then(|_| cut.score(one, work))
-                        {
-                            Ok((interval, leg)) => Some((leg.gain > 0. && interval.lower > 0., leg.gain)),
-                            Err(_) if finish(work, result) => break 'search,
-                            Err(reason) if work.refused_since(before) => return Err(reason),
-                            Err(_) => None,
-                        };
-                        singles[s].push((leg, ok));
-                        ok
-                    };
-                    let Some((positive, gain)) = ok else {
-                        evidence.pair_blocked[s] += 1;
-                        safe = false;
-                        break;
+                        if prefix_checks[s].len() == prefix_checks[s].capacity() {
+                            let extra = prefix_checks[s].len().max(1);
+                            super::inventory::reserve_solver_items::<Move>(work,extra)?;
+                            prefix_checks[s].try_reserve_exact(extra).map_err(|_| "Unknown: prefix cache")?;
+                        }
+                        prefix_checks[s].push(leg);
+                        continue;
                     };
                     legs[s] = Some(positive);
                     standalone[s] = fixed(gain);
@@ -2843,13 +2980,16 @@ fn opening_post_prices_reverse_service_and_terminal_risk() {
         };
         let (interval, score) = price(&mut cut, 0.25);
         assert!(interval.lower > 0.);
-        assert_eq!(score.net_cash, 0.75 * (0.5 * (2. - 0.25 - 0.25) - 0.5 * 0.25));
+        // One lot of capacity with unit Poisson intensity. Any positive
+        // service clears the reverse; zero service pays the sweep.
+        let served = 1. - (-1_f64).exp();
+        assert!((score.net_cash - 0.75 * (served * 1.75 - 0.25)).abs() < 1e-14);
         assert_eq!(score.keep_cash, 0.);
-        assert_eq!(score.remaining, 0.375);
+        assert!((score.remaining - 0.75 * (1. - served)).abs() < 1e-14);
         let audit = candidate_audit(0,[1,1,-1,0],&score,interval,[None,None]);
         assert_eq!(audit.verdict, EconomicVerdict::Eligible);
         assert_eq!(audit.execution_pico.unwrap()[..5],
-            [Some(0),None,Some(750_000_000_000),fixed(0.5),fixed(0.5)]);
+            [Some(0),None,Some(750_000_000_000),fixed(served),fixed(served)]);
         assert!(price(&mut cut, 2.).0.upper < 0.);
     });
 }

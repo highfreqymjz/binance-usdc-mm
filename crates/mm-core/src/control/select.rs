@@ -15,6 +15,7 @@ use std::borrow::Cow;
 #[derive(Clone)]
 pub struct ControlInputs<'a> {
     pub(crate) display_bound: &'a std::collections::BTreeMap<(i64, i64), i128>,
+    pub(crate) display_certain: &'a std::collections::BTreeMap<(i64, i64), i128>,
     pub(crate) display_ambiguous: bool,
     pub(crate) ladder_lots: Option<i64>,
     /// Proposal coordinates only. Never reuse a score or a queue.
@@ -448,6 +449,10 @@ pub struct DesiredState {
 }
 
 impl DesiredState {
+    pub fn dual(&self) -> bool {
+        self.quote_coordinates().iter().all(Option::is_some)
+    }
+
     pub(crate) fn quote_coordinates(&self) -> [Option<(i64, i64)>; 2] {
         std::array::from_fn(|s| self.orders.iter()
             .find(|o| usize::from(o.side < 0) == s)

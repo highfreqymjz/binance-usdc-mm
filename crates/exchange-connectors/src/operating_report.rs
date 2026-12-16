@@ -7,6 +7,7 @@
 //! read at that cut; venue-flagged Maker notional, the realized rates per
 //! elapsed second, and what cannot be attributed.
 mod outcomes;
+mod continuity;
 pub(crate) mod release;
 mod volume;
 use crate::Result;
@@ -17,6 +18,7 @@ use std::path::Path;
 
 #[derive(Serialize)]
 pub struct Report {
+    pub continuity: continuity::Continuity,
     pub post_outcomes: outcomes::PostOutcomes,
     /// Same two cuts as capital_mean_money. Position only, no claim about
     /// outstanding commands or exchange-time inventory between receipts.
@@ -123,6 +125,8 @@ pub struct CommandRow {
     /// exits, which no economic decision certifies.
     pub certificate: Option<mm_core::engine::DecisionCertificate>,
     pub exit_or_protection: bool,
+    pub protection_reason: Option<String>,
+    pub origin: mm_core::engine::CommandOrigin,
     pub status: mm_core::engine::CommandStatus,
     pub created_ns: u64,
     pub attempted_ns: Option<u64>,
@@ -431,6 +435,7 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding, evidence: Opt
         (funding_18, other_18, exact),
     )?;
     Ok(Report {
+        continuity: continuity::measure(closing_state, &commands, &execution_changes, opening.position)?,
         post_outcomes: outcomes::summarize(&commands)?,
         booked_inventory_release, inventory_release_error,
         execution_volume, execution_changes, venue_net_equity_change_18, venue_minus_ledger_pnl_18,
@@ -578,6 +583,8 @@ fn command_rows(
             order_id,
             certificate: intent.decision_certificate.clone(),
             exit_or_protection: exit,
+            protection_reason: intent.protection_reason.clone(),
+            origin: intent.origin,
             status: intent.status,
             created_ns: intent.created_ns,
             attempted_ns: intent.attempted_ns,

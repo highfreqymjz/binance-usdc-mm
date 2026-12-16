@@ -90,6 +90,31 @@ pub(crate) fn corroborates_fill(
         mm_core::recovery::equivalent_cash_agrees(state, c.money_decimals, cash, tolerance)
     }))
 }
+/// Match a delayed ORDER delta against both authoritative responses.
+/// Never infer free margin, mark or frozen orders from a wallet delta.
+pub(crate) fn matches_observation(binding: &Binding, state: &mm_core::engine::State,
+    update: &crate::private::AccountUpdate, observed: &Observation) -> Result<bool> {
+    if !corroborates_fill(binding,state,update)? { return Ok(false); }
+    let (Some([balance]),Some([position])) = (update.balances.as_deref(),update.positions.as_deref())
+        else { return Ok(false) };
+    let c = &binding.contract;
+    let exact = |amount: &Option<String>| -> Result<i128> {
+        let (value, residual) = mm_core::rounded_atoms(amount.as_deref().ok_or("missing wallet")?, c.money_decimals)?;
+        if residual != 0 { return Err("inexact wallet".into()); }
+        Ok(value)
+    };
+    let wallet = exact(&balance.wallet)?;
+    let isolated = exact(&position.isolated_wallet)?;
+    let (entry,tolerance) = entry_notional(binding,state.ledger.position,
+        || position.entry_price.clone().ok_or_else(|| "missing entry".into()))?;
+    let expected = observed.isolated_account.as_ref().map_or([0,0],|cut| cut.wallet);
+    Ok(wallet == observed.wallet && isolated >= 0 && expected == [isolated,isolated]
+        // A nonzero entry has a precision allowance even when it divides
+        // exactly. Require identical rounded cash AND precision budgets.
+        && observed.position == state.ledger.position
+        && observed.equivalent_cash_tolerance == tolerance
+        && wallet.checked_sub(entry) == Some(observed.equivalent_cash))
+}
 /// An equity or free-margin amount rounded down to the atom when finer, so
 /// the resources the risk checks see are never overstated.
 fn resource_money(v: &Value, scale: u8) -> Result<i128> {

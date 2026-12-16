@@ -4,6 +4,7 @@ use super::interval::Interval;
 mod scale;
 mod projection;
 mod timeline;
+mod uncertainty;
 use serde::{Deserialize, Serialize};
 use std::{array, sync::Arc};
 const COORDINATES: [&str; 7] = [
@@ -28,6 +29,17 @@ const FEE_SLOTS: usize = 256;
 // Storage bound, not the economic price domain. Base, two queue
 // breakpoints, a flow/inventory reference and the live generation.
 const BASE: usize = 6;
+const _: () = assert!(GRID < u16::BITS as usize);
+#[inline]
+fn active_anchors(mask: u16, count: usize) -> impl Iterator<Item=usize> {
+    let mut bits = mask & ((1u16 << count)-1);
+    std::iter::from_fn(move || {
+        if bits == 0 { return None; }
+        let slot = bits.trailing_zeros() as usize;
+        bits &= bits-1;
+        Some(slot)
+    })
+}
 pub const GRID: usize = BASE + 4;
 /// Base anchors shared with depth diagnostics. A duplicate midpoint slot
 /// can carry a separately frozen fee distance. Positive ticks improve.
@@ -211,7 +223,7 @@ struct Arrival {
 }
 impl Arrival {
     fn conditional(mut self, visible: Option<i64>) -> Self {
-        if self.unchanged_depth && let Some(depth) = visible {
+        if self.unchanged_depth && self.queue.is_some() && let Some(depth) = visible {
             self.queue = Some(depth);
         }
         self
@@ -440,21 +452,21 @@ impl Sample {
         if self.start.cancel == Some(t) { return level.before_cancel; }
         None
     }
-    fn depth(&mut self, now: u64, quantity: impl FnMut(usize, i64) -> Option<i64>) {
-        self.depth_at(now, quantity, BookCut::px)
+    fn depth(&mut self, now: u64, mut quantity: impl FnMut(usize, i64) -> Option<i64>) {
+        self.depth_at(now, |s,_,p| quantity(s,p), BookCut::px, [u16::MAX;2])
     }
-    fn depth_at(&mut self, now: u64, mut quantity: impl FnMut(usize, i64) -> Option<i64>,
-        price: impl Fn(&BookCut, usize, usize) -> i64) {
+    fn depth_at(&mut self, now: u64, mut quantity: impl FnMut(usize, Option<usize>, i64) -> Option<i64>,
+        price: impl Fn(&BookCut, usize, usize) -> i64, active: [u16;2]) {
         let age = now.saturating_sub(self.start.at);
         if age >= self.h + self.release_ns { return; }
         for s in 0..2 {
             if age >= self.h {
                 let l = &mut self.release[s];
-                let next = quantity(s, self.end.price[s]);
-                for k in 0..self.start.anchors(s) {
+                let next = quantity(s, None, self.end.price[s]);
+                for k in active_anchors(active[s], self.start.anchors(s)) {
                     let px = price(&self.start,s,k);
                     let level = &mut self.leg[s][k];
-                    let size = if px == self.end.price[s] { next } else { quantity(s, px) };
+                    let size = if px == self.end.price[s] { next } else { quantity(s, Some(k), px) };
                     if size.is_none() {
                         level.tail.carry_gap_at.get_or_insert(level.tail.carry.at);
                     }
@@ -470,11 +482,11 @@ impl Sample {
                 l.observed = next;
                 continue;
             }
-            for k in 0..self.start.anchors(s) {
+            for k in active_anchors(active[s], self.start.anchors(s)) {
                 let px = price(&self.start,s,k);
                 let next = if k > 0 && px == self.start.price[s] {
                     self.leg[s][0].observed
-                } else { quantity(s, px) };
+                } else { quantity(s, Some(k), px) };
                 let l = &mut self.leg[s][k];
                 if next.is_none() {
                     l.outside = true;
@@ -551,14 +563,14 @@ impl Sample {
         }
     }
     fn print(&mut self, now: u64, s: usize, p: i64, n: f64, midpoint: f64, ordered: bool) {
-        self.print_at(now, s, p, n, midpoint, ordered, BookCut::px)
+        self.print_at(now, s, p, n, midpoint, ordered, BookCut::px, [u16::MAX;2])
     }
     #[allow(clippy::too_many_arguments)]
     fn print_at(&mut self, now: u64, s: usize, p: i64, n: f64, midpoint: f64, ordered: bool,
-        price: impl Fn(&BookCut, usize, usize) -> i64) {
+        price: impl Fn(&BookCut, usize, usize) -> i64, active: [u16;2]) {
         let age = now.saturating_sub(self.start.at);
         if age < self.h {
-            for k in 0..self.start.anchors(s) {
+            for k in active_anchors(active[s], self.start.anchors(s)) {
                 let l = &mut self.leg[s][k];
                 let px = price(&self.start,s,k);
                 let through = if s == 0 { p < px } else { p > px };
@@ -577,7 +589,7 @@ impl Sample {
             }
         } else if age < self.h.saturating_add(self.release_ns) {
             let l = &mut self.release[s];
-            for k in 0..self.start.anchors(s) {
+            for k in active_anchors(active[s], self.start.anchors(s)) {
                 self.leg[s][k].tail.record_carry(age - self.h, s, p, price(&self.start,s,k), n, ordered);
             }
             l.volume[1] += n;
@@ -889,7 +901,9 @@ impl Surface {
             // horizon changes both the reachable boundary and the inventory
             // reference. Reusing packet slots would freeze depth at a different price.
             if let Some(clock) = extra {
-                let Ok((mut other,flow)) = sample.alternate(law,clock) else {
+                let Some((mut other,flow)) = self.timeline.law.as_deref()
+                    .filter(|_| self.bound_to(law))
+                    .and_then(|projection| sample.alternate(projection,clock).ok()) else {
                     self.timeline.frame(&b,seen);
                     self.active = active;
                     self.last = b;
@@ -1030,10 +1044,23 @@ impl Surface {
                     }
                 }
             }
-            let reconstructed = if !direct || missing || prefix_missing || row.service.is_none() {
-                self.timeline.interval(row,&b,key,deadline)
-            } else { None };
-            let view = reconstructed.or_else(||aligned.map(Arc::new)).unwrap_or_else(||row.clone());
+            let view = if !direct || missing || prefix_missing || row.service.is_none() {
+                let Some(view) = self.timeline.interval(row,&b,key,deadline) else {
+                    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                        return Err("Unknown: conditional execution deadline");
+                    }
+                    // Never substitute a stale command prefix or a partially
+                    // remapped grid for a failed reconstruction.
+                    if direct && self.timeline.covers(row,&b,key) {
+                        return Err("Unknown: conditional service reconstruction");
+                    }
+                    excluded[mismatch.unwrap_or(if prefix_missing { 2 } else { 4 })] += 1;
+                    continue;
+                };
+                view
+            } else {
+                aligned.map(Arc::new).unwrap_or_else(||row.clone())
+            };
             if let Some(cause) = self::mismatch(&view,&b,h,lag,release_ns) {
                 excluded[cause] += 1;
                 continue;
@@ -1122,6 +1149,7 @@ impl Surface {
         Ok(Query {
             protection_ns: None,
             pending_amend_remaining: [0; 2],
+            incomplete: Default::default(),
             calibration: std::cell::RefCell::new(data),
             rebuilt,duplicate,deadline:None,
             service: Default::default(),
@@ -1135,6 +1163,9 @@ impl Surface {
 }
 #[derive(Debug,Clone,Copy,Default)]
 struct Renewal {
+    fresh: [QueueTail;2],
+    entry: [Option<i64>;2],
+    post_probability: Option<f64>,
     tails: [QueueTail;2],
     mark_loss: [f64;2],
     volume: [f64;2],
@@ -1249,6 +1280,7 @@ struct Fees {
     nodes: [[std::cell::Cell<Option<(f64,ServiceNodes)>>;2];3],
     renewal: Option<Renewal>,
     fresh_limits: [(i64,i64);2],
+    renewal_limits: [(i64,i64);2],
     // A bad translated quote is local to that side and execution.
     reverse_unpriced: [bool; 2],
     truncated_fee: [bool; 2],
@@ -1392,6 +1424,7 @@ pub struct Query {
     support: PathSupport,
     fees: Vec<Fees>,
     // One workspace per decision. Every calibration overwrites all active rows.
+    incomplete: [std::cell::Cell<u64>;2],
     calibration: std::cell::RefCell<Vec<(usize, Fills, f64)>>,
     initial: f64,
     pub b: BookCut,
@@ -1526,7 +1559,9 @@ impl Action {
         let (leg, z) = self.old?;
         let level = &row.leg[s][leg.k];
         let left = leg.n as f64 - filled;
-        let ahead = level.tail.inherited(level.total.residual(z as f64),level.pending);
+        let ahead = if filled > 0. { 0. } else {
+            level.tail.inherited(level.total.residual(z as f64),level.pending)
+        };
         (left > 0.).then_some((leg, left, ahead))
     }
     fn filled(self, row: &Sample, s: usize) -> (f64, f64, f64) {
@@ -1627,6 +1662,7 @@ pub(super) type KeepValue = std::cell::OnceCell<Result<(Value, f64), &'static st
 // service node. Posted lots and censored service capacity are distinct.
 #[derive(Clone, Copy, Default)]
 struct ExitOrder {
+    retain_partial: bool,
     carry: Option<(Leg, f64, f64)>,
     prints: Print,
     rank: f64,
@@ -1683,13 +1719,10 @@ release_moments!(
 
 type Fills = [(f64, f64, f64); 2];
 
-// Every new booking invalidates account health and requests protection
-// for resting orders. A zero net change from two fills is still a booking.
-// This governs continuity across forecast boundaries only. Venue obligations
-// survive until an actual terminal report or reconciliation.
-fn uninterrupted(fills: Fills) -> bool {
-    fills[0].0 == 0. && fills[1].0 == 0.
-}
+// A protected generation and a funded existing sibling are distinct
+// outcomes. Do not assign a probability to account evidence arriving.
+#[derive(Clone, Copy, PartialEq)]
+enum QueueOutcome { Withdraw, Retain }
 
 fn reduces_inventory(side: usize, inventory: i64) -> bool {
     if side == 0 { inventory < 0 } else { inventory > 0 }
@@ -1736,18 +1769,22 @@ impl Sample {
     // The same FIFO increments determine the fill class, cash, and the
     // subsequent inventory clock. A stop is exclusive at equal timestamps.
     fn walk_service(&self, actions: [Action; 2], mut left: [f64; 2], delay: Option<u64>,
-        mut take_fill: impl FnMut(&ServiceStep, usize, i64, f64, f64)) -> ([f64; 2], u64, bool)
+        mut take_fill: impl FnMut(&ServiceStep, usize, i64, f64, f64, [u64;2])) -> ([f64; 2], [u64;2], [bool;2])
     {
         let mut streams = [[Print::default(); 2]; 2];
         let mut prior = [0.; 2];
         let mut last = 0;
-        let mut stop = self.h;
+        let mut stop = [self.h;2];
+        let mut crossed = [false;2];
         if left != [0.; 2] && let Some(trace) = &self.service {
             for step in trace.iter() {
                 if step.lots == 0. { break; }
-                if step.age_ns >= stop { return (left, stop, true); }
+                // Each side owns its command clock. A later pending response
+                // on one side cannot extend service on the other.
+                for i in 0..2 { crossed[i] |= step.age_ns >= stop[i]; }
+                if (0..2).all(|i| crossed[i] || left[i] == 0.) { break; }
                 let side = usize::from(step.side);
-                if left[side] == 0. { continue; }
+                if crossed[side] || left[side] == 0. { continue; }
                 let action = actions[side];
                 if step.age_ns < last || step.age_ns >= self.h { break; }
                 let slot = self.slot(action.amend_ns);
@@ -1781,23 +1818,21 @@ impl Sample {
                 let take = left[side].min((cumulative - prior[side]).max(0.));
                 if take == 0. { continue; }
                 if prior == [0.; 2] && let Some(ns) = delay {
-                    // A command still in flight cannot be cancelled before
-                    // its own response. Use the later resolution as the
-                    // common upper clock for the remaining joint service.
-                    let resolved = actions.iter().filter(|a| a.change).map(|a| {
-                        if a.termination || a.new.is_some() { a.amend_ns.unwrap_or(self.lag) }
-                        else { a.cancel_ns.unwrap_or(self.h) }
-                    }).fold(step.age_ns, u64::max);
-                    stop = self.h.min(resolved.saturating_add(ns));
+                    stop = actions.map(|a| {
+                        let ack = if !a.change { 0 }
+                            else if a.termination || a.new.is_some() { a.amend_ns.unwrap_or(self.lag) }
+                            else { a.cancel_ns.unwrap_or(self.h) };
+                        self.h.min(step.age_ns.max(ack).saturating_add(ns))
+                    });
                 }
-                take_fill(step, side, price, fee, take);
+                take_fill(step, side, price, fee, take, stop);
                 prior[side] += take;
                 last = step.age_ns;
                 left[side] -= take;
                 if left == [0.; 2] { break; }
             }
         }
-        (left, stop, false)
+        (left, stop, crossed)
     }
 
     fn protected_fills(&self, actions: [Action; 2], full: Fills, delay: Option<u64>)
@@ -1807,14 +1842,17 @@ impl Sample {
         if full[0].0 + full[1].0 <= 1. { return Ok(full); }
         let mut prefix = [(0., 0., 0.); 2];
         let (left, stop, crossed) = self.walk_service(actions, full.map(|f| f.0), Some(ns),
-            |_, side, price, fee, take| {
+            |_, side, price, fee, take, _| {
                 prefix[side].0 += take;
                 prefix[side].1 += take * (price as f64 - self.start.mid());
                 prefix[side].2 += take * fee;
             });
-        if crossed { return Ok(prefix); }
-        if left == [0.; 2] || stop == self.h && left != full.map(|f| f.0) {
-            return Ok(full);
+        // A truncated trace is conclusive only for a side whose
+        // service is exhausted, whose stop was witnessed, or whose
+        // clock still covers the complete aggregate at H.
+        if left == full.map(|f| f.0) { return Err("Unknown: protective service prefix"); }
+        if (0..2).all(|i| left[i] == 0. || crossed[i] || stop[i] == self.h) {
+            return Ok([0,1].map(|i| if crossed[i] { prefix[i] } else { full[i] }));
         }
         // Missing times cannot establish which remaining lots preceded
         // the protective response. Do not price them as a complete fill.
@@ -1843,11 +1881,12 @@ impl Sample {
         });
         let endpoint: [f64;2] = std::array::from_fn(|i| left[i] +
             actions[i].survivor(self,i,left[i]).map_or(0.,|(_,n,_)| n));
-        let reserve = |mut t:u64,end:u64,done:[f64;2]| {
+        let reserve = |mut t:u64,end:u64,done:[f64;2],stop:[u64;2]| {
             let mut area = 0.;
             while t < end {
-                let next = boundary.iter().copied().filter(|&x| x>t).min().unwrap_or(end).min(end);
+                let next = boundary.iter().chain(stop.iter()).copied().filter(|&x| x>t).min().unwrap_or(end).min(end);
                 let remaining = [0, 1].map(|i| {
+                    if t >= stop[i] { return 0.; }
                     let total = if t < boundary[i] { actions[i].old.map_or(0.,|(l,_)|l.n as f64) }
                         else { endpoint[i] };
                     (total.max(pending_amend_remaining[i] as f64) - done[i]).max(0.)
@@ -1860,8 +1899,8 @@ impl Sample {
         };
         let mut prior = [0.; 2];
         let (left, stop, _) = self.walk_service(actions, left, protection_ns,
-            |step, side, price, _, take| {
-                score.reserved_lot_seconds += w * reserve(last,step.age_ns,prior);
+            |step, side, price, _, take, stop| {
+                score.reserved_lot_seconds += w * reserve(last,step.age_ns,prior,stop);
                 prior[side] += take;
                 let signed = take * sign(side) as f64;
                 let dt = step.age_ns - last;
@@ -1874,8 +1913,7 @@ impl Sample {
                 score.service_move[side] += w * signed * (self.end.mid() - step.midpoint);
                 score.service_age_ns[side] += w * take * step.age_ns as f64;
             });
-        score.reserved_lot_seconds += w * (reserve(last,stop,prior)
-            + q.abs() * (self.h - stop) as f64 * 1e-9);
+        score.reserved_lot_seconds += w * reserve(last,self.h,prior,stop);
         for (missing, lots) in score.unobserved_service.iter_mut().zip(left) {
             *missing |= lots > 0.;
         }
@@ -1903,7 +1941,7 @@ impl Sample {
         &self, fills: Fills, actions: [Action; 2], e: Economics, fees: &Fees,
         diagnostic: Option<(&mut Score, f64)>,
     ) -> Result<PathCash, &'static str> {
-        let exit = self.exit_order(fills, actions, e, fees)?;
+        let exit = self.exit_order(fills, actions, e, fees, QueueOutcome::Withdraw)?;
         self.settle(fills, exit, e, fees, diagnostic, (exit.capacity(), 0.), 0.)
     }
 
@@ -1915,21 +1953,19 @@ impl Sample {
             && next.tails[s].carry.consumed() > 0.)
     }
 
-    fn exit_order(&self, fills: Fills, actions: [Action;2], e: Economics, fees: &Fees)
+    fn exit_order(&self, fills: Fills, actions: [Action;2], e: Economics, fees: &Fees, outcome: QueueOutcome)
         -> Result<ExitOrder, &'static str> {
         let q = e.inventory as f64 + (fills[0].0 - fills[1].0);
         if q == 0. { return Ok(ExitOrder::default()); }
         let s = usize::from(q > 0.);
-        // After a fill, model the post-protection decision as a fresh
-        // reverse at H with the normal Post lag and lot constraints.
-        let carry = if uninterrupted(fills) {
-            actions[s].survivor(self, s, 0.)
+        let carry = if outcome == QueueOutcome::Retain || fills.iter().all(|f| f.0 == 0.) {
+            actions[s].survivor(self, s, fills[s].0)
         } else { None };
         let (exit, gap) = if let Some((leg, posted, rank)) = carry {
             let level = &self.leg[s][leg.k];
             let tail = &level.tail;
             let gap = level.inherited_gap();
-            (ExitOrder { carry, prints: tail.carry, rank, posted,
+            (ExitOrder { retain_partial: outcome == QueueOutcome::Retain, carry, prints: tail.carry, rank, posted,
                 price: self.start.px(s,leg.k), fee: leg.fee }, gap)
         } else {
             let l = &self.release[s];
@@ -1937,7 +1973,7 @@ impl Sample {
             if allowed && l.queue.is_none() && !l.identified() {
                 return Err("Unknown: reverse queue coverage");
             }
-            (ExitOrder { carry, prints: l.late, rank: l.queue.unwrap_or_default() as f64,
+            (ExitOrder { retain_partial: false, carry, prints: l.late, rank: l.queue.unwrap_or_default() as f64,
                 posted: if allowed && l.queue.is_some() { q.abs() } else { 0. },
                 price: self.end.price[s], fee: fees.maker[s] }, l.gap_at)
         };
@@ -1968,7 +2004,7 @@ impl Sample {
             return Ok(Value { anchor, net: anchor.net, marked: anchor.after_maker,
                 du: 0., dm: 0., renewal_gain: 0. });
         }
-        let exit = self.exit_order(fills, actions, e, fees)?;
+        let exit = self.exit_order(fills, actions, e, fees, QueueOutcome::Withdraw)?;
         let Some(score) = diagnostic else {
             return self.integrate_exit(fills, exit, e, fees, service, initial, deadline, None);
         };
@@ -1985,6 +2021,53 @@ impl Sample {
         moments.add(score, mass);
         slot.set(Some(ReleaseValue { key, value, moments }));
         Ok(value)
+    }
+
+    // Compare a change to BOTH reachable Keep continuations. The upper
+    // endpoint is a dominance bound, not a hindsight action or a predicted
+    // probability. Each continuation settles its own H service once.
+    fn keep_bound(&self, fills: Fills, keep: [Action;2], e: Economics, fees: &Fees,
+        service: [[f64;2];2], initial: f64, deadline: Option<std::time::Instant>)
+        -> Result<Value, &'static str>
+    {
+        let fresh = self.value(fills,keep,e,fees,service,initial,1.,deadline,None)?;
+        let q = e.inventory as f64 + (fills[0].0 - fills[1].0);
+        if q == 0. { return Ok(fresh); }
+        let s = usize::from(q > 0.);
+        let Some((reverse,_)) = keep[s].old else { return Ok(fresh) };
+        if reverse.fee != 0. { return Ok(fresh); }
+        if e.inventory == 0 {
+            let Some((opening,_)) = keep[1-s].old else { return Ok(fresh) };
+            if fills[1-s].0 != opening.n as f64 || fills[s].0 >= reverse.n as f64
+                || reverse.n > opening.n || opening.fee != 0. { return Ok(fresh); }
+        } else {
+            if keep[1-s].old.is_some() || !reduces_inventory(s,e.inventory)
+                || reverse.n > e.inventory.saturating_abs() || fills[s].0 >= reverse.n as f64 {
+                return Ok(fresh);
+            }
+            // When H is untouched the alternatives first diverge on a
+            // partial release in R. Skip an identical second integral.
+            if fills[s].0 == 0. && (reverse.n <= 1
+                || self.leg[s][reverse.k].tail.carry.fill(0.) == 0.
+                || fees.renewal.as_ref().is_none_or(|next| next.ineligible[s])) {
+                return Ok(fresh);
+            }
+        }
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return Err("Unknown: conditional execution deadline");
+        }
+        // Without the protective stop the surviving generation may
+        // execute again before H. Only the residual goes into release.
+        let live = self.fills(keep);
+        let held = if e.inventory as f64 + (live[0].0 - live[1].0) == 0. {
+            self.value(live,keep,e,fees,service,initial,1.,deadline,None)?
+        } else {
+            let exit = self.exit_order(live,keep,e,fees,QueueOutcome::Retain)?;
+            self.integrate_exit(live,exit,e,fees,service,initial,deadline,None)?
+        };
+        let delta = held.gain_over(fresh,initial,e.wealth);
+        if !delta.is_finite() { return Err("Unknown: continuation value"); }
+        Ok(if delta > 0. { held } else { fresh })
     }
 
     fn inventory_value(&self, e: Economics, fees: &Fees, service: [[f64;2];2],
@@ -2134,16 +2217,24 @@ impl Sample {
                 // sweep ladder immediately. Only the working residual
                 // continues to bear mark risk and occupy capital. Price
                 // both sweeps on one ladder to avoid reusing top depth.
-                let covered = posted - out;
-                // A partial release also triggers protection. Its balance
-                // cannot inherit queue priority through the next boundary.
-                if out == 0. && let Some(next) = &fees.renewal
-                    && !next.ineligible[s] && residual.signum() == side && covered > 0. && covered <= rest
-                    && price == self.last.price[s] && fee == 0.
-                {
-                    let tail = &next.tails[s];
+                // Only a surviving pure unwind may carry a partial fill
+                // through R. A replacement must earn fresh queue service.
+                let renewal = fees.renewal.as_ref().filter(|next|
+                    !next.ineligible[s] && residual.signum() == side);
+                let continuation = renewal.and_then(|next| {
+                    if out == 0. || (exit_order.retain_partial && out < posted) {
+                        let left = posted - out;
+                        let rank = if out > 0. { 0. } else { renewal_rank };
+                        return (left > 0. && left <= rest && price == self.last.price[s] && fee == 0.)
+                            .then_some((next, &next.tails[s], rank, left, 1.));
+                    }
+                    let (min,max) = fees.renewal_limits[s];
+                    let accept = next.post_probability?;
+                    if rest < min as f64 || rest > max as f64 || accept <= 0. { return None; }
+                    Some((next, &next.fresh[s], next.entry[s]? as f64, rest, accept))
+                });
+                if let Some((next,tail,ahead,covered,accept)) = continuation {
                     let prints = tail.carry;
-                    let ahead = renewal_rank;
                     let k = ahead.min(prints.consumed());
                     let reached = prints.at + prints.through;
                     let capacity = prints.fill(ahead).min(covered);
@@ -2165,7 +2256,7 @@ impl Sample {
                         // At T the residual is marked at mid. A filled lot
                         // converts that mark to the survivor's fixed limit.
                         // The avoided sweep only removes liquidation costs.
-                        let per_lot = side * (price as f64 - self.last.mid()) * e.tick;
+                        let per_lot = side * (self.last.price[s] as f64 - self.last.mid()) * e.tick;
                         let full_fee = terminal_fee;
                         let outcomes = nodes.transitions(|lots| (lots-k).clamp(0.,capacity));
                         let mut positive = 0.;
@@ -2209,6 +2300,14 @@ impl Sample {
                             extra_lot_seconds = (area + remaining*(self.release_ns-last) as f64)/1e9;
                         }
                     }
+                    // Rejected refill retains the full terminal sweep.
+                    // Neither outcome frees any current execution liability.
+                    renewal_gain *= accept;
+                    renewal_maker *= accept;
+                    avoided *= accept;
+                    adverse *= accept;
+                    extra_lot_seconds *= accept;
+                    terminal_fee = taker_fee + accept * (terminal_fee - taker_fee);
                 }
             }
         }
@@ -2277,6 +2376,12 @@ impl Query {
     /// A live change can take effect anywhere in the path. Only discard
     /// its timing from valuation when even front-of-queue service over
     /// the entire path is zero. Missing anchors never certify zero.
+    pub(super) fn supported_anchor(&self, side: usize, ticks: i64) -> Option<usize> {
+        (0..self.b.anchors(side)).find(|&k| self.b.px(side,k) == ticks
+            && !self.rows.is_empty() && self.rows.iter().all(|(row,_)|
+                self.b.same_anchor(&row.start,side,k)))
+    }
+
     pub(super) fn no_hold_service(&self, side: usize, ticks: i64) -> bool {
         let Some(k) = (0..self.b.anchors(side)).find(|&k| self.b.px(side,k) == ticks
             && (self.b.working[side] != Some(ticks) || k == GRID - 1)) else {
@@ -2288,11 +2393,13 @@ impl Query {
         })
     }
     // Can a delayed removal change the value of keeping this order?
-    // With zero hold service an opposite fill interrupts the incumbent.
-    // Only an existing reducing order can then reach R or renewal.
+    // An existing sibling may become reducing on an opening fill.
+    fn carry_possible(&self, side: usize, inventory: i64) -> bool {
+        reduces_inventory(side, inventory) || inventory == 0 && self.b.resting == [true,true]
+    }
     pub(super) fn rank_irrelevant(&self, side: usize, ticks: i64, inventory: i64) -> bool {
         if !self.no_hold_service(side, ticks) { return false; }
-        if !reduces_inventory(side, inventory) { return true; }
+        if !self.carry_possible(side, inventory) { return true; }
         let Some(k) = (0..self.b.anchors(side)).find(|&k| self.b.px(side,k) == ticks
             && (self.b.working[side] != Some(ticks) || k == GRID - 1)) else { return false };
         self.rows.iter().all(|(row,_)| {
@@ -2301,7 +2408,7 @@ impl Query {
         })
     }
     pub(super) fn no_service_at(&self, side: usize, ticks: i64, inventory: i64) -> bool {
-        if !reduces_inventory(side,inventory) { return self.no_hold_service(side,ticks); }
+        if !self.carry_possible(side,inventory) { return self.no_hold_service(side,ticks); }
         let Some(k) = (0..self.b.anchors(side)).find(|&k| self.b.px(side,k) == ticks
             && (self.b.working[side] != Some(ticks) || k == GRID - 1)) else {
             return false;
@@ -2377,14 +2484,15 @@ impl Query {
             }
             let ceiling = p.consumed().ceil() as i64;
             let lo = ((hold - n as f64).floor() as i64).max(0) + 1;
-            // A booking on either side interrupts the old queue. Only
-            // a zero-fill reducing survivor can use post-H rank support.
-            if !reduces_inventory(side,inventory) || p.fill(p.consumed()) > 0. {
+            // The reducing survivor may also be created by an opposite fill.
+            if !self.carry_possible(side,inventory) || p.fill(p.consumed()) > 0. {
                 if ceiling >= lo { spans.push((lo,ceiling)); }
                 continue;
             }
-            // A pending side is never eligible for a renewal.
-            let mut hi = row.rank_limit(side,k,None);
+            // A locked rank may belong to a resting survivor. Only actual
+            // pending sides have renewal disabled in the shared cut.
+            let renewal = self.fees.get(i).and_then(|fees| fees.renewal.as_ref());
+            let mut hi = row.rank_limit(side,k,renewal);
             if p.rank_cap.is_none_or(|z| z > p.at) && level.inherited_gap().is_none()
                 && let Some(fees) = self.fees.get(i)
                 && fees.renewal.as_ref().is_none_or(|r| r.ineligible[side])
@@ -2424,42 +2532,77 @@ impl Query {
     pub fn rank_ceiling(&self, side: usize, k: usize, inventory: i64) -> i64 {
         self.rows.iter().enumerate().map(|(i,(r, _))| {
             let hold = r.leg[side][k].total;
-            if !reduces_inventory(side,inventory) || hold.fill(hold.consumed()) > 0. {
+            if !self.carry_possible(side,inventory) || hold.fill(hold.consumed()) > 0. {
                 return hold.consumed().ceil() as i64;
             }
             r.rank_limit(side,k,self.fees.get(i).and_then(|f| f.renewal.as_ref()))
         }).max().unwrap_or(0)
     }
-    /// Envelope for one unresolved generation and a fresh opposite Post.
+    /// Value of an opposite action relative to an empty opposite side,
+    /// conditional on the same unresolved generation.
     /// Before H the old generation may receive any integer partial fill.
     /// After H it can have disappeared or retained any residual service.
     /// Enlarge support rather than assigning a probability to the ACK.
-    pub(super) fn pending_post_bounds(&self, s: usize, old: Leg, post: Leg,
+    pub(super) fn pending_action_bounds(&self, s: usize, old: Leg, successor: Option<Leg>, sibling: Action,
         e: Economics, tilt: [f64; 2], shift: f64, work: &mut dyn super::inventory::SolverWork)
         -> crate::Result<Interval>
     {
+        let maximum = old.n.max(successor.map_or(0, |leg| leg.n));
+        let replacement = successor.filter(|leg| leg.k != old.k);
         let other = 1 - s;
         let mut action = [Action::default(); 2];
-        action[other] = Action::post(post).bind_depth(&self.b,other);
+        action[other] = sibling.bind_depth(&self.b,other);
+        if sibling.old.is_some() && sibling.change {
+            if sibling.new.is_some() || sibling.termination {
+                action[other].amend_ns = Some(self.b.amend.ok_or("Unknown: amendment clock")?);
+            } else {
+                action[other].cancel_ns = Some(self.b.cancel.ok_or("Unknown: cancellation clock")?);
+            }
+        }
+        let sibling_max = sibling.old.map_or(0,|(leg,_)| leg.n).max(sibling.new.map_or(0,|leg| leg.n));
+        let shift = if sibling.new.is_some() { shift } else { 0. };
         let keep = [Action::default(); 2];
         let movement = self.rows.iter().map(|(r, _)| (r.end.mid() - r.start.mid()).abs())
             .fold(0., f64::max);
         // Conditional exponential normalization stays between exp(-span)
         // and exp(span). The post odds correction contributes its own span.
         let density = |radius: f64| Interval::new(-radius, radius)?.exp();
-        let old_span = 2. * movement * tilt[s].abs() * old.n as f64;
+        let old_span = 2. * movement * tilt[s].abs() * maximum as f64;
         let wk = density(old_span)?;
-        let wa = density(old_span + 2. * movement * tilt[other].abs() * post.n as f64 + shift.abs())?;
+        let wa = density(old_span + 2. * movement * tilt[other].abs() * sibling_max as f64 + shift.abs())?;
         let mut sum = Interval::point(0.);
         for (&(ref row, weight), fees) in self.rows.iter().zip(&self.fees) {
             let level = &row.leg[s][old.k];
-            let hold = (level.total.fill(0.).ceil() as i64).min(old.n);
+            if self.deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return Err("Unknown: conditional execution deadline".into());
+            }
+            // An amendment replaces total quantity. A trade before the ACK
+            // consumes that total too. Never add the two order capacities.
+            let available = |leg: Leg| (row.leg[s][leg.k].total.fill(0.).ceil() as i64).min(leg.n);
+            let hold = replacement.map_or_else(
+                || (level.total.fill(0.).ceil() as i64).min(maximum),
+                |new| available(old).saturating_add(available(new)).min(maximum));
             let mut range: Option<Interval> = None;
+            if let Some((leg,_)) = sibling.old {
+                let l = &row.leg[other][leg.k];
+                if !self.b.same_anchor(&row.start,other,leg.k)
+                    || l.outside && l.total.fill(0.) > 0.
+                    || action[other].cancel_ns.is_some() && row.cancellation(l,action[other].cancel_ns).is_none() {
+                    return Err("Unknown: pending sibling generation evidence".into());
+                }
+            }
+            if let Some(leg) = sibling.new {
+                let l = &row.leg[other][leg.k];
+                let arrival = l.entries[row.slot(action[other].amend_ns)].conditional(action[other].visible);
+                if !self.b.same_anchor(&row.start,other,leg.k) || !arrival.identified(l.total,sibling.old.is_some()) {
+                    return Err("Unknown: pending sibling arrival evidence".into());
+                }
+            }
             let accepted = row.protected_fills(action, row.fills(action), self.protection_ns)?;
             // An earlier pending fill may cut off the sibling sooner.
             // Enumerate only distinct observed service prefixes, never
             // the Cartesian product of the two lot axes.
-            let mut prefixes = [0.; SERVICE_CAP];
+            let mut prefixes = [(0.,0.,0.); SERVICE_CAP];
             let mut count = 0;
             if let Some(delay) = self.protection_ns
                 && hold > 0 && accepted[other].0 > 0.
@@ -2467,16 +2610,19 @@ impl Query {
                 let trace = row.service.as_ref().ok_or("Unknown: pending protection trace")?;
                 let px = row.start.px(s, old.k);
                 let first = trace.iter().find(|step| usize::from(step.side) == s
-                    && (px - step.price) * sign(s) >= 0)
+                    && ((px - step.price) * sign(s) >= 0 || replacement.is_some_and(|leg|
+                        (row.start.px(s, leg.k) - step.price) * sign(s) >= 0)))
                     .ok_or("Unknown: pending first service")?;
                 let earliest = first.age_ns.saturating_add(delay);
                 if earliest < row.h {
                     work.charge(trace.len())?;
-                    let mut lots = 0.;
+                    let mut prefix = (0.,0.,0.);
                     let (left, _, _) = row.walk_service(action, accepted.map(|f| f.0), None,
-                        |step, _, _, _, take| {
-                            if step.age_ns >= earliest { prefixes[count] = lots; count += 1; }
-                            lots += take;
+                        |step, _, price, fee, take, _| {
+                            if step.age_ns >= earliest { prefixes[count] = prefix; count += 1; }
+                            prefix.0 += take;
+                            prefix.1 += take*(price as f64-row.start.mid());
+                            prefix.2 += take*fee;
                         });
                     if left[other] > 0. { return Err("Unknown: pending protection prefix".into()); }
                 }
@@ -2486,7 +2632,7 @@ impl Query {
             work.charge(1)?;
             let common = row.inventory_value(e,fees,self.service,self.initial,self.deadline)?;
             for done in 0..=hold {
-                let remaining = old.n - done;
+                let remaining = maximum - done;
                 let mut fills = [(0., 0., 0.); 2];
                 let n = done as f64;
                 fills[s] = (n, n * (row.start.px(s, old.k) as f64 - row.start.mid()), n * old.fee);
@@ -2495,26 +2641,39 @@ impl Query {
                 // Absence after H uses fresh service. The pending order
                 // only changes the reverse leg when it offsets inventory.
                 // Compute each unaffected side of the comparison once.
-                let needs = |v: Fills| remaining > 0 && uninterrupted(v)
+                let needs = |v: Fills| remaining > 0 && v.iter().all(|f| f.0 == 0.)
                     && reduces_inventory(s,e.inventory);
                 let (depends_a,depends_k) = (needs(paired),needs(fills));
                 let continuation = |fills: Fills, mut actions: [Action;2], rank: Option<i64>| -> crate::Result<Interval> {
                     if let Some(z)=rank {
                         actions[s].old=Some((old,(level.total.at as i64).saturating_add(z)));
                     }
-                    let v = row.value(fills,actions,e,fees,self.service,self.initial,1.,self.deadline,None)?;
-                    Ok(Interval::point(v.gain_over(common,self.initial,e.wealth)))
+                    let value = |path| -> crate::Result<Interval> {
+                        let v = row.value(path,actions,e,fees,self.service,self.initial,1.,self.deadline,None)?;
+                        Ok(Interval::point(v.gain_over(common,self.initial,e.wealth)))
+                    };
+                    let first = value(fills)?;
+                    // At fixed total service every old/new split has the
+                    // same inventory and affine execution cash. Bound each
+                    // monotone utility separately BEFORE taking differences.
+                    if let Some(new) = replacement && done > 0 {
+                        let mut endpoint = fills;
+                        endpoint[s] = (n,n*(row.start.px(s,new.k) as f64-row.start.mid()),n*new.fee);
+                        return Ok(first.hull(value(endpoint)?));
+                    }
+                    Ok(first)
                 };
-                work.charge(2)?;
+                let cost = 1 + usize::from(replacement.is_some() && done > 0);
+                work.charge(2 * cost)?;
                 let base_a = wa.mul(continuation(paired,action,None)?)?;
                 let base_k = wk.mul(continuation(fills,keep,None)?)?;
                 let absent = base_a.sub(base_k)?;
                 range = Some(range.map_or(absent, |r| r.hull(absent)));
                 if done > 0 {
-                    for &lots in &prefixes[..count] {
-                        work.charge(1)?;
+                    for &prefix in &prefixes[..count] {
+                        work.charge(cost)?;
                         let mut earlier = fills;
-                        earlier[other] = (lots, lots * (row.start.px(other, post.k) as f64 - row.start.mid()), lots * post.fee);
+                        earlier[other] = prefix;
                         let gain = wa.mul(continuation(earlier,action,None)?)?.sub(base_k)?;
                         range = Some(range.map_or(gain, |r| r.hull(gain)));
                     }
@@ -2548,7 +2707,7 @@ impl Query {
         let n = initial + self.rows.iter().map(|(r,_)| r.last.level_count()).sum::<usize>();
         (n,n.saturating_mul(std::mem::size_of::<SweepPoint>()))
     }
-    pub(super) fn renewals(&mut self, surface: &Surface, expected: [f64;2], pending: [bool;2],
+    pub(super) fn renewals(&mut self, surface: &Surface, expected: [f64;2], pending: [bool;2], post_probability: Option<f64>,
         work: &mut dyn super::inventory::SolverWork) -> crate::Result<usize> {
         let mut supported = 0;
         for ((row,_),fees) in self.rows.iter().zip(&mut self.fees) {
@@ -2558,6 +2717,7 @@ impl Query {
             fees.nodes[2] = Default::default();
             if let Some(mut next) = surface.timeline.continuation(row,self.deadline,work)? {
                 next.expected = expected;
+                next.post_probability = post_probability;
                 // A gap at the inherited price invalidates continuation
                 // evidence on that side only. Keep the full sweep there.
                 next.ineligible = std::array::from_fn(|s| pending[s] || next.tails[s].carry_gap_at.is_some());
@@ -2611,6 +2771,13 @@ impl Query {
                     // A surviving order may legally have a smaller remainder.
                     let px = end.price[s].checked_add(shift).filter(|p| *p > 0);
                     let rules = &contract.limits;
+                    if let Some(atoms) = last.price[s].checked_add(shift)
+                        .and_then(|p| p.checked_mul(rules.units.tick))
+                        && atoms >= rules.min_price && (rules.max_price == 0 || atoms <= rules.max_price)
+                        && let Ok(min) = contract.minimum_post_lots(atoms)
+                    {
+                        f.renewal_limits[s] = (min,rules.max_quantity/rules.units.lot);
+                    }
                     if let Some(atoms) = px.and_then(|p| p.checked_mul(rules.units.tick))
                         && atoms >= rules.min_price && (rules.max_price == 0 || atoms <= rules.max_price)
                         && let Ok(min) = contract.minimum_post_lots(atoms)
@@ -2815,7 +2982,7 @@ impl Query {
                 .zip(data.iter().zip(&self.fees))
             {
                 if cell.get().is_some() { continue; }
-                let value = row.value(*fills,keep,e,fees,self.service,initial,*weight,self.deadline,None)
+                let value = row.keep_bound(*fills,keep,e,fees,self.service,initial,self.deadline)
                     .map(|cash| (cash,*weight));
                 if let Err("Unknown: conditional execution deadline") = value {
                     return Err("Unknown: conditional execution deadline");
@@ -3024,7 +3191,7 @@ impl Query {
                 // can change terminal cash. The other side's extra lot
                 // affects capital, which the full scorer prices separately.
                 if changed == fills
-                    && (!uninterrupted(fills) || inventory == 0. || s != usize::from(inventory > 0.)) {
+                    && (fills.iter().any(|f| f.0 > 0.) || inventory == 0. || s != usize::from(inventory > 0.)) {
                     continue;
                 }
                 let anchor = match base {
@@ -3116,12 +3283,18 @@ impl Query {
         let mut max = 0;
         let visible = self.b.visible_depth(s,leg.k);
         let (mut unknown, mut positive) = (0., 0.);
+        let mut bounded = true;
         for (i, &(ref row,w)) in self.rows.iter().enumerate() {
             let level = &row.leg[s][leg.k];
             let entry = level.entries[row.slot(if self.b.resting[s] { self.b.amend } else { None })].conditional(visible);
             if !self.b.same_anchor(&row.start,s,leg.k) || !entry.identified(level.total, self.b.resting[s]) {
                 audit.unknown_paths += 1;
                 unknown += w;
+                bounded &= e.inventory == 0 && self.b.resting == [false,false]
+                    && self.b.same_anchor(&row.start,s,leg.k);
+                let support = (level.total.at-entry.before.at)+(level.total.through-entry.before.through);
+                if !support.is_finite() || support < 0. { return None; }
+                max = max.max(cap.min(support.ceil() as i64));
                 continue;
             }
             audit.resolved_paths += u32::from(entry.outside);
@@ -3175,7 +3348,11 @@ impl Query {
         audit.max_hold_lots = profile.max_hold;
         audit.max_lots = max;
         // Never drop unidentified mass or renormalize the observed paths.
-        (audit.unknown_paths == 0 && profile.initial.is_finite()).then_some((max,profile))
+        if audit.unknown_paths > 0 {
+            if !bounded { return None; }
+            self.incomplete[s].set(self.incomplete[s].get() | (1u64 << leg.k));
+        }
+        profile.initial.is_finite().then_some((max,profile))
     }
 }
 impl ServiceProfile {
@@ -3276,6 +3453,8 @@ pub(super) fn fixture_law() -> super::model::MarketLaw {
 #[cfg(test)]
 pub(super) fn opening_fixture(run: impl FnOnce(Query)) {
     let mut row = tests::sample();
+    // This fixture needs a queue which can absorb the entire print.
+    row.leg[0][0].total.rank_cap = None;
     row.release[1].queue = Some(0);
     row.release[1].late.at = 1.;
     row.release[1].volume = [1.;2];
@@ -3424,6 +3603,7 @@ mod tests {
         Query {
             protection_ns: None,
             pending_amend_remaining: [0; 2],
+            incomplete: Default::default(),
             calibration: std::cell::RefCell::new(vec![(0, [(0.,0.,0.);2], 0.); rows.len()]),
             rebuilt:0,duplicate:0,deadline:None,
             service: Default::default(),
@@ -3582,6 +3762,9 @@ mod tests {
         let mut b = a.clone();
         b.start.at += a.h + a.release_ns;
         let mut work = usize::MAX;
+        // These synthetic totals have no intervening prefix observations.
+        a.service = None;
+        b.service = None;
         for n in [1,2,5,10] {
             for rank_cap in [None,Some(4.)] {
                 a.leg[0][0].total = Print { at: 7., through: 1., rank_cap };
@@ -3608,7 +3791,7 @@ mod tests {
         next.start.at += row.h + row.release_ns;
         let q = query(&row, &next);
         let bound = q.rank_ceiling(0, LEG.k, 0);
-        assert_eq!(bound, 3);
+        assert_eq!(bound, 2); // origin depth caps the queue before the three-lot print
         for change in [false, true] {
             let action = |rank| Action {
                 old: Some((LEG, rank)), change, cancel_ns: row.start.cancel,
@@ -3632,7 +3815,8 @@ mod tests {
             let q = query(row, &next);
             let mut audit = super::super::select::ServiceEvidence::default();
             let profile = q.service_profile(0, LEG, LEG.n, E, &mut audit);
-            assert_eq!(profile.is_none(), unknown);
+            assert!(profile.is_some());
+            assert_eq!(q.bounded_post([Action::post(LEG),Action::default()]),unknown);
             assert_eq!(audit.unknown_paths, u32::from(unknown));
             assert_eq!(audit.unknown_pico, if unknown { 500_000_000_000 } else { 0 });
             assert_eq!(audit.resolved_paths, u32::from(!unknown));
@@ -3694,6 +3878,37 @@ mod tests {
     }
 
     #[test]
+    fn partial_release_rejoins_behind_depth_and_prices_rejection() {
+        let mut row = sample();
+        row.release[1].queue = Some(0);
+        row.release[1].late.at = 1.;
+        let price = |queue, accept, min| {
+            let mut fees = Fees { fresh_limits: [(1,2);2], renewal_limits: [(min,2);2],
+                ..Fees::default() };
+            fees.push(0, 2, 1.5, 0.5);
+            let mut next = Renewal { post_probability: Some(accept), ..Renewal::default() };
+            next.entry[1] = queue;
+            next.volume[1] = 1.;
+            next.expected[1] = 1.;
+            next.fresh[1].record_carry(4,1,101,101,1.,true);
+            fees.renewal = Some(next);
+            let mut score = Score::default();
+            let cash = row.cash([(2.,-2.,0.),(0.,0.,0.)],E,&fees,Some((&mut score,1.))).unwrap();
+            assert_eq!(score.net_cash,cash.expected_net);
+            (cash.expected_net, cash.renewal_gain, score.renewal_lot_seconds)
+        };
+        let base = price(None,1.,1);
+        assert_eq!(price(Some(0),0.,1),base);
+        assert_eq!(price(Some(0),1.,2),base);
+        assert_eq!(price(Some(1),1.,1).0,base.0);
+        let all = price(Some(0),1.,1);
+        let half = price(Some(0),0.5,1);
+        assert!(all.0 > base.0 && all.1 > 0. && all.2 > 0.);
+        assert!((half.0 - (all.0 + base.0)/2.).abs() < 1e-14);
+        assert_eq!((half.1,half.2),(all.1/2.,all.2/2.));
+    }
+
+    #[test]
     fn cached_keep_prices_actual_rank_and_matches_fresh_comparison() {
         let row = sample();
         let mut next = row.clone();
@@ -3725,7 +3940,7 @@ mod tests {
             assert_eq!(warm.gain, fresh.gain);
             assert_eq!(warm.keep_cash, fresh.keep_cash);
             // Spread capture cancels the terminal sweep. Only the entry fee remains.
-            let n = (3 - ahead).min(2) as f64;
+            let n = (3 - ahead.min(2)).min(2) as f64;
             assert_eq!(warm.gain, -utility(-n * LEG.fee, E.wealth));
         }
     }
@@ -3923,7 +4138,7 @@ mod tests {
         let mut next = row.clone();
         next.start.at += 1;
         let q = query(&row, &next);
-        assert_eq!(q.effective_paths(), 2.);
+        assert_eq!(q.effective_paths(), 32. / 31.); // 15 of 16 time units overlap
         assert_eq!(q.max_weight(), 0.5);
         let actions = [Action::post(LEG), Action::default()];
         let cache = [KeepValue::new(), KeepValue::new()];

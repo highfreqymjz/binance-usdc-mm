@@ -302,6 +302,8 @@ pub struct Position<'a> {
     pub amount: Option<Decimal<'a>>,
     #[serde(borrow, default, rename = "ep")]
     pub entry_price: Option<Decimal<'a>>,
+    #[serde(borrow, default, rename = "iw")]
+    pub isolated_wallet: Option<Decimal<'a>>,
 }
 /// `a` of `ACCOUNT_UPDATE`.
 #[derive(Debug, Deserialize)]

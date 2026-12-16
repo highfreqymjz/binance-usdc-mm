@@ -2,7 +2,7 @@
 use crate::{Result, joint::hawkes::{Memory, Parameters}};
 use super::model::MarketLaw;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct MarkMoments {
     pub lots: [f64; 2],
     pub strength: [f64; 2],
@@ -190,15 +190,16 @@ pub(super) fn queue_label(
             if remaining == 0 && spread > 1 { return Some(t); }
             ahead.checked_add(1)?
         } else {
-            // An opposite fill interrupts this generation. Its replacement
-            // starts at external touch, not at the pre-fill working rank.
+            // A withdrawn generation is replaced at external touch.
+            // A funded survivor keeps its own outstanding prefix.
             let other = working[1-side].map(|(_, n)| n).or(minimum[1-side])?;
             let residual = other.saturating_add(signed).max(0);
             let fresh = if residual > 0 { depth[side].checked_add(residual)? } else { 0 };
-            // Only a no-fill path can carry the incumbent into R. It
-            // can release at most the position or its remaining lots.
-            let carry = if release > 0 && remaining > 0 {
-                ahead.checked_add(remaining.min(release))?
+            let carried = if inventory == 0 && working[1-side].is_some() && remaining <= other {
+                remaining
+            } else { remaining.min(release) };
+            let carry = if carried > 0 {
+                ahead.checked_add(carried)?
             } else { 0 };
             fresh.max(carry)
         };

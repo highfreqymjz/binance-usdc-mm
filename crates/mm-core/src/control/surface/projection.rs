@@ -8,24 +8,26 @@ use crate::control::{
 };
 use std::sync::Arc;
 
+// Immutable per publication. Reconstructing an alternate grid must
+// verify the CURRENT basis, not compare an origin to its own digest.
+#[derive(Debug)]
+pub(super) struct Projection {
+    law: MarketLaw,
+    basis: [u8;32],
+    moments: MarkMoments,
+    directions: [usize;2],
+}
+
 impl Sample {
-    pub(super) fn alternate(&self, law: &MarketLaw, [lag, h, r]: [u64; 3]) -> Result<(Self,[f64;2])> {
+    pub(super) fn alternate(&self, projection: &Projection, [lag, h, r]: [u64; 3]) -> Result<(Self,[f64;2])> {
         let mut row = self.clone();
         row.lag = lag;
         row.h = h;
         row.release_ns = r;
         row.start.cancel = row.start.cancel.filter(|&v| v < h);
         row.start.amend = row.start.amend.filter(|&v| v < h);
-        let directions = [
-            law.channel_for_aggressor(1)?,
-            law.channel_for_aggressor(-1)?,
-        ];
-        let (x,flow) = row.projected_coordinates(
-            law,
-            &self.origin_basis,
-            condition::moments(law)?,
-            directions,
-        )?;
+        let (x,flow) = row.projected_coordinates(&projection.law, &projection.basis,
+            projection.moments, projection.directions)?;
         row.x = x;
         row.start.qr.copy_from_slice(&row.x[..5]);
         Ok((row,flow))
@@ -117,7 +119,9 @@ impl Surface {
         for row in Arc::make_mut(&mut self.active) {
             project(row);
         }
-        self.timeline.law = Some(Arc::new(law.clone()));
+        self.timeline.law = Some(Arc::new(Projection {
+            law: law.clone(), basis, moments, directions,
+        }));
         self.scale = Arc::new(scale);
         if self.origin_basis != basis {
             self.recent_clocks = None;

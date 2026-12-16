@@ -165,7 +165,7 @@ impl Record {
                             + balances.iter().map(|b| optional(&b.asset) + optional(&b.wallet) + optional(&b.change)).sum::<usize>())
                         + account.positions.as_ref().map_or(0, |positions| positions.capacity() * size_of::<private::Position>()
                             + positions.iter().map(|p| optional(&p.symbol) + optional(&p.position_side) + optional(&p.margin_type)
-                                + optional(&p.amount) + optional(&p.entry_price)).sum::<usize>()));
+                                + optional(&p.amount) + optional(&p.entry_price) + optional(&p.isolated_wallet)).sum::<usize>()));
                     fills + orders + account + string(&evidence.event) + string(&evidence.evidence_hash)
                         + optional(&evidence.update.execution) + optional(&evidence.update.status)
                 }

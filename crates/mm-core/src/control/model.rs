@@ -1335,6 +1335,30 @@ pub struct ConfirmationLatencyLaw {
     pub formed_through_ns: u64,
 }
 
+impl ConfirmationLatencyLaw {
+    /// Competing risks conditional on *no* answer yet. Evaluate both
+    /// cumulative incidences at the same decision/send clock. Past the
+    /// last identified answer atom no tail law is inferred.
+    pub(super) fn unanswered_rejection(&self, op: usize, age: f64) -> Option<f64> {
+        if !age.is_finite() || age < 0. { return None; }
+        let answered = self.answered.get(op)?;
+        let total = self.basis.get(op)?.rejection_share?;
+        if !(0.0..=1.0).contains(&total) || age >= answered.last()?.seconds { return None; }
+        let incidence = |points: &[ConfirmationLatencyPoint]| {
+            let i = points.partition_point(|p| p.seconds <= age);
+            if i == 0 { 0. } else { points[i-1].point }
+        };
+        let settled = incidence(answered);
+        if !(0.0..1.0).contains(&settled) { return None; }
+        if total == 0. { return Some(0.); }
+        let rejected = incidence(self.rejected.get(op)?.as_deref()?);
+        if !(0.0..=settled.min(total)).contains(&rejected) { return None; }
+        let p = (total-rejected)/(1.-settled);
+        (0.0..=1.0).contains(&p).then_some(p)
+    }
+}
+
+
 /// The accumulated log score gain of one candidate count (phases, mark
 /// bins) over the count in force, across formations, until the count in
 /// force changes. Each sample's difference d enters with the weight

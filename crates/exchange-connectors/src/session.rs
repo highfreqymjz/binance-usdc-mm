@@ -40,6 +40,9 @@ pub struct Session {
     /// An order-caused ACCOUNT_UPDATE that arrived before its fill was
     /// fully booked, corroborated once it is.
     deferred_account: Option<private::AccountUpdate>,
+    own_execution_ms: Option<u64>,
+    paired_delta: Option<(u64, private::AccountUpdate)>,
+    retained: RefCell<Option<mm_core::engine::RetainedPrefix>>,
     /// The lifecycle's protection policy for the installed model.
     model: Option<ModelConfig>,
     /// Set only by the dedicated daemon entry point, never by service JSON.
@@ -400,6 +403,9 @@ impl Session {
             last_private_connection: None,
             market,
             deferred_account: None,
+            own_execution_ms: None,
+            paired_delta: None,
+            retained: RefCell::new(None),
             model: None,
             defer_economic_review: false,
             pending_review_source: None,
@@ -511,7 +517,23 @@ impl Session {
     pub(crate) fn account_update_pending(&self) -> bool {
         self.deferred_account.is_some()
     }
+    // No send or account renewal can use this narrowly scoped proof.
+    // Invalidate permanently on the first changed dependency.
+    fn resting_risk(&self, state: &mm_core::engine::State, now: u64) -> Result<()> {
+        let mut retained = self.retained.borrow_mut();
+        if !self.account_update_pending()
+            && retained.as_ref().is_some_and(|p| state.retains_funded_remainder(p, now))
+        { return Ok(()); }
+        *retained = None;
+        state.check_risk(now)
+    }
+    pub(crate) fn paired_delta(&self, sequence: u64) -> Option<&private::AccountUpdate> {
+        self.paired_delta.as_ref().filter(|(n,_)| *n == sequence).map(|(_,a)| a)
+    }
     pub(crate) fn account_reconciled(&mut self) {
+        self.own_execution_ms = None;
+        self.paired_delta = None;
+        *self.retained.get_mut() = None;
         self.deferred_account = None;
     }
     /// Derive health only from committed facts and proven transport state.
@@ -655,7 +677,8 @@ impl Session {
     }
 
     pub(crate) fn next_review_ns(&self) -> Option<u64> {
-        self.next_review_ns.get()
+        let expiry = self.retained.borrow().as_ref().map(|p| p.expires_ns());
+        self.next_review_ns.get().into_iter().chain(expiry).min()
     }
 
     /// The decision at this cut (final design §9, §14.2, §14.3): protection
@@ -676,6 +699,20 @@ impl Session {
             self.next_review_ns.set(None);
             self.decision_due_ns.take()
         } else { None };
+        // A recovery wait may suppress all economic reviews. Its timer
+        // must never extend a resting-only exposure proof.
+        let has_prefix = self.retained.borrow().is_some();
+        if has_prefix {
+            let state = engine.state();
+            if state.active_orders().len() == 0 || state.health.is_some() {
+                self.retained.borrow_mut().take();
+            } else if let Err(reason) = self.resting_risk(state, now_ns) {
+                let config = self.model.as_ref().ok_or("missing protection configuration")?;
+                let ttl = Self::cancel_ttl_ns(engine, config)?;
+                engine.prepare_protective_cancels(ttl, now_ns, reason)?;
+                return Ok(());
+            }
+        }
         let Some(config) = &self.model else {
             if evaluate_economics {
                 self.record_statistical_unknown(engine, trigger, now_ns, "Unknown: model lifecycle is unavailable");
@@ -713,7 +750,7 @@ impl Session {
             // No valid snapshot: resting orders stay while the independent
             // risk check admits their reachable exposure (§14.3).
             if state.active_orders().len() != 0
-                && let Err(risk_error) = state.check_risk(now_ns)
+                && let Err(risk_error) = self.resting_risk(state, now_ns)
             {
                 engine.prepare_protective_cancels(cancel_ttl_ns, now_ns, risk_error)?;
             }
@@ -735,7 +772,7 @@ impl Session {
                     "Unknown: local operating publication expired or not yet active");
             }
             if state.active_orders().len() != 0
-                && let Err(risk_error) = state.check_risk(now_ns)
+                && let Err(risk_error) = self.resting_risk(state, now_ns)
             {
                 engine.prepare_protective_cancels(cancel_ttl_ns, now_ns, risk_error)?;
             }
@@ -924,7 +961,7 @@ impl Session {
                     engine.apply(Event::ModelFault { reason: reason.clone() })?;
                 }
                 if engine.state().active_orders().len() != 0
-                    && let Err(risk_error) = engine.state().check_risk(now_ns)
+                    && let Err(risk_error) = self.resting_risk(engine.state(), now_ns)
                 {
                     engine.prepare_protective_cancels(cancel_ttl_ns, now_ns, risk_error)?;
                 }
@@ -1029,6 +1066,12 @@ impl Session {
             name: frame.source.clone(),
             ingress_receive_ns: live_ingress.then_some(frame.receive_ns),
         };
+        let frame_is_corroboration = frame.source == "private/ACCOUNT_UPDATE"
+            && !self.account_update_pending() && frame.facts.is_empty() && engine.state().halted.is_empty();
+        let had_prefix = self.retained.get_mut().is_some();
+        let retained = if private_frame && !self.account_update_pending() {
+            engine.state().funded_remainder(&frame, apply_ns)
+        } else { None };
         let sequence = engine.apply(Event::EvidenceApplied {
             frame: std::sync::Arc::new(frame),
             applied_ns: apply_ns,
@@ -1036,10 +1079,16 @@ impl Session {
         })?;
         crate::stage_marks::stamp(crate::stage_marks::Mark::Book);
         if private_frame {
+            if retained.is_some() || !frame_is_corroboration {
+                *self.retained.get_mut() = retained;
+            }
             crate::stage_marks::stamp(crate::stage_marks::Mark::Private);
         }
         self.refresh_health(engine, apply_ns)?;
         if metadata_only || unsupported_query {
+            if had_prefix {
+                self.observe_model(engine, None, apply_ns, false)?;
+            }
             return Ok(sequence);
         }
         if self.defer_economic_review {
@@ -1766,6 +1815,17 @@ impl Session {
         };
         let source = frame.source.clone();
         let evidence_hash = frame.evidence_hash.clone();
+        let execution = if own_fill_frame && fee_booked && !requires_account_refresh {
+            match frame.facts.as_slice() {
+                [mm_core::input::Fact::Fill { generation: Some(_), trade, .. }, ..]
+                    if trade.maker == Some(true) && trade.fee.is_some()
+                        && trade.managed_order_id.is_some() && trade.native_trade_id.is_some()
+                        && trade.forced_close_reason.is_none() => trade.execution_ms,
+                _ => None,
+            }
+        } else { None };
+        let delta = paired_account && !requires_account_refresh && frame.facts.is_empty()
+            && self.own_execution_ms.is_some() && self.own_execution_ms == evidence.transaction_ms;
         let result = self.apply_frame(engine, frame, apply_ns, false, true);
         let committed = engine
             .state()
@@ -1775,6 +1835,10 @@ impl Session {
         if committed {
             // A post-commit model or health error cannot roll back the facts.
             self.last_private_transport_ns = receive_ns;
+            self.own_execution_ms = execution;
+            self.paired_delta = if delta && result.is_ok() {
+                evidence.account.clone().map(|a| (sequence,a))
+            } else { None };
             if own_fill_frame && let Some(packet) = self.deferred_account.take() {
                 let corroborated = crate::binance_account::corroborates_fill(&self.binding, engine.state(), &packet)
                     .unwrap_or(false);
@@ -1797,6 +1861,9 @@ impl Session {
     pub fn disconnect(&mut self, engine: &mut Engine, private: bool) -> Result<()> {
         self.check_engine(engine)?;
         if private {
+            self.own_execution_ms = None;
+            self.paired_delta = None;
+            *self.retained.get_mut() = None;
             self.deferred_account = None;
             engine.apply(Event::Trip {
                 reason: "private_connection_lost".into(),

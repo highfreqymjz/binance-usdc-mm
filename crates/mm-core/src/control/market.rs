@@ -230,14 +230,23 @@ impl<'a> SideDepth<'a> {
         let mut add = |key: &(i64, i64)| {
             let price = key.1;
             if !view.covered(price) { return; }
-            let Some((raw, quantity)) = tree.rank(price, descending) else { return };
+            let low = certain.get(key).copied().unwrap_or_default();
+            let high = upper.get(key).copied().unwrap_or_default();
+            let Some((raw, quantity)) = tree.rank(price, descending) else {
+                if low != 0 || high < 0 {
+                    view.ambiguous_from.get_or_insert(tree.insertion_rank(price,descending) - skipped);
+                }
+                return;
+            };
             let external_rank = raw - skipped;
-            let amount = upper.get(key);
-            if amount != certain.get(key) {
+            // The observable external interval is [max(0,D-U), D-L].
+            // D < L is contradictory, even when L == U. Never turn an
+            // impossible observation into a known fully owned level.
+            if low < 0 || low > i128::from(quantity) || low != high {
                 view.ambiguous_from.get_or_insert(external_rank);
                 return;
             }
-            let owned = amount.copied().unwrap_or_default().clamp(0, i128::from(quantity));
+            let owned = low;
             deducted += owned;
             skipped += usize::from(owned == i128::from(quantity));
             view.changes.push(Adjustment { external_rank, skipped, deducted });
@@ -304,7 +313,7 @@ impl<'a> DepthView<'a> {
 pub fn ambiguous_depth(
     book: &Book, upper: &Display, certain: &Display, levels: usize,
 ) -> bool {
-    upper != certain && DepthView::new(book, upper, certain)
+    (!upper.is_empty() || !certain.is_empty()) && DepthView::new(book, upper, certain)
         .is_some_and(|depth| depth.ambiguous(levels))
 }
 

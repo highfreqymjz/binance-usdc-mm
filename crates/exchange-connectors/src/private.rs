@@ -100,6 +100,7 @@ pub struct Position {
     pub margin_type: Option<String>,
     pub amount: Option<String>,
     pub entry_price: Option<String>,
+    pub isolated_wallet: Option<String>,
 }
 /// `a` of an `ACCOUNT_UPDATE`: a partial update; a list is `None` when the
 /// event carries none.
@@ -205,6 +206,7 @@ fn account_update(account: Option<&wire::Account<'_>>) -> AccountUpdate {
                     margin_type: owned(&position.margin_type),
                     amount: decimal(&position.amount),
                     entry_price: decimal(&position.entry_price),
+                    isolated_wallet: decimal(&position.isolated_wallet),
                 })
                 .collect()
         }),

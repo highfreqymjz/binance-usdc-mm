@@ -2017,6 +2017,120 @@ fn book_execution(ledger: &mut Ledger, config: &mut Arc<Config>, trade: Trade) -
     Ok(delta)
 }
 
+/// A subset of the previously funded execution tree. It can establish
+/// retention of one existing generation only. Never a health grant, never
+/// usable for Prepare, Attempt, renewal, or a replacement. Process-local:
+/// recovery has to establish a new authoritative account cut.
+#[derive(Clone)]
+pub struct RetainedPrefix {
+    order: OrderKey,
+    price: i64,
+    remaining: i64,
+    position: i64,
+    cash: (i128,i128),
+    until: u64,
+    epoch: u64,
+    sequence: u64,
+    mark_ns: u64,
+    config: Arc<Config>,
+    booking_count: usize,
+    cash_count: usize,
+}
+
+impl RetainedPrefix {
+    pub fn expires_ns(&self) -> u64 { self.until }
+}
+
+impl State {
+    /// A funded full opening and its reducing sibling, or partial service
+    /// on a sole pure unwind. Both are subsets of the prefix risk tree
+    /// checked immediately before booking. No released margin is credited.
+    pub fn funded_remainder(&self, frame: &crate::input::Frame, now: u64) -> Option<RetainedPrefix> {
+        use crate::input::Fact;
+        let flat = self.ledger.position == 0;
+        if frame.source != "private/ORDER_TRADE_UPDATE"
+            || self.active_orders().len() != if flat { 2 } else { 1 }
+            || self.pending_commands().next().is_some() || self.protective_cancel_ttl_ns.is_some()
+            || !self.authority_faults.is_empty() || !self.safety.armed()
+        { return None; }
+        let [Fact::Fill { order_id: id, generation: Some(g), trade: t }, rest @ ..] =
+            frame.facts.as_slice() else { return None };
+        let old = self.orders.get(id)?;
+        if t.maker != Some(true) || t.fee != Some(0) || t.fee_residual != 0
+            || t.forced_close_reason.is_some() || t.native_trade_id.is_none()
+            || t.managed_order_id != Some(*id) || t.price != old.price || old.generation != *g
+            || t.quantity <= 0 || t.side != old.order.side || old.order.terminal || old.reduce_only
+            || old.order.pending != Pending::None || self.ledger.lookup_trade(t.id).ok()?.is_some()
+        { return None; }
+        let position = self.ledger.position.checked_add(t.side.checked_mul(t.quantity)?)?;
+        let (other, reverse, n) = if flat {
+            let [Fact::OrderTerminal { order, total, filled, status, receipt: None, transaction_ms }] = rest
+                else { return None };
+            if order.id != *id || order.generation != *g || status != "FILLED"
+                || *total != old.order.total || filled != total || t.quantity != old.order.remaining_bound()
+                || transaction_ms.is_none() || *transaction_ms != t.execution_ms { return None; }
+            let (&other, reverse) = self.active_orders().find(|(key,_)| **key != *id)?;
+            (other,reverse,reverse.order.remaining_bound())
+        } else {
+            if !rest.is_empty() || t.side != -self.ledger.position.signum() { return None; }
+            (*id,old,old.order.remaining_bound().checked_sub(t.quantity)?)
+        };
+        let endpoint = position.checked_add(reverse.order.side.checked_mul(n)?)?;
+        if n <= 0 || reverse.reduce_only || reverse.order.pending != Pending::None
+            || !only_unwinds(position,position.min(endpoint),position.max(endpoint)) { return None; }
+        let contract = &self.config.contract;
+        let health = self.healthy(now).ok()?;
+        // A reconciled flat isolated account has no position row. Its
+        // isolated equity is explicitly zero, never cross-account equity.
+        if health.expired(now) || health.position_equity.is_none()
+            || (flat && health.position_equity != Some(0))
+            || (!flat && health.isolated_account.is_none())
+            || contract.execution_fee_reserve(reverse.price,n,false,now).ok()? != 0
+        { return None; }
+        let [lo,hi] = self.risk_marks(health).ok()?;
+        if (position > 0 && reverse.price < hi.max(t.price))
+            || (position < 0 && reverse.price > lo.min(t.price)) { return None; }
+        let until = self.renewal_health_deadline(now,0,true).ok()??
+            .min(self.current_mark_until_ns(now)?).min(self.current_depth_until_ns(now)?)
+            .min(self.current_inventory_funding(now).ok()?.2.0);
+        self.check_risk(now).ok()?;
+        let (cash,scale) = self.ledger.exact_cash_ratio(contract.money_decimals).ok()?;
+        let cost = contract.notional(t.price,t.quantity).ok()?.checked_mul(scale)?.checked_mul(i128::from(t.side))?;
+        Some(RetainedPrefix {
+            order: OrderKey { id: other, generation: reverse.generation },
+            price: reverse.price, remaining: n, position,
+            cash: (cash.checked_sub(cost)?,scale), until,
+            epoch: self.book.epoch, sequence: self.book.sequence,
+            mark_ns: self.official_mark.as_ref()?.receive_ns, config: self.config.clone(),
+            booking_count: self.ledger.trade_count().checked_add(1)?, cash_count: self.ledger.cash_event_count(),
+        })
+    }
+
+    pub fn retains_funded_remainder(&self, p: &RetainedPrefix, now: u64) -> bool {
+        let Some(feeds) = &self.system_health else { return false };
+        let mut safety = self.safety.clone();
+        if safety.tick(now / 1_000_000).is_err() || !safety.armed() || safety.renewal_needed()
+            || self.health.is_some() || now >= p.until || !self.halted.is_empty()
+            || !self.position_confirmed || self.has_unsettled_terminal_reports()
+            || self.protective_cancel_ttl_ns.is_some() || self.safety.emergency_reason.is_some()
+            || !self.authority_faults.is_empty() || self.model_fault.is_some() || self.model_unavailable.is_some()
+            || self.model.is_none() || self.pending_commands().next().is_some()
+            || feeds.account.status != crate::health::FeedStatus::Missing
+            || !feeds.private.is_healthy(now) || !feeds.book.is_healthy(now)
+            || self.book.invalid.is_some() || (self.book.epoch,self.book.sequence) != (p.epoch,p.sequence)
+            || self.official_mark.as_ref().map(|m| m.receive_ns) != Some(p.mark_ns)
+            || !Arc::ptr_eq(&self.config,&p.config) || self.ledger.position != p.position
+            || self.ledger.trade_count() != p.booking_count || self.ledger.cash_event_count() != p.cash_count
+            || self.ledger.missing_fees() != 0 || self.active_orders().len() != 1
+            || self.ledger.exact_cash_ratio(self.config.contract.money_decimals).ok() != Some(p.cash)
+            || self.config.contract.execution_fee_reserve(p.price,p.remaining,false,now).ok() != Some(0)
+        { return false; }
+        self.active_orders().any(|(&id,o)| id == p.order.id && o.generation == p.order.generation
+            && o.price == p.price && o.order.pending == Pending::None && !o.reduce_only
+            && o.order.side == -p.position.signum() && o.order.remaining_bound() == p.remaining)
+    }
+}
+
 impl State {
     /// Recover the settled native boundary for an exact generation from the
     /// durable terminal index, including when its WAL record was compacted.
@@ -4454,6 +4568,7 @@ impl State {
         }).transpose()?;
         Ok(ControlInputs {
             display_bound: self.own_displayed_bounds()?,
+            display_certain: self.own_displayed_certain()?,
             display_ambiguous: lower.is_some(),
             ladder_lots: self.control.as_ref().map(|c| i64::from(c.continuation.maximum_gross_lots)),
             previous_quotes: self.quote_seed,
