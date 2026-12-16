@@ -173,7 +173,7 @@ impl State {
         base.check(self, &cut, reachable, gross, funding, price)?;
         self.check_model_available()?;
         self.authority_rate_gate(now_ns)?;
-        self.quote_gate_for_model([&intent.command.action], &self.maker_market(now_ns), model, Some(obligations))
+        self.quote_gate_for_model(&intent.command.action, &self.maker_market(now_ns), model, Some(obligations))
     }
 
     /// The candidate-independent part of the funded-exposure gate at one

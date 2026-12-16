@@ -1,18 +1,17 @@
 use super::*;
 
 impl State {
-    /// The order activating `command` (an intent expiring at `expires_ns`)
-    /// leaves, checked at `now` against this state with `active` own
-    /// orders (the state's and the posts a plan activates before it),
-    /// without changing the state: the venue's capabilities, identities and
+    /// Check the command against current capabilities, generation and limits.
+    /// Return its resulting order and optional (new, old) amendment prices.
+    /// The active count includes earlier posts in the same plan.
     /// generations, the order's command transition and the contract limits.
     /// A maker order's risk gate follows on the obligations it leaves. The
     /// one activation check of `activate_prechecked` and of the live
     /// decision's legal domain (`check_live_plan`).
-    pub(super) fn activation(&self, command: &Command, expires_ns: u64, now: u64, active: usize) -> Result<ManagedOrder> {
-        if now >= expires_ns {
-            return Err("unsent command expired".into());
-        }
+    pub(super) fn activation(&self, command: &Command, now: u64, active: usize)
+        -> Result<(ManagedOrder, Option<(i64, i64)>)>
+    {
+        // Both callers check expiry once, at the plan or intent boundary.
         let caps = &self.config.contract.capabilities;
         match &command.action {
             Action::Post {
@@ -29,12 +28,12 @@ impl State {
                 }
                 let (price, quantity) = self.units(*price, *lots)?;
                 self.config.contract.limits.check(price, quantity, false)?;
-                Ok(ManagedOrder {
+                Ok((ManagedOrder {
                     order: Order::new(i64::from(*side), quantity)?,
                     generation: key.generation,
                     price,
                     reduce_only: false,
-                })
+                }, None))
             }
             Action::Cancel { key } => {
                 if !caps.cancel {
@@ -45,7 +44,7 @@ impl State {
                     return Err("stale cancel generation".into());
                 }
                 order.order.begin(Pending::Cancel)?;
-                Ok(order)
+                Ok((order, None))
             }
             Action::Amend {
                 key,
@@ -66,8 +65,9 @@ impl State {
                     new_total: quantity,
                 })?;
                 // Reserve both old and prospective price until definitive outcome.
-                order.price = order.price.max(price);
-                Ok(order)
+                let previous = order.price;
+                order.price = previous.max(price);
+                Ok((order, Some((price, previous))))
             }
             Action::Reduce { side, lots, limit } => {
                 if self.orders.contains_key(&command.id) {
@@ -106,22 +106,23 @@ impl State {
                     }
                     mark
                 };
-                Ok(ManagedOrder {
+                Ok((ManagedOrder {
                     order: Order::new(i64::from(*side), quantity)?,
                     generation: 0,
                     price,
                     reduce_only: true,
-                })
+                }, None))
             }
         }
     }
 
     pub(super) fn activate_prechecked(&mut self, intent: &Intent, now: u64) -> Result<()> {
-        let order = self.activation(&intent.command, intent.expires_ns, now, self.active_orders().len())?;
+        if now >= intent.expires_ns { return Err("unsent command expired".into()); }
+        let (order, amend) = self.activation(&intent.command, now, self.active_orders().len())?;
         match &intent.command.action {
             Action::Post { key, .. } => self.activate_maker_order(key.id, order, None, now)?,
             Action::Amend { key, .. } => {
-                let previous_price = self.orders.get(&key.id).ok_or("unknown amend order")?.price;
+                let (_, previous_price) = amend.ok_or("missing activated amend prices")?;
                 self.activate_maker_order(key.id, order, Some((intent.command.id, previous_price)), now)?;
             }
             Action::Cancel { key } => {

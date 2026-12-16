@@ -8,50 +8,35 @@ impl State {
         self.check_model_available()?;
         self.authority_rate_gate(now_ns)?;
         let model = self.model.as_deref().ok_or("OutOfDomain: no model declares a support")?;
-        self.quote_gate_for_model([action], &self.maker_market(now_ns), model, None)
+        self.quote_gate_for_model(action, &self.maker_market(now_ns), model, None)
     }
 
-    pub(super) fn quote_gate_for_model<'a>(
-        &self,
-        actions: impl IntoIterator<Item = &'a Action>,
-        market: &MakerMarket,
-        model: &Model,
-        obligations: Option<Obligations<'_>>,
-    ) -> Result<()> {
-        // Validate each quantity before its leg. The common support is
-        // checked at the first maker only, never on cancel-only paths.
-        let mut checked_support = false;
-        for action in actions {
-            if !matches!(action, Action::Post { .. } | Action::Amend { .. }) { continue; }
-            self.check_quote_quantity(action)?;
-            if !checked_support {
-                self.support_gate(model, market, obligations)?;
-                checked_support = true;
-            }
-            self.check_quote_leg(action, market, model, obligations)?;
-        }
-        Ok(())
-    }
-
-    fn check_quote_leg(
+    /// A standalone gate has no candidate activation to establish quantity.
+    pub(super) fn quote_gate_for_model(
         &self, action: &Action, market: &MakerMarket, model: &Model,
         obligations: Option<Obligations<'_>>,
     ) -> Result<()> {
+        self.check_quote_quantity(action)?;
+        self.support_gate(model, market, obligations)?;
         let (side, ticks, post) = match action {
-            Action::Post { key, side, price, .. } => {
-                let entry = model.queue_filter_budget.is_some_and(|budget| budget.states >= 4);
-                (i64::from(*side), *price, entry.then_some(key))
-            }
+            Action::Post { key, side, price, .. } => (i64::from(*side), *price, Some(key)),
             Action::Amend { key, price, .. } => {
                 let order = self.orders.get(&key.id).ok_or("unknown amend order")?;
                 (order.order.side, *price, None)
             }
             Action::Cancel { .. } | Action::Reduce { .. } => return Ok(()),
         };
+        let price = ticks.checked_mul(self.config.contract.units().tick).ok_or("quote price overflow")?;
+        self.check_quote_leg((side, price, post), market, model, obligations)
+    }
+
+    fn check_quote_leg(
+        &self, (side, price, post): (i64, i64, Option<&OrderKey>),
+        market: &MakerMarket, model: &Model, obligations: Option<Obligations<'_>>,
+    ) -> Result<()> {
         if !self.config.mandate.allows_side(side) {
             return Err("risk mandate does not authorize quoting this side".into());
         }
-        let price = ticks.checked_mul(self.config.contract.units().tick).ok_or("quote price overflow")?;
         // An entry needs a pre-effect cut, continuous prints and space
         // for the initial depth, its odds and the first closing update.
         // Without these a successful ACK leads straight to protective Cancel.
@@ -62,6 +47,7 @@ impl State {
         {
             return Err("Unknown: FIFO entry cannot be recorded at this cut".into());
         }
+        let post = post.filter(|_| model.queue_filter_budget.is_some_and(|budget| budget.states >= 4));
         self.passive_quote_eligibility_from(side, price, market, obligations, post)?;
         Self::price_band_gate(side, price, market)
     }
@@ -308,14 +294,19 @@ impl State {
                     return Err("economic quote plan has a protective reduction".into());
                 }
             };
-            let slot = match side {
-                1 => 0,
-                -1 => 1,
-                _ => return Err("economic command has an invalid side".into()),
-            };
-            if std::mem::replace(&mut sides[slot], true) {
-                return Err("economic quote plan has more than one command on a side".into());
-            }
+            Self::claim_economic_side(&mut sides, side)?;
+        }
+        Ok(())
+    }
+
+    fn claim_economic_side(sides: &mut [bool; 2], side: i64) -> Result<()> {
+        let slot = match side {
+            1 => 0,
+            -1 => 1,
+            _ => return Err("economic command has an invalid side".into()),
+        };
+        if std::mem::replace(&mut sides[slot], true) {
+            return Err("economic quote plan has more than one command on a side".into());
         }
         Ok(())
     }
@@ -359,7 +350,6 @@ impl State {
             return Err("live plan has no executable command".into());
         }
         work.charge(plan.commands.len())?;
-        self.check_economic_sides(plan)?;
         let makers = self.validate_plan_prefix(plan, now, expires_ns)?;
         overlay.clear();
         certain.clear();
@@ -374,27 +364,27 @@ impl State {
         } else {
             None
         };
-        for command in &plan.commands {
-            let order = self.activation(command, expires_ns, now, active)?;
-            let (id, amend) = match &command.action {
-                Action::Post { key, .. } => {
-                    active += 1;
-                    (key.id, None)
-                }
-                Action::Amend { key, price, .. } => {
-                    let previous = self.orders.get(&key.id).ok_or("unknown amend order")?.price;
-                    let price = price.checked_mul(self.config.contract.units().tick).ok_or("amend price overflow")?;
-                    (key.id, Some((price, previous)))
-                }
-                // A cancel leaves its order's obligation as it is until
-                // the venue answers; certainly displayed it no longer is
-                // once sent (the send boundary sees the cancel in flight).
-                Action::Cancel { key } => {
-                    certain.push((key.id, None));
-                    continue;
-                }
+        let mut sides = [false; 2];
+        let mut quotes = [None; 2];
+        for (index, command) in plan.commands.iter().enumerate() {
+            let (id, post) = match &command.action {
+                Action::Post { key, .. } => (key.id, Some(key)),
+                Action::Amend { key, .. } | Action::Cancel { key } => (key.id, None),
                 Action::Reduce { .. } => return Err("economic quote plan has a protective reduction".into()),
             };
+            let (order, amend) = self.activation(command, now, active)?;
+            // A third action must duplicate a side and fails before indexing.
+            Self::claim_economic_side(&mut sides, order.order.side)?;
+            if matches!(command.action, Action::Cancel { .. }) {
+                // Cancellation drops certainty, never the outstanding liability.
+                certain.push((id, None));
+                continue;
+            }
+            active += usize::from(post.is_some());
+            // Activation checked the exchange grid and quantity. The reserved
+            // order price can exceed the actual target of a downward amend.
+            let price = amend.map_or(order.price, |(new, _)| new);
+            quotes[index] = Some((order.order.side, price, post));
             let display = Self::display_of(&order, amend)?.ok_or("an activated order holds no obligation")?;
             overlay.push((id, display));
             certain.push((id, Self::certain_display(&order, amend)?));
@@ -402,7 +392,10 @@ impl State {
         let Some(risk) = risk else { return Ok(None) };
         let obligations = Obligations { base, overlay, certain };
         work.charge(obligations.len().max(1).saturating_mul(makers))?;
-        self.quote_gate_for_model(plan.commands.iter().map(|c| &c.action), market, model, Some(obligations))?;
+        self.support_gate(model, market, Some(obligations))?;
+        for quote in quotes.into_iter().flatten() {
+            self.check_quote_leg(quote, market, model, Some(obligations))?;
+        }
         self.check_risk_at(risk, now, obligations, active).map(Some)
     }
 }
