@@ -795,6 +795,27 @@ impl Surface {
                 clocks.push(key);
             }
         }
+        // Completed labels need not contain the nearest observable span.
+        // The oldest projected start with continuous packet coverage has
+        // the most usable history. For each octave of distance, halving
+        // the larger reducible phase saves the most elapsed time. Both
+        // calendar validity and timeline coverage are monotone in H+R.
+        if target != packet && target[0] == lag && target[1] >= min_h && target[2] >= min_r
+            && let Some(origin) = self.samples.iter()
+                .filter(|row| row.projected && self.timeline.covers(row,b,packet))
+                .min_by_key(|row| row.start.at)
+        {
+            let [_,mut h,mut r] = target;
+            while h > min_h || r > min_r {
+                let key = [lag,h,r];
+                if eligible(h,r) && self.timeline.covers(origin,b,key) {
+                    if key != target { clocks.push(key); }
+                    break;
+                }
+                if h > min_h && (r == min_r || h >= r) { h /= 2; }
+                else { r /= 2; }
+            }
+        }
         let distance = |x:u64,y:u64| x.ilog2().abs_diff(y.ilog2());
         clocks.sort_unstable_by_key(|&[_,h,r]| (distance(h,target[1])+distance(r,target[2]),h,r));
         clocks.dedup();
