@@ -124,6 +124,7 @@ gap_fields! {
     SearchUncovered => "search_uncovered",
     /// The last decision ended Unknown, was refused, or reported no scan.
     DecisionUnknown => "decision_unknown",
+    PendingEntry => "pending_entry",
     /// The last decision generated a post of this side and left it out (not
     /// legal, not admitted, or its inputs failed), or chose a candidate
     /// that prepared no command.
@@ -207,6 +208,7 @@ fn gap_class(gap: usize) -> usize {
         classes[Gap::DecisionPending as usize] = COMPUTE_BUDGET;
         classes[Gap::SearchUncovered as usize] = COMPUTE_BUDGET;
         classes[Gap::CommandInFlight as usize] = PENDING_OBLIGATION;
+        classes[Gap::PendingEntry as usize] = PENDING_OBLIGATION;
         classes[Gap::Halted as usize] = PROTECTION;
         classes[Gap::Deadman as usize] = PROTECTION;
         classes[Gap::NumericallyUnresolved as usize] = NUMERICALLY_UNRESOLVED;
@@ -427,7 +429,8 @@ struct Totals {
     unknown_depth_other: u64,
     unknown_settlement: u64,
     unknown_clock_proof: u64,
-    unknown_fifo_entry: u64,
+    decisions_pending_entry: u64,
+    unknown_immature: u64,
     unknown_fifo_level: u64,
     unknown_starting_depth: u64,
     unknown_fee_construction: u64,
@@ -769,7 +772,8 @@ impl Totals {
         put("unknown_depth_other", i128::from(self.unknown_depth_other));
         put("unknown_settlement", i128::from(self.unknown_settlement));
         put("unknown_clock_proof", i128::from(self.unknown_clock_proof));
-        put("unknown_fifo_entry", i128::from(self.unknown_fifo_entry));
+        put("decisions_pending_entry", i128::from(self.decisions_pending_entry));
+        put("unknown_immature", i128::from(self.unknown_immature));
         put("unknown_fifo_level", i128::from(self.unknown_fifo_level));
         put("unknown_starting_depth", i128::from(self.unknown_starting_depth));
         put("unknown_fee_construction", i128::from(self.unknown_fee_construction));
@@ -2038,7 +2042,7 @@ impl OperatingMetrics {
             self.valuation = Some(Valuation { review_ns: u64::MAX, causes: [bit(Gap::DecisionUnknown); 2] });
             return;
         };
-        if !matches!(record.decision.choice, Choice::Unknown(_)) {
+        if !matches!(record.decision.choice, Choice::Unknown(_) | Choice::PendingEntry) {
             if let Some(ns) = note.cut_to_diff_ns {
                 latency.record(Stage::DecisionCutToDiff, ns);
                 self.each(|totals| totals.cut_to_diff_samples += 1);
@@ -2134,6 +2138,7 @@ impl OperatingMetrics {
             match decision.choice {
                 Choice::Candidate(_) => totals.decisions_candidate += 1,
                 Choice::Baseline => totals.decisions_baseline += 1,
+                Choice::PendingEntry => totals.decisions_pending_entry += 1,
                 Choice::Unknown(ref reason) => {
                     totals.decisions_unknown += 1;
                     let cause = match reason.as_str() {
@@ -2146,7 +2151,7 @@ impl OperatingMetrics {
                             &mut totals.unknown_ticker_ahead,
                         "Unknown: execution crosses funding settlement" => &mut totals.unknown_settlement,
                         "Unknown: placement exceeds exchange clock proof" | "Unknown: reference review exceeds exchange clock proof" => &mut totals.unknown_clock_proof,
-                        "Unknown: waiting for FIFO entry evidence" => &mut totals.unknown_fifo_entry,
+                        "Unknown: path sample immature" => &mut totals.unknown_immature,
                         "Unknown: existing FIFO lacks aligned level" => &mut totals.unknown_fifo_level,
                         "Unknown: insufficient starting liquidation depth" => &mut totals.unknown_starting_depth,
                         "Unknown: path fee construction" => &mut totals.unknown_fee_construction,
@@ -2222,6 +2227,7 @@ impl OperatingMetrics {
         for side in [ASK, BID] {
             causes[side] = match (&decision.choice, &decision.live_scan) {
                 (Choice::Unknown(_), _) | (Choice::Baseline, None) => bit(Gap::DecisionUnknown),
+                (Choice::PendingEntry, _) => bit(Gap::PendingEntry),
                 (Choice::Candidate(_), _) => bit(Gap::CandidateRefused),
                 (Choice::Baseline, Some(scan)) => {
                     let post = &scan.posts[side];

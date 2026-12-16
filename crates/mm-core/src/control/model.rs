@@ -898,12 +898,10 @@ pub struct ExecutionLaw {
     /// §5.2 terminal disposal). None (Unknown) before the Learner tracked it.
     #[serde(deserialize_with = "Option::deserialize")]
     pub disposal_depth: Option<DisposalDepthLaw>,
-    /// The external lots at a new best level (final design §3–§4). None
-    /// (Unknown) before the Learner observed any market move of the best.
+    /// Signed ledger field. New models leave it empty. The kernel observes real L2 paths.
     #[serde(deserialize_with = "Option::deserialize")]
     pub touch_depth: Option<TouchDepthLaw>,
-    /// The delay of an own fill's private report after the public print
-    /// that filled it. Unknown until there is evidence for either clock.
+    /// Signed ledger field. No report clock can prove a missing execution.
     #[serde(deserialize_with = "Option::deserialize")]
     pub report_delay: Option<ReportDelayLaw>,
     pub evidence: ExecutionEvidence,
@@ -943,20 +941,6 @@ impl ReportDelayLaw {
             return Err("invalid fill report delay law".into());
         }
         Ok(())
-    }
-
-    pub fn reports(&self) -> u64 {
-        match *self {
-            Self::StreamRace { .. } => 0,
-            Self::Paired { reports, .. } => reports,
-        }
-    }
-
-    pub fn immediate_share(&self) -> f64 {
-        match *self {
-            Self::StreamRace { aggregate_rtt_ns: a, private_rtt_ns: p, .. } => a / (a + p),
-            Self::Paired { reports, immediate, .. } => immediate as f64 / reports as f64,
-        }
     }
 
     /// Conditional on the public print arriving first, memorylessness
@@ -1694,19 +1678,17 @@ impl ExecutionLaw {
         // Compare the functions read by the kernel. Observation counts
         // stay on the frozen law for recovery checks (missing_from), and
         // advance independently in the learner's evidence checkpoint.
-        let delay = |law: &ReportDelayLaw| (law.reports() > 0, law.immediate_share(), law.rate());
-        self.evidence.closed_residence() == other.evidence.closed_residence()
+        // A change in identifiability switches rank integration between a
+        // posterior and a support envelope even when the fitted odds stay equal.
+        let identified = |law: &Self| law.queue_removal.as_ref()
+            .is_some_and(|q| q.evidence.information.information > 0.);
+        identified(self) == identified(other)
+            && self.evidence.closed_residence() == other.evidence.closed_residence()
             && self.service.public == other.service.public
             && self.service.rows.len() == other.service.rows.len()
             && self.service.rows.iter().zip(&other.service.rows).all(|(a, b)|
                 a.condition == b.condition && a.allocation_probability == b.allocation_probability)
             && self.disposal_depth == other.disposal_depth
-            && match (&self.touch_depth, &other.touch_depth) {
-                (Some(a), Some(b)) => a.lot_atoms == b.lot_atoms && a.after_shift == b.after_shift,
-                (None, None) => true,
-                _ => false,
-            }
-            && self.report_delay.as_ref().map(delay) == other.report_delay.as_ref().map(delay)
             && (self.fee_residual.observations == 0) == (other.fee_residual.observations == 0)
             && self.fee_residual.schedule == other.fee_residual.schedule
             && self.fee_residual.observed_mean_rate == other.fee_residual.observed_mean_rate

@@ -879,7 +879,7 @@ impl Session {
                     mm_core::control::select::Choice::Unknown(_) => {
                         self.decisions_unknown.set(self.decisions_unknown.get() + 1);
                     }
-                    mm_core::control::select::Choice::Baseline => {}
+                    mm_core::control::select::Choice::Baseline | mm_core::control::select::Choice::PendingEntry => {}
                 }
                 note.record = Some(record);
             }

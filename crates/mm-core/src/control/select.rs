@@ -468,6 +468,8 @@ pub enum Choice {
     Baseline,
     /// The index into `Decision::evaluated`.
     Candidate(usize),
+    /// Intact FIFO entry in progress. No price was evaluated and no command is authorized.
+    PendingEntry,
     /// The ranking against the baseline is not resolved by the enclosures.
     Unknown(String),
 }
@@ -951,6 +953,7 @@ pub(crate) fn fill_exposures_of_decision(
     let index = match decision.choice {
         Choice::Candidate(index) => index,
         Choice::Baseline => decision.baseline,
+        Choice::PendingEntry => return Err("pending FIFO entry has no forecast plan".into()),
         Choice::Unknown(_) => return Err("unknown decision has no forecast plan".into()),
     };
     let plan = &decision.evaluated.get(index).ok_or("decision choice outside its plans")?.candidate.plan;
@@ -1123,10 +1126,12 @@ pub(crate) fn optimize_live_quotes(
             }
         }
         // Let genuinely lost generations above take precedence. During
-        // entry there is no posterior to price a change against. Unknown
-        // emits no commands and Core independently rechecks portfolio risk.
+        // entry there is no posterior to price a change against. Core
+        // independently rechecks portfolio risk on a no-command decision.
         if inputs.orders.iter().any(OrderBelief::awaiting_entry) {
-            return Err("Unknown: waiting for FIFO entry evidence".into());
+            decision.choice = Choice::PendingEntry;
+            decision.desired_state = None;
+            return Ok(());
         }
         let support = *inputs.unallocated.as_ref().map_err(Clone::clone)?;
         if review_ns >= inputs.earliest_funding_ns {

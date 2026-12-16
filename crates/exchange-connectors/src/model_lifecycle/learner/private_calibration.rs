@@ -3553,6 +3553,7 @@ impl DecisionLabels {
                 self.counts.unknown_decisions = self.counts.unknown_decisions.saturating_add(1);
                 return;
             }
+            Choice::PendingEntry => return,
             Choice::Baseline => decision.baseline,
             Choice::Candidate(index) => {
                 if record.certificate.is_none() {

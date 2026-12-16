@@ -270,6 +270,7 @@ pub fn snapshot(state: &State, now_ns: u64) -> Result<Status> {
                 now_ns: record.decision.now_ns,
                 review_ns: record.review_ns,
                 choice: match &record.decision.choice {
+                    Choice::PendingEntry => "pending_entry".into(),
                     Choice::Baseline => "baseline".into(),
                     Choice::Candidate(_) => "candidate".into(),
                     Choice::Unknown(reason) => format!("unknown: {reason}"),

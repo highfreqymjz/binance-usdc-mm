@@ -5,8 +5,6 @@
 mod exit_value;
 mod depth_statistics;
 use depth_statistics::DepthLevelStatistics;
-mod touch_depth;
-mod report_delay;
 mod private_calibration;
 pub(super) use private_calibration::PhaseProgress;
 pub(crate) use private_calibration::ForecastCounts;
@@ -1793,8 +1791,6 @@ pub(super) struct ExecutionInputs {
     commands: [u64; 5],
     service_revision: u64,
     disposal_depth_revision: u64,
-    touch_depth_revision: u64,
-    report_delay_revision: (u64, bool),
     depth_levels_revision: u64,
     best_level_evidence: [[u64; 2]; 4],
     /// Matured window labels of the fill price tilt, per side.
@@ -2123,12 +2119,9 @@ impl ExecutionStatistics {
         self.commands.select_phases(latency, installed.and_then(|law| law.confirmation_latency.as_ref()), work)
     }
 
-    fn missing_from(&self, law: &ExecutionLaw, reports: u64) -> Option<String> {
+    fn missing_from(&self, law: &ExecutionLaw) -> Option<String> {
         if !self.labels.post_risk.covers(&law.post_risk) {
             return Some("missing post competing-risk observations".into());
-        }
-        if law.report_delay.as_ref().is_some_and(|delay| delay.reports() > reports) {
-            return Some("fill report clock holds fewer paired live executions than the law in force".into());
         }
         if law.service.rows.iter().any(|installed| {
             self.labels.service_observations_for(installed.condition) < installed.observations
@@ -3433,10 +3426,6 @@ pub(super) struct LearnerState {
     funding_forecast_calibration: FundingForecastCalibration,
     /// The public displayed-depth law of the terminal disposal (#407 K4/K6).
     exit_depth: exit_value::ExitDepthLaw,
-    /// The public law of the external lots at a new best level.
-    touch_depth: touch_depth::TouchDepthStatistics,
-    /// The private report clock of own fills.
-    report_delay: report_delay::ReportDelayStatistics,
     #[serde(skip_serializing_if = "Option::is_none")]
     latest_zero_time_observation: Option<ZeroTimeObservation>,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -3469,7 +3458,6 @@ impl LearnerState {
         let budget = state.calibration_index_budget_bytes() as usize;
         self.statistics.trim_market_indexes(budget);
         self.exit_depth.trim(budget);
-        self.touch_depth.trim(budget);
         self.execution.entry.trim_depth_fit(budget);
         self.execution.commands.phase_budget(budget);
         self.statistics.condition_exposure.restore_budget(budget);
@@ -3531,8 +3519,6 @@ impl LearnerState {
             commands: execution.commands.inputs(),
             service_revision: execution.labels.service_revision(),
             disposal_depth_revision: self.exit_depth.revision(),
-            touch_depth_revision: self.touch_depth.revision(),
-            report_delay_revision: self.report_delay.revision(),
             depth_levels_revision: self.statistics.depth_levels.revision,
             best_level_evidence: [removal.removed_lots, removal.lot_seconds,
                 removal.added_lots, removal.level_seconds].map(|values| values.map(f64::to_bits)),
@@ -3678,13 +3664,10 @@ impl LearnerState {
             || matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
         {
             self.exit_depth.interrupt();
-            self.touch_depth.interrupt();
         }
         if !depth_gap {
             self.exit_depth.observe(before, after);
-            self.touch_depth.observe(after);
         }
-        self.report_delay.observe(before, after, event)?;
         if let Some(observation) = ZeroTimeObservation::from_transition(previous, sequence, hash, before, event, after) {
             self.latest_zero_time_observation = Some(observation);
         }
@@ -3892,10 +3875,6 @@ struct Status<'a> {
     /// forecasts per reducing side, the touch law's moves per side.
     exit_depth_censored: exit_value::ExitCensoring,
     depth_window_budget_interruptions: u64,
-    touch_depth_censored: [u64; 2],
-    touch_depth_retained: [[usize; 2]; 2],
-    touch_depth_expired: u64,
-    touch_depth_budget_refusals: u64,
     inventory_exits: &'a InventoryExitStatistics,
     latest_zero_time_observation: Option<&'a ZeroTimeObservation>,
     published_model: Option<&'a str>,
@@ -4426,7 +4405,7 @@ impl QuotePublisher {
         let base_public = public_base(previous_model.map(|model| &model.execution), installed_law);
         let public_service = public_layer(base_public, public_service)?;
         let withheld = installed_law.and_then(|law|
-            current.execution.missing_from(law, current.report_delay.reports()));
+            current.execution.missing_from(law));
         if let Some(market) = market
             && let Some(review_at_ns) = if refreshed_public_fit {
                 review_at_ns
@@ -4443,21 +4422,6 @@ impl QuotePublisher {
             }
                 .and_then(|mut law| {
                     law.disposal_depth = current.exit_depth.published();
-                    law.touch_depth = current.touch_depth.published();
-                    // A first usable pair of stream clocks and every own
-                    // report take effect immediately. Refit the transport
-                    // approximation with the public market, not on every
-                    // heartbeat while the ordinary graph is being built.
-                    let frozen = previous_model
-                        .filter(|prior| revised_market.is_none()
-                            && prior.schema_version == mm_core::control::model::MODEL_SCHEMA_VERSION
-                            && current.report_delay.reports() == 0)
-                        .and_then(|prior| prior.execution.report_delay.as_ref())
-                        .filter(|law| law.reports() == 0);
-                    law.report_delay = match frozen {
-                        Some(clock) => Some(clock.clone()),
-                        None => current.report_delay.published()?,
-                    };
                     // The public FIFO service layer the private rows are
                     // the exceptions to (`ConditionalServiceLaw::public`),
                     // read with the Official Mark snapshot of this job.
@@ -4907,10 +4871,6 @@ impl QuotePublisher {
                 exit_depth_scores: current.exit_depth.score(),
                 exit_depth_censored: current.exit_depth.censored(),
                 depth_window_budget_interruptions: current.statistics.depth_levels.budget_interruptions,
-                touch_depth_censored: current.touch_depth.censored(),
-                touch_depth_retained: current.touch_depth.retained(),
-                touch_depth_expired: current.touch_depth.expired(),
-                touch_depth_budget_refusals: current.touch_depth.budget_refusals(),
                 inventory_exits: &current.inventory_exits,
                 latest_zero_time_observation: current.latest_zero_time_observation.as_ref(),
                 published_model: last_publication.as_ref().map(|p| p.model_sha256.as_str()),
