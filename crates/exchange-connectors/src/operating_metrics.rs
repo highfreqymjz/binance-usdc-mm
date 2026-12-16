@@ -479,6 +479,7 @@ struct Totals {
     unknown_horizon: u64,
     unknown_spread: u64,
     unknown_surface_cut: u64,
+    unknown_pre_transition_touch: u64,
     unknown_path: u64,
     unknown_command_clock: u64,
     unknown_command_outcome: u64,
@@ -946,6 +947,7 @@ impl Totals {
         put("unknown_horizon", i128::from(self.unknown_horizon));
         put("unknown_spread", i128::from(self.unknown_spread));
         put("unknown_surface_cut", i128::from(self.unknown_surface_cut));
+        put("unknown_pre_transition_touch", i128::from(self.unknown_pre_transition_touch));
         put("unknown_path", i128::from(self.unknown_path));
         put("unknown_command_clock", self.unknown_command_clock.into());
         put("unknown_command_outcome", self.unknown_command_outcome.into());
@@ -2530,6 +2532,7 @@ impl OperatingMetrics {
                         "Unknown: path horizon mismatch" => &mut totals.unknown_horizon,
                         "Unknown: path spread mismatch" => &mut totals.unknown_spread,
                         "Unknown: surface lacks active depth cut" => &mut totals.unknown_surface_cut,
+                        "Unknown: native touch predates private transition" => &mut totals.unknown_pre_transition_touch,
                         r if r.starts_with("Unknown: path ") => &mut totals.unknown_path,
                         r if r.starts_with("Unknown: depth ") || r.starts_with("Unknown: surface ") =>
                             &mut totals.unknown_depth_other,
