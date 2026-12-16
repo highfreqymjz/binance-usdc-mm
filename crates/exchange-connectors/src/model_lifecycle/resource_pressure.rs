@@ -251,17 +251,62 @@ impl Moments {
     }
 }
 
-/// The queue filter measurements, each a pair (CPU ns per entry, one sample
-/// per probe; live entries the memory admits, one sample per budget
-/// evaluation): `reference`, the batch the budget in force was formed from,
-/// and `since`, the samples taken after it. `measured_share`: whether that
-/// budget's time share came from a measured P99 of the rest of the
-/// application (else the admission ceiling).
+/// Joint probe observations (CPU ns, charged units). A one-entry probe
+/// includes fixed clock and traversal costs. Charge it once, not once
+/// per entry in a large expansion. No per-probe history is retained.
+#[derive(Clone, Copy)]
+struct ProbeCost {
+    n: u64,
+    sum: [f64; 2],
+    squares: [f64; 3],
+    lag: [f64; 3],
+    first: [f64; 2],
+    last: [f64; 2],
+}
+impl ProbeCost {
+    const EMPTY: Self = Self {
+        n: 0, sum: [0.;2], squares: [0.;3], lag: [0.;3], first: [0.;2], last: [0.;2],
+    };
+    fn product([a,b]: [f64;2], [c,d]: [f64;2]) -> [f64;3] {
+        [a*c, a*d+b*c, b*d]
+    }
+    fn push(&mut self, cpu_ns: u64, units: u64) {
+        let x = [cpu_ns as f64, units as f64];
+        *self = self.merged(&Self {
+            n: 1, first: x, last: x, sum: x, squares: Self::product(x,x), lag: [0.;3],
+        });
+    }
+    fn merged(&self, later: &Self) -> Self {
+        if self.n == 0 { return *later; }
+        if later.n == 0 { return *self; }
+        let cross = Self::product(self.last,later.first);
+        Self {
+            n: self.n + later.n, first: self.first, last: later.last,
+            sum: std::array::from_fn(|i| self.sum[i] + later.sum[i]),
+            squares: std::array::from_fn(|i| self.squares[i] + later.squares[i]),
+            lag: std::array::from_fn(|i| self.lag[i] + later.lag[i] + cross[i]),
+        }
+    }
+    fn mean(&self) -> f64 { self.sum[0] / self.sum[1].max(1.) }
+    // Delta-method influence per probe: (time - rate*units)/mean(units).
+    // Its sum is zero. Estimate lag and variance on this same scale.
+    fn variation(&self) -> Option<(f64,f64)> {
+        if self.n < 3 { return None; }
+        let rate = self.mean();
+        let project = |[a,b,c]: [f64;3]| rate.mul_add(rate.mul_add(c,-b),a);
+        let ss = project(self.squares).max(0.);
+        let rho = if ss > 0. { (project(self.lag)/ss).clamp(0.,1.) } else { 0. };
+        let n = self.n as f64;
+        let effective = (n*(1.-rho)/(1.+rho)).max(1.);
+        Some((rate,ss / (n-1.) / effective / (self.sum[1]/n).powi(2)))
+    }
+}
+
+/// Filter throughput and memory batches in chronological order.
 struct QueueFilterSamples {
-    reference: (Moments, Moments),
-    since: (Moments, Moments),
+    reference: (ProbeCost, Moments),
+    since: (ProbeCost, Moments),
     measured_share: Option<bool>,
-    published_share_ns: Option<u64>,
     /// The Core's filter refusals per tracked order at the last evaluation
     /// (`ExecutionBelief::filter_refusals`), and their increase since the
     /// reference was formed, orders that left included.
@@ -272,10 +317,9 @@ struct QueueFilterSamples {
 }
 
 static QUEUE_FILTER_SAMPLES: std::sync::Mutex<QueueFilterSamples> = std::sync::Mutex::new(QueueFilterSamples {
-    reference: (Moments::EMPTY, Moments::EMPTY),
-    since: (Moments::EMPTY, Moments::EMPTY),
+    reference: (ProbeCost::EMPTY, Moments::EMPTY),
+    since: (ProbeCost::EMPTY, Moments::EMPTY),
     measured_share: None,
-    published_share_ns: None,
     refusals_seen: std::collections::BTreeMap::new(),
     refusals_since: 0,
     evaluations_seen: std::collections::BTreeMap::new(),
@@ -335,7 +379,7 @@ pub(crate) fn record_queue_filter_probe(units: u64, cpu_ns: u64) {
         if samples.measured_share.is_none() {
             QUEUE_FILTER_NS_PER_UNIT.store(per_unit.to_bits(), std::sync::atomic::Ordering::Release);
         }
-        samples.since.0.push(per_unit);
+        samples.since.0.push(cpu_ns, units);
         QUEUE_FILTER_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
@@ -476,7 +520,7 @@ pub(crate) fn queue_filter_share_ns(other_apply_p99_ns: Option<u64>) -> Option<u
 
 /// The queue filter budget a model is published with (#819), from measured
 /// quantities only, formed from a batch of samples: work = the time share
-/// (`queue_filter_share_ns`) over the batch's mean CPU ns per entry;
+/// (`queue_filter_share_ns`) over the batch's total CPU time per charged entry;
 /// states = floor(B / bytes per entry) at the smallest memory B the batch
 /// measured. Streamed work may exceed the number of live entries.
 /// None while a batch lacks either measurement or leaves no room: the queue
@@ -513,7 +557,7 @@ pub(crate) fn queue_filter_budget(
     let bytes = u64::try_from(QueueFilterBudget::bytes_per_state()).ok().filter(|b| *b > 0)?;
     let share_ns = queue_filter_share_ns(other_apply_p99_ns);
     let measured_share = other_apply_p99_ns.is_some();
-    let form = |(ns, states): &(Moments, Moments)| -> Option<QueueFilterBudget> {
+    let form = |(ns, states): &(ProbeCost, Moments)| -> Option<QueueFilterBudget> {
         let share_ns = share_ns?;
         let ns_mean = ns.mean();
         if ns.n == 0 || states.n == 0 || !(ns_mean.is_finite() && ns_mean > 0.0) || !states.min.is_finite() {
@@ -549,12 +593,11 @@ pub(crate) fn queue_filter_budget(
     samples.refusals_since = samples.refusals_since.saturating_add(risen);
     QUEUE_FILTER_REFUSALS.fetch_add(risen, std::sync::atomic::Ordering::Relaxed);
     QUEUE_FILTER_EVALUATIONS.fetch_add(evaluations, std::sync::atomic::Ordering::Relaxed);
-    let adopt = |samples: &mut QueueFilterSamples, batch: (Moments, Moments)| {
+    let adopt = |samples: &mut QueueFilterSamples, batch: (ProbeCost, Moments)| {
         let budget = form(&batch)?;
         samples.reference = batch;
-        samples.since = (Moments::EMPTY, Moments::EMPTY);
+        samples.since = (ProbeCost::EMPTY, Moments::EMPTY);
         samples.measured_share = Some(measured_share);
-        samples.published_share_ns = share_ns;
         samples.refusals_since = 0;
         QUEUE_FILTER_NS_PER_UNIT.store(batch.0.mean().to_bits(), std::sync::atomic::Ordering::Release);
         Some(budget)
@@ -586,7 +629,7 @@ pub(crate) fn queue_filter_budget(
             return adopt(&mut samples, whole);
         }
         samples.reference = whole;
-        samples.since = (Moments::EMPTY, Moments::EMPTY);
+        samples.since = (ProbeCost::EMPTY, Moments::EMPTY);
         return Some(published);
     }
     // One standard error: a single standardized departure identifies a
@@ -595,23 +638,27 @@ pub(crate) fn queue_filter_budget(
     let z = 1.0;
     // The work the current share leaves at the reference's lowest credible
     // ns per entry.
-    let credible_ns = reference.0.mean()
-        - z * reference.0.mean_variance(reference.0.autocorrelation().unwrap_or(0.0)).unwrap_or(0.0).sqrt();
+    let (rate, variance) = reference.0.variation()?;
+    let credible_ns = rate - z * variance.sqrt();
+    let shifted = since.0.variation().map(|(recent, recent_var)| {
+        let spread = z * (variance + recent_var).sqrt();
+        (recent - rate > spread, rate - recent > spread)
+    }).unwrap_or_default();
     let share_short = credible_ns > 0.0 && (published.work as f64) > (share_ns as f64 / credible_ns).floor();
-    let unsafe_now = share_short || reference.0.exceeded_by(&since.0, z).unwrap_or(false);
+    let unsafe_now = share_short || shifted.0;
     // A drop in non-filter apply P99 can free CPU time even if the
     // cost per entry and available memory have not changed. Only act on
     // observed refusals and a measured improvement in affordable work.
-    let recovered = samples.published_share_ns.is_some_and(|old| share_ns > old)
-        && renewal.0.mean_variance(renewal.0.autocorrelation().unwrap_or(0.0))
-            .is_some_and(|variance| {
-                let upper = renewal.0.mean() + z * variance.sqrt();
+    // Compare against the installed budget too. During bootstrap the
+    // reference can grow before a less restrictive budget is published.
+    let recovered = renewal.0.variation().is_some_and(|(mean, variance)| {
+                let upper = mean + z * variance.sqrt();
                 upper.is_finite() && upper > 0.0
                     && (share_ns as f64 / upper).floor() > published.work as f64
             });
     let too_tight = samples.refusals_since > 0
         && (recovered || reference.1.exceeded_by(&since.1, z).unwrap_or(false)
-            || since.0.exceeded_by(&reference.0, z).unwrap_or(false));
+            || shifted.1);
     if !(unsafe_now || too_tight) {
         return Some(published);
     }
