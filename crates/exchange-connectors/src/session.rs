@@ -63,6 +63,7 @@ pub struct Session {
     decisions_chosen: std::cell::Cell<u64>,
     decisions_unknown: std::cell::Cell<u64>,
     decision_refusals: std::cell::Cell<u64>,
+    blocked_reviews: std::cell::Cell<u64>,
     /// The previous run stopped cleanly: a complete reconciliation also
     /// clears the `shutdown_requested` halt it left. Set at startup only,
     /// and dropped when this run's own shutdown begins.
@@ -414,6 +415,7 @@ impl Session {
             decisions_chosen: std::cell::Cell::new(0),
             decisions_unknown: std::cell::Cell::new(0),
             decision_refusals: std::cell::Cell::new(0),
+            blocked_reviews: std::cell::Cell::new(0),
             clear_shutdown_on_reconcile: false,
             clear_clock_halt_on_reconcile: false,
             clear_watchdog_halt_on_reconcile: false,
@@ -475,6 +477,8 @@ impl Session {
             self.decision_refusals.get(),
         )
     }
+
+    pub fn blocked_reviews(&self) -> u64 { self.blocked_reviews.get() }
 
     /// Live nonbaseline economic candidates evaluated by Trader this session.
     pub fn economic_candidates(&self) -> u64 {
@@ -603,7 +607,7 @@ impl Session {
     }
 
     fn record_unknown_with_prefix(&self, engine: &Engine, trigger: Option<&str>, now_ns: u64, prefix: &str, reason: &str) {
-        self.decisions_unknown.set(self.decisions_unknown.get().saturating_add(1));
+        self.blocked_reviews.set(self.blocked_reviews.get().saturating_add(1));
         // Count every blocked review, but emit a note only on a dependency
         // transition. Diagnostics and independent protection still run.
         let mut blocker = self.economic_blocker.borrow_mut();
@@ -908,9 +912,6 @@ impl Session {
             Err(reason) => {
                 if !handoff_conflict {
                     self.decision_refusals.set(self.decision_refusals.get() + 1);
-                }
-                if reason.starts_with("Unknown:") {
-                    self.decisions_unknown.set(self.decisions_unknown.get().saturating_add(1));
                 }
                 // A record that cannot bind the cut is a kernel fault; every
                 // other refusal (coverage, support, warm-up, account facts)

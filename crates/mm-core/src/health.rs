@@ -90,9 +90,10 @@ pub struct SystemHealth {
 }
 
 impl SystemHealth {
-    /// True when feeds required for new risk (book, private, account) are usable.
-    pub fn risk_usable(&self, now: u64) -> bool {
-        self.book.is_usable(now) && self.private.is_usable(now) && self.account.is_usable(now)
+    /// First unavailable feed required for new risk, at the authorization cut.
+    pub fn risk_blocker(&self, now: u64) -> Option<(&'static str, &FeedHealth)> {
+        [("book", &self.book), ("private", &self.private), ("account", &self.account)]
+            .into_iter().find(|(_, feed)| !feed.is_usable(now))
     }
 
     /// Returns the first feed that is not healthy, if any.

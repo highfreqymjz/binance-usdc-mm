@@ -1045,7 +1045,11 @@ impl Surface {
                 row.start.amend == Some(t)));
         }
         let support = PathSupport::measure(&rows)?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(rows.len()).map_err(|_| "Unknown: calibration allocation")?;
+        data.resize(rows.len(), (0, [(0.,0.,0.);2], 0.));
         Ok(Query {
+            calibration: std::cell::RefCell::new(data),
             rebuilt,duplicate,deadline:None,
             service: Default::default(),
             support,
@@ -1281,6 +1285,8 @@ pub struct Query {
     pub(super) deadline: Option<std::time::Instant>,
     support: PathSupport,
     fees: Vec<Fees>,
+    // One workspace per decision. Every calibration overwrites all active rows.
+    calibration: std::cell::RefCell<Vec<(usize, Fills, f64)>>,
     initial: f64,
     pub b: BookCut,
     rows: Vec<(Arc<Sample>, f64)>,
@@ -2251,7 +2257,7 @@ impl Query {
         Ok(())
     }
     fn calibrated(&self, a: [Action; 2], tilt: [f64; 2], placement_shift: [f64; 2],
-        data: &mut [(usize, Fills, f64); MAX_ROWS]) -> Result<(), &'static str> {
+        data: &mut [(usize, Fills, f64)]) -> Result<(), &'static str> {
         // Price calibration is conditional on the joint execution class.
         // It must not alter the probability of either fill or their intersection.
         let mut mass = [0_f64; 4];
@@ -2379,7 +2385,7 @@ impl Query {
         });
         let mut result = Score::default();
         let initial = self.initial;
-        let mut data = [(0usize, [(0., 0., 0.); 2], 0.); MAX_ROWS];
+        let mut data = self.calibration.try_borrow_mut().map_err(|_| "Unknown: nested calibration")?;
         let opening = baseline.is_some() && e.inventory == 0 && initial == 0.
             && a.iter().all(|leg| leg.old.is_none() && leg.amend_ns.is_none()
                 && leg.change == leg.new.is_some() && !leg.termination);
@@ -2405,7 +2411,7 @@ impl Query {
         let mut mean = [[0.; 2]; 4];
         let mut seen = [0.; 4];
         let mid = self.b.mid();
-        for (idx, (&(ref row, _), &(g, fills, w))) in self.rows.iter().zip(&data).enumerate() {
+        for (idx, (&(ref row, _), &(g, fills, w))) in self.rows.iter().zip(data.iter()).enumerate() {
             if w == 0. && baseline.is_none() { continue; }
             result.outcomes[g] += w;
             let v = fills.map(|f| f.0);
@@ -2970,6 +2976,7 @@ mod tests {
     pub(super) fn query<'a>(row: &'a Sample, next: &'a Sample) -> Query {
         let rows = vec![(Arc::new(row.clone()), 0.5), (Arc::new(next.clone()), 0.5)];
         Query {
+            calibration: std::cell::RefCell::new(vec![(0, [(0.,0.,0.);2], 0.); rows.len()]),
             rebuilt:0,duplicate:0,deadline:None,
             service: Default::default(),
             b: row.start.clone(),

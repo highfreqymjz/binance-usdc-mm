@@ -323,8 +323,11 @@ impl AccountMargin {
         };
         let margin = required(gross_atoms, reachable_exit)?;
         let added_margin = required(gross_atoms.saturating_sub(self.held_atoms).max(0), added_exit)?;
-        if margin > self.equity || added_margin > self.free_margin {
-            return Err("reachable prefix violates account margin".into());
+        if margin > self.equity {
+            return Err("reachable prefix exceeds equity".into());
+        }
+        if added_margin > self.free_margin {
+            return Err("incremental obligation exceeds available margin".into());
         }
         Ok([margin, added_margin])
     }
@@ -2500,9 +2503,10 @@ impl State {
             return Err("core risk halt active".into());
         }
         if let Some(h) = &self.system_health
-            && !h.risk_usable(now)
+            && let Some((name, feed)) = h.risk_blocker(now)
         {
-            return Err("Unknown: risk feeds not usable".into());
+            return Err(format!("Unknown: unusable risk feed {name} {:?}, expired_ns={:?}",
+                feed.status, feed.valid_until_ns.map(|end| now.saturating_sub(end))));
         }
         self.reconciled(now)
     }

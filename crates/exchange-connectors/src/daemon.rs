@@ -869,6 +869,7 @@ pub struct Report {
     pub decisions: u64,
     pub decisions_chosen: u64,
     pub decisions_unknown: u64,
+    pub blocked_reviews: u64,
     pub decision_refusals: u64,
     pub trading_sends: crate::rest::TradingSendCounts,
     pub economic_candidates: u64,
@@ -1914,6 +1915,7 @@ pub(crate) fn run_claimed(
                     decisions: session.decision_counts().0,
                     decisions_chosen: session.decision_counts().1,
                     decisions_unknown: session.decision_counts().2,
+                    blocked_reviews: session.blocked_reviews(),
                     decision_refusals: session.decision_counts().3,
                     economic_candidates: session.economic_candidates(),
                     public_redeliveries: session.public_redeliveries(),
@@ -2751,6 +2753,7 @@ pub(crate) fn run_claimed(
             decisions: session.decision_counts().0,
             decisions_chosen: session.decision_counts().1,
             decisions_unknown: session.decision_counts().2,
+            blocked_reviews: session.blocked_reviews(),
             decision_refusals: session.decision_counts().3,
             economic_candidates: session.economic_candidates(),
             trading_sends: driver.as_ref().map_or_else(
