@@ -4112,7 +4112,19 @@ impl State {
             } else {
                 managed.order.remaining_bound()
             };
+            let post_anchor = if managed.order.pending == Pending::Place
+                && self.pending_commands_for_order(id).any(|(_,intent)|
+                    intent.status == CommandStatus::Prepared && matches!(intent.command.action, Action::Post { .. }))
+                && !self.execution.orders.contains_key(&OrderKey { id, generation: managed.generation })
+            {
+                let side = usize::from(managed.order.side < 0);
+                self.economic_bbo_at(self.clock_ns)?.and_then(|top| {
+                    if managed.price != [top.bid,top.ask][side] { return None; }
+                    self.depth_evidence_at(self.clock_ns,Some(top)).post_anchor(side)
+                })
+            } else { None };
             facts.push(OrderFact {
+                post_anchor,
                 service_through_ms: self.service_through_ms[usize::from(managed.order.side < 0)],
                 order_id: id,
                 generation: managed.generation,
@@ -5543,7 +5555,9 @@ impl State {
         {
             return Err("Unknown: FIFO entry cannot be recorded at this cut".into());
         }
-        self.passive_quote_eligibility_from(side, price, now_ns, obligations)?;
+        let post = match action { Action::Post { key,.. } => Some(key), _ => None };
+        self.passive_quote_eligibility_from(side, price, now_ns, obligations, post.filter(|_|
+            model.queue_filter_budget.is_some_and(|budget| budget.states >= 4)))?;
         self.price_band_gate(side, price, now_ns)
     }
     /// Exchange capacities are upper bounds on the configured local budget.
@@ -5708,6 +5722,7 @@ impl State {
         price: i64,
         now_ns: u64,
         obligations: Option<Obligations<'_>>,
+        post: Option<&OrderKey>,
     ) -> Result<()> {
         self.config
             .contract
@@ -5740,7 +5755,16 @@ impl State {
         {
             return Err("Unknown: Maker price outside observed depth coverage".into());
         }
-        if !scope.permits(index, price, [ticker.bid, ticker.ask]) {
+        // Before preparation the native observation can seed the new
+        // generation. At Attempt and handoff prove that the very same
+        // exchange-time and size were actually recorded for this order.
+        let fresh_touch = price == [ticker.bid,ticker.ask][index]
+            && post.zip(scope.post_anchor(index)).is_some_and(|(key,anchor)| {
+                !self.orders.contains_key(&key.id) || self.execution.orders.get(key)
+                    .and_then(|o| o.queue_entry.as_ref())
+                    .is_some_and(|entry| entry.post_anchor == Some(anchor))
+            });
+        if !fresh_touch && !scope.permits(index, price, [ticker.bid, ticker.ask]) {
             return Err(format!("Unknown: Maker price lacks queue evidence ({})", scope.reason()).into());
         }
         Ok(())

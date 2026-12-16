@@ -663,14 +663,37 @@ impl EntryFeedback {
                     self.memory_paused_samples = self.memory_paused_samples.saturating_add(1);
                     continue;
                 }
-                let depth = decision_cut.and_then(|cut| {
+                // Bind the label to the same observation used by the
+                // decision. A newer native touch replaces both L2 ladders
+                // for pricing; never fit it against the superseded size.
+                let coordinates = decision_cut.and_then(|cut| {
+                    let scope = cut.depth_evidence(record.decision.now_ns);
+                    if !scope.usable() { return None; }
+                    let s = usize::from(side < 0);
                     let atoms = price.checked_mul(units.tick)?;
-                    let raw = covered_depth_lots(&cut.book, side, atoms, units.lot)?;
-                    external_lots(cut, side, atoms, raw)
+                    let (best,depth) = if scope.ladder(s) {
+                        let top = cut.external_touch().ok()?;
+                        let raw = covered_depth_lots(&cut.book, side, atoms, units.lot)?;
+                        ([top.bid_ticks,top.ask_ticks][s],external_lots(cut, side, atoms, raw)?)
+                    } else {
+                        let ticker = cut.economic_bbo_at(record.decision.now_ns).ok()??;
+                        let best = [ticker.bid,ticker.ask][s];
+                        if units.tick <= 0 || best % units.tick != 0 { return None; }
+                        let improves = if side > 0 { atoms > best } else { atoms < best };
+                        let depth = if improves {
+                            0
+                        } else {
+                            if atoms != best { return None; }
+                            let size = [ticker.bid_quantity,ticker.ask_quantity][s];
+                            if units.lot <= 0 || size <= 0 || size % units.lot != 0 { return None; }
+                            external_lots(cut, side, atoms, size / units.lot)?
+                        };
+                        (best / units.tick,depth)
+                    };
+                    let offset = price.checked_sub(best)?.checked_mul(i64::from(side))?;
+                    Some((depth,offset))
                 });
-                let offset = decision_cut.and_then(|cut| cut.external_touch().ok())
-                    .and_then(|t| price.checked_sub(if side > 0 { t.bid_ticks } else { t.ask_ticks }))
-                    .and_then(|delta| delta.checked_mul(i64::from(side)));
+                let (depth,offset) = coordinates.unzip();
                 if let Some(behind) = offset.filter(|&offset| offset < 0) {
                     let queue = decision_cut.and_then(|cut| cut.model.as_deref()).and_then(|model| model.execution.queue_removal.as_ref());
                     self.depth_level_fit.observe_entry(queue, usize::from(side < 0), behind.unsigned_abs(), depth, after.calibration_index_budget_bytes() as usize);

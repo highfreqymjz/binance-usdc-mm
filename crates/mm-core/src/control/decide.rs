@@ -1673,7 +1673,9 @@ pub(crate) fn select(
             let probe_uncovered = !(b.price[0] < price && price < b.price[1])
                 && !price.checked_mul(c.tick_atoms).zip(c.book.coverage.as_ref())
                     .is_some_and(|(p,cover)| (cover.bid_floor..=cover.ask_ceiling).contains(&p));
-            if probe_uncovered || !c.depth.permits(s, price, b.price) {
+            let fresh_touch = cut.old[s].is_none() && price == b.price[s]
+                && c.depth.post_anchor(s).is_some_and(|a| a.lots == b.depth[s]);
+            if probe_uncovered || !(fresh_touch || c.depth.permits(s, price, b.price)) {
                 evidence.depth_omitted[s] += 1;
                 stats.uncovered += 1;
                 continue;

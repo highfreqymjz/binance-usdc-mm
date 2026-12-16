@@ -235,9 +235,21 @@ mod order_beliefs {
     }
 }
 
+/// A same-price, pre-dispatch external top. Generation, side and price
+/// are bound by the containing entry. The native sequence disambiguates
+/// two quantity updates within the same exchange millisecond.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PostAnchor {
+    pub sequence: u64,
+    pub transaction_ms: u64,
+    pub lots: i64,
+}
+
 /// The authoritative order facts the belief is conditioned on, read from
 /// the Core's order and command tables by the engine.
 pub struct OrderFact {
+    pub post_anchor: Option<PostAnchor>,
     /// Last ordinary print capable of serving this resting side.
     pub service_through_ms: Option<u64>,
     pub order_id: u64,
@@ -432,6 +444,11 @@ impl ExecutionBelief {
                         own, removal_ahead_odds, &work)),
             };
             {
+                if prior.is_none() && own == 0 && !fact.resting && work.has_room(3)
+                    && let Some(entry) = queue_entry.as_mut()
+                {
+                    entry.post_anchor = fact.post_anchor;
+                }
                 let had_history = queue_entry.is_some();
                 QueueEntry::follow(&mut queue_entry, self.depth_ms, self.depth_rebased, level,
                     own - if fact.resting { remaining_lots } else { 0 }, removal_ahead_odds, &work);
@@ -1184,6 +1201,8 @@ impl QueueTrack {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueueEntry {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) post_anchor: Option<PostAnchor>,
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     collecting_since: Option<u64>,
     /// (exchange ms of the depth update, displayed lots, own lots among
@@ -1206,7 +1225,8 @@ enum QueueRest {
 impl QueueEntry {
     /// The record holds at most the published budget's live entries.
     fn has_room(&self, work: &FilterWork, additional_odds: bool) -> bool {
-        let records = self.updates.len().saturating_add(self.prints.len())
+        let records = self.updates.len().saturating_add(usize::from(self.post_anchor.is_some()))
+            .saturating_add(self.prints.len())
             .saturating_add(self.odds_by_cut.len());
         work.has_room(records.saturating_add(usize::from(additional_odds)))
     }
@@ -1215,6 +1235,7 @@ impl QueueEntry {
         if !work.has_room(1) { return None; }
         let (ms, level) = depth_ms.filter(|_| !rebased).zip(level)?;
         Some(Self {
+            post_anchor: None,
             collecting_since: prints.map(|(_, last)| last),
             updates: imbl::vector![(ms, level, own_before)],
             prints: imbl::Vector::new(),
@@ -1428,14 +1449,24 @@ impl QueueEntry {
             else { return Ok(QueueRest::Unknown) };
         let Some(index) = self.updates.iter().position(|update| update.0 > effective_ms)
             else { return Ok(QueueRest::Waiting) };
-        let (from, to) = (self.updates[left].0, self.updates[index].0);
+        // A prepared Post was not yet on the venue. Its observed BBO
+        // size is all external. A later pre-effect L2 cut takes priority.
+        // An exchange-time tie never proves a pre-effect observation.
+        let (mut from, to) = (self.updates[left].0, self.updates[index].0);
+        let mut before_level = others(&self.updates[left]);
+        if let Some(PostAnchor {transaction_ms: ms, lots, ..}) = self.post_anchor
+            && ms > from && ms < effective_ms
+        {
+            from = ms;
+            before_level = lots;
+        }
         if self.collecting_since.is_none_or(|start| start > from) || self.prints.iter().any(|p| p.0 == effective_ms) {
             return Ok(QueueRest::Unknown);
         }
         let Some((first, last)) = span else { return Ok(QueueRest::Unknown) };
         if first >= from { return Ok(QueueRest::Unknown); }
         if last <= to { return Ok(QueueRest::Waiting); }
-        let (before_level, after_level) = (others(&self.updates[left]), others(&self.updates[index]));
+        let after_level = others(&self.updates[index]);
         let mut prints: Vec<Print> = self.prints.iter().copied().collect();
         prints.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
         // No current model parameter can stand in for a missing historical cut.

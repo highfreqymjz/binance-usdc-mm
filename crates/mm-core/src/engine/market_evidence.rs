@@ -1,6 +1,7 @@
 //! Exchange update IDs order the book feeds. Aggregate trades have a
 //! different ID space and invalidate only the side they could have served.
 use super::State;
+use crate::control::execution::PostAnchor;
 use crate::input::PublicStream;
 
 #[derive(Clone, Copy, Debug)]
@@ -11,6 +12,9 @@ pub struct DepthEvidence {
     touch: [bool; 2],
     pending: [bool; 2],
     sweep_touch: [bool; 2],
+    // Strictly newer observation of an unchanged L2 best price. Usable
+    // only to seed a fresh Post, never as an incumbent FIFO rank.
+    post_anchor: [Option<PostAnchor>;2],
 }
 
 impl DepthEvidence {
@@ -18,8 +22,9 @@ impl DepthEvidence {
     pub fn usable(self) -> bool { self.usable }
     pub fn book_matches(self) -> bool { self.book_matches }
     pub fn touch(self) -> [bool; 2] { self.touch }
-    pub(crate) fn ladder(self, s: usize) -> bool { self.book_matches && !self.pending[s] }
+    pub fn ladder(self, s: usize) -> bool { self.book_matches && self.pending.get(s) == Some(&false) }
     pub(crate) fn sweep_touch(self, s: usize) -> bool { self.sweep_touch[s] }
+    pub(crate) fn post_anchor(self, s: usize) -> Option<PostAnchor> { self.post_anchor[s] }
     pub fn full(self) -> bool { self.book_matches && self.pending == [false; 2] }
     pub fn class(self) -> usize {
         if !self.usable { return 0; }
@@ -58,7 +63,7 @@ impl DepthEvidence {
         // They never establish the historical rank or levels behind that price.
         let sweep_touch = std::array::from_fn(|s| touch[s]
             || (ahead && service[s].is_none_or(|ms| ms < top_ms)));
-        Ok(Self { reason, usable: true, book_matches: !ahead, touch, pending, sweep_touch })
+        Ok(Self { reason, usable: true, book_matches: !ahead, touch, pending, sweep_touch, post_anchor: [None;2] })
     }
 }
 
@@ -69,7 +74,7 @@ impl State {
 
     pub(super) fn depth_evidence_at(&self, now: u64, ticker: Option<&crate::facts::Ticker>) -> DepthEvidence {
         self.checked_depth_evidence(now, ticker).unwrap_or_else(|reason| DepthEvidence {
-            reason, usable: false, book_matches: false, touch: [false; 2], pending: [false; 2], sweep_touch: [false; 2],
+            reason, usable: false, book_matches: false, touch: [false; 2], pending: [false; 2], sweep_touch: [false; 2], post_anchor: [None;2],
         })
     }
 
@@ -103,8 +108,24 @@ impl State {
             None if self.last_public_trade.is_none() => {}
             _ => return Err("Unknown: depth print continuity missing"),
         }
-        DepthEvidence::resolve((self.book.sequence, depth_ms), (id, top_ms),
-            self.service_through_ms, self.matching_sides(ticker))
+        let mut proof = DepthEvidence::resolve((self.book.sequence, depth_ms), (id, top_ms),
+            self.service_through_ms, self.matching_sides(ticker))?;
+        let lot = self.config.contract.units().lot;
+        if id > self.book.sequence && top_ms > depth_ms && lot > 0
+            && self.execution.depth_ms == Some(depth_ms)
+        {
+            let best = [self.book.bids.last_key_value(), self.book.asks.first_key_value()];
+            for (s,(px,size)) in [(ticker.bid,ticker.bid_quantity),(ticker.ask,ticker.ask_quantity)]
+                .into_iter().enumerate()
+            {
+                if !proof.pending[s] && !proof.touch[s] && size > 0 && size % lot == 0
+                    && best[s].is_some_and(|(&price,_)| price == px)
+                {
+                    proof.post_anchor[s] = Some(PostAnchor { sequence: id, transaction_ms: top_ms, lots: size / lot });
+                }
+            }
+        }
+        Ok(proof)
     }
 
     pub fn surface_metrics(&self, out: &mut Vec<(&'static str, i128)>) {
