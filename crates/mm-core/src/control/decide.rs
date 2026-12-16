@@ -1572,6 +1572,7 @@ pub(crate) fn select(
     // Freeze one common lot coordinate across both sides. Each price
     // still owns its exchange minimum, capacity and first-lot economics.
     let mut limits = [[None; GRID]; 2];
+    let mut max_hold = cut.old.map(|leg| leg.map_or(0, |l| l.n));
     let mut profiles: [[super::surface::ServiceProfile; GRID];2] = Default::default();
     let mut prices: [Vec<Leg>; 2] = Default::default();
     let mut floor = 0i64;
@@ -1691,6 +1692,9 @@ pub(crate) fn select(
             room = room.min(cap);
             liquidity = liquidity.min(b.depth[s]);
             prices[s].push(leg);
+            // An amendment can also execute the old order before effect.
+            let hold = if cut.old[s].is_some() { cap } else { profile.max_hold };
+            max_hold[s] = max_hold[s].max(hold);
             // Include possible carried service after H in the fresh size cap.
             // Amendments must still consider the outstanding generation.
             let refine_cap = if cut.old[s].is_none() {
@@ -1703,6 +1707,22 @@ pub(crate) fn select(
             if profile.bytes() != 0 { work.reserve(profile.bytes())?; }
             profiles[s][k] = profile;
             limits[s][k] = Some((leg, refine_cap, first));
+        }
+    }
+    // Exact cover at T can distinguish two sizes even above observed
+    // saturation. Own fills subtract equally from inventory and remaining
+    // order size, so the cover target is initial exposure plus opposite
+    // fills through H. Freeze both domains before taking this bound.
+    for s in 0..2 {
+        if cut.old[s].is_some() { continue; }
+        let Some(cap) = [c.bid_lots, c.ask_lots][s] else { continue; };
+        let exposure = if s == 0 { c.inventory_lots.saturating_neg() } else { c.inventory_lots };
+        let cover = exposure.saturating_add(max_hold[1-s]).min(cap);
+        for leg in &prices[s] {
+            if profiles[s][leg.k].renewable {
+                let (_, upper, _) = limits[s][leg.k].as_mut().unwrap();
+                *upper = (*upper).max(cover);
+            }
         }
     }
     // A position or working order supplies a natural size proposal.

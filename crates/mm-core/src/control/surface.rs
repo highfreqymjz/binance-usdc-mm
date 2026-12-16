@@ -1766,6 +1766,8 @@ impl Sample {
 }
 #[derive(Default)]
 pub(super) struct ServiceProfile {
+    pub(super) renewable: bool,
+    pub(super) max_hold: i64,
     knots: Vec<(i64,f64,f64,f64,f64)>,
     partial: bool,
     initial: f64,
@@ -2417,7 +2419,7 @@ impl Query {
         let mut max = 0;
         let mut first = 0.;
         let (mut unknown, mut positive) = (0., 0.);
-        for &(ref row,w) in &self.rows {
+        for (i, &(ref row,w)) in self.rows.iter().enumerate() {
             let level = &row.leg[s][leg.k];
             let entry = level.entries[row.slot(if self.b.resting[s] { self.b.amend } else { None })];
             if !self.b.same_anchor(&row.start,s,leg.k) || !entry.identified(level.total, self.b.resting[s]) {
@@ -2429,7 +2431,19 @@ impl Query {
             let d = (entry.fill(level.total) as i64).min(cap);
             // A post with no fills by H may still release inventory during R.
             if entry.queue.is_some() {
-                let extra = level.tail.carry.fill(0.).ceil() as i64;
+                profile.max_hold = profile.max_hold.max(d);
+                let mut extra = level.tail.carry.fill(0.).ceil() as i64;
+                // This is a support bound, never a forecast. Only the
+                // surviving generation at T's touch can serve during renewal.
+                if leg.fee == 0. && row.start.px(s,leg.k) == row.last.price[s]
+                    && let Some(next) = self.fees.get(i).and_then(|f| f.renewal.as_ref())
+                    && !next.ineligible[s]
+                {
+                    profile.renewable = true;
+                    if next.expected[s] > 0. {
+                        extra = extra.saturating_add(next.tails[s].carry.fill(0.).ceil() as i64);
+                    }
+                }
                 max = max.max(d.saturating_add(extra).min(cap));
             }
             if d <= 0 { continue; }
@@ -2464,7 +2478,7 @@ impl ServiceProfile {
         self.knots.capacity() * std::mem::size_of::<(i64, f64, f64, f64, f64)>()
     }
     pub(super) fn sizes(self, min: i64, e: Economics) -> Vec<i64> {
-        let Self { mut knots, partial, initial: initial_marginal } = self;
+        let Self { mut knots, partial, initial: initial_marginal, .. } = self;
         knots.sort_unstable_by_key(|v| v.0);
         if knots.is_empty() {
             return if partial { vec![min] } else { vec![] };
