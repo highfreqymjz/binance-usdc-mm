@@ -363,7 +363,12 @@ impl Timeline {
         row.start.amend = amend;
         row.end = Default::default();
         row.last = Default::default();
-        row.service = Some(Default::default());
+        // Public prints, midpoint and age depend only on this event prefix.
+        // The cache lookup above matched the origin, boundary and all three
+        // clocks. Rebuild price and command columns, but never append the
+        // same prints to an already complete trace.
+        let trace = cached.as_ref().and_then(|(view, _)| view.service.clone());
+        row.service = trace.is_none().then(Default::default);
         row.exits = Default::default();
         row.leg = Default::default();
         row.release = Default::default();
@@ -423,6 +428,7 @@ impl Timeline {
             }
         }
         if row.last.at == 0 { return None; }
+        if trace.is_some() { row.service = trace; }
         for s in 0..2 {
             for k in 0..row.start.anchors(s) {
                 if let Some((cached,j)) = copies[s][k] {

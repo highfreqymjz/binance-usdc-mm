@@ -4394,6 +4394,36 @@ mod tests {
     }
 
     #[test]
+    fn same_interval_reuses_prints_but_rebuilds_cancel_prefix_and_working_price() {
+        let mut surface = Surface::default();
+        let law = fixture_law();
+        surface.bind_market(&law).unwrap();
+        let mut b = sample().last;
+        b.at = 1;
+        b.cancel = Some(4);
+        surface.observe(b.clone(), Some((16,2,16)), vec![vec![0.];2], &law, |_,_| Some(2));
+        surface.print(9,0,99,3,true);
+        b.at = 33;
+        surface.observe(b, None, vec![], &law, |_,_| Some(2));
+        let row = &surface.samples[0];
+        let query = |b: &BookCut, h| surface.timeline.interval(row,b,[2,h,16],None,&mut 100)
+            .unwrap().unwrap();
+        let mut grid = row.start.clone();
+        grid.cancel = Some(4);
+        let early = query(&grid,16);
+        grid.cancel = Some(12);
+        grid.working[0] = Some(97);
+        let late = query(&grid,16);
+        assert_eq!(early.leg[0][0].before_cancel.unwrap().at,0.);
+        assert_eq!(late.leg[0][0].before_cancel.unwrap().at,3.);
+        assert_eq!(late.leg[0][GRID-1].total.at,0.);
+        assert_eq!(late.service.as_ref().unwrap().len(),1);
+        assert!(Arc::ptr_eq(early.service.as_ref().unwrap(),late.service.as_ref().unwrap()));
+        let shorter = query(&grid,8);
+        assert!(shorter.service.as_ref().unwrap().is_empty());
+    }
+
+    #[test]
     fn one_path_cannot_certify_a_carried_reversal() {
         let mut r = sample();
         r.leg[1][0].tail.carry.at = 2.;
