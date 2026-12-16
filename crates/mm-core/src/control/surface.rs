@@ -3073,11 +3073,10 @@ impl Query {
     // the actual joint release and the full queue posterior.
     pub(super) fn service_profile(&self, s: usize, leg: Leg, cap: i64, e: Economics,
         audit: &mut super::select::ServiceEvidence)
-        -> Option<(i64, f64, ServiceProfile)> {
+        -> Option<(i64, ServiceProfile)> {
         if self.b.resting[s] && self.b.amend.is_none() { return None; }
         let mut profile = ServiceProfile::default();
         let mut max = 0;
-        let mut first = 0.;
         let visible = self.b.visible_depth(s,leg.k);
         let (mut unknown, mut positive) = (0., 0.);
         for (i, &(ref row,w)) in self.rows.iter().enumerate() {
@@ -3123,7 +3122,7 @@ impl Query {
             let g = w*y;
             let cross = g*carry;
             let h = g*y;
-            first += g - (cross + 0.5*h)/e.wealth;
+            if !g.is_finite() || !h.is_finite() || !cross.is_finite() { return None; }
             let f = d.min(leg.n - 1) as f64;
             profile.initial += f*(g - (cross + 0.5*f*h)/e.wealth);
             if d < leg.n { profile.partial = true; }
@@ -3139,7 +3138,7 @@ impl Query {
         audit.max_hold_lots = profile.max_hold;
         audit.max_lots = max;
         // Never drop unidentified mass or renormalize the observed paths.
-        (audit.unknown_paths == 0 && first.is_finite()).then_some((max,first,profile))
+        (audit.unknown_paths == 0 && profile.initial.is_finite()).then_some((max,profile))
     }
 }
 impl ServiceProfile {

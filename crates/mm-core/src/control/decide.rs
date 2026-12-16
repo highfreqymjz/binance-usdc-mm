@@ -1653,7 +1653,7 @@ pub(crate) fn select(
     evidence.economic_gain_pico = Some(0);
     result.coverage.matched_rows = cut.q.paths();
     // Freeze one common lot coordinate across both sides. Each price
-    // still owns its exchange minimum, capacity and first-lot economics.
+    // still owns its exchange minimum, capacity and refill boundary.
     let mut limits = [[None; GRID]; 2];
     let mut profiles: [[super::surface::ServiceProfile; GRID];2] = Default::default();
     let mut prices: [Vec<Leg>; 2] = Default::default();
@@ -1761,7 +1761,7 @@ pub(crate) fn select(
             let mut audit = super::select::ServiceEvidence { minimum_lots: min, ..Default::default() };
             let profile = cut.q.service_profile(s,leg,cap,cut.e,&mut audit);
             if let Some(o) = &mut evidence.opening { o.service[s][k] = Some(audit); }
-            let Some((max_service, first, profile)) = profile else {
+            let Some((max_service, profile)) = profile else {
                 stats.uncovered += 1;
                 continue;
             };
@@ -1790,7 +1790,11 @@ pub(crate) fn select(
             };
             if profile.bytes() != 0 { work.reserve(profile.bytes())?; }
             profiles[s][k] = profile;
-            limits[s][k] = Some((leg, refine_cap, first));
+            // One more legal same-price quote after complete service.
+            // This is a proposal on this cut, not a promise about future
+            // margin or a reduction of the allowed position limit.
+            let refill = cap.checked_sub(min).filter(|&n| n > min && n < refine_cap);
+            limits[s][k] = Some((leg, refine_cap, refill));
         }
     }
     // Only a zero-fill generation can retain priority at T, so its
@@ -1801,8 +1805,9 @@ pub(crate) fn select(
         let cover = c.inventory_lots.saturating_abs().min(cap);
         for leg in &prices[s] {
             if profiles[s][leg.k].renewable {
-                let (_, upper, _) = limits[s][leg.k].as_mut().unwrap();
+                let (_, upper, refill) = limits[s][leg.k].as_mut().unwrap();
                 *upper = (*upper).max(cover);
+                *refill = cap.checked_sub(leg.n).filter(|&n| n > leg.n && n < *upper);
             }
         }
     }
@@ -1968,7 +1973,6 @@ pub(crate) fn select(
     let mut inventory_time = None::<f64>;
     let mut capacity = [None; 3];
     let mut rank = [[f64::NEG_INFINITY; GRID]; 2];
-    let mut promising = [[false; GRID]; 2];
     let mut best_rejected = f64::NEG_INFINITY;
     result.coverage.visited = 1;
     let mut knot_count = [0; 2];
@@ -1990,15 +1994,11 @@ pub(crate) fn select(
                 prices[s].sort_by(|x, y| rank[s][y.k].total_cmp(&rank[s][x.k]));
                 for &leg in &prices[s] {
                     let k = leg.k;
-                    let (_, cap, first) = limits[s][k].unwrap();
+                    let (_, cap, refill) = limits[s][k].unwrap();
                     let reducing =
                         (s == 1 && c.inventory_lots > 0) || (s == 0 && c.inventory_lots < 0);
-                    // A negative standalone slope cannot bound the joint
-                    // gain when opposite-side service can offset inventory.
-                    let can_pair = !prices[1-s].is_empty();
-                    if !can_pair && !promising[s][k] && first <= 0. && !reducing && cut.old[s].is_none() {
-                        continue;
-                    }
+                    // A first-lot mark cannot bound later lots: service
+                    // selects a different path mixture at each size.
                     if cap == leg.n {
                         continue;
                     }
@@ -2015,6 +2015,7 @@ pub(crate) fn select(
                     if reducing {
                         sizes.push(c.inventory_lots.saturating_abs());
                     }
+                    sizes.extend(refill);
                     sizes.push(cap);
                     sizes.sort_unstable();
                     sizes.dedup();
@@ -2080,6 +2081,10 @@ pub(crate) fn select(
                 }
                 Err(why) => return Err(why),
             }
+            // Include a joint interior point even when the independent
+            // breakpoints were not priced or coincide with a seed.
+            let refill = [0,1].map(|s| limits[s][min[s].k].unwrap().2.unwrap_or(hi[s]));
+            if refill != hi { sizes.push(refill); }
             sizes.push(hi);
             // Project service knots onto q + bid - ask = 0, clipped to
             // both legal intervals. Include both ends of each size axis.
@@ -2524,7 +2529,6 @@ pub(crate) fn select(
                 let k = leg.new.map_or(GRID, |l| l.k);
                 if k < GRID && phase == 0 {
                     rank[s][k] = rank[s][k].max(rate);
-                    promising[s][k] |= moments.gain > 0.;
                 }
             } else if let [Some(x), Some(y)] = a.map(|m| m.and_then(|v| v.new)) {
                 if rate > joint_rank[x.k][y.k] {
