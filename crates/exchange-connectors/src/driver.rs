@@ -1120,6 +1120,19 @@ impl Driver {
         if !due {
             return Ok(None);
         }
+        // A periodic light wave cannot reconcile an outstanding first
+        // attempt. Keep the certified sibling eligible for normal dispatch
+        // until the answer or either deadline. No grant is extended and
+        // forced reads (last_recovery_ns == 0) still take precedence.
+        if self.last_recovery_ns != 0
+            && let Some(first) = &self.sent_leg
+            && !session.account_update_pending()
+            && engine.state().halted.is_empty()
+            && engine.state().system_health.as_ref().is_some_and(|h| h.account.is_healthy(now))
+            && Self::prepared_sibling(engine.state(), first, now).is_some()
+        {
+            return Ok(None);
+        }
         let refresh = self.config.recovery.refresh_ms.checked_mul(1_000_000)
             .ok_or("refresh interval overflow")?;
         let state = engine.state();
