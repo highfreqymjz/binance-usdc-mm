@@ -1523,6 +1523,56 @@ fn proposal(c: &ControlInputs<'_>, a: Proposal, b: &BookCut, first: usize) -> Re
         risk_increasing: risk,
     })
 }
+// Promote an existing refinement point before a budget stop can hide it.
+// Never amend the reducing queue, increase through flat, or round up a
+// residual below the exchange minimum. Final funding and scoring are unchanged.
+fn promote_cover(
+    candidates: &mut Vec<Proposal>, inventory: i64, resting: [Option<Leg>; 2],
+    prices: &[Vec<Leg>; 2], limits: &[[Option<(Leg, i64, Option<i64>)>; GRID]; 2],
+) -> Option<(usize, Leg)> {
+    let side = usize::from(inventory > 0);
+    if inventory == 0 || resting[side].is_some() { return None; }
+    let cover = prices[side].iter().find_map(|&leg| {
+        let (_, cap, _) = limits[side][leg.k]?;
+        let n = inventory.saturating_abs().min(cap);
+        (n >= leg.n).then_some(Leg { n, ..leg })
+    })?;
+    let mut one = [None; 2];
+    one[side] = Some(Move::post(cover));
+    if let Some(i) = candidates.iter().position(|p| *p == one) {
+        candidates.remove(i);
+    }
+    candidates.insert(0, one);
+    Some((side, cover))
+}
+
+#[test]
+fn vacant_cover_precedes_replacement_without_crossing_flat_or_duplicating_a_seed() {
+    let leg = Leg { k: 0, n: 3, fee: 0. };
+    let prices = [vec![leg],vec![leg]];
+    let mut limits = [[None; GRID]; 2];
+    for s in 0..2 { limits[s][0] = Some((leg, 7, None)); }
+    for (inventory, side, expected) in [(5,1,5),(-10,0,7)] {
+        let mut orders = [None; 2];
+        orders[1-side] = Some(leg);
+        let mut plans = vec![[Some(Move::post(leg));2]];
+        let target = Leg { n: expected, ..leg };
+        for _ in 0..2 {
+            assert_eq!(promote_cover(&mut plans, inventory, orders, &prices, &limits), Some((side,target)));
+            assert_eq!(plans.len(),2);
+            assert_eq!(plans[0][side].unwrap().new,Some(target));
+            assert!(plans[0][1-side].is_none());
+        }
+        orders[side] = Some(leg);
+        assert!(promote_cover(&mut plans,inventory,orders,&prices,&limits).is_none());
+    }
+    for q in [-2,0,2] {
+        let mut plans = Vec::new();
+        assert!(promote_cover(&mut plans,q,[None;2],&prices,&limits).is_none());
+        assert!(plans.is_empty());
+    }
+}
+
 fn lattice_neighbors(center: [i64;2], lo: [i64;2], hi: [i64;2]) -> impl Iterator<Item=[i64;2]> {
     (-1i64..=1).flat_map(move |db| (-1i64..=1).filter_map(move |da| {
         let n = [center[0].checked_add(db)?, center[1].checked_add(da)?];
@@ -2150,6 +2200,7 @@ pub(crate) fn select(
             candidates.insert(0, completion);
         }
     }
+    let promoted_cover = promote_cover(&mut candidates,c.inventory_lots,resting,&prices,&limits);
     result.coverage.pairs = seeds.len() as u64;
     candidates.extend(cancels);
     // Bounded diagnostic prefix. The optimizer may visit more rows.
@@ -2227,7 +2278,7 @@ pub(crate) fn select(
                             continue;
                         }
                         let l = Leg { n, ..leg };
-                        if !unchanged(s, l) && warm[s] != Some(Move::post(l)) && !seeds.iter().any(|pair| pair[s] == Some(Move::post(l))) {
+                        if promoted_cover != Some((s,l)) && !unchanged(s, l) && warm[s] != Some(Move::post(l)) && !seeds.iter().any(|pair| pair[s] == Some(Move::post(l))) {
                             candidates.push(single(s, Move::post(l)));
                         }
                     }

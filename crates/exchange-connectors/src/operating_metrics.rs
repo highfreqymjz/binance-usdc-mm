@@ -276,6 +276,29 @@ fn bit(gap: Gap) -> u32 {
     1 << gap as usize
 }
 
+// A pending generation on the opposite side does not erase this
+// side's actual scan. Preserve the wait as a concurrent cause and never
+// infer a failed price search solely from the sibling's uncovered prices.
+fn scan_gap_mask(scan: &mm_core::control::select::LiveScanCoverage, side: usize, pending: bool) -> u32 {
+    let post = &scan.posts[side];
+    let mut mask = if pending { bit(Gap::PendingEntry) } else { 0 };
+    let s = 1 - side;
+    let e = &scan.evidence;
+    if e.no_service_by_side[s] > 0 { mask |= bit(Gap::NoService); }
+    if e.funding_refused[s] > 0 { mask |= bit(Gap::FundingRefused); }
+    if e.fee_omitted[s] > 0 { mask |= bit(Gap::FeeMissing); }
+    if e.depth_omitted[s] > 0 { mask |= bit(Gap::DepthMissing); }
+    if (!pending && e.locked_side[s]) || (pending && (e.conditional_book || e.pending_deferred != 0)) {
+        mask |= bit(Gap::CommandInFlight);
+    }
+    if pending && e.locked_side[s] { return mask; }
+    // The scan can stop before it reaches a side's prices.
+    if post.uncovered > 0 || (!pending && post.prices == 0 && scan.prices_uncovered > 0) {
+        mask |= bit(Gap::SearchUncovered);
+    }
+    mask
+}
+
 /// What held between two observations.
 #[derive(Clone, Copy, Default)]
 struct Held {
@@ -2539,6 +2562,7 @@ impl OperatingMetrics {
         for track in &mut self.sides {
             if let Some(refill) = &mut track.refill
                 && record.decision.live_status.is_some()
+                && !matches!(record.decision.choice, Choice::PendingEntry)
                 && !refill.valued
             {
                 refill.valued = true;
@@ -2716,24 +2740,11 @@ impl OperatingMetrics {
             causes[side] = match (&decision.choice, &decision.live_scan) {
                 (Choice::Unknown(reason), _) => bit(unknown_gap(reason)),
                 (Choice::Baseline, None) => bit(Gap::DecisionUnknown),
-                (Choice::PendingEntry, Some(scan)) if scan.evidence.conditional_book
-                    || scan.evidence.pending_deferred != 0 => bit(Gap::CommandInFlight),
-                (Choice::PendingEntry, _) => bit(Gap::PendingEntry),
+                (Choice::PendingEntry, None) => bit(Gap::PendingEntry),
                 (Choice::Candidate(_), _) => bit(Gap::CandidateRefused),
-                (Choice::Baseline, Some(scan)) => {
+                (Choice::Baseline | Choice::PendingEntry, Some(scan)) => {
                     let post = &scan.posts[side];
-                    let mut mask = 0;
-                    let s = 1 - side;
-                    let e = &scan.evidence;
-                    if e.no_service_by_side[s] > 0 { mask |= bit(Gap::NoService); }
-                    if e.funding_refused[s] > 0 { mask |= bit(Gap::FundingRefused); }
-                    if e.fee_omitted[s] > 0 { mask |= bit(Gap::FeeMissing); }
-                    if e.depth_omitted[s] > 0 { mask |= bit(Gap::DepthMissing); }
-                    if e.locked_side[s] { mask |= bit(Gap::CommandInFlight); }
-                    // The scan can stop before it reaches a side's prices.
-                    if post.uncovered > 0 || (post.prices == 0 && scan.prices_uncovered > 0) {
-                        mask |= bit(Gap::SearchUncovered);
-                    }
+                    let mut mask = scan_gap_mask(scan, side, matches!(decision.choice, Choice::PendingEntry));
                     // Retained omissions of posts of this side, by their
                     // structured code. Search stops do not name an order side.
                     let mut model = 0;
@@ -3206,4 +3217,23 @@ fn reverse_compute_gaps_follow_primary_cause_and_preserve_missing_time() {
     assert_eq!(t.reverse_missing_ns, 15);
     assert_eq!(bit(unknown_gap("Unknown: depth behind ticker time")), bit(Gap::DepthMissing));
     assert_eq!(bit(unknown_gap("Unknown: other")), bit(Gap::DecisionUnknown));
+}
+
+#[test]
+fn pending_entry_preserves_the_unlocked_sides_scan() {
+    let mut scan = mm_core::control::select::LiveScanCoverage::default();
+    scan.evidence.locked_side[0] = true; // bid in controller order
+    scan.prices_uncovered = 1;
+    scan.posts[BID].uncovered = 1;
+    assert_eq!(scan_gap_mask(&scan, ASK, true), bit(Gap::PendingEntry));
+    scan.posts[ASK].prices = 2;
+    scan.posts[ASK].uncovered = 1;
+    scan.evidence.depth_omitted[1] = 1;
+    let expected = bit(Gap::DepthMissing) | bit(Gap::SearchUncovered);
+    assert_eq!(scan_gap_mask(&scan, ASK, true), expected | bit(Gap::PendingEntry));
+    assert_eq!(scan_gap_mask(&scan, ASK, false), expected);
+    assert_eq!(scan_gap_mask(&scan, BID, true), bit(Gap::PendingEntry));
+    scan.evidence.conditional_book = true;
+    assert_eq!(scan_gap_mask(&scan, ASK, true), expected | bit(Gap::CommandInFlight) | bit(Gap::PendingEntry));
+    assert_eq!(scan_gap_mask(&scan, BID, true), bit(Gap::CommandInFlight) | bit(Gap::PendingEntry));
 }

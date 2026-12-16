@@ -1170,12 +1170,13 @@ pub(crate) fn optimize_live_quotes(
         // constitutes an actual entry wait.
         let entering = inputs.orders.iter().any(|o| o.awaiting_rank()
             && evidence.locked_side[usize::from(o.side < 0)]);
-        if selection.choice.is_none() && (entering
-            || evidence.pending_dependency.contains(&true) || evidence.conditional_book)
-        {
+        let pending_entry = selection.choice.is_none() && (entering
+            || evidence.pending_dependency.contains(&true) || evidence.conditional_book);
+        if pending_entry {
+            // The frozen generation cannot dispatch, but the sibling may
+            // have been fully scored. Preserve its coverage and omissions.
             decision.choice = Choice::PendingEntry;
             decision.desired_state = Some(working.clone());
-            return Ok(());
         }
         if selection.stopped_positive {
             decision.omissions.push(Omission::text(
@@ -1207,7 +1208,7 @@ pub(crate) fn optimize_live_quotes(
         // Plans the quote gate, quota or reachable lattice refuse are
         // outside the legal domain: not a gap of the search.
         // Price and size proposals cover a strict subset of the legal grid.
-        let search_incomplete = selection.stopped_positive
+        let search_incomplete = pending_entry || selection.stopped_positive
             || selection
                 .coverage
                 .sides
@@ -1579,8 +1580,8 @@ pub struct CandidateAudit {
 }
 
 /// Coverage of the live direct enumeration (§6.1: evaluated, eligible and
-/// uncovered counts). Plan counts saturate at u64::MAX. Sides are indexed
-/// bid 0, ask 1.
+/// uncovered counts). Plan counts saturate at u64::MAX. Candidate columns
+/// and evidence use bid 0, ask 1. The posts array uses report order (ask 0).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LiveScanCoverage {
