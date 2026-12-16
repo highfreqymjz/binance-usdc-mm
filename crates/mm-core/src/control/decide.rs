@@ -611,14 +611,27 @@ fn prepare(
     b.bind_fee_distance(maker.schedule_identity().rate_millibp);
     b.working = [None; 2];
     b.resting = [false; 2];
+    let mut rank_envelope = [false; 2];
     for order in c.orders.iter().filter(|o| !o.reduce_only && o.remaining_lots > 0) {
         let s = usize::from(order.side < 0);
         // No historical reconstruction can supply missing current FIFO evidence.
         if !c.depth.ladder(s) && !(c.depth.touch()[s] && order.price_ticks == b.price[s])
             && !order.queue_track.as_ref().is_some_and(|track| track.reached)
         {
-            evidence.depth_omitted[s] += 1;
-            return Err("Unknown: existing FIFO lacks aligned level".into());
+            // A newer ticker at the same L2 price without intervening
+            // service proves neither the removal attribution nor an exact
+            // rank. Freeze this generation. Other-side actions must win
+            // across every reachable rank, including complete cancellation
+            // ahead. Never use the ticker quantity as a posterior.
+            if order.resting && !order.command_pending && order.price_ticks == b.price[s]
+                && c.depth.post_anchor(s).is_some()
+                && (order.awaiting_rank() || (order.queue_track.is_some() && order.queue_ahead.is_some()))
+            {
+                rank_envelope[s] = true;
+            } else {
+                evidence.depth_omitted[s] += 1;
+                return Err("Unknown: existing FIFO lacks aligned level".into());
+            }
         }
         b.bind_working(s, order.price_ticks);
     }
@@ -740,6 +753,7 @@ fn prepare(
     }
     // Renewal can distinguish ranks which have identical service through
     // H+R. Bind its actual observation before merging any posterior tail.
+    for s in 0..2 { evidence.locked_side[s] |= rank_envelope[s]; }
     for order in c.orders.iter().filter(|o| o.awaiting_rank()) {
         evidence.locked_side[usize::from(order.side < 0)] = true;
     }
@@ -797,7 +811,7 @@ fn prepare(
             push_rank(&mut queue[s].posterior, (0, 1.), work)?;
             continue;
         }
-        if o.awaiting_rank() || (evidence.pending_dependency[s] && o.queue_ahead.is_none()) {
+        if rank_envelope[s] || o.awaiting_rank() || (evidence.pending_dependency[s] && o.queue_ahead.is_none()) {
             work.charge(q.paths())?;
             if taker.is_none() && q.rank_ceiling(s,k) > 0 {
                 return Err("Unknown: pending FIFO has no probability law".into());
@@ -807,7 +821,22 @@ fn prepare(
             // Only a confirmed generation with a strictly later depth
             // frame has this bound. A still-unconfirmed Post may join
             // behind liquidity arriving after the decision cut.
-            let ceiling = if o.awaiting_rank() { o.same_level_ahead_lots } else { None };
+            let ceiling = if o.awaiting_rank() {
+                o.same_level_ahead_lots
+            } else if rank_envelope[s] {
+                // Later arrivals cannot increase the incumbent's FIFO
+                // position. Retain the whole prior support as an upper
+                // bound, without assigning prior weights to new ranks.
+                let belief = o.queue_ahead.as_ref().ok_or("Unknown: FIFO posterior")?;
+                belief.validate()?;
+                let mut upper = None;
+                for (rank,unreported,mass) in belief.joint_atoms() {
+                    work.charge(1)?;
+                    if unreported > 0 { return Err("Unknown: unreported fill".into()); }
+                    if mass > 0. { upper = Some(upper.map_or(rank, |z: i64| z.max(rank))); }
+                }
+                Some(upper.ok_or("Unknown: FIFO posterior")?)
+            } else { None };
             let spans = q.locked_rank_changes(s,k,o.remaining_lots,ceiling,work)?;
             work.charge(spans.len())?;
             let count = spans.iter().fold(0usize, |n,&(lo,hi)|
