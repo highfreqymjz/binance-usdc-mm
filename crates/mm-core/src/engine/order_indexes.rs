@@ -110,56 +110,50 @@ impl State {
     }
 
     pub(super) fn remove_pending_command(&mut self, id: u64) {
-        // A missing response is not a failed transport observation.
-        if let Some(i) = self.commands.get(&id)
-            && i.has_retired_send_state() && i.is_ordinary()
-            && i.prepared_working_cut.as_ref().is_some_and(|c| c.peer.is_none())
-            && i.attempted_ns.is_some()
-            && (i.sent_ns.is_some() || i.receipt.as_ref().is_some_and(|r|r.evidence.starts_with("not-sent:")))
+        // Only retirement consumes delivery evidence. A proven local
+        // non-write is a dispatch observation, never a venue rejection.
+        let retired = self.commands.get(&id).filter(|i| i.has_retired_send_state());
+        if let Some(next) = retired.filter(|i| i.is_ordinary())
+            && let Some(cut) = &next.prepared_working_cut
         {
-            Delivery::record(&mut Arc::make_mut(&mut self.delivery).single[delivery_op(i)],
-                i.sent_ns.map(|t|t.saturating_sub(i.created_ns)));
-        }
-        // Resolve only the exact prepared peer. A local non-write is
-        // evidence about dispatch, never a negative venue response.
-        // Retirement consumes the peer link exactly once.
-        if let Some(next) = self.commands.get(&id)
-            && next.has_retired_send_state()
-            && let Some(peer) = next.prepared_working_cut.as_ref().and_then(|c| c.peer)
-            && next.is_ordinary()
-            && let Some(first) = self.commands.get(&peer)
-            && let Some(first_sent)=first.sent_ns
-            && next.sent_ns.is_none_or(|sent| (sent,id)>(first_sent,peer))
-            && first.decision_sequence == next.decision_sequence
-            && first.decision_certificate == next.decision_certificate
-            && (next.sent_ns.is_some() || next.status == CommandStatus::Abandoned
-                || next.receipt.as_ref().is_some_and(|r| r.evidence.starts_with("not-sent:")))
-        {
-            if next.sent_ns.is_none() {
-                let reason=next.resolved_evidence.as_deref().unwrap_or_default();
-                let cause=if first.status == CommandStatus::Rejected { "peer_rejected" }
-                    else if matches!(first.command.action, Action::Post { .. })
-                        && first.receipt.as_ref().is_some_and(|r|r.filled>0) { "peer_fill_observed" }
-                    else if reason.contains("book epoch") { "book_changed" }
-                    else if reason.contains("rate limit") || reason.contains("quota") { "request_quota" }
-                    else if reason.contains("model") || reason.contains("publication") { "model_or_publication" }
-                    else if reason.contains("margin") || reason.contains("equity") || reason.contains("funded") { "funding" }
-                    else if reason.contains("inventory") || reason.contains("position") { "inventory" }
-                    else if reason.contains("working generation") || reason.contains("sibling") { "working_change" }
-                    else if reason.contains("WAL") { "wal" }
-                    else if reason.contains("expired") || reason.contains("deadline") || reason.contains("window") { "deadline" }
-                    else if reason.contains("ws-fapi") { "transport" }
-                    else if next.attempted_ns.is_none() { "unclassified_before_attempt" }
-                    else { "unclassified_after_attempt" };
-                let count=self.pair_withdrawals.entry(cause.to_owned()).or_default();
-                *count=count.saturating_add(1);
+            let written = next.sent_ns.is_some();
+            let not_sent = !written && next.receipt.as_ref()
+                .is_some_and(|r| r.evidence.starts_with("not-sent:"));
+            if cut.peer.is_none() && next.attempted_ns.is_some() && (written || not_sent) {
+                Delivery::record(&mut Arc::make_mut(&mut self.delivery).single[delivery_op(next)],
+                    next.sent_ns.map(|t| t.saturating_sub(next.created_ns)));
+            } else if let Some(peer) = cut.peer
+                && let Some(first) = self.commands.get(&peer)
+                && let Some(first_sent) = first.sent_ns
+                && next.sent_ns.is_none_or(|sent| (sent,id) > (first_sent,peer))
+                && first.decision_sequence == next.decision_sequence
+                && first.decision_certificate == next.decision_certificate
+                && (written || next.status == CommandStatus::Abandoned || not_sent)
+            {
+                if next.sent_ns.is_none() {
+                    let reason=next.resolved_evidence.as_deref().unwrap_or_default();
+                    let cause=if first.status == CommandStatus::Rejected { "peer_rejected" }
+                        else if matches!(first.command.action, Action::Post { .. })
+                            && first.receipt.as_ref().is_some_and(|r|r.filled>0) { "peer_fill_observed" }
+                        else if reason.contains("book epoch") { "book_changed" }
+                        else if reason.contains("rate limit") || reason.contains("quota") { "request_quota" }
+                        else if reason.contains("model") || reason.contains("publication") { "model_or_publication" }
+                        else if reason.contains("margin") || reason.contains("equity") || reason.contains("funded") { "funding" }
+                        else if reason.contains("inventory") || reason.contains("position") { "inventory" }
+                        else if reason.contains("working generation") || reason.contains("sibling") { "working_change" }
+                        else if reason.contains("WAL") { "wal" }
+                        else if reason.contains("expired") || reason.contains("deadline") || reason.contains("window") { "deadline" }
+                        else if reason.contains("ws-fapi") { "transport" }
+                        else if next.attempted_ns.is_none() { "unclassified_before_attempt" }
+                        else { "unclassified_after_attempt" };
+                    let count=self.pair_withdrawals.entry(cause.to_owned()).or_default();
+                    *count=count.saturating_add(1);
+                }
+                Delivery::record(&mut Arc::make_mut(&mut self.delivery).paired[delivery_op(first)][delivery_op(next)],
+                    next.sent_ns.map(|t| t.saturating_sub(first.created_ns)));
             }
-            Delivery::record(&mut Arc::make_mut(&mut self.delivery).paired[delivery_op(first)][delivery_op(next)],
-                next.sent_ns.map(|t| t.saturating_sub(first.created_ns)));
         }
-        if let Some(intent) = self.commands.get_mut(&id)
-            && intent.has_retired_send_state()
-        {
+        if retired.is_some() && let Some(intent) = self.commands.get_mut(&id) {
             intent.release_send_state();
         }
         if let Some(index) = self.pending_command_index.get_mut() {

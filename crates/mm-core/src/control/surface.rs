@@ -632,14 +632,21 @@ const INTERRUPTS: [(&str, &str, &str); 12] = [
 ];
 // Endpoints and offsets define the label. Different spreads or clocks
 // cannot be pooled without reconstructing their actual counterfactual.
+fn missing_prefix(row: &Sample, b: &BookCut, lag: u64) -> bool {
+    b.amend.is_some_and(|t| t != lag && Some(t) != row.start.amend)
+        || b.cancel.is_some_and(|t| t != lag && Some(t) != row.start.amend && Some(t) != row.start.cancel)
+}
+
 fn mismatch(row: &Sample, b: &BookCut, h: u64, lag: u64, release: u64) -> Option<usize> {
-    [row.h != h, row.release_ns != release, row.lag != lag || (b.resting.contains(&true)
-            && (b.amend.is_some_and(|t| t != lag && Some(t) != row.start.amend)
-                || b.cancel.is_some_and(|t| t != lag && Some(t) != row.start.amend && Some(t) != row.start.cancel))),
-        row.start.price[1] - row.start.price[0] != b.price[1] - b.price[0],
-        (0..2).any(|s| b.working[s].is_some_and(|p|
-                row.start.working[s].is_none_or(|old| old - row.start.price[s] != p - b.price[s])))]
-        .iter().position(|different| *different)
+    if row.h != h { return Some(0); }
+    if row.release_ns != release { return Some(1); }
+    if row.lag != lag || (b.resting.contains(&true) && missing_prefix(row, b, lag)) {
+        return Some(2);
+    }
+    if row.start.price[1] - row.start.price[0] != b.price[1] - b.price[0] { return Some(3); }
+    (0..2).any(|s| b.working[s].is_some_and(|p|
+        row.start.working[s].is_none_or(|old| old - row.start.price[s] != p - b.price[s])))
+        .then_some(4)
 }
 
 impl super::select::OpeningEvidence {
@@ -1020,6 +1027,19 @@ impl Surface {
         b.resting = [false; 2];
         let mut origins = std::collections::BTreeSet::new();
         let (mut rebuilt,mut duplicate)=(0,0);
+        let key = [lag, h, release_ns];
+        let needs_prefix = resting.contains(&true);
+        // A bad distance invalidates the law, but finish counting exclusions.
+        let mut accumulate = |view: Arc<Sample>| {
+            if invalid_distance { return; }
+            let distance = self.scale.distance(&x, &view.x);
+            if !distance.is_finite() || distance < 0. {
+                invalid_distance = true;
+                return;
+            }
+            minimum = minimum.min(distance);
+            rows.push((view, distance));
+        };
         for row in &self.samples {
             if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
                 return Err("Unknown: conditional execution deadline");
@@ -1030,11 +1050,8 @@ impl Surface {
                 audit.observe_label(row);
             }
             if origins.contains(&row.start.at) { duplicate+=1; continue; }
-            let key = [lag,h,release_ns];
-            let mismatch = mismatch(row,&b,h,lag,release_ns);
-            let prefix_missing = resting.contains(&true) && (
-                b.amend.is_some_and(|t|t!=lag && Some(t)!=row.start.amend)
-                || b.cancel.is_some_and(|t|t!=lag && Some(t)!=row.start.amend && Some(t)!=row.start.cancel));
+            let mismatch = mismatch(row, &b, h, lag, release_ns);
+            let prefix_missing = needs_prefix && missing_prefix(row, &b, lag);
             // Align frozen levels by side and physical offset, including
             // working orders that occupied a different slot at the origin.
             let direct = mismatch.is_none() || mismatch == Some(4);
@@ -1087,15 +1104,7 @@ impl Surface {
             }
             origins.insert(view.start.at);
             rebuilt += u64::from(!unchanged);
-            // Finish counting exclusions even if a matched distance is invalid.
-            if invalid_distance { continue; }
-            let distance = self.scale.distance(&x, &view.x);
-            if !distance.is_finite() || distance < 0. {
-                invalid_distance = true;
-                continue;
-            }
-            minimum = minimum.min(distance);
-            rows.push((view, distance));
+            accumulate(view);
         }
         // An unfinished source is never itself an outcome. Read only
         // the requested interval from the event tape, including its end
@@ -1105,7 +1114,7 @@ impl Surface {
                 return Err("Unknown: conditional execution deadline");
             }
             if origins.contains(&origin.start.at) { duplicate += 1; continue; }
-            let Some(view) = self.timeline.interval(origin,&b,[lag,h,release_ns],deadline,work)?
+            let Some(view) = self.timeline.interval(origin,&b,key,deadline,work)?
                 else { continue };
             if let Some(cause) = mismatch(&view,&b,h,lag,release_ns) {
                 excluded[cause] += 1;
@@ -1113,13 +1122,7 @@ impl Surface {
             }
             origins.insert(view.start.at);
             rebuilt += 1;
-            let distance = self.scale.distance(&x,&view.x);
-            if !distance.is_finite() || distance < 0. {
-                invalid_distance = true;
-                continue;
-            }
-            minimum = minimum.min(distance);
-            rows.push((view,distance));
+            accumulate(view);
         }
         if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
             return Err("Unknown: conditional execution deadline");
