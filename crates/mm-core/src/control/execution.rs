@@ -1992,11 +1992,27 @@ impl QueueBelief {
     fn admit_removals(&self, count: i64, population: i64, work: &mut FilterWork) -> bool {
         if count <= 0 || population <= 0 { return true; }
         let n = count.min(population);
-        self.atoms.iter().try_fold(0usize, |sum,&(a,_)| {
-            let a = a.min(population);
+        // Each conditional row is reduced immediately into the same
+        // accumulator. Only the longest row and the union of output
+        // ranks coexist. Charge CPU for every term, including overlaps.
+        let mut visits = 0usize;
+        let mut longest = 0usize;
+        for &(rank, _) in self.atoms.iter() {
+            let a = rank.min(population);
             let span = a.min(population-a).min(n).min(population-n);
-            sum.checked_add(usize::try_from(span).ok()?)?.checked_add(1)
-        }).and_then(|v| work.admit(v)).is_some()
+            let width = usize::try_from(span).unwrap_or(usize::MAX).saturating_add(1);
+            longest = longest.max(width);
+            visits = visits.saturating_add(width);
+        }
+        let (lo, hi) = self.survivor_bounds(n, population);
+        let union = usize::try_from(hi - lo).unwrap_or(usize::MAX).saturating_add(1);
+        work.admit_cost(longest.saturating_add(union.min(visits)), visits).is_some()
+    }
+
+    fn survivor_bounds(&self, removed: i64, population: i64) -> (i64, i64) {
+        let lo = self.atoms.first().map_or(0, |atom| (atom.0.min(population) - removed).max(0));
+        let hi = self.atoms.last().map_or(0, |atom| atom.0.min(population - removed));
+        (lo, hi)
     }
 
     /// An identifiable removal of `removed` lots among the `population`
@@ -2017,8 +2033,7 @@ impl QueueBelief {
             return Err("invalid queue removal".into());
         }
         let removed = removed.min(population);
-        let highest = self.atoms.last().map_or(0, |atom| atom.0.min(population));
-        let lowest = (self.atoms.first().map_or(0, |atom| atom.0.min(population)) - removed).max(0);
+        let (lowest, highest) = self.survivor_bounds(removed, population);
         // A pair of distant queue atoms need not allocate the gap between
         // them. Use a dense accumulator only when its storage fits within
         // the size of the input (lots, mass) pairs.

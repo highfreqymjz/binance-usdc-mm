@@ -615,7 +615,9 @@ pub(crate) fn queue_filter_budget(
     // else from the whole batch, so the new reference can be tested against.
     let renewal = if since.0.n >= 3 && since.1.n >= 3 { since } else { whole };
     // Memory first: it needs no standard error.
-    if since.1.n > 0 && since.1.min < published.states.min(published.work) as f64 {
+    // Late-print history is retained between events. Its capacity is
+    // governed by states alone, even when the event CPU allowance is tiny.
+    if since.1.n > 0 && since.1.min < published.states as f64 {
         return adopt(&mut samples, renewal);
     }
     // The reference carries no standard error yet: the samples since join
