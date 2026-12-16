@@ -2422,7 +2422,7 @@ pub(crate) fn select(
         let ordered = candidates.iter().filter(|a| dispatch(a).1 == 2).count() as u64;
         result.coverage.plans += candidates.len() as u64 + ordered;
         result.coverage.pairs += ordered;
-        for ([bid,ask],first) in candidates.drain(..).flat_map(|a| {
+        'candidate: for ([bid,ask],first) in candidates.drain(..).flat_map(|a| {
             let (sides,n) = dispatch(&a);
             sides.into_iter().take(n).map(move |first| (a,first))
         }) {
@@ -2696,7 +2696,9 @@ pub(crate) fn select(
             evidence.all_priced.observe(&moments, cut.e.tick);
             // Rank utility per capital-adjusted second, with raw utility
             // only as a tie-break. Risk and execution costs are in gain.
-            let Some(rate) = moments.rate.filter(|v| v.is_finite()) else {
+            // capital_rate, the FIFO minimum and the pending bound each
+            // publish only finite rates. Missing remains unresolved.
+            let Some(rate) = moments.rate else {
                 result.numerical_unresolved = true;
                 result.coverage.refused += 1;
                 row.0[4] = 8;
@@ -2755,6 +2757,22 @@ pub(crate) fn select(
                 result.coverage.refused += 1;
                 continue;
             }
+            // A known illegal prefix rules out both dispatch orders before
+            // any combined margin calculation. Never infer this from price.
+            let mut prior_index = [None; 2];
+            if let [Some(left), Some(right)] = a {
+                for (s, leg) in [left, right].into_iter().enumerate() {
+                    let Some(i) = singles[s].iter().position(|(p, _)| *p == leg) else { continue };
+                    if matches!(singles[s][i].1, Standalone::Rejected) {
+                        evidence.pair_blocked[s] += 1;
+                        row.0[4] = 4;
+                        result.coverage.unsafe_pair += 1;
+                        result.coverage.refused += 1;
+                        continue 'candidate;
+                    }
+                    prior_index[s] = Some(i);
+                }
+            }
             let funding = legal(&candidate, work);
             if let Err(reason) = funding {
                 if finish(work, result) {
@@ -2784,16 +2802,10 @@ pub(crate) fn select(
             let mut legs = [None;2];
             let mut standalone_gain = [None; 2];
             if bid.is_some() && ask.is_some() {
-                let mut safe = true;
                 for s in 0..2 {
                     let leg = a[s].unwrap();
-                    let prior = singles[s].iter_mut().find(|(p, _)| *p == leg);
+                    let prior = prior_index[s].and_then(|i| singles[s].get_mut(i));
                     let status = prior.as_ref().map_or(Standalone::Unchecked, |x| x.1);
-                    if matches!(status, Standalone::Rejected) {
-                        evidence.pair_blocked[s] += 1;
-                        safe = false;
-                        break;
-                    }
                     if matches!(status, Standalone::Admitted) { continue; }
                     let Standalone::Priced(positive, gain) = status else {
                         if prefix_checks[s].contains(&leg) { continue; }
@@ -2807,8 +2819,10 @@ pub(crate) fn select(
                             if work.refused_since(before) { return Err("Unknown: prefix work".into()); }
                             if let Some(entry) = prior { entry.1 = Standalone::Rejected; }
                             evidence.pair_blocked[s] += 1;
-                            safe = false;
-                            break;
+                            row.0[4] = 4;
+                            result.coverage.unsafe_pair += 1;
+                            result.coverage.refused += 1;
+                            continue 'candidate;
                         }
                         if let Some(entry) = prior {
                             if let Standalone::Deferred(positive, gain) = status {
@@ -2832,12 +2846,6 @@ pub(crate) fn select(
                     legs[s] = Some(positive);
                     standalone_gain[s] = Some(gain);
 
-                }
-                if !safe {
-                    row.0[4] = 4;
-                    result.coverage.unsafe_pair += 1;
-                    result.coverage.refused += 1;
-                    continue;
                 }
             }
             let interaction = if !moments.bounded && let [Some(left), Some(right)] = standalone_gain {
