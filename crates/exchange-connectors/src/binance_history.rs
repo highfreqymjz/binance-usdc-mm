@@ -40,6 +40,28 @@ pub struct FundingPager {
 }
 
 impl FundingPager {
+    /// Query at least one venue-reported interval, including the left
+    /// boundary. Keep the previous regular anchor across a change of cadence.
+    /// This selects evidence only. No synthetic settlement or assumed cadence.
+    pub(crate) fn for_reconciliation(
+        symbol: String,
+        account_since: u64,
+        end: u64,
+        interval: Option<u64>,
+        previous: Option<&FundingHistory>,
+    ) -> Result<Self> {
+        if account_since > end || interval == Some(0) {
+            return Err("invalid funding recovery bounds".into());
+        }
+        let previous = previous.filter(|h| h.complete && h.requested_end_ms <= end)
+            .and_then(|h| h.latest_regular)
+            .map(|s| s.settlement_ms)
+            .filter(|&t| t >= binance_retention_floor(end));
+        let start = account_since.min(end.saturating_sub(interval.unwrap_or(0)))
+            .min(previous.unwrap_or(account_since));
+        Self::new(symbol, start, end)
+    }
+
     pub fn new(
         symbol: String,
         since_ms: u64,
@@ -445,3 +467,31 @@ impl Pager {
 
 /// Maximum rows requested and accepted per Binance history response.
 pub(crate) const HISTORY_PAGE_ROWS: usize = 1_000;
+
+#[test]
+fn public_funding_anchor_survives_a_short_private_reconciliation() {
+    let period = 8 * 3_600_000;
+    let end = 2 * period;
+    let recent = end - 300_000;
+    let mut pager = FundingPager::for_reconciliation("SOLUSDC".into(), recent, end,
+        Some(period), None).unwrap();
+    let wire = pager.request().unwrap();
+    assert_eq!(wire.parameters["startTime"], period.to_string());
+    assert_eq!(wire.parameters["endTime"], end.to_string());
+    let row = serde_json::json!({"symbol":"SOLUSDC","fundingTime":period,
+        "rateType":"Regular","fundingRate":"0.0001","markPrice":"120"});
+    pager.accept(&Response {
+        complete: true, status: 200, body: serde_json::to_vec(&[row]).unwrap(),
+        retry_after_seconds: None, counters: Default::default(), derived: None,
+    }).unwrap();
+    let history = pager.history();
+    assert_eq!(history.following_regular_settlement_ms(end), Some(end + period));
+    let next = FundingPager::for_reconciliation("SOLUSDC".into(), recent, end+1,
+        None, Some(&history)).unwrap();
+    assert_eq!(next.since_ms, period);
+    assert_eq!(next.history().latest_regular, None);
+    assert_eq!(FundingPager::for_reconciliation("SOLUSDC".into(), 1, end,
+        Some(period), None).unwrap().since_ms, 1);
+    assert!(FundingPager::for_reconciliation("SOLUSDC".into(), end+1, end,
+        Some(period), None).is_err());
+}

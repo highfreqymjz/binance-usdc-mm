@@ -885,11 +885,6 @@ impl Recovery {
                     }
                     self.plan = Some(plan);
                     self.history_start_ms = Some(since);
-                    self.funding_pager = Some(FundingPager::new(
-                        binding.contract.identity.instrument.clone(),
-                        since,
-                        self.end_ms,
-                    )?);
                 }
                 if self.config_updates_at_proof.is_none() {
                     self.config_updates_at_proof = Some(config_updates(engine.state()));
@@ -930,6 +925,18 @@ impl Recovery {
                     Ok((floor, cap))
                 }).transpose()?;
                 if matching.next().is_some() { return Err("duplicate Funding adjustment for bound symbol".into()); }
+                // Account reconciliation can cover only the last few minutes.
+                // The regular public settlement anchor must also be fetched.
+                // Never widen the signed orders, fills or income queries.
+                if self.funding_pager.is_none() {
+                    self.funding_pager = Some(FundingPager::for_reconciliation(
+                        binding.contract.identity.instrument.clone(),
+                        self.history_start_ms.ok_or("missing reconciliation start")?,
+                        self.end_ms,
+                        self.adjusted_funding_interval_ms,
+                        engine.state().funding_history.as_ref(),
+                    )?);
+                }
                 self.hashes.push(info.body_sha256());
                 if matches!(queries.get(5), Some((Query::Instruments, _))) {
                     let r = answered(&self.proof, 5)?;
