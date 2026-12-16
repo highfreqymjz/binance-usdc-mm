@@ -192,6 +192,7 @@ pub(crate) struct AccountMargin {
     free_margin: i128,
     held_atoms: i64,
     prepaid: i128,
+    reserve_bound: bool,
 }
 
 /// The quantity Core's disposal may reduce (final design §5.2): the
@@ -300,6 +301,7 @@ impl AccountMargin {
             free_margin: health.free_margin.min(eligible),
             held_atoms: held_atoms.saturating_abs(),
             prepaid: 0,
+            reserve_bound: health.reserved_orders.is_some(),
         }
     }
 
@@ -349,7 +351,17 @@ impl AccountMargin {
             return Err("reachable prefix exceeds equity".into());
         }
         if added_margin > self.free_margin {
-            return Err("incremental obligation exceeds available margin".into());
+            let cause = if principal - self.prepaid.min(principal) > self.free_margin {
+                "principal"
+            } else {
+                "exit reserve"
+            };
+            let credit = match (self.reserve_bound, self.prepaid) {
+                (false, _) => "no bound reserve",
+                (true, 0) => "bound reserve not credited",
+                (true, _) => "bound reserve credited",
+            };
+            return Err(format!("incremental obligation exceeds available margin ({cause}, {credit})"));
         }
         Ok([margin, added_margin])
     }
@@ -3347,7 +3359,12 @@ impl State {
             let Some(current) = self.orders.get(&bound.id) else { return Ok(0) };
             let side = if slot == 0 { 1 } else { -1 };
             if current.generation != bound.generation || current.price != bound.price
-                || current.order.pending != Pending::None || current.order.terminal || current.reduce_only
+                // A cancel cannot enlarge or reprice the confirmed order.
+                // Until its outcome, both the full obligation and the
+                // matching frozen principal remain in the same cut. Never
+                // infer a release of funds or bind a new proof mid-cancel.
+                || !matches!(current.order.pending, Pending::None | Pending::Cancel)
+                || current.order.terminal || current.reduce_only
                 || current.order.side != side || current.order.total.checked_sub(current.order.filled) != Some(bound.remaining)
                 || !obligations.iter().any(|(id, d)| id == bound.id && d.side == side
                     && d.size == i128::from(bound.remaining) && d.prices == OwnPrices::one(bound.price))
