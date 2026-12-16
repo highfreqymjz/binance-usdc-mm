@@ -73,8 +73,8 @@ pub enum WsMethod {
     /// `v2/account.status`, the WebSocket API's Account Information V2:
     /// the same snapshot as REST `GET /fapi/v3/account` (top-level totals,
     /// `assets` with `walletBalance`/`marginBalance`/`availableBalance`,
-    /// `positions` with `symbol`/`positionSide`/`positionAmt`, both collections
-    /// with `openOrderInitialMargin`), IP weight 5.
+    /// `positions` with `symbol`/`positionSide`/`positionAmt`, only assets
+    /// supply `openOrderInitialMargin` on the observed account response), IP weight 5.
     /// A light refresh's account read (`auto_recovery::Refresh`).
     AccountStatus,
     /// `v2/account.position`, Position Information V2: the same rows as

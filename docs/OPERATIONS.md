@@ -65,7 +65,7 @@ WS API 方法清单（USDⓈ-M，`wss://ws-fapi.binance.com/ws-fapi/v1`）：`or
 
 | REST 端点（权重） | 用途 | 频率 | WS 等价（权重） | 决定与理由 |
 |---|---|---|---|---|
-| `GET /fapi/v3/account`（5） | 轻刷新账户快照：钱包、权益、可用保证金、外部仓位检查 | 每 2 s（轻刷新）；完整核账前后各 1 次 | `v2/account.status`（5，WS 池）：字段同 V3（按代码实际读取的字段逐项核对的结论，不是官方声明）（顶层合计、`assets` 含 `walletBalance`/`marginBalance`/`availableBalance`/`openOrderInitialMargin`、`positions` 含 `symbol`/`positionSide`/`positionAmt`/`openOrderInitialMargin`） | **轻刷新迁移到 WS**：频繁且语义等价。走普通命令连接 `CommandIo`，`Kind::WsAccountRead` 经 Core 预算准入（`ws_account_read`=WS 池 5，`validate_capability_costs` 校验下限），授权围栏与记账窗口检查同 `order.status` 查证；应答 `result` 作为证据体入 WAL，`rateLimits` 记到 WS 池。普通轻刷新在命令连接不可用时不改走 REST，不续期，已发送的请求仍按原通道结算。应急保护独立使用 REST。完整核账保持 REST，不依赖交易连接。 |
+| `GET /fapi/v3/account`（5） | 轻刷新账户快照：钱包、权益、可用保证金、外部仓位检查 | 每 2 s（轻刷新）；完整核账前后各 1 次 | `v2/account.status`（5，WS 池）：字段同 V3（按代码实际读取的字段逐项核对的结论，不是官方声明）（顶层合计、`assets` 含 `walletBalance`/`marginBalance`/`availableBalance`/`openOrderInitialMargin`、`positions` 含 `symbol`/`positionSide`/`positionAmt`） | **轻刷新迁移到 WS**：频繁且语义等价。走普通命令连接 `CommandIo`，`Kind::WsAccountRead` 经 Core 预算准入（`ws_account_read`=WS 池 5，`validate_capability_costs` 校验下限），授权围栏与记账窗口检查同 `order.status` 查证；应答 `result` 作为证据体入 WAL，`rateLimits` 记到 WS 池。普通轻刷新在命令连接不可用时不改走 REST，不续期，已发送的请求仍按原通道结算。应急保护独立使用 REST。完整核账保持 REST，不依赖交易连接。 |
 | `GET /fapi/v3/positionRisk`（5，带 symbol） | 轻刷新仓位、持仓模式核验 | 同上 | `v2/account.position`（5）：字段同 V3（按代码实际读取的字段逐项核对的结论，不是官方声明） positionRisk，同样只返回有仓位或挂单的合约 | **同上迁移**（带同一 `symbol`）。 |
 | `GET /fapi/v1/openOrders`（1，带 symbol） | 轻刷新/完整核账的挂单快照 | 每 2 s + 完整核账 | 无（WS 只有按单 `order.status`） | 保留：无等价方法；实时订单事实来自 `ORDER_TRADE_UPDATE`。 |
 | `GET /fapi/v1/openAlgoOrders`（1） | 外部条件单核验 | 每 2 s + 完整核账 | 无 | 保留：无等价方法。 |
@@ -269,7 +269,7 @@ exchange-connectors --venue binance --environment live --symbol "$SYMBOL" \
 
 ## 冻结保证金与新增责任
 
-完整核账和轻刷新都读取结算资产、对应合约和持仓风险行的 `openOrderInitialMargin`。三者取向下舍入的最小值，并以权益减可用余额为上限。没有对应合约行时无法证明冻结额。只有核账一致、在簿且无待确认操作的普通订单可以绑定这笔金额。
+完整核账和轻刷新都读取结算资产和对应合约持仓风险行的 `openOrderInitialMargin`。账户接口 positions 行中的 initialMargin 是合计值，不能用于提取挂单本金。两者取向下舍入的最小值，并以权益减可用余额为上限。缺任一冻结字段或没有对应合约行时，抵扣额为零。关键余额和仓位金额仍须完整。只有核账一致、在簿且无待确认操作的普通订单可以绑定这笔金额。
 
 逐候选检查所有绑定订单的 ID、代次、方向、价格和剩余数量。任意一笔失配时整笔抵扣失效。全部匹配时，再按原价和当前标记价中较低者计算这些订单的开仓保证金上限。只有重复计入的本金可以抵扣。权益总额检查、退出成本、反向报价预留、手续费和未确认订单责任保持独立。不得把冻结金额加到可用余额中。
 
