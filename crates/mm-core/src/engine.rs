@@ -125,6 +125,22 @@ impl IsolatedAccountCut {
     }
 }
 
+/// Margin already frozen by the venue, bound to the exact reconciled
+/// ordinary generations. It is never added to equity or spendable cash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmedOrderMargin {
+    amount: i128,
+    sides: [Option<ReservedGeneration>; 2],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct ReservedGeneration {
+    id: u64,
+    generation: u64,
+    price: i64,
+    remaining: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountHealth {
     pub observed_ns: u64,
@@ -132,6 +148,8 @@ pub struct AccountHealth {
     pub mark_price: i64,
     pub equity: i128,
     pub free_margin: i128,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reserved_orders: Option<ConfirmedOrderMargin>,
     /// The bound position's own equity when the venue margins it in
     /// isolation (Binance ISOLATED: the position's `isolatedWallet` plus
     /// `unRealizedProfit`), in money atoms: what the venue liquidates on.
@@ -173,6 +191,7 @@ pub(crate) struct AccountMargin {
     equity: i128,
     free_margin: i128,
     held_atoms: i64,
+    prepaid: i128,
 }
 
 /// The quantity Core's disposal may reduce (final design §5.2): the
@@ -280,6 +299,7 @@ impl AccountMargin {
             equity: eligible,
             free_margin: health.free_margin.min(eligible),
             held_atoms: held_atoms.saturating_abs(),
+            prepaid: 0,
         }
     }
 
@@ -322,7 +342,9 @@ impl AccountMargin {
                 .ok_or_else(|| "margin reserve overflow".into())
         };
         let margin = required(gross_atoms, reachable_exit)?;
-        let added_margin = required(gross_atoms.saturating_sub(self.held_atoms).max(0), added_exit)?;
+        let principal = required(gross_atoms.saturating_sub(self.held_atoms).max(0), 0)?;
+        let added_margin = (principal - self.prepaid.min(principal))
+            .checked_add(added_exit).ok_or("incremental margin overflow")?;
         if margin > self.equity {
             return Err("reachable prefix exceeds equity".into());
         }
@@ -3298,6 +3320,45 @@ impl State {
         Ok((table,until,ReleaseMetrics{observations,parameter_bytes:bytes,matured:self.surface.matured,interrupted:self.surface.dropped}))
     }
 
+    pub fn confirmed_order_margin(&self, amount: i128) -> Option<ConfirmedOrderMargin> {
+        if amount <= 0 || self.active_orders().len() > 2 { return None; }
+        let mut sides = [None; 2];
+        for (&id, managed) in self.active_orders() {
+            let order = &managed.order;
+            if managed.reduce_only || order.pending != Pending::None || order.terminal { return None; }
+            let remaining = order.total.checked_sub(order.filled)?;
+            let slot = usize::from(order.side < 0);
+            if remaining <= 0 || sides[slot].is_some() { return None; }
+            sides[slot] = Some(ReservedGeneration {
+                id, generation: managed.generation, price: managed.price, remaining,
+            });
+        }
+        sides.iter().any(Option::is_some).then_some(ConfirmedOrderMargin { amount, sides })
+    }
+
+    // Only subtract principal already secured for the very same order.
+    // An aggregate cannot be apportioned after one member changes. New
+    // siblings, counterquote capacity, fees and exit costs get no credit.
+    fn prepaid_order_margin(&self, health: &AccountHealth, obligations: Obligations<'_>) -> Result<i128> {
+        let Some(proof) = health.reserved_orders else { return Ok(0) };
+        let mut covered = 0i128;
+        for (slot, member) in proof.sides.iter().enumerate() {
+            let Some(bound) = member else { continue };
+            let Some(current) = self.orders.get(&bound.id) else { return Ok(0) };
+            let side = if slot == 0 { 1 } else { -1 };
+            if current.generation != bound.generation || current.price != bound.price
+                || current.order.pending != Pending::None || current.order.terminal || current.reduce_only
+                || current.order.side != side || current.order.total.checked_sub(current.order.filled) != Some(bound.remaining)
+                || !obligations.iter().any(|(id, d)| id == bound.id && d.side == side
+                    && d.size == i128::from(bound.remaining) && d.prices == OwnPrices::one(bound.price))
+            { return Ok(0); }
+            let principal = self.config.contract.opening_order_margin(
+                self.ledger.position, side as i8, bound.remaining, bound.price.min(health.mark_price))?;
+            covered = covered.checked_add(principal).ok_or("confirmed margin overflow")?;
+        }
+        Ok(covered.min(proof.amount))
+    }
+
     fn funded_margin_and_price_from(
         &self,
         health: &AccountHealth,
@@ -3307,6 +3368,7 @@ impl State {
         let contract = &self.config.contract;
         let mut margin =
             AccountMargin::at_position(health, self.ledger.position);
+        margin.prepaid = self.prepaid_order_margin(health, obligations)?;
         let mut worst_price = health.mark_price;
         for (id, display) in obligations.iter() {
             let quantity = i64::try_from(display.size).map_err(|_| "obligation quantity overflow")?;
@@ -8671,6 +8733,10 @@ impl State {
                     || h.mark_price <= 0
                     || h.equity < 0
                     || h.free_margin < 0
+                    || h.reserved_orders.is_some_and(|proof| {
+                        proof.amount > h.equity - h.free_margin
+                            || self.confirmed_order_margin(proof.amount) != Some(proof)
+                    })
                     || h.reconciled_position != self.ledger.position
                     || self.ledger.missing_fees() != 0
                     || self
@@ -12758,7 +12824,7 @@ impl FundedExposureBase {
         Ok(crate::control::select::FundingAudit {
             reachable_atoms: [low, high], gross_atoms: gross, reserved_atoms: reserved,
             margin_price_atoms: margin_price, margin_atoms: margin,
-            added_margin_atoms: added, additional_funding_atoms: additional_funding,
+            added_margin_atoms: added, prepaid_order_margin_atoms: funding.prepaid, additional_funding_atoms: additional_funding,
         })
     }
 }

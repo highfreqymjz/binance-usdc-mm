@@ -41,6 +41,7 @@ pub struct Observation {
     pub equivalent_cash_tolerance: i128,
     pub equity: i128,
     pub free_margin: i128,
+    pub open_order_margin: i128,
     /// The bound position's own equity when it is margined in isolation
     /// (`mm_core::engine::AccountHealth::position_equity`); None when the
     /// account's equity margins it.
@@ -198,11 +199,12 @@ pub(crate) fn decode(
 ) -> Result<Observation> {
     let account: Value = serde_json::from_slice(account_raw).map_err(|_| "invalid account JSON")?;
     let c = &binding.contract;
-    let (position, entry, wallet, equity, free_margin, position_equity, isolated_account) = {
+    let (position, entry, wallet, equity, free_margin, open_order_margin, position_equity, isolated_account) = {
         // `/fapi/v3/account` (Account-Information-V3) has no permission,
         // position-mode or margin-type fields; those are proven by
         // `account_mode` and `symbol_mode` from accountConfig and symbolConfig.
         let mut account_position = None;
+        let mut symbol_margin = 0;
         for other in account["positions"]
             .as_array()
             .ok_or("missing account positions")?
@@ -216,6 +218,7 @@ pub(crate) fn decode(
                 if other["positionSide"] != "BOTH" {
                     return Err("unsupported hedge position mode".into());
                 }
+                symbol_margin = resource_money(&other["openOrderInitialMargin"], c.money_decimals)?;
                 if account_position.replace(quantity).is_some() {
                     return Err("duplicate bound position in account".into());
                 }
@@ -330,7 +333,14 @@ pub(crate) fn decode(
         // ("available balance"), never above equity. Both rounded down.
         let equity = total_equity[0];
         let free = floor(&asset["availableBalance"])?.min(equity);
-        (position, entry, wallet, equity, free, Some(position_equity), isolated_account)
+        // All three views must support the amount. An absent symbol row
+        // proves no reusable reservation, even when the asset has margin.
+        let asset_margin = floor(&asset["openOrderInitialMargin"])?;
+        let risk_margin = row.map(|r| floor(&r["openOrderInitialMargin"])).transpose()?.unwrap_or(0);
+        let reserved = asset_margin.min(symbol_margin).min(risk_margin);
+        if reserved < 0 { return Err("negative open order margin".into()); }
+        let unavailable = equity.checked_sub(free).ok_or("unavailable margin overflow")?;
+        (position, entry, wallet, equity, free, reserved.min(unavailable), Some(position_equity), isolated_account)
     };
     let ((wallet, wallet_tolerance), equity, free_margin) = (wallet, equity, free_margin);
     if equity < 0 || free_margin < 0 || wallet < 0 {
@@ -350,6 +360,7 @@ pub(crate) fn decode(
         equivalent_cash_tolerance,
         equity,
         free_margin,
+        open_order_margin,
         position_equity,
         isolated_account,
         evidence_hashes,

@@ -1304,6 +1304,7 @@ fn grant_health(engine: &mut Engine, grant: Grant<'_>) -> Result<()> {
         mark_price: mark,
         equity: account.equity,
         free_margin: account.free_margin,
+        reserved_orders: engine.state().confirmed_order_margin(account.open_order_margin),
         position_equity: account.position_equity,
         isolated_account: account.isolated_account,
         reconciled_position: account.position,

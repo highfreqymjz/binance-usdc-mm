@@ -282,6 +282,7 @@ fn emit_decision_notes(
                                 "margin_price_atoms": f.margin_price_atoms,
                                 "margin_atoms": f.margin_atoms.to_string(),
                                 "added_margin_atoms": f.added_margin_atoms.to_string(),
+                                "prepaid_order_margin_atoms": f.prepaid_order_margin_atoms.to_string(),
                                 "additional_funding_atoms": f.additional_funding_atoms.to_string()
                             })),
                             "winner": scan.and_then(|x| x.winner.as_ref())

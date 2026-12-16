@@ -1323,6 +1323,7 @@ pub struct FundingAudit {
     pub margin_price_atoms: i64,
     pub margin_atoms: i128,
     pub added_margin_atoms: i128,
+    pub prepaid_order_margin_atoms: i128,
     pub additional_funding_atoms: i128,
 }
 
