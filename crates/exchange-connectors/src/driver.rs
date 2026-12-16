@@ -1124,27 +1124,37 @@ impl Driver {
             .ok_or("refresh interval overflow")?;
         let state = engine.state();
         let booking = state.operating_ledger.last_booking_sequence();
-        let mut start = LightStart { actual_ns: now, virtual_ns: now, booking };
+        let mut start = LightStart { actual_ns: now, virtual_ns: now, booking, reason: LightReason::Periodic };
         if let Some(last) = self.last_light {
             // TRADE_LITE can invalidate health before the fee-bearing
             // report. A read then cannot grant health and the matching
             // private event will invalidate the read cursors. Save the
             // accelerated slot for a complete booking. The periodic path
             // still detects missing reports and escalates discrepancies.
-            let fresh = state.health.is_none() && booking.is_some() && booking != last.booking
+            let settled = state.health.is_none() && booking.is_some()
                 && state.ledger.missing_fees() == 0 && state.position_confirmed
-                && !session.account_update_pending();
-            if !fresh && now.saturating_sub(last.actual_ns) < refresh {
+                && !session.account_update_pending() && state.halted.is_empty()
+                && state.unsettled_terminal_reports().next().is_none()
+                && state.pending_commands().next().is_none();
+            let periodic = now.saturating_sub(last.actual_ns) >= refresh;
+            if settled && booking != last.booking {
+                start.reason = LightReason::Booked;
+            } else if settled && last.reason == LightReason::Conflicted && booking == last.booking {
+                start.reason = LightReason::Retry;
+            } else if !periodic {
                 return Ok(None);
             }
             start.virtual_ns = now.max(last.virtual_ns.checked_add(refresh)
                 .ok_or("light schedule overflow")?);
+            // Virtual starts are spaced by d. Real starts in W therefore
+            // fit in W + LIGHT_ADVANCES*d. Reserve the final advance for
+            // a conflicted booking, never for a second unrelated fill.
             let debt = start.virtual_ns - now;
-            // Virtual starts are separated by d. Each actual start is
-            // at most d early, so any real interval W maps into W+d.
-            // scheduled_starts budgets the extra read in every pool.
-            // Never borrow another cycle before enough debt is repaid.
-            if debt > refresh { return Ok(None); }
+            let limit = crate::binance_request_load::LIGHT_ADVANCES.checked_mul(refresh)
+                .ok_or("light refresh advance overflow")?;
+            if debt > limit || (!periodic && start.reason == LightReason::Booked && debt > refresh) {
+                return Ok(None);
+            }
         }
         Ok(Some(Cycle::Light(start)))
     }
@@ -1908,6 +1918,11 @@ impl Driver {
                             self.refresh = Some(refresh)
                         }
                         crate::auto_recovery::RefreshProgress::Retry => {
+                            if let Some(start) = self.last_light.as_mut()
+                                && start.reason == LightReason::Booked
+                            {
+                                start.reason = LightReason::Conflicted;
+                            }
                             // The account pair can disagree while other
                             // requests from this wave are still in flight.
                             self.reads.abandon(engine)?;
@@ -2190,7 +2205,11 @@ enum Cycle {
     Light(LightStart),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LightReason { Periodic, Booked, Conflicted, Retry }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LightStart {
+    reason: LightReason,
     actual_ns: u64,
     virtual_ns: u64,
     booking: Option<u64>,

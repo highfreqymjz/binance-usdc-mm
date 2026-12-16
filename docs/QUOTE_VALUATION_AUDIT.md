@@ -75,7 +75,7 @@ first_side 为实际计划首侧（买 0，卖 1）。standalone_pico 为两笔�
 
 - `CommandForecast` 按 prepared command id 关联同一计划。双腿共享现金和效用，只能计一次。以 `winner` 读取实际胜出行，按买、卖顺序读取 `expected_lots_pico` 与 `fills_pico` 的前两项。金额、效用与概率的 pico 字段除以 10¹²。订单价格单位为 tick，数量为 lot。预测释放等待从 H 起计，撤单导致截尾。
 - `sizes` 分列合法最小量、侧容量、搜索上界及价格和另一腿固定时已检查的最大合法数量。相邻一手的差分直接读取已估值记录，方向为大量减小量。未访问、未保留或无法表示时留空。没有选优后的额外估值。
-- `funding` 直接取自 `check_live_plan → check_risk_at → FundedExposureBase::check → check_obligations`。数量均为数量原子，额外反向预留等于 reserved_atoms 减 gross_atoms。margin_atoms 和 added_margin_atoms 是分别对权益和可用资金检查的含退出负债要求。additional_funding_atoms 为另行扣留的成交价格损失与处置费。三项用十进制字符串存储合约货币原子，不能相加当作成交成本。
+- `funding` 直接取自 `check_live_plan → check_risk_at → FundedExposureBase::check → check_obligations`。数量均为数量原子，gross_atoms 保留持仓和所有剩余订单的数量总和。reserved_atoms 是保证金本金覆盖数量。单向账户全部可达前缀仅减仓时沿用持仓绝对量，不能把差额视为可用资金。其余情况保留总量与双倍最大端点中的较大者。margin_atoms 和 added_margin_atoms 是分别对权益和可用资金检查的含退出负债要求。additional_funding_atoms 为另行扣留的成交价格损失与处置费。三项用十进制字符串存储合约货币原子，不能相加当作成交成本。
 - `CommandTiming` 的 dispatch 阶段记录实际尝试、持久化等待、发送前许可采样、交给传输层和读到响应。WS 许可采样早于编码，REST 使用请求交接采样。response_ns 可能对应拒绝。effect 阶段以交易所生效时间和校时区间确认延迟。成交和费用修订按 `FillBooking` 的 booking_sequence、trade_id 去重，只有 newly_booked 才算新成交。
 - `ObservedTouch` 记录观察到的最优价变化、连接变化、失效与入账切面。成交入账时看到的盘口可能晚于撮合。交易所毫秒时间和本地单调纳秒时间须分别比较。只在同一段有效覆盖内取目标时刻或之前的最后一笔盘口，并报告年龄。以买为 +1、卖为 −1，报价毛边际变化为方向乘以入簿中价减决策中价的差值。该量不包含队列、成交概率和库存成本。未重新估值时不能报告效用变化。
 

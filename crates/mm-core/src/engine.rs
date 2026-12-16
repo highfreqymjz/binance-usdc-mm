@@ -269,14 +269,22 @@ impl ControlAccountCut {
     }
 }
 
-/// Reserve room for an ordinary counterquote after an opening fill.
-/// A filled endpoint q then needs |q| held plus |q| on the opposite
-/// side under the same gross rule. Outstanding opposite lots already
-/// contribute to gross, so take the maximum, never sum the two budgets.
-/// A pure unwind must not require rebuilding the entry reserve.
-fn gross_with_release(gross: i64, held: i64, low: i64, high: i64) -> Option<i64> {
-    if low >= held.min(0) && high <= held.max(0) {
-        return Some(gross);
+/// Every reachable prefix must stay between the held position and flat.
+/// No pending side may add inventory, even if the joint outcome is flat.
+fn only_unwinds(held: i64, low: i64, high: i64) -> bool {
+    held != 0 && low <= held && held <= high && low >= held.min(0) && high <= held.max(0)
+}
+
+/// In one-way mode a pure unwind shares principal with the position.
+/// The margin price bounds both the mark and every executable limit, so
+/// both the starting notional and the absolute difference after any
+/// partial fill are bounded by |held| * margin_price. Do not release
+/// principal until reconciliation. All expanding paths still reserve
+/// gross obligations and a full opposite quote after an opening fill.
+fn margin_reserve_atoms(gross: i64, held: i64, low: i64, high: i64) -> Option<i64> {
+    if low > held || high < held || gross < held.checked_abs()? { return None; }
+    if only_unwinds(held, low, high) {
+        return held.checked_abs();
     }
     let endpoint = low.checked_abs()?.max(high.checked_abs()?);
     Some(gross.max(endpoint.checked_mul(2)?))
@@ -284,13 +292,17 @@ fn gross_with_release(gross: i64, held: i64, low: i64, high: i64) -> Option<i64>
 
 #[test]
 fn counterquote_reserve_covers_either_fill_without_double_counting() {
-    assert_eq!(gross_with_release(443, 0, 0, 443), Some(886));
-    assert_eq!(gross_with_release(443, 0, -443, 0), Some(886));
-    assert_eq!(gross_with_release(886, 0, -443, 443), Some(886));
-    assert_eq!(gross_with_release(500, 443, 386, 443), Some(500));
-    assert_eq!(gross_with_release(500, -443, -443, -386), Some(500));
-    assert_eq!(gross_with_release(500, 443, 443, 500), Some(1000));
-    assert_eq!(gross_with_release(i64::MAX, 0, 0, i64::MAX), None);
+    assert_eq!(margin_reserve_atoms(443, 0, 0, 443), Some(886));
+    assert_eq!(margin_reserve_atoms(443, 0, -443, 0), Some(886));
+    assert_eq!(margin_reserve_atoms(886, 0, -443, 443), Some(886));
+    assert_eq!(margin_reserve_atoms(500, 443, 386, 443), Some(443));
+    assert_eq!(margin_reserve_atoms(500, -443, -443, -386), Some(443));
+    assert_eq!(margin_reserve_atoms(442, 221, 0, 221), Some(221));
+    assert_eq!(margin_reserve_atoms(442, -221, -221, 0), Some(221));
+    assert_eq!(margin_reserve_atoms(443, 221, -1, 221), Some(443));
+    assert_eq!(margin_reserve_atoms(443, 221, 0, 222), Some(444));
+    assert_eq!(margin_reserve_atoms(500, 443, 443, 500), Some(1000));
+    assert_eq!(margin_reserve_atoms(i64::MAX, 0, 0, i64::MAX), None);
 }
 
 impl AccountMargin {
@@ -322,7 +334,7 @@ impl AccountMargin {
     }
 
     /// Whether the account carries the reachable obligations: their margin
-    /// at `margin_price` on `gross_atoms` plus the safety exit liability of
+    /// at `margin_price` on `reserved_atoms` plus the safety exit liability of
     /// the reachable inventory (`exit[0]`, `State::exit_liability`) against
     /// equity, and the margin added beyond the held position plus the exit
     /// liability added beyond the held position's own (`exit[1]`) against
@@ -333,7 +345,7 @@ impl AccountMargin {
         &self,
         contract: &Contract,
         margin_price: i64,
-        gross_atoms: i64,
+        reserved_atoms: i64,
         exit: [i128; 2],
     ) -> Result<[i128; 2]> {
         let [reachable_exit, held_exit] = exit;
@@ -343,8 +355,8 @@ impl AccountMargin {
                 .checked_add(exit)
                 .ok_or_else(|| "margin reserve overflow".into())
         };
-        let margin = required(gross_atoms, reachable_exit)?;
-        let principal = required(gross_atoms.saturating_sub(self.held_atoms).max(0), 0)?;
+        let margin = required(reserved_atoms, reachable_exit)?;
+        let principal = required(reserved_atoms.saturating_sub(self.held_atoms).max(0), 0)?;
         let added_margin = (principal - self.prepaid.min(principal))
             .checked_add(added_exit).ok_or("incremental margin overflow")?;
         if margin > self.equity {
@@ -3000,13 +3012,13 @@ impl State {
             let existing = &existing;
             let gross = (gross_base + lots) * lot;
             let endpoints = if direction > 0 { (low, high + lots * lot) } else { (low - lots * lot, high) };
-            let Some(gross) = gross_with_release(gross, position, endpoints.0, endpoints.1) else { return false };
+            let Some(reserved) = margin_reserve_atoms(gross, position, endpoints.0, endpoints.1) else { return false };
             let signed = if direction > 0 { endpoints.1.max(0) } else { endpoints.0.min(0) };
             let net = signed.abs().max(low.abs()).max(high.abs());
             contract.notional(price, net)
                 .and_then(|notional| crate::risk::maintenance(notional, &contract.maintenance))
                 .and_then(|_| liability(signed))
-                .and_then(|exit| margin.check_obligations(contract, price, gross, [exit.max(*existing), *held]))
+                .and_then(|exit| margin.check_obligations(contract, price, reserved, [exit.max(*existing), *held]))
                 .is_ok()
         };
         // Bracket the capacity near the account's actual funded size before
@@ -12854,15 +12866,13 @@ impl FundedExposureBase {
         // only move the account back inside it. Tokyo 00:33 UTC: short 116
         // lots at the 5 USDC stress bound, every buy refused, the position
         // held until the price came back.
-        let reducing = self.position != 0
-            && low >= self.position.min(0)
-            && high <= self.position.max(0);
+        let reducing = only_unwinds(self.position, low, high);
         if stressed_wealth < 0
             || (!reducing && equity.checked_sub(loss - covered_exit).is_none_or(|left| left < required))
         {
             return Err("contingent loss exceeds authorized resources".into());
         }
-        let reserved = gross_with_release(gross, self.position, low, high)
+        let reserved = margin_reserve_atoms(gross, self.position, low, high)
             .ok_or("counterquote reserve overflow")?;
         let [margin, added] = funding.check_obligations(contract, margin_price, reserved, [exit, held_exit])?;
         state.safety.check_margin()?;
