@@ -1497,6 +1497,52 @@ fn proposal(
         risk_increasing: risk,
     })
 }
+fn prioritize_edge(prices: &mut [Leg], targets: &[Option<(f64,i64)>; GRID]) {
+    let edge = |l: &Leg| targets[l.k].map_or(f64::NEG_INFINITY, |v| v.0);
+    prices.sort_by(|x,y| edge(y).total_cmp(&edge(x)));
+}
+
+#[test]
+fn spread_moves_with_service_and_keeps_missing_evidence_distinct() {
+    let mut prices = [0,1,2].map(|k| Leg{k,n:1});
+    let mut targets = [None;GRID];
+    targets[0] = Some((0.5,1));
+    targets[1] = Some((1.,2));
+    prioritize_edge(&mut prices,&targets);
+    assert_eq!(prices.map(|l|l.k),[1,0,2]);
+    targets[1] = Some((-1.,1));
+    prioritize_edge(&mut prices,&targets);
+    assert_eq!(prices.map(|l|l.k),[0,1,2]);
+}
+
+// Keep is already the baseline. For a partial fill with both orders
+// present, price the best single change that leaves the unwind untouched
+// before a joint replacement. None means no command on that generation.
+fn prioritize_inherited_queue(plans: &mut [Proposal], inventory: i64, live: [Option<Leg>;2]) {
+    let keep = match live {
+        [Some(_),None] => 0,
+        [None,Some(_)] => 1,
+        [Some(_),Some(_)] if inventory != 0 => usize::from(inventory > 0),
+        _ => return,
+    };
+    if let Some(i) = plans.iter().position(|p| p[keep].is_none()
+        && p[1-keep].is_some_and(|m| m.new.is_some())) {
+        plans[..=i].rotate_right(1);
+    }
+}
+
+#[test]
+fn partial_fill_prioritizes_unchanged_reverse_generation_on_both_sides() {
+    let leg = Leg{k:0,n:2};
+    let post = Some(Move::post(leg));
+    for q in [-1,1] {
+        let mut plans = [[post,post],[post,None],[None,post]];
+        prioritize_inherited_queue(&mut plans,q,[Some(leg);2]);
+        assert!(plans[0][usize::from(q>0)].is_none());
+        assert_eq!(plans[1],[post,post]);
+    }
+}
+
 // Promote an existing refinement point before a budget stop can hide it.
 // Never amend the reducing queue, increase through flat, or round up a
 // residual below the exchange minimum. Final funding and scoring are unchanged.
@@ -1853,14 +1899,10 @@ pub(crate) fn select(
         let available = extra.saturating_add(cut.old[s].map_or(0, |l| l.n));
         Some(available.min(max_total.saturating_sub(filled[s])))
     });
-    // Freeze one common lot coordinate across both sides. Each price
-    // still owns its exchange minimum, capacity and refill boundary.
     let mut limits = [[None; GRID]; 2];
-    let mut profiles: [[super::surface::ServiceProfile; GRID];2] = Default::default();
+    let mut targets = [[None::<(f64, i64)>; GRID]; 2];
+    let mut endpoints = [[0; GRID]; 2];
     let mut prices: [Vec<Leg>; 2] = Default::default();
-    let mut floor = 0i64;
-    let mut room = i64::MAX;
-    let mut liquidity = i64::MAX;
     let mut candidates = Vec::new();
     let single = |s: usize, leg: Move| {
         let mut pair = [None; 2];
@@ -1908,7 +1950,7 @@ pub(crate) fn select(
         let mut count = 0;
         for k in 0..GRID {
             let price = b.px(s,k);
-            if price != b.price[s] && price != boundary && b.working[s] != Some(price)
+            if price.abs_diff(b.price[s]) > 1 && price != boundary && b.working[s] != Some(price)
                 && !local.contains(&(price as f64)) { continue; }
             let duplicate = if b.working[s] == Some(price) {
                 k != GRID - 1
@@ -1955,7 +1997,7 @@ pub(crate) fn select(
             let leg = Leg { k, n: min };
             work.charge(cut.q.paths())?;
             let mut audit = super::select::ServiceEvidence { minimum_lots: min, ..Default::default() };
-            let profile = cut.q.service_profile(s,leg,cap,cut.e,&mut audit);
+            let profile = cut.q.service_profile(s,leg,cap,cut.e,reservation[s],&mut audit);
             if let Some(o) = &mut evidence.opening { o.service[s][k] = Some(audit); }
             let Some((max_service, profile)) = profile else {
                 stats.uncovered += 1;
@@ -1970,21 +2012,23 @@ pub(crate) fn select(
                 result.coverage.no_service += 1;
                 continue;
             }
-            floor = floor.max(min);
-            room = room.min(cap);
-            liquidity = liquidity.min(b.depth[s]);
             prices[s].push(leg);
             // Include possible carried service after H in the fresh size cap.
             // Amendments must still consider the outstanding generation.
-            let refine_cap = if cut.old[s].is_none() {
+            let mut refine_cap = if cut.old[s].is_none() {
                 // One lot beyond saturation distinguishes full execution
                 // from a survivor which can retain priority after H.
                 cap.min(max_service.saturating_add(1).max(min))
             } else {
                 cap
             };
+            if profile.renewable && cut.old[s].is_none() {
+                refine_cap = refine_cap.max(c.inventory_lots.saturating_abs().min(cap));
+            }
             if profile.bytes() != 0 { work.reserve(profile.bytes())?; }
-            profiles[s][k] = profile;
+            endpoints[s][k] = profile.max_hold;
+            work.charge(cut.q.paths())?;
+            targets[s][k] = profile.target(min,cut.e);
             // One more legal same-price quote after complete service.
             // This is a proposal on this cut, not a promise about future
             // margin or a reduction of the allowed position limit.
@@ -1992,38 +2036,19 @@ pub(crate) fn select(
             limits[s][k] = Some((leg, refine_cap, refill));
         }
     }
-    // Only a zero-fill generation can retain priority at T, so its
-    // exact cover target is the inventory already held at the cut.
+    // The best identified executable edge sets each side's spread and size.
+    // Stable ties preserve reservation proximity. Unknown support can still
+    // enter the full bounded comparison, never as a measured zero.
     for s in 0..2 {
-        if cut.old[s].is_some() { continue; }
-        let Some(cap) = remaining_cap[s] else { continue };
-        let cover = c.inventory_lots.saturating_abs().min(cap);
-        for leg in &prices[s] {
-            if profiles[s][leg.k].renewable {
-                let (_, upper, refill) = limits[s][leg.k].as_mut().unwrap();
-                *upper = (*upper).max(cover);
-                *refill = cap.checked_sub(leg.n).filter(|&n| n > leg.n && n < *upper);
-            }
-        }
+        prioritize_edge(&mut prices[s], &targets[s]);
     }
-    // A position or working order supplies a natural size proposal.
-    // Empty books of our own start at the common exchange minimum.
-    let anchor = cut
-        .old
-        .iter()
-        .flatten()
-        .map(|l| l.n)
-        .max()
-        .unwrap_or(0)
-        .max(c.inventory_lots.saturating_abs());
-    let reference = anchor.max(floor).min(room).min(liquidity.max(floor));
-    result.coverage.reference_lots = if prices.iter().all(Vec::is_empty) { 0 } else { reference };
-    // Offset the risk-adding size by booked inventory. Keep the legal
-    // floor as a separate proposal, never use a projected fill as capacity.
-    let target_lots = [0,1].map(|s| {
-        let aligned = if s == 0 { c.inventory_lots } else { c.inventory_lots.saturating_neg() };
-        reference.saturating_sub(aligned.max(0))
-    });
+    let target_size = |s: usize, l: Leg, cap: i64| {
+        targets[s][l.k].map_or(l.n, |v| v.1.clamp(l.n, cap))
+    };
+    result.coverage.reference_lots = (0..2).filter_map(|s| {
+        let l = *prices[s].first()?;
+        Some(target_size(s,l,limits[s][l.k]?.1))
+    }).max().unwrap_or_default();
     let resting = cut.old;
     let unchanged = |s: usize, l: Leg| resting[s].is_some_and(|o| o.k == l.k && o.n == l.n);
     let cancels = std::mem::take(&mut candidates);
@@ -2035,7 +2060,7 @@ pub(crate) fn select(
                     continue;
                 };
                 let cap = limits[s][leg.k].ok_or("missing price quantity bounds")?.1;
-                let target = target_lots[s].clamp(leg.n, cap);
+                let target = target_size(s, leg, cap);
                 let n = if at_target { target } else { leg.n };
                 if !at_target && target == n {
                     continue;
@@ -2069,10 +2094,10 @@ pub(crate) fn select(
     let mut seeds = Vec::new();
     let mut prefix = 0;
     {
-        for common in [true, false] {
+        for at_target in [true, false] {
             let leg = |s: usize, l: Leg| {
                 let cap = limits[s][l.k]?.1;
-                let n = if common { target_lots[s].clamp(l.n, cap) } else { l.n };
+                let n = if at_target { target_size(s, l, cap) } else { l.n };
                 let next = Leg { n, ..l };
                 (!unchanged(s, next)).then_some(next)
             };
@@ -2082,8 +2107,7 @@ pub(crate) fn select(
                 let pair = [Some(Move::post(x)), Some(Move::post(y))];
                 if !seeds.contains(&pair) {
                     // Evaluate a seed's standalone plans once, before the
-                    // joint proposal. A clamped size may not be in the
-                    // common-size list. Promote it from refinement if needed.
+                    // joint proposal, promoting each from refinement if needed.
                     for side in order {
                         let one = single(side, pair[side].unwrap());
                         if candidates[..prefix].contains(&one) { continue; }
@@ -2137,17 +2161,7 @@ pub(crate) fn select(
             }
         }
     }
-    // When only one side is live, completing the book with Keep on
-    // that side takes a single command. Price it before any replacement
-    // of the existing queue, including warm-start and paired amendments.
-    if let [Some(_), None] | [None, Some(_)] = resting {
-        let vacant = usize::from(resting[0].is_some());
-        if let Some(i) = candidates.iter().position(|p| p[1-vacant].is_none()
-            && p[vacant].is_some_and(|m| m.new.is_some())) {
-            let completion = candidates.remove(i);
-            candidates.insert(0, completion);
-        }
-    }
+    prioritize_inherited_queue(&mut candidates, c.inventory_lots, resting);
     let promoted_cover = promote_cover(&mut candidates,c.inventory_lots,resting,&prices,&limits);
     result.coverage.pairs = seeds.len() as u64;
     candidates.extend(cancels);
@@ -2268,13 +2282,7 @@ pub(crate) fn select(
                     if cap == leg.n {
                         continue;
                     }
-                    if let Err(reason) = charge_refinement(work, result, cut.q.paths()) {
-                        if result.stopped_positive {
-                            break 'search;
-                        }
-                        return Err(reason);
-                    }
-                    let mut sizes = std::mem::take(&mut profiles[s][k]).sizes(leg.n,cut.e);
+                    let mut sizes = vec![endpoints[s][k]];
                     if let Some(old) = cut.old[s] {
                         sizes.push(old.n);
                     }
@@ -2286,7 +2294,7 @@ pub(crate) fn select(
                     sizes.sort_unstable();
                     sizes.dedup();
                     for n in sizes {
-                        if n <= leg.n || n > cap || n == target_lots[s].clamp(leg.n, cap) {
+                        if n <= leg.n || n > cap || n == target_size(s, leg, cap) {
                             continue;
                         }
                         let l = Leg { n, ..leg };
@@ -2326,7 +2334,7 @@ pub(crate) fn select(
                 }
             };
             evidence.price_pairs_refined += 1;
-            sizes.push([0, 1].map(|s| target_lots[s].clamp(lo[s], hi[s])));
+            sizes.push([0, 1].map(|s| target_size(s, min[s], hi[s])));
             // Use the writer's actual obligations overlay. In particular
             // an Amend does not release the old order's principal and a
             // sibling is not interchangeable with a frozen reservation.
@@ -3196,9 +3204,13 @@ fn rejected_post_scales_paired_gain_on_the_same_path_population() {
         let audit = candidate_audit(0,[1,2,-1,0],&half,interval,[None,None]);
         assert_eq!(audit.fills_pico,[Some(500_000_000_000),Some(0),Some(0)]);
         assert!(audit.cash_over_keep && audit.gain_positive);
-        assert_eq!(audit.release_pico[0], Some(375_000_000_000));
+        // One lot at 99, H mid 100, release mids 100 and 102 with
+        // equal weight. Rejection halves both gross marked cash values.
+        assert_eq!(all.hold_cash,[1.,0.]);
+        assert_eq!(all.released_cash,[2.,0.]);
+        assert_eq!(audit.release_pico[0], Some(500_000_000_000));
         assert_eq!(audit.release_pico[1], Some(0));
-        assert_eq!(audit.release_pico[3], Some(875_000_000_000));
+        assert_eq!(audit.release_pico[3], Some(1_000_000_000_000));
         assert_eq!(audit.release_pico[4], Some(0));
         assert_eq!(half.keep_cash, 0.);
         assert!(interval.lower > 0. && interval.upper >= half.gain);

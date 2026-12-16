@@ -2103,14 +2103,15 @@ impl Sample {
             if actions[s].change || left>q.abs()
                 || actions[s].old.is_none() || self.fills(actions)!=fills {return false;}
             let other=1-s;
-            if e.inventory!=0 {
-                return reduces_inventory(s,e.inventory) && actions[other].old.is_none()
-                    && actions[other].new.is_none() && leg.n<=e.inventory.saturating_abs();
+            // A confirmed opposite generation can survive a partial or full
+            // fill. Never borrow its rank across a replacement or a stopped
+            // prefix. Require pure coverage at H, including own partial fills.
+            if actions[other].change || actions[other].new.is_some() { return false; }
+            if let Some((open,_)) = actions[other].old {
+                return (e.inventory == 0 || reduces_inventory(s,e.inventory))
+                    && (self.start.px(s,leg.k)-self.start.px(other,open.k))*sign(other)>0;
             }
-            // Match the known two-resting-order full-fill transition.
-            !actions[other].change && actions[other].old.is_some_and(|(open,_)|
-                fills[other].0==open.n as f64 && leg.n<=open.n
-                && (self.start.px(s,leg.k)-self.start.px(other,open.k))*sign(other)>0)
+            reduces_inventory(s,e.inventory) && leg.n<=e.inventory.saturating_abs()
         });
         let (exit, gap) = if let Some((leg, posted, rank)) = carry {
             let level = &self.leg[s][leg.k];
@@ -2457,7 +2458,8 @@ impl Sample {
 pub(super) struct ServiceProfile {
     pub(super) renewable: bool,
     pub(super) max_hold: i64,
-    knots: Vec<(i64,f64,f64,f64,f64)>,
+    knots: Vec<(i64,f64,f64,f64)>,
+    incomplete: bool,
     partial: bool,
     initial: f64,
 }
@@ -3463,7 +3465,7 @@ impl Query {
     // Linear scan at a common price-comparison scale. This first-lot
     // mark is only a reason to refine. Final scoring always includes
     // the actual joint release and the full queue posterior.
-    pub(super) fn service_profile(&self, s: usize, leg: Leg, cap: i64, e: Economics,
+    pub(super) fn service_profile(&self, s: usize, leg: Leg, cap: i64, e: Economics, reservation: f64,
         audit: &mut super::select::ServiceEvidence)
         -> Option<(i64, ServiceProfile)> {
         if self.b.resting[s] && self.b.amend.is_none() { return None; }
@@ -3520,19 +3522,20 @@ impl Query {
             positive += w;
             max = max.max(d);
             let y = sign(s) as f64 * (row.end.mid() - row.start.px(s,leg.k) as f64) * e.tick;
-            let carry = e.inventory as f64 * (row.end.mid() - row.start.mid()) * e.tick;
-            let g = w*y;
-            let cross = g*carry;
-            let h = g*y;
-            if !g.is_finite() || !h.is_finite() || !cross.is_finite() { return None; }
+            // Shift the unconditional mean to the inventory reservation.
+            // Preserve the fill-conditioned residual, including adverse selection.
+            // The reservation already prices inventory, so no second carry term.
+            let g = w * (y + sign(s) as f64 * (reservation - self.fair_ticks()[1]) * e.tick);
+            let h = w * y * y;
+            if !g.is_finite() || !h.is_finite() { return None; }
             let f = d.min(leg.n - 1) as f64;
-            profile.initial += f*(g - (cross + 0.5*f*h)/e.wealth);
+            profile.initial += f*(g - 0.5*f*h/e.wealth);
             if d < leg.n { profile.partial = true; }
             else {
                 if profile.knots.len() == profile.knots.capacity() {
                     profile.knots.try_reserve(1).ok()?;
                 }
-                profile.knots.push((d,w,g,h,cross));
+                profile.knots.push((d,w,g,h));
             }
         }
         audit.unknown_pico = (unknown * 1e12).round() as u64;
@@ -3542,6 +3545,7 @@ impl Query {
         // Never drop unidentified mass or renormalize the observed paths.
         if audit.unknown_paths > 0 {
             if !bounded { return None; }
+            profile.incomplete = true;
             self.incomplete[s].set(self.incomplete[s].get() | (1u64 << leg.k));
         }
         profile.initial.is_finite().then_some((max,profile))
@@ -3549,19 +3553,20 @@ impl Query {
 }
 impl ServiceProfile {
     pub(super) fn bytes(&self) -> usize {
-        self.knots.capacity() * std::mem::size_of::<(i64, f64, f64, f64, f64)>()
+        self.knots.capacity() * std::mem::size_of::<(i64, f64, f64, f64)>()
     }
-    pub(super) fn sizes(self, min: i64, e: Economics) -> Vec<i64> {
+    pub(super) fn target(self, min: i64, e: Economics) -> Option<(f64, i64)> {
+        if self.incomplete { return None; }
         let Self { mut knots, partial, initial: initial_marginal, .. } = self;
         knots.sort_unstable_by_key(|v| v.0);
         if knots.is_empty() {
-            return if partial { vec![min] } else { vec![] };
+            return partial.then_some((initial_marginal, min));
         }
-        let endpoint = knots.last().unwrap().0;
+
         // Reverse addition avoids losing rare large fills to 1-CDF cancellation.
-        let mut tail = [0.; 4];
-        for (_, p, g, h, cross) in knots.iter_mut().rev() {
-            for (i, m) in [p, g, h, cross].into_iter().enumerate() {
+        let mut tail = [0.; 3];
+        for (_, p, g, h) in knots.iter_mut().rev() {
+            for (i, m) in [p, g, h].into_iter().enumerate() {
                 tail[i] += *m;
                 *m = tail[i]
             }
@@ -3569,18 +3574,16 @@ impl ServiceProfile {
         let mut left = min;
         let mut sum = initial_marginal;
         let mut best = (f64::NEG_INFINITY, min);
-        for (end, mass, raw, h, cross) in knots {
-            // E[D] - (2 E[C_prev D] + E[D²])/(2W) for affine carry.
+        for (end, mass, g, h) in knots {
+            // Piecewise quadratic in executable lots, including partial fills.
             // Nonlinear release, amendments and opposite fills are repriced in cash().
             if mass <= 0.
                 || !mass.is_finite()
-                || !raw.is_finite()
+                || !g.is_finite()
                 || !h.is_finite()
-                || !cross.is_finite()
             {
-                return vec![];
+                return None;
             }
-            let g = raw - cross / e.wealth;
             if end >= left {
                 let root = if h > 0. {
                     (e.wealth * g / h).clamp(left as f64, end as f64)
@@ -3601,9 +3604,7 @@ impl ServiceProfile {
                 left = end.saturating_add(1);
             }
         }
-        // The caller already evaluated the minimum and deduplicates
-        // against inventory, old remainder and the refinement cap.
-        vec![best.1, endpoint]
+        best.0.is_finite().then_some(best)
     }
 }
 impl Surface {
@@ -3825,6 +3826,35 @@ mod tests {
         k: 0,
         n: 2,
     };
+
+    #[test]
+    fn local_target_uses_conditional_edge_curvature_and_service_support() {
+        let profile = |edge| ServiceProfile {
+            knots: vec![(8, 1., edge, 25.)], ..Default::default()
+        };
+        assert_eq!(profile(1.).target(1,E), Some((2.,4)));
+        assert_eq!(profile(3.).target(1,E).unwrap().1,8);
+        assert_eq!(profile(-1.).target(1,E).unwrap().1,1);
+        assert!(ServiceProfile { incomplete:true, ..profile(2.) }.target(1,E).is_none());
+        assert_eq!(ServiceProfile { partial:true, initial:0.25, ..Default::default() }
+            .target(3,E),Some((0.25,3)));
+    }
+
+    #[test]
+    fn opposite_fifo_survives_partial_and_full_adds_but_never_overshoots() {
+        let row = sample();
+        for (opening, reverse, inherited) in [(4,3,true),(2,3,true),(4,5,false)] {
+            let actions = [Action { old:Some((Leg{k:0,n:opening},0)), ..Default::default() },
+                Action { old:Some((Leg{k:0,n:reverse},1)), ..Default::default() }];
+            let e = Economics { inventory:1,..E };
+            let pos = FilledPosition::new(row.fills(actions),e);
+            let exit = row.exit_order(pos,actions,e,&PathDepth::default()).unwrap();
+            assert_eq!(exit.carry.is_some(), inherited);
+            if let Some((leg,left,rank)) = exit.carry {
+                assert_eq!((leg.n,left,rank),(reverse,reverse as f64,1.));
+            }
+        }
+    }
 
     #[test]
     fn reservations_include_unfilled_paths_and_inventory_direction() {
@@ -4060,8 +4090,9 @@ mod tests {
         let check = |row: &Sample, unknown: bool| {
             let q = query(row, &next);
             let mut audit = super::super::select::ServiceEvidence::default();
-            let profile = q.service_profile(0, LEG, LEG.n, E, &mut audit);
+            let profile = q.service_profile(0, LEG, LEG.n, E, q.fair_ticks()[1], &mut audit);
             assert!(profile.is_some());
+            if unknown { assert!(profile.unwrap().1.target(LEG.n,E).is_none()); }
             assert_eq!(q.bounded_post([Action::post(LEG),Action::default()]),unknown);
             assert_eq!(audit.unknown_paths, u32::from(unknown));
             assert_eq!(audit.unknown_pico, if unknown { 500_000_000_000 } else { 0 });
@@ -4249,7 +4280,7 @@ mod tests {
         later.start.at += row.h + row.release_ns;
         let mut q = query(&row, &later);
         q.b = b;
-        assert!(q.service_profile(0, LEG, LEG.n, E, &mut Default::default()).is_none());
+        assert!(q.service_profile(0, LEG, LEG.n, E, q.fair_ticks()[1], &mut Default::default()).is_none());
     }
 
     #[test]
