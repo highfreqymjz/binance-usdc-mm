@@ -138,8 +138,7 @@ pub mod broker;
 pub mod command_link;
 
 
-/// The Trader's model lifecycle: install the model and control snapshot the
-/// independent control Learner publishes; retire and recover epochs.
+/// The Trader learns, publishes and recovers model epochs in process.
 pub mod model_lifecycle;
 /// Read-only operating-period reconciliation from opening inventory to a flat close.
 pub mod operating_report;

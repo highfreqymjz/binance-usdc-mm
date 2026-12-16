@@ -12,9 +12,14 @@ struct ReleaseScope {
 struct ReleaseHealth {
     health_ttl_ms: u64,
 }
-fn release_scope() -> Result<ReleaseScope> {
-    serde_json::from_str(include_str!("../../../../deploy/live.json"))
-        .map_err(|error| format!("invalid release scope: {error}"))
+fn release_scope() -> Result<&'static ReleaseScope> {
+    // Only the embedded authorization is immutable. Check the supplied
+    // instance, contract and recovery settings on every validation.
+    static SCOPE: std::sync::OnceLock<Result<ReleaseScope>> = std::sync::OnceLock::new();
+    SCOPE.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../../deploy/live.json"))
+            .map_err(|error| format!("invalid release scope: {error}"))
+    }).as_ref().map_err(Clone::clone)
 }
 /// Timing of a service that can hold orders, checked before it starts: each
 /// rule names the values that contradict each other.

@@ -49,11 +49,9 @@ pub fn validate(binding: &Binding, raw: &Value) -> Result<Option<u64>> {
     // accepts: GTX (post only) quotes, IOC reduce-only limits, MARKET
     // reduce-only orders within MARKET_LOT_SIZE.
     let caps = &c.capabilities;
-    let tif = |t: &str| spec.time_in_force.iter().any(|x| x == t);
-    let kind = |t: &str| spec.order_types.iter().any(|x| x == t);
-    if ((caps.post_only || caps.amend_loses_priority) && !(tif("GTX") && kind("LIMIT")))
-        || (caps.reduce_only_limit && !(tif("IOC") && kind("LIMIT")))
-        || (caps.reduce_only_market && !kind("MARKET"))
+    if ((caps.post_only || caps.amend_loses_priority) && !spec.post_only_limit)
+        || (caps.reduce_only_limit && !spec.ioc_limit)
+        || (caps.reduce_only_market && !spec.market_order)
     {
         return Err("Binance symbol does not accept the bound order types".into());
     }

@@ -7,8 +7,9 @@ pub struct Instrument {
     pub status: String,
     pub margin_asset: String,
     pub liquidation_fee_18: i128,
-    pub time_in_force: Vec<String>,
-    pub order_types: Vec<String>,
+    pub post_only_limit: bool,
+    pub ioc_limit: bool,
+    pub market_order: bool,
     /// MARKET_LOT_SIZE as rules on the same grid (market-order quantity
     /// bounds); `None` when the filter is absent.
     pub market_rules: Option<LimitRules>,
@@ -83,18 +84,25 @@ pub fn compile(root: &Value, symbol: &str, version: u64) -> Result<Instrument> {
         .get("filters")
         .and_then(Value::as_array)
         .ok_or("missing filters")?;
-    let optional = |name: &str| -> Result<Option<&Value>> {
-        let mut matches = filters.iter().filter(|f| f.get("filterType").and_then(Value::as_str) == Some(name));
-        let first = matches.next();
-        if matches.next().is_some() {
-            return Err(format!("duplicate {name}"));
-        }
-        Ok(first)
-    };
-    let get = |name: &str| optional(name)?.ok_or_else(|| format!("missing {name}"));
-    let price = get("PRICE_FILTER")?;
-    let qty = get("LOT_SIZE")?;
-    let notional = get("MIN_NOTIONAL")?;
+    // Index only the filters consumed by quoting, protection and order bounds.
+    let (mut price, mut qty, mut notional) = (None, None, None);
+    let (mut market_lot, mut band, mut order_limit) = (None, None, None);
+    for filter in filters {
+        let Some(name) = filter.get("filterType").and_then(Value::as_str) else { continue };
+        let slot = match name {
+            "PRICE_FILTER" => &mut price,
+            "LOT_SIZE" => &mut qty,
+            "MIN_NOTIONAL" => &mut notional,
+            "MARKET_LOT_SIZE" => &mut market_lot,
+            "PERCENT_PRICE" => &mut band,
+            "MAX_NUM_ORDERS" => &mut order_limit,
+            _ => continue,
+        };
+        if slot.replace(filter).is_some() { return Err(format!("duplicate {name}")); }
+    }
+    let price = price.ok_or("missing PRICE_FILTER")?;
+    let qty = qty.ok_or("missing LOT_SIZE")?;
+    let notional = notional.ok_or("missing MIN_NOTIONAL")?;
     let pd = scale(str_field(price, "tickSize")?)?;
     let qd = scale(str_field(qty, "stepSize")?)?;
     let cash_scale = pd
@@ -117,7 +125,7 @@ pub fn compile(root: &Value, symbol: &str, version: u64) -> Result<Instrument> {
         min_notional_product_atoms: wide_atoms(str_field(notional, "notional")?, cash_scale)?,
     };
     rules.validate()?;
-    let market_rules = optional("MARKET_LOT_SIZE")?.map(|market| -> Result<LimitRules> {
+    let market_rules = market_lot.map(|market| -> Result<LimitRules> {
         if atoms(str_field(market, "stepSize")?, qd)? != rules.units.lot {
             return Err("market lot differs from limit lot".into());
         }
@@ -129,23 +137,33 @@ pub fn compile(root: &Value, symbol: &str, version: u64) -> Result<Instrument> {
         market.validate()?;
         Ok(market)
     }).transpose()?;
-    let percent_price = optional("PERCENT_PRICE")?.map(percent_price).transpose()?;
-    let max_num_orders = optional("MAX_NUM_ORDERS")?.map(|filter| {
+    let percent_price = band.map(percent_price).transpose()?;
+    let max_num_orders = order_limit.map(|filter| {
         filter.get("limit").and_then(Value::as_u64).filter(|n| *n > 0)
             .ok_or("invalid MAX_NUM_ORDERS limit")
     }).transpose()?;
-    let strings = |field: &str| -> Result<Vec<String>> {
-        s.get(field).and_then(Value::as_array).ok_or_else(|| format!("missing {field}"))?
-            .iter().map(|v| v.as_str().map(str::to_owned).ok_or_else(|| format!("invalid {field}"))).collect()
+    // Inspect every element, including those after both matches, so malformed
+    // metadata cannot be accepted just because the required flags came first.
+    let supports = |field: &str, first: &str, second: &str| -> Result<(bool, bool)> {
+        let values = s.get(field).and_then(Value::as_array).ok_or_else(|| format!("missing {field}"))?;
+        let mut found = (false, false);
+        for value in values {
+            let name = value.as_str().ok_or_else(|| format!("invalid {field}"))?;
+            found.0 |= name == first;
+            found.1 |= name == second;
+        }
+        Ok(found)
     };
-    let time_in_force = strings("timeInForce")?;
+    let (gtx, ioc) = supports("timeInForce", "GTX", "IOC")?;
+    let (limit, market_order) = supports("orderTypes", "LIMIT", "MARKET")?;
     Ok(Instrument {
         rules,
         status: str_field(s, "status")?.into(),
         margin_asset: quote.into(),
         liquidation_fee_18: wide_atoms(str_field(s, "liquidationFee")?, 18)?,
-        time_in_force,
-        order_types: strings("orderTypes")?,
+        post_only_limit: limit && gtx,
+        ioc_limit: limit && ioc,
+        market_order,
         market_rules,
         percent_price,
         max_num_orders,
