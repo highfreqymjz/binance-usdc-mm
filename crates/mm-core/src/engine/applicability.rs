@@ -88,7 +88,7 @@ impl State {
         let model = self.model.as_ref().ok_or("no installed model")?;
         let model_install = self.model_install.as_ref()
             .ok_or("Unknown: the installed model has no bound installation record")?;
-        let (control, account, memory_h) = self.publication_with_account(now_ns)?;
+        let (control, account, memory_h) = self.publication_with_account(now_ns, true)?;
         if control.model_sha256.as_str() != model.sha256()? {
             return Err("Unknown: the published value release belongs to another model".into());
         }
@@ -99,16 +99,16 @@ impl State {
     }
 
     pub(super) fn current_publication(&self, now_ns: u64) -> Result<&ControlSnapshot> {
-        self.publication_with_account(now_ns).map(|(control, _, _)| control)
+        self.publication_with_account(now_ns, false).map(|(control, _, _)| control)
     }
 
-    pub(super) fn publication_with_account(&self, now_ns: u64) -> Result<(&ControlSnapshot, ControlAccountCut, Option<Vec<Vec<f64>>>)> {
+    pub(super) fn publication_with_account(&self, now_ns: u64, need_memory: bool) -> Result<(&ControlSnapshot, ControlAccountCut, Option<Vec<Vec<f64>>>)> {
         let control = self.control.as_deref().ok_or("Unknown: no published continuation")?;
         if !control.covers(now_ns) {
             return Err("Unknown: local operating publication expired or not yet active".into());
         }
         let model = self.model.as_ref().ok_or("Funding validation lacks an installed model")?;
-        let (account, memory_h) = self.applicable_account(model, control, now_ns)?;
+        let (account, memory_h) = self.applicable_account(model, control, now_ns, need_memory)?;
         Ok((control, account, memory_h))
     }
 
@@ -121,19 +121,26 @@ impl State {
     /// A pending switch must use the candidate's excitation parameters
     /// on the carried memory. Recheck after any packets since the solve.
     pub fn check_control_memory(&self, model: &Model, control: &ControlSnapshot, now_ns: u64) -> Result<()> {
-        self.checked_control_memory(model, control, now_ns).map(|_| ())
+        self.checked_control_memory(model, control, now_ns, false).map(|_| ())
     }
 
     // Owned by one immutable release read. Never carried across a later cut,
     // a pending switch, or a dispatch verification.
     fn checked_control_memory(
-        &self, model: &Model, control: &ControlSnapshot, now_ns: u64,
+        &self, model: &Model, control: &ControlSnapshot, now_ns: u64, need_memory: bool,
     ) -> Result<Option<Vec<Vec<f64>>>> {
         let Some(table) = &control.continuation.released else { return Ok(None) };
         table.validate_model_binding(model)?;
         let market = self.market.as_deref().filter(|m| m.degraded.is_none())
             .ok_or("Unknown: degraded market")?;
-        Self::decayed_memory(model, market, now_ns).map(Some)
+        if need_memory {
+            Self::decayed_memory(model, market, now_ns).map(Some)
+        } else {
+            // A publication check needs the same basis, coordinates and
+            // monotone time as advance, but does not consume the decayed h.
+            market.memory.check_advance(&model.market.parameters, model.model_time(now_ns)?)?;
+            Ok(None)
+        }
     }
 
     fn continuation_account(&self, now_ns: u64) -> Result<ControlAccountCut> {
@@ -164,16 +171,16 @@ impl State {
     /// as soon as the portfolio is back inside, while a successor for the
     /// wider domain is built.
     fn applicable_account(
-        &self, model: &Model, control: &ControlSnapshot, now_ns: u64,
+        &self, model: &Model, control: &ControlSnapshot, now_ns: u64, need_memory: bool,
     ) -> Result<(ControlAccountCut, Option<Vec<Vec<f64>>>)> {
-        let memory_h = self.checked_control_memory(model, control, now_ns)?;
+        let memory_h = self.checked_control_memory(model, control, now_ns, need_memory)?;
         self.check_inventory_funding_current(control, now_ns)?;
         let account = self.continuation_account(now_ns)?;
         Ok((account, memory_h))
     }
 
     pub fn check_control_applicability(&self, model: &Model, control: &ControlSnapshot, now_ns: u64) -> Result<()> {
-        let (account, _) = self.applicable_account(model, control, now_ns)?;
+        let (account, _) = self.applicable_account(model, control, now_ns, false)?;
         self.check_portfolio_at(&control.continuation, &account)
     }
 

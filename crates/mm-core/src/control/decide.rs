@@ -2219,11 +2219,14 @@ pub(crate) fn select(
     }
     // The pending generation and its possible replacement are properties
     // of the cut. A release-independent candidate never consumes this proof.
-    let has_pending = evidence.conditional_book || evidence.pending_dependency.contains(&true);
-    let dependency = (|| {
-        if evidence.conditional_book { return Err("Unknown: conditional book evidence"); }
+    let conditional_book = evidence.conditional_book;
+    let pending_dependency = evidence.pending_dependency;
+    let has_pending = conditional_book || pending_dependency.contains(&true);
+    let mut dependency = None;
+    let resolve_dependency = |cut: &Cut| {
+        if conditional_book { return Err("Unknown: conditional book evidence"); }
         let mut live = c.pending.iter().filter(|p|
-            !p.waiting && evidence.pending_dependency[usize::from(p.side < 0)]);
+            !p.waiting && pending_dependency[usize::from(p.side < 0)]);
         let pending = live.next().ok_or("Unknown: conditional book evidence")?;
         if live.next().is_some() { return Err("Unknown: no independently writable side"); }
         let s = usize::from(pending.side < 0);
@@ -2238,8 +2241,8 @@ pub(crate) fn select(
             }
             _ => None,
         };
-        Ok((s, pending, old, successor))
-    })();
+        Ok((s, pending.booked_filled_lots, old, successor))
+    };
     let envelope_only_when_dependent = pending_law.iter().flatten()
         .any(|&(op, share)| op == 0 || share == Some(0.));
     let end = 2 + pairs.len();
@@ -2524,7 +2527,7 @@ pub(crate) fn select(
             let reject_by_rank = single.is_some_and(|s| evidence.locked_side[1-s]
                 && cut.queue[1-s].range_count > 1)
                 && !has_pending;
-            let invariant = !has_pending || !evidence.conditional_book && (0..2).all(|s| {
+            let invariant = !has_pending || !conditional_book && (0..2).all(|s| {
                 if !evidence.pending_dependency[s] { return true; }
                 let reverse = cut.old[1-s].map_or(0, |v| v.n)
                     .max(a[1-s].and_then(|m| m.new).map_or(0, |v| v.n));
@@ -2598,7 +2601,7 @@ pub(crate) fn select(
                     // has no exchange service. Only a live dependency
                     // requires conditional outcome integration.
                     let bounds = (|| -> Result<Interval> {
-                        let (s, pending, old, successor) = dependency?;
+                        let (s, booked, old, successor) = (*dependency.get_or_insert_with(|| resolve_dependency(&cut)))?;
                         if a[s].is_some() { return Err("Unknown: no independently writable side".into()); }
                         let side = 1-s;
                         let change = a[side].ok_or("Unknown: missing sibling action")?;
@@ -2650,7 +2653,7 @@ pub(crate) fn select(
                         // integrated in score. Termination and partial service
                         // remain inside the non-rejection envelope.
                         if op == 0 {
-                            post_mixture(applied,pending.booked_filled_lots,share,
+                            post_mixture(applied, booked, share,
                                 || conditional(Leg { n: 0, ..old },None))
                         } else {
                             if share == Some(0.) { return Ok(applied); }

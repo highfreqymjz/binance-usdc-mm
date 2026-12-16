@@ -55,7 +55,7 @@ impl State {
         if let Some(part) = unbound {
             return Err(format!("decision does not bind the current cut: {part}").into());
         }
-        let (control, account, memory_h) = self.publication_with_account(now_ns)?;
+        let (control, account, memory_h) = self.publication_with_account(now_ns, deferred)?;
         if record.decision.basis_sha256 != control.sha256()? || record.review_ns > control.valid_until_ns {
             return Err("decision does not bind the current cut: control".into());
         }

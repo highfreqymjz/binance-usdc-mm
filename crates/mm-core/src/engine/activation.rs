@@ -338,7 +338,7 @@ impl State {
             return Err("missing operating authorization".into());
         }
         // Revalidate the publication of the command's economic evidence.
-        let (control, account, _) = self.publication_with_account(now_ns)?;
+        let (control, account, _) = self.publication_with_account(now_ns, false)?;
         if control.sha256()? != certificate.basis_sha256 {
             return Err("operating intent was decided under another control snapshot".into());
         }

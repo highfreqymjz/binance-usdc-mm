@@ -727,11 +727,16 @@ impl Memory {
         Ok(result)
     }
 
-    pub fn advance(&mut self, p: &Parameters, time: f64) -> Result<()> {
+    pub(crate) fn check_advance(&self, p: &Parameters, time: f64) -> Result<()> {
         self.validate(p)?;
         if !time.is_finite() || time < self.time {
             return Err(format!("invalid Hawkes advance from {} to {time} seconds", self.time));
         }
+        Ok(())
+    }
+
+    pub fn advance(&mut self, p: &Parameters, time: f64) -> Result<()> {
+        self.check_advance(p, time)?;
         let dt = time - self.time;
         self.apply_decay(time, p.beta.iter().map(|beta| (-beta * dt).exp()));
         Ok(())
