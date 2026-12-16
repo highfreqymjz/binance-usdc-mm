@@ -1080,6 +1080,7 @@ impl Surface {
         data.try_reserve_exact(rows.len()).map_err(|_| "Unknown: calibration allocation")?;
         data.resize(rows.len(), (0, [(0.,0.,0.);2], 0.));
         Ok(Query {
+            pending_amend_remaining: [0; 2],
             calibration: std::cell::RefCell::new(data),
             rebuilt,duplicate,deadline:None,
             service: Default::default(),
@@ -1340,6 +1341,8 @@ impl PathSupport {
 }
 
 pub struct Query {
+    // Capital only. An unconfirmed increase cannot acquire the old FIFO rank.
+    pub(super) pending_amend_remaining: [i64; 2],
     pub(super) service: [[f64;2];2],
     pub(super) rebuilt: u64,
     pub(super) duplicate: u64,
@@ -1692,7 +1695,7 @@ impl Sample {
     /// the two fills net to zero at H, the first can carry inventory until
     /// the other side trades. Reservation time also enters capital_rate.
     fn attribute_service(&self, score: &mut Score, actions: [Action; 2],
-        mut left: [f64; 2], inventory: i64, w: f64)
+        mut left: [f64; 2], inventory: i64, w: f64, pending_amend_remaining: [i64; 2])
     {
         let mut q = inventory as f64;
         let mut last = 0;
@@ -1717,7 +1720,7 @@ impl Sample {
                 let remaining = [0, 1].map(|i| {
                     let total = if t < boundary[i] { actions[i].old.map_or(0.,|(l,_)|l.n as f64) }
                         else { endpoint[i] };
-                    (total - done[i]).max(0.)
+                    (total.max(pending_amend_remaining[i] as f64) - done[i]).max(0.)
                 });
                 let held = inventory as f64 + done[0] - done[1];
                 area += capital_lots(held, remaining) * (next-t) as f64;
@@ -2715,7 +2718,7 @@ impl Query {
                 result.arithmetic.get_or_insert(Interval::point(0.));
                 continue;
             }
-            row.attribute_service(&mut result, a, v, e.inventory, w);
+            row.attribute_service(&mut result, a, v, e.inventory, w, self.pending_amend_remaining);
             for i in 0..2 {
                 result.fills[i] += w * f64::from(v[i] > 0.);
                 result.lots[i] += w * v[i];
@@ -3270,6 +3273,7 @@ mod tests {
     pub(super) fn query<'a>(row: &'a Sample, next: &'a Sample) -> Query {
         let rows = vec![(Arc::new(row.clone()), 0.5), (Arc::new(next.clone()), 0.5)];
         Query {
+            pending_amend_remaining: [0; 2],
             calibration: std::cell::RefCell::new(vec![(0, [(0.,0.,0.);2], 0.); rows.len()]),
             rebuilt:0,duplicate:0,deadline:None,
             service: Default::default(),

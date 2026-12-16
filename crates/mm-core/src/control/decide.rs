@@ -744,6 +744,11 @@ fn prepare(
             && o.generation == pending.order_generation && o.side == pending.side
             && o.remaining_lots > 0).ok_or("Unknown: pending generation missing")?;
         work.charge(q.paths())?;
+        if let Some((_, total)) = pending.amend {
+            // Even when both prices have zero service, a larger successor
+            // can change the capital denominator of the unlocked sibling.
+            q.pending_amend_remaining[s] = total.saturating_sub(pending.booked_filled_lots).max(0);
+        }
         if !q.no_service_at(s, order.price_ticks, e.inventory)
             || pending.amend.is_some_and(|(px,_)| !q.no_service_at(s, px, e.inventory))
         {
