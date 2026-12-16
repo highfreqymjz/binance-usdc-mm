@@ -1257,6 +1257,7 @@ pub(crate) fn optimize_live_quotes(
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceEvidence {
+    pub max_hold_lots: i64,
     pub minimum_lots: i64,
     pub max_lots: i64,
     pub positive_paths: u32,

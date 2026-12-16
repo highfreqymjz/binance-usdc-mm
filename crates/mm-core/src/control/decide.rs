@@ -1696,8 +1696,11 @@ pub(crate) fn select(
                 stats.uncovered += 1;
                 continue;
             };
-            if max_service == 0 && cut.old[s].is_none() {
-                // No observed service cannot certify a zero population fill rate.
+            // The new generation needs an identified entry response.
+            // Tail service sizes a surviving order, but cannot establish
+            // its fill-conditional mark in [ACK,H). An old generation's
+            // pre-amend fill cannot establish the successor's mark either.
+            if profile.max_hold == 0 {
                 stats.uncovered += 1;
                 evidence.no_service_by_side[s] += 1;
                 result.coverage.no_service += 1;

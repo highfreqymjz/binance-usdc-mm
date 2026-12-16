@@ -2725,6 +2725,7 @@ impl Query {
         }
         audit.unknown_pico = (unknown * 1e12).round() as u64;
         audit.positive_pico = (positive * 1e12).round() as u64;
+        audit.max_hold_lots = profile.max_hold;
         audit.max_lots = max;
         // Never drop unidentified mass or renormalize the observed paths.
         (audit.unknown_paths == 0 && first.is_finite()).then_some((max,first,profile))
