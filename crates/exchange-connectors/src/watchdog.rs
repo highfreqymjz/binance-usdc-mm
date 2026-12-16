@@ -126,32 +126,11 @@ impl Readiness {
             Err(error) => return Err(format!("{WATCHDOG_UNAVAILABLE}: {error}")),
         }
         verify_lock(&lock, &self.authority).map_err(|e| format!("{WATCHDOG_UNAVAILABLE}: {e}"))?;
-        let mut bytes = Vec::new();
-        // A replacement watchdog can hold the lifetime lock while the old
-        // heartbeat is still on disk. Require the actual published inode to
-        // be held by a live publisher through the read.
-        let ready = OpenOptions::new().read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(readiness_path(&self.authority, ".watchdog.ready"))
-            .map_err(|e| format!("{WATCHDOG_UNAVAILABLE}: {e}"))?;
-        if !ready.metadata().map_err(|e| format!("{WATCHDOG_UNAVAILABLE}: {e}"))?.is_file() {
-            return Err(format!("{WATCHDOG_UNAVAILABLE}: invalid heartbeat file"));
-        }
-        (&ready).take(READINESS_BYTES + 1).read_to_end(&mut bytes)
-            .map_err(|e| format!("{WATCHDOG_UNAVAILABLE}: {e}"))?;
-        if bytes.len() as u64 > READINESS_BYTES {
-            return Err(format!("{WATCHDOG_UNAVAILABLE}: oversized heartbeat"));
-        }
+        let path = readiness_path(&self.authority, ".watchdog.ready");
+        let bytes = read_published(&path, open_ready(&path)?)?;
         let heartbeat: Heartbeat =
             serde_json::from_slice(&bytes).map_err(|e| format!("{WATCHDOG_UNAVAILABLE}: {e}"))?;
-        // Atomic rename can give this reader a heartbeat newer than
-        // the sample taken before acquiring the authority guard. Bound
-        // the observation AND the remaining write window after the read.
-        match ready.try_lock_shared() {
-            Err(std::fs::TryLockError::WouldBlock) => {}
-            Ok(()) => return Err(format!("{WATCHDOG_UNAVAILABLE}: heartbeat publisher is gone")),
-            Err(error) => return Err(format!("{WATCHDOG_UNAVAILABLE}: {error}")),
-        }
+        // Date the observation after any replacement read.
         let read = crate::driver::Clock::sample_epoch(&sample.epoch)?;
         if sample.lower_ns > sample.upper_ns || read.lower_ns < sample.upper_ns {
             return Err(format!("{WATCHDOG_UNAVAILABLE}: regressive heartbeat read clock"));
@@ -198,6 +177,68 @@ impl Readiness {
         Ok(())
     }
 }
+fn open_ready(path: &Path) -> Result<File> {
+    OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path).map_err(|e| format!("{WATCHDOG_UNAVAILABLE}: {e}"))
+}
+
+// Publication renames a locked inode over the old one before releasing
+// the previous lock. Discard a raced read entirely. Only a distinct inode
+// can supply a second proof, and it must itself remain locked after I/O.
+fn read_published(path: &Path, mut ready: File) -> Result<Vec<u8>> {
+    let metadata = |file: &File| file.metadata().map_err(|e| format!("{WATCHDOG_UNAVAILABLE}: {e}"));
+    let mut replaced = false;
+    loop {
+        let held = metadata(&ready)?;
+        if !held.is_file() {
+            return Err(format!("{WATCHDOG_UNAVAILABLE}: invalid heartbeat file"));
+        }
+        let mut bytes = Vec::new();
+        (&ready).take(READINESS_BYTES + 1).read_to_end(&mut bytes)
+            .map_err(|e| format!("{WATCHDOG_UNAVAILABLE}: {e}"))?;
+        if bytes.len() as u64 > READINESS_BYTES {
+            return Err(format!("{WATCHDOG_UNAVAILABLE}: oversized heartbeat"));
+        }
+        match ready.try_lock_shared() {
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(bytes),
+            Err(error) => return Err(format!("{WATCHDOG_UNAVAILABLE}: {error}")),
+            Ok(()) => {}
+        }
+        if !replaced {
+            let next = open_ready(path)?;
+            let new = metadata(&next)?;
+            if (new.dev(), new.ino()) != (held.dev(), held.ino()) {
+                ready = next;
+                replaced = true;
+                continue;
+            }
+        }
+        return Err(format!("{WATCHDOG_UNAVAILABLE}: heartbeat publisher is gone"));
+    }
+}
+
+#[test]
+fn publication_race_requires_live_replacement() {
+    let dir = std::env::temp_dir().join(format!("mm-readiness-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("ready");
+    let next = dir.join("next");
+    std::fs::write(&path, b"old").unwrap();
+    let old = open_ready(&path).unwrap();
+    let other = open_ready(&path).unwrap();
+    assert!(read_published(&path, open_ready(&path).unwrap()).is_err());
+    let mut writer = File::create_new(&next).unwrap();
+    writer.try_lock().unwrap();
+    writer.write_all(b"new").unwrap();
+    std::fs::rename(&next, &path).unwrap();
+    assert_eq!(read_published(&path, old).unwrap(), b"new");
+    drop(writer);
+    assert!(read_published(&path, other).is_err());
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
 fn verify_lock(file: &File, authority: &Path) -> Result<()> {
     let held = file.metadata().map_err(|e| e.to_string())?;
     let named = std::fs::symlink_metadata(readiness_path(authority, ".watchdog.lock"))
