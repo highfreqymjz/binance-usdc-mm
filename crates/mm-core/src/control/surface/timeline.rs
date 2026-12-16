@@ -255,9 +255,13 @@ impl Timeline {
             && public.start.cancel == cancel && public.start.amend == amend
         {
             let current = coordinates.is_some();
-            let exact = public.start.structure == b.structure
-                && public.start.fee_distance == b.fee_distance
-                && public.start.working == working;
+            // A richer view also covers a native-touch-only query.
+            // Never overwrite the richer observation with duplicate
+            // touch columns or a retired working slot.
+            let exact = public.start.fee_distance == b.fee_distance
+                && (0..2).all(|s| working[s].is_none_or(|p| public.start.working[s] == Some(p))
+                    && (super::BASE..super::GRID-1).all(|k| !b.needs_structure(s,k)
+                        || b.same_anchor(&public.start,s,k)));
             if exact && current { return Some(public); }
             // An anchor permutation changes no event or queue evolution.
             // Read all source slots from the immutable view before replacing

@@ -130,6 +130,12 @@ impl BookCut {
         let i = levels.partition_point(|&(p,_)| (p-px)*sign(s) > 0);
         levels.get(i).map(|&(p,n)| if p == px { n } else { 0 })
     }
+    // A zero structural offset aliases the fixed touch slot. The live
+    // grid and existing-order lookup both select that earlier slot.
+    // A working generation always owns its separate slot when present.
+    fn needs_structure(&self, s: usize, k: usize) -> bool {
+        k == GRID - 1 || self.structure[s][k - BASE] != 0
+    }
     fn same_anchor(&self, other: &Self, s: usize, k: usize) -> bool {
         self.px(s,k) - self.price[s] == other.px(s,k) - other.price[s]
     }
@@ -997,6 +1003,7 @@ impl Surface {
                 }
                 for side in 0..2 {
                     for k in BASE..b.anchors(side) {
+                        if !b.needs_structure(side,k) { continue; }
                         if k < row.start.anchors(side) && b.same_anchor(&row.start,side,k) { continue; }
                         let Some(j) = source(side,k) else { missing=true; continue };
                         let dst = aligned.get_or_insert_with(|| row.as_ref().clone());
