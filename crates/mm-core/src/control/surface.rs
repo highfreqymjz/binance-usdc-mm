@@ -2654,7 +2654,16 @@ impl Query {
             }
         }
         let sibling_max = sibling.old.map_or(0,|(leg,_)| leg.n).max(sibling.new.map_or(0,|leg| leg.n));
-        let shift = if sibling.new.is_some() { shift } else { 0. };
+        // When the pending generation survives, it is a Keep on that
+        // side. Relative density spans 0, x and x+z. The absence branch
+        // has no association. Take their union before normalizing.
+        let shift_span = if sibling.new.is_some() {
+            let mut installed=action;
+            if old.n>0 { installed[s].old=Some((old,0)); }
+            let joint=shift+self.pair_shift(installed);
+            if !joint.is_finite() {return Err("Unknown: pending placement shift".into());}
+            shift.max(joint).max(0.)-shift.min(joint).min(0.)
+        } else {0.};
         let keep = [Action::default(); 2];
         let movement = self.rows.iter().map(|(r, _)| (r.end.mid() - r.start.mid()).abs())
             .fold(0., f64::max);
@@ -2663,7 +2672,7 @@ impl Query {
         let density = |radius: f64| Interval::new(-radius, radius)?.exp();
         let old_span = 2. * movement * tilt[s].abs() * maximum as f64;
         let wk = density(old_span)?;
-        let wa = density(old_span + 2. * movement * tilt[other].abs() * sibling_max as f64 + shift.abs())?;
+        let wa = density(old_span + 2. * movement * tilt[other].abs() * sibling_max as f64 + shift_span)?;
         let mut sum = Interval::point(0.);
         for (&(ref row, weight), fees) in self.rows.iter().zip(&self.fees) {
             let level = &row.leg[s][old.k];
@@ -2735,7 +2744,7 @@ impl Query {
             let zero=[(0.,0.,0.);2];
             let mut va=baseline(action,accepted)?;
             let mut vk=baseline(keep,zero)?;
-            if reduces_inventory(s,e.inventory) {
+            if old.n>0 && reduces_inventory(s,e.inventory) {
                 if level.inherited_gap().is_some() {return Err("Unknown: pending reverse depth".into());}
                 let carry=gain(uncertainty::carry_cash_hull(row,fees,e,s,old,work)?)?;
                 vk=vk.hull(carry);
@@ -4215,6 +4224,28 @@ mod tests {
             // Spread capture cancels the terminal sweep. Only the entry fee remains.
             let n = (3 - ahead.min(2)).min(2) as f64;
             assert_eq!(warm.gain, -utility(-n * LEG.fee, E.wealth));
+        }
+    }
+
+    #[test]
+    fn pending_post_envelope_covers_ranked_sibling_and_association() {
+        let mut row=sample();
+        row.leg[1][0].total.at=4.;
+        let mut next=row.clone();
+        next.leg[0][0].total=Print::default();
+        next.start.at+=row.h+row.release_ns;
+        let mut q=query(&row,&next);
+        let sibling=Action::post(LEG);
+        for z in [-1.,0.,1.] {
+            q.association[1]=z;
+            let mut work=1000;
+            let bound=q.pending_action_bounds(0,LEG,None,sibling,E,[0.;2],0.25,&mut work).unwrap();
+            for rank in 0..=5 {
+                let pending=Action { old:Some((LEG,rank)),..Action::default() };
+                let cache=[KeepValue::new(),KeepValue::new()];
+                let exact=q.tilted([pending,sibling],E,[0.;2],[0.,0.25],Some(&cache)).unwrap();
+                assert!(bound.contains(exact.gain),"{bound:?} rank {rank}, association {z}, gain {}",exact.gain);
+            }
         }
     }
 

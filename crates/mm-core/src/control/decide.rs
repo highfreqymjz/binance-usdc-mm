@@ -457,6 +457,8 @@ pub(crate) fn origin_clocks<'a>(
 // scorer walks the ranks. It checks deadlines and charges visited paths.
 #[derive(Default)]
 struct RankSupport {
+    // In-flight Post: service is enclosed, never assigned an invented rank.
+    post_envelope: bool,
     posterior: Vec<(i64,f64)>,
     ranges: Vec<(i64,i64)>,
     range_count: usize,
@@ -884,6 +886,17 @@ fn prepare(
             push_rank(&mut queue[s].posterior, (0, 1.), work)?;
             continue;
         }
+        // A Post cannot revert to a prior generation. Its applied branch
+        // already encloses every rank and its rejection means absence.
+        // Avoid constructing an unused joint rank grid for this case.
+        if evidence.pending_dependency[s] && o.queue_ahead.is_none()
+            && c.pending.iter().any(|p| !p.waiting && p.post.is_some()
+                && p.order_id==o.order_id && p.order_generation==o.generation)
+            && !q.no_hold_service(s,o.price_ticks)
+        {
+            queue[s].post_envelope=true;
+            continue;
+        }
         if rank_envelope[s] || o.awaiting_rank() || (evidence.pending_dependency[s] && o.queue_ahead.is_none()) {
             work.charge(q.paths())?;
             if taker.is_none() && q.rank_ceiling(s,k,e.inventory) > 0 {
@@ -1154,6 +1167,9 @@ impl Cut {
     }
     fn integrate_ranks(&mut self, a: Proposal, work: &mut dyn SolverWork,
         reject_by_rank: bool) -> Result<Option<Score>> {
+        if self.queue.iter().any(|q| q.post_envelope) {
+            return Err("Unknown: pending Post requires conditional envelope".into());
+        }
         // Conditional on the price path, venue command outcomes precede
         // service after the latency boundary. A rejection keeps the old order.
         let operation = |s:usize, m:Move| if m.new.is_none() { 1 }
@@ -1714,6 +1730,23 @@ fn record_moments(evidence: &mut ScanEvidence, score: &Score) {
     let probabilities = [score.fills[0], score.fills[1], score.joint];
     evidence.fills_ppm = probabilities.iter().all(|p| p.is_finite() && (0.0..=1.0).contains(p))
         .then(|| probabilities.map(|v| (v * 1e6).round() as u64));
+}
+
+fn post_mixture(applied: Interval, booked:i64, share:Option<f64>,
+    absent:impl FnOnce()->Result<Interval>) -> Result<Interval> {
+    if booked>0 || share==Some(0.) { return Ok(applied); }
+    pending_mixture(applied,absent()?,share)
+}
+
+#[test]
+fn pending_post_never_uses_an_incumbent_rank_law() {
+    let applied=Interval::new(-1.,2.).unwrap();
+    let absent=Interval::point(3.);
+    assert_eq!(post_mixture(applied,1,None,||panic!()).unwrap(),applied);
+    assert_eq!(post_mixture(applied,0,Some(0.),||panic!()).unwrap(),applied);
+    assert_eq!(post_mixture(applied,0,None,||Ok(absent)).unwrap(),applied.hull(absent));
+    assert_eq!(post_mixture(applied,0,Some(1.),||Ok(absent)).unwrap(),absent);
+    assert!(post_mixture(applied,0,None,||Err("missing".into())).is_err());
 }
 
 // Use the conditional answer law only while its survival is identified.
@@ -2425,7 +2458,8 @@ pub(crate) fn select(
             let reject_by_rank = single.is_some_and(|s| evidence.locked_side[1-s]
                 && cut.queue[1-s].range_count > 1)
                 && !evidence.conditional_book && !evidence.pending_dependency.contains(&true);
-            let (mut score, mut moments) = match cut.score_candidate(a, work, reject_by_rank) {
+            let envelope_only = cut.queue.iter().any(|q|q.post_envelope);
+            let ranked = if envelope_only { None } else { Some(match cut.score_candidate(a, work, reject_by_rank) {
                 Ok(Some(v)) => v,
                 Ok(None) => {
                     row.0[4] = 19;
@@ -2477,13 +2511,12 @@ pub(crate) fn select(
                     }
                     continue;
                 }
-            };
-            let mut value = moments.gain;
-
+            }) };
+            let mut priced = ranked;
             if evidence.conditional_book || evidence.pending_dependency.contains(&true) {
                 // A change confined to release cannot affect the comparison
                 // when neither Keep nor any outcome needs that release side.
-                let invariant = !evidence.conditional_book && c.pending.iter().all(|pending| {
+                let invariant = !envelope_only && !evidence.conditional_book && c.pending.iter().all(|pending| {
                     let s = usize::from(pending.side < 0);
                     if pending.waiting || !evidence.pending_dependency[s] { return true; }
                     let Some(old) = cut.old[s] else { return false; };
@@ -2582,13 +2615,13 @@ pub(crate) fn select(
                         // Cancel/Amend retains the original rank law, already
                         // integrated in score. Termination and partial service
                         // remain inside the non-rejection envelope.
-                        let rejected = if op == 0 && share != Some(0.) && pending.booked_filled_lots == 0 {
-                            conditional(Leg { n: 0, ..old },None)?
-                        } else { score };
-                        // A booked Post fill rules out outright rejection.
-                        // Its remaining queue may still terminate or fill.
-                        if op == 0 && pending.booked_filled_lots > 0 { Ok(applied) }
-                        else { pending_mixture(applied, rejected, share) }
+                        if op == 0 {
+                            post_mixture(applied,pending.booked_filled_lots,share,
+                                || conditional(Leg { n: 0, ..old },None))
+                        } else {
+                            let (rejected,_)=ranked.ok_or("Unknown: missing predecessor rank law")?;
+                            pending_mixture(applied,rejected,share)
+                        }
                     })();
                     if bounds.as_ref().is_err_and(|why| why == "Unknown: conditional execution deadline")
                         && !work.refused_since(before) {
@@ -2599,11 +2632,11 @@ pub(crate) fn select(
                         return Err("Unknown: pending branch work".into());
                     }
                     if let Ok(range) = bounds && range.lower > 0. {
-                        score = range;
+                        let mut moments = Score::default();
                         // A pending fill can alter the capital path as well
                         // as cash. Bound all inventory between the two
                         // one-sided extremes over H and both release spans.
-                        value = score.lower;
+                        let value = range.lower;
                         let remaining = [0, 1].map(|s| cut.old[s].map_or(0, |x| x.n)
                             .max(cut.q.pending_amend_remaining[s])
                             .max(a[s].and_then(|x| x.new).map_or(0, |x| x.n)) as f64);
@@ -2622,8 +2655,9 @@ pub(crate) fn select(
                             .then(|| value/upper).filter(|v| v.is_finite());
                         moments.unobserved_service = [true;2];
                         moments.bounded = true;
-                        moments.arithmetic = Some(score);
+                        moments.arithmetic = Some(range);
                         moments.gain = value;
+                        priced=Some((range,moments));
                         evidence.pending_robust += 1;
                     } else {
                         evidence.pending_deferred += 1;
@@ -2633,6 +2667,8 @@ pub(crate) fn select(
                     }
                 }
             }
+            let (score,moments)=priced.ok_or("Unknown: missing conditional value")?;
+            let value=moments.gain;
             // A conditional comparison must be complete before publishing
             // an economic target, even when no command can be admitted.
             evidence.economic_valued += 1;
