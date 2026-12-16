@@ -196,7 +196,7 @@ impl State {
         if intent.status != CommandStatus::Prepared
             || now >= intent.expires_ns
             || intent.rule_version != self.config.contract.identity.rules_version
-            || self.check_current_command_evidence(intent).is_err()
+            || self.check_installation_flags(intent).is_err()
         {
             return false;
         }

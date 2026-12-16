@@ -229,7 +229,7 @@ impl State {
         {
             return Err("stale or no longer attempted intent".into());
         }
-        self.check_current_command_evidence(intent)?;
+        self.check_installation_flags(intent)?;
         let action = &intent.command.action;
         match action {
             Action::Cancel { .. } => return self.check_cancel_intent(intent, now_ns),
@@ -292,14 +292,20 @@ impl State {
             self.check_maker_commitment(intent, now_ns).map(|_| ())
         }
     }
-    pub(super) fn check_current_command_evidence(&self, intent: &Intent) -> Result<()> {
+    // Maker sends and economic cancels always validate the model binding
+    // through publication_with_account before they can be admitted.
+    pub(super) fn check_installation_flags(&self, intent: &Intent) -> Result<bool> {
         let maker = matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. });
         let needs_evidence = intent.economic_cancel_filled.is_some()
             || (maker && intent.decision_certificate.is_some());
         if (maker && !self.model_cuts_verified) || (needs_evidence && !self.control_cuts_verified) {
             return Err("command requires verified installation evidence".into());
         }
-        // A merged decision requires a certified bound through send.
+        Ok(needs_evidence)
+    }
+    pub(super) fn check_current_command_evidence(&self, intent: &Intent) -> Result<()> {
+        let needs_evidence = self.check_installation_flags(intent)?;
+        // Standalone scheduler checks may not read the publication.
         if needs_evidence && let (Some(model), Some(table)) = (&self.model,
             self.control.as_ref().and_then(|c| c.continuation.released.as_ref()))
         {
@@ -318,7 +324,7 @@ impl State {
             .decision_certificate
             .as_ref()
             .ok_or("risk intent lacks its originating decision certificate")?;
-        let model = self.model.as_ref().ok_or("risk intent lacks its model")?;
+        let model = self.model.as_deref().ok_or("risk intent lacks its model")?;
         self.check_model_contract(model)?;
         // A decision evaluated off the event thread is checked at its
         // evaluation time, no later than the intent, and the intent is
