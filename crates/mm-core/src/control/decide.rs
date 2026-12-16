@@ -1833,6 +1833,20 @@ pub(crate) fn select(
     };
     evidence.economic_gain_pico = Some(0);
     result.coverage.matched_rows = cut.q.paths();
+    // All proposals and their independent prefixes refer to these same
+    // generations. Dispatch order changes IDs, never the operation type.
+    let working = [1, -1].map(|side| c.orders.iter()
+        .find(|o| o.side == side && o.remaining_lots > 0));
+    let build = |a, first| proposal(c, a, &b, first, working);
+    // The exchange filter applies to the command total. The service
+    // model and inventory limits use the remaining quantity after fills.
+    let filled = working.map(|order| order.map_or(0, |o| o.filled_lots));
+    let max_total = c.contract.limits.max_quantity / c.lot_atoms;
+    let remaining_cap = [0, 1].map(|s| {
+        let extra = [c.bid_lots, c.ask_lots][s]?;
+        let available = extra.saturating_add(cut.old[s].map_or(0, |l| l.n));
+        Some(available.min(max_total.saturating_sub(filled[s])))
+    });
     // Freeze one common lot coordinate across both sides. Each price
     // still owns its exchange minimum, capacity and refill boundary.
     let mut limits = [[None; GRID]; 2];
@@ -1878,10 +1892,7 @@ pub(crate) fn select(
             result.model_unidentified = true;
             continue;
         }
-        let Some(capacity) = [c.bid_lots, c.ask_lots][s] else {
-            continue;
-        };
-        let cap = capacity.saturating_add(cut.old[s].map_or(0, |l| l.n));
+        let Some(cap) = remaining_cap[s] else { continue };
         // No service scan for off-target grid points. Preserve the actual
         // queue, touch and the inventory-adjusted service boundary.
         let center = reservation[s];
@@ -1915,9 +1926,13 @@ pub(crate) fn select(
             stats.prices += 1;
             // Improving inside the spread has a known empty public queue.
             // At the native touch require that side's own rank evidence.
+            let Some(atoms) = price.checked_mul(c.tick_atoms) else {
+                stats.no_legal_quantity += 1;
+                continue;
+            };
             let probe_uncovered = !(b.price[0] < price && price < b.price[1])
-                && !price.checked_mul(c.tick_atoms).zip(c.book.coverage.as_ref())
-                    .is_some_and(|(p,cover)| (cover.bid_floor..=cover.ask_ceiling).contains(&p));
+                && !c.book.coverage.as_ref()
+                    .is_some_and(|cover| (cover.bid_floor..=cover.ask_ceiling).contains(&atoms));
             let fresh_touch = cut.old[s].is_none() && price == b.price[s]
                 && c.depth.post_anchor(s).is_some_and(|a| a.lots == b.depth[s]);
             if probe_uncovered || !(fresh_touch || c.depth.permits(s, price, b.price)) {
@@ -1925,9 +1940,8 @@ pub(crate) fn select(
                 stats.uncovered += 1;
                 continue;
             }
-            let min = c
-                .contract
-                .minimum_post_lots(price.checked_mul(c.tick_atoms).ok_or("price overflow")?)?;
+            let minimum_total = c.contract.minimum_post_lots(atoms)?;
+            let min = minimum_total.saturating_sub(filled[s]).max(1);
             if min > cap {
                 stats.no_legal_quantity += 1;
                 continue;
@@ -1976,7 +1990,7 @@ pub(crate) fn select(
     // exact cover target is the inventory already held at the cut.
     for s in 0..2 {
         if cut.old[s].is_some() { continue; }
-        let Some(cap) = [c.bid_lots, c.ask_lots][s] else { continue; };
+        let Some(cap) = remaining_cap[s] else { continue };
         let cover = c.inventory_lots.saturating_abs().min(cap);
         for leg in &prices[s] {
             if profiles[s][leg.k].renewable {
@@ -2004,11 +2018,6 @@ pub(crate) fn select(
         let aligned = if s == 0 { c.inventory_lots } else { c.inventory_lots.saturating_neg() };
         reference.saturating_sub(aligned.max(0))
     });
-    // All proposals and their independent prefixes refer to these same
-    // generations. Dispatch order changes IDs, never the operation type.
-    let working = [1, -1].map(|side| c.orders.iter()
-        .find(|o| o.side == side && o.remaining_lots > 0));
-    let build = |a, first| proposal(c, a, &b, first, working);
     let resting = cut.old;
     let unchanged = |s: usize, l: Leg| resting[s].is_some_and(|o| o.k == l.k && o.n == l.n);
     let cancels = std::mem::take(&mut candidates);
@@ -2992,8 +3001,7 @@ pub(crate) fn select(
         for s in 0..2 {
             let Some(leg) = plan[s].and_then(|m| m.new) else { continue };
             let Some((minimum, refinement, _)) = limits[s][leg.k] else { continue };
-            let Some(room) = [c.bid_lots, c.ask_lots][s] else { continue };
-            let cap = room.saturating_add(resting[s].map_or(0, |o| o.n));
+            let Some(cap) = remaining_cap[s] else { continue };
             let other = 2 * (1-s);
             // A finite stored rate means both full admission and independent
             // prefixes passed. A priced-only row is not a legal size witness.
