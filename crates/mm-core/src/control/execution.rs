@@ -1111,23 +1111,45 @@ impl QueueEntry {
     fn entry_with_joins(
         from: u64, to: u64, effect: u64, initial: i64, joins: i64,
         groups: [&PrintService<'_>; 2], totals: (i64, i64), work: &mut FilterWork,
-    ) -> Option<Option<(QueueBelief, QueueBelief)>> {
+    ) -> Option<Vec<(i64,f64)>> {
+        // If original depth covers all service, every ordering is
+        // feasible. Only the number of joins before effect matters.
+        if totals.0.checked_add(totals.1)? <= initial {
+            let p = (effect-from) as f64 / (to-from) as f64;
+            let mut law = binomial(joins,p,work)?;
+            for (rank,_) in &mut law {
+                *rank = (initial-totals.0).checked_add(*rank)?;
+            }
+            return Some(law);
+        }
         // The two sorted slices bracket the effect, so their concatenation
         // already has the required (time, kind, index) order.
         let nodes = groups[0].prints.iter().enumerate().map(|(i, p)| (p.0, 0, i))
             .chain(std::iter::once((effect, 1, 0)))
             .chain(groups[1].prints.iter().enumerate().map(|(i, p)| (p.0, 2, i)));
-        // (joins to come, entry depth, consumed, service left in the group,
-        // service after the effect) and mass, sorted by key.
-        type Key = (i64, Option<i64>, i64, i64, i64);
-        let mut states: Vec<(Key, f64)> = vec![((joins, None, 0, totals.0, 0), 1.0)];
+        // Cumulative service is fixed by the group total minus its
+        // remainder. Retain only joins left, entry depth and service left.
+        type Key = (i64, Option<i64>, i64);
+        let mut states: Vec<(Key, f64)> = vec![((joins, None, totals.0), 1.0)];
+        let mut ranks = Vec::new();
+        let total = totals.0.checked_add(totals.1)?;
         let mut previous = from;
         let mut draws = Vec::new();
         for (ms, kind, index) in nodes {
             let elapsed = ms - previous;
             let share = if previous == to { 0.0 } else { elapsed as f64 / (to - previous) as f64 };
             let mut next: Vec<(Key, f64)> = Vec::new();
-            for ((remaining, entry, consumed, service_left, served_after), mass) in states {
+            for ((remaining, entry, service_left), mass) in states {
+                let present = initial.checked_add(joins - remaining)?;
+                let consumed = if kind == 2 { total } else { totals.0 } - service_left;
+                // Once the effect has fixed the rank and displayed lots
+                // cover the remaining service, conditional suffix mass is one.
+                if let Some(rank) = entry && present >= total {
+                    work.admit(1)?;
+                    ranks.try_reserve(1).ok()?;
+                    ranks.push((rank,mass));
+                    continue;
+                }
                 draws.clear();
                 match kind {
                     1 => draws.push((0, 1.0)),
@@ -1145,13 +1167,12 @@ impl QueueEntry {
                     let available = initial.checked_add(joins - remaining)?.checked_sub(consumed)?;
                     if kind == 1 {
                         if service_left != 0 { continue; }
-                        next.push(((remaining, Some(available), consumed, totals.1, served_after), mass * probability));
+                        next.push(((remaining, Some(available), totals.1), mass * probability));
                         continue;
                     }
                     for &(served, weight) in &draws {
                         if served > available { continue; }
-                        let after = served_after + if kind == 2 { served } else { 0 };
-                        next.push(((remaining, entry, consumed + served, service_left - served, after), mass * probability * weight));
+                        next.push(((remaining, entry, service_left - served), mass * probability * weight));
                     }
                 }
             }
@@ -1164,23 +1185,17 @@ impl QueueEntry {
             previous = ms;
             states = next;
         }
-        // The entry and queue laws copy every final state twice.
-        work.admit(states.len().checked_mul(2)?)?;
-        let (mut entry_atoms, mut settled_atoms) = (Vec::new(), Vec::new());
-        for ((_, entry, _, service_left, served_after), mass) in states {
-            let (Some(ahead), 0) = (entry, service_left) else { continue };
-            if mass > 0.0 {
-                entry_atoms.push((ahead, mass));
-                settled_atoms.push(((ahead - served_after).max(0), mass));
+        // Preserve the conditional probability of feasibility. An
+        // impossible ordering contributes zero, never a redistribution
+        // among the survivors of just this service-total pair.
+        work.admit(states.len())?;
+        ranks.try_reserve_exact(states.len()).ok()?;
+        for ((_,entry,left),mass) in states {
+            if let (Some(ahead),0) = (entry,left) && mass > 0. {
+                ranks.push((ahead,mass));
             }
         }
-        // No path can serve these totals: zero likelihood, not a refusal.
-        if entry_atoms.is_empty() { return Some(None); }
-        let mut entry = QueueBelief { atoms: entry_atoms, beyond: Vec::new() };
-        entry.settle();
-        let mut settled = QueueBelief { atoms: settled_atoms, beyond: Vec::new() };
-        settled.settle();
-        Some(Some((entry, settled)))
+        Some(ranks)
     }
 
     /// Place the generation at its effect time E, with `own_lots` resting.
@@ -1260,23 +1275,25 @@ impl QueueEntry {
             for (early_served, early_mass) in early.total() {
                 for &(late_served, late_mass) in &late_totals {
                     let pair = early_mass * late_mass;
-                    let unattributed = before_level - after_level - early_served - late_served;
+                    if pair == 0. { continue; }
+                    let Some(unattributed) = (before_level-after_level)
+                        .checked_sub(early_served).and_then(|v| v.checked_sub(late_served))
+                        .filter(|&v| v != i64::MIN) else { return Ok(QueueRest::Unknown) };
                     if unattributed < 0 {
-                        let (placed, final_queue) = match Self::entry_with_joins(from, to, effective_ms, before_level,
-                            -unattributed, [&early, &late], (early_served, late_served), work) {
-                            // Refused its resources: the queue law is Unknown.
-                            None => return Ok(QueueRest::Unknown),
-                            // These totals cannot be served on any path: the pair
-                            // has zero likelihood and leaves the mixture.
-                            Some(None) => continue,
-                            Some(Some(laws)) => laws,
-                        };
-                        // The mixture keeps copies of both laws to the end.
-                        if work.admit(placed.atoms.len() + final_queue.atoms.len()).is_none() {
-                            return Ok(QueueRest::Unknown);
+                        let Some(placed) = Self::entry_with_joins(from,to,effective_ms,before_level,
+                            -unattributed,[&early,&late],(early_served,late_served),work)
+                            else { return Ok(QueueRest::Unknown) };
+                        if placed.len().checked_mul(2).and_then(|n| work.admit(n)).is_none()
+                            || entry.atoms.try_reserve(placed.len()).is_err()
+                            || atoms.try_reserve(placed.len()).is_err()
+                        { return Ok(QueueRest::Unknown); }
+                        for (rank,probability) in placed {
+                            let weight = pair * probability;
+                            if weight > 0. {
+                                entry.atoms.push((rank,weight));
+                                atoms.push(((rank-late_served).max(0),weight));
+                            }
                         }
-                        entry.atoms.extend(placed.atoms.iter().map(|&(lots, mass)| (lots, pair * mass)));
-                        atoms.extend(final_queue.atoms.iter().map(|&(lots, mass)| (lots, pair * mass)));
                     } else {
                         let Some(splits) = binomial(unattributed, position, work) else { return Ok(QueueRest::Unknown) };
                         // No joins: every remaining lot is ahead, so neither
@@ -1293,11 +1310,11 @@ impl QueueEntry {
                 }
             }
         }
-        if entry.atoms.is_empty() {
-            // No pair of totals is feasible: the facts have zero likelihood
-            // under the allocation law.
-            return Ok(QueueRest::Unknown);
-        }
+        let evidence = entry.atoms.iter().map(|&(_,w)| w).sum::<f64>();
+        if !evidence.is_finite() || evidence <= 0. { return Ok(QueueRest::Unknown); }
+        // The removal label and both queue marginals condition on the
+        // same feasible paths. Normalize only after mixing all totals.
+        removals.expected_lots /= evidence;
         entry.settle();
         let mut settled = QueueBelief { atoms, beyond: Vec::new() };
         settled.settle();
@@ -1377,6 +1394,55 @@ impl QueueWindow {
             return Ok(Some((QueueBelief::point(self.level_before_lots - self.fall_lots),
                 AheadRemovals { expected_lots, ..Default::default() })));
         }
+        // With deterministic allocation and no unexplained fall, each
+        // settled print is a FIFO translation. Only the sum matters.
+        // Passing the front in settled external service means the entire
+        // order was reached. Pending public prints retain their exact U.
+        if !self.prints.is_empty()
+            && let Some(served) = self.prints.iter().try_fold(0_i64, |n,&(_,v,p)| {
+                if v < 0 { return None; }
+                if p == 1. { n.checked_add(v) } else if p == 0. { Some(n) } else { None }
+            })
+            && served >= self.fall_lots
+        {
+            let size = self.before.joint_len();
+            if work.admit_cost(size,size.saturating_add(self.prints.len())).is_none() {
+                return Ok(None);
+            }
+            let mut after = self.before.clone();
+            if served > 0 {
+                let reached = after.atoms.partition_point(|&(a,_)| a <= served);
+                if reached > 0 {
+                    let past = after.atoms[..reached].iter().filter(|(a,_)| *a < served)
+                        .map(|(_,p)| p).sum::<f64>();
+                    let exact = after.atoms[reached-1];
+                    let front = if exact.0 == served { exact.1 } else { 0. };
+                    after.beyond.clear();
+                    if past > 0. {
+                        if front > 0. { after.beyond.push((0,front)); }
+                        after.beyond.push((REACHED_PAST,past));
+                        after.normalize_beyond();
+                    }
+                    after.atoms.drain(..reached-1);
+                    after.atoms[0] = (served,front+past);
+                }
+                for (a,_) in &mut after.atoms { *a -= served; }
+                after.normalize_atoms();
+            }
+            return Ok(Some((after,AheadRemovals::default())));
+        }
+        // Without prints there is exactly one removal interval. Avoid
+        // building suffixes, conditional states and two identical mixtures.
+        if self.prints.is_empty() && self.level_before_lots > 0 {
+            if work.admit(self.before.joint_len()).is_none()
+                || !self.before.admit_removals(self.fall_lots,self.level_before_lots,work)
+            { return Ok(None); }
+            let mut belief = self.before.clone();
+            let (expected_lots,slope_lots) = belief.remove(self.fall_lots,self.level_before_lots,odds)?;
+            return Ok(Some((belief,AheadRemovals {
+                expected_lots,slope_lots,slope_log_odds_lots: slope_lots * odds.ln(),
+            })));
+        }
         let mut prints = std::borrow::Cow::Borrowed(self.prints.as_slice());
         if !prints.is_sorted_by_key(|p| (p.0, p.1)) {
             prints.to_mut().sort_by_key(|p| (p.0, p.1));
@@ -1452,15 +1518,7 @@ impl PrintService<'_> {
                     // 1+min(ahead, behind, count, population-count).
                     // Sparse atoms pay no memory for gaps in their prices.
                     if work.admit(belief.joint_len()).is_none() { return Ok(None); }
-                    if count > 0 && population > 0 {
-                        let n = count.min(population);
-                        let width = belief.atoms.iter().try_fold(0usize, |sum,&(a,_)| {
-                            let a = a.min(population);
-                            let span = a.min(population-a).min(n).min(population-n);
-                            sum.checked_add(usize::try_from(span).ok()?)?.checked_add(1)
-                        });
-                        if width.and_then(|v| work.admit(v)).is_none() { return Ok(None); }
-                    }
+                    if !belief.admit_removals(count,population,work) { return Ok(None); }
                     let mut after = belief.clone();
                     exposure = exposure.plus(remove(&mut after, count, population)?.scaled(branch));
                     // The joint (A, U) support: a service of others past
@@ -1870,6 +1928,16 @@ impl QueueBelief {
             self.normalize_atoms();
             self.rebalance_beyond(zero_before);
         }
+    }
+
+    fn admit_removals(&self, count: i64, population: i64, work: &mut FilterWork) -> bool {
+        if count <= 0 || population <= 0 { return true; }
+        let n = count.min(population);
+        self.atoms.iter().try_fold(0usize, |sum,&(a,_)| {
+            let a = a.min(population);
+            let span = a.min(population-a).min(n).min(population-n);
+            sum.checked_add(usize::try_from(span).ok()?)?.checked_add(1)
+        }).and_then(|v| work.admit(v)).is_some()
     }
 
     /// An identifiable removal of `removed` lots among the `population`
