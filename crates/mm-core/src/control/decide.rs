@@ -744,8 +744,8 @@ fn prepare(
             && o.generation == pending.order_generation && o.side == pending.side
             && o.remaining_lots > 0).ok_or("Unknown: pending generation missing")?;
         work.charge(q.paths())?;
-        if !q.no_service_at(s, order.price_ticks)
-            || pending.amend.is_some_and(|(px,_)| !q.no_service_at(s, px))
+        if !q.no_service_at(s, order.price_ticks, e.inventory)
+            || pending.amend.is_some_and(|(px,_)| !q.no_service_at(s, px, e.inventory))
         {
             if taker.is_none() { return Err("Unknown: unresolved command forecast".into()); }
             evidence.pending_dependency[s] = true;
@@ -797,7 +797,7 @@ fn prepare(
                 .ok_or("Unknown: maker fee")?
                 .upper,
         });
-        if evidence.locked_side[s] && q.no_service_at(s, o.price_ticks) {
+        if evidence.locked_side[s] && q.no_service_at(s, o.price_ticks, e.inventory) {
             // No future service cannot resolve a possible earlier fill.
             if let Some(belief) = o.queue_ahead.as_ref() {
                 belief.validate()?;
@@ -813,7 +813,7 @@ fn prepare(
         }
         if rank_envelope[s] || o.awaiting_rank() || (evidence.pending_dependency[s] && o.queue_ahead.is_none()) {
             work.charge(q.paths())?;
-            if taker.is_none() && q.rank_ceiling(s,k) > 0 {
+            if taker.is_none() && q.rank_ceiling(s,k,e.inventory) > 0 {
                 return Err("Unknown: pending FIFO has no probability law".into());
             }
             // Count the union before allocation. A deep one-price print may
@@ -837,7 +837,7 @@ fn prepare(
                 }
                 Some(upper.ok_or("Unknown: FIFO posterior")?)
             } else { None };
-            let spans = q.locked_rank_changes(s,k,o.remaining_lots,ceiling,work)?;
+            let spans = q.locked_rank_changes(s,k,o.remaining_lots,ceiling,e.inventory,work)?;
             work.charge(spans.len())?;
             let count = spans.iter().fold(0usize, |n,&(lo,hi)|
                 n.saturating_add(usize::try_from(hi-lo).unwrap_or(usize::MAX)).saturating_add(1));
@@ -852,7 +852,7 @@ fn prepare(
         let belief = o.queue_ahead.as_ref().ok_or("Unknown: FIFO posterior")?;
         belief.validate()?;
         work.charge(q.paths())?;
-        let ceiling = q.rank_ceiling(s, k);
+        let ceiling = q.rank_ceiling(s, k, e.inventory);
         let mut tail = 0.;
         for (z, u, w) in belief.joint_atoms() {
             work.charge(1)?;
@@ -1637,7 +1637,6 @@ pub(crate) fn select(
     // Freeze one common lot coordinate across both sides. Each price
     // still owns its exchange minimum, capacity and first-lot economics.
     let mut limits = [[None; GRID]; 2];
-    let mut max_hold = cut.old.map(|leg| leg.map_or(0, |l| l.n));
     let mut profiles: [[super::surface::ServiceProfile; GRID];2] = Default::default();
     let mut prices: [Vec<Leg>; 2] = Default::default();
     let mut floor = 0i64;
@@ -1762,9 +1761,6 @@ pub(crate) fn select(
             room = room.min(cap);
             liquidity = liquidity.min(b.depth[s]);
             prices[s].push(leg);
-            // An amendment can also execute the old order before effect.
-            let hold = if cut.old[s].is_some() { cap } else { profile.max_hold };
-            max_hold[s] = max_hold[s].max(hold);
             // Include possible carried service after H in the fresh size cap.
             // Amendments must still consider the outstanding generation.
             let refine_cap = if cut.old[s].is_none() {
@@ -1779,15 +1775,12 @@ pub(crate) fn select(
             limits[s][k] = Some((leg, refine_cap, first));
         }
     }
-    // Exact cover at T can distinguish two sizes even above observed
-    // saturation. Own fills subtract equally from inventory and remaining
-    // order size, so the cover target is initial exposure plus opposite
-    // fills through H. Freeze both domains before taking this bound.
+    // Only a zero-fill generation can retain priority at T, so its
+    // exact cover target is the inventory already held at the cut.
     for s in 0..2 {
         if cut.old[s].is_some() { continue; }
         let Some(cap) = [c.bid_lots, c.ask_lots][s] else { continue; };
-        let exposure = if s == 0 { c.inventory_lots.saturating_neg() } else { c.inventory_lots };
-        let cover = exposure.saturating_add(max_hold[1-s]).min(cap);
+        let cover = c.inventory_lots.saturating_abs().min(cap);
         for leg in &prices[s] {
             if profiles[s][leg.k].renewable {
                 let (_, upper, _) = limits[s][leg.k].as_mut().unwrap();

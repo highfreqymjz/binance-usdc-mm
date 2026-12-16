@@ -1562,6 +1562,11 @@ pub(super) struct Value {
     du: f64,
     dm: f64,
 }
+impl Value {
+    fn gain_over(self, other: Self, initial: f64, wealth: f64) -> f64 {
+        utility_gain(self.anchor.net, other.anchor.net, initial, wealth) + (self.du-other.du)
+    }
+}
 pub(super) type KeepValue = std::cell::OnceCell<Result<(Value, f64), &'static str>>;
 // One physical reverse order per path, shared by every conditional
 // service node. Posted lots and censored service capacity are distinct.
@@ -1622,6 +1627,18 @@ release_moments!(
 );
 
 type Fills = [(f64, f64, f64); 2];
+
+// Every new booking invalidates account health and requests protection
+// for resting orders. A zero net change from two fills is still a booking.
+// This governs continuity across forecast boundaries only. Venue obligations
+// survive until an actual terminal report or reconciliation.
+fn uninterrupted(fills: Fills) -> bool {
+    fills[0].0 == 0. && fills[1].0 == 0.
+}
+
+fn reduces_inventory(side: usize, inventory: i64) -> bool {
+    if side == 0 { inventory < 0 } else { inventory > 0 }
+}
 
 // Entry offsets already include the actual partial lots at each price,
 // including the old generation before an amendment. Translate once to
@@ -1797,7 +1814,11 @@ impl Sample {
         let q = e.inventory as f64 + (fills[0].0 - fills[1].0);
         if q == 0. { return Ok(ExitOrder::default()); }
         let s = usize::from(q > 0.);
-        let carry = actions[s].survivor(self, s, fills[s].0);
+        // After a fill, model the post-protection decision as a fresh
+        // reverse at H with the normal Post lag and lot constraints.
+        let carry = if uninterrupted(fills) {
+            actions[s].survivor(self, s, 0.)
+        } else { None };
         let (exit, gap) = if let Some((leg, posted, rank)) = carry {
             let tail = &self.leg[s][leg.k].tail;
             (ExitOrder { carry, prints: tail.carry, rank, posted,
@@ -2006,7 +2027,9 @@ impl Sample {
                 // continues to bear mark risk and occupy capital. Price
                 // both sweeps on one ladder to avoid reusing top depth.
                 let covered = posted - out;
-                if let Some(next) = &fees.renewal
+                // A partial release also triggers protection. Its balance
+                // cannot inherit queue priority through the next boundary.
+                if out == 0. && let Some(next) = &fees.renewal
                     && !next.ineligible[s] && residual.signum() == side && covered > 0. && covered <= rest
                     && price == self.last.price[s] && fee == 0.
                 {
@@ -2156,7 +2179,8 @@ impl Query {
             self.b.same_anchor(&row.start, side, k) && !level.outside && level.total.fill(0.) == 0.
         })
     }
-    pub(super) fn no_service_at(&self, side: usize, ticks: i64) -> bool {
+    pub(super) fn no_service_at(&self, side: usize, ticks: i64, inventory: i64) -> bool {
+        if !reduces_inventory(side,inventory) { return self.no_hold_service(side,ticks); }
         let Some(k) = (0..self.b.anchors(side)).find(|&k| self.b.px(side,k) == ticks
             && (self.b.working[side] != Some(ticks) || k == GRID - 1)) else {
             return false;
@@ -2192,7 +2216,7 @@ impl Query {
     /// The H fill has a finite integer ramp. After H, even a saturated
     /// observed print has rank-dependent survival under random service.
     /// Include every residual rank up to the first queue extinction.
-    pub(super) fn locked_rank_changes(&self, side: usize, k: usize, n: i64, ceiling: Option<i64>,
+    pub(super) fn locked_rank_changes(&self, side: usize, k: usize, n: i64, ceiling: Option<i64>, inventory: i64,
         work: &mut dyn super::inventory::SolverWork) -> crate::Result<Vec<(i64,i64)>> {
         // At most one ramp per recorded service step plus the terminal
         // ramp and an uncovered-tail transition for each retained row.
@@ -2231,6 +2255,12 @@ impl Query {
             }
             let ceiling = p.consumed().ceil() as i64;
             let lo = ((hold - n as f64).floor() as i64).max(0) + 1;
+            // A booking on either side interrupts the old queue. Only
+            // a zero-fill reducing survivor can use post-H rank support.
+            if !reduces_inventory(side,inventory) || p.fill(p.consumed()) > 0. {
+                if ceiling >= lo { spans.push((lo,ceiling)); }
+                continue;
+            }
             // A pending side is never eligible for a renewal.
             let mut hi = row.rank_limit(side,k,None);
             if p.rank_cap.is_none_or(|z| z > p.at) && level.tail.carry_gap_at.is_none()
@@ -2269,8 +2299,12 @@ impl Query {
     /// Past the last possible consumption of original queue, all larger
     /// ranks yield identical fills, including every prefix and rejection.
     /// Through-price volume never depends on the original rank.
-    pub fn rank_ceiling(&self, side: usize, k: usize) -> i64 {
+    pub fn rank_ceiling(&self, side: usize, k: usize, inventory: i64) -> i64 {
         self.rows.iter().enumerate().map(|(i,(r, _))| {
+            let hold = r.leg[side][k].total;
+            if !reduces_inventory(side,inventory) || hold.fill(hold.consumed()) > 0. {
+                return hold.consumed().ceil() as i64;
+            }
             r.rank_limit(side,k,self.fees.get(i).and_then(|f| f.renewal.as_ref()))
         }).max().unwrap_or(0)
     }
@@ -2300,6 +2334,10 @@ impl Query {
             let hold = (level.total.fill(0.).ceil() as i64).min(old.n);
             let mut range: Option<Interval> = None;
             let accepted = row.fills(action);
+            // Bound the same incremental utility as tilted(). The density
+            // intervals must never reweight the common inventory return.
+            work.charge(1)?;
+            let common = row.inventory_value(e,fees,self.service,self.initial,self.deadline)?;
             for done in 0..=hold {
                 let remaining = old.n - done;
                 let mut fills = [(0., 0., 0.); 2];
@@ -2310,15 +2348,15 @@ impl Query {
                 // Absence after H uses fresh service. The pending order
                 // only changes the reverse leg when it offsets inventory.
                 // Compute each unaffected side of the comparison once.
-                let needs = |v: Fills| remaining > 0 &&
-                    (e.inventory as f64 + (v[0].0-v[1].0)) * (sign(s) as f64) < 0.;
+                let needs = |v: Fills| remaining > 0 && uninterrupted(v)
+                    && reduces_inventory(s,e.inventory);
                 let (depends_a,depends_k) = (needs(paired),needs(fills));
                 let continuation = |fills: Fills, mut actions: [Action;2], rank: Option<i64>| -> crate::Result<Interval> {
                     if let Some(z)=rank {
                         actions[s].old=Some((old,(level.total.at as i64).saturating_add(z)));
                     }
                     let v = row.value(fills,actions,e,fees,self.service,self.initial,1.,self.deadline,None)?;
-                    Ok(Interval::point(utility(v.anchor.net+self.initial,e.wealth)+v.du))
+                    Ok(Interval::point(v.gain_over(common,self.initial,e.wealth)))
                 };
                 work.charge(2)?;
                 let base_a = wa.mul(continuation(paired,action,None)?)?;
@@ -2326,9 +2364,8 @@ impl Query {
                 let absent = base_a.sub(base_k)?;
                 range = Some(range.map_or(absent, |r| r.hull(absent)));
                 if !depends_a && !depends_k { continue; }
-                let last_rank = if done > 0 { 0 } else {
-                    self.carry_rank_limit(row,fees,s,old.k)?.min(level.total.residual(f64::INFINITY) as i64)
-                };
+                let last_rank = self.carry_rank_limit(row,fees,s,old.k)?
+                    .min(level.total.residual(f64::INFINITY) as i64);
                 for z in 0..=last_rank {
                     work.charge(usize::from(depends_a)+usize::from(depends_k))?;
                     let va = if depends_a { wa.mul(continuation(paired,action,Some(z))?)? } else { base_a };
@@ -2701,8 +2738,7 @@ impl Query {
                 // w(A-B) - wk(K-B) = w(A-K) + (w-wk)(K-B).
                 if dw != 0. && !no_incumbent {
                     let common = row.inventory_value(e,fees,self.service,initial,self.deadline)?;
-                    let correction = utility_gain(k.anchor.net,common.anchor.net,initial,e.wealth)
-                        + (k.du-common.du);
+                    let correction = k.gain_over(common,initial,e.wealth);
                     result.gain += dw * correction;
                     result.add_utility(dw, Interval::point(correction))?;
                     result.marked_gain += dw * (utility_gain(k.anchor.after_maker,
@@ -2713,7 +2749,7 @@ impl Query {
                     result.released_cash[1] -= dw * (k.marked-common.marked);
                     result.hold_cash[1] -= dw * (k.anchor.at_hold-common.anchor.at_hold);
                 }
-                let diff = utility_gain(cash.anchor.net,k.anchor.net,initial,e.wealth) + (cash.du-k.du);
+                let diff = cash.gain_over(k,initial,e.wealth);
                 let marked = utility_gain(cash.anchor.after_maker,k.anchor.after_maker,initial,e.wealth) + (cash.dm-k.dm);
                 if !diff.is_finite() {
                     return Err("Unknown: nonfinite paired utility");
@@ -2776,12 +2812,8 @@ impl Query {
             let fills = r.fills(action);
             if fills[s].0 <= 0. { continue; }
             let candidate = r.value(fills,action,e,cost,self.service,self.initial,1.,self.deadline,None).ok()?;
-            let gain = if e.inventory == 0 && self.initial == 0. {
-                utility(candidate.anchor.net,e.wealth) + candidate.du
-            } else {
-                let keep = r.value(Default::default(),Default::default(),e,cost,self.service,self.initial,1.,self.deadline,None).ok()?;
-                utility_gain(candidate.anchor.net,keep.anchor.net,self.initial,e.wealth) + (candidate.du-keep.du)
-            };
+            let common = r.inventory_value(e,cost,self.service,self.initial,self.deadline).ok()?;
+            let gain = candidate.gain_over(common,self.initial,e.wealth);
             sum += w * e.wealth * gain;
             mass += w;
         }
@@ -2828,7 +2860,7 @@ impl Query {
                 // can change terminal cash. The other side's extra lot
                 // affects capital, which the full scorer prices separately.
                 if changed[s] == fills[s]
-                    && (inventory == 0. || s != usize::from(inventory > 0.)) {
+                    && (!uninterrupted(fills) || inventory == 0. || s != usize::from(inventory > 0.)) {
                     continue;
                 }
                 let anchor = match base {
@@ -2937,8 +2969,8 @@ impl Query {
             }
             let d = (available as i64).min(cap);
             // A post with no fills by H may still release inventory during R.
-            if entry.queue.is_some() {
-                profile.max_hold = profile.max_hold.max(d);
+            if entry.queue.is_some() { profile.max_hold = profile.max_hold.max(d); }
+            if entry.queue.is_some() && available == 0. && reduces_inventory(s,e.inventory) {
                 let mut extra = level.tail.carry.fill(0.).ceil() as i64;
                 // This is a support bound, never a forecast. Only the
                 // surviving generation at T's touch can serve during renewal.
@@ -2948,10 +2980,12 @@ impl Query {
                 {
                     profile.renewable = true;
                     if next.expected[s] > 0. {
-                        extra = extra.saturating_add(next.tails[s].carry.fill(0.).ceil() as i64);
+                        // Service in R and renewal are mutually exclusive
+                        // for the surviving generation under fill protection.
+                        extra = extra.max(next.tails[s].carry.fill(0.).ceil() as i64);
                     }
                 }
-                max = max.max(d.saturating_add(extra).min(cap));
+                max = max.max(extra.min(cap));
             }
             if d <= 0 { continue; }
             audit.positive_paths += 1;
@@ -3388,7 +3422,7 @@ mod tests {
                 a.leg[0][0].total = Print { at: 7., through: 1., rank_cap };
                 b.leg[0][0].total = Print { at: 6., through: 0., rank_cap: None };
                 let q = query(&a,&b);
-                let ranks = q.locked_rank_changes(0,0,n,None,&mut work).unwrap()
+                let ranks = q.locked_rank_changes(0,0,n,None,0,&mut work).unwrap()
                     .into_iter().flat_map(|(lo,hi)| lo..=hi);
                 let vector = |z: i64| [&a,&b].map(|row| row.leg[0][0].total.fill(z as f64).min(n as f64));
                 let mut dense = (0..=9).map(vector).collect::<Vec<_>>();
@@ -3398,7 +3432,7 @@ mod tests {
         }
         a.leg[0][0].total = Print { at: 1e9, ..Default::default() };
         b.leg[0][0].total = Print::default();
-        let spans = query(&a,&b).locked_rank_changes(0,0,2,None,&mut work).unwrap();
+        let spans = query(&a,&b).locked_rank_changes(0,0,2,None,0,&mut work).unwrap();
         assert_eq!(spans,[(0,0),(999999999,1000000000)]);
     }
 
@@ -3408,7 +3442,7 @@ mod tests {
         let mut next = row.clone();
         next.start.at += row.h + row.release_ns;
         let q = query(&row, &next);
-        let bound = q.rank_ceiling(0, LEG.k);
+        let bound = q.rank_ceiling(0, LEG.k, 0);
         assert_eq!(bound, 3);
         for change in [false, true] {
             let action = |rank| Action {
@@ -3681,7 +3715,8 @@ mod tests {
         actions[1].old = Some((Leg{k:0,n:1,fee:0.},0));
         let mut score = Score::default();
         r.release[1].volume[1] = 2.;
-        r.value([(1.,-1.,0.),(0.,0.,0.)],actions,E,&fees,[[1.;2];2],0.,1.,None,Some(&mut score)).unwrap();
+        let held = Economics { inventory: 1, ..E };
+        r.value(Default::default(),actions,held,&fees,[[1.;2];2],0.,1.,None,Some(&mut score)).unwrap();
         assert!((score.reverse_complete - (1.-(-1_f64).exp())).abs()<1e-12);
         assert_eq!(score.carried,1.);
         assert!((score.remaining - (-1_f64).exp()).abs()<1e-12);
