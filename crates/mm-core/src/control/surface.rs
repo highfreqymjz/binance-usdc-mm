@@ -1012,6 +1012,9 @@ impl ServiceNodes {
 
 #[derive(Default)]
 struct Fees {
+    // One query owns these cells. Only aligned, identified Post entries
+    // are cached. Amend, cancel and incumbent ranks use their own clocks.
+    post_service: [[std::cell::Cell<Option<(f64, f64)>>; GRID]; 2],
     sizes: [TradeSize;2],
     nodes: [[std::cell::Cell<Option<(f64,ServiceNodes)>>;2];3],
     renewal: Option<Renewal>,
@@ -2079,19 +2082,32 @@ impl Query {
         let mut high = [f64::NEG_INFINITY; 4];
         let mut norm = [0.; 4];
         for (idx, &(ref row, base)) in self.rows.iter().enumerate() {
-            if (0..2).any(|s| {
-                ((a[s].cancel_trace || a[s].change && !a[s].termination && a[s].new.is_none())
-                    && a[s].old.is_some_and(|(n,_)| row.cancellation(&row.leg[s][n.k], a[s].cancel_ns).is_none()))
-                    || a[s].new.is_some_and(|n| {
+            let mut fills = [(0.,0.,0.);2];
+            for s in 0..2 {
+                let action = a[s];
+                if action.old.is_none() && action.new.is_none() { continue; }
+                if action.old.is_none() && action.change && action.amend_ns.is_none()
+                    && let Some(leg) = action.new
+                    && let Some((available,offset)) = self.fees.get(idx)
+                        .and_then(|fees| fees.post_service[s][leg.k].get())
+                {
+                    let lots = available.min(leg.n as f64);
+                    fills[s] = (lots, lots*offset, lots*leg.fee);
+                    continue;
+                }
+                if ((action.cancel_trace || action.change && !action.termination && action.new.is_none())
+                    && action.old.is_some_and(|(n,_)| row.cancellation(&row.leg[s][n.k], action.cancel_ns).is_none()))
+                    || action.new.is_some_and(|n| {
                         if !self.b.same_anchor(&row.start,s,n.k) { return true; }
                         let level = &row.leg[s][n.k];
-                        !level.entries[row.slot(a[s].amend_ns)].identified(level.total, a[s].old.is_some())
+                        !level.entries[row.slot(action.amend_ns)].identified(level.total, action.old.is_some())
                     })
-                    || a[s].old.is_some_and(|(n, _)| !self.b.same_anchor(&row.start,s,n.k) || row.leg[s][n.k].outside)
-            }) {
-                return Err("Unknown: entry queue coverage");
+                    || action.old.is_some_and(|(n, _)| !self.b.same_anchor(&row.start,s,n.k) || row.leg[s][n.k].outside)
+                {
+                    return Err("Unknown: entry queue coverage");
+                }
+                fills[s] = action.filled(row,s);
             }
-            let fills = row.fills(a);
             let v = fills.map(|f| f.0);
             let group = usize::from(v[0] > 0.) + 2 * usize::from(v[1] > 0.);
             let f = v.map(|n| n * (row.end.mid() - row.start.mid()));
@@ -2473,7 +2489,12 @@ impl Query {
                 continue;
             }
             audit.resolved_paths += u32::from(entry.outside);
-            let d = (entry.fill(level.total) as i64).min(cap);
+            let available = entry.fill(level.total);
+            if !self.b.resting[s] && let Some(fees) = self.fees.get(i) {
+                let offset = row.start.px(s,leg.k) as f64 - row.start.mid();
+                fees.post_service[s][leg.k].set(Some((available,offset)));
+            }
+            let d = (available as i64).min(cap);
             // A post with no fills by H may still release inventory during R.
             if entry.queue.is_some() {
                 profile.max_hold = profile.max_hold.max(d);
