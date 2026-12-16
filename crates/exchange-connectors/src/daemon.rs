@@ -2622,7 +2622,6 @@ pub(crate) fn run_claimed(
                 public_gate.store(driver.stream_ready(engine.state(), false), Ordering::Relaxed);
                 private_gate.store(driver.stream_ready(engine.state(), true), Ordering::Relaxed);
             }
-            watch.observe(&runlog, engine.state(), now, status_interval);
             if let Some(driver) = &mut driver
                 && driver.unsent_dispatch()
             {
@@ -2642,6 +2641,12 @@ pub(crate) fn run_claimed(
             // about 60 times a second on Tokyo (IO pressure ~11%). Anything
             // a send or a checkpoint needs is made durable on its own.
             engine.flush_pending_async()?;
+            // The final permit follows all fact mutations and the flush
+            // request. Snapshotting and latency serialization must not
+            // consume the gap between this recheck and socket handoff.
+            if let Some(driver) = &mut driver {
+                driver.finish_mutation_turn(&mut engine)?;
+            }
             latency.record_fsyncs(engine.journal_fsyncs());
             for ns in engine.take_journal_fsync_ns() {
                 latency.record(Stage::WalCommit, ns);
@@ -2650,6 +2655,7 @@ pub(crate) fn run_claimed(
             // last turn goes to the state that held over it.
             let observed_ns =
                 base_ns.saturating_add(u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            watch.observe(&runlog, engine.state(), observed_ns, status_interval);
             operating.observe(
                 engine.state(),
                 observed_ns,
@@ -2660,9 +2666,6 @@ pub(crate) fn run_claimed(
             if latency.due() {
                 let window = operating.close_window(engine.state(), &runlog);
                 latency.flush(&runlog, Some(window));
-            }
-            if let Some(driver) = &mut driver {
-                driver.finish_mutation_turn(&mut engine)?;
             }
             if drained == 0 && ingress.poll().is_err() {
                 // A bounded park avoids an idle spin while preserving
