@@ -1709,6 +1709,11 @@ impl Driver {
             let awaiting = self.awaiting.is_some_and(|awaits| self.awaiting_holds(awaits, &state));
             let trigger = match &self.solved {
                 None => Some("first"),
+                // A channel answer can identify the first passive clock
+                // even when a previous solve was waiting on public inputs.
+                Some(last) if dependencies.execution.channel_samples() > last.dependencies.execution.channel_samples()
+                    && state.model.as_ref().is_some_and(|m| m.command_clocks_ns()[0].is_none()) =>
+                    Some("placement_clock"),
                 Some(_) if awaiting && self.awaiting == Some(Awaits::MarketLaw) => None,
                 Some(last) if awaiting && matches!(self.awaiting, Some(Awaits::Installation { .. })) => {
                     // A changed basis or a new execution obligation matters.

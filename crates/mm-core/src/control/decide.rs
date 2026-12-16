@@ -176,12 +176,15 @@ fn truncated_answer_mass_does_not_move_the_median() {
     assert_eq!(median_answer(&law), Some(0.004));
 }
 
-fn command_clocks(model: &Model) -> [Option<u64>; 3] {
-    let law = model.execution.confirmation_latency.as_ref();
-    std::array::from_fn(|i| {
-        let seconds = median_answer(&law?.answered[i])?;
-        ((seconds * 1e9).ceil() as u64).checked_next_power_of_two()
-    })
+impl Model {
+    /// Publication, path formation and scoring must agree on clock support.
+    pub fn command_clocks_ns(&self) -> [Option<u64>; 3] {
+        let law = self.execution.confirmation_latency.as_ref();
+        std::array::from_fn(|i| {
+            let seconds = median_answer(&law?.answered[i])?;
+            ((seconds * 1e9).ceil() as u64).checked_next_power_of_two()
+        })
+    }
 }
 
 #[test]
@@ -440,7 +443,7 @@ pub(crate) fn origin_clocks<'a>(
 ) -> Result<OriginClocks> {
     let working = service_demand(orders, b);
     let minimum = minimum_touch(b,contract);
-    condition_cut(b, model, memory, features, command_clocks(model), None, None, minimum, inventory, working).map(|(clocks, _, _)| clocks)
+    condition_cut(b, model, memory, features, model.command_clocks_ns(), None, None, minimum, inventory, working).map(|(clocks, _, _)| clocks)
 }
 
 // Pending support is an ordered union of integer intervals. Only the
@@ -512,7 +515,7 @@ fn prepare(
             evidence.own_samples[i] = law.basis[i].own_samples;
         }
     }
-    let clocks = command_clocks(m);
+    let clocks = m.command_clocks_ns();
     evidence.operation_ns = clocks;
     evidence.timing_missing = clocks.map(|t| t.is_none());
     if c.official_mark.price_atoms <= 0

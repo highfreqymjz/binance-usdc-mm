@@ -1374,6 +1374,12 @@ impl CommandCalibration {
         self.phase_prefix = Some(self.prospective.each_ref().map(Vec::len));
         let mut unscored = Vec::new();
         for (index, operation) in [CommandOperation::Post, CommandOperation::Cancel, CommandOperation::Amend].into_iter().enumerate() {
+            // No phase family exists on an empty answer clock. In
+            // particular a market-only startup can install that empty law
+            // before the first authenticated read. Publish every measured
+            // knot on first support, with no fictitious zero-phase score.
+            let installed = installed.filter(|prior| prior.phase_count(operation) > 0
+                && !law.answered[index].is_empty());
             let cut = installed.map_or(law.formed_through_ns, |installed| installed.formed_through_ns);
             self.prospective[index].retain(|sample| sample.0 > cut);
             let Some(installed) = installed else {
@@ -1434,7 +1440,10 @@ impl CommandCalibration {
                     None
                 }
             };
-            law.phase_selection[index] = Some(published);
+            // When the new support shrank or a merge was not attainable,
+            // the uncompressed curve is in force. Do not attach a score for
+            // a different number of phases to that curve.
+            law.phase_selection[index] = (law.phase_count(operation) == phases).then_some(published);
         }
         unscored
     }

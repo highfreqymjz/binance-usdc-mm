@@ -1801,6 +1801,10 @@ pub(super) struct ExecutionInputs {
     pub(super) fees: Result<(mm_core::control::reward::MakerFeeScheduleIdentity, u64)>,
 }
 
+impl ExecutionInputs {
+    pub(super) fn channel_samples(&self) -> u64 { self.commands[3] }
+}
+
 #[derive(Default, Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct ExecutionStatistics {
@@ -4411,6 +4415,7 @@ impl QuotePublisher {
                 revised_market = Some(market);
             }
         }
+        let mut execution_refusal = None;
         let previous_model = model.as_ref().map(|(model, _)| model);
         let market = revised_market.as_ref().or_else(|| previous_model.map(|model| &model.market));
         // The installed execution law this pass keeps, and what the
@@ -4542,11 +4547,11 @@ impl QuotePublisher {
                                 model = Some((encoded, sha));
                                 execution_evaluated_cut = Some((*seq, *hash));
                             }
-                            Err(reason) => current.last_refusal = Some(format!("model refresh: {reason}")),
+                            Err(reason) => execution_refusal = Some(format!("model refresh: {reason}")),
                         }
                     }
                 }
-                Err(reason) => current.last_refusal = Some(format!("execution law: {reason}")),
+                Err(reason) => execution_refusal = Some(format!("execution law: {reason}")),
             }
         }
         if let Some((candidate, candidate_sha)) = &model {
@@ -4621,7 +4626,11 @@ impl QuotePublisher {
             // of its inputs changed, so nothing is rebuilt or re-evaluated:
             // no continuation, no reference rows (K5: the reference is
             // updated on its actual dependencies, not at every cut).
-            let still_applicable = authorization.is_some()
+            // A cold market model may start accumulating memory before
+            // ws-fapi answers. It cannot supply a priced control until the
+            // exact same Post clock used by origin_clocks is identified.
+            let timed = m.command_clocks_ns()[0].is_some();
+            let still_applicable = timed && authorization.is_some()
                 && last_snapshot.zip(solve_cut.as_ref()).is_some_and(|(reference, (_, _, state))| {
                     let now_ns = state.clock_ns;
                     // Both sources of last_snapshot already checked the
@@ -4651,7 +4660,10 @@ impl QuotePublisher {
                 snapshot = None;
                 current.last_refusal = Some("Unknown: awaiting installation of the market memory basis".into());
             }
-            let continuation = authorization.zip(solve_cut.as_ref()).filter(|_| same_epoch && !serving).map(|(_, (seq, hash, state))| super::resource_pressure::with_solver_memory(|| {
+            if same_epoch && !timed {
+                current.last_refusal = Some("Unknown: awaiting measured Post response clock".into());
+            }
+            let continuation = authorization.zip(solve_cut.as_ref()).filter(|_| timed && same_epoch && !serving).map(|(_, (seq, hash, state))| super::resource_pressure::with_solver_memory(|| {
                 let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
                 let funding_predictions = current.funding_forecast_calibration.predictions(state, &through);
                 let elapsed_ns = || u64::try_from(solve_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -4850,6 +4862,8 @@ impl QuotePublisher {
         let correction_budget_bytes = current.position.as_ref().map_or(0, |(_, _, state)| {
             state.calibration_index_budget_bytes() as usize
         });
+        // Serving an older bundle does not resolve a failed refresh.
+        if execution_refusal.is_some() { current.last_refusal = execution_refusal; }
         let published_solve = self.release_solve.as_ref().filter(|(key, _)|
             last_publication.as_ref().and_then(|p| p.snapshot_sha256.as_ref()) == Some(key));
         self.release_metrics = published_solve.map(|(_, solve)| *solve);
