@@ -2562,6 +2562,14 @@ pub(crate) fn run_claimed(
                     );
                 }
             }
+            // Both recovery paths commit account evidence inside the driver
+            // and return Ok(None). Capture the pre-tick gate, not the mere
+            // presence of a health object (it may already be expired).
+            let account_blocked = |state: &mm_core::engine::State, session: &Session| {
+                session.account_update_pending() || state.health.as_ref()
+                    .is_none_or(|health| health.expired(state.clock_ns))
+            };
+            let awaiting_account = serving && account_blocked(engine.state(), &session);
             let tick = driver
                 .as_mut()
                 .map(|d| d.tick_with_ingress(&mut engine, &mut session, no_backlog))
@@ -2598,7 +2606,13 @@ pub(crate) fn run_claimed(
             // The ordinary review preceded this answer. Apply the new
             // order/position cut to the same scheduler now. An outstanding
             // prepared sibling, protection or reconciliation keeps priority.
-            if serving && matches!(&tick, Some(Ok(Some(_)))) {
+            // A restored account deserves the same immediate review as an
+            // order answer. tick_model rederives feed health and next_work
+            // still owns all priorities. Never submit a second review if
+            // both transitions occurred in one turn.
+            let restored = awaiting_account && matches!(&tick, Some(Ok(_)))
+                && !account_blocked(engine.state(), &session);
+            if serving && (restored || matches!(&tick, Some(Ok(Some(_))))) {
                 let at = engine.state().clock_ns;
                 session.tick_model(&mut engine, at)?;
                 emit_decision_notes(&runlog, &mut session, engine.state(), &mut operating, &mut latency);
