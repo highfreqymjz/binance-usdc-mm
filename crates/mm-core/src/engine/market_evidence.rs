@@ -32,7 +32,9 @@ impl DepthEvidence {
         if (side == 0 && price >= top[1]) || (side == 1 && price <= top[0]) {
             return false;
         }
-        self.full() || (top[0] < price && price < top[1])
+        // A print ahead of the depth stream invalidates its own side.
+        // A newer ticker sequence, in contrast, invalidates both ladders.
+        self.ladder(side) || (top[0] < price && price < top[1])
             || (self.touch[side] && price == top[side])
     }
 

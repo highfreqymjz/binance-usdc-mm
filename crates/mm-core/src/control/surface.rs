@@ -2487,6 +2487,14 @@ impl Surface {
     pub(crate) fn private_transition(&mut self) {
         self.private_transition = true;
     }
+    // A local preparation followed by withdrawal can leave the original
+    // external ladder intact. Check identity before pricing it again.
+    // This never publishes an origin or clears the private transition.
+    pub(super) fn unchanged_external(&self, b: &BookCut) -> bool {
+        self.private_transition && b.at != 0 && self.last.at == b.at
+            && self.last.price == b.price && self.last.depth == b.depth
+            && self.last.levels == b.levels
+    }
     pub fn current(&self) -> BookCut {
         if self.private_transition { BookCut::default() } else { self.last.clone() }
     }

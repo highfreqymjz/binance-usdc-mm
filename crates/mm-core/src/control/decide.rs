@@ -297,7 +297,7 @@ fn condition_cut(
     // No fills, returns or candidate scores enter this choice. Identical
     // selection for valuation and forward forecasts, before scoring Keep.
     if let Some((surface,c,until,deadline)) = decision
-        && c.reductions.is_empty() && c.depth.full()
+        && c.reductions.is_empty() && c.depth.usable()
     {
       for [_,h,r] in surface.supported_clocks(b,packet,queue.unwrap_or(packet),|h,r|
             validate_clocks(c.now_ns,lag,h,r,c.funding_review_limit_ns,c.earliest_funding_ns,until).is_ok())
@@ -513,8 +513,11 @@ fn prepare(
     // The current ladder still supports a conditional economic cut. Never
     // train from it or grant sending authority on an ambiguous display.
     let mut conditional_features = None;
-    if b.at == 0 && c.depth.full() && (!c.pending.is_empty() || !c.orders.is_empty()) {
+    if b.at == 0 && c.depth.book_matches() && surface.current_ns() == c.book.receive_ns {
         b = external_book(c.book, c.book.receive_ns, c.ladder_lots, c.display_bound)?;
+        if c.pending.is_empty() && c.orders.is_empty() && !surface.unchanged_external(&b) {
+            return Err("Unknown: surface lacks active depth cut".into());
+        }
         evidence.conditional_book = c.display_ambiguous;
         if c.features.is_none() && c.display_ambiguous {
             conditional_features = m.market.features.iter().map(|feature| match feature {
@@ -548,14 +551,20 @@ fn prepare(
             {
                 return Err("Unknown: native touch off contract lattice".into());
             }
+            // The intact side already excludes own obligations, even if
+            // the best raw level belongs entirely to the Trader.
+            if c.depth.ladder(s) { continue; }
             let ticks = price / c.tick_atoms;
-            let external = c.orders.iter().filter(|o| o.resting && usize::from(o.side < 0) == s
-                && o.price_ticks == ticks && o.remaining_lots > 0)
-                .try_fold(size / c.lot_atoms, |lots, o| lots.checked_sub(o.remaining_lots))
-                .filter(|&lots| lots > 0).ok_or("Unknown: no external quantity at native touch")?;
-            if c.depth.ladder(s) && b.price[s] == ticks && b.depth[s] == external {
-                continue;
+            // The native level cannot restore capacity reserved for an
+            // unconfirmed Post, Cancel or either price of an Amend.
+            let own = c.display_bound.get(&(if s == 0 { 1 } else { -1 }, price))
+                .copied().unwrap_or(0);
+            let available = i128::from(size) - own;
+            let lot = i128::from(c.lot_atoms);
+            if available <= 0 || available % lot != 0 {
+                return Err("Unknown: no external quantity at native touch".into());
             }
+            let external = i64::try_from(available/lot).map_err(|_|"Unknown: external touch overflow")?;
             b.price[s] = ticks;
             b.depth[s] = external;
             b.levels[s] = Default::default();
@@ -735,7 +744,7 @@ fn prepare(
             .find(|&k| b.px(s, k) == o.price_ticks && (k == GRID - 1 && b.working[s].is_some()
                 || k < GRID - 1 && !(0..k).any(|i| b.px(s, i) == o.price_ticks)))
             .ok_or("Unknown: working price outside evidence")?;
-        if !c.depth.full() && !(c.depth.touch()[s] && o.price_ticks == b.price[s])
+        if !c.depth.ladder(s) && !(c.depth.touch()[s] && o.price_ticks == b.price[s])
             && !o.queue_track.as_ref().is_some_and(|track| track.reached)
         {
             evidence.depth_omitted[s] += 1;
@@ -1628,7 +1637,7 @@ pub(crate) fn select(
             stats.prices += 1;
             // Improving inside the spread has a known empty public queue.
             // At the native touch require that side's own rank evidence.
-            let probe_uncovered = (k >= 6 || k == 3 && b.fee_distance.is_some())
+            let probe_uncovered = !(b.price[0] < price && price < b.price[1])
                 && !price.checked_mul(c.tick_atoms).zip(c.book.coverage.as_ref())
                     .is_some_and(|(p,cover)| (cover.bid_floor..=cover.ask_ceiling).contains(&p));
             if probe_uncovered || !c.depth.permits(s, price, b.price) {

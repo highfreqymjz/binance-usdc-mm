@@ -5653,6 +5653,11 @@ impl State {
         if (side > 0 && price >= ticker.ask) || (side < 0 && price <= ticker.bid) {
             return Err("post-only quote at or through opposite touch".into());
         }
+        if !(ticker.bid < price && price < ticker.ask)
+            && !self.book.coverage.as_ref().is_some_and(|c| (c.bid_floor..=c.ask_ceiling).contains(&price))
+        {
+            return Err("Unknown: Maker price outside observed depth coverage".into());
+        }
         if !scope.permits(index, price, [ticker.bid, ticker.ask]) {
             return Err(format!("Unknown: Maker price lacks queue evidence ({})", scope.reason()).into());
         }

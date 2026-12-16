@@ -77,7 +77,7 @@ scan_pair_quantities_domain 统计进入联合候选列表的组合，已剔除�
 ### 同一决策切面的五组证据
 
 1. 训练器的 candidate_has_excitation 只描述学习候选。installed_market 绑定写入端模型摘要、实际通道、矩阵、衰减率和强度。负前瞻对数似然差本身不切换模型。无支持事件或试用期出现可识别的到达率漂移时撤下学习候选并重新拟合，已安装模型仍须独立满足适用性。不得用候选的评分替代已安装参数或实际收益。
-2. depth_receive_ns、ticker_receive_ns 和 aligned_touch 记录同一决策使用的盘口时间和两侧排位证据。部分领先时只允许经核对的触价或价差内部改善。选择和发送分别以当时的 DepthEvidence::permits 判定。features_nano 记录七项路径坐标乘 10⁹，path_move_microticks 记录私人校准前路径中间价变化期望乘 10⁶。没有有效查询时后者为空。
+2. depth_receive_ns、ticker_receive_ns 和 aligned_touch 记录同一决策使用的盘口时间和两侧排位证据。Ticker 序列领先时只允许经核对的触价或价差内部改善。深度和 Ticker 一致、仅普通成交领先时，只撤销被消耗侧的深档证据，对侧仍须在已覆盖的价格范围内。复核现有订单使用同侧证据。窗口选择读取已裁剪的可用深度，未对齐的深档不得用于扫单或新建历史起点。选择和发送分别以当时的 DepthEvidence::permits 判定。features_nano 记录七项路径坐标乘 10⁹，path_move_microticks 记录私人校准前路径中间价变化期望乘 10⁶。没有有效查询时后者为空。
 3. surface_started 应等于 surface_active、surface_matured 与 surface_dropped 之和。reset 统计中断次数，dropped 统计丢掉的起点数。容量和间距导致的未启动另计。change_fraction 只覆盖不重叠成熟区间的相邻观测。
 4. match_excluded 按持单窗、释放窗、答复延迟、价差、在场订单额外价位顺序互斥计数。共同权重下路径有效量为 1/∑w²，只用于诊断路径权重的集中程度。
 5. Post、Cancel、Amend 按此顺序记录 clock_source、answer_mass_ppm、rejection_source、timing_missing、outcome_missing。保留累计答复概率首次达到 0.5 的时间点，未达一半即缺失，不能对截断分布重归一化。operation_ns 为各操作向上取二次幂的答复时钟。clocks_ns 依次为 Post 延迟、持单和释放窗口。没有 Post 时钟无法构造共同窗口。Cancel 或 Amend 时钟缺失或不早于持单终点时，该操作不可估值。Post 和 Cancel 在首次答复前的结构性假设明确标记，已答复后不因统计衰减再次启用。Amend 需要独立拒绝和终止证据。缺少结果证据只阻止依赖该操作的候选。非原子双侧的安全检查见报价归因。
