@@ -533,6 +533,7 @@ struct Totals {
     scan_score_unavailable: u64,
     scan_weighted: u64,
     scan_legal_refused: u64,
+    all_priced: mm_core::control::select::PricedTotals,
     scan_positive_gain: u64,
     scan_mandate_refused: u64,
     scan_unsafe_pair: u64,
@@ -988,6 +989,37 @@ impl Totals {
         put("positive_disjoint_exposures", self.positive_cuts.disjoint.into());
         put("positive_exposure_unknown", self.positive_cuts.unclassified.into());
         put("scan_legal_refused", i128::from(self.scan_legal_refused));
+        put("priced_rows",self.all_priced.rows.into());
+        put("priced_pairs",self.all_priced.pairs.into());
+        put("priced_incomplete_service",self.all_priced.incomplete_service.into());
+        put("priced_positive_hold",self.all_priced.positive_hold.into());
+        put("priced_positive_marked",self.all_priced.positive_marked.into());
+        put("priced_positive_final",self.all_priced.positive_final.into());
+        put("priced_lost_to_terminal",self.all_priced.lost_to_terminal.into());
+        put("priced_lost_to_dispatch",self.all_priced.lost_to_dispatch.into());
+        for (i, (sum, missing)) in [
+            ("priced_entry_pico","priced_entry_missing"),
+            ("priced_move_pico","priced_move_missing"),
+            ("priced_fresh_reverse_pico","priced_fresh_reverse_missing"),
+            ("priced_inherited_reverse_pico","priced_inherited_reverse_missing"),
+            ("priced_maker_fee_pico","priced_maker_fee_missing"),
+            ("priced_terminal_fee_pico","priced_terminal_fee_missing"),
+            ("priced_stress_pico","priced_stress_missing"),
+            ("priced_cash_over_keep_pico","priced_cash_over_keep_missing"),
+            ("priced_hold_gain_pico","priced_hold_gain_missing"),
+            ("priced_marked_gain_pico","priced_marked_gain_missing"),
+            ("priced_gain_pico","priced_gain_missing"),
+            ("priced_second_write_pico","priced_second_write_missing"),
+            ("priced_both_sent_gain_pico","priced_both_sent_gain_missing"),
+            ("priced_dispatch_delta_pico","priced_dispatch_delta_missing"),
+            ("priced_service_edge_pico","priced_service_edge_missing"),
+            ("priced_service_move_pico","priced_service_move_missing"),
+            ("priced_lot_seconds_pico","priced_lot_seconds_missing"),
+            ("priced_residual_pico","priced_residual_missing"),
+        ].into_iter().enumerate() {
+            put(sum, self.all_priced.sums_pico[i]);
+            put(missing, self.all_priced.missing[i].into());
+        }
         put("scan_positive_gain", i128::from(self.scan_positive_gain));
         put("scan_mandate_refused", i128::from(self.scan_mandate_refused));
         put("scan_unsafe_pair", i128::from(self.scan_unsafe_pair));
@@ -2509,6 +2541,20 @@ impl OperatingMetrics {
             totals.scan_terminal_unavailable = totals.scan_terminal_unavailable.saturating_add(scan.terminal_unavailable);
             totals.scan_score_unavailable = totals.scan_score_unavailable.saturating_add(scan.score_unavailable);
             totals.scan_legal_refused = totals.scan_legal_refused.saturating_add(scan.legal_refused);
+            let source = &scan.evidence.all_priced;
+            let target = &mut totals.all_priced;
+            target.rows = target.rows.saturating_add(source.rows);
+            target.pairs = target.pairs.saturating_add(source.pairs);
+            target.incomplete_service = target.incomplete_service.saturating_add(source.incomplete_service);
+            target.positive_hold = target.positive_hold.saturating_add(source.positive_hold);
+            target.positive_marked = target.positive_marked.saturating_add(source.positive_marked);
+            target.positive_final = target.positive_final.saturating_add(source.positive_final);
+            target.lost_to_terminal = target.lost_to_terminal.saturating_add(source.lost_to_terminal);
+            target.lost_to_dispatch = target.lost_to_dispatch.saturating_add(source.lost_to_dispatch);
+            for i in 0..target.sums_pico.len() {
+                target.sums_pico[i] = target.sums_pico[i].saturating_add(source.sums_pico[i]);
+                target.missing[i] = target.missing[i].saturating_add(source.missing[i]);
+            }
             totals.scan_positive_gain = totals.scan_positive_gain.saturating_add(scan.positive_gain);
             totals.scan_mandate_refused = totals.scan_mandate_refused.saturating_add(scan.mandate_refused);
             totals.scan_unsafe_pair = totals.scan_unsafe_pair.saturating_add(scan.unsafe_pair);

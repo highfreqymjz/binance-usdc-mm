@@ -975,6 +975,10 @@ pub struct Economics {
 }
 #[derive(Default, Clone, Copy, Debug)]
 pub struct Score {
+    pub(super) both_sent_gain: f64,
+    pub(super) first_side: usize,
+    pub(super) second_write: Option<f64>,
+    pub(super) inherited_maker: f64,
     /// Entry spread relative to the decision midpoint, before fees.
     pub entry_spread: f64,
     pub maker_paid: f64,
@@ -1424,7 +1428,7 @@ impl Sample {
             if q != 0. {
                 score.exit_needed += w;
                 if let Some((_, rest, out, carried)) = occupancy {
-                    if carried { score.carried += w; }
+                    if carried { score.carried += w; score.inherited_maker += w * reverse_maker; }
                     if out > 0. { score.reverse_fill += w; }
                     if rest == 0. { score.reverse_complete += w; }
                 }

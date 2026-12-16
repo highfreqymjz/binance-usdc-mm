@@ -418,6 +418,8 @@ fn first_ask(c: &ControlInputs<'_>) -> bool {
 }
 
 struct Cut {
+    first: usize,
+    pair_handoff: [[f64;2];2],
     horizon: u64,
     lag: u64,
     timed: [bool; 3],
@@ -788,6 +790,8 @@ fn prepare(
         .is_some_and(|law| law.evidence.information.information > 0.);
     evidence.robust_fifo = robust_fifo;
     Ok(Cut {
+        first: usize::from(first_ask(c)),
+        pair_handoff: c.pair_handoff,
         robust_fifo,
         branches: BranchValues::default(),
         baseline,
@@ -890,9 +894,13 @@ impl Cut {
     fn integrate(&mut self, a: Proposal, work: &mut dyn SolverWork) -> Result<Score> {
         // Conditional on the price path, venue command outcomes precede
         // service after the latency boundary. A rejection keeps the old order.
-        let distribution = |s: usize| -> Result<[(Option<Move>, f64); 3]> {
+        let second_write = a[self.first].zip(a[1-self.first]).map(|(first,second)|
+            self.pair_handoff[usize::from(first.new.is_none())][usize::from(second.new.is_none())]);
+        // Carry both probability measures through the same branch traversal.
+        // Never invert a small delivery probability to recover conditional gain.
+        let distribution = |s: usize| -> Result<[(Option<Move>, f64, f64); 3]> {
             let Some(p) = a[s] else {
-                return Ok([(None, 1.), (None, 0.), (None, 0.)]);
+                return Ok([(None, 1., 1.), (None, 0., 0.), (None, 0., 0.)]);
             };
             let i = if p.new.is_none() {
                 1
@@ -919,18 +927,20 @@ impl Cut {
             {
                 return Err("Unknown: invalid command outcome probabilities".into());
             }
-            // Economic outcomes are conditional on submission. Local
-            // transport failures belong to the execution ledger only.
+            // No handoff and a venue refusal both leave the generation
+            // unchanged. Only dispatched amendments can terminate it.
+            let sent = if s == self.first { 1. } else { second_write.unwrap_or(1.) };
+            if !(0.0..=1.0).contains(&sent) { return Err("Unknown: invalid joint dispatch law".into()); }
             Ok([
-                (Some(p), 1. - unavailable),
-                (None, reject),
+                (Some(p), sent * (1. - unavailable), 1. - unavailable),
+                (None, (1. - sent) + sent * reject, reject),
                 (
                     Some(Move {
                         change: true,
                         termination: true,
                         ..Default::default()
                     }),
-                    stop,
+                    sent * stop, stop,
                 ),
             ])
         };
@@ -940,10 +950,10 @@ impl Cut {
         let asks = distribution(1)?;
         let ranks = self.queue[0].len() * self.queue[1].len();
         // At most applied, rejected and terminated per command.
-        let mut branches = [([None; 2], 0., 0., None); 3 * 3];
+        let mut branches = [([None; 2], 0., 0., 0., None); 3 * 3];
         let mut used = 0;
-        for (bid, p) in bids {
-            for (ask, r) in asks {
+        for (bid, p, pb) in bids {
+            for (ask, r, pa) in asks {
                 if p == 0. || r == 0. { continue; }
                 if p * r == 0. { return Err("Unknown: command probability underflow".into()); }
                 let action = [bid, ask];
@@ -954,7 +964,7 @@ impl Cut {
                     Some(p) => p.new.is_none() && self.outcomes[2].1.is_some_and(|t| t > 0.),
                 });
                 let slot = if reusable { Some(self.branches.slot(action, ranks, work)?) } else { None };
-                branches[used] = (action, p, r, slot);
+                branches[used] = (action, p, r, pb * pa, slot);
                 used += 1;
             }
         }
@@ -975,7 +985,7 @@ impl Cut {
                 // be skipped: the branch cache uses dense rank coordinates.
                 if !robust && p0 * p1 == 0. { return Err("Unknown: FIFO probability underflow".into()); }
                 let mut scenario = Score::default();
-                for &(a, p, r, slot) in &branches[..used] {
+                for &(a, p, r, both, slot) in &branches[..used] {
                     if work.time_left().is_some_and(|t| t.is_zero()) {
                         work.refuse(super::inventory::ResourceRefusal::Work);
                         return Err("Unknown: conditional execution deadline".into());
@@ -1000,6 +1010,8 @@ impl Cut {
                     if w == 0. { return Err("Unknown: joint execution probability underflow".into()); }
                     if baseline.is_some() {
                         let result = if robust { &mut scenario } else { &mut result };
+                        result.both_sent_gain += (if robust { both } else { p0*p1*both }) * score.gain;
+                        result.inherited_maker += w * score.inherited_maker;
                         for g in 0..4 { result.outcomes[g] += w * score.outcomes[g]; }
                         result.add_utility(w, arithmetic_bounds(&score)?)?;
                         result.entry_spread += w * score.entry_spread;
@@ -1074,6 +1086,8 @@ impl Cut {
             result.arithmetic = worst;
             result.rank_range = Some(range);
         }
+        result.second_write = second_write;
+        result.first_side = self.first;
         Ok(result)
     }
 }
@@ -1211,6 +1225,34 @@ fn fixed(v: f64) -> Option<i64> {
     let n = (v * 1e12).round();
     (n.abs() < i64::MAX as f64).then_some(n as i64)
 }
+impl super::select::PricedTotals {
+    // Stream before legality, quota, trace truncation and winner selection.
+    fn observe(&mut self, m: &Score, tick: f64) {
+        self.rows += 1;
+        self.pairs += u64::from(m.second_write.is_some());
+        let complete = !m.unobserved_service.contains(&true);
+        self.incomplete_service += u64::from(!complete);
+        self.positive_hold += u64::from(m.hold_gain > 0.);
+        self.positive_marked += u64::from(m.marked_gain > 0.);
+        self.positive_final += u64::from(m.gain > 0.);
+        self.lost_to_terminal += u64::from(m.marked_gain > 0. && m.gain <= 0.);
+        self.lost_to_dispatch += u64::from(m.second_write.is_some() && m.both_sent_gain > 0. && m.gain <= 0.);
+        let values = [
+            Some(m.entry_spread), Some(m.movement), Some(m.reverse_maker - m.inherited_maker),
+            Some(m.inherited_maker), Some(m.maker_paid), Some(m.terminal_paid),
+            Some(m.stress), Some(m.net_cash - m.keep_cash), Some(m.hold_gain),
+            Some(m.marked_gain), Some(m.gain), m.second_write, m.second_write.map(|_| m.both_sent_gain),
+            m.second_write.map(|_| m.gain - m.both_sent_gain),
+            complete.then(|| tick * m.service_edge.iter().sum::<f64>()),
+            complete.then(|| tick * m.service_move.iter().sum::<f64>()),
+            complete.then_some(m.inventory_lot_seconds), Some(m.remaining),
+        ];
+        for (i, v) in values.into_iter().enumerate() {
+            if let Some(n) = v.and_then(fixed) { self.sums_pico[i] += i128::from(n); }
+            else { self.missing[i] += 1; }
+        }
+    }
+}
 fn release_parts(m: &Score) -> [Option<i64>;5] {
     [m.hold_cash[0],m.hold_cash[1],m.hold_gain,m.released_cash[0],m.released_cash[1]].map(fixed)
 }
@@ -1223,6 +1265,10 @@ fn candidate_audit(index: usize, plan: [i64;4], m: &Score, interval: Interval, l
         terminal_paid_pico: fixed(m.terminal_paid),
         standalone_pico: [None;2],
         interaction_pico: None,
+        first_side: m.second_write.map(|_| m.first_side as u8),
+        second_write_pico: m.second_write.and_then(fixed),
+        both_sent_gain_pico: m.second_write.and_then(|_| fixed(m.both_sent_gain)),
+        executable_gain_pico: fixed(m.gain),
         inherited_reverse_pico: ratio(m.carried, m.exit_needed),
         inventory_time_pico: if m.unobserved_service.contains(&true) { None } else {
             fixed(m.occupied_seconds).zip(fixed(m.inventory_lot_seconds)).map(|(t, n)| [t, n])
@@ -1926,6 +1972,7 @@ pub(crate) fn select(
             };
             let mut value = moments.gain;
             evidence.economic_valued += 1;
+            evidence.all_priced.observe(&moments, cut.e.tick);
             if score.lower > 0. && value > economic_value {
                 economic_value = value;
                 result.economic = Some(candidate.clone());
@@ -2067,7 +2114,7 @@ pub(crate) fn select(
                 }
             }
             let interaction = if let [Some(bid_gain), Some(ask_gain)] = standalone_gain {
-                let delta = value - (bid_gain + ask_gain);
+                let delta = moments.both_sent_gain - (bid_gain + ask_gain);
                 if delta.is_finite() {
                     evidence.interaction_counts[if delta < 0. { 0 } else if delta > 0. { 2 } else { 1 }] += 1;
                 }
@@ -2382,6 +2429,7 @@ fn rejected_post_scales_paired_gain_on_the_same_path_population() {
     super::surface::paired_fixture(|q| {
         let e = Economics { wealth: 100., tick: 1., inventory: 0 };
         let mut cut = Cut {
+            first: 0, pair_handoff: [[1.;2];2],
             horizon: 8, lag: 2, timed: [true; 3],
             outcomes: [(Some(0.),Some(0.));3],
             tilt: [0.;2], post_shift: [0.;2], q, e, old: [None;2],
@@ -2417,6 +2465,7 @@ fn rejected_post_scales_paired_gain_on_the_same_path_population() {
 fn opening_post_prices_reverse_service_and_terminal_risk() {
     super::surface::opening_fixture(|q| {
         let mut cut = Cut {
+            first: 0, pair_handoff: [[1.;2];2],
             horizon: 8, lag: 2, timed: [true; 3],
             outcomes: [(Some(0.25),Some(0.));3],
             tilt: [0.;2], post_shift: [0.;2], q,
@@ -2447,6 +2496,7 @@ fn fifo_posterior_and_unidentified_support_use_distinct_economic_values() {
     super::surface::opening_fixture(|q| {
         let old = Leg { k: 0, n: 1, fee: 0. };
         let mut cut = Cut {
+            first: 0, pair_handoff: [[1.;2];2],
             horizon: 8, lag: 2, timed: [true; 3], outcomes: [(Some(0.),Some(0.));3],
             tilt: [0.;2], post_shift: [0.;2], q,
             e: Economics { wealth: 100., tick: 1., inventory: 0 },
@@ -2470,6 +2520,7 @@ fn fifo_posterior_and_unidentified_support_use_distinct_economic_values() {
 fn both_posts_one_post_and_neither_are_priced_on_the_same_path() {
     super::surface::two_sided_fixture(|q| {
         let mut cut = Cut {
+            first: 0, pair_handoff: [[1.;2];2],
             horizon: 8, lag: 2, timed: [true; 3], outcomes: [(Some(0.),Some(0.));3],
             tilt: [0.;2], post_shift: [0.;2], q,
             e: Economics { wealth: 100., tick: 1., inventory: 0 },

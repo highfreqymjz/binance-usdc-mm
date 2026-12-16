@@ -22,6 +22,7 @@ pub struct ControlInputs<'a> {
     pub(crate) previous_quotes: [Option<(i64, i64)>; 2],
     pub(crate) protective: bool,
     pub(crate) ask_first: bool,
+    pub(crate) pair_handoff: [[f64;2];2],
     pub(crate) volume_rate: Option<f64>,
     pub now_ns: u64,
     /// The reconciled economic wealth enclosure (positive) of the cut.
@@ -1335,9 +1336,24 @@ pub struct SizeAudit {
 
 /// Operation arrays use Post, Cancel, Amend. Side arrays use bid, ask.
 /// Fixed-point units below are journal diagnostics, never decision inputs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PricedTotals {
+    pub rows: u64,
+    pub pairs: u64,
+    pub incomplete_service: u64,
+    pub positive_hold: u64,
+    pub positive_marked: u64,
+    pub positive_final: u64,
+    pub lost_to_terminal: u64,
+    pub lost_to_dispatch: u64,
+    pub sums_pico: [i128; 18],
+    pub missing: [u64; 18],
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScanEvidence {
+    pub all_priced: PricedTotals,
     /// Economic intent before transport, contingent-risk and quota checks.
     /// None means unpriced. Some([None, None]) means target an empty book.
     pub economic_quotes: Option<[Option<(i64, i64)>; 2]>,
@@ -1500,7 +1516,13 @@ pub struct CandidateAudit {
     pub legs: [Option<bool>;2],
     /// Full-window gain when the other leg never arrives, bid and ask.
     pub standalone_pico: [Option<i64>;2],
-    /// Q(b,a) - Q(b,Keep) - Q(Keep,a) + Q(Keep,Keep).
+    pub first_side: Option<u8>,
+    pub second_write_pico: Option<i64>,
+    pub both_sent_gain_pico: Option<i64>,
+    pub executable_gain_pico: Option<i64>,
+    /// Both submitted minus both standalone gains. For robust FIFO
+    /// conditional gain uses the executable plan's adverse rank.
+
     pub interaction_pico: Option<i64>,
     /// Held seconds and absolute lot-seconds across both windows.
     pub inventory_time_pico: Option<[i64; 2]>,
