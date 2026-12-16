@@ -1301,10 +1301,11 @@ pub struct WindowService {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpeningEvidence {
+    pub parameters_sha256: Option<[u8;32]>,
     pub packet_ns: Option<[u64;3]>,
     pub queue_ns: Option<[u64;3]>,
-    /// Unweighted realized service at touch for the current and closest
-    /// longer exact labels. No sample pooling or horizon selection by P&L.
+    /// Unweighted touch service for exact packet and queue labels.
+    /// No sample pooling or horizon selection by P&L.
     pub windows: [Option<WindowService>;2],
     pub min_touch_coverage_pico: [Option<i64>;2],
     pub post_shift_pico: [Option<i64>;2],
@@ -1315,6 +1316,7 @@ pub struct OpeningEvidence {
     pub request_headroom: u32,
     pub fees_millibp: [i64; 2],
     pub fee_version: u64,
+    pub fee_distance_ticks: Option<u32>,
     pub observed_post_refusal_pico: Option<i64>,
     pub minimum_touch_lots: [Option<i64>; 2],
     pub tick_picobp: Option<i64>,
@@ -1420,6 +1422,12 @@ pub enum EconomicVerdict {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CandidateAudit {
+    /// Rows supporting a fill with positive / negative paired utility.
+    /// Count each path once per sign. Mass integrates the actual branches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_fill_rows: Option<[u32;2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_fill_mass_pico: Option<[Option<i64>;2]>,
     /// Conditional markout in ticks per filled lot (bid, ask), P(exit needed),
     /// P(any reverse fill | needed), P(full release | needed), gain/SE,
     /// stress drag on utility and net cash over Keep. Each scaled by 1e12.

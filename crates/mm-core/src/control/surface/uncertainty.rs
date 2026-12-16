@@ -10,6 +10,9 @@ pub(in crate::control) struct Point {
     pub(super) influence: f64,
     pub(super) filled: bool,
     pub(super) changed: bool,
+    // Signs before centering the influence function. A row may support
+    // both signs through different command/rank outcomes.
+    pub(super) fill_sign: [bool; 2],
 }
 
 /// Include a calibrated class's changing mass AND its tilted conditional mean.
@@ -46,6 +49,8 @@ impl Mixture {
             a.influence += probability * b.influence;
             a.filled |= b.filled;
             a.changed |= b.changed;
+            a.fill_sign[0] |= b.fill_sign[0];
+            a.fill_sign[1] |= b.fill_sign[1];
         }
     }
     pub(in crate::control) fn clear(&mut self, n: usize) {
@@ -106,7 +111,11 @@ impl Column {
         }
         let mut by_block = [Point::default(); MAX_ROWS];
         let mut iid = Pairs::default();
+        score.signed_rows = [0; 2];
         for (p, &i) in paths.iter().zip(index) {
+            for (n, active) in score.signed_rows.iter_mut().zip(p.fill_sign) {
+                *n += u32::from(active);
+            }
             let a = &mut by_block[i];
             a.mass += p.mass;
             a.influence += p.influence;
@@ -278,6 +287,7 @@ mod tests {
                 influence: v,
                 filled: true,
                 changed: true,
+                fill_sign: [false; 2],
             })
             .collect();
         let index: Vec<_> = (0..x.len()).collect();
@@ -291,12 +301,14 @@ mod tests {
                 influence: 0.5,
                 filled: true,
                 changed: true,
+                fill_sign: [false; 2],
             },
             Point {
                 mass: 0.5,
                 influence: -0.5,
                 filled: false,
                 changed: true,
+                fill_sign: [false; 2],
             },
         ];
         for (b, expected) in [(a, 1.), ([a[1], a[0]], 0.)] {

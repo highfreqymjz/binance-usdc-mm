@@ -1392,6 +1392,13 @@ struct IdentityWatermarks {
     order: u64,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LearningOrigin {
+    ids: IdentityWatermarks,
+    awaiting_retirement: bool,
+}
+
 impl IdentityWatermarks {
     fn note(&mut self, command: &Command) {
         self.command = self.command.max(command.id);
@@ -1529,6 +1536,9 @@ pub struct State {
     unsettled_terminal_ids: OnceLock<imbl::OrdSet<u64>>,
     pub commands: imbl::OrdMap<u64, Intent>,
     identity_watermarks: IdentityWatermarks,
+    /// Exclusive ID bounds at BeginWarmup, independent of ledger retention.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    learning_origin: Option<LearningOrigin>,
     /// Derived from the durable command table. A decoded checkpoint rebuilds it once.
     #[serde(skip)]
     pending_command_index: OnceLock<PendingCommandIndex>,
@@ -2242,6 +2252,7 @@ impl State {
             unsettled_terminal_ids: OnceLock::from(imbl::OrdSet::new()),
             commands: imbl::OrdMap::new(),
             identity_watermarks: IdentityWatermarks::default(),
+            learning_origin: None,
             pending_command_index: OnceLock::from(PendingCommandIndex::default()),
             health: None,
             system_health: None,
@@ -3360,6 +3371,29 @@ impl State {
             None => (h.equity, contract.margin_requirement(notional)?),
         })
     }
+    /// A retained model may settle its orders but cannot resume pricing.
+    pub fn awaiting_previous_model_retirement(&self) -> bool {
+        self.learning_origin.is_some_and(|origin| origin.awaiting_retirement)
+            && self.model.is_some()
+    }
+
+    pub(crate) fn learns_order(&self, id: u64) -> bool {
+        self.learning_origin.is_some_and(|origin| id > origin.ids.order)
+    }
+
+    pub(crate) fn learns_command(&self, command: &Command) -> bool {
+        self.learning_origin.is_some_and(|origin| command.id > origin.ids.command)
+            && self.learns_order(Self::command_order_id(command))
+    }
+
+    /// Exclude reconciliation actions targeting orders from a previous run.
+    pub fn learning_commands(&self) -> impl Iterator<Item = (&u64, &Intent)> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let floor = self.learning_origin.map_or(u64::MAX, |origin| origin.ids.command);
+        self.commands.range((Excluded(floor), Unbounded))
+            .filter(move |(_, intent)| self.learns_command(&intent.command))
+    }
+
     pub fn next_command_id(&self) -> Result<u64> {
         // A protective Reduce uses its command ID as its order ID.
         self.identity_watermarks.command.max(self.identity_watermarks.order)
@@ -3696,7 +3730,7 @@ impl State {
     /// (`has_current_depth_coverage`, `current_official_mark`,
     /// `current_book_ticker`), so a gap there degrades only what reads it
     /// and never retires the model epoch.
-    fn has_model_input_gap(&self) -> bool {
+    pub fn has_model_input_gap(&self) -> bool {
         self.public_sources.get(crate::input::PublicStream::AggregateTrade.source())
             .is_some_and(crate::input::PublicCursor::identified_gap)
     }
@@ -3788,11 +3822,16 @@ impl State {
                 &inputs.own_displayed,
             );
             if let Ok(mut b) = observation {
+                if let Some(fee) = self.config.contract.fee_schedule.as_ref()
+                    .filter(|f| f.usable_at(self.clock_ns / 1_000_000)) {
+                    b.bind_fee_distance(fee.maker_fee_millibp);
+                }
                 let origin = (|| {
                     let now = self.clock_ns;
                     let market = self.market.as_deref()?;
                     let memory = Self::decayed_memory(&inputs.model, market, now).ok()?;
-                    let clocks = origin_clocks(&mut b, &inputs.model, &memory, market.features.as_deref()?).ok()?;
+                    let clocks = origin_clocks(&mut b, &inputs.model, &memory, market.features.as_deref()?,
+                        &self.config.contract).ok()?;
                     Some((clocks, memory))
                 })();
                 let (clocks, memory) = origin.unzip();
@@ -7276,6 +7315,9 @@ impl State {
     /// Only after execution settles. Retain command certificates, ledger,
     /// exposure, identity high-water marks and protective obligations.
     fn retire_quote_state(&mut self) {
+        if let Some(origin) = &mut self.learning_origin {
+            origin.awaiting_retirement = false;
+        }
         self.execution = Default::default();
         self.execution_inputs = None;
         self.market_inputs = None;
@@ -7685,6 +7727,9 @@ impl State {
             }
             Event::MarketRecovered { now_ns } => {
                 self.clock(*now_ns)?;
+                if self.awaiting_previous_model_retirement() {
+                    return Err("a previous run's model cannot recover during warmup".into());
+                }
                 let model = self.model.clone().ok_or("market recovery without a model")?;
                 if self.model_unavailable.is_none() {
                     return Err("market recovery without an outage".into());
@@ -8037,6 +8082,11 @@ impl State {
                 self.clock(*now_ns)?;
                 model.validate()?;
                 self.check_model_contract(model)?;
+                // A release can spend time in flight after its authenticated
+                // learner cut. A new trade gap invalidates that handoff.
+                if self.has_model_input_gap() {
+                    return Err("market installation requires continuous aggregate trade history".into());
+                }
                 // A planned basis replacement is a single authenticated WAL
                 // transition. No retirement is visible if reconstruction,
                 // catch-up, settlement or chain verification fails.
@@ -8172,7 +8222,7 @@ impl State {
                     // MarketState::new starts degraded until the first book.
                     // Form features and the stationary prefix on the new
                     // basis before replacing the currently usable memory.
-                    if self.book.invalid.is_some() || self.has_model_input_gap() || self.has_depth_gap() {
+                    if self.book.invalid.is_some() || self.has_depth_gap() {
                         return Err("replacement requires continuous book and trade coverage".into());
                     }
                     let own = self.own_displayed_index()?;
@@ -8189,6 +8239,9 @@ impl State {
                     .model_epoch
                     .checked_add(1)
                     .ok_or("model epoch overflow")?;
+                if let Some(origin) = &mut self.learning_origin {
+                    origin.awaiting_retirement = false;
+                }
                 self.model = Some(model);
                 self.model_cuts_verified = *cuts_verified;
                 self.market = Some(Arc::new(market));
@@ -8297,6 +8350,15 @@ impl State {
                     replacement.validate()?;
                 }
                 self.check_model_retirement(*now_ns)?;
+                if self.awaiting_previous_model_retirement() {
+                    if replacement_market.is_some() {
+                        return Err("previous run cannot designate a replacement market".into());
+                    }
+                    // The live host has already assigned this run's budget.
+                    let budget = self.calibration_index_budget;
+                    self.retire_quote_state();
+                    self.calibration_index_budget = budget;
+                }
                 self.carried_memory = match (&self.model, &self.market, self.model_since_ns) {
                     (Some(model), Some(market), Some(formed_ns))
                         if market.degraded.is_none() && self.model_unavailable.is_none() =>
@@ -9246,16 +9308,33 @@ impl State {
                 {
                     return Err("warmup requires a fenced service without active pricing rights".into());
                 }
+                let settled = self.execution_settled();
+                self.learning_origin = Some(LearningOrigin {
+                    ids: self.identity_watermarks,
+                    awaiting_retirement: !settled && self.model.is_some(),
+                });
                 // Inventory, unpaid fees and their accounting history remain
                 // in the ledger. An unresolved generation keeps its inactive
                 // execution evidence until normal settlement and retirement.
-                if self.execution_settled() {
+                if settled {
                     self.retire_quote_state();
                     self.public_sources = self.public_sources.iter().map(|(key, source)| {
                         let mut source = source.clone();
                         source.rebase_origin();
                         (key.clone(), source)
                     }).collect();
+                } else {
+                    // Settlement still needs execution facts, never a previous
+                    // run's quote surface, replacement fit or trade bridge.
+                    self.model_cuts_verified = false;
+                    self.control_cuts_verified = false;
+                    self.market_cut_receipt = None;
+                    self.previous_market_cut_receipt = None;
+                    self.surface = Default::default();
+                    self.market_inputs = None;
+                    self.carried_memory = None;
+                    self.replacement_market = None;
+                    self.public_trade_bridge.restart(self.sequence.saturating_add(1));
                 }
             }
             Event::ServiceStopped { clean } => {

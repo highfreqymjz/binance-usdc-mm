@@ -475,6 +475,9 @@ impl Lifecycle {
     /// Whether the installed epoch needs retirement before learning can resume.
     fn unrecoverable(state: &State) -> Option<String> {
         state.model.as_ref()?;
+        if state.awaiting_previous_model_retirement() {
+            return Some("fresh warmup after process restart".into());
+        }
         if let Some(reason) = &state.model_fault {
             return Some(format!("model fault: {reason}"));
         }
@@ -496,6 +499,7 @@ impl Lifecycle {
     /// fresh, no public source has an identified gap.
     fn coverage_returned(state: &State, now_ns: u64) -> bool {
         state.model_unavailable.is_some()
+            && !state.awaiting_previous_model_retirement()
             && state.model_fault.is_none()
             && state.current_depth_until_ns(now_ns).is_some()
             && !state.public_sources.values().any(mm_core::input::PublicCursor::identified_gap)

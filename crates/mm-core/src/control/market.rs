@@ -67,20 +67,10 @@ impl MarketState {
             return Ok(());
         };
         let cut = law.model_time(cut_ns)?;
-        if cut > self.memory.time {
-            return Err("omitted prehistory cut follows the market memory".into());
-        }
         let mean = law.parameters.stationary_mean_memory(
             self.features.as_deref().ok_or("missing initial market coordinates")?,
         )?;
-        let elapsed = self.memory.time - cut;
-        let mut h = self.memory.h.clone();
-        for (channel, means) in h.iter_mut().zip(&mean) {
-            for ((value, mean), beta) in channel.iter_mut().zip(means).zip(&law.parameters.beta) {
-                *value += mean * (-beta * elapsed).exp();
-            }
-        }
-        self.memory = Memory::from_state(&law.parameters, self.memory.time, h)?;
+        self.memory = self.memory.with_decayed_prior(&law.parameters, cut, &mean)?;
         self.omitted_prehistory_from_ns = None;
         Ok(())
     }

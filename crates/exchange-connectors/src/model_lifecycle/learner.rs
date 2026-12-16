@@ -466,36 +466,58 @@ impl ConditionExposureStatistics {
     }
 }
 
-/// Stay-time evidence under parameters that are not installed: a market
-/// memory under the candidate's own law, advanced and excited on the same
-/// committed public trades the installed memory sees, and the stays it
-/// spends at each memory and covariate point.
-///
-/// A WAL sequence can admit at most one public trade. Any evicted
-/// observations within the current origin precede the retained suffix.
-#[derive(Default, Serialize, Deserialize, Clone, Copy)]
+/// Observed excitation only. The stationary contribution before origin_ns
+/// is added separately, exactly once, by the receiving MarketState.
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
-struct OmittedPrefix {
-    marks_upper: u64,
-    through_ns: u64,
+struct ObservedMemory {
+    raw: mm_core::joint::hawkes::Memory,
+    origin_ns: u64,
+    trades: u64,
+    last_sequence: u64,
+    last_ns: u64,
 }
 
-impl OmittedPrefix {
-    fn of(law: &MarketLaw, state: &State) -> Self {
-        let bridge = &state.public_trade_bridge;
-        match bridge.prior_receive_ns.filter(|&t| t >= law.time_origin_ns) {
-            Some(through_ns) => Self { marks_upper: bridge.from_sequence, through_ns },
-            None => Self::default(),
+impl ObservedMemory {
+    /// The bridge is a seed, not a sliding acceptance window. Eviction
+    /// after this cut does not remove terms from the recurrent memory.
+    fn seed(law: &MarketLaw, state: &State) -> Result<Option<Self>> {
+        let mut prints = state.public_trade_bridge.trades.iter()
+            .filter(|(_, trade)| trade.receive_ns >= law.time_origin_ns).peekable();
+        let Some((_, first)) = prints.peek() else { return Ok(None) };
+        let origin_ns = first.receive_ns;
+        let mut seed = Self {
+            raw: mm_core::joint::hawkes::Memory::empty(&law.parameters, law.model_time(origin_ns)?)?,
+            origin_ns, trades: 0, last_sequence: 0, last_ns: origin_ns,
+        };
+        for (sequence, trade) in prints {
+            seed.append(law, state, *sequence, trade)?;
         }
+        Ok(Some(seed))
     }
 
-    fn covered(&self, law: &MarketLaw, now: u64) -> bool {
-        if self.marks_upper == 0 { return true; }
-        let Some(age) = now.checked_sub(self.through_ns) else { return false };
-        let seconds = ((age as f64).next_down() / 1e9).next_down().max(0.);
-        let (Ok(end), Ok(start)) = (law.model_time(now), law.model_time(self.through_ns)) else { return false };
-        let elapsed = seconds.min((end - start).next_down().max(0.));
-        law.parameters.history_error(self.marks_upper, elapsed).is_ok_and(|e| e.negligible())
+    fn append(&mut self, law: &MarketLaw, state: &State, sequence: u64,
+        trade: &mm_core::facts::PublicTrade) -> Result<usize> {
+        let lot = state.config.contract.units().lot;
+        if lot <= 0 || trade.quantity <= 0 || trade.quantity % lot != 0 {
+            return Err("public trade is outside the market memory lot lattice".into());
+        }
+        if self.trades != 0 && (sequence <= self.last_sequence || trade.receive_ns < self.last_ns) {
+            return Err("market memory trade sequence or receipt regressed".into());
+        }
+        let channel = law.channel_for_aggressor(trade.side)?;
+        self.raw.advance(&law.parameters, law.model_time(trade.receive_ns)?)?;
+        self.raw.excite(&law.parameters, channel,
+            &mm_core::joint::hawkes::Mark { quantity: trade.quantity / lot, offset: 0 })?;
+        self.trades = self.trades.checked_add(1).ok_or("market memory trade count overflow")?;
+        self.last_sequence = sequence;
+        self.last_ns = trade.receive_ns;
+        Ok(channel)
+    }
+
+    fn matches_head(&self, state: &State) -> bool {
+        state.public_trade_bridge.trades.back().is_some_and(|(seq, trade)|
+            self.last_sequence == *seq && self.last_ns == trade.receive_ns)
     }
 }
 
@@ -503,9 +525,9 @@ impl OmittedPrefix {
 #[serde(deny_unknown_fields)]
 struct CandidateExposure {
     law: Option<MarketLaw>,
-    memory: Option<mm_core::joint::hawkes::Memory>,
-    prefix: OmittedPrefix,
-    first_stay_ns: Option<u64>,
+    memory: Option<ObservedMemory>,
+    /// Conditional expectation at the fixed origin, never an observed mark.
+    prior: Option<Vec<Vec<f64>>>,
     exposure: ConditionExposureStatistics,
 }
 
@@ -535,10 +557,6 @@ impl CandidateExposure {
                 candidate.parameters_sha256.clone(), Watermark { sequence: 0, chain_sha256: String::new() }));
         match &self.law {
             Some(followed) if candidate_shares_basis(followed, candidate) => {
-                if self.first_stay_ns.is_some_and(|t| !self.prefix.covered(&law, t)) {
-                    self.exposure = ConditionExposureStatistics::default();
-                    self.first_stay_ns = None;
-                }
                 if self.exposure.parameters_sha256.is_some() {
                     self.exposure.parameters_sha256 = Some(candidate.parameters_sha256.clone());
                 }
@@ -548,71 +566,55 @@ impl CandidateExposure {
         }
     }
 
-    /// Form the memory from the retained trades of `state`.
-    fn form(law: &MarketLaw, state: &State) -> Option<mm_core::joint::hawkes::Memory> {
-        let lot = state.config.contract.units().lot;
-        let mut trades = state.public_trade_bridge.trades.iter().map(|(_, trade)| trade)
-            .filter(|trade| trade.receive_ns >= law.time_origin_ns).peekable();
-        let first = law.model_time(trades.peek()?.receive_ns).ok()?;
-        let mut memory = mm_core::joint::hawkes::Memory::empty(&law.parameters, first).ok()?;
-        for trade in trades {
-            if lot <= 0 || trade.quantity <= 0 || trade.quantity % lot != 0 { return None; }
-            memory.advance(&law.parameters, law.model_time(trade.receive_ns).ok()?).ok()?;
-            memory.excite(&law.parameters, law.channel_for_aggressor(trade.side).ok()?,
-                &mm_core::joint::hawkes::Mark { quantity: trade.quantity / lot, offset: 0 }).ok()?;
-        }
-        Some(memory)
-    }
-
     fn interrupt(&mut self) {
         self.memory = None;
-        self.first_stay_ns = None;
-        self.prefix = OmittedPrefix::default();
+        self.prior = None;
         self.exposure = ConditionExposureStatistics::default();
     }
 
-    fn record(&mut self, after: &State, input: StayInput<'_>, sequence: u64) {
-        let Some(law) = &self.law else { return };
-        let (at, trade) = match input {
-            StayInput::Idle => return,
-            StayInput::Interrupt => return self.interrupt(),
-            StayInput::Receipt { at, trade } => (at, trade),
+    fn record(&mut self, before: &State, after: &State, input: StayInput<'_>, sequence: u64) {
+        if self.law.is_none() { return; }
+        if matches!(input, StayInput::Interrupt)
+            || self.memory.as_ref().is_some_and(|m| !m.matches_head(before))
+            || self.update(after, input, sequence).is_err()
+        {
+            self.interrupt();
+        }
+    }
+
+    fn update(&mut self, after: &State, input: StayInput<'_>, sequence: u64) -> Result<()> {
+        let Some(law) = &self.law else { return Ok(()) };
+        let StayInput::Receipt { at, trade } = input else {
+            if self.memory.as_ref().is_some_and(|m| !m.matches_head(after)) {
+                return Err("market memory origin or trade changed without a receipt".into());
+            }
+            return Ok(());
         };
         let formed = self.memory.is_none();
         if formed {
-            // The after-cut bridge includes the current trade whether or
-            // not a model is serving. Never excite that trade a second time.
-            let Some(memory) = Self::form(law, after) else { return };
-            self.memory = Some(memory);
-            self.prefix = OmittedPrefix::of(law, after);
+            // The after-cut already includes this receipt.
+            self.memory = ObservedMemory::seed(law, after)?;
         }
-        let Some(memory) = &mut self.memory else { return };
-        let Ok(end) = law.model_time(at) else { return self.interrupt() };
-        if end < memory.time || (end > memory.time && memory.advance(&law.parameters, end).is_err()) {
-            return self.interrupt();
-        }
-        // Keep exciting h while the omitted prefix decays.
+        let Some(memory) = &mut self.memory else { return Ok(()) };
         let mut channel = None;
         if !formed && let Some(trade) = trade {
-            let Ok(index) = law.channel_for_aggressor(trade.side) else { return self.interrupt() };
-            let lot = after.config.contract.units().lot;
-            if lot <= 0 || trade.quantity <= 0 || trade.quantity % lot != 0
-                || memory.excite(&law.parameters, index,
-                    &mm_core::joint::hawkes::Mark { quantity: trade.quantity / lot, offset: 0 }).is_err()
-            {
-                return self.interrupt();
-            }
-            channel = Some(index);
+            let (seq, accepted) = after.public_trade_bridge.trades.back().ok_or("missing accepted trade")?;
+            if accepted != trade { return Err("market memory receipt differs from Core".into()); }
+            channel = Some(memory.append(law, after, *seq, trade)?);
         }
-        if self.first_stay_ns.is_none() && !self.prefix.covered(law, at) { return; }
+        if !memory.matches_head(after) { return Err("market memory missed a trade".into()); }
+        memory.raw.advance(&law.parameters, law.model_time(at)?)?;
         let Some(features) = Self::features(law, after) else {
             self.exposure.left = None;
-            return;
+            return Ok(());
         };
-        self.exposure.receipt(law, after, sequence, at, memory.h.clone(), features, channel);
-        if self.exposure.points.is_empty() {
-            self.first_stay_ns = self.exposure.left.as_ref().map(|left| left.at);
+        if self.prior.is_none() {
+            self.prior = Some(law.parameters.stationary_mean_memory(&features)?);
         }
+        let prior = self.prior.as_deref().ok_or("missing stationary market memory")?;
+        let h = memory.raw.with_decayed_prior(&law.parameters, law.model_time(memory.origin_ns)?, prior)?;
+        self.exposure.receipt(law, after, sequence, at, h.h, features, channel);
+        Ok(())
     }
 
     fn features(law: &MarketLaw, state: &State) -> Option<Vec<f64>> {
@@ -931,8 +933,6 @@ impl MarketStatistics {
             &self.condition_exposure
         } else {
             let tracked = &self.candidate_exposure;
-            // A tracked basis may have an omitted prefix. Its bounds are
-            // rechecked by track() before a parameter change is eligible.
             if tracked.memory.is_none()
                 || tracked.exposure.parameters_sha256.as_ref() != Some(&candidate.parameters_sha256)
                 || !eligible(&tracked.exposure, tracked.law.as_ref()?)
@@ -970,7 +970,7 @@ impl MarketStatistics {
             self.candidate_exposure.exposure.left = None;
         }
         self.condition_exposure.record(before, after, input, sequence);
-        self.candidate_exposure.record(after, input, sequence);
+        self.candidate_exposure.record(before, after, input, sequence);
         // A reconstructed model already earned complete stays on its own
         // basis. Move only closed observations, never the left endpoint or
         // the speculative memory. The next stay starts on a fresh receipt.
@@ -1866,7 +1866,7 @@ impl CommandOutcomes {
         use mm_core::joint::control::Action;
         let mut outcomes = Self::default();
         let mut retained = RetainedCommands::default();
-        for (_, intent) in state.commands.iter() {
+        for (_, intent) in state.learning_commands() {
             let operation = match intent.command.action {
                 Action::Post { .. } => 0,
                 Action::Cancel { .. } => 1,
@@ -3565,8 +3565,11 @@ impl LearnerState {
         Ok(snapshot)
     }
 
-    /// Whether a restart or clock discontinuity was observed since the
-    /// last call; the next solve re-forms the cold-start market memory.
+    pub(super) fn memory_interrupted(&self) -> bool {
+        self.memory_continuity_interrupted
+    }
+
+    /// A new origin, trade gap or clock break invalidates a cold publication.
     pub(super) fn take_memory_continuity_interrupted(&mut self) -> bool {
         std::mem::take(&mut self.memory_continuity_interrupted)
     }
@@ -3590,10 +3593,20 @@ impl LearnerState {
         after: &Arc<State>,
     ) -> Result<()> {
         config.public_learning.as_ref().ok_or("execution learning requires a public policy")?;
+        if matches!(event, Event::BeginWarmup) || before.awaiting_previous_model_retirement() {
+            // Neither the startup transition nor settlement of a retained
+            // model supplies observations for the next execution law.
+            // The host has already created a fresh learner at BeginWarmup.
+            // Advance its WAL cursor without rebuilding it on every receipt.
+            self.previous = Some((sequence, hash));
+            return Ok(());
+        }
         let authorization = config.core.mandate.operating.as_ref();
         let money_scale = 10_f64.powi(i32::from(config.binding.contract.money_decimals));
         let previous = self.previous;
-        self.memory_continuity_interrupted |= matches!(event, Event::Restart | Event::ClockDiscontinuity { .. });
+        self.memory_continuity_interrupted |= matches!(event, Event::Restart | Event::ClockDiscontinuity { .. }
+            | Event::PublicHistoryOrigin { .. } | Event::MarketRecovered { .. })
+            || after.has_model_input_gap();
 
         // State sequence is not a WAL identity. Bind both queue entry and
         // label formation to the very same committed observation, including
@@ -3770,47 +3783,29 @@ pub(crate) fn prehistory_cut(
     })
 }
 
-fn reconstruct_market_memory(
-    state: &State,
-    law: &MarketLaw,
-    through: &Watermark,
+fn initialize_observed_memory(
+    state: &State, law: &MarketLaw, through: &Watermark, tracked: &CandidateExposure,
 ) -> Result<Option<MarketMemoryInitialization>> {
-    let lot = state.config.contract.units().lot;
-    if lot <= 0 {
-        return Err("invalid contract lot for market memory reconstruction".into());
+    if state.has_model_input_gap() {
+        return Err("Unknown: unresolved aggregate trade history gap".into());
     }
-    if !OmittedPrefix::of(law, state).covered(law, state.clock_ns) {
-        return Err("Unknown: omitted WAL memory, intensity or compensator exceeds absolute precision".into());
-    }
-    let mut observed = state.public_trade_bridge.trades.iter()
-        .map(|(_, trade)| trade)
-        .filter(|trade| trade.receive_ns >= law.time_origin_ns)
-        .peekable();
-    let Some(first) = observed.peek() else {
-        return Ok(None);
-    };
-    // The retained suffix is exact from its first observed trade. History
-    // omitted before that boundary is covered by the residual at formation.
-    let last_recovery_ns = Some(first.receive_ns);
-    let mut memory = mm_core::joint::hawkes::Memory::empty(
-        &law.parameters, law.model_time(first.receive_ns)?,
-    )?;
-    let mut trades = 0u64;
-    let mut last_trade_receive_ns = None;
-    for trade in observed {
-        if trade.quantity <= 0 || trade.quantity % lot != 0 {
-            return Err("retained public trade is outside the lot lattice".into());
+    let observed = match (&tracked.law, &tracked.memory) {
+        (Some(basis), Some(memory)) if law.shares_memory_basis(basis) => {
+            if !memory.matches_head(state) {
+                return Err("candidate memory does not match the committed trade head".into());
+            }
+            memory.clone()
         }
-        memory.advance(&law.parameters, law.model_time(trade.receive_ns)?)?;
-        memory.excite(
-            &law.parameters,
-            law.channel_for_aggressor(trade.side)?,
-            &mm_core::joint::hawkes::Mark { quantity: trade.quantity / lot, offset: 0 },
-        )?;
-        trades += 1;
-        last_trade_receive_ns = Some(trade.receive_ns);
-    }
+        _ => {
+            let Some(seed) = ObservedMemory::seed(law, state)? else { return Ok(None) };
+            seed
+        }
+    };
     let formed_ns = state.clock_ns.max(law.time_origin_ns);
+    let last_recovery_ns = Some(observed.origin_ns);
+    let trades = observed.trades;
+    let last_trade_receive_ns = Some(observed.last_ns);
+    let mut memory = observed.raw;
     memory.advance(&law.parameters, law.model_time(formed_ns)?)?;
     let evidence_sha256 = fingerprint(&(
         "market-memory-core-wal-replay-v2",
@@ -4005,6 +4000,9 @@ fn installed_law_in_force<'a>(state: &'a State, market: &MarketLaw) -> Option<&'
 pub(super) enum Awaits {
     /// No market law: neither a public incumbent nor an installed model.
     MarketLaw,
+    /// A cold model-only publication is in flight. These are distinct
+    /// coordinates: Core applied-state sequence and durable WAL sequence.
+    Installation { state_cut: u64, wal_cut: u64 },
     /// No usable market memory at this cut. A fresh print, an applicable
     /// model or actual memory recovery can make the next pass useful.
     MarketMemory,
@@ -4082,6 +4080,9 @@ impl QuotePublisher {
         renewal_lead_ns: u64,
         publication_reserve_ns: u64,
     ) -> Result<Option<Arc<Publication>>> {
+        if current.position.as_ref().is_some_and(|(_, _, state)| state.awaiting_previous_model_retirement()) {
+            return Ok(None);
+        }
         let mut model = self.model.take();
         let mut pending_memory_cut = self.pending_memory_cut.take();
         let mut execution_evaluated_cut = self.execution_evaluated_cut.take();
@@ -4090,11 +4091,8 @@ impl QuotePublisher {
         let mut release_attempt = None;
         self.pending_status = None;
         self.release_metrics = None;
-        // Statistics formed since the last reconciliation (restored, continued
-        // across unobserved records, rebuilt or started empty) take the
-        // outcome counts of every command the Core state retains before any
-        // law is formed from them. One pass over the retained commands, here
-        // on the learning thread; afterwards the counts move by observation.
+        // Reconcile only this warmup epoch, using the same eligibility
+        // rule as execution_increments. Later records advance counts live.
         if !current.commands_reconciled
             && let Some((sequence, _, state)) = current.position.as_ref()
         {
@@ -4231,8 +4229,10 @@ impl QuotePublisher {
                     .is_some_and(|lag| lag < mm_core::engine::Engine::APPENDED_CUTS as u64)))
         };
         let initialize_market = |market: &mut MarketLaw, state: &State, through: &Watermark| -> Result<()> {
-            market.memory_initialization = reconstruct_market_memory(state, market, through)?;
-            // The reconstruction is exact from the first retained trade; the
+            market.memory_initialization = initialize_observed_memory(
+                state, market, through, &current.statistics.candidate_exposure,
+            )?;
+            // The recursion is exact from its fixed observation origin; the
             // stationary residual covers only history omitted before it, so
             // it applies there and decays over the replayed span.
             let residual_ns = market.memory_initialization.as_ref()
@@ -4926,7 +4926,15 @@ impl QuotePublisher {
         self.pending_memory_cut = pending_memory_cut;
         self.execution_evaluated_cut = execution_evaluated_cut;
         self.last_publication = last_publication.clone();
-        self.awaits = if self.model.is_none() && incumbent.is_none() {
+        self.awaits = if let Some(state_cut) = self.pending_memory_cut
+            && let Some(publication) = &last_publication
+            && publication.snapshot.is_none()
+            && self.model.as_ref().is_some_and(|(_, sha)| sha == &publication.model_sha256)
+            && current.position.as_ref().is_some_and(|(_, _, state)| state.model.is_none())
+            && let Some(bound) = &publication.model.market.prehistory_cut
+        {
+            Some(Awaits::Installation { state_cut, wal_cut: bound.through.sequence })
+        } else if self.model.is_none() && incumbent.is_none() {
             Some(Awaits::MarketLaw)
         } else if current.last_refusal.as_deref().is_some_and(|reason|
             reason.starts_with("Unknown: the release lacks covered market memory")) {

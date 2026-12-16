@@ -168,18 +168,21 @@ fn equal_total_flow_changes_passive_exit_exposure() {
 }
 
 /// A second observation scale. Extrapolate the packet windows' *mean* lot
-/// rates to one external queue plus the first tradable lot. This proposes
+/// rates to one external queue plus the minimum legal touch order. This proposes
 /// clocks only. Recompute the actual integrated law at those endpoints.
 /// Both actions share the same cut, even under highly asymmetric flow.
 pub(super) fn queue_label(
     [lag,h,r]: [u64;3], depth: [i64;2], spread: i64, channels: [usize;2],
-    counts: [[f64;2];3], moments: MarkMoments,
+    counts: [[f64;2];3], moments: MarkMoments, minimum: [Option<i64>;2],
 ) -> Option<[u64;3]> {
     let stretch = |t: u64, phase: usize, side: usize| {
         let i = channels[side];
         let lots = counts[phase][i] * moments.lots[i];
         if depth[side] <= 0 || !lots.is_finite() || lots <= 0. { return None; }
-        let ns = lag as f64 + (t-lag) as f64 * ((depth[side] as f64 + 1.) / lots);
+        // Release of a bid entry uses ask-side service and vice versa.
+        let size = minimum[if phase == 1 { side } else { 1-side }]?;
+        if size <= 0 { return None; }
+        let ns = lag as f64 + (t-lag) as f64 * ((depth[side] as f64 + size as f64) / lots);
         (ns.ceil() as u64).checked_next_power_of_two().map(|v| v.max(t))
     };
     // Improved quotes have no standing queue at the origin.

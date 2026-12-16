@@ -235,10 +235,17 @@ fn proof_covers_placement_and_calendar_covers_full_path() {
 /// Positive signs denote buys consuming the ask. The packet multiplicity
 /// is common to both directions and cancels in the directional pressure ratios.
 type OriginClocks = ((u64,u64,u64), Option<[u64;3]>);
+fn minimum_touch(b: &BookCut, contract: &crate::contracts::Contract) -> [Option<i64>;2] {
+    b.price.map(|p| p.checked_mul(contract.units().tick)
+        .and_then(|price| contract.minimum_post_lots(price).ok()))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn condition_cut(
     b: &mut BookCut, m: &Model, memory: &[Vec<f64>], features: &[f64],
     clocks: [Option<u64>; 3], mut opening: Option<&mut super::select::OpeningEvidence>,
     decision: Option<(&Surface, &ControlInputs<'_>, Option<u64>)>,
+    minimum: [Option<i64>;2],
 ) -> Result<OriginClocks> {
     let law = &m.market;
     let params = &law.parameters;
@@ -252,7 +259,7 @@ fn condition_cut(
         super::condition::packet_windows(params, memory, &base, total, lag, moments)?;
     let packet = [lag,horizon_ns,release];
     let queue = super::condition::queue_label(packet,b.depth,b.price[1]-b.price[0],
-        [sell,buy],counts,moments);
+        [sell,buy],counts,moments,minimum);
     if let Some(o) = opening.as_deref_mut() {
         o.packet_ns = Some(packet);
         o.queue_ns = queue;
@@ -356,8 +363,10 @@ pub(crate) fn external_book(
 
 pub(crate) fn origin_clocks(
     b: &mut BookCut, model: &Model, memory: &[Vec<f64>], features: &[f64],
+    contract: &crate::contracts::Contract,
 ) -> Result<OriginClocks> {
-    condition_cut(b, model, memory, features, command_clocks(model), None, None)
+    let minimum = minimum_touch(b,contract);
+    condition_cut(b, model, memory, features, command_clocks(model), None, None, minimum)
 }
 struct Cut<'a> {
     horizon: u64,
@@ -453,16 +462,18 @@ fn prepare<'a>(
             }
         }
     }
+    b.bind_fee_distance(maker.schedule_identity().rate_millibp);
     b.working = [None; 2];
     b.resting = [false; 2];
     for order in c.orders.iter().filter(|o| o.resting && !o.reduce_only && o.remaining_lots > 0) {
         b.bind_working(usize::from(order.side < 0), order.price_ticks);
     }
+    let minimum = minimum_touch(&b,c.contract);
     if let Some(o) = &mut evidence.opening {
+        o.fee_distance_ticks = b.fee_distance.map(|v| v.get());
         o.touch_ticks = Some(b.price);
         o.external_lots = Some(b.depth);
-        o.minimum_touch_lots = b.price.map(|p| p.checked_mul(c.tick_atoms)
-            .and_then(|v| c.contract.minimum_post_lots(v).ok()));
+        o.minimum_touch_lots = minimum;
         o.tick_picobp = fixed(1e4 / b.mid());
         o.spread_after_maker_pico = maker.split_lot(b.price[0]).zip(maker.split_lot(b.price[1]))
             .and_then(|(bid,ask)| fixed((b.price[1]-b.price[0]) as f64 * c.money_per_lot_tick
@@ -474,7 +485,7 @@ fn prepare<'a>(
     }
     let ((h,l,release),_) = condition_cut(&mut b,m,&c.memory_h,
         c.features.as_deref().ok_or("Unknown: features")?,clocks,evidence.opening.as_mut(),
-        Some((surface,c,fee_until_ns)))?;
+        Some((surface,c,fee_until_ns)),minimum)?;
     evidence.clocks_ns = Some([l,h,release]);
     if let Some(o) = &mut evidence.opening {
         o.min_touch_coverage_pico = std::array::from_fn(|s| {
@@ -859,6 +870,7 @@ impl Cut<'_> {
                         result.reverse_fill += w * score.reverse_fill;
                         result.reverse_complete += w * score.reverse_complete;
                         for i in 0..2 {
+                            result.signed_mass[i] += w * score.signed_mass[i];
                             result.lots[i] += w * score.lots[i];
                             result.mark[i] += w * score.mark[i];
                         }
@@ -1086,6 +1098,8 @@ fn candidate_audit(index: usize, plan: [i64;4], m: &Score, interval: Interval, l
     let verdict = economic_verdict(m, interval.lower, independent);
     let ratio = |a: f64, b: f64| if b > 0. { fixed(a / b) } else { None };
     CandidateAudit {
+        signed_fill_rows: Some(m.signed_rows),
+        signed_fill_mass_pico: Some(m.signed_mass.map(fixed)),
         touch_coverage_pico: None,
         execution_pico: Some([ratio(m.mark[0],m.lots[0]),ratio(-m.mark[1],m.lots[1]),
             fixed(m.exit_needed),ratio(m.reverse_fill,m.exit_needed),ratio(m.reverse_complete,m.exit_needed),
@@ -1160,6 +1174,7 @@ pub(crate) fn select(
     let (maker, taker) = fees.valuation(&m.execution.fee_residual)?;
     if c.inventory_lots == 0 && c.orders.is_empty() && c.pending.is_empty() && c.reductions.is_empty() {
         evidence.opening = Some(super::select::OpeningEvidence {
+            parameters_sha256: crate::journal::parse_hex(&m.market.parameters_sha256),
             path_counts: surface.path_counts(),
             capacity_lots: [c.bid_lots, c.ask_lots],
             request_headroom: c.request_headroom,
@@ -1250,7 +1265,10 @@ pub(crate) fn select(
             stats.prices += 1;
             // Improving inside the spread has a known empty public queue.
             // At the native touch require that side's own rank evidence.
-            if !c.depth.permits(s, price, b.price) {
+            let probe_uncovered = k == 3 && b.fee_distance.is_some()
+                && !price.checked_mul(c.tick_atoms).zip(c.book.coverage.as_ref())
+                    .is_some_and(|(p,cover)| (cover.bid_floor..=cover.ask_ceiling).contains(&p));
+            if probe_uncovered || !c.depth.permits(s, price, b.price) {
                 evidence.depth_omitted[s] += 1;
                 stats.uncovered += 1;
                 continue;
@@ -1331,7 +1349,7 @@ pub(crate) fn select(
     // Freeze a conservative family size before reading gains. Per price
     // there are at most reference, minimum, stationary, service endpoint,
     // inventory zero, old remainder and capacity. Only one leading price
-    // pair can add four joint lattice neighbours and eight new singles.
+    // pair can add four joint lattice neighbours and four distinct singles.
     let mut refinement = 0;
     for s in 0..2 {
         let reducing = (s == 1 && c.inventory_lots > 0) || (s == 0 && c.inventory_lots < 0);
@@ -1340,8 +1358,11 @@ pub(crate) fn select(
             let available = cap.checked_sub(leg.n)
                 .and_then(|n| n.checked_sub(i64::from(reference > leg.n && reference <= cap)))
                 .filter(|&n| n >= 0).ok_or("invalid quantity refinement bounds")?;
-            // Two service proposals, the cap, and only applicable anchors.
-            let upper = 3 + usize::from(reducing) + usize::from(cut.old[s].is_some());
+            // sizes() returns at most one stationary size and one endpoint.
+            // For a fresh Post the endpoint is the cap by construction.
+            // For Amend it can be smaller. Reference was already enumerated.
+            let upper = 1 + usize::from(cap != reference)
+                + usize::from(reducing) + 2 * usize::from(cut.old[s].is_some());
             refinement += upper.min(usize::try_from(available).map_err(|_| "quantity refinement overflow")?);
         }
     }
@@ -1352,16 +1373,20 @@ pub(crate) fn select(
         for y in &prices[1] {
             if b.px(0,x.k) >= b.px(1,y.k) { continue; }
             pairs += 1;
-            if limits[0][x.k].unwrap().1 > x.n || limits[1][y.k].unwrap().1 > y.n {
-                joint_extra = 12;
-            }
+            // Only one leading pair is refined. A free axis has at most
+            // floor/ceil, a fixed axis only its previously scored minimum.
+            // singles[s] caches every independently attempted leg, so the
+            // Cartesian product cannot spend a second slot on a repeat.
+            let axes = usize::from(limits[0][x.k].unwrap().1 > x.n)
+                + usize::from(limits[1][y.k].unwrap().1 > y.n);
+            if axes > 0 { joint_extra = joint_extra.max((1usize << axes) + 2 * axes); }
         }
     }
     let count = 1 + candidates.len() + refinement + pairs + joint_extra;
     evidence.family_bound = count as u64;
     // Diagnostic storage is independent of statistical multiplicity.
     // Per side: seven sizes per price and one cancel. Pairs include
-    // cancels, plus the joint refinement's 4 corners and 8 singles.
+    // cancels. Retain spare trace storage independently of the search bound.
     const TRACE_ROWS: usize = 2 * (7 * GRID + 1) + (GRID + 1) * (GRID + 1) + 12;
     let mut trace = [([0_i64; 5], None::<[i64; 3]>); TRACE_ROWS];
     let mut traced = 0;

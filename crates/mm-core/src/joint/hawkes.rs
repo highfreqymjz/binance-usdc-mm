@@ -710,6 +710,25 @@ impl Memory {
         memory.validate(p)?;
         Ok(memory)
     }
+    /// Add the conditional mean before a fixed observation origin.
+    /// Leave the observed component untouched for subsequent recursion.
+    pub fn with_decayed_prior(&self, p: &Parameters, origin: f64, prior: &[Vec<f64>]) -> Result<Self> {
+        self.validate(p)?;
+        Self::validate_coordinates(p, prior)?;
+        let age = self.time - origin;
+        if !age.is_finite() || age < 0.0 {
+            return Err("invalid Hawkes prehistory origin".into());
+        }
+        let mut result = self.clone();
+        for (row, means) in result.h.iter_mut().zip(prior) {
+            for ((value, mean), beta) in row.iter_mut().zip(means).zip(&p.beta) {
+                *value += mean * (-beta * age).exp();
+            }
+        }
+        result.validate(p)?;
+        Ok(result)
+    }
+
     pub fn advance(&mut self, p: &Parameters, time: f64) -> Result<()> {
         self.validate(p)?;
         if !time.is_finite() || time < self.time {

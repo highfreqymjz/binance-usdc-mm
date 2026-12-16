@@ -10,15 +10,8 @@ pub struct HistoryError {
     pub compensator_l1: f64,
 }
 
-impl HistoryError {
-    pub fn negligible(self) -> bool {
-        self.memory_l1
-            .max(self.intensity_l1)
-            .max(self.compensator_l1)
-            <= f64::EPSILON
-    }
-}
-
+// Separate bounds for numerical analysis. Memory, intensity and integrated
+// event count have different units and no common absolute admission limit.
 impl Parameters {
     /// N omitted marks, each g <= 1. At fixed k the sum across all
     /// source channels is <= N beta_k exp(-beta_k t). Use the largest

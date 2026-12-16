@@ -22,8 +22,8 @@ const FEE_SLOTS: usize = 256;
 // Distinct legal anchors depend on the observed spread. Each window
 // matches that spread exactly, preserving relative tick offsets.
 pub const GRID: usize = 6;
-/// One source of truth for both live quote prices and the published
-/// off-touch queue diagnostics. Positive ticks improve the quote.
+/// Base anchors shared with depth diagnostics. A duplicate midpoint slot
+/// can carry a separately frozen fee distance. Positive ticks improve.
 pub fn passive_offsets(spread: i64) -> [i64; GRID] {
     let spread = spread.max(1);
     [0, -1, 1, spread / 2, spread - 1, -spread]
@@ -41,6 +41,9 @@ pub struct BookCut {
     /// At most one additional observed price per side, never a new proposal.
     pub working: [Option<i64>; 2],
     pub resting: [bool; 2],
+    /// Old labels have no fee anchor. Never reinterpret a stored queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) fee_distance: Option<std::num::NonZeroU32>,
     pub cancel: Option<u64>,
     pub amend: Option<u64>,
 }
@@ -59,10 +62,34 @@ impl BookCut {
         self.resting[side] = true;
         self.working[side] = (!(0..GRID).any(|k| self.px(side, k) == ticks)).then_some(ticks);
     }
+    /// If half-spread duplicates another anchor, use that slot to observe
+    /// the first outward tick covering both nominal Maker fees for either
+    /// direction. For the costlier sell, spread+d > f*(bid+ask+d).
+    /// Proposal only: rounded fees, markout, service and stress still apply.
+    pub(crate) fn bind_fee_distance(&mut self, rate_millibp: i64) {
+        use crate::contracts::FEE_RATE_DENOMINATOR as den;
+        self.fee_distance = None;
+        let [bid,ask] = self.price;
+        let spread = ask - bid;
+        let offsets = passive_offsets(spread);
+        let f = i128::from(rate_millibp);
+        if !offsets[..3].contains(&offsets[3]) || f <= 0 || f >= den { return; }
+        let gap = f * (i128::from(bid) + i128::from(ask)) - den * i128::from(spread);
+        if gap < 0 { return; }
+        let Ok(d) = u32::try_from(gap / (den - f) + 1) else { return };
+        let n = i64::from(d);
+        if offsets.contains(&-n) || bid <= n || ask.checked_add(n).is_none() { return; }
+        self.fee_distance = std::num::NonZeroU32::new(d);
+    }
+    fn same_anchor(&self, other: &Self, k: usize) -> bool {
+        k != 3 || self.fee_distance == other.fee_distance
+    }
     pub fn px(&self, s: usize, k: usize) -> i64 {
         if k == GRID { return self.working[s].expect("working anchor checked at selection"); }
         let spread = self.price[1].saturating_sub(self.price[0]).max(1);
-        let offset = passive_offsets(spread)[k];
+        let offset = if k == 3 && let Some(d) = self.fee_distance {
+            -i64::from(d.get())
+        } else { passive_offsets(spread)[k] };
         self.price[s].saturating_add(sign(s) * offset)
     }
     // Quantity comes from the last complete L2 observation at this
@@ -376,19 +403,12 @@ fn mismatch(row: &Sample, b: &BookCut, h: u64, lag: u64, release: u64) -> Option
 }
 
 impl super::select::OpeningEvidence {
-    fn observe_label(&mut self, row: &Sample, [h,r]: [u64;2]) {
-        if row.h < h || row.release_ns < r { return; }
-        let clocks = [row.h, row.release_ns];
-        let slot = &mut self.windows[usize::from(clocks != [h,r])];
-        // First minimize total elapsed time, then H. Replacing the whole
-        // accumulator makes the result independent of chronological order.
-        let key = |[a,b]: [u64;2]| (u128::from(a) + u128::from(b),a);
-        if let Some(old) = slot {
-            if key(old.hold_release_ns) < key(clocks) { return; }
-            if old.hold_release_ns != clocks { *slot = None; }
-        }
-        let stats = slot.get_or_insert_with(Default::default);
-        stats.hold_release_ns = clocks;
+    fn observe_label(&mut self, row: &Sample) {
+        let clocks = [row.lag,row.h,row.release_ns];
+        let Some(index) = [self.packet_ns,self.queue_ns].iter()
+            .position(|&label| label == Some(clocks)) else { return };
+        let stats = self.windows[index].get_or_insert_with(Default::default);
+        stats.hold_release_ns = [row.h,row.release_ns];
         stats.rows += 1;
         for s in 0..2 {
             let Some(min) = self.minimum_touch_lots[s] else { continue };
@@ -486,6 +506,23 @@ impl Surface {
             a.print(at, side, price, lots as f64)
         }
     }
+    // Measure age in complete exposures. FIFO by completion time lets
+    // H+R short labels evict all earlier slow labels before the next one
+    // can mature. This ordering reads only clocks and basis compatibility.
+    // Cross products fit u128. Retain original order among survivors.
+    fn eviction_index(&self, now: u64) -> Option<usize> {
+        let mut victim: Option<(usize,u128,u128)> = None;
+        for (i,row) in self.samples.iter().enumerate() {
+            if !row.projected { return Some(i); }
+            let age = u128::from(now.saturating_sub(row.start.at));
+            let span = u128::from(row.h.saturating_add(row.release_ns));
+            if victim.is_none_or(|(_,a,t)| age * t > a * span) {
+                victim = Some((i,age,span));
+            }
+        }
+        victim.map(|v| v.0)
+    }
+
     pub(super) fn has_disjoint_labels(&self, b: &BookCut, h: u64, lag: u64, r: u64) -> bool {
         let mut previous = None;
         for row in &self.samples {
@@ -531,13 +568,14 @@ impl Surface {
                 // spare capacity of the incoming market memory.
                 let row = Arc::new(a.clone());
                 let bytes = row.bytes();
-                if bytes > HISTORY_BYTES {
+                if bytes > HISTORY_BYTES || (!row.projected && self.retained_bytes + bytes > HISTORY_BYTES) {
                     self.dropped = self.dropped.saturating_add(1);
                     self.skipped_capacity = self.skipped_capacity.saturating_add(1);
                     return false;
                 }
                 while self.retained_bytes + bytes > HISTORY_BYTES {
-                    let Some(old) = self.samples.pop_front() else { break };
+                    let Some(index) = self.eviction_index(b.at) else { break };
+                    let old = self.samples.remove(index);
                     self.retained_bytes = self.retained_bytes.saturating_sub(old.bytes());
                     self.unprojected -= usize::from(!old.projected);
                 }
@@ -642,8 +680,7 @@ impl Surface {
             if !row.projected { continue; }
             if let Some(audit) = opening.as_deref_mut()
                 && row.lag == lag && row.start.price[1]-row.start.price[0] == b.price[1]-b.price[0] {
-                let [_,short_h,short_r] = audit.packet_ns.unwrap_or([lag,h,release_ns]);
-                audit.observe_label(row,[short_h,short_r]);
+                audit.observe_label(row);
             }
             if let Some(i) = mismatch(row, &b, h, lag, release_ns) {
                 excluded[i] += 1;
@@ -808,6 +845,8 @@ pub struct Score {
     pub exit_needed: f64,
     pub reverse_fill: f64,
     pub reverse_complete: f64,
+    pub signed_rows: [u32;2],
+    pub signed_mass: [f64;2],
     pub initial_credit: f64,
     pub gain: f64,
     /// Cash in the same units as Economics::wealth, including the
@@ -1195,10 +1234,11 @@ impl Query<'_> {
                 ((a[s].cancel_trace || a[s].change && !a[s].termination && a[s].new.is_none())
                     && a[s].old.is_some_and(|(n,_)| row.cancellation(&row.leg[s][n.k], a[s].cancel_ns).is_none()))
                     || a[s].new.is_some_and(|n| {
+                        if !self.b.same_anchor(&row.start,n.k) { return true; }
                         let level = &row.leg[s][n.k];
                         !level.entries[row.slot(a[s].amend_ns)].identified(level.total, a[s].old.is_some())
                     })
-                    || a[s].old.is_some_and(|(n, _)| row.leg[s][n.k].outside)
+                    || a[s].old.is_some_and(|(n, _)| !self.b.same_anchor(&row.start,n.k) || row.leg[s][n.k].outside)
             }) {
                 return Err("Unknown: entry queue coverage");
             }
@@ -1304,7 +1344,12 @@ impl Query<'_> {
             result.keep_cash += w * (k.net + initial);
             result.gain += w * diff;
             conditional[g] += w * diff;
+            let fill_sign = [g != 0 && diff > 0., g != 0 && diff < 0.];
+            for (mass, active) in result.signed_mass.iter_mut().zip(fill_sign) {
+                if active { *mass += w; }
+            }
             paths.points[idx] = uncertainty::Point {
+                fill_sign,
                 mass: w, influence: diff, filled: g != 0, changed: diff != 0.,
             };
         }
@@ -1489,7 +1534,7 @@ impl Query<'_> {
         for &(row,w) in &self.rows {
             let level = &row.leg[s][leg.k];
             let entry = level.entries[row.slot(if self.b.resting[s] { self.b.amend } else { None })];
-            if !entry.identified(level.total, self.b.resting[s]) {
+            if !self.b.same_anchor(&row.start,leg.k) || !entry.identified(level.total, self.b.resting[s]) {
                 audit.unknown_paths += 1;
                 unknown += w;
                 continue;

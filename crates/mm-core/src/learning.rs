@@ -48,6 +48,9 @@ pub fn execution_increments(before: &State, event: &Event, after: &State) -> Res
                 }
             _ => continue,
         };
+        if !after.learns_command(&intent.command) {
+            continue;
+        }
         let confirmation_receive_ns = command_result_receive_ns(event, *id);
         let direct_response_receive_ns = match event {
             Event::ReceiptObserved { receipt, receive_ns } if receipt.command_id == *id => Some(*receive_ns),
@@ -90,6 +93,9 @@ pub fn execution_increments(before: &State, event: &Event, after: &State) -> Res
                 if old.order != order.order || old.generation != order.generation => (id, order),
             _ => continue,
         };
+        if !after.learns_order(*id) {
+            continue;
+        }
         out.push(json!({
             "kind": "order",
             "seq": seq,
@@ -135,7 +141,7 @@ pub fn command_effect_delay_ns(
     Some([lower.saturating_sub(attempt_ns), upper.checked_sub(attempt_ns)?])
 }
 
-/// Compare the ledger entries of fills in the committed event, including
+/// Compare ledger entries for orders created since BeginWarmup, including
 /// entries in the cold index. A repeated history report can still carry
 /// evidence for a censored label, so the caller receives its raw report too.
 pub fn for_each_committed_fill(
@@ -145,6 +151,9 @@ pub fn for_each_committed_fill(
     mut visit: impl FnMut(&Trade, Option<&Trade>, &Trade, bool),
 ) -> Result<()> {
     let mut observe = |order_id, reported: &Trade, historical| -> Result<()> {
+        if !after.learns_order(order_id) {
+            return Ok(());
+        }
         let Some(booked) = after.ledger.lookup_trade(reported.id)? else {
             return Err("committed fill has no ledger booking".into());
         };

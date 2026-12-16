@@ -207,11 +207,12 @@ impl Learning {
                 return Err("learning record does not follow its observed WAL cut".into());
             }
         }
-        self.control.track_candidate(self.public.incumbent(), before);
-        if matches!(event, Event::BeginWarmup) && self.control.observed().is_some() {
-            // Replay crosses the same boundary as a live launch. No label,
-            // prior fit or Hawkes excitation may leak across it.
-            *self = Self::new(Arc::clone(&self.config))?;
+        if matches!(event, Event::BeginWarmup) {
+            if self.control.observed().is_some() {
+                *self = Self::new(Arc::clone(&self.config))?;
+            }
+        } else if !before.awaiting_previous_model_retirement() {
+            self.control.track_candidate(self.public.incumbent(), before);
         }
         self.control.observe(&self.config, sequence, hash, before, event, after)?;
         self.public.observe(&self.spec, sequence, hash, before, event, after)?;
@@ -1352,7 +1353,17 @@ impl Driver {
     /// the installed economic law), so only its dependencies remain.
     fn awaiting_holds(&self, awaits: Awaits, state: &State) -> bool {
         match awaits {
-            Awaits::MarketLaw => true,
+            Awaits::MarketLaw => state.model.is_none() && self.learning.public.incumbent().is_none(),
+            Awaits::Installation { state_cut, wal_cut } => {
+                state.model.is_none() && state.model_fault.is_none()
+                    && state.session_settled() && state.ledger.missing_fees() == 0
+                    && !self.learning.control.memory_interrupted()
+                    && state.public_trade_bridge.covers(state_cut)
+                    && self.follower.cut().0.checked_sub(wal_cut)
+                        .is_some_and(|lag| lag < Engine::APPENDED_CUTS as u64)
+                    && self.latest.as_ref().is_some_and(|release|
+                        release.snapshot.is_none() && state.clock_ns < release.model.review_at_ns)
+            }
             Awaits::MarketMemory => state.market.as_ref().is_none_or(|m| m.degraded.is_some())
                 && state.control.is_none() && state.ledger.position == 0
                 && state.active_orders().len() == 0 && state.pending_commands().next().is_none(),
@@ -1666,7 +1677,11 @@ impl Driver {
         // over the records: never on the event thread.
         let state = Arc::clone(self.follower.state()?);
         let confirmed = state.position_confirmed && state.health.is_some();
-        if self.learning.failure.is_none() && confirmed
+        // An empty, flat epoch cannot form a release through a known
+        // trade gap. Observation and independent protection keep running.
+        let cold_gap = state.model.is_none() && state.session_settled()
+            && state.ledger.missing_fees() == 0 && state.has_model_input_gap();
+        if self.learning.failure.is_none() && confirmed && !cold_gap
             && let Some(cut) = self.learning.control.observed()
             && cut == self.follower.cut()
         {
@@ -1694,6 +1709,18 @@ impl Driver {
             let awaiting = self.awaiting.is_some_and(|awaits| self.awaiting_holds(awaits, &state));
             let trigger = match &self.solved {
                 None => Some("first"),
+                Some(_) if awaiting && self.awaiting == Some(Awaits::MarketLaw) => None,
+                Some(last) if awaiting && matches!(self.awaiting, Some(Awaits::Installation { .. })) => {
+                    // A changed basis or a new execution obligation matters.
+                    // BBO churn alone cannot install the pending publication.
+                    (last.dependencies.incumbent != dependencies.incumbent
+                        || last.dependencies.order_root != dependencies.order_root
+                        || last.dependencies.booked_trades != dependencies.booked_trades
+                        || last.dependencies.execution != dependencies.execution
+                        || last.dependencies.touch_due != dependencies.touch_due
+                        || (!last.dependencies.candidate_stays && dependencies.candidate_stays))
+                        .then_some("awaited_input")
+                }
                 // Recovery can reform the same memory basis between two
                 // observations. A price-response wait must not suppress
                 // the one solve that renews its prehistory evidence.
