@@ -422,52 +422,33 @@ impl Client {
             }
         }
         let mut params = BTreeMap::new();
-        let (method, path, private) = match query {
-            Query::Mark => {
-                params.insert("symbol".into(), symbol.into());
-                ("GET", "/fapi/v1/premiumIndex", false)
-            }
-            Query::Instruments => ("GET", "/fapi/v1/exchangeInfo", false),
+        // Account restrictions (including TMV) must be read without a
+        // symbol filter, even when trading a single contract.
+        enum Scope { Global, Symbol }
+        use Scope::{Global, Symbol};
+        let (path, private, scope) = match query {
+            Query::Mark => ("/fapi/v1/premiumIndex", false, Symbol),
+            Query::Instruments => ("/fapi/v1/exchangeInfo", false, Global),
             Query::Book => {
-                params.insert("symbol".into(), symbol.into());
                 params.insert("limit".into(), crate::protocol::market::REST_DEPTH_LEVELS.to_string());
-                ("GET", "/fapi/v1/depth", false)
+                ("/fapi/v1/depth", false, Symbol)
             }
-            Query::Account => ("GET", "/fapi/v3/account", true),
-            Query::Positions => {
-                params.insert("symbol".into(), symbol.into());
-                ("GET", "/fapi/v3/positionRisk", true)
-            }
-            Query::OpenOrders => {
-                params.insert("symbol".into(), symbol.into());
-                ("GET", "/fapi/v1/openOrders", true)
-            }
+            Query::Account => ("/fapi/v3/account", true, Global),
+            Query::Positions => ("/fapi/v3/positionRisk", true, Symbol),
+            Query::OpenOrders => ("/fapi/v1/openOrders", true, Symbol),
             Query::Fills => {
-                params.insert("symbol".into(), symbol.into());
                 params.insert("limit".into(), "1000".into());
-                ("GET", "/fapi/v1/userTrades", true)
+                ("/fapi/v1/userTrades", true, Symbol)
             }
-            Query::AccountConfig => ("GET", "/fapi/v1/accountConfig", true),
-            Query::SymbolConfig => {
-                params.insert("symbol".into(), symbol.into());
-                ("GET", "/fapi/v1/symbolConfig", true)
-            }
-            Query::ServerTime => ("GET", "/fapi/v1/time", false),
-            Query::OpenAlgoOrders => {
-                params.insert("symbol".into(), symbol.into());
-                ("GET", "/fapi/v1/openAlgoOrders", true)
-            }
-            Query::LeverageBracket => {
-                params.insert("symbol".into(), symbol.into());
-                ("GET", "/fapi/v1/leverageBracket", true)
-            }
-            // Omit symbol so Binance returns symbol-level indicators and
-            // ACCOUNT-wide indicators such as TMV in one response.
-            Query::ApiTradingStatus => ("GET", "/fapi/v1/apiTradingStatus", true),
-            Query::OrderRateLimit => ("GET", "/fapi/v1/rateLimit/order", true),
-            Query::FundingInfo => ("GET", "/fapi/v1/fundingInfo", false),
+            Query::AccountConfig => ("/fapi/v1/accountConfig", true, Global),
+            Query::SymbolConfig => ("/fapi/v1/symbolConfig", true, Symbol),
+            Query::ServerTime => ("/fapi/v1/time", false, Global),
+            Query::OpenAlgoOrders => ("/fapi/v1/openAlgoOrders", true, Symbol),
+            Query::LeverageBracket => ("/fapi/v1/leverageBracket", true, Symbol),
+            Query::ApiTradingStatus => ("/fapi/v1/apiTradingStatus", true, Global),
+            Query::OrderRateLimit => ("/fapi/v1/rateLimit/order", true, Global),
+            Query::FundingInfo => ("/fapi/v1/fundingInfo", false, Global),
             Query::FundingHistory => {
-                params.insert("symbol".into(), symbol.into());
                 params.insert("limit".into(), "1000".into());
                 if let Some(start) = start_time_ms {
                     params.insert("startTime".into(), start.to_string());
@@ -475,20 +456,19 @@ impl Client {
                 if let Some(end) = end_time_ms {
                     params.insert("endTime".into(), end.to_string());
                 }
-                ("GET", "/fapi/v1/fundingRate", false)
+                ("/fapi/v1/fundingRate", false, Symbol)
             }
             Query::Order => {
-                params.insert("symbol".into(), symbol.into());
-                params.insert(
-                    "origClientOrderId".into(),
-                    client_id.ok_or("missing client order id")?.into(),
-                );
-                ("GET", "/fapi/v1/order", true)
+                params.insert("origClientOrderId".into(), client_id.ok_or("missing client order id")?.into());
+                ("/fapi/v1/order", true, Symbol)
             }
         };
+        if matches!(scope, Symbol) {
+            params.insert("symbol".into(), symbol.into());
+        }
         Ok(PreparedQuery {
             wire: crate::execution::WireRequest {
-                method: method.into(),
+                method: "GET".into(),
                 path: path.into(),
                 parameters: params,
             },
