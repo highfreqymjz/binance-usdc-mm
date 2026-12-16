@@ -205,7 +205,16 @@ impl PartialEq for RuntimeCount {
 /// First loss since the most recent usable posterior or intact pending
 /// computation. This is runtime evidence only, like RuntimeCount.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct FilterLoss(pub Option<&'static str>);
+pub struct FilterLoss(pub Option<&'static str>, pub Option<FilterRefusal>);
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct FilterRefusal {
+    line: u32,
+    visits: usize,
+    remaining: u64,
+    entries: usize,
+    free_states: u64,
+}
 
 impl PartialEq for FilterLoss {
     fn eq(&self, _: &Self) -> bool { true }
@@ -486,7 +495,7 @@ impl ExecutionBelief {
                 && previous.side == fact.side && previous.filled_lots == filled_lots
                 && let Some((now, depth)) = self.depth_ms.zip(others)
                 && now >= job.latest_ms()
-                && (now > job.latest_ms() || depth == job.closing_depth())
+                && (now > job.latest_ms() || depth == job.latest_depth())
             {
                 // A command preparation, duplicate or checkpoint cache
                 // miss does not supply another public event's budget.
@@ -684,6 +693,7 @@ impl ExecutionBelief {
                 filter_loss = FilterLoss::default();
             } else if fact.resting {
                 let refused = work.refusals > refusals_before;
+                if refused && filter_loss.0.is_none() { filter_loss.1 = work.denied; }
                 filter_loss.0.get_or_insert(if self.depth_rebased { "depth_rebased" }
                     else if level.is_none() { "uncovered_level" }
                     else if prior.is_some_and(OrderBelief::removal_pending) {
@@ -916,6 +926,7 @@ impl ExecutionBelief {
                 order.queue_ahead = track.view(track.others_level_lots, &mut work);
             }
             if order.queue_ahead.is_none() {
+                if work.refusals > refusals_before && order.filter_loss.0.is_none() { order.filter_loss.1 = work.denied; }
                 order.filter_loss.0.get_or_insert(if work.refusals > refusals_before {
                     "print_budget"
                 } else { "print_evidence" });
@@ -950,7 +961,7 @@ impl ExecutionBelief {
         if lot <= 0 || !(0.0..=1.0).contains(&allocation) {
             return Err("invalid queue filter probe".into());
         }
-        let mut work = FilterWork { states, retained: 0, work: u64::MAX, charged: 0, refusals: 0, stop: Some(stop), next_stop_check: 0 };
+        let mut work = FilterWork { states, retained: 0, work: u64::MAX, charged: 0, refusals: 0, denied: None, stop: Some(stop), next_stop_check: 0 };
         for side in 0..2 {
             let best = if side == 0 { book.bids.last_key_value() } else { book.asks.first_key_value() };
             let Some((_, &quantity)) = best else { continue };
@@ -1022,7 +1033,7 @@ impl ExecutionBelief {
     /// earlier budget is not replayed without a bound). Returns the entries
     /// formed and whether every expansion completed.
     pub fn queue_filter_work(&self, states: u64, stop: &mut dyn FnMut() -> bool) -> Result<(u64, bool)> {
-        let mut work = FilterWork { states, retained: 0, work: u64::MAX, charged: 0, refusals: 0, stop: Some(stop), next_stop_check: 0 };
+        let mut work = FilterWork { states, retained: 0, work: u64::MAX, charged: 0, refusals: 0, denied: None, stop: Some(stop), next_stop_check: 0 };
         for order in self.orders.values() {
             let Some(track) = &order.queue_track else { continue };
             if track.view(track.others_level_lots, &mut work).is_none() {
@@ -1698,8 +1709,8 @@ impl QueueEntry {
             let Some((settled, added)) = window.settle(odds_at(after.0), work)? else {
                 // The entry bridge is already sealed by the trade watermark.
                 // The remaining tail may contain one unresolved pure removal
-                // followed by unchanged levels. Never omit a later print or
-                // a second change in queue size to fit this representation.
+                // followed by unchanged levels or joins. Never omit a later print or
+                // a second fall to fit this representation.
                 if work.refusals == refusals || !window.prints.is_empty()
                     || !window.before.beyond.is_empty()
                     || prints.last().is_some_and(|p| p.0 > before.0)
@@ -1756,9 +1767,9 @@ pub struct QueueWindow {
 struct RemovalReduction {
     track: QueueTrack,
     window: QueueWindow,
-    // Only unchanged depth cuts may follow the unfinished fall. Keep
-    // their boundaries for tied prints; no additional posterior jobs.
-    identities: Vec<(u64, f64)>,
+    // Unchanged levels and joins behind us preserve rank, but change
+    // the population for future removals. Keep each cut for late prints.
+    identities: Vec<(u64, i64, f64)>,
     cursor: usize,
     low: i64,
     mass: Vec<f64>,
@@ -1771,16 +1782,20 @@ impl RemovalReduction {
     }
 
     fn retain_identity(&mut self, now: u64, depth: i64, odds: f64, work: &mut FilterWork) -> bool {
-        if depth != self.closing_depth() || now < self.latest_ms() { return false; }
-        if now == self.latest_ms() { return true; }
+        if depth < self.latest_depth() || now < self.latest_ms() { return false; }
+        if now == self.latest_ms() { return depth == self.latest_depth(); }
         // The completed track charges each retained cut its full rank
         // support, even though immutable atoms are shared.
         let records = self.mass.len().saturating_add(1)
             .saturating_mul(self.identities.len().saturating_add(1));
         if !work.has_room(records)
             || self.identities.try_reserve(1).is_err() { return false; }
-        self.identities.push((now, odds));
+        self.identities.push((now, depth, odds));
         true
+    }
+
+    fn latest_depth(&self) -> i64 {
+        self.identities.last().map_or_else(|| self.closing_depth(), |cut| cut.1)
     }
 
     fn closing_depth(&self) -> i64 {
@@ -1794,9 +1809,14 @@ impl RemovalReduction {
             || !track.history_has_room(work) { return None; }
         let (low,high) = window.before.survivor_bounds(n,population);
         let width = usize::try_from(high.checked_sub(low)?).ok()?.checked_add(1)?;
-        // Dense, contiguous posteriors only. Do not allocate across a
-        // sparse gap or grow a buffer beyond the event's memory allowance.
-        if width > window.before.atoms.len().saturating_mul(2) { return None; }
+        // A single rank can expand into many survivors. Check actual
+        // gaps between conditional supports, not the output/input ratio.
+        // For sorted a the support is [max(0,a-n), min(a,L-n)].
+        work.admit_cost(0, window.before.atoms.len())?;
+        if window.before.atoms.windows(2).any(|pair| {
+            let end = pair[0].0.min(population - n);
+            (pair[1].0.min(population) - n).max(0) > end.saturating_add(1)
+        }) { return None; }
         // The original marginal is shared with the closing window.
         // Reserve the dense output and one row before starting work.
         work.reserve_scratch(width.checked_mul(2)?, width)?;
@@ -1863,15 +1883,16 @@ impl RemovalReduction {
         track.others_level_lots = Some(self.closing_depth());
         track.depth_ms = Some(self.window.to_ms);
         track.append_window(self.window.clone(), span);
-        for &(to_ms, odds) in &self.identities {
+        for &(to_ms, depth, odds) in &self.identities {
             let from_ms = track.depth_ms?;
-            if to_ms <= from_ms { return None; }
+            if to_ms <= from_ms || depth < track.others_level_lots? { return None; }
             let identity = QueueWindow {
                 frozen_odds: Some(odds), before: track.settled.clone(),
-                removals_before: track.ahead_removals, level_before_lots: self.closing_depth(),
+                removals_before: track.ahead_removals, level_before_lots: track.others_level_lots?,
                 fall_lots: 0, from_ms, to_ms, prints: Vec::new(),
             };
             track.append_window(identity, span);
+            track.others_level_lots = Some(depth);
             track.depth_ms = Some(to_ms);
         }
         track.history_has_room(work).then_some(track)
@@ -2781,6 +2802,7 @@ pub struct FilterWork<'a> {
     charged: u64,
     /// Admissions refused in the event.
     refusals: u64,
+    denied: Option<FilterRefusal>,
     /// The probe's caller-side stop (a CPU-time slice), never set on the
     /// hot path. It is read when the entries formed reach `next_stop_check`,
     /// which then doubles: O(log n) reads for n entries, and an overshoot of
@@ -2793,12 +2815,13 @@ impl<'a> FilterWork<'a> {
     /// The budget of the installed model; without one nothing is admitted.
     pub fn of(budget: Option<super::model::QueueFilterBudget>) -> Self {
         let (states, work) = budget.map_or((0, 0), |budget| (budget.states, budget.work));
-        Self { states, retained: 0, work, charged: 0, refusals: 0, stop: None, next_stop_check: 0 }
+        Self { states, retained: 0, work, charged: 0, refusals: 0, denied: None, stop: None, next_stop_check: 0 }
     }
 
     /// Admit `additional` entries (formed, copied or touched). Every entry
     /// the event forms is counted as live until the event ends — an upper
     /// bound of its peak memory, whatever is dropped before — and as work.
+    #[track_caller]
     fn admit(&mut self, additional: usize) -> Option<()> {
         self.admit_cost(additional, additional)
     }
@@ -2806,12 +2829,14 @@ impl<'a> FilterWork<'a> {
     // Products streamed into a bounded accumulator cost one visit per
     // term and storage only for the accumulator. Probes have no measured
     // work ceiling yet, so retain the physical ceiling per inner loop.
+    #[track_caller]
     fn admit_cost(&mut self, entries: usize, visits: usize) -> Option<()> {
         self.reserve_scratch(entries, visits.max(entries))
     }
 
     // Reserve peak simultaneous storage separately from actual CPU work.
     // Deferred rows and final output pay for visits when performed.
+    #[track_caller]
     fn reserve_scratch(&mut self, entries: usize, visits: usize) -> Option<()> {
         let stopped = self.charged >= self.next_stop_check && self.stop.as_mut().is_some_and(|stop| {
             self.next_stop_check = self.charged.saturating_mul(2).max(1);
@@ -2825,6 +2850,10 @@ impl<'a> FilterWork<'a> {
                 .then_some((total, left, retained))
         });
         let Some((total, left, retained)) = admitted else {
+            self.denied = Some(FilterRefusal {
+                line: std::panic::Location::caller().line(), visits, remaining: self.work,
+                entries, free_states: self.states.saturating_sub(self.retained),
+            });
             self.refusals = self.refusals.saturating_add(1);
             return None;
         };
