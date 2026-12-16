@@ -1156,6 +1156,23 @@ fn proposal(c: &ControlInputs<'_>, a: Proposal, b: &BookCut) -> Result<Candidate
         risk_increasing: risk,
     })
 }
+fn lattice_neighbors(center: [i64;2], lo: [i64;2], hi: [i64;2]) -> impl Iterator<Item=[i64;2]> {
+    (-1i64..=1).flat_map(move |db| (-1i64..=1).filter_map(move |da| {
+        let n = [center[0].checked_add(db)?, center[1].checked_add(da)?];
+        (n != center && (0..2).all(|s| (lo[s]..=hi[s]).contains(&n[s]))).then_some(n)
+    }))
+}
+
+#[test]
+fn joint_stencil_is_bounded_distinct_and_respects_each_axis() {
+    let all: std::collections::BTreeSet<_> = lattice_neighbors([3,5],[1,2],[8,9]).collect();
+    assert_eq!(all.len(), 8);
+    assert!(all.contains(&[2,6]) && !all.contains(&[3,5]));
+    assert_eq!(lattice_neighbors([1,i64::MAX],[1,2],[1,i64::MAX]).collect::<Vec<_>>(),
+        vec![[1,i64::MAX-1]]);
+    assert_eq!(lattice_neighbors([2,2],[2,2],[2,2]).count(),0);
+}
+
 fn charge_refinement(
     work: &mut dyn SolverWork,
     result: &mut Selection,
@@ -1626,19 +1643,26 @@ pub(crate) fn select(
     let mut best_value = 0.;
     let mut economic_value = 0.;
     let mut winning = None;
-    let mut joint_center: Option<([Leg; 2], f64)> = None;
+    // Each price pair owns a size optimum. Indices remain stable when
+    // pairs are sorted by the joint seed value.
+    let mut centers = [[None::<[i64; 2]>; GRID]; GRID];
     let mut joint_rank = [[f64::NEG_INFINITY; GRID]; GRID];
     let mut admitted = [false; TRACE_ROWS];
     // Either command can be the only leg in force throughout the exposure.
     // Price that case once, including its own rejection and release branches.
     let mut singles: [Vec<(Move, Option<(bool,f64)>)>; 2] = [Vec::new(), Vec::new()];
     let mut volume: f64 = 0.;
+    let mut inventory_time = None::<f64>;
     let mut capacity = [None; 3];
     let mut rank = [[f64::NEG_INFINITY; GRID]; 2];
     let mut promising = [[false; GRID]; 2];
     let mut best_rejected = f64::NEG_INFINITY;
     result.coverage.visited = 1;
     let mut knot_count = [0; 2];
+    // Modal positions are shared proposal inputs. The actual scorer
+    // integrates the complete rank law on every price and size.
+    let modal = [0, 1].map(|s| cut.old[s].and_then(|l| cut.queue[s].iter()
+        .max_by(|x, y| x.1.total_cmp(&y.1)).map(|&(z, _)| (l, z))));
     let end = 2 + pairs.len();
     'search: for phase in 0.. {
         if phase == 1 {
@@ -1707,13 +1731,9 @@ pub(crate) fn select(
                 if result.stopped_positive { break 'search; }
                 return Err(reason);
             }
-            let old = [0, 1].map(|s| {
-                cut.old[s].and_then(|l| cut.queue[s].iter()
-                    .max_by(|x, y| x.1.total_cmp(&y.1)).map(|&(z, _)| (l, z)))
-            });
             // Curvature is a proposal only. All comparisons use the full
             // outcome mixture and matched Keep, including opposite fills.
-            let mut sizes = cut.q.joint_sizes(min, hi, old, cut.e);
+            let mut sizes = cut.q.joint_sizes(min, hi, modal, cut.e);
             evidence.price_pairs_refined += 1;
             sizes.push([0, 1].map(|s| reference.clamp(lo[s], hi[s])));
             if let Some(funded) = funded_size(c, &b, min, hi, resting) {
@@ -1750,31 +1770,29 @@ pub(crate) fn select(
             }
             result.coverage.pairs += candidates.len() as u64;
         }
+        // One bounded lattice stencil per priced pair, after every pair
+        // has had its continuous and service-knot proposals. Stream one
+        // stencil at a time. Never walk the lot axis up to the capital cap.
         if phase >= end {
-            // Refine both dimensions around the best joint action even
-            // when Keep or a single action currently wins.
-            if let Some((center, _)) = joint_center {
-                let i = pairs.iter().position(|(_, l)| l.map(|x| x.k) == center.map(|x| x.k))
-                    .ok_or("joint center outside price domain")?;
-                for db in -1i64..=1 {
-                    for da in -1i64..=1 {
-                        let lots = [0, 1].map(|s| center[s].n.saturating_add([db, da][s]));
-                        if visited_sizes[i].contains(&lots) { continue; }
-                        let legs = [0, 1].map(|s| Leg { n: lots[s], ..center[s] });
-                        if (0..2).any(|s| {
-                            let (min, cap, _) = limits[s][legs[s].k].unwrap();
-                            !(min.n..=cap).contains(&lots[s]) || unchanged(s, legs[s])
-                        }) { continue; }
-                        let plan = legs.map(|l| Some(Move::post(l)));
-                        if !seeds.contains(&plan) {
-                            visited_sizes[i].push(lots);
-                            candidates.push(plan);
-                        }
-                    }
+            let i = phase - end;
+            if i > 0 && i >= pairs.len() { break; }
+            if let Some(&(_, legs)) = pairs.get(i)
+                && let Some(center) = centers[legs[0].k][legs[1].k]
+            {
+                if let Err(reason) = charge_refinement(work, result, 1) {
+                    if result.stopped_positive { break 'search; }
+                    return Err(reason);
                 }
+                let hi = [0,1].map(|s| limits[s][legs[s].k].unwrap().1);
+                for lots in lattice_neighbors(center, legs.map(|l| l.n), hi) {
+                    if visited_sizes[i].contains(&lots) { continue; }
+                    let next = [0,1].map(|s| Leg { n: lots[s], ..legs[s] });
+                    if (0..2).any(|s| unchanged(s, next[s])) { continue; }
+                    let plan = next.map(|l| Some(Move::post(l)));
+                    if !seeds.contains(&plan) { candidates.push(plan); }
+                }
+                result.coverage.pairs += candidates.len() as u64;
             }
-            if phase > end && candidates.is_empty() { break; }
-            result.coverage.pairs += candidates.len() as u64;
         }
         if phase == end {
             let previous = candidates.len();
@@ -2123,9 +2141,9 @@ pub(crate) fn select(
                     promising[s][k] |= moments.gain > 0.;
                 }
             } else if let [Some(x), Some(y)] = a.map(|m| m.and_then(|v| v.new)) {
-                joint_rank[x.k][y.k] = joint_rank[x.k][y.k].max(value);
-                if joint_center.is_none_or(|(_, v)| value > v) {
-                    joint_center = Some(([x, y], value));
+                if value > joint_rank[x.k][y.k] {
+                    joint_rank[x.k][y.k] = value;
+                    centers[x.k][y.k] = Some([x.n, y.n]);
                 }
             }
             if bid.is_some() && ask.is_some() {
@@ -2153,17 +2171,20 @@ pub(crate) fn select(
             }
             if !improves { continue; }
             let turnover = moments.maker_notional;
+            let duration = (!moments.unobserved_service.contains(&true)
+                && moments.inventory_lot_seconds.is_finite()).then_some(moments.inventory_lot_seconds);
             let v = Valued { candidate, score };
             if value > best_value
                 || (value == best_value
-                    && c.volume_rate.is_some_and(|v| v > 0.)
-                    && volume.is_finite()
-                    && turnover.is_finite()
-                    && turnover > volume)
+                    && (duration.zip(inventory_time).is_some_and(|(t,prev)| t < prev)
+                        || (duration == inventory_time
+                            && c.volume_rate.is_some_and(|v| v > 0.)
+                            && volume.is_finite() && turnover.is_finite() && turnover > volume)))
             {
                 best_value = value;
                 winning = Some((a, moments));
                 evidence.funding = funding.ok().flatten();
+                inventory_time = duration;
                 volume = turnover;
                 // Preserve the winning row even when the bounded trace filled up.
                 result.coverage.winner = Some(result.coverage.positive_audits.last()

@@ -293,6 +293,9 @@ pub enum Reason {
     LatencyRefillToSend,
     /// … → that side's next order confirmed resting.
     LatencyRefillToResting,
+    LatencyFillToPost,
+    LatencyFillToResting,
+    LatencyRestingSpell,
     /// Start of one driver tick → start of the next.
     LatencyDriverGap,
     /// The ingress queue first left undrained by a turn → first drained again.
@@ -1457,6 +1460,9 @@ latency_stages! {
     RefillToValuation => LatencyRefillToValuation, segment!("refill_to_valuation"),
     RefillToSend => LatencyRefillToSend, segment!("refill_to_send"),
     RefillToResting => LatencyRefillToResting, segment!("refill_to_resting"),
+    FillToPost => LatencyFillToPost, segment!("fill_to_post_send"),
+    FillToResting => LatencyFillToResting, segment!("fill_to_resting"),
+    RestingSpell => LatencyRestingSpell, segment!("confirmed_resting_spell"),
     DriverGap => LatencyDriverGap, segment!("driver_gap"),
     BacklogRecovery => LatencyBacklogRecovery, segment!("backlog_recovery"),
     Holding => HoldingTime, segment!("holding"),

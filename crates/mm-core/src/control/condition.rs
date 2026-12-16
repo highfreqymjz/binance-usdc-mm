@@ -178,9 +178,11 @@ pub(super) fn queue_label(
 ) -> Option<[u64;3]> {
     let stretch = |t: u64, phase: usize, side: usize| {
         let i = channels[side];
-        let lots = counts[phase][i] * moments.lots[i];
-        if !lots.is_finite() || lots <= 0. { return None; }
-        let release = if side == 0 { inventory.saturating_neg() } else { inventory }.max(0);
+        // Account for offsetting inventory before estimating the demand
+        // created by a fill on the other side. Positive means this side
+        // would reduce the current position.
+        let signed = if side == 0 { inventory.saturating_neg() } else { inventory };
+        let release = signed.max(0);
         let (ahead, remaining) = working[side].unwrap_or((depth[side], 0));
         let size = if phase == 1 {
             if remaining > 0 { remaining } else { minimum[side]?.max(release) }
@@ -189,9 +191,12 @@ pub(super) fn queue_label(
                 Some((_, n)) => n,
                 None => minimum[1-side]?,
             };
-            other.saturating_add(release).max(remaining)
+            other.saturating_add(signed).max(remaining)
         };
-        if ahead < 0 || size <= 0 { return None; }
+        if ahead < 0 || size < 0 { return None; }
+        if size == 0 { return Some(t); }
+        let lots = counts[phase][i] * moments.lots[i];
+        if !lots.is_finite() || lots <= 0. { return None; }
         let ns = lag as f64 + (t-lag) as f64 * ((ahead as f64 + size as f64) / lots);
         (ns.ceil() as u64).checked_next_power_of_two().map(|v| v.max(t))
     };
@@ -202,4 +207,16 @@ pub(super) fn queue_label(
     let release = stretch(r,2,0)?.max(stretch(r,2,1)?);
     hold.checked_add(release)?;
     (hold != h || release != r).then_some([lag,hold,release])
+}
+
+#[test]
+fn reverse_clock_nets_existing_inventory_before_extrapolating_queue() {
+    for (q, channels, depth) in [(10,[0,1],[1000,0]),(-10,[1,0],[0,1000])] {
+        let moments = MarkMoments { packet: 1., strength: [1.;2], lots: [1.;2] };
+        // A ten-lot fill can only flatten. The deep opposite queue
+        // affects H, but must not inflate the subsequent R.
+        let clocks = queue_label([1,8,8],depth,1,channels,
+            [[1.;2],[1024.;2],[1.,20.]],moments,[Some(10);2],q,[None;2]);
+        assert_eq!(clocks,None);
+    }
 }

@@ -1203,6 +1203,10 @@ impl Driver {
     ) -> Result<()> {
         use crate::runlog::{Category, Event, Reason};
         let sequence = engine.withdraw_unsent(command_id, now, timeout_ns)?;
+        // An invalidated sibling can leave the opposite side uncovered.
+        // Re-enter the scheduler on the current cut without waiting for
+        // more market data. Never replay the withdrawn command.
+        if let Some(waker) = &self.waker { waker.wake(); }
         let state = engine.state();
         let reason = state.commands.get(&command_id)
             .and_then(|intent| intent.resolved_evidence.as_deref())

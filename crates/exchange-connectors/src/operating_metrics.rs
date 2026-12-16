@@ -716,6 +716,47 @@ impl Totals {
         }
     }
     /// The non-zero totals by field name. A field left out is zero.
+    // Unit ratios are omitted for empty denominators. Flow and wealth
+    // use the same wall-time ledger interval including stop reductions.
+    fn continuous(&self, open: &Wealth, close: &Wealth, out: &mut Vec<(&'static str,i128)>) {
+        let both = self.both_resting_ns;
+        let any = both.saturating_add(self.single_resting_ns);
+        for (key,n,d) in [
+            ("both_resting_ppm",both,self.authorized_ns),
+            ("single_resting_ppm",self.single_resting_ns,self.authorized_ns),
+            ("no_resting_ppm",self.no_resting_ns,self.authorized_ns),
+            ("any_resting_ppm",any,self.authorized_ns),
+            ("flat_both_resting_ppm",self.flat_both_resting_ns,self.flat_authorized_ns),
+            ("inventory_both_resting_ppm",self.inventory_both_resting_ns,self.inventory_authorized_ns),
+            ("reverse_resting_ppm",self.reverse_resting_ns,self.inventory_authorized_ns),
+            ("fills_with_reverse_ppm",self.fills_with_reverse_resting,self.fills_reverse_observed),
+        ] {
+            if d > 0 { out.push((key,i128::from(n)*1_000_000/i128::from(d))); }
+        }
+        let e = &self.economics;
+        if self.booking_read_errors != 0 || open.factor != close.factor || close.factor <= 0 { return; }
+        let scale = close.factor;
+        let per_second = |v:i128,ns:u64| v.checked_mul(1_000_000_000)?.checked_div(i128::from(ns));
+        if e.unflagged_fills == 0 && e.maker_notional_atoms >= 0
+            && let Some(maker) = e.maker_notional_atoms.checked_mul(scale)
+        {
+            for (key,ns) in [("maker_per_second_18",self.elapsed_ns),("maker_per_resting_second_18",any)] {
+                if let Some(rate) = per_second(maker,ns) { out.push((key,rate)); }
+            }
+        }
+        if let Some(delta) = close.marked_18.zip(open.marked_18).and_then(|(b,a)| b.checked_sub(a)) {
+            if let Some(rate) = per_second(delta,self.elapsed_ns) {
+                out.push(("net_wealth_per_second_18",rate));
+            }
+            if let Some(volume) = e.buy_notional_atoms.checked_add(e.sell_notional_atoms)
+                .and_then(|n| n.checked_mul(scale)).filter(|n| *n > 0)
+                && let Some(ppb) = delta.checked_mul(1_000_000_000).and_then(|n| n.checked_div(volume))
+            {
+                out.push(("net_wealth_per_notional_ppb",ppb));
+            }
+        }
+    }
+
     fn fields(&self, out: &mut Vec<(&'static str, i128)>) {
         let mut put = |name: &'static str, value: i128| {
             if value != 0 {
@@ -1137,6 +1178,10 @@ struct SideTrack {
     order: Option<u64>,
     confirmed: bool,
     refill: Option<Refill>,
+    resting_since: Option<u64>,
+    // Latest newly booked fill of the active generation. A partial fill
+    // alone does not create a refill obligation.
+    booked_fill: Option<(u64,u64)>,
     /// The socket handoff of the post that made an order of this side (its
     /// order id and the time), and whether a fill of it was seen.
     sent: Option<(u64, u64)>,
@@ -1861,6 +1906,9 @@ impl OperatingMetrics {
                 fills += 1;
                 match fill {
                     Some(fill) => {
+                        if let Some(id) = trade.order_id {
+                            self.sides[usize::from(fill.side > 0)].booked_fill = Some((id,batch.receive_ns));
+                        }
                         self.fill(state, fill.side, fill.quantity, fill.price, batch.receive_ns, latency);
                         if let (Some(s), Some(already)) = (reverse, resting) {
                             self.each(|t| {
@@ -2027,6 +2075,16 @@ impl OperatingMetrics {
             let track = &mut self.sides[side];
             // The life of an order whose post this run sent: first fill,
             // full fill, or its end without one.
+            if track.order != order || quote != Quote::Resting {
+                if let Some(start) = track.resting_since.take()
+                    && let Some(latency) = latency.as_deref_mut()
+                {
+                    latency.record(Stage::RestingSpell, now_ns.saturating_sub(start));
+                }
+            }
+            if quote == Quote::Resting {
+                track.resting_since.get_or_insert(now_ns);
+            }
             let ended = track.order.filter(|_| track.order != order);
             let ended_filled = ended
                 .and_then(|id| state.orders.get(&id))
@@ -2054,7 +2112,9 @@ impl OperatingMetrics {
             if track.confirmed && track.order != order {
                 let filled = ended_filled;
                 if track.refill.is_none() {
-                    track.refill = Some(Refill { after_fill: filled, since_ns: now_ns, valued: false, sent: false });
+                    let since_ns = track.booked_fill.filter(|&(id,t)| filled && Some(id) == ended && t <= now_ns)
+                        .map_or(now_ns, |(_,t)| t);
+                    track.refill = Some(Refill { after_fill: filled, since_ns, valued: false, sent: false });
                 }
                 let totals = [&mut self.window.sides[side], &mut self.run.sides[side]];
                 for totals in totals {
@@ -2075,6 +2135,7 @@ impl OperatingMetrics {
                 let dt = now_ns.saturating_sub(refill.since_ns);
                 if let Some(latency) = latency.as_deref_mut() {
                     latency.record(Stage::RefillToResting, dt);
+                    if refill.after_fill { latency.record(Stage::FillToResting, dt); }
                 }
                 if refill.after_fill {
                     for totals in [&mut self.run.sides[side], &mut self.window.sides[side]] {
@@ -2606,7 +2667,10 @@ impl OperatingMetrics {
             // A post of the side after its order ended: the engine admits
             // no second order of a side while one is active.
             refill.sent = true;
-            latency.record(Stage::RefillToSend, send_ns.saturating_sub(refill.since_ns));
+            if let Some(dt) = send_ns.checked_sub(refill.since_ns) {
+                latency.record(Stage::RefillToSend, dt);
+                if refill.after_fill { latency.record(Stage::FillToPost, dt); }
+            }
         }
     }
 
@@ -2701,6 +2765,7 @@ impl OperatingMetrics {
         ];
         out.extend_from_slice(&now.levels);
         totals.fields(&mut out);
+        totals.continuous(wealth, &now.wealth, &mut out);
         // A projection at the current reconciled target rate. These are
         // operational opportunity proxies, never actual matched fills.
         if totals.print_gaps == 0 && totals.unclassified_print_atoms == 0 && totals.elapsed_ns > 0 {
@@ -2857,4 +2922,27 @@ impl OperatingMetrics {
         }
         event
     }
+}
+
+#[test]
+fn continuous_coverage_and_economics_use_matching_units() {
+    let mut t = Totals::default();
+    let mut out = Vec::new();
+    let a = Wealth { factor: 10_000_000_000, marked_18: Some(0), ..Default::default() };
+    let b = Wealth { marked_18: Some(-1_000_000_000_000_000), ..a };
+    t.continuous(&a,&b,&mut out);
+    assert!(out.is_empty());
+    t.elapsed_ns = 2_000_000_000;
+    t.authorized_ns = 1_000_000_000;
+    t.both_resting_ns = 400_000_000;
+    t.single_resting_ns = 100_000_000;
+    t.no_resting_ns = 500_000_000;
+    t.economics.maker_notional_atoms = 100_000_000;
+    t.economics.buy_notional_atoms = 100_000_000;
+    t.continuous(&a,&b,&mut out);
+    assert!(out.contains(&("both_resting_ppm",400_000)));
+    assert!(out.contains(&("maker_per_second_18",500_000_000_000_000_000)));
+    assert!(out.contains(&("maker_per_resting_second_18",2_000_000_000_000_000_000)));
+    assert!(out.contains(&("net_wealth_per_notional_ppb",-1_000_000)));
+    assert!(!out.iter().any(|(k,_)| *k=="inventory_both_resting_ppm"));
 }

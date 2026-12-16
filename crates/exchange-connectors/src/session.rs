@@ -569,19 +569,26 @@ impl Session {
     /// Use the single existing worker. While it is busy, the latest state
     /// supersedes intermediate cuts without adding jobs to its inbox.
     pub(crate) fn review_working_orders(&mut self, engine: &mut Engine) -> Result<bool> {
-        let urgent = self.pending_review_source.as_ref().is_some_and(|source| {
-            source.name.starts_with("private/")
-                || (source.name == mm_core::input::PublicStream::BookTicker.source()
-                    && engine.state().active_orders().len() != 0)
-        });
-        if !urgent { return Ok(false); }
+        let Some(source) = self.pending_review_source.as_ref() else { return Ok(false) };
+        let private = source.name.starts_with("private/");
+        let market = source.name.starts_with("public/");
+        if !private && !market { return Ok(false); }
+        // Public bursts coalesce while the single worker is busy. The
+        // end-of-drain poll consumes the newest cut. Never postpone a fill
+        // or a crossed-order check behind public valuation.
+        let protect = private || (engine.state().active_orders().len() != 0
+            && matches!(source.name.as_str(), "public/bookTicker" | "public/depth"));
+        if !protect && self.decision_worker.0.borrow().as_ref()
+            .is_some_and(|worker| worker.submitted_ns.is_some()) {
+            return Ok(false);
+        }
         let at = engine.state().clock_ns;
         let ttl = match self.model.as_ref() {
             Some(config) => Self::cancel_ttl_ns(engine, config)?,
             None => engine.state().config.safety_policy.health_ttl_ms.checked_mul(1_000_000)
                 .ok_or("health ttl overflow")?,
         };
-        engine.prepare_crossed_cancels(ttl, at)?;
+        if protect { engine.prepare_crossed_cancels(ttl, at)?; }
         self.tick_model(engine, at)?;
         Ok(engine.state().pending_commands().any(|(_, intent)| {
             intent.status == mm_core::engine::CommandStatus::Prepared

@@ -2572,6 +2572,14 @@ pub(crate) fn run_claimed(
             if let Some(trace) = driver.as_mut().and_then(crate::driver::Driver::take_send_trace) {
                 operating.note_send(&trace, engine.state(), &mut latency);
             }
+            // The ordinary review preceded this answer. Apply the new
+            // order/position cut to the same scheduler now. An outstanding
+            // prepared sibling, protection or reconciliation keeps priority.
+            if serving && matches!(&tick, Some(Ok(Some(_)))) {
+                let at = engine.state().clock_ns;
+                session.tick_model(&mut engine, at)?;
+                emit_decision_notes(&runlog, &mut session, engine.state(), &mut operating, &mut latency);
+            }
             if let Some(Err(reason)) = tick {
                 runlog.emit(
                     Log::new(Category::Trip, Reason::HaltDriverFailure)
