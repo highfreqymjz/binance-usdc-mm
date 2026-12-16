@@ -4531,14 +4531,6 @@ impl State {
         Ok(features)
     }
 
-    /// Everything the controller reads at `now_ns`, from committed facts.
-    pub fn control_inputs(&self, now_ns: u64) -> Result<ControlInputs<'_>> {
-        let model = self.model.as_deref().ok_or("no installed model")?;
-        let market = self.market.as_ref().ok_or("no market state")?;
-        let account = self.control_account_cut(now_ns)?;
-        self.control_inputs_for_model(model, market, now_ns, &account, None).map(|(inputs, _)| inputs)
-    }
-
     fn control_inputs_for_model(
         &self,
         model: &Model,
