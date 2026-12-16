@@ -953,9 +953,8 @@ impl TradeSize {
         if !second.is_finite() || second <= 0. { return Err("Unknown: trade mark second moment".into()); }
         Ok(Self {mean,second})
     }
-    fn fills(self, mu:f64, ahead:f64, cap:f64) -> Result<[(f64,f64);10], &'static str> {
-        let mut out = [(0.,0.);10];
-        if mu == 0. || cap == 0. { return Ok(out); }
+    fn nodes(self, mu:f64) -> Result<ServiceNodes, &'static str> {
+        if mu == 0. { return Ok(ServiceNodes::default()); }
         let intensity = mu/self.mean;
         let positive = -(-intensity).exp_m1();
         let mean = mu/positive;
@@ -972,9 +971,20 @@ impl TradeSize {
         let nodes = [(-a,u),(-b,v),(0.,8./15.),(b,v),(a,u)]
             .map(|(x,w)|(((x-a)*sigma).exp(),w));
         let norm = nodes.iter().map(|(z,w)| z*w).sum::<f64>();
+        Ok(ServiceNodes(nodes.map(|(z,w)| (1.+excess*(z/norm),positive*w))))
+    }
+}
+
+// The conditional law precedes FIFO and size censoring. Keep one law per
+// path, side and service phase, never a table indexed by quantity or rank.
+#[derive(Default,Clone,Copy)]
+struct ServiceNodes([(f64,f64);5]);
+impl ServiceNodes {
+    fn fills(self, ahead:f64, cap:f64) -> [(f64,f64);10] {
+        let mut out = [(0.,0.);10];
         let mut len = 0;
-        for (z,w) in nodes {
-            let f = (1.+excess*(z/norm)-ahead).clamp(0.,cap);
+        for (lots_available,w) in self.0 {
+            let f = (lots_available-ahead).clamp(0.,cap);
             let frac = f.fract();
             for (lots,share) in [(f.floor(),1.-frac),(f.ceil(),frac)] {
                 if lots == 0. || share == 0. { continue; }
@@ -982,16 +992,17 @@ impl TradeSize {
                     out[len].0 = lots;
                     len += 1;
                 }
-                out[len-1].1 += positive*w*share;
+                out[len-1].1 += w*share;
             }
         }
-        Ok(out)
+        out
     }
 }
 
 #[derive(Default)]
 struct Fees {
     sizes: [TradeSize;2],
+    nodes: [[std::cell::Cell<Option<(f64,ServiceNodes)>>;2];3],
     renewal: Option<Renewal>,
     fresh_limits: [(i64,i64);2],
     // A bad translated quote is local to that side and execution.
@@ -1010,6 +1021,14 @@ struct SweepPoint {
     fee: f64,
 }
 impl Fees {
+    fn service_nodes(&self, phase:usize, side:usize, mu:f64) -> Result<ServiceNodes,&'static str> {
+        let slot = &self.nodes[phase][side];
+        if let Some((key,value)) = slot.get() && key == mu { return Ok(value); }
+        let value = self.sizes[side].nodes(mu)?;
+        slot.set(Some((mu,value)));
+        Ok(value)
+    }
+
     fn can_post(&self, side: usize, lots: f64) -> bool {
         let (min,max) = self.fresh_limits[side];
         lots >= min as f64 && lots <= max as f64
@@ -1499,7 +1518,8 @@ impl Sample {
         } else { 0. };
         if !mu.is_finite() || mu < 0. { return Err("Unknown: reverse service moment"); }
         let ahead = rank.min(prints.cleared.unwrap_or(prints.at));
-        let outcomes = fees.sizes[s].fills(mu,ahead,n)?;
+        let outcomes = if n == 0. || mu == 0. { [(0.,0.);10] }
+            else { fees.service_nodes(i,s,mu)?.fills(ahead,n) };
         let zero = (1.-outcomes.iter().map(|x|x.1).sum::<f64>()).max(0.);
         let anchor = self.settle(fills,actions,e,fees,diagnostic.as_deref_mut()
             .map(|d|(d,mass * zero)),Some(0.))?;
@@ -1622,8 +1642,10 @@ impl Sample {
                     if capacity > 0. && next.volume[s] > 0. {
                         let mu = next.expected[s] * (reached / next.volume[s]);
                         if !mu.is_finite() || mu < 0. { return Err("Unknown: renewal intensity"); }
-                        renewal_p = fees.sizes[s].fills(mu,k,capacity)?.iter()
-                            .map(|(n,p)|p*n/rest).sum::<f64>().min(1.);
+                        // Interpolation preserves the mean. The renewal
+                        // chord needs only that mean, not integer branches.
+                        renewal_p = fees.service_nodes(2,s,mu)?.0.iter()
+                            .map(|(n,p)|p*(n-k).clamp(0.,capacity)/rest).sum::<f64>().min(1.);
                     }
                     // Bound credit by avoided liquidation liability.
                     // Remaining inventory follows the observed signed mark
@@ -1849,7 +1871,10 @@ impl Query {
             .map(|i|TradeSize::from_marks(&law.parameters.channels[i].marks));
         let [bid,ask] = sizes;
         let sizes = [bid?,ask?];
-        for fees in &mut self.fees { fees.sizes = sizes; }
+        for fees in &mut self.fees {
+            fees.sizes = sizes;
+            fees.nodes = Default::default();
+        }
         Ok(())
     }
     pub fn price_fees(
