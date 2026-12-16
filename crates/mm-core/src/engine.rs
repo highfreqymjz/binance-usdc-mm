@@ -4904,7 +4904,7 @@ impl State {
     /// control's applicability (`valid_until_ns`), not the valuation.
     pub fn funding_horizon_from_facts(
         &self, model: &Model, through: &crate::control::model::Watermark,
-        predictions: &[crate::facts::LocalFundingPrediction],
+        predictions: impl Iterator<Item = crate::facts::LocalFundingPrediction>,
     ) -> Result<crate::control::snapshot::HorizonFundingEvidence> {
         let now_ns = self.clock_ns;
         self.reconciled(now_ns)?;
@@ -4967,7 +4967,10 @@ impl State {
                 operating_end_ns = operating_end_ns.min(end);
                 break 'calendar (target.min(end), earliest_ns);
             };
-            for steps in 0u64.. {
+            // Request each supported node at most once. The terminal
+            // None identifies the first settlement outside cash evidence.
+            for (index, prediction) in predictions.map(Some).chain(std::iter::once(None)).enumerate() {
+                let steps = index as u64;
                 if steps > 0 {
                     let target_ms = forecast.next_funding_ms.checked_add(steps.checked_mul(cadence).ok_or("Funding calendar overflow")?)
                         .ok_or("Funding calendar overflow")?;
@@ -4984,7 +4987,7 @@ impl State {
                 }
                 let target_ms = forecast.next_funding_ms.checked_add(steps.checked_mul(cadence).ok_or("Funding calendar overflow")?)
                     .ok_or("Funding calendar overflow")?;
-                let Some(prediction) = predictions.get(steps as usize).filter(|prediction| prediction.target_ms == target_ms
+                let Some(prediction) = prediction.filter(|prediction| prediction.target_ms == target_ms
                     && crate::control::model::is_sha256(&prediction.evidence_sha256))
                 else {
                     // The first settlement without cash evidence: the
@@ -5005,9 +5008,9 @@ impl State {
                     settlement_ms: target_ms,
                     earliest_ns: window.0, latest_ns: window.1, rate,
                     point_rate: prediction.point_rate,
-                    cash: Arc::clone(&prediction.cash),
+                    cash: prediction.cash,
                     point_data_weight: prediction.point_data_weight,
-                    rate_evidence_sha256: prediction.evidence_sha256.clone(),
+                    rate_evidence_sha256: prediction.evidence_sha256,
                 };
                 calendar.push(settlement);
             }

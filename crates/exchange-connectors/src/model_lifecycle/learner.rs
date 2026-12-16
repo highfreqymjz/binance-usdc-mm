@@ -3216,6 +3216,7 @@ impl FundingForecastCalibration {
                 own = errors;
             }
         }
+        if step != 0 && own.2.is_empty() { return None; }
         let between = (!moments.is_empty()).then(|| (moments.iter().sum::<f64>() / moments.len() as f64).max(0.0));
         let within = (own.0.len() >= 2).then(|| variance(&own.0));
         let weight = match (within, between) {
@@ -3236,19 +3237,22 @@ impl FundingForecastCalibration {
     /// order. Each settlement needs its own prediction: the list stops at
     /// the first one without, and that settlement bounds each release's
     /// internal disposal end T_g (`Engine::funding_horizon_from_facts`).
-    fn predictions(&self, state: &State, through: &Watermark) -> Vec<mm_core::facts::LocalFundingPrediction> {
-        let mut predictions = Vec::new();
-        let (Some(forecast), Some(history)) = (
-            state.funding_forecast.as_ref(),
-            state.funding_history.as_ref().filter(|history| history.complete),
-        ) else { return predictions };
-        let Some(lead_band) = forecast.lead_ms().filter(|&lead| lead > 0).map(u64::ilog2) else { return predictions };
-        for step in 0u64.. {
-            let Some(point) = self.point(state, through, step, lead_band) else { break };
-            let Some(prediction) = Self::prediction(state, forecast, history, through, &point) else { break };
-            predictions.push(prediction);
-        }
-        predictions
+    fn predictions<'a>(&'a self, state: &'a State, through: &'a Watermark)
+        -> impl Iterator<Item = mm_core::facts::LocalFundingPrediction> + 'a
+    {
+        let facts = state.funding_forecast.as_ref()
+            .zip(state.funding_history.as_ref().filter(|h| h.complete))
+            .and_then(|(forecast, history)| Some((forecast, history, forecast.lead_ms()?.checked_ilog2()?)));
+        // Step k requires a contiguous run of at least k+1 matched
+        // settlements in this band. Only step zero has a venue forecast
+        // of its own. Calendar regularity supplies no rate observations.
+        let count = facts.and_then(|(_, _, band)| self.scored.get(&band))
+            .map_or(1, |pairs| pairs.len().max(1));
+        (0..count).map_while(move |step| {
+            let (forecast, history, band) = facts?;
+            let point = self.point(state, through, step as u64, band)?;
+            Self::prediction(state, forecast, history, through, &point)
+        }).fuse()
     }
 
     /// One settlement's prediction: the point law and its support. The
@@ -4653,7 +4657,7 @@ impl QuotePublisher {
                 let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
                 let funding_predictions = current.funding_forecast_calibration.predictions(state, &through);
                 let elapsed_ns = || u64::try_from(solve_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                let funding = state.funding_horizon_from_facts(m, &through, &funding_predictions);
+                let funding = state.funding_horizon_from_facts(m, &through, funding_predictions);
                 let cover = funding.as_ref().ok().and_then(|scope| scope.operating_end_ns.checked_sub(state.clock_ns));
                 let official_mark = funding.as_ref().map_err(Clone::clone).and_then(|scope|
                     local_mark_risk(official_mark, state, m, &through, scope.operating_end_ns));
