@@ -254,7 +254,7 @@ fn verify_lock(file: &File, authority: &Path) -> Result<()> {
 struct ReadinessWriter {
     proof: Readiness,
     lock: File,
-    published: Option<File>,
+    published: Option<(File, Heartbeat)>,
     validity_ns: u64,
 }
 impl ReadinessWriter {
@@ -305,6 +305,25 @@ impl ReadinessWriter {
                 .min(primary.valid_until_ns)
                 .min(preflight.valid_until_ns),
         };
+        // Poll takeover on every turn. Replacing a locked file with
+        // exactly the same coverage only creates fsync load and read races.
+        // No extension of a lease or preflight is inferred from this cache.
+        if let Some((file, old)) = &self.published
+            && old.primary == *primary
+            && old.preflight_started_ns == preflight.started_ns
+            && old.preflight_valid_until_ns == preflight.valid_until_ns
+            && old.valid_until_ns == heartbeat.valid_until_ns
+            && old.valid_until_ns > sample.upper_ns
+        {
+            let held = file.metadata().map_err(|e| e.to_string())?;
+            let path = readiness_path(&self.proof.authority, ".watchdog.ready");
+            if std::fs::symlink_metadata(path).is_ok_and(|named| {
+                named.is_file() && named.nlink() == 1
+                    && (named.dev(), named.ino()) == (held.dev(), held.ino())
+            }) {
+                return Ok(());
+            }
+        }
         let bytes = serde_json::to_vec(&heartbeat).map_err(|e| e.to_string())?;
         if bytes.len() as u64 > READINESS_BYTES {
             return Err("oversized watchdog heartbeat".into());
@@ -327,12 +346,13 @@ impl ReadinessWriter {
         file.write_all(&bytes)
             .and_then(|_| file.sync_all())
             .map_err(|e| e.to_string())?;
+        verify_lock(&self.lock, &self.proof.authority)?;
         std::fs::rename(
             &temporary,
             readiness_path(&self.proof.authority, ".watchdog.ready"),
         )
         .map_err(|e| e.to_string())?;
-        self.published = Some(file);
+        self.published = Some((file, heartbeat));
         Ok(())
     }
     fn invalidate(&mut self) {

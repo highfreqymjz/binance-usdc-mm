@@ -223,8 +223,22 @@ impl ExitPath {
         )
     }
 }
+/// A fresh Post's observed FIFO service increment. Use the last book
+/// available before the print, never a later book that saw its outcome.
+/// Shared by every size proposal. Fixed storage keeps retention independent
+/// of the number of fills and the sign of their subsequent price changes.
+#[derive(Default, Debug, Clone, Copy, Serialize, Deserialize)]
+struct ServiceStep {
+    age_ns: u64,
+    midpoint: f64,
+    lots: f64,
+    side: u8,
+    anchor: u8,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Sample {
+    service: [ServiceStep; EXPOSURE_STEPS],
     exits: [ExitPath; 2],
     start: BookCut,
     end: BookCut,
@@ -343,14 +357,23 @@ impl Sample {
             self.last = book.clone()
         }
     }
-    fn print(&mut self, now: u64, s: usize, p: i64, n: f64) {
+    fn print(&mut self, now: u64, s: usize, p: i64, n: f64, midpoint: f64) {
         let age = now.saturating_sub(self.start.at);
         if age < self.h {
             for k in 0..self.start.anchors(s) {
                 let l = &mut self.leg[s][k];
                 let px = self.start.px(s,k);
+                let track = self.arrival[0] && l.entries[0].queue.is_some();
+                let prior = if track { l.entries[0].fill(l.total) } else { 0. };
                 if (px-p)*sign(s) > 0 { l.clear(self.arrival); l.total.through += n; }
                 else if p == px { l.total.at += n; }
+                else { continue; }
+                if track {
+                    let lots = l.entries[0].fill(l.total) - prior;
+                    if lots > 0. && let Some(step) = self.service.iter_mut().find(|x| x.lots == 0.) {
+                        *step = ServiceStep { age_ns: age, midpoint, lots, side: s as u8, anchor: k as u8 };
+                    }
+                }
             }
         } else if age < self.h.saturating_add(self.release_ns) && self.exit_arrival {
             let l = &mut self.release[s];
@@ -503,7 +526,7 @@ impl Surface {
         }
         for a in Arc::make_mut(&mut self.active) {
             a.advance(at, &self.last);
-            a.print(at, side, price, lots as f64)
+            a.print(at, side, price, lots as f64, self.last.mid())
         }
     }
     // Measure age in complete exposures. FIFO by completion time lets
@@ -523,15 +546,6 @@ impl Surface {
         victim.map(|v| v.0)
     }
 
-    pub(super) fn has_disjoint_labels(&self, b: &BookCut, h: u64, lag: u64, r: u64) -> bool {
-        let mut previous = None;
-        for row in &self.samples {
-            if !row.projected || mismatch(row,b,h,lag,r).is_some() { continue; }
-            if previous.is_some_and(|t| row.start.at.saturating_sub(t) >= h+r) { return true; }
-            previous = Some(row.start.at);
-        }
-        false
-    }
     #[cfg(test)]
     pub fn observe(&mut self, b: BookCut, origin: Option<(u64,u64,u64)>,
         memory: Vec<Vec<f64>>, law: &super::model::MarketLaw,
@@ -628,6 +642,7 @@ impl Surface {
         } else {
             let x = Self::coordinates(&b);
             let mut sample = Sample {
+                service: Default::default(),
                 exits: Default::default(),
                 start: b.origin(),
                 end: Default::default(),
@@ -837,10 +852,16 @@ pub struct Economics {
 }
 #[derive(Default, Clone, Copy, Debug)]
 pub struct Score {
-    /// Entry spread before fees. Gross less spread is markout when flat.
+    /// Entry spread relative to the decision midpoint, before fees.
     pub entry_spread: f64,
     pub maker_paid: f64,
     pub movement: f64,
+    /// Fresh Post only. Signed entry edge at service, subsequent move to H
+    /// and latency, weighted by the actual partial lots on this path.
+    pub service_edge: [f64;2],
+    pub service_move: [f64;2],
+    pub service_age_ns: [f64;2],
+    pub unobserved_service: [bool;2],
     pub reverse_maker: f64,
     pub exit_needed: f64,
     pub reverse_fill: f64,
@@ -1021,6 +1042,29 @@ impl Sample {
     fn fills(&self, actions: [Action; 2]) -> Fills {
         array::from_fn(|s| actions[s].filled(self, s))
     }
+    fn attribute_service(&self, score: &mut Score, action: Action, side: usize, lots: f64, w: f64) {
+        if lots <= 0. || score.unobserved_service[side] { return; }
+        let Some(leg) = action.new.filter(|_| action.change && action.old.is_none()) else {
+            score.unobserved_service[side] = true;
+            return;
+        };
+        let price = self.start.px(side, leg.k) as f64;
+        let mut left = lots;
+        for step in &self.service {
+            if step.lots == 0. { break; }
+            if step.side as usize != side || step.anchor as usize != leg.k { continue; }
+            let take = left.min(step.lots);
+            let signed = w * take * sign(side) as f64;
+            score.service_edge[side] += signed * (step.midpoint - price);
+            score.service_move[side] += signed * (self.end.mid() - step.midpoint);
+            score.service_age_ns[side] += w * take * step.age_ns as f64;
+            left -= take;
+            if left == 0. { return; }
+        }
+        // A truncated trace must not turn into a partial or zero markout.
+        score.unobserved_service[side] = true;
+    }
+
     fn cash(
         &self,
         fills: Fills,
@@ -1317,6 +1361,7 @@ impl Query<'_> {
                 continue;
             };
             for i in 0..2 {
+                row.attribute_service(&mut result, a[i], i, v[i], w);
                 result.fills[i] += w * f64::from(v[i] > 0.);
                 result.lots[i] += w * v[i];
                 result.mark[i] += w * v[i] * (row.end.mid() - row.start.mid());
@@ -1680,7 +1725,7 @@ mod tests {
         surface.observe(b.clone(), Some((8, 2, 8)), Vec::new(), &crate::control::surface::fixture_law(), |_, _| Some(2));
         let mut row = surface.active[0].clone();
         row.advance(3, &b);
-        row.print(4, 0, 99, 3.);
+        row.print(4, 0, 99, 3., b.mid());
         row.advance(17, &b);
         row
     }

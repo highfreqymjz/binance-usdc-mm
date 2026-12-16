@@ -241,12 +241,13 @@ fn minimum_touch(b: &BookCut, contract: &crate::contracts::Contract) -> [Option<
 }
 
 #[allow(clippy::too_many_arguments)]
-fn condition_cut(
+fn condition_cut<'a>(
     b: &mut BookCut, m: &Model, memory: &[Vec<f64>], features: &[f64],
     clocks: [Option<u64>; 3], mut opening: Option<&mut super::select::OpeningEvidence>,
-    decision: Option<(&Surface, &ControlInputs<'_>, Option<u64>)>,
+    decision: Option<(&'a Surface, &ControlInputs<'_>, Option<u64>)>,
     minimum: [Option<i64>;2],
-) -> Result<OriginClocks> {
+) -> Result<(OriginClocks, Option<(Query<'a>, [usize;5])>)> {
+    let mut selected = None;
     let law = &m.market;
     let params = &law.parameters;
     let (base, rates) = super::condition::intensities(law, memory, features)?;
@@ -272,7 +273,6 @@ fn condition_cut(
         && c.inventory_lots == 0 && c.orders.is_empty() && c.pending.is_empty()
         && c.reductions.is_empty() && c.depth.full()
         && validate_clocks(c.now_ns,lag,h,r,c.funding_review_limit_ns,c.earliest_funding_ns,until).is_ok()
-        && surface.has_disjoint_labels(b,h,lag,r)
         && let Ok(next) = crate::joint::response::conditional_marks(params,memory,&base,
             [lag,h,r],moments.packet,moments.strength)
         && next[2].iter().all(|&v| v >= moments.packet)
@@ -281,7 +281,15 @@ fn condition_cut(
         let mut probe = b.clone();
         probe.qr = qr;
         let x = Surface::coordinates(&probe);
-        if surface.window_at(probe,h,lag,r,&mut [0;5],x,None).is_ok_and(|q| q.time_blocks() >= 2) {
+        let mut excluded = [0;5];
+        let mut audit = opening.as_deref().copied();
+        if let Ok(q) = surface.window_at(probe,h,lag,r,&mut excluded,x,audit.as_mut())
+            && q.time_blocks() >= 2
+        {
+            if let (Some(output), Some(input)) = (opening.as_deref_mut(), audit) {
+                output.windows = input.windows;
+            }
+            selected = Some((q, excluded));
             horizon_ns = h;
             release = r;
             counts = next;
@@ -298,7 +306,7 @@ fn condition_cut(
     b.qr = super::condition::coordinates(
         counts, lag, horizon_ns, moments, [buy, sell], *imbalance,
     )?;
-    Ok(((horizon_ns, lag, release),queue))
+    Ok((((horizon_ns, lag, release),queue),selected))
 }
 pub(crate) fn external_book(
     book: &crate::facts::Book,
@@ -366,7 +374,7 @@ pub(crate) fn origin_clocks(
     contract: &crate::contracts::Contract,
 ) -> Result<OriginClocks> {
     let minimum = minimum_touch(b,contract);
-    condition_cut(b, model, memory, features, command_clocks(model), None, None, minimum)
+    condition_cut(b, model, memory, features, command_clocks(model), None, None, minimum).map(|(clocks, _)| clocks)
 }
 struct Cut<'a> {
     horizon: u64,
@@ -483,7 +491,7 @@ fn prepare<'a>(
             o.observed_post_refusal_pico = basis.rejection_share.and_then(fixed);
         }
     }
-    let ((h,l,release),_) = condition_cut(&mut b,m,&c.memory_h,
+    let (((h,l,release),_), selected) = condition_cut(&mut b,m,&c.memory_h,
         c.features.as_deref().ok_or("Unknown: features")?,clocks,evidence.opening.as_mut(),
         Some((surface,c,fee_until_ns)),minimum)?;
     evidence.clocks_ns = Some([l,h,release]);
@@ -512,7 +520,16 @@ fn prepare<'a>(
     if !surface.bound_to(&m.market) {
         return Err("Unknown: valuation law differs from projected market".into());
     }
-    let window = surface.window_at(b, h, l, release, &mut exclusions, x, evidence.opening.as_mut());
+    // Reuse the normalized queue measure. Its probe ran on this exact
+    // flat cut, before operation availability finalized the command clocks.
+    let window = match selected {
+        Some((mut q, counts)) => {
+            q.b = b;
+            exclusions = counts;
+            Ok(q)
+        }
+        None => surface.window_at(b, h, l, release, &mut exclusions, x, evidence.opening.as_mut()),
+    };
     evidence.match_excluded = exclusions.map(|count| count as u64);
     // One matched path is evidence of coverage even when variance
     // cannot be estimated. Weighted support is reported separately.
@@ -871,6 +888,10 @@ impl Cut<'_> {
                         result.reverse_complete += w * score.reverse_complete;
                         for i in 0..2 {
                             result.signed_mass[i] += w * score.signed_mass[i];
+                            result.service_edge[i] += w * score.service_edge[i];
+                            result.service_move[i] += w * score.service_move[i];
+                            result.service_age_ns[i] += w * score.service_age_ns[i];
+                            result.unobserved_service[i] |= w > 0. && score.unobserved_service[i];
                             result.lots[i] += w * score.lots[i];
                             result.mark[i] += w * score.mark[i];
                         }
@@ -915,7 +936,7 @@ impl Cut<'_> {
                 if baseline.is_some() && ranks > 1 {
                     let mut rank_score = Score { gain: conditional, ..Score::default() };
                     self.q.column(&by_rank, &mut rank_score)?;
-                    let error = rank_score.sampling * rank_scale;
+                    let error = support_error(&rank_score, rank_scale)?;
                     rank_bounds[0] = rank_bounds[0].min(conditional - error);
                     rank_bounds[1] = rank_bounds[1].max(conditional + error);
                 }
@@ -935,11 +956,21 @@ impl Cut<'_> {
         Ok(result)
     }
 }
+/// Deleting the only contributing block ties Keep. Include zero once,
+/// without multiplying this structural bound by the search penalty.
+fn support_error(score: &Score, scale: f64) -> Result<f64> {
+    let statistical = score.sampling * scale;
+    if !statistical.is_finite() || statistical < 0. || !score.gain.is_finite() {
+        return Err("Unknown: invalid statistical error".into());
+    }
+    Ok(if score.gain_blocks < 2 { statistical.max(score.gain.abs()) } else { statistical })
+}
+
 /// Without a calibrated ambiguity set for the probabilities of the
 /// observed ranks, use their convex hull. Keep the endpoints distinct:
 /// a large upside tail cannot invalidate a positive worst-case floor.
 fn apply_rank_envelope(score: &mut Score, ranks: Option<[f64;2]>) -> Result<()> {
-    let search = score.sampling * score.multiplier;
+    let search = support_error(score, score.multiplier)?;
     score.error = search;
     score.upper_error = search;
     if let Some([lo,hi]) = ranks {
@@ -958,7 +989,7 @@ fn apply_rank_envelope(score: &mut Score, ranks: Option<[f64;2]>) -> Result<()> 
 
 #[test]
 fn rank_bounds_preserve_positive_floor_and_charge_sampling_only_once() {
-    let mut score = Score {gain: 2., sampling: 0.25, multiplier: 2., ..Default::default()};
+    let mut score = Score {gain: 2., gain_blocks: 2, sampling: 0.25, multiplier: 2., ..Default::default()};
     apply_rank_envelope(&mut score,Some([1.,10.])).unwrap();
     let interval = score_interval(&score).unwrap();
     assert!(interval.lower > 0. && interval.lower <= 1. && interval.upper >= 10.);
@@ -1098,6 +1129,12 @@ fn candidate_audit(index: usize, plan: [i64;4], m: &Score, interval: Interval, l
     let verdict = economic_verdict(m, interval.lower, independent);
     let ratio = |a: f64, b: f64| if b > 0. { fixed(a / b) } else { None };
     CandidateAudit {
+        service_by_side: std::array::from_fn(|i| {
+            if m.unobserved_service[i] || m.lots[i] <= 0. { return None; }
+            let ns = (m.service_age_ns[i] / m.lots[i]).round();
+            if !ns.is_finite() || ns < 0. || ns >= i64::MAX as f64 { return None; }
+            Some([ratio(m.service_edge[i],m.lots[i])?, ratio(m.service_move[i],m.lots[i])?, ns as i64])
+        }),
         signed_fill_rows: Some(m.signed_rows),
         signed_fill_mass_pico: Some(m.signed_mass.map(fixed)),
         touch_coverage_pico: None,
@@ -1138,7 +1175,7 @@ fn audit_separates_net_cash_from_advantage_and_non_atomic_legs() {
 
 fn attribution(score: &Score) -> Option<[i64;7]> {
     let values = [score.gain, score.sampling, score.fifo,
-        (score.error - score.fifo - score.sampling).max(0.),
+        score.sampling * (score.multiplier - 1.).max(0.),
         score.marked_gain, score.stress, score.remaining].map(|x| (x*1e12).round());
     values.iter().all(|x| x.abs() < i64::MAX as f64).then(|| values.map(|x| x as i64))
 }

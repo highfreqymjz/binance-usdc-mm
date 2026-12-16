@@ -210,13 +210,9 @@ impl Column {
                 *x /= norm;
             }
         }
-        // Removing the sole contributing block leaves Keep exactly tied.
-        // Apply this support check to each rank as well as the mixture.
-        score.sampling = if score.gain_blocks < 2 {
-            result.se.max(score.gain.abs())
-        } else {
-            result.se
-        };
+        // This is the estimated SE. Support is a separate bound applied
+        // after search calibration, for each rank and for the mixture.
+        score.sampling = result.se;
         Ok(result)
     }
     fn distance(&self, other: &Self) -> f64 {
@@ -386,7 +382,7 @@ mod tests {
     }
 
     #[test]
-    fn rank_and_mixture_need_more_than_one_gain_block() {
+    fn single_contributing_block_preserves_measured_error() {
         let paths = [
             Point {
                 mass: 0.75,
@@ -403,7 +399,8 @@ mod tests {
             ..Score::default()
         };
         Column::measure(&paths, &[0, 1], 2, &mut score).unwrap();
-        assert_eq!(score.sampling, 0.5);
+        assert_eq!(score.gain_blocks, 1);
+        assert_eq!(score.sampling, 0.);
     }
 
     #[test]

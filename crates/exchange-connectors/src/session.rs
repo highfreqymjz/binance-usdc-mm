@@ -2216,16 +2216,21 @@ impl DecisionWorker {
                 while let Ok(DecisionJob { state, core_cut, cut_ns, ingress_receive_ns, cut_available_at }) = inbox.recv() {
                     // Yield time for durable application before the cut
                     // expires. Queueing already spent counts against it.
-                    let now_ns = clock.and_then(DecisionClock::now_ns).unwrap_or(cut_ns).max(cut_ns);
-                    let budget = if state.model.is_some() {
-                        let freshness = state.market_applicable_until_ns(cut_ns).saturating_sub(now_ns);
-                        ceiling.saturating_sub(now_ns - cut_ns).min(freshness / 2)
-                    } else {
-                        0
-                    };
-                    mm_core::control::select::EVENT_THREAD_COMPUTE_BUDGET_NS.with(|cell| cell.set(budget));
                     let started = std::time::Instant::now();
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let now_ns = match clock {
+                            Some(clock) => clock.now_ns().ok_or("Unknown: decision clock overflow")?,
+                            None => cut_ns,
+                        };
+                        let wait = now_ns.checked_sub(cut_ns).ok_or("Unknown: decision clock regressed")?;
+                        let remaining = ceiling.checked_sub(wait).filter(|ns| *ns > 0)
+                            .ok_or("Unknown: decision queue consumed the compute budget")?;
+                        let freshness = state.market_applicable_until_ns(cut_ns).saturating_sub(now_ns);
+                        let budget = remaining.min(freshness / 2);
+                        if budget == 0 {
+                            return Err("Unknown: market coverage expired in the decision queue".into());
+                        }
+                        mm_core::control::select::EVENT_THREAD_COMPUTE_BUDGET_NS.with(|cell| cell.set(budget));
                         with_solver_memory(|| state.decide(cut_ns, core_cut, check_solver_memory))
                     })).unwrap_or_else(|_| Err("decision worker panicked".into()));
                     let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -2268,6 +2273,13 @@ impl DecisionWorker {
         ingress_receive_ns: Option<u64>,
         clock: Option<DecisionClock>,
     ) -> Result<()> {
+        // The scheduler timestamp may precede a long ingress batch. Date
+        // this immutable snapshot at submission, preserving receipt times
+        // and the original due time. Core rechecks all source expiries.
+        let cut_ns = match clock {
+            Some(clock) => clock.now_ns().ok_or("decision submission clock overflow")?.max(cut_ns),
+            None => cut_ns,
+        };
         let cut_available_at = clock.and_then(|clock| clock.instant_at_ns(cut_ns));
         self.jobs.send(DecisionJob { state, core_cut, cut_ns, ingress_receive_ns, cut_available_at })
             .map_err(|_| "decision worker stopped")?;

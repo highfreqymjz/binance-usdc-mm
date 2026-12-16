@@ -1428,7 +1428,11 @@ pub struct CandidateAudit {
     pub signed_fill_rows: Option<[u32;2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signed_fill_mass_pico: Option<[Option<i64>;2]>,
-    /// Conditional markout in ticks per filled lot (bid, ask), P(exit needed),
+    /// Bid/ask fresh Post conditional on modeled FIFO fills. Signed edge
+    /// at service and service-to-H move (pico ticks/lot), mean age (ns).
+    /// Missing when no fill or the complete service trace is unavailable.
+    pub service_by_side: [Option<[i64;3]>;2],
+    /// Signed origin-to-H move per filled lot (bid, ask), P(exit needed),
     /// P(any reverse fill | needed), P(full release | needed), gain/SE,
     /// stress drag on utility and net cash over Keep. Each scaled by 1e12.
     #[serde(default, skip_serializing_if = "Option::is_none")]
