@@ -618,8 +618,8 @@ pub(crate) fn per_window(window_ms: u64, period_ms: u64) -> Result<u64> {
         .ok_or_else(|| "invalid request period or window overflow".into())
 }
 
-/// One post-fill read and one new snapshot if its private cursors
-/// changed. The driver uses this same cap for virtual scheduling debt.
+/// Shared post-fill and conflicted-snapshot advances. The driver
+/// uses this same cap for virtual scheduling debt.
 pub(crate) const LIGHT_ADVANCES: u64 = 2;
 
 /// Count accelerated starts against every applicable request pool.

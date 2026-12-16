@@ -507,7 +507,7 @@ impl ExecutionBelief {
                     let state = Arc::make_mut(&mut job);
                     if state.retain_cut(now, depth, removal_ahead_odds, &mut work) {
                         if state.step(&mut work,participants)? {
-                            match state.finish(self.continuous_prints,&mut work)? {
+                            match state.finish(self.continuous_prints,&mut work,None)? {
                                 ReductionEnd::Settled(track) => {
                                     queue_ahead = Some(track.settled.clone());
                                     queue_track = Some(*track);
@@ -661,7 +661,7 @@ impl ExecutionBelief {
                         if fact.effect_confirmed {
                             queue_entry = None;
                             if job.step(&mut work, participants)? {
-                                match job.finish(self.continuous_prints,&mut work)? {
+                                match job.finish(self.continuous_prints,&mut work,None)? {
                                     ReductionEnd::Settled(track) => {
                                         queue_ahead = Some(track.settled.clone());
                                         queue_track = Some(*track);
@@ -811,43 +811,8 @@ impl ExecutionBelief {
                 ordinary_lots: u64::try_from(lots).ok()?,
             }))
         };
-        // A strictly later print cannot change a preceding depth-only
-        // integral. Finish it within this print's budget before applying
-        // service once below. Ties, late evidence and incomplete ranks
-        // cannot be treated as a known pre-print queue.
-        let interrupted = |o: &OrderBelief| o.deferred.is_some()
-            && o.side == -aggressor && o.price_ticks == price_ticks;
-        let mut started = None;
-        if self.orders.values().any(interrupted) {
-            started = super::inventory::thread_cpu_ns();
-            for order in Arc::make_mut(&mut self.orders).values_mut().filter(|o| interrupted(o)) {
-                let Some(mut job) = order.deferred.take() else { continue };
-                let before = work.refusals;
-                let later = self.print_ms.is_some_and(|t| t > job.latest_ms());
-                if later && order.resting && ordinary_lots.is_some_and(|n| n > 0)
-                    && service.is_some() && resting_best_ticks.is_some()
-                    && job.can_resume(&mut work)
-                {
-                    let pending = Arc::make_mut(&mut job);
-                    if pending.step(&mut work,1)?
-                        && let ReductionEnd::Settled(track) = pending.finish(self.continuous_prints,&mut work)?
-                    {
-                        order.queue_ahead = Some(track.settled.clone());
-                        order.queue_track = Some(*track);
-                        continue;
-                    }
-                }
-                order.filter_evaluations.0 = order.filter_evaluations.0.saturating_add(1);
-                if work.refusals > before {
-                    order.filter_refusals.0 = order.filter_refusals.0.saturating_add(1);
-                    if order.filter_loss.0.is_none() { order.filter_loss.1 = work.denied; }
-                }
-                order.filter_loss.0.get_or_insert(if later { "print_before_completion" }
-                    else { "print_overlaps_removal" });
-            }
-        }
         let touched = |order: &OrderBelief| order.resting && order.side == -aggressor
-            && order.price_ticks == price_ticks && order.queue_track.is_some();
+            && order.price_ticks == price_ticks && (order.queue_track.is_some() || order.deferred.is_some());
         let entering = |order: &OrderBelief| order.side == -aggressor
             && ((order.price_ticks == price_ticks && order.queue_entry.is_some())
                 || order.amend_entry.as_ref().is_some_and(|(_, price, _)| *price == price_ticks));
@@ -879,14 +844,33 @@ impl ExecutionBelief {
                 }
             }
         }
-        if !self.orders.values().any(touched) {
-            self.record_expansion(started, work.charged);
-            return Ok(());
-        }
-        let started = started.or_else(super::inventory::thread_cpu_ns);
+        if !self.orders.values().any(touched) { return Ok(()); }
+        let started = super::inventory::thread_cpu_ns();
         for order in Arc::make_mut(&mut self.orders).values_mut().filter(|order| touched(order)) {
             let refusals_before = work.refusals;
             'order: {
+                if let Some(mut job) = order.deferred.take() {
+                    let Some((ms, lots, p)) = print_ms.zip(ordinary_lots)
+                        .and_then(|(ms,n)| allocation(order,n).map(|p| (ms,n,p)))
+                        .filter(|&(_,n,p)| n > 0 && (0.0..=1.0).contains(&p))
+                        else { break 'order };
+                    let end = job.latest_ms();
+                    // The newest boundary owns a tie only if its fall
+                    // covers the print. Otherwise normal pending service
+                    // applies after this cut, exactly as on a settled track.
+                    let inside = ms < end || (ms == end && lots <= job.latest_fall());
+                    if !job.can_resume(&mut work) { break 'order; }
+                    let pending = Arc::make_mut(&mut job);
+                    let corrected = inside.then_some((ms,lots,p));
+                    if !(inside && ms <= pending.window.to_ms) && !pending.step(&mut work,1)? {
+                        break 'order;
+                    }
+                    let ReductionEnd::Settled(track) = pending.finish(self.continuous_prints,&mut work,corrected)?
+                        else { break 'order };
+                    order.queue_ahead = Some(track.settled.clone());
+                    order.queue_track = Some(*track);
+                    if inside { break 'order; }
+                }
                 if order.queue_track.as_ref().is_some_and(|track| track.reached) {
                     // Reached orders remain at risk up to the remaining size.
                     // Already reported executions must not serve them twice.
@@ -1907,6 +1891,12 @@ impl RemovalReduction {
         self.cuts.last().map_or_else(|| self.closing_depth(), |cut| cut.1)
     }
 
+    fn latest_fall(&self) -> i64 {
+        let Some(&(_, depth, _)) = self.cuts.last() else { return self.window.fall_lots };
+        let previous = self.cuts.iter().rev().nth(1).map_or_else(|| self.closing_depth(), |cut| cut.1);
+        (previous-depth).max(0)
+    }
+
     fn closing_depth(&self) -> i64 {
         self.window.level_before_lots - self.window.fall_lots
     }
@@ -1965,35 +1955,57 @@ impl RemovalReduction {
         Ok(())
     }
 
-    fn finish(&mut self, span: Option<(u64,u64)>, work: &mut FilterWork) -> Result<ReductionEnd> {
-        let Some(atoms) = self.mass.atoms() else { return Ok(ReductionEnd::Lost) };
+    fn finish(&mut self, span: Option<(u64,u64)>, work: &mut FilterWork,
+        mut correction: Option<Print>) -> Result<ReductionEnd> {
         let mut track = self.track.clone();
-        track.settled = QueueBelief { atoms, beyond: Default::default() };
-        track.settled.normalize_atoms();
-        let (expected_lots,slope_lots) = self.moments;
-        track.ahead_removals = self.window.removals_before.plus(AheadRemovals {
-            expected_lots, slope_lots, slope_log_odds_lots: slope_lots*self.window.frozen_odds.ok_or("missing deferred odds")?.ln(),
-        });
         track.others_level_lots = Some(self.closing_depth());
         track.depth_ms = Some(self.window.to_ms);
-        track.append_window(self.window.clone(), span);
+        let correcting = correction.is_some();
+        if let Some(print) = correction {
+            track.printed_lots = track.printed_lots.saturating_add(print.1);
+        }
+        if let Some(print) = correction.filter(|p| p.0 <= self.window.to_ms) {
+            // The fall was not pure. Discard its partial integral, keep
+            // every earlier cut until the affected suffix has been rebuilt.
+            if work.admit(self.cuts.len().saturating_add(1)).is_none() { return Ok(ReductionEnd::Lost); }
+            track.append_window(self.window.clone(),None);
+            if !track.replay_print(print,work)? { return Ok(ReductionEnd::Lost); }
+            correction = None;
+        } else {
+            if self.cursor != self.window.before.atoms.len() { return Ok(ReductionEnd::Lost); }
+            let Some(atoms) = self.mass.atoms() else { return Ok(ReductionEnd::Lost) };
+            track.settled = QueueBelief { atoms, beyond: Default::default() };
+            track.settled.normalize_atoms();
+            let (expected_lots,slope_lots) = self.moments;
+            track.ahead_removals = self.window.removals_before.plus(AheadRemovals {
+                expected_lots, slope_lots, slope_log_odds_lots: slope_lots*self.window.frozen_odds.ok_or("missing deferred odds")?.ln(),
+            });
+            track.append_window(self.window.clone(), span);
+        }
         for (i,&(to_ms, depth, odds)) in self.cuts.iter().enumerate() {
             let Some((from_ms, level)) = track.depth_ms.zip(track.others_level_lots)
                 else { return Ok(ReductionEnd::Lost) };
             if to_ms <= from_ms || depth < 0 { return Ok(ReductionEnd::Lost); }
-            let window = QueueWindow {
+            let mut window = QueueWindow {
                 frozen_odds: Some(odds), before: track.settled.clone(),
                 removals_before: track.ahead_removals, level_before_lots: level,
                 fall_lots: (level - depth).max(0), from_ms, to_ms, prints: Vec::new(),
             };
-            if depth < level {
+            if let Some(print) = correction.filter(|p| p.0 <= to_ms) {
+                if print.0 <= from_ms || (print.0 == to_ms && !window.covers(print.1)) {
+                    return Ok(ReductionEnd::Lost);
+                }
+                window.prints.push(print);
+                correction = None;
+            }
+            if depth < level || !window.prints.is_empty() {
                 let refusals = work.refusals;
                 if let Some((law, added)) = window.settle(odds, work)? {
                     track.settled = law;
                     track.settled.cap(depth);
                     track.ahead_removals = track.ahead_removals.plus(added);
                 } else {
-                    if work.refusals == refusals { return Ok(ReductionEnd::Lost); }
+                    if correcting || work.refusals == refusals { return Ok(ReductionEnd::Lost); }
                     let Some(mut next) = Self::start(&track, window, work)
                         else { return Ok(ReductionEnd::Lost) };
                     // Never recurse or retain a second accumulator. Each
@@ -2011,7 +2023,7 @@ impl RemovalReduction {
             track.others_level_lots = Some(depth);
             track.depth_ms = Some(to_ms);
         }
-        Ok(if track.history_has_room(work) { ReductionEnd::Settled(Box::new(track)) }
+        Ok(if correction.is_none() && track.history_has_room(work) { ReductionEnd::Settled(Box::new(track)) }
             else { ReductionEnd::Lost })
     }
 }

@@ -1147,12 +1147,12 @@ impl Driver {
             start.virtual_ns = now.max(last.virtual_ns.checked_add(refresh)
                 .ok_or("light schedule overflow")?);
             // Virtual starts are spaced by d. Real starts in W therefore
-            // fit in W + LIGHT_ADVANCES*d. Reserve the final advance for
-            // a conflicted booking, never for a second unrelated fill.
+            // fit in W + LIGHT_ADVANCES*d. New confirmed fills and a
+            // conflicted read draw from the same bounded advances.
             let debt = start.virtual_ns - now;
             let limit = crate::binance_request_load::LIGHT_ADVANCES.checked_mul(refresh)
                 .ok_or("light refresh advance overflow")?;
-            if debt > limit || (!periodic && start.reason == LightReason::Booked && debt > refresh) {
+            if debt > limit {
                 return Ok(None);
             }
         }
