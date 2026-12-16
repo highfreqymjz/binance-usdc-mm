@@ -155,10 +155,10 @@ pub struct Status {
     /// CPU ns per queue filter entry the budget in force divides by (the
     /// probe's batch mean); None before a probe measured it.
     pub queue_filter_ns_per_entry: Option<f64>,
-    /// The P99 of the rest of an event's application (the last window of
-    /// `Stage::ApplyBesidesQueueFilter`), and the one-event time share the
-    /// filter gets from it: observed interval capped by admission less P99, admission alone before it is
-    /// measured, None when nothing is left.
+    /// Mean residual throughput and non-filter P99 are measured on
+    /// the same records. The smaller of throughput room and ceiling
+    /// minus P99 governs the expansion, with no work at zero room.
+    pub queue_filter_throughput_room_ns: Option<u64>,
     pub queue_filter_other_apply_p99_ns: Option<u64>,
     pub queue_filter_share_ns: Option<u64>,
     /// Events whose queue filter budget refused an order's expansion
@@ -409,6 +409,7 @@ impl Lifecycle {
                 execution_surface: None,
                 queue_filter_states_binding: 0,
                 queue_filter_ns_per_entry: None,
+                queue_filter_throughput_room_ns: None,
                 queue_filter_other_apply_p99_ns: None,
                 queue_filter_share_ns: None,
                 queue_filter_refusals: 0,
@@ -1078,8 +1079,10 @@ impl Lifecycle {
         self.status.installed_fill_tilt = state.model.as_ref().map(|model| model.execution.price_residual);
         self.status.queue_filter_states_binding = resource_pressure::queue_filter_states_binding();
         self.status.queue_filter_ns_per_entry = resource_pressure::queue_filter_ns_per_unit();
-        self.status.queue_filter_other_apply_p99_ns = crate::runlog::apply_besides_queue_filter_p99_ns();
-        self.status.queue_filter_share_ns = resource_pressure::queue_filter_share_ns(self.status.queue_filter_other_apply_p99_ns);
+        let window = crate::runlog::application_window();
+        self.status.queue_filter_throughput_room_ns = window.map(|w| w.throughput_room_ns);
+        self.status.queue_filter_other_apply_p99_ns = window.map(|w| w.other_p99_ns);
+        self.status.queue_filter_share_ns = resource_pressure::queue_filter_share_ns(window);
         // At most a few orders are tracked: one pass, no allocation.
         self.status.queue_filter_refusals = resource_pressure::queue_filter_refusals();
         self.status.queue_filter_evaluations = resource_pressure::queue_filter_evaluations();

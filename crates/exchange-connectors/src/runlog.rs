@@ -1503,22 +1503,19 @@ impl Stage {
     }
 }
 
-/// Mean wall time available per applied record in the last active
-/// window. Count all applied records, even before FIFO CPU calibration.
-static APPLICATION_INTERVAL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-pub(crate) fn application_interval_ns() -> Option<u64> {
-    APPLICATION_INTERVAL_NS.load(std::sync::atomic::Ordering::Acquire).checked_sub(1)
+/// One closed window. Throughput and tail latency constrain different
+/// resources, so never subtract a percentile from a mean arrival interval.
+#[derive(Clone, Copy)]
+pub(crate) struct ApplicationWindow {
+    pub throughput_room_ns: u64,
+    pub other_p99_ns: u64,
 }
 
-/// The P99 (ns) of `Stage::ApplyBesidesQueueFilter` in the last closed
-/// window that recorded it, plus one; 0 while none did. Read by the Learner
-/// for the queue filter budget's share of the application budget.
-static APPLY_BESIDES_QUEUE_FILTER_P99: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static APPLICATION_WINDOW: std::sync::Mutex<Option<ApplicationWindow>> =
+    std::sync::Mutex::new(None);
 
-/// `APPLY_BESIDES_QUEUE_FILTER_P99`: None until a window measured it.
-pub(crate) fn apply_besides_queue_filter_p99_ns() -> Option<u64> {
-    APPLY_BESIDES_QUEUE_FILTER_P99.load(std::sync::atomic::Ordering::Acquire).checked_sub(1)
+pub(crate) fn application_window() -> Option<ApplicationWindow> {
+    *APPLICATION_WINDOW.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Ingress records drained per loop turn. The largest batch of a window is a
@@ -1703,17 +1700,23 @@ impl Latency {
         let mut operating = operating;
         let applied = self.stages[Stage::SessionApply as usize].count;
         if applied != 0 {
-            let interval = self.started.elapsed().as_nanos() / u128::from(applied);
-            APPLICATION_INTERVAL_NS.store(u64::try_from(interval).unwrap_or(u64::MAX).saturating_add(1),
-                std::sync::atomic::Ordering::Release);
+            let other = &self.stages[Stage::ApplyBesidesQueueFilter as usize];
+            let elapsed = self.started.elapsed().as_nanos();
+            let room = if applied == other.count {
+                elapsed.saturating_sub(other.sum) / u128::from(applied)
+            } else { 0 };
+            // Event processing must never wait on a status reader.
+            if let Ok(mut latest) = APPLICATION_WINDOW.try_lock() {
+                *latest = Some(ApplicationWindow {
+                    throughput_room_ns: u64::try_from(room).unwrap_or(u64::MAX),
+                    other_p99_ns: other.quantile(990),
+                });
+            }
         }
-        for (i, (stage, reason, segment)) in STAGES.iter().enumerate() {
+        for (i, (_, reason, segment)) in STAGES.iter().enumerate() {
             let h = std::mem::take(&mut self.stages[i]);
             if h.count == 0 {
                 continue;
-            }
-            if matches!(stage, Stage::ApplyBesidesQueueFilter) {
-                APPLY_BESIDES_QUEUE_FILTER_P99.store(h.quantile(990).saturating_add(1), std::sync::atomic::Ordering::Release);
             }
             if let (Some(segment), Some(event)) = (segment, operating.as_mut()) {
                 event.values.extend([

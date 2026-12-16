@@ -3927,7 +3927,7 @@ fn queue_filter_budget_at(
 ) -> Option<mm_core::control::model::QueueFilterBudget> {
     use mm_core::control::inventory::thread_cpu_ns;
     use super::resource_pressure;
-    let other_apply_p99_ns = crate::runlog::apply_besides_queue_filter_p99_ns();
+    let window = crate::runlog::application_window();
     // Both probes are bounded alike: by the live entries the memory admits
     // and by one event's share of the observed interval (admission ceiling before that
     // share is measured). The Core reads `stop` each time the entries formed
@@ -3936,7 +3936,7 @@ fn queue_filter_budget_at(
         u64::try_from(mm_core::control::model::QueueFilterBudget::bytes_per_state()).ok()
             .filter(|bytes| *bytes > 0).map(|bytes| memory / bytes)
     });
-    let slice_ns = resource_pressure::queue_filter_share_ns(other_apply_p99_ns);
+    let slice_ns = resource_pressure::queue_filter_share_ns(window);
     // Each probe times itself on this thread's CPU clock: entries formed
     // over the time spent, complete or not.
     let timed = |probe: &mut dyn FnMut(&mut dyn FnMut() -> bool) -> mm_core::Result<(u64, bool)>| -> Option<(u64, u64, bool)> {
@@ -3968,7 +3968,7 @@ fn queue_filter_budget_at(
         resource_pressure::record_queue_filter_probe(units, cpu_ns);
     }
     let counts = state.execution.filter_counts().map(|(key, refusals, evaluations)| (*key, refusals, evaluations));
-    resource_pressure::queue_filter_budget(other_apply_p99_ns, published, counts)
+    resource_pressure::queue_filter_budget(window, published, counts)
 }
 
 /// The public service layer to publish (#801 C1): the installed layer while

@@ -506,14 +506,14 @@ pub(crate) fn ingress_description() -> String {
         ingress.used[0], ingress.used[1], ingress.peak[1], ingress.recent)
 }
 
-/// Sustained throughput under the driver's protection ceiling.
-fn remaining_share(ceiling: u64, interval: Option<u64>, other: Option<u64>) -> Option<u64> {
-    interval.unwrap_or(ceiling).min(ceiling).checked_sub(other.unwrap_or(0)).filter(|&ns| ns > 0)
-}
-
-pub(crate) fn queue_filter_share_ns(other_apply_p99_ns: Option<u64>) -> Option<u64> {
-    remaining_share(APPLICATION_CEILING.load(std::sync::atomic::Ordering::Acquire),
-        crate::runlog::application_interval_ns(), other_apply_p99_ns)
+/// Enforce the single-event tail ceiling independently of sustainable
+/// throughput. Before the first active window only the driver ceiling exists.
+pub(crate) fn queue_filter_share_ns(window: Option<crate::runlog::ApplicationWindow>) -> Option<u64> {
+    let ceiling = APPLICATION_CEILING.load(std::sync::atomic::Ordering::Acquire);
+    let share = window.map_or(ceiling, |w| {
+        ceiling.saturating_sub(w.other_p99_ns).min(w.throughput_room_ns)
+    });
+    (share > 0).then_some(share)
 }
 
 /// The queue filter budget a model is published with (#819), from measured
@@ -547,14 +547,14 @@ pub(crate) fn queue_filter_share_ns(other_apply_p99_ns: Option<u64>) -> Option<u
 /// it and the budget stays. None when the rest of an event's application
 /// leaves the queue filter no time.
 pub(crate) fn queue_filter_budget(
-    other_apply_p99_ns: Option<u64>,
+    window: Option<crate::runlog::ApplicationWindow>,
     published: Option<mm_core::control::model::QueueFilterBudget>,
     counts: impl Iterator<Item = (mm_core::joint::control::OrderKey, u64, u64)>,
 ) -> Option<mm_core::control::model::QueueFilterBudget> {
     use mm_core::control::model::QueueFilterBudget;
     let bytes = u64::try_from(QueueFilterBudget::bytes_per_state()).ok().filter(|b| *b > 0)?;
-    let share_ns = queue_filter_share_ns(other_apply_p99_ns);
-    let measured_share = other_apply_p99_ns.is_some();
+    let share_ns = queue_filter_share_ns(window);
+    let measured_share = window.is_some();
     let form = |(ns, states): &(ProbeCost, Moments)| -> Option<QueueFilterBudget> {
         let share_ns = share_ns?;
         let ns_mean = ns.mean();
