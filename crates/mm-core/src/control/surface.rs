@@ -403,7 +403,11 @@ impl Sample {
         if self.start.cancel == Some(t) { return level.before_cancel; }
         None
     }
-    fn depth(&mut self, now: u64, mut quantity: impl FnMut(usize, i64) -> Option<i64>) {
+    fn depth(&mut self, now: u64, quantity: impl FnMut(usize, i64) -> Option<i64>) {
+        self.depth_at(now, quantity, BookCut::px)
+    }
+    fn depth_at(&mut self, now: u64, mut quantity: impl FnMut(usize, i64) -> Option<i64>,
+        price: impl Fn(&BookCut, usize, usize) -> i64) {
         let age = now.saturating_sub(self.start.at);
         if age >= self.h + self.release_ns { return; }
         for s in 0..2 {
@@ -411,7 +415,7 @@ impl Sample {
                 let l = &mut self.release[s];
                 let next = quantity(s, self.end.price[s]);
                 for k in 0..self.start.anchors(s) {
-                    let px = self.start.px(s, k);
+                    let px = price(&self.start,s,k);
                     let level = &mut self.leg[s][k];
                     let size = if px == self.end.price[s] { next } else { quantity(s, px) };
                     level.tail.carry_outside |= size.is_none();
@@ -427,7 +431,7 @@ impl Sample {
             }
             for k in 0..self.start.anchors(s) {
                 let l = &mut self.leg[s][k];
-                let next = quantity(s, self.start.px(s,k));
+                let next = quantity(s, price(&self.start,s,k));
                 if next.is_none() {
                     l.outside = true;
                     for i in 0..2 {
@@ -503,11 +507,16 @@ impl Sample {
         }
     }
     fn print(&mut self, now: u64, s: usize, p: i64, n: f64, midpoint: f64, ordered: bool) {
+        self.print_at(now, s, p, n, midpoint, ordered, BookCut::px)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn print_at(&mut self, now: u64, s: usize, p: i64, n: f64, midpoint: f64, ordered: bool,
+        price: impl Fn(&BookCut, usize, usize) -> i64) {
         let age = now.saturating_sub(self.start.at);
         if age < self.h {
             for k in 0..self.start.anchors(s) {
                 let l = &mut self.leg[s][k];
-                let px = self.start.px(s,k);
+                let px = price(&self.start,s,k);
                 let through = if s == 0 { p < px } else { p > px };
                 if !through && p != px { continue; }
                 l.before_trade(self.arrival,through,ordered);
@@ -521,7 +530,7 @@ impl Sample {
         } else if age < self.h.saturating_add(self.release_ns) {
             let l = &mut self.release[s];
             for k in 0..self.start.anchors(s) {
-                self.leg[s][k].tail.record_carry(age - self.h, s, p, self.start.px(s, k), n, ordered);
+                self.leg[s][k].tail.record_carry(age - self.h, s, p, price(&self.start,s,k), n, ordered);
             }
             l.volume[1] += n;
             if !self.exit_arrival { return; }

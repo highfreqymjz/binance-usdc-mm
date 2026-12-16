@@ -607,7 +607,15 @@ fn prepare(
     b.working = [None; 2];
     b.resting = [false; 2];
     for order in c.orders.iter().filter(|o| !o.reduce_only && o.remaining_lots > 0) {
-        b.bind_working(usize::from(order.side < 0), order.price_ticks);
+        let s = usize::from(order.side < 0);
+        // No historical reconstruction can supply missing current FIFO evidence.
+        if !c.depth.ladder(s) && !(c.depth.touch()[s] && order.price_ticks == b.price[s])
+            && !order.queue_track.as_ref().is_some_and(|track| track.reached)
+        {
+            evidence.depth_omitted[s] += 1;
+            return Err("Unknown: existing FIFO lacks aligned level".into());
+        }
+        b.bind_working(s, order.price_ticks);
     }
     let minimum = minimum_touch(&b,c.contract);
     if let Some(o) = &mut evidence.opening {
@@ -761,12 +769,6 @@ fn prepare(
             .find(|&k| b.px(s, k) == o.price_ticks && (k == GRID - 1 && b.working[s].is_some()
                 || k < GRID - 1 && !(0..k).any(|i| b.px(s, i) == o.price_ticks)))
             .ok_or("Unknown: working price outside evidence")?;
-        if !c.depth.ladder(s) && !(c.depth.touch()[s] && o.price_ticks == b.price[s])
-            && !o.queue_track.as_ref().is_some_and(|track| track.reached)
-        {
-            evidence.depth_omitted[s] += 1;
-            return Err("Unknown: existing FIFO lacks aligned level".into());
-        }
         old[s] = Some(Leg {
             k,
             n: o.remaining_lots,

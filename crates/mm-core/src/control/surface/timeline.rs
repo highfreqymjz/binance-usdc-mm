@@ -233,11 +233,11 @@ impl Timeline {
         }
         let cancel = b.cancel.filter(|&t| t < h);
         let amend = b.amend.filter(|&t| t < h);
+        let mut observed = None;
         if let Ok(slot) = cache.try_lock()
             && let Some(view) = slot.as_ref()
             && view.boundary.ptr_eq(&boundary)
             && Arc::ptr_eq(&view.row.origin_memory, &r.origin_memory)
-            && view.law.ptr_eq(&Arc::downgrade(self.law.as_ref()?))
             && [view.row.lag, view.row.h, view.row.release_ns] == key
             && view.row.start.structure == b.structure
             && view.row.start.fee_distance == b.fee_distance
@@ -245,7 +245,13 @@ impl Timeline {
             && view.row.start.cancel == cancel
             && view.row.start.amend == amend
         {
-            return Some(view.row.clone());
+            if view.law.ptr_eq(&Arc::downgrade(self.law.as_ref()?)) {
+                return Some(view.row.clone());
+            }
+            // The exact origin, endpoint, anchors and command boundaries
+            // still identify the same public path under a parameter update.
+            // Only Hawkes coordinates have to be projected again.
+            observed = Some(view.row.clone());
         }
         let remapped: [bool; 2] = std::array::from_fn(|s|
             b.working[s].is_some() && r.start.working[s] != working[s]);
@@ -278,9 +284,21 @@ impl Timeline {
         row.start.structure = b.structure;
         row.start.fee_distance = b.fee_distance;
         row.start.working = working;
-        if (0..2).any(|s| (0..row.start.anchors(s)).any(|k| row.start.px(s,k)<=0)) {
-            return None;
+        if let Some(public) = observed {
+            let mut projected = public.as_ref().clone();
+            projected.x = row.x;
+            projected.start.qr = row.start.qr;
+            return self.store_interval(cache,boundary,projected);
         }
+        // Relative price offsets are frozen over the entire interval.
+        let mut prices = [[0;super::GRID];2];
+        for (s,side) in prices.iter_mut().enumerate() {
+            for (k,px) in side.iter_mut().enumerate().take(row.start.anchors(s)) {
+                *px = row.start.px(s,k);
+                if *px <= 0 { return None; }
+            }
+        }
+        let price = |_: &BookCut,s:usize,k:usize| prices[s][k];
         row.start.cancel = cancel;
         row.start.amend = amend;
         row.end = Default::default();
@@ -304,11 +322,9 @@ impl Timeline {
                 break;
             }
             match entry.as_ref() {
-                Event::Trade(_, s, p, n, ordered) => row.print(t, *s, *p, *n as f64, book.mid(),*ordered),
+                Event::Trade(_, s, p, n, ordered) => row.print_at(t, *s, *p, *n as f64, book.mid(),*ordered,price),
                 Event::Frame(frame, depth, ..) => {
-                    row.depth(t, |s, p| {
-                        level_quantity(frame,depth,s,p)
-                    });
+                    row.depth_at(t, |s,p| level_quantity(frame,depth,s,p), price);
                     // Missing working-price coverage is absorbing during
                     // the holding interval. No later depth can repair it.
                     if let Some(s) = (0..2).find(|&s| remapped[s] && row.leg[s][super::GRID - 1].outside) {
@@ -327,6 +343,10 @@ impl Timeline {
                 row.release[s].volume[i] = (self.prefix[limit][s] - self.prefix[offset][s]) as f64;
             }
         }
+        self.store_interval(cache,boundary,row)
+    }
+
+    fn store_interval(&self, cache: &Mutex<Option<View>>, boundary: Weak<Event>, row: Sample) -> Option<Arc<Sample>> {
         let row = Arc::new(row);
         // Frames and their derived views have independent budgets.
         // Clones held by overlapping readers share the same reservation.
