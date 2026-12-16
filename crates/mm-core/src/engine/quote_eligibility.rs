@@ -37,7 +37,17 @@ impl State {
         &self, action: &Action, market: &MakerMarket, model: &Model,
         obligations: Option<Obligations<'_>>,
     ) -> Result<()> {
-        let Some((side, ticks)) = self.quote_side_price(action)? else { return Ok(()) };
+        let (side, ticks, post) = match action {
+            Action::Post { key, side, price, .. } => {
+                let entry = model.queue_filter_budget.is_some_and(|budget| budget.states >= 4);
+                (i64::from(*side), *price, entry.then_some(key))
+            }
+            Action::Amend { key, price, .. } => {
+                let order = self.orders.get(&key.id).ok_or("unknown amend order")?;
+                (order.order.side, *price, None)
+            }
+            Action::Cancel { .. } | Action::Reduce { .. } => return Ok(()),
+        };
         if !self.config.mandate.allows_side(side) {
             return Err("risk mandate does not authorize quoting this side".into());
         }
@@ -52,9 +62,7 @@ impl State {
         {
             return Err("Unknown: FIFO entry cannot be recorded at this cut".into());
         }
-        let post = match action { Action::Post { key,.. } => Some(key), _ => None };
-        self.passive_quote_eligibility_from(side, price, market, obligations, post.filter(|_|
-            model.queue_filter_budget.is_some_and(|budget| budget.states >= 4)))?;
+        self.passive_quote_eligibility_from(side, price, market, obligations, post)?;
         Self::price_band_gate(side, price, market)
     }
     /// Exchange capacities are upper bounds on the configured local budget.
@@ -148,22 +156,6 @@ impl State {
             return Err("configured request dimension absent from official response".into());
         }
         Ok(())
-    }
-    /// Side (positive buys) and price in ticks of a post or amend; `None`
-    /// for cancels and reduces.
-    fn quote_side_price(&self, action: &Action) -> Result<Option<(i64, i64)>> {
-        Ok(match action {
-            Action::Post { side, price, .. } => Some((i64::from(*side), *price)),
-            Action::Amend { key, price, .. } => Some((
-                self.orders
-                    .get(&key.id)
-                    .ok_or("unknown amend order")?
-                    .order
-                    .side,
-                *price,
-            )),
-            Action::Cancel { .. } | Action::Reduce { .. } => None,
-        })
     }
     fn price_band_gate(side: i64, price_atoms: i64, market: &MakerMarket) -> Result<()> {
         let Some(bounds) = &market.band else { return Ok(()) };
