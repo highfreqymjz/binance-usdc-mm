@@ -2713,6 +2713,11 @@ impl State {
     }
 
     fn healthy(&self, now: u64) -> Result<&AccountHealth> {
+        self.check_risk_feeds(now)?;
+        self.reconciled(now)
+    }
+
+    fn check_risk_feeds(&self, now: u64) -> Result<()> {
         if !self.halted.is_empty() {
             return Err("core risk halt active".into());
         }
@@ -2722,9 +2727,8 @@ impl State {
             return Err(format!("Unknown: unusable risk feed {name} {:?}, expired_ns={:?}",
                 feed.status, feed.valid_until_ns.map(|end| now.saturating_sub(end))));
         }
-        self.reconciled(now)
+        Ok(())
     }
-
 
     fn units(&self, price: i64, lots: i64) -> Result<(i64, i64)> {
         Ok((
@@ -3497,7 +3501,7 @@ impl State {
         let installed=self.model.as_deref().ok_or("Unknown: missing market basis")?;
         if !model.market.shares_memory_basis(&installed.market){return Err("Unknown: market basis changed".into())}
         let account=self.control_account_cut(now_ns)?;
-        let cut=self.control_inputs_for_model(model,market,now_ns,&account,None)?;
+        let (cut, _)=self.control_inputs_for_model(model,market,now_ns,&account,None)?;
         if cut.economic_wealth.is_none_or(|v|v.lower<=0.) {return Err("Unknown: operating wealth".into())}
         let fees = FeeCut::new(contract, now_ns)?;
         fees.valuation(&model.execution.fee_residual)?;
@@ -3640,16 +3644,23 @@ impl State {
     /// its obligations (`check_risk_at`).
     fn risk_cut(&self, now: u64, depth: ExitDepth) -> Result<RiskCut> {
         self.check_complete_mandate()?;
-        let health = self.marked(self.healthy(now)?)?;
+        self.risk_at_mark(depth, self.marked(self.healthy(now)?)?)
+    }
+
+    fn risk_at_mark(&self, depth: ExitDepth, health: AccountHealth) -> Result<RiskCut> {
         let base = self.funded_exposure_base(&depth, &health, self.ledger.position)?;
         Ok(RiskCut { health, base, depth })
     }
 
     /// One read of common maker evidence for all candidates. This proves
     /// official request limits without reserving or consuming live quota.
-    fn plan_risk_cut(&self, now: u64, depth: ExitDepth) -> Result<RiskCut> {
+    fn plan_risk_cut(&self, now: u64, depth: ExitDepth, marked: Option<AccountHealth>) -> Result<RiskCut> {
         self.authority_rate_gate(now).map_err(|reason| format!("Unknown: {reason}"))?;
-        self.risk_cut(now, depth)
+        // Both callers consume the account built by control_account_cut at
+        // this exact time. Dispatch uses risk_cut and reads fresh evidence.
+        self.check_complete_mandate()?;
+        self.check_risk_feeds(now)?;
+        self.risk_at_mark(depth, marked.ok_or("Unknown: missing reconciled account facts")?)
     }
 
     /// The risk gate on `obligations` with `active` own orders, from its
@@ -3800,7 +3811,7 @@ impl State {
         let model = self.model.as_deref().ok_or("no installed model")?;
         let account = self.control_account_cut(now)?;
         let risk = self.check_model_available()
-            .and_then(|_| self.plan_risk_cut(now, account.depth));
+            .and_then(|_| self.plan_risk_cut(now, account.depth, account.funded_account.map(|(health, _, _)| health)));
         let mut overlay = Vec::new();
         let mut certain = Vec::new();
         let mut work = usize::MAX;
@@ -3830,7 +3841,7 @@ impl State {
             .saturating_sub(self.pending_command_index().ids.len())
     }
 
-    fn validate_plan_prefix(&self, plan: &Plan, now: u64, expires: u64) -> Result<()> {
+    fn validate_plan_prefix(&self, plan: &Plan, now: u64, expires: u64) -> Result<usize> {
         if now < self.clock_ns {
             return Err("core monotonic clock regression".into());
         }
@@ -3839,10 +3850,10 @@ impl State {
         }
         // Reject identities known to the Core and duplicates within this plan.
         plan.validate_after(|id| self.commands.contains_key(&id))?;
-        let has_maker = plan.commands.iter().any(|command| {
+        let makers = plan.commands.iter().filter(|command| {
             matches!(command.action, Action::Post { .. } | Action::Amend { .. })
-        });
-        let headroom = if has_maker {
+        }).count();
+        let headroom = if makers > 0 {
             self.pending_command_headroom()
         } else {
             // One cancel per live target and at most one position reduction.
@@ -3851,7 +3862,7 @@ impl State {
         if plan.commands.len() > headroom {
             return Err("plan exceeds available command capacity".into());
         }
-        Ok(())
+        Ok(makers)
     }
 
     fn prepare(&mut self, plan: &Plan, now: u64, expires: u64, origin: CommandOrigin, decision_sequence: Option<u64>) -> Result<()> {
@@ -4529,7 +4540,7 @@ impl State {
         let model = self.model.as_deref().ok_or("no installed model")?;
         let market = self.market.as_ref().ok_or("no market state")?;
         let account = self.control_account_cut(now_ns)?;
-        self.control_inputs_for_model(model, market, now_ns, &account, None)
+        self.control_inputs_for_model(model, market, now_ns, &account, None).map(|(inputs, _)| inputs)
     }
 
     fn control_inputs_for_model(
@@ -4539,7 +4550,7 @@ impl State {
         now_ns: u64,
         account: &ControlAccountCut,
         checked_memory: Option<Vec<Vec<f64>>>,
-    ) -> Result<ControlInputs<'_>> {
+    ) -> Result<(ControlInputs<'_>, u64)> {
         if let Some(reason) = market.degraded.as_ref().or(self.model_unavailable.as_ref()) {
             return Err(format!("Unknown: market coordinates unavailable: {reason}"));
         }
@@ -4549,13 +4560,10 @@ impl State {
         let contract = &self.config.contract;
         let units = contract.units();
         units.validate()?;
-        if self.current_depth_until_ns(now_ns).is_none() {
-            return Err("Unknown: canonical depth outside current coverage or transport freshness".into());
-        }
-        if self.current_mark_until_ns(now_ns).is_none() {
-            return Err("Unknown: canonical Mark outside source or receive freshness".into());
-        }
-        let mark = self.current_official_mark().ok_or("Unknown: canonical Mark outside source or receive freshness")?;
+        let depth_until = self.current_depth_until_ns(now_ns)
+            .ok_or("Unknown: canonical depth outside current coverage or transport freshness")?;
+        let (mark, mark_until) = self.live_mark(now_ns)
+            .ok_or("Unknown: canonical Mark outside source or receive freshness")?;
         let support = &model.support;
         let (touch, lower) = self.external_touch_bounds(&[], &[])?;
         for touch in std::iter::once(&touch).chain(lower.as_ref()) {
@@ -4614,7 +4622,7 @@ impl State {
             self.economic_equity_at_account(economic_bbo)
                 .and_then(crate::control::reward::positive_wealth)
         }).transpose()?;
-        Ok(ControlInputs {
+        Ok((ControlInputs {
             display_bound: self.own_displayed_bounds()?,
             display_certain: self.own_displayed_certain()?,
             display_ambiguous: lower.is_some(),
@@ -4738,7 +4746,7 @@ impl State {
             funding_review_limit_ns,
             next_order_id,
             next_command_id,
-        })
+        }, depth_until.min(mark_until)))
     }
     /// Incremental opening-margin ceiling for one signed side. Reducing
     /// orders consume no new capital until their fills cross through flat;
@@ -4779,14 +4787,13 @@ impl State {
         }
         let contract = &self.config.contract;
         let position = self.ledger.position;
-        let mut seen = [false; 2];
         let mut working = [None; 2];
         for (_, managed) in self.active_orders() {
             let order = &managed.order;
             if order.pending != Pending::None { return Ok(None); }
             if managed.reduce_only { continue; }
             let side = usize::from(order.side < 0);
-            if std::mem::replace(&mut seen[side], true) { return Ok(None); }
+            if working[side].is_some() { return Ok(None); }
             working[side] = Some((order.side as i8, order.total - order.filled, managed.price));
         }
         crate::control::reward::economic_margin_atoms(
@@ -4822,7 +4829,7 @@ impl State {
             return Err("the decision's publication is not this cut's".into());
         }
         let market = self.market.as_deref().ok_or("no market state")?;
-        let inputs = self.control_inputs_for_model(model, market, decision.now_ns, &account, memory_h)?;
+        let (inputs, _) = self.control_inputs_for_model(model, market, decision.now_ns, &account, memory_h)?;
         use crate::control::inventory::{ResourceLimitedWork, ResourceRefusal, SolverWork};
         use crate::control::select::{FillForecastOutcome, ForecastRefusal, fill_exposures_of_decision};
         // The exposure is known before any moment solve. Never recreate
@@ -4882,7 +4889,7 @@ impl State {
         if !self.control_cuts_verified {
             return Err("Unknown: installed control requires WAL cut verification".into());
         }
-        let inputs = self.control_inputs_for_model(model, market, now_ns, &account, release.memory_h)?;
+        let (inputs, market_until) = self.control_inputs_for_model(model, market, now_ns, &account, release.memory_h)?;
         // Unreadable request windows make the decision Unknown before any
         // search is paid for.
         let window_reset_ns = Self::next_window_reset_ns(&inputs, now_ns)?;
@@ -4896,10 +4903,10 @@ impl State {
             // facts it read lapse or a calendar node (`deadline`); a new
             // relevant event supersedes it earlier. Certificate, send limit,
             // labels and compute budget all use this.
-            let review_ns = self.market_applicable_until_ns(now_ns).min(deadline);
+            let review_ns = market_until.min(deadline);
             // The legal domain's candidate-independent parts, once per
             // decision (`check_live_plan`).
-            let risk = self.plan_risk_cut(now_ns, account.depth);
+            let risk = self.plan_risk_cut(now_ns, account.depth, account.funded_account.map(|(health, _, _)| health));
             let overlay = std::cell::RefCell::new((
                 Vec::new(), Vec::new(),
             ));
@@ -4963,9 +4970,19 @@ impl State {
     /// stream's continuity bound (`facts::MARK_CONTINUITY_NS`, from the
     /// official publication period), and within the exchange clock proof.
     pub fn current_mark_until_ns(&self, now_ns: u64) -> Option<u64> {
-        let mark = self.current_official_mark()?;
-        let source = self.public_sources.get(crate::input::PublicStream::Mark.source())?;
-        let clock = self.current_exchange_clock(now_ns)?;
+        self.live_mark(now_ns).map(|(_, until)| until)
+    }
+
+    fn live_mark(&self, now_ns: u64) -> Option<(&crate::facts::OfficialMark, u64)> {
+        let (mark, source) = self.mark_source()?;
+        let until = Self::mark_deadline(mark, source, self.current_exchange_clock(now_ns)?, now_ns)?;
+        Some((mark, until))
+    }
+
+    fn mark_deadline(
+        mark: &crate::facts::OfficialMark, source: &crate::input::PublicCursor,
+        clock: &crate::input::AuthorityObservation, now_ns: u64,
+    ) -> Option<u64> {
         let (earliest_event, _) = clock.exchange_clock_bounds_ns(source.last.as_ref()?.event_ms?)?;
         if earliest_event > mark.receive_ns || mark.receive_ns > now_ns {
             return None;
@@ -5185,16 +5202,14 @@ impl State {
     {
         let forecast = self.funding_forecast.as_ref()
             .ok_or("Unknown: Funding forecast unavailable at the decision cut")?;
-        let mark = self.current_official_mark()
+        let (mark, source) = self.mark_source()
             .ok_or("Unknown: Funding requires the current Mark stream update")?;
-        let native_sequence = self.public_sources.get(crate::input::PublicStream::Mark.source())
-            .and_then(|cursor| cursor.native_sequence);
-        if forecast.receive_ns != mark.receive_ns || native_sequence != Some(forecast.event_ms) {
+        if forecast.receive_ns != mark.receive_ns || source.native_sequence != Some(forecast.event_ms) {
             return Err("Unknown: Funding forecast belongs to another Mark stream update".into());
         }
         let clock = self.current_exchange_clock(now_ns)
             .ok_or("Unknown: Funding requires a current official clock proof")?;
-        if self.current_mark_until_ns(now_ns).is_none() {
+        if Self::mark_deadline(mark, source, clock, now_ns).is_none() {
             return Err("Unknown: Funding forecast outside source or receive freshness".into());
         }
         let bounds = clock.exchange_clock_bounds_ns(forecast.next_funding_ms)
@@ -5904,10 +5919,13 @@ impl State {
     /// `current_mark_until_ns`. A Mark taken from account
     /// evidence before any stream receipt is not current.
     pub fn current_official_mark(&self) -> Option<&crate::facts::OfficialMark> {
+        self.mark_source().map(|(mark, _)| mark)
+    }
+
+    fn mark_source(&self) -> Option<(&crate::facts::OfficialMark, &crate::input::PublicCursor)> {
         let mark = self.official_mark.as_ref()?;
-        self.public_sources.get(crate::input::PublicStream::Mark.source())
-            .is_some_and(|cursor| !cursor.identified_gap() && cursor.last_receive_ns == mark.receive_ns)
-            .then_some(mark)
+        let cursor = self.public_sources.get(crate::input::PublicStream::Mark.source())?;
+        (!cursor.identified_gap() && cursor.last_receive_ns == mark.receive_ns).then_some((mark, cursor))
     }
 
     fn passive_quote_eligibility_from(
@@ -6066,13 +6084,10 @@ impl State {
         }
         work.charge(plan.commands.len())?;
         self.check_economic_sides(plan)?;
-        self.validate_plan_prefix(plan, now, expires_ns)?;
+        let makers = self.validate_plan_prefix(plan, now, expires_ns)?;
         overlay.clear();
         certain.clear();
         let mut active = self.active_orders().len();
-        let makers = plan.commands.iter()
-            .filter(|command| matches!(command.action, Action::Post { .. } | Action::Amend { .. }))
-            .count();
         // Missing venue evidence must not look like a zero order limit.
         // A pure cancellation remains independent of maker evidence.
         let risk = if makers > 0 {
@@ -7182,6 +7197,12 @@ impl State {
         }
         Ok(Some((exit, Plan { commands })))
     }
+    fn restore_runtime_indexes(&self) {
+        self.pending_command_index();
+        self.active_order_ids();
+        self.unsettled_terminal_ids();
+    }
+
     fn order_indexes(&self) -> &OrderIndexes {
         self.order_indexes.get_or_init(|| {
             let mut indexes = OrderIndexes::default();
@@ -10779,9 +10800,7 @@ impl Replay {
         checkpoint.state.book.validate_restored(checkpoint.state.config.contract.units())?;
         // Runtime lookup indexes are deliberately absent from serialization.
         // Rebuild and verify them once before any restored value is queried.
-        checkpoint.state.pending_command_index();
-        checkpoint.state.active_order_ids();
-        checkpoint.state.unsettled_terminal_ids();
+        checkpoint.state.restore_runtime_indexes();
         if let Some(model) = &checkpoint.state.model {
             model.validate()?;
             checkpoint.state.check_model_contract(model)?;
@@ -12373,8 +12392,10 @@ impl Engine {
         }
         let gap = crate::journal::gap(path)?;
         // The first retained frame: above 1 once early segments are reclaimed.
-        let first_retained = Journal::reader(path, max_record)?.head().0;
+        let reader = Journal::reader(path, max_record)?;
+        let first_retained = reader.head().0;
         if gap.is_some() || first_retained > 1 {
+            drop(reader);
             // Early segments were reclaimed: a consumer without its own state
             // (a new or rebuilt learning state) starts at the oldest retained
             // Core checkpoint at or before the cut, a verified state the Core
@@ -12390,9 +12411,7 @@ impl Engine {
             let hash = checkpoint.chain_hash()?;
             let mut at = Some(checkpoint.header.wal_position.ok_or("checkpoint lacks its WAL bookmark")?);
             let state = checkpoint.state;
-            state.pending_command_index();
-            state.active_order_ids();
-            state.unsettled_terminal_ids();
+            state.restore_runtime_indexes();
             let (state, actual) = Self::inspect_history_after_bookmarks(
                 path, max_record, state, (anchor, hash), sequence, &mut at, decoded, &observes, visit,
             )?;
@@ -12402,7 +12421,6 @@ impl Engine {
             *position = at;
             return Ok(state);
         }
-        let reader = Journal::reader(path, max_record)?;
         Self::inspect_history_from_genesis(reader, sequence, chain_hash, position, decoded_events, &observes, &mut visit)
     }
 
@@ -12459,9 +12477,7 @@ impl Engine {
         let hash = checkpoint.chain_hash()?;
         let bookmark = checkpoint.header.wal_position.ok_or("checkpoint lacks its WAL bookmark")?;
         let state = Arc::new(checkpoint.state);
-        state.pending_command_index();
-        state.active_order_ids();
-        state.unsettled_terminal_ids();
+        state.restore_runtime_indexes();
         start(hash, &state)?;
         let mut at = Some(bookmark);
         Self::inspect_history_after_bookmarks(
