@@ -1199,7 +1199,7 @@ pub struct CommandLawBasis {
     pub outcome_share_known: bool,
     /// The share of answers that were rejections (discounted rejections
     /// over discounted answers, final design §12), and for an amendment the
-    /// share that terminated the order. None before the first answer.
+    /// share that terminated the order. See rejection_source for cold support.
     #[serde(deserialize_with = "Option::deserialize")]
     pub rejection_share: Option<f64>,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -1238,6 +1238,9 @@ pub enum ShareSource {
     /// or is a defect of the request. The first answered Post
     /// ends the hypothesis and the share is then estimated from the answers.
     StructuralNoPostRefusal,
+    /// Equal mass on the three possible replies before any Amend answer.
+    /// A model hypothesis, never recorded as observed exchange traffic.
+    AmendMaximumEntropy,
 }
 
 /// The time from a decision cut to a command's settlement, for Post,
@@ -1296,13 +1299,11 @@ pub struct ConfirmationLatencyLaw {
     pub answered: [Vec<ConfirmationLatencyPoint>; 3],
     pub basis: [CommandLawBasis; 3],
     /// Amendments the venue terminated instead of amending, built like
-    /// `operations`. None (Unknown) before the first answered amendment:
-    /// the venue's rules give that outcome a support, not a probability.
+    /// `operations`. See rejection_source for the cold distribution.
     #[serde(deserialize_with = "Option::deserialize")]
     pub amend_terminated: Option<Vec<ConfirmationLatencyPoint>>,
     /// Post, Cancel and Amend: the cumulative incidence of a rejection,
-    /// built like `operations`. None (Unknown) before the operation's first
-    /// answer: the rejection share has no base law. With it, a command sent
+    /// built like `operations`. With an identified share, a command sent
     /// `a` seconds before the cut and still unanswered is rejected with
     /// P = (F_rej(∞) − F_rej(a))/(1 − F_app(a) − F_term(a) − F_rej(a)).
     pub rejected: [Option<Vec<ConfirmationLatencyPoint>>; 3],
@@ -1543,6 +1544,8 @@ impl ConfirmationLatencyLaw {
         }
         for (i, basis) in self.basis.iter().enumerate() {
             let identified = match basis.rejection_source {
+                ShareSource::AmendMaximumEntropy => i == 2 && basis.rejection_share == Some(1./3.)
+                    && basis.termination_share == Some(1./3.),
                 ShareSource::Unknown => basis.rejection_share.is_none() && basis.termination_share.is_none(),
                 ShareSource::OwnAnswers => basis.rejection_share.is_some() && (i == 2) == basis.termination_share.is_some(),
                 ShareSource::StructuralNoPostRefusal => i == 0 && basis.rejection_share == Some(0.) && basis.termination_share.is_none(),

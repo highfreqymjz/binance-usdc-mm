@@ -168,25 +168,37 @@ fn equal_total_flow_changes_passive_exit_exposure() {
 }
 
 /// A second observation scale. Extrapolate the packet windows' *mean* lot
-/// rates to one external queue plus the minimum legal touch order. This proposes
+/// rates to residual FIFO service, entry and inventory demand. This proposes
 /// clocks only. Recompute the actual integrated law at those endpoints.
 /// Both actions share the same cut, even under highly asymmetric flow.
 pub(super) fn queue_label(
     [lag,h,r]: [u64;3], depth: [i64;2], spread: i64, channels: [usize;2],
     counts: [[f64;2];3], moments: MarkMoments, minimum: [Option<i64>;2],
+    inventory: i64, working: [Option<(i64, i64)>; 2],
 ) -> Option<[u64;3]> {
     let stretch = |t: u64, phase: usize, side: usize| {
         let i = channels[side];
         let lots = counts[phase][i] * moments.lots[i];
-        if depth[side] <= 0 || !lots.is_finite() || lots <= 0. { return None; }
-        // Release of a bid entry uses ask-side service and vice versa.
-        let size = minimum[if phase == 1 { side } else { 1-side }]?;
-        if size <= 0 { return None; }
-        let ns = lag as f64 + (t-lag) as f64 * ((depth[side] as f64 + size as f64) / lots);
+        if !lots.is_finite() || lots <= 0. { return None; }
+        let release = if side == 0 { inventory.saturating_neg() } else { inventory }.max(0);
+        let (ahead, remaining) = working[side].unwrap_or((depth[side], 0));
+        let size = if phase == 1 {
+            if remaining > 0 { remaining } else { minimum[side]?.max(release) }
+        } else {
+            let other = match working[1-side] {
+                Some((_, n)) => n,
+                None => minimum[1-side]?,
+            };
+            other.saturating_add(release).max(remaining)
+        };
+        if ahead < 0 || size <= 0 { return None; }
+        let ns = lag as f64 + (t-lag) as f64 * ((ahead as f64 + size as f64) / lots);
         (ns.ceil() as u64).checked_next_power_of_two().map(|v| v.max(t))
     };
     // Improved quotes have no standing queue at the origin.
-    let hold = if spread == 1 { stretch(h,1,0)?.min(stretch(h,1,1)?) } else { h };
+    let hold = if inventory != 0 || working.iter().any(Option::is_some) {
+        stretch(h,1,0)?.max(stretch(h,1,1)?)
+    } else if spread == 1 { stretch(h,1,0)?.min(stretch(h,1,1)?) } else { h };
     let release = stretch(r,2,0)?.max(stretch(r,2,1)?);
     hold.checked_add(release)?;
     (hold != h || release != r).then_some([lag,hold,release])

@@ -48,7 +48,7 @@ where
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
 /// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 246;
+pub const STATE_VERSION: u32 = 247;
 mod diagnostics;
 mod market_evidence;
 pub use market_evidence::DepthEvidence;
@@ -1606,8 +1606,14 @@ pub struct State {
     /// The last committed decision and the review it is held to.
     #[serde(deserialize_with = "required_option")]
     pub last_decision: Option<Arc<DecisionRecord>>,
+    /// Coordinates only, rebuilt on a live scan. No checkpoint or WAL warm start.
+    #[serde(skip)]
+    quote_seed: [Option<(i64, i64)>; 2],
     /// Alternation advances only on an applied flat scan, never on ingress.
     flat_ask_first: bool,
+    // Live session counts conditional on a first write, never venue replies.
+    #[serde(skip)]
+    pair_writes: [u64;2],
     /// The analytic Hawkes memory of a retired epoch, kept for the next
     /// model whose exponential basis, mark maps and channel identities are
     /// the same (final design §11): only the baseline, excitation weights or
@@ -2293,7 +2299,9 @@ impl State {
             previous_market_cut_receipt: None,
             control_withdrawn_through_ns: None,
             last_decision: None,
+            quote_seed: [None; 2],
             flat_ask_first: false,
+            pair_writes: [0;2],
             feedback_cancel_ttl_ns,
             protective_cancel_ttl_ns: None,
             model_epoch: 0,
@@ -3857,7 +3865,8 @@ impl State {
                     let market = self.market.as_deref()?;
                     let memory = Self::decayed_memory(&inputs.model, market, now).ok()?;
                     let clocks = origin_clocks(&mut b, &inputs.model, &memory, market.features.as_deref()?,
-                        &self.config.contract).ok()?;
+                        &self.config.contract, self.ledger.position / inputs.book.units.lot,
+                        self.execution.orders.values()).ok()?;
                     Some((clocks, memory))
                 })();
                 let (clocks, memory) = origin.unzip();
@@ -4260,8 +4269,15 @@ impl State {
                 .and_then(crate::control::reward::positive_wealth)
         }).transpose()?;
         Ok(ControlInputs {
+            margin_budget: account.margin().map(|(m, price)| (m.free(), price)),
+            display_bound: self.own_displayed_bounds()?,
+            display_ambiguous: lower.is_some(),
+            ladder_lots: self.control.as_ref().map(|c| i64::from(c.continuation.maximum_gross_lots)),
+            previous_quotes: self.quote_seed,
             protective: self.exit_tier() == ExitTier::Reduce,
             ask_first: self.flat_ask_first,
+            second_write: (self.pair_writes[1] as f64 + 0.5)
+                / (self.pair_writes[0] as f64 + self.pair_writes[1] as f64 + 1.),
             volume_rate: self.config.volume_progress.as_ref().and_then(|v| v.required_rate(self, now_ns)),
             now_ns,
             economic_wealth,
@@ -4352,9 +4368,6 @@ impl State {
                 }).collect::<std::result::Result<Vec<_>, _>>()?
             },
             reachable_inventory_lots: [low / units.lot, high / units.lot],
-            own_price_bounds: account.obligations.values().flat_map(|order| {
-                order.prices.iter().map(|price| (order.side as i8, price / units.tick))
-            }).collect(),
             unallocated: self.unallocated_inventory_lots().map_err(|reason| reason.to_string()),
             bid_lots,
             ask_lots,
@@ -5342,6 +5355,9 @@ impl State {
         if self.ledger.position == 0 && record.decision.visited_proposals {
             self.flat_ask_first = !self.flat_ask_first;
         }
+        if let Some(scan) = &record.decision.live_scan {
+            self.quote_seed = scan.evidence.economic_quotes.unwrap_or([None; 2]);
+        }
         self.last_decision = Some(Arc::clone(record));
         Ok(())
     }
@@ -6221,18 +6237,19 @@ impl State {
         let Some(last) = &self.last_decision else {
             return Ok(now_ns);
         };
-        if last.decision.now_ns == now_ns {
-            return now_ns.checked_add(1).ok_or_else(|| "decision review clock exhausted".into());
-        }
-        if now_ns >= last.reevaluate_ns
-            || last.execution_signature != self.execution_signature()?
+        // A fill and a market update may share the decision timestamp.
+        // Coalesce identical observations only after comparing their state.
+        if last.execution_signature != self.execution_signature()?
+            || last.economic_observation != self.economic_observation()?
+            || !self.decision_basis_sha256(now_ns)
+                .is_ok_and(|basis| basis == last.decision.basis_sha256)
         {
             return Ok(now_ns);
         }
-        if !self.decision_basis_sha256(now_ns)
-            .is_ok_and(|basis| basis == last.decision.basis_sha256)
-            || last.economic_observation != self.economic_observation()?
-        {
+        if last.decision.now_ns == now_ns {
+            return now_ns.checked_add(1).ok_or_else(|| "decision review clock exhausted".into());
+        }
+        if now_ns >= last.reevaluate_ns {
             return Ok(now_ns);
         }
         Ok(last.reevaluate_ns)
@@ -6871,6 +6888,18 @@ impl State {
     }
 
     fn remove_pending_command(&mut self, id: u64) {
+        // Consecutive command ids are allocated in wire order. Account once
+        // on retirement; an unresolved transport attempt is not a failed send.
+        if let Some(second) = self.commands.get(&id)
+            && second.has_retired_send_state()
+            && let Some(first) = id.checked_sub(1).and_then(|k| self.commands.get(&k))
+            && first.sent_ns.is_some() && first.decision_certificate.is_some()
+            && first.decision_certificate == second.decision_certificate
+            && (second.sent_ns.is_some() || second.status == CommandStatus::Abandoned)
+        {
+            let n = &mut self.pair_writes[usize::from(second.sent_ns.is_some())];
+            *n = n.saturating_add(1);
+        }
         if let Some(intent) = self.commands.get_mut(&id)
             && intent.has_retired_send_state()
         {
@@ -7353,6 +7382,7 @@ impl State {
     /// Only after execution settles. Retain command certificates, ledger,
     /// exposure, identity high-water marks and protective obligations.
     fn retire_quote_state(&mut self) {
+        self.quote_seed = [None; 2];
         if let Some(origin) = &mut self.learning_origin {
             origin.awaiting_retirement = false;
         }
@@ -7376,6 +7406,7 @@ impl State {
         self.control_cuts_verified = false;
         self.last_decision = None;
         self.flat_ask_first = false;
+        self.pair_writes = [0;2];
         self.surface = Default::default();
         self.public_trade_bridge.restart(self.sequence.saturating_add(1));
     }

@@ -14,8 +14,15 @@ use std::borrow::Cow;
 /// committed facts. Prices in ticks, quantities in lots.
 #[derive(Clone)]
 pub struct ControlInputs<'a> {
+    pub(crate) margin_budget: Option<(i128, i64)>,
+    pub(crate) display_bound: &'a std::collections::BTreeMap<(i64, i64), i128>,
+    pub(crate) display_ambiguous: bool,
+    pub(crate) ladder_lots: Option<i64>,
+    /// Proposal coordinates only. Never reuse a score or a queue.
+    pub(crate) previous_quotes: [Option<(i64, i64)>; 2],
     pub(crate) protective: bool,
     pub(crate) ask_first: bool,
+    pub(crate) second_write: f64,
     pub(crate) volume_rate: Option<f64>,
     pub now_ns: u64,
     /// The reconciled economic wealth enclosure (positive) of the cut.
@@ -43,7 +50,6 @@ pub struct ControlInputs<'a> {
     /// stays real until the venue ends it.
     pub(crate) reductions: Vec<PendingReduce>,
     pub(crate) reachable_inventory_lots: [i64; 2],
-    pub(crate) own_price_bounds: Vec<(i8, i64)>,
     /// The support [lower, upper] of the lots by which the inventory at the
     /// cut differs from the booked position: unbooked executions of
     /// unsettled terminal reports and the possible fills of protective
@@ -162,54 +168,6 @@ impl ControlInputs<'_> {
             .fold(u64::from(self.request_headroom), u64::min))
     }
 
-    /// Prove from the current order and venue constraints that Keep is the
-    /// only ordinary action. Pending or ambiguous obligations need reconciliation.
-    pub(crate) fn only_wait_is_admissible(&self) -> Result<bool> {
-        if self.unallocated != Ok([0, 0]) || !self.pending.is_empty() || !self.reductions.is_empty()
-        {
-            return Ok(false);
-        }
-        let mut occupied = [false; 2];
-        for order in self.orders.iter().filter(|order| order.remaining_lots > 0) {
-            if !order.resting
-                || order.command_pending
-                || order.reduce_only
-                || !matches!(order.side, -1 | 1)
-            {
-                return Ok(false);
-            }
-            if std::mem::replace(&mut occupied[usize::from(order.side < 0)], true) {
-                return Ok(false);
-            }
-        }
-        if occupied == [false; 2] && !self.own_price_bounds.is_empty() {
-            return Ok(false);
-        }
-        if self.request_headroom == 0 {
-            return Ok(true);
-        }
-        let can_amend = self.amend_allowed
-            && occupied
-                .into_iter()
-                .zip([self.bid_lots, self.ask_lots])
-                .any(|(present, capacity)| present && capacity.is_some());
-        if (occupied.contains(&true) && self.cancel_allowed) || can_amend {
-            return Ok(false);
-        }
-        if occupied == [true; 2] || !self.contract.capabilities.post_only {
-            return Ok(true);
-        }
-        let limits = &self.contract.limits;
-        let minimum = if limits.max_price > 0 {
-            self.contract.minimum_post_lots(limits.max_price)?
-        } else {
-            1 + (limits.min_quantity.max(1) - 1) / self.lot_atoms
-        };
-        Ok(occupied
-            .into_iter()
-            .zip([self.bid_lots, self.ask_lots])
-            .all(|(present, room)| present || room.is_none_or(|capacity| capacity < minimum)))
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -468,7 +426,7 @@ pub enum Choice {
     Baseline,
     /// The index into `Decision::evaluated`.
     Candidate(usize),
-    /// Intact FIFO entry in progress. Keep its exposure, issue no command.
+    /// Entry or venue transition in progress. Retain all obligations.
     PendingEntry,
     /// The ranking against the baseline is not resolved by the enclosures.
     Unknown(String),
@@ -491,6 +449,12 @@ pub struct DesiredState {
 }
 
 impl DesiredState {
+    pub(crate) fn quote_coordinates(&self) -> [Option<(i64, i64)>; 2] {
+        std::array::from_fn(|s| self.orders.iter()
+            .find(|o| usize::from(o.side < 0) == s)
+            .map(|o| (o.price_ticks, o.remaining_lots)))
+    }
+
     fn at_cut(inputs: &ControlInputs<'_>) -> Self {
         let mut orders: Vec<_> = inputs
             .orders
@@ -1039,7 +1003,6 @@ pub(crate) fn optimize_live_quotes(
     if let Some(headroom) = DECISION_HEADROOM.get() {
         work = work.with_headroom(headroom);
     }
-    let only_wait = inputs.only_wait_is_admissible()?;
     let duration_ns = room_ns;
     let review_ns = inputs.now_ns + duration_ns;
     work.limit_duration(started, std::time::Duration::from_nanos(duration_ns))?;
@@ -1125,14 +1088,9 @@ pub(crate) fn optimize_live_quotes(
                 return Ok(());
             }
         }
-        // One entering queue can still be held across an opposite-side
-        // action. Two entering queues leave no mutable side.
+        // An entry freezes its own side. Still form the common economic
+        // cut when both sides are awaiting private confirmation.
         let entering = inputs.orders.iter().filter(|o| o.awaiting_entry()).count();
-        if entering > 1 || (entering == 1 && inputs.request_headroom == 0) {
-            decision.choice = Choice::PendingEntry;
-            decision.desired_state = Some(working.clone());
-            return Ok(());
-        }
         let support = *inputs.unallocated.as_ref().map_err(Clone::clone)?;
         if review_ns >= inputs.earliest_funding_ns {
             return Err("Unknown: reference review reaches funding settlement".into());
@@ -1141,9 +1099,6 @@ pub(crate) fn optimize_live_quotes(
             return Err("Unknown: reference review exceeds exchange clock proof".into());
         }
         check_reachable(&working)?;
-        if only_wait {
-            return Ok(());
-        }
         // An exact settled-flat publication supports waiting. A resting
         // order requires a continuation that covers its obligations.
         let Some(table) = continuation.released.as_ref() else {
@@ -1193,9 +1148,20 @@ pub(crate) fn optimize_live_quotes(
             u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
             work.peak_bytes(),
         );
+        if let Some(candidate) = selection.economic.as_ref() {
+            evidence.economic_quotes = working.propose(inputs, candidate).ok()
+                .map(|target| target.quote_coordinates());
+        }
         scan.evidence = evidence;
         decision.visited_proposals = scan.plans_visited > 1; // exclude Keep
         decision.live_scan = Some(scan);
+        if selection.choice.is_none() && outcome.is_ok()
+            && (evidence.pending_dependency.contains(&true) || evidence.conditional_book)
+        {
+            decision.choice = Choice::PendingEntry;
+            decision.desired_state = Some(working.clone());
+            return Ok(());
+        }
         if entering != 0 && selection.choice.is_none() && (outcome.is_ok()
             || outcome.as_ref().is_err_and(|e| e.starts_with("Unknown: path ")
                 || e.starts_with("Unknown: existing FIFO") || e.starts_with("Unknown: pending FIFO"))) {
@@ -1366,9 +1332,6 @@ pub struct SizeAudit {
     /// Larger minus smaller, holding price and the opposite leg fixed.
     pub delta_cash_pico: Option<i64>,
     pub delta_utility_pico: Option<i64>,
-    pub delta_hold_exposure_pico: Option<i64>,
-    pub delta_release_exposure_pico: Option<i64>,
-    pub delta_complete_given_exit_pico: Option<i64>,
 }
 
 /// Operation arrays use Post, Cancel, Amend. Side arrays use bid, ask.
@@ -1376,6 +1339,26 @@ pub struct SizeAudit {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScanEvidence {
+    /// Economic intent before transport, contingent-risk and quota checks.
+    /// None means unpriced. Some([None, None]) means target an empty book.
+    pub economic_quotes: Option<[Option<(i64, i64)>; 2]>,
+    pub economic_gain_pico: Option<i64>,
+    pub economic_valued: u64,
+    pub service_demand: [Option<(i64, i64)>; 2],
+    /// Bid and ask tick prices by frozen slot in candidates.
+    pub anchor_ticks: Option<[[i64; super::surface::GRID]; 2]>,
+    pub queue_window: bool,
+    pub pending_dependency: [bool; 2],
+    pub conditional_book: bool,
+    pub pending_deferred: u64,
+    pub pending_invariant: u64,
+    pub pending_robust: u64,
+    pub warm_start: bool,
+    pub price_pairs_refined: u64,
+    pub margin_proposals: u64,
+    /// Negative, zero and positive raw interaction, before pico rounding.
+    pub interaction_counts: [u64; 3],
+    pub trace_omitted: usize,
     /// Bid, ask. Keep these obligations in both branches, never target them.
     #[serde(default)]
     pub locked_side: [bool; 2],
@@ -1413,7 +1396,7 @@ pub struct ScanEvidence {
     pub channel_samples: [u64; 3],
     pub own_samples: [u64; 3],
     pub operation_missing: [u64; 3],
-    pub pair_leaders: [u64; 2],
+    pub joint_prices: [u64; 2],
     pub pair_blocked: [u64; 2],
     pub single_illegal: [u64; 2],
     pub single_unknown: [u64; 2],
@@ -1513,6 +1496,11 @@ pub struct CandidateAudit {
     pub legs: [Option<bool>;2],
     /// Full-window gain when the other leg never arrives, bid and ask.
     pub standalone_pico: [Option<i64>;2],
+    /// Q(b,a) - Q(b,Keep) - Q(Keep,a) + Q(Keep,Keep).
+    pub interaction_pico: Option<i64>,
+    /// Held seconds and absolute lot-seconds across both windows.
+    pub inventory_time_pico: Option<[i64; 2]>,
+    pub inherited_reverse_pico: Option<i64>,
     /// Expected integral of squared inventory through H, in lot² seconds
     /// scaled by 1e12. Absent if any filled path lacks full service timing.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -590,11 +590,9 @@ impl OwnClock {
 /// Outcome: which outcome (applied, rejected, the order terminated by an
 /// amendment) is a share among the settled commands, the same at every
 /// time and on either branch (a model assumption the status states),
-/// F_c = p_c·R. Before the first answer, only the stated Post and Cancel
-/// structural hypotheses identify shares. Amend retains the bare clock with
-/// `CommandLawBasis::outcome_share_known` false (final design §6: the base
-/// law gives the response clock only; the outcome keeps the support of the
-/// venue's rules).
+/// F_c = p_c·R. Before any Amend answer the maximum entropy distribution
+/// on applied, terminated and rejected leaves all outcomes in the valuation.
+/// This does not supply a clock, a response, a permission or an observation.
 ///
 /// An outcome proof settles the resolution clock at receipt, even when it
 /// also provides an earlier bound on effect time. Only a direct write
@@ -1162,6 +1160,9 @@ impl CommandCalibration {
                   ShareSource::StructuralNoCancelRefusal),
             2 => return match self.amend_outcomes.shares(&self.outcome_forgetting, 2) {
                 Some([t, r]) if t + r <= 1. => (Some(r), Some(t), ShareSource::OwnAnswers),
+                None if self.consumed.amends == 0 && self.consumed.amend_rejections == 0
+                    && self.consumed.amend_terminations == 0 =>
+                    (Some(1./3.), Some(1./3.), ShareSource::AmendMaximumEntropy),
                 _ => missing,
             },
             _ => return missing,
@@ -4281,4 +4282,13 @@ pub(super) struct DecisionLabelStatus<'a> {
     queue_forgetting: mm_core::learning::ForgettingStatus,
     /// What the steps ended by own commands rest on (`OWN_ACTION_CENSORING`).
     own_action_censoring: &'static str,
+}
+
+#[test]
+fn amendment_cold_support_ends_on_first_real_answer() {
+    let mut c = CommandCalibration::default();
+    assert!(matches!(c.shares(2), (Some(_),Some(_),ShareSource::AmendMaximumEntropy)));
+    assert_eq!(c.own_samples(2),0);
+    c.amend_answered(100,true,false);
+    assert!(matches!(c.shares(2), (Some(0.),Some(1.),ShareSource::OwnAnswers)));
 }

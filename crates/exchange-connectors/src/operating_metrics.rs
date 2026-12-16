@@ -82,6 +82,7 @@ macro_rules! gap_fields {
             $($(#[$attr])* $variant,)+
         }
         const GAP_COUNT: usize = [$($cause),+].len();
+        const REVERSE_GAP_FIELDS: [&str; GAP_COUNT] = [$(concat!("reverse_gap_", $cause, "_ns")),+];
         const GAP_FIELDS: [[(&str, &str); GAP_COUNT]; 2] = [
             [$((concat!("ask_gap_", $cause, "_ns"), concat!("ask_with_", $cause, "_ns"))),+],
             [$((concat!("bid_gap_", $cause, "_ns"), concat!("bid_with_", $cause, "_ns"))),+],
@@ -436,6 +437,16 @@ struct Totals {
     inventory_both_resting_ns: u64,
     reverse_resting_ns: u64,
     reverse_missing_ns: u64,
+    reverse_gap_ns: [u64; GAP_COUNT],
+    reverse_unknown_ns: u64,
+    reverse_placing_ns: u64,
+    reverse_changing_ns: u64,
+    reverse_unverified_ns: u64,
+    fills_reverse_observed: u64,
+    fills_with_reverse_resting: u64,
+    reverse_refill_ns: u64,
+    reverse_refill_count: u64,
+    reverse_closed_before_refill: u64,
     pair_funding_refused: u64,
     both_resting_ns: u64,
     both_present_ns: u64,
@@ -681,10 +692,20 @@ impl Totals {
             if held.quotes == [Quote::Resting; 2] {
                 self.inventory_both_resting_ns = self.inventory_both_resting_ns.saturating_add(dt);
             }
-            if held.quotes[if held.long { ASK } else { BID }] == Quote::Resting {
+            let reverse = if held.long { ASK } else { BID };
+            if held.quotes[reverse] == Quote::Resting {
                 self.reverse_resting_ns = self.reverse_resting_ns.saturating_add(dt);
             } else {
                 self.reverse_missing_ns = self.reverse_missing_ns.saturating_add(dt);
+                let counter = match held.quotes[reverse] {
+                    Quote::Placing => &mut self.reverse_placing_ns,
+                    Quote::Changing => &mut self.reverse_changing_ns,
+                    Quote::Unverified => &mut self.reverse_unverified_ns,
+                    Quote::Empty => self.reverse_gap_ns.get_mut(held.causes[reverse].trailing_zeros() as usize)
+                        .unwrap_or(&mut self.reverse_unknown_ns),
+                    Quote::Resting => unreachable!(),
+                };
+                *counter = counter.saturating_add(dt);
             }
         }
         if present == [true; 2] {
@@ -719,7 +740,7 @@ impl Totals {
             "excluded_lag", "excluded_spread", "excluded_working_price", "missing_post", "missing_cancel", "missing_amend",
             "post_time_unknown", "cancel_time_unknown", "amend_time_unknown",
             "post_outcome_unknown", "cancel_outcome_unknown", "amend_outcome_unknown",
-            "depth_omitted_bid", "depth_omitted_ask", "pair_leaders_bid", "pair_leaders_ask",
+            "depth_omitted_bid", "depth_omitted_ask", "joint_prices_bid", "joint_prices_ask",
             "pair_blocked_bid", "pair_blocked_ask", "single_illegal", "single_unknown",
             "single_nonpositive", "single_numerical", "scans_with_economics", "scans_with_fills", "weighted_paths_sum"]
             .into_iter().zip(self.scans) {
@@ -814,6 +835,18 @@ impl Totals {
         put("inventory_both_resting_ns", i128::from(self.inventory_both_resting_ns));
         put("reverse_resting_ns", i128::from(self.reverse_resting_ns));
         put("reverse_missing_ns", i128::from(self.reverse_missing_ns));
+        for (field, ns) in REVERSE_GAP_FIELDS.into_iter().zip(self.reverse_gap_ns) {
+            put(field, i128::from(ns));
+        }
+        put("reverse_unknown_ns", i128::from(self.reverse_unknown_ns));
+        put("reverse_placing_ns", i128::from(self.reverse_placing_ns));
+        put("reverse_changing_ns", i128::from(self.reverse_changing_ns));
+        put("reverse_unverified_ns", i128::from(self.reverse_unverified_ns));
+        put("fills_reverse_observed", i128::from(self.fills_reverse_observed));
+        put("fills_with_reverse_resting", i128::from(self.fills_with_reverse_resting));
+        put("reverse_refill_ns", i128::from(self.reverse_refill_ns));
+        put("reverse_refill_count", i128::from(self.reverse_refill_count));
+        put("reverse_closed_before_refill", i128::from(self.reverse_closed_before_refill));
         put("pair_funding_refused", i128::from(self.pair_funding_refused));
         put("both_resting_ns", i128::from(self.both_resting_ns));
         put("both_present_ns", i128::from(self.both_present_ns));
@@ -1172,6 +1205,7 @@ pub struct OperatingMetrics {
     depth_class: usize,
     depth_reason: &'static str,
     held: Held,
+    reverse_since: Option<(usize, u64)>,
     window: Totals,
     run: Totals,
     window_open_ns: u64,
@@ -1243,6 +1277,7 @@ impl OperatingMetrics {
             depth_class: state.depth_evidence(now_ns).class(),
             depth_reason: state.depth_evidence(now_ns).reason(),
             held: Held::default(),
+            reverse_since: None,
             window: Totals::default(),
             run: Totals::default(),
             window_open_ns: now_ns,
@@ -1784,6 +1819,11 @@ impl OperatingMetrics {
             let mut fills = 0usize;
             for trade in &batch.trades {
                 let fill = state.ledger.recorded_trade(trade.trade_id);
+                // Local observation immediately preceding the booking batch.
+                // Never infer exchange-time queue priority from this flag.
+                let reverse = fill.as_ref().filter(|_| trade.newly_booked && self.held.authorized)
+                    .map(|f| if f.side > 0 { ASK } else { BID });
+                let resting = reverse.map(|s| self.held.quotes[s] == Quote::Resting);
                 if self.touch_log.enabled() {
                     self.touch_log.emit(Event::new(Category::Operating, Reason::FillBooking)
                         .state_sequence(state.sequence)
@@ -1792,6 +1832,7 @@ impl OperatingMetrics {
                             "trade_id": trade.trade_id, "order_id": trade.order_id,
                             "execution_ms": trade.execution_ms, "maker": trade.maker,
                             "newly_booked": trade.newly_booked,
+                            "reverse_resting_before_booking": resting,
                             "gross_cash_18": trade.gross_cash_18.to_string(),
                             "fee_delta_18": trade.fee_delta_18.to_string(),
                             "native_trade_id": fill.as_ref().and_then(|f| f.native_trade_id),
@@ -1819,7 +1860,23 @@ impl OperatingMetrics {
                 }
                 fills += 1;
                 match fill {
-                    Some(fill) => self.fill(state, fill.side, fill.quantity, fill.price, batch.receive_ns, latency),
+                    Some(fill) => {
+                        self.fill(state, fill.side, fill.quantity, fill.price, batch.receive_ns, latency);
+                        if let (Some(s), Some(already)) = (reverse, resting) {
+                            self.each(|t| {
+                                t.fills_reverse_observed += 1;
+                                t.fills_with_reverse_resting += u64::from(already);
+                            });
+                            if self.reverse_since.is_some_and(|(side, _)| self.position == 0
+                                || (side == ASK) != (self.position > 0)) {
+                                self.reverse_since = None;
+                                self.each(|t| t.reverse_closed_before_refill += 1);
+                            }
+                            if !already && self.position.signum() == fill.side {
+                                self.reverse_since.get_or_insert((s, batch.receive_ns));
+                            }
+                        }
+                    }
                     None => {
                         self.release_window = None;
                         self.release_run = None;
@@ -1921,14 +1978,36 @@ impl OperatingMetrics {
                 filled[side] = managed.order.filled > 0;
             }
         }
+        if let Some((s, since)) = self.reverse_since {
+            if !authorized || state.ledger.position == 0 || (state.ledger.position > 0) != (s == ASK) {
+                self.reverse_since = None;
+                if authorized { self.each(|t| t.reverse_closed_before_refill += 1); }
+            } else if seen[s].0 == Quote::Resting {
+                self.reverse_since = None;
+                self.each(|t| {
+                    t.reverse_refill_count += 1;
+                    t.reverse_refill_ns = t.reverse_refill_ns.saturating_add(now_ns.saturating_sub(since));
+                });
+            }
+        }
         let transition = self.held.authorized != authorized
             || self.held.position_abs != state.ledger.position.unsigned_abs()
             || self.held.long != (state.ledger.position > 0)
             || [ASK, BID].iter().any(|&i| (self.sides[i].quote, self.sides[i].order) != seen[i]);
+        let mut pending_side = [false; 2];
         let mut command_in_flight = false;
         let mut unknown_command = false;
         for (_, intent) in state.pending_commands() {
             command_in_flight = true;
+            match &intent.command.action {
+                Action::Post { side, .. } => pending_side[usize::from(*side > 0)] = true,
+                Action::Cancel { key } | Action::Amend { key, .. } => {
+                    if let Some(order) = state.orders.get(&key.id) {
+                        pending_side[usize::from(order.order.side > 0)] = true;
+                    }
+                }
+                Action::Reduce { .. } => pending_side = [true; 2],
+            }
             unknown_command |= intent.status == CommandStatus::Unknown;
         }
         let position_abs = state.ledger.position.unsigned_abs();
@@ -2064,10 +2143,9 @@ impl OperatingMetrics {
         if !open || self.valuation.is_some_and(|valuation| now_ns > valuation.review_ns) {
             self.valuation = None;
         }
-        if command_in_flight {
-            gates |= bit(Gap::CommandInFlight);
-        }
-        let mut causes = [gates; 2];
+        let mut causes = pending_side.map(|pending| {
+            if pending { gates | bit(Gap::CommandInFlight) } else { gates }
+        });
         if let Some(sides) = mandate.quote_sides {
             if !sides.ask {
                 causes[ASK] |= bit(Gap::SideNotAuthorized);
@@ -2265,7 +2343,7 @@ impl OperatingMetrics {
                 let values: [u64; 32] = [
                     matches!(e.depth_class, 2..=4).into(), e.exit_uncovered, e.matched, e.effective_milli,
                     (e.matched > 0).into(), h, r, l, spread, working, post, cancel, amend, pt, ct, at, po, co, ao,
-                    e.depth_omitted[0], e.depth_omitted[1], e.pair_leaders[0], e.pair_leaders[1],
+                    e.depth_omitted[0], e.depth_omitted[1], e.joint_prices[0], e.joint_prices[1],
                     e.pair_blocked[0], e.pair_blocked[1], sum(e.single_illegal), sum(e.single_unknown),
                     sum(e.single_nonpositive), sum(e.single_numerical),
                     e.economics.is_some().into(), e.fills_ppm.is_some().into(), e.weighted_paths,
@@ -2373,6 +2451,8 @@ impl OperatingMetrics {
                 (Choice::Unknown(reason), _) if reason.contains("fee") => bit(Gap::FeeMissing),
                 (Choice::Unknown(reason), _) if reason.starts_with("Unknown: path ") => bit(Gap::PathMissing),
                 (Choice::Unknown(_), _) | (Choice::Baseline, None) => bit(Gap::DecisionUnknown),
+                (Choice::PendingEntry, Some(scan)) if scan.evidence.conditional_book
+                    || scan.evidence.pending_deferred != 0 => bit(Gap::CommandInFlight),
                 (Choice::PendingEntry, _) => bit(Gap::PendingEntry),
                 (Choice::Candidate(_), _) => bit(Gap::CandidateRefused),
                 (Choice::Baseline, Some(scan)) => {
@@ -2563,6 +2643,9 @@ impl OperatingMetrics {
             if let Some(refill) = &self.sides[side].refill {
                 level(REFILL_FIELDS[side][2], i128::from(self.last_ns.saturating_sub(refill.since_ns)));
             }
+        }
+        if let Some((_, since)) = self.reverse_since {
+            level("reverse_refill_open_ns", i128::from(self.last_ns.saturating_sub(since)));
         }
         level("missing_fees", state.ledger.missing_fees() as i128);
         if let Some(since) = self.backlog_since_ns {

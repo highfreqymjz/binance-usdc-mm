@@ -1170,18 +1170,21 @@ impl QueueEntry {
     /// settled on a population of A_E; later updates are whole windows.
     fn rest(&self, effective_ms: u64, own_lots: i64, span: Option<(u64, u64)>, work: &mut FilterWork) -> Result<QueueRest> {
         let others = |&(ms, level, own_before): &(u64, i64, i64)| (level - if ms >= effective_ms { own_lots } else { own_before }).max(0);
-        let Some(index) = self.updates.iter().position(|update| update.0 >= effective_ms) else { return Ok(QueueRest::Waiting) };
-        if index == 0 {
-            return Ok(QueueRest::Unknown);
-        }
-        let (from, to) = (self.updates[index - 1].0, self.updates[index].0);
-        if self.collecting_since.is_none_or(|start| start > from) || to == effective_ms || self.prints.iter().any(|p| p.0 == effective_ms) {
+        // A tied depth frame cannot establish whether it includes us.
+        // Integrate across the nearest strictly bracketing frames. A tied
+        // trade can change our fill and still requires private evidence.
+        let Some(left) = self.updates.iter().rposition(|update| update.0 < effective_ms)
+            else { return Ok(QueueRest::Unknown) };
+        let Some(index) = self.updates.iter().position(|update| update.0 > effective_ms)
+            else { return Ok(QueueRest::Waiting) };
+        let (from, to) = (self.updates[left].0, self.updates[index].0);
+        if self.collecting_since.is_none_or(|start| start > from) || self.prints.iter().any(|p| p.0 == effective_ms) {
             return Ok(QueueRest::Unknown);
         }
         let Some((first, last)) = span else { return Ok(QueueRest::Unknown) };
         if first >= from { return Ok(QueueRest::Unknown); }
         if last <= to { return Ok(QueueRest::Waiting); }
-        let (before_level, after_level) = (others(&self.updates[index - 1]), others(&self.updates[index]));
+        let (before_level, after_level) = (others(&self.updates[left]), others(&self.updates[index]));
         let mut prints: Vec<Print> = self.prints.iter().copied().collect();
         prints.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
         // No current model parameter can stand in for a missing historical cut.
@@ -1198,56 +1201,75 @@ impl QueueEntry {
         let earlier = lots_in(from, effective_ms);
         let later = lots_in(effective_ms, to);
         let position = ((effective_ms - from) as f64 / (to - from) as f64).clamp(0.0, 1.0);
-        // The prints' service is random (`Print`): the window's net change
-        // is decomposed for each pair of totals served before and after E.
-        let (Some(early), Some(late)) = (PrintService::new(earlier, work), PrintService::new(later, work))
-            else { return Ok(QueueRest::Unknown) };
-        let Some(pairs) = early.total().count().checked_mul(late.total().count()) else { return Ok(QueueRest::Unknown) };
-        if work.admit(pairs).is_none() {
-            return Ok(QueueRest::Unknown);
-        }
         let (mut atoms, mut removals) = (Vec::new(), AheadRemovals::default());
         let mut entry = QueueBelief { atoms: Vec::new(), beyond: Vec::new() };
-        // Only the inner marginal needs repeated traversal.
-        let late_totals: Vec<_> = late.total().collect();
-        for (early_served, early_mass) in early.total() {
-            for &(late_served, late_mass) in &late_totals {
-                let pair = early_mass * late_mass;
-                let unattributed = before_level - after_level - early_served - late_served;
-                if unattributed < 0 {
-                    let (placed, final_queue) = match Self::entry_with_joins(from, to, effective_ms, before_level,
-                        -unattributed, [&early, &late], (early_served, late_served), work) {
-                        // Refused its resources: the queue law is Unknown.
-                        None => return Ok(QueueRest::Unknown),
-                        // These totals cannot be served on any path: the pair
-                        // has zero likelihood and leaves the mixture.
-                        Some(None) => continue,
-                        Some(Some(laws)) => laws,
-                    };
-                    // The mixture keeps copies of both laws to the end.
-                    if work.admit(placed.atoms.len() + final_queue.atoms.len()).is_none() {
-                        return Ok(QueueRest::Unknown);
-                    }
-                    entry.atoms.extend(placed.atoms.iter().map(|&(lots, mass)| (lots, pair * mass)));
-                    atoms.extend(final_queue.atoms.iter().map(|&(lots, mass)| (lots, pair * mass)));
-                } else {
-                    let Some(splits) = binomial(unattributed, position, work) else { return Ok(QueueRest::Unknown) };
-                    for (split, weight) in splits {
-                        let split = split.clamp(0, unattributed.abs());
-                        let at_effect = before_level - early_served - split;
-                        let removed_after = unattributed - split;
-                        let Some((belief, added)) = late.settle(
-                            &QueueBelief::point(at_effect), at_effect, late_served + removed_after,
-                            (effective_ms, to), odds_at(to), [(late_served, 1.0)], work,
-                        )?
-                        else { return Ok(QueueRest::Unknown) };
-                        let weight = pair * weight;
-                        if work.admit(belief.atoms.len() + 1).is_none() {
+        // Without prints all pre-effect lots are ahead. Given the
+        // observed net change D, the entry split is Binomial(|D|,p).
+        // The closing rank is min(entry, after). No Cartesian expansion,
+        // no removal sensitivity (there are no lots behind on a fall).
+        if earlier.is_empty() && later.is_empty() {
+            let delta = after_level - before_level;
+            let Some(mut splits) = binomial(delta.abs(), position, work)
+                else { return Ok(QueueRest::Unknown) };
+            for (n, _) in &mut splits { *n = before_level + delta.signum() * *n; }
+            if delta < 0 {
+                splits.reverse();
+                atoms.push((after_level, 1.));
+            } else {
+                if work.admit(splits.len()).is_none() { return Ok(QueueRest::Unknown); }
+                atoms.clone_from(&splits);
+            }
+            entry.atoms = splits;
+            removals.expected_lots = (-delta).max(0) as f64 * (1. - position);
+        } else {
+            // The prints' service is random (`Print`): the window's net change
+            // is decomposed for each pair of totals served before and after E.
+            let (Some(early), Some(late)) = (PrintService::new(earlier, work), PrintService::new(later, work))
+                else { return Ok(QueueRest::Unknown) };
+            let Some(pairs) = early.total().count().checked_mul(late.total().count()) else { return Ok(QueueRest::Unknown) };
+            if work.admit(pairs).is_none() {
+                return Ok(QueueRest::Unknown);
+            }
+            let late_totals: Vec<_> = late.total().collect();
+            for (early_served, early_mass) in early.total() {
+                for &(late_served, late_mass) in &late_totals {
+                    let pair = early_mass * late_mass;
+                    let unattributed = before_level - after_level - early_served - late_served;
+                    if unattributed < 0 {
+                        let (placed, final_queue) = match Self::entry_with_joins(from, to, effective_ms, before_level,
+                            -unattributed, [&early, &late], (early_served, late_served), work) {
+                            // Refused its resources: the queue law is Unknown.
+                            None => return Ok(QueueRest::Unknown),
+                            // These totals cannot be served on any path: the pair
+                            // has zero likelihood and leaves the mixture.
+                            Some(None) => continue,
+                            Some(Some(laws)) => laws,
+                        };
+                        // The mixture keeps copies of both laws to the end.
+                        if work.admit(placed.atoms.len() + final_queue.atoms.len()).is_none() {
                             return Ok(QueueRest::Unknown);
                         }
-                        entry.atoms.push((at_effect, weight));
-                        removals = removals.plus(added.scaled(weight));
-                        atoms.extend(belief.atoms.iter().map(|&(lots, mass)| (lots, weight * mass)));
+                        entry.atoms.extend(placed.atoms.iter().map(|&(lots, mass)| (lots, pair * mass)));
+                        atoms.extend(final_queue.atoms.iter().map(|&(lots, mass)| (lots, pair * mass)));
+                    } else {
+                        let Some(splits) = binomial(unattributed, position, work) else { return Ok(QueueRest::Unknown) };
+                        for (split, weight) in splits {
+                            let split = split.clamp(0, unattributed.abs());
+                            let at_effect = before_level - early_served - split;
+                            let removed_after = unattributed - split;
+                            let Some((belief, added)) = late.settle(
+                                &QueueBelief::point(at_effect), at_effect, late_served + removed_after,
+                                (effective_ms, to), odds_at(to), [(late_served, 1.0)], work,
+                            )?
+                            else { return Ok(QueueRest::Unknown) };
+                            let weight = pair * weight;
+                            if work.admit(belief.atoms.len() + 1).is_none() {
+                                return Ok(QueueRest::Unknown);
+                            }
+                            entry.atoms.push((at_effect, weight));
+                            removals = removals.plus(added.scaled(weight));
+                            atoms.extend(belief.atoms.iter().map(|&(lots, mass)| (lots, weight * mass)));
+                        }
                     }
                 }
             }
@@ -1317,6 +1339,10 @@ impl QueueWindow {
     }
 
     fn settle(&self, odds: f64, work: &mut FilterWork) -> Result<Option<(QueueBelief, AheadRemovals)>> {
+        if self.prints.is_empty() && self.fall_lots == 0 {
+            if work.admit(self.before.joint_len()).is_none() { return Ok(None); }
+            return Ok(Some((self.before.clone(), AheadRemovals::default())));
+        }
         let mut prints = std::borrow::Cow::Borrowed(self.prints.as_slice());
         if !prints.is_sorted_by_key(|p| (p.0, p.1)) {
             prints.to_mut().sort_by_key(|p| (p.0, p.1));
@@ -2204,4 +2230,20 @@ fn entry_needs_an_observable_pre_effect_window() {
     execution.continuous_prints = Some((1, 9));
     execution.depth_rebased = true;
     assert!(!execution.can_start_entry(budget));
+}
+
+#[test]
+fn tied_depth_needs_strict_brackets_and_preserves_rank_mass() {
+    let mut work = FilterWork::of(Some(super::model::QueueFilterBudget { states: 128, work: 256 }));
+    let mut entry = QueueEntry::begin(Some(10), Some((1,9)), false, Some(8), 0, 1., &work);
+    QueueEntry::follow(&mut entry, Some(15), false, Some(7), 0, 1., &work);
+    let rest = |e: &Option<QueueEntry>, w: &mut FilterWork| e.as_ref().unwrap().rest(15,1,Some((1,21)),w).unwrap();
+    assert!(matches!(rest(&entry,&mut work), QueueRest::Waiting));
+    QueueEntry::follow(&mut entry, Some(20), false, Some(5), 0, 1., &work);
+    let QueueRest::Placed(track) = rest(&entry,&mut work) else { panic!() };
+    assert_eq!(track.ahead_at_rest_lots, 6.);
+    assert_eq!(track.settled.mean(), 4.);
+    assert_eq!(track.ahead_removals.expected_lots, 2.);
+    entry.as_mut().unwrap().prints.push_back((15,1,1.));
+    assert!(matches!(rest(&entry,&mut work), QueueRest::Unknown));
 }

@@ -605,8 +605,8 @@ fn decision_pages(header: &mut serde_json::Value) -> Vec<serde_json::Value> {
     let mut pages = Vec::new();
     let mut manifest = serde_json::Map::new();
     // On wire a plan contains five i64s (<=107 bytes), a value two,
-    // and candidate audits include optional execution and touch ratios.
-    for (field, per_page) in [("positive_audits", 8), ("opening_nonpositive", 8), ("candidates", 128), ("candidate_values_pico", 128)] {
+    // and candidate audits also include interaction, occupancy and FIFO service.
+    for (field, per_page) in [("positive_audits", 4), ("opening_nonpositive", 4), ("candidates", 128), ("candidate_values_pico", 128)] {
         let Some(Value::Array(rows)) = scan.get_mut(field) else { continue };
         if rows.is_empty() { continue; }
         let count = rows.len();
