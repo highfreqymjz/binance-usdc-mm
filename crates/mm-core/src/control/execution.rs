@@ -101,6 +101,8 @@ pub struct OrderBelief {
     /// status, not state; a replay counts again.
     #[serde(skip)]
     pub filter_refusals: RuntimeCount,
+    #[serde(skip)]
+    pub filter_loss: FilterLoss,
     /// Events whose shared filter budget evaluated this order (the
     /// denominator of the refusal rate, #408 §9): a runtime count like
     /// `filter_refusals`.
@@ -200,6 +202,15 @@ impl PartialEq for RuntimeCount {
     }
 }
 
+/// First loss since the most recent usable posterior or intact pending
+/// computation. This is runtime evidence only, like RuntimeCount.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FilterLoss(pub Option<&'static str>);
+
+impl PartialEq for FilterLoss {
+    fn eq(&self, _: &Self) -> bool { true }
+}
+
 mod order_beliefs {
     use super::{Arc, OrderBelief, OrderKey};
     use serde::{Deserialize, Deserializer, Serializer};
@@ -272,6 +283,7 @@ impl ExecutionBelief {
 
     pub(crate) fn invalidate_public_queues(&mut self) {
         for order in Arc::make_mut(&mut self.orders).values_mut() {
+            order.filter_loss.0.get_or_insert("public_gap");
             order.deferred = None;
             order.queue_entry = None;
             order.amend_entry = None;
@@ -638,9 +650,23 @@ impl ExecutionBelief {
                 track.entry_covered(self.continuous_prints)) {
                 queue_entry = None;
             }
+            let mut filter_loss = prior.map_or(FilterLoss::default(), |p| p.filter_loss);
+            if queue_ahead.is_some() || deferred.is_some() || (queue_entering && queue_entry.is_some()) {
+                filter_loss = FilterLoss::default();
+            } else if fact.resting {
+                let refused = work.refusals > refusals_before;
+                filter_loss.0.get_or_insert(if self.depth_rebased { "depth_rebased" }
+                    else if level.is_none() { "uncovered_level" }
+                    else if prior.is_some_and(OrderBelief::removal_pending) {
+                        if refused { "resume_budget" } else { "resume_evidence_or_progress" }
+                    } else if expansion_refused || prior.is_some_and(|p| p.queue_track.is_some()) {
+                        if refused { "depth_budget" } else { "depth_evidence" }
+                    } else if refused { "entry_budget" } else { "entry_evidence" });
+            }
             Arc::make_mut(&mut self.orders).insert(
                 key,
                 OrderBelief {
+                    filter_loss,
                     order_id: fact.order_id,
                     generation: fact.generation,
                     side: fact.side,
@@ -741,6 +767,7 @@ impl ExecutionBelief {
             && o.side == -aggressor && o.price_ticks == price_ticks;
         if self.orders.values().any(invalidates) {
             for order in Arc::make_mut(&mut self.orders).values_mut().filter(|o| invalidates(o)) {
+                order.filter_loss.0.get_or_insert("print_during_removal");
                 order.deferred = None;
             }
         }
@@ -762,6 +789,7 @@ impl ExecutionBelief {
                         _ => {
                             order.queue_entry = None;
                             if !order.queue_track.as_ref().is_some_and(|track| track.reached) {
+                                order.filter_loss.0.get_or_insert("entry_print_unavailable");
                                 order.queue_ahead = None;
                                 order.queue_track = None;
                             }
@@ -857,6 +885,11 @@ impl ExecutionBelief {
                     break 'order;
                 }
                 order.queue_ahead = track.view(track.others_level_lots, &mut work);
+            }
+            if order.queue_ahead.is_none() {
+                order.filter_loss.0.get_or_insert(if work.refusals > refusals_before {
+                    "print_budget"
+                } else { "print_evidence" });
             }
             order.filter_evaluations.0 = order.filter_evaluations.0.saturating_add(1);
             if work.refusals > refusals_before {
@@ -2711,7 +2744,7 @@ fn resting_entry_waits_for_both_feeds_but_not_after_loss() {
         queue_ahead_lots: None, same_level_ahead_lots: None, conditioned_effect_ms: Some(15),
         queue_ahead: None, queue_track: None, deferred: None, amend_entry: None, queue_entering: true,
         queue_entry: QueueEntry::begin(Some(10), Some((1, 9)), false, Some(2), 0, 1.0, &work),
-        filter_refusals: RuntimeCount(0), filter_evaluations: RuntimeCount(0),
+        filter_loss: FilterLoss::default(), filter_refusals: RuntimeCount(0), filter_evaluations: RuntimeCount(0),
         filled_lots: 0, resting: true, command_pending: false, reduce_only: false,
     };
     assert!(order.awaiting_rank());

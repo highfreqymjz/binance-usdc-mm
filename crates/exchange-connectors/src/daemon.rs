@@ -237,6 +237,7 @@ fn emit_decision_notes(
                             "command": cmd.id,
                             "evaluations": order.filter_evaluations.0,
                             "refusals": order.filter_refusals.0,
+                            "first_loss": order.filter_loss.0,
                             "posterior_present": order.queue_ahead.is_some(),
                             "entry_pending": order.queue_entering,
                             "track_present": order.queue_track.is_some(),
