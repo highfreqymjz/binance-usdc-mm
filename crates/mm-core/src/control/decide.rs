@@ -454,8 +454,13 @@ struct RankSupport {
 impl RankSupport {
     fn len(&self) -> usize { self.posterior.len() + self.range_count }
     fn iter(&self) -> impl Iterator<Item=(i64,f64)> + '_ {
-        self.posterior.iter().copied().chain(self.ranges.iter()
-            .flat_map(|&(lo,hi)| (lo..=hi).map(|z| (z,1.))))
+        // Test the two endpoints first. No monotonicity is assumed:
+        // every interior rank is still needed to certify a winner.
+        let front = self.ranges.first().map(|span| span.0);
+        let back = self.ranges.last().map(|span| span.1).filter(|z| Some(*z) != front);
+        let middle = self.ranges.iter().flat_map(|&(lo,hi)| lo..=hi)
+            .filter(move |z| Some(*z) != front && Some(*z) != back);
+        self.posterior.iter().copied().chain(front.into_iter().chain(back).chain(middle).map(|z| (z,1.)))
     }
     fn modal(&self) -> Option<i64> {
         // Unit support weights break ties at the last rank, as before.
@@ -1019,14 +1024,22 @@ impl Cut {
         a: Proposal,
         work: &mut dyn SolverWork,
     ) -> Result<(Interval, Score)> {
-        let score = self.integrate(a, work).inspect_err(|why|{
+        self.score_candidate(a,work,false)?.ok_or_else(|| "missing complete candidate score".into())
+    }
+    fn score_candidate(&mut self, a: Proposal, work: &mut dyn SolverWork,
+        reject_by_rank: bool) -> Result<Option<(Interval, Score)>> {
+        let score = self.integrate_ranks(a, work, reject_by_rank).inspect_err(|why|{
             if why=="Unknown: conditional execution deadline" && work.time_left().is_some_and(|v|v.is_zero()) {
                 work.refuse(super::inventory::ResourceRefusal::Work);
             }
         })?;
-        Ok((arithmetic_bounds(&score)?, score))
+        score.map(|s| Ok((arithmetic_bounds(&s)?, s))).transpose()
     }
     fn integrate(&mut self, a: Proposal, work: &mut dyn SolverWork) -> Result<Score> {
+        self.integrate_ranks(a,work,false)?.ok_or_else(|| "missing complete forecast".into())
+    }
+    fn integrate_ranks(&mut self, a: Proposal, work: &mut dyn SolverWork,
+        reject_by_rank: bool) -> Result<Option<Score>> {
         // Conditional on the price path, venue command outcomes precede
         // service after the latency boundary. A rejection keeps the old order.
         let operation = |s:usize, m:Move| if m.new.is_none() { 1 }
@@ -1244,6 +1257,10 @@ impl Cut {
                     // scenario need not be the same FIFO pair.
                     minimum_rate = minimum_rate.min(self.capital_rate(&scenario)?);
                     let bound = arithmetic_bounds(&scenario)?;
+                    // The minimum over admissible ranks is no larger
+                    // than this fully integrated scenario. Never publish
+                    // a partial score as the minimum or use it for sizing.
+                    if reject_by_rank && bound.upper <= 0. { return Ok(None); }
                     worst = Some(match worst {
                         None => bound,
                         Some(v) => Interval::new(v.lower.min(bound.lower), v.upper.min(bound.upper))?,
@@ -1264,7 +1281,7 @@ impl Cut {
         }
         result.second_write = second_write;
         result.first_side = self.first;
-        Ok(result)
+        Ok(Some(result))
     }
 }
 
@@ -2161,8 +2178,20 @@ pub(crate) fn select(
                     false
                 }
             };
-            let (mut score, mut moments) = match cut.score(a, work) {
-                Ok(v) => v,
+            // Only a locked sibling excludes any joint use of this
+            // standalone result. Pending-command bounds and standalone
+            // legs of joint plans always require a complete valuation.
+            let reject_by_rank = single.is_some_and(|s| evidence.locked_side[1-s]
+                && cut.queue[1-s].range_count > 1)
+                && !evidence.conditional_book && !evidence.pending_dependency.contains(&true);
+            let (mut score, mut moments) = match cut.score_candidate(a, work, reject_by_rank) {
+                Ok(Some(v)) => v,
+                Ok(None) => {
+                    row.0[4] = 19;
+                    if let Some(s) = single { evidence.single_nonpositive[s] += 1; }
+                    result.coverage.nonpositive_gain += 1;
+                    continue;
+                }
                 Err(reason) => {
                     if finish(work, result) {
                         break 'search;
