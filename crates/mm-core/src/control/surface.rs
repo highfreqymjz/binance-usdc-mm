@@ -1342,6 +1342,21 @@ pub(super) struct Value {
     dm: f64,
 }
 pub(super) type KeepValue = std::cell::OnceCell<Result<(Value, f64), &'static str>>;
+// One physical reverse order per path, shared by every conditional
+// service node. Posted lots and censored service capacity are distinct.
+#[derive(Clone, Copy, Default)]
+struct ExitOrder {
+    carry: Option<(Leg, f64, f64)>,
+    prints: Print,
+    rank: f64,
+    posted: f64,
+    price: i64,
+    fee: f64,
+}
+impl ExitOrder {
+    fn capacity(self) -> f64 { self.posted.min(self.prints.fill(self.rank)) }
+}
+
 type Fills = [(f64, f64, f64); 2];
 
 // Entry offsets already include the actual partial lots at each price,
@@ -1501,7 +1516,30 @@ impl Sample {
         &self, fills: Fills, actions: [Action; 2], e: Economics, fees: &Fees,
         diagnostic: Option<(&mut Score, f64)>,
     ) -> Result<PathCash, &'static str> {
-        self.settle(fills, actions, e, fees, diagnostic, None)
+        let exit = self.exit_order(fills, actions, e, fees)?;
+        self.settle(fills, exit, e, fees, diagnostic, exit.capacity())
+    }
+
+    fn exit_order(&self, fills: Fills, actions: [Action;2], e: Economics, fees: &Fees)
+        -> Result<ExitOrder, &'static str> {
+        let q = e.inventory as f64 + (fills[0].0 - fills[1].0);
+        if q == 0. { return Ok(ExitOrder::default()); }
+        let s = usize::from(q > 0.);
+        let carry = actions[s].survivor(self, s, fills[s].0);
+        if let Some((leg, posted, rank)) = carry {
+            let tail = &self.leg[s][leg.k].tail;
+            if tail.carry_outside && rank > 0. && tail.carry.at > 0. && tail.carry.cleared != Some(0.) {
+                return Err("Unknown: reverse queue coverage");
+            }
+            return Ok(ExitOrder { carry, prints: tail.carry, rank, posted,
+                price: self.start.px(s, leg.k), fee: leg.fee });
+        }
+        let l = &self.release[s];
+        let allowed = fees.can_post(s,q.abs());
+        if allowed && !l.identified() { return Err("Unknown: reverse queue coverage"); }
+        Ok(ExitOrder { carry, prints: l.late, rank: l.queue.unwrap_or_default() as f64,
+            posted: if allowed && l.queue.is_some() { q.abs() } else { 0. },
+            price: self.end.price[s], fee: fees.maker[s] })
     }
 
     // Compound service from the projected flow and learned mark law. Condition price reach and FIFO extinction on
@@ -1512,21 +1550,10 @@ impl Sample {
         let q = e.inventory as f64 + (fills[0].0 - fills[1].0);
         let s = usize::from(q > 0.);
         let l = self.release[s];
-        let (prints,rank,n,i) = if q == 0. {
-            (Print::default(),0.,0.,0)
-        } else if let Some((leg,left,rank)) = actions[s].survivor(self,s,fills[s].0) {
-            let tail = &self.leg[s][leg.k].tail;
-            if tail.carry_outside && rank > 0. && tail.carry.at > 0. && tail.carry.cleared != Some(0.) {
-                return Err("Unknown: reverse queue coverage");
-            }
-            (tail.carry,rank,left,1)
-        } else {
-            if fees.can_post(s,q.abs()) && !l.identified() { return Err("Unknown: reverse queue coverage"); }
-            (l.late,l.queue.unwrap_or_default() as f64,if l.queue.is_some() && fees.can_post(s,q.abs()) { q.abs() } else { 0. },0)
-        };
-        // D is censored at this price path's observed eligible capacity.
-        // No branch invents more prints than the path, even after clearance.
-        let n = n.min(prints.fill(rank));
+        let exit = self.exit_order(fills, actions, e, fees)?;
+        let ExitOrder { prints, rank, .. } = exit;
+        let i = usize::from(exit.carry.is_some());
+        let n = exit.capacity();
         let reached = prints.at + prints.through;
         if n > 0. && (l.volume[i] < reached || !l.volume[i].is_finite()) {
             return Err("Unknown: inconsistent reverse volume");
@@ -1539,8 +1566,8 @@ impl Sample {
         let outcomes = if n == 0. || mu == 0. { [(0.,0.);10] }
             else { fees.service_nodes(i,s,mu)?.fills(ahead,n) };
         let zero = (1.-outcomes.iter().map(|x|x.1).sum::<f64>()).max(0.);
-        let anchor = self.settle(fills,actions,e,fees,diagnostic.as_deref_mut()
-            .map(|d|(d,mass * zero)),Some(0.))?;
+        let anchor = self.settle(fills,exit,e,fees,diagnostic.as_deref_mut()
+            .map(|d|(d,mass * zero)),0.)?;
         let expected = |x: PathCash| x.net + x.renewal_p*x.renewal_delta;
         let premium = |x: PathCash| if x.renewal_p == 0. { 0. } else {
             x.renewal_p * utility_gain(x.net+x.renewal_delta,x.net,initial,e.wealth)
@@ -1556,8 +1583,8 @@ impl Sample {
             if deadline.is_some_and(|until| std::time::Instant::now()>=until) {
                 return Err("Unknown: conditional execution deadline");
             }
-            let cash = self.settle(fills,actions,e,fees,diagnostic.as_deref_mut()
-                .map(|d|(d,mass*p)),Some(j))?;
+            let cash = self.settle(fills,exit,e,fees,diagnostic.as_deref_mut()
+                .map(|d|(d,mass*p)),j)?;
             v.net += p*(expected(cash)-expected(anchor));
             v.marked += p*(cash.after_maker-anchor.after_maker);
             let increment = premium(cash);
@@ -1571,11 +1598,11 @@ impl Sample {
     fn settle(
         &self,
         fills: Fills,
-        actions: [Action; 2],
+        exit_order: ExitOrder,
         e: Economics,
         fees: &Fees,
         diagnostic: Option<(&mut Score, f64)>,
-        quantity: Option<f64>,
+        out: f64,
     ) -> Result<PathCash, &'static str> {
         let mut stress = 0.;
         let (mut renewal_p,mut adverse,mut extra_lot_seconds) = (0.,0.,0.);
@@ -1598,21 +1625,10 @@ impl Sample {
             let l = &self.release[s];
             // The reversal quote keeps its own price, fee and residual
             // queue. Its actual remaining lots can overshoot flat.
-            let carry = actions[s].survivor(self, s, fills[s].0);
-            let (out, price, fee) = if let Some((leg, left, rank)) = carry {
-                let tail = &self.leg[s][leg.k].tail;
-                if tail.carry_outside && rank > 0. && tail.carry.at > 0. && tail.carry.cleared != Some(0.) {
-                    return Err("Unknown: reverse queue coverage");
-                }
-                (quantity.unwrap_or_else(||tail.carry.fill(rank).min(left)), self.start.px(s, leg.k), leg.fee)
-            } else {
-                if fees.can_post(s,q.abs()) && !l.identified() { return Err("Unknown: reverse queue coverage"); }
-                let out = if fees.can_post(s,q.abs()) {
-                    quantity.unwrap_or_else(|| l.queue.map_or(0., |z| l.late.fill(z as f64).min(q.abs())))
-                } else { 0. };
-                if out > 0. && fees.reverse_unpriced[s] { return Err("Unknown: terminal fee construction"); }
-                (out, self.end.price[s], fees.maker[s])
-            };
+            let ExitOrder { carry, posted, price, fee, .. } = exit_order;
+            if carry.is_none() && out > 0. && fees.reverse_unpriced[s] {
+                return Err("Unknown: terminal fee construction");
+            }
             let side = q.signum();
             let residual = q - side * out;
             let rest = residual.abs();
@@ -1645,9 +1661,6 @@ impl Sample {
                 // Do not grant a new order, an overshoot, or a crossed
                 // quote the benefit of an inherited queue. The decision
                 // to carry cannot depend on the subsequent prints.
-                let posted = carry.map_or_else(|| {
-                    if l.queue.is_some() && fees.can_post(s,q.abs()) { q.abs() } else { 0. }
-                }, |(_,left,_)| left);
                 if let Some(next) = &fees.renewal
                     && !next.pending[s] && residual.signum() == side && posted-out == rest
                     && price == self.last.price[s] && fee == 0.
