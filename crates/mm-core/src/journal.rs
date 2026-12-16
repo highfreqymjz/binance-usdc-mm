@@ -842,9 +842,6 @@ pub(crate) enum Durability {
     /// Staged only: it leaves with the owner's next flush. For records
     /// that precede no external effect of their own.
     Staged,
-    /// `Staged`, and the segment is not rotated for it: the audit of a
-    /// cancellation must not wait on storage before its socket permit.
-    StagedInPlace,
 }
 /// Wakes the journal's owner when a submitted range has become durable.
 pub type DurableWaker = Arc<dyn Fn() + Send + Sync>;
@@ -1422,7 +1419,7 @@ impl Journal {
     pub(crate) fn append_pieces(&mut self, pieces: &[&str], class: Class, how: Durability) -> Result<u64> {
         let head = record_head(self.next, self.hash)?;
         let length = head.len() + pieces.iter().map(|piece| piece.len()).sum::<usize>() + 1;
-        let resulting_bytes = self.admit(length, class, how != Durability::StagedInPlace)?;
+        let resulting_bytes = self.admit(length, class, true)?;
         // Each frame is contiguous in the batch, so a crash during the one
         // write leaves complete frames and at most a prefix of one more.
         self.pending.reserve(length + FRAMING as usize);
@@ -1442,7 +1439,7 @@ impl Journal {
             Durability::Synced => self.commit()?,
             Durability::Grouped => self.commit_full_batch()?,
             Durability::Submitted => self.submit_pending()?,
-            Durability::Staged | Durability::StagedInPlace => {}
+            Durability::Staged => {}
         }
         Ok(sequence)
     }

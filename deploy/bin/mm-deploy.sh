@@ -85,7 +85,10 @@ retained = report["gap"] is None or any(isinstance(result, dict) and "Ok" in res
                                         for _, result in checkpoints)
 if type(head) is not int or head <= 0 or report["torn_tail"] is not None or not retained:
     sys.exit("ledger is not a complete verified chain")
-print(head, report["head_sha256"])'
+digest = report["head_sha256"]
+if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+    sys.exit("invalid ledger head digest")
+print(head, digest)'
 }
 
 handback_fail() {
@@ -178,7 +181,7 @@ handback() {
     # ledger and handback.json are already in place.
     [[ -f $dir/handback.json ]] || { echo "handback marker without its emergency ledger or handback.json: inspect $dir" >&2; exit 3; }
     identity=$(handback_verify "$archive/emergency/core.wal" --require-clean-stop)
-    promoted=$(handback_verify "$dir/core.wal")
+    promoted=$(handback_verify "$dir/core.wal" --require-clean-stop)
     [[ $identity == "$promoted" ]] || handback_fail "archived and promoted ledgers differ"
     mv -- "$marker" "$archive/handback.pending"
     sync -f -- "$dir"
@@ -209,7 +212,7 @@ handback() {
     install -o mm -g mm -m 0640 -- "$segment" "$staging/$(basename -- "$segment")"
   done
   sync -f -- "$staging"
-  promoted=$(handback_verify "$staging/core.wal") || handback_fail "the promoted copy does not verify"
+  promoted=$(handback_verify "$staging/core.wal" --require-clean-stop) || handback_fail "the promoted copy does not verify"
   [[ $promoted == "$identity" ]] || handback_fail "the WAL sequence or chain hash changed"
   backup=$(mktemp -d "$archive/primary-XXXXXXXXXX")
   find "$dir" -maxdepth 1 -name 'core.wal*' -exec mv -t "$backup" -- {} +
@@ -217,7 +220,7 @@ handback() {
   find "$staging" -maxdepth 1 -name 'core.wal*' -exec mv -t "$dir" -- {} +
   rmdir -- "$staging"
   sync -f -- "$dir"
-  printf '{"schema":"mm-handback-v1","last_sequence":%s}\n' "$head" >"$dir/handback.json.new"
+  printf '{"sequence":%s,"chain_sha256":"%s"}\n' "$head" "${identity#* }" >"$dir/handback.json.new"
   chown mm:mm "$dir/handback.json.new"
   chmod 0640 "$dir/handback.json.new"
   sync -- "$dir/handback.json.new"

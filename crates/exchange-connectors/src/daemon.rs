@@ -826,6 +826,11 @@ pub struct Report {
 impl ConfigFile {
     /// Shared by offline release activation and the claimed writer before recovery.
     pub fn inspect_resume(&self) -> Result<()> {
+        let lease = mm_core::fencing::Authority::open(&self.execution.authority, self.maximum_record_bytes)?
+            .inspect()?;
+        if lease.epoch != self.execution.clock_epoch {
+            return Err("authority epoch differs from the configured clock".into());
+        }
         let state = Engine::inspect_state(
             &self.core_wal,
             self.maximum_record_bytes,
@@ -1072,6 +1077,23 @@ pub(crate) fn exit_before_stop(
         std::thread::sleep(poll_interval.min(deadline.saturating_duration_since(Instant::now())));
     }
 }
+fn handback_cut(config: &ConfigFile) -> Result<Option<mm_core::control::model::Watermark>> {
+    let marker = state_dir(config).join("handback.json");
+    match std::fs::symlink_metadata(&marker) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("inspect handback marker: {e}")),
+        Ok(meta) if !meta.is_file() || config.execution.emergency_only => {
+            return Err("unexpected handback marker".into());
+        }
+        Ok(_) => {}
+    }
+    let bytes = read_bounded_file(&marker, config.maximum_record_bytes as u64, "handback")?;
+    let cut: mm_core::control::model::Watermark = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("invalid handback watermark: {e}"))?;
+    cut.validate()?;
+    Ok(Some(cut))
+}
+
 pub(crate) fn run_claimed(
     config: ConfigFile,
     resume: bool,
@@ -1108,27 +1130,25 @@ pub(crate) fn run_claimed(
     let mut repaired_tails = Vec::new();
     let mut resumed_from = None;
     let mut engine = if resume {
-        let marker = state_dir(&config).join("handback.json");
-        let claimed = match std::fs::read(&marker) {
-            Ok(bytes) => {
-                let value: serde_json::Value = serde_json::from_slice(&bytes)
-                    .map_err(|_| "handback.json is not JSON")?;
-                if value["schema"] != "mm-handback-v1" { return Err("unknown handback schema".into()); }
-                Some(value["last_sequence"].as_u64().ok_or("handback sequence missing")?)
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(format!("{}: {error}", marker.display())),
-        };
+        let handback = handback_cut(&config)?;
         let resumed = Engine::resume_with_handback(
             &config.core_wal,
             config.maximum_record_bytes,
             config.wal_tail_policy,
-            claimed,
+            handback.as_ref(),
         )?;
         repaired_tails.extend(resumed.repaired);
         resumed_from = Some(resumed.origin);
         resumed.engine
     } else {
+        // Only a newly initialized primary may establish term zero. Both
+        // resumed writers must prove continuity before mutating the WAL.
+        if execution.emergency_only || claimed.is_some() {
+            return Err("watchdog cannot initialize an authority".into());
+        }
+        mm_core::fencing::Authority::create(
+            &execution.authority, execution.clock_epoch.clone(), config.maximum_record_bytes,
+        )?;
         Engine::create(
             &config.core_wal,
             config.core.clone(),
@@ -2592,7 +2612,21 @@ pub(crate) fn run_claimed(
         let committed = engine.commit_pending();
         result?;
         committed?;
+        if clean_shutdown && let Some((receiver, _, _, _, _)) = checkpoint_job.take() {
+            // The final writer must not race another checkpoint rename. Its
+            // older cut is superseded, including any failed background job.
+            if let Ok(Err(reason)) = receiver.recv() {
+                eprintln!("superseded checkpoint failed: {reason}");
+            }
+        }
         engine.apply(Event::ServiceStopped { clean: clean_shutdown })?;
+        engine.commit_pending()?;
+        if clean_shutdown {
+            // No trading or learning record is allowed between the receipt
+            // and this anchor. Retain WAL history through the entire stop.
+            let file = engine.checkpoint_begin()?.write()?;
+            engine.checkpoint_finish_through(file, 0)?;
+        }
         Ok(Report {
             environment: config.binding.environment,
             deployment: config.binding.deployment.clone(),
@@ -2685,14 +2719,11 @@ fn resume_after_stop(
     // WAL's last record. Consumed once; it only lets the first complete
     // reconciliation clear what the previous process and its takeover left.
     let marker = state_dir(config).join("handback.json");
-    if marker.exists() {
-        let bytes = std::fs::read(&marker).map_err(|e| format!("{}: {e}", marker.display()))?;
-        let value: serde_json::Value = serde_json::from_slice(&bytes)
-            .map_err(|_| "handback.json is not JSON")?;
-        if value["schema"] != "mm-handback-v1"
-            || value["last_sequence"].as_u64().is_none_or(|claimed| {
-                engine.state().handback_sequence != Some(claimed)
-            })
+    if let Some(cut) = handback_cut(config)? {
+        let hash = mm_core::journal::parse_hex(&cut.chain_sha256).ok_or("invalid handback hash")?;
+        if engine.state().handback_sequence != Some(cut.sequence)
+            || (engine.state_sequence_at(cut.sequence, &hash).is_none()
+                && engine.retained_checkpoint_hash(cut.sequence) != Some(hash))
             || !engine.state().halted.contains(mm_core::engine::WATCHDOG_TAKEOVER_HALT)
         {
             return Err(format!(
@@ -2700,7 +2731,10 @@ fn resume_after_stop(
             ));
         }
         let consumed = state_dir(config).join("handback.consumed.json");
+        engine.commit_pending()?;
         std::fs::rename(&marker, &consumed).map_err(|e| format!("{}: {e}", marker.display()))?;
+        std::fs::File::open(state_dir(config)).and_then(|dir| dir.sync_all())
+            .map_err(|e| format!("sync handback consumption: {e}"))?;
         runlog.emit(
             Log::new(Category::Process, Reason::ResumeAfterCleanStop)
                 .wal_seq(sequence)

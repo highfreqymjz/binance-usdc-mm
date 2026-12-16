@@ -813,15 +813,11 @@ impl AsyncDispatch {
         }
         drop(guard);
         // The Attempt's WAL sequence: the identity its ws-fapi write carries.
-        let durable_attempt = if increasing {
-            let sequence = engine.stage_command_attempt(id, before, options.accounting_time)?;
-            Some(sequence)
-        } else if cancel {
-            if !engine.state().safety_sendable(id, before) {
-                return Err(WRITE_NOT_COVERED.into());
-            }
-            let sequence = engine.stage_cancel_attempt(id, before, options.accounting_time)?;
-            Some(sequence)
+        if cancel && !engine.state().safety_sendable(id, before) {
+            return Err(WRITE_NOT_COVERED.into());
+        }
+        let durable_attempt = if increasing || cancel {
+            Some(engine.stage_command_attempt(id, before, options.accounting_time)?)
         } else {
             engine.take_command(id, before, options.accounting_time)?;
             None

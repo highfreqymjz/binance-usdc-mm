@@ -881,11 +881,35 @@ impl FlowCache {
 
 fn flow_operator(law: &Parameters, clocks: [u64; 3], mult: f64, strengths: [f64; 2]) -> Result<FlowOperator> {
     let k = law.beta.len();
-    let last = 2 * k;
-    let n = last + 2;
+    if law.excitation.len() != 2 || law.excitation.iter().any(|targets| {
+        targets.len() != 2 || targets.iter().any(|basis| basis.len() != k
+            || basis.iter().any(|a| !a.is_finite() || *a < 0.))
+    }) || law.beta.iter().any(|b| !b.is_finite() || *b <= 0.)
+        || !mult.is_finite() || mult < 1.
+        || strengths.iter().any(|g| !(0.0..=1.0).contains(g))
+    {
+        return Err("invalid conditional flow generator".into());
+    }
+    let last = k.checked_mul(2).ok_or("flow dimension overflow")?;
+    let n = last.checked_add(2).ok_or("flow dimension overflow")?;
     let bytes = n.saturating_mul(n).saturating_mul(std::mem::size_of::<f64>());
     let budget = crate::control::surface::SCRATCH_BYTES;
     if bytes > budget / 16 { return Err("conditional flow workspace unavailable".into()); }
+    // Exact zero-kernel limit of the fitted law. No propagation, scaling
+    // or workspace decision should depend on an unused decay frequency.
+    if law.excitation.iter().flatten().flatten().all(|a| *a == 0.) {
+        let [lag, hold, release] = clocks;
+        let rows = [lag, hold - lag, release - lag].map(|ns| {
+            std::array::from_fn(|side| {
+                let mut row = vec![0.; n];
+                row[last + side] = mult * (ns as f64 * 1e-9);
+                row
+            })
+        });
+        return Ok(FlowOperator {
+            beta: law.beta.clone(), excitation: law.excitation.clone(), mult, strengths, clocks, rows,
+        });
+    }
     let mut drift = vec![0.; n*n];
     for (j, mean) in strengths.into_iter().enumerate() {
         let strength = mult * mean;
@@ -913,14 +937,24 @@ fn flow_operator(law: &Parameters, clocks: [u64; 3], mult: f64, strengths: [f64;
         return Err("conditional flow refinement unavailable".into());
     }
     let (nodes, _) = dyadic(&drift, n, step, levels)?;
-    let [lag, hold, release] = offsets.map(|offset| &nodes[levels - offset]);
-    let difference = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x,y)| x-y).collect::<Vec<_>>();
-    // Frozen covariates. Release service starts after another placement
-    // latency, with memory propagated to the end of the holding period.
+    let [lag, hold, release] = offsets.map(|offset| levels - offset);
+    // Integrate [L,2L], [2L,4L], ... directly. Subtracting cumulative
+    // integrals discards small but positive service after rapid decay.
+    let mut live = vec![0.; n*n];
+    let mut exit = vec![0.; n*n];
+    for (level, (propagator, integral)) in nodes.iter().enumerate()
+        .take(hold.max(release)).skip(lag)
+    {
+        let interval = multiply(integral, propagator, n);
+        for (index, value) in interval.into_iter().enumerate() {
+            if level < hold { live[index] += value; }
+            if level < release { exit[index] += value; }
+        }
+    }
     let phases = [
-        lag.1.clone(),
-        difference(&hold.1, &lag.1),
-        multiply(&difference(&release.1, &lag.1), &hold.0, n),
+        nodes[lag].1.clone(),
+        live,
+        multiply(&exit, &nodes[hold].0, n),
     ];
     // Precompose the intensity rows once. New cuts only need six dot products.
     let rows = phases.map(|phi| std::array::from_fn(|i| {

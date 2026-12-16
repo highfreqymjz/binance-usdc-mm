@@ -751,6 +751,29 @@ fn utility(c: f64, w: f64) -> f64 {
     let z = c / w;
     if c < 0. { z - z * z * 0.5 } else { z.ln_1p() }
 }
+/// U(candidate + credit) - U(keep + credit). The common inventory
+/// credit cancels from the numerator before rounding either wealth level.
+fn utility_gain(candidate: f64, keep: f64, credit: f64, wealth: f64) -> f64 {
+    let a = candidate + credit;
+    let b = keep + credit;
+    let delta = candidate - keep;
+    if a >= 0. && b >= 0. {
+        // Use the smaller denominator and a nonnegative log1p argument,
+        // including when one endpoint is many orders of magnitude larger.
+        let base = a.min(b);
+        let ratio = if base > wealth {
+            (delta.abs() / base) / (1. + wealth / base)
+        } else {
+            (delta.abs() / wealth) / (1. + base / wealth)
+        };
+        ratio.ln_1p().copysign(delta)
+    } else if a < 0. && b < 0. {
+        (delta / wealth) * (1. - 0.5 * (a / wealth) - 0.5 * (b / wealth))
+    } else {
+        utility(a, wealth) - utility(b, wealth)
+    }
+}
+
 /// Weighted centered second moment for normalized path or FIFO mass.
 /// E[d²] - E[d]² can erase all variation for near-equal gains.
 #[derive(Default)]
@@ -917,11 +940,14 @@ impl Query<'_> {
             }
             Some(f)
         };
-        if e.inventory != 0 {
-            self.initial = costs(&self.b,&self.b,&self.b)?.sweep(
+        // Repricing must never read the preceding fee schedule or carry
+        // the liquidation credit of a position that has since gone flat.
+        self.fees.clear();
+        self.initial = if e.inventory == 0 { 0. } else {
+            costs(&self.b,&self.b,&self.b)?.sweep(
                 usize::from(e.inventory < 0),e.inventory.unsigned_abs() as f64,
-            )?.0;
-        }
+            )?.0
+        };
         self.fees.try_reserve_exact(self.rows.len()).ok()?;
         for (row, _) in &self.rows {
             self.fees.push(costs(&row.start, &row.end, &row.last)?)
@@ -936,11 +962,11 @@ impl Query<'_> {
         tilt: [f64; 2],
         post_shift: [f64; 2],
         // Only valuation needs cash. Each FIFO pair owns its own slice
-        // of unweighted Keep utilities for the lifetime of this cut.
+        // of unweighted Keep cash and terminal stress for the lifetime of this cut.
         baseline: Option<&[KeepValue]>,
     ) -> Result<Score, &'static str> {
         if !(e.wealth > 0.
-            && e.tick > 0.
+            && e.tick.is_finite() && e.tick > 0.
             && baseline.is_none_or(|k| k.len() == self.rows.len() && self.fees.len() == k.len())
             && e.wealth.is_finite())
             || a.iter().enumerate().any(|(s,p)| {
@@ -1067,20 +1093,16 @@ impl Query<'_> {
             let fees = &self.fees[idx];
             let (cash,stress) = row.cash(fills, e, fees, Some((&mut result, w)))
                 .ok_or("Unknown: candidate terminal cash or depth")?;
-            let c = cash + initial;
             result.stress += w * stress;
-            let [k,marked_keep] = (*cache[idx].get_or_init(|| {
-                row.cash(row.fills(keep), e, fees, None)
-                    .map(|(cash,stress)| [utility(cash + initial, e.wealth),
-                        utility(cash + initial + stress, e.wealth)])
+            let [k, keep_stress] = (*cache[idx].get_or_init(|| {
+                row.cash(row.fills(keep), e, fees, None).map(|(cash, stress)| [cash, stress])
             })).ok_or("Unknown: Keep terminal cash or depth")?;
-            if !k.is_finite() {
-                return Err("Unknown: nonfinite Keep utility");
+            let diff = utility_gain(cash, k, initial, e.wealth);
+            let marked = utility_gain(cash + stress, k + keep_stress, initial, e.wealth);
+            if !diff.is_finite() || !marked.is_finite() {
+                return Err("Unknown: nonfinite paired utility");
             }
-            // Mark residual inventory at the terminal mid only to attribute
-            // stress. Dispatch still charges the entire priced liquidation.
-            result.marked_gain += w * (utility(c + stress,e.wealth) - marked_keep);
-            let diff = utility(c, e.wealth) - k;
+            result.marked_gain += w * marked;
             let block = self.support.index[idx];
             blocks[block].0 += w;
             blocks[block].1 += w * diff;
@@ -1145,28 +1167,21 @@ impl Query<'_> {
         // Conditional marginal release and curvature are proposal terms.
         // Reprice every accepted tick and quantity against actual Keep.
         let (mut sum, mut mass) = (0., 0.);
-        let mut second = 0.;
         let mut action = [Action::default(); 2];
         action[s] = Action::post(Leg { k: 0, n: 1, fee });
         for (&(r, w), cost) in self.rows.iter().zip(&self.fees) {
             if r.leg[s][0].entries[0].outside { continue; }
             let fills = r.fills(action);
             if fills[s].0 <= 0. { continue; }
-            let keep = r.cash(Default::default(),e,cost,None)?.0 + self.initial;
-            let delta = r.cash(fills,e,cost,None)?.0 + self.initial - keep;
-            let derivative = if keep < 0. {
-                1. - keep / e.wealth
-            } else {
-                e.wealth / (e.wealth + keep)
-            };
-            sum += w * derivative * delta;
-            second += w * delta * delta;
+            let keep = r.cash(Default::default(),e,cost,None)?.0;
+            let candidate = r.cash(fills,e,cost,None)?.0;
+            sum += w * e.wealth * utility_gain(candidate, keep, self.initial, e.wealth);
             mass += w;
         }
         if mass <= 0. { return None; }
         let sign = sign(s) as f64;
         let px = self.b.price[s] as f64;
-        let edge = (sum - second / (2. * e.wealth)) / mass;
+        let edge = sum / mass;
         let price = px + sign * edge / e.tick;
         price.is_finite().then_some(price)
     }
@@ -1339,14 +1354,14 @@ impl ServiceProfile {
                 for n in [left, root.floor() as i64, root.ceil() as i64, end] {
                     let u = left as f64 - 1.;
                     let v = n as f64;
-                    let j = sum + (v - u) * g - (v * v - u * u) * h / (2. * e.wealth);
+                    let j = sum + (v - u) * g - (v - u) * (v + u) * h / (2. * e.wealth);
                     if j > best.0 {
                         best = (j, n)
                     }
                 }
                 let u = left as f64 - 1.;
                 let v = end as f64;
-                sum += (v - u) * g - (v * v - u * u) * h / (2. * e.wealth);
+                sum += (v - u) * g - (v - u) * (v + u) * h / (2. * e.wealth);
                 left = end.saturating_add(1);
             }
         }

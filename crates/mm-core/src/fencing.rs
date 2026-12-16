@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Read, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,37 +65,12 @@ impl Authority {
         if epoch.is_empty() || maximum_bytes < 256 {
             return Err("invalid authority storage configuration".into());
         }
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(path).map_err(|e| e.to_string())?;
-        file.try_lock().map_err(|e| e.to_string())?;
-        Self::write(
-            &mut file,
-            &Lease {
-                epoch,
-                term: 0,
-                owner: String::new(),
-                valid_until_ns: 0,
-                last_lower_ns: 0,
-            },
-            maximum_bytes,
-        )?;
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        File::open(parent)
-            .and_then(|f| f.sync_all())
-            .map_err(|e| e.to_string())?;
-        Ok(Self {
-            path: path.to_owned(),
-            maximum_bytes,
-        })
+        let authority = Self { path: path.to_owned(), maximum_bytes };
+        // Initial publication must never replace a pre-existing term.
+        authority.publish(&Lease {
+            epoch, term: 0, owner: String::new(), valid_until_ns: 0, last_lower_ns: 0,
+        }, true)?;
+        Ok(authority)
     }
     pub fn open(path: &Path, maximum_bytes: usize) -> Result<Self> {
         let authority = Self {
@@ -116,6 +92,7 @@ impl Authority {
         let mut file = OpenOptions::new()
             .read(true)
             .write(lock == Lock::Exclusive)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&self.path)
             .map_err(|e| e.to_string())?;
         let started = std::time::Instant::now();
@@ -129,8 +106,18 @@ impl Authority {
                 Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < wait => {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
-                Err(e) => return Err(format!("authority currently held: {e}")),
+                Err(std::fs::TryLockError::WouldBlock) => return Err("authority currently held: lock busy".into()),
+                Err(e) => return Err(format!("authority lock failed: {e}")),
             }
+        }
+        // An opener can wait on the old inode while a renewal publishes
+        // the next one. Never authorize a socket write from a detached file.
+        let locked = file.metadata().map_err(|e| e.to_string())?;
+        let live = std::fs::symlink_metadata(&self.path).map_err(|e| e.to_string())?;
+        if !locked.is_file() || !live.is_file() || locked.nlink() != 1
+            || (locked.dev(), locked.ino()) != (live.dev(), live.ino())
+        {
+            return Err("authority currently held: record replaced or aliased".into());
         }
         let mut bytes = Vec::new();
         (&mut file)
@@ -150,7 +137,7 @@ impl Authority {
         }
         Ok((file, record.lease))
     }
-    fn write(file: &mut File, lease: &Lease, maximum_bytes: usize) -> Result<()> {
+    fn publish(&self, lease: &Lease, initialize: bool) -> Result<()> {
         let hash = format!(
             "{:x}",
             Sha256::digest(serde_json::to_vec(lease).map_err(|e| e.to_string())?)
@@ -160,14 +147,32 @@ impl Authority {
             hash,
         })
         .map_err(|e| e.to_string())?;
-        if bytes.len() > maximum_bytes {
+        if bytes.len() > self.maximum_bytes {
             return Err("authority record byte budget exceeded".into());
         }
-        file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-        file.write_all(&bytes).map_err(|e| e.to_string())?;
-        file.set_len(bytes.len() as u64)
-            .map_err(|e| e.to_string())?;
-        file.sync_all().map_err(|e| e.to_string())
+        let parent = self.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let mut name = self.path.as_os_str().to_owned();
+        name.push(if initialize { ".initial" } else { ".next" });
+        let path = PathBuf::from(name);
+        // A crash can leave only the unpublished file. Lock before
+        // truncation and refuse links, including aliases of the live inode.
+        let mut next = OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path).map_err(|e| e.to_string())?;
+        next.try_lock().map_err(|e| format!("authority publication busy: {e}"))?;
+        let meta = next.metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Err("unexpected authority staging file".into());
+        }
+        next.set_len(0).and_then(|_| next.write_all(&bytes))
+            .and_then(|_| next.sync_all()).map_err(|e| e.to_string())?;
+        if initialize {
+            std::fs::hard_link(&path, &self.path).map_err(|e| e.to_string())?;
+            std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+        } else {
+            std::fs::rename(&path, &self.path).map_err(|e| e.to_string())?;
+        }
+        File::open(parent).and_then(|dir| dir.sync_all()).map_err(|e| e.to_string())
     }
     fn clock(lease: &Lease, clock: &ClockSample) -> Result<()> {
         clock.validate()?;
@@ -184,7 +189,7 @@ impl Authority {
         if owner.is_empty() || duration_ns == 0 {
             return Err("invalid fencing owner/duration".into());
         }
-        let (mut file, old) = self.read_with(Lock::Exclusive, LOCK_WAIT)?;
+        let (_guard, old) = self.read_with(Lock::Exclusive, LOCK_WAIT)?;
         Self::clock(&old, clock)?;
         if clock.lower_ns < old.valid_until_ns {
             return Err("prior writer lease has not provably expired".into());
@@ -202,7 +207,7 @@ impl Authority {
         if clock.upper_ns >= next.valid_until_ns {
             return Err("clock uncertainty exhausts lease".into());
         }
-        Self::write(&mut file, &next, self.maximum_bytes)?;
+        self.publish(&next, false)?;
         Ok(next)
     }
     pub fn renew(
@@ -212,7 +217,7 @@ impl Authority {
         clock: &ClockSample,
         duration_ns: u64,
     ) -> Result<Lease> {
-        let (mut file, old) = self.read_with(Lock::Exclusive, LOCK_WAIT)?;
+        let (_guard, old) = self.read_with(Lock::Exclusive, LOCK_WAIT)?;
         Self::clock(&old, clock)?;
         if old.owner != owner
             || old.term != term
@@ -221,7 +226,7 @@ impl Authority {
         {
             return Err("writer no longer owns an active lease".into());
         }
-        self.extend_term(&mut file, old, clock, duration_ns)
+        self.extend_term(old, clock, duration_ns)
     }
     /// Extend this writer's own term after it lapsed during work that could
     /// not renew (a takeover's WAL replay). Under the exclusive lock the
@@ -242,15 +247,15 @@ impl Authority {
         if owner.is_empty() || duration_ns == 0 {
             return Err("invalid fencing owner/duration".into());
         }
-        let (mut file, old) = self.read_with(Lock::Exclusive, LOCK_WAIT)?;
+        let (_guard, old) = self.read_with(Lock::Exclusive, LOCK_WAIT)?;
         Self::clock(&old, clock)?;
         if old.owner != owner || old.term != term {
             return Err("writer no longer owns its term".into());
         }
-        self.extend_term(&mut file, old, clock, duration_ns).map(|_| ())
+        self.extend_term(old, clock, duration_ns).map(|_| ())
     }
 
-    fn extend_term(&self, file: &mut File, old: Lease, clock: &ClockSample, duration_ns: u64) -> Result<Lease> {
+    fn extend_term(&self, old: Lease, clock: &ClockSample, duration_ns: u64) -> Result<Lease> {
         let next = Lease {
             valid_until_ns: clock
                 .lower_ns
@@ -262,7 +267,7 @@ impl Authority {
         if next.valid_until_ns <= clock.upper_ns {
             return Err("lease extension cannot cover clock uncertainty".into());
         }
-        Self::write(file, &next, self.maximum_bytes)?;
+        self.publish(&next, false)?;
         Ok(next)
     }
     pub fn guard(

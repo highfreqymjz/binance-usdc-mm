@@ -45,9 +45,10 @@ pub(crate) fn intensities(
     Ok((base, rates))
 }
 
-/// First dyadic endpoint with one expected packet of executable
-/// exposure after each latency. This is a conditional first moment,
-/// not a promise to fill or an inverse instantaneous side rate.
+/// First dyadic endpoints for the entry clock and the two distinct
+/// passive exit directions. Each normalized channel integral is its
+/// expected packet-equivalent flow, including mixed-direction packets.
+/// This first moment never substitutes for observed FIFO service.
 pub(super) fn packet_windows(
     p: &Parameters, memory: &[Vec<f64>], base: &[f64], rate: f64,
     lag: u64, moments: MarkMoments,
@@ -68,7 +69,14 @@ pub(super) fn packet_windows(
     );
     let mut counts = evaluate(pair)?;
     for phase in 0..2 {
-        let enough = |m: &[[f64; 2]; 3]| m[phase+1].iter().sum::<f64>() >= moments.packet;
+        // Entry can occur on either side. A buy fill requires a buy
+        // aggressor for passive exit, and a sell fill a sell aggressor.
+        // Price every action and Keep at one shared terminal cut.
+        let enough = |m: &[[f64; 2]; 3]| if phase == 0 {
+            m[1].iter().sum::<f64>() >= moments.packet
+        } else {
+            m[2].iter().all(|&n| n >= moments.packet)
+        };
         let trial = |mut pair: [u64;2], t| {
             pair[phase..].fill(t);
             pair
@@ -118,10 +126,10 @@ fn packet_clock_preserves_long_exposure_and_counts_packets_once() {
     let moments = MarkMoments { packet: 2., strength: [0.25; 2], lots: [3.5; 2] };
     let lag = 1 << 21;
     let (pair, counts) = packet_windows(&p, &[vec![0.],vec![0.]],
-        &[0.05, 1e-40], 0.05, lag, moments).unwrap();
-    assert_eq!(pair, [1 << 35; 2]);
+        &[0.05, 0.01], 0.06, lag, moments).unwrap();
+    assert_eq!(pair, [1 << 34, 1 << 37]);
     for phase in [1,2] {
-        assert!((counts[phase][0] - 0.1 * (pair[0] - lag) as f64 * 1e-9).abs() < 1e-12);
+        assert!((counts[phase][0] - 0.1 * (pair[phase - 1] - lag) as f64 * 1e-9).abs() < 1e-12);
     }
 }
 
@@ -138,7 +146,23 @@ fn release_clock_propagates_the_decaying_burst_and_checks_both_neighbors() {
     for (phase, clocks) in [(1,[lag,h/2,r]), (2,[lag,h,r/2])] {
         let shorter = crate::joint::response::conditional_marks(&p, &memory, &base,
             clocks, moments.packet, moments.strength).unwrap();
-        assert!(shorter[phase].iter().sum::<f64>() < moments.packet);
-        assert!(counts[phase].iter().sum::<f64>() >= moments.packet);
+        let exposure = |x: [f64; 2]| if phase == 1 { x[0] + x[1] } else { x[0].min(x[1]) };
+        assert!(exposure(shorter[phase]) < moments.packet);
+        assert!(exposure(counts[phase]) >= moments.packet);
     }
+}
+
+#[test]
+fn equal_total_flow_changes_passive_exit_exposure() {
+    let p = crate::joint::response::conditional_flow_tests::parameters();
+    let moments = MarkMoments { packet: 2., strength: [0.25; 2], lots: [3.5; 2] };
+    let solve = |base: [f64; 2]| packet_windows(&p, &[vec![0.],vec![0.]],
+        &base, 10., 1 << 21, moments).unwrap();
+    let ([h,r], _) = solve([5.,5.]);
+    let (a, ca) = solve([9.,1.]);
+    let (b, cb) = solve([1.,9.]);
+    assert_eq!(a, b);
+    assert_eq!(a[0], h);
+    assert!(a[1] > r);
+    assert!(ca[2][0] > ca[2][1] && cb[2][0] < cb[2][1]);
 }

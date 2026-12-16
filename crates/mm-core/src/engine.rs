@@ -1372,6 +1372,38 @@ struct ExecutionInputs {
     lot: i64,
 }
 
+/// Runtime estimators have no payload at the final settled cut. In
+/// particular their internal schemas must never be read to reopen that cut.
+/// An active checkpoint always carries the full estimator, even if empty.
+#[derive(Debug, Clone, Default)]
+pub struct Rebuildable<T> {
+    value: T,
+    retired: bool,
+}
+
+impl<T> std::ops::Deref for Rebuildable<T> {
+    type Target = T;
+    fn deref(&self) -> &T { &self.value }
+}
+impl<T> std::ops::DerefMut for Rebuildable<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.retired = false;
+        &mut self.value
+    }
+}
+impl<T: Serialize> Serialize for Rebuildable<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        if self.retired { serializer.serialize_none() } else { self.value.serialize(serializer) }
+    }
+}
+fn read_estimator<'de, D, T>(decoder: D) -> std::result::Result<Rebuildable<T>, D::Error>
+where D: serde::Deserializer<'de>, T: Deserialize<'de> + Default {
+    Ok(match Option::<T>::deserialize(decoder)? {
+        Some(value) => Rebuildable { value, retired: false },
+        None => Rebuildable { value: T::default(), retired: true },
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct State {
@@ -1470,7 +1502,8 @@ pub struct State {
     #[serde(skip)]
     market_inputs: Option<MarketInputs>,
     /// The conditional execution belief over own orders (`ExecutionBelief::condition`).
-    pub execution: ExecutionBelief,
+    #[serde(deserialize_with = "read_estimator")]
+    pub execution: Rebuildable<ExecutionBelief>,
     #[serde(skip)]
     execution_inputs: Option<ExecutionInputs>,
     /// The immutable control snapshot the decisions read (final design §11).
@@ -1551,7 +1584,8 @@ pub struct State {
     // Independent high-water marks for non-RPI (or unclassified) prints.
     // An unrelated later print must not clear an earlier side's uncertainty.
     service_through_ms: [Option<u64>; 2],
-    pub(crate) surface: crate::control::surface::Surface,
+    #[serde(deserialize_with = "read_estimator")]
+    pub(crate) surface: Rebuildable<crate::control::surface::Surface>,
 }
 /// The release and approved configuration a service run declared at start.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2166,7 +2200,7 @@ impl State {
             calibration_index_budget: None,
             model: None,
             market: None,
-            execution: ExecutionBelief::default(),
+            execution: Default::default(),
             execution_inputs: None,
             market_inputs: None,
             control: None,
@@ -5817,7 +5851,7 @@ impl State {
     }
     fn check_cancel_target(&self, command: &Command) -> Result<()> {
         let Action::Cancel { key } = &command.action else {
-            return Err("cancel audit requires a pure cancel".into());
+            return Err("cancel validation requires a pure cancel".into());
         };
         let order = self.orders.get(&key.id).ok_or("cancel target absent")?;
         if order.generation != key.generation
@@ -6772,6 +6806,8 @@ impl State {
     /// state derived from the committed facts, once (final design §6.1
     /// `core.update_once`, §7: 事件解码/事实只处理一次).
     fn apply_committed(&mut self, event: &Event) -> Result<()> {
+        self.execution.retired = false;
+        self.surface.retired = false;
         self.settled_native_terminals.clear();
         if let Event::CalibrationIndexBudget { bytes_per_index } = event {
             if *bytes_per_index > Self::MAX_CALIBRATION_INDEX_BYTES {
@@ -7137,6 +7173,50 @@ impl State {
         );
         Ok(())
     }
+    pub(crate) fn validate_estimator_boundary(&self) -> Result<()> {
+        let settled = self.certified_stop();
+        if self.execution.retired != settled || self.surface.retired != settled
+            || (settled && (self.model.is_some() || self.control.is_some()
+                || self.market.is_some() || self.last_decision.is_some()
+                || self.replacement_market.is_some() || self.carried_memory.is_some()
+                || self.model_install.is_some() || self.model_cuts_verified || self.control_cuts_verified
+                || self.market_cut_receipt.is_some() || self.previous_market_cut_receipt.is_some()))
+        {
+            return Err("checkpoint estimator payload disagrees with the settlement boundary".into());
+        }
+        Ok(())
+    }
+
+    /// Only at a settled boundary. Retain command certificates, ledger,
+    /// exposure, identity high-water marks and protective obligations.
+    fn retire_quote_state(&mut self) {
+        self.execution = Default::default();
+        self.execution_inputs = None;
+        self.market_inputs = None;
+        self.calibration_index_budget = None;
+        self.market_cut_receipt = None;
+        self.previous_market_cut_receipt = None;
+        self.control_withdrawn_through_ns = None;
+        self.model = None;
+        self.model_install = None;
+        self.model_cuts_verified = false;
+        self.model_since_ns = None;
+        self.model_fault = None;
+        self.model_unavailable = None;
+        self.replacement_market = None;
+        self.market = None;
+        self.carried_memory = None;
+        self.control = None;
+        self.control_cuts_verified = false;
+        self.last_decision = None;
+        self.flat_ask_first = false;
+        self.surface = Default::default();
+        self.public_trade_bridge.restart(
+            self.sequence.saturating_add(1),
+            self.last_public_trade.as_ref().map(|trade| trade.receive_ns),
+        );
+    }
+
     fn apply_scoped(&mut self, event: &Event, joint_frame: bool) -> Result<()> {
         self.invalidate_decision_inputs();
         if !matches!(event, Event::Restart | Event::AuthorizeHandback { .. }) {
@@ -7411,7 +7491,7 @@ impl State {
                     // A newly confirmed position is a different basis for sizing.
                     self.last_reduce_refusal = None;
                 }
-                if report.issues.is_empty() && self.handback_sequence.take().is_some() {
+                if report.issues.is_empty() && self.position_confirmed && self.handback_sequence.take().is_some() {
                     for reason in [WATCHDOG_TAKEOVER_HALT, SHUTDOWN_HALT, "driver_failure"] {
                         self.halted.remove(reason);
                         self.reduce_halts.remove(reason);
@@ -8186,7 +8266,7 @@ impl State {
                 self.safety.confirm_renewal(*generation, *countdown_ms)?;
             }
             Event::AuthorizeHandback { promoted_sequence } => {
-                if *promoted_sequence == 0 || !self.halted.contains(WATCHDOG_TAKEOVER_HALT)
+                if !self.certified_stop() || *promoted_sequence == 0 || !self.halted.contains(WATCHDOG_TAKEOVER_HALT)
                     || self.handback_sequence.is_some() {
                     return Err("invalid watchdog handback authorization".into());
                 }
@@ -9042,24 +9122,7 @@ impl State {
                 {
                     return Err("warmup requires a clean stop and a fenced restart".into());
                 }
-                self.model = None;
-                self.model_install = None;
-                self.model_cuts_verified = false;
-                self.model_since_ns = None;
-                self.model_fault = None;
-                self.model_unavailable = None;
-                self.replacement_market = None;
-                self.market = None;
-                self.carried_memory = None;
-                self.control = None;
-                self.control_cuts_verified = false;
-                self.last_decision = None;
-                self.flat_ask_first = false;
-                self.surface = Default::default();
-                self.public_trade_bridge.restart(
-                    self.sequence.saturating_add(1),
-                    self.last_public_trade.as_ref().map(|trade| trade.receive_ns),
-                );
+                self.retire_quote_state();
                 self.public_sources = self.public_sources.iter().map(|(key, source)| {
                     let mut source = source.clone();
                     source.rebase_origin();
@@ -9069,6 +9132,11 @@ impl State {
             Event::ServiceStopped { clean } => {
                 if *clean && (!self.session_settled() || self.ledger.missing_fees() != 0) {
                     return Err("clean stop requires settled obligations and complete fees".into());
+                }
+                if *clean {
+                    self.retire_quote_state();
+                    self.execution.retired = true;
+                    self.surface.retired = true;
                 }
                 self.service_stop = Some(ServiceStop {
                     sequence: self.sequence.checked_add(1).ok_or("stop sequence overflow")?,
@@ -9161,7 +9229,6 @@ pub type BeforeFact = Arc<dyn Fn() + Send + Sync>;
 enum CommitMode {
     Standard,
     AsyncAttempt,
-    CancelAudit,
 }
 
 /// A value an event embeds whole, with its journal JSON: the one way a
@@ -10074,6 +10141,11 @@ impl Replay {
         observed_before: Option<&State>,
     ) -> Result<()> {
         let result = (|| {
+            if let Event::AuthorizeHandback { promoted_sequence } = event
+                && promoted_sequence.checked_add(1) != Some(record.sequence)
+            {
+                return Err("handback does not immediately follow the promoted cut".into());
+            }
             let cuts = publication_cuts(event);
             if publication_verification(event) {
                 let known = self.state.as_deref().map(installed_publication_hashes)
@@ -10529,7 +10601,7 @@ impl Engine {
             wal_position: self.journal.committed_position()?,
             journal: self.path.clone(),
             maximum_bytes: self.checkpoints.map(|policy| policy.maximum_bytes),
-            retained: self.verified.iter().rev().filter(|checkpoint| checkpoint.sequence != sequence)
+            retained: self.verified.iter().rev().filter(|checkpoint| !self.state.certified_stop() && checkpoint.sequence != sequence)
                 .take(self.checkpoints.map_or(0, |policy| policy.retained.saturating_sub(1))).cloned().collect(),
             removed_temporaries,
         })
@@ -10555,7 +10627,12 @@ impl Engine {
             checked_retained,
             archives,
         } = file;
-        let retained = self.checkpoints.map(|p| p.retained);
+        // A settled head replaces earlier runtime checkpoints only after
+        // its own readback, file sync and WAL anchor verification. The WAL
+        // and all accounting archives are retained across this boundary.
+        let sealed = self.state.certified_stop()
+            && self.journal.head().0.checked_sub(1) == Some(sequence);
+        let retained = self.checkpoints.map(|p| if sealed { 1 } else { p.retained });
         self.update_companion_bytes()?;
         let verified = VerifiedCheckpoint {
             sequence,
@@ -10614,7 +10691,7 @@ impl Engine {
         {
             limit = limit.min(first.saturating_sub(1));
         }
-        let reclaim_through = (self.verified.len() >= retained).then_some(limit);
+        let reclaim_through = (!sealed && self.verified.len() >= retained).then_some(limit);
         let reclaimed = if let Some(limit) = reclaim_through {
             self.journal.reclaim_through(limit)
         } else {
@@ -10710,9 +10787,8 @@ impl Engine {
     /// add risk waits for its own `Attempt`, staged after these records, to
     /// be fsynced, and that fsync covers them; a reduce, a service write,
     /// a plan, a halt and every change of authority are still synced where
-    /// they are appended, which covers them too. A cancel is the one write
-    /// that may precede their fsync, as it may precede its own audit: it
-    /// removes risk, and its order was durable before it was ever sent.
+    /// they are appended, which covers them too. A cancel waits for
+    /// its own durable Attempt and the final generation check.
     ///
     /// After a crash the tail that was not yet fsynced is missing exactly
     /// as if the process had stopped before reading those messages from
@@ -10995,6 +11071,11 @@ impl Engine {
                 return Err("memory installation cut differs from its durable Core WAL state".into());
             }
         }
+        if let Event::AuthorizeHandback { promoted_sequence } = &event
+            && self.journal.head().0.checked_sub(1) != Some(*promoted_sequence)
+        {
+            return Err("handback does not name the current head".into());
+        }
         self.authenticate_publication_cuts(publication_cuts(&event))?;
         // A non-finite number would be journaled as `null` and leave a
         // durable record that recovery and the Watchdog cannot read: the
@@ -11043,7 +11124,6 @@ impl Engine {
         lap(3);
         let how = match mode {
             CommitMode::AsyncAttempt => Durability::Submitted,
-            CommitMode::CancelAudit => Durability::StagedInPlace,
             // A model or control install, a model switch on the same memory
             // basis and a decision change no venue state and send nothing
             // themselves: they leave with the next flush. A send the
@@ -11166,27 +11246,6 @@ impl Engine {
         self.taken_commands = self.taken_commands.saturating_add(1);
         Ok(sequence)
     }
-    /// Prepare the in-memory attempt and queue its audit in WAL order; returns
-    /// the Attempt's WAL sequence (the identity a ws-fapi write carries).
-    /// The durable Prepare retains the order obligation if this tail is
-    /// lost. Restart requires venue reconciliation before adding risk.
-    pub fn stage_cancel_attempt(
-        &mut self,
-        command_id: u64,
-        now_ns: u64,
-        accounting_time: crate::request_budget::TimeRange,
-    ) -> Result<u64> {
-        let intent = self.state.commands.get(&command_id).ok_or("missing cancel intent")?;
-        self.state.check_cancel_intent(intent, now_ns)?;
-        let sequence = self.commit_payload(Event::Attempt {
-            command_id,
-            now_ns,
-            accounting_time,
-        }, CommitMode::CancelAudit, &[])?;
-        self.taken_commands = self.taken_commands.saturating_add(1);
-        Ok(sequence)
-    }
-
     pub fn command_attempt_durable(&mut self, sequence: u64) -> Result<bool> {
         self.journal.sequence_durable(sequence)
     }
@@ -11680,17 +11739,33 @@ impl Engine {
         Self::resume_with_handback(path, max_record, policy, None)
     }
 
-    fn accept_resume_handback(&mut self, claimed: Option<u64>) -> Result<()> {
-        let Some(sequence) = claimed else { return Ok(()); };
-        if self.state().handback_sequence == Some(sequence) { return Ok(()); }
-        if self.chain_head().0.checked_sub(1) != Some(sequence) {
-            return Err("handback sequence differs from the promoted WAL".into());
+    fn accept_resume_handback(&mut self, claimed: Option<&crate::control::model::Watermark>) -> Result<()> {
+        let Some(cut) = claimed else { return Ok(()); };
+        cut.validate()?;
+        let hash = crate::journal::parse_hex(&cut.chain_sha256).ok_or("invalid handback hash")?;
+        if self.state().handback_sequence == Some(cut.sequence) {
+            // Restart interrupted after authorization, before marker consumption.
+            if self.state_sequence_at(cut.sequence, &hash).is_none()
+                && self.retained_checkpoint_hash(cut.sequence) != Some(hash)
+            {
+                return Err("handback no longer matches the authenticated WAL cut".into());
+            }
+            return Ok(());
         }
-        self.apply(Event::AuthorizeHandback { promoted_sequence: sequence })?;
-        Ok(())
+        let (next, actual) = self.chain_head();
+        if next.checked_sub(1) != Some(cut.sequence) || actual != hash || !self.state().certified_stop() {
+            return Err("handback requires the exact settled emergency WAL head".into());
+        }
+        // Do not insert a risk-headroom event between the verified cut and
+        // its authorization. This safety record must directly follow it.
+        self.commit(Event::AuthorizeHandback { promoted_sequence: cut.sequence })?;
+        self.commit_pending()
     }
 
-    pub fn resume_with_handback(path: &Path, max_record: usize, policy: TailPolicy, claimed: Option<u64>) -> Result<Resumed> {
+    pub fn resume_with_handback(
+        path: &Path, max_record: usize, policy: TailPolicy,
+        claimed: Option<&crate::control::model::Watermark>,
+    ) -> Result<Resumed> {
         let (mut replay, verified) = match Self::latest_anchor(path)? {
             Some((path, cp)) => {
                 let sequence = cp.header.sequence;

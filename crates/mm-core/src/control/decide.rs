@@ -198,6 +198,36 @@ fn disjoint_paths_match_only_the_forecast_clocks() {
     assert_eq!(excluded[1], 2);
 }
 
+// Execution authorization and forecast exposure have different clocks.
+// The quote certificate, activation and writes remain inside the current
+// proof. The predicted terminal book is never a permission to send then.
+fn validate_clocks(now: u64, lag: u64, h: u64, release: u64, proof: u64,
+    settlement: u64, fee_until: Option<u64>) -> Result<()> {
+    let arrival = now.checked_add(lag).ok_or("Unknown: placement clock overflow")?;
+    let end = now.checked_add(h).and_then(|t| t.checked_add(release))
+        .ok_or("Unknown: execution horizon overflows clock")?;
+    if end >= settlement {
+        return Err("Unknown: execution crosses funding settlement".into());
+    }
+    if arrival >= proof {
+        return Err("Unknown: placement exceeds exchange clock proof".into());
+    }
+    if fee_until.is_some_and(|until| end >= until) {
+        return Err("Unknown: fee schedule changes within execution horizon".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn proof_covers_placement_and_calendar_covers_full_path() {
+    let check = |proof, settlement, fee| validate_clocks(100, 2, 8, 16, proof, settlement, fee);
+    assert!(check(103, 125, Some(125)).is_ok());
+    assert!(check(102, 125, Some(125)).is_err());
+    assert!(check(103, 124, Some(125)).is_err());
+    assert!(check(103, 125, Some(124)).is_err());
+    assert!(validate_clocks(u64::MAX - 10, 2, 8, 16, u64::MAX, u64::MAX, None).is_err());
+}
+
 /// QR law coordinates shared by frozen samples and current decisions.
 /// Positive signs denote buys consuming the ask. The packet multiplicity
 /// is common to both directions and cancels in the directional pressure ratios.
@@ -394,17 +424,8 @@ fn prepare<'a>(
     // Disabled operations must not constrain Keep or the other side.
     if !c.amend_allowed || evidence.outcome_missing[2] { b.amend = None; }
     if !c.cancel_allowed || evidence.outcome_missing[1] { b.cancel = None; }
-    let end = c.now_ns.checked_add(h).and_then(|t| t.checked_add(release))
-        .ok_or("Unknown: execution horizon overflows clock")?;
-    if end >= c.earliest_funding_ns {
-        return Err("Unknown: execution crosses funding settlement".into());
-    }
-    if end >= c.funding_review_limit_ns {
-        return Err("Unknown: execution exceeds exchange clock proof".into());
-    }
-    if fee_until_ns.is_some_and(|until| end >= until) {
-        return Err("Unknown: fee schedule changes within execution horizon".into());
-    }
+    validate_clocks(c.now_ns, l, h, release, c.funding_review_limit_ns,
+        c.earliest_funding_ns, fee_until_ns)?;
     let mut exclusions = [0; 5];
     let x = Surface::coordinates(&b);
     if taker.is_some() {
@@ -653,8 +674,14 @@ impl Cut<'_> {
             } else {
                 0.
             };
+            let unavailable = reject + stop;
+            if !(0.0..=1.0).contains(&reject) || !(0.0..=1.0).contains(&stop)
+                || unavailable > 1.
+            {
+                return Err("Unknown: invalid command outcome probabilities".into());
+            }
             Ok([
-                (Some(p), (1. - reject - stop).max(0.)),
+                (Some(p), 1. - unavailable),
                 (None, reject),
                 (
                     Some(Move {
@@ -1058,8 +1085,9 @@ pub(crate) fn select(
                 let Some(&leg) = prices[s].get(idx) else {
                     continue;
                 };
+                let cap = limits[s][leg.k].ok_or("missing price quantity bounds")?.1;
                 let n = size.unwrap_or(leg.n);
-                if n < leg.n || (size.is_none() && reference == n) {
+                if n < leg.n || n > cap || (size.is_none() && reference == n) {
                     continue;
                 }
                 let l = Leg { n, ..leg };
@@ -1078,10 +1106,12 @@ pub(crate) fn select(
         let reducing = (s == 1 && c.inventory_lots > 0) || (s == 0 && c.inventory_lots < 0);
         for leg in &prices[s] {
             let (_, cap, _) = limits[s][leg.k].unwrap();
-            let available = cap.saturating_sub(leg.n) - i64::from(reference > leg.n && reference <= cap);
+            let available = cap.checked_sub(leg.n)
+                .and_then(|n| n.checked_sub(i64::from(reference > leg.n && reference <= cap)))
+                .filter(|&n| n >= 0).ok_or("invalid quantity refinement bounds")?;
             // Two service proposals, the cap, and only applicable anchors.
             let upper = 3 + usize::from(reducing) + usize::from(cut.old[s].is_some());
-            refinement += upper.min(usize::try_from(available).unwrap_or(usize::MAX));
+            refinement += upper.min(usize::try_from(available).map_err(|_| "quantity refinement overflow")?);
         }
     }
     let cancels = [0, 1].map(|s| usize::from(cut.old[s].is_some() && c.cancel_allowed));

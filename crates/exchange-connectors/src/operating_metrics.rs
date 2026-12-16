@@ -2053,7 +2053,7 @@ impl OperatingMetrics {
                         "Unknown: depth behind ticker time" =>
                             &mut totals.unknown_ticker_ahead,
                         "Unknown: execution crosses funding settlement" => &mut totals.unknown_settlement,
-                        "Unknown: execution exceeds exchange clock proof" => &mut totals.unknown_clock_proof,
+                        "Unknown: placement exceeds exchange clock proof" | "Unknown: reference review exceeds exchange clock proof" => &mut totals.unknown_clock_proof,
                         r if r.starts_with("Unknown: path ") || r.starts_with("Unknown: insufficient effective") => &mut totals.unknown_path,
                         r if r.starts_with("Unknown: depth ") || r.starts_with("Unknown: surface ") =>
                             &mut totals.unknown_depth_other,

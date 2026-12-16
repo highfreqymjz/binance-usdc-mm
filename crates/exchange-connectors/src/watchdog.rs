@@ -124,8 +124,12 @@ impl Readiness {
             Err(error) => return Err(format!("{WATCHDOG_UNAVAILABLE}: {error}")),
         }
         let mut bytes = Vec::new();
-        File::open(readiness_path(&self.authority, ".watchdog.ready"))
-            .and_then(|f| f.take(READINESS_BYTES + 1).read_to_end(&mut bytes))
+        // A replacement watchdog can hold the lifetime lock while the old
+        // heartbeat is still on disk. Require the actual published inode to
+        // be held by a live publisher through the read.
+        let ready = File::open(readiness_path(&self.authority, ".watchdog.ready"))
+            .map_err(|e| format!("{WATCHDOG_UNAVAILABLE}: {e}"))?;
+        (&ready).take(READINESS_BYTES + 1).read_to_end(&mut bytes)
             .map_err(|e| format!("{WATCHDOG_UNAVAILABLE}: {e}"))?;
         if bytes.len() as u64 > READINESS_BYTES {
             return Err(format!("{WATCHDOG_UNAVAILABLE}: oversized heartbeat"));
@@ -135,6 +139,11 @@ impl Readiness {
         // Atomic rename can give this reader a heartbeat newer than
         // the sample taken before acquiring the authority guard. Bound
         // the observation AND the remaining write window after the read.
+        match ready.try_lock_shared() {
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Ok(()) => return Err(format!("{WATCHDOG_UNAVAILABLE}: heartbeat publisher is gone")),
+            Err(error) => return Err(format!("{WATCHDOG_UNAVAILABLE}: {error}")),
+        }
         let read = crate::driver::Clock::sample_epoch(&sample.epoch)?;
         if sample.lower_ns > sample.upper_ns || read.lower_ns < sample.upper_ns {
             return Err(format!("{WATCHDOG_UNAVAILABLE}: regressive heartbeat read clock"));
@@ -184,6 +193,7 @@ impl Readiness {
 struct ReadinessWriter {
     proof: Readiness,
     _lock: File,
+    published: Option<File>,
     validity_ns: u64,
 }
 impl ReadinessWriter {
@@ -203,11 +213,12 @@ impl ReadinessWriter {
         Ok(Self {
             proof,
             _lock: lock,
+            published: None,
             validity_ns,
         })
     }
     fn publish(
-        &self,
+        &mut self,
         primary: &mm_core::fencing::Lease,
         sample: &mm_core::fencing::ClockSample,
         preflight: Preflight,
@@ -243,6 +254,7 @@ impl ReadinessWriter {
             options.mode(0o600);
         }
         let mut file = options.open(&temporary).map_err(|e| e.to_string())?;
+        file.try_lock().map_err(|e| format!("lock watchdog heartbeat: {e}"))?;
         file.write_all(&bytes)
             .and_then(|_| file.sync_all())
             .map_err(|e| e.to_string())?;
@@ -251,9 +263,11 @@ impl ReadinessWriter {
             readiness_path(&self.proof.authority, ".watchdog.ready"),
         )
         .map_err(|e| e.to_string())?;
+        self.published = Some(file);
         Ok(())
     }
-    fn invalidate(&self) {
+    fn invalidate(&mut self) {
+        self.published = None;
         match std::fs::remove_file(readiness_path(&self.proof.authority, ".watchdog.ready")) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -417,7 +431,7 @@ pub fn run(
     // preflight proof it states. Half a lease (1 s) was shorter than the
     // observed publication interval plus the primary's write budget, so
     // the primary judged a live watchdog unavailable about 40% of the time.
-    let readiness = ReadinessWriter::start(
+    let mut readiness = ReadinessWriter::start(
         readiness,
         primary_execution
             .lease_ms

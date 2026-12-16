@@ -303,11 +303,7 @@ impl Driver {
                 config.authority.clone(), configuration_hash, binding, &credentials,
             )?)
         };
-        let authority = if config.authority.exists() {
-            Authority::open(&config.authority, maximum_bytes)?
-        } else {
-            Authority::create(&config.authority, config.clock_epoch.clone(), maximum_bytes)?
-        };
+        let authority = Authority::open(&config.authority, maximum_bytes)?;
         let (term, lease_until_ns) = if let Some(term) = claimed {
             // The claimant (a watchdog takeover) replayed its ledger after
             // taking the term, without renewing: a long replay let the lease
