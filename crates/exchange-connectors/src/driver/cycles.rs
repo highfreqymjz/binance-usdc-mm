@@ -1,0 +1,188 @@
+use super::*;
+
+impl Driver {
+    /// Whether a due deadman renewal may be sent now: admitted at `now`, it
+    /// completes within `maximum_admission_ms`, before any health deadline
+    /// (`deadman_write_fits`). When it does not, the renewal is skipped,
+    /// never a fatal stop: not renewing is the safe direction (the venue
+    /// countdown runs out sooner, and quoting stops once the last confirmed
+    /// renewal ages out). Health is then refreshed by an immediate recovery
+    /// cycle, once per health observation so a health that cannot get
+    /// fresher (e.g. a stale heartbeat) does not spin recovery. A
+    /// configuration that passes `daemon::validate_execution_timing` does
+    /// not get here in steady state.
+    pub(super) fn renewal_fits_health(&mut self, engine: &Engine, now: u64) -> Result<bool> {
+        let admission_ns = self
+            .config
+            .maximum_admission_ms
+            .checked_mul(1_000_000)
+            .ok_or("write bound overflow")?;
+        let health = engine.state().health.as_ref();
+        if engine.state().renewal_health_deadline(now, admission_ns, false)?.is_some() {
+            return Ok(true);
+        }
+        let observed = health.map(|h| h.observed_ns);
+        if self.refresh_forced_for != Some(observed) {
+            self.refresh_forced_for = Some(observed);
+            self.last_recovery_ns = 0;
+            self.runlog.emit(
+                crate::runlog::Event::new(
+                    crate::runlog::Category::Gate,
+                    crate::runlog::Reason::DeadmanRenewalLost,
+                )
+                .wal_seq(engine.wal_sequence())
+                .detail("renewal skipped: health or safety proof missing within admission window; refreshing"),
+            );
+        }
+        Ok(false)
+    }
+    /// A due light refresh runs if `auto_recovery::refresh_refusal` allows it;
+    /// otherwise a full cycle, once the backoff and `full_spacing_ms` allow.
+    /// A full cycle that is needed but not yet allowed waits: meanwhile
+    /// health is not renewed and runs out, the safe direction.
+    pub(super) fn next_cycle(
+        &self,
+        engine: &Engine,
+        session: &Session,
+        now: u64,
+        due: bool,
+    ) -> Result<Option<Cycle>> {
+        let light = &self.config.recovery.light;
+        let spacing = light
+            .full_spacing_ms
+            .checked_mul(1_000_000)
+            .ok_or("full spacing overflow")?;
+        let full_ready = self
+            .last_full_started_ns
+            .is_none_or(|started| now.saturating_sub(started) >= spacing)
+            && self.backoff.ready(now);
+        if !full_ready && (!due || self.full_required) {
+            return Ok(None);
+        }
+        let read_rules = full_ready && self.rules_due(engine, now)?;
+        if self.full_required || read_rules
+            || (full_ready && crate::auto_recovery::full_refresh_due(engine.state(), &self.config.recovery, now))
+        {
+            return Ok(full_ready.then_some(Cycle::Full { read_rules }));
+        }
+        if crate::auto_recovery::refresh_refusal(engine.state(), session, &self.config.recovery, now).is_err() {
+            return Ok(full_ready.then_some(Cycle::Full { read_rules }));
+        }
+        if !due {
+            return Ok(None);
+        }
+        // A periodic light wave cannot reconcile an outstanding first
+        // attempt. Keep the certified sibling eligible for normal dispatch
+        // until the answer or either deadline. No grant is extended and
+        // forced reads (last_recovery_ns == 0) still take precedence.
+        if self.last_recovery_ns != 0
+            && let Some(first) = &self.sent_leg
+            && !session.account_update_pending()
+            && engine.state().halted.is_empty()
+            && engine.state().system_health.as_ref().is_some_and(|h| h.account.is_healthy(now))
+            && Self::prepared_sibling(engine.state(), first, now).is_some()
+        {
+            return Ok(None);
+        }
+        let refresh = self.config.recovery.refresh_ms.checked_mul(1_000_000)
+            .ok_or("refresh interval overflow")?;
+        let state = engine.state();
+        let booking = state.operating_ledger.last_booking_sequence();
+        let mut start = LightStart { actual_ns: now, virtual_ns: now, booking, reason: LightReason::Periodic };
+        if let Some(last) = self.last_light {
+            // TRADE_LITE can invalidate health before the fee-bearing
+            // report. A read then cannot grant health and the matching
+            // private event will invalidate the read cursors. Save the
+            // accelerated slot for a complete booking. The periodic path
+            // still detects missing reports and escalates discrepancies.
+            let settled = state.health.is_none() && booking.is_some()
+                && state.ledger.missing_fees() == 0 && state.position_confirmed
+                && !session.account_update_pending() && state.halted.is_empty()
+                && state.unsettled_terminal_reports().next().is_none()
+                && state.pending_commands().next().is_none();
+            let periodic = now.saturating_sub(last.actual_ns) >= refresh;
+            if settled && booking != last.booking {
+                start.reason = LightReason::Booked;
+            } else if settled && last.reason == LightReason::Conflicted && booking == last.booking {
+                start.reason = LightReason::Retry;
+            } else if !periodic {
+                return Ok(None);
+            }
+            start.virtual_ns = now.max(last.virtual_ns.checked_add(refresh)
+                .ok_or("light schedule overflow")?);
+            // Virtual starts are spaced by d. Real starts in W therefore
+            // fit in W + LIGHT_ADVANCES*d. New confirmed fills and a
+            // conflicted read draw from the same bounded advances.
+            let debt = start.virtual_ns - now;
+            let limit = crate::binance_request_load::LIGHT_ADVANCES.checked_mul(refresh)
+                .ok_or("light refresh advance overflow")?;
+            if debt > limit {
+                return Ok(None);
+            }
+        }
+        Ok(Some(Cycle::Light(start)))
+    }
+    /// Reuse exchangeInfo only if it covers the next scheduled full cycle and its reads.
+    fn rules_due(&self, engine: &Engine, now: u64) -> Result<bool> {
+        let endpoint = "/fapi/v1/exchangeInfo";
+        if engine.state().authority_faults.contains_key(endpoint) {
+            return Ok(true);
+        }
+        let light = &self.config.recovery.light;
+        let through = light
+            .full_refresh_ms
+            .checked_add(self.config.recovery.maximum_cycle_ms)
+            .and_then(|ms| ms.checked_mul(1_000_000))
+            .and_then(|ns| now.checked_add(ns))
+            .ok_or("rules refresh horizon overflow")?;
+        Ok(engine
+            .state()
+            .authority_sources
+            .get(endpoint)
+            .is_none_or(|facts| {
+                facts.rate_limits.is_empty()
+                    || facts.receive_ns > now
+                    || facts.valid_until_ns.is_none_or(|until| through >= until)
+            }))
+    }
+    /// The cycle in flight, if any, is given up (`detail` says why): its
+    /// runlog record, marked `light` for a light refresh.
+    pub(super) fn note_abandoned_in_flight(&mut self, engine: &Engine, detail: &str) {
+        if self.refresh.is_some() {
+            self.note_refresh(
+                engine,
+                crate::runlog::Reason::RecoveryAbandoned,
+                Some(detail),
+            );
+        } else if self.recovery_round.is_some() {
+            self.note_recovery_failed(engine, detail);
+        }
+    }
+    pub(super) fn note_refresh(&mut self, engine: &Engine, reason: crate::runlog::Reason, detail: Option<&str>) {
+        self.log_cycle(engine, reason, true, detail);
+    }
+    pub(super) fn log_cycle(&mut self, engine: &Engine, reason: crate::runlog::Reason, light: bool, detail: Option<&str>) {
+        use crate::runlog::{Category, Event};
+        let service = engine.state().last_service_id;
+        let mut event = Event::new(Category::Recovery, reason).wal_seq(engine.wal_sequence());
+        if light {
+            event = event.value("light", 1u64);
+        }
+        if reason == crate::runlog::Reason::RecoveryStarted {
+            self.recovery_round = Some((Instant::now(), service));
+        } else if let Some((started, first)) = self.recovery_round.take() {
+            event = event
+                .value(
+                    "duration_ns",
+                    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                )
+                .value("requests", service.saturating_sub(first));
+        } else if !light && detail.is_none() {
+            return;
+        }
+        if let Some(detail) = detail {
+            event = event.detail(detail);
+        }
+        self.runlog.emit(event);
+    }
+}

@@ -450,9 +450,8 @@ impl ConditionExposureStatistics {
         parameters_sha256: &str,
         through: Watermark,
     ) -> mm_core::control::model::ConditionalExposureEvidence {
-        if self.parameters_sha256.as_deref() != Some(parameters_sha256) {
-            return mm_core::control::model::ConditionalExposureEvidence::empty(parameters_sha256.into(), through);
-        }
+        // Callers verified the source identity and memory basis before
+        // selecting these points. Publish directly under the target identity.
         mm_core::control::model::ConditionalExposureEvidence {
 
             parameters_sha256: parameters_sha256.into(),
@@ -552,7 +551,7 @@ impl CandidateExposure {
         {
             return;
         }
-        let law = market_law(candidate, candidate.imbalance_levels,
+        let law = market_law(candidate,
             mm_core::control::model::ConditionalExposureEvidence::empty(
                 candidate.parameters_sha256.clone(), Watermark { sequence: 0, chain_sha256: String::new() }));
         match &self.law {
@@ -923,7 +922,7 @@ impl MarketStatistics {
     /// Select the same complete window for scheduling and for publication.
     fn candidate_stays(
         &self, candidate: &super::public_learner::MarketCandidate, installed: Option<&MarketLaw>,
-    ) -> Option<(&ConditionExposureStatistics, &str)> {
+    ) -> Option<&ConditionExposureStatistics> {
         let eligible = |stats: &ConditionExposureStatistics, law: &MarketLaw| {
             stats.complete && !stats.points.is_empty() && stats.covered_seconds > 0.0
                 && stats.parameters_sha256.as_ref() == Some(&law.parameters_sha256)
@@ -939,14 +938,14 @@ impl MarketStatistics {
             { return None; }
             &tracked.exposure
         };
-        Some((stats, stats.parameters_sha256.as_deref()?))
+        Some(stats)
     }
 
     fn condition_exposure_for(
         &self, candidate: &super::public_learner::MarketCandidate, installed: Option<&MarketLaw>, through: Watermark,
     ) -> mm_core::control::model::ConditionalExposureEvidence {
         match self.candidate_stays(candidate, installed) {
-            Some((stats, source)) => stats.publication(source, through).reidentified(&candidate.parameters_sha256),
+            Some(stats) => stats.publication(&candidate.parameters_sha256, through),
             None => mm_core::control::model::ConditionalExposureEvidence::empty(candidate.parameters_sha256.clone(), through),
         }
     }
@@ -1798,9 +1797,7 @@ pub(super) struct ExecutionInputs {
     /// Matured window labels of the fill price tilt, per side.
     placement_revision: u64,
     price_residual_labels: [u64; 2],
-    /// Frozen official identity and the booked evidence for that identity.
-    /// A missing schedule is distinct from a schedule with no observations.
-    pub(super) fees: Result<(mm_core::control::reward::MakerFeeScheduleIdentity, u64)>,
+
 }
 
 impl ExecutionInputs {
@@ -2128,7 +2125,7 @@ impl ExecutionStatistics {
     /// cannot give back: the queue generations behind the removal odds
     /// (cumulative over one ledger, so statistics that continue that law's
     /// history hold at least as many) and timed confirmations for each
-    /// operation the law has times for, plus booked-fee observations.
+    /// operation the law has times for.
     /// The outcome counts are not compared:
     /// they come from the Core's retained commands.
     /// The command laws' phase breakpoints of `law`, a new formation
@@ -2163,12 +2160,6 @@ impl ExecutionStatistics {
                 return Some("queue-removal calibration holds fewer matured generations than the law in force".into());
             }
         }
-        if law.fee_residual.observations > 0
-            && self.labels.fee_residual_observations_for(law.fee_residual.schedule)
-                < law.fee_residual.observations
-        {
-            return Some("booked-fee calibration holds fewer observations than the law in force".into());
-        }
         let labels = self.labels.price_label_counts();
         if (0..2).any(|side| labels[side] < law.price_residual.labels[side]) {
             return Some("price-tilt calibration holds fewer side-specific labels than the law in force".into());
@@ -2185,7 +2176,6 @@ impl ExecutionStatistics {
         market: &MarketStatistics,
         spread: Option<i64>,
         through: Watermark,
-        fee_schedule: mm_core::control::reward::MakerFeeScheduleIdentity,
     ) -> Result<ExecutionLaw> {
         // The public base law needs displayed exposure on both sides; until
         // then the queue ahead has no removal law (Unknown, never a default).
@@ -2220,8 +2210,7 @@ impl ExecutionStatistics {
             placement_risk: self.labels.placement_risk.clone(),
             service: self.labels.service_law(&self.queue_removal.forgetting),
             queue_removal,
-            fee_residual: self.labels.fee_residual_law(fee_schedule)?,
-            price_residual: self.labels.price_residual_law(),
+            price_residual: self.labels.price_tilt_reading().0,
             confirmation_latency: Some(self.commands.law()?),
             // Attached by the host from the disposal depth statistics.
             disposal_depth: None,
@@ -2703,6 +2692,10 @@ impl WindowExposure {
         let factor = 10_i128.pow(u32::from(scale));
         let zero = Interval::point(0.0);
         let mut out = WindowMarkout { fills: [0; 2], next: [zero; 2], without_next: [0; 2], end: [zero; 2] };
+        // native_risk sorted fills by venue time. Fills in a single
+        // millisecond share the same two quote boundaries.
+        let mut last_ms = None;
+        let mut later = 0;
         for fill in &self.fills {
             let Some(trade) = state.ledger.lookup_trade(fill.ledger_id)? else {
                 return Ok(None);
@@ -2719,7 +2712,10 @@ impl WindowExposure {
             out.end[side] = out.end[side].add(value_at(closing)?)?;
             // The first millisecond after the fill's with a BBO change; a
             // change in the fill's own millisecond is not ordered against it.
-            let later = self.quotes.partition_point(|row| row.ms <= fill.execution_ms);
+            if last_ms != Some(fill.execution_ms) {
+                later += self.quotes[later..].partition_point(|row| row.ms <= fill.execution_ms);
+                last_ms = Some(fill.execution_ms);
+            }
             let Some(next) = self.quotes.get(later) else {
                 out.without_next[side] += 1;
                 continue;
@@ -2761,17 +2757,11 @@ impl WindowExposure {
             while let Some(fill) = fills.next_if(|fill| fill.execution_ms < ms) {
                 position = position.checked_add(fill.quantity).ok_or("window position overflow")?;
             }
-            // The signed inventories the millisecond's fills reach.
-            let mut reached = (position, position);
-            let mut running = position;
             let same_ms = std::iter::from_fn(|| {
                 fills.next_if(|fill| fill.execution_ms == ms).map(|fill| fill.quantity)
-            }).inspect(|quantity| {
-                running = running.saturating_add(*quantity);
-                reached = (reached.0.min(running), reached.1.max(running));
             });
-            risk = risk.add(economic_batch_risk(row.variation, &mut position, same_ms)?)?;
-            let held = Interval::from_integer(i128::from(reached.0)).hull(Interval::from_integer(i128::from(reached.1)));
+            let (batch_risk, held) = economic_batch_risk(row.variation, &mut position, same_ms)?;
+            risk = risk.add(batch_risk)?;
             inventory_mtm = inventory_mtm.add(row.rise.mul(held)?)?.add(row.fall.mul(held)?)?;
         }
         for fill in fills {
@@ -3189,10 +3179,7 @@ impl LearnerState {
 
     /// Prediction inputs of the next execution law. Report-only counts
     /// (exposure, tracked orders and total cancels) never trigger a solve.
-    pub(super) fn execution_inputs(&self, state: &State) -> ExecutionInputs {
-        let fee_schedule = mm_core::control::reward::MakerFee::new(
-            &state.config.contract, state.clock_ns,
-        ).map(|fee| fee.schedule_identity());
+    pub(super) fn execution_inputs(&self) -> ExecutionInputs {
         let execution = &self.execution;
         let removal = &self.statistics.level_removal;
         ExecutionInputs {
@@ -3211,7 +3198,6 @@ impl LearnerState {
                 removal.added_lots, removal.level_seconds].map(|values| values.map(f64::to_bits)),
             placement_revision: execution.labels.placement_risk.revision(),
             price_residual_labels: execution.labels.price_label_counts(),
-            fees: fee_schedule.map(|id| (id, execution.labels.fee_residual_observations_for(Some(id)))),
         }
     }
 
@@ -3380,18 +3366,14 @@ impl LearnerState {
 /// So the stays recorded under one such parameter set are the stays of
 /// another, observed, not borrowed.
 fn candidate_shares_basis(market: &MarketLaw, candidate: &super::public_learner::MarketCandidate) -> bool {
-    market.instrument == candidate.instrument
-        && market.time_origin_ns == candidate.time_origin_ns
-        && market.features.as_slice() == MarketFeature::law(candidate.imbalance_levels).as_slice()
-        && market.parameters.beta == candidate.parameters.beta
-        && market.parameters.channels.len() == candidate.parameters.channels.len()
-        && market.parameters.channels.iter().zip(&candidate.parameters.channels)
-            .all(|(old, new)| old.kind == new.kind && old.mark_scale == new.mark_scale)
+    market.matches_memory_basis(
+        &candidate.instrument, candidate.time_origin_ns,
+        &MarketFeature::law(candidate.imbalance_levels), &candidate.parameters,
+    )
 }
 
 fn market_law(
     candidate: &super::public_learner::MarketCandidate,
-    imbalance_levels: usize,
     conditional_exposure: mm_core::control::model::ConditionalExposureEvidence,
 ) -> MarketLaw {
     let qualification = candidate.prospective.as_ref().map(|p| MarketQualification {
@@ -3410,7 +3392,7 @@ fn market_law(
         parameters: candidate.parameters.clone(),
         parameters_sha256: candidate.parameters_sha256.clone(),
         conditional_exposure,
-        features: MarketFeature::law(imbalance_levels).to_vec(),
+        features: MarketFeature::law(candidate.imbalance_levels).to_vec(),
         trained_through: Watermark {
             sequence: candidate.trained_through.sequence,
             chain_sha256: candidate.trained_through.chain_hash.clone(),
@@ -3733,7 +3715,6 @@ impl QuotePublisher {
         &mut self,
         config: &ConfigFile,
         current: &mut LearnerState,
-        fee_schedule: Result<mm_core::control::reward::MakerFeeScheduleIdentity>,
         spread: Option<i64>,
         incumbent: Option<&super::public_learner::MarketCandidate>,
         review_at_ns: Option<u64>,
@@ -3845,11 +3826,14 @@ impl QuotePublisher {
             sequence: *sequence,
             chain_sha256: mm_core::journal::hex(hash),
         });
+        // One prospective law for this immutable replay cut. Only a pending
+        // replacement requires materialization before the renewal decision.
+        let mut checked_market = None;
         let candidate = incumbent.filter(|candidate| {
             if pinned.is_some_and(|installed| !candidate_shares_basis(&installed.market, candidate)) {
                 return false;
             }
-            let Some(through) = exposure_through.clone() else { return false };
+            let Some(through) = exposure_through.as_ref() else { return false };
             if let Some(state) = replay_state
                 && let Some(installed) = state.model.as_deref()
                 && state.model_cuts_verified() && state.model_fault.is_none() && state.model_unavailable.is_none()
@@ -3863,15 +3847,10 @@ impl QuotePublisher {
                 // formed in the background under its parameters).
                 return false;
             }
-            if replacement.is_some() && !matches_replacement(&market_law(candidate, candidate.imbalance_levels,
-                current.statistics.condition_exposure_for(candidate,
-                    replay_state.and_then(|state| state.model.as_deref()).map(|model| &model.market), through))) {
-                return false;
-            }
             let incumbent = model.as_ref().map(|(model, _)| &**model)
                 .or_else(|| last_publication.as_ref().map(|release| &*release.model)
                     .filter(|model| matches_replacement(&model.market)));
-            incumbent.is_none_or(|model| {
+            let covers_prior = incumbent.is_none_or(|model| {
                 let trained = &model.market.trained_through;
                 let latest = candidate.prospective.as_ref().map_or(&candidate.trained_through, |p| &p.scored_through);
                 let prior = model.market.evidence_cut();
@@ -3880,7 +3859,17 @@ impl QuotePublisher {
                         && candidate.trained_through.chain_hash == trained.chain_sha256))
                     && (latest.sequence > prior.sequence
                         || (latest.sequence == prior.sequence && latest.chain_hash == prior.chain_sha256))
-            })
+            });
+            if !covers_prior { return false; }
+            if replacement.is_some() {
+                let law = market_law(candidate, current.statistics.condition_exposure_for(
+                    candidate, replay_state.and_then(|state| state.model.as_deref()).map(|m| &m.market),
+                    through.clone(),
+                ));
+                if !matches_replacement(&law) { return false; }
+                checked_market = Some(law);
+            }
+            true
         });
         let mut revised_market = None;
         // The model whose control this pass solves.
@@ -3926,7 +3915,7 @@ impl QuotePublisher {
             let needs_model = model.as_ref().is_none_or(|(m, _)| {
                 m.market.parameters_sha256 != candidate.parameters_sha256
                     || m.market.time_origin_ns != candidate.time_origin_ns
-                    || m.market.features != MarketFeature::law(candidate.imbalance_levels).to_vec()
+                    || m.market.features.as_slice() != MarketFeature::law(candidate.imbalance_levels).as_slice()
                     // A review reads the public evidence. Restamping the
                     // same observations at a later WAL cut would invalidate
                     // useful generator rows without changing that evidence.
@@ -3954,14 +3943,13 @@ impl QuotePublisher {
             if needs_model {
                 let built = (|| -> Result<MarketLaw> {
                     review_at_ns.ok_or("public estimator lacks current scored coverage")?;
-                    let (seq, hash, state) = current.position.as_ref()
+                    let (state, through) = replay_state.zip(exposure_through.as_ref())
                         .ok_or("market candidate lacks a verified Core cut")?;
-                    let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
-                    let exposure_through = through.clone();
-                    let mut market = market_law(candidate, candidate.imbalance_levels,
-                        current.statistics.condition_exposure_for(
-                            candidate, state.model.as_deref().map(|model| &model.market), exposure_through,
-                        ));
+                    let mut market = checked_market.take().unwrap_or_else(|| {
+                        market_law(candidate, current.statistics.condition_exposure_for(
+                            candidate, state.model.as_deref().map(|m| &m.market), through.clone(),
+                        ))
+                    });
 
                     let residual_from_ns = if let Some(installed) = &state.model {
                         if market.shares_memory_basis(&installed.market) {
@@ -3977,17 +3965,17 @@ impl QuotePublisher {
                             // Prepare the replacement under its own basis while
                             // the verified epoch still serves. Trader bridges
                             // only trades after this authenticated cut.
-                            initialize_market(&mut market, state, &through)?;
+                            initialize_market(&mut market, state, through)?;
                             None
                         }
                     } else {
-                        initialize_market(&mut market, state, &through)?;
+                        initialize_market(&mut market, state, through)?;
                         None
                     };
                     if let Some(formed_ns) = residual_from_ns {
                         market.prehistory_cut = Some(prehistory_cut(
                             &market,
-                            &through,
+                            through,
                             formed_ns,
                         )?);
                     }
@@ -3999,6 +3987,7 @@ impl QuotePublisher {
                 }
             }
         }
+        drop(checked_market);
         let refreshed_public_fit = revised_market.is_some();
         if candidate.is_none() && let Some((pending, _)) = &model
             && let Some((sequence, hash, state)) = current.position.as_ref()
@@ -4104,7 +4093,7 @@ impl QuotePublisher {
             let through = Watermark { sequence: *seq, chain_sha256: mm_core::journal::hex(hash) };
             let refreshed = match &withheld {
                 Some(reason) => Err(format!("incomplete execution evidence: {reason}")),
-                None => fee_schedule.and_then(|id| current.execution.law(&current.statistics, spread, through.clone(), id)),
+                None => current.execution.law(&current.statistics, spread, through.clone()),
             }
                 .and_then(|mut law| {
                     law.disposal_depth = current.exit_depth.published();
@@ -4159,7 +4148,7 @@ impl QuotePublisher {
                     // spends the coverage over all counts at once), so an
                     // earlier law stays a valid enclosure and a refreshed one
                     // only tightens it. The private calibration (the command
-                    // law, queue removal odds, and fill-price and fee
+                    // law, queue removal odds, and fill-price
                     // residuals) changes only when an own label matures and
                     // is taken at once (final design §12: the update
                     // reaches the next valuation, not only a report);
@@ -4308,8 +4297,7 @@ impl QuotePublisher {
             // whose own time, obligations and market facts still apply.
             let renewal_due = last_snapshot.zip(solve_cut.as_ref()).is_some_and(|(reference, (_, _, state))|
                 reference.renewal_due(state.clock_ns, renewal_lead_ns));
-            let successor_due = renewal_due;
-            let serving = still_applicable && !successor_due;
+            let serving = still_applicable && !renewal_due;
             if serving { current.last_refusal = None; }
             // A replacement with observed stays is a model-only request
             // until Core atomically installs its reconstructed memory. Never decay the old coordinates with the new betas,
@@ -4427,7 +4415,7 @@ impl QuotePublisher {
                     // partial, defaulted or no longer applicable table is
                     // never published).
                     let (next, refusal) = mm_core::control::snapshot::next_publication(
-                        snapshot.take(), incumbent_usable, successor_due,
+                        snapshot.take(), incumbent_usable, renewal_due,
                         || if m.evidence_covered_by(&evidence_through) {
                             state.check_continuation_obligations(continuation, now_ns)
                                 .map_err(|reason| format!("inventory lattice: {reason}"))?;

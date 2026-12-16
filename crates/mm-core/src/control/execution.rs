@@ -372,6 +372,10 @@ impl ExecutionBelief {
             return Err("invalid queue removal odds".into());
         }
         let facts: Vec<OrderFact> = facts.into_iter().collect();
+        // Two ordinary sides need no extra allocation. For larger cuts, aggregate
+        // once alongside validation. Overflow stays local to the queried level.
+        let mut resting = std::collections::BTreeMap::new();
+        let index_levels = facts.len() > 2;
         for fact in &facts {
             if fact.price_atoms <= 0
                 || fact.price_atoms % tick != 0
@@ -383,9 +387,16 @@ impl ExecutionBelief {
             {
                 return Err("order fact off tick or lot".into());
             }
+            if index_levels && fact.resting {
+                let total = resting.entry((fact.side, fact.price_atoms)).or_insert(Some(0i64));
+                *total = total.and_then(|sum| sum.checked_add(fact.remaining_atoms / lot));
+            }
         }
         // Own confirmed quantity at a price is part of its displayed level.
         let own_resting_lots = |side: i8, price_atoms: i64| -> Option<i64> {
+            if index_levels {
+                return resting.get(&(side, price_atoms)).copied().unwrap_or(Some(0));
+            }
             facts.iter().filter(|fact| fact.resting && fact.side == side && fact.price_atoms == price_atoms)
                 .try_fold(0i64, |sum, fact| sum.checked_add(fact.remaining_atoms / lot))
         };
@@ -399,7 +410,7 @@ impl ExecutionBelief {
             let participants = (facts.len()-index) as u64;
             let refusals_before = work.refusals;
             let key = OrderKey { id: fact.order_id, generation: fact.generation };
-            seen.insert(key.clone());
+            seen.insert(key);
             if fact.command_pending {
                 unresolved_ids.insert(fact.order_id);
             }
@@ -745,16 +756,15 @@ impl ExecutionBelief {
             Arc::make_mut(&mut self.orders)
                 .retain(|key, _| seen.contains(key) || unresolved_ids.contains(&key.id));
         }
-        self.report_cuts.retain(|cut| seen.contains(&cut.key) || facts.iter().any(|fact|
-            fact.order_id == cut.key.id && fact.generation <= cut.key.generation));
+        // OrderKey sorts by id then generation. Retain a report while any
+        // tracked generation of that order is at or before its cut.
+        self.report_cuts.retain(|cut| {
+            let first = OrderKey { id: cut.key.id, generation: 0 };
+            seen.range(first..=cut.key).next().is_some()
+        });
         self.depth_rebased = false;
         self.record_expansion(started, work.charged - charged_before);
         Ok(())
-    }
-
-    /// Per order, the events whose filter budget refused its expansions.
-    pub fn filter_refusals(&self) -> impl Iterator<Item = (&OrderKey, u64)> {
-        self.orders.iter().map(|(key, order)| (key, order.filter_refusals.0))
     }
 
     /// Per tracked order: (refusals, evaluations) of the shared filter

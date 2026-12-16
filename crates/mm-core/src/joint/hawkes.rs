@@ -1,6 +1,4 @@
 pub mod batch;
-
-pub mod history;
 pub mod packet;
 use super::numeric::{StabilityWorkspace, nonnegative_add_upper, nonnegative_product_upper, positive_mass_of, sigmoid_pair};
 use crate::Result;

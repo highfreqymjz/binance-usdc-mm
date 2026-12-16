@@ -200,20 +200,27 @@ fn read_published(path: &Path, mut ready: File) -> Result<Vec<u8>> {
         if bytes.len() as u64 > READINESS_BYTES {
             return Err(format!("{WATCHDOG_UNAVAILABLE}: oversized heartbeat"));
         }
-        match ready.try_lock_shared() {
-            Err(std::fs::TryLockError::WouldBlock) => return Ok(bytes),
+        // During rename the previous inode can still be locked. Only
+        // accept the named, singly linked file at the observation cut.
+        let live = match ready.try_lock_shared() {
+            Err(std::fs::TryLockError::WouldBlock) => true,
             Err(error) => return Err(format!("{WATCHDOG_UNAVAILABLE}: {error}")),
-            Ok(()) => {}
+            Ok(()) => false,
+        };
+        let named = std::fs::symlink_metadata(path)
+            .map_err(|e| format!("{WATCHDOG_UNAVAILABLE}: {e}"))?;
+        if !named.is_file() || named.nlink() != 1 {
+            return Err(format!("{WATCHDOG_UNAVAILABLE}: invalid heartbeat identity"));
         }
-        if !replaced {
-            let next = open_ready(path)?;
-            let new = metadata(&next)?;
-            if (new.dev(), new.ino()) != (held.dev(), held.ino()) {
-                ready = next;
-                replaced = true;
-                continue;
+        if (named.dev(), named.ino()) != (held.dev(), held.ino()) {
+            if replaced {
+                return Err(format!("{WATCHDOG_UNAVAILABLE}: heartbeat changed during reread"));
             }
+            ready = open_ready(path)?;
+            replaced = true;
+            continue;
         }
+        if live && held.nlink() == 1 { return Ok(bytes); }
         return Err(format!("{WATCHDOG_UNAVAILABLE}: heartbeat publisher is gone"));
     }
 }

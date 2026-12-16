@@ -1,5 +1,7 @@
 # 实时运行、保护与恢复
 
+当前交易模型按零交易手续费运行。启动、恢复和报价均不查询账户费率。配置不再接受 fee_schedule，切换前应重新生成配置。模型结构版本为 80，旧模型及学习快照不可复用。不要删除永久账本或 WAL。旧记录若包含已删除字段，必须先在隔离环境确认可恢复性。实际成交扣款及其补报继续按交易身份入账。若交易所开始收费，模型不会自动暂停，报价估值可能高于实际收益。
+
 系统清理和迁移边界见[迁移清单](SYSTEM_INVARIANTS.md#5-迁移与交接)。本文件只规定运行、保护和恢复操作。
 
 值班以[最终设计](FINAL_SYSTEM_DESIGN.md)、[同版验收](IMPLEMENTATION_STATUS.md)和已安装发布为准。恢复及历史账务依赖的 WAL 按实际水位保存。
@@ -22,7 +24,7 @@
 
 **停机。** 带仓停机期间继续减仓和核账，外层停止期限由服务管理器执行。手工直接运行时没有该外层停止期限，核账无法完成时进程可能持续等待。无仓位时仍按核账周期限制等待。
 
-**启动与预热。** 核对构建与授权、账户模式、费率、持仓、活动订单及在途命令。桥接深度快照并核验私有回报覆盖。在同一切面恢复 Core 和 Trader 学习状态。事实缺口限制相关动作，独立保护及核账继续运行。
+**启动与预热。** 核对构建与授权、账户模式、持仓、活动订单及在途命令。桥接深度快照并核验私有回报覆盖。在同一切面恢复 Core 和 Trader 学习状态。事实缺口限制相关动作，独立保护及核账继续运行。
 
 **报价。** 普通 Maker 在合法域内比较 Wait、Keep、Post、Cancel 与 Amend，并按实际余量与订单代际生成差量。同一已发布适用域 H 内读取含队列/在途状态的累计现金矩价值；H 不是 TTL，工作订单机会和未决责任随实际事件复核保留。最新接管进度见[实现状态](IMPLEMENTATION_STATUS.md)。
 
@@ -57,7 +59,7 @@ Trader 消费 Core 已提交的唯一事件增量。后台使用不可变切面�
 
 ### Binance REST 逐端点审计（查阅日期 2026-12-09）
 
-范围：`crates/exchange-connectors` 中全部 Binance USDⓈ-M REST 调用（`rest.rs` 的 `Query`、`service.rs` 保护写、`execution.rs` 保护撤单/处置单、`stream.rs` 深度快照与 listenKey、`clock_check.rs`、`binance_history.rs`）。权重为官方文档值（REST 见 `binance_request_load.rs` 顶部所列 REST 页面；WS 见下列页面），均未经实盘核验；运行时以每个应答的 `X-MBX-USED-WEIGHT-*` / `rateLimits` 记账。频率在加载时推导（`daemon::derive_recovery_cadence`），不再配置：轻刷新周期 = `health_ttl_ms − 2×maximum_cycle_ms − ping − 2×maximum_admission_ms − 1`（生成配置下约 2009 ms）；完整核账在上次干净核账后 `full_valid_ms − health_ttl_ms` 到期，账户事件/差异/失败提前触发；完整核账最短间隔为使全部请求维度保留常备余量的最短周期（二分求得）；佣金费率按 `full_valid_ms` 证据有效期重读；时钟按每次往返校准的证据有效期重测（`clock_check::calibrate`）；listenKey 续期 30 分钟，deadman 续期按 `safety_policy.renewal_interval_ms`。
+范围：`crates/exchange-connectors` 中全部 Binance USDⓈ-M REST 调用（`rest.rs` 的 `Query`、`service.rs` 保护写、`execution.rs` 保护撤单/处置单、`stream.rs` 深度快照与 listenKey、`clock_check.rs`、`binance_history.rs`）。权重为官方文档值（REST 见 `binance_request_load.rs` 顶部所列 REST 页面；WS 见下列页面），均未经实盘核验；运行时以每个应答的 `X-MBX-USED-WEIGHT-*` / `rateLimits` 记账。频率在加载时推导（`daemon::derive_recovery_cadence`），不再配置：轻刷新周期 = `health_ttl_ms − 2×maximum_cycle_ms − ping − 2×maximum_admission_ms − 1`（生成配置下约 2009 ms）；完整核账在上次干净核账后 `full_valid_ms − health_ttl_ms` 到期，账户事件/差异/失败提前触发；完整核账最短间隔为使全部请求维度保留常备余量的最短周期（二分求得）；时钟按每次往返校准的证据有效期重测（`clock_check::calibrate`）；listenKey 续期 30 分钟，deadman 续期按 `safety_policy.renewal_interval_ms`。
 
 规则（最终设计“Binance 连接”节）：实时事实优先订阅流；有语义等价 WS API 方法的频繁查询优先 WS API；REST 只保留无等价 WS 的规则、历史账务、核账、初始化/恢复必要资源和独立保护；不为消灭 REST 牺牲证据、权限或可靠性。WS API 与 REST 的 IP 权重是两个池（REST 单/批下单、改单、撤单同时计入 WS 池），ORDERS 按 UID 共用。
 
@@ -77,7 +79,6 @@ WS API 方法清单（USDⓈ-M，`wss://ws-fapi.binance.com/ws-fapi/v1`）：`or
 | `GET /fapi/v1/time`（1） | 服务器时钟证明 | 启动，之后每 300 s（失败后 2 s 重试） | USDⓈ-M WS API 文档无 `time` | 保留。 |
 | `GET /fapi/v1/depth`（limit=1000，20） | 深度快照，diff depth 桥接 | 行情流启动及缺口恢复 | `depth`（limit=1000 同为 20） | 保留：初始化/恢复资源，频率按缺口；行情恢复不依赖带签名会话的交易连接，WS 无权重节省。 |
 | `GET /fapi/v1/order`（1） | 完整核账按 clientOrderId 补查窗口前订单；保护预算中的逐单查询 | 完整核账中按需 | `order.status`（1） | 保留：恢复/核账必须在交易连接不可用时可用。未知普通命令的身份查证已走 WS `order.status`（#829）。 |
-| `GET /fapi/v1/commissionRate`（20） | 费率 | 每次启动首次完整核账成功核验一次 | 无 | 同一会话复用已核对的绑定费率，其他读失败不重查已核验费率。重启重新核验，费率变更须更新绑定并重启，到期停止报价。逐笔实际佣金按成交回执入账。 |
 | `GET /fapi/v1/leverageBracket`（1） | 维持保证金分档 | 完整核账 | 无 | 保留。 |
 | `GET /fapi/v1/rateLimit/order`（1） | 账户 ORDERS 限额 | 完整核账 | 无 | 保留。 |
 | `GET /fapi/v1/fundingInfo`（1）、`GET /fapi/v1/fundingRate`（1–20） | 资金费参数与历史 | 完整核账 | 无 | 保留：历史账务。 |
@@ -156,7 +157,6 @@ $BIN --venue binance --environment live --symbol "$SYMBOL" --maximum-bytes "$MAX
 
 ### 2. 只读账户事实（必须另获合法账户读取授权）
 
-- [ ] `commissionRate` 实际 `makerCommissionRate/takerCommissionRate`，记录获取及有效期；按实际有符号 Maker/Taker 费率计算净权益，并核对经营授权。不能假定历史宣传、测试夹具或静态配置费率。
 - [ ] 账户 One-way、Single-Asset、Isolated、Auto-Add-Margin、杠杆和实际 bracket；与风险委托/交易能力合同一致。
 - [ ] 账户/逐仓余额、实际已持有仓位、Margin、Funding/Income、实际费用资产；不同真实账务字段不能重复叠加。
 - [ ] 全部普通、适用 Algo/条件活动订单与历史成交；缺失/分页/私有流延迟保留 Unknown，不能用空响应假定零仓位。
@@ -235,7 +235,7 @@ exchange-connectors --venue binance --environment live --symbol "$SYMBOL" \
 
 `receipt_checks` 保留票据减账本的差额。异币手续费只保留原值，不作同币比较。目标窗口内的票据成交额有差异时，暂停该窗口的进度推算。缺历史或部分折算时，`maximum_gap_on_known_usd` 只表示按已知金额算出的缺口上界，`missing_evidence` 列明原因。
 
-历史完整性由证据提供者确认。缺少折算或历史覆盖时，已折算部分仍展示，不能据此宣称达标。只有满足覆盖条件时才输出可供 `core.volume_progress` 使用的进度快照，报告不会自动安装。将快照放入经批准的配置后，普通恢复仅在平仓核账时间、WAL 链哈希、累计成交额和合约账户一致时写入 VolumeProgress 事件。全新 WAL 不采纳旧进度。期内重启只能保留已入日志的相同进度，撤下配置或不匹配会清除调度依据。旧读取器可能不识别新事件。调度采用日历秒速率。汇率失效、目标过期或没有剩余缺口时停用量排序。当前安装的费率表单独列在 `closing_fee_schedule`，申请和批准记录不改变实际计费。
+历史完整性由证据提供者确认。缺少折算或历史覆盖时，已折算部分仍展示，不能据此宣称达标。只有满足覆盖条件时才输出可供 `core.volume_progress` 使用的进度快照，报告不会自动安装。将快照放入经批准的配置后，普通恢复仅在平仓核账时间、WAL 链哈希、累计成交额和合约账户一致时写入 VolumeProgress 事件。全新 WAL 不采纳旧进度。期内重启只能保留已入日志的相同进度，撤下配置或不匹配会清除调度依据。旧读取器可能不识别新事件。调度采用日历秒速率。汇率失效、目标过期或没有剩余缺口时停用量排序。
 
 ### 交接验收与问题定位
 当前 #903 修复正常 handback 路径租约等待，#902 允许有已验证 checkpoint 的 retention；不是所有恢复分支已验收。中断/失败重试时应急 WAL 可能增长，必须重新核实 head 与 checkpoint 的连接；所有分支检查旧 writer lease 和唯一发送者。Core/快照格式不兼容时不得归档尚未安全结清的接管责任。无人工删除应急 WAL。具体剩余任务见 #408。
@@ -249,7 +249,7 @@ exchange-connectors --venue binance --environment live --symbol "$SYMBOL" \
 - 运行日志的 `maximum_file_bytes` 至少为 1024 字节，`maximum_total_bytes` 至少比它多 2048 字节。摘要单段上限为单文件上限与剩余额度一半的较小值。诊断对象超过 16 KiB 时仅保留关联序号和 `diagnostic_oversize` 标志。完整行超过段上限仍会丢弃。目录读写失败后按维护周期重试，核对丢弃和持久化错误计数。同一目录中的写入进程使用目录锁串行检查额度并创建分段。文件名中的 `-cap` 后缀标明该段预留字节数。活跃文件以段上限计费，关闭后按实际长度计费。共用目录的进程应使用相同总额度。
 - 日志写入数在缓冲区刷新成功后更新。写入或刷新失败时，未获确认的整批记录计入丢弃数，部分记录可能已经到达文件。丢弃通知在写入恢复后重试。清理时仅删除已取得独占锁并重新确认长度为零的空段。刷新成功不保证断电持久性。
 - 学习状态中的 `status_errors` 累计公共与控制学习状态的编码、投递或写入错误。两类状态各限 1 MiB，失败时旧文件可能仍在，需核对其中的 WAL 位置。`dropped_background_notes` 记录后台说明队列丢弃量。检查 `touch_budget_interruptions`、`labels_budget_refused`、`truncated_budget_refused` 和 `traces_refused`，区分容量不足、标签尚未成熟与真实零成交。交易命令的效果时延缺证计入 `effects_unproven`。
-- 运行窗口用 `roles_awaiting` 和 `roles_spilled` 查看等待成交角色更正的总数和文件索引条数。学习状态对应手续费的指标为 `fees_awaiting` 和 `fees_spilled`。文件索引分批迁移，旧快照释放后才能回收旧段。未结身份持续增加仍需磁盘空间。核对 `booking_read_errors` 和磁盘余量，避免将缺证窗口当作完整统计。
+- 运行窗口用 `roles_awaiting` 和 `roles_spilled` 查看等待成交角色更正的总数和文件索引条数。学习器也按成交角色跟踪未决记录。文件索引分批迁移，旧快照释放后才能回收旧段。未结身份持续增加仍需磁盘空间。核对 `booking_read_errors` 和磁盘余量，避免将缺证窗口当作完整统计。
 
 日常诊断先核实实际运行 SHA，查看现有 status、model_lifecycle.json、control-learner.json、public-learner.json、runlog、journal；按 request_waits→各 feed/clock→账户/保护→public scorer exposure→release stages/last_refusal→control installs→baseline/candidate coverage→decisions→Desired/Attempt/Effect→Fill/refill/labels 追查首个失败。系统活着或模型不断安装不能证明可发单；无正 B 与 Unknown、未覆盖、非法分开。过载先查处理吞吐、积压时间和真实 stage 成本，不只重启或扩大队列。所有性能/经营研究、冷升级和反馈记录按 [实施状态](IMPLEMENTATION_STATUS.md) 与 [资源与验收 §6](FINAL_SYSTEM_DESIGN.md)。
 

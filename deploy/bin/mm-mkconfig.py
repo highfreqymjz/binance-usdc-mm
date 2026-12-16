@@ -117,8 +117,6 @@ def publish_config(directory, config, binary, venue, symbol):
     sync_directory(directory)
 
 
-# Binance USDⓈ-M reports trade commissions with 8 decimal places.
-BINANCE_FEE_ROUNDING_SCALE = 8
 # Every order type the Trader sends on Binance USDⓈ-M (GTX quotes, modify,
 # cancel, IOC and MARKET reduce-only); instrument.rs checks each against
 # the symbol's exchangeInfo at load.
@@ -130,7 +128,6 @@ def live_initial_config(policy, args, spec, directory, bounds):
     name = os.path.basename(directory)
     rules = spec["rules"]
     units = rules["units"]
-    money = max(units["price_decimals"] + units["quantity_decimals"], BINANCE_FEE_ROUNDING_SCALE)
     settlement = spec["settlement_currency"]
     if rules["symbol"] != args.symbol or not 0 <= spec["liquidation_fee_18"] <= 10**18:
         raise Refused("invalid instrument identity or liquidation fee")
@@ -148,7 +145,6 @@ def live_initial_config(policy, args, spec, directory, bounds):
         raise Refused("Live requires isolated margin with automatic margin addition disabled")
     if type(observed.get("leverage")) is not int or observed["leverage"] != policy["leverage"]:
         raise Refused("actual leverage differs from the authorized policy")
-    commission = read_evidence(*read, "commission", "/fapi/v1/commissionRate", True)
     brackets = read_evidence(*read, "leverage-bracket", "/fapi/v1/leverageBracket", True,
                              ("--money-decimals", str(money)))
     tiers = brackets["normalized"]
@@ -162,10 +158,6 @@ def live_initial_config(policy, args, spec, directory, bounds):
                       settlement_currency=settlement, rules_version=rules["version"], model_version=1, mandate_version=2),
         limits=rules, market_limits=spec["market_rules"], liquidation_fee_18=spec["liquidation_fee_18"],
         multiplier_numerator=1, multiplier_denominator=1, maintenance=tiers["maintenance"],
-        fee_schedule=dict(commission["normalized"], venue=args.venue, instrument=args.symbol, account=name,
-                          fee_currency=settlement, rounding_scale=BINANCE_FEE_ROUNDING_SCALE,
-                          effective_ms=commission["source"]["received_at_ms"], expires_ms=None, version=1,
-                          source="commissionRate:" + commission["source"]["body_sha256"], eligible=True),
     )
     if spec["price_band"] is not None:
         contract["price_band"] = spec["price_band"]

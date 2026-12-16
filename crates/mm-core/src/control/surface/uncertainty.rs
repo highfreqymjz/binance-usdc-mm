@@ -25,7 +25,7 @@ impl Class {
 
 fn terminal_unit(
     row: &Sample,
-    fees: &Fees,
+    depth: &PathDepth,
     e: Economics,
     s: usize,
     max: f64,
@@ -33,21 +33,21 @@ fn terminal_unit(
     work: &mut dyn SolverWork,
 ) -> crate::Result<Interval> {
     let side = -sign(s) as f64;
-    let last = fees.exit[1 - s].partition_point(|p| p.lots < max);
-    let depth = fees.exit[1 - s]
+    let last = depth.exit[1 - s].partition_point(|p| p.lots < max);
+    let levels = depth.exit[1 - s]
         .get(..=last)
         .ok_or("Unknown: terminal depth")?;
-    work.charge(depth.len())?;
+    work.charge(levels.len())?;
     let movement = Interval::point(row.last.mid() - row.end.mid())
         .scale(side)?
         .scale(e.tick)?;
-    let mut sweep = Interval::point(depth[0].marginal);
-    for level in depth {
+    let mut sweep = Interval::point(levels[0].marginal);
+    for level in levels {
         sweep = sweep.hull(Interval::point(level.marginal));
     }
     let mut route = movement.sub(sweep)?;
     if renew {
-        if let Some(next) = fees.renewal.as_ref().filter(|v| !v.ineligible[s]) {
+        if let Some(next) = depth.renewal.as_ref().filter(|v| !v.ineligible[s]) {
             let renewed = Interval::point(row.last.price[s] as f64 - row.last.mid())
                 .scale(side)?
                 .scale(e.tick)?;
@@ -65,7 +65,7 @@ fn terminal_unit(
 // past flat. Bound the residual separately on either side of zero.
 pub(super) fn carry_cash_hull(
     row: &Sample,
-    fees: &Fees,
+    depth: &PathDepth,
     e: Economics,
     s: usize,
     leg: Leg,
@@ -83,13 +83,12 @@ pub(super) fn carry_cash_hull(
         .scale(e.tick)?;
     let maker = Interval::point(row.start.px(s, leg.k) as f64 - row.end.mid())
         .scale(side)?
-        .scale(e.tick)?
-        .sub(Interval::point(leg.fee))?;
-    let residual = terminal_unit(row, fees, e, s, qty, true, work)?;
+        .scale(e.tick)?;
+    let residual = terminal_unit(row, depth, e, s, qty, true, work)?;
     let before_flat = |out: f64| hold.add(maker.scale(out)?)?.add(residual.scale(qty - out)?);
     let mut range = before_flat(0.)?.hull(before_flat(max.min(qty))?);
     if max > qty {
-        let over = terminal_unit(row, fees, e, 1 - s, max - qty, false, work)?;
+        let over = terminal_unit(row, depth, e, 1 - s, max - qty, false, work)?;
         range = range.hull(hold.add(maker.scale(max)?)?.add(over.scale(max - qty)?)?);
     }
     Ok(range)
@@ -101,7 +100,7 @@ pub(super) fn carry_cash_hull(
 // expectations. This also covers arbitrary dependence between services.
 fn opening_cash_hull(
     row: &Sample,
-    fees: &Fees,
+    depth: &PathDepth,
     actions: [Action; 2],
     e: Economics,
     lo: [i64; 2],
@@ -123,11 +122,11 @@ fn opening_cash_hull(
         let side = if s == 0 { -1. } else { 1. };
         let mut route = Interval::point(0.);
         if max > 0 {
-            let (floor, cap) = fees.fresh_limits[s];
+            let (floor, cap) = depth.fresh_limits[s];
             let legal = min.max(1).max(floor as i128) <= max.min(cap as i128);
             route = terminal_unit(
                 row,
-                fees,
+                depth,
                 e,
                 s,
                 max as f64,
@@ -140,13 +139,12 @@ fn opening_cash_hull(
                     return Err("Unknown: reverse queue coverage".into());
                 }
                 if release.queue.is_some() {
-                    if release.gap_at.is_some() || fees.reverse_unpriced[s] {
+                    if release.gap_at.is_some() || depth.reverse_unpriced[s] {
                         return Err("Unknown: incomplete reverse evidence".into());
                     }
                     let maker = Interval::point(row.end.price[s] as f64 - row.end.mid())
                         .scale(side)?
-                        .scale(e.tick)?
-                        .sub(Interval::point(fees.maker[s]))?;
+                        .scale(e.tick)?;
                     route = route.hull(maker);
                 }
             }
@@ -180,7 +178,6 @@ fn opening_cash_hull(
                         value = value.add(
                             Interval::point(edge)
                                 .scale(e.tick)?
-                                .sub(Interval::point(leg.fee))?
                                 .scale(n as f64)?,
                         )?;
                     }
@@ -205,18 +202,18 @@ pub(super) fn paired_gain(
 
 // A positive pending fill precludes inheriting a fresh opening order.
 // Hold the sibling's observed execution fixed, with its actual mixed
-// prices and fees. At fixed total, every old/new split is inside the
+// prices. At fixed total, every old/new split is inside the
 // cash hull of the two pure prices, even when those endpoints overfill
 // one individual generation.
 pub(super) fn pending_positive(
     row: &Sample,
-    fees: &Fees,
+    depth: &PathDepth,
     e: Economics,
     s: usize,
     old: Leg,
     replacement: Option<Leg>,
     hold: i64,
-    sibling: (f64, f64, f64),
+    sibling: (f64, f64),
     work: &mut dyn SolverWork,
 ) -> crate::Result<Interval> {
     if !(sibling.0 >= 0. && sibling.0 <= (1u64 << 53) as f64 && sibling.0.fract() == 0.) {
@@ -235,7 +232,7 @@ pub(super) fn pending_positive(
         actions[s] = Action::post(leg);
         opening_cash_hull(
             row,
-            fees,
+            depth,
             actions,
             Economics { inventory, ..e },
             lo,
@@ -252,8 +249,7 @@ pub(super) fn pending_positive(
             Interval::point(sibling.1)
                 .scale(sign(s) as f64)?
                 .scale(e.tick)?,
-        )?
-        .sub(Interval::point(sibling.2))
+        )
 }
 
 impl Query {
@@ -272,7 +268,7 @@ impl Query {
         shift: [f64; 2],
         work: &mut dyn SolverWork,
     ) -> crate::Result<Score> {
-        if self.rows.len() != self.fees.len()
+        if self.rows.len() != self.depth.len()
             || actions
                 .iter()
                 .any(|a| a.old.is_some() || a.termination || a.change != a.new.is_some())
@@ -299,12 +295,12 @@ impl Query {
                 .add(Interval::point(z))?
                 .exp()
         });
-        for ((row, w), fees) in self.rows.iter().zip(&self.fees) {
+        for ((row, w), depth) in self.rows.iter().zip(&self.depth) {
             let mut caps = [0i64; 2];
             let mut missing = false;
             let mut unresolved_exit = None;
-            let common = fees.metered(work, || {
-                row.inventory_value(e, fees, self.service, self.initial, self.deadline)
+            let common = depth.metered(work, || {
+                row.inventory_value(e, depth, self.service, self.initial, self.deadline)
             })?;
             for s in 0..2 {
                 let Some(leg) = a[s].new else { continue };
@@ -352,12 +348,12 @@ impl Query {
                         // No placement leaves exactly the inventory baseline.
                         Interval::point(0.)
                     } else {
-                        gain(fees.metered(work, || {
+                        gain(depth.metered(work, || {
                             row.value(
                                 fills,
                                 a,
                                 e,
-                                fees,
+                                depth,
                                 self.service,
                                 self.initial,
                                 1.,
@@ -369,7 +365,7 @@ impl Query {
                     if g == 0
                         && let Some((s, leg)) = unresolved_exit
                     {
-                        let cash = carry_cash_hull(row, fees, e, s, leg, work)?;
+                        let cash = carry_cash_hull(row, depth, e, s, leg, work)?;
                         u = u.hull(gain_hull(cash)?);
                     }
                     let log = Interval::point(fills[0].0)
@@ -388,16 +384,15 @@ impl Query {
                 } else if lo == hi {
                     observe([0, 1].map(|s| {
                         let n = lo[s] as f64;
-                        a[s].new.map_or((0., 0., 0.), |leg| {
+                        a[s].new.map_or((0., 0.), |leg| {
                             (
                                 n,
                                 n * (row.start.px(s, leg.k) as f64 - row.start.mid()),
-                                n * leg.fee,
                             )
                         })
                     }))?;
                 } else {
-                    let cash = opening_cash_hull(row, fees, a, e, lo, hi, work)?;
+                    let cash = opening_cash_hull(row, depth, a, e, lo, hi, work)?;
                     utility_range = Some(gain_hull(cash)?);
                     let lots = |s: usize| Interval::new(lo[s] as f64, hi[s] as f64);
                     log_range = Some(
@@ -459,21 +454,20 @@ mod tests {
         let actions = [Action::post(Leg {
             k: 0,
             n: 8,
-            fee: 0.25,
         }); 2];
-        let mut fees = Fees {
+        let mut depth = PathDepth {
             fresh_limits: [(2, 7); 2],
             renewal_limits: [(1, 8); 2],
-            ..Fees::default()
+            ..PathDepth::default()
         };
         let mut next = Renewal {
             post_probability: Some(0.6),
             ..Renewal::default()
         };
         for s in 0..2 {
-            fees.push(s, 2, 1., 0.);
-            fees.push(s, 3, 3., 0.);
-            fees.push(s, 20, 2., 0.);
+            depth.push(s, 2, 1.);
+            depth.push(s, 3, 3.);
+            depth.push(s, 20, 2.);
             row.release[s].queue = Some(0);
             row.release[s].late.at = 2.;
             row.release[s].volume = [2.; 2];
@@ -484,7 +478,7 @@ mod tests {
             let price = row.last.price[s];
             next.fresh[s].record_carry(4, s, price, price, 1., true);
         }
-        fees.renewal = Some(next);
+        depth.renewal = Some(next);
         for inventory in -4..=4 {
             let e = Economics {
                 inventory,
@@ -493,17 +487,18 @@ mod tests {
             };
             for (lo, hi) in [([1, 0], [8, 0]), ([0, 1], [0, 8]), ([1, 1], [8, 7])] {
                 let mut work = 100;
-                let hull = opening_cash_hull(&row, &fees, actions, e, lo, hi, &mut work).unwrap();
+                let hull = opening_cash_hull(&row, &depth, actions, e, lo, hi, &mut work).unwrap();
                 for bid in lo[0]..=hi[0] {
                     for ask in lo[1]..=hi[1] {
                         let fills = [
-                            (bid as f64, -(bid as f64), 0.25 * bid as f64),
-                            (ask as f64, ask as f64, 0.25 * ask as f64),
+                            (bid as f64, -(bid as f64)),
+                            (ask as f64, ask as f64),
                         ];
-                        let exit = row.exit_order(fills, actions, e, &fees).unwrap();
+                        let position = FilledPosition::new(fills, e);
+                        let exit = row.exit_order(position, actions, e, &depth).unwrap();
                         for out in 0..=exit.capacity() as usize {
                             let cash = row
-                                .settle(fills, exit, e, &fees, None, (out as f64, 0.), 0.)
+                                .settle(row.hold_cash(position, e), exit, e, &depth, None, (out as f64, 0.), 0.)
                                 .unwrap();
                             assert!(hull.contains(cash.net) && hull.contains(cash.expected_net));
                             let value = utility(cash.net, e.wealth) + cash.renewal_gain;
@@ -521,13 +516,12 @@ mod tests {
     #[test]
     fn missing_rank_covers_both_sides_of_flat_without_rank_scan() {
         let mut row = super::super::tests::sample();
-        let mut fees = Fees::default();
-        fees.push(0, 10, 1., 0.);
-        fees.push(1, 10, 3., 0.);
+        let mut depth = PathDepth::default();
+        depth.push(0, 10, 1.);
+        depth.push(1, 10, 3.);
         let leg = Leg {
             k: 0,
             n: 8,
-            fee: 0.25,
         };
         row.end.price = [101, 103];
         row.last.price = [97, 99];
@@ -539,7 +533,7 @@ mod tests {
             };
             row.leg[s][0].tail.carry.at = 8.;
             let mut work = 2;
-            let bound = carry_cash_hull(&row, &fees, e, s, leg, &mut work).unwrap();
+            let bound = carry_cash_hull(&row, &depth, e, s, leg, &mut work).unwrap();
             assert_eq!(work, 0);
             for rank in 0..=9 {
                 let rank = rank as f64;
@@ -550,15 +544,14 @@ mod tests {
                     rank,
                     posted: 8.,
                     price: row.start.px(s, 0),
-                    fee: leg.fee,
                 };
                 for out in 0..=exit.capacity() as usize {
                     let cash = row
                         .settle(
-                            [(0., 0., 0.); 2],
+                            row.hold_cash(FilledPosition::new([(0., 0.); 2], e), e),
                             exit,
                             e,
-                            &fees,
+                            &depth,
                             None,
                             (out as f64, 0.),
                             0.,
@@ -570,7 +563,7 @@ mod tests {
             row.leg[s][0].tail.carry.at = 1e9;
             assert_eq!(
                 bound,
-                carry_cash_hull(&row, &fees, e, s, leg, &mut 2).unwrap()
+                carry_cash_hull(&row, &depth, e, s, leg, &mut 2).unwrap()
             );
         }
     }
@@ -578,9 +571,9 @@ mod tests {
     #[test]
     fn opening_work_scales_with_depth_not_lots() {
         let row = super::super::tests::sample();
-        let mut fees = Fees::default();
+        let mut depth = PathDepth::default();
         for s in 0..2 {
-            fees.push(s, 1_000_000, 1., 0.);
+            depth.push(s, 1_000_000, 1.);
         }
         let e = Economics {
             inventory: 0,
@@ -588,8 +581,8 @@ mod tests {
             tick: 1.,
         };
         let evaluate = |n, work: &mut usize| {
-            let actions = [Action::post(Leg { k: 0, n, fee: 0. }); 2];
-            opening_cash_hull(&row, &fees, actions, e, [1; 2], [n; 2], work)
+            let actions = [Action::post(Leg { k: 0, n }); 2];
+            opening_cash_hull(&row, &depth, actions, e, [1; 2], [n; 2], work)
         };
         let mut small = 100;
         let mut large = 100;
@@ -603,23 +596,21 @@ mod tests {
 }
 
 #[test]
-fn mixed_pending_prices_and_fees_are_inside_the_hull() {
+fn mixed_pending_prices_are_inside_the_hull() {
     let mut row = super::tests::sample();
     row.end.price = [98, 100];
     row.last.price = [103, 105];
     let old = Leg {
         k: 0,
         n: 8,
-        fee: 0.25,
     };
     let new = Leg {
         k: 1,
         n: 8,
-        fee: 0.5,
     };
-    let mut fees = Fees::default();
-    fees.push(0, 20, 1., 0.);
-    fees.push(1, 20, 2., 0.);
+    let mut depth = PathDepth::default();
+    depth.push(0, 20, 1.);
+    depth.push(1, 20, 2.);
     for s in 0..2 {
         for inventory in -3..=3 {
             let e = Economics {
@@ -627,9 +618,9 @@ fn mixed_pending_prices_and_fees_are_inside_the_hull() {
                 wealth: 100.,
                 tick: 1.,
             };
-            let sibling = (3., 3. * sign(s) as f64, 0.75);
+            let sibling = (3., 3. * sign(s) as f64);
             let bound =
-                pending_positive(&row, &fees, e, s, old, Some(new), 8, sibling, &mut 100).unwrap();
+                pending_positive(&row, &depth, e, s, old, Some(new), 8, sibling, &mut 100).unwrap();
             for n in 1..=8 {
                 for first in 0..=n {
                     let offset = |leg: Leg| row.start.px(s, leg.k) as f64 - row.start.mid();
@@ -637,9 +628,8 @@ fn mixed_pending_prices_and_fees_are_inside_the_hull() {
                     fills[s] = (
                         n as f64,
                         first as f64 * offset(old) + (n - first) as f64 * offset(new),
-                        first as f64 * old.fee + (n - first) as f64 * new.fee,
                     );
-                    let cash = row.cash(fills, e, &fees, None).unwrap();
+                    let cash = row.cash(fills, e, &depth, None).unwrap();
                     assert!(bound.contains(cash.net));
                 }
             }

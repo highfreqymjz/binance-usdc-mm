@@ -593,9 +593,8 @@ struct SweepLevel {
 }
 
 impl SweepPrefix {
-    /// Remove favourable levels from loss, but include every level in
-    /// the fee price ceiling. A short exit can buy above the current Mark.
-    pub(crate) fn adverse_product(&self, side: i8, reference: i64, quantity: i64) -> Result<(i128, i64)> {
+    /// Only adverse levels contribute to the sweep loss.
+    pub(crate) fn adverse_product(&self, side: i8, reference: i64, quantity: i64) -> Result<i128> {
         // A positive sub-atom Mark can have a zero lower endpoint.
         // For a buy to cover, this charges the entire sweep as loss.
         if reference < 0 || (reference == 0 && side != 1)
@@ -605,18 +604,17 @@ impl SweepPrefix {
         }
         let index = self.levels.partition_point(|level| level.cumulative_quantity < quantity);
         let last = self.levels.get(index).ok_or("Unknown: the covered book does not absorb the whole sweep")?;
-        let ceiling = self.levels[0].price.max(last.price);
         let favourable = self.levels[..=index].partition_point(|level| {
             if side < 0 { level.price >= reference } else { level.price <= reference }
         });
-        if favourable > index { return Ok((0, ceiling)); }
+        if favourable > index { return Ok(0); }
         let (before, product) = favourable.checked_sub(1).map_or((0, 0), |i| {
             (self.levels[i].cumulative_quantity, self.levels[i].cumulative_product)
         });
         let at_reference = i128::from(reference) * i128::from(quantity - before);
         let unused = i128::from(last.price) * i128::from(last.cumulative_quantity - quantity);
         let actual = last.cumulative_product - unused - product;
-        Ok((if side < 0 { at_reference - actual } else { actual - at_reference }, ceiling))
+        Ok(if side < 0 { at_reference - actual } else { actual - at_reference })
     }
 }
 

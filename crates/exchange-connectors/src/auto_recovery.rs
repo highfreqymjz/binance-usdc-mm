@@ -278,9 +278,7 @@ pub enum Progress {
 #[derive(Clone, Copy, Debug)]
 enum Stage {
     /// Together: the instrument rules (when due), and on Binance the
-    /// account permission and modes, the symbol's margin type and, with a
-    /// bound fee schedule, the startup commission proof; all before any
-    /// balance is read.
+    /// account permission, modes and margin type before reading balances.
     Proof,
     /// Together: account and positions, before the listings.
     AccountBefore,
@@ -352,11 +350,11 @@ pub struct Recovery {
 }
 /// Private source cursors (kernel frame counts) of `state`, excluding the
 /// recovery's own history source.
-fn private_cursors(state: &mm_core::engine::State) -> BTreeMap<String, u64> {
+fn account_cursors(state: &mm_core::engine::State) -> BTreeMap<String, u64> {
     state
         .source_sequences
         .iter()
-        .filter(|(s, _)| s.starts_with("private/") && s.as_str() != "private/history")
+        .filter(|(s, _)| s.starts_with("private/") && !matches!(s.as_str(), "private/history" | "private/transport"))
         .map(|(s, (n, _))| (s.clone(), *n))
         .collect()
 }
@@ -383,7 +381,7 @@ pub fn overlap_watermarks(
     );
     Ok(watermarks)
 }
-fn proof_queries(read_rules: bool, has_schedule: bool, commission_hash: Option<&str>) -> Vec<(Query, Option<String>)> {
+fn proof_queries(read_rules: bool) -> Vec<(Query, Option<String>)> {
     let mut queries = vec![
         (Query::AccountConfig, None),
         (Query::SymbolConfig, None),
@@ -393,9 +391,6 @@ fn proof_queries(read_rules: bool, has_schedule: bool, commission_hash: Option<&
     ];
     if read_rules {
         queries.push((Query::Instruments, None));
-    }
-    if has_schedule && commission_hash.is_none() {
-        queries.push((Query::Commission, None));
     }
     queries
 }
@@ -428,9 +423,7 @@ impl Recovery {
             watermarks_before: None,
             transport_after_reads: None,
             incomplete: BTreeSet::new(),
-            proof_queries: proof_queries(
-                read_rules, session.binding().contract.fee_schedule.is_some(), session.commission_hash.as_deref(),
-            ),
+            proof_queries: proof_queries(read_rules),
             proof: vec![],
             before: vec![],
             after: vec![],
@@ -893,17 +886,6 @@ impl Recovery {
                 }
                 let queries = &self.proof_queries;
                 let wave = read_wave(engine, binding, io, queries, &mut self.proof, false);
-                // Keep the signed proof even if another read or the later
-                // account comparison forces the cycle to start over.
-                if session.commission_hash.is_none()
-                    && matches!(queries.last(), Some((Query::Commission, _)))
-                    && let Some(Some(Ok(response))) = self.proof.last()
-                {
-                    let schedule = binding.contract.fee_schedule.as_ref().ok_or("fee schedule absent")?;
-                    let rates = crate::fees::commission_for_symbol(&binding.contract.identity.instrument, &response.body)?;
-                    crate::fees::check_schedule(schedule, rates)?;
-                    session.commission_hash = Some(response.body_sha256());
-                }
                 if !wave? {
                     return Ok(());
                 }
@@ -1002,9 +984,6 @@ impl Recovery {
                 }
                 self.hashes.push(answered(&self.proof, 0)?.body_sha256());
                 self.hashes.push(answered(&self.proof, 1)?.body_sha256());
-                if let Some(hash) = &session.commission_hash {
-                    self.hashes.push(hash.clone());
-                }
                 self.proof.clear();
                 self.stage = Stage::AccountBefore;
             }
@@ -1429,12 +1408,6 @@ pub fn light_health_until(
 /// Private account cursors (kernel frame counts) of `state`: the private
 /// sources that carry account, order and fill events, not the transport
 /// heartbeat and not the recovery's own history.
-fn account_cursors(state: &mm_core::engine::State) -> BTreeMap<String, u64> {
-    let mut cursors = private_cursors(state);
-    cursors.remove("private/transport");
-    cursors
-}
-
 /// A normal change invalidates these particular reads, never the need for
 /// an independently verified account. A gap, a new halt, a cursor regression
 /// or a change on another source cannot take this path.
@@ -2029,15 +2002,11 @@ mod startup_tests {
     use super::*;
 
     #[test]
-    fn rate_proof_is_independent_of_rule_refresh_and_account_retries() {
+    fn rule_refresh_preserves_funding_query_index() {
         for rules in [false, true] {
-            for (bound, hash, expected) in [(true, None, 1), (true, Some("verified"), 0), (false, None, 0)] {
-                let queries = proof_queries(rules, bound, hash);
-                assert_eq!(queries.iter().filter(|(q, _)| matches!(q, Query::Commission)).count(), expected);
-                assert_eq!(matches!(queries.get(5), Some((Query::Instruments, _))), rules);
-                assert_eq!(matches!(queries.last(), Some((Query::Commission, _))), expected == 1);
-                assert!(matches!(queries[4].0, Query::FundingInfo));
-            }
+            let queries = proof_queries(rules);
+            assert_eq!(matches!(queries.get(5), Some((Query::Instruments, _))), rules);
+            assert!(matches!(queries[4].0, Query::FundingInfo));
         }
     }
 

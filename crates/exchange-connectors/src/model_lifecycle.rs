@@ -263,7 +263,7 @@ pub struct Lifecycle {
     /// once, by the difference.
     solves_recorded: Option<(u64, u64, u64, u64)>,
     /// The fill forecast counts last recorded in the run log.
-    forecasts_recorded: Option<learner::ForecastCounts>,
+    forecasts_recorded: Option<[u64; 4]>,
     /// The journal encoding of the control snapshot in force, kept from
     /// its installation or being made on a thread of its own
     /// (`installed_control_encoded`).
@@ -602,23 +602,19 @@ impl Lifecycle {
                 // differences of the cumulative counts. The leaf buckets
                 // stay cumulative in control-learner.json.
                 let forecast = &learning.status().forecast;
-                match &self.forecasts_recorded {
-                    Some(seen) if seen != forecast => {
-                        notes.push(Note {
-                            phase: self.status.phase,
-                            detail: "fill forecasts of decision labels".into(),
-                            model_sha256: None,
-                            values: vec![
-                                ("forecast_orders", i128::from(forecast.orders.saturating_sub(seen.orders))),
-                                ("forecast_unknown_work", i128::from(forecast.unknown_work.saturating_sub(seen.unknown_work))),
-                                ("forecast_unknown_memory", i128::from(forecast.unknown_memory.saturating_sub(seen.unknown_memory))),
-                                ("forecast_unknown_law", i128::from(forecast.unknown_law.saturating_sub(seen.unknown_law))),
-                            ],
-                        });
-                        self.forecasts_recorded = Some(forecast.clone());
-                    }
-                    Some(_) => {}
-                    None => self.forecasts_recorded = Some(forecast.clone()),
+                let totals = [forecast.orders, forecast.unknown_work, forecast.unknown_memory, forecast.unknown_law];
+                if let Some(seen) = self.forecasts_recorded.replace(totals)
+                    && seen != totals
+                {
+                    let keys = ["forecast_orders", "forecast_unknown_work", "forecast_unknown_memory", "forecast_unknown_law"];
+                    notes.push(Note {
+                        phase: self.status.phase,
+                        detail: "fill forecasts of decision labels".into(),
+                        model_sha256: None,
+                        values: keys.into_iter().zip(totals).zip(seen)
+                            .map(|((key, total), prior)| (key, i128::from(total.saturating_sub(prior))))
+                            .collect(),
+                    });
                 }
                 // Changes in what background work waits for and in what the
                 // fast path is served by, for the run log.
@@ -1094,9 +1090,12 @@ impl Lifecycle {
         // At most a few orders are tracked: one pass, no allocation.
         self.status.queue_filter_refusals = resource_pressure::queue_filter_refusals();
         self.status.queue_filter_evaluations = resource_pressure::queue_filter_evaluations();
-        self.status.queue_filter_refusal_rate = resource_pressure::queue_filter_refusal_rate();
-        self.status.queue_filter_refusing_orders = state.execution.filter_refusals()
-            .fold(0u64, |orders, (_, count)| orders + u64::from(count > 0));
+        // Derive the reported ratio from the exact counters in this status.
+        let evaluations = self.status.queue_filter_evaluations;
+        self.status.queue_filter_refusal_rate = (evaluations > 0)
+            .then(|| self.status.queue_filter_refusals as f64 / evaluations as f64);
+        self.status.queue_filter_refusing_orders = state.execution.filter_counts()
+            .filter(|&(_, refusals, _)| refusals > 0).count() as u64;
         // Read once per installed snapshot: the summary walks the release's
         // pieces, and its identity is cached on the snapshot.
         let installed = state.control.as_ref().and_then(|control| control.sha256().ok());

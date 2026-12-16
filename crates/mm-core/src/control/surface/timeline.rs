@@ -272,8 +272,7 @@ impl Timeline {
                 .max_by_key(|view| {
                     let start = &view.row.start;
                     (start.cancel == cancel && start.amend == amend,
-                     start.working == working && start.structure == b.structure
-                        && start.fee_distance == b.fee_distance)
+                     start.working == working && start.structure == b.structure)
                 })?;
             Some((view.row.clone(), view.law.clone()))
         });
@@ -282,6 +281,8 @@ impl Timeline {
         let law = Arc::downgrade(self.law.as_ref()?);
         let coordinates = cached.as_ref().filter(|(_, prior)| prior.ptr_eq(&law))
             .map(|(public, _)| public.x);
+        let same_clock = r.projected && [r.lag, r.h, r.release_ns] == key;
+        let reusable = coordinates.or_else(|| same_clock.then_some(r.x));
         if let Some((public, _)) = cached.as_ref()
             && public.start.cancel == cancel && public.start.amend == amend
         {
@@ -289,8 +290,7 @@ impl Timeline {
             // A richer view also covers a native-touch-only query.
             // Never overwrite the richer observation with duplicate
             // touch columns or a retired working slot.
-            let exact = public.start.fee_distance == b.fee_distance
-                && (0..2).all(|s| working[s].is_none_or(|p| public.start.working[s] == Some(p))
+            let exact = (0..2).all(|s| working[s].is_none_or(|p| public.start.working[s] == Some(p))
                     && (super::BASE..super::GRID-1).all(|k| !b.needs_structure(s,k)
                         || b.same_anchor(&public.start,s,k)));
             if exact && current { return Some(public.clone()); }
@@ -306,11 +306,11 @@ impl Timeline {
                 true
             }));
             if covered {
-                let mut projected = if current || (r.projected && [r.lag,r.h,r.release_ns] == key) {
+                let mut projected = if let Some(x) = reusable {
                     let mut copy = public.as_ref().clone();
                     if !current {
-                        copy.x = r.x;
-                        copy.start.qr.copy_from_slice(&r.x[..5]);
+                        copy.x = x;
+                        copy.start.qr.copy_from_slice(&x[..5]);
                     }
                     copy
                 } else {
@@ -318,7 +318,6 @@ impl Timeline {
                 };
                 if !exact {
                     projected.start.structure = b.structure;
-                    projected.start.fee_distance = b.fee_distance;
                     projected.start.working = working;
                     for s in 0..2 {
                         for k in 0..b.anchors(s) {
@@ -334,9 +333,7 @@ impl Timeline {
         // Coordinates depend on origin memory, law and clocks, never
         // on the requested working offset or command prefixes. Projected
         // rows already carry the current law's exact same-clock integral.
-        let mut row = if let Some(x) = coordinates.or_else(||
-            (r.projected && [r.lag, r.h, r.release_ns] == key).then_some(r.x))
-        {
+        let mut row = if let Some(x) = reusable {
             let mut copy = r.clone();
             copy.lag = lag;
             copy.h = h;
@@ -348,7 +345,6 @@ impl Timeline {
             r.alternate(self.law.as_deref()?, key).ok()?.0
         };
         row.start.structure = b.structure;
-        row.start.fee_distance = b.fee_distance;
         row.start.working = working;
         // Relative price offsets are frozen over the entire interval.
         let mut prices = [[0;super::GRID];2];
@@ -457,7 +453,6 @@ impl Timeline {
                 [p.lag,p.h,p.release_ns] == [row.lag,row.h,row.release_ns]
                     && p.start.cancel == row.start.cancel && p.start.amend == row.start.amend
                     && p.start.working == row.start.working && p.start.structure == row.start.structure
-                    && p.start.fee_distance == row.start.fee_distance
             }).or_else(|| (slot.len() == 2).then_some(0));
             let credit = replace.map_or(0, |i| slot[i].bytes);
             if (replace.is_some() || slot.try_reserve_exact(1).is_ok())

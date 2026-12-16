@@ -8,7 +8,6 @@ compile_error!("The trading runtime requires a Linux target.");
 
 pub mod auth;
 pub mod execution;
-pub mod fees;
 pub mod instrument;
 pub mod market;
 pub mod network;

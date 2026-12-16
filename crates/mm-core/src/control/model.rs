@@ -10,7 +10,7 @@ pub use service::{ConditionalServiceLaw, PUBLIC_FIFO_ALLOCATION, PublicServiceCe
 
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 79;
+pub const MODEL_SCHEMA_VERSION: u32 = 80;
 
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,13 +236,6 @@ impl ConditionalExposureEvidence {
             && self.covered_seconds == other.covered_seconds && self.points == other.points
     }
 
-    /// The same observed stays under another parameter identity on the same
-    /// memory basis.
-    pub fn reidentified(mut self, parameters_sha256: &str) -> Self {
-        self.parameters_sha256 = parameters_sha256.into();
-
-        self
-    }
     pub fn empty(parameters_sha256: String, through: Watermark) -> Self {
         Self { parameters_sha256, through, covered_seconds: 0.0, complete: true, points: Default::default() }
     }
@@ -293,7 +286,8 @@ pub struct ReplacementMarket {
 }
 
 impl ReplacementMarket {
-    pub(crate) fn new(market: &MarketLaw) -> Result<Self> {
+    #[cfg(test)]
+    fn new(market: &MarketLaw) -> Result<Self> {
         Ok(Self {
             basis_sha256: market.basis_sha256()?,
             trained_law_sha256: market.trained_law_sha256()?,
@@ -368,12 +362,22 @@ impl MarketLaw {
     }
 
     pub fn shares_memory_basis(&self, previous: &Self) -> bool {
-        self.instrument == previous.instrument
-            && self.time_origin_ns == previous.time_origin_ns
-            && self.features == previous.features
-            && self.parameters.beta == previous.parameters.beta
-            && self.parameters.channels.len() == previous.parameters.channels.len()
-            && self.parameters.channels.iter().zip(&previous.parameters.channels)
+        self.matches_memory_basis(
+            &previous.instrument, previous.time_origin_ns, &previous.features, &previous.parameters,
+        )
+    }
+
+    /// State coordinates shared by installed laws and unpublished fits.
+    /// The observation fingerprint additionally binds mark bins and tails.
+    pub fn matches_memory_basis(
+        &self, instrument: &str, time_origin_ns: u64, features: &[MarketFeature], parameters: &Parameters,
+    ) -> bool {
+        self.instrument == instrument
+            && self.time_origin_ns == time_origin_ns
+            && self.features.as_slice() == features
+            && self.parameters.beta == parameters.beta
+            && self.parameters.channels.len() == parameters.channels.len()
+            && self.parameters.channels.iter().zip(&parameters.channels)
                 .all(|(new, old)| new.kind == old.kind && new.mark_scale == old.mark_scale)
     }
 
@@ -676,43 +680,6 @@ impl CalibrationInformation {
     }
 }
 
-/// Historical execution-fee residual from the venue's booked commissions,
-/// relative to the official fee schedule frozen with each forecast. The
-/// observed mean is an empirical calibration interval, not a confidence
-/// bound for future fees.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FeeResidualLaw {
-    /// Mean booked-fee deviation per unit of notional money.
-    pub observed_mean_rate: Interval,
-    pub observations: u64,
-    /// Official schedule and contract unit mapping under which the mean was
-    /// observed. An empty calibration has no schedule identity.
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub schedule: Option<super::reward::MakerFeeScheduleIdentity>,
-}
-
-impl FeeResidualLaw {
-    pub const ZERO: Self = Self {
-        observed_mean_rate: Interval { lower: 0.0, upper: 0.0 },
-        observations: 0,
-        schedule: None,
-    };
-
-    pub fn validate(&self) -> Result<()> {
-        self.observed_mean_rate.validate()?;
-        if (self.observations == 0) != self.schedule.is_none()
-            || self.schedule.is_some_and(|identity| identity.version == 0)
-        {
-            return Err("fee residual observations and schedule identity disagree".into());
-        }
-        if self.observations == 0 && self.observed_mean_rate != Interval::point(0.0) {
-            return Err("fee residual exists without booked-fee observations".into());
-        }
-        Ok(())
-    }
-}
-
 /// The private conditional price response of own fills (final design §3
 /// price, §6.3): θ per side (0 own bids, 1 own asks), 1/(lot·tick), of the
 /// support-preserving exponential tilt the event law applies to each
@@ -830,8 +797,6 @@ impl CommandOperation {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlacementRisk {
-    // A pre-pair model has no joint evidence. Keep its serialized hash.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pairs: std::collections::BTreeMap<u64, PairCalibration>,
     // Distinct first-fill processes for Post and Amend on each side.
     cells: [std::collections::BTreeMap<u64, PlacementCell>; 4],
@@ -944,9 +909,6 @@ pub struct ExecutionLaw {
     /// unless identified: the public conditional response alone (the base
     /// law).
     pub price_residual: FillPriceResidualLaw,
-    /// Matured private fee feedback, applied around the current official
-    /// schedule by quote valuation.
-    pub fee_residual: FeeResidualLaw,
     /// The command law (final design §6): for Post, Cancel and Amend, the
     /// time from a decision cut to the venue's answer that proves the
     /// effect, and the share of each answer. None only before the Learner
@@ -1745,7 +1707,7 @@ impl ExecutionLaw {
             && self.evidence.touch_exposure_seconds == other.evidence.touch_exposure_seconds
     }
 
-    /// Compare command, execution, depth and fee predictions. The
+    /// Compare command, execution and depth predictions. The
     /// queue-removal rate and evidence move with every ticker. Its rate is
     /// compared in `same_execution_parameters`, and the learner keeps a model
     /// whose removal law moved only there with its private ahead odds equal.
@@ -1767,9 +1729,6 @@ impl ExecutionLaw {
             && self.service.rows.iter().zip(&other.service.rows).all(|(a, b)|
                 a.condition == b.condition && a.allocation_probability == b.allocation_probability)
             && self.disposal_depth == other.disposal_depth
-            && (self.fee_residual.observations == 0) == (other.fee_residual.observations == 0)
-            && self.fee_residual.schedule == other.fee_residual.schedule
-            && self.fee_residual.observed_mean_rate == other.fee_residual.observed_mean_rate
             && self.placement_risk == other.placement_risk
             && self.price_residual.identified == other.price_residual.identified
             && self.price_residual.tilt == other.price_residual.tilt
@@ -1793,7 +1752,6 @@ impl ExecutionLaw {
         }
         if let Some(depth) = &self.disposal_depth { depth.validate()?; }
         if let Some(touch) = &self.touch_depth { touch.validate()?; }
-        self.fee_residual.validate()?;
         self.placement_risk.validate()?;
         self.price_residual.validate()?;
         if !self.evidence.exposure_seconds.is_finite()
@@ -2126,10 +2084,6 @@ fn matched_pairs_update_only_their_horizon() {
 
 
 #[test]
-fn legacy_placement_hash_input_survives_pair_extension() {
-    let bytes = r#"{"cells":[{},{},{},{}]}"#;
-    let old: PlacementRisk = serde_json::from_str(bytes).unwrap();
-    old.validate().unwrap();
-    assert_eq!(old.association(8,4),0.);
-    assert_eq!(serde_json::to_string(&old).unwrap(),bytes);
+fn placement_requires_explicit_pair_evidence() {
+    assert!(serde_json::from_str::<PlacementRisk>(r#"{"cells":[{},{},{},{}]}"#).is_err());
 }

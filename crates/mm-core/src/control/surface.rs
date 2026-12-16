@@ -25,7 +25,6 @@ const EXPOSURE_STEPS: usize = 8;
 // Each retained path may use at most its equal share of the history
 // budget for service timing. The enclosing byte cap includes these vectors.
 const SERVICE_CAP: usize = HISTORY_BYTES / MAX_ROWS / std::mem::size_of::<ServiceStep>();
-const FEE_SLOTS: usize = 256;
 // Distinct legal anchors depend on the observed spread. Each window
 // matches that spread exactly, preserving relative tick offsets.
 // Storage bound, not the economic price domain. Base, two queue
@@ -43,8 +42,7 @@ fn active_anchors(mask: u16, count: usize) -> impl Iterator<Item=usize> {
     })
 }
 pub const GRID: usize = BASE + 4;
-/// Base anchors shared with depth diagnostics. A duplicate midpoint slot
-/// can carry a separately frozen fee distance. Positive ticks improve.
+/// Base anchors shared with depth diagnostics. Positive ticks improve.
 pub fn passive_offsets(spread: i64) -> [i64; BASE] {
     let spread = spread.max(1);
     [0, -1, 1, spread / 2, spread - 1, -spread]
@@ -76,7 +74,6 @@ pub struct BookCut {
     /// Current generation, also eligible for a same-price resize.
     pub working: [Option<i64>; 2],
     pub resting: [bool; 2],
-    pub(super) fee_distance: Option<std::num::NonZeroU32>,
     pub cancel: Option<u64>,
     pub amend: Option<u64>,
 }
@@ -94,26 +91,6 @@ impl BookCut {
     pub fn bind_working(&mut self, side: usize, ticks: i64) {
         self.resting[side] = true;
         self.working[side] = (!(0..BASE).any(|k| self.px(side, k) == ticks)).then_some(ticks);
-    }
-    /// If half-spread duplicates another anchor, use that slot to observe
-    /// the first outward tick covering both nominal Maker fees for either
-    /// direction. For the costlier sell, spread+d > f*(bid+ask+d).
-    /// Proposal only: rounded fees, markout, service and stress still apply.
-    pub(crate) fn bind_fee_distance(&mut self, rate_millibp: i64) {
-        use crate::contracts::FEE_RATE_DENOMINATOR as den;
-        self.fee_distance = None;
-        let [bid,ask] = self.price;
-        if rate_millibp <= 0 { return; }
-        let spread = ask - bid;
-        let offsets = passive_offsets(spread);
-        let f = i128::from(rate_millibp);
-        if !offsets[..3].contains(&offsets[3]) || f >= den { return; }
-        let gap = f * (i128::from(bid) + i128::from(ask)) - den * i128::from(spread);
-        if gap < 0 { return; }
-        let Ok(d) = u32::try_from(gap / (den - f) + 1) else { return };
-        let n = i64::from(d);
-        if (0..BASE).any(|k| k != 3 && self.px(0,k) == bid - n) || bid <= n || ask.checked_add(n).is_none() { return; }
-        self.fee_distance = std::num::NonZeroU32::new(d);
     }
     pub(super) fn bind_structure(&mut self, flow: [f64; 2], inventory: i64) {
         for s in 0..2 {
@@ -159,11 +136,9 @@ impl BookCut {
         if k == GRID - 1 { return self.working[s].unwrap_or(self.price[s]); }
         if k >= BASE { return self.price[s].saturating_add(sign(s) * self.structure[s][k - BASE]); }
         let spread = self.price[1].saturating_sub(self.price[0]).max(1);
-        let offset = if k == 3 && let Some(d) = self.fee_distance {
-            -i64::from(d.get())
-        } else {
+        let offset = {
             // Reuse redundant/crossing spread slots to observe deeper FIFO
-            // service even in a one-tick market with zero maker fees.
+            // service even in a one-tick market with zero maker depth.
             let base = passive_offsets(spread);
             if base[k] >= spread || base[..k].contains(&base[k]) {
                 -spread.saturating_add(1).saturating_add(base[..k].iter().enumerate()
@@ -641,9 +616,19 @@ pub struct Surface {
     pub dropped: u64,
 }
 // Index order is persisted in the checkpoint.
-const INTERRUPTS: [&str; 12] = [
-    "model", "gap", "book", "timing", "observation", "features",
-    "ambiguous", "clock", "print", "disconnect", "ladder", "other",
+const INTERRUPTS: [(&str, &str, &str); 12] = [
+    ("model", "surface_reset_model", "surface_dropped_model"),
+    ("gap", "surface_reset_gap", "surface_dropped_gap"),
+    ("book", "surface_reset_book", "surface_dropped_book"),
+    ("timing", "surface_reset_timing", "surface_dropped_timing"),
+    ("observation", "surface_reset_observation", "surface_dropped_observation"),
+    ("features", "surface_reset_features", "surface_dropped_features"),
+    ("ambiguous", "surface_reset_ambiguous", "surface_dropped_ambiguous"),
+    ("clock", "surface_reset_clock", "surface_dropped_clock"),
+    ("print", "surface_reset_print", "surface_dropped_print"),
+    ("disconnect", "surface_reset_disconnect", "surface_dropped_disconnect"),
+    ("ladder", "surface_reset_ladder", "surface_dropped_ladder"),
+    ("other", "surface_reset_other", "surface_dropped_other"),
 ];
 // Endpoints and offsets define the label. Different spreads or clocks
 // cannot be pooled without reconstructing their actual counterfactual.
@@ -705,20 +690,7 @@ impl Surface {
             ("surface_storage_bytes", self.retained_bytes as i128),
             ("surface_retained", self.len() as i128),
         ]);
-        for (i, (reset, drop)) in [
-            ("surface_reset_model", "surface_dropped_model"),
-            ("surface_reset_gap", "surface_dropped_gap"),
-            ("surface_reset_book", "surface_dropped_book"),
-            ("surface_reset_timing", "surface_dropped_timing"),
-            ("surface_reset_observation", "surface_dropped_observation"),
-            ("surface_reset_features", "surface_dropped_features"),
-            ("surface_reset_ambiguous", "surface_dropped_ambiguous"),
-            ("surface_reset_clock", "surface_dropped_clock"),
-            ("surface_reset_print", "surface_dropped_print"),
-            ("surface_reset_disconnect", "surface_dropped_disconnect"),
-            ("surface_reset_ladder", "surface_dropped_ladder"),
-            ("surface_reset_other", "surface_dropped_other"),
-        ].into_iter().enumerate() {
+        for (i, (_, reset, drop)) in INTERRUPTS.into_iter().enumerate() {
             out.push((reset, i128::from(self.resets[i])));
             out.push((drop, i128::from(self.interrupted[i])));
         }
@@ -738,7 +710,7 @@ impl Surface {
     }
 
     pub fn interrupt(&mut self, cause: &str) {
-        let i = INTERRUPTS.iter().position(|&v| v == cause).unwrap_or(INTERRUPTS.len() - 1);
+        let i = INTERRUPTS.iter().position(|&(name, _, _)| name == cause).unwrap_or(INTERRUPTS.len() - 1);
         self.resets[i] = self.resets[i].saturating_add(1);
         let dropped = self.active.len() as u64;
         self.interrupted[i] = self.interrupted[i].saturating_add(dropped);
@@ -769,9 +741,10 @@ impl Surface {
             self.touch_service[side]=self.touch_service[side].saturating_add(lots);
         }
         self.timeline.print(at,side,price,lots,ordered);
+        let mid = self.last.mid();
         for a in Arc::make_mut(&mut self.active) {
             a.advance(at, &self.last);
-            a.print(at, side, price, lots as f64, self.last.mid(), ordered)
+            a.print(at, side, price, lots as f64, mid, ordered)
         }
     }
     // Measure age in complete exposures. FIFO by completion time lets
@@ -856,6 +829,20 @@ impl Surface {
                     self.skipped_capacity = self.skipped_capacity.saturating_add(1);
                     return false;
                 }
+                // Incompatible origins always leave first, in insertion order.
+                // A projection change can strand many of them in the same cut.
+                if self.unprojected > 1 && self.retained_bytes + bytes > HISTORY_BYTES {
+                    let mut remaining = self.retained_bytes;
+                    let mut removed = 0;
+                    self.samples.retain(|old| {
+                        if old.projected || remaining + bytes <= HISTORY_BYTES { return true; }
+                        remaining = remaining.saturating_sub(old.bytes());
+                        removed += 1;
+                        false
+                    });
+                    self.retained_bytes = remaining;
+                    self.unprojected -= removed;
+                }
                 while self.retained_bytes + bytes > HISTORY_BYTES {
                     let Some(index) = self.eviction_index(b.at) else { break };
                     let old = self.samples.remove(index);
@@ -905,7 +892,7 @@ impl Surface {
         // horizons are views on the same indexed events, not extra rows.
         let extra = if primary || full { None } else {
             queue.filter(|&c| c != requested && !covered(c))
-                .or_else(|| self.indexed_clocks.filter(|&c| c != requested && !covered(c)))
+                .or_else(|| self.indexed_clocks.filter(|&c| c != requested && Some(c) != queue && !covered(c)))
         };
         if full {
             self.skipped_capacity = self.skipped_capacity.saturating_add(1);
@@ -1058,22 +1045,11 @@ impl Surface {
             // disables only commands whose prefix could not be recovered.
             let rebuild_prefix = prefix_missing && self.timeline.covers(row, &b, key);
             if direct && !rebuild_prefix {
-                // Equal spreads imply identical fixed anchors except the fee
-                // slot. Its offset is shared, so remap both sides atomically.
                 let source = |side:usize,k:usize| {
                     let offset = b.px(side,k)-b.price[side];
                     (0..row.start.anchors(side)).find(|&j|
                         row.start.px(side,j)-row.start.price[side] == offset)
                 };
-                if b.fee_distance != row.start.fee_distance {
-                    if let [Some(bid),Some(ask)] = [source(0,3),source(1,3)] {
-                        let mut dst = row.as_ref().clone();
-                        dst.leg[0][3] = row.leg[0][bid];
-                        dst.leg[1][3] = row.leg[1][ask];
-                        dst.start.fee_distance = b.fee_distance;
-                        aligned = Some(dst);
-                    } else { missing = true; }
-                }
                 for side in 0..2 {
                     for k in BASE..b.anchors(side) {
                         if !b.needs_structure(side,k) { continue; }
@@ -1103,12 +1079,14 @@ impl Surface {
             } else {
                 aligned.map(Arc::new).unwrap_or_else(||row.clone())
             };
-            if let Some(cause) = self::mismatch(&view,&b,h,lag,release_ns) {
+            let unchanged = Arc::ptr_eq(&view, row);
+            let cause = if unchanged { mismatch } else { self::mismatch(&view,&b,h,lag,release_ns) };
+            if let Some(cause) = cause {
                 excluded[cause] += 1;
                 continue;
             }
             origins.insert(view.start.at);
-            rebuilt+=u64::from(!Arc::ptr_eq(&view,row));
+            rebuilt += u64::from(!unchanged);
             // Finish counting exclusions even if a matched distance is invalid.
             if invalid_distance { continue; }
             let distance = self.scale.distance(&x, &view.x);
@@ -1187,7 +1165,7 @@ impl Surface {
         let support = PathSupport::measure(&rows)?;
         let mut data = Vec::new();
         data.try_reserve_exact(rows.len()).map_err(|_| "Unknown: calibration allocation")?;
-        data.resize(rows.len(), (0, [(0.,0.,0.);2], 0.));
+        data.resize(rows.len(), (0, [(0.,0.);2], 0.));
         Ok(Query {
             protection_ns: None,
             pending_amend_remaining: [0; 2],
@@ -1198,7 +1176,7 @@ impl Surface {
             rebuilt,duplicate,deadline:None,
             service: Default::default(),
             support,
-            fees: Vec::new(),
+            depth: Vec::new(),
             initial: 0.,
             b,
             rows,
@@ -1285,7 +1263,7 @@ impl TradeSize {
 }
 
 // Five quadrature nodes, each supported on at most two adjacent integers.
-// Fees owns one fixed-size cache per path, side and phase, charged in SCRATCH_BYTES.
+// PathDepth owns one fixed-size cache per path, side and phase, charged in SCRATCH_BYTES.
 #[derive(Default,Clone,Copy)]
 struct ServiceNodes([(f64,f64);10]);
 impl ServiceNodes {
@@ -1311,7 +1289,7 @@ impl ServiceNodes {
 }
 
 #[derive(Default)]
-struct Fees {
+struct PathDepth {
     // Per-path node count. Flush once per valuation to avoid a clock
     // read at every service node. Hits reuse values without node charges.
     evaluated_nodes: std::cell::Cell<usize>,
@@ -1331,8 +1309,6 @@ struct Fees {
     renewal_limits: [(i64,i64);2],
     // A bad translated quote is local to that side and execution.
     reverse_unpriced: [bool; 2],
-    truncated_fee: [bool; 2],
-    maker: [f64; 2],
     exit: [Vec<SweepPoint>; 2],
 }
 
@@ -1340,11 +1316,9 @@ struct Fees {
 struct SweepPoint {
     lots: f64,
     cost: f64,
-    paid: f64,
     marginal: f64,
-    fee: f64,
 }
-impl Fees {
+impl PathDepth {
     fn metered<T>(&self, work: &mut dyn super::inventory::SolverWork,
         eval: impl FnOnce() -> Result<T, &'static str>) -> Result<T, &'static str> {
         self.evaluated_nodes.set(0);
@@ -1366,7 +1340,7 @@ impl Fees {
         let (min,max) = self.fresh_limits[side];
         lots >= min as f64 && lots <= max as f64
     }
-    fn push(&mut self, side: usize, size: i64, marginal: f64, fee: f64) {
+    fn push(&mut self, side: usize, size: i64, marginal: f64) {
         let ladder = &mut self.exit[side];
         let prev = ladder.last().copied().unwrap_or_default();
         let size = size as f64;
@@ -1374,20 +1348,19 @@ impl Fees {
         ladder.push(SweepPoint {
             lots: prev.lots + size,
             cost: prev.cost + size*marginal,
-            paid: prev.paid + size*fee,
-            marginal, fee,
+            marginal,
         });
     }
-    fn sweep(&self, side: usize, lots: f64) -> Option<(f64,f64)> {
+    fn sweep(&self, side: usize, lots: f64) -> Option<f64> {
         let ladder = &self.exit[side];
         let i = ladder.partition_point(|point| point.lots < lots);
         let last = ladder.get(i)?;
         let prev = if i == 0 { SweepPoint::default() } else { ladder[i-1] };
         let rest = lots - prev.lots;
-        Some((prev.cost + rest*last.marginal,prev.paid + rest*last.fee))
+        Some(prev.cost + rest*last.marginal)
     }
 }
-pub const SCRATCH_BYTES: usize = std::mem::size_of::<PathSupport>() + MAX_ROWS * (256 + std::mem::size_of::<Fees>())
+pub const SCRATCH_BYTES: usize = std::mem::size_of::<PathSupport>() + MAX_ROWS * (256 + std::mem::size_of::<PathDepth>())
     + GRID
         * GRID
         * 8
@@ -1396,34 +1369,49 @@ pub const SCRATCH_BYTES: usize = std::mem::size_of::<PathSupport>() + MAX_ROWS *
 // observed FIFO capacity and the projected mean service behind that rank.
 // Do not use an unsupported path subset to infer a marginal cost.
 impl Sample {
-    fn residual_pressure(&self, q:i64, service:[f64;2], work:&mut dyn super::inventory::SolverWork)
-        -> crate::Result<Option<f64>> {
-        if q==0 {return Ok(Some(0.));}
-        let reverse=usize::from(q>0);
-        let r=&self.release[reverse];
-        if !r.identified() {return Ok(None);}
-        let mut left=q.unsigned_abs() as f64;
-        if let Some(rank)=r.queue {
-            let reached=r.late.at+r.late.through;
-            if reached>0. {
-                if !(r.volume[0]>=reached && service[reverse].is_finite()) {return Ok(None);}
-                let projected=service[reverse]*(reached/r.volume[0]);
-                let ahead=(rank as f64).min(r.late.consumed());
-                left-=(projected-ahead).max(0.).min(r.late.fill(rank as f64)).min(left);
+    // Walk each exit ladder once for current, post-bid and post-ask inventory.
+    // A shallow book may still cover the smaller of two residuals.
+    fn residual_pressures(&self, inventory: [Option<i64>; 3], service: [f64; 2],
+        work: &mut dyn super::inventory::SolverWork) -> crate::Result<[Option<f64>; 3]> {
+        let mut out = inventory.map(|q| (q == Some(0)).then_some(0.));
+        for reverse in 0..2 {
+            let mut left = inventory.map(|q| match q {
+                Some(n) if usize::from(n > 0) == reverse => n.unsigned_abs() as f64,
+                _ => 0.,
+            });
+            let r = &self.release[reverse];
+            if left == [0.; 3] || !r.identified() { continue; }
+            if let Some(rank) = r.queue {
+                let reached = r.late.at + r.late.through;
+                if reached > 0. {
+                    if !(r.volume[0] >= reached && service[reverse].is_finite()) { continue; }
+                    let projected = service[reverse] * (reached / r.volume[0]);
+                    let ahead = (rank as f64).min(r.late.consumed());
+                    let capacity = (projected - ahead).max(0.).min(r.late.fill(rank as f64));
+                    for (i,n) in left.iter_mut().enumerate() {
+                        if *n <= 0. { continue; }
+                        *n -= capacity.min(*n);
+                        if *n == 0. { out[i] = Some(0.); }
+                    }
+                }
+            }
+            let exit = 1 - reverse;
+            let mut cost = [0.; 3];
+            for &(px,n) in self.last.levels[exit].iter() {
+                if left == [0.; 3] { break; }
+                work.charge(1)?;
+                if px <= 0 || n <= 0 { break; }
+                let spread = (self.last.mid() - px as f64) * sign(exit) as f64;
+                for i in 0..3 {
+                    if left[i] == 0. { continue; }
+                    let used = left[i].min(n as f64);
+                    cost[i] += used * spread;
+                    left[i] -= used;
+                    if left[i] == 0. { out[i] = Some(cost[i]); }
+                }
             }
         }
-        if left==0. {return Ok(Some(0.));}
-        let exit=1-reverse;
-        let mut cost=0.;
-        for &(px,n) in self.last.levels[exit].iter() {
-            work.charge(1)?;
-            if px<=0 || n<=0 {return Ok(None);}
-            let used=left.min(n as f64);
-            cost+=used*(self.last.mid()-px as f64)*sign(exit) as f64;
-            left-=used;
-            if left==0. {return Ok(Some(cost));}
-        }
-        Ok(None)
+        Ok(out)
     }
 }
 
@@ -1526,7 +1514,7 @@ pub struct Query {
     pub(super) duplicate: u64,
     pub(super) deadline: Option<std::time::Instant>,
     support: PathSupport,
-    fees: Vec<Fees>,
+    depth: Vec<PathDepth>,
     // One workspace per decision. Every calibration overwrites all active rows.
     pub(super) refill: Option<refill::Refill>,
     incomplete: [std::cell::Cell<u64>;2],
@@ -1539,7 +1527,6 @@ pub struct Query {
 pub struct Leg {
     pub k: usize,
     pub n: i64,
-    pub fee: f64,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Economics {
@@ -1563,10 +1550,8 @@ pub struct Score {
     pub(super) reserved_lot_seconds: f64,
     pub(super) release_lot_seconds: f64,
     pub(super) rate: Option<f64>,
-    /// Entry spread relative to the decision midpoint, before fees.
+    /// Entry spread relative to the decision midpoint, before depth.
     pub entry_spread: f64,
-    pub maker_paid: f64,
-    pub terminal_paid: f64,
     pub movement: f64,
     /// Fresh Post only. Signed entry edge at service, subsequent move to H
     /// and latency, weighted by the actual partial lots on this path.
@@ -1591,7 +1576,6 @@ pub struct Score {
     /// Cash in the same units as Economics::wealth, including the
     /// initial immediate-exit benchmark credit in raw and net.
     pub raw_cash: f64,
-    pub fees_paid: f64,
     pub release_cost: f64,
     pub net_cash: f64,
     pub maker_notional: f64,
@@ -1678,10 +1662,10 @@ impl Action {
         };
         (left > 0.).then_some((leg, left, ahead))
     }
-    fn filled(self, row: &Sample, s: usize) -> (f64, f64, f64) {
+    fn filled(self, row: &Sample, s: usize) -> (f64, f64) {
         self.at(row, s, 2)
     }
-    fn at(self, row: &Sample, s: usize, bin: usize) -> (f64, f64, f64) {
+    fn at(self, row: &Sample, s: usize, bin: usize) -> (f64, f64) {
         // A rejected amendment still uses the requested amendment trace.
         // Keep has no command and uses the common observation grid.
         let slot = row.slot(self.amend_ns);
@@ -1692,7 +1676,6 @@ impl Action {
         };
         let mut f = 0.;
         let mut entry = 0.;
-        let mut cost = 0.;
         if let Some((leg, z)) = self.old {
             let l = &row.leg[s][leg.k];
             let cancel_prefix = self.cancel_trace && bin < 2;
@@ -1703,7 +1686,6 @@ impl Action {
             } else { l.entries[slot].before };
             f = v.fill(z as f64).min(leg.n as f64);
             entry = f * (row.start.px(s, leg.k) as f64 - row.start.mid());
-            cost = f * leg.fee;
         }
         if self.change
             && self.old.is_none_or(|(old, _)| f < old.n as f64)
@@ -1713,11 +1695,10 @@ impl Action {
             if l.entries[slot].queue.is_some() {
                 let add = l.entries[slot].conditional(self.visible).fill(prints(l)).min((leg.n as f64 - f).max(0.));
                 entry += add * (row.start.px(s, leg.k) as f64 - row.start.mid());
-                cost += add * leg.fee;
                 f += add;
             }
         }
-        (f, entry, cost)
+        (f, entry)
     }
 }
 fn utility(c: f64, w: f64) -> f64 {
@@ -1772,6 +1753,16 @@ impl Value {
     }
 }
 pub(super) type KeepValue = std::cell::OnceCell<Result<(Value, f64), &'static str>>;
+// Fixed at H. Only reverse service, renewal and liquidation vary across
+// conditional nodes. This value belongs to one path and one fill pair.
+#[derive(Clone, Copy)]
+struct HoldCash {
+    inventory: f64,
+    movement: f64,
+    edge: f64,
+    gross: f64,
+}
+
 // One physical reverse order per path, shared by every conditional
 // service node. Posted lots and censored service capacity are distinct.
 #[derive(Clone, Copy, Default)]
@@ -1782,15 +1773,14 @@ struct ExitOrder {
     rank: f64,
     posted: f64,
     price: i64,
-    fee: f64,
 }
 impl ExitOrder {
     fn capacity(self) -> f64 { self.posted.min(self.prints.fill(self.rank)) }
 }
 
 // Settlement is independent of proposal identity once the actual fills
-// and surviving reverse generation are fixed. The parent Fees binds the
-// historical path, fee ladder, renewal law and translated prices.
+// and surviving reverse generation are fixed. The parent PathDepth binds the
+// historical path, depth ladder, renewal law and translated prices.
 #[derive(Clone, Copy, PartialEq)]
 struct ReleaseKey {
     fills: Fills,
@@ -1826,12 +1816,24 @@ macro_rules! release_moments {
 release_moments!(
     avoided_sweep, renewal_loss, renewal_lot_seconds, exit_needed, carried,
     inherited_maker, reverse_fill, reverse_complete, stress, entry_spread,
-    maker_paid, terminal_paid, movement, reverse_maker, raw_cash, fees_paid,
+    movement, reverse_maker, raw_cash,
     release_cost, net_cash, release_lot_seconds, inventory_lot_seconds,
     occupied_seconds, waiting, exposure, remaining,
 );
 
-type Fills = [(f64, f64, f64); 2];
+type Fills = [(f64, f64); 2];
+
+#[derive(Clone, Copy)]
+struct FilledPosition {
+    fills: Fills,
+    inventory: f64,
+}
+
+impl FilledPosition {
+    fn new(fills: Fills, e: Economics) -> Self {
+        Self { fills, inventory: e.inventory as f64 + (fills[0].0 - fills[1].0) }
+    }
+}
 
 // A protected generation and a funded existing sibling are distinct
 // outcomes. Do not assign a probability to account evidence arriving.
@@ -1846,7 +1848,7 @@ fn reduces_inventory(side: usize, inventory: i64) -> bool {
 fn maker_notional(fills: Fills, mid: f64, tick: f64) -> f64 {
     fills
         .into_iter()
-        .map(|(n, entry, _)| n * mid + entry)
+        .map(|(n, entry)| n * mid + entry)
         .sum::<f64>()
         * tick
 }
@@ -1892,7 +1894,7 @@ impl Sample {
     // The same FIFO increments determine the fill class, cash, and the
     // subsequent inventory clock. A stop is exclusive at equal timestamps.
     fn walk_service(&self, actions: [Action; 2], mut left: [f64; 2], delay: Option<u64>,
-        mut take_fill: impl FnMut(&ServiceStep, usize, i64, f64, f64, [u64;2])) -> ([f64; 2], [u64;2], [bool;2])
+        mut take_fill: impl FnMut(&ServiceStep, usize, i64, f64, [u64;2])) -> ([f64; 2], [u64;2], [bool;2])
     {
         let mut streams = [[Print::default(); 2]; 2];
         let mut prior = [0.; 2];
@@ -1918,13 +1920,13 @@ impl Sample {
                     else if action.termination || replacement.is_some() { entry_time }
                     else if action.new.is_none() { action.cancel_ns.unwrap_or(self.h) }
                     else { self.h };
-                let (price, fee, cumulative) = if let Some((old, rank)) = action.old
+                let (price, cumulative) = if let Some((old, rank)) = action.old
                     && step.age_ns < boundary {
                     let px = self.start.px(side, old.k);
                     let stream = &mut streams[side][0];
                     stream.add(side, step.price, px, step.lots);
                     stream.rank_cap = self.leg[side][old.k].total.rank_cap;
-                    (px, old.fee, stream.fill(rank as f64).min(old.n as f64))
+                    (px, stream.fill(rank as f64).min(old.n as f64))
                 } else if let Some(new) = replacement && step.age_ns >= entry_time {
                     let px = self.start.px(side, new.k);
                     let entry = self.leg[side][new.k].entries[slot].conditional(action.visible);
@@ -1936,7 +1938,7 @@ impl Sample {
                     let old = action.old.map_or(0., |(old, rank)| {
                         self.leg[side][old.k].entries[slot].before.fill(rank as f64).min(old.n as f64)
                     });
-                    (px, new.fee, old + since.fill(*stream))
+                    (px, old + since.fill(*stream))
                 } else { continue };
                 let take = left[side].min((cumulative - prior[side]).max(0.));
                 if take == 0. { continue; }
@@ -1948,7 +1950,7 @@ impl Sample {
                         self.h.min(step.age_ns.max(ack).saturating_add(ns))
                     });
                 }
-                take_fill(step, side, price, fee, take, stop);
+                take_fill(step, side, price, take, stop);
                 prior[side] += take;
                 last = step.age_ns;
                 left[side] -= take;
@@ -1963,12 +1965,11 @@ impl Sample {
     {
         let Some(ns) = delay.filter(|&ns| ns < self.h) else { return Ok(full) };
         if full[0].0 + full[1].0 <= 1. { return Ok(full); }
-        let mut prefix = [(0., 0., 0.); 2];
+        let mut prefix = [(0., 0.); 2];
         let (left, stop, crossed) = self.walk_service(actions, full.map(|f| f.0), Some(ns),
-            |_, side, price, fee, take, _| {
+            |_, side, price, take, _| {
                 prefix[side].0 += take;
                 prefix[side].1 += take * (price as f64 - self.start.mid());
-                prefix[side].2 += take * fee;
             });
         // A truncated trace is conclusive only for a side whose
         // service is exhausted, whose stop was witnessed, or whose
@@ -2022,7 +2023,7 @@ impl Sample {
         };
         let mut prior = [0.; 2];
         let (left, stop, _) = self.walk_service(actions, left, protection_ns,
-            |step, side, price, _, take, stop| {
+            |step, side, price, take, stop| {
                 score.reserved_lot_seconds += w * reserve(last,step.age_ns,prior,stop);
                 prior[side] += take;
                 let signed = take * sign(side) as f64;
@@ -2033,13 +2034,14 @@ impl Sample {
                 last = step.age_ns;
                 q += signed;
                 score.service_edge[side] += w * signed * (step.midpoint - price as f64);
-                score.service_move[side] += w * signed * (self.end.mid() - step.midpoint);
+                let markout = w * signed * (self.end.mid() - step.midpoint);
+                score.service_move[side] += markout;
                 score.service_age_ns[side] += w * take * step.age_ns as f64;
                 let t=actions[side].amend_ns.unwrap_or(self.lag).min(self.h);
                 let bin=usize::from(step.age_ns>=t+(self.h-t)/2);
                 let response=&mut score.timed_response[side][bin];
                 response[0]+=w*take;
-                response[1]+=w*signed*(self.end.mid()-step.midpoint);
+                response[1] += markout;
                 response[2]+=w*signed*(self.last.mid()-step.midpoint);
             });
         score.reserved_lot_seconds += w * reserve(last,self.h,prior,stop);
@@ -2059,42 +2061,43 @@ impl Sample {
         &self,
         fills: Fills,
         e: Economics,
-        fees: &Fees,
+        depth: &PathDepth,
         diagnostic: Option<(&mut Score, f64)>,
     ) -> Option<PathCash> {
-        self.checked_cash(fills, [Action::default(); 2], e, fees, diagnostic).ok()
+        self.checked_cash(fills, [Action::default(); 2], e, depth, diagnostic).ok()
     }
 
     #[cfg(test)]
     fn checked_cash(
-        &self, fills: Fills, actions: [Action; 2], e: Economics, fees: &Fees,
+        &self, fills: Fills, actions: [Action; 2], e: Economics, depth: &PathDepth,
         diagnostic: Option<(&mut Score, f64)>,
     ) -> Result<PathCash, &'static str> {
-        let exit = self.exit_order(fills, actions, e, fees)?;
-        self.settle(fills, exit, e, fees, diagnostic, (exit.capacity(), 0.), 0.)
+        let position = FilledPosition::new(fills, e);
+        let exit = self.exit_order(position, actions, e, depth)?;
+        self.settle(self.hold_cash(position, e), exit, e, depth, diagnostic, (exit.capacity(), 0.), 0.)
     }
 
-    fn rank_renewal<'a>(&self, exit: ExitOrder, q: f64, fees: &'a Fees) -> Option<&'a Renewal> {
+    fn rank_renewal<'a>(&self, exit: ExitOrder, q: f64, depth: &'a PathDepth) -> Option<&'a Renewal> {
         let s = usize::from(q > 0.);
-        fees.renewal.as_ref().filter(|next| !next.ineligible[s]
-            && exit.posted > 0. && exit.posted <= q.abs() && exit.fee == 0.
+        depth.renewal.as_ref().filter(|next| !next.ineligible[s]
+            && exit.posted > 0. && exit.posted <= q.abs()
             && exit.price == self.last.price[s] && exit.prints.through == 0.
             && next.tails[s].carry.consumed() > 0.)
     }
 
-    fn exit_order(&self, fills: Fills, actions: [Action;2], e: Economics, fees: &Fees)
+    fn exit_order(&self, position: FilledPosition, actions: [Action;2], e: Economics, depth: &PathDepth)
         -> Result<ExitOrder, &'static str> {
-        let q = e.inventory as f64 + (fills[0].0 - fills[1].0);
+        let FilledPosition { fills, inventory: q } = position;
         if q == 0. { return Ok(ExitOrder::default()); }
         let s = usize::from(q > 0.);
         // One H policy for Keep and every installed command. A prefix
         // stopped by protection cannot resurrect a cancelled generation.
-        // Only an existing, fee-free, pure unwind is eligible after a fill.
+        // Only an existing, pure unwind is eligible after a fill.
         // The pricing hypothesis never grants runtime retention authority.
         let untouched = fills.iter().all(|f|f.0==0.);
         let carry = actions[s].survivor(self,s,fills[s].0).filter(|&(leg,left,_)| {
             if untouched { return true; }
-            if actions[s].change || left>q.abs() || leg.fee!=0. || fills.iter().any(|f|f.2!=0.)
+            if actions[s].change || left>q.abs()
                 || actions[s].old.is_none() || self.fills(actions)!=fills {return false;}
             let other=1-s;
             if e.inventory!=0 {
@@ -2103,29 +2106,29 @@ impl Sample {
             }
             // Match the known two-resting-order full-fill transition.
             !actions[other].change && actions[other].old.is_some_and(|(open,_)|
-                open.fee==0. && fills[other].0==open.n as f64 && leg.n<=open.n
+                fills[other].0==open.n as f64 && leg.n<=open.n
                 && (self.start.px(s,leg.k)-self.start.px(other,open.k))*sign(other)>0)
         });
         let (exit, gap) = if let Some((leg, posted, rank)) = carry {
             let level = &self.leg[s][leg.k];
             let tail = &level.tail;
             let gap = level.inherited_gap();
-            (ExitOrder { retain_partial: leg.fee==0. && posted<=q.abs(), carry, prints: tail.carry, rank, posted,
-                price: self.start.px(s,leg.k), fee: leg.fee }, gap)
+            (ExitOrder { retain_partial: posted<=q.abs(), carry, prints: tail.carry, rank, posted,
+                price: self.start.px(s,leg.k) }, gap)
         } else {
             let l = &self.release[s];
-            let allowed = fees.can_post(s,q.abs());
+            let allowed = depth.can_post(s,q.abs());
             if allowed && l.queue.is_none() && !l.identified() {
                 return Err("Unknown: reverse queue coverage");
             }
             (ExitOrder { retain_partial: false, carry, prints: l.late, rank: l.queue.unwrap_or_default() as f64,
                 posted: if allowed && l.queue.is_some() { q.abs() } else { 0. },
-                price: self.end.price[s], fee: fees.maker[s] }, l.gap_at)
+                price: self.end.price[s] }, l.gap_at)
         };
         // A missing minimum after g lots cannot lower the cap below g.
         // Renewal can use residual rank even in the zero-service atom.
         if let Some(g) = gap && exit.posted > 0. {
-            let cap = if self.rank_renewal(exit,q,fees).is_some() {
+            let cap = if self.rank_renewal(exit,q,depth).is_some() {
                 exit.prints.rank_cap.unwrap_or(exit.rank)
             } else { exit.prints.consumed() };
             if exit.rank.min(cap) > g { return Err("Unknown: reverse queue coverage"); }
@@ -2135,7 +2138,7 @@ impl Sample {
 
     // Compound service from the projected flow and learned mark law. Condition price reach and FIFO extinction on
     // this same path. Keep and proposal integrate their own nonlinear cash.
-    fn value(&self, fills: Fills, actions: [Action;2], e: Economics, fees: &Fees,
+    fn value(&self, fills: Fills, actions: [Action;2], e: Economics, depth: &PathDepth,
         service: [[f64;2];2], initial: f64, mass: f64, deadline: Option<std::time::Instant>, diagnostic: Option<&mut Score>,
     ) -> Result<Value, &'static str> {
         if deadline.is_some_and(|until| std::time::Instant::now() >= until) {
@@ -2143,50 +2146,51 @@ impl Sample {
         }
         // Net-zero inventory has no reverse or terminal branch. The
         // caller still integrates the intra-H inventory and reservation.
-        if e.inventory as f64 + (fills[0].0 - fills[1].0) == 0. {
-            let anchor = self.settle(fills, ExitOrder::default(), e, fees,
+        let position = FilledPosition::new(fills, e);
+        if position.inventory == 0. {
+            let anchor = self.settle(self.hold_cash(position, e), ExitOrder::default(), e, depth,
                 diagnostic.map(|score| (score,mass)), (0.,0.), initial)?;
             return Ok(Value { anchor, net: anchor.net, marked: anchor.after_maker,
                 du: 0., dm: 0., renewal_gain: 0. });
         }
-        let exit = self.exit_order(fills, actions, e, fees)?;
+        let exit = self.exit_order(position, actions, e, depth)?;
         let Some(score) = diagnostic else {
-            return self.integrate_exit(fills, exit, e, fees, service, initial, deadline, None);
+            return self.integrate_exit(position, exit, e, depth, service, initial, deadline, None);
         };
         let key = ReleaseKey { fills, carry: exit.carry, inventory: e.inventory,
             tick: e.tick, wealth: e.wealth, initial, service };
-        let slot = &fees.release_values[usize::from(exit.carry.is_some())];
+        let slot = &depth.release_values[usize::from(exit.carry.is_some())];
         if let Some(hit) = slot.get() && hit.key == key {
             hit.moments.add(score, mass);
             return Ok(hit.value);
         }
         let mut conditional = Score::default();
-        let value = self.integrate_exit(fills, exit, e, fees, service, initial, deadline, Some(&mut conditional))?;
+        let value = self.integrate_exit(position, exit, e, depth, service, initial, deadline, Some(&mut conditional))?;
         let moments = ReleaseMoments::from_score(&conditional);
         moments.add(score, mass);
         slot.set(Some(ReleaseValue { key, value, moments }));
         Ok(value)
     }
 
-    fn inventory_value(&self, e: Economics, fees: &Fees, service: [[f64;2];2],
+    fn inventory_value(&self, e: Economics, depth: &PathDepth, service: [[f64;2];2],
         initial: f64, deadline: Option<std::time::Instant>) -> Result<Value, &'static str> {
         if e.inventory == 0 { return Ok(Value::default()); }
-        let fills = [(0.,0.,0.);2];
+        let fills = [(0.,0.);2];
         let key = ReleaseKey { fills, carry: None, inventory: e.inventory,
             tick: e.tick, wealth: e.wealth, initial, service };
-        if let Some((prior, value)) = fees.inventory_value.get() && prior == key {
+        if let Some((prior, value)) = depth.inventory_value.get() && prior == key {
             return Ok(value);
         }
-        let value = self.value(fills, [Action::default();2], e, fees, service,
+        let value = self.value(fills, [Action::default();2], e, depth, service,
             initial, 1., deadline, None)?;
-        fees.inventory_value.set(Some((key,value)));
+        depth.inventory_value.set(Some((key,value)));
         Ok(value)
     }
 
-    fn integrate_exit(&self, fills: Fills, exit: ExitOrder, e: Economics, fees: &Fees,
+    fn integrate_exit(&self, position: FilledPosition, exit: ExitOrder, e: Economics, depth: &PathDepth,
         service: [[f64;2];2], initial: f64, deadline: Option<std::time::Instant>, mut diagnostic: Option<&mut Score>,
     ) -> Result<Value, &'static str> {
-        let q = e.inventory as f64 + (fills[0].0 - fills[1].0);
+        let q = position.inventory;
         let s = usize::from(q > 0.);
         let l = self.release[s];
         let ExitOrder { prints, rank, .. } = exit;
@@ -2196,7 +2200,7 @@ impl Sample {
         // When service stops ahead of us, only the projected consumed
         // lots leave the queue. The recorded tape limits that consumption
         // but cannot supply extra service in the zero-event atom.
-        let renewal = self.rank_renewal(exit,q,fees);
+        let renewal = self.rank_renewal(exit,q,depth);
         let ahead = rank.min(prints.consumed());
         let pending = exit.carry.map_or(l.pending, |(leg,_,_)| self.leg[s][leg.k].tail.pending);
         let project = |served: f64| {
@@ -2221,9 +2225,10 @@ impl Sample {
         } else { 0. };
         if !mu.is_finite() || mu < 0. { return Err("Unknown: reverse service moment"); }
         let outcomes = if mu == 0. { [(reference,0.);10] }
-            else { fees.service_nodes(i,s,mu)?.transitions(project) };
+            else { depth.service_nodes(i,s,mu)?.transitions(project) };
         let zero = (1.-outcomes.iter().map(|x|x.1).sum::<f64>()).max(0.);
-        let anchor = self.settle(fills,exit,e,fees,diagnostic.as_deref_mut()
+        let hold = self.hold_cash(position, e);
+        let anchor = self.settle(hold,exit,e,depth,diagnostic.as_deref_mut()
             .map(|d|(d,zero)),reference,initial)?;
         let mut v = Value { anchor, net: anchor.expected_net, marked: anchor.after_maker,
             du: anchor.renewal_gain, dm: 0., renewal_gain: anchor.renewal_gain };
@@ -2232,7 +2237,7 @@ impl Sample {
             if deadline.is_some_and(|until| std::time::Instant::now()>=until) {
                 return Err("Unknown: conditional execution deadline");
             }
-            let cash = self.settle(fills,exit,e,fees,diagnostic.as_deref_mut()
+            let cash = self.settle(hold,exit,e,depth,diagnostic.as_deref_mut()
                 .map(|d|(d,p)),state,initial)?;
             v.net += p*(cash.expected_net-anchor.expected_net);
             v.marked += p*(cash.after_maker-anchor.after_maker);
@@ -2242,54 +2247,56 @@ impl Sample {
             v.dm += p*utility_gain(cash.after_maker,anchor.after_maker,initial,e.wealth);
         }
         // The zero-fill branch can itself contain a full renewal integral.
-        if fees.renewal.is_some() && deadline.is_some_and(|until| std::time::Instant::now() >= until) {
+        if depth.renewal.is_some() && deadline.is_some_and(|until| std::time::Instant::now() >= until) {
             return Err("Unknown: conditional execution deadline");
         }
         Ok(v)
     }
 
-    fn settle(
-        &self,
-        fills: Fills,
-        exit_order: ExitOrder,
-        e: Economics,
-        fees: &Fees,
-        diagnostic: Option<(&mut Score, f64)>,
-        (out, renewal_rank): (f64, f64),
-        initial: f64,
-    ) -> Result<PathCash, &'static str> {
-        fees.evaluated_nodes.set(fees.evaluated_nodes.get()+1);
-        let mut stress = 0.;
-        let (mut avoided,mut adverse,mut extra_lot_seconds,mut renewal_gain) = (0.,0.,0.,0.);
+    fn hold_cash(&self, position: FilledPosition, e: Economics) -> HoldCash {
+        let FilledPosition { fills, inventory: q } = position;
         let m = self.end.mid() - self.start.mid();
         // Net jointly filled lots before marking. A matched bid/ask pair
         // earns the two entry offsets without any directional revaluation.
         // This avoids cancelling large opposite price moves in cash space.
-        let q = e.inventory as f64 + (fills[0].0 - fills[1].0);
         let edge = fills[1].1 - fills[0].1;
-        let mut maker_paid = fills[0].2 + fills[1].2;
-        let mut c = q.mul_add(m, edge) * e.tick - maker_paid;
-        let at_hold = c;
-        let gross = c + maker_paid;
+        let gross = q.mul_add(m, edge) * e.tick;
+        HoldCash { inventory: q, movement: m, edge, gross }
+    }
+
+    fn settle(
+        &self,
+        hold: HoldCash,
+        exit_order: ExitOrder,
+        e: Economics,
+        depth: &PathDepth,
+        diagnostic: Option<(&mut Score, f64)>,
+        (out, renewal_rank): (f64, f64),
+        initial: f64,
+    ) -> Result<PathCash, &'static str> {
+        depth.evaluated_nodes.set(depth.evaluated_nodes.get()+1);
+        let mut stress = 0.;
+        let (mut avoided,mut adverse,mut extra_lot_seconds,mut renewal_gain) = (0.,0.,0.,0.);
+        let HoldCash { inventory: q, movement: m, edge, gross } = hold;
+        let at_hold = gross;
+        let mut c = at_hold;
         let mut reverse_maker = 0.;
         let mut renewal_maker = 0.;
         let mut terminal_move = 0.;
-        let mut terminal_fee = 0.;
         let mut occupancy = None;
         if q != 0. {
             let s = usize::from(q > 0.);
-            // The reversal quote keeps its own price, fee and residual
+            // The reversal quote keeps its own price and residual
             // queue. Its actual remaining lots can overshoot flat.
-            let ExitOrder { carry, posted, price, fee, .. } = exit_order;
-            if carry.is_none() && out > 0. && fees.reverse_unpriced[s] {
-                return Err("Unknown: terminal fee construction");
+            let ExitOrder { carry, posted, price, .. } = exit_order;
+            if carry.is_none() && out > 0. && depth.reverse_unpriced[s] {
+                return Err("Unknown: invalid terminal price");
             }
             let side = q.signum();
             let residual = q - side * out;
             let rest = residual.abs();
             reverse_maker = side * out * (price as f64 - self.end.mid()) * e.tick;
-            c += reverse_maker - out * fee;
-            maker_paid += out * fee;
+            c += reverse_maker;
             if diagnostic.is_some() {
                 let times = match carry {
                     Some((leg, left, rank)) => self.leg[s][leg.k].tail
@@ -2304,12 +2311,8 @@ impl Sample {
             }
             if rest > 0. {
                 let exit = usize::from(residual < 0.);
-                let (sweep, taker_fee) = fees.sweep(exit,rest).ok_or(
-                    if fees.truncated_fee[exit] { "Unknown: terminal fee construction" }
-                    else { "Unknown: terminal depth" }
-                )?;
+                let sweep = depth.sweep(exit,rest).ok_or("Unknown: terminal depth")?;
                 terminal_move = residual * (self.last.mid() - self.end.mid()) * e.tick;
-                terminal_fee = taker_fee;
                 c += terminal_move;
                 stress = sweep;
                 // At T the uncovered inventory is charged against the
@@ -2318,16 +2321,16 @@ impl Sample {
                 // both sweeps on one ladder to avoid reusing top depth.
                 // Only a surviving pure unwind may carry a partial fill
                 // through R. A replacement must earn fresh queue service.
-                let renewal = fees.renewal.as_ref().filter(|next|
+                let renewal = depth.renewal.as_ref().filter(|next|
                     !next.ineligible[s] && residual.signum() == side);
                 let continuation = renewal.and_then(|next| {
                     if out == 0. || (exit_order.retain_partial && out < posted) {
                         let left = posted - out;
                         let rank = if out > 0. { 0. } else { renewal_rank };
-                        return (left > 0. && left <= rest && price == self.last.price[s] && fee == 0.)
+                        return (left > 0. && left <= rest && price == self.last.price[s])
                             .then_some((next, &next.tails[s], rank, left, 1.));
                     }
-                    let (min,max) = fees.renewal_limits[s];
+                    let (min,max) = depth.renewal_limits[s];
                     let accept = next.post_probability?;
                     if rest < min as f64 || rest > max as f64 || accept <= 0. { return None; }
                     Some((next, &next.fresh[s], next.entry[s]? as f64, rest, accept))
@@ -2349,28 +2352,26 @@ impl Sample {
                     if capacity > 0. && next.volume[s] > 0. {
                         let mu = next.expected[s] * (reached / next.volume[s]);
                         if !mu.is_finite() || mu < 0. { return Err("Unknown: renewal intensity"); }
-                        let nodes = fees.service_nodes(2,s,mu)?;
+                        let nodes = depth.service_nodes(2,s,mu)?;
                         // Zero service is the reference outcome. Integrate
                         // only nonzero fills, never a product of lot counts.
                         // At T the residual is marked at mid. A filled lot
                         // converts that mark to the survivor's fixed limit.
                         // The avoided sweep only removes liquidation costs.
                         let per_lot = side * (self.last.price[s] as f64 - self.last.mid()) * e.tick;
-                        let full_fee = terminal_fee;
                         let outcomes = nodes.transitions(|lots| (lots-k).clamp(0.,capacity));
                         let mut positive = 0.;
                         for (filled, probability) in outcomes {
                             if filled == 0. { break; }
-                            fees.evaluated_nodes.set(fees.evaluated_nodes.get()+1);
+                            depth.evaluated_nodes.set(depth.evaluated_nodes.get()+1);
                             positive += probability;
                             let left = rest - filled;
                             let live = covered - filled;
                             if live < 0. { return Err("Unknown: renewal exceeds working quantity"); }
-                            let (cost, paid) = if left == 0. { (0.,0.) } else {
-                                fees.sweep(exit,left).ok_or("Unknown: terminal depth")?
+                            let cost = if left == 0. { 0. } else {
+                                depth.sweep(exit,left).ok_or("Unknown: terminal depth")?
                             };
                             avoided += probability * (stress-cost);
-                            terminal_fee += probability * (paid-full_fee);
                             adverse -= probability * filled * loss;
                             let realized = filled * per_lot;
                             renewal_maker += probability * realized;
@@ -2407,7 +2408,6 @@ impl Sample {
                     avoided *= accept;
                     adverse *= accept;
                     extra_lot_seconds *= accept;
-                    terminal_fee = taker_fee + accept * (terminal_fee - taker_fee);
                 }
             }
         }
@@ -2432,14 +2432,10 @@ impl Sample {
             }
             score.stress += w * (stress-avoided);
             score.entry_spread += w * edge * e.tick;
-            let paid = maker_paid + terminal_fee;
-            score.maker_paid += w * maker_paid;
-            score.terminal_paid += w * terminal_fee;
             score.movement += w * (q * m * e.tick + terminal_move - adverse);
             score.reverse_maker += w * reverse_maker;
             score.raw_cash += w * gross;
-            score.fees_paid += w * paid;
-            score.release_cost += w * (gross - paid - c);
+            score.release_cost += w * (gross - c);
             score.net_cash += w * c;
             if let Some(((wait, area, lot_time, capital), rest, _, _)) = occupancy {
                 score.release_lot_seconds += w * capital;
@@ -2521,12 +2517,12 @@ impl Query {
     // Largest residual rank at H that must be evaluated. Beyond
     // the final service node no further lots can reach this order.
     // Unknown coverage and renewal can still distinguish higher ranks.
-    fn carry_rank_limit(&self, row: &Sample, fees: &Fees, side: usize, k: usize)
+    fn carry_rank_limit(&self, row: &Sample, depth: &PathDepth, side: usize, k: usize)
         -> Result<i64, &'static str> {
         let tail = &row.leg[side][k].tail;
         let prints = tail.carry;
         let physical = prints.consumed().ceil() as i64;
-        if row.leg[side][k].inherited_gap().is_some() || fees.renewal.as_ref().is_some_and(|r| !r.ineligible[side]) {
+        if row.leg[side][k].inherited_gap().is_some() || depth.renewal.as_ref().is_some_and(|r| !r.ineligible[side]) {
             return Ok(physical);
         }
         let reached = prints.at + prints.through;
@@ -2535,7 +2531,7 @@ impl Query {
         if !volume.is_finite() || volume < reached { return Ok(physical); }
         let mu = self.service[1][side] * (reached/volume);
         if !mu.is_finite() || mu < 0. { return Err("Unknown: reverse service moment"); }
-        let bound = fees.service_nodes(1,side,mu)?.0.iter()
+        let bound = depth.service_nodes(1,side,mu)?.0.iter()
             .rev().find(|(_,p)| *p > 0.).map_or(0, |(n,_)| *n as i64);
         Ok(physical.min(bound))
     }
@@ -2590,13 +2586,13 @@ impl Query {
             }
             // A locked rank may belong to a resting survivor. Only actual
             // pending sides have renewal disabled in the shared cut.
-            let renewal = self.fees.get(i).and_then(|fees| fees.renewal.as_ref());
+            let renewal = self.depth.get(i).and_then(|depth| depth.renewal.as_ref());
             let mut hi = row.rank_limit(side,k,renewal);
             if p.rank_cap.is_none_or(|z| z > p.at) && level.inherited_gap().is_none()
-                && let Some(fees) = self.fees.get(i)
-                && fees.renewal.as_ref().is_none_or(|r| r.ineligible[side])
+                && let Some(depth) = self.depth.get(i)
+                && depth.renewal.as_ref().is_none_or(|r| r.ineligible[side])
             {
-                hi = hi.min(ceiling.saturating_add(self.carry_rank_limit(row,fees,side,k)?));
+                hi = hi.min(ceiling.saturating_add(self.carry_rank_limit(row,depth,side,k)?));
             }
             if hi >= lo {
                 spans.push((lo,hi));
@@ -2634,7 +2630,7 @@ impl Query {
             if !self.carry_possible(side,inventory) || hold.fill(hold.consumed()) > 0. {
                 return hold.consumed().ceil() as i64;
             }
-            r.rank_limit(side,k,self.fees.get(i).and_then(|f| f.renewal.as_ref()))
+            r.rank_limit(side,k,self.depth.get(i).and_then(|f| f.renewal.as_ref()))
         }).max().unwrap_or(0)
     }
     /// Value of an opposite action relative to an empty opposite side,
@@ -2679,7 +2675,7 @@ impl Query {
         let wk = density(old_span)?;
         let wa = density(old_span + 2. * movement * tilt[other].abs() * sibling_max as f64 + shift_span)?;
         let mut sum = Interval::point(0.);
-        for (&(ref row, weight), fees) in self.rows.iter().zip(&self.fees) {
+        for (&(ref row, weight), depth) in self.rows.iter().zip(&self.depth) {
             let level = &row.leg[s][old.k];
             if self.deadline.is_some_and(|d| std::time::Instant::now() >= d) {
                 return Err("Unknown: conditional execution deadline".into());
@@ -2709,7 +2705,7 @@ impl Query {
             // An earlier pending fill may cut off the sibling sooner.
             // Enumerate only distinct observed service prefixes, never
             // the Cartesian product of the two lot axes.
-            let mut prefixes = [(0.,0.,0.); SERVICE_CAP];
+            let mut prefixes = [(0.,0.); SERVICE_CAP];
             let mut count = 0;
             if let Some(delay) = self.protection_ns
                 && hold > 0 && accepted[other].0 > 0.
@@ -2723,13 +2719,12 @@ impl Query {
                 let earliest = first.age_ns.saturating_add(delay);
                 if earliest < row.h {
                     work.charge(trace.len())?;
-                    let mut prefix = (0.,0.,0.);
+                    let mut prefix = (0.,0.);
                     let (left, _, _) = row.walk_service(action, accepted.map(|f| f.0), None,
-                        |step, _, price, fee, take, _| {
+                        |step, _, price, take, _| {
                             if step.age_ns >= earliest { prefixes[count] = prefix; count += 1; }
                             prefix.0 += take;
                             prefix.1 += take*(price as f64-row.start.mid());
-                            prefix.2 += take*fee;
                         });
                     if left[other] > 0. { return Err("Unknown: pending protection prefix".into()); }
                 }
@@ -2737,28 +2732,28 @@ impl Query {
             // Bound the same incremental utility as tilted(). The density
             // intervals must never reweight the common inventory return.
             work.charge(1)?;
-            let common = fees.metered(work,|| row.inventory_value(e,fees,self.service,self.initial,self.deadline))?;
+            let common = depth.metered(work,|| row.inventory_value(e,depth,self.service,self.initial,self.deadline))?;
             let gain = |cash| uncertainty::paired_gain(cash, common, self.initial, e.wealth);
             // No pending fill: the sibling can still execute and inherit
             // priority. Include both absence and survival of the pending leg.
             work.charge(2)?;
             let mut baseline = |actions, fills| -> crate::Result<Interval> {
-                let v=fees.metered(work,|| row.value(fills,actions,e,fees,self.service,self.initial,1.,self.deadline,None))?;
+                let v=depth.metered(work,|| row.value(fills,actions,e,depth,self.service,self.initial,1.,self.deadline,None))?;
                 Ok(Interval::point(v.gain_over(common,self.initial,e.wealth)))
             };
-            let zero=[(0.,0.,0.);2];
+            let zero=[(0.,0.);2];
             let mut va=baseline(action,accepted)?;
             let mut vk=baseline(keep,zero)?;
             if old.n>0 && reduces_inventory(s,e.inventory) {
                 if level.inherited_gap().is_some() {return Err("Unknown: pending reverse depth".into());}
-                let carry=gain(uncertainty::carry_cash_hull(row,fees,e,s,old,work)?)?;
+                let carry=gain(uncertainty::carry_cash_hull(row,depth,e,s,old,work)?)?;
                 vk=vk.hull(carry);
                 if accepted[other].0==0. {va=va.hull(carry);}
             }
             let mut range=wa.mul(va)?.sub(wk.mul(vk)?)?;
             if hold>0 {
                 let mut positive=|sibling| uncertainty::pending_positive(
-                    row,fees,e,s,old,replacement,hold,sibling,work).and_then(gain);
+                    row,depth,e,s,old,replacement,hold,sibling,work).and_then(gain);
                 let base=wk.mul(positive(zero[other])?)?;
                 for sibling in std::iter::once(accepted[other]).chain(prefixes[..count].iter().copied()) {
                     range=range.hull(wa.mul(positive(sibling)?)?.sub(base)?);
@@ -2779,7 +2774,7 @@ impl Query {
     }
     // Translate each path to today's price level. The spread at origin
     // is identical by construction, so this translation is an integer.
-    pub fn fee_workspace(&self, inventory: i64) -> (usize,usize) {
+    pub fn depth_workspace(&self, inventory: i64) -> (usize,usize) {
         let initial = if inventory == 0 { 0 } else { self.b.levels[usize::from(inventory < 0)].len() };
         let n = initial + self.rows.iter().map(|(r,_)| r.last.level_count()).sum::<usize>();
         (n,n.saturating_mul(std::mem::size_of::<SweepPoint>()))
@@ -2787,11 +2782,11 @@ impl Query {
     pub(super) fn renewals(&mut self, surface: &Surface, expected: [f64;2], pending: [bool;2], post_probability: Option<f64>,
         work: &mut dyn super::inventory::SolverWork) -> crate::Result<usize> {
         let mut supported = 0;
-        for ((row,_),fees) in self.rows.iter().zip(&mut self.fees) {
-            fees.renewal = None;
-            fees.release_values = Default::default();
-            fees.inventory_value.set(None);
-            fees.nodes[2] = Default::default();
+        for ((row,_),depth) in self.rows.iter().zip(&mut self.depth) {
+            depth.renewal = None;
+            depth.release_values = Default::default();
+            depth.inventory_value.set(None);
+            depth.nodes[2] = Default::default();
             if let Some(mut next) = surface.timeline.continuation(row,self.deadline,work)? {
                 next.expected = expected;
                 next.post_probability = post_probability;
@@ -2799,7 +2794,7 @@ impl Query {
                 // evidence on that side only. Keep the full sweep there.
                 next.ineligible = std::array::from_fn(|s| pending[s] || next.tails[s].carry_gap_at.is_some());
                 if next.ineligible == [true; 2] { continue; }
-                fees.renewal = Some(next);
+                depth.renewal = Some(next);
                 supported += 1;
             }
         }
@@ -2810,37 +2805,23 @@ impl Query {
             .map(|i|TradeSize::from_marks(&law.parameters.channels[i].marks));
         let [bid,ask] = sizes;
         let sizes = [bid?,ask?];
-        for fees in &mut self.fees {
-            fees.release_values = Default::default();
-            fees.inventory_value.set(None);
-            fees.sizes = sizes;
-            fees.nodes = Default::default();
+        for depth in &mut self.depth {
+            depth.release_values = Default::default();
+            depth.inventory_value.set(None);
+            depth.sizes = sizes;
+            depth.nodes = Default::default();
         }
         Ok(())
     }
-    pub fn price_fees(
+    pub fn price_depth(
         &mut self,
         e: Economics,
-        maker: super::reward::MakerFee,
-        taker: super::reward::MakerFee,
         contract: &crate::contracts::Contract,
     ) -> Result<(), &'static str> {
-        let free_maker = maker.is_free();
-        let mut cache = [[(0i64, 0.); FEE_SLOTS]; 2];
-        let mut fee = |op: usize, price: i64| -> Option<f64> {
-            if price <= 0 {
-                return None;
-            }
-            let cell = &mut cache[op][price as usize % FEE_SLOTS];
-            if cell.0 != price {
-                *cell = (price, [maker, taker][op].split_lot(price)?.upper)
-            }
-            Some(cell.1)
-        };
-        let mut costs = |start: &BookCut, end: &BookCut, last: &BookCut, initial: Option<usize>|
-            -> Result<Fees, &'static str> {
+        let costs = |start: &BookCut, end: &BookCut, last: &BookCut, initial: Option<usize>|
+            -> Result<PathDepth, &'static str> {
             let shift = self.b.price[0].checked_sub(start.price[0]).ok_or("Unknown: path price translation")?;
-            let mut f = Fees::default();
+            let mut f = PathDepth::default();
             for s in 0..2 {
                 if initial.is_some_and(|side| side != s) { continue; }
                 if initial.is_none() {
@@ -2861,14 +2842,7 @@ impl Query {
                     {
                         f.fresh_limits[s] = (min,rules.max_quantity/rules.units.lot);
                     }
-                    match px {
-                        Some(_) if free_maker => {}
-                        Some(px) => match fee(0, px) {
-                            Some(cost) => f.maker[s] = cost,
-                            None => f.reverse_unpriced[s] = true,
-                        },
-                        None => f.reverse_unpriced[s] = true,
-                    }
+                    f.reverse_unpriced[s] = px.is_none();
                 }
                 f.exit[s].try_reserve_exact(last.levels[s].len())
                     .map_err(|_| "Unknown: terminal depth workspace")?;
@@ -2876,12 +2850,10 @@ impl Query {
                     if p <= 0 || size <= 0 { break; }
                     // Keep the usable prefix. Never skip a bad level to use
                     // cheaper or deeper liquidity beyond it.
-                    let Some(paid) = p.checked_add(shift).and_then(|px| fee(1, px)) else {
-                        f.truncated_fee[s] = true;
-                        break;
-                    };
-                    let marginal = (last.mid() - p as f64)*sign(s) as f64*e.tick + paid;
-                    f.push(s,size,marginal,paid);
+                    if p.checked_add(shift).and_then(|px| px.checked_mul(contract.limits.units.tick))
+                        .is_none_or(|atoms| atoms <= 0) { break; }
+                    let marginal = (last.mid() - p as f64)*sign(s) as f64*e.tick;
+                    f.push(s,size,marginal);
                     if initial.is_some() && f.exit[s].last().is_some_and(|point|
                         point.lots >= e.inventory.unsigned_abs() as f64) {
                         break;
@@ -2890,18 +2862,16 @@ impl Query {
             }
             Ok(f)
         };
-        self.fees.clear();
+        self.depth.clear();
         self.initial = if e.inventory == 0 { 0. } else {
             let side = usize::from(e.inventory < 0);
             let initial = costs(&self.b, &self.b, &self.b, Some(side))?;
-            initial.sweep(side, e.inventory.unsigned_abs() as f64).ok_or(
-                if initial.truncated_fee[side] { "Unknown: path fee construction" }
-                else { "Unknown: insufficient starting liquidation depth" }
-            )?.0
+            initial.sweep(side, e.inventory.unsigned_abs() as f64)
+                .ok_or("Unknown: insufficient starting liquidation depth")?
         };
-        self.fees.try_reserve_exact(self.rows.len()).map_err(|_| "Unknown: terminal depth workspace")?;
+        self.depth.try_reserve_exact(self.rows.len()).map_err(|_| "Unknown: terminal depth workspace")?;
         for (row, _) in &self.rows {
-            self.fees.push(costs(&row.start, &row.end, &row.last, None)?)
+            self.depth.push(costs(&row.start, &row.end, &row.last, None)?)
         }
         Ok(())
     }
@@ -2938,7 +2908,9 @@ impl Query {
         });
         let z = self.pair_shift(a);
         let shifted = x != 0. || y != 0. || z != 0.;
-        if tilt.iter().any(|x| !x.is_finite()) { return Err("Unknown: nonfinite price tilt"); }
+        if [x,y,z].into_iter().chain(tilt).any(|v| !v.is_finite()) {
+            return Err("Unknown: nonfinite execution calibration");
+        }
         let tilted = tilt != [0.; 2];
         let mut high = [f64::NEG_INFINITY; 4];
         let mut norm = [0.; 4];
@@ -2946,17 +2918,17 @@ impl Query {
             if idx % 8 == 0 && self.deadline.is_some_and(|d| std::time::Instant::now() >= d) {
                 return Err("Unknown: conditional execution deadline");
             }
-            let mut fills = [(0.,0.,0.);2];
+            let mut fills = [(0.,0.);2];
             for s in 0..2 {
                 let action = a[s];
                 if action.old.is_none() && action.new.is_none() { continue; }
                 if action.old.is_none() && action.change && action.amend_ns.is_none()
                     && let Some(leg) = action.new
-                    && let Some((available,offset)) = self.fees.get(idx)
-                        .and_then(|fees| fees.post_service[s][leg.k].get())
+                    && let Some((available,offset)) = self.depth.get(idx)
+                        .and_then(|depth| depth.post_service[s][leg.k].get())
                 {
                     let lots = available.min(leg.n as f64);
-                    fills[s] = (lots, lots*offset, lots*leg.fee);
+                    fills[s] = (lots, lots*offset);
                     continue;
                 }
                 if ((action.cancel_trace || action.change && !action.termination && action.new.is_none())
@@ -2980,12 +2952,14 @@ impl Query {
             let fills = row.protected_fills(a, fills, self.protection_ns)?;
             let v = fills.map(|f| f.0);
             let group = usize::from(v[0] > 0.) + 2 * usize::from(v[1] > 0.);
-            let f = v.map(|n| n * (row.end.mid() - row.start.mid()));
             // Center the full log weight, including the kernel. Centering
             // just the tilt can underflow before the two factors cancel.
             // With no fills every tilt feature is zero. Preserve the
             // conditional kernel directly instead of taking log then exp.
-            let logit = if tilted && group != 0 { base.ln() + (f[0] * tilt[0] + f[1] * tilt[1]) } else { base };
+            let logit = if tilted && group != 0 {
+                let movement = row.end.mid() - row.start.mid();
+                base.ln() + (v[0] * movement * tilt[0] + v[1] * movement * tilt[1])
+            } else { base };
             if !logit.is_finite() {
                 return Err("Unknown: nonfinite price tilt");
             }
@@ -2994,7 +2968,7 @@ impl Query {
                 data[idx] = (group, fills, base);
                 continue;
             }
-            high[group] = high[group].max(logit);
+            if tilted && group != 0 { high[group] = high[group].max(logit); }
             mass[group] += base;
             data[idx] = (group, fills, logit);
         }
@@ -3002,10 +2976,17 @@ impl Query {
         let original_mass = mass;
         if shifted {
             let logits = [0., x, y, x + y + z];
-            let max = (0..4).filter(|&g| mass[g] > 0.)
-                .map(|g| logits[g] + mass[g].ln()).fold(f64::NEG_INFINITY, f64::max);
+            // Each nonempty class contributes one log mass. Reuse it for
+            // both centering and normalization, preserving structural zeros.
+            let mut max = f64::NEG_INFINITY;
             for (m, logit) in mass.iter_mut().zip(logits) {
-                if *m > 0. { *m = (m.ln() + logit - max).exp(); }
+                if *m > 0. {
+                    *m = m.ln() + logit;
+                    max = max.max(*m);
+                }
+            }
+            for (m, original) in mass.iter_mut().zip(original_mass) {
+                if original > 0. { *m = (*m - max).exp(); }
             }
             let z = mass.iter().sum::<f64>();
             if !z.is_finite() || z <= 0. {
@@ -3024,7 +3005,9 @@ impl Query {
             *weight = if tilted && *g != 0 { (*weight / norm[*g]) * mass[*g] }
                 else if shifted { (*base / original_mass[*g]) * mass[*g] }
                 else { *base };
-            if !weight.is_finite() || *weight < 0. { return Err("Unknown: invalid conditional path weight"); }
+            if !weight.is_finite() || *weight < 0. || (*base > 0. && *weight == 0.) {
+                return Err("Unknown: invalid or underflowed conditional path weight");
+            }
         }
         Ok(())
     }
@@ -3046,12 +3029,12 @@ impl Query {
         work:&mut dyn super::inventory::SolverWork,
     ) -> Result<Score, &'static str> {
         let no_incumbent = a.iter().all(|leg| leg.old.is_none());
-        let opening = baseline.is_some() && e.inventory == 0 && self.initial == 0.
-            && a.iter().all(|leg| leg.old.is_none() && leg.amend_ns.is_none()
+        let opening = baseline.is_some() && no_incumbent && e.inventory == 0 && self.initial == 0.
+            && a.iter().all(|leg| leg.amend_ns.is_none()
                 && leg.change == leg.new.is_some() && !leg.termination);
         if !(e.wealth > 0.
             && e.tick.is_finite() && e.tick > 0.
-            && baseline.is_none_or(|k| self.fees.len() == self.rows.len()
+            && baseline.is_none_or(|k| self.depth.len() == self.rows.len()
                 && (k.len() == self.rows.len() || opening && k.is_empty()))
             && e.wealth.is_finite())
             || a.iter().enumerate().any(|(s,p)| {
@@ -3082,11 +3065,11 @@ impl Query {
         if !opening && let Some(cache) = baseline && cache.last().is_some_and(|cell| cell.get().is_none()) {
             let keep = a.map(|p| Action { old: p.old, ..Action::default() });
             self.calibrated(keep, tilt, [0.; 2], &mut data)?;
-            for ((cell, (row, _)), ((_, fills, weight), fees)) in cache.iter().zip(&self.rows)
-                .zip(data.iter().zip(&self.fees))
+            for ((cell, (row, _)), ((_, fills, weight), depth)) in cache.iter().zip(&self.rows)
+                .zip(data.iter().zip(&self.depth))
             {
                 if cell.get().is_some() { continue; }
-                let value = fees.metered(work,|| row.value(*fills,keep,e,fees,self.service,initial,1.,self.deadline,None))
+                let value = depth.metered(work,|| row.value(*fills,keep,e,depth,self.service,initial,1.,self.deadline,None))
                     .map(|cash| (cash,*weight));
                 if let Err(reason @ ("Unknown: conditional execution deadline" | "Unknown: release work budget")) = value {
                     return Err(reason);
@@ -3143,7 +3126,7 @@ impl Query {
                 let scatter = w * (prior / seen[g]);
                 for i in 0..2 {
                     result.lots2[i] += w * v[i] * v[i];
-                    result.mark[i] += w * v[i] * movement;
+                    result.mark[i] += w * f[i];
                     mean[g][i] += (w / seen[g]) * delta[i];
                     for j in 0..2 {
                         result.sensitivity[i][j] += scatter * (delta[i] * delta[j]);
@@ -3160,9 +3143,9 @@ impl Query {
                 result.mark[i] += w * v[i] * movement;
             }
             result.maker_notional += w * maker_notional(fills, mid, e.tick);
-            let fees = &self.fees[idx];
+            let depth = &self.depth[idx];
             let before_capital = [result.release_lot_seconds, result.renewal_lot_seconds];
-            let cash = fees.metered(work,|| row.value(fills,a,e,fees,self.service,initial,w,self.deadline,Some(&mut result)))?;
+            let cash = depth.metered(work,|| row.value(fills,a,e,depth,self.service,initial,w,self.deadline,Some(&mut result)))?;
             if opening {
                 if let Some(refill) = self.refill && matches!(g,1|2) && w > 0. {
                     let s = g-1;
@@ -3173,14 +3156,7 @@ impl Query {
                     {
                         let original = [result.release_lot_seconds-before_capital[0],
                             result.renewal_lot_seconds-before_capital[1]];
-                        for (size, policy) in policies.iter_mut().enumerate() {
-                            if let Some(plan) = policy.as_mut()
-                                && refill.observe(plan,row,fees,self.service[0],e,s,v[s],w,cash,original,size==1).is_none()
-                            {
-                                // Missing support excludes this whole policy.
-                                *policy = None;
-                            }
-                        }
+                        refill.observe(&mut policies, row, depth, self.service[0], e, s, v[s], w, cash, original);
                     }
                 }
                 // U(0) and all Keep cash attributions vanish under any
@@ -3205,7 +3181,7 @@ impl Query {
                 // the same path B with no orders through H and normal release.
                 // w(A-B) - wk(K-B) = w(A-K) + (w-wk)(K-B).
                 if dw != 0. && !no_incumbent {
-                    let common = fees.metered(work,|| row.inventory_value(e,fees,self.service,initial,self.deadline))?;
+                    let common = depth.metered(work,|| row.inventory_value(e,depth,self.service,initial,self.deadline))?;
                     let correction = k.gain_over(common,initial,e.wealth);
                     result.gain += dw * correction;
                     result.add_utility(dw, Interval::point(correction))?;
@@ -3259,8 +3235,9 @@ impl Query {
             }
             return Ok(result);
         }
-        if opening && self.refill.is_some() {
-            refill::Refill::choose(policies, &mut result)?;
+        if opening && let Some(refill) = self.refill {
+            let (first, _) = self.rows.first().ok_or("Unknown: empty refill horizon")?;
+            refill::Refill::choose(policies, &mut result, first.h, refill.capital_share)?;
         }
         result.initial_credit = initial;
         result.raw_cash += initial;
@@ -3270,29 +3247,24 @@ impl Query {
         }
         Ok(result)
     }
-    // Only replace duplicate structural slots. No existing generation,
-    // price breakpoint, origin or probability may disappear on projection.
-    pub(super) fn project_prices(&mut self,surface:&Surface,target:[f64;2],
-        work:&mut dyn super::inventory::SolverWork) -> crate::Result<()> {
-        let mut b=self.b.clone();
+    // The first two structural slots belong to the reservation neighbours.
+    // Keep the service boundary, working generation and pending side intact.
+    pub(super) fn project_prices(&mut self, surface: &Surface, target: [Option<f64>; 2],
+        work: &mut dyn super::inventory::SolverWork) -> crate::Result<()> {
+        let mut b = self.b.clone();
         for s in 0..2 {
-            let mut spare = (BASE..GRID-1).filter(|&k|
-                (0..k).any(|j|self.b.px(s,j)==self.b.px(s,k)));
-            let mut slot=spare.next();
-            for price in [target[s].floor(),target[s].ceil()] {
-                let Some(k)=slot else {break};
-                if !price.is_finite() || price<1. || price>=i64::MAX as f64 {continue;}
-                let px=price as i64;
-                if (px-b.price[1-s])*sign(s)>=0 || (0..b.anchors(s)).any(|j|b.px(s,j)==px) {
-                    continue;
-                }
-                let prior=b.structure[s][k-BASE];
-                b.structure[s][k-BASE]=(px-b.price[s])*sign(s);
-                if b.visible_depth(s,k).is_none() {
-                    b.structure[s][k-BASE]=prior;
-                    continue;
-                }
-                slot=spare.next();
+            let Some(center) = target[s] else { continue };
+            if !center.is_finite() { return Err("Unknown: invalid reservation price".into()); }
+            let ticks = [center.floor(), center.ceil()];
+            for price in ticks {
+                if price < 1. || price >= i64::MAX as f64 { continue; }
+                let px = price as i64;
+                if (px - b.price[1-s]) * sign(s) >= 0 ||
+                    (0..b.anchors(s)).any(|j| b.px(s,j) == px) { continue; }
+                let Some(k) = (BASE..GRID-2).find(|&k| !ticks.contains(&(b.px(s,k) as f64))) else { continue };
+                let prior = b.structure[s][k-BASE];
+                b.structure[s][k-BASE] = (px - b.price[s]) * sign(s);
+                if b.visible_depth(s,k).is_none() { b.structure[s][k-BASE] = prior; }
             }
         }
         if b.structure==self.b.structure {return Ok(());}
@@ -3337,21 +3309,22 @@ impl Query {
         let fair = self.fair_ticks()[1];
         let mut mass = [0.;2];
         let mut premium = [0.;2];
-        let mut pressure = [Some(0.);2];
+        let after = [0,1].map(|s| lots[s].filter(|&n| n > 0)
+            .and_then(|n| e.inventory.checked_add(sign(s) * n)));
+        let mut pressure = after.map(|q| q.map(|_| 0.));
         for (row,w) in &self.rows {
-            let base = if pressure.iter().any(Option::is_some) {
-                row.residual_pressure(e.inventory,self.service[0],work)?
-            } else {None};
+            let costs = if pressure.iter().any(Option::is_some) {
+                let next = [0,1].map(|s| pressure[s].and(after[s]));
+                row.residual_pressures([Some(e.inventory), next[0], next[1]], self.service[0], work)?
+            } else { [None; 3] };
             let movement = row.end.mid()-row.start.mid();
             for s in 0..2 {
                 let z = (q[s]*movement*e.tick+self.initial)/e.wealth;
                 let marginal = if z<0. {1.-z} else {1./(1.+z)};
                 mass[s] += w*marginal;
                 premium[s] += w*marginal*(movement-self.support.moves[1]);
-                pressure[s] = if let (Some(total), Some(before), Some(n)) =
-                    (pressure[s],base,lots[s].filter(|&n|n>0))
-                    && let Some(after)=e.inventory.checked_add(sign(s)*n)
-                    && let Some(cost)=row.residual_pressure(after,self.service[0],work)?
+                pressure[s] = if let (Some(total), Some(before), Some(n), Some(cost)) =
+                    (pressure[s], costs[0], lots[s], costs[s+1])
                 {
                     Some(total+w*marginal*(cost-before)/(sign(s) as f64*n as f64))
                 } else {None};
@@ -3383,7 +3356,7 @@ impl Query {
             amend_ns: old[s].and(self.b.amend),
             ..Action::post(legs[s]).bind_depth(&self.b,s)
         });
-        for (&(ref row, w), cost) in self.rows.iter().zip(&self.fees) {
+        for (&(ref row, w), cost) in self.rows.iter().zip(&self.depth) {
             let Ok(fills) = row.protected_fills(actions, row.fills(actions), self.protection_ns) else { return Ok(corners()) };
             let inventory = e.inventory as f64 + (fills[0].0 - fills[1].0);
             let mut base = None;
@@ -3515,9 +3488,9 @@ impl Query {
             }
             audit.resolved_paths += u32::from(entry.outside);
             let available = entry.fill(level.total);
-            if !self.b.resting[s] && let Some(fees) = self.fees.get(i) {
+            if !self.b.resting[s] && let Some(depth) = self.depth.get(i) {
                 let offset = row.start.px(s,leg.k) as f64 - row.start.mid();
-                fees.post_service[s][leg.k].set(Some((available,offset)));
+                depth.post_service[s][leg.k].set(Some((available,offset)));
             }
             let d = (available as i64).min(cap);
             // A post with no fills by H may still release inventory during R.
@@ -3526,8 +3499,8 @@ impl Query {
                 let mut extra = level.tail.carry.fill(0.).ceil() as i64;
                 // This is a support bound, never a forecast. Only the
                 // surviving generation at T's touch can serve during renewal.
-                if leg.fee == 0. && row.start.px(s,leg.k) == row.last.price[s]
-                    && let Some(next) = self.fees.get(i).and_then(|f| f.renewal.as_ref())
+                if row.start.px(s,leg.k) == row.last.price[s]
+                    && let Some(next) = self.depth.get(i).and_then(|f| f.renewal.as_ref())
                     && !next.ineligible[s]
                 {
                     profile.renewable = true;
@@ -3543,7 +3516,7 @@ impl Query {
             audit.positive_paths += 1;
             positive += w;
             max = max.max(d);
-            let y = sign(s) as f64 * (row.end.mid() - row.start.px(s,leg.k) as f64) * e.tick - leg.fee;
+            let y = sign(s) as f64 * (row.end.mid() - row.start.px(s,leg.k) as f64) * e.tick;
             let carry = e.inventory as f64 * (row.end.mid() - row.start.mid()) * e.tick;
             let g = w*y;
             let cross = g*carry;
@@ -3678,7 +3651,6 @@ pub(super) fn opening_fixture(run: impl FnOnce(Query)) {
     next.start.at += row.h + row.release_ns;
     let mut q = tests::query(&row,&next);
     q.service[0][1] = 1.;
-    for fees in &mut q.fees { fees.maker[1] = 0.25; }
     run(q)
 }
 
@@ -3793,11 +3765,11 @@ mod tests {
 
     #[test]
     fn sweep_requires_observed_quantity_and_prices_partial_last_level() {
-        let mut fees = Fees::default();
-        for _ in 0..8 { fees.push(0,1,2.,0.5); }
-        fees.push(0,2,4.,1.);
-        assert_eq!(fees.sweep(0,9.),Some((20.,5.)));
-        assert_eq!(fees.sweep(0,11.),None);
+        let mut depth = PathDepth::default();
+        for _ in 0..8 { depth.push(0,1,2.); }
+        depth.push(0,2,4.);
+        assert_eq!(depth.sweep(0,9.),Some(20.));
+        assert_eq!(depth.sweep(0,11.),None);
     }
 
     #[test]
@@ -3822,20 +3794,20 @@ mod tests {
             refill: None,
             association: [0.;9],
             incomplete: Default::default(),
-            calibration: std::cell::RefCell::new(vec![(0, [(0.,0.,0.);2], 0.); rows.len()]),
+            calibration: std::cell::RefCell::new(vec![(0, [(0.,0.);2], 0.); rows.len()]),
             rebuilt:0,duplicate:0,deadline:None,
             service: Default::default(),
             b: row.start.clone(),
             support: PathSupport::measure(&rows).unwrap(),
             rows,
-            fees: [row,next].map(|r| {
-                let mut fees = Fees { fresh_limits: [(1,i64::MAX);2], ..Fees::default() };
+            depth: [row,next].map(|r| {
+                let mut depth = PathDepth { fresh_limits: [(1,i64::MAX);2], ..PathDepth::default() };
                 for s in 0..2 {
                     for &(px,n) in r.last.levels[s].iter() {
-                        fees.push(s,n,(r.last.mid()-px as f64)*sign(s) as f64*E.tick,0.);
+                        depth.push(s,n,(r.last.mid()-px as f64)*sign(s) as f64*E.tick);
                     }
                 }
-                fees
+                depth
             }).into_iter().collect(),
             initial: 0.,
         }
@@ -3849,7 +3821,6 @@ mod tests {
     const LEG: Leg = Leg {
         k: 0,
         n: 2,
-        fee: 0.25,
     };
 
     #[test]
@@ -3879,9 +3850,9 @@ mod tests {
         a.release[1].queue=Some(1);
         a.release[1].volume[0]=4.;
         let mut work=100;
-        assert_eq!(a.residual_pressure(3,[0.,0.],&mut work).unwrap(),Some(9.));
-        assert_eq!(a.residual_pressure(3,[0.,2.],&mut work).unwrap(),Some(5.));
-        assert_eq!(a.residual_pressure(3,[0.,4.],&mut work).unwrap(),Some(0.));
+        assert_eq!(a.residual_pressures([Some(3),None,None],[0.,0.],&mut work).unwrap()[0],Some(9.));
+        assert_eq!(a.residual_pressures([Some(3),None,None],[0.,2.],&mut work).unwrap()[0],Some(5.));
+        assert_eq!(a.residual_pressures([Some(3),None,None],[0.,4.],&mut work).unwrap()[0],Some(0.));
         let mut b=a.clone();
         b.start.at+=a.h+a.release_ns;
         b.last.levels[0]=Arc::new(vec![(99,2)]);
@@ -3938,11 +3909,11 @@ mod tests {
         a.last.price = a.end.price;
         b.last.price = b.end.price;
         let mut q = query(&a,&b);
-        q.fees.clear();
+        q.depth.clear();
         for _ in 0..2 {
-            let mut fees = Fees { fresh_limits: [(1,i64::MAX);2], ..Fees::default() };
-            fees.push(0, 2, 1., 0.);
-            q.fees.push(fees);
+            let mut depth = PathDepth { fresh_limits: [(1,i64::MAX);2], ..PathDepth::default() };
+            depth.push(0, 2, 1.);
+            q.depth.push(depth);
         }
         let keep = [KeepValue::new(),KeepValue::new()];
         let price = |x| q.tilted([Action::post(LEG),Action::default()],E,[x,0.],[0.;2],Some(&keep)).unwrap();
@@ -3997,9 +3968,9 @@ mod tests {
         for (cut, sign) in cuts.into_iter().zip([1., -1.]) {
             let mut q = surface.window(cut, 8, 2, 8, &mut [0; 5]).unwrap();
             for _ in 0..2 {
-                let mut fees = Fees { fresh_limits: [(1,i64::MAX);2], ..Fees::default() };
-                fees.push(0, 2, 1., 0.);
-                q.fees.push(fees);
+                let mut depth = PathDepth { fresh_limits: [(1,i64::MAX);2], ..PathDepth::default() };
+                depth.push(0, 2, 1.);
+                q.depth.push(depth);
             }
             let cache = [KeepValue::new(), KeepValue::new()];
             let score = q.tilted([Action::post(LEG), Action::default()], E,
@@ -4125,9 +4096,9 @@ mod tests {
         let mut row = sample();
         row.release[1].gap_at = Some(0.);
         row.release[1].queue = None;
-        let mut fees = Fees { fresh_limits: [(1,i64::MAX);2], ..Fees::default() };
-        fees.push(0, 2, 1.5, 0.5);
-        let price = |r: &Sample| r.cash([(1., -1., 0.), (0., 0., 0.)], E, &fees, None);
+        let mut depth = PathDepth { fresh_limits: [(1,i64::MAX);2], ..PathDepth::default() };
+        depth.push(0, 2, 1.5);
+        let price = |r: &Sample| r.cash([(1., -1.), (0., 0.)], E, &depth, None);
         assert_eq!(price(&row).unwrap().net, -0.5);
         row.release[1].late.at = 1.;
         assert!(price(&row).is_none());
@@ -4141,23 +4112,19 @@ mod tests {
         row.release[1].queue = Some(0);
         row.release[1].late.at = 1.;
         row.last.price = [98, 100];
-        let mut fees = Fees { fresh_limits: [(1,i64::MAX);2], ..Fees::default() };
-        fees.maker[1] = 0.125;
-        fees.push(0, 2, 1.5, 0.5);
+        let mut depth = PathDepth { fresh_limits: [(1,i64::MAX);2], ..PathDepth::default() };
+        depth.push(0, 2, 1.5);
         let mut score = Score::default();
-        let cash = row.cash([(2., -2., 0.5), (0., 0., 0.)], E, &fees,
+        let cash = row.cash([(2., -2.), (0., 0.)], E, &depth,
             Some((&mut score,1.))).unwrap();
-        assert_eq!(cash.at_hold, 1.5);
-        assert_eq!(cash.after_maker, 1.375);
-        assert_eq!(cash.net, -0.125);
+        assert_eq!(cash.at_hold, 2.);
+        assert_eq!(cash.after_maker, 2.);
+        assert_eq!(cash.net, 0.5);
         assert_eq!(score.stress, 1.5);
-        assert_eq!(score.maker_paid, 0.625);
-        assert_eq!(score.terminal_paid, 0.5);
-        assert_eq!(score.fees_paid, score.maker_paid + score.terminal_paid);
         assert_eq!(score.movement, -1.);
         assert_eq!(score.reverse_maker, 1.);
         assert_eq!([score.exit_needed, score.reverse_fill, score.reverse_complete], [1.,1.,0.]);
-        assert_eq!(cash.net, score.entry_spread - score.maker_paid + score.movement
+        assert_eq!(cash.net, score.entry_spread + score.movement
             + score.reverse_maker - score.stress);
     }
 
@@ -4167,17 +4134,17 @@ mod tests {
         row.release[1].queue = Some(0);
         row.release[1].late.at = 1.;
         let price = |queue, accept, min| {
-            let mut fees = Fees { fresh_limits: [(1,2);2], renewal_limits: [(min,2);2],
-                ..Fees::default() };
-            fees.push(0, 2, 1.5, 0.5);
+            let mut depth = PathDepth { fresh_limits: [(1,2);2], renewal_limits: [(min,2);2],
+                ..PathDepth::default() };
+            depth.push(0, 2, 1.5);
             let mut next = Renewal { post_probability: Some(accept), ..Renewal::default() };
             next.entry[1] = queue;
             next.volume[1] = 1.;
             next.expected[1] = 1.;
             next.fresh[1].record_carry(4,1,101,101,1.,true);
-            fees.renewal = Some(next);
+            depth.renewal = Some(next);
             let mut score = Score::default();
-            let cash = row.cash([(2.,-2.,0.),(0.,0.,0.)],E,&fees,Some((&mut score,1.))).unwrap();
+            let cash = row.cash([(2.,-2.),(0.,0.)],E,&depth,Some((&mut score,1.))).unwrap();
             assert_eq!(score.net_cash,cash.expected_net);
             (cash.expected_net, cash.renewal_gain, score.renewal_lot_seconds)
         };
@@ -4223,9 +4190,8 @@ mod tests {
             let fresh = evaluate(cancel, &[KeepValue::new(), KeepValue::new()]);
             assert_eq!(warm.gain, fresh.gain);
             assert_eq!(warm.keep_cash, fresh.keep_cash);
-            // Spread capture cancels the terminal sweep. Only the entry fee remains.
-            let n = (3 - ahead.min(2)).min(2) as f64;
-            assert_eq!(warm.gain, -utility(-n * LEG.fee, E.wealth));
+            // Spread capture cancels the terminal sweep.
+            assert_eq!(warm.gain, 0.);
         }
     }
 
@@ -4261,7 +4227,7 @@ mod tests {
         let a = [Action::post(LEG), Action::default()];
         let cache = [KeepValue::new(), KeepValue::new()];
         assert!(q.tilted(a, E, [0.; 2], [0.; 2], Some(&cache)).is_err());
-        q.fees.clear();
+        q.depth.clear();
         let forecast = q.tilted(a, E, [0.; 2], [0.; 2], None).unwrap();
         assert_eq!(forecast.fills, [1., 0.]);
         assert_eq!(forecast.lots, [1., 0.]);
@@ -4429,14 +4395,14 @@ mod tests {
     fn one_path_cannot_certify_a_carried_reversal() {
         let mut r = sample();
         r.leg[1][0].tail.carry.at = 2.;
-        let mut fees = Fees::default();
-        fees.push(0,2,1.,0.);
+        let mut depth = PathDepth::default();
+        depth.push(0,2,1.);
         let mut actions = [Action::default();2];
-        actions[1].old = Some((Leg{k:0,n:1,fee:0.},0));
+        actions[1].old = Some((Leg{k:0,n:1},0));
         let mut score = Score::default();
         r.release[1].volume[1] = 2.;
         let held = Economics { inventory: 1, ..E };
-        r.value(Default::default(),actions,held,&fees,[[1.;2];2],0.,1.,None,Some(&mut score)).unwrap();
+        r.value(Default::default(),actions,held,&depth,[[1.;2];2],0.,1.,None,Some(&mut score)).unwrap();
         assert!((score.reverse_complete - (1.-(-1_f64).exp())).abs()<1e-12);
         assert_eq!(score.carried,1.);
         assert!((score.remaining - (-1_f64).exp()).abs()<1e-12);
@@ -4451,21 +4417,21 @@ mod tests {
         down.start.at += up.h + up.release_ns;
         down.last.price = [98,100];
         down.last.levels = down.last.price.map(|p| Arc::new(vec![(p,2)]));
-        let action = [Action::post(Leg { fee: 0., n: 1, ..LEG }),Action::default()];
+        let action = [Action::post(Leg { n: 1, ..LEG }),Action::default()];
         let price = |mass: f64| {
             let mut q = query(&up,&down);
             q.rows[0].1 = mass;
             q.rows[1].1 = 1.-mass;
             if mass == 1. {
                 q.rows.pop();
-                q.fees.pop();
+                q.depth.pop();
             }
             q.support = PathSupport::measure(&q.rows).unwrap();
             let cache = vec![KeepValue::new();q.paths()];
             q.tilted(action,E,[0.;2],[0.;2],Some(&cache)).unwrap()
         };
         let single = price(1.);
-        assert_eq!((single.net_cash,single.maker_paid,single.terminal_paid), (1.,0.,0.));
+        assert_eq!(single.net_cash, 1.);
         assert_eq!(single.gain, 0.01_f64.ln_1p());
         assert!(single.arithmetic.unwrap().lower > 0.);
         assert!(price(0.9).arithmetic.unwrap().lower > 0.);
@@ -4490,16 +4456,15 @@ mod tests {
         let score = q.tilted(actions, E, [0.; 2], [0.; 2], Some(&cache)).unwrap();
         assert_eq!(score.fills, [1., 0.]);
         assert_eq!(score.joint, 0.);
-        assert_eq!(score.fees_paid, LEG.fee);
-        assert_eq!(score.raw_cash - score.fees_paid - score.release_cost, score.net_cash);
-        assert_eq!(score.initial_credit + score.entry_spread - score.maker_paid + score.movement
+        assert_eq!(score.raw_cash - score.release_cost, score.net_cash);
+        assert_eq!(score.initial_credit + score.entry_spread + score.movement
             + score.reverse_maker - score.stress, score.net_cash);
     }
 
     #[test]
     fn equal_lots_do_not_imply_equal_maker_notional() {
-        let amended = [(2., -3., 0.5), (0., 0., 0.)];
-        let ask = [(0., 0., 0.), (2., 2., 0.5)];
+        let amended = [(2., -3.), (0., 0.)];
+        let ask = [(0., 0.), (2., 2.)];
         assert_eq!(maker_notional(amended, 100., 0.5), (99. + 98.) * 0.5);
         assert_eq!(maker_notional(ask, 100., 0.5), 101.);
     }

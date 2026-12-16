@@ -98,9 +98,6 @@ pub(crate) struct Learning {
     /// The installed model and control stay until their own validity ends.
     failure: Option<String>,
     cost: LearningCost,
-    /// Last newly applied source frame. Local decisions and installations
-    /// advance the WAL but do not supply a previously missing market law.
-    source_cut: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -189,7 +186,6 @@ impl Learning {
             },
             failure: None,
             cost: LearningCost::default(),
-            source_cut: 0,
         })
     }
 
@@ -216,11 +212,6 @@ impl Learning {
         }
         self.control.observe(&self.config, sequence, hash, before, event, after)?;
         self.public.observe(&self.spec, sequence, hash, before, event, after)?;
-        if let Event::EvidenceFrame(frame) | Event::EvidenceApplied { frame, .. } = event
-            && before.source_sequences.get(&frame.source) != after.source_sequences.get(&frame.source)
-        {
-            self.source_cut = sequence;
-        }
         Ok(())
     }
 
@@ -668,7 +659,7 @@ impl Dependencies {
             memory_formation: state.model_since_ns,
             model_available: state.model_fault.is_none() && state.model_unavailable.is_none()
                 && state.model.is_some(),
-            execution: learning.control.execution_inputs(state),
+            execution: learning.control.execution_inputs(),
             touch_due,
             queue_filter_budget_due: (state.model.as_ref().is_some_and(|model| model.queue_filter_budget.is_none())
                 && pending.is_none_or(|publication| publication.model.queue_filter_budget.is_none())
@@ -806,7 +797,6 @@ pub struct ReferenceStatus {
 
 struct SolveJob {
     started: Instant,
-    fee_schedule: Result<mm_core::control::reward::MakerFeeScheduleIdentity>,
     spread: Option<i64>,
     statistics: LearnerState,
     incumbent: Option<MarketCandidate>,
@@ -989,9 +979,9 @@ impl LearningThread {
                     self.solver_generation = generation;
                 }
                 let solver = &mut self.solver;
-                let SolveJob { started, mut statistics, fee_schedule, spread, incumbent, review_at_ns, official_mark, public_service, memory_continuity_interrupted } = *job;
+                let SolveJob { started, mut statistics, spread, incumbent, review_at_ns, official_mark, public_service, memory_continuity_interrupted } = *job;
                 let publication = solver.solve(
-                    &self.config, &mut statistics, fee_schedule, spread, incumbent.as_ref(), review_at_ns, &official_mark, public_service,
+                    &self.config, &mut statistics, spread, incumbent.as_ref(), review_at_ns, &official_mark, public_service,
                     memory_continuity_interrupted, started, self.flow.renewal_lead_ns.load(Ordering::Acquire),
                     self.flow.publication_reserve_ns.load(Ordering::Relaxed),
                 );
@@ -1805,7 +1795,6 @@ impl Driver {
                         .committed_at(CoreWatermark { sequence, chain_hash: mm_core::journal::hex(&hash) })?;
                     let job = SolveJob {
                         started,
-                        fee_schedule: dependencies.execution.fees.as_ref().map(|(id, _)| *id).map_err(Clone::clone),
                         spread: dependencies.external_touch.as_ref().and_then(|t| t.ask_ticks.checked_sub(t.bid_ticks)),
                         memory_continuity_interrupted: self.learning.control.take_memory_continuity_interrupted(),
                         statistics: self.learning.control.snapshot_at(Arc::clone(&state))?,

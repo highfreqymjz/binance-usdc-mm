@@ -341,8 +341,6 @@ pub use super::forecast::ForecastRefusal;
 pub struct FillForecastOutcome {
     pub orders: Vec<OrderFillForecast>,
     pub joint: Option<JointFillForecast>,
-    /// One schedule from the same contract cut as the exposures.
-    pub maker_fee: super::reward::MakerFee,
     pub corrected_error: Option<(ForecastRefusal, String)>,
     pub base_error: Option<String>,
     /// Number of joint FIFO ranks, zero if preparation did not finish.
@@ -1287,16 +1285,10 @@ pub struct OpeningEvidence {
     pub path_counts: [u64; 4],
     pub capacity_lots: [Option<i64>; 2],
     pub request_headroom: u32,
-    pub fees_millibp: [i64; 2],
-    /// Sample count and exact IEEE bits of the maker-only rate endpoints.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub maker_residual: Option<[u64; 3]>,
-    pub fee_version: u64,
-    pub fee_distance_ticks: Option<u32>,
     pub observed_post_refusal_pico: Option<i64>,
     pub minimum_touch_lots: [Option<i64>; 2],
     pub tick_picobp: Option<i64>,
-    pub spread_after_maker_pico: Option<i64>,
+    pub spread_pico: Option<i64>,
     pub omitted_nonpositive: u64,
     pub touch_ticks: Option<[i64; 2]>,
     pub external_lots: Option<[i64; 2]>,
@@ -1355,8 +1347,8 @@ pub struct PricedTotals {
     pub positive_final: u64,
     pub lost_to_terminal: u64,
     pub lost_to_dispatch: u64,
-    pub sums_pico: [i128; 23],
-    pub missing: [u64; 23],
+    pub sums_pico: [i128; 21],
+    pub missing: [u64; 21],
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1430,11 +1422,9 @@ pub struct ScanEvidence {
     pub single_numerical: [u64; 2],
     pub depth_omitted: [u64; 2],
     #[serde(default)]
-    pub terminal_fee_missing: u64,
+    pub invalid_terminal_price: u64,
     #[serde(default)]
     pub reverse_queue_missing: u64,
-    #[serde(default)]
-    pub fee_omitted: [u64; 2],
     /// 0 unavailable, 1 aligned, 2 ticker ahead, 3 service ahead, 4 both.
     pub depth_class: u8,
     pub exit_uncovered: u64,
@@ -1464,15 +1454,15 @@ pub struct ScanEvidence {
     pub fifo_classes: [u64; 2],
     pub effective_milli: u64,
     pub max_weight_ppm: u64,
-    /// Selected plan or highest-value rejected plan. First four
-    /// coordinates are money (gross, fee, release, net).
+    /// Selected plan or highest-value rejected plan. All three
+    /// coordinates are money (gross, release, net).
     #[serde(deserialize_with = "Option::deserialize")]
-    pub economics: Option<[i64; 4]>,
+    pub economics: Option<[i64; 3]>,
     /// Signed terms sum to net cash before fixed-point rounding.
     #[serde(deserialize_with = "Option::deserialize")]
-    pub cash_parts_pico: Option<[i64; 6]>,
+    pub cash_parts_pico: Option<[i64; 5]>,
     #[serde(deserialize_with = "Option::deserialize")]
-    pub rejected_cash_parts_pico: Option<[i64; 6]>,
+    pub rejected_cash_parts_pico: Option<[i64; 5]>,
     /// At H: candidate, Keep, utility gain. At H+R before stress: candidate, Keep.
     pub release_pico: [Option<i64>;5],
     pub rejected_release_pico: [Option<i64>;5],
@@ -1506,9 +1496,6 @@ pub struct CandidateAudit {
     pub joint_outcomes_pico: Option<[Option<i64>; 4]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_lots_pico: Option<[Option<i64>; 2]>,
-    /// Expected taker charge on the remaining terminal sweep alone.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub terminal_paid_pico: Option<i64>,
     /// Filled probability mass with positive and negative paired utility.
     pub signed_fill_mass_pico: Option<[Option<i64>;2]>,
     /// Bid/ask fresh Post conditional on modeled FIFO fills. Signed edge
@@ -1557,9 +1544,9 @@ pub struct CandidateAudit {
     /// scaled by 1e12. Absent if any filled path lacks full service timing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold_exposure_pico: Option<i64>,
-    /// Raw, fee, release, net, Keep net, initial credit, entry spread,
-    /// movement, reverse maker gross, maker fee, terminal stress, residual lots.
-    pub cash_pico: [Option<i64>;12],
+    /// Raw, release, net, Keep net, initial credit, entry spread,
+    /// movement, reverse maker gross, terminal stress, residual lots.
+    pub cash_pico: [Option<i64>;10],
     /// Paired utility after and before terminal stress.
     pub utility_pico: [Option<i64>;2],
     pub fifo_range_pico: Option<[Option<i64>;2]>,
@@ -1602,7 +1589,7 @@ pub struct LiveScanCoverage {
     #[serde(deserialize_with = "Option::deserialize")]
     pub rejected_index: Option<usize>,
     #[serde(deserialize_with = "Option::deserialize")]
-    pub rejected_opening_nano: Option<[i64; 5]>,
+    pub rejected_opening_nano: Option<[i64; 4]>,
     pub reference_lots: i64,
     pub peak_reserved_bytes: u64,
     pub local_rows: usize,

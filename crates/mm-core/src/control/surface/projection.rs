@@ -2,6 +2,7 @@
 //! coordinates used for a new decision change with the fitted law.
 use super::{Sample, Surface, X};
 use crate::Result;
+use crate::joint::hawkes::Parameters;
 use crate::control::{
     condition::{self, MarkMoments},
     model::MarketLaw,
@@ -12,7 +13,7 @@ use std::sync::Arc;
 // verify the CURRENT basis, not compare an origin to its own digest.
 #[derive(Debug)]
 pub(super) struct Projection {
-    law: MarketLaw,
+    parameters: Parameters,
     basis: [u8;32],
     moments: MarkMoments,
     directions: [usize;2],
@@ -26,7 +27,7 @@ impl Sample {
         row.release_ns = r;
         row.start.cancel = row.start.cancel.filter(|&v| v < h);
         row.start.amend = row.start.amend.filter(|&v| v < h);
-        let (x,flow) = row.projected_coordinates(&projection.law, &projection.basis,
+        let (x,flow) = row.projected_coordinates(&projection.parameters, &projection.basis,
             projection.moments, projection.directions)?;
         row.x = x;
         row.start.qr.copy_from_slice(&row.x[..5]);
@@ -35,7 +36,7 @@ impl Sample {
 
     fn projected_coordinates(
         &self,
-        law: &MarketLaw,
+        parameters: &Parameters,
         basis: &[u8; 32],
         moments: MarkMoments,
         directions: [usize; 2],
@@ -44,7 +45,6 @@ impl Sample {
             return Err("unreconstructable path memory".into());
         }
         let imbalance = self.start.qr[4];
-        let parameters = &law.parameters;
         let base = parameters.baseline(&[1., imbalance])?;
         let counts = crate::joint::response::conditional_marks(
             parameters,
@@ -97,7 +97,7 @@ impl Surface {
             law.channel_for_aggressor(-1)?,
         ];
         let project = |row: &mut Sample| {
-            let x = row.projected_coordinates(law, &basis, moments, directions);
+            let x = row.projected_coordinates(&law.parameters, &basis, moments, directions);
             row.projected = x.is_ok();
             if let Ok((x,_)) = x {
                 row.x = x;
@@ -120,7 +120,7 @@ impl Surface {
             project(row);
         }
         self.timeline.law = Some(Arc::new(Projection {
-            law: law.clone(), basis, moments, directions,
+            parameters: law.parameters.clone(), basis, moments, directions,
         }));
         self.scale = Arc::new(scale);
         if self.origin_basis != basis {

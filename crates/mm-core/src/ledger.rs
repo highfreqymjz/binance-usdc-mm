@@ -20,7 +20,7 @@ pub struct Trade {
     /// Local order generation when private fill evidence identifies it.
     /// The trade identity and booked cash remain authoritative before this
     /// optional attribution arrives, and a later report can complete it.
-    #[serde(deserialize_with = "Option::deserialize")]
+    #[serde(deserialize_with = "crate::required_option")]
     pub managed_order_generation: Option<u64>,
     pub forced_close_reason: Option<String>,
     pub side: i64,
@@ -192,9 +192,11 @@ impl TryFrom<LedgerWire> for Ledger {
         };
         let mut fees = WideTotal::default();
         let mut complete_trades = imbl::OrdSet::new();
+        let mut missing_fee_count = 0usize;
         for (id, trade) in &w.trades {
             validate_trade(id, trade)?;
             fees.add(trade.fee_residual);
+            missing_fee_count += usize::from(trade.fee.is_none());
             if trade.complete() { complete_trades.insert(*id); }
         }
         w.archived_trades.visit(|id, trade| {
@@ -218,7 +220,6 @@ impl TryFrom<LedgerWire> for Ledger {
         {
             return Err("recovered ledger cash metadata lacks its event".into());
         }
-        let missing_fee_count = w.trades.values().filter(|t| t.fee.is_none()).count();
         let fee_residual_total = fees.finish("recovered ledger fee residual overflow")?;
         let mut cash_residual = WideTotal::default();
         let mut capital_cash = WideTotal::default();
@@ -492,15 +493,19 @@ impl Ledger {
 
     /// Exact cash in money atoms as a numerator and positive denominator.
     pub fn exact_cash_ratio(&self, money_decimals: u8) -> Result<(i128, i128)> {
-        let scale = crate::RESIDUAL_DECIMALS
-            .checked_sub(money_decimals)
+        self.cash_ratio_excluding(money_decimals, 0, 0)
+    }
+
+    fn cash_ratio_excluding(&self, decimals: u8, atoms: i128, residual: i128) -> Result<(i128, i128)> {
+        let scale = crate::RESIDUAL_DECIMALS.checked_sub(decimals)
             .ok_or("money unit finer than the residual unit")?;
-        let factor = 10i128.pow(u32::from(scale));
-        let exact = self.cash_product_atoms
-            .checked_mul(factor)
-            .and_then(|c| c.checked_sub(self.fee_residual()))
-            .ok_or("exact cash overflow")?;
-        Ok((exact, factor))
+        let factor = 10_i128.pow(u32::from(scale));
+        let mut exact = WideTotal::default();
+        exact.add(self.cash_product_atoms.checked_sub(atoms)
+            .and_then(|cash| cash.checked_mul(factor)).ok_or("exact cash overflow")?);
+        exact.subtract(self.fee_residual());
+        exact.subtract(residual);
+        Ok((exact.finish("exact cash overflow")?, factor))
     }
     /// Marked wealth on risk cash for the account readout.
     pub fn risk_wealth(&self, price: i64, money_decimals: u8) -> Result<i128> {
@@ -511,17 +516,7 @@ impl Ledger {
     /// Trading cash in 10^-18 settlement units and the count of those units
     /// in one money atom. Both booked capital and its residual are excluded.
     pub fn exact_trading_cash_ratio(&self, money_decimals: u8) -> Result<(i128, i128)> {
-        let scale = crate::RESIDUAL_DECIMALS
-            .checked_sub(money_decimals)
-            .ok_or("money unit finer than the residual unit")?;
-        let factor = 10i128.pow(u32::from(scale));
-        self.cash_product_atoms
-            .checked_sub(self.capital_total)
-            .and_then(|c| c.checked_mul(factor))
-            .and_then(|c| c.checked_sub(self.fee_residual()))
-            .and_then(|c| c.checked_sub(self.capital_residual_total))
-            .map(|exact| (exact, factor))
-            .ok_or_else(|| "exact cash overflow".into())
+        self.cash_ratio_excluding(money_decimals, self.capital_total, self.capital_residual_total)
     }
 
     pub fn missing_fees(&self) -> usize {

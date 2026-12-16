@@ -15,7 +15,7 @@
 //!   `market-data/rest-api/Exchange-Information` (`rateLimits`:
 //!   current REQUEST_WEIGHT / ORDERS windows; the endpoint's weight 1),
 //!   `account/rest-api/Account-Config` (5), `account/rest-api/Symbol-Config`
-//!   (5), `account/rest-api/User-Commission-Rate` (20),
+//!   (5),
 //!   `account/rest-api/Account-Information-V3` (5),
 //!   `trade/rest-api/Position-Information-V3` (5),
 //!   `trade/rest-api/Current-All-Open-Orders` (1 with a symbol),
@@ -383,16 +383,6 @@ pub(crate) fn protection_footprint_for_scope(
             1,
         )?;
     }
-    // A cold takeover can require one signed rate proof. It is not periodic work.
-    if config.contract.fee_schedule.is_some() {
-        add(
-            Kind::QueryWeighted {
-                weight: COMMISSION.cost,
-            }
-            .costs(requests)?,
-            1,
-        )?;
-    }
     add(
         Kind::Deadman.costs(requests)?,
         mm_core::safety::RENEWALS_MAY_BE_LOST + 1,
@@ -451,7 +441,6 @@ const ORDER_RATE_LIMIT: Read = binance("GET /fapi/v1/rateLimit/order", 1);
 const FUNDING_INFO: Read = binance("GET /fapi/v1/fundingInfo", 1);
 const FUNDING_HISTORY: Read = binance("GET /fapi/v1/fundingRate", 10);
 const MARK: Read = binance("GET /fapi/v1/premiumIndex", 1);
-const COMMISSION: Read = binance("GET /fapi/v1/commissionRate", 20);
 const ORDER: Read = binance("GET /fapi/v1/order", 1);
 const TIME: Read = binance("GET /fapi/v1/time", 1);
 const DEPTH_1000: Read = binance("GET /fapi/v1/depth (limit=1000)", 20);
@@ -531,7 +520,6 @@ pub fn request_weight(wire: &crate::execution::WireRequest) -> Result<u64> {
             binance("GET /fapi/v1/fundingRate", cost)
         }
         "/fapi/v1/premiumIndex" => MARK,
-        "/fapi/v1/commissionRate" => COMMISSION,
         "/fapi/v1/order" => ORDER,
         "/fapi/v1/time" => TIME,
         "/fapi/v1/depth" if wire.parameters.get("limit").and_then(|v| v.parse::<usize>().ok())
@@ -547,7 +535,6 @@ pub fn request_weight(wire: &crate::execution::WireRequest) -> Result<u64> {
             | "/fapi/v1/leverageBracket"
             | "/fapi/v1/allOrders"
             | "/fapi/v1/userTrades"
-            | "/fapi/v1/commissionRate"
             | "/fapi/v1/order"
             | "/fapi/v1/depth"
     ) && wire.parameters.get("symbol").is_none_or(|s| s.is_empty())

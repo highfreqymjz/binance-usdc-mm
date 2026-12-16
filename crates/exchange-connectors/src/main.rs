@@ -451,11 +451,6 @@ fn run_cli(cli: Cli) -> Result<()> {
                         "maximum_ban_ms": mm_core::request_budget::DOCUMENTED_MAXIMUM_BAN_MS,
                     }))
                 }
-                (true, Query::Commission, _) => {
-                    let (maker, taker) =
-                        exchange_connectors::fees::commission_for_symbol(&cli.symbol, &r.body)?;
-                    Some(serde_json::json!({"maker_fee_millibp":maker, "taker_fee_millibp":taker}))
-                }
                 (true, Query::LeverageBracket, Some(scale)) => {
                     let tiers = exchange_connectors::reconcile::brackets_for_symbol(
                         &cli.symbol,

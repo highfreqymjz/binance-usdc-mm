@@ -102,7 +102,7 @@ pub enum Class {
     /// hard limit.
     Safety,
 }
-fn err(e: impl std::fmt::Display) -> String {
+pub(crate) fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 pub fn hex(bytes: &[u8]) -> String {
@@ -120,13 +120,13 @@ fn available_bytes(path: &Path) -> Result<u64> {
     let stats = unsafe { stats.assume_init() };
     Ok(u64::try_from(u128::from(stats.f_bavail) * u128::from(stats.f_frsize)).unwrap_or(u64::MAX))
 }
-fn directory(path: &Path) -> &Path {
+pub(crate) fn directory(path: &Path) -> &Path {
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     }
 }
-fn sync_directory(path: &Path) -> Result<()> {
+pub(crate) fn sync_directory(path: &Path) -> Result<()> {
     File::open(path).and_then(|f| f.sync_all()).map_err(err)
 }
 fn check_capacity(max_record: usize) -> Result<()> {
@@ -684,29 +684,6 @@ impl RecordReader {
             segment: self.scan.segments[self.scan.current].0,
             offset: self.scan.offset,
             frame_start: self.scan.frame_start,
-        }
-    }
-
-    /// Authenticate the next contiguous frame without allocating its event payload.
-    /// Callers use this for proof of lineage, when no state transition is needed.
-    pub fn verify_successor(&mut self) -> Result<bool> {
-        if self.done {
-            return Ok(false);
-        }
-        let expected = self.scan.next;
-        let outcome = self.scan.step_with(|bytes, _| {
-            let record: FrameLink = serde_json::from_slice(bytes).map_err(err)?;
-            Ok((record.sequence, record.sequence, record.previous_hash))
-        });
-        if matches!(&outcome, Ok(Step::Record(sequence)) if *sequence == expected) {
-            return Ok(true);
-        }
-        self.done = true;
-        match outcome {
-            Ok(Step::End) => Ok(false),
-            Ok(Step::Torn) => Err(self.scan.strict_refusal()),
-            Ok(Step::Record(_)) => Err("journal successor crosses a reclaimed gap".into()),
-            Err(reason) => Err(reason),
         }
     }
 

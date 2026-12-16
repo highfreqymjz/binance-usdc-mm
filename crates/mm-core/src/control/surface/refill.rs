@@ -10,6 +10,7 @@ pub(in crate::control) struct Refill {
     pub accept: f64,
     pub second: f64,
     pub protection: Option<u64>,
+    pub capital_share: f64,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -58,7 +59,7 @@ impl Refill {
     fn service(
         self,
         row: &Sample,
-        fees: &Fees,
+        depth: &PathDepth,
         flow: f64,
         s: usize,
         n: f64,
@@ -94,7 +95,7 @@ impl Refill {
                 .last()
                 .map_or(0., |&(_, x)| x.min(capacity))
         };
-        let nodes = fees
+        let nodes = depth
             .service_nodes(0, s, flow * (reached / l.volume[0]))
             .ok()?;
         let (mut low, mut high) = (0., 0.);
@@ -113,9 +114,9 @@ impl Refill {
 
     pub(super) fn observe(
         self,
-        plan: &mut Policy,
+        plans: &mut [Option<Policy>; 2],
         row: &Sample,
-        fees: &Fees,
+        depth: &PathDepth,
         flow: [f64; 2],
         e: Economics,
         s: usize,
@@ -123,10 +124,10 @@ impl Refill {
         w: f64,
         base: Value,
         original_capital: [f64; 2],
-        replace_size: bool,
-    ) -> Option<()> {
+    ) {
+        if plans.iter().all(Option::is_none) { return; }
         let other = 1 - s;
-        let (min, max) = fees.fresh_limits[s];
+        let (min, max) = depth.fresh_limits[s];
         let room = (self.capacity[s] as f64 - n).min(self.gross as f64 * 0.5 - n);
         // Minimum legal replenishment is one distinct portfolio action.
         // The opposite order is a pure unwind. Never credit releases of
@@ -135,96 +136,107 @@ impl Refill {
             || min > max
             || room < min as f64
             || n > self.capacity[other] as f64
-            || !fees.can_post(other, n)
-            || fees.reverse_unpriced.contains(&true)
-            || fees.maker != [0.; 2]
+            || !depth.can_post(other, n)
+            || depth.reverse_unpriced.contains(&true)
         {
-            return Some(());
+            return;
         }
-        // Both policies are fixed before visiting the first future path.
-        // The second restores the filled size up to post-fill capacity.
-        let refill = if replace_size {
-            n.min(room.floor()).min(max as f64).max(min as f64)
-        } else {
-            min as f64
-        };
+        let sizes = [min as f64, n.min(room.floor()).min(max as f64).max(min as f64)];
         let first = [self.accept, self.accept];
         let second = [
             (self.accept + self.second - 1.).max(0.),
             self.accept.min(self.second),
         ];
-        let buy = self.service(row, fees, flow[s], s, refill, second)?;
-        let sell = self.service(row, fees, flow[other], other, n, first)?;
-        // In coordinates oriented with inventory, 0<=n+x-y<=n+refill.
-        // The entire residual consumes one ladder. Its marginal cost must
-        // be nondecreasing for the chord certificate to apply.
-        if fees.nonconvex[s] {
-            return None;
-        }
-        let mut cash = [0.; 4];
-        for (i, c) in cash.iter_mut().enumerate() {
-            let x = if i & 1 == 0 { 0. } else { refill };
-            let y = if i & 2 == 0 { 0. } else { n };
-            let left = n + x - y;
-            let cost = if left == 0. {
-                0.
-            } else {
-                fees.sweep(s, left)?.0
-            };
-            let edge = x * (row.end.mid() - row.end.price[s] as f64)
-                + y * (row.end.price[other] as f64 - row.end.mid());
-            *c = base.anchor.at_hold
-                + sign(s) as f64 * e.tick * (edge + left * (row.last.mid() - row.end.mid()))
-                - cost;
-            if !c.is_finite() {
-                return None;
+        // Both policies require the same unwind and convex ladder.
+        let Some(sell) = self.service(row, depth, flow[other], other, n, first)
+            .filter(|_| !depth.nonconvex[s]) else {
+            *plans = [None; 2];
+            return;
+        };
+        let contribution = |refill: f64| -> Option<Policy> {
+            let buy = self.service(row, depth, flow[s], s, refill, second)?;
+            let mut cash = [0.; 4];
+            for (i, c) in cash.iter_mut().enumerate() {
+                let x = if i & 1 == 0 { 0. } else { refill };
+                let y = if i & 2 == 0 { 0. } else { n };
+                let left = n + x - y;
+                let cost = if left == 0. {
+                    0.
+                } else {
+                    depth.sweep(s, left)?
+                };
+                let edge = x * (row.end.mid() - row.end.price[s] as f64)
+                    + y * (row.end.price[other] as f64 - row.end.mid());
+                *c = base.anchor.at_hold
+                    + sign(s) as f64 * e.tick * (edge + left * (row.last.mid() - row.end.mid()))
+                    - cost;
+                if !c.is_finite() {
+                    return None;
+                }
             }
+            // Translate each corner before taking expectations. The same
+            // constant applies to every joint law, even at a dependence kink.
+            let gain = lower(
+                cash.map(|c| utility_gain(c, base.anchor.net, 0., e.wealth)),
+                buy,
+                sell,
+            )?;
+            Some(Policy {
+                gain: w * (gain - base.du),
+                cash: w * lower(cash.map(|c| c - base.net), buy, sell)?,
+                // Charge through T without assuming early cancellation.
+                capital: w * 2. * (n + refill) * row.release_ns as f64 * 1e-9 - original_capital[0],
+                renewal_removed: original_capital[1],
+            })
+        };
+        // Reuse only this row's increment. Earlier paths can distinguish
+        // the policies even when their current legal quantities coincide.
+        let shared = (sizes[0] == sizes[1]).then(|| contribution(sizes[0]));
+        for (slot, size) in plans.iter_mut().zip(sizes) {
+            let Some(plan) = slot.as_mut() else { continue };
+            let Some(delta) = shared.unwrap_or_else(|| contribution(size)) else {
+                *slot = None;
+                continue;
+            };
+            plan.gain += delta.gain;
+            plan.cash += delta.cash;
+            plan.capital += delta.capital;
+            plan.renewal_removed += delta.renewal_removed;
         }
-        // Translate each corner before taking expectations. The same
-        // constant applies to every joint law, even at a dependence kink.
-        let gain = lower(
-            cash.map(|c| utility_gain(c, base.anchor.net, 0., e.wealth)),
-            buy,
-            sell,
-        )?;
-        plan.gain += w * (gain - base.du);
-        plan.cash += w * lower(cash.map(|c| c - base.net), buy, sell)?;
-        // An upper bound on the additional charge, without assuming a
-        // successful cancellation or a release before T.
-        plan.capital += w * 2. * (n + refill) * row.release_ns as f64 * 1e-9 - original_capital[0];
-        plan.renewal_removed += original_capital[1];
-        Some(())
     }
 
     pub(super) fn choose(
         plans: [Option<Policy>; 2],
         score: &mut Score,
+        horizon: u64,
+        share: f64,
     ) -> Result<(), &'static str> {
-        // The same horizon and paired utility as the outer decision.
-        // Unsupported optional continuation cannot invalidate the baseline.
-        let winner = plans
-            .into_iter()
-            .flatten()
-            .filter(|v| {
-                v.gain > 0.
-                    && [v.gain, v.cash, v.capital, v.renewal_removed]
-                        .into_iter()
-                        .all(f64::is_finite)
-            })
-            .max_by(|a, b| {
-                a.gain
-                    .total_cmp(&b.gain)
-                    .then_with(|| b.capital.total_cmp(&a.capital))
-            });
-        if let Some(v) = winner {
-            score.add_utility(1., Interval::point(v.gain))?;
-            score.gain += v.gain;
-            score.release_lot_seconds += v.capital;
-            score.renewal_lot_seconds = (score.renewal_lot_seconds - v.renewal_removed).max(0.);
-            score.net_cash += v.cash;
-            score.release_cost -= v.cash;
-            score.bounded = true;
-            score.unobserved_service = [true; 2];
+        // Rank each complete continuation against the same baseline, never
+        // the marginal gain divided by the incremental capital change.
+        let mut best = (score.capital_rate(horizon, share)?, score.gain);
+        let mut winner = None;
+        for v in plans.into_iter().flatten() {
+            if v.gain <= 0. { continue; }
+            if ![v.gain, v.cash, v.capital, v.renewal_removed].into_iter().all(f64::is_finite) {
+                return Err("Unknown: nonfinite refill contribution");
+            }
+            let mut next = *score;
+            next.gain += v.gain;
+            next.release_lot_seconds += v.capital;
+            next.renewal_lot_seconds = (score.renewal_lot_seconds - v.renewal_removed).max(0.);
+            let objective = (next.capital_rate(horizon, share)?, next.gain);
+            if objective > best {
+                best = objective;
+                winner = Some((next, v));
+            }
+        }
+        if let Some((mut next, v)) = winner {
+            next.add_utility(1., Interval::point(v.gain))?;
+            next.net_cash += v.cash;
+            next.release_cost -= v.cash;
+            next.bounded = true;
+            next.unobserved_service = [true; 2];
+            *score = next;
         }
         Ok(())
     }
@@ -240,7 +252,7 @@ fn joint_bounds_cover_both_dependence_kinks() {
 }
 
 #[test]
-fn replenishment_uses_gain_even_when_capital_efficiency_reverses_ranking() {
+fn replenishment_uses_the_same_capital_rate_as_quote_selection() {
     let mut score = Score::default();
     let first = Policy {
         gain: 0.1,
@@ -252,8 +264,8 @@ fn replenishment_uses_gain_even_when_capital_efficiency_reverses_ranking() {
         capital: 100.,
         ..Default::default()
     };
-    Refill::choose([Some(first), Some(second)], &mut score).unwrap();
-    assert_eq!(score.gain, 0.2);
-    assert_eq!(score.release_lot_seconds, 100.);
+    Refill::choose([Some(first), Some(second)], &mut score, 1_000_000_000, 1.).unwrap();
+    assert_eq!(score.gain, 0.1);
+    assert_eq!(score.release_lot_seconds, 1.);
     assert!(score.arithmetic.unwrap().contains(score.gain));
 }

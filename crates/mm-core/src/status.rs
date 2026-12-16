@@ -130,12 +130,6 @@ fn evaluate_semantic_at(
                 .all(|feed| fresh_feed(feed, now_ns))
         })
         && fresh_authority(state, "/fapi/v1/exchangeInfo", now_ns)
-        && state
-            .config
-            .contract
-            .fee_schedule
-            .as_ref()
-            .is_some_and(|fee| fee.usable_at(now_ns / 1_000_000))
         && state.requests.budget.ready
         && state.check_risk(now_ns).is_ok()
         && (record.plan.commands.is_empty()

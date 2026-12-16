@@ -21,7 +21,7 @@
 use crate::{
     Result,
     engine::State,
-    journal::{hex, parse_hex},
+    journal::{directory, err, hex, parse_hex, sync_directory},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -36,10 +36,6 @@ const MAGIC: &[u8; 8] = b"BMMCKP01";
 const VERSION: u32 = 3;
 /// Larger checkpoint files are refused before they are read.
 pub const MAXIMUM_BYTES: u64 = 1 << 30;
-
-fn err(e: impl std::fmt::Display) -> String {
-    e.to_string()
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -187,17 +183,6 @@ pub fn path(journal: &Path, sequence: u64) -> PathBuf {
     let mut name = journal.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".ckpt{sequence:020}"));
     journal.with_file_name(name)
-}
-
-fn directory(path: &Path) -> &Path {
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    }
-}
-
-fn sync_directory(path: &Path) -> Result<()> {
-    File::open(path).and_then(|f| f.sync_all()).map_err(err)
 }
 
 /// Checkpoints of `journal` by name, newest first. Temporary files are not

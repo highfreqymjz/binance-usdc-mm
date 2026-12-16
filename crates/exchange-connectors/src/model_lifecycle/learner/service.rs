@@ -132,9 +132,16 @@ impl Cohort {
     /// Register every copy with the queue block: identifiable while it
     /// retains more than one observation's weight.
     fn register(&self, now_ns: u64, forgetting: &mut Forgetting) {
-        for candidate in 0..CANDIDATES {
-            let retained = self.retained(candidate);
-            forgetting.register(candidate, member_key(self.condition), now_ns, retained, retained.value);
+        let key = member_key(self.condition);
+        let mut totals = [mm_core::learning::Discounted::default(); CANDIDATES];
+        for row in &self.observations {
+            for (candidate, total) in totals.iter_mut().enumerate() {
+                total.value += row.weight[candidate];
+                total.d_value += row.d_weight[candidate];
+            }
+        }
+        for (candidate, retained) in totals.into_iter().enumerate() {
+            forgetting.register(candidate, key, now_ns, retained, retained.value);
         }
     }
 
@@ -152,7 +159,7 @@ impl Cohort {
         [SHARED, forgetting.group(member_key(self.condition))].into_iter()
             .map(|candidate| {
                 let rate = if forgetting.learned(candidate) { candidate } else { SHARED };
-                self.retained(candidate).value * forgetting.rho(rate, seconds)
+                self.observations.iter().map(|row| row.weight[candidate]).sum::<f64>() * forgetting.rho(rate, seconds)
             })
             .fold(0.0, f64::max)
     }
@@ -172,15 +179,6 @@ impl Cohort {
             self.observations.capacity().checked_mul(std::mem::size_of::<Observation>())?,
             |total, row| total.checked_add(row.likelihood.capacity().checked_mul(std::mem::size_of::<(u64, u64, f64)>())?),
         )
-    }
-
-    fn retained(&self, candidate: usize) -> mm_core::learning::Discounted {
-        self.observations.iter().fold(mm_core::learning::Discounted::default(), |total, row| {
-            mm_core::learning::Discounted {
-                value: total.value + row.weight[candidate],
-                d_value: total.d_value + row.d_weight[candidate],
-            }
-        })
     }
 
     /// Entries of one pass over the cohort's likelihoods.
@@ -240,8 +238,9 @@ fn log_binomial_rounding(n: u64, p: f64, logs: &[f64]) -> f64 {
 /// p).
 fn posterior(log_masses: &[f64], likelihood: &[(u64, u64, f64)]) -> Option<(f64, f64, f64, f64)> {
     let largest = likelihood.iter().flat_map(|&(lower, upper, l)| {
-        (lower..=upper).map(move |s| (s, l))
-    }).map(|(s, l)| log_masses[s as usize] + l.ln()).fold(f64::NEG_INFINITY, f64::max);
+        let ln_l = l.ln();
+        (lower..=upper).map(move |s| log_masses[s as usize] + ln_l)
+    }).fold(f64::NEG_INFINITY, f64::max);
     if !largest.is_finite() {
         return None;
     }
@@ -260,8 +259,9 @@ fn posterior(log_masses: &[f64], likelihood: &[(u64, u64, f64)]) -> Option<(f64,
         }
     }
     let mean = first / total;
-    let ln_total = largest + total.ln();
-    let rounding = f64::EPSILON * (term + entries + 1.0 + total.ln().abs() + largest.abs() + ln_total.abs());
+    let ln_sum = total.ln();
+    let ln_total = largest + ln_sum;
+    let rounding = f64::EPSILON * (term + entries + 1.0 + ln_sum.abs() + largest.abs() + ln_total.abs());
     Some((ln_total, mean, (second / total - mean * mean).max(0.0), rounding))
 }
 
@@ -270,12 +270,6 @@ fn posterior(log_masses: &[f64], likelihood: &[(u64, u64, f64)]) -> Option<(f64,
 fn score_information(n: u64, p: f64, log_masses: &[f64], likelihood: &[(u64, u64, f64)]) -> Option<(f64, f64)> {
     let (_, mean, variance, _) = posterior(log_masses, likelihood)?;
     Some((mean - n as f64 * p, n as f64 * p * (1.0 - p) - variance))
-}
-
-/// Σ w ln L at p under `candidate`'s weights; −∞ where some observation
-/// has no mass.
-fn log_likelihood(n: u64, p: f64, observations: &[Observation], candidate: usize) -> f64 {
-    log_likelihood_bounded(n, p, observations, candidate).0
 }
 
 /// Σ w ln L at p and a bound on its rounding: each observation's
@@ -413,25 +407,28 @@ impl ServiceCalibration {
     /// observations), leaves its condition to the parent law.
     pub(super) fn law(&self, forgetting: &Forgetting) -> ConditionalServiceLaw {
         ConditionalServiceLaw {
-            rows: self.cohorts.iter().filter(|cohort| Self::published(cohort, forgetting).identified && !cohort.frozen)
-                .map(|cohort| ServiceRow {
+            rows: self.cohorts.iter().filter_map(|cohort| {
+                if cohort.frozen { return None; }
+                let fit = Self::published(cohort, forgetting);
+                fit.identified.then_some(ServiceRow {
                     condition: cohort.condition,
-                    allocation_probability: Self::published(cohort, forgetting).probability,
+                    allocation_probability: fit.probability,
                     observations: cohort.observed,
                     censored: cohort.censored_count,
-                }).collect(),
+                })
+            }).collect(),
             public: None,
         }
     }
 
     pub(super) fn status(&self, forgetting: &Forgetting) -> ServiceStatus {
-        ServiceStatus {
+        let mut status = ServiceStatus {
             cohorts: self.cohorts.len(),
-            identified: self.cohorts.iter().filter(|cohort| Self::published(cohort, forgetting).identified).count(),
-            frozen: self.cohorts.iter().filter(|cohort| cohort.frozen).count(),
-            retained_observations: self.cohorts.iter().map(|cohort| cohort.observations.len()).sum(),
-            largest_pass_cost: self.cohorts.iter().filter_map(Cohort::pass_cost).max().unwrap_or(0),
-            pruned: self.cohorts.iter().map(|cohort| cohort.pruned).sum(),
+            identified: 0,
+            frozen: 0,
+            retained_observations: 0,
+            largest_pass_cost: 0,
+            pruned: 0,
             resource_omissions: self.resource_omissions,
             inconsistent: self.inconsistent,
             unconverged: self.unconverged,
@@ -439,10 +436,24 @@ impl ServiceCalibration {
             single_pass: self.single_pass,
             evicted: self.evicted,
             evicted_observations: self.evicted_observations,
-            undecaying: self.cohorts.iter().filter(|cohort| cohort.undecaying(forgetting)).count(),
-            largest_resolution: self.cohorts.iter().map(|cohort| Self::published(cohort, forgetting))
-                .filter(|fit| fit.identified).filter_map(|fit| fit.resolution).fold(0.0, f64::max),
+            undecaying: 0,
+            largest_resolution: 0.0,
+        };
+        for cohort in &self.cohorts {
+            let fit = Self::published(cohort, forgetting);
+            if fit.identified {
+                status.identified += 1;
+                if let Some(resolution) = fit.resolution {
+                    status.largest_resolution = status.largest_resolution.max(resolution);
+                }
+            }
+            status.frozen += usize::from(cohort.frozen);
+            status.retained_observations += cohort.observations.len();
+            status.largest_pass_cost = status.largest_pass_cost.max(cohort.pass_cost().unwrap_or(0));
+            status.pruned += cohort.pruned;
+            status.undecaying += usize::from(cohort.undecaying(forgetting));
         }
+        status
     }
 
     pub(super) fn observations_for(&self, condition: ServiceCondition) -> u64 {
@@ -632,7 +643,9 @@ impl ServiceCalibration {
         if !evict.is_empty() {
             self.cohorts.shrink_to_fit();
         }
-        let key = self.cohorts.binary_search_by_key(&condition, |cohort| cohort.condition);
+        let key = if evict.is_empty() { key } else {
+            self.cohorts.binary_search_by_key(&condition, |cohort| cohort.condition)
+        };
         // Admit allocations before modifying the fitted cohort. A failed
         // allocation must leave both its likelihood and revision untouched.
         let mut fresh = Vec::new();
@@ -676,13 +689,19 @@ impl ServiceCalibration {
             }
             let masses = log_binomial(n, p);
             let (mut d_score, mut information) = (0.0, 0.0);
-            for row in &cohort.observations {
-                if let Some((score, info)) = score_information(n, p, &masses, &row.likelihood) {
+            let mut incoming = None;
+            for (index, row) in cohort.observations.iter().enumerate() {
+                let result = score_information(n, p, &masses, &row.likelihood);
+                if duplicate == Some(index) { incoming = result; }
+                if let Some((score, info)) = result {
                     d_score += row.d_weight[candidate] * score;
                     information += row.weight[candidate] * info;
                 }
             }
-            let (score, info) = score_information(n, p, &masses, &likelihood)?;
+            let (score, info) = match duplicate {
+                Some(_) => incoming?,
+                None => score_information(n, p, &masses, &likelihood)?,
+            };
             // ∂φ̂/∂η, and the observation's forward loss −ln Σ Bin ℓ on the
             // first-order logit path.
             (information > 0.0 && info > 0.0).then(|| (score, info, d_score / information, (p / (1.0 - p)).ln()))
@@ -751,12 +770,29 @@ fn identified(n: u64, p: f64, observations: &[Observation], candidate: usize) ->
         return false;
     }
     let masses = log_binomial(n, p);
-    let information: f64 = observations.iter()
-        .filter_map(|row| score_information(n, p, &masses, &row.likelihood).map(|(_, info)| row.weight[candidate] * info))
-        .sum();
-    let at = log_likelihood(n, p, observations, candidate);
-    information > 0.0 && at.is_finite()
-        && at > log_likelihood(n, 0.0, observations, candidate) && at > log_likelihood(n, 1.0, observations, candidate)
+    let complete = n as f64 * p * (1.0 - p);
+    let (mut information, mut at) = (0.0, 0.0);
+    let (mut at_zero, mut at_one) = (0.0, 0.0);
+    for row in observations {
+        let Some((ln_total, _, variance, _)) = posterior(&masses, &row.likelihood) else {
+            return false;
+        };
+        let weight = row.weight[candidate];
+        information += weight * (complete - variance);
+        at += weight * ln_total;
+        // At p=0 and p=1 all binomial mass is on 0 and n respectively.
+        // Runs are sorted, disjoint and positive. An absent endpoint has
+        // zero likelihood even when this copy's weight has decayed to zero.
+        match row.likelihood.first() {
+            Some(&(0, _, l)) => at_zero += weight * l.ln(),
+            _ => at_zero = f64::NEG_INFINITY,
+        }
+        match row.likelihood.last() {
+            Some(&(_, hi, l)) if hi == n => at_one += weight * l.ln(),
+            _ => at_one = f64::NEG_INFINITY,
+        }
+    }
+    information > 0.0 && at.is_finite() && at > at_zero && at > at_one
 }
 
 /// Service calibration counts for the Learner status.

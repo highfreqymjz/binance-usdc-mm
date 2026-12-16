@@ -1720,7 +1720,6 @@ struct DecisionLabel {
     corrected: Option<Forecast>,
     base: Option<Forecast>,
     reference_ticks: f64,
-    maker_fee: mm_core::control::reward::MakerFee,
     /// The other side's order resting through the same step, when both
     /// sides rest: its frozen marginal and the frozen joint.
     other: Option<OtherSide>,
@@ -2144,7 +2143,7 @@ pub(crate) struct ForecastCounts {
     pub(crate) unknown_memory: u64,
     pub(crate) unknown_law: u64,
     /// ⌈log₂ ranks⌉ → [orders, Unknown].
-    pub(crate) by_queue_states: BTreeMap<u32, [u64; 2]>,
+    by_queue_states: std::sync::Arc<BTreeMap<u32, [u64; 2]>>,
 }
 
 impl ForecastCounts {
@@ -2157,7 +2156,7 @@ impl ForecastCounts {
         self.orders = self.orders.saturating_add(orders);
         if outcome.queue_states > 0 {
             let bin = u64::BITS - (outcome.queue_states - 1).leading_zeros();
-            let entry = self.by_queue_states.entry(bin).or_default();
+            let entry = std::sync::Arc::make_mut(&mut self.by_queue_states).entry(bin).or_default();
             entry[0] = entry[0].saturating_add(orders);
             if outcome.corrected_error.is_some() {
                 entry[1] = entry[1].saturating_add(orders);
@@ -2252,40 +2251,6 @@ pub(super) struct LabelCounts {
     front_service_shortfall_lots: i64,
     front_service_excess_lots: i64,
 }
-
-// Only checkpoints walk unresolved trade identities. A status read must
-// not scan the backing file or log individual fee labels.
-#[derive(Serialize)]
-struct FeeStatus<'a> {
-    schedule_scores: &'a [FeeScheduleScore],
-    forgetting: &'a Forgetting,
-}
-
-/// Fees by the identity of the trade (final design §12): the fee per lot
-/// the decision charged against the fee the venue booked for that trade,
-/// whenever it arrives.
-#[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FeeScores {
-    /// Schedule-specific sufficient statistics.
-    schedule_scores: Vec<FeeScheduleScore>,
-    /// Ledger trade id and original schedule while the commission is pending.
-    awaiting: mm_core::ledger::PendingTrades<(mm_core::control::reward::MakerFee, Option<[i64;2]>)>,
-    /// η of the fee residual rates of every schedule: one fee block.
-    forgetting: Forgetting,
-}
-
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FeeScheduleScore {
-    schedule: mm_core::control::reward::MakerFeeScheduleIdentity,
-    observations: u64,
-    /// Notional-weighted fee residual rate with forgetting estimated from
-    /// its own one-step-ahead errors.
-    rate_information: Information,
-}
-
-const FEE_RESIDUAL_PRIOR: (f64, f64) = (0.0, 0.0);
 
 /// The steps an own command ended, scored by the base and the corrected
 /// forecast on what the step showed up to the effect
@@ -2491,12 +2456,10 @@ struct SideEvidence {
     spread_lots: u64,
     spread_lot_ticks: f64,
     origin_move_lot_ticks: f64,
-    maker_fees_money: f64,
-    maker_fees_observed: u64,
     markout: MatchedMarkout,
 }
 
-/// One cohort for entry price, fee and BOTH exit marks. These are
+/// One cohort for entry price, and both exit marks. These are
 /// fill-conditional observations, never a second reward in the model.
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2516,12 +2479,12 @@ impl MatchedMarkout {
             if trade.maker != Some(true) || trade.forced_close_reason.is_some()
                 || bid <= 0 || ask < bid || trade.quantity <= 0 || !matches!(trade.side, -1 | 1)
             { return None; }
-            let FillAmounts { entry, fee, scale } = amounts;
+            let FillAmounts { entry, scale } = amounts;
             let money = |price| Interval::from_integer(contract.notional(price,trade.quantity).ok()?)
                 .div_positive(scale).ok();
             let exit = [money(bid)?,money(ask)?];
             let mid = exit[0].add(exit[1]).ok()?.scale(0.5).ok()?;
-            let net = |x: Interval| x.sub(entry).ok()?.scale(trade.side as f64).ok()?.sub(fee).ok();
+            let net = |x: Interval| x.sub(entry).ok()?.scale(trade.side as f64).ok();
             let mut total = [entry,net(mid)?,net(exit[usize::from(trade.side < 0)])?];
             if let Some(old) = self.money {
                 for (v,y) in total.iter_mut().zip(old) { *v = v.add(y).ok()?; }
@@ -2609,17 +2572,16 @@ pub(super) struct DecisionLabels {
     own_action_censored: OwnActionCensored,
     pub(super) placement_risk: mm_core::control::model::PlacementRisk,
     placement_memory: PlacementMemory,
-    fees: FeeScores,
+    awaiting_role: mm_core::ledger::PendingTrades<Option<[i64; 2]>>,
     /// The conditional price response of own fills, both sides.
     price: super::price_tilt::PriceTilt,
     service: super::service::ServiceCalibration,
 }
 
-/// A single ledger conversion shared by cash, fee calibration and both exit marks.
+/// A single ledger conversion shared by cash, both exit marks.
 #[derive(Clone, Copy)]
 struct FillAmounts {
     entry: Interval,
-    fee: Interval,
     scale: Interval,
 }
 
@@ -2628,11 +2590,7 @@ impl FillAmounts {
         let scale = Interval::from_integer(10_i128.checked_pow(contract.money_decimals.into())?);
         let entry = Interval::from_integer(contract.notional(trade.price, trade.quantity).ok()?)
             .div_positive(scale).ok()?;
-        let residual_units = 10_i128.checked_pow(u32::from(mm_core::RESIDUAL_DECIMALS))?;
-        let fee = Interval::from_integer(trade.fee?).div_positive(scale).ok()?
-            .add(Interval::from_integer(trade.fee_residual)
-                .div_positive(Interval::from_integer(residual_units)).ok()?).ok()?;
-        Some(Self { entry, fee, scale })
+        Some(Self { entry, scale })
     }
 }
 
@@ -2830,7 +2788,7 @@ impl DecisionLabels {
         valid
     }
 
-    /// Consume one matured label, once: its forward errors, its fees and
+    /// Consume one matured label, once: its forward errors, and
     /// its price residual.
     fn sample_price(&mut self, label: &DecisionLabel, state: &State, cut: (u64, [u8; 32]), side: usize,
         filled_lots: u64, forecast: f64, realized: f64, base_lot_ticks: Option<f64>,
@@ -3056,7 +3014,7 @@ impl DecisionLabels {
         }
     }
 
-    fn settle_label_fees(&mut self, index: usize, state: &State, mature: bool) -> mm_core::Result<[Option<Interval>;2]> {
+    fn settle_label_fills(&mut self, index: usize, state: &State, mature: bool) -> mm_core::Result<[Option<Interval>;2]> {
         let label = &self.labels[index];
         let touch = label.endpoint_touch.filter(|_| mature && !label.endpoint_interrupted
             && label.closed.as_ref().is_some_and(|c| c.fills_final && !c.clock_interrupted));
@@ -3077,7 +3035,7 @@ impl DecisionLabels {
                 cash[index] = cash[index].and_then(|sum| {
                     let values = amounts?;
                     let signed = values.entry.scale(-(trade.side as f64)).ok()?;
-                    sum.add(signed.sub(values.fee).ok()?).ok()
+                    sum.add(signed).ok()
                 });
             }
             if units.lot > 0 && units.tick > 0 {
@@ -3086,20 +3044,17 @@ impl DecisionLabels {
                 side.spread_lot_ticks += trade.side as f64 * lots as f64
                     * (label.reference_ticks - trade.price as f64 / units.tick as f64);
             }
-            if self.fees.awaiting.get(id)?.is_some() {
+            if self.awaiting_role.get(id)?.is_some() {
                 continue;
             }
             match trade.maker {
                 Some(false) => {}
-                Some(true) if trade.fee.is_some() => {
+                Some(true) => {
                     let amounts = amounts.ok_or("booked Maker amounts outside contract units")?;
-                    let fee = self.fees.book(amounts, &trade, label.maker_fee, state.clock_ns)?;
                     side.markout.observe(contract, &trade, touch, amounts);
-                    side.maker_fees_money += fee;
-                    side.maker_fees_observed = side.maker_fees_observed.saturating_add(1);
                 }
                 _ => {
-                    self.fees.awaiting.insert(id, (label.maker_fee, touch), state.calibration_index_budget_bytes())?;
+                    self.awaiting_role.insert(id, touch, state.calibration_index_budget_bytes())?;
                 }
             }
         }
@@ -3114,7 +3069,7 @@ impl DecisionLabels {
     }
 
     fn censor(&mut self, index: usize, state: &State) -> mm_core::Result<()> {
-        self.settle_label_fees(index, state, false)?;
+        self.settle_label_fills(index, state, false)?;
         self.drop_label(index);
         Ok(())
     }
@@ -3122,7 +3077,7 @@ impl DecisionLabels {
     /// Freeze both ends of the competing write's effect interval. Settlement
     /// can still change fill attribution, but no later event needs the curve.
     fn truncate(&mut self, index: usize, effect_ns: [u64; 2], own_cancel: bool, state: &State) -> mm_core::Result<()> {
-        self.settle_label_fees(index, state, false)?;
+        self.settle_label_fills(index, state, false)?;
         let label = self.drop_label(index);
         if label.generation.is_some() {
             if super::reserve_observation(&mut self.truncated, state.calibration_index_budget_bytes() as usize) {
@@ -3427,7 +3382,7 @@ impl DecisionLabels {
                 index += 1;
                 continue;
             }
-            let cash = self.settle_label_fees(index, state, true)?;
+            let cash = self.settle_label_fills(index, state, true)?;
             let label = self.labels.remove(index).expect("closed label");
             let version = label.version;
             self.finish_pair(index, &label, state);
@@ -3640,7 +3595,6 @@ impl DecisionLabels {
             self.counts.base_forecast_failures = self.counts.base_forecast_failures.saturating_add(1);
             self.counts.last_base_forecast_error = Some(error);
         }
-        let maker_fee = formed.maker_fee;
         let (mut forecasts, mut joint_fill_forecast) = (formed.orders, formed.joint);
         if forecasts.is_empty() {
             if !record.plan.commands.is_empty() || before.orders.values().any(|managed| !managed.order.terminal && managed.order.total > managed.order.filled) {
@@ -3822,7 +3776,6 @@ impl DecisionLabels {
                 corrected,
                 base,
                 reference_ticks: frozen.reference_ticks,
-                maker_fee,
                 other,
                 front: before.execution.orders.values().any(|order| order.order_id == order_id
                     && order.generation == generation && order.resting
@@ -3864,7 +3817,7 @@ impl DecisionLabels {
     ) -> mm_core::Result<()> {
         let sequence = cut.0;
         if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. }) {
-            self.settle_restored_fees(after)?;
+            self.settle_restored_roles(after)?;
         }
         for side in &mut self.sides {
             if let Some(link) = &mut side.last_consumed {
@@ -3890,10 +3843,10 @@ impl DecisionLabels {
                 self.counts.without_point_forecast = self.counts.without_point_forecast.saturating_add(1);
             }
         }
-        // Fee completions remain relevant after the last label has closed.
+        // Role completions remain relevant after the last label has closed.
         let mut saw_fill = false;
         let track = !self.labels.is_empty() && units.lot > 0;
-        if track || !self.fees.awaiting.is_empty() {
+        if track || !self.awaiting_role.is_empty() {
             let received = match event {
                 Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) => frame.receive_ns,
                 _ => after.clock_ns,
@@ -3902,8 +3855,8 @@ impl DecisionLabels {
             let mut budget = None;
             mm_core::learning::for_each_committed_fill(before, event, after, |_, previous, booked, historical| {
                 if result.is_err() { return; }
-                if !self.fees.awaiting.is_empty() {
-                    result = self.settle_fee(after, booked);
+                if !self.awaiting_role.is_empty() {
+                    result = self.settle_role(after, booked);
                 }
                 if result.is_ok() && track && (historical || previous != Some(booked)) {
                     saw_fill = true;
@@ -4100,59 +4053,36 @@ impl DecisionLabels {
         Ok(())
     }
 
-    /// A fee booked after its label matured goes to that label's trade.
-    fn settle_restored_fees(&mut self, state: &State) -> mm_core::Result<()> {
-        if self.fees.awaiting.is_empty() { return Ok(()); }
+    /// A role confirmed after its label matured goes to that label's trade.
+    fn settle_restored_roles(&mut self, state: &State) -> mm_core::Result<()> {
+        if self.awaiting_role.is_empty() { return Ok(()); }
         // Walk an immutable root while settled identities leave the live index.
-        let pending = self.fees.awaiting.clone();
+        let pending = self.awaiting_role.clone();
         pending.visit(|id, _| {
             if let Some(trade) = state.ledger.lookup_trade(id)? {
-                self.settle_fee(state, &trade)?;
+                self.settle_role(state, &trade)?;
             }
             Ok(())
         })
     }
 
-    fn settle_fee(&mut self, after: &State, trade: &mm_core::ledger::Trade) -> mm_core::Result<()> {
+    fn settle_role(&mut self, after: &State, trade: &mm_core::ledger::Trade) -> mm_core::Result<()> {
         // A confirmed taker never contributes to the Maker calibration,
         // even when its commission is still absent from the ledger.
-        if trade.maker.is_none() || (trade.maker == Some(true) && trade.fee.is_none()) { return Ok(()); }
-        let Some((forecast, touch)) = self.fees.awaiting.get(trade.id)? else { return Ok(()) };
+        if trade.maker.is_none() { return Ok(()); }
+        let Some(touch) = self.awaiting_role.get(trade.id)? else { return Ok(()) };
         if trade.maker == Some(true) {
             let amounts = FillAmounts::of(&after.config.contract, trade)
                 .ok_or("booked Maker amounts outside contract units")?;
-            let fee = self.fees.book(amounts, trade, forecast, after.clock_ns)?;
             let side = &mut self.sides[usize::from(trade.side < 0)];
             side.markout.observe(&after.config.contract, trade, touch, amounts);
-            side.maker_fees_money += fee;
-            side.maker_fees_observed = side.maker_fees_observed.saturating_add(1);
         }
-        self.fees.awaiting.remove(trade.id)?;
+        self.awaiting_role.remove(trade.id)?;
         Ok(())
-    }
-
-    pub(super) fn fee_residual_observations_for(
-        &self,
-        schedule: Option<mm_core::control::reward::MakerFeeScheduleIdentity>,
-    ) -> u64 {
-        schedule.and_then(|schedule| self.fees.schedule_scores.iter()
-            .find(|score| score.schedule == schedule))
-            .map_or(0, |score| score.observations)
-    }
-
-    pub(super) fn fee_residual_law(
-        &self,
-        schedule: mm_core::control::reward::MakerFeeScheduleIdentity,
-    ) -> mm_core::Result<mm_core::control::model::FeeResidualLaw> {
-        self.fees.residual_law(schedule)
     }
 
     pub(super) fn price_label_counts(&self) -> [u64; 2] {
         self.price.labels_per_side()
-    }
-
-    pub(super) fn price_residual_law(&self) -> mm_core::control::model::FillPriceResidualLaw {
-        self.price_tilt_reading().0
     }
 
     /// The fill price tilt the next publication carries, with the fit's θ̂
@@ -4170,6 +4100,27 @@ impl DecisionLabels {
     }
 
     pub(super) fn status(&self, queue_forgetting: &Forgetting) -> DecisionLabelStatus<'_> {
+        // Identity and command evidence can both be pending on one label.
+        let mut placed_identity_bytes = 0usize;
+        let mut awaiting_step_end = 0;
+        let mut awaiting_fill_identity = 0;
+        let mut awaiting_command_effect = 0;
+        let mut awaiting_endpoint = 0;
+        let mut trace_entries = 0;
+        for label in &self.labels {
+            placed_identity_bytes = placed_identity_bytes.saturating_add(label.fill_id_bytes());
+            for forecast in [label.base.as_ref(), label.corrected.as_ref()].into_iter().flatten() {
+                if let Some(trace) = &forecast.trace { trace_entries += trace.levels.len(); }
+            }
+            if let Some(closed) = &label.closed {
+                let pending = !closed.competing_commands.is_empty();
+                awaiting_fill_identity += usize::from(!closed.fills_final);
+                awaiting_command_effect += usize::from(pending);
+                awaiting_endpoint += usize::from(closed.fills_final && !pending);
+            } else {
+                awaiting_step_end += 1;
+            }
+        }
         DecisionLabelStatus {
             bid_ask: &self.sides,
             realized_spread_ticks: self.sides.each_ref().map(|side| (side.spread_lots > 0)
@@ -4178,15 +4129,12 @@ impl DecisionLabels {
             conditional_origin_to_hold_ticks: self.sides.each_ref().map(|side| (side.filled_lots > 0)
                 .then(|| side.origin_move_lot_ticks / side.filled_lots as f64)),
             immature: self.labels.len(),
-            placed_identity_bytes: self.labels.iter().fold(0usize, |n,l| n.saturating_add(l.fill_id_bytes())),
+            placed_identity_bytes,
             pending_fill_bytes: self.unplaced_fills.capacity().saturating_mul(size_of::<UnplacedFill>()),
-            awaiting_step_end: self.labels.iter().filter(|label| label.closed.is_none()).count(),
-            awaiting_fill_identity: self.labels.iter()
-                .filter(|label| label.closed.as_ref().is_some_and(|closed| !closed.fills_final)).count(),
-            awaiting_command_effect: self.labels.iter()
-                .filter(|label| label.closed.as_ref().is_some_and(|closed| !closed.competing_commands.is_empty())).count(),
-            awaiting_endpoint: self.labels.iter()
-                .filter(|label| label.closed.as_ref().is_some_and(|closed| closed.fills_final && closed.competing_commands.is_empty())).count(),
+            awaiting_step_end,
+            awaiting_fill_identity,
+            awaiting_command_effect,
+            awaiting_endpoint,
             oldest_immature: self.labels.front().map(|label| DecisionLabelVersion {
                 decision_sequence: label.decision_sequence,
                 decided_ns: label.decided_ns,
@@ -4200,99 +4148,17 @@ impl DecisionLabels {
             placement_risk: &self.placement_risk,
             own_action_censored: &self.own_action_censored,
             truncated_awaiting_settlement: self.truncated.len(),
-            trace_entries: {
-                let forecasts = self.labels.iter()
-                    .flat_map(|label| [label.base.as_ref(), label.corrected.as_ref()]).flatten();
-                forecasts.filter_map(|forecast| forecast.trace.as_ref()).map(|trace| trace.levels.len()).sum()
-            },
+            trace_entries,
             trace_entry_bytes: std::mem::size_of::<(u32, f64)>(),
             partial_fill: &self.classes[1],
             full_fill_right_censored: &self.classes[2],
-            fees: FeeStatus { schedule_scores: &self.fees.schedule_scores, forgetting: &self.fees.forgetting },
-            fees_spilled: self.fees.awaiting.spilled(),
-            fees_awaiting: self.fees.awaiting.len(),
+            roles_spilled: self.awaiting_role.spilled(),
+            roles_awaiting: self.awaiting_role.len(),
             price_tilt: self.price.status(),
             service: self.service.status(queue_forgetting),
             queue_forgetting: queue_forgetting.status(),
             own_action_censoring: OWN_ACTION_CENSORING,
         }
-    }
-}
-
-impl FeeScores {
-    fn book(
-        &mut self,
-        amounts: FillAmounts,
-        trade: &mm_core::ledger::Trade,
-        schedule: mm_core::control::reward::MakerFee,
-        observed_ns: u64,
-    ) -> mm_core::Result<f64> {
-        if trade.maker != Some(true) {
-            return Err("non-maker fee in maker calibration".into());
-        }
-        let FillAmounts { entry: notional, fee: booked, .. } = amounts;
-        let official = schedule.official_execution(trade.price, trade.quantity)
-            .ok_or("official Maker fee is outside its numeric domain")?;
-        let deviation = booked.sub(official)?;
-        let midpoint = |value: Interval| value.lower * 0.5 + value.upper * 0.5;
-        let notional_weight = midpoint(notional);
-        let observed_rate = midpoint(deviation.div_positive(notional)?);
-        if !(notional_weight.is_finite() && notional_weight > 0.0 && observed_rate.is_finite()) {
-            return Err("booked Maker fee residual is outside its numeric domain".into());
-        }
-        let identity = schedule.schedule_identity();
-        let existing = self.schedule_scores.iter().position(|score| score.schedule == identity);
-        let mut rate_information = existing
-            .map_or_else(Information::default, |index| self.schedule_scores[index].rate_information);
-        let member = existing.unwrap_or(self.schedule_scores.len()) as u64;
-        let vector = notional_weight * observed_rate;
-        if !(vector.is_finite() && rate_information.holds(notional_weight, vector)) {
-            return Err("Maker fee forward information overflow".into());
-        }
-        // Notional-weighted squared error: the quasi-likelihood of a fee
-        // rate of unit dispersion per unit notional, scored at each copy's
-        // rate.
-        rate_information.consume(observed_ns, &mut self.forgetting, member, FEE_RESIDUAL_PRIOR, |estimate| {
-            let previous_rate = estimate.unwrap_or(0.0);
-            Some(ScalarLabel {
-                score: notional_weight * (observed_rate - previous_rate), fisher: notional_weight,
-                information: notional_weight, vector,
-                loss: move |rate: f64| 0.5 * notional_weight * (observed_rate - rate) * (observed_rate - rate),
-            })
-        });
-        let schedule_score = if let Some(index) = existing {
-            &mut self.schedule_scores[index]
-        } else {
-            self.schedule_scores.push(FeeScheduleScore {
-                schedule: identity,
-                observations: 0,
-                rate_information: Information::default(),
-            });
-            self.schedule_scores.last_mut().ok_or("fee schedule score was not inserted")?
-        };
-        schedule_score.observations = schedule_score.observations.saturating_add(1);
-        schedule_score.rate_information = rate_information;
-        Ok(midpoint(booked))
-    }
-
-    fn residual_law(
-        &self,
-        identity: mm_core::control::reward::MakerFeeScheduleIdentity,
-    ) -> mm_core::Result<mm_core::control::model::FeeResidualLaw> {
-        // A schedule's member key in the fee block is its index.
-        let Some((member, score)) = self.schedule_scores.iter().enumerate()
-            .find(|(_, score)| score.schedule == identity) else {
-            return Ok(mm_core::control::model::FeeResidualLaw::ZERO);
-        };
-        let observed_mean_rate = Interval::point(
-            score.rate_information.estimate(FEE_RESIDUAL_PRIOR, &self.forgetting, member as u64)
-                .ok_or("observed Maker fee residual has no finite estimate")?,
-        );
-        Ok(mm_core::control::model::FeeResidualLaw {
-            observed_mean_rate,
-            observations: score.observations,
-            schedule: Some(score.schedule),
-        })
     }
 }
 
@@ -4336,9 +4202,8 @@ pub(super) struct DecisionLabelStatus<'a> {
     trace_entry_bytes: usize,
     partial_fill: &'a ClassScores,
     full_fill_right_censored: &'a ClassScores,
-    fees: FeeStatus<'a>,
-    fees_spilled: usize,
-    fees_awaiting: usize,
+    roles_spilled: usize,
+    roles_awaiting: usize,
     price_tilt: super::price_tilt::PriceTiltStatus,
     service: super::service::ServiceStatus,
     /// The queue block's candidate η and split (removal odds and service).

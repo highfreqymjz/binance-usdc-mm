@@ -138,13 +138,25 @@ pub(crate) fn text(v: &Value) -> Result<String> {
         _ => Err("missing private identifier".into()),
     }
 }
+/// Reported signed commission in settlement atoms and its exact residual.
+/// Retain a fill with missing fees when the venue asset or precision cannot
+/// be booked in the bound settlement ledger. The original frame remains evidence.
+fn settlement_commission(amount: Option<&str>, asset: Option<&str>, settlement: &str, scale: u8) -> (Option<i128>, i128) {
+    if asset == Some(settlement)
+        && let Some((atoms, residual)) = amount.and_then(|s| mm_core::rounded_atoms(s, scale).ok())
+    {
+        return (Some(atoms), residual);
+    }
+    (None, 0)
+}
+
 pub(crate) fn reported_fee(
     amount: &Value,
     asset: Option<&str>,
     binding: &Binding,
 ) -> (Option<i128>, i128) {
     let amount = text(amount).ok();
-    crate::fees::reported(
+    settlement_commission(
         amount.as_deref(),
         asset,
         &binding.contract.identity.settlement_currency,
@@ -295,7 +307,7 @@ pub fn decode(
                 let quantity = decimal(&o.last_quantity, u.quantity_decimals)?;
                 if quantity > filled { return Err("trade exceeds cumulative order fill".into()); }
                 let currency = string(&o.fee_asset).map(str::to_owned);
-                let (fee_atoms, fee_residual) = crate::fees::reported(
+                let (fee_atoms, fee_residual) = settlement_commission(
                     amount(&o.fee).filter(|amount| !amount.is_empty()),
                     currency.as_deref(),
                     &binding.contract.identity.settlement_currency,

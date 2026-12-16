@@ -51,7 +51,7 @@ pub(crate) struct Coverage {
     // Signed utility differences in trillionths, never used for selection.
     pub best_rejected_pico: Option<i64>,
     pub rejected_index: Option<usize>,
-    pub rejected_opening_nano: Option<[i64; 5]>,
+    pub rejected_opening_nano: Option<[i64; 4]>,
     /// Plans of the covered legal domain: Keep, one-sided, non-crossing pairs.
     pub plans: u64,
     /// Plans the enumeration reached (valued or omitted with a reason).
@@ -143,7 +143,6 @@ fn arithmetic_bounds(score: &Score) -> Result<Interval> {
 
 use super::{
     model::Model,
-    reward::MakerFee,
     select::{
         ForecastChange, FillForecastMoments, FillForecastOutcome, JointFillForecast,
     },
@@ -211,7 +210,7 @@ fn disjoint_paths_match_only_the_forecast_clocks() {
 // The quote certificate, activation and writes remain inside the current
 // proof. The predicted terminal book is never a permission to send then.
 fn validate_clocks(now: u64, lag: u64, h: u64, release: u64, proof: u64,
-    settlement: u64, fee_until: Option<u64>) -> Result<()> {
+    settlement: u64) -> Result<()> {
     let arrival = now.checked_add(lag).ok_or("Unknown: placement clock overflow")?;
     let end = now.checked_add(h).and_then(|t| t.checked_add(release))
         .ok_or("Unknown: execution horizon overflows clock")?;
@@ -221,20 +220,16 @@ fn validate_clocks(now: u64, lag: u64, h: u64, release: u64, proof: u64,
     if arrival >= proof {
         return Err("Unknown: placement exceeds exchange clock proof".into());
     }
-    if fee_until.is_some_and(|until| end >= until) {
-        return Err("Unknown: fee schedule changes within execution horizon".into());
-    }
     Ok(())
 }
 
 #[test]
 fn proof_covers_placement_and_calendar_covers_full_path() {
-    let check = |proof, settlement, fee| validate_clocks(100, 2, 8, 16, proof, settlement, fee);
-    assert!(check(103, 125, Some(125)).is_ok());
-    assert!(check(102, 125, Some(125)).is_err());
-    assert!(check(103, 124, Some(125)).is_err());
-    assert!(check(103, 125, Some(124)).is_err());
-    assert!(validate_clocks(u64::MAX - 10, 2, 8, 16, u64::MAX, u64::MAX, None).is_err());
+    let check = |proof, settlement| validate_clocks(100, 2, 8, 16, proof, settlement);
+    assert!(check(103, 125).is_ok());
+    assert!(check(102, 125).is_err());
+    assert!(check(103, 124).is_err());
+    assert!(validate_clocks(u64::MAX - 10, 2, 8, 16, u64::MAX, u64::MAX).is_err());
 }
 
 /// QR law coordinates shared by frozen samples and current decisions.
@@ -266,7 +261,7 @@ fn service_demand<'a>(orders: impl Iterator<Item=&'a super::execution::OrderBeli
 fn condition_cut(
     b: &mut BookCut, m: &Model, memory: &[Vec<f64>], features: &[f64],
     clocks: [Option<u64>; 3], mut opening: Option<&mut super::select::OpeningEvidence>,
-    decision: Option<(&Surface, &ControlInputs<'_>, Option<u64>, Option<std::time::Instant>, &mut dyn SolverWork)>,
+    decision: Option<(&Surface, &ControlInputs<'_>, Option<std::time::Instant>, &mut dyn SolverWork)>,
     minimum: [Option<i64>;2], inventory: i64, working: [Option<(i64,i64)>;2],
 ) -> Result<(OriginClocks, Option<(Query, [usize;5])>, [[f64;2];3])> {
     let mut selected = None;
@@ -294,11 +289,11 @@ fn condition_cut(
     // Use only complete observed intervals with exact event boundaries.
     // No fills, returns or candidate scores enter this choice. Identical
     // selection for valuation and forward forecasts, before scoring Keep.
-    if let Some((surface,c,until,deadline,work)) = decision {
+    if let Some((surface,c,deadline,work)) = decision {
       // Every admissible window is at least as long as the packet.
       // Reject an expired calendar before touching the historical timeline.
       let valid = |h,r| validate_clocks(c.now_ns,lag,h,r,c.funding_review_limit_ns,
-          c.earliest_funding_ns,until);
+          c.earliest_funding_ns);
       valid(packet[1],packet[2])?;
       if !surface.bound_to(law) {
           return Err("Unknown: valuation law differs from projected market".into());
@@ -496,9 +491,7 @@ fn prepare(
     surface: &Surface,
     c: &ControlInputs<'_>,
     m: &Model,
-    maker: MakerFee,
-    taker: Option<MakerFee>,
-    fee_until_ns: Option<u64>,
+    pricing: bool,
     work: &mut dyn SolverWork,
     evidence: &mut ScanEvidence,
 ) -> Result<(Cut, [f64; 2])> {
@@ -568,7 +561,7 @@ fn prepare(
                     super::market::depth_imbalance(c.book, *levels, c.display_bound).ok().flatten(),
             }).collect::<Option<Vec<_>>>();
         }
-        if evidence.conditional_book && taker.is_none() {
+        if evidence.conditional_book && !pricing {
             return Err("Unknown: unresolved command display".into());
         }
     }
@@ -619,7 +612,6 @@ fn prepare(
         }
     }
     evidence.quote_ticks = Some(b.price);
-    b.bind_fee_distance(maker.schedule_identity().rate_millibp);
     b.working = [None; 2];
     b.resting = [false; 2];
     let mut rank_envelope = [false; 2];
@@ -652,14 +644,12 @@ fn prepare(
     }
     let minimum = minimum_touch(&b,c.contract);
     if let Some(o) = &mut evidence.opening {
-        o.fee_distance_ticks = b.fee_distance.map(|v| v.get());
         o.touch_ticks = Some(b.price);
         o.external_lots = Some(b.depth);
         o.minimum_touch_lots = minimum;
         o.tick_picobp = fixed(1e4 / b.mid());
-        o.spread_after_maker_pico = maker.split_lot(b.price[0]).zip(maker.split_lot(b.price[1]))
-            .and_then(|(bid,ask)| fixed((b.price[1]-b.price[0]) as f64 * c.money_per_lot_tick
-                - bid.upper - ask.upper));
+        let spread = (b.price[1]-b.price[0]) as f64 * c.money_per_lot_tick;
+        o.spread_pico = fixed(spread);
         if let Some(basis) = clock.map(|law| &law.basis[0])
             && basis.rejection_source == super::model::ShareSource::OwnAnswers {
             o.observed_post_refusal_pico = basis.rejection_share.and_then(fixed);
@@ -684,7 +674,7 @@ fn prepare(
     let deadline = work.time_left().and_then(|d|query_started.checked_add(d));
     let (((h,l,release),queue_label), selected, service) = condition_cut(&mut b,m,&c.memory_h,
         c.features.as_deref().or(conditional_features.as_deref()).ok_or("Unknown: features")?,path_clocks,evidence.opening.as_mut(),
-        Some((surface,c,fee_until_ns,deadline,work)),minimum,c.inventory_lots,working)
+        Some((surface,c,deadline,work)),minimum,c.inventory_lots,working)
         .inspect_err(|_| {
             evidence.interval_query_ns = query_started.elapsed().as_nanos().try_into().unwrap_or(u64::MAX);
             evidence.incompatible_origins = surface.incompatible() as u64;
@@ -701,7 +691,7 @@ fn prepare(
         o.tilt_labels = m.execution.price_residual.labels;
     }
     evidence.timing_missing = clocks.map(|t| t.is_none_or(|v| v >= h));
-    if taker.is_some() {
+    if pricing {
         let x = Surface::coordinates(&b);
         let values = x.map(|v| (v * 1e9).round());
         if values.iter().all(|v| v.abs() < i64::MAX as f64) {
@@ -716,7 +706,7 @@ fn prepare(
     q.deadline = deadline;
     // The frozen forecast consumes clocks, ranks and the projected book.
     // Only the live scan consumes path diagnostics.
-    if taker.is_some() {
+    if pricing {
         evidence.queue_window = c.reductions.is_empty() && queue_label == Some([l,h,release]);
         evidence.match_excluded = exclusions.map(|count| count as u64);
         evidence.incompatible_origins = surface.incompatible() as u64;
@@ -744,12 +734,13 @@ fn prepare(
     };
     work.charge(q.paths())?;
     let reservation = q.reservations(e, minimum, work)?;
-    if taker.is_some() { evidence.reservation_microticks = reservation.map(microticks); }
-    if !c.protective && c.pending.is_empty() {
-        let mut target=reservation;
+    if pricing { evidence.reservation_microticks = reservation.map(microticks); }
+    if !c.protective {
+        let mut target = [None; 2];
         for s in 0..2 {
-            let fee=maker.split_lot(q.b.price[s]).ok_or("Unknown: reservation fee")?.upper;
-            target[s] += if s==0 {-fee/e.tick} else {fee/e.tick};
+            if c.pending.iter().any(|p| usize::from(p.side < 0) == s)
+                || (q.b.resting[s] && !c.amend_allowed) { continue; }
+            target[s] = Some(reservation[s]);
         }
         q.project_prices(surface,target,work)?;
         evidence.interval_views=q.rebuilt;
@@ -807,7 +798,7 @@ fn prepare(
         if !q.no_service_at(s, order.price_ticks, e.inventory)
             || pending.amend.is_some_and(|(px,_)| !q.no_service_at(s, px, e.inventory))
         {
-            if taker.is_none() { return Err("Unknown: unresolved command forecast".into()); }
+            if !pricing { return Err("Unknown: unresolved command forecast".into()); }
             evidence.pending_dependency[s] = true;
         }
     }
@@ -827,20 +818,20 @@ fn prepare(
         }
         evidence.locked_side[s] |= !rank_independent[s];
     }
-    if let Some(taker) = taker {
-        let (levels,bytes) = q.fee_workspace(e.inventory);
+    if pricing {
+        let (levels,bytes) = q.depth_workspace(e.inventory);
         work.charge(levels)?;
         work.reserve(bytes)?;
-        q.price_fees(e, maker, taker,c.contract).inspect_err(|reason| {
+        q.price_depth(e,c.contract).inspect_err(|reason| {
             if *reason == "Unknown: insufficient starting liquidation depth" {
                 evidence.exit_uncovered += 1;
             }
         })?;
         q.bind_trade_sizes(&m.market)?;
-        if !c.protective && maker.is_free() && c.reductions.is_empty()
+        if !c.protective && c.reductions.is_empty()
             && let Some(tail) = release.checked_mul(2)
             && validate_clocks(c.now_ns,l,h,tail,c.funding_review_limit_ns,
-                c.earliest_funding_ns,fee_until_ns).is_ok()
+                c.earliest_funding_ns).is_ok()
         {
             let started = std::time::Instant::now();
             evidence.renewal_paths = q.renewals(surface, service[2],evidence.locked_side,
@@ -863,10 +854,6 @@ fn prepare(
         old[s] = Some(Leg {
             k,
             n: o.remaining_lots,
-            fee: maker
-                .split_lot(o.price_ticks)
-                .ok_or("Unknown: maker fee")?
-                .upper,
         });
         if rank_independent[s] || (evidence.locked_side[s] && q.no_service_at(s, o.price_ticks, e.inventory)) {
             // No future service cannot resolve a possible earlier fill.
@@ -896,7 +883,7 @@ fn prepare(
         }
         if rank_envelope[s] || o.awaiting_rank() || (evidence.pending_dependency[s] && o.queue_ahead.is_none()) {
             work.charge(q.paths())?;
-            if taker.is_none() && q.rank_ceiling(s,k,e.inventory) > 0 {
+            if !pricing && q.rank_ceiling(s,k,e.inventory) > 0 {
                 return Err("Unknown: pending FIFO has no probability law".into());
             }
             // Count the union before allocation. A deep one-price print may
@@ -965,7 +952,7 @@ fn prepare(
         .confirmation_latency
         .as_ref()
         .ok_or("Unknown: command law")?;
-    let baseline = taker.map(|_| RankPages::new(ranks,q.paths()));
+    let baseline = pricing.then(|| RankPages::new(ranks,q.paths()));
     // Use the discounted private information actually behind ahead_odds.
     // Lifetime totals can stay positive after the published fit lost its data.
     let identified = m.execution.queue_removal.as_ref()
@@ -975,10 +962,10 @@ fn prepare(
     evidence.robust_fifo = robust_fifo.contains(&true);
     let (num,den) = c.contract.initial_margin_rate();
     let capital_share = (b.mid()*e.tick/e.wealth)*(num as f64/den as f64);
-    if taker.is_some() && !(capital_share.is_finite() && capital_share > 0. && h > 0) {
+    if pricing && !(capital_share.is_finite() && capital_share > 0. && h > 0) {
         return Err("Unknown: capital opportunity clock".into());
     }
-    if taker.is_some() && maker.is_free() && !c.protective && c.inventory_lots == 0
+    if pricing && !c.protective && c.inventory_lots == 0
         && c.pending.is_empty() && c.reductions.is_empty() && old == [None,None]
         && !evidence.conditional_book && c.request_headroom >= 2
         && let (Some(bid),Some(ask),Some(gross)) = (c.bid_lots,c.ask_lots,c.ladder_lots)
@@ -987,7 +974,7 @@ fn prepare(
     {
         q.refill = Some(super::surface::refill::Refill {
             capacity:[bid,ask], gross, accept:1.-reject, second:c.pair_handoff[0][0],
-            protection:c.protection_ns,
+            protection:c.protection_ns, capital_share,
         });
     }
     Ok((Cut {
@@ -1124,7 +1111,7 @@ impl BranchValues {
 fn branch_values_share_only_the_same_outcome_and_rank() {
     let mut cache = BranchValues::default();
     let mut work = 100usize;
-    let leg = Move::post(Leg { k: 0, n: 3, fee: 0. });
+    let leg = Move::post(Leg { k: 0, n: 3 });
     let bid = cache.slot([Some(leg), None], 2, &mut work).unwrap();
     let repeated = cache.slot([Some(leg), None], 2, &mut work).unwrap();
     let ask = cache.slot([None, Some(leg)], 2, &mut work).unwrap();
@@ -1262,7 +1249,7 @@ impl Cut {
         let inner = 1 - outer;
         let mut range = [f64::INFINITY, f64::NEG_INFINITY];
         let mut worst = None::<Interval>;
-        let mut minimum_rate = Some(f64::INFINITY);
+        let mut minimum_rate = f64::INFINITY;
         for (i, (x, px)) in self.queue[outer].iter().enumerate() {
             let mut scenario = Score::default();
             for (j, (y, py)) in self.queue[inner].iter().enumerate() {
@@ -1333,8 +1320,6 @@ impl Cut {
                         for g in 0..4 { result.outcomes[g] += w * score.outcomes[g]; }
                         result.add_utility(w, arithmetic_bounds(&score)?)?;
                         result.entry_spread += w * score.entry_spread;
-                        result.maker_paid += w * score.maker_paid;
-                        result.terminal_paid += w * score.terminal_paid;
                         result.movement += w * score.movement;
                         result.reverse_maker += w * score.reverse_maker;
                         result.exit_needed += w * score.exit_needed;
@@ -1358,7 +1343,6 @@ impl Cut {
                         result.initial_credit += w * score.initial_credit;
                         result.maker_notional += w * score.maker_notional;
                         result.raw_cash += w * score.raw_cash;
-                        result.fees_paid += w * score.fees_paid;
                         result.release_cost += w * score.release_cost;
                         result.net_cash += w * score.net_cash;
                         result.joint += w * score.joint;
@@ -1401,8 +1385,7 @@ impl Cut {
                 if robust && (uncertain[inner] || j + 1 == self.queue[inner].len()) {
                     // The binding cash scenario and the binding rate
                     // scenario need not be the same FIFO pair.
-                    minimum_rate = minimum_rate.zip(scenario.capital_rate(self.horizon, self.capital_share).ok())
-                        .map(|(prior, rate)| prior.min(rate));
+                    minimum_rate = minimum_rate.min(scenario.capital_rate(self.horizon, self.capital_share)?);
                     let bound = arithmetic_bounds(&scenario)?;
                     // The minimum over admissible ranks is no larger
                     // than this fully integrated scenario. Never publish
@@ -1421,10 +1404,10 @@ impl Cut {
         if robust {
             result.arithmetic = worst;
             result.rank_range = Some(range);
-            result.rate = minimum_rate.filter(|v| v.is_finite());
+            result.rate = minimum_rate.is_finite().then_some(minimum_rate);
         } else if self.baseline.is_some() {
             // For an identified law take the ratio of expectations.
-            result.rate = result.capital_rate(self.horizon, self.capital_share).ok();
+            result.rate = Some(result.capital_rate(self.horizon, self.capital_share)?);
         }
         result.second_write = second_write;
         result.first_side = self.first;
@@ -1546,7 +1529,7 @@ fn promote_cover(
 
 #[test]
 fn vacant_cover_precedes_replacement_without_crossing_flat_or_duplicating_a_seed() {
-    let leg = Leg { k: 0, n: 3, fee: 0. };
+    let leg = Leg { k: 0, n: 3 };
     let prices = [vec![leg],vec![leg]];
     let mut limits = [[None; GRID]; 2];
     for s in 0..2 { limits[s][0] = Some((leg, 7, None)); }
@@ -1635,7 +1618,7 @@ impl super::select::PricedTotals {
         self.lost_to_dispatch += u64::from(m.second_write.is_some() && m.both_sent_gain > 0. && m.gain <= 0.);
         let values = [
             Some(m.entry_spread), Some(m.movement), Some(m.reverse_maker - m.inherited_maker),
-            Some(m.inherited_maker), Some(m.maker_paid), Some(m.terminal_paid),
+            Some(m.inherited_maker),
             Some(m.stress), Some(m.net_cash - m.keep_cash), Some(m.hold_gain),
             Some(m.marked_gain), Some(m.gain), m.second_write, m.second_write.map(|_| m.both_sent_gain),
             m.second_write.map(|_| m.gain - m.both_sent_gain),
@@ -1665,7 +1648,6 @@ fn candidate_audit(index: usize, plan: [i64;4], m: &Score, interval: Interval, l
     CandidateAudit {
         joint_outcomes_pico: point.then(|| m.outcomes.map(fixed)),
         expected_lots_pico: point.then(|| m.lots.map(fixed)),
-        terminal_paid_pico: if point { fixed(m.terminal_paid) } else { None },
         standalone_pico: [None;2],
         interaction_pico: None,
         first_side: m.second_write.map(|_| m.first_side as u8),
@@ -1708,8 +1690,8 @@ fn candidate_audit(index: usize, plan: [i64;4], m: &Score, interval: Interval, l
         gain_positive: m.gain > 0.,
         fills_pico: if point { [m.fills[0],m.fills[1],m.joint].map(fixed) } else { [None; 3] },
         release_pico: release_parts(m),
-        cash_pico: if !point { [None; 12] } else { [m.raw_cash,m.fees_paid,m.release_cost,m.net_cash,m.keep_cash,
-            m.initial_credit,m.entry_spread,m.movement,m.reverse_maker,m.maker_paid,m.stress,m.remaining].map(fixed) },
+        cash_pico: if !point { [None; 10] } else { [m.raw_cash,m.release_cost,m.net_cash,m.keep_cash,
+            m.initial_credit,m.entry_spread,m.movement,m.reverse_maker,m.stress,m.remaining].map(fixed) },
         utility_pico: [gain, if point { fixed(m.marked_gain) } else { None }],
         fifo_range_pico: m.rank_range.map(|range| range.map(fixed)),
         arithmetic_pico: [interval.lower,interval.upper].map(fixed),
@@ -1735,9 +1717,9 @@ fn attribution(score: &Score) -> Option<[i64;4]> {
         score.marked_gain, score.stress, score.remaining].map(|x| (x*1e12).round());
     values.iter().all(|x| x.abs() < i64::MAX as f64).then(|| values.map(|x| x as i64))
 }
-fn cash_parts(score: &Score) -> Option<[i64; 6]> {
+fn cash_parts(score: &Score) -> Option<[i64; 5]> {
     if score.bounded { return None; }
-    let parts = [score.initial_credit, score.entry_spread, -score.maker_paid,
+    let parts = [score.initial_credit, score.entry_spread,
         score.movement, score.reverse_maker, -score.stress].map(|x| (x * 1e12).round());
     parts.iter().all(|x| x.abs() < i64::MAX as f64).then(|| parts.map(|x| x as i64))
 }
@@ -1752,7 +1734,7 @@ fn record_moments(evidence: &mut ScanEvidence, score: &Score) {
         evidence.fills_ppm = None;
         return;
     }
-    let values = [score.raw_cash, score.fees_paid, score.release_cost, score.net_cash];
+    let values = [score.raw_cash, score.release_cost, score.net_cash];
     evidence.economics = values.iter().all(|v| v.is_finite() && (v * 1e12).abs() < i64::MAX as f64)
         .then(|| values.map(|v| (v * 1e12).round() as i64));
     evidence.attribution_pico = attribution(score);
@@ -1841,23 +1823,16 @@ pub(crate) fn select(
     result: &mut Selection,
 ) -> Result<()> {
     work.reserve(super::surface::SCRATCH_BYTES)?;
-    let fees = super::reward::FeeCut::new(c.contract, c.now_ns)?;
-    let (maker, taker) = fees.valuation(&m.execution.fee_residual)?;
     if c.inventory_lots == 0 && c.orders.is_empty() && c.pending.is_empty() && c.reductions.is_empty() {
         evidence.opening = Some(super::select::OpeningEvidence {
             parameters_sha256: crate::journal::parse_hex(&m.market.parameters_sha256),
             path_counts: surface.path_counts(),
             capacity_lots: [c.bid_lots, c.ask_lots],
             request_headroom: c.request_headroom,
-            fee_version: maker.schedule_identity().version,
-            maker_residual: Some([m.execution.fee_residual.observations,
-                m.execution.fee_residual.observed_mean_rate.lower.to_bits(),
-                m.execution.fee_residual.observed_mean_rate.upper.to_bits()]),
-            fees_millibp: [maker,taker].map(|f| f.schedule_identity().rate_millibp),
             ..Default::default()
         });
     }
-    let (mut cut, reservation) = prepare(surface, c, m, maker, Some(taker), fees.until_ns, work, evidence)?;
+    let (mut cut, reservation) = prepare(surface, c, m, true, work, evidence)?;
     let b = cut.q.b.clone();
     evidence.anchor_ticks = Some([0, 1].map(|s| std::array::from_fn(|k| b.px(s,k))));
     *result = Selection {
@@ -1920,27 +1895,17 @@ pub(crate) fn select(
             continue;
         };
         let cap = capacity.saturating_add(cut.old[s].map_or(0, |l| l.n));
-        let fee_at = |price| -> Result<f64> {
-            if let Some(old) = cut.old[s] && b.px(s, old.k) == price { return Ok(old.fee); }
-            Ok(maker.split_lot(price).ok_or("Unknown: price fee")?.upper)
-        };
-        let mut grid = std::array::from_fn::<_, GRID, _>(|k| k);
-        let fees_by_tick = grid.map(|k| {
-            let px=b.px(s,k);
-            (px>0).then(||fee_at(px).ok()).flatten()
-        });
-        let distance = grid.map(|k| {
-            let px = b.px(s,k);
-            if px<=0 {return f64::INFINITY;}
-            fees_by_tick[k].map_or(f64::INFINITY,|fee| {
-                let signed_fee = if s==0 {fee} else {-fee};
-                (px as f64-reservation[s]+signed_fee/cut.e.tick).abs()
-            })
-        });
-        grid.sort_by(|&i,&j|distance[i].total_cmp(&distance[j]));
-        for k in grid {
-            work.charge(1)?;
-            let price = b.px(s, k);
+        // No service scan for off-target grid points. Preserve the actual
+        // queue, touch and the inventory-adjusted service boundary.
+        let center = reservation[s];
+        let local = [center.floor(), center.ceil()];
+        let boundary = b.px(s, GRID-2);
+        let mut grid = [(0usize, 0i64, 0_f64); GRID];
+        let mut count = 0;
+        for k in 0..GRID {
+            let price = b.px(s,k);
+            if price != b.price[s] && price != boundary && b.working[s] != Some(price)
+                && !local.contains(&(price as f64)) { continue; }
             let duplicate = if b.working[s] == Some(price) {
                 k != GRID - 1
             } else { (0..k).any(|previous| b.px(s, previous) == price) };
@@ -1954,6 +1919,12 @@ pub(crate) fn select(
             {
                 continue;
             }
+            grid[count] = (k, price, (price as f64 - center).abs());
+            count += 1;
+        }
+        grid[..count].sort_unstable_by(|x,y| x.2.total_cmp(&y.2).then(x.0.cmp(&y.0)));
+        for &(k, price, _) in &grid[..count] {
+            work.charge(1)?;
             stats.prices += 1;
             // Improving inside the spread has a known empty public queue.
             // At the native touch require that side's own rank evidence.
@@ -1974,12 +1945,7 @@ pub(crate) fn select(
                 stats.no_legal_quantity += 1;
                 continue;
             }
-            let Some(fee) = fees_by_tick[k] else {
-                stats.uncovered += 1;
-                evidence.fee_omitted[s] += 1;
-                continue;
-            };
-            let leg = Leg { k, n: min, fee };
+            let leg = Leg { k, n: min };
             work.charge(cut.q.paths())?;
             let mut audit = super::select::ServiceEvidence { minimum_lots: min, ..Default::default() };
             let profile = cut.q.service_profile(s,leg,cap,cut.e,&mut audit);
@@ -1990,7 +1956,7 @@ pub(crate) fn select(
             };
             // An inventory-reducing order can join the queue in H and
             // first execute during R. Its H forecast remains zero. Reprice
-            // the actual rank, survivor, fees and capital before admission.
+            // the actual rank, survivor and capital before admission.
             if max_service == 0 {
                 stats.uncovered += 1;
                 evidence.no_service_by_side[s] += 1;
@@ -2045,20 +2011,26 @@ pub(crate) fn select(
         .max(c.inventory_lots.saturating_abs());
     let reference = anchor.max(floor).min(room).min(liquidity.max(floor));
     result.coverage.reference_lots = if prices.iter().all(Vec::is_empty) { 0 } else { reference };
+    // Offset the risk-adding size by booked inventory. Keep the legal
+    // floor as a separate proposal, never use a projected fill as capacity.
+    let target_lots = [0,1].map(|s| {
+        let aligned = if s == 0 { c.inventory_lots } else { c.inventory_lots.saturating_neg() };
+        reference.saturating_sub(aligned.max(0))
+    });
     let resting = cut.old;
     let unchanged = |s: usize, l: Leg| resting[s].is_some_and(|o| o.k == l.k && o.n == l.n);
     let cancels = std::mem::take(&mut candidates);
-    // Each price is queried at the common size and its own legal floor.
-    // If a common lot is infeasible on one side, retain its minimum.
-    for size in [Some(reference), None] {
+    // Visit inventory-adjusted sizes before the legal floors.
+    for at_target in [true, false] {
         for idx in 0..prices[0].len().max(prices[1].len()) {
             for s in order {
                 let Some(&leg) = prices[s].get(idx) else {
                     continue;
                 };
                 let cap = limits[s][leg.k].ok_or("missing price quantity bounds")?.1;
-                let n = size.unwrap_or(leg.n);
-                if n < leg.n || n > cap || (size.is_none() && reference == n) {
+                let target = target_lots[s].clamp(leg.n, cap);
+                let n = if at_target { target } else { leg.n };
+                if !at_target && target == n {
                     continue;
                 }
                 let l = Leg { n, ..leg };
@@ -2068,34 +2040,38 @@ pub(crate) fn select(
             }
         }
     }
-    // Interleave an executable two-price target with the first singles.
-    // Include the legal floors even when the individual leaders together
-    // exhaust margin. Do not infer joint utility from standalone signs.
+    // One-sided perturbations of the leading pair, plus the native
+    // touch pair. Reuse this same ordered domain for seeds and sizing.
+    let mut pairs = Vec::new();
+    if let (Some(&bid), Some(&ask)) = (prices[0].first(), prices[1].first()) {
+        let mut add = |i: usize, j: usize, x: Leg, y: Leg| {
+            if b.px(0,x.k) >= b.px(1,y.k) {
+                result.coverage.pair_crossed += 1;
+            } else {
+                pairs.push(((i+j, [i,j][order[0]]), [x,y]));
+            }
+        };
+        for (i, &x) in prices[0].iter().enumerate() { add(i,0,x,ask); }
+        for (j, &y) in prices[1].iter().enumerate().skip(1) { add(0,j,bid,y); }
+        let touch = [0,1].map(|s| prices[s].iter().position(|l| b.px(s,l.k) == b.price[s]));
+        if let [Some(i),Some(j)] = touch && i != 0 && j != 0 {
+            add(i,j,prices[0][i],prices[1][j]);
+        }
+        pairs.sort_unstable_by_key(|p| p.0);
+    }
     let mut seeds = Vec::new();
     let mut prefix = 0;
     {
         for common in [true, false] {
             let leg = |s: usize, l: Leg| {
                 let cap = limits[s][l.k]?.1;
-                let n = if common { reference.clamp(l.n, cap) } else { l.n };
+                let n = if common { target_lots[s].clamp(l.n, cap) } else { l.n };
                 let next = Leg { n, ..l };
                 (!unchanged(s, next)).then_some(next)
             };
-            // A crossed pair of individual reference prices must not hide
-            // the next compatible pair. Tie order follows the inventory.
-            let mut best = None;
-            for (i, &bid) in prices[0].iter().enumerate() {
-                let Some(x) = leg(0, bid) else { continue };
-                for (j, &ask) in prices[1].iter().enumerate() {
-                    let Some(y) = leg(1, ask) else { continue };
-                    if b.px(0, x.k) >= b.px(1, y.k) { continue; }
-                    let key = (i + j, [i, j][order[0]]);
-                    if best.is_none_or(|(prior, _, _)| key < prior) {
-                        best = Some((key, x, y));
-                    }
-                }
-            }
-            if let Some((_, x, y)) = best {
+            if let Some((x,y)) = pairs.iter().find_map(|&(_, [bid,ask])| {
+                Some((leg(0,bid)?, leg(1,ask)?))
+            }) {
                 let pair = [Some(Move::post(x)), Some(Move::post(y))];
                 if !seeds.contains(&pair) {
                     // Evaluate a seed's standalone plans once, before the
@@ -2143,21 +2119,6 @@ pub(crate) fn select(
             if warm.iter().all(Option::is_some) { seeds.push(warm); }
         }
     }
-    // Fix the price domain before any marginal score exists. Visit all
-    // legal floors before spending the remaining budget on curvature.
-    let mut pairs = Vec::new();
-    {
-        for (i, &bid) in prices[0].iter().enumerate() {
-            for (j, &ask) in prices[1].iter().enumerate() {
-                if b.px(0, bid.k) >= b.px(1, ask.k) {
-                    result.coverage.pair_crossed += 1;
-                    continue;
-                }
-                pairs.push(((i + j, [i, j][order[0]]), [bid, ask]));
-            }
-        }
-        pairs.sort_unstable_by_key(|p| p.0);
-    }
     evidence.joint_prices = prices.each_ref().map(|v| v.len() as u64);
     let mut visited_sizes: Vec<Vec<[i64; 2]>> = vec![Vec::new(); pairs.len()];
     for &(_, legs) in &pairs {
@@ -2191,8 +2152,8 @@ pub(crate) fn select(
     result.coverage.plans = 1;
     result.coverage.valued = 1;
     let mut seen = [[false; GRID]; 2];
-    let mut best_value = 0.;
-    let mut economic_value = 0.;
+    let mut best_objective = (0., 0.);
+    let mut economic_objective = (0., 0.);
     let mut winning = None;
     // Each price pair owns a size optimum. Indices remain stable when
     // pairs are sorted by the joint seed value.
@@ -2223,6 +2184,32 @@ pub(crate) fn select(
     // Modal positions are shared proposal inputs. The actual scorer
     // integrates the complete rank law on every price and size.
     let modal = [0, 1].map(|s| cut.old[s].and_then(|l| cut.queue[s].modal().map(|z| (l,z))));
+    // These proofs and delivery probabilities depend on the frozen cut,
+    // never on the candidate quantity or the sibling's dispatch order.
+    let mut pending_law = [None; 2];
+    let mut no_hold = [false; 2];
+    for pending in &c.pending {
+        let s = usize::from(pending.side < 0);
+        if pending.waiting || !evidence.pending_dependency[s] { continue; }
+        let op = if pending.post.is_some() { 0 } else if pending.amend.is_some() { 2 } else { 1 };
+        let share = m.execution.confirmation_latency.as_ref().and_then(|law| {
+            let basis = &law.basis[op];
+            let sent = pending.sent_ns?;
+            if pending.booked_filled_lots != 0 || sent > c.now_ns
+                || basis.rejection_source != super::model::ShareSource::OwnAnswers
+                || !basis.outcome_share_known { return None; }
+            let origin = if basis.local_samples == 0 { sent } else { pending.decision_ns };
+            let age = c.now_ns.checked_sub(origin)? as f64 * 1e-9;
+            law.unanswered_rejection(op, age)
+        });
+        pending_law[s] = Some((op, share));
+        if !cut.queue[s].post_envelope && let Some(old) = cut.old[s] {
+            work.charge(cut.q.paths())?;
+            let price = b.px(s, old.k);
+            no_hold[s] = cut.q.no_hold_service(s, price)
+                && pending.amend.is_none_or(|(px,_)| px == price || cut.q.no_hold_service(s, px));
+        }
+    }
     let end = 2 + pairs.len();
     'search: for phase in 0.. {
         if phase == 1 {
@@ -2264,7 +2251,7 @@ pub(crate) fn select(
                     sizes.sort_unstable();
                     sizes.dedup();
                     for n in sizes {
-                        if n <= leg.n || n > cap || n == reference {
+                        if n <= leg.n || n > cap || n == target_lots[s].clamp(leg.n, cap) {
                             continue;
                         }
                         let l = Leg { n, ..leg };
@@ -2304,7 +2291,7 @@ pub(crate) fn select(
                 }
             };
             evidence.price_pairs_refined += 1;
-            sizes.push([0, 1].map(|s| reference.clamp(lo[s], hi[s])));
+            sizes.push([0, 1].map(|s| target_lots[s].clamp(lo[s], hi[s])));
             // Use the writer's actual obligations overlay. In particular
             // an Amend does not release the old order's principal and a
             // sibling is not interchangeable with a frozen reservation.
@@ -2502,7 +2489,17 @@ pub(crate) fn select(
             let reject_by_rank = single.is_some_and(|s| evidence.locked_side[1-s]
                 && cut.queue[1-s].range_count > 1)
                 && !evidence.conditional_book && !evidence.pending_dependency.contains(&true);
-            let envelope_only = cut.queue.iter().any(|q|q.post_envelope);
+            let invariant = !evidence.conditional_book && (0..2).all(|s| {
+                if !evidence.pending_dependency[s] { return true; }
+                let reverse = cut.old[1-s].map_or(0, |v| v.n)
+                    .max(a[1-s].and_then(|m| m.new).map_or(0, |v| v.n));
+                let aligned = if s == 0 { c.inventory_lots } else { c.inventory_lots.saturating_neg() };
+                no_hold[s] && aligned >= reverse
+            });
+            // A pending Post has no predecessor. A Cancel/Amend still
+            // requires predecessor ranks unless rejection has zero mass.
+            let envelope_only = !invariant && pending_law.iter().flatten()
+                .any(|&(op, share)| op == 0 || share == Some(0.));
             let ranked = if envelope_only { None } else { Some(match cut.score_candidate(a, work, reject_by_rank) {
                 Ok(Some(v)) => v,
                 Ok(None) => {
@@ -2537,8 +2534,8 @@ pub(crate) fn select(
                             "Unknown: command rejection share" => 13,
                             "Unknown: amendment termination share" => 14,
                             "Unknown: entry queue coverage" => 15,
-                            "Unknown: terminal fee construction" => {
-                                evidence.terminal_fee_missing += 1;
+                            "Unknown: invalid terminal price" => {
+                                evidence.invalid_terminal_price += 1;
                                 16
                             }
                             "Unknown: reverse queue coverage" => {
@@ -2560,16 +2557,6 @@ pub(crate) fn select(
             if evidence.conditional_book || evidence.pending_dependency.contains(&true) {
                 // A change confined to release cannot affect the comparison
                 // when neither Keep nor any outcome needs that release side.
-                let invariant = !envelope_only && !evidence.conditional_book && c.pending.iter().all(|pending| {
-                    let s = usize::from(pending.side < 0);
-                    if pending.waiting || !evidence.pending_dependency[s] { return true; }
-                    let Some(old) = cut.old[s] else { return false; };
-                    let reverse = cut.old[1-s].map_or(0, |v| v.n)
-                        .max(a[1-s].and_then(|m| m.new).map_or(0, |v| v.n));
-                    let aligned = if s == 0 { c.inventory_lots } else { c.inventory_lots.saturating_neg() };
-                    aligned >= reverse && cut.q.no_hold_service(s, b.px(s, old.k))
-                        && pending.amend.is_none_or(|(px, _)| cut.q.no_hold_service(s, px))
-                });
                 if invariant {
                     evidence.pending_invariant += 1;
                 } else {
@@ -2596,8 +2583,7 @@ pub(crate) fn select(
                             else {
                                 let k = cut.q.supported_anchor(s,px)
                                     .ok_or("Unknown: pending successor anchor")?;
-                                let fee = maker.split_lot(px).ok_or("Unknown: successor fee")?.upper;
-                                Some(Leg { k, n, fee })
+                                Some(Leg { k, n })
                             }
                         } else { None };
                         let side = 1-s;
@@ -2644,17 +2630,7 @@ pub(crate) fn select(
                             integrated.ok_or_else(|| "Unknown: sibling rank support".into())
                         };
                         let applied = conditional(old,successor)?;
-                        let op = if pending.post.is_some() { 0 } else if pending.amend.is_some() { 2 } else { 1 };
-                        let share = m.execution.confirmation_latency.as_ref().and_then(|law| {
-                            let basis = &law.basis[op];
-                            let sent = pending.sent_ns?;
-                            if pending.booked_filled_lots != 0 || sent > c.now_ns
-                                || basis.rejection_source != super::model::ShareSource::OwnAnswers
-                                || !basis.outcome_share_known { return None; }
-                            let origin = if basis.local_samples == 0 { sent } else { pending.decision_ns };
-                            let age = c.now_ns.checked_sub(origin)? as f64 * 1e-9;
-                            law.unanswered_rejection(op, age)
-                        });
+                        let (op, share) = pending_law[s].ok_or("Unknown: pending law missing")?;
                         // A rejected Post never occupied the queue. A rejected
                         // Cancel/Amend retains the original rank law, already
                         // integrated in score. Termination and partial service
@@ -2663,6 +2639,7 @@ pub(crate) fn select(
                             post_mixture(applied,pending.booked_filled_lots,share,
                                 || conditional(Leg { n: 0, ..old },None))
                         } else {
+                            if share == Some(0.) { return Ok(applied); }
                             let (rejected,_)=ranked.ok_or("Unknown: missing predecessor rank law")?;
                             pending_mixture(applied,rejected,share)
                         }
@@ -2717,8 +2694,18 @@ pub(crate) fn select(
             // an economic target, even when no command can be admitted.
             evidence.economic_valued += 1;
             evidence.all_priced.observe(&moments, cut.e.tick);
-            if score.lower > 0. && value > economic_value {
-                economic_value = value;
+            // Rank utility per capital-adjusted second, with raw utility
+            // only as a tie-break. Risk and execution costs are in gain.
+            let Some(rate) = moments.rate.filter(|v| v.is_finite()) else {
+                result.numerical_unresolved = true;
+                result.coverage.refused += 1;
+                row.0[4] = 8;
+                continue;
+            };
+            let objective = (rate, value);
+            let improves = score.lower > 0. && value > 0. && rate > 0.;
+            if improves && objective > economic_objective {
+                economic_objective = objective;
                 result.economic = Some(candidate.clone());
                 evidence.economic_gain_pico = fixed(value);
             }
@@ -2824,7 +2811,6 @@ pub(crate) fn select(
                 fixed(delta)
             } else { None };
             let unresolved = score.lower <= 0. && score.upper > 0.;
-            let improves = score.lower > 0. && value > 0.;
             evidence.positive_cash += u64::from(!moments.bounded && moments.net_cash > moments.keep_cash);
             let positive = moments.net_cash > 0. || moments.net_cash > moments.keep_cash || moments.gain > 0.;
             if positive || evidence.opening.is_some() {
@@ -2855,9 +2841,6 @@ pub(crate) fn select(
                     o.omitted_nonpositive += 1;
                 }
             }
-            // Capital efficiency orders optional refinement only. Missing
-            // diagnostics leave the candidate eligible on the common horizon.
-            let rate = moments.rate.unwrap_or(f64::NEG_INFINITY);
             if let Some(slot) = priced_rate.get_mut(index) { *slot = rate; }
             row.1 = if moments.bounded { None } else {
                 fixed(moments.net_cash).zip(fixed(value)).map(|(cash, gain)| [cash, gain])
@@ -2886,7 +2869,6 @@ pub(crate) fn select(
                             moments.fills[0] + moments.fills[1] - moments.joint,
                             moments.entry_spread,
                             moments.raw_cash - moments.entry_spread,
-                            -moments.fees_paid,
                             -moments.release_cost,
                         ].map(|v| (v * 1e9).round());
                         result.coverage.rejected_opening_nano = (!moments.bounded && scaled.iter()
@@ -2938,14 +2920,14 @@ pub(crate) fn select(
             let duration = (!moments.unobserved_service.contains(&true)
                 && moments.inventory_lot_seconds.is_finite()).then_some(moments.inventory_lot_seconds);
             let v = Valued { candidate, score };
-            if value > best_value
-                || (value == best_value
+            if objective > best_objective
+                || (objective == best_objective
                     && (duration.zip(inventory_time).is_some_and(|(t,prev)| t < prev)
                         || (duration == inventory_time
                             && c.volume_rate.is_some_and(|v| v > 0.)
                             && volume.is_finite() && turnover.is_finite() && turnover > volume)))
             {
-                best_value = value;
+                best_objective = objective;
                 winning = Some((a, moments));
                 evidence.funding = funding.ok().flatten();
                 inventory_time = duration;
@@ -3056,13 +3038,12 @@ pub(crate) fn forecasts(
     surface: &Surface,
     c: &ControlInputs<'_>,
     m: &Model,
-    fee_until_ns: Option<u64>,
     outcome: &mut FillForecastOutcome,
     work: &mut dyn SolverWork,
 ) -> Result<()> {
     work.charge(1)?;
     work.reserve(super::surface::SCRATCH_BYTES)?;
-    let (mut cut, _) = prepare(surface, c, m, outcome.maker_fee, None, fee_until_ns, work, &mut ScanEvidence::default())?;
+    let (mut cut, _) = prepare(surface, c, m, false, work, &mut ScanEvidence::default())?;
     outcome.queue_states = (cut.queue[0].len() * cut.queue[1].len()) as u64;
     let orders = &mut outcome.orders;
     let mut a = [None, None];
@@ -3076,7 +3057,7 @@ pub(crate) fn forecasts(
                     && (cut.q.b.working[s] != Some(order.price_ticks) || k == GRID - 1))
                     .ok_or("unsupported forecast price")?;
                 // The forecast pass reads quantities only, never cash.
-                Some(Move::post(Leg { k, n, fee: 0. }))
+                Some(Move::post(Leg { k, n }))
             }
         };
     }
@@ -3160,7 +3141,7 @@ fn rejected_post_scales_paired_gain_on_the_same_path_population() {
             baseline: Some(RankPages::new(1,2)),
             branches: BranchValues::default(), robust_fifo: [false; 2],
         };
-        let proposal = [Some(Move::post(Leg { k: 0, n: 2, fee: 0.25 })),None];
+        let proposal = [Some(Move::post(Leg { k: 0, n: 2 })),None];
         let mut work = 1000usize;
         let (_, all) = cut.score(proposal, &mut work).unwrap();
         assert_eq!(all.fills, [1.,0.]);
@@ -3198,30 +3179,29 @@ fn opening_post_prices_reverse_service_and_terminal_risk() {
             baseline: Some(RankPages::new(1,2)),
             branches: BranchValues::default(), robust_fifo: [false; 2],
         };
-        let price = |cut: &mut Cut, fee| {
-            let action = [Some(Move::post(Leg { k: 0, n: 1, fee })),None];
+        let price = |cut: &mut Cut| {
+            let action = [Some(Move::post(Leg { k: 0, n: 1 })),None];
             cut.score(action, &mut 1000usize).unwrap()
         };
-        let (interval, score) = price(&mut cut, 0.25);
+        let (interval, score) = price(&mut cut);
         assert!(interval.lower > 0.);
         // One lot of capacity with unit Poisson intensity. Any positive
         // service clears the reverse; zero service pays the sweep.
         let served = 1. - (-1_f64).exp();
-        assert!((score.net_cash - 0.75 * (served * 1.75 - 0.25)).abs() < 1e-14);
+        assert!((score.net_cash - 0.75 * (served * 2.)).abs() < 1e-14);
         assert_eq!(score.keep_cash, 0.);
         assert!((score.remaining - 0.75 * (1. - served)).abs() < 1e-14);
         let audit = candidate_audit(0,[1,1,-1,0],&score,interval,[None,None]);
         assert_eq!(audit.verdict, EconomicVerdict::Eligible);
         assert_eq!(audit.execution_pico.unwrap()[..5],
             [Some(0),None,Some(750_000_000_000),fixed(served),fixed(served)]);
-        assert!(price(&mut cut, 2.).0.upper < 0.);
     });
 }
 
 #[test]
 fn fifo_posterior_and_unidentified_support_use_distinct_economic_values() {
     super::surface::opening_fixture(|q| {
-        let old = Leg { k: 0, n: 1, fee: 0. };
+        let old = Leg { k: 0, n: 1 };
         let mut cut = Cut {
             capital_share: 0.01,
             first: 0, pair_handoff: [[1.;3];3],
@@ -3257,7 +3237,7 @@ fn both_posts_one_post_and_neither_are_priced_on_the_same_path() {
             baseline: Some(RankPages::new(1,2)),
             branches: BranchValues::default(), robust_fifo: [false; 2],
         };
-        let post = Some(Move::post(Leg { k: 0, n: 1, fee: 0. }));
+        let post = Some(Move::post(Leg { k: 0, n: 1 }));
         let price = |cut: &mut Cut, a| cut.score(a, &mut 1000usize).unwrap().1;
         let both = price(&mut cut, [post,post]);
         let bid = price(&mut cut, [post,None]);

@@ -307,22 +307,18 @@ struct QueueFilterSamples {
     reference: (ProbeCost, Moments),
     since: (ProbeCost, Moments),
     measured_share: Option<bool>,
-    /// The Core's filter refusals per tracked order at the last evaluation
-    /// (`ExecutionBelief::filter_refusals`), and their increase since the
-    /// reference was formed, orders that left included.
-    refusals_seen: std::collections::BTreeMap<mm_core::joint::control::OrderKey, u64>,
+    /// (refusals, evaluations) from the same observation of each generation.
+    counts_seen: std::collections::BTreeMap<mm_core::joint::control::OrderKey, (u64, u64)>,
+    /// Cumulative since adoption, including orders that have since left.
     refusals_since: u64,
-    /// The same for the filter evaluations (`ExecutionBelief::filter_counts`).
-    evaluations_seen: std::collections::BTreeMap<mm_core::joint::control::OrderKey, u64>,
 }
 
 static QUEUE_FILTER_SAMPLES: std::sync::Mutex<QueueFilterSamples> = std::sync::Mutex::new(QueueFilterSamples {
     reference: (ProbeCost::EMPTY, Moments::EMPTY),
     since: (ProbeCost::EMPTY, Moments::EMPTY),
     measured_share: None,
-    refusals_seen: std::collections::BTreeMap::new(),
+    counts_seen: std::collections::BTreeMap::new(),
     refusals_since: 0,
-    evaluations_seen: std::collections::BTreeMap::new(),
 });
 
 /// Every expansion refusal the Core reported since this process started,
@@ -342,13 +338,6 @@ static QUEUE_FILTER_EVALUATIONS: std::sync::atomic::AtomicU64 = std::sync::atomi
 /// `QUEUE_FILTER_EVALUATIONS`, for the lifecycle status.
 pub(crate) fn queue_filter_evaluations() -> u64 {
     QUEUE_FILTER_EVALUATIONS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Refusals per evaluation since this process started; None before any
-/// evaluation was reported.
-pub(crate) fn queue_filter_refusal_rate() -> Option<f64> {
-    let evaluations = queue_filter_evaluations();
-    (evaluations > 0).then(|| queue_filter_refusals() as f64 / evaluations as f64)
 }
 
 /// Probes that measured a CPU time per entry since this process started.
@@ -576,18 +565,15 @@ pub(crate) fn queue_filter_budget(
     }
     // Refusals per order: each order's rise since the last evaluation.
     let mut seen = std::collections::BTreeMap::new();
-    let mut evaluated = std::collections::BTreeMap::new();
     let mut risen = 0u64;
     let mut evaluations = 0u64;
     for (key, count, evaluation) in counts {
-        risen = risen.saturating_add(count.saturating_sub(samples.refusals_seen.get(&key).copied().unwrap_or(0)));
-        evaluations = evaluations.saturating_add(
-            evaluation.saturating_sub(samples.evaluations_seen.get(&key).copied().unwrap_or(0)));
-        seen.insert(key, count);
-        evaluated.insert(key, evaluation);
+        let (prior_count, prior_evaluation) = samples.counts_seen.get(&key).copied().unwrap_or_default();
+        risen = risen.saturating_add(count.saturating_sub(prior_count));
+        evaluations = evaluations.saturating_add(evaluation.saturating_sub(prior_evaluation));
+        seen.insert(key, (count, evaluation));
     }
-    samples.refusals_seen = seen;
-    samples.evaluations_seen = evaluated;
+    samples.counts_seen = seen;
     samples.refusals_since = samples.refusals_since.saturating_add(risen);
     QUEUE_FILTER_REFUSALS.fetch_add(risen, std::sync::atomic::Ordering::Relaxed);
     QUEUE_FILTER_EVALUATIONS.fetch_add(evaluations, std::sync::atomic::Ordering::Relaxed);

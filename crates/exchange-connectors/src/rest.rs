@@ -241,8 +241,6 @@ pub enum Query {
     AccountConfig,
     /// Binance `GET /fapi/v1/symbolConfig`: margin type and auto-add margin.
     SymbolConfig,
-    /// Binance `GET /fapi/v1/commissionRate`: the account's actual rates.
-    Commission,
     /// Binance `GET /fapi/v1/time`.
     ServerTime,
     /// Binance `GET /fapi/v1/openAlgoOrders`: the symbol's open conditional
@@ -453,10 +451,6 @@ impl Client {
             Query::SymbolConfig => {
                 params.insert("symbol".into(), symbol.into());
                 ("GET", "/fapi/v1/symbolConfig", true)
-            }
-            Query::Commission => {
-                params.insert("symbol".into(), symbol.into());
-                ("GET", "/fapi/v1/commissionRate", true)
             }
             Query::ServerTime => ("GET", "/fapi/v1/time", false),
             Query::OpenAlgoOrders => {

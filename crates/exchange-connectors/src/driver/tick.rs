@@ -1,0 +1,537 @@
+use super::*;
+
+fn is_maker_write(intent: &mm_core::engine::Intent) -> bool {
+    use mm_core::joint::control::Action;
+    matches!(intent.command.action, Action::Post { .. } | Action::Amend { .. })
+}
+
+impl Driver {
+    pub(crate) fn tick_with_ingress(
+        &mut self,
+        engine: &mut Engine,
+        session: &mut Session,
+        allow_new_risk: bool,
+    ) -> Result<Option<crate::execution::DispatchOutcome>> {
+        if !self.hold_bound {
+            let hold = self.hold.clone();
+            engine.set_before_fact(std::sync::Arc::new(move || hold.hold()));
+            self.hold_bound = true;
+        }
+        self.note_command_session(engine)?;
+        self.reads.collect_abandoned(engine)?;
+        let protection_ready = self.protect_requests(engine)?;
+        if self.dispatch.is_none()
+            && !self.protection.write_pending()
+            && self.last_renew.elapsed().as_millis() >= u128::from(self.config.lease_ms / 3)
+        {
+            let sample = self.clock.fencing_sample()?;
+            let lease = self.authority.renew(
+                &self.config.owner,
+                self.term,
+                &sample,
+                self.config
+                    .lease_ms
+                    .checked_mul(1000000)
+                    .ok_or("lease overflow")?,
+            )?;
+            // What was left of the lease when it was renewed, at the clock's
+            // upper bound (the bound the renewal itself checks against).
+            self.lease_margins.push(self.lease_until_ns.saturating_sub(sample.upper_ns));
+            self.lease_until_ns = lease.valid_until_ns;
+            self.last_renew = Instant::now();
+        }
+        let timestamp = crate::rest::system_wall_ms()?;
+        // A bounded worker owns the sending lock while its HTTP request is
+        // in flight. It must not also suspend canonical timeout, clock-result
+        // or health processing. Only starting another authority-bound request
+        // waits for that lock; a finished clock measurement is always polled.
+        let mutation_inflight = self.mutation_inflight();
+        self.check_clock(
+            engine,
+            session,
+            Instant::now(),
+            timestamp,
+            self.public_ready() && !mutation_inflight,
+        )?;
+        let now = self.clock.now_ns()?;
+        for id in engine.state().expired_attempts(now) {
+            // The active writer may already hold a timely answer. Its
+            // bounded poll below owns both completion and timeout.
+            if self.dispatch.iter().chain(self.sent_leg.iter()).chain(self.staged_leg.iter()).any(|task| task.command_id() == id) {
+                continue;
+            }
+            engine.apply(mm_core::engine::Event::Timeout { command_id: id })?;
+        }
+        if mutation_inflight {
+            session.refresh_health(engine, now)?;
+        }
+        if self.protection.pending_write_kind() == Some(Kind::Deadman)
+            && (self.config.emergency_only
+                || engine.state().renewal_health_deadline(
+                    now,
+                    u64::try_from(self.client.timeout().as_nanos())
+                        .map_err(|_| "deadman timeout overflow")?,
+                    true,
+                )?.is_none())
+        {
+            self.protection.cancel_unsent();
+        }
+        // Apply an early answer before granting the still-unsent peer.
+        // A clean ACK may preserve its valuation. A fill or rejection cannot.
+        if let Some(first) = &mut self.sent_leg && let Some(outcome) = first.poll(engine)? {
+            self.send_trace = Some(first.trace());
+            self.sent_leg = None;
+            if let Some(peer)=&self.dispatch { peer.bind_peer(None); }
+            self.revalidate_pending(engine, session)?;
+            return Ok(Some(outcome));
+        }
+        if self.dispatch.is_some() {
+            self.revalidate_pending(engine, session)?;
+        }
+        if let Some(task) = &mut self.dispatch {
+            if let Some(outcome) = task.poll(engine)? {
+                self.send_trace = Some(task.trace());
+                self.dispatch = self.staged_leg.take();
+                if let Some(peer)=&self.dispatch {
+                    // No successful first handoff. Retire its paused peer
+                    // through the ordinary not-sent receipt path.
+                    peer.cancel_unsent();
+                    self.hold.bind(peer);
+                }
+                return Ok(Some(outcome));
+            }
+            if self.sent_leg.is_some() || self.config.emergency_only
+                || Self::prepared_sibling(engine.state(), task, now).is_none()
+            {
+                return Ok(None);
+            }
+            // The WS writer has released its authority guard, journaled
+            // Sent and found no answer. Keep its waiter, never resend it.
+            self.sent_leg = self.dispatch.take();
+        }
+        if let Some(first) = &self.sent_leg
+            && (self.config.emergency_only || Self::prepared_sibling(engine.state(), first, now).is_none())
+        {
+            return Ok(None);
+        }
+        let accounting_policy = self.accounting_policy(engine.state())?;
+        let time = accounting_policy.range(timestamp)?;
+        if self.bootstrap_proof.is_none() {
+            let proof = crate::bootstrap::prepare(
+                engine, &self.config.bootstrap, time,
+            )?;
+            crate::bootstrap::commit(engine, &proof)?;
+            self.bootstrap_proof = Some(proof);
+        }
+        self.bootstrap_proof.as_ref().ok_or("bootstrap proof absent")?.ensure_windows(engine, time)?;
+        if !self.initial_clock_verified {
+            return Ok(None);
+        }
+        if time.lower_ms < engine.state().requests.budget.blocked_until_ms
+            && !self.protection.write_pending()
+        {
+            return Ok(None);
+        }
+        if engine.state().requests.budget.has_retirable_requests(time)? {
+            engine.apply(mm_core::engine::Event::RetireRequests { time })?;
+        }
+        let now = self.clock.now_ns()?;
+        // Protection has its own one-slot worker and never waits for a slow
+        // recovery read. Completion is committed only by this writer.
+        let next_id = engine.state().next_command_id()?;
+        // Feed health is derived from committed facts when a frame is
+        // applied; a recovery committed between frames leaves it describing
+        // the account before it. Derive it now, so the scheduler and the
+        // kernel's own checks judge the same health.
+        if !self.protection.write_pending() {
+            session.refresh_health(engine, now)?;
+        }
+        // A pending protective write holds this process's sending lock. Reacquiring
+        // that lock would mistake our own valid write for watchdog failure;
+        // no new request is admitted until its completion below is collected.
+        let protection_pending = self.protection.write_pending();
+        let watchdog_ready = !protection_pending
+            && match self.watchdog_ready() {
+                Ok(()) => true,
+                Err(reason) => {
+                    if self.watchdog_seen && !engine.state().halted.contains("watchdog_unavailable") {
+                        eprintln!("watchdog unavailable: {reason}");
+                    }
+                    false
+                }
+            };
+        self.watchdog_check = (!protection_pending && !self.config.emergency_only)
+            .then_some((now, watchdog_ready));
+        // A watchdog seen ready again lets the next complete reconciliation
+        // release a `watchdog_unavailable` latched by a transient miss; one
+        // that stays unavailable keeps it, and with it every new risk off.
+        session.set_clear_watchdog_halt_on_reconcile(watchdog_ready && !self.config.emergency_only);
+        if watchdog_ready && !self.config.emergency_only {
+            self.watchdog_seen = true;
+        } else if !watchdog_ready
+            && !protection_pending
+            && self.watchdog_seen
+            && !engine.state().halted.contains("watchdog_unavailable")
+        {
+            // A lost independent protector freezes risk and lets the existing
+            // deadman expire. The same loop keeps cancel/reconcile available.
+            engine.apply(mm_core::engine::Event::Trip {
+                reason: "watchdog_unavailable".into(),
+            })?;
+        }
+        let protective_write = if let Some(kind) = self.protection.pending_write_kind() {
+            Some(kind)
+        } else {
+            match engine.next_work(now, next_id)? {
+                Work::RenewDeadman
+                    if watchdog_ready
+                        && now >= self.renewal_deferred_until_ns
+                        && self.renewal_fits_health(engine, now)? =>
+                {
+                    Some(Kind::Deadman)
+                }
+                Work::CancelAllVenue { algo }
+                    if !engine.state().pending_commands().any(|(id, intent)| {
+                            self.route_ready(intent) && engine.state().safety_sendable(id, now)
+                        }) =>
+                {
+                    Some(if algo { Kind::CancelAllAlgoOrders } else { Kind::CancelAllOrders })
+                }
+                _ => None,
+            }
+        };
+        if let Some(kind) = protective_write {
+            self.poll_protection(engine, session, kind, time, timestamp)?;
+            return Ok(None);
+        }
+        // Safe exit outranks recovery: a prepared cancel/reduce is sent, and
+        // the kernel's next emergency step is journaled, before account reads.
+        if self.safe_exit(engine, session, now, time, timestamp)? {
+            return Ok(None);
+        }
+        if self.verify_identities(engine, session, now, time, timestamp)? {
+            return Ok(None);
+        }
+        if let Some(required_after) = engine.state().reduce_reconciliation_required_after()
+            && (self.refresh.is_some() || self.recovery.as_ref().is_some_and(|cycle| {
+                cycle.started_ns() <= required_after
+            }))
+        {
+            self.note_abandoned_in_flight(engine, "reduction refusal requires a later full reconciliation");
+            self.reads.abandon(engine)?;
+            self.recovery = None;
+            self.refresh = None;
+            self.full_required = true;
+        }
+        let private_ready = engine
+            .state()
+            .source_sequences
+            .contains_key("private/transport");
+        let book_usable = recovery_book_usable(engine.state(), now);
+        if private_ready && book_usable {
+            let interval = self
+                .config
+                .recovery
+                .refresh_ms
+                .checked_mul(1_000_000)
+                .ok_or("recovery interval overflow")?;
+            // Trip already invalidates health. Persistent operational halts
+            // (shutdown/takeover) must not cause an endless recovery loop after
+            // a successful account check and starve the safety continuation.
+            let due = engine.state().health.is_none()
+                || session.account_update_pending()
+                || now.saturating_sub(self.last_recovery_ns) >= interval;
+            if self.recovery.is_none() && self.refresh.is_none() {
+                match self.next_cycle(engine, session, now, due)? {
+                    Some(Cycle::Full { read_rules }) => {
+                        self.recovery = Some(crate::auto_recovery::Recovery::new(
+                            session,
+                            self.config.recovery.clone(),
+                            now,
+                            timestamp,
+                            read_rules,
+                        )?);
+                        self.last_full_started_ns = Some(now);
+                        self.note_recovery(engine, crate::runlog::Reason::RecoveryStarted);
+                    }
+                    Some(Cycle::Light(start)) => {
+                        self.refresh = Some(crate::auto_recovery::Refresh::new(
+                            self.config.recovery.clone(),
+                            now,
+                        ));
+                        self.last_light = Some(start);
+                        self.note_refresh(engine, crate::runlog::Reason::RecoveryStarted, None);
+                    }
+                    None => {}
+                }
+            }
+            if self.recovery.is_some() || self.refresh.is_some() {
+                let mut io = RecoveryTransport {
+                    accounting: self.accounting_policy(engine.state())?,
+                    client: &self.client,
+                    credentials: &self.credentials,
+                    authority: &self.authority,
+                    config: &self.config,
+                    term: self.term,
+                    clock: &self.clock,
+                    maximum_bytes: self.maximum_bytes,
+                    proof: self.bootstrap_proof.as_ref().ok_or("bootstrap proof absent")?,
+                    reads: &mut self.reads,
+                    commands: self.command_io.clone(),
+                    command_sending: self.command_sending.is_some(),
+                };
+                if let Some(mut refresh) = self.refresh.take() {
+                    let progress = match refresh.step(engine, session, &mut io) {
+                        Ok(progress) => progress,
+                        Err(reason)
+                            if reason == crate::service::READ_PENDING
+                                || budget_refused(&reason) =>
+                        {
+                            self.refresh = Some(refresh);
+                            return Ok(None);
+                        }
+                        Err(reason) if recovery_cycle_failed(&reason) => {
+                            // Nothing was renewed; the next light refresh
+                            // retries while the current grant lasts.
+                            self.reads.abandon(engine)?;
+                            self.note_refresh(
+                                engine,
+                                crate::runlog::Reason::RecoveryAbandoned,
+                                Some(&reason),
+                            );
+                            return Ok(None);
+                        }
+                        Err(reason) => return Err(reason),
+                    };
+                    match progress {
+                        crate::auto_recovery::RefreshProgress::Pending => {
+                            self.refresh = Some(refresh)
+                        }
+                        crate::auto_recovery::RefreshProgress::Retry => {
+                            // A periodic wave can overlap a private order
+                            // or balance acknowledgement after the last
+                            // booking. That cursor change need not book cash.
+                            // Allow the same one-shot retry after that
+                            // conflict, never a retry of the retry. The
+                            // settled predicate and virtual debt still apply.
+                            if let Some(start) = self.last_light.as_mut()
+                                && start.booking.is_some()
+                                && matches!(start.reason, LightReason::Booked | LightReason::Periodic)
+                            {
+                                start.reason = LightReason::Conflicted;
+                            }
+                            // The account pair can disagree while other
+                            // requests from this wave are still in flight.
+                            self.reads.abandon(engine)?;
+                            self.note_refresh(engine, crate::runlog::Reason::RecoveryAbandoned,
+                                Some("account activity during light refresh; retry on fresh reads"));
+                        }
+                        crate::auto_recovery::RefreshProgress::Renewed => {
+                            crate::stage_marks::stamp(crate::stage_marks::Mark::Reconciled);
+                            self.last_recovery_ns = now;
+                            self.note_refresh(
+                                engine,
+                                crate::runlog::Reason::RecoveryCompleted,
+                                None,
+                            );
+                        }
+                        crate::auto_recovery::RefreshProgress::Escalate(reason) => {
+                            self.reads.abandon(engine)?;
+                            self.full_required = true;
+                            self.last_recovery_ns = 0;
+                            self.note_refresh(
+                                engine,
+                                crate::runlog::Reason::RecoveryAccountChanged,
+                                Some(&reason),
+                            );
+                        }
+                    }
+                    return Ok(None);
+                }
+                let mut recovery = self.recovery.take().ok_or("recovery absent")?;
+                let progress = match recovery.step(engine, session, &mut io) {
+                    Ok(progress) => progress,
+                    Err(reason)
+                        if reason == crate::service::READ_PENDING || budget_refused(&reason) =>
+                    {
+                        self.recovery = Some(recovery);
+                        return Ok(None);
+                    }
+                    Err(reason) if recovery_cycle_failed(&reason) => {
+                        // The cycle's reads are incomplete: nothing of it was
+                        // committed and the account stays as locked as it
+                        // was. A read still in flight is abandoned (its
+                        // attempt stays unresolved). Retried after the same
+                        // growing delay as an account change, and bounded
+                        // by the same halt; a fatal stop here would leave
+                        // resting orders to the venue countdown.
+                        // Nothing was learned about the account: whether a
+                        // full cycle is required is as it was before.
+                        self.reads.abandon(engine)?;
+                        self.last_recovery_ns = 0;
+                        let limit = self.backoff.changed(now, &self.config)?;
+                        self.note_recovery_failed(engine, &reason);
+                        if limit && !engine.state().halted.contains(RECOVERY_NOT_CONVERGING_HALT) {
+                            engine.apply(mm_core::engine::Event::Trip {
+                                reason: RECOVERY_NOT_CONVERGING_HALT.into(),
+                            })?;
+                        }
+                        return Ok(None);
+                    }
+                    Err(reason) => return Err(reason),
+                };
+                match progress {
+                    crate::auto_recovery::Progress::Pending => self.recovery = Some(recovery),
+                    crate::auto_recovery::Progress::Recovered => {
+                        self.last_recovery_ns = now;
+                        self.backoff.recovered();
+                        self.full_required = false;
+                        crate::stage_marks::stamp(crate::stage_marks::Mark::Reconciled);
+                        self.note_recovery(engine, crate::runlog::Reason::RecoveryCompleted);
+                    }
+                    crate::auto_recovery::Progress::PrivateActivity
+                        if !self.full_required
+                            && crate::auto_recovery::refresh_refusal(
+                                engine.state(), session, &self.config.recovery, now,
+                            ).is_ok() =>
+                    {
+                        // A scheduled history check overlapped an ordinary
+                        // execution. No new proof, no change to its expiry,
+                        // and no evidence that the account failed to converge.
+                        self.reads.abandon(engine)?;
+                        self.last_recovery_ns = 0;
+                        self.note_recovery_failed(engine, "private activity during scheduled full recovery");
+                    }
+                    crate::auto_recovery::Progress::PrivateActivity
+                    | crate::auto_recovery::Progress::AccountChanged => {
+                        self.reads.abandon(engine)?;
+                        // Retried after a growing delay, not at once: a
+                        // difference that persists (e.g. an order the venue
+                        // closed without a record recovery can read) would
+                        // otherwise rerun every cycle without pause.
+                        self.last_recovery_ns = 0;
+                        self.full_required = true;
+                        let limit = self.backoff.changed(now, &self.config)?;
+                        self.note_recovery(engine, crate::runlog::Reason::RecoveryAccountChanged);
+                        if limit && !engine.state().halted.contains(RECOVERY_NOT_CONVERGING_HALT) {
+                            engine.apply(mm_core::engine::Event::Trip {
+                                reason: RECOVERY_NOT_CONVERGING_HALT.into(),
+                            })?;
+                        }
+                    }
+                }
+                return Ok(None);
+            }
+        }
+        if self.config.emergency_only
+            && engine.state().pending_commands().any(|(_, i)| {
+                i.status == mm_core::engine::CommandStatus::Prepared
+                    && is_maker_write(i)
+            })
+        {
+            return Err("watchdog cannot submit risk-increasing commands".into());
+        }
+        let safety_command = self.next_safety_command(engine.state(), now);
+        let id = engine.state().next_command_id()?;
+        let work = safety_command.map_or_else(
+            || engine.next_work(now, id),
+            |command_id| Ok(mm_core::engine::Work::Submit { command_id }),
+        )?;
+        match work {
+            mm_core::engine::Work::Submit { command_id } => {
+                // Health may be refreshed, the intent expiry cannot.
+                // Retire this unattempted command even if the route is down.
+                let timeout_ns = u64::try_from(self.client.timeout().as_nanos())
+                    .map_err(|_| "command timeout overflow")?;
+                let checked = self.clock.now_ns()?;
+                // No state mutation until withdrawal or dispatch. Look up the
+                // intent once here. Dispatch rechecks against its own send clock.
+                let intent = engine.state().commands.get(&command_id);
+                if intent.is_some_and(|i| i.no_delivery_window(checked, timeout_ns)) {
+                    self.withdraw_command(engine, command_id, checked, Some(timeout_ns))?;
+                    return Ok(None);
+                }
+                if intent.is_some_and(|i| !self.route_ready(i)) {
+                    return Ok(None);
+                }
+                let increases_risk = intent.is_some_and(is_maker_write);
+                if increases_risk && crate::session::quote_read_only() {
+                    self.withdraw_command(engine, command_id, checked, None)?;
+                    return Ok(None);
+                }
+                let (timestamp, time) = if increases_risk {
+                    let send_clock_ns = self.clock.now_ns()?;
+                    let timestamp = crate::rest::system_wall_ms()?;
+                    let time = accounting_policy.range(timestamp)?;
+                    let state = engine.state();
+                    let endpoint = "/fapi/v1/time";
+                    let clock_covers_send = !state.authority_faults.contains_key(endpoint)
+                        && state
+                            .authority_sources
+                            .get(endpoint)
+                            .and_then(|proof| proof.request_accounting_range(send_clock_ns))
+                            .is_some_and(|range| {
+                                range.lower_ms <= time.lower_ms && time.upper_ms <= range.upper_ms
+                            });
+                    if !allow_new_risk || !watchdog_ready || !protection_ready || !clock_covers_send
+                    {
+                        return Ok(None);
+                    }
+                    (timestamp, time)
+                } else {
+                    (timestamp, time)
+                };
+                match self.start_dispatch(engine, session, command_id, time, timestamp) {
+                    Ok(()) => {}
+                    // Shared usage can change between selection and Attempt.
+                    // Only an unadmitted command can wait for a fresh check.
+                    Err(reason) if budget_refused(&reason)
+                        && engine.state().commands.get(&command_id).is_some_and(|intent|
+                            intent.status == mm_core::engine::CommandStatus::Prepared) => {
+                        return Ok(None);
+                    }
+                    Err(reason) => {
+                        if reason != crate::execution::WRITE_NOT_COVERED {
+                            return Err(reason);
+                        }
+                        // Signing preparation can consume the last slack.
+                        // Refresh only if a still-prepared intent can benefit.
+                        let checked = self.clock.now_ns()?;
+                        if let Some(intent) = engine.state().commands.get(&command_id)
+                            && intent.status == mm_core::engine::CommandStatus::Prepared
+                        {
+                            if intent.no_delivery_window(checked, timeout_ns) {
+                                self.withdraw_command(engine, command_id, checked, Some(timeout_ns))?;
+                            } else {
+                                self.last_recovery_ns = 0;
+                            }
+                        }
+                    }
+                }
+                Ok(None)
+            }
+            mm_core::engine::Work::ProtectiveCancel { plan, expires_ns } => {
+                engine.apply(mm_core::engine::Event::Prepare {
+                    origin:mm_core::engine::CommandOrigin::Protective,
+                    plan,
+                    now_ns: now,
+                    expires_ns,
+                })?;
+                Ok(None)
+            }
+            mm_core::engine::Work::ExpireUnsent { at_ns } => {
+                engine.apply(mm_core::engine::Event::ExpireUnsent { now_ns: at_ns })?;
+                Ok(None)
+            }
+            mm_core::engine::Work::Withdraw { command_id } => {
+                self.withdraw_command(engine, command_id, now, None)?;
+                Ok(None)
+            }
+            mm_core::engine::Work::Emergency { plan, .. } if !plan.commands.is_empty() => {
+                self.plan_exit(engine, now)?;
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+}
