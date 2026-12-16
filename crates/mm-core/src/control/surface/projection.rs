@@ -9,7 +9,7 @@ use crate::control::{
 use std::sync::Arc;
 
 impl Sample {
-    pub(super) fn alternate(&self, law: &MarketLaw, [lag, h, r]: [u64; 3]) -> Result<Self> {
+    pub(super) fn alternate(&self, law: &MarketLaw, [lag, h, r]: [u64; 3]) -> Result<(Self,[f64;2])> {
         let mut row = self.clone();
         row.lag = lag;
         row.h = h;
@@ -20,14 +20,15 @@ impl Sample {
             law.channel_for_aggressor(1)?,
             law.channel_for_aggressor(-1)?,
         ];
-        row.x = row.projected_coordinates(
+        let (x,flow) = row.projected_coordinates(
             law,
             &self.origin_basis,
             condition::moments(law)?,
             directions,
         )?;
+        row.x = x;
         row.start.qr.copy_from_slice(&row.x[..5]);
-        Ok(row)
+        Ok((row,flow))
     }
 
     fn projected_coordinates(
@@ -36,7 +37,7 @@ impl Sample {
         basis: &[u8; 32],
         moments: MarkMoments,
         directions: [usize; 2],
-    ) -> Result<X> {
+    ) -> Result<(X,[f64;2])> {
         if &self.origin_basis != basis {
             return Err("unreconstructable path memory".into());
         }
@@ -55,7 +56,8 @@ impl Sample {
         x[..5].copy_from_slice(&condition::coordinates(
             counts, self.lag, self.h, moments, directions, imbalance,
         )?);
-        Ok(x)
+        let [buy,sell] = directions;
+        Ok((x,[sell,buy].map(|i| counts[1][i]*moments.lots[i])))
     }
 }
 
@@ -95,7 +97,7 @@ impl Surface {
         let project = |row: &mut Sample| {
             let x = row.projected_coordinates(law, &basis, moments, directions);
             row.projected = x.is_ok();
-            if let Ok(x) = x {
+            if let Ok((x,_)) = x {
                 row.x = x;
             }
         };
@@ -149,7 +151,7 @@ fn queue_change_during_packet_freezes_its_own_origin_once() {
             book.clone(),
             Some(((8, 2, 8), queue)),
             vec![vec![0.]; 2],
-            &law,
+            &law, 0,
             |s, _| Some(book.depth[s]),
         );
     }
@@ -181,7 +183,7 @@ fn short_prior_clock_can_restart_while_long_primary_is_covered() {
             book,
             Some(((h, 2, h), None)),
             vec![vec![0.]; 2],
-            &law,
+            &law, 0,
             |_, _| Some(2),
         );
     }

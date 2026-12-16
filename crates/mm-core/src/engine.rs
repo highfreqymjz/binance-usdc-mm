@@ -3925,7 +3925,8 @@ impl State {
                     Some((clocks, memory))
                 })();
                 let (clocks, memory) = origin.unzip();
-                self.surface.observe_clocks(b, clocks, memory.unwrap_or_default(), &inputs.model.market, |side, tick| {
+                self.surface.observe_clocks(b, clocks, memory.unwrap_or_default(), &inputs.model.market,
+                    self.ledger.position / inputs.book.units.lot, |side, tick| {
                     let book = &inputs.book;
                     let coverage = book.coverage.as_ref()?;
                     let price = tick.checked_mul(book.units.tick)?;

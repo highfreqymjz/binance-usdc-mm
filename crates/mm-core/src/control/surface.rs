@@ -636,7 +636,7 @@ impl Surface {
     pub fn observe(&mut self, b: BookCut, origin: Option<(u64,u64,u64)>,
         memory: Vec<Vec<f64>>, law: &super::model::MarketLaw,
         quantity: impl Fn(usize,i64) -> Option<i64>) {
-        self.observe_clocks(b,origin.map(|t| (t,None)),memory,law,quantity);
+        self.observe_clocks(b,origin.map(|t| (t,None)),memory,law,0,quantity);
     }
     pub(crate) fn observe_clocks(
         &mut self,
@@ -644,6 +644,7 @@ impl Surface {
         origin: Option<((u64, u64, u64),Option<[u64;3]>)>,
         origin_memory: Vec<Vec<f64>>,
         law: &super::model::MarketLaw,
+        inventory: i64,
         quantity: impl Fn(usize, i64) -> Option<i64>,
     ) {
         if b.at == 0 || b.at <= self.last.at {
@@ -749,16 +750,26 @@ impl Surface {
                 midpoint: [false; 2],
                 exit_arrival: false,
             };
+            // Select the horizon before reading any level. A longer service
+            // horizon changes both the reachable boundary and the inventory
+            // reference. Reusing packet slots would freeze depth at a different price.
+            if let Some(clock) = extra {
+                let Ok((mut other,flow)) = sample.alternate(law,clock) else {
+                    self.timeline.frame(&b,seen);
+                    self.active = active;
+                    self.last = b;
+                    return;
+                };
+                let mut projected = b.clone();
+                projected.bind_structure(flow,inventory);
+                other.start.structure = projected.structure;
+                sample = other;
+                self.additional_labels = self.additional_labels.saturating_add(1);
+            }
             sample.depth(b.at, &mut at_price);
             sample.advance(b.at, &b);
-            if primary {
-                starts.push(sample);
-                self.started = self.started.saturating_add(1);
-            } else if let Some(other)=extra.and_then(|clock|sample.alternate(law,clock).ok()) {
-                starts.push(other);
-                self.additional_labels = self.additional_labels.saturating_add(1);
-                self.started = self.started.saturating_add(1);
-            }
+            starts.push(sample);
+            self.started = self.started.saturating_add(1);
         }
         self.timeline.frame(&b,seen);
         self.active = active;

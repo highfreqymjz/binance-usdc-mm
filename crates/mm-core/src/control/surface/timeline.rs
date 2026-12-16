@@ -246,7 +246,7 @@ impl Timeline {
         {
             return Some(view.row.clone());
         }
-        let mut row = r.alternate(self.law.as_deref()?, key).ok()?;
+        let (mut row,_) = r.alternate(self.law.as_deref()?, key).ok()?;
         row.start.structure = b.structure;
         row.start.fee_distance = b.fee_distance;
         row.start.working = working;
