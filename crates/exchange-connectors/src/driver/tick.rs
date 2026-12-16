@@ -439,24 +439,13 @@ impl Driver {
         )?;
         match work {
             mm_core::engine::Work::Submit { command_id } => {
-                // Health may be refreshed, the intent expiry cannot.
-                // Retire this unattempted command even if the route is down.
-                let timeout_ns = u64::try_from(self.client.timeout().as_nanos())
-                    .map_err(|_| "command timeout overflow")?;
-                let checked = self.clock.now_ns()?;
-                // No state mutation until withdrawal or dispatch. Look up the
-                // intent once here. Dispatch rechecks against its own send clock.
                 let intent = engine.state().commands.get(&command_id);
-                if intent.is_some_and(|i| i.no_delivery_window(checked, timeout_ns)) {
-                    self.withdraw_command(engine, command_id, checked, Some(timeout_ns))?;
-                    return Ok(None);
-                }
                 if intent.is_some_and(|i| !self.route_ready(i)) {
                     return Ok(None);
                 }
                 let increases_risk = intent.is_some_and(is_maker_write);
                 if increases_risk && crate::session::quote_read_only() {
-                    self.withdraw_command(engine, command_id, checked, None)?;
+                    self.withdraw_command(engine, command_id, self.clock.now_ns()?)?;
                     return Ok(None);
                 }
                 let (timestamp, time) = if increases_risk {
@@ -494,17 +483,13 @@ impl Driver {
                         if reason != crate::execution::WRITE_NOT_COVERED {
                             return Err(reason);
                         }
-                        // Signing preparation can consume the last slack.
-                        // Refresh only if a still-prepared intent can benefit.
+                        // Expired intents follow the normal ExpireUnsent path.
                         let checked = self.clock.now_ns()?;
-                        if let Some(intent) = engine.state().commands.get(&command_id)
-                            && intent.status == mm_core::engine::CommandStatus::Prepared
+                        if engine.state().commands.get(&command_id).is_some_and(|intent|
+                            intent.status == mm_core::engine::CommandStatus::Prepared
+                                && checked < intent.expires_ns)
                         {
-                            if intent.no_delivery_window(checked, timeout_ns) {
-                                self.withdraw_command(engine, command_id, checked, Some(timeout_ns))?;
-                            } else {
-                                self.last_recovery_ns = 0;
-                            }
+                            self.last_recovery_ns = 0;
                         }
                     }
                 }
@@ -524,7 +509,7 @@ impl Driver {
                 Ok(None)
             }
             mm_core::engine::Work::Withdraw { command_id } => {
-                self.withdraw_command(engine, command_id, now, None)?;
+                self.withdraw_command(engine, command_id, now)?;
                 Ok(None)
             }
             mm_core::engine::Work::Emergency { plan, .. } if !plan.commands.is_empty() => {

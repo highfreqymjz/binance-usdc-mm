@@ -501,22 +501,6 @@ impl Intent {
         self.decision_certificate.is_some()
     }
 
-    /// Positive waiting time before handoff, with the whole network
-    /// timeout reserved strictly inside the immutable intent deadline.
-    pub fn admission_slack(deadline_ns: u64, now_ns: u64, timeout_ns: u64) -> Option<u64> {
-        deadline_ns.checked_sub(now_ns)?
-            .checked_sub(timeout_ns)?
-            .checked_sub(1)
-            .filter(|slack| *slack > 0)
-    }
-
-    pub fn no_delivery_window(&self, now_ns: u64, timeout_ns: u64) -> bool {
-        self.status == CommandStatus::Prepared && self.is_ordinary()
-            && self.attempted_ns.is_none() && self.sent_ns.is_none()
-            && timeout_ns > 0
-            && Self::admission_slack(self.expires_ns, now_ns, timeout_ns).is_none()
-    }
-
     /// The request-cost kind its Attempt is admitted under
     /// (`ManagedRequests::command_costs`): an ordinary cancel is a ws-fapi
     /// `order.cancel` ("ws_cancel", the WebSocket API's own weight), a
@@ -1121,8 +1105,7 @@ pub enum EventOf<C, M, D, R, F> {
     /// lapsed, or a prepared quote that no longer passes exchange eligibility.
     WithdrawUnsent {
         command_id: u64,
-        /// Present only when an immutable delivery deadline forces
-        /// withdrawal. Recheck the actual time inequality during replay.
+        /// Legacy WAL only. New withdrawals never reserve a reply timeout.
         #[serde(skip_serializing_if = "Option::is_none")]
         delivery_timeout_ns: Option<u64>,
         now_ns: u64,
@@ -4162,10 +4145,10 @@ impl Engine {
         self.taken_commands
     }
     pub fn withdraw_unsent(
-        &mut self, command_id: u64, now_ns: u64, delivery_timeout_ns: Option<u64>,
+        &mut self, command_id: u64, now_ns: u64,
     ) -> Result<u64> {
         self.apply(Event::WithdrawUnsent {
-            delivery_timeout_ns,
+            delivery_timeout_ns: None,
             command_id,
             now_ns,
             check_command_evidence: true,

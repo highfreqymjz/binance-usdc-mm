@@ -36,10 +36,10 @@ impl Driver {
     }
 
     pub(super) fn withdraw_command(
-        &self, engine: &mut Engine, command_id: u64, now: u64, timeout_ns: Option<u64>,
+        &self, engine: &mut Engine, command_id: u64, now: u64,
     ) -> Result<()> {
         use crate::runlog::{Category, Event, Reason};
-        let sequence = engine.withdraw_unsent(command_id, now, timeout_ns)?;
+        let sequence = engine.withdraw_unsent(command_id, now)?;
         // An invalidated sibling can leave the opposite side uncovered.
         // Re-enter the scheduler on the current cut without waiting for
         // more market data. Never replay the withdrawn command.
@@ -81,7 +81,7 @@ impl Driver {
                 | (Action::Cancel{..},Action::Cancel{..}));
             (compatible && head.is_ordinary() && head.created_ns == peer.created_ns
                 && self.route_ready(peer)
-                && !peer.no_delivery_window(self.clock.now_ns().ok()?,self.client.timeout().as_nanos().try_into().ok()?))
+                && self.clock.now_ns().ok()? < peer.expires_ns)
                 .then_some(peer.command.id)
         })();
         let mut dispatch = crate::execution::AsyncDispatch::start(

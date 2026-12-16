@@ -1134,7 +1134,11 @@ impl State {
                 // protective cancel is pending (Tokyo 06:13 UTC: stale feed
                 // right after a decision); refusing that stopped the Trader.
                 let reason = if let Some(timeout) = delivery_timeout_ns {
-                    if !intent.no_delivery_window(*now_ns, *timeout) {
+                    // Replay the former strict slack rule only for old WAL records.
+                    if intent.status != CommandStatus::Prepared || !intent.is_ordinary()
+                        || intent.attempted_ns.is_some() || intent.sent_ns.is_some() || *timeout == 0
+                        || intent.expires_ns.saturating_sub(*now_ns) > timeout.saturating_add(1)
+                    {
                         return Err("invalid delivery deadline withdrawal".into());
                     }
                     format!("delivery window exhausted before Attempt: expires_ns={} now_ns={now_ns} timeout_ns={timeout}", intent.expires_ns)

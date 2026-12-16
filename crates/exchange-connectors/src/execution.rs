@@ -421,15 +421,13 @@ fn refusal(command_id: u64, evidence: String, rejection_rule: Option<String>) ->
     }
 }
 
-/// `AsyncDispatch::start` refused before admitting anything: the write,
-/// admitted now, could outlive its intent or the account health a post or
-/// amend rests on (`write_deadline`). Not sending is the safe direction.
+/// The command cannot be handed off under its current authority.
 pub(crate) const WRITE_NOT_COVERED: &str = "intent cannot cover asynchronous bounded write";
 
-/// The time by which a write of the prepared command `id` must complete:
+/// Exclusive socket handoff deadline for command `id`:
 /// its intent's expiry and, for a post or amend, every account health
 /// deadline.
-pub(crate) fn write_deadline(state: &mm_core::engine::State, id: u64) -> Result<u64> {
+fn write_deadline(state: &mm_core::engine::State, id: u64, rest_reserve_ns: u64) -> Result<u64> {
     let intent = state.commands.get(&id).ok_or("missing durable command")?;
     let mut deadline = intent.expires_ns;
     if matches!(
@@ -449,21 +447,7 @@ pub(crate) fn write_deadline(state: &mm_core::engine::State, id: u64) -> Result<
         .min()
         .ok_or("no write deadline")?;
     }
-    Ok(deadline)
-}
-
-/// The wire must have its full timeout strictly before the cut expires.
-/// Only the wait for admission can shrink. Protective REST keeps its
-/// original full worker window. WAL liveness is independent of quote age.
-fn admission_budget(
-    deadline: u64, now: u64, maximum: u64, timeout: u64, ws: bool,
-) -> Result<u64> {
-    let available = mm_core::engine::Intent::admission_slack(deadline, now, timeout)
-        .ok_or(WRITE_NOT_COVERED)?;
-    if !ws && available < maximum {
-        return Err(WRITE_NOT_COVERED.into());
-    }
-    Ok(available.min(maximum))
+    Ok(deadline.saturating_sub(rest_reserve_ns))
 }
 
 /// At most one bounded order write, with no Engine or WAL in the I/O worker.
@@ -579,7 +563,7 @@ fn final_window(
 ) -> bool {
     !(final_now < before
         || final_now.saturating_sub(before) > maximum_admission_ns
-        || final_now.checked_add(timeout_ns).is_none_or(|t| t >= limit)
+        || final_now >= limit
         || final_sample.epoch != lease.epoch
         || final_sample.lower_ns < sample.lower_ns
         || final_sample.upper_ns.checked_add(timeout_ns).is_none_or(|t| t >= lease.valid_until_ns.min(protector_deadline)))
@@ -612,7 +596,7 @@ impl WsWriter {
             let deadline = *gate.lock().map_err(|_| "dispatch gate poisoned")?;
             if after < self.before
                 || after.saturating_sub(self.before) > self.maximum_admission_ns
-                || after.checked_add(self.timeout_ns).is_none_or(|t| t >= deadline)
+                || after >= deadline
             {
                 return Err("asynchronous write permit expired".into());
             }
@@ -640,7 +624,8 @@ impl WsWriter {
                         attempt: self.attempt.ok_or("ws-fapi write without its Attempt")?,
                         method: self.method,
                         params: self.params.clone(),
-                        deadline_ns: limit_deadline.min(self.completion_deadline_ns),
+                        // The closure checks quote expiry immediately before send.
+                        deadline_ns: self.completion_deadline_ns,
                     };
                     let sent = self.commands.send_validated(write, self.sibling.as_ref(), |handoff_now| {
                         let handoff_sample = self.clock.fencing_sample()?;
@@ -732,7 +717,7 @@ pub struct AsyncDispatch {
     sent_recorded: bool,
     deadline: std::sync::Arc<std::sync::Mutex<u64>>,
     finished: bool,
-    timeout_ns: u64,
+    rest_reserve_ns: u64,
     wal_deadline: std::time::Instant,
     completion_deadline: std::time::Instant,
     completion_deadline_ns: u64,
@@ -797,14 +782,18 @@ impl AsyncDispatch {
         let ws = commands.is_some();
         let increasing = matches!(command.action, Action::Post { .. } | Action::Amend { .. });
         let cancel = matches!(command.action, Action::Cancel { .. });
-        let deadline = write_deadline(engine.state(), id)?;
+        // Only protective REST runs a blocking request on a separate worker.
+        let rest_reserve_ns = if ws { 0 } else { timeout_ns };
+        let deadline = write_deadline(engine.state(), id, rest_reserve_ns)?;
         let before = clock.now_ns()?;
         let attempted = clock.origin.checked_add(std::time::Duration::from_nanos(
             before.checked_sub(clock.base_ns).ok_or("attempt predates service clock")?,
         )).ok_or("asynchronous attempt time overflow")?;
-        let admission_ns = admission_budget(
-            deadline, before, options.maximum_admission_ns, timeout_ns, ws,
-        )?;
+        let available = deadline.saturating_sub(before);
+        if available == 0 || (!ws && available <= options.maximum_admission_ns) {
+            return Err(WRITE_NOT_COVERED.into());
+        }
+        let admission_ns = options.maximum_admission_ns.min(available);
         let wal_window_ns = options.maximum_admission_ns.checked_add(timeout_ns)
             .ok_or("asynchronous WAL window overflow")?;
         let wal_deadline = attempted.checked_add(std::time::Duration::from_nanos(wal_window_ns))
@@ -853,14 +842,11 @@ impl AsyncDispatch {
             if durable_attempt.is_none() {
                 engine.state().attempt_still_admissible(id, after)?;
             }
-            let refreshed_deadline = write_deadline(engine.state(), id)?;
-            if after
-                .checked_add(timeout_ns)
-                .is_none_or(|t| t >= refreshed_deadline)
-            {
+            let limit = deadline.min(write_deadline(engine.state(), id, rest_reserve_ns)?);
+            if after >= limit {
                 return Err(WRITE_NOT_COVERED.into());
             }
-            Ok(deadline.min(refreshed_deadline))
+            Ok(limit)
         })();
         let deadline = match revalidated {
             Ok(limit) => limit,
@@ -926,7 +912,7 @@ impl AsyncDispatch {
                             let after = worker_clock.now_ns()?;
                             if after < before
                                 || after.saturating_sub(before) > maximum_admission_ns
-                                || after.checked_add(timeout_ns).is_none_or(|t| t >= deadline)
+                                || after >= deadline
                             {
                                 return Err("asynchronous write permit expired".into());
                             }
@@ -1016,7 +1002,7 @@ impl AsyncDispatch {
             sent_recorded: false,
             deadline: live_deadline,
             finished: false,
-            timeout_ns,
+            rest_reserve_ns,
             wal_deadline,
             completion_deadline,
             completion_deadline_ns,
@@ -1162,18 +1148,13 @@ impl AsyncDispatch {
             && !self.not_sent.load(std::sync::atomic::Ordering::Acquire)
             && std::time::Instant::now() < self.completion_deadline
     }
-    /// Whether the write, still unsent, may go on `state` at `now_ns`: the
-    /// checks of its admission (`State::attempt_still_admissible`) and a
-    /// request that completes before its intent and health deadlines.
+    /// Revalidate before handoff after durable admission.
     fn recheck(&self, state: &mm_core::engine::State, now_ns: u64) -> Result<()> {
         state.attempt_still_admissible(self.id, now_ns)?;
-        let deadline = write_deadline(state, self.id)?;
+        let deadline = write_deadline(state, self.id, self.rest_reserve_ns)?;
         let mut limit = self.deadline.lock().map_err(|_| "dispatch gate poisoned")?;
         *limit = (*limit).min(deadline);
-        if now_ns
-            .checked_add(self.timeout_ns)
-            .is_none_or(|t| t >= *limit)
-        {
+        if now_ns >= *limit {
             return Err(WRITE_NOT_COVERED.into());
         }
         Ok(())
