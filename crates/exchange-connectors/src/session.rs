@@ -808,7 +808,22 @@ impl Session {
         // A worker refusal describes its input state. A binding fault
         // raised by the current writer still belongs to the current state.
         let obsolete_worker_error = evaluated_sequence < sequence && evaluated.is_err();
+        // Every prepared economic cut fingerprints *all* active orders.
+        // A second decision's Prepare mutates Pending before the first
+        // Attempt clears WAL, invalidating both cuts. Serialize only this
+        // writer mutation, never valuation, peers in one plan, independent
+        // protection or the wait for a venue response after handoff.
+        let handoff_conflict = !quote_read_only()
+            && evaluated.as_ref().is_ok_and(|r| !r.value().plan.commands.is_empty())
+            && engine.state().pending_commands().any(|(_,i)| {
+                use mm_core::engine::CommandStatus;
+                i.is_ordinary() && i.prepared_working_cut.is_some() && i.sent_ns.is_none()
+                    && matches!(i.status, CommandStatus::Prepared | CommandStatus::Attempted)
+            });
         let result = evaluated.and_then(|evaluated| {
+            if handoff_conflict {
+                return Err("economic preparation awaiting prior socket handoff".to_owned());
+            }
             if quote_read_only() && !evaluated.value().plan.commands.is_empty() {
                 engine.inspect_decision(&evaluated, now_ns)?;
             } else {
@@ -850,7 +865,7 @@ impl Session {
             ingress_receive_ns: evaluated_receive_ns,
             applied_at_ns,
             due_ns: due_ns.min(evaluated_ns),
-            blocked: false,
+            blocked: handoff_conflict,
         };
         // Only an applied record ends the wait: a superseded or refused
         // search leaves the current cut still to be valued since `due_ns`.
@@ -891,7 +906,9 @@ impl Session {
                 note.record = Some(record);
             }
             Err(reason) => {
-                self.decision_refusals.set(self.decision_refusals.get() + 1);
+                if !handoff_conflict {
+                    self.decision_refusals.set(self.decision_refusals.get() + 1);
+                }
                 if reason.starts_with("Unknown:") {
                     self.decisions_unknown.set(self.decisions_unknown.get().saturating_add(1));
                 }
@@ -911,7 +928,8 @@ impl Session {
         }
         // A refusal on the unchanged cut must not wake itself forever.
         // New ingress, a superseding cut or a normal scheduler turn retries.
-        let resubmit = (!preview && note.record.is_some()) || superseded || engine.state().sequence != evaluated_sequence;
+        let resubmit = !handoff_conflict && ((!preview && note.record.is_some())
+            || superseded || engine.state().sequence != evaluated_sequence);
         self.decision_notes.borrow_mut().push(note);
         if !resubmit { return Ok(()); }
         // Refill (#407 K7): when the applied record no longer binds the
