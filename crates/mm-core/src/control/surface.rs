@@ -1927,6 +1927,7 @@ impl Sample {
         let at_hold = c;
         let gross = c + maker_paid;
         let mut reverse_maker = 0.;
+        let mut renewal_maker = 0.;
         let mut terminal_move = 0.;
         let mut terminal_fee = 0.;
         let mut occupancy = None;
@@ -1996,6 +1997,10 @@ impl Sample {
                         let nodes = fees.service_nodes(2,s,mu)?;
                         // Zero service is the reference outcome. Integrate
                         // only nonzero fills, never a product of lot counts.
+                        // At T the residual is marked at mid. A filled lot
+                        // converts that mark to the survivor's fixed limit.
+                        // The avoided sweep only removes liquidation costs.
+                        let per_lot = side * (price as f64 - self.last.mid()) * e.tick;
                         let full_fee = terminal_fee;
                         let outcomes = nodes.transitions(|lots| (lots-k).clamp(0.,capacity));
                         let mut positive = 0.;
@@ -2011,7 +2016,9 @@ impl Sample {
                             avoided += probability * (stress-cost);
                             terminal_fee += probability * (paid-full_fee);
                             adverse -= probability * filled * loss;
-                            let gain = utility_gain(c-cost-live*loss, base, initial, e.wealth);
+                            let realized = filled * per_lot;
+                            renewal_maker += probability * realized;
+                            let gain = utility_gain(c+realized-cost-live*loss, base, initial, e.wealth);
                             renewal_gain += probability * (gain-unresolved);
                         }
                         if diagnostic.is_some() {
@@ -2042,7 +2049,11 @@ impl Sample {
         }
         let after_maker = c;
         let net = c - stress;
-        c = net + avoided - adverse;
+        // Preserve the instantaneous sweep anchor for utility pairing.
+        // Only the expectation and the conditional Maker attribution
+        // include fills beyond T.
+        reverse_maker += renewal_maker;
+        c = net + avoided + renewal_maker - adverse;
         if let Some((score, w)) = diagnostic {
             score.avoided_sweep += w * avoided;
             score.renewal_loss += w * adverse;
