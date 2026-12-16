@@ -501,7 +501,7 @@ fn prepare(
     fee_until_ns: Option<u64>,
     work: &mut dyn SolverWork,
     evidence: &mut ScanEvidence,
-) -> Result<Cut> {
+) -> Result<(Cut, [f64; 2])> {
     let clock = m.execution.confirmation_latency.as_ref();
     evidence.termination_missing = clock.is_none_or(|law| law.basis[2].termination_share.is_none());
     for i in 0..3 {
@@ -713,36 +713,40 @@ fn prepare(
     // The selected window is the sole source of both path and clock evidence.
     let (mut q, exclusions) = selected.ok_or("Unknown: path horizon mismatch")?;
     q.association = std::array::from_fn(|k|m.execution.placement_risk.association(h,k));
-    evidence.queue_window = c.reductions.is_empty() && queue_label == Some([l,h,release]);
-    evidence.match_excluded = exclusions.map(|count| count as u64);
-    evidence.incompatible_origins = surface.incompatible() as u64;
-    evidence.matched = q.paths() as u64;
-    evidence.interval_query_ns=query_started.elapsed().as_nanos().try_into().unwrap_or(u64::MAX);
     q.deadline = deadline;
-    evidence.interval_views=q.rebuilt;
-    evidence.duplicate_origins=q.duplicate;
-    (evidence.release_identified,evidence.release_eligible)=q.release_coverage();
+    // The frozen forecast consumes clocks, ranks and the projected book.
+    // Only the live scan consumes path diagnostics.
+    if taker.is_some() {
+        evidence.queue_window = c.reductions.is_empty() && queue_label == Some([l,h,release]);
+        evidence.match_excluded = exclusions.map(|count| count as u64);
+        evidence.incompatible_origins = surface.incompatible() as u64;
+        evidence.matched = q.paths() as u64;
+        evidence.interval_query_ns=query_started.elapsed().as_nanos().try_into().unwrap_or(u64::MAX);
+        evidence.interval_views=q.rebuilt;
+        evidence.duplicate_origins=q.duplicate;
+        (evidence.release_identified,evidence.release_eligible)=q.release_coverage();
+        evidence.path_move_microticks = microticks(q.expected_move());
+        evidence.fair_microticks = q.fair_ticks().map(microticks);
+        evidence.variance_microticks_squared = q.price_variance().map(microticks);
+        evidence.weighted_paths = evidence.matched;
+        evidence.effective_milli = (q.effective_paths() * 1e3).round() as u64;
+        evidence.max_weight_ppm = (q.max_weight() * 1e6).round() as u64;
+    }
     q.service = [service[0],service[1]];
     if q.b.resting.contains(&true) {
         evidence.timing_missing[1] |= q.b.cancel.is_none();
         evidence.timing_missing[2] |= q.b.amend.is_none();
     }
-    evidence.path_move_microticks = microticks(q.expected_move());
-    evidence.fair_microticks = q.fair_ticks().map(microticks);
-    evidence.variance_microticks_squared = q.price_variance().map(microticks);
-    evidence.weighted_paths = q.paths() as u64;
-    evidence.effective_milli = (q.effective_paths() * 1e3).round() as u64;
-    evidence.max_weight_ppm = (q.max_weight() * 1e6).round() as u64;
     let e = Economics {
         wealth: c.economic_wealth.ok_or("Unknown: wealth")?.lower,
         tick: c.money_per_lot_tick,
         inventory: c.inventory_lots,
     };
     work.charge(q.paths())?;
-    q.reservation = q.reservations(e, minimum, work)?;
-    evidence.reservation_microticks = q.reservation.map(microticks);
+    let reservation = q.reservations(e, minimum, work)?;
+    if taker.is_some() { evidence.reservation_microticks = reservation.map(microticks); }
     if !c.protective && c.pending.is_empty() {
-        let mut target=q.reservation;
+        let mut target=reservation;
         for s in 0..2 {
             let fee=maker.split_lot(q.b.price[s]).ok_or("Unknown: reservation fee")?.upper;
             target[s] += if s==0 {-fee/e.tick} else {fee/e.tick};
@@ -986,7 +990,7 @@ fn prepare(
             protection:c.protection_ns,
         });
     }
-    Ok(Cut {
+    Ok((Cut {
         capital_share,
         first: usize::from(c.inventory_lots > 0),
         pair_handoff: c.pair_handoff,
@@ -1005,7 +1009,7 @@ fn prepare(
         e,
         old,
         queue,
-    })
+    }, reservation))
 }
 type Proposal = [Option<Move>; 2];
 
@@ -1853,9 +1857,8 @@ pub(crate) fn select(
             ..Default::default()
         });
     }
-    let mut cut = prepare(surface, c, m, maker, Some(taker), fees.until_ns, work, evidence)?;
+    let (mut cut, reservation) = prepare(surface, c, m, maker, Some(taker), fees.until_ns, work, evidence)?;
     let b = cut.q.b.clone();
-    let reservation = cut.q.reservation;
     evidence.anchor_ticks = Some([0, 1].map(|s| std::array::from_fn(|k| b.px(s,k))));
     *result = Selection {
         economic: Some(keep.clone()),
@@ -3059,7 +3062,7 @@ pub(crate) fn forecasts(
 ) -> Result<()> {
     work.charge(1)?;
     work.reserve(super::surface::SCRATCH_BYTES)?;
-    let mut cut = prepare(surface, c, m, outcome.maker_fee, None, fee_until_ns, work, &mut ScanEvidence::default())?;
+    let (mut cut, _) = prepare(surface, c, m, outcome.maker_fee, None, fee_until_ns, work, &mut ScanEvidence::default())?;
     outcome.queue_states = (cut.queue[0].len() * cut.queue[1].len()) as u64;
     let orders = &mut outcome.orders;
     let mut a = [None, None];

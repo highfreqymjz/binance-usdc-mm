@@ -1154,10 +1154,10 @@ impl Surface {
         if rows.is_empty() { return Err("Unknown: path working price mismatch"); }
         // Subtract the minimum distance before exponentiating. This
         // preserves ratios even when every unshifted weight underflows.
-        for (_, value) in &mut rows {
-            *value = (-0.5 * (*value - minimum)).exp();
-        }
-        rows.retain(|(_,weight)| *weight > 0.);
+        rows.retain_mut(|(_, weight)| {
+            *weight = (-0.5 * (*weight - minimum)).exp();
+            *weight > 0.
+        });
         // Completion order differs from start order across clock labels.
         // Views now have a common span, so sort once before the linear sweep.
         if !rows.is_sorted_by_key(|(r,_)| r.start.at) {
@@ -1193,7 +1193,6 @@ impl Surface {
             pending_amend_remaining: [0; 2],
             refill: None,
             association: [0.;9],
-            reservation: [0.;2],
             incomplete: Default::default(),
             calibration: std::cell::RefCell::new(data),
             rebuilt,duplicate,deadline:None,
@@ -1497,8 +1496,9 @@ impl PathSupport {
             active += weight;
             previous = row.start.at;
             mass += weight;
+            let origin = row.start.mid();
             for (j,px) in [row.arrival_mid,row.end.mid(),row.last.mid()].into_iter().enumerate() {
-                let movement=px-row.start.mid();
+                let movement = px - origin;
                 moves[j] += weight*movement;
                 let delta=movement-mean[j];
                 mean[j]+=weight/mass*delta;
@@ -1518,7 +1518,6 @@ impl PathSupport {
 
 pub struct Query {
     pub(super) association: [f64;9],
-    pub(super) reservation: [f64;2],
     // Capital only. An unconfirmed increase cannot acquire the old FIFO rank.
     pub(super) protection_ns: Option<u64>,
     pub(super) pending_amend_remaining: [i64; 2],
@@ -2466,12 +2465,18 @@ pub(super) struct ServiceProfile {
 
 impl Query {
     /// Fresh reverse coverage only. Surviving legs use their own queue.
-    pub(super) fn release_coverage(&self)->([u64;2],[u64;2]) {
-        let count = |s:usize,require_queue:bool| self.rows.iter().filter(|(r,_)|{
-            let v=r.release[s];
-            v.identified() && (!require_queue || v.queue.is_some())
-        }).count() as u64;
-        (array::from_fn(|s|count(s,false)),array::from_fn(|s|count(s,true)))
+    pub(super) fn release_coverage(&self) -> ([u64; 2], [u64; 2]) {
+        let mut identified = [0; 2];
+        let mut eligible = [0; 2];
+        for (row, _) in &self.rows {
+            for (side, release) in row.release.iter().enumerate() {
+                if release.identified() {
+                    identified[side] += 1;
+                    eligible[side] += u64::from(release.queue.is_some());
+                }
+            }
+        }
+        (identified, eligible)
     }
 
     /// A live change can take effect anywhere in the path. Only discard
@@ -3816,7 +3821,6 @@ mod tests {
             pending_amend_remaining: [0; 2],
             refill: None,
             association: [0.;9],
-            reservation: [0.;2],
             incomplete: Default::default(),
             calibration: std::cell::RefCell::new(vec![(0, [(0.,0.,0.);2], 0.); rows.len()]),
             rebuilt:0,duplicate:0,deadline:None,
