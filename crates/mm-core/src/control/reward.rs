@@ -367,6 +367,9 @@ impl MakerFee {
     /// settlement money, without the private empirical correction.
     pub fn official_execution(&self, price_atoms: i64, quantity_atoms: i64) -> Option<Interval> {
         if price_atoms <= 0 || quantity_atoms < 0 { return None; }
+        // The private ledger compares against the official rate alone.
+        // An exact zero cannot acquire a rounding charge or a residual here.
+        if self.rate_millibp == 0 || quantity_atoms == 0 { return Some(Interval::point(0.)); }
         let notional_atoms = i128::from(price_atoms).checked_mul(i128::from(quantity_atoms))?
             .checked_mul(self.notional_multiplier)?;
         self.official_notional(notional_atoms)
@@ -439,7 +442,12 @@ fn per_lot_valuation_covers_every_two_fill_partition() {
                 let sum = a.add(b).unwrap();
                 assert!(lot.lower <= sum.lower && sum.upper <= lot.upper);
             }
-            if rate == 0 { assert_eq!(lot, Interval::point(0.)); }
+            if rate == 0 {
+                assert_eq!(lot, Interval::point(0.));
+                let free = MakerFee { notional_multiplier: 4, ..fee };
+                assert_eq!(free.official_execution(i64::MAX, i64::MAX), Some(Interval::point(0.)));
+                assert_eq!(free.official_execution(0, 1), None);
+            }
             assert!(fee.official_execution(i64::MAX, -1).is_none());
             if rate != 0 {
                 assert!(fee.official_execution(i64::MAX, i64::MAX).is_none());

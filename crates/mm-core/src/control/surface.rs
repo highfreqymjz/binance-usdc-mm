@@ -991,7 +991,7 @@ pub(super) struct PathCash {
     after_maker: f64,
     net: f64,
 }
-pub(super) type KeepValue = std::cell::OnceCell<Option<PathCash>>;
+pub(super) type KeepValue = std::cell::OnceCell<Result<PathCash, &'static str>>;
 type Fills = [(f64, f64, f64); 2];
 
 // Entry offsets already include the actual partial lots at each price,
@@ -1065,6 +1065,16 @@ impl Sample {
         fees: &Fees,
         diagnostic: Option<(&mut Score, f64)>,
     ) -> Option<PathCash> {
+        self.checked_cash(fills, e, fees, diagnostic).ok()
+    }
+
+    fn checked_cash(
+        &self,
+        fills: Fills,
+        e: Economics,
+        fees: &Fees,
+        diagnostic: Option<(&mut Score, f64)>,
+    ) -> Result<PathCash, &'static str> {
         let mut stress = 0.;
         let m = self.end.mid() - self.start.mid();
         // Net jointly filled lots before marking. A matched bid/ask pair
@@ -1084,10 +1094,10 @@ impl Sample {
             let s = usize::from(q > 0.);
             let l = self.release[s];
             if !l.identified() {
-                return None;
+                return Err("Unknown: reverse queue coverage");
             }
             let out = l.queue.map_or(0., |z| l.late.fill(z as f64).min(q.abs()));
-            if out > 0. && fees.reverse_unpriced[s] { return None; }
+            if out > 0. && fees.reverse_unpriced[s] { return Err("Unknown: terminal fee construction"); }
             let rest = q.abs() - out;
             let side = q.signum();
             reverse_maker = side * out * (self.end.price[s] as f64 - self.end.mid()) * e.tick;
@@ -1097,7 +1107,10 @@ impl Sample {
                 occupancy = Some((self.exits[s].exposure(q.abs(), self.release_ns), rest));
             }
             if rest > 0. {
-                let (sweep, taker_fee) = fees.sweep(1-s,rest)?;
+                let (sweep, taker_fee) = fees.sweep(1-s,rest).ok_or(
+                    if fees.truncated_fee[1-s] { "Unknown: terminal fee construction" }
+                    else { "Unknown: terminal depth" }
+                )?;
                 terminal_move = rest * side * (self.last.mid() - self.end.mid()) * e.tick;
                 terminal_fee = taker_fee;
                 c += terminal_move;
@@ -1132,6 +1145,7 @@ impl Sample {
             }
         }
         c.is_finite().then_some(PathCash { at_hold, after_maker, net: c })
+            .ok_or("Unknown: nonfinite terminal cash")
     }
 }
 #[derive(Default)]
@@ -1160,7 +1174,7 @@ impl Query<'_> {
     // Translate each path to today's price level. The spread at origin
     // is identical by construction, so this translation is an integer.
     pub fn fee_workspace(&self, inventory: i64) -> (usize,usize) {
-        let initial = if inventory == 0 { 0 } else { self.b.level_count() };
+        let initial = if inventory == 0 { 0 } else { self.b.levels[usize::from(inventory < 0)].len() };
         let n = initial + self.rows.iter().map(|(r,_)| r.last.level_count()).sum::<usize>();
         (n,n.saturating_mul(std::mem::size_of::<SweepPoint>()))
     }
@@ -1210,6 +1224,10 @@ impl Query<'_> {
                     };
                     let marginal = (last.mid() - p as f64)*sign(s) as f64*e.tick + paid;
                     f.push(s,size,marginal,paid);
+                    if initial.is_some() && f.exit[s].last().is_some_and(|point|
+                        point.lots >= e.inventory.unsigned_abs() as f64) {
+                        break;
+                    }
                 }
             }
             Ok(f)
@@ -1378,10 +1396,8 @@ impl Query<'_> {
             result.joint += w * f64::from(g == 3);
             result.maker_notional += w * maker_notional(fills, mid, e.tick);
             let fees = &self.fees[idx];
-            let cash = row.cash(fills, e, fees, Some((&mut result, w)))
-                .ok_or("Unknown: candidate terminal cash or depth")?;
-            let k = (*cache[idx].get_or_init(|| row.cash(row.fills(keep), e, fees, None)))
-                .ok_or("Unknown: Keep terminal cash or depth")?;
+            let cash = row.checked_cash(fills, e, fees, Some((&mut result, w)))?;
+            let k = (*cache[idx].get_or_init(|| row.checked_cash(row.fills(keep), e, fees, None)))?;
             let diff = utility_gain(cash.net, k.net, initial, e.wealth);
             let marked = utility_gain(cash.after_maker, k.after_maker, initial, e.wealth);
             if !diff.is_finite() {

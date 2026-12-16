@@ -1011,7 +1011,7 @@ pub(crate) fn optimize_live_quotes(
     check_solver_resources: fn(usize) -> Result<()>,
     // The engine's send-boundary checks of a plan at the review deadline,
     // charged to the decision's work.
-    quote_legal: impl Fn(&Plan, u64, &mut dyn super::inventory::SolverWork) -> Result<()>,
+    quote_legal: impl Fn(&Plan, u64, &mut dyn super::inventory::SolverWork) -> Result<Option<FundingAudit>>,
 ) -> Result<Decision> {
     let room_ns = latest_review_ns
         .checked_sub(inputs.now_ns)
@@ -1163,8 +1163,9 @@ pub(crate) fn optimize_live_quotes(
             return Err("Unknown: unresolved delivery or position".into());
         }
         let legal = |candidate: &Candidate, w: &mut dyn super::inventory::SolverWork| {
-            quote_legal(&candidate.plan, review_ns, w)?;
-            check_reachable(&working.propose(inputs, candidate)?)
+            let funding = quote_legal(&candidate.plan, review_ns, w)?;
+            check_reachable(&working.propose(inputs, candidate)?)?;
+            Ok(funding)
         };
         let mut evidence = ScanEvidence {
             depth_class: inputs.depth.class() as u8,
@@ -1335,11 +1336,43 @@ pub struct OpeningEvidence {
     pub service: [[Option<ServiceEvidence>; super::surface::GRID]; 2],
 }
 
+/// Exact operands from the admitted plan. Money is in contract money atoms.
+/// The three monetary values are different checks, not additive costs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FundingAudit {
+    pub reachable_atoms: [i64; 2],
+    pub gross_atoms: i64,
+    pub reserved_atoms: i64,
+    pub margin_price_atoms: i64,
+    pub margin_atoms: i128,
+    pub added_margin_atoms: i128,
+    pub additional_funding_atoms: i128,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SizeAudit {
+    pub minimum_lots: i64,
+    pub capacity_lots: i64,
+    pub refinement_limit_lots: i64,
+    pub largest_checked_legal_lots: i64,
+    pub adjacent_lots: Option<i64>,
+    /// Larger minus smaller, holding price and the opposite leg fixed.
+    pub delta_cash_pico: Option<i64>,
+    pub delta_utility_pico: Option<i64>,
+    pub delta_hold_exposure_pico: Option<i64>,
+    pub delta_release_exposure_pico: Option<i64>,
+    pub delta_complete_given_exit_pico: Option<i64>,
+}
+
 /// Operation arrays use Post, Cancel, Amend. Side arrays use bid, ask.
 /// Fixed-point units below are journal diagnostics, never decision inputs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScanEvidence {
+    #[serde(skip)]
+    pub funding: Option<FundingAudit>,
+    #[serde(skip)]
+    pub sizes: [Option<SizeAudit>; 2],
     #[serde(skip)]
     pub quote_ticks: Option<[i64; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1371,6 +1404,11 @@ pub struct ScanEvidence {
     pub single_nonpositive: [u64; 2],
     pub single_numerical: [u64; 2],
     pub depth_omitted: [u64; 2],
+    #[serde(default)]
+    pub terminal_fee_missing: u64,
+    #[serde(default)]
+    pub reverse_queue_missing: u64,
+    #[serde(default)]
     pub fee_omitted: [u64; 2],
     /// 0 unavailable, 1 aligned, 2 ticker ahead, 3 service ahead, 4 both.
     pub depth_class: u8,
@@ -1424,6 +1462,8 @@ pub enum EconomicVerdict {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CandidateAudit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_lots_pico: Option<[Option<i64>; 2]>,
     /// Expected taker charge on the remaining terminal sweep alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_paid_pico: Option<i64>,

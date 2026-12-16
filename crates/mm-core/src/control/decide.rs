@@ -1051,6 +1051,7 @@ fn candidate_audit(index: usize, plan: [i64;4], m: &Score, interval: Interval, l
     let verdict = economic_verdict(m, interval, independent);
     let ratio = |a: f64, b: f64| if b > 0. { fixed(a / b) } else { None };
     CandidateAudit {
+        expected_lots_pico: Some(m.lots.map(fixed)),
         terminal_paid_pico: fixed(m.terminal_paid),
         standalone_pico: [None;2],
         hold_exposure_pico: if m.unobserved_service.contains(&true) {
@@ -1122,7 +1123,7 @@ pub(crate) fn select(
     c: &ControlInputs<'_>,
     m: &Model,
     keep: Candidate,
-    legal: impl Fn(&Candidate, &mut dyn SolverWork) -> Result<()>,
+    legal: impl Fn(&Candidate, &mut dyn SolverWork) -> Result<Option<super::select::FundingAudit>>,
     work: &mut dyn SolverWork,
     evidence: &mut ScanEvidence,
     result: &mut Selection,
@@ -1321,6 +1322,8 @@ pub(crate) fn select(
     result.coverage.valued = 1;
     let mut seen = [[false; GRID]; 2];
     let mut best_value = 0.;
+    let mut winning = None;
+    let mut admitted = [false; TRACE_ROWS];
     // Either command can be the only leg in force throughout the exposure.
     // Price that case once, including its own rejection and release branches.
     let mut singles: [Vec<(Move, Option<(bool,f64)>)>; 2] = [Vec::new(), Vec::new()];
@@ -1503,7 +1506,8 @@ pub(crate) fn select(
                     false
                 }
             };
-            if let Err(reason) = legal(&candidate, work) {
+            let funding = legal(&candidate, work);
+            if let Err(reason) = funding {
                 if finish(work, result) {
                     break 'search;
                 }
@@ -1517,6 +1521,7 @@ pub(crate) fn select(
                 continue;
             }
             evidence.legal += 1;
+            if let Some(flag) = admitted.get_mut(index) { *flag = true; }
             // Safety and identifiability precede joint valuation. Economic
             // eligibility for sequential dispatch is checked after valuation.
             let mut independently_positive = true;
@@ -1586,7 +1591,7 @@ pub(crate) fn select(
                         }
                     }
                     result.model_unidentified = true;
-                    if reason.contains("terminal cash or depth") {
+                    if reason == "Unknown: terminal depth" {
                         row.0[4] = 5;
                         evidence.exit_uncovered += 1;
                         result.coverage.terminal_unavailable += 1;
@@ -1596,6 +1601,14 @@ pub(crate) fn select(
                             "Unknown: command rejection share" => 13,
                             "Unknown: amendment termination share" => 14,
                             "Unknown: entry queue coverage" => 15,
+                            "Unknown: terminal fee construction" => {
+                                evidence.terminal_fee_missing += 1;
+                                16
+                            }
+                            "Unknown: reverse queue coverage" => {
+                                evidence.reverse_queue_missing += 1;
+                                17
+                            }
                             _ => 6,
                         };
                         result.coverage.score_unavailable += 1;
@@ -1726,6 +1739,8 @@ pub(crate) fn select(
                     && turnover > volume)
             {
                 best_value = value;
+                winning = Some((a, moments));
+                evidence.funding = funding.ok().flatten();
                 volume = turnover;
                 // Preserve the winning row even when the bounded trace filled up.
                 result.coverage.winner = Some(result.coverage.positive_audits.last()
@@ -1758,6 +1773,60 @@ pub(crate) fn select(
     }
     if result.coverage.sides.iter().any(|s| s.uncovered > 0) {
         result.model_unidentified = true
+    }
+    // Diagnostics are outside the search. Hold price, other leg, FIFO and
+    // path law fixed. Do not compare plans that differ in two dimensions.
+    if let Some((plan, chosen)) = winning {
+        for s in 0..2 {
+            let Some(leg) = plan[s].and_then(|m| m.new) else { continue };
+            let Some((minimum, refinement, _)) = limits[s][leg.k] else { continue };
+            let Some(room) = [c.bid_lots, c.ask_lots][s] else { continue };
+            let cap = room.saturating_add(resting[s].map_or(0, |o| o.n));
+            let other = 2 * (1-s);
+            let Some(winner) = result.coverage.winner.as_ref() else { continue };
+            let largest = trace.iter().zip(admitted.iter())
+                .filter(|((r,_),ok)| **ok && r[2*s] == winner.plan[2*s]
+                    && r[other..other+2] == winner.plan[other..other+2])
+                .map(|((r,_),_)| r[2*s+1]).max().unwrap_or(leg.n).max(leg.n);
+            let audit = evidence.sizes[s].insert(super::select::SizeAudit {
+                minimum_lots: minimum.n, capacity_lots: cap, refinement_limit_lots: refinement,
+                largest_checked_legal_lots: largest, adjacent_lots: None,
+                delta_cash_pico: None, delta_utility_pico: None, delta_hold_exposure_pico: None,
+                delta_release_exposure_pico: None, delta_complete_given_exit_pico: None,
+            });
+            if result.stopped_positive || work.remaining() == 0
+                || work.time_left().is_some_and(|left| left <= work.elapsed()) { continue; }
+            let n = if leg.n < cap { leg.n + 1 } else { leg.n - 1 };
+            let next = Leg { n, ..leg };
+            if n < minimum.n || unchanged(s, next) { continue; }
+            let mut adjacent = plan;
+            adjacent[s] = Some(Move::post(next));
+            let Ok(candidate) = proposal(c, adjacent, &b) else { continue };
+            if !mandate_permits(c, &candidate.plan) { continue; }
+            // Identical command types and count imply identical quota usage.
+            let before = work.refusals();
+            let value = legal(&candidate, work).and_then(|_| {
+                audit.largest_checked_legal_lots = largest.max(n);
+                cut.score(adjacent, work)
+            });
+            if work.refused_since(before) {
+                work.recovered();
+                break;
+            }
+            let Ok((_, neighbor)) = value else { continue };
+            let (hi, lo) = if n > leg.n { (neighbor, chosen) } else { (chosen, neighbor) };
+            audit.adjacent_lots = Some(n);
+            audit.delta_cash_pico = fixed(hi.net_cash - lo.net_cash);
+            audit.delta_utility_pico = fixed(hi.gain - lo.gain);
+            if !hi.unobserved_service.contains(&true) && !lo.unobserved_service.contains(&true) {
+                audit.delta_hold_exposure_pico = fixed(hi.hold_exposure - lo.hold_exposure);
+            }
+            audit.delta_release_exposure_pico = fixed(hi.exposure - lo.exposure);
+            if hi.exit_needed > 0. && lo.exit_needed > 0. {
+                audit.delta_complete_given_exit_pico = fixed(
+                    hi.reverse_complete / hi.exit_needed - lo.reverse_complete / lo.exit_needed);
+            }
+        }
     }
     // Export only visited rows, as a complete pair of aligned vectors.
     // Diagnostics must not consume the solver's admission or invalidate a winner.

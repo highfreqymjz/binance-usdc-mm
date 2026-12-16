@@ -487,6 +487,9 @@ struct Totals {
     scan_pair_nonpositive_leg: u64,
     scan_pair_positive_blocked: u64,
     scan_pair_crossed: u64,
+    scan_terminal_fee_missing: u64,
+    scan_reverse_queue_missing: u64,
+    scan_quote_fee_missing: u64,
     scan_terminal_unavailable: u64,
     scan_score_unavailable: u64,
     scan_weighted: u64,
@@ -822,6 +825,9 @@ impl Totals {
         put("scan_pair_nonpositive_leg", i128::from(self.scan_pair_nonpositive_leg));
         put("scan_pair_positive_blocked", i128::from(self.scan_pair_positive_blocked));
         put("scan_pair_crossed", i128::from(self.scan_pair_crossed));
+        put("scan_terminal_fee_missing", i128::from(self.scan_terminal_fee_missing));
+        put("scan_reverse_queue_missing", i128::from(self.scan_reverse_queue_missing));
+        put("scan_quote_fee_missing", i128::from(self.scan_quote_fee_missing));
         put("scan_terminal_unavailable", i128::from(self.scan_terminal_unavailable));
         put("scan_score_unavailable", i128::from(self.scan_score_unavailable));
         put("scan_weighted", self.scan_weighted.into());
@@ -1106,7 +1112,7 @@ struct Valued {
 
 pub struct OperatingMetrics {
     touch_log: RunLog,
-    logged_touch: Option<[i64;2]>,
+    logged_touch: Option<([i64;2], Option<(u64, Option<u32>)>)>,
     last_print: Option<u64>,
     last_ns: u64,
     depth_since_ns: u64,
@@ -1329,14 +1335,23 @@ impl OperatingMetrics {
                 // and booking cuts, including a fill with an unchanged prior touch.
                 let ticker = state.economic_bbo_at(now_ns).ok().flatten();
                 let prices = ticker.map(|t| [t.bid,t.ask]);
-                if prices != self.logged_touch || self.run.economics.fills != before {
-                    self.logged_touch = prices;
+                let source = state.public_sources.get(mm_core::input::PublicStream::BookTicker.source())
+                    .filter(|p| p.gap.is_none() && ticker.is_some_and(|t| t.receive_ns == p.last_receive_ns))
+                    .and_then(|p| p.last.as_ref()).filter(|o| !o.historical);
+                let key = prices.map(|px| (px, source.map(|o| (o.epoch, o.connection))));
+                if key != self.logged_touch || self.run.economics.fills != before {
+                    self.logged_touch = key;
                     self.touch_log.emit(Event::new(Category::Operating, Reason::ObservedTouch)
                         .state_sequence(state.sequence)
                         .diagnostic(serde_json::json!({
                             "observed_ns": now_ns,
                             "ticker_ns": ticker.map(|t| t.receive_ns),
                             "bid_ask_atoms": prices,
+                            "epoch": source.map(|o| o.epoch),
+                            "connection": source.and_then(|o| o.connection),
+                            "native_sequence": source.and_then(|o| o.native_sequence),
+                            "transaction_ms": source.and_then(|o| o.transaction_ms),
+                            "event_ms": source.and_then(|o| o.event_ms),
                             "booking_through": self.booked_through,
                             "fills": self.run.economics.fills
                         })));
@@ -1457,7 +1472,17 @@ impl OperatingMetrics {
             let effect = intent.receipt.as_ref()
                 .filter(|receipt| receipt.outcome.confirms_command() && receipt.effective_ms.is_some());
             if let Some(receipt) = effect {
-                match mm_core::learning::command_effect_delay_ns(state, receipt, send_ns, now_ns) {
+                let delay = mm_core::learning::command_effect_delay_ns(state, receipt, send_ns, now_ns);
+                if self.touch_log.enabled() {
+                    self.touch_log.emit(Event::new(Category::Operating, Reason::CommandTiming)
+                        .command(command_id).state_sequence(state.sequence)
+                        .diagnostic(serde_json::json!({
+                            "stage": "effect", "observed_ns": now_ns, "send_ns": send_ns,
+                            "effective_ms": receipt.effective_ms, "placed_ms": receipt.placed_ms,
+                            "delay_bounds_ns": delay
+                        })));
+                }
+                match delay {
                     Some([lower, upper]) => {
                         latency.record(Stage::SendToEffectLower, lower);
                         latency.record(Stage::SendToEffectUpper, upper);
@@ -1705,6 +1730,24 @@ impl OperatingMetrics {
             let prior = self.position;
             let mut fills = 0usize;
             for trade in &batch.trades {
+                let fill = state.ledger.recorded_trade(trade.trade_id);
+                if self.touch_log.enabled() {
+                    self.touch_log.emit(Event::new(Category::Operating, Reason::FillBooking)
+                        .state_sequence(state.sequence)
+                        .diagnostic(serde_json::json!({
+                            "booking_sequence": sequence, "receive_ns": batch.receive_ns,
+                            "trade_id": trade.trade_id, "order_id": trade.order_id,
+                            "execution_ms": trade.execution_ms, "maker": trade.maker,
+                            "newly_booked": trade.newly_booked,
+                            "gross_cash_18": trade.gross_cash_18.to_string(),
+                            "fee_delta_18": trade.fee_delta_18.to_string(),
+                            "native_trade_id": fill.as_ref().and_then(|f| f.native_trade_id),
+                            "generation": fill.as_ref().and_then(|f| f.managed_order_generation),
+                            "side": fill.as_ref().map(|f| f.side),
+                            "price_atoms": fill.as_ref().map(|f| f.price),
+                            "quantity_atoms": fill.as_ref().map(|f| f.quantity)
+                        })));
+                }
                 added.fees_18 = added.fees_18.saturating_add(trade.fee_delta_18);
                 if !trade.newly_booked {
                     added.rebooked_fills += 1;
@@ -1722,7 +1765,7 @@ impl OperatingMetrics {
                     continue;
                 }
                 fills += 1;
-                match state.ledger.recorded_trade(trade.trade_id) {
+                match fill {
                     Some(fill) => self.fill(state, fill.side, fill.quantity, fill.price, batch.receive_ns, latency),
                     None => {
                         self.release_window = None;
@@ -2122,6 +2165,9 @@ impl OperatingMetrics {
                 if let Some(count) = totals.depth_scans.get_mut(usize::from(e.depth_class)) {
                     *count = count.saturating_add(1);
                 }
+                totals.scan_terminal_fee_missing = totals.scan_terminal_fee_missing.saturating_add(e.terminal_fee_missing);
+                totals.scan_reverse_queue_missing = totals.scan_reverse_queue_missing.saturating_add(e.reverse_queue_missing);
+                totals.scan_quote_fee_missing = totals.scan_quote_fee_missing.saturating_add(sum(e.fee_omitted));
                 let values: [u64; 32] = [
                     matches!(e.depth_class, 2..=4).into(), e.exit_uncovered, e.matched, e.effective_milli,
                     (e.matched > 0).into(), h, r, l, spread, working, post, cancel, amend, pt, ct, at, po, co, ao,
@@ -2284,6 +2330,21 @@ impl OperatingMetrics {
     /// The local times of an order write that just finished.
     pub fn note_send(&mut self, trace: &SendTrace, state: &State, latency: &mut Latency) {
         let intent = state.commands.get(&trace.command_id);
+        if self.touch_log.enabled() {
+            let receipt = intent.and_then(|i| i.receipt.as_ref());
+            self.touch_log.emit(Event::new(Category::Operating, Reason::CommandTiming)
+                .command(trace.command_id).state_sequence(state.sequence)
+                .diagnostic(serde_json::json!({
+                    "stage": "dispatch", "decision_ingress_ns": trace.decision_ingress_ns,
+                    "checked_ns": intent.and_then(|i| i.decision_certificate.as_ref()).map(|c| c.checked_ns),
+                    "created_ns": intent.map(|i| i.created_ns), "attempt_ns": trace.attempt_ns,
+                    "durable_wait_ns": trace.durable_wait_ns, "send_ns": trace.send_ns,
+                    "response_ns": trace.response_ns, "ws": trace.ws,
+                    "placed_ms": receipt.and_then(|r| r.placed_ms),
+                    "effective_ms": receipt.and_then(|r| r.effective_ms),
+                    "confirmed": receipt.map(|r| r.outcome.confirms_command())
+                })));
+        }
         let operation = match intent.map(|i| &i.command.action) {
             Some(Action::Post { .. }) => 0,
             Some(Action::Cancel { .. }) => 1,

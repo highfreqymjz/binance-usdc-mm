@@ -313,7 +313,7 @@ impl AccountMargin {
         margin_price: i64,
         gross_atoms: i64,
         exit: [i128; 2],
-    ) -> Result<()> {
+    ) -> Result<[i128; 2]> {
         let [reachable_exit, held_exit] = exit;
         let added_exit = reachable_exit.checked_sub(held_exit).ok_or("exit liability overflow")?.max(0);
         let required = |gross, exit: i128| -> Result<i128> {
@@ -326,7 +326,7 @@ impl AccountMargin {
         if margin > self.equity || added_margin > self.free_margin {
             return Err("reachable prefix violates account margin".into());
         }
-        Ok(())
+        Ok([margin, added_margin])
     }
 }
 
@@ -3293,7 +3293,7 @@ impl State {
     /// Live obligations only. Hypothetical plans supply their own active count.
     fn check_risk_from(&self, now: u64, obligations: Obligations<'_>) -> Result<()> {
         let cut = self.risk_cut(now, ExitDepth::default())?;
-        self.check_risk_at(&cut, now, obligations, self.active_orders().len())
+        self.check_risk_at(&cut, now, obligations, self.active_orders().len()).map(|_| ())
     }
 
     /// The candidate-independent part of the risk gate at `now`: the
@@ -3318,7 +3318,7 @@ impl State {
     /// cut: prefix exposure, funded margin, and the funded-exposure base
     /// with every obligation added (margin, fee reserve, the authorized
     /// stress loss). Reads the obligations in place; allocates nothing.
-    fn check_risk_at(&self, cut: &RiskCut, now: u64, obligations: Obligations<'_>, active: usize) -> Result<()> {
+    fn check_risk_at(&self, cut: &RiskCut, now: u64, obligations: Obligations<'_>, active: usize) -> Result<crate::control::select::FundingAudit> {
         let (reachable, gross) = self.check_prefix_exposure(now, obligations, active)?;
         let (funding, price) = self.funded_margin_and_price_from(&cut.health, now, obligations)?;
         let mut base = cut.base;
@@ -3476,7 +3476,7 @@ impl State {
         let mut overlay = Vec::new();
         let mut certain = Vec::new();
         let mut work = usize::MAX;
-        self.check_live_plan(plan, now, expires_ns, model, &account.obligations, &risk, (&mut overlay, &mut certain), &mut work)
+        self.check_live_plan(plan, now, expires_ns, model, &account.obligations, &risk, (&mut overlay, &mut certain), &mut work).map(|_| ())
     }
     fn venue_order_limit(&self, now: u64) -> usize {
         self.authority_sources.get("/fapi/v1/exchangeInfo")
@@ -5674,7 +5674,7 @@ impl State {
         base: &BTreeMap<u64, OwnDisplay>, risk: &Result<RiskCut>,
         (overlay, certain): (&mut Vec<(u64, OwnDisplay)>, &mut Vec<(u64, Option<OwnDisplay>)>),
         work: &mut dyn crate::control::inventory::SolverWork,
-    ) -> Result<()> {
+    ) -> Result<Option<crate::control::select::FundingAudit>> {
         if plan.commands.is_empty() {
             return Err("live plan has no executable command".into());
         }
@@ -5722,7 +5722,7 @@ impl State {
             overlay.push((id, display));
             certain.push((id, Self::certain_display(&order, amend)?));
         }
-        let Some(risk) = risk else { return Ok(()) };
+        let Some(risk) = risk else { return Ok(None) };
         let obligations = Obligations { base, overlay, certain };
         work.charge(obligations.len().max(1).saturating_mul(makers))?;
         for command in &plan.commands {
@@ -5730,7 +5730,7 @@ impl State {
                 self.quote_gate_for_model(&command.action, now, model, Some(obligations))?;
             }
         }
-        self.check_risk_at(risk, now, obligations, active)
+        self.check_risk_at(risk, now, obligations, active).map(Some)
     }
 
     /// The order activating `command` (an intent expiring at `expires_ns`)
@@ -12514,7 +12514,7 @@ impl FundedExposureBase {
     fn check(
         &self, state: &State, now: u64, cut: &RiskCut, (low, high): (i64, i64), gross: i64,
         mut funding: AccountMargin, price: i64,
-    ) -> Result<()> {
+    ) -> Result<crate::control::select::FundingAudit> {
         let contract = &state.config.contract;
         let health = &cut.health;
         let [lower_mark, upper_mark] = self.marks;
@@ -12581,10 +12581,15 @@ impl FundedExposureBase {
         {
             return Err("contingent loss exceeds authorized resources".into());
         }
-        let gross = gross_with_release(gross, self.position, low, high)
+        let reserved = gross_with_release(gross, self.position, low, high)
             .ok_or("counterquote reserve overflow")?;
-        funding.check_obligations(contract, margin_price, gross, [exit, held_exit])?;
-        state.safety.check_margin()
+        let [margin, added] = funding.check_obligations(contract, margin_price, reserved, [exit, held_exit])?;
+        state.safety.check_margin()?;
+        Ok(crate::control::select::FundingAudit {
+            reachable_atoms: [low, high], gross_atoms: gross, reserved_atoms: reserved,
+            margin_price_atoms: margin_price, margin_atoms: margin,
+            added_margin_atoms: added, additional_funding_atoms: additional_funding,
+        })
     }
 }
 

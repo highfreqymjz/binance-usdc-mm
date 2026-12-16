@@ -236,10 +236,27 @@ fn emit_decision_notes(
                             "model_sha256": record.decision.model_sha256,
                             "prepared_command_ids": diagnostic["prepared_command_ids"],
                             "chosen": diagnostic["chosen"],
+                            "commands": record.plan.commands,
+                            "quote_diagnostics": record.decision.quote_diagnostics,
+                            "ingress_receive_ns": note.ingress_receive_ns,
+                            "elapsed_ns": note.elapsed_ns,
+                            "applied_at_ns": note.applied_at_ns,
+                            "depth_receive_ns": scan.map(|x| x.evidence.depth_receive_ns),
+                            "ticker_receive_ns": scan.and_then(|x| x.evidence.ticker_receive_ns),
                             "touch_ticks": scan.and_then(|x| x.evidence.quote_ticks),
                             "clocks_ns": scan.and_then(|x| x.evidence.clocks_ns),
                             "paths": scan.map(|x| x.evidence.weighted_paths),
                             "effective_milli": scan.map(|x| x.evidence.effective_milli),
+                            "sizes": scan.map(|x| x.evidence.sizes),
+                            "funding": scan.and_then(|x| x.evidence.funding).map(|f| json!({
+                                "reachable_atoms": f.reachable_atoms,
+                                "gross_atoms": f.gross_atoms,
+                                "reserved_atoms": f.reserved_atoms,
+                                "margin_price_atoms": f.margin_price_atoms,
+                                "margin_atoms": f.margin_atoms.to_string(),
+                                "added_margin_atoms": f.added_margin_atoms.to_string(),
+                                "additional_funding_atoms": f.additional_funding_atoms.to_string()
+                            })),
                             "winner": scan.and_then(|x| x.winner.as_ref())
                         })));
                 }
