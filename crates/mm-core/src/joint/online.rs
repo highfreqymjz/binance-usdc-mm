@@ -879,13 +879,13 @@ impl ProjectedNaturalGradient {
         }
         if !total.is_finite() || (extra > 0. && total <= 0.) { return Err("invalid packet rate".into()); }
         let same = if size > 1 { counts.iter().position(|&n| n == size) } else { None };
-        let (_, shared) = super::hawkes::packet::adjustment(candidate.shared_direction, size,
+        let (_, shared, independent) = super::hawkes::packet::mixture(candidate.shared_direction, size,
             same.map(|i| endpoint[i].rate), total);
         // d log mixture is the posterior mean of the two scores.
         // Differentiate that posterior as well for the forgetting tangent.
-        let shared_v = same.map_or(0., |i| shared * (1.-shared) * extra
+        let shared_v = same.map_or(0., |i| shared * independent * extra
             * (total_v / total - endpoint[i].tangent / endpoint[i].rate));
-        let common = if extra > 0. { extra * (1.-shared) / total } else { 0. };
+        let common = if extra > 0. { extra * independent / total } else { 0. };
         let common_v = if extra > 0. { common * (total_v / total) + extra * shared_v / total } else { 0. };
         // Per target: ∂A/∂κ and which coordinates the projection clamped.
         tangents.resize_with(channels, Vec::new);
@@ -899,7 +899,8 @@ impl ProjectedNaturalGradient {
                 return Err("online estimator: information dimension mismatch".into());
             }
             let FrozenEndpoint { rate, tangent: rate_v, slope, bend_v, .. } = endpoint[target];
-            let own = if observed > 0 { (observed as f64 - extra * shared) / rate } else { 0. };
+            let effective = if same == Some(target) { 1. + extra * independent } else { observed as f64 };
+            let own = if observed > 0 { effective / rate } else { 0. };
             let factor_rate = own - common;
             let tangent_rate = common_v - if observed > 0 { own * (rate_v / rate) + extra * shared_v / rate } else { 0. };
             rate_gradient.clear();
@@ -1034,7 +1035,7 @@ impl ProjectedNaturalGradient {
                 if !mean.is_finite() || mean < 0. { return Err("invalid integrated intensity".into()); }
                 log -= mean;
                 if counts[i] == 0 { continue; }
-                log += counts[i] as f64 * rate.ln();
+                if same != Some(i) { log += counts[i] as f64 * rate.ln(); }
                 let m = &channel.marks;
                 for (bin, &count) in m.bins.iter().zip(&mark_counts[i]) {
                     if count > 0 { log += count as f64 * bin.probability.ln(); }
@@ -1045,8 +1046,11 @@ impl ProjectedNaturalGradient {
                         + tail_excess[i] as f64 * (-m.tail_success).ln_1p();
                 }
             }
-            if extra > 0. {
-                log += super::hawkes::packet::adjustment(law.shared_direction, size, mono_rate, sum).0 - extra * sum.ln();
+            if let Some(rate) = mono_rate {
+                if !sum.is_finite() || rate <= 0. { return Err("invalid packet rate".into()); }
+                log += super::hawkes::packet::mono_likelihood(law.shared_direction, size, rate, sum).0;
+            } else if extra > 0. {
+                log += (-law.shared_direction).ln_1p() - extra * sum.ln();
             }
             if !log.is_finite() { return Err("invalid forward packet score".into()); }
             Ok(log)

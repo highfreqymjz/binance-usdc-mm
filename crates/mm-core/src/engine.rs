@@ -347,8 +347,35 @@ pub struct Intent {
     /// The valuation facts after preparation, excluding this command's
     /// local transition from Prepared to Attempted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prepared_working_cut: Option<String>,
+    pub prepared_working_cut: Option<PreparedCut>,
 }
+/// Components are bound separately so a durable withdrawal records
+/// which fact changed. Only a refresh timestamp is outside the sweep key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreparedCut {
+    book: String,
+    market: String,
+    position: (bool, i64),
+    orders: String,
+    commands: String,
+    sweep: (Option<u64>, Option<u64>, Option<u64>),
+    execution: String,
+}
+impl PreparedCut {
+    fn verify(&self, current: &Self) -> Result<()> {
+        let changed = if self.book != current.book { "book epoch or validity" }
+            else if self.market != current.market { "model identity, formation or degradation" }
+            else if self.position != current.position { "confirmed inventory" }
+            else if self.orders != current.orders { "working generation, price, fill or pending action" }
+            else if self.commands != current.commands { "other command status" }
+            else if self.sweep != current.sweep { "venue sweep or conditional order count" }
+            else if self.execution != current.execution { "execution belief" }
+            else { return Ok(()); };
+        Err(format!("prepared Maker facts changed before send: {changed}"))
+    }
+}
+
 impl Intent {
     /// An ordinary command: one the economic decision made (it carries its
     /// decision certificate). It goes over the ordinary command connection
@@ -1041,8 +1068,8 @@ pub enum EventOf<C, M, D, R, F> {
         expires_ns: u64,
     },
     Restart,
-    /// Drop derived pricing rights only after a certified flat service boundary.
-    /// Separate from Restart so replay of older runs retains their original cuts.
+    /// New statistical origin for a fenced primary. Preserve the execution
+    /// epoch while orders, terminal reports or commands are outstanding.
     BeginWarmup,
     /// Final durable result after workers stop and Core records are committed.
     ServiceStopped { clean: bool },
@@ -1105,6 +1132,26 @@ pub struct VenueSweep {
     pub open_algo_orders: Option<u64>,
     pub algo_checked_ns: Option<u64>,
 }
+impl VenueSweep {
+    fn execution_key(&self) -> (Option<u64>, Option<u64>, Option<u64>) {
+        (self.ordinary_ns, self.algo_ns, self.open_algo_orders)
+    }
+}
+
+#[test]
+fn sweep_refresh_preserves_send_identity_but_changes_in_obligations_do_not() {
+    let mut sweep = VenueSweep { ordinary_ns: Some(1), algo_ns: Some(2),
+        open_algo_orders: Some(0), algo_checked_ns: Some(3) };
+    let key = sweep.execution_key();
+    sweep.algo_checked_ns = Some(4);
+    assert_eq!(key, sweep.execution_key());
+    sweep.open_algo_orders = Some(1);
+    assert_ne!(key, sweep.execution_key());
+    sweep.open_algo_orders = Some(0);
+    sweep.ordinary_ns = Some(5);
+    assert_ne!(key, sweep.execution_key());
+}
+
 #[derive(Debug, Clone, Default)]
 struct OrderIndexes {
     active: imbl::OrdSet<u64>,
@@ -3201,13 +3248,14 @@ impl State {
 
     pub fn check_risk(&self, now: u64) -> Result<()> {
         let obligations = self.execution_obligations()?;
-        self.check_risk_from(now, Obligations::of(&obligations), self.active_orders().len())
+        self.model.as_ref().ok_or("Unknown: no installed model for live risk")?;
+        self.check_risk_from(now, Obligations::of(&obligations))
     }
 
-    /// The risk gate (§6.1) on `obligations` with `active` own orders.
-    fn check_risk_from(&self, now: u64, obligations: Obligations<'_>, active: usize) -> Result<()> {
-        self.model.as_ref().ok_or("Unknown: no installed model for live risk")?;
-        self.check_risk_at(&self.risk_cut(now, ExitDepth::default())?, now, obligations, active)
+    /// Live obligations only. Hypothetical plans supply their own active count.
+    fn check_risk_from(&self, now: u64, obligations: Obligations<'_>) -> Result<()> {
+        let cut = self.risk_cut(now, ExitDepth::default())?;
+        self.check_risk_at(&cut, now, obligations, self.active_orders().len())
     }
 
     /// The candidate-independent part of the risk gate at `now`: the
@@ -3247,11 +3295,17 @@ impl State {
         base.check(self, now, cut, reachable, gross, funding, price)
     }
 
-    fn check_maker_send_risk(&self, action: &Action, now_ns: u64) -> Result<()> {
-        let obligations = self.execution_obligations()?;
-        let obligations = Obligations::of(&obligations);
-        self.check_risk_from(now_ns, obligations, self.active_orders().len())?;
-        self.installed_quote_gate(action, now_ns, Some(obligations))
+    /// One immutable state per admission. Attempt creation and socket
+    /// admission use different states and must each establish this proof.
+    fn check_maker_send(&self, intent: &Intent, now_ns: u64) -> Result<()> {
+        let model = self.check_maker_commitment(intent, now_ns)?;
+        model.market.prehistory_cut_at(self.model_since_ns, now_ns)?;
+        let orders = self.execution_obligations()?;
+        let obligations = Obligations::of(&orders);
+        self.check_risk_from(now_ns, obligations)?;
+        self.check_model_available()?;
+        self.authority_rate_gate(now_ns)?;
+        self.quote_gate_for_model(&intent.command.action, now_ns, model, Some(obligations))
     }
 
     /// The candidate-independent part of the funded-exposure gate at one
@@ -3687,6 +3741,7 @@ impl State {
             }
             return Ok(());
         };
+        self.surface.bind_market(&model.market)?;
         let own = self.own_displayed_index()?;
         let inputs = MarketInputs {
             own_displayed: Arc::clone(&own.totals),
@@ -3736,9 +3791,11 @@ impl State {
                     let now = self.clock_ns;
                     let market = self.market.as_deref()?;
                     let memory = Self::decayed_memory(&inputs.model, market, now).ok()?;
-                    origin_clocks(&mut b, &inputs.model, &memory, market.features.as_deref()?).ok()
+                    let clocks = origin_clocks(&mut b, &inputs.model, &memory, market.features.as_deref()?).ok()?;
+                    Some((clocks, memory))
                 })();
-                self.surface.observe(b, origin, |side, tick| {
+                let (clocks, memory) = origin.unzip();
+                self.surface.observe(b, clocks, memory.unwrap_or_default(), &inputs.model.market, |side, tick| {
                     let book = &inputs.book;
                     let coverage = book.coverage.as_ref()?;
                     let price = tick.checked_mul(book.units.tick)?;
@@ -3899,7 +3956,8 @@ impl State {
         // the support only if it is whichever way the unconfirmed own
         // orders show (with a prepared plan's orders over the index).
         let (overlay, certain) = obligations.map_or((&[][..], &[][..]), |obligations| (obligations.overlay, obligations.certain));
-        for touch in [self.external_touch_with(overlay)?, self.external_touch_certain(certain)?] {
+        let (upper, lower) = self.external_touch_bounds(overlay, certain)?;
+        for touch in std::iter::once(&upper).chain(lower.as_ref()) {
             let spread = touch.spread_ticks();
             if spread <= 0 || spread > contract.limits.quote_spread_ceiling_ticks() {
                 return Err("OutOfDomain: spread outside the model support".into());
@@ -3996,6 +4054,21 @@ impl State {
             own
         }, mark, units.tick, units.lot)
     }
+    /// A prepared overlay can separate the bounds even on an empty book
+    /// of own orders. Only share the touch for identical displayed totals.
+    fn external_touch_bounds(
+        &self, overlay: &[(u64, OwnDisplay)], certain: &[(u64, Option<OwnDisplay>)],
+    ) -> Result<(Touch, Option<Touch>)> {
+        let upper = self.external_touch_with(overlay)?;
+        if overlay.is_empty() && certain.is_empty() {
+            let index = self.own_displayed_index()?;
+            if index.totals == index.certain {
+                return Ok((upper, None));
+            }
+        }
+        Ok((upper, Some(self.external_touch_certain(certain)?)))
+    }
+
     fn cut_features(
         &self, model: &Model, market: &MarketState,
         economic_bbo: Option<&crate::facts::Ticker>, scope: DepthEvidence,
@@ -4063,8 +4136,8 @@ impl State {
         }
         let mark = self.current_official_mark().ok_or("Unknown: canonical Mark outside source or receive freshness")?;
         let support = &model.support;
-        let touch = self.external_touch()?;
-        for touch in [&touch, &self.external_touch_certain(&[])?] {
+        let (touch, lower) = self.external_touch_bounds(&[], &[])?;
+        for touch in std::iter::once(&touch).chain(lower.as_ref()) {
             let spread = touch.spread_ticks();
             if spread <= 0
                 || spread > contract.limits.quote_spread_ceiling_ticks()
@@ -5200,26 +5273,20 @@ impl State {
                 };
             }
         }
-        if self.ledger.position == 0
-            && record.decision.live_scan.as_ref().is_some_and(|scan| !scan.candidates.is_empty())
-        {
+        if self.ledger.position == 0 && record.decision.visited_proposals {
             self.flat_ask_first = !self.flat_ask_first;
         }
         self.last_decision = Some(Arc::clone(record));
         Ok(())
     }
     pub fn quote_gate(&self, action: &Action, now_ns: u64) -> Result<()> {
-        self.installed_quote_gate(action, now_ns, None)
-    }
-
-    fn installed_quote_gate(&self, action: &Action, now_ns: u64, obligations: Option<Obligations<'_>>) -> Result<()> {
         if !matches!(action, Action::Post { .. } | Action::Amend { .. }) {
             return Ok(());
         }
         self.check_model_available()?;
         self.authority_rate_gate(now_ns)?;
         let model = self.model.as_deref().ok_or("OutOfDomain: no model declares a support")?;
-        self.quote_gate_for_model(action, now_ns, model, obligations)
+        self.quote_gate_for_model(action, now_ns, model, None)
     }
 
     fn quote_gate_for_model(
@@ -5232,13 +5299,13 @@ impl State {
         // exchangeInfo was read by the cut's rate gate. Mark freshness in
         // support_gate reads the official clock, including its own fault.
         self.support_gate(model, action, now_ns, obligations)?;
-        if let Some((side, _)) = self.quote_side_price(action)?
-            && !self.config.mandate.allows_side(side)
-        {
+        let Some((side, ticks)) = self.quote_side_price(action)? else { return Ok(()) };
+        if !self.config.mandate.allows_side(side) {
             return Err("risk mandate does not authorize quoting this side".into());
         }
-        self.passive_quote_eligibility_from(action, now_ns, obligations)?;
-        self.price_band_gate(action, now_ns)
+        let price = ticks.checked_mul(self.config.contract.units().tick).ok_or("quote price overflow")?;
+        self.passive_quote_eligibility_from(side, price, now_ns, obligations)?;
+        self.price_band_gate(side, price, now_ns)
     }
     /// Exchange capacities are upper bounds on the configured local budget.
     /// Refresh cannot grant a larger mandate or silently remove a dimension.
@@ -5350,15 +5417,12 @@ impl State {
     }
     /// The venue price band (`State::venue_quote_bounds_atoms`) for a post or amend at its
     /// price, against the official mark as of `now_ns`.
-    pub fn price_band_gate(&self, action: &Action, now_ns: u64) -> Result<()> {
+    fn price_band_gate(&self, side: i64, price_atoms: i64, now_ns: u64) -> Result<()> {
         if self.config.contract.price_band.is_none() {
             return Ok(());
         }
-        let Some((side, price)) = self.quote_side_price(action)? else {
-            return Ok(());
-        };
         let [minimum_ask, maximum_bid] = self.venue_quote_bounds_atoms(now_ns)?;
-        let price = i128::from(price.checked_mul(self.config.contract.units().tick).ok_or("price overflow")?);
+        let price = i128::from(price_atoms);
         if side == 0 || price <= 0 {
             return Err("invalid price band check".into());
         }
@@ -5401,22 +5465,17 @@ impl State {
 
     fn passive_quote_eligibility_from(
         &self,
-        action: &Action,
+        side: i64,
+        price: i64,
         now_ns: u64,
         obligations: Option<Obligations<'_>>,
     ) -> Result<()> {
-        let Some((side, price_ticks)) = self.quote_side_price(action)? else {
-            return Ok(());
-        };
         self.config
             .contract
             .fee_schedule
             .as_ref()
             .filter(|schedule| schedule.usable_at(now_ns / 1_000_000))
             .ok_or("Unknown: no eligible official fee schedule: new quotes withheld")?;
-        let price = price_ticks
-            .checked_mul(self.config.contract.units().tick)
-            .ok_or("quote price overflow")?;
         if self.book.invalid.is_some() {
             return Err("passive quote requires valid canonical book".into());
         }
@@ -5508,7 +5567,7 @@ impl State {
     /// The live decision's legal domain for `plan` (final design §6.1):
     /// prepared at `now` until `expires_ns`, every command activates at
     /// once (`Prepared`), and the plan passes what the Core checks before
-    /// it sends (`check_maker_send_risk`): each Post/Amend's quote gate
+    /// it sends (`check_maker_send`): each Post/Amend's quote gate
     /// (under the cut's model) and the risk gate
     /// (margin, fee reserve, the authorized stress loss) on the state the
     /// whole prepared plan leaves. Read without copying the state: the
@@ -5838,10 +5897,7 @@ impl State {
             }
             Action::Post { .. } | Action::Amend { .. } => {}
         }
-        self.check_maker_commitment(intent, now_ns)?;
-        let model = self.model.as_ref().ok_or("risk intent lacks its model")?;
-        model.market.prehistory_cut_at(self.model_since_ns, now_ns)?;
-        self.check_maker_send_risk(action, now_ns)?;
+        self.check_maker_send(intent, now_ns)?;
         let mut safety = self.safety.clone();
         safety.tick(now_ns / 1_000_000)?;
         if !safety.healthy(self.config.contract.identity.rules_version) || !safety.armed() {
@@ -5907,7 +5963,7 @@ impl State {
         }
         Ok(())
     }
-    fn check_maker_commitment(&self, intent: &Intent, now_ns: u64) -> Result<()> {
+    fn check_maker_commitment(&self, intent: &Intent, now_ns: u64) -> Result<&Model> {
         self.check_prepared_working_cut(intent)?;
         if now_ns < intent.created_ns
             || now_ns >= self.feedback_review_deadline_ns(intent.command.id)?
@@ -5942,7 +5998,7 @@ impl State {
         if control.sha256()? != certificate.basis_sha256 {
             return Err("operating intent was decided under another control snapshot".into());
         }
-        Ok(())
+        Ok(model)
     }
     /// Fingerprint of the own order and command facts a decision was taken
     /// on: a change ends the hold on the decision before its review.
@@ -5954,7 +6010,7 @@ impl State {
         self.execution_signature_cache
             .get_or_init(|| {
                 let sweep = &self.venue_sweep;
-                self.execution_fingerprint(&(sweep.ordinary_ns, sweep.algo_ns, sweep.open_algo_orders))
+                self.execution_fingerprint(&sweep.execution_key())
                     .map(|fingerprint| format!("active-v2:{fingerprint}"))
                     .map_err(|error| error.to_string())
             })
@@ -6005,7 +6061,7 @@ impl State {
     }
 
 
-    fn prepared_working_cut(&self, command_id: u64) -> Result<String> {
+    fn prepared_working_cut(&self, command_id: u64) -> Result<PreparedCut> {
         // Attempt changes this command's status and consumes a request
         // reservation. Its expiry and hard risk are checked separately.
         let orders = SerializeIterator(self.active_orders().map(|(id, order)| {
@@ -6041,25 +6097,24 @@ impl State {
         // band, the risk gates and the review deadline are checked at the
         // send on their own.
         let market_inputs = self.market.as_ref().map(|market| (&market.model_sha256, &market.degraded));
-        crate::joint::controller::fingerprint(&(
-            (self.book.epoch, &self.book.invalid),
-            (market_inputs, self.model_since_ns),
-            (self.position_confirmed, self.ledger.position),
-            orders, other_commands, &self.venue_sweep,
-            // The execution belief of each order without its queue
-            // position, which moves with every book change at its level.
-            SerializeIterator(self.execution.orders.values().map(|order| {
+        use crate::joint::controller::fingerprint;
+        Ok(PreparedCut {
+            book: fingerprint(&(self.book.epoch, &self.book.invalid))?,
+            market: fingerprint(&(market_inputs, self.model_since_ns))?,
+            position: (self.position_confirmed, self.ledger.position),
+            orders: fingerprint(&orders)?,
+            commands: fingerprint(&other_commands)?,
+            sweep: self.venue_sweep.execution_key(),
+            execution: fingerprint(&SerializeIterator(self.execution.orders.values().map(|order| {
                 (order.order_id, order.generation, order.side, order.price_ticks, order.remaining_lots,
                     order.filled_lots, order.resting, order.command_pending, order.reduce_only)
-            })),
-        ))
+            })))?,
+        })
     }
 
     fn check_prepared_working_cut(&self, intent: &Intent) -> Result<()> {
         if let Some(cut) = &intent.prepared_working_cut {
-            if self.prepared_working_cut(intent.command.id)? != *cut {
-                return Err("working orders or economic facts changed before send".into());
-            }
+            cut.verify(&self.prepared_working_cut(intent.command.id)?)?;
         } else if intent.decision_certificate.is_some() {
             return Err("ordinary economic command lacks its prepared valuation cut".into());
         }
@@ -6247,14 +6302,6 @@ impl State {
 
     pub fn session_settled(&self) -> bool {
         self.ledger.position == 0 && self.execution_settled()
-    }
-
-    /// Trading facts must already be settled. Starting a new estimator
-    /// never releases the restart fence or confirms venue inventory.
-    pub fn can_begin_warmup(&self) -> bool {
-        self.service_identity.is_some() && self.session_settled()
-            && self.ledger.missing_fees() == 0 && !self.position_confirmed
-            && self.recovery.is_none() && self.halted.contains("reconciliation_required")
     }
 
     /// Both venue acknowledgements must precede the full account read.
@@ -6497,10 +6544,7 @@ impl State {
         // retire the epoch its restart gap ended, so no model could ever be
         // installed to manage that position. Resting orders and unresolved
         // commands belong to the epoch that chose them and must settle first.
-        if !self.active_order_ids().is_empty()
-            || self.has_unsettled_terminal_reports()
-            || !self.pending_command_index().ids.is_empty()
-        {
+        if !self.execution_settled() {
             return Err("model epoch retirement requires settled execution".into());
         }
         if !self.position_confirmed
@@ -7228,7 +7272,7 @@ impl State {
         Ok(())
     }
 
-    /// Only at a settled boundary. Retain command certificates, ledger,
+    /// Only after execution settles. Retain command certificates, ledger,
     /// exposure, identity high-water marks and protective obligations.
     fn retire_quote_state(&mut self) {
         self.execution = Default::default();
@@ -8015,6 +8059,10 @@ impl State {
                     {
                         return Err("market basis replacement requires a healthy settled epoch and current evidence".into());
                     }
+                    let stays = &model.market.conditional_exposure;
+                    if !stays.complete || stays.points.is_empty() || stays.covered_seconds <= 0. {
+                        return Err("market basis replacement lacks covered conditional exposure".into());
+                    }
                     let bound = model.market.prehistory_cut.as_ref()
                         .ok_or("market basis replacement lacks reconstruction evidence")?;
                     if bound.assumption_parameters_sha256 != model.market.parameters_sha256
@@ -8648,13 +8696,7 @@ impl State {
                             .ok_or("reduce quantity overflow")?;
                         self.check_reduce(*command_id, *side, quantity)?;
                     }
-                    action => {
-                        self.check_maker_commitment(&intent, *now_ns)?;
-                        // Admission checked the fee and the price band at
-                        // the book and mark of its time; the send needs
-                        // them at the book and mark of now.
-                        self.check_maker_send_risk(action, *now_ns)?;
-                    }
+                    Action::Post { .. } | Action::Amend { .. } => self.check_maker_send(&intent, *now_ns)?,
                 }
                 self.safety.tick(*now_ns / 1_000_000)?;
                 if matches!(
@@ -9209,15 +9251,23 @@ impl State {
                 });
             }
             Event::BeginWarmup => {
-                if !self.can_begin_warmup() {
-                    return Err("warmup requires settled obligations and a fenced service".into());
+                if self.service_identity.is_none() || self.position_confirmed
+                    || self.recovery.is_some() || !self.halted.contains("reconciliation_required")
+                    || (self.model.is_some() && self.model_fault.is_none() && self.model_unavailable.is_none())
+                {
+                    return Err("warmup requires a fenced service without active pricing rights".into());
                 }
-                self.retire_quote_state();
-                self.public_sources = self.public_sources.iter().map(|(key, source)| {
-                    let mut source = source.clone();
-                    source.rebase_origin();
-                    (key.clone(), source)
-                }).collect();
+                // Inventory, unpaid fees and their accounting history remain
+                // in the ledger. An unresolved generation keeps its inactive
+                // execution evidence until normal settlement and retirement.
+                if self.execution_settled() {
+                    self.retire_quote_state();
+                    self.public_sources = self.public_sources.iter().map(|(key, source)| {
+                        let mut source = source.clone();
+                        source.rebase_origin();
+                        (key.clone(), source)
+                    }).collect();
+                }
             }
             Event::ServiceStopped { clean } => {
                 if *clean && !self.settled_after_sweeps(0) {
@@ -12154,7 +12204,7 @@ impl Engine {
         maximum_records: usize,
         policy: TailPolicy,
         mut progress: impl FnMut() -> Result<()>,
-        publication_guard: impl FnOnce() -> Result<crate::fencing::Guard>,
+        publication_guard: impl FnOnce(&State) -> Result<crate::fencing::Guard>,
     ) -> Result<(Self, Option<TornTail>)> {
         if source == destination || maximum_records == 0 {
             return Err("invalid emergency journal bounds".into());
@@ -12253,7 +12303,7 @@ impl Engine {
         // Check ownership again after checkpoint compression and fsync,
         // including a fork with no suffix records to drive progress.
         progress()?;
-        let guard = publication_guard()?;
+        let guard = publication_guard(engine.state())?;
         engine.journal.publish_takeover(destination)?;
         guard.finish();
         engine.path = destination.to_path_buf();

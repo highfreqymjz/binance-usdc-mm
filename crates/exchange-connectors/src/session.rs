@@ -660,6 +660,12 @@ impl Session {
             return Ok(());
         };
         if engine.state().model.is_none() {
+            // A missing estimator cannot justify leaving an inherited
+            // resting order unmanaged. Core still resolves UNKNOWN first.
+            if engine.state().active_orders().len() != 0 {
+                let ttl = Self::cancel_ttl_ns(engine, config)?;
+                engine.prepare_protective_cancels(ttl, now_ns)?;
+            }
             if evaluate_economics {
                 self.record_statistical_unknown(engine, trigger, now_ns, "Unknown: no installed market and execution model");
             }

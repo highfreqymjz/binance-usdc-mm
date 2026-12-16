@@ -81,7 +81,7 @@ pub(super) fn read_state<T: serde::de::DeserializeOwned>(
         return Err("own evidence checkpoint deployment mismatch".into());
     }
     if header.algorithm != ALGORITHM {
-        return Ok(None);
+        return Err("learning checkpoint algorithm mismatch".into());
     }
     let progress = serde_json::from_reader(stream)
         .map_err(|e| format!("{}: {e}", path.display()))?;

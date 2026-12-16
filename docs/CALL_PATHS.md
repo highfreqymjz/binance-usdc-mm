@@ -23,7 +23,7 @@
 1. **行情与学习**　facts::Book 接收深度，State::refresh_market 扣除自身展示并更新 Surface。Event::PublicTrade 更新真实订单的 FIFO 信念及条件服务样本。实际成交只入私有账务。成熟标签由 model_lifecycle/learner/private_calibration.rs 计分。
 2. **模型发布**　QuotePublisher 经 State::release_from_facts 生成 SurfaceBinding。ControlSnapshot 绑定实际模型、水位、授权和经济适用窗口。
 3. **报价决策**　Session::tick_model → submit_cut → State::decide → control/select::optimize_live_quotes → decide::select → Query::tilted。DesiredState 生成的计划须与候选一致，Engine::commit_decision 复验模型、价格、代际、风险和可达库存。State::decision_fill_forecasts 冻结实际订单的前瞻预测。
-4. **命令发送**　`Driver::start_dispatch → AsyncDispatch::start`。在 `execution.rs` 查看引擎绑定、意图、发送许可与 `await_attempt`、`send_permitted`，在 `network/command.rs` 查看 `CommandIo::send_validated`。普通写命令走 WS。
+4. **命令发送**　`Driver::start_dispatch → AsyncDispatch::start`。在 `execution.rs` 查看引擎绑定、意图、发送许可与 `Driver::revalidate_pending → AsyncDispatch::revalidate`、`send_permitted`，在 `network/command.rs` 查看 `CommandIo::send_validated`。普通写命令走 WS。
 5. **结果回流**　`CommandChannel::answer → command_link::response_of → AsyncDispatch::poll`。命令响应、私有订单事件和后续对账分别见 `outcome.rs`、`private.rs`、`reconcile.rs`。查未决责任时需同时追踪三条路径。
 6. **退出与接管**　正常退出见 `daemon::exit_before_stop` 与 `Driver::safe_exit`。独立服务 `mm-service watchdog start mm` 从 Watchdog 进入 `watchdog::run → run_claimed`。这两条路径处理实际订单和账户责任。
 
@@ -52,3 +52,11 @@
 - `runlog.rs` 的 `latency_stages!` 同时定义阶段、直方图顺序和日志字段，`segment!` 生成分位数字段。`operating_metrics.rs` 的 `gap_fields!` 按优先级生成缺报原因和买卖两侧的主因、并发原因字段。`daemon.rs` 的 `declare_overload_gap!` 在积压处理分支记录数据缺口。
 
 静态追踪时还需查看 Cargo 功能开关、trait 实现、导入别名、宏、回调和部署脚本。单凭同名调用数或没有直接调用者，无法证明某个函数可删。
+
+## QR-Hawkes 参数交接与排查
+
+- 初始拟合由 `fit_hawkes_batches` 在每个候选的历史记忆上重算似然。单核双通道下，`hawkes/batch/scoring.rs` 累积 13 维联合得分，按完整数据包更新平方根经验 Fisher。跨窗口仅累计得分和信息，记忆和导数分别重建。先投影非负激励和衰减上界，再以实际正则化目标和稳定性认证接受步长。预算中断保留最佳合法点。
+- 查看 `public-learner.json` 时，用 `trainer_parameters_sha256` 定位初始拟合，用 `estimated_parameters_sha256` 定位当前递推估计，用 `candidate.parameters_sha256` 定位候选。Wald 距离、自由度与 `estimated_departure` 描述估计相对当前候选的偏离。仅获得前瞻资格时，保留原训练水位，单列 `qualification_only_publications`。旧运行累计数不能由此反推。
+- 用 `model_lifecycle.json` 的 `published_hawkes` 与 `installed_hawkes` 比较已交付和已安装版本。模型 SHA 还覆盖执行参数等内容。参数 SHA、训练序号和验证序号分别可查。决策日志的 `hawkes` 来自搜索线程读取的不可变状态。拒绝日志的 `evaluated_hawkes` 为空时，不能认定已运行求解。
+- 同基候选复用连续记忆和已识别的条件停留。换基候选先根据真实成交后缀和遗漏前缀误差重建，绑定已认证的 Core 切面。Trader 复验结清、费用、核账、桥接覆盖、盘口和参数后，以单条 `InstallModel` 记录追平并替换模型及记忆。拒绝时继续保留旧状态。换基后清除旧控制快照，等待匹配新模型的控制发布，通过复验前不能据新模型报价。
+- 版本兼容性需单独验收。旧二进制会拒绝已安装模型时的换基记录，也可能拒绝验证水位晚于训练水位的模型。升级前应覆盖完整 WAL 回放、检查点恢复与接管，不能假设旧版可直接读取新版历史。源码变更尚未证明生产资格或前瞻收益。

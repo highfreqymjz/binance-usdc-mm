@@ -322,6 +322,61 @@ impl Economics {
     }
 }
 
+/// Each positive decision cut contributes once regardless of the number
+/// of correlated price/size proposals. Disjoint exposure is observable,
+/// statistical independence is not.
+#[derive(Clone, Default)]
+struct PositiveCuts {
+    previous: Option<[String;4]>,
+    latest_start: Option<u64>,
+    last_end: u64,
+    count: u64,
+    repeated_inputs: u64,
+    disjoint: u64,
+    unclassified: u64,
+}
+impl PositiveCuts {
+    fn observe(&mut self, key: [&str;4], start: u64, clocks: Option<[u64;3]>) {
+        self.count += 1;
+        if let Some(previous) = &mut self.previous {
+            if previous.each_ref().map(String::as_str) == key {
+                self.repeated_inputs += 1;
+            } else {
+                for (v, text) in previous.iter_mut().zip(key) { text.clone_into(v); }
+            }
+        } else {
+            self.previous = Some(key.map(str::to_owned));
+        }
+        let end = clocks.and_then(|[_,h,r]| start.checked_add(h)?.checked_add(r));
+        let Some(end) = end.filter(|&end| end > start && self.latest_start.is_none_or(|t| t <= start)) else {
+            self.unclassified += 1;
+            return;
+        };
+        self.latest_start = Some(start);
+        // Earliest finish on ordered starts. An overlapping, shorter
+        // exposure replaces the last choice, freeing the next start.
+        if start >= self.last_end {
+            self.disjoint += 1;
+            self.last_end = end;
+        } else {
+            self.last_end = self.last_end.min(end);
+        }
+    }
+}
+
+#[test]
+fn repeated_inputs_are_distinct_from_overlapping_exposure() {
+    let mut cuts = PositiveCuts::default();
+    let a = ["orders","facts","model","value"];
+    let b = ["orders","facts","revised","value"];
+    cuts.observe(a, 1, Some([1,10,10]));
+    cuts.observe(a, 2, Some([1,2,2]));
+    cuts.observe(b, 6, Some([1,3,3]));
+    cuts.observe(a, 7, None);
+    cuts.observe(b, 5, Some([1,2,2]));
+    assert_eq!((cuts.count,cuts.repeated_inputs,cuts.disjoint,cuts.unclassified), (5,1,2,2));
+}
+
 #[derive(Clone, Default)]
 struct Totals {
     frames: [u64; 7],
@@ -334,7 +389,8 @@ struct Totals {
     depth_reason_ns: BTreeMap<&'static str, u64>,
     depth_ns: [u64; 5],
     scans: [u64; 32],
-    economic_counts: [u64; 6],
+    economic_counts: [u64; 8],
+    positive_cuts: PositiveCuts,
     market_cpu: [u64; 3],
     clock_changes: [u64; 3],
     previous_clocks: Option<[u64; 3]>,
@@ -618,7 +674,7 @@ impl Totals {
             .into_iter().zip(self.scans) {
             put(name, value.into());
         }
-        for (name, v) in ["scan_positive_cash", "scan_fifo_blocked", "scan_sampling_blocked",
+        for (name, v) in ["scan_positive_cash_over_keep", "scan_positive_utility", "scan_single_block_blocked", "scan_fifo_blocked", "scan_sampling_blocked",
             "scan_search_blocked", "scan_fifo_atoms", "scan_fifo_classes"].into_iter().zip(self.economic_counts) {
             put(name, v.into());
         }
@@ -757,6 +813,10 @@ impl Totals {
         put("scan_blocks_sum", self.scan_blocks_sum.into());
         put("scan_block_ess_milli_sum", self.scan_block_ess_milli_sum.into());
         put("scan_weighted", self.scan_weighted.into());
+        put("positive_utility_cuts", self.positive_cuts.count.into());
+        put("positive_repeated_inputs", self.positive_cuts.repeated_inputs.into());
+        put("positive_disjoint_exposures", self.positive_cuts.disjoint.into());
+        put("positive_exposure_unknown", self.positive_cuts.unclassified.into());
         put("scan_insufficient_support", i128::from(self.scan_insufficient_support));
         put("scan_legal_refused", i128::from(self.scan_legal_refused));
         put("scan_positive_gain", i128::from(self.scan_positive_gain));
@@ -2009,9 +2069,15 @@ impl OperatingMetrics {
                     for i in 0..3 { totals.clock_changes[i] += u64::from(previous[i] != clocks[i]); }
                 }
                 for (total, value) in totals.economic_counts.iter_mut().zip([
-                    e.positive_cash, e.fifo_blocked, e.sampling_blocked, e.search_blocked,
+                    e.positive_cash, scan.positive_gain.saturating_add(scan.uncertain_gain), e.single_block_blocked, e.fifo_blocked, e.sampling_blocked, e.search_blocked,
                     e.fifo_atoms.iter().sum(), e.fifo_classes.iter().sum(),
                 ]) { *total = total.saturating_add(value); }
+                if scan.positive_gain > 0 || scan.uncertain_gain > 0 {
+                    totals.positive_cuts.observe([
+                        &record.execution_signature, &record.economic_observation,
+                        &decision.model_sha256, &decision.basis_sha256,
+                    ], decision.now_ns, e.clocks_ns);
+                }
                 totals.latest_scan = Some(e);
                 totals.scan_insufficient_support = totals.scan_insufficient_support.saturating_add(e.insufficient_support);
                 totals.scan_single_block += u64::from(e.time_blocks == 1);

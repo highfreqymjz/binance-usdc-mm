@@ -2030,6 +2030,12 @@ fn qualification_advances_evidence_without_retraining_or_rebasing() {
     assert!(!ReplacementMarket::new(&law).unwrap().covers(&seed).unwrap());
     assert!(law.shares_memory_basis(&seed));
     let mut changed = law.clone();
+    changed.parameters.channels[0].weights[0] += 0.5;
+    changed.parameters.excitation[0][1][0] += 0.1;
+    assert!(changed.shares_memory_basis(&law));
+    changed.parameters_sha256 = crate::joint::controller::fingerprint(&changed.parameters).unwrap();
+    assert!(!target.covers(&changed).unwrap());
+    changed = law.clone();
     changed.parameters.beta[0] *= 2.;
     assert!(!changed.shares_memory_basis(&law));
     changed = law.clone();

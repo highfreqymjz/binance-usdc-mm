@@ -45,16 +45,51 @@ impl Parameters {
 /// log L_mixture/L_iid and posterior weight of the shared channel.
 /// Computing in log space also handles a rare label repeated many times.
 pub fn adjustment(rho: f64, k: u64, same: Option<f64>, total: f64) -> (f64, f64) {
+    let (log, shared, _) = mixture(rho, k, same, total);
+    (log, shared)
+}
+
+/// Return both posterior weights directly. In a nearly certain shared packet
+/// the independent weight still contributes to the other channels' scores.
+pub(in crate::joint) fn mixture(
+    rho: f64, k: u64, same: Option<f64>, total: f64,
+) -> (f64, f64, f64) {
     if k < 2 || rho == 0. {
-        return (0., 0.);
+        return (0., 0., 1.);
     }
     let independent = (-rho).ln_1p();
     let Some(rate) = same else {
-        return (independent, 0.);
+        return (independent, 0., 1.);
     };
-    let shared = rho.ln() + (k - 1) as f64 * (total.ln() - rate.ln());
-    let log = shared.max(independent) + (-(shared - independent).abs()).exp().ln_1p();
-    (log, (shared - log).exp())
+    log_pair(rho.ln() - log_repeat(k, rate, total), independent)
+}
+
+// Log probability of k-1 more independent labels matching the first.
+// Nearby rates can have identical rounded logarithms.
+fn log_repeat(k: u64, rate: f64, total: f64) -> f64 {
+    let log_p = if rate >= total * 0.5 {
+        ((rate - total) / total).ln_1p()
+    } else {
+        rate.ln() - total.ln()
+    };
+    (k - 1) as f64 * log_p
+}
+
+/// One arrival with k identical directions. Factor out the first rate
+/// before mixing, avoiding cancellation of terms proportional to k.
+pub(in crate::joint) fn mono_likelihood(rho: f64, k: u64, rate: f64, total: f64) -> (f64, f64) {
+    let repeat = log_repeat(k, rate, total);
+    if rho == 0. { return (rate.ln() + repeat, 1.); }
+    let (log, _, independent) = log_pair(rho.ln(), (-rho).ln_1p() + repeat);
+    (rate.ln() + log, independent)
+}
+
+fn log_pair(shared: f64, independent: f64) -> (f64, f64, f64) {
+    let tail = (-(shared - independent).abs()).exp();
+    let log = shared.max(independent) + tail.ln_1p();
+    let large = 1. / (1. + tail);
+    let small = tail / (1. + tail);
+    if shared >= independent { (log, large, small) } else { (log, small, large) }
 }
 
 /// Sufficient statistics for rescoring the constant-rate reference.
@@ -134,5 +169,41 @@ impl DirectionScore {
         };
         *n = n.checked_add(1).ok_or("direction count overflow")?;
         Ok(())
+    }
+}
+
+#[test]
+fn near_certain_shared_packet_preserves_independent_score() {
+    // With equal prior weights and P(label)=1/2, posterior odds are 2^(K-1).
+    let (_, shared, independent) = mixture(0.5, 61, Some(1.), 2.);
+    assert_eq!(shared, 1.);
+    assert!((independent * 2_f64.powi(60) - 1.).abs() < 64. * f64::EPSILON);
+    assert_eq!(mixture(0.5, 2, None, 2.), (0.5_f64.ln(), 0., 1.));
+}
+
+#[test]
+fn mono_likelihood_preserves_large_packet_and_near_unit_probabilities() {
+    // At p=1/2 the independent term is below the smallest f64 here.
+    let k = 1_000_000_u64;
+    let (log, weight) = mono_likelihood(0.3, k, 3., 6.);
+    let expected = 0.9_f64.ln();
+    let old = k as f64 * 3_f64.ln() + (0.3_f64.ln()
+        + (k - 1) as f64 * (6_f64.ln() - 3_f64.ln())) - (k - 1) as f64 * 6_f64.ln();
+    eprintln!("mono errors old={:e} new={:e}", (old-expected).abs(), (log-expected).abs());
+    assert!((log - expected).abs() < 4. * f64::EPSILON);
+    assert_eq!(weight, 0.);
+
+    let rate = 1024_f64;
+    let total = rate.next_up();
+    let exact = rate.ln() - (k - 1) as f64 * f64::EPSILON.ln_1p();
+    assert!((mono_likelihood(0., k, rate, total).0 - exact).abs() < 1e-14);
+
+    for k in [2, 3, 10, 61] {
+        for rho in [0., 0.2, 0.99] {
+            let (log, weight) = mono_likelihood(rho, k, 2., 5.);
+            let iid = (1. - rho) * 0.4_f64.powi(k as i32 - 1);
+            assert!((log.exp() - 2. * (rho + iid)).abs() < 1e-14);
+            assert!((weight / (iid / (rho + iid)) - 1.).abs() < 3e-14);
+        }
     }
 }

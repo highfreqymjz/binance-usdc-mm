@@ -908,17 +908,14 @@ impl Driver {
         let Some(task) = self.dispatch.as_mut().filter(|task| task.unsent()) else {
             return Ok(());
         };
-        if !task.await_attempt(engine)? {
-            return Ok(());
-        }
-        let now = self.clock.now_ns()?;
-        if !task.is_cancel() && !self.protection.write_pending() {
-            session.refresh_health(engine, now)?;
-        }
-        // The worker and revocation race at the atomic socket handoff.
-        if let Err(reason) = task.recheck(engine.state(), now)
-            && task.cancel_unsent()
-        {
+        let refresh_health = !task.is_cancel() && !self.protection.write_pending();
+        let clock = &self.clock;
+        if let Some(reason) = task.revalidate(engine, |engine| {
+            if refresh_health {
+                session.refresh_health(engine, clock.now_ns()?)?;
+            }
+            clock.now_ns()
+        })? {
             use crate::runlog::{Category, Event, Reason};
             self.runlog.emit(Event::new(Category::Command, Reason::CommandRevokedAfterAttempt)
                 .command(task.command_id())

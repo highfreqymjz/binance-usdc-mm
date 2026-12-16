@@ -1,0 +1,130 @@
+//! Frozen origin forecasts and realized path labels stay immutable. The
+//! coordinates used for a new decision change with the fitted law.
+use super::{Sample, Surface, X};
+use crate::Result;
+use crate::control::{
+    condition::{self, MarkMoments},
+    model::MarketLaw,
+};
+use std::sync::Arc;
+
+impl Sample {
+    pub(super) fn alternate(&self, law: &MarketLaw, [lag, h, r]: [u64; 3]) -> Result<Self> {
+        let mut row = self.clone();
+        row.lag = lag;
+        row.h = h;
+        row.release_ns = r;
+        row.start.cancel = row.start.cancel.filter(|&v| v < h);
+        row.start.amend = row.start.amend.filter(|&v| v < h);
+        let directions = [
+            law.channel_for_aggressor(1)?,
+            law.channel_for_aggressor(-1)?,
+        ];
+        row.x = row.projected_coordinates(
+            law,
+            &self.origin_basis,
+            condition::moments(law)?,
+            directions,
+        )?;
+        row.start.qr.copy_from_slice(&row.x[..5]);
+        Ok(row)
+    }
+
+    fn projected_coordinates(
+        &self,
+        law: &MarketLaw,
+        basis: &[u8; 32],
+        moments: MarkMoments,
+        directions: [usize; 2],
+    ) -> Result<X> {
+        if &self.origin_basis != basis {
+            return Err("unreconstructable path memory".into());
+        }
+        let imbalance = self.start.qr[4];
+        let parameters = &law.parameters;
+        let base = parameters.baseline(&[1., imbalance])?;
+        let counts = crate::joint::response::conditional_marks(
+            parameters,
+            &self.origin_memory,
+            &base,
+            [self.lag, self.h, self.release_ns],
+            moments.packet,
+            moments.strength,
+        )?;
+        let mut x = Surface::coordinates(&self.start);
+        x[..5].copy_from_slice(&condition::coordinates(
+            counts, self.lag, self.h, moments, directions, imbalance,
+        )?);
+        Ok(x)
+    }
+}
+
+impl Surface {
+    pub(in crate::control) fn bound_to(&self, law: &MarketLaw) -> bool {
+        self.parameter_hash == law.parameters_sha256
+            && self.market_origin == law.time_origin_ns
+            && self.instrument == law.instrument
+            && self.features == law.features
+    }
+
+    pub(crate) fn bind_market(&mut self, law: &MarketLaw) -> Result<()> {
+        if self.bound_to(law) {
+            return Ok(());
+        }
+        // Match MarketLaw::shares_memory_basis. Mark probabilities, baseline
+        // and excitation change predictions, not the stored memory definition.
+        let channels: Vec<_> = law
+            .parameters
+            .channels
+            .iter()
+            .map(|c| (c.kind, c.mark_scale))
+            .collect();
+        let hash = crate::joint::controller::fingerprint(&(
+            &law.instrument,
+            law.time_origin_ns,
+            &law.features,
+            &law.parameters.beta,
+            channels,
+        ))?;
+        let basis = crate::journal::parse_hex(&hash).ok_or("invalid memory fingerprint")?;
+        let moments = condition::moments(law)?;
+        let directions = [
+            law.channel_for_aggressor(1)?,
+            law.channel_for_aggressor(-1)?,
+        ];
+        let project = |row: &mut Sample| {
+            let x = row.projected_coordinates(law, &basis, moments, directions);
+            row.projected = x.is_ok();
+            if let Ok(x) = x {
+                row.x = x;
+            }
+        };
+        // Deterministic bounded work once per parameter change. No future
+        // prices or service are used in the coordinate transform.
+        let mut scale = super::scale::Scale::default();
+        self.unprojected = 0;
+        for row in self.samples.iter_mut() {
+            let row = Arc::make_mut(row);
+            project(row);
+            if row.projected {
+                scale.learn(row);
+            } else {
+                self.unprojected += 1;
+            }
+        }
+        for row in Arc::make_mut(&mut self.active) {
+            project(row);
+        }
+        self.scale = Arc::new(scale);
+        if self.origin_basis != basis {
+            self.recent_clocks = None;
+            self.indexed_clocks = None;
+        }
+        self.origin_basis = basis;
+        self.market_origin = law.time_origin_ns;
+        self.features.clone_from(&law.features);
+        self.instrument.clone_from(&law.instrument);
+        self.parameter_hash.clone_from(&law.parameters_sha256);
+        Ok(())
+    }
+}

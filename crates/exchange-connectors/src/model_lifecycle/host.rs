@@ -31,11 +31,11 @@
 //! - WAL segments the observation thread has yet to read, and those after
 //!   the last written statistics checkpoint, are kept while one more
 //!   checkpoint interval of records still fits under the ledger's Risk
-//!   budget; statistics that lose their records after that are formed
-//!   again at the head and report the span as unobserved.
+//!   budget. A gap blocks reconstruction from that cut.
 //! - The statistics are written beside each Core checkpoint, at its cut.
-//!   Settled, fenced starts create a new learning cut. Outstanding trading
-//!   obligations require authenticated continuity and explicit gap accounting.
+//!   Every primary launch opens a fresh statistical origin. Only same-run
+//!   background reconstruction reads learning files. Core alone restores
+//!   outstanding execution and accounting obligations.
 use super::{
     background::{self, BackgroundStatus, Kind, Shortage},
     learner::{Awaits, CommandReconciliation, QuotePublisher, ExecutionInputs, LearnerState, Publication},
@@ -221,14 +221,6 @@ impl Learning {
             self.source_cut = sequence;
         }
         Ok(())
-    }
-
-    /// The records after the statistics' cut up to the Core cut `cut`, whose
-    /// state is `state`, were not observed: both statistics close what was
-    /// open the way a restart closes it and stand at `cut`.
-    fn resume_after_gap(&mut self, saved: (u64, [u8; 32]), cut: (u64, [u8; 32]), state: &Arc<State>) -> Result<()> {
-        self.control.resume_after_gap(&self.config, saved, cut, state)?;
-        self.public.observe(&self.spec, cut.0, cut.1, state, &Event::Restart, state)
     }
 
     fn observe(&mut self, sequence: u64, hash: [u8; 32], before: &Arc<State>, event: &Event, after: &Arc<State>, contract: &str) {
@@ -466,22 +458,10 @@ fn commit_observer(records: mpsc::Sender<Record>, flow: Arc<Flow>)
 static DECODED_EVENTS: std::sync::LazyLock<mm_core::engine::DecodedWalEvents> =
     std::sync::LazyLock::new(mm_core::engine::DecodedWalEvents::default);
 
-/// Records the statistics did not observe.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Unobserved {
-    /// The learning checkpoint cut the statistics continue from.
-    pub after: u64,
-    /// The Core cut they continue at: records `after + 1 ..= through` are
-    /// not in them.
-    pub through: u64,
-    pub reason: String,
-}
-
 /// How statistics were formed, for the operator status.
 struct Formed {
     note: String,
     continued_from: Option<u64>,
-    unobserved: Option<Unobserved>,
 }
 
 fn read_saved(config: &ConfigFile) -> Result<Option<Saved>> {
@@ -492,12 +472,9 @@ fn read_saved(config: &ConfigFile) -> Result<Option<Saved>> {
     )
 }
 
-/// Saved statistics bound to the cut they were saved at. `state` is the Core
-/// state there, or `gap`: the later Core cut they continue at when the
-/// records between are not observed, with its state. `authenticated`: the
-/// saved cut is a cut of this ledger's chain by its hash.
+/// Restore only against the exact authenticated Core cut.
 fn continue_saved(
-    config: &Arc<ConfigFile>, saved: Saved, gap: Option<(u64, [u8; 32])>, authenticated: bool, state: &Arc<State>,
+    config: &Arc<ConfigFile>, saved: Saved, state: &Arc<State>,
 ) -> Result<(Learning, Recovery)> {
     let policy = config.public_learning.as_ref().ok_or("learning requires the public policy")?;
     let Saved { sequence, chain_hash, control, public } = saved;
@@ -512,84 +489,20 @@ fn continue_saved(
     )?;
     learning.public = public;
     learning.control = control;
-    match gap {
-        None => learning.control.resume_at(cut.0, cut.1, state)?,
-        Some(later) => {
-            // A deployment binding alone cannot establish chain ancestry.
-            let model = state.model.as_deref().filter(|_| state.model_cuts_verified());
-            if !authenticated && !model.is_some_and(|model| {
-                mm_core::engine::model_publication_cuts(model).into_iter().any(|verified| {
-                    verified.sequence == cut.0 && verified.chain_sha256 == chain_hash
-                })
-            }) {
-                return Err("no chain proof for the reclaimed learning cut".into());
-            }
-            if let Some(model) = model {
-                if mm_core::engine::model_publication_cuts(model).into_iter().any(|verified| {
-                    verified.sequence == cut.0 && verified.chain_sha256 != chain_hash
-                }) || learning.public.incumbent().is_some_and(|incumbent| {
-                    std::iter::once(&incumbent.trained_through)
-                        .chain(incumbent.prospective.iter().map(|p| &p.scored_through))
-                        .any(|candidate_cut| mm_core::engine::model_publication_cuts(model).into_iter()
-                            .any(|verified| verified.sequence == candidate_cut.sequence
-                                && verified.chain_sha256 != candidate_cut.chain_hash))
-                }) {
-                    return Err("learning checkpoint conflicts with the installed model's verified cuts".into());
-                }
-                learning.control.continues_installed(cut.0, model)?;
-            }
-            learning.resume_after_gap(cut, later, state)?;
-        }
-    }
+    learning.control.resume_at(cut.0, cut.1, state)?;
     Ok((learning, recovery))
-}
-
-/// A handback can replace the active WAL multiple times before the
-/// learner next checkpoints. Authenticate the exact missing links using
-/// immutable emergency archives. These records prove ancestry only:
-/// they are never counted as observations or promoted into Core.
-fn archived_ancestry(
-    config: &ConfigFile, mut next: (u64, [u8; 32]), first: (u64, [u8; 32]),
-) -> Result<bool> {
-    use mm_core::journal::Journal;
-    let root = crate::daemon::state_dir(config).join("archive");
-    let entries = match std::fs::read_dir(root) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e.to_string()),
-    };
-    let mut sources = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|e| e.to_string())?;
-        if !entry.file_name().to_string_lossy().starts_with("handback-")
-            || !entry.file_type().map_err(|e| e.to_string())?.is_dir() { continue; }
-        let dir = entry.path().join("emergency");
-        let path = dir.join("core.wal");
-        if dir.is_symlink() || path.is_symlink() || !path.is_file() { continue; }
-        let start = Journal::reader(&path, config.maximum_record_bytes)?.head();
-        if start.0 < first.0 { sources.push((start, path)); }
-    }
-    sources.sort_unstable();
-    for (start, path) in sources {
-        if start.0 > next.0 { break; }
-        let mut reader = Journal::reader(&path, config.maximum_record_bytes)?;
-        while reader.head().0 < next.0 && reader.verify_successor()? {}
-        if reader.head() != next { continue; }
-        while reader.head().0 < first.0 && reader.verify_successor()? {}
-        next = reader.head();
-        if next.0 == first.0 { return Ok(next == first); }
-    }
-    Ok(false)
 }
 
 /// Missing or invalidated statistics require complete authenticated history. Never skip a failed
 /// observation by retrying at a later cut with partially observed history.
-fn restore(config: &Arc<ConfigFile>, head: (u64, [u8; 32])) -> Result<(Learning, Formed, State)> {
+fn restore(config: &Arc<ConfigFile>, head: (u64, [u8; 32]), warmup: (u64, [u8; 32]), written: u64) -> Result<(Learning, Formed, State)> {
     let path = &config.core_wal;
     let limit = config.maximum_record_bytes;
     let first = mm_core::journal::Journal::reader(path, limit)?.head();
-    let reclaimed = first.0 > 1 || mm_core::journal::gap(path)?.is_some();
-    if let Some(saved) = read_saved(config)? {
+    if written >= warmup.0 && let Some(saved) = read_saved(config)? {
+        if saved.sequence < written {
+            return Err("learning checkpoint predates the current run publication".into());
+        }
         let cut = saved.sequence;
         if cut > head.0 || cut == 0 {
             return Err(format!("invalid learning cut {cut} for Core head {}", head.0));
@@ -598,38 +511,7 @@ fn restore(config: &Arc<ConfigFile>, head: (u64, [u8; 32])) -> Result<(Learning,
         let checkpoints = mm_core::checkpoint::list(path)?;
         let same_cut = checkpoints.iter().find(|(at, _)| *at == cut);
         let exact = same_cut.is_some() && cut >= first.0.saturating_sub(1);
-        let reconstruct = !reclaimed || checkpoints.iter().any(|(at, _)| *at < cut && *at >= first.0.saturating_sub(1));
-        let anchor = if exact || reconstruct {
-            cut
-        } else {
-            // A gap is possible only after physical reclamation.
-            checkpoints.iter().map(|(at, _)| *at)
-                .filter(|at| *at > cut && *at <= head.0 && *at >= first.0.saturating_sub(1))
-                .min().ok_or("no retained Core checkpoint for learning recovery")?
-        };
-        let authenticated = if anchor == cut {
-            true
-        } else if let Some((_, file)) = same_cut {
-            let checkpoint = mm_core::checkpoint::load(file)?;
-            if checkpoint.chain_hash()? != expected {
-                return Err("reclaimed learning cut conflicts with the Core checkpoint".into());
-            }
-            true
-        } else if first.0 <= cut + 1 {
-            let mut reader = mm_core::journal::Journal::reader(path, limit)?;
-            while reader.head().0 <= cut {
-                if !reader.verify_successor()? {
-                    return Err("WAL ended before the saved learning cut".into());
-                }
-            }
-            if reader.head().1 != expected {
-                return Err("learning checkpoint belongs to another WAL chain".into());
-            }
-            true
-        } else {
-            archived_ancestry(config, (cut + 1, expected), first)?
-        };
-        let (mut learning, recovery, state, actual) = if !exact && anchor == cut {
+        let (mut learning, recovery, state, actual) = if !exact {
             // The learning checkpoint can be newer than the last Core
             // checkpoint. Reconstruct its precise cut before observing L+1.
             let mut position = None;
@@ -637,7 +519,7 @@ fn restore(config: &Arc<ConfigFile>, head: (u64, [u8; 32])) -> Result<(Learning,
                 path, limit, cut, Some(expected), &mut position, Some(&DECODED_EVENTS),
                 |_| false, |_, _, _, _, _, _| Ok(()),
             )?);
-            let (mut learning, recovery) = continue_saved(config, saved, None, true, &state)?;
+            let (mut learning, recovery) = continue_saved(config, saved, &state)?;
             let (state, actual) = Engine::inspect_history_after_bookmarks(
                 path, limit, Arc::unwrap_or_clone(state), (cut, expected), head.0,
                 &mut position, &DECODED_EVENTS, |_| true,
@@ -647,13 +529,12 @@ fn restore(config: &Arc<ConfigFile>, head: (u64, [u8; 32])) -> Result<(Learning,
         } else {
             let restored = std::cell::RefCell::new(None);
             let (state, actual) = Engine::inspect_history_after_checkpoint(
-                path, limit, anchor, head.0, &DECODED_EVENTS,
+                path, limit, cut, head.0, &DECODED_EVENTS,
                 |hash, state| {
-                    if exact && hash != expected {
+                    if hash != expected {
                         return Err("Core and learning checkpoints name different chains".into());
                     }
-                    let gap = (anchor != cut).then_some((anchor, hash));
-                    *restored.borrow_mut() = Some(continue_saved(config, saved, gap, authenticated, state)?);
+                    *restored.borrow_mut() = Some(continue_saved(config, saved, state)?);
                     Ok(())
                 },
                 |sequence, hash, _, before, event, after| {
@@ -668,62 +549,32 @@ fn restore(config: &Arc<ConfigFile>, head: (u64, [u8; 32])) -> Result<(Learning,
             return Err("learning replay ended on another Core chain".into());
         }
         learning.recovery = recovery;
-        let unobserved = (anchor != cut).then(|| Unobserved {
-            after: cut, through: anchor,
-            reason: "Core history at the saved cut was reclaimed".into(),
-        });
-        let note = format!("statistics restored at {cut}, observed after {anchor} through {}", head.0);
-        return Ok((learning, Formed { note, continued_from: Some(cut), unobserved }, state));
+        let note = format!("statistics restored at {cut}, observed through {}", head.0);
+        return Ok((learning, Formed { note, continued_from: Some(cut) }, state));
     }
-    // The sealed stop retires all preceding runtime checkpoints. Replay
-    // the retained chain from its oldest usable anchor, but form statistics
-    // only from an actual Core-authorized reset. A suffix by itself cannot
-    // prove that no private labels or pending exposures were omitted.
-    if reclaimed {
-        let anchor = mm_core::checkpoint::list(path)?.into_iter()
-            .map(|(at, _)| at)
-            .filter(|&at| at >= first.0.saturating_sub(1) && at < head.0)
-            .min().ok_or("no retained anchor for learning reconstruction")?;
-        let mut warmup = None;
-        let mut learning = Learning::new(Arc::clone(config))?;
-        let (state, actual) = Engine::inspect_history_after_checkpoint(
-            path, limit, anchor, head.0, &DECODED_EVENTS,
-            |_, state| {
-                if !state.certified_stop() {
-                    return Err("learning reconstruction lacks a settled checkpoint".into());
-                }
-                Ok(())
-            },
-            |sequence, hash, _, before, event, after| {
-                if matches!(event, Event::BeginWarmup) {
-                    warmup = Some(sequence);
-                }
-                if warmup.is_some() {
-                    learning.observe_record(sequence, hash, before, event, after)?;
-                }
-                Ok(())
-            },
-        )?;
-        if actual != head.1 {
-            return Err("reconstructed learning history ended on another Core chain".into());
-        }
-        let start = warmup.ok_or("retained history has no authenticated warmup boundary")?;
-        learning.recovery.wal_sequence = Some(head.0);
-        let note = format!("statistics reconstructed from warmup {start} through {}", head.0);
-        return Ok((learning, Formed { note, continued_from: None, unobserved: None }, state));
-    }
+    // An old file left by a previous process is never a reconstruction
+    // source. Observe only the exact authenticated launch and its suffix.
     let mut learning = Learning::new(Arc::clone(config))?;
+    let mut started = false;
     let mut position = None;
     let state = Engine::inspect_history_through_bookmarks(
         path, limit, head.0, Some(head.1), &mut position, Some(&DECODED_EVENTS),
         |_| true,
         |sequence, hash, _, before, event, after| {
+            if sequence < warmup.0 { return Ok(()); }
+            if !started {
+                if (sequence, hash) != warmup || !matches!(event, Event::BeginWarmup) {
+                    return Err("missing authenticated learning origin".into());
+                }
+                started = true;
+            }
             learning.observe_record(sequence, hash, before, event, after)
         },
     )?;
+    if !started { return Err("learning origin no longer retained".into()); }
     learning.recovery.wal_sequence = Some(head.0);
-    let note = format!("statistics formed from the complete WAL through {}", head.0);
-    Ok((learning, Formed { note, continued_from: None, unobserved: None }, state))
+    let note = format!("statistics reconstructed from warmup {} through {}", warmup.0, head.0);
+    Ok((learning, Formed { note, continued_from: None }, state))
 }
 
 enum Job {
@@ -1202,10 +1053,8 @@ pub struct LearningStatus {
     /// Wall time spent forming the statistics at start (checkpoint replay
     /// or WAL rebuild).
     pub formation_ns: u64,
-    /// No saved cut means formation from the complete Core history.
+    /// No saved cut means formation from the authenticated warmup.
     pub continued_from: Option<u64>,
-    /// Records after that checkpoint the statistics did not observe.
-    pub unobserved: Option<Unobserved>,
     /// A failed attempt cannot replace the statistics in force.
     pub restoration_refusal: Option<String>,
     /// The reconciliation of the command outcome counts (Post rejections,
@@ -1219,8 +1068,7 @@ pub struct LearningStatus {
     /// failure.
     pub resynchronizations: u64,
     pub last_resynchronized_failure: Option<String>,
-    /// The cut of the last statistics checkpoint written in this run (or
-    /// continued from at its start), and why the latest one was not written.
+    /// Last statistics checkpoint written in this run and latest refusal.
     pub checkpoint_through: Option<u64>,
     pub checkpoint_refusal: Option<String>,
     /// The commit path's queue was full and the observation thread is
@@ -1348,6 +1196,7 @@ struct Report {
 /// The observation thread's state: the statistics, its copy of the Core
 /// state at the cut they stand at, and the background work it starts.
 struct Driver {
+    warmup: (u64, [u8; 32]),
     replay_deferred: bool,
     config: Arc<ConfigFile>,
     /// The public learner identity of this configuration.
@@ -1711,10 +1560,8 @@ impl Driver {
     /// An observation failed: the statistics since their last complete cut
     /// are not a learning cut, and none of them is published or
     /// checkpointed. They are formed again here, through the durable cut
-    /// the event thread names, the way a start forms them (`form`): from
-    /// their checkpoint and the records after it where those can be
-    /// observed, across a reported gap where they cannot, and empty at the
-    /// cut when nothing on disk can be continued. A cut they cannot be
+    /// the event thread names, from the exact saved cut or the launch
+    /// warmup and a continuous suffix. A cut they cannot be
     /// formed through at all (its records could not be read) is tried again
     /// at the next Core checkpoint cut: nothing here stops for good. The installed
     /// model, control and protection stay as they are. Returns whether
@@ -1746,7 +1593,7 @@ impl Driver {
             return false;
         }
         let Some(cut) = Flow::slot(&self.flow.anchor).take() else { return false };
-        let formed = restore(&self.config, cut)
+        let formed = restore(&self.config, cut, self.warmup, self.flow.written.load(Ordering::Acquire))
             .map(|(fresh, formed, state)| (fresh, formed, Arc::new(state)))
             .and_then(|(fresh, formed, state)| Ok((fresh, formed, Follower::at(Arc::clone(&state), cut)?, state)));
         match formed {
@@ -1771,7 +1618,6 @@ impl Driver {
                 self.status.resynchronizations += 1;
                 self.status.formed = format!("{reason}; {}", formed.note);
                 self.status.continued_from = formed.continued_from;
-                self.status.unobserved = formed.unobserved;
                 self.status.restoration_refusal = None;
                 self.status.commands = None;
                 self.status.last_resynchronized_failure = Some(reason);
@@ -2128,52 +1974,23 @@ impl Host {
         }
     }
 
-    /// Form the statistics through the Core head, start the observation and
-    /// learning threads and attach the observer. Call before any other
-    /// record is applied in this run.
+    /// Start a fresh learning epoch after service identity and before ingress.
     pub(crate) fn start(config: Arc<ConfigFile>, engine: &mut Engine) -> Result<Self> {
         super::resource_pressure::start_observer();
-        let fresh = engine.state().can_begin_warmup();
-        let before = if fresh {
-            let before = engine.shared_state();
-            engine.apply(Event::BeginWarmup)?;
-            Some(before)
-        } else {
-            None
-        };
+        let before = engine.shared_state();
+        engine.apply(Event::BeginWarmup)?;
         engine.commit_pending()?;
         let (sequence, hash) = engine.committed_watermark();
         let hash = mm_core::journal::parse_hex(&hash).ok_or("invalid Core head hash")?;
         let policy = config.public_learning.as_ref().ok_or("learning requires the public policy")?;
         let contract = public_learner::identity(policy, &config.binding)?;
         let forming = Instant::now();
-        let (learning, formed) = if let Some(before) = before {
-            let mut learning = Learning::new(Arc::clone(&config))?;
-            learning.observe_record(sequence, hash, &before, &Event::BeginWarmup, &engine.shared_state())?;
-            learning.recovery.wal_sequence = Some(sequence);
-            // Publish the empty cut before any new trading can occur. Recovery
-            // after an abnormal interruption can then continue this run alone.
-            let SavedAtCut { directory, identity, saved } = learning.checkpoint(sequence, hash)?
-                .ok_or("fresh learning cut unavailable")?;
-            super::evidence_checkpoint::publish_state(&directory, CHECKPOINT, &identity, &saved)?;
-            (learning, Formed {
-                note: format!("fresh live warmup at settled cut {sequence}"),
-                continued_from: None,
-                unobserved: None,
-            })
-        } else {
-            let (learning, formed, _) = restore(&config, (sequence, hash))?;
-            (learning, formed)
-        };
-        if formed.continued_from.is_none() || formed.unobserved.is_some()
-            || formed.continued_from.is_some_and(|saved| engine.retained_checkpoint_hash(saved).is_none())
-        {
-            // The statistics checkpoint on disk is not at a Core checkpoint
-            // this writer retains (it predates a handback, or was not
-            // continued): write one that is at the next opportunity, so a
-            // later observation failure can continue from it.
-            engine.request_checkpoint();
-        }
+        let mut learning = Learning::new(Arc::clone(&config))?;
+        learning.observe_record(sequence, hash, &before, &Event::BeginWarmup, &engine.shared_state())?;
+        learning.recovery.wal_sequence = Some(sequence);
+        // Model checkpoint I/O belongs to the background writer. Until its
+        // first successful publication, written stays zero and pins the WAL.
+        engine.request_checkpoint();
         let state = engine.shared_state();
         let flow = Arc::new(Flow::default());
         flow.head.store(sequence, Ordering::Release);
@@ -2182,15 +1999,9 @@ impl Host {
         flow.cut.store(sequence, Ordering::Release);
         flow.cut_clock_ns.store(state.clock_ns, Ordering::Release);
         flow.checkpoint_at.store(u64::MAX, Ordering::Release);
-        // The WAL after the statistics checkpoint the run continued from is
-        // what a restart replays; without one nothing is reclaimed before
-        // the first is written.
-        flow.written.store(formed.continued_from.unwrap_or(0), Ordering::Release);
         let status = LearningStatus {
-            formed: formed.note,
+            formed: format!("fresh learning at fenced cut {sequence}, ledger position {}", state.ledger.position),
             formation_ns: u64::try_from(forming.elapsed().as_nanos()).unwrap_or(u64::MAX),
-            continued_from: formed.continued_from,
-            unobserved: formed.unobserved,
             ..LearningStatus::default()
         };
         let (queue, records) = mpsc::channel();
@@ -2210,6 +2021,7 @@ impl Host {
             })
             .map_err(|error| format!("learning thread: {error}"))?;
         let driver = Driver {
+            warmup: (sequence, hash),
             config,
             contract,
             learning,

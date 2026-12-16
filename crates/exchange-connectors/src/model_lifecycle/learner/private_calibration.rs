@@ -3229,38 +3229,6 @@ impl DecisionLabels {
             .map(|ticker| [ticker.bid, ticker.ask])
     }
 
-    pub(super) fn resume_after_gap(
-        &mut self, state: &State, cut: (u64, [u8; 32]), entry: &super::queue_entry::EntryFeedback, queue_forgetting: &mut Forgetting,
-    ) -> mm_core::Result<()> {
-        self.settle_restored_fees(state)?;
-        // Reconcile a restored version table once, then retire on removal.
-        self.versions.retain(|version, _| self.labels.iter().any(|label| label.version == *version));
-        self.interrupt(state, true)?;
-        let mut index = 0;
-        while index < self.labels.len() {
-            let label = &self.labels[index];
-            let closed = label.closed.as_ref().expect("interruption retains closed labels");
-            if !closed.competing_commands.is_empty() {
-                self.counts.interrupted = self.counts.interrupted.saturating_add(1);
-                self.censor(index, state)?;
-                continue;
-            }
-            let closed = self.labels[index].closed.as_mut().expect("closed label");
-            closed.needs_history |= !closed.fills_final;
-            index += 1;
-        }
-        let mut index = 0;
-        while index < self.labels.len() {
-            let closed = self.labels[index].closed.as_ref().expect("closed label");
-            if self.refresh_closed_commands(index, state, &Event::Restart, state, closed.observed_ns)? {
-                index += 1;
-            }
-        }
-        self.finish_closed(state, cut, entry, queue_forgetting)?;
-        self.finish_blocks(decision_floor_ns(state));
-        Ok(())
-    }
-
     /// Retain closed exposures with a known command ordering. The missing
     /// public suffix cannot supply an endpoint price or close an open step.
     fn interrupt(&mut self, state: &State, clock_interrupted: bool) -> mm_core::Result<()> {

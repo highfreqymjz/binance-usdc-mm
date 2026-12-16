@@ -792,8 +792,11 @@ pub struct Decision {
     /// Candidates generated but not evaluated, with the reason.
     pub omissions: Vec<Omission>,
     pub economic_qualification: EconomicQualification,
-    /// Coverage of the live direct enumeration (§6.1).
-    #[serde(deserialize_with = "Option::deserialize")]
+    /// Replay needs the side-rotation fact, never the diagnostic trace.
+    pub visited_proposals: bool,
+    /// Exported directly by the run log. Excluded from decision identity,
+    /// the permanent command chain and the recovery checkpoint.
+    #[serde(skip)]
     pub live_scan: Option<LiveScanCoverage>,
     /// The winner's full action-advantage interval under the shared model.
     #[serde(deserialize_with = "Option::deserialize")]
@@ -1069,6 +1072,7 @@ pub(crate) fn optimize_live_quotes(
         review_ns,
         omissions: Vec::with_capacity(4),
         economic_qualification: EconomicQualification::NotApplicable,
+        visited_proposals: false,
         live_scan: None,
         advantage: None,
         live_status: None,
@@ -1183,6 +1187,7 @@ pub(crate) fn optimize_live_quotes(
             work.peak_bytes(),
         );
         scan.evidence = evidence;
+        decision.visited_proposals = scan.plans_visited > 1; // exclude Keep
         decision.live_scan = Some(scan);
         outcome?;
         if selection.stopped_positive {
@@ -1310,6 +1315,7 @@ pub struct ScanEvidence {
     /// Sequential exclusions by horizon, release, lag, spread and working price.
     pub match_excluded: [u64; 5],
     pub matched: u64,
+    pub incompatible_origins: u64,
     pub weighted_paths: u64,
     pub fifo_atoms: [u64; 2],
     pub fifo_classes: [u64; 2],
@@ -1326,7 +1332,13 @@ pub struct ScanEvidence {
     pub cash_parts_pico: Option<[i64; 6]>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub rejected_cash_parts_pico: Option<[i64; 6]>,
+    /// At H: candidate, Keep, utility gain. At H+R before stress: candidate, Keep.
+    pub release_pico: [Option<i64>;5],
+    pub rejected_release_pico: [Option<i64>;5],
+    /// Expected net cash strictly above paired Keep. Independent of utility.
     pub positive_cash: u64,
+    pub omitted_positive_audits: u64,
+    pub single_block_blocked: u64,
     pub fifo_blocked: u64,
     pub sampling_blocked: u64,
     pub search_blocked: u64,
@@ -1342,9 +1354,42 @@ pub struct ScanEvidence {
     pub fills_ppm: Option<[u64; 3]>,
 }
 
+/// Exclusive reason for a priced candidate, before transport checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum EconomicVerdict {
+    Nonpositive, SingleBlock, Fifo, Sampling, Search, IndependentLeg, Eligible,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CandidateAudit {
+    pub index: usize,
+    pub plan: [i64;4],
+    pub verdict: EconomicVerdict,
+    pub cash_positive: bool,
+    pub cash_over_keep: bool,
+    pub gain_positive: bool,
+    /// Bid, ask, both. Same posterior mixture used by the valuation.
+    pub fills_pico: [Option<i64>;3],
+    pub release_pico: [Option<i64>;5],
+    pub fill_blocks: usize,
+    pub gain_blocks: usize,
+    /// Ordered sides. None = no independent check required, zero = nonpositive
+    /// point, one = uncertain, two = independently admissible.
+    pub legs: [Option<u8>;2],
+    /// Raw, fee, release, net, Keep net, initial credit, entry spread,
+    /// movement, reverse maker gross, maker fee, terminal stress, residual lots.
+    pub cash_pico: [Option<i64>;12],
+    /// Gain, independent, cluster, HAC, joint SE, calibrated search multiplier,
+    /// search increment, rank dispersion, rank ambiguity increment, total,
+    /// lower, upper, gain before terminal stress, equal-variance block SE.
+    pub utility_pico: [Option<i64>;14],
+}
+
 /// Coverage of the live direct enumeration (§6.1: evaluated, eligible and
 /// uncovered counts). Plan counts saturate at u64::MAX. Sides are indexed
-/// ask 0, bid 1.
+/// bid 0, ask 1.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LiveScanCoverage {
@@ -1354,6 +1399,7 @@ pub struct LiveScanCoverage {
     /// Same index as candidates. Net cash, utility gain over Keep, error.
     /// Missing for unpriced proposals or values outside the reporting range.
     pub candidate_values_pico: Vec<Option<[i64; 3]>>,
+    pub positive_audits: Vec<CandidateAudit>,
     pub pair_nonpositive_leg: u64,
     pub pair_positive_blocked: u64,
     pub pair_crossed: u64,
@@ -1426,6 +1472,7 @@ impl LiveScanCoverage {
             positive_gain: coverage.positive_gain,
             candidates: std::mem::take(&mut coverage.candidates),
             candidate_values_pico: std::mem::take(&mut coverage.candidate_values_pico),
+            positive_audits: std::mem::take(&mut coverage.positive_audits),
             evidence: ScanEvidence::default(),
             no_service: coverage.no_service,
             mandate_refused: coverage.mandate_refused,
@@ -1489,7 +1536,7 @@ mod current_format {
     fn scan_requires_current_fields_and_rejects_retired_fields() {
         let current = serde_json::to_value(LiveScanCoverage::default()).unwrap();
         assert!(serde_json::from_value::<LiveScanCoverage>(current.clone()).is_ok());
-        for field in ["local_rows", "peak_reserved_bytes"] {
+        for field in ["local_rows", "peak_reserved_bytes", "positive_audits"] {
             let mut missing = current.clone();
             missing.as_object_mut().unwrap().remove(field);
             assert!(serde_json::from_value::<LiveScanCoverage>(missing).is_err());

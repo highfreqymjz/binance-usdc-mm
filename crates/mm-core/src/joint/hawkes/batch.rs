@@ -16,6 +16,21 @@ fn mark_counts<'a>(marks: impl IntoIterator<Item = (usize, &'a Mark)>) -> MarkCo
     counts
 }
 
+// Factor K! / product(c!) into binomials. Each factor uses the shorter
+// product, so even a huge packet of one repeated mark costs no logarithms.
+fn log_multinomial(counts: &MarkCounts) -> f64 {
+    let mut seen = 0usize;
+    let mut log = 0.;
+    for &count in counts.values() {
+        let large = seen.max(count) as f64;
+        for i in 1..=seen.min(count) {
+            log += (large / i as f64).ln_1p();
+        }
+        seen += count;
+    }
+    log
+}
+
 /// One arrival at the visible endpoint. Conditional on packet size K,
 /// the unordered marks have multinomial probabilities λ_i / Σλ times
 /// the channel mark mass. The size distribution is not inferred here.
@@ -30,18 +45,23 @@ impl Forecast<'_> {
         &self,
         law: &Parameters,
         context: &MarkContext,
-        counts: &MarkCounts,
-    ) -> Result<f64> {
-        let mut ll = -self.compensator;
+        batch: &PreparedBatch,
+    ) -> Result<(f64, f64)> {
+        let counts = &batch.counts;
+        let mut ll = batch.log_multiplicity - self.compensator;
         let total = self.rates.iter().sum::<f64>();
+        if !total.is_finite() || total <= 0. { return Err("invalid packet rate".into()); }
         let size = counts.values().sum::<usize>();
-        if size > 0 {
-            if !total.is_finite() || total <= 0. { return Err("invalid packet rate".into()); }
-            ll -= (size - 1) as f64 * total.ln();
-            let same = counts.keys().next().map(|x| x.0)
-                .filter(|i| counts.keys().all(|m| m.0 == *i)).and_then(|i| self.rates.get(i).copied());
-            ll += super::packet::adjustment(law.shared_direction, size as u64, same, total).0;
-            for n in 2..=size { ll += (n as f64).ln(); }
+        let same = counts.keys().next().map(|x| x.0)
+            .filter(|i| size > 1 && counts.keys().all(|m| m.0 == *i));
+        let mut independent = 1.;
+        if let Some(i) = same {
+            let rate = *self.rates.get(i).ok_or("unknown batch channel")?;
+            let (log, weight) = super::packet::mono_likelihood(law.shared_direction, size as u64, rate, total);
+            ll += log;
+            independent = weight;
+        } else if size > 1 {
+            ll += (-law.shared_direction).ln_1p() - (size - 1) as f64 * total.ln();
         }
         for (&(channel, quantity, offset), &count) in counts {
             let rate = *self.rates.get(channel).ok_or("unknown batch channel")?;
@@ -49,22 +69,17 @@ impl Forecast<'_> {
                 return Err("observed batch mark has zero probability".into());
             }
             let mark = Mark { quantity, offset };
-            let log_rate = rate.ln()
+            let log_rate = (if same.is_some() { 0. } else { rate.ln() })
                 + context.supported_log_probability(law, channel, &mark, self.support_masses)?;
             if !log_rate.is_finite() {
                 return Err("observed batch mark lies outside its left-limit support".into());
             }
-            // A batch is an unordered multiset. Each concrete mark category
-            // contributes its own multiplicity factorial.
             ll += count as f64 * log_rate;
-            for n in 2..=count {
-                ll -= (n as f64).ln();
-            }
         }
         if !ll.is_finite() {
             return Err("batch log probability overflows".into());
         }
-        Ok(ll)
+        Ok((ll, independent))
     }
 }
 
@@ -96,13 +111,12 @@ impl Memory {
         baseline: &[f64],
         context: &MarkContext,
         support_masses: &[f64],
-        start: f64,
-        end: f64,
-        counts: &MarkCounts,
+        batch: &PreparedBatch,
         scratch: &mut Scratch,
         features: &[f64],
         score: Option<&mut BatchScore>,
     ) -> Result<f64> {
+        let (start, end, counts) = (batch.start, batch.end, &batch.counts);
         if start != self.time {
             return Err("covered batch does not begin at the filtered endpoint".into());
         }
@@ -132,16 +146,17 @@ impl Memory {
         if !compensator.is_finite() || compensator < 0. {
             return Err("invalid integrated packet intensity".into());
         }
+        // Share the packet posterior with the derivative at this left limit.
+        let (likelihood, independent) = if arrival {
+            Forecast { rates, compensator, support_masses }.log_probability(law, context, batch)?
+        } else {
+            (-compensator, 1.)
+        };
         // Differentiate before advancing or applying right-endpoint marks.
         if let Some(score) = score {
-            score.observe(law, self, features, baseline, dt, counts, rates, decay[0], integral[0]);
+            score.observe(law, self, features, baseline, dt, counts, rates, independent, decay[0], integral[0]);
         }
         self.apply_decay(end, decay.iter().copied());
-        // Empty intervals still pay the complete integrated hazard and
-        // advance memory. No endpoint rate or mark likelihood is read.
-        if !arrival { return Ok(-compensator); }
-        let forecast = Forecast { rates, compensator, support_masses };
-        let likelihood = forecast.log_probability(law, context, counts)?;
         for (&(channel, quantity, _), &count) in counts {
             let gain = law.channels[channel].excitation_strength(quantity)? * count as f64;
             self.add_excitation(law, channel, gain)?;
@@ -154,6 +169,7 @@ pub(in crate::joint) struct PreparedBatch {
     start: f64,
     pub end: f64,
     counts: MarkCounts,
+    log_multiplicity: f64,
     features_after: Option<Vec<f64>>,
 }
 
@@ -179,10 +195,12 @@ pub(in crate::joint) fn prepare(
         while remaining_covariates.peek().is_some_and(|(time, _)| *time <= end) {
             features_after = remaining_covariates.next().map(|(_, features)| features);
         }
+        let counts = mark_counts(marks.iter().map(|event| (event.channel, &event.mark)));
         batches.push(PreparedBatch {
             start,
             end,
-            counts: mark_counts(marks.iter().map(|event| (event.channel, &event.mark))),
+            log_multiplicity: log_multinomial(&counts),
+            counts,
             features_after,
         });
         start = end;
@@ -246,7 +264,7 @@ pub(in crate::joint) fn nll(
             changed = false;
         }
         let ll = memory.observe_batch_counts(
-            law, &baseline, &context, &support_masses, batch.start, batch.end, &batch.counts, &mut scratch,
+            law, &baseline, &context, &support_masses, batch, &mut scratch,
             features, score.as_deref_mut(),
         )?;
         nll -= ll;
@@ -281,4 +299,22 @@ fn empty_batches_preserve_hazard_memory_and_predictable_features() {
     let hazard = 0.25 + 0.75 * base + 0.125 * (1. - decay);
     let expected = hazard - (base + 0.25 * decay).ln() - law.channels[0].marks.log_probability(&mark);
     assert!((got - expected).abs() < 1e-13, "{got} vs {expected}");
+}
+
+#[test]
+fn packet_multiplicity_matches_exact_small_counts_and_skewed_packets() {
+    let factorial = |n: usize| (1..=n).product::<usize>();
+    for a in 1..=5 {
+        for b in 1..=5 {
+            for c in 1..=5 {
+                let counts = MarkCounts::from([((0, 1, 0), a), ((0, 2, 0), b), ((1, 1, 0), c)]);
+                let exact = factorial(a+b+c) / factorial(a) / factorial(b) / factorial(c);
+                assert!((log_multinomial(&counts) - (exact as f64).ln()).abs() < 1e-14);
+            }
+        }
+    }
+    let mut counts = MarkCounts::from([((0, 1, 0), 1_000_000)]);
+    assert_eq!(log_multinomial(&counts), 0.);
+    counts.insert((0, 2, 0), 1);
+    assert!((log_multinomial(&counts) - 1_000_001_f64.ln()).abs() < 1e-14);
 }

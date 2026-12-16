@@ -53,6 +53,13 @@ impl Binding {
         }
         Ok(())
     }
+    pub(crate) fn check_bound_state(&self, state: &State) -> Result<()> {
+        self.check_state(state)?;
+        if state.adapter_binding.is_none() {
+            return Err("recovery source lacks a deployment binding".into());
+        }
+        Ok(())
+    }
     pub(crate) fn adapter_fingerprint(&self) -> Result<String> {
         fingerprint(&(
             self.venue,
@@ -824,12 +831,17 @@ impl AsyncDispatch {
         };
         // Writes start paused until their Attempt record is durable and the
         // reactor revalidates, including protective/economic cancels.
-        let revalidated: Result<()> = (|| {
+        let revalidated: Result<u64> = (|| {
             let after = clock.now_ns()?;
             if after < before || after.saturating_sub(before) > admission_ns {
                 return Err("durable admission exceeded its time bound".into());
             }
-            engine.state().attempt_still_admissible(id, after)?;
+            // Staged writes cannot leave WRITE_PAUSED until the reactor
+            // verifies the durable attempt against the latest account cut.
+            // A synchronous reduce can be released immediately.
+            if durable_attempt.is_none() {
+                engine.state().attempt_still_admissible(id, after)?;
+            }
             let refreshed_deadline = write_deadline(engine.state(), id)?;
             if after
                 .checked_add(timeout_ns)
@@ -837,12 +849,15 @@ impl AsyncDispatch {
             {
                 return Err(WRITE_NOT_COVERED.into());
             }
-            Ok(())
+            Ok(deadline.min(refreshed_deadline))
         })();
-        if let Err(reason) = revalidated {
-            engine.apply(Event::Receipt(refusal(id, format!("not-sent:{reason}"), None)))?;
-            return Err(WRITE_NOT_COVERED.into());
-        }
+        let deadline = match revalidated {
+            Ok(limit) => limit,
+            Err(reason) => {
+                engine.apply(Event::Receipt(refusal(id, format!("not-sent:{reason}"), None)))?;
+                return Err(WRITE_NOT_COVERED.into());
+            }
+        };
         let handoff = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
             if paused || durable_attempt.is_some() { WRITE_PAUSED } else { WRITE_PERMITTED },
         ));
@@ -1050,15 +1065,28 @@ impl AsyncDispatch {
                 .send_permitted(&self.handoff, &self.deadline, &self.sent_ns, &self.not_sent);
         }
     }
-    pub(crate) fn await_attempt(&mut self, engine: &mut Engine) -> Result<bool> {
+    /// Only the reactor can release a staged attempt. Keep the fence on
+    /// clock, durability or refresh errors. A revoked write still needs
+    /// its durable terminal record, but cannot reach the socket.
+    pub(crate) fn revalidate(
+        &mut self, engine: &mut Engine,
+        refresh: impl FnOnce(&mut Engine) -> Result<u64>,
+    ) -> Result<Option<String>> {
         if let Some(sequence) = self.durable_attempt {
             if !engine.command_attempt_durable(sequence)? {
-                return Ok(false);
+                return Ok(None);
             }
-            self.durable_attempt = None;
-            self.durable_wait_ns = Some(u64::try_from(self.attempted.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            self.durable_wait_ns.get_or_insert_with(|| {
+                u64::try_from(self.attempted.elapsed().as_nanos()).unwrap_or(u64::MAX)
+            });
         }
-        Ok(true)
+        let now = refresh(engine)?;
+        let revoked = match self.recheck(engine.state(), now) {
+            Err(reason) if self.cancel_unsent() => Some(reason),
+            _ => None,
+        };
+        self.durable_attempt = None;
+        Ok(revoked)
     }
     /// Commit the time the write was handed to its socket, once the
     /// worker has reported it and before anything the venue answered is
@@ -1110,7 +1138,7 @@ impl AsyncDispatch {
     /// Whether the write, still unsent, may go on `state` at `now_ns`: the
     /// checks of its admission (`State::attempt_still_admissible`) and a
     /// request that completes before its intent and health deadlines.
-    pub fn recheck(&self, state: &mm_core::engine::State, now_ns: u64) -> Result<()> {
+    fn recheck(&self, state: &mm_core::engine::State, now_ns: u64) -> Result<()> {
         state.attempt_still_admissible(self.id, now_ns)?;
         let deadline = write_deadline(state, self.id)?;
         let mut limit = self.deadline.lock().map_err(|_| "dispatch gate poisoned")?;

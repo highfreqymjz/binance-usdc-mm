@@ -1,5 +1,6 @@
 use super::interval::Interval;
-use super::select::ScanEvidence;
+use super::surface::uncertainty::{Mixture, Point, Search};
+use super::select::{CandidateAudit, EconomicVerdict, ScanEvidence};
 use super::inventory::SolverWork;
 use super::select::{Candidate, CandidateKind, ControlInputs, JointLeg};
 use crate::Result;
@@ -31,6 +32,7 @@ pub(crate) struct SideCoverage {
 pub(crate) struct Coverage {
     pub candidates: Vec<[i64; 5]>,
     pub candidate_values_pico: Vec<Option<[i64; 3]>>,
+    pub positive_audits: Vec<CandidateAudit>,
     pub reference_lots: i64,
     pub matched_rows: usize,
     pub pair_nonpositive_leg: u64,
@@ -137,8 +139,8 @@ fn mandate_permits(cut: &ControlInputs<'_>, plan: &Plan) -> bool {
 
 pub(crate) const POSITIVE_END: &str = "Anytime: positive lower bound, global ranking incomplete";
 /// Use the same outward endpoints for scheduling, selection and the WAL.
-pub(super) fn score_interval(center: f64, radius: f64) -> Result<Interval> {
-    Interval::point(center).add(Interval::new(-radius, radius)?)
+fn score_interval(score: &Score) -> Result<Interval> {
+    Interval::point(score.gain).add(Interval::new(-score.error, score.upper_error)?)
 }
 
 use super::{
@@ -183,11 +185,11 @@ fn disjoint_paths_match_only_the_forecast_clocks() {
     let mut surface = Surface::default();
     let mut b = BookCut { at: 1, price: [99, 101], depth: [2, 2], ..BookCut::default() };
     for _ in 0..2 {
-        surface.observe(b.clone(), Some((h, lag, release)), |_, _| Some(2));
+        surface.observe(b.clone(), Some((h, lag, release)), Vec::new(), &crate::control::surface::fixture_law(), |_, _| Some(2));
         b.at += h;
-        surface.observe(b.clone(), None, |_, _| Some(2));
+        surface.observe(b.clone(), None, Vec::new(), &crate::control::surface::fixture_law(), |_, _| Some(2));
         b.at += release;
-        surface.observe(b.clone(), None, |_, _| Some(2));
+        surface.observe(b.clone(), None, Vec::new(), &crate::control::surface::fixture_law(), |_, _| Some(2));
         b.at += 1; // distinct next book update
     }
     let x = Surface::coordinates(&b);
@@ -332,6 +334,7 @@ struct Cut<'a> {
     queue: [Vec<(i64, f64)>; 2],
     baseline: Option<Vec<KeepValue>>,
     branches: BranchValues,
+    search: Search,
 }
 fn prepare<'a>(
     surface: &'a Surface,
@@ -433,11 +436,16 @@ fn prepare<'a>(
         evidence.features_nano = values.iter().all(|v| v.abs() < i64::MAX as f64)
             .then(|| values.map(|v| v as i64));
     }
+    if !surface.bound_to(&m.market) {
+        return Err("Unknown: valuation law differs from projected market".into());
+    }
     let window = surface.window_at(b, h, l, release, &mut exclusions, x);
     evidence.match_excluded = exclusions.map(|count| count as u64);
     // One matched path is evidence of coverage even when variance
     // cannot be estimated. Weighted support is reported separately.
-    evidence.matched = surface.len().saturating_sub(exclusions.iter().sum()) as u64;
+    evidence.incompatible_origins = surface.incompatible() as u64;
+    evidence.matched = surface.len().saturating_sub(exclusions.iter().sum::<usize>()
+        + evidence.incompatible_origins as usize) as u64;
     let mut q = window.map_err(|reason| {
         if reason.starts_with("Unknown: insufficient effective") {
             evidence.insufficient_support += 1;
@@ -509,6 +517,7 @@ fn prepare<'a>(
         for (z, u, w) in belief.joint_atoms() {
             work.charge(1)?;
             if u > 0 { return Err("Unknown: unreported fill".into()); }
+            if w == 0. { continue; }
             evidence.fifo_atoms[s] += 1;
             if z >= ceiling {
                 tail += w;
@@ -555,6 +564,7 @@ fn prepare<'a>(
     };
     Ok(Cut {
         branches: BranchValues::default(),
+        search: Search::default(),
         baseline,
         horizon: h,
         lag: l,
@@ -576,7 +586,7 @@ type Proposal = [Option<Move>; 2];
 /// leaves no order. The resulting action, not its probability or the
 /// submitted plan, determines every path moment at a fixed FIFO rank.
 /// One scan owns one cut, one trials count and one calibrated law.
-type BranchResult = std::result::Result<Score, &'static str>;
+type BranchResult = std::result::Result<(Score, Vec<Point>), &'static str>;
 #[derive(Default)]
 struct BranchValues(Vec<(Proposal, Vec<BranchResult>)>);
 
@@ -602,7 +612,8 @@ impl BranchValues {
 
     fn value(
         &mut self, index: usize, rank: usize, paths: usize,
-        work: &mut dyn SolverWork, compute: impl FnOnce() -> BranchResult,
+        work: &mut dyn SolverWork, paths_out: &mut Mixture,
+        compute: impl FnOnce(&mut Mixture) -> std::result::Result<Score, &'static str>,
     ) -> Result<Score> {
         let values = &mut self.0[index].1;
         // Every nonzero branch visits queue pairs in the same order.
@@ -610,11 +621,26 @@ impl BranchValues {
         // happen before the solve and must never be stored.
         if rank == values.len() {
             work.charge(paths)?;
-            values.push(compute());
+            match compute(paths_out) {
+                Ok(score) => {
+                    work.reserve(std::mem::size_of_val(paths_out.rows(paths)))?;
+                    let mut saved = Vec::new();
+                    saved.try_reserve_exact(paths).map_err(|_| {
+                        work.refuse(super::inventory::ResourceRefusal::Memory);
+                        "Unknown: branch influences"
+                    })?;
+                    saved.extend_from_slice(paths_out.rows(paths));
+                    values.push(Ok((score, saved)));
+                    Ok(score)
+                }
+                Err(reason) => { values.push(Err(reason)); Err(reason.into()) }
+            }
         } else {
-            work.charge(1)?;
+            work.charge(paths)?;
+            let (score, saved) = values[rank].as_ref().map_err(|e| *e)?;
+            paths_out.restore(saved);
+            Ok(*score)
         }
-        Ok(values[rank]?)
     }
 }
 
@@ -628,14 +654,15 @@ fn branch_values_share_only_the_same_outcome_and_rank() {
     let ask = cache.slot([None, Some(leg)], 2, &mut work).unwrap();
     assert_eq!(bid, repeated);
     assert_ne!(bid, ask);
-    let priced = || Ok(Score { gain: 2., ..Default::default() });
-    assert_eq!(cache.value(bid, 0, 7, &mut work, priced).unwrap().gain, 2.);
-    assert_eq!(cache.value(repeated, 0, 7, &mut work, || panic!()).unwrap().gain, 2.);
-    assert!(cache.value(bid, 1, 7, &mut work, || Err("depth")).is_err());
-    assert!(cache.value(repeated, 1, 7, &mut work, || panic!()).is_err());
+    let mut paths = Mixture::default();
+    let priced = |_: &mut Mixture| Ok(Score { gain: 2., ..Default::default() });
+    assert_eq!(cache.value(bid, 0, 7, &mut work, &mut paths, priced).unwrap().gain, 2.);
+    assert_eq!(cache.value(repeated, 0, 7, &mut work, &mut paths, |_| panic!()).unwrap().gain, 2.);
+    assert!(cache.value(bid, 1, 7, &mut work, &mut paths, |_| Err("depth")).is_err());
+    assert!(cache.value(repeated, 1, 7, &mut work, &mut paths, |_| panic!()).is_err());
     let mut exhausted = 0usize;
-    assert!(cache.value(ask, 0, 7, &mut exhausted, priced).is_err());
-    assert!(cache.value(ask, 0, 7, &mut work, priced).is_ok());
+    assert!(cache.value(ask, 0, 7, &mut exhausted, &mut paths, priced).is_err());
+    assert!(cache.value(ask, 0, 7, &mut work, &mut paths, priced).is_ok());
 }
 
 impl Cut<'_> {
@@ -646,7 +673,7 @@ impl Cut<'_> {
         work: &mut dyn SolverWork,
     ) -> Result<(Interval, Score)> {
         let score = self.integrate(a, trials, work)?;
-        Ok((score_interval(score.gain, score.error)?, score))
+        Ok((score_interval(&score)?, score))
     }
     fn integrate(&mut self, a: Proposal, trials: usize, work: &mut dyn SolverWork) -> Result<Score> {
         // Conditional on the price path, venue command outcomes precede
@@ -705,12 +732,8 @@ impl Cut<'_> {
             for (ask, r) in asks {
                 if p * r <= 0. { continue; }
                 let action = [bid, ask];
-                // Flat Keep contributes exactly zero, without renormalizing.
-                if self.baseline.is_some() && action == [None, None]
-                    && self.old == [None, None] && self.e.inventory == 0
-                {
-                    continue;
-                }
+                // A rejected flat post contributes zero utility but still
+                // carries path mass in the joint influence normalization.
                 let reusable = self.baseline.is_some() && (0..2).any(|s| match action[s] {
                     None if self.old[s].is_none() => self.outcomes[0].0.is_some_and(|r| r > 0.),
                     None => self.outcomes[1..].iter().any(|(r, _)| r.is_some_and(|x| x > 0.)),
@@ -725,6 +748,12 @@ impl Cut<'_> {
         let cancel_trace = a.map(|p| p.is_some_and(|op| op.new.is_none()));
         let mut result = Score::default();
         let mut variance = super::surface::GainVariance::default();
+        let mut joint = Mixture::default();
+        let mut branch = Mixture::default();
+        let mut by_rank = Mixture::default();
+        let mut rank_bounds = [f64::INFINITY, f64::NEG_INFINITY];
+        let slots = trials.saturating_sub(1).max(1); // Keep is identically zero
+        let rank_scale = (2. * (2. * slots as f64 * ranks as f64).ln()).sqrt();
         for (i, &(z0, p0)) in self.queue[0].iter().enumerate() {
             for (j, &(z1, p1)) in self.queue[1].iter().enumerate() {
                 let rank = i * self.queue[1].len() + j;
@@ -732,7 +761,11 @@ impl Cut<'_> {
                     let start = rank * self.q.paths();
                     &cache[start..start + self.q.paths()]
                 });
+                // Nonzero posterior atoms whose product underflows cannot
+                // be skipped: the branch cache uses dense rank coordinates.
+                if p0 * p1 == 0. { return Err("Unknown: FIFO probability underflow".into()); }
                 let mut conditional = 0.;
+                if baseline.is_some() && ranks > 1 { by_rank.clear(self.q.paths()); }
                 for &(a, p, r, slot) in &branches[..used] {
                     if work.time_left().is_some_and(|t| t.is_zero()) {
                         work.refuse(super::inventory::ResourceRefusal::Work);
@@ -745,14 +778,14 @@ impl Cut<'_> {
                         v.old = self.old[s].map(|l| (l, [z0, z1][s]));
                         v
                     });
-                    let evaluate = || self.q.tilted(
-                        actions, self.e, trials, self.tilt, self.post_shift, baseline,
+                    let evaluate = |values: &mut Mixture| self.q.tilted(
+                        actions, self.e, values, self.tilt, self.post_shift, baseline,
                     );
                     let score = if let Some(slot) = slot {
-                        self.branches.value(slot, rank, self.q.paths(), work, evaluate)?
+                        self.branches.value(slot, rank, self.q.paths(), work, &mut branch, evaluate)?
                     } else {
                         work.charge(self.q.paths())?;
-                        evaluate()?
+                        evaluate(&mut branch)?
                     };
                     let w = p0 * p1 * p * r;
                     if baseline.is_some() {
@@ -770,9 +803,15 @@ impl Cut<'_> {
                         for side in 0..2 { result.fills[side] += w * score.fills[side]; }
                         conditional += p * r * score.gain;
                         result.gain += w * score.gain;
-                        result.error += w * score.error;
-                        result.sampling += w * score.sampling;
+                        result.keep_cash += w * score.keep_cash;
+                        joint.add(branch.rows(self.q.paths()), w);
+                        if ranks > 1 { by_rank.add(branch.rows(self.q.paths()), p * r); }
                         result.stress += w * score.stress;
+                        for i in 0..2 {
+                            result.hold_cash[i] += w * score.hold_cash[i];
+                            result.released_cash[i] += w * score.released_cash[i];
+                        }
+                        result.hold_gain += w * score.hold_gain;
                         result.marked_gain += w * score.marked_gain;
                         result.waiting += w * score.waiting;
                         result.exposure += w * score.exposure;
@@ -792,17 +831,63 @@ impl Cut<'_> {
                     result.joint += w * score.joint;
                     result.cross += w * score.cross;
                 }
+                if baseline.is_some() && ranks > 1 {
+                    let mut rank_score = Score { gain: conditional, ..Score::default() };
+                    self.q.column(&by_rank, &mut rank_score)?;
+                    let error = rank_score.sampling * rank_scale;
+                    rank_bounds[0] = rank_bounds[0].min(conditional - error);
+                    rank_bounds[1] = rank_bounds[1].max(conditional + error);
+                }
                 variance.add(p0 * p1, conditional);
             }
         }
         if !variance.centered.is_finite() {
             return Err("Unknown: nonfinite FIFO variance".into());
         }
-        result.fifo = variance.centered.sqrt();
-        result.error += result.fifo;
+        if self.baseline.is_some() {
+            result.fifo_dispersion = variance.centered.sqrt();
+            let column = self.q.column(&joint, &mut result)?;
+            let shape = match a { [Some(_), None] => 0, [None, Some(_)] => 1, _ => 2 };
+            result.multiplier = self.search.charge(shape, column, slots)?;
+            apply_rank_envelope(&mut result, (ranks > 1).then_some(rank_bounds))?;
+        }
         Ok(result)
     }
 }
+/// Without a calibrated ambiguity set for the probabilities of the
+/// observed ranks, use their convex hull. Keep the endpoints distinct:
+/// a large upside tail cannot invalidate a positive worst-case floor.
+fn apply_rank_envelope(score: &mut Score, ranks: Option<[f64;2]>) -> Result<()> {
+    let search = score.sampling * score.multiplier;
+    score.error = search;
+    score.upper_error = search;
+    if let Some([lo,hi]) = ranks {
+        if !lo.is_finite() || !hi.is_finite() || hi < lo {
+            return Err("Unknown: invalid conditional rank envelope".into());
+        }
+        score.error = search.max(score.gain - lo);
+        score.upper_error = search.max(hi - score.gain);
+    }
+    score.fifo = score.error - search;
+    if !score.error.is_finite() || !score.upper_error.is_finite() {
+        return Err("Unknown: nonfinite joint error".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn rank_bounds_preserve_positive_floor_and_charge_sampling_only_once() {
+    let mut score = Score {gain: 2., sampling: 0.25, multiplier: 2., ..Default::default()};
+    apply_rank_envelope(&mut score,Some([1.,10.])).unwrap();
+    let interval = score_interval(&score).unwrap();
+    assert!(interval.lower > 0. && interval.lower <= 1. && interval.upper >= 10.);
+    assert_eq!(score.fifo, 0.5);
+    apply_rank_envelope(&mut score,Some([1.75,2.25])).unwrap();
+    assert_eq!((score.fifo,score.error,score.upper_error),(0.,0.5,0.5));
+    apply_rank_envelope(&mut score,Some([-0.25,2.25])).unwrap();
+    assert!(score_interval(&score).unwrap().lower < 0.);
+}
+
 fn proposal(c: &ControlInputs<'_>, a: Proposal, b: &BookCut) -> Result<Candidate> {
     let mut commands = vec![];
     let mut legs = vec![];
@@ -905,6 +990,64 @@ fn charge_refinement(
         }
     })
 }
+fn leg_verdict(lower: f64, score: &Score) -> u8 {
+    if lower > 0. { 2 } else { u8::from(score.gain > 0.) }
+}
+
+fn economic_verdict(m: &Score, lower: f64, independent: bool) -> EconomicVerdict {
+    use EconomicVerdict::*;
+    if m.gain <= 0. { Nonpositive }
+    else if lower > 0. {
+        if independent { Eligible } else { IndependentLeg }
+    } else if m.gain_blocks < 2 { SingleBlock }
+    else if m.gain <= m.sampling { Sampling }
+    else if m.fifo > 0. && m.gain > m.sampling * m.multiplier { Fifo }
+    else { Search }
+}
+
+fn fixed(v: f64) -> Option<i64> {
+    let n = (v * 1e12).round();
+    (n.abs() < i64::MAX as f64).then_some(n as i64)
+}
+fn release_parts(m: &Score) -> [Option<i64>;5] {
+    [m.hold_cash[0],m.hold_cash[1],m.hold_gain,m.released_cash[0],m.released_cash[1]].map(fixed)
+}
+fn candidate_audit(index: usize, plan: [i64;4], m: &Score, interval: Interval, legs: [Option<u8>;2],
+    independent: bool) -> CandidateAudit {
+    let verdict = economic_verdict(m, interval.lower, independent);
+    CandidateAudit {
+        index, plan, verdict, legs, fill_blocks: m.fill_blocks, gain_blocks: m.gain_blocks,
+        cash_positive: m.net_cash > 0., cash_over_keep: m.net_cash > m.keep_cash,
+        gain_positive: m.gain > 0.,
+        fills_pico: [m.fills[0],m.fills[1],m.joint].map(fixed),
+        release_pico: release_parts(m),
+        cash_pico: [m.raw_cash,m.fees_paid,m.release_cost,m.net_cash,m.keep_cash,
+            m.initial_credit,m.entry_spread,m.movement,m.reverse_maker,m.maker_paid,m.stress,m.remaining].map(fixed),
+        utility_pico: [m.gain,m.independent,m.clustered,m.hac,m.sampling,m.multiplier,
+            m.sampling*(m.multiplier-1.),m.fifo_dispersion,m.fifo,m.error,
+            interval.lower,interval.upper,m.marked_gain,m.homogeneous].map(fixed),
+    }
+}
+
+#[test]
+fn audit_separates_net_cash_from_advantage_and_non_atomic_legs() {
+    let mut score = Score { net_cash: 1., gain: -1., ..Score::default() };
+    let check = |m: &Score, legs, ok| candidate_audit(1,[1,2,1,2],m,
+        score_interval(m).unwrap(),legs,ok);
+    let cash = check(&score,[None,None],true);
+    assert!(cash.cash_positive && !cash.gain_positive);
+    assert_eq!(cash.verdict,EconomicVerdict::Nonpositive);
+    score.gain = 1.;
+    score.gain_blocks = 2;
+    assert_eq!(check(&score,[Some(1),Some(2)],false).verdict,EconomicVerdict::IndependentLeg);
+    score.sampling = 0.6;
+    score.multiplier = 2.;
+    score.error = 1.2;
+    assert_eq!(check(&score,[None,None],true).verdict,EconomicVerdict::Search);
+    score.gain_blocks = 1;
+    assert_eq!(check(&score,[None,None],true).verdict,EconomicVerdict::SingleBlock);
+}
+
 fn attribution(score: &Score) -> Option<[i64;7]> {
     let values = [score.gain, score.sampling, score.fifo,
         (score.error - score.fifo - score.sampling).max(0.),
@@ -922,6 +1065,7 @@ fn record_moments(evidence: &mut ScanEvidence, score: &Score) {
         .then(|| values.map(|v| (v * 1e12).round() as i64));
     evidence.attribution_pico = attribution(score);
     evidence.cash_parts_pico = cash_parts(score);
+    evidence.release_pico = release_parts(score);
     let probabilities = [score.fills[0], score.fills[1], score.joint];
     evidence.fills_ppm = probabilities.iter().all(|p| p.is_finite() && (0.0..=1.0).contains(p))
         .then(|| probabilities.map(|v| (v * 1e6).round() as u64));
@@ -1128,21 +1272,17 @@ pub(crate) fn select(
     }
     let count = 1 + candidates.len() + refinement + pairs + joint_extra;
     evidence.family_bound = count as u64;
-    // Reserve at the predeclared family bound. No path or posterior is
-    // copied into a decision. One fixed-width record per proposal.
-    work.reserve(count * (std::mem::size_of::<[i64; 5]>() + std::mem::size_of::<Option<[i64; 3]>>()))?;
-    result.coverage.candidate_values_pico.try_reserve_exact(count).map_err(|_| {
-        work.refuse(super::inventory::ResourceRefusal::Memory);
-        "Unknown: candidate cash diagnostics workspace"
-    })?;
-    result.coverage.candidates.try_reserve_exact(count).map_err(|_| {
-        work.refuse(super::inventory::ResourceRefusal::Memory);
-        "Unknown: proposal diagnostics workspace"
-    })?;
+    // Diagnostic storage is independent of statistical multiplicity.
+    // Per side: seven sizes per price and one cancel. Pairs include
+    // cancels, plus the joint refinement's 4 corners and 8 singles.
+    const TRACE_ROWS: usize = 2 * (7 * GRID + 1) + (GRID + 1) * (GRID + 1) + 12;
+    let mut trace = [([0_i64; 5], None::<[i64; 3]>); TRACE_ROWS];
+    let mut traced = 0;
+    let mut rejected_index = None;
     result.coverage.plans = 1;
     result.coverage.valued = 1;
     let mut seen = [[false; GRID]; 2];
-    let mut singles: [Vec<(Move, Option<bool>)>; 2] = [Vec::new(), Vec::new()];
+    let mut singles: [Vec<(Move, Option<u8>)>; 2] = [Vec::new(), Vec::new()];
     let mut volume: f64 = 0.;
     let mut capacity = [None; 3];
     let mut rank = [[f64::NEG_INFINITY; GRID]; 2];
@@ -1276,11 +1416,11 @@ pub(crate) fn select(
                 None => [-1, 0],
                 Some(m) => m.new.map_or([0, 0], |l| [l.k as i64 + 1, l.n]),
             });
-            let index = result.coverage.candidates.len();
-            // Zero marks interrupted work. Positive is an economic
-            // result, never an indication that an order was sent.
-            result.coverage.candidates.push([bk, bn, ak, an, 0]);
-            result.coverage.candidate_values_pico.push(None);
+            let index = traced;
+            let mut discard = ([0; 5], None);
+            let row = trace.get_mut(index).unwrap_or(&mut discard);
+            row.0 = [bk, bn, ak, an, 0];
+            traced += 1;
             // Individual proposals precede every pair. A failed or unidentified
             // single cannot become admissible by retrying it on the same cut.
             let single = (bid.is_some() != ask.is_some()).then(|| {
@@ -1290,7 +1430,7 @@ pub(crate) fn select(
             });
             let candidate = proposal(c, a, &b)?;
             if !mandate_permits(c, &candidate.plan) {
-                result.coverage.candidates[index][4] = 1;
+                row.0[4] = 1;
                 if let Some(s) = single { evidence.single_illegal[s] += 1; }
                 result.coverage.mandate_refused += 1;
                 result.coverage.refused += 1;
@@ -1299,7 +1439,7 @@ pub(crate) fn select(
             if candidate.plan.commands.len() > c.request_headroom as usize
                 || !quota_admits(c, &candidate.plan, &mut capacity)?
             {
-                result.coverage.candidates[index][4] = 2;
+                row.0[4] = 2;
                 if let Some(s) = single { evidence.single_illegal[s] += 1; }
                 result.coverage.quota_refused += 1;
                 result.coverage.refused += 1;
@@ -1329,7 +1469,7 @@ pub(crate) fn select(
                 if work.refused_since(before) {
                     return Err(reason);
                 }
-                result.coverage.candidates[index][4] = 3;
+                row.0[4] = 3;
                 result.coverage.legal_refused += 1;
                 if let Some(s) = single { evidence.single_illegal[s] += 1; }
                 result.coverage.refused += 1;
@@ -1339,6 +1479,7 @@ pub(crate) fn select(
             // Safety and identifiability precede joint valuation. Economic
             // eligibility for sequential dispatch is checked after valuation.
             let mut independently_positive = true;
+            let mut legs = [None;2];
             if bid.is_some() && ask.is_some() {
                 let mut safe = true;
                 for s in 0..2 {
@@ -1360,7 +1501,7 @@ pub(crate) fn select(
                         }
                         let ok = match legal(&plan, work).and_then(|_| cut.score(one, count, work))
                         {
-                            Ok((interval, _)) => Some(interval.lower > 0.),
+                            Ok((interval, score)) => Some(leg_verdict(interval.lower, &score)),
                             Err(_) if finish(work, result) => break 'search,
                             Err(reason) if work.refused_since(before) => return Err(reason),
                             Err(_) => None,
@@ -1373,11 +1514,12 @@ pub(crate) fn select(
                         safe = false;
                         break;
                     };
-                    if !positive { evidence.pair_blocked[s] += 1; }
-                    independently_positive &= positive;
+                    legs[s] = Some(positive);
+                    if positive != 2 { evidence.pair_blocked[s] += 1; }
+                    independently_positive &= positive == 2;
                 }
                 if !safe {
-                    result.coverage.candidates[index][4] = 4;
+                    row.0[4] = 4;
                     result.coverage.unsafe_pair += 1;
                     result.coverage.refused += 1;
                     continue;
@@ -1402,11 +1544,11 @@ pub(crate) fn select(
                     }
                     result.model_unidentified = true;
                     if reason.contains("terminal cash or depth") {
-                        result.coverage.candidates[index][4] = 5;
+                        row.0[4] = 5;
                         evidence.exit_uncovered += 1;
                         result.coverage.terminal_unavailable += 1;
                     } else {
-                        result.coverage.candidates[index][4] = match reason.as_str() {
+                        row.0[4] = match reason.as_str() {
                             r if r.starts_with("Unknown: insufficient effective") => {
                                 evidence.insufficient_support += 1;
                                 11
@@ -1427,26 +1569,42 @@ pub(crate) fn select(
                 }
             };
             let Interval { lower, upper } = score;
-            evidence.positive_cash += u64::from(moments.net_cash > 0.);
-            if moments.gain > 0. && lower <= 0. {
-                if moments.gain <= moments.fifo { evidence.fifo_blocked += 1; }
-                else if moments.gain <= moments.fifo + moments.sampling { evidence.sampling_blocked += 1; }
-                else { evidence.search_blocked += 1; }
+            evidence.positive_cash += u64::from(moments.net_cash > moments.keep_cash);
+            match economic_verdict(&moments, lower, independently_positive) {
+                EconomicVerdict::SingleBlock => evidence.single_block_blocked += 1,
+                EconomicVerdict::Sampling => evidence.sampling_blocked += 1,
+                EconomicVerdict::Search => evidence.search_blocked += 1,
+                EconomicVerdict::Fifo => evidence.fifo_blocked += 1,
+                _ => {}
+            }
+            if moments.net_cash > 0. || moments.net_cash > moments.keep_cash || moments.gain > 0. {
+                let audits = &mut result.coverage.positive_audits;
+                let room = audits.len() < audits.capacity() || {
+                    let target = (2 * audits.len()).clamp(1, TRACE_ROWS);
+                    let bytes = target * std::mem::size_of::<CandidateAudit>();
+                    target > audits.len() && work.memory_left().is_none_or(|left| bytes as u64 <= left)
+                        && audits.try_reserve_exact(target - audits.len()).is_ok()
+                };
+                if room && audits.len() < TRACE_ROWS {
+                    audits.push(candidate_audit(index, [bk,bn,ak,an], &moments, score, legs, independently_positive));
+                } else {
+                    evidence.omitted_positive_audits += 1;
+                }
             }
             let values = [moments.net_cash, moments.gain, moments.error].map(|v| (v * 1e12).round());
-            result.coverage.candidate_values_pico[index] = values.iter()
+            row.1 = values.iter()
                 .all(|v| v.is_finite() && v.abs() < i64::MAX as f64)
                 .then(|| values.map(|v| v as i64));
             if lower > 0. {
-                result.coverage.candidates[index][4] = 9;
+                row.0[4] = 9;
                 result.coverage.positive_gain += 1;
             } else {
                 if moments.gain > 0. {
-                    result.coverage.candidates[index][4] = 8;
+                    row.0[4] = 8;
                     if let Some(s) = single { evidence.single_uncertain[s] += 1; }
                     result.coverage.uncertain_gain += 1;
                 } else {
-                    result.coverage.candidates[index][4] = 7;
+                    row.0[4] = 7;
                     if let Some(s) = single { evidence.single_nonpositive[s] += 1; }
                     result.coverage.nonpositive_gain += 1;
                 }
@@ -1454,7 +1612,8 @@ pub(crate) fn select(
                     best_rejected = lower;
                     evidence.rejected_attribution_pico = attribution(&moments);
                     evidence.rejected_cash_parts_pico = cash_parts(&moments);
-                    result.coverage.rejected_index = Some(index);
+                    evidence.rejected_release_pico = release_parts(&moments);
+                    rejected_index = Some(index);
                     if cut.e.inventory == 0 && cut.old == [None, None] {
                         let scaled = [
                             moments.fills[0] + moments.fills[1] - moments.joint,
@@ -1474,7 +1633,7 @@ pub(crate) fn select(
                 }
             }
             if let Some(s) = single {
-                singles[s].last_mut().unwrap().1 = Some(lower > 0.);
+                singles[s].last_mut().unwrap().1 = Some(leg_verdict(lower, &moments));
                 let leg = a[s].unwrap();
                 let k = leg.new.map_or(GRID, |l| l.k);
                 if k < GRID && phase == 0 {
@@ -1505,7 +1664,7 @@ pub(crate) fn select(
                 result.numerical_unresolved = true
             }
             if !independently_positive {
-                if lower > 0. { result.coverage.candidates[index][4] = 10; }
+                if lower > 0. { row.0[4] = 10; }
                 result.coverage.pair_nonpositive_leg += 1;
                 result.coverage.pair_positive_blocked += u64::from(lower > 0.);
                 // A joint counterfactual cannot fund the first non-atomic
@@ -1553,6 +1712,24 @@ pub(crate) fn select(
     }
     if result.coverage.sides.iter().any(|s| s.uncovered > 0) {
         result.model_unidentified = true
+    }
+    // Export only visited rows, as a complete pair of aligned vectors.
+    // Diagnostics must not consume the solver's admission or invalidate a winner.
+    let bytes = traced.saturating_mul(std::mem::size_of::<([i64; 5], Option<[i64; 3]>)>());
+    let coverage = &mut result.coverage;
+    if traced <= TRACE_ROWS && work.memory_left().is_none_or(|left| bytes as u64 <= left)
+        && coverage.candidates.try_reserve_exact(traced).is_ok()
+        && coverage.candidate_values_pico.try_reserve_exact(traced).is_ok()
+    {
+        coverage.rejected_index = rejected_index;
+        for &(plan, value) in &trace[..traced] {
+            coverage.candidates.push(plan);
+            coverage.candidate_values_pico.push(value);
+        }
+    } else {
+        coverage.rejected_index = None;
+        coverage.candidates = Vec::new();
+        coverage.candidate_values_pico = Vec::new();
     }
     Ok(())
 }
@@ -1639,4 +1816,45 @@ pub(crate) fn forecasts(
         error: 0.,
     });
     Ok(())
+}
+
+#[test]
+fn rejected_post_scales_gain_and_joint_error_on_the_same_path_population() {
+    super::surface::paired_fixture(|q| {
+        let e = Economics { wealth: 100., tick: 1., inventory: 0 };
+        let mut cut = Cut {
+            horizon: 8, lag: 2, timed: [true; 3],
+            outcomes: [(Some(0.),Some(0.));3],
+            tilt: [0.;2], post_shift: [0.;2], q, e, old: [None;2],
+            queue: [vec![(0,1.)],vec![(0,1.)]],
+            baseline: Some(vec![KeepValue::new();2]),
+            branches: BranchValues::default(), search: Search::default(),
+        };
+        let proposal = [Some(Move::post(Leg { k: 0, n: 2, fee: 0.25 })),None];
+        let mut work = 1000usize;
+        let (_, all) = cut.score(proposal, 2, &mut work).unwrap();
+        assert_eq!(all.fills, [1.,0.]);
+        assert!(all.sampling > 0. && all.gain > 0.);
+        assert_eq!(all.gain_blocks,2);
+        cut.outcomes[0].0 = Some(0.5);
+        cut.search = Search::default();
+        let (interval, half) = cut.score(proposal, 2, &mut work).unwrap();
+        assert_eq!(half.net_cash, 0.5*all.net_cash);
+        assert_eq!(half.gain, 0.5*all.gain);
+        assert_eq!(half.sampling, 0.5*all.sampling);
+        let audit = candidate_audit(0,[1,2,-1,0],&half,interval,[None,None],true);
+        assert_eq!(audit.fills_pico,[Some(500_000_000_000),Some(0),Some(0)]);
+        assert!(audit.cash_over_keep && audit.gain_positive);
+        assert_eq!(audit.release_pico[0], Some(375_000_000_000));
+        assert_eq!(audit.release_pico[1], Some(0));
+        assert_eq!(audit.release_pico[3], Some(875_000_000_000));
+        assert_eq!(audit.release_pico[4], Some(0));
+        assert_eq!(half.keep_cash, 0.);
+        assert_eq!(half.fifo,0.);
+        assert!(interval.lower < 0. && interval.upper > 0.);
+        cut.outcomes[0].0 = Some(1.);
+        cut.search = Search::default();
+        let (_, rejected) = cut.score(proposal, 2, &mut work).unwrap();
+        assert_eq!((rejected.net_cash, rejected.gain, rejected.sampling), (0.,0.,0.));
+    });
 }

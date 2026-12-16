@@ -1389,14 +1389,6 @@ struct QueueRemovalStatus {
 }
 
 impl QueueRemovalCalibration {
-    fn interrupt_unobserved_span(&mut self) {
-        // Open public exposure cannot continue through a missing span.
-        // Frozen pending labels already carry their covered public cut.
-        self.interrupted_generations = self.interrupted_generations
-            .saturating_add(self.open.len() as u64);
-        self.open = Vec::new();
-    }
-
     fn retained_index_bytes(&self) -> usize {
         let tree_node_overhead = 4 * std::mem::size_of::<usize>();
         let open_bytes = queue_entry::estimated_vector_bytes::<QueueLabelTrack>(self.open.len())
@@ -3493,72 +3485,6 @@ impl LearnerState {
         self.restore_index_budgets(state);
         self.previous = Some((sequence, hash));
         Ok(())
-    }
-
-    /// Continue statistics saved at `saved` from the later Core cut `cut`,
-    /// whose state is `state`, when the records between them are not
-    /// available to observe. Sufficient statistics of matured labels stay as
-    /// they are; everything still open at `saved` is closed the way a restart
-    /// closes it (final design §12: an interrupted exposure is truncated or
-    /// censored, never a zero): immature decision labels are interrupted, open
-    /// queue generations and the open inventory episode are censored, sent
-    /// commands are interrupted, the open operating window is dropped.
-    pub(super) fn resume_after_gap(
-        &mut self,
-        config: &ConfigFile,
-        saved: (u64, [u8; 32]),
-        cut: (u64, [u8; 32]),
-        state: &Arc<State>,
-    ) -> Result<()> {
-        if cut.0 <= saved.0 {
-            return Err("an unobserved span must end after the saved learning cut".into());
-        }
-        config.public_learning.as_ref().ok_or("execution learning requires a public policy")?;
-        self.statistics.level_removal.validate_checkpoint()?;
-        self.statistics.depth_levels.validate_checkpoint(state)?;
-        self.exit_depth.validate_checkpoint()?;
-        self.restore_index_budgets(state);
-        self.memory_continuity_interrupted = true;
-        let interruption = Event::Restart;
-        let records = mm_core::learning::execution_increments(state, &interruption, state)?;
-        for record in &records {
-            self.execution.consume(record);
-        }
-        self.exit_depth.interrupt();
-        self.statistics.depth_levels.forget();
-        self.touch_depth.interrupt();
-        self.execution.queue_removal.interrupt_unobserved_span();
-        // Immature decision labels are interrupted, never zeros; matured
-        // sufficient statistics stay and nothing is consumed twice. A fee
-        // booked in the unobserved span was not seen arriving: the trades
-        // waiting for it are settled from the ledger when it next changes.
-        self.execution.entry.invalidate_decision_fill_history();
-        self.execution.labels.resume_after_gap(state, cut, &self.execution.entry, &mut self.execution.queue_removal.forgetting)?;
-        self.execution.interrupt(state);
-        // An order still open rested through records that were not observed
-        // (its fills there are not counted): its exposure is not counted
-        // either.
-        for track in self.execution.tracks.values_mut() {
-            track.resting_ns = None;
-        }
-        self.statistics.observe(state, state, &interruption, cut.0);
-        self.inventory_exits.observe(state, state, &interruption);
-        self.windows.interrupt();
-        self.previous = Some(cut);
-        Ok(())
-    }
-
-    /// A saved cut must cover all installed private evidence through that cut.
-    pub(super) fn continues_installed(&self, saved: u64, installed: &Model) -> Result<()> {
-        if installed.execution.evidence.through.sequence > saved {
-            return Ok(());
-        }
-        match self.execution.missing_from(&installed.execution, self.report_delay.reports()) {
-            Some(missing) => Err(format!(
-                "learning checkpoint holds less own-order evidence than the installed model ({missing})"
-            )),
-            None => Ok(()),
-        }
     }
 
     /// Track at least `lots` in the disposal depth law (#407 K4/K6): the

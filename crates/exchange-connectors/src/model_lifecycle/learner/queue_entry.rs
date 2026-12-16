@@ -455,11 +455,6 @@ impl EntryFeedback {
         Self::fill_window_covered(self.fill_integrity.as_ref(), state, first_ms, terminal_ms)
     }
 
-    pub(super) fn invalidate_decision_fill_history(&mut self) {
-        self.decision_fill_history_ms = None;
-        self.history_batch_receive_ns = None;
-    }
-
     pub(super) fn decision_fills_cover(&self, state: &State, first_ms: u64, terminal_ms: u64) -> bool {
         self.decision_fill_history_ms.is_some_and(|[start, end]| {
             start <= first_ms && terminal_ms < end

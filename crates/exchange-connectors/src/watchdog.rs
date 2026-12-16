@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
     io::{Read, Write},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -125,6 +125,7 @@ impl Readiness {
             Ok(()) => return Err(format!("{WATCHDOG_UNAVAILABLE}: process lock is free")),
             Err(error) => return Err(format!("{WATCHDOG_UNAVAILABLE}: {error}")),
         }
+        verify_lock(&lock, &self.authority).map_err(|e| format!("{WATCHDOG_UNAVAILABLE}: {e}"))?;
         let mut bytes = Vec::new();
         // A replacement watchdog can hold the lifetime lock while the old
         // heartbeat is still on disk. Require the actual published inode to
@@ -197,9 +198,21 @@ impl Readiness {
         Ok(())
     }
 }
+fn verify_lock(file: &File, authority: &Path) -> Result<()> {
+    let held = file.metadata().map_err(|e| e.to_string())?;
+    let named = std::fs::symlink_metadata(readiness_path(authority, ".watchdog.lock"))
+        .map_err(|e| e.to_string())?;
+    if !held.is_file() || held.nlink() != 1 || !named.is_file()
+        || (held.dev(), held.ino()) != (named.dev(), named.ino())
+    {
+        return Err("watchdog lifetime lock replaced or aliased".into());
+    }
+    Ok(())
+}
+
 struct ReadinessWriter {
     proof: Readiness,
-    _lock: File,
+    lock: File,
     published: Option<File>,
     validity_ns: u64,
 }
@@ -218,9 +231,10 @@ impl ReadinessWriter {
             .map_err(|e| e.to_string())?;
         lock.try_lock()
             .map_err(|e| format!("another watchdog owns readiness: {e}"))?;
+        verify_lock(&lock, &proof.authority)?;
         Ok(Self {
             proof,
-            _lock: lock,
+            lock,
             published: None,
             validity_ns,
         })
@@ -231,6 +245,7 @@ impl ReadinessWriter {
         sample: &mm_core::fencing::ClockSample,
         preflight: Preflight,
     ) -> Result<()> {
+        verify_lock(&self.lock, &self.proof.authority)?;
         let heartbeat = Heartbeat {
             schema: 2,
             configuration_hash: self.proof.configuration_hash.clone(),
@@ -281,6 +296,7 @@ impl ReadinessWriter {
     }
     fn invalidate(&mut self) {
         self.published = None;
+        if verify_lock(&self.lock, &self.proof.authority).is_err() { return; }
         match std::fs::remove_file(readiness_path(&self.proof.authority, ".watchdog.ready")) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -360,7 +376,9 @@ fn storage_ready(path: &Path, resume_emergency: bool) -> Result<()> {
             Ok(_) => return Err("emergency destination occupied during primary monitoring".into()),
         }
     }
-    let probe = parent.join(format!(".watchdog-storage-{}", std::process::id()));
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?.as_nanos();
+    let probe = parent.join(format!(".watchdog-storage-{}-{nonce}", std::process::id()));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -404,7 +422,7 @@ fn primary_readable(config: &ConfigFile, maximum_records: usize) -> Result<()> {
         config.maximum_record_bytes,
         mm_core::journal::TailPolicy::RepairTorn,
     )?;
-    config.binding.check_state(&state)
+    config.binding.check_bound_state(&state)
 }
 
 #[derive(Serialize)]
@@ -468,7 +486,7 @@ pub fn run(
             config.maximum_record_bytes,
             config.wal_tail_policy,
         )?;
-        config.binding.check_state(&state)?;
+        config.binding.check_bound_state(&state)?;
         if !state.halted.contains(mm_core::engine::WATCHDOG_TAKEOVER_HALT) {
             return Err("emergency ledger has no watchdog takeover identity".into());
         }
@@ -575,7 +593,10 @@ pub fn run(
                 if lease.epoch != sample.epoch {
                     return Err("watchdog clock epoch differs from primary".into());
                 }
-                if lease.owner == primary_owner && resume_emergency {
+                if lease.term != 0 && lease.owner != primary_owner && lease.owner != owner {
+                    return Err("authority belongs to a different deployment owner".into());
+                }
+                if resume_emergency && lease.owner != owner {
                     // A primary must not resume trading against a stale emergency
                     // ledger. Resolve the previous takeover before reauthorization.
                     return Err(
@@ -587,11 +608,18 @@ pub fn run(
                     && let Some(proof) = preflight
                     && sample.upper_ns < proof.valid_until_ns
                 {
-                    readiness.publish(&lease, &sample, proof)?;
+                    if let Err(reason) = readiness.publish(&lease, &sample, proof) {
+                        // A heartbeat storage failure must withdraw new-risk
+                        // coverage without terminating the takeover loop.
+                        readiness.invalidate();
+                        preflight = None;
+                        eprintln!("watchdog heartbeat withheld: {reason}");
+                    }
                 }
                 if sample.lower_ns < lease.valid_until_ns {
                     wait = wait.min(Duration::from_nanos(lease.valid_until_ns - sample.lower_ns));
                 } else {
+                    verify_lock(&readiness.lock, &readiness.proof.authority)?;
                     match authority.takeover(&owner, &sample, lease_ns, &lease) {
                         Ok(Some(next)) => break next.term,
                         Ok(None) => continue,
@@ -617,7 +645,7 @@ pub fn run(
         // its unresolved commands as new intents.
         None
     } else {
-        let (mut engine, torn_tail) = Engine::fork_recovery_with_policy(
+        let (engine, torn_tail) = Engine::fork_recovery_with_policy(
             &config.core_wal,
             &emergency_wal,
             config.maximum_record_bytes,
@@ -633,7 +661,11 @@ pub fn run(
                 Ok(())
             },
             // Keep the term locked through the WAL link and directory sync.
-            || authority.guard(&owner, term, &clock.fencing_sample()?, 0),
+            |state| {
+                config.binding.check_bound_state(state)?;
+                verify_lock(&readiness.lock, &readiness.proof.authority)?;
+                authority.guard(&owner, term, &clock.fencing_sample()?, 0)
+            },
         )?;
         if let Some(tail) = &torn_tail {
             eprintln!(
@@ -641,7 +673,6 @@ pub fn run(
                 serde_json::to_string(tail).map_err(|e| e.to_string())?
             );
         }
-        config.binding.bind_engine(&mut engine)?;
         drop(engine);
         torn_tail
     };
