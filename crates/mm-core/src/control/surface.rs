@@ -1188,6 +1188,8 @@ struct Fees {
     // Per path and per query. Separate fresh and inherited exit laws so
     // interleaved one- and two-sided proposals cannot evict each other.
     release_values: [std::cell::Cell<Option<ReleaseValue>>; 2],
+    // Same physical path without any orders through H. Independent of rank.
+    inventory_value: std::cell::Cell<Option<(ReleaseKey, Value)>>,
     // One query owns these cells. Only aligned, identified Post entries
     // are cached. Amend, cancel and incumbent ranks use their own clocks.
     post_service: [[std::cell::Cell<Option<(f64, f64)>>; GRID]; 2],
@@ -1541,7 +1543,7 @@ fn utility_gain(candidate: f64, keep: f64, credit: f64, wealth: f64) -> f64 {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct PathCash {
     // Full immediate sweep is the paired anchor. Integrate cash and
     // utility differences separately over actual residual quantities.
@@ -1551,7 +1553,7 @@ pub(super) struct PathCash {
     after_maker: f64,
     net: f64,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Value {
     anchor: PathCash,
     net: f64,
@@ -1853,6 +1855,21 @@ impl Sample {
         let moments = ReleaseMoments::from_score(&conditional);
         moments.add(score, mass);
         slot.set(Some(ReleaseValue { key, value, moments }));
+        Ok(value)
+    }
+
+    fn inventory_value(&self, e: Economics, fees: &Fees, service: [[f64;2];2],
+        initial: f64, deadline: Option<std::time::Instant>) -> Result<Value, &'static str> {
+        if e.inventory == 0 { return Ok(Value::default()); }
+        let fills = [(0.,0.,0.);2];
+        let key = ReleaseKey { fills, carry: None, inventory: e.inventory,
+            tick: e.tick, wealth: e.wealth, initial, service };
+        if let Some((prior, value)) = fees.inventory_value.get() && prior == key {
+            return Ok(value);
+        }
+        let value = self.value(fills, [Action::default();2], e, fees, service,
+            initial, 1., deadline, None)?;
+        fees.inventory_value.set(Some((key,value)));
         Ok(value)
     }
 
@@ -2344,6 +2361,7 @@ impl Query {
         for ((row,_),fees) in self.rows.iter().zip(&mut self.fees) {
             fees.renewal = None;
             fees.release_values = Default::default();
+            fees.inventory_value.set(None);
             fees.nodes[2] = Default::default();
             if let Some(mut next) = surface.timeline.continuation(row,self.deadline,work)? {
                 next.expected = expected;
@@ -2364,6 +2382,7 @@ impl Query {
         let sizes = [bid?,ask?];
         for fees in &mut self.fees {
             fees.release_values = Default::default();
+            fees.inventory_value.set(None);
             fees.sizes = sizes;
             fees.nodes = Default::default();
         }
@@ -2556,6 +2575,7 @@ impl Query {
         // of calibrated Keep masses and cash for the lifetime of this cut.
         baseline: Option<&[KeepValue]>,
     ) -> Result<Score, &'static str> {
+        let no_incumbent = a.iter().all(|leg| leg.old.is_none());
         let opening = baseline.is_some() && e.inventory == 0 && self.initial == 0.
             && a.iter().all(|leg| leg.old.is_none() && leg.amend_ns.is_none()
                 && leg.change == leg.new.is_some() && !leg.termination);
@@ -2675,7 +2695,24 @@ impl Query {
             let (k,wk) = (*cache[idx].get().ok_or("Unknown: missing Keep measure")?)?;
             {
                 let dw = w - wk;
-                let correction = dw * (utility(k.anchor.net + initial, e.wealth) + k.du);
+                // Calibration changes fill likelihoods, not the unconditional
+                // return of inventory already owned. Compare each policy to
+                // the same path B with no orders through H and normal release.
+                // w(A-B) - wk(K-B) = w(A-K) + (w-wk)(K-B).
+                if dw != 0. && !no_incumbent {
+                    let common = row.inventory_value(e,fees,self.service,initial,self.deadline)?;
+                    let correction = utility_gain(k.anchor.net,common.anchor.net,initial,e.wealth)
+                        + (k.du-common.du);
+                    result.gain += dw * correction;
+                    result.add_utility(dw, Interval::point(correction))?;
+                    result.marked_gain += dw * (utility_gain(k.anchor.after_maker,
+                        common.anchor.after_maker,initial,e.wealth) + (k.dm-common.dm));
+                    result.hold_gain += dw * utility_gain(k.anchor.at_hold,common.anchor.at_hold,initial,e.wealth);
+                    result.renewal_gain += dw * (k.renewal_gain-common.renewal_gain);
+                    result.keep_cash -= dw * (k.net-common.net);
+                    result.released_cash[1] -= dw * (k.marked-common.marked);
+                    result.hold_cash[1] -= dw * (k.anchor.at_hold-common.anchor.at_hold);
+                }
                 let diff = utility_gain(cash.anchor.net,k.anchor.net,initial,e.wealth) + (cash.du-k.du);
                 let marked = utility_gain(cash.anchor.after_maker,k.anchor.after_maker,initial,e.wealth) + (cash.dm-k.dm);
                 if !diff.is_finite() {
@@ -2684,21 +2721,15 @@ impl Query {
                 // Attribution only. A nonfinite mark suppresses the optional
                 // attribution vector in decide::attribution, never the gain.
                 for (i, path) in [cash, k].iter().enumerate() {
-                    let mass = [w, wk][i];
-                    result.hold_cash[i] += mass * (path.anchor.at_hold + initial);
-                    result.released_cash[i] += mass * (path.marked + initial);
+                    result.hold_cash[i] += w * (path.anchor.at_hold + initial);
+                    result.released_cash[i] += w * (path.marked + initial);
                 }
-                result.hold_gain += w * utility_gain(cash.anchor.at_hold, k.anchor.at_hold, initial, e.wealth)
-                    + dw * utility(k.anchor.at_hold + initial, e.wealth);
-                result.marked_gain += w * marked + dw * (utility(k.anchor.after_maker + initial, e.wealth)+k.dm);
-                result.renewal_gain += w * cash.renewal_gain - wk * k.renewal_gain;
-                result.keep_cash += wk * (k.net + initial);
+                result.hold_gain += w * utility_gain(cash.anchor.at_hold, k.anchor.at_hold, initial, e.wealth);
+                result.marked_gain += w * marked;
+                result.renewal_gain += w * (cash.renewal_gain-k.renewal_gain);
+                result.keep_cash += w * (k.net + initial);
                 result.gain += w * diff;
                 result.add_utility(w, Interval::point(diff))?;
-                if dw != 0. {
-                    result.gain += correction;
-                    result.add_utility(1., Interval::point(correction))?;
-                }
                 let fill_sign = [g != 0 && diff > 0., g != 0 && diff < 0.];
                 for (mass, active) in result.signed_mass.iter_mut().zip(fill_sign) {
                     if active { *mass += w; }
