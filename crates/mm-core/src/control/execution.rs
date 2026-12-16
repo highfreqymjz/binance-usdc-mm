@@ -70,11 +70,11 @@ pub struct OrderBelief {
     /// The belief over the external lots ahead of this resting generation
     /// (final design §6). None until the generation is seen resting on a
     /// covered level.
-#[serde(deserialize_with = "Option::deserialize")]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub queue_ahead: Option<QueueBelief>,
     /// What the belief was conditioned on, kept for the next message and
     /// for the generation's matured label.
-#[serde(deserialize_with = "Option::deserialize")]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub queue_track: Option<QueueTrack>,
     // An incomplete reduction is never a posterior or a learner label.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1366,7 +1366,7 @@ impl QueueEntry {
         }
         if atoms.first()?.0 < 0 { return None; }
         let mut law = QueueBelief { atoms: atoms.into(), beyond: Default::default() };
-        law.normalize_atoms();
+        law.atoms.normalize();
         Some(law)
     }
 
@@ -1975,7 +1975,7 @@ impl RemovalReduction {
             if self.cursor != self.window.before.atoms.len() { return Ok(ReductionEnd::Lost); }
             let Some(atoms) = self.mass.atoms() else { return Ok(ReductionEnd::Lost) };
             track.settled = QueueBelief { atoms, beyond: Default::default() };
-            track.settled.normalize_atoms();
+            track.settled.atoms.normalize();
             let (expected_lots,slope_lots) = self.moments;
             track.ahead_removals = self.window.removals_before.plus(AheadRemovals {
                 expected_lots, slope_lots, slope_log_odds_lots: slope_lots*self.window.frozen_odds.ok_or("missing deferred odds")?.ln(),
@@ -2125,7 +2125,7 @@ impl QueueWindow {
                     after.atoms[0] = (served,front+past);
                 }
                 for (a,_) in after.atoms.iter_mut() { *a -= served; }
-                after.normalize_atoms();
+                after.atoms.normalize();
             }
             return Ok(Some((after,AheadRemovals::default())));
         }
@@ -2382,6 +2382,37 @@ impl AheadRemovals {
 #[serde(transparent)]
 struct QueueMass(Arc<Vec<(i64, f64)>>);
 
+impl QueueMass {
+    fn valid_distribution(&self) -> bool {
+        let mut previous = -1;
+        let mut total = 0.0;
+        for &(lots, mass) in self.iter() {
+            if lots <= previous || !mass.is_finite() || mass <= 0.0 {
+                return false;
+            }
+            previous = lots;
+            total += mass;
+        }
+        !self.is_empty() && (total - 1.0).abs() <= self.len() as f64 * f64::EPSILON
+    }
+
+    fn normalize(&mut self) {
+        if self.is_empty() { return; }
+        let mut total = 0.0;
+        self.retain(|&(_, mass)| {
+            if mass > 0.0 {
+                total += mass;
+                true
+            } else {
+                false
+            }
+        });
+        for atom in self.iter_mut() {
+            atom.1 /= total;
+        }
+    }
+}
+
 impl std::ops::Deref for QueueMass {
     type Target = Vec<(i64, f64)>;
     fn deref(&self) -> &Self::Target { &self.0 }
@@ -2466,7 +2497,7 @@ impl QueueBelief {
             return Err("joint queue belief has no mass".into());
         }
         let mut belief = Self { atoms: atoms.into_iter().collect::<Vec<_>>().into(), beyond: past.into_iter().collect::<Vec<_>>().into() };
-        belief.normalize_atoms();
+        belief.atoms.normalize();
         belief.normalize_beyond();
         Ok(belief)
     }
@@ -2501,14 +2532,10 @@ impl QueueBelief {
     }
 
     fn normalize_beyond(&mut self) {
-        self.beyond.retain(|atom| atom.1 > 0.0);
-        let total: f64 = self.beyond.iter().map(|atom| atom.1).sum();
-        if !(total > 0.0) || (self.beyond.len() == 1 && self.beyond[0].0 == 0) {
+        self.beyond.normalize();
+        // Empty encodes the conditional point mass at zero service.
+        if self.beyond.len() == 1 && self.beyond[0].0 == 0 {
             self.beyond.clear();
-            return;
-        }
-        for atom in self.beyond.iter_mut() {
-            atom.1 /= total;
         }
     }
 
@@ -2549,23 +2576,11 @@ impl QueueBelief {
     }
 
     pub fn validate(&self) -> Result<()> {
-        let mass: f64 = self.atoms.iter().map(|atom| atom.1).sum();
-        if self.atoms.is_empty()
-            || self.atoms.iter().any(|&(lots, mass)| lots < 0 || !(mass.is_finite() && mass > 0.0))
-            || self.atoms.windows(2).any(|pair| pair[0].0 >= pair[1].0)
-            || (mass - 1.0).abs() > self.atoms.len() as f64 * f64::EPSILON
-        {
+        if !self.atoms.valid_distribution() {
             return Err("invalid queue belief".into());
         }
-        if !self.beyond.is_empty() {
-            let total: f64 = self.beyond.iter().map(|atom| atom.1).sum();
-            if self.zero_mass() <= 0.0
-                || self.beyond.iter().any(|&(lots, mass)| lots < 0 || !(mass.is_finite() && mass > 0.0))
-                || self.beyond.windows(2).any(|pair| pair[0].0 >= pair[1].0)
-                || (total - 1.0).abs() > self.beyond.len() as f64 * f64::EPSILON
-            {
-                return Err("invalid unreported fill belief".into());
-            }
+        if !self.beyond.is_empty() && (self.zero_mass() <= 0.0 || !self.beyond.valid_distribution()) {
+            return Err("invalid unreported fill belief".into());
         }
         Ok(())
     }
@@ -2586,16 +2601,7 @@ impl QueueBelief {
             prior.1 += next.1;
             true
         });
-        self.normalize_atoms();
-    }
-
-    fn normalize_atoms(&mut self) {
-        let merged = &mut self.atoms;
-        merged.retain(|atom| atom.1 > 0.0);
-        let total: f64 = merged.iter().map(|atom| atom.1).sum();
-        for atom in merged.iter_mut() {
-            atom.1 /= total;
-        }
+        self.atoms.normalize();
     }
 
     /// Exact FIFO displacement and service beyond the front.
@@ -2658,7 +2664,7 @@ impl QueueBelief {
         }
         if zero > 0. { mass.insert(0,zero); }
         let mut out = Self { atoms: mass.into_iter().collect::<Vec<_>>().into(), beyond: past.into() };
-        out.normalize_atoms();
+        out.atoms.normalize();
         out.normalize_beyond();
         out.validate()?;
         Ok(Some(out))
@@ -2726,7 +2732,7 @@ impl QueueBelief {
             self.atoms[0] = (0,cumulative);
             for a in &mut self.atoms[1..] { a.0 -= lots; }
             self.beyond = past.into();
-            self.normalize_atoms();
+            self.atoms.normalize();
             self.normalize_beyond();
             return Some(());
         }
@@ -2764,7 +2770,7 @@ impl QueueBelief {
             let tail = self.atoms[first..].iter().map(|a| a.1).sum();
             self.atoms.truncate(first);
             self.atoms.push((level,tail));
-            self.normalize_atoms();
+            self.atoms.normalize();
             self.rebalance_beyond(zero_before);
         }
     }
@@ -2838,7 +2844,7 @@ impl QueueBelief {
         } else {
             self.atoms.extend(sparse);
         }
-        self.normalize_atoms();
+        self.atoms.normalize();
         self.rebalance_beyond(zero_before);
         Ok(moments)
     }
@@ -3255,4 +3261,25 @@ fn tied_depth_needs_strict_brackets_and_preserves_rank_mass() {
     assert_eq!(track.ahead_removals.expected_lots, 2.);
     entry.as_mut().unwrap().prints.push_back((15,1,1.));
     assert!(matches!(rest(&entry,&mut work), QueueRest::Unknown));
+}
+
+#[test]
+fn queue_support_validation_distinguishes_empty_conditional_service() {
+    let mut belief = QueueBelief::point(0);
+    belief.validate().unwrap();
+    for invalid in [
+        vec![(-1, 1.0)],
+        vec![(1, 0.5), (1, 0.5)],
+        vec![(1, f64::NAN)],
+        vec![(1, 0.75)],
+        vec![(0, 0.0), (1, 1.0)],
+    ] {
+        belief.beyond = invalid.clone().into();
+        assert!(belief.validate().is_err());
+        let bad = QueueBelief { atoms: invalid.into(), beyond: Default::default() };
+        assert!(bad.validate().is_err());
+    }
+    belief.beyond.clear();
+    belief.atoms.clear();
+    assert!(belief.validate().is_err());
 }

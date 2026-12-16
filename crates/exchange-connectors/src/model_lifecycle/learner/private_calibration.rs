@@ -1562,41 +1562,45 @@ fn fill_bands(f: &Forecast, lots: i64) -> mm_core::Result<[Interval; 4]> {
         moment_band(f.lots_squared, f.error, q.mul(q)?.upper)?])
 }
 
-fn marginal_bounds(f: &Forecast, lots: i64) -> mm_core::Result<bool> {
-    let [q, p, m, s] = fill_bands(f, lots)?;
+fn marginal_bounds([q, p, m, s]: [Interval; 4], lots: i64) -> mm_core::Result<bool> {
     // On positive fills, (F-1)(F-q) <= 0 and (F-k)(F-k-1) >= 0
     // for every integer k. Select one supporting line without scanning q.
     let k = if p.upper > 0.0 { (m.lower / p.upper).floor() as i64 } else { 1 };
     let k = i128::from(k.clamp(1, lots));
     let lower = m.mul(Interval::from_integer(2*k + 1))?
         .sub(p.mul(Interval::from_integer(k*(k+1)))?)?;
-    let upper = q.add(Interval::point(1.0))?.mul(m)?.sub(q.mul(p)?)?;
-    Ok(p.lower <= m.upper && m.lower <= q.mul(p)?.upper
+    let qp = q.mul(p)?;
+    let upper = q.add(Interval::point(1.0))?.mul(m)?.sub(qp)?;
+    Ok(p.lower <= m.upper && m.lower <= qp.upper
         && m.mul(m)?.lower <= p.mul(s)?.upper
         && s.lower <= upper.upper && lower.lower <= s.upper)
 }
 
-fn realizable(moments: &Forecast, lots: i64) -> bool {
-    moments.lot_mark_ticks.is_finite()
-        && moments.lot_mark_sensitivity.iter().chain(&moments.applied_tilt)
-            .flatten().all(|value| value.is_finite())
-        && marginal_bounds(moments, lots).unwrap_or(false)
+fn validated_bands(moments: &Forecast, lots: i64) -> Option<[Interval; 4]> {
+    if !moments.lot_mark_ticks.is_finite()
+        || !moments.lot_mark_sensitivity.iter().chain(&moments.applied_tilt)
+            .flatten().all(|value| value.is_finite()) {
+        return None;
+    }
+    let bands = fill_bands(moments, lots).ok()?;
+    marginal_bounds(bands, lots).ok()?.then_some(bands)
 }
 
 fn joint_bounds(
     joint: &mm_core::control::select::JointFillForecast,
-    first: &Forecast, a: i64, second: &Forecast, b: i64,
+    [qa, pa, ma, sa]: [Interval; 4],
+    [qb, pb, mb, sb]: [Interval; 4],
 ) -> mm_core::Result<bool> {
-    let [qa, pa, ma, sa] = fill_bands(first, a)?;
-    let [qb, pb, mb, sb] = fill_bands(second, b)?;
     let cap = qa.mul(qb)?;
     let p = moment_band(joint.probability, joint.error, 1.0)?;
     let cross = moment_band(joint.lots, joint.error, cap.upper)?;
-    let floor = qa.mul(mb)?.add(qb.mul(ma)?)?.sub(cap)?;
+    let first_cap = qa.mul(mb)?;
+    let second_cap = qb.mul(ma)?;
+    let floor = first_cap.add(second_cap)?.sub(cap)?;
     Ok(pa.add(pb)?.sub(Interval::point(1.0))?.lower <= p.upper
         && p.lower <= pa.upper.min(pb.upper)
         && p.lower.max(floor.lower) <= cross.upper
-        && cross.lower <= cap.mul(p)?.upper.min(qa.mul(mb)?.upper).min(qb.mul(ma)?.upper)
+        && cross.lower <= cap.mul(p)?.upper.min(first_cap.upper).min(second_cap.upper)
         && cross.mul(cross)?.lower <= sa.mul(sb)?.upper)
 }
 
@@ -3701,21 +3705,28 @@ impl DecisionLabels {
             }
             return;
         }
-        for forecast in &mut forecasts {
-            for prediction in [&mut forecast.base, &mut forecast.corrected] {
-                if prediction.as_ref().is_some_and(|moments| !realizable(moments, forecast.lots)) {
+        // Joint bounds use the same corrected moments as the marginal checks.
+        let mut corrected = [None; 2];
+        for (index, forecast) in forecasts.iter_mut().enumerate() {
+            let mut validate = |prediction: &mut Option<Forecast>| {
+                let bands = validated_bands(prediction.as_ref()?, forecast.lots);
+                if bands.is_none() {
                     *prediction = None;
                     self.counts.unrealizable_forecasts = self.counts.unrealizable_forecasts.saturating_add(1);
                 }
-            }
+                bands
+            };
+            validate(&mut forecast.base);
+            let bands = validate(&mut forecast.corrected);
+            if let Some(slot) = corrected.get_mut(index) { *slot = bands; }
         }
         if let Some(joint) = joint_fill_forecast {
             let valid = if forecasts.len() == 2 && forecasts[0].side != forecasts[1].side
                 && forecasts[0].order_id != forecasts[1].order_id
                 && forecasts[0].endpoint_ns == forecasts[1].endpoint_ns
                 && joint.error.is_finite() && joint.error >= 0. {
-                forecasts[0].corrected.as_ref().zip(forecasts[1].corrected.as_ref()).is_some_and(|(first, second)| {
-                    joint_bounds(&joint, first, forecasts[0].lots, second, forecasts[1].lots)
+                corrected[0].zip(corrected[1]).is_some_and(|(first, second)| {
+                    joint_bounds(&joint, first, second)
                         .unwrap_or(false)
                 })
             } else {

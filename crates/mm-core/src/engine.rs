@@ -3561,19 +3561,28 @@ impl State {
         health: &AccountHealth,
         now: u64,
         obligations: Obligations<'_>,
+        mut exposure: Option<&mut FundedExposureBase>,
     ) -> Result<(AccountMargin, i64)> {
         let contract = &self.config.contract;
         let mut margin =
             AccountMargin::at_position(health, self.ledger.position);
         margin.prepaid = self.prepaid_order_margin(health, obligations)?;
+        // Preserve error precedence: all margin errors precede exposure failures.
+        let mut exposure_result: Result<()> = Ok(());
+        let mut sides = [false; 2];
         let mut worst_price = health.mark_price;
         for (id, display) in obligations.iter() {
             let quantity = i64::try_from(display.size).map_err(|_| "obligation quantity overflow")?;
             let reducing = self.orders.get(&id).is_some_and(|order| order.reduce_only);
             let mut fee = 0;
-            for open_price in display.prices.iter() {
+            // Alternatives share quantity, but each loss must use its own fee.
+            let mut fees = display.prices.prices.map(|_| 0i128);
+            for (open_price, slot) in display.prices.iter().zip(&mut fees) {
                 worst_price = worst_price.max(open_price);
-                if !reducing { fee = fee.max(contract.execution_fee_reserve(open_price, quantity, false, now)?); }
+                if !reducing {
+                    *slot = contract.execution_fee_reserve(open_price, quantity, false, now)?;
+                    fee = fee.max(*slot);
+                }
             }
             // A reduce-only fill only retires inventory the reachable exit
             // liability already prices with its taker fee (`ExitDepth::
@@ -3583,7 +3592,20 @@ impl State {
             if !reducing {
                 margin.reserve_fee(fee)?;
             }
+            if let Some(base) = exposure.as_deref_mut() {
+                exposure_result = exposure_result.and_then(|()| {
+                    if reducing {
+                        return Err("new exposure awaits settlement of reduce-only obligations".into());
+                    }
+                    base.add_obligation(self, display, quantity, &fees)?;
+                    if std::mem::replace(&mut sides[usize::from(display.side > 0)], true) {
+                        return Err("more than one executable ordinary order on a side".into());
+                    }
+                    Ok(())
+                });
+            }
         }
+        exposure_result?;
         Ok((margin, worst_price))
     }
 
@@ -3592,7 +3614,7 @@ impl State {
         let reachable = self.reachable_inventory_from(Obligations::of(&obligations))?;
         let funded_account = if self.health.is_some() {
             let health = self.marked(self.reconciled(now_ns)?)?;
-            let (margin, price) = self.funded_margin_and_price_from(&health, now_ns, Obligations::of(&obligations))?;
+            let (margin, price) = self.funded_margin_and_price_from(&health, now_ns, Obligations::of(&obligations), None)?;
             Some((health, margin, price))
         } else {
             None
@@ -3636,16 +3658,8 @@ impl State {
     /// stress loss). Reads obligations in place and shares reducing depth across candidates.
     fn check_risk_at(&self, cut: &RiskCut, now: u64, obligations: Obligations<'_>, active: usize) -> Result<crate::control::select::FundingAudit> {
         let (reachable, gross) = self.check_prefix_exposure(now, obligations, active)?;
-        let (funding, price) = self.funded_margin_and_price_from(&cut.health, now, obligations)?;
         let mut base = cut.base;
-        let mut sides = [false; 2];
-        for (id, display) in obligations.iter() {
-            base.add_obligation(self, now, id, display)?;
-            let slot = usize::from(display.side > 0);
-            if std::mem::replace(&mut sides[slot], true) {
-                return Err("more than one executable ordinary order on a side".into());
-            }
-        }
+        let (funding, price) = self.funded_margin_and_price_from(&cut.health, now, obligations, Some(&mut base))?;
         base.check(self, now, cut, reachable, gross, funding, price)
     }
 
@@ -3668,9 +3682,8 @@ impl State {
     /// one; the result equals evaluating them all in one pass.
     fn funded_exposure_base(&self, depth: &ExitDepth, health: &AccountHealth, position: i64) -> Result<FundedExposureBase> {
         let mark = health.mark_price;
-        let position_notional = self.config.contract.notional(
-            mark, position.checked_abs().ok_or("position overflow")?,
-        )?;
+        let held = position.checked_abs().ok_or("position overflow")?;
+        let position_notional = self.config.contract.notional(mark, held)?;
         let (own, needed) = self.position_margin(health, position_notional, depth)?;
         if own < needed {
             return Err("position equity below its margin requirement".into());
@@ -3688,7 +3701,6 @@ impl State {
         // The funded domain is priced at the reconciled Mark: no configured
         // price scenario widens it (solvency, margin tiers, exit liability
         // and pending duties carry the account's real risk).
-        let held = position.checked_abs().ok_or("position overflow")?;
         Ok(FundedExposureBase { wealth, marks: self.risk_marks(health)?, position, held, fill_loss: 0, fill_price_loss: 0 })
     }
 
@@ -12983,19 +12995,14 @@ struct FundedExposureBase {
 }
 
 impl FundedExposureBase {
-    fn add_obligation(&mut self, state: &State, now: u64, id: u64, display: &OwnDisplay) -> Result<()> {
+    fn add_obligation(&mut self, state: &State, display: &OwnDisplay, quantity: i64, fees: &[i128]) -> Result<()> {
         let contract = &state.config.contract;
         let mark = self.marks[usize::from(display.side < 0)];
-        if state.orders.get(&id).is_some_and(|order| order.reduce_only) {
-            return Err("new exposure awaits settlement of reduce-only obligations".into());
-        }
-        let quantity = i64::try_from(display.size).map_err(|_| "obligation quantity overflow")?;
         let mut order_loss = 0;
         let mut order_price_loss = 0;
-        for order_price in display.prices.iter() {
+        for (order_price, &fee) in display.prices.iter().zip(fees) {
             let adverse = if display.side > 0 { order_price.saturating_sub(mark) } else { mark.saturating_sub(order_price) };
             let price_loss = if adverse > 0 { contract.notional(adverse, quantity)? } else { 0 };
-            let fee = contract.execution_fee_reserve(order_price, quantity, false, now)?;
             order_price_loss = order_price_loss.max(price_loss);
             order_loss = order_loss.max(price_loss.checked_add(fee).ok_or("fill loss overflow")?);
         }

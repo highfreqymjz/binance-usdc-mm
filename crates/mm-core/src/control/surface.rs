@@ -3097,40 +3097,6 @@ impl Query {
             if w == 0. && baseline.is_none() { continue; }
             result.outcomes[g] += w;
             let v = fills.map(|f| f.0);
-            let Some(cache) = baseline else {
-                let f = v.map(|n| n * (row.end.mid() - row.start.mid()));
-                // Within a fixed fill class the tilt derivative is its
-                // unnormalised centered scatter. Merge a point with the
-                // running measure; singleton and constant classes are
-                // exactly zero, even with fractional class probability.
-                let prior = seen[g];
-                seen[g] += w;
-                let delta = [f[0] - mean[g][0], f[1] - mean[g][1]];
-                let scatter = w * (prior / seen[g]);
-                for i in 0..2 {
-                    result.lots[i] += w * v[i];
-                    result.fills[i] += w * f64::from(v[i] > 0.);
-                    result.lots2[i] += w * v[i] * v[i];
-                    result.mark[i] += w * v[i] * (row.end.mid() - row.start.mid());
-                if v[i]>0. {
-                    let mass=w*v[i]*sign(i) as f64;
-                    let observed=[row.arrival_mid,row.end.mid(),row.last.mid()];
-                    for j in 0..3 {
-                        result.adverse[i][j]+=mass*(self.support.moves[j]-(observed[j]-row.start.mid()));
-                    }
-                }
-                    mean[g][i] += (w / seen[g]) * delta[i];
-                    for j in 0..2 {
-                        result.sensitivity[i][j] += scatter * (delta[i] * delta[j]);
-                        if !a[i].cancel_trace || j == 0 {
-                            result.cumulative[i][j] += w * f64::from(v[i] > 0. && a[i].at(row, i, j).0 > 0.);
-                        }
-                    }
-                }
-                result.joint += w * f64::from(g == 3);
-                result.cross += w * v[0] * v[1];
-                continue;
-            };
             if opening && g == 0 {
                 // Both the post and flat Keep have zero cash in this class.
                 // A surviving post still reserves capital from ACK through H.
@@ -3142,20 +3108,52 @@ impl Query {
                 result.arithmetic.get_or_insert(Interval::point(0.));
                 continue;
             }
-            row.attribute_service(&mut result, a, v, e.inventory, w, self.pending_amend_remaining, self.protection_ns);
-            for i in 0..2 {
-                result.fills[i] += w * f64::from(v[i] > 0.);
-                result.lots[i] += w * v[i];
-                result.mark[i] += w * v[i] * (row.end.mid() - row.start.mid());
-                if v[i]>0. {
-                    let mass=w*v[i]*sign(i) as f64;
-                    let observed=[row.arrival_mid,row.end.mid(),row.last.mid()];
-                    for j in 0..3 {
-                        result.adverse[i][j]+=mass*(self.support.moves[j]-(observed[j]-row.start.mid()));
+            let origin = row.start.mid();
+            let movement = row.end.mid() - origin;
+            result.joint += w * f64::from(g == 3);
+            let adverse = (g != 0).then(|| {
+                let moves = [row.arrival_mid - origin, movement, row.last.mid() - origin];
+                array::from_fn::<_, 3, _>(|j| self.support.moves[j] - moves[j])
+            });
+            for (i, lots) in v.into_iter().enumerate() {
+                result.fills[i] += w * f64::from(lots > 0.);
+                result.lots[i] += w * lots;
+                if lots > 0. && let Some(moves) = adverse {
+                    let mass = w * lots * sign(i) as f64;
+                    for (total, change) in result.adverse[i].iter_mut().zip(moves) {
+                        *total += mass * change;
                     }
                 }
             }
-            result.joint += w * f64::from(g == 3);
+            // Preserve the product order of each estimator for rounding.
+            let Some(cache) = baseline else {
+                let f = v.map(|n| n * movement);
+                // Within a fixed fill class the tilt derivative is its
+                // unnormalised centered scatter. Merge a point with the
+                // running measure; singleton and constant classes are
+                // exactly zero, even with fractional class probability.
+                let prior = seen[g];
+                seen[g] += w;
+                let delta = [f[0] - mean[g][0], f[1] - mean[g][1]];
+                let scatter = w * (prior / seen[g]);
+                for i in 0..2 {
+                    result.lots2[i] += w * v[i] * v[i];
+                    result.mark[i] += w * v[i] * movement;
+                    mean[g][i] += (w / seen[g]) * delta[i];
+                    for j in 0..2 {
+                        result.sensitivity[i][j] += scatter * (delta[i] * delta[j]);
+                        if !a[i].cancel_trace || j == 0 {
+                            result.cumulative[i][j] += w * f64::from(v[i] > 0. && a[i].at(row, i, j).0 > 0.);
+                        }
+                    }
+                }
+                result.cross += w * v[0] * v[1];
+                continue;
+            };
+            row.attribute_service(&mut result, a, v, e.inventory, w, self.pending_amend_remaining, self.protection_ns);
+            for i in 0..2 {
+                result.mark[i] += w * v[i] * movement;
+            }
             result.maker_notional += w * maker_notional(fills, mid, e.tick);
             let fees = &self.fees[idx];
             let before_capital = [result.release_lot_seconds, result.renewal_lot_seconds];

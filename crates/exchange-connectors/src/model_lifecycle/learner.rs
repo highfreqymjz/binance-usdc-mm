@@ -3203,30 +3203,34 @@ impl FundingForecastCalibration {
             next_ms.checked_add(step.checked_mul(cadence)?)?
         };
         let mean = |errors: &[f64]| errors.iter().sum::<f64>() / errors.len() as f64;
-        let variance = |errors: &[f64]| {
-            let center = mean(errors);
-            errors.iter().map(|error| (error - center).powi(2)).sum::<f64>() / (errors.len() - 1) as f64
-        };
         let mut moments = Vec::new();
         let mut own = (Vec::new(), Vec::new(), Vec::new());
+        let mut bias = 0.0;
+        let mut within = None;
         for &band in self.scored.keys() {
             let errors = self.group_errors(next_ms, band, step, through, history);
-            if errors.0.len() >= 2 {
-                moments.push(mean(&errors.0).powi(2) - variance(&errors.0) / errors.0.len() as f64);
+            let n = errors.0.len();
+            if n >= 2 {
+                let center = mean(&errors.0);
+                let variance = errors.0.iter().map(|error| (error - center).powi(2)).sum::<f64>() / (n - 1) as f64;
+                moments.push(center.powi(2) - variance / n as f64);
+                if band == lead_band {
+                    bias = center;
+                    within = Some(variance);
+                }
             }
             if band == lead_band {
+                if n == 1 { bias = mean(&errors.0); }
                 own = errors;
             }
         }
         if step != 0 && own.2.is_empty() { return None; }
-        let between = (!moments.is_empty()).then(|| (moments.iter().sum::<f64>() / moments.len() as f64).max(0.0));
-        let within = (own.0.len() >= 2).then(|| variance(&own.0));
+        let between = (!moments.is_empty()).then(|| mean(&moments).max(0.0));
         let weight = match (within, between) {
             (Some(within), Some(between)) if between > 0.0 =>
                 own.0.len() as f64 / (own.0.len() as f64 + within / between),
             _ => 0.0,
         };
-        let bias = if own.0.is_empty() { 0.0 } else { mean(&own.0) };
         let rate = forecast.rate() + weight * bias;
         rate.is_finite().then_some(FundingPoint {
             target_ms, step, lead_band, rate, data_weight: weight, samples: own.0.len() as u64,
