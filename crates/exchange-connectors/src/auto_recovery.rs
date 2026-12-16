@@ -1478,8 +1478,8 @@ enum RefreshStage {
 /// funding or exchange rules are read, and
 /// nothing is applied to the kernel but the renewed health or the latch.
 /// The invariants: a difference latches `account_refresh_required` and
-/// escalates; any private account event between the first read and the
-/// commit escalates the same way; the commit waits for a private frame
+/// escalates. Own activity discards the wave without renewal. Other cursor
+/// changes escalate. A stable wave waits for a private frame
 /// after the reads, as a full cycle does; nothing is renewed while a full
 /// reconciliation is needed (`refresh_refusal`); and the renewed health
 /// ends no later than `full_valid_ms` after the last full reconciliation
@@ -1516,6 +1516,45 @@ impl Refresh {
             reason: "account_refresh_required".into(),
         })?;
         Ok(RefreshProgress::Escalate(reason))
+    }
+    // Validate the completed wave before requesting a transport fence,
+    // then recheck on every commit attempt while waiting for that fence.
+    fn read_conflict(
+        &mut self,
+        engine: &mut Engine,
+        session: &Session,
+        now: u64,
+    ) -> Result<Option<RefreshProgress>> {
+        // A halt latched during the reads (a private gap, an
+        // account event) needs the full reconciliation it names.
+        if let Err(reason) = refresh_refusal(engine.state(), session, &self.policy, now) {
+            self.stage = RefreshStage::Done;
+            return Ok(Some(RefreshProgress::Escalate(reason)));
+        }
+        let before = self
+            .cursors_before
+            .as_ref()
+            .ok_or("pre-read cursors absent")?;
+        let after = account_cursors(engine.state());
+        if after != *before {
+            self.stage = RefreshStage::Done;
+            let state = engine.state();
+            // Own order and fill reports during the reads are a
+            // quoting account's normal activity, with or without a
+            // current health grant: nothing is renewed from these
+            // reads and the next refresh reads again.
+            // TRADE_LITE can precede its fee-bearing report. These
+            // reads already straddle a private change and grant
+            // nothing. A stable retry still must reconcile all fees.
+            if own_activity(state, before, &after) {
+                return Ok(Some(RefreshProgress::Retry));
+            }
+            return Self::escalate(
+                engine,
+                "private account event during the light refresh".into(),
+            ).map(Some);
+        }
+        Ok(None)
     }
     /// One step: the reads of the current wave are sent or collected.
     pub(crate) fn step(
@@ -1603,7 +1642,6 @@ impl Refresh {
                 if !done {
                     return Ok(RefreshProgress::Pending);
                 }
-                self.transport_after_reads = Some(request_private_cut(engine, session));
                 self.hashes.push(answered(&self.answers, 5)?.body_sha256());
                 self.hashes.push(answered(&self.answers, 6)?.body_sha256());
                 let response = answered(&self.answers, 2)?;
@@ -1621,41 +1659,20 @@ impl Refresh {
                     evidence_hash: r.body_sha256(),
                 })?;
                 self.answers.clear();
+                if let Some(progress) = self.read_conflict(engine, session, now)? {
+                    return Ok(progress);
+                }
+                self.transport_after_reads = Some(request_private_cut(engine, session));
                 self.stage = RefreshStage::Commit;
             }
             RefreshStage::Commit => {
                 if !session.private_ready() {
                     return Ok(RefreshProgress::Pending);
                 }
-                // A halt latched during the reads (a private gap, an
-                // account event) needs the full reconciliation it names.
-                if let Err(reason) = refresh_refusal(engine.state(), session, &self.policy, now) {
-                    self.stage = RefreshStage::Done;
-                    return Ok(RefreshProgress::Escalate(reason));
+                if let Some(progress) = self.read_conflict(engine, session, now)? {
+                    return Ok(progress);
                 }
-                let before = self
-                    .cursors_before
-                    .as_ref()
-                    .ok_or("pre-read cursors absent")?;
-                let after = account_cursors(engine.state());
-                if after != *before {
-                    self.stage = RefreshStage::Done;
-                    let state = engine.state();
-                    // Own order and fill reports during the reads are a
-                    // quoting account's normal activity, with or without a
-                    // current health grant: nothing is renewed from these
-                    // reads and the next refresh reads again.
-                    // TRADE_LITE can precede its fee-bearing report. These
-                    // reads already straddle a private change and grant
-                    // nothing. A stable retry still must reconcile all fees.
-                    if own_activity(state, before, &after) {
-                        return Ok(RefreshProgress::Retry);
-                    }
-                    return Self::escalate(
-                        engine,
-                        "private account event during the light refresh".into(),
-                    );
-                }
+                let before = self.cursors_before.as_ref().ok_or("pre-read cursors absent")?;
                 let transport_after = self
                     .transport_after_reads
                     .ok_or("post-read transport cursor absent")?;
