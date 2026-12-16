@@ -1546,6 +1546,9 @@ impl Sample {
     fn value(&self, fills: Fills, actions: [Action;2], e: Economics, fees: &Fees,
         service: [[f64;2];2], initial: f64, mass: f64, deadline: Option<std::time::Instant>, mut diagnostic: Option<&mut Score>,
     ) -> Result<Value, &'static str> {
+        if deadline.is_some_and(|until| std::time::Instant::now() >= until) {
+            return Err("Unknown: conditional execution deadline");
+        }
         let q = e.inventory as f64 + (fills[0].0 - fills[1].0);
         let s = usize::from(q > 0.);
         let l = self.release[s];
@@ -2161,14 +2164,19 @@ impl Query {
         let mut data = [(0usize, [(0., 0., 0.); 2], 0.); MAX_ROWS];
         // One Keep law per FIFO pair. Its calibration cannot inherit the
         // candidate's fill classes, post shift or amendment clock.
-        if let Some(cache) = baseline && cache.first().is_some_and(|cell| cell.get().is_none()) {
+        // Populate in row order. An interrupted prefix is never a complete law.
+        if let Some(cache) = baseline && cache.last().is_some_and(|cell| cell.get().is_none()) {
             let keep = a.map(|p| Action { old: p.old, ..Action::default() });
             self.calibrated(keep, tilt, [0.; 2], &mut data)?;
             for ((cell, (row, _)), ((_, fills, weight), fees)) in cache.iter().zip(&self.rows)
                 .zip(data.iter().zip(&self.fees))
             {
+                if cell.get().is_some() { continue; }
                 let value = row.value(*fills,keep,e,fees,self.service,initial,*weight,self.deadline,None)
                     .map(|cash| (cash,*weight));
+                if let Err("Unknown: conditional execution deadline") = value {
+                    return Err("Unknown: conditional execution deadline");
+                }
                 let _ = cell.set(value);
             }
         }

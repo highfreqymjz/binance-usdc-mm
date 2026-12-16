@@ -953,7 +953,11 @@ impl BranchValues {
         // happen before the solve and must never be stored.
         if offset == values.len() {
             work.charge(paths)?;
-            values.push(compute());
+            let value = compute();
+            if let Err("Unknown: conditional execution deadline") = value {
+                return Err("Unknown: conditional execution deadline".into());
+            }
+            values.push(value);
         } else {
             work.charge(1)?;
         }
