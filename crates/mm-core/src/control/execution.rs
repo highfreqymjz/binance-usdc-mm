@@ -1213,13 +1213,19 @@ impl QueueEntry {
         }
         // The two sorted slices bracket the effect, so their concatenation
         // already has the required (time, kind, index) order.
-        let nodes = groups[0].prints.iter().enumerate().map(|(i, p)| (p.0, 0, i))
+        // Conditional on the early total, every early prefix is feasible
+        // if it fits the starting level. Marginalize all pre-effect join
+        // times in one binomial draw at E, even if late service can cross.
+        let covered = totals.0 <= initial;
+        let nodes = groups[0].prints.iter().enumerate()
+            .skip(if covered { groups[0].prints.len() } else { 0 })
+            .map(|(i, p)| (p.0, 0, i))
             .chain(std::iter::once((effect, 1, 0)))
             .chain(groups[1].prints.iter().enumerate().map(|(i, p)| (p.0, 2, i)));
         // Cumulative service is fixed by the group total minus its
         // remainder. Retain only joins left, entry depth and service left.
         type Key = (i64, Option<i64>, i64);
-        let mut states: Vec<(Key, f64)> = vec![((joins, None, totals.0), 1.0)];
+        let mut states: Vec<(Key, f64)> = vec![((joins, None, if covered { 0 } else { totals.0 }), 1.0)];
         let mut ranks = Vec::new();
         let total = totals.0.checked_add(totals.1)?;
         let mut previous = from;
@@ -1341,29 +1347,45 @@ impl QueueEntry {
             if n < 0 { None } else if p == 1. { sum.checked_add(n) }
                 else if p == 0. { Some(sum) } else { None }
         });
-        let falling = known(earlier).zip(known(later)).and_then(|(early,late)| {
+        let fixed = known(earlier).zip(known(later));
+        let falling = fixed.and_then(|(early,late)| {
             let base = before_level.checked_sub(early)?;
             let remaining = base.checked_sub(late)?;
             (remaining >= after_level).then(|| (base, remaining - after_level))
         });
-        let quiet = earlier.is_empty() && later.is_empty();
+        // When initial liquidity covers both known service totals, no
+        // service prefix can cross the front. At E the rank is L0-early+J,
+        // at close it is L0-early-late+J with the same binomial draw J.
+        let rising = fixed.and_then(|(early,late)| {
+            let base = before_level.checked_sub(early)?;
+            let left = base.checked_sub(late)?;
+            (left >= 0 && left < after_level).then_some((base,late))
+        });
         if let Some((_, unexplained)) = falling {
-            if !quiet && work.admit_cost(1, earlier.len().saturating_add(later.len())).is_none() {
+            if work.admit_cost(0, earlier.len().saturating_add(later.len())).is_none() {
                 return Ok(QueueRest::Unknown);
             }
             removals.expected_lots = unexplained as f64 * (1. - position);
-        } else if quiet {
-            let Some(mut splits) = binomial(after_level - before_level, position, work)
+        } else if let Some((base,late)) = rising {
+            if work.admit_cost(0, earlier.len().saturating_add(later.len())).is_none() {
+                return Ok(QueueRest::Unknown);
+            }
+            let Some(mut splits) = binomial(after_level - (base-late), position, work)
                 else { return Ok(QueueRest::Unknown) };
-            for (n, _) in &mut splits { *n += before_level; }
+            if base.checked_add(splits.last().map_or(0, |v| v.0)).is_none() {
+                return Ok(QueueRest::Unknown);
+            }
+            for (n, _) in &mut splits { *n += base; }
             entry.atoms = splits.into();
         } else {
             // The prints' service is random (`Print`): the window's net change
             // is decomposed for each pair of totals served before and after E.
             let (Some(early), Some(late)) = (PrintService::new(earlier, work), PrintService::new(later, work))
                 else { return Ok(QueueRest::Unknown) };
-            let Some(pairs) = early.total().count().checked_mul(late.total().count()) else { return Ok(QueueRest::Unknown) };
-            if work.admit(pairs).is_none() {
+            let late_count = late.total().count();
+            let Some(pairs) = early.total().count().checked_mul(late_count) else { return Ok(QueueRest::Unknown) };
+            // Stream the product. Only the late marginal is materialized.
+            if work.admit_cost(late_count, pairs).is_none() {
                 return Ok(QueueRest::Unknown);
             }
             let late_totals: Vec<_> = late.total().collect();
@@ -1420,8 +1442,13 @@ impl QueueEntry {
             let at_effect = (n == 0).then(|| if base == after_level { settled.clone() }
                 else { QueueBelief::point(base) });
             (settled, mean, at_effect)
-        } else if quiet {
-            (entry.clone(), entry.mean(), Some(entry))
+        } else if let Some((_,late)) = rising {
+            let mut close = entry.clone();
+            if late > 0 {
+                if work.admit(entry.atoms.len()).is_none() { return Ok(QueueRest::Unknown); }
+                for (rank,_) in close.atoms.iter_mut() { *rank -= late; }
+            }
+            (close, entry.mean(), Some(entry))
         } else {
             let evidence = entry.atoms.iter().map(|&(_,w)| w).sum::<f64>();
             if !evidence.is_finite() || evidence <= 0. { return Ok(QueueRest::Unknown); }
