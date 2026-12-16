@@ -2031,13 +2031,26 @@ impl Session {
         orders: &[crate::private::Order],
     ) -> Result<mm_core::recovery::Report> {
         let snapshot = crate::reconcile::snapshot(&self.binding, engine.state(), coverage, orders)?;
-        engine.apply(Event::Reconciliation(Box::new(snapshot)))?;
+        let resume = self.clear_shutdown_on_reconcile
+            && engine.state().halted.contains(mm_core::engine::SHUTDOWN_HALT);
+        engine.apply(if resume {
+            Event::ResumeReconciliation(Box::new(snapshot))
+        } else {
+            Event::Reconciliation(Box::new(snapshot))
+        })?;
         let report = engine
             .state()
             .recovery
             .clone()
             .ok_or("recovery report missing")?;
         if report.issues.is_empty() {
+            // Retain the halt and retry full recovery if a clean snapshot
+            // could not establish the next operating boundary.
+            if resume && (engine.state().operating_opening.is_none()
+                || engine.state().operating_ledger.closing.is_some())
+            {
+                return Ok(report);
+            }
             self.account_reconciled();
             for reason in self.reconcile_clears() {
                 if engine.state().halted.contains(reason) {

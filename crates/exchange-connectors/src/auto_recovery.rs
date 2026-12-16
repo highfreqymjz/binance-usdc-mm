@@ -800,7 +800,9 @@ impl Recovery {
                     },
                     &orders,
                 )?;
-                if !report.issues.is_empty() {
+                if !report.issues.is_empty() || session.reconcile_clears()
+                    .any(|reason| engine.state().halted.contains(reason))
+                {
                     self.stage = Stage::Done;
                     return Ok(Progress::AccountChanged);
                 }

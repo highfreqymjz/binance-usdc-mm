@@ -918,6 +918,10 @@ pub enum EventOf<C, M, D, R, F> {
         command_costs: BTreeMap<String, crate::request_budget::Costs>,
     },
     Reconciliation(Box<crate::recovery::Snapshot>),
+    /// The first complete cut after a clean stop can open the next ledger
+    /// period while the previous shutdown halt is still mandatory. Only
+    /// ClearTrip, separately journaled against the same hash, removes it.
+    ResumeReconciliation(Box<crate::recovery::Snapshot>),
     ClearTrip {
         reason: String,
         reconciliation_hash: String,
@@ -6702,13 +6706,14 @@ impl State {
         &mut self,
         snapshot: &crate::recovery::Snapshot,
         report: &crate::recovery::Report,
+        resuming: bool,
     ) {
         // Continuous operation: a period opens at the first complete
         // reconciliation of a run and closes at the first complete flat cut
         // after the stop was latched (the stop cancels and reduces to zero).
         // A run restarted after a closed period opens the next one. Reports
         // between any two ledger cuts read the ledger, not these bounds.
-        let stopping = self.halted.contains(SHUTDOWN_HALT);
+        let stopping = !resuming && self.halted.contains(SHUTDOWN_HALT);
         let reopening = self.operating_ledger.closing.is_some() && !stopping;
         let opening = self.operating_opening.is_none() || reopening;
         if (!opening && (!stopping || self.operating_ledger.closing.is_some() || snapshot.position != 0))
@@ -7896,7 +7901,7 @@ impl State {
                 self.health = None;
                 self.safety.health = None;
             }
-            Event::Reconciliation(snapshot) => {
+            Event::Reconciliation(snapshot) | Event::ResumeReconciliation(snapshot) => {
                 let report = crate::recovery::reconcile(self, snapshot)?;
                 self.clock(snapshot.completed_ns)?;
                 if report.issues.is_empty() {
@@ -7946,7 +7951,7 @@ impl State {
                     }
                     if self.halted.is_empty() { self.safety.emergency_reason = None; }
                 }
-                self.capture_operating_boundary(snapshot, &report);
+                self.capture_operating_boundary(snapshot, &report, matches!(event, Event::ResumeReconciliation(_)));
                 self.recovery = Some(report);
                 self.health = None;
                 self.safety.health = None;
@@ -10737,7 +10742,7 @@ impl Replay {
                         && state.operating_ledger.closing.is_none();
                     let owned_before = (projecting && observed_before.is_none()).then(|| state.clone());
                     state.apply_committed(event)?;
-                    if matches!(event, Event::Reconciliation(_)) {
+                    if matches!(event, Event::Reconciliation(_) | Event::ResumeReconciliation(_)) {
                         state.bind_operating_boundary(record.sequence, record.frame_hash);
                     }
                     state.bind_model_install(event, record.sequence, record.frame_hash);
@@ -11343,6 +11348,7 @@ impl Engine {
                     | Event::OrderClosed { .. }
                     | Event::Health(_)
                     | Event::Reconciliation(_)
+                    | Event::ResumeReconciliation(_)
                     // The outcome of a command already sent, or the
                     // retirement of one that was never sent.
                     | Event::Receipt(_)
@@ -11707,7 +11713,7 @@ impl Engine {
             phases[slot] = now - mark;
             mark = now;
         };
-        if matches!(&event, Event::Reconciliation(_)) {
+        if matches!(&event, Event::Reconciliation(_) | Event::ResumeReconciliation(_)) {
             next.bind_operating_boundary(sequence, self.journal.head().1);
         }
         next.bind_model_install(&event, sequence, self.journal.head().1);

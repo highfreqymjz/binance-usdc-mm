@@ -582,7 +582,7 @@ impl EntryFeedback {
             self.interrupt();
             return;
         }
-        if let Event::Reconciliation(snapshot) = event {
+        if let Event::Reconciliation(snapshot) | Event::ResumeReconciliation(snapshot) = event {
             self.observe_fill_integrity(after, snapshot);
             if self.reconciliation_covers_fills(after, snapshot)
                 && after.unsettled_terminal_reports().next().is_none()

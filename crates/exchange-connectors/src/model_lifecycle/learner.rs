@@ -1597,7 +1597,7 @@ impl QueueRemovalCalibration {
         }
         self.observe_pending_fills(fills);
         self.record_positive_terminals(after);
-        if let Event::Reconciliation(snapshot) = event
+        if let Event::Reconciliation(snapshot) | Event::ResumeReconciliation(snapshot) = event
             && after.clock_ns >= before.clock_ns
             && entry_feedback.reconciliation_covers_fills(after, snapshot)
             && after.unsettled_terminal_reports().next().is_none()
