@@ -457,6 +457,10 @@ impl ExecutionBelief {
                     track.first_depth_after_effect = self.depth_ms.zip(level);
                 }
                 match (track.others_level_lots, others, track.depth_ms, self.depth_ms) {
+                    // Private/account events can revisit the identical depth
+                    // cut. The print handler already advanced the posterior.
+                    (Some(before), Some(now), Some(from), Some(to))
+                        if from == to && before == now && queue_ahead.is_some() => {}
                     (Some(before), Some(now), Some(from), Some(to)) if !self.depth_rebased && to >= from => {
                         if to > from {
                             // One depth update: its window's prints, then
@@ -739,9 +743,18 @@ impl ExecutionBelief {
                 let closes = track.last_window.as_ref().is_some_and(|window| ms == window.to_ms
                     && window.covers(lots));
                 if ms > depth_ms || (ms == depth_ms && !closes) {
-                    // After the last depth update: served now, settled with the next.
+                    // The current view already includes the pending prefix.
+                    // Service only moves rank toward zero, so the settled
+                    // depth cap remains valid. Keep the full evidence for
+                    // the next depth settlement or out-of-order correction.
                     track.pending_prints.push((ms, lots, p));
                     track.printed_lots = track.printed_lots.saturating_add(lots);
+                    if let Some(mut belief) = order.queue_ahead.take() {
+                        if belief.serve(lots, p, &mut work).is_some() {
+                            order.queue_ahead = Some(belief);
+                        }
+                        break 'order;
+                    }
                 } else if track.replay_print((ms, lots, p), &mut work)? {
                     track.printed_lots = track.printed_lots.saturating_add(lots);
                 } else {
