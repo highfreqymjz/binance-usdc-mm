@@ -4113,6 +4113,7 @@ impl State {
                 managed.order.remaining_bound()
             };
             facts.push(OrderFact {
+                service_through_ms: self.service_through_ms[usize::from(managed.order.side < 0)],
                 order_id: id,
                 generation: managed.generation,
                 side: managed.order.side as i8,
@@ -5535,7 +5536,7 @@ impl State {
         // An entry needs a pre-effect cut, continuous prints and space
         // for the initial depth, its odds and the first closing update.
         // Without these a successful ACK leads straight to protective Cancel.
-        if !self.execution.can_start_entry(model.queue_filter_budget)
+        if !self.execution.can_start_entry(model.queue_filter_budget, self.service_through_ms[usize::from(side < 0)])
             || crate::control::execution::covered_depth_lots(
                 &self.book, i8::try_from(side).map_err(|_| "invalid order side")?, price, self.config.contract.units().lot,
             ).is_none()

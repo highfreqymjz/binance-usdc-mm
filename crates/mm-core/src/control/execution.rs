@@ -238,6 +238,8 @@ mod order_beliefs {
 /// The authoritative order facts the belief is conditioned on, read from
 /// the Core's order and command tables by the engine.
 pub struct OrderFact {
+    /// Last ordinary print capable of serving this resting side.
+    pub service_through_ms: Option<u64>,
     pub order_id: u64,
     pub generation: u64,
     pub side: i8,
@@ -257,9 +259,18 @@ pub struct OrderFact {
 }
 
 impl ExecutionBelief {
-    pub(crate) fn can_start_entry(&self, budget: Option<super::model::QueueFilterBudget>) -> bool {
-        !self.depth_rebased && self.depth_ms.zip(self.continuous_prints)
-            .is_some_and(|(depth, (first, last))| first < depth && last <= depth)
+    // The global tape establishes continuity and closes the right
+    // boundary. Only service on this side can be missing from the left
+    // boundary. Unknown aggressors advance both sides in State::apply.
+    fn entry_span(&self, service: Option<u64>) -> Option<(u64,u64)> {
+        let (first,last) = self.continuous_prints?;
+        let through = first.max(service.unwrap_or(first));
+        (through <= last).then_some((first,through))
+    }
+
+    pub(crate) fn can_start_entry(&self, budget: Option<super::model::QueueFilterBudget>, service: Option<u64>) -> bool {
+        !self.depth_rebased && self.depth_ms.zip(self.entry_span(service))
+            .is_some_and(|(depth, (first, through))| first < depth && through <= depth)
             && budget.is_some_and(|b| b.states >= 3 && b.work > 0)
     }
 
@@ -385,6 +396,7 @@ impl ExecutionBelief {
             // in the effect millisecond may precede this generation.
             let after_entry = fact.resting && self.depth_ms.zip(fact.effective_ms)
                 .is_some_and(|(depth, effect)| depth > effect);
+            let entry_span = self.entry_span(fact.service_through_ms);
             let report = self.report_cuts.iter_mut().find(|cut| cut.key == key);
             let reached = report.is_some();
             let revised = prior.is_some_and(|p| p.conditioned_effect_ms != fact.effective_ms);
@@ -416,7 +428,7 @@ impl ExecutionBelief {
                     .filter(|(generation, price, _)| order.order_id == fact.order_id
                         && *generation == fact.generation && *price == price_ticks)
                     .map(|(_, _, entry)| entry.clone()))
-                    .or_else(|| QueueEntry::begin(self.depth_ms, self.continuous_prints, self.depth_rebased, level,
+                    .or_else(|| QueueEntry::begin(self.depth_ms, entry_span, self.depth_rebased, level,
                         own, removal_ahead_odds, &work)),
             };
             {
@@ -443,7 +455,7 @@ impl ExecutionBelief {
                     .filter(|(held, price, _)| *held == generation && *price == amend_ticks)
                 {
                     Some((_, _, entry)) => Some(entry.clone()),
-                    None => return QueueEntry::begin(self.depth_ms, self.continuous_prints, self.depth_rebased, amend_level, own_before, removal_ahead_odds, &work)
+                    None => return QueueEntry::begin(self.depth_ms, entry_span, self.depth_rebased, amend_level, own_before, removal_ahead_odds, &work)
                         .map(|entry| (generation, amend_ticks, entry)),
                 };
                 QueueEntry::follow(&mut entry, self.depth_ms, self.depth_rebased, amend_level, own_before, removal_ahead_odds, &work);
@@ -2934,13 +2946,15 @@ fn entry_needs_an_observable_pre_effect_window() {
     let budget = Some(super::model::QueueFilterBudget { states: 3, work: 10 });
     execution.depth_ms = Some(10);
     execution.continuous_prints = Some((1, 10));
-    assert!(execution.can_start_entry(budget));
-    assert!(!execution.can_start_entry(None));
+    assert!(execution.can_start_entry(budget, Some(10)));
+    assert!(!execution.can_start_entry(None, Some(10)));
     execution.continuous_prints = Some((1, 11));
-    assert!(!execution.can_start_entry(budget));
+    assert!(execution.can_start_entry(budget, Some(10)));
+    assert!(!execution.can_start_entry(budget, Some(11)));
+    assert_eq!(execution.entry_span(Some(10)), Some((1,10)));
     execution.continuous_prints = Some((1, 9));
     execution.depth_rebased = true;
-    assert!(!execution.can_start_entry(budget));
+    assert!(!execution.can_start_entry(budget, Some(9)));
 }
 
 #[test]
