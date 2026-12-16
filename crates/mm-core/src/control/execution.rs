@@ -1253,23 +1253,16 @@ impl QueueEntry {
                         atoms.extend(final_queue.atoms.iter().map(|&(lots, mass)| (lots, pair * mass)));
                     } else {
                         let Some(splits) = binomial(unattributed, position, work) else { return Ok(QueueRest::Unknown) };
-                        for (split, weight) in splits {
-                            let split = split.clamp(0, unattributed.abs());
-                            let at_effect = before_level - early_served - split;
-                            let removed_after = unattributed - split;
-                            let Some((belief, added)) = late.settle(
-                                &QueueBelief::point(at_effect), at_effect, late_served + removed_after,
-                                (effective_ms, to), odds_at(to), [(late_served, 1.0)], work,
-                            )?
-                            else { return Ok(QueueRest::Unknown) };
-                            let weight = pair * weight;
-                            if work.admit(belief.atoms.len() + 1).is_none() {
-                                return Ok(QueueRest::Unknown);
-                            }
-                            entry.atoms.push((at_effect, weight));
-                            removals = removals.plus(added.scaled(weight));
-                            atoms.extend(belief.atoms.iter().map(|&(lots, mass)| (lots, weight * mass)));
+                        // No joins: every remaining lot is ahead, so neither
+                        // service nor removals can reach beyond the front.
+                        // Only the entry rank needs the random removal split.
+                        if work.admit(splits.len().saturating_add(1)).is_none() {
+                            return Ok(QueueRest::Unknown);
                         }
+                        entry.atoms.extend(splits.into_iter().map(|(split, weight)|
+                            (before_level - early_served - split, pair * weight)));
+                        atoms.push((after_level, pair));
+                        removals.expected_lots += pair * unattributed as f64 * (1. - position);
                     }
                 }
             }
@@ -1342,6 +1335,21 @@ impl QueueWindow {
         if self.prints.is_empty() && self.fall_lots == 0 {
             if work.admit(self.before.joint_len()).is_none() { return Ok(None); }
             return Ok(Some((self.before.clone(), AheadRemovals::default())));
+        }
+        // With all external lots ahead and even the maximum service
+        // covered by the fall, rank is deterministic. Linearity gives
+        // E[removals] without enumerating the conditional service paths.
+        if self.before.beyond.is_empty()
+            && self.before.atoms.as_slice() == [(self.level_before_lots, 1.0)]
+            && (0..=self.level_before_lots).contains(&self.fall_lots)
+            && self.covers(0)
+            && self.prints.iter().all(|&(_, n, p)| n >= 0 && (0.0..=1.0).contains(&p))
+        {
+            if work.admit_cost(1, self.prints.len()).is_none() { return Ok(None); }
+            let expected_lots = self.prints.iter().fold(self.fall_lots as f64,
+                |left, &(_, n, p)| left - n as f64 * p).max(0.);
+            return Ok(Some((QueueBelief::point(self.level_before_lots - self.fall_lots),
+                AheadRemovals { expected_lots, ..Default::default() })));
         }
         let mut prints = std::borrow::Cow::Borrowed(self.prints.as_slice());
         if !prints.is_sorted_by_key(|p| (p.0, p.1)) {
