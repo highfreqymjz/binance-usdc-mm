@@ -4410,7 +4410,6 @@ impl State {
                 .and_then(crate::control::reward::positive_wealth)
         }).transpose()?;
         Ok(ControlInputs {
-            margin_budget: account.margin().map(|(m, price)| (m.free(), price)),
             display_bound: self.own_displayed_bounds()?,
             display_ambiguous: lower.is_some(),
             ladder_lots: self.control.as_ref().map(|c| i64::from(c.continuation.maximum_gross_lots)),

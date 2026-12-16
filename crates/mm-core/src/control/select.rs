@@ -14,7 +14,6 @@ use std::borrow::Cow;
 /// committed facts. Prices in ticks, quantities in lots.
 #[derive(Clone)]
 pub struct ControlInputs<'a> {
-    pub(crate) margin_budget: Option<(i128, i64)>,
     pub(crate) display_bound: &'a std::collections::BTreeMap<(i64, i64), i128>,
     pub(crate) display_ambiguous: bool,
     pub(crate) ladder_lots: Option<i64>,

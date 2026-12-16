@@ -1501,42 +1501,36 @@ fn record_moments(evidence: &mut ScanEvidence, score: &Score) {
         .then(|| probabilities.map(|v| (v * 1e6).round() as u64));
 }
 
-// Locate a funded size breakpoint on the line joining the legal floor
-// to a desired size. Opening margin is monotone, including the flat kink.
-// No anticipated cancellation or future fill releases free wallet here.
-// This only proposes lots. The engine checks every actual obligation.
-fn funded_size(c: &ControlInputs<'_>, book: &BookCut, legs: [Leg; 2],
-    target: [i64; 2], old: [Option<Leg>; 2]) -> Option<[i64; 2]>
+fn funding_refusal(reason: &str) -> bool {
+    matches!(reason, "reachable prefix exceeds equity"
+        | "contingent loss exceeds authorized resources")
+        || reason.starts_with("incremental obligation exceeds available margin (")
+}
+
+// Only propose a verified interior point. A non-funding refusal does
+// not identify a size boundary. This search never prunes independent
+// service knots or implies that the whole legal domain is monotone.
+fn funded_size(lo: [i64;2], target: [i64;2],
+    mut fits: impl FnMut([i64;2]) -> Result<Option<bool>>) -> Result<Option<[i64;2]>>
 {
-    let (free, mark) = c.margin_budget?;
-    let position = c.inventory_lots.checked_mul(c.lot_atoms)?;
-    let lo = legs.map(|l| l.n);
-    let width = [0, 1].map(|s| target[s].saturating_sub(lo[s]).max(0));
+    let width = [0,1].map(|s| target[s].saturating_sub(lo[s]).max(0));
     let scale = width[0].max(width[1]);
-    if scale < 2 { return None; }
-    let lots = |step: i64| [0, 1].map(|s| {
+    if scale < 2 || fits(target)? != Some(false) || fits(lo)? != Some(true) {
+        return Ok(None);
+    }
+    let lots = |step: i64| [0,1].map(|s| {
         lo[s] + (i128::from(width[s]) * i128::from(step) / i128::from(scale)) as i64
     });
-    let fits = |step| -> Option<bool> {
-        let sizes = lots(step);
-        let mut added = 0i128;
-        for s in 0..2 {
-            let side = if s == 0 { 1 } else { -1 };
-            let price = book.px(s, legs[s].k).checked_mul(c.tick_atoms)?.max(mark);
-            let required = |n: i64| c.contract.opening_order_margin(
-                position, side, n.checked_mul(c.lot_atoms)?, price).ok();
-            let held = old[s].map_or(0, |l| l.n);
-            added = added.checked_add((required(sizes[s])? - required(held)?).max(0))?;
+    let (mut lower,mut upper) = (0,scale);
+    while upper-lower > 1 {
+        let mid = lower + (upper-lower)/2;
+        match fits(lots(mid))? {
+            Some(true) => lower = mid,
+            Some(false) => upper = mid,
+            None => break,
         }
-        Some(added <= free)
-    };
-    if fits(scale)? || !fits(0)? { return None; }
-    let (mut lower, mut upper) = (0, scale);
-    while upper - lower > 1 {
-        let mid = lower + (upper - lower) / 2;
-        if fits(mid)? { lower = mid; } else { upper = mid; }
     }
-    (lower > 0).then(|| lots(lower))
+    Ok((lower > 0).then(|| lots(lower)))
 }
 
 pub(crate) fn select(
@@ -1981,9 +1975,37 @@ pub(crate) fn select(
             let mut sizes = cut.q.joint_sizes(min, hi, modal, cut.e);
             evidence.price_pairs_refined += 1;
             sizes.push([0, 1].map(|s| reference.clamp(lo[s], hi[s])));
-            if let Some(funded) = funded_size(c, &b, min, hi, resting) {
-                sizes.push(funded);
-                evidence.margin_proposals += 1;
+            // Use the writer's actual obligations overlay. In particular
+            // an Amend does not release the old order's principal and a
+            // sibling is not interchangeable with a frozen reservation.
+            let prior = work.refusals();
+            let funded = funded_size(lo,hi,|lots| {
+                let pair = [0,1].map(|s| {
+                    let leg = Leg { n: lots[s], ..min[s] };
+                    (!unchanged(s,leg)).then(|| Move::post(leg))
+                });
+                if pair == [None,None] { return Ok(None); }
+                let probe = proposal(c,pair,&b,order[0])?;
+                match legal(&probe,work) {
+                    Ok(Some(_)) => Ok(Some(true)),
+                    Ok(None) => Ok(None),
+                    Err(why) if work.refused_since(prior) => Err(why),
+                    Err(why) => Ok(funding_refusal(&why).then_some(false)),
+                }
+            });
+            match funded {
+                Ok(Some(point)) => {
+                    sizes.push(point);
+                    evidence.margin_proposals += 1;
+                }
+                Ok(None) => {}
+                Err(_) if result.choice.is_some() && work.refusals().since(prior)
+                    == Some(super::inventory::ResourceRefusal::Work) => {
+                    work.recovered();
+                    result.stopped_positive = true;
+                    break 'search;
+                }
+                Err(why) => return Err(why),
             }
             sizes.push(hi);
             // Project service knots onto q + bid - ask = 0, clipped to
@@ -2266,8 +2288,7 @@ pub(crate) fn select(
                     return Err(reason);
                 }
                 row.0[4] = 3;
-                if reason.contains("margin") || reason.contains("contingent loss")
-                    || reason.contains("contingent funding") {
+                if funding_refusal(&reason) {
                     if let Some(s) = single { evidence.funding_refused[s] += 1; }
                     else { evidence.pair_funding_refused += 1; }
                 }
