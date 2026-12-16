@@ -5,11 +5,13 @@ mod scale;
 mod projection;
 mod timeline;
 mod uncertainty;
+pub(super) mod refill;
 use serde::{Deserialize, Serialize};
 use std::{array, sync::Arc};
-const COORDINATES: [&str; 7] = [
+const COORDINATES: [&str; 10] = [
     "waiting_event_pressure", "log1p_live_marks_per_second", "live_lot_pressure",
     "release_lot_pressure", "qr_imbalance", "log1p_spread_ticks", "log1p_touch_lots",
+    "absorption_imbalance", "depletion_imbalance", "touch_reversal",
 ];
 const D: usize = COORDINATES.len();
 type X = [f64; D];
@@ -67,6 +69,8 @@ pub struct BookCut {
     pub depth: [i64; 2],
     pub levels: [Arc<Vec<(i64,i64)>>; 2],
     pub qr: [f64; 5],
+    pub(super) response: [f64;3],
+    pub(super) last_move: f64,
     /// Frozen offsets relative to each external touch.
     pub(super) structure: [[i64; 3]; 2],
     /// Current generation, also eligible for a same-price resize.
@@ -424,6 +428,7 @@ struct Sample {
     h: u64,
     release_ns: u64,
     lag: u64,
+    arrival_mid: f64,
     arrival: [bool; 2],
     midpoint: [bool; 2],
     exit_arrival: bool,
@@ -519,6 +524,7 @@ impl Sample {
             let arriving = !self.arrival[i] && age >= t;
             let mid = !self.midpoint[i] && age >= t + (self.h-t)/2;
             if !arriving && !mid { continue; }
+            if i == 0 && arriving { self.arrival_mid = book.mid(); }
             self.arrival[i] |= arriving;
             self.midpoint[i] |= mid;
             for s in 0..2 {
@@ -607,6 +613,7 @@ impl Sample {
 pub struct Surface {
     #[serde(skip)]
     timeline: timeline::Timeline,
+    touch_service: [i64;2],
     last: BookCut,
     // Publication eligibility only. Private order updates do not alter
     // the previous exchange frame used to advance frozen observations.
@@ -739,6 +746,7 @@ impl Surface {
         self.timeline.clear();
         self.active = Arc::default();
         self.last = BookCut::default();
+        self.touch_service=[0;2];
         self.recent_clocks = None;
         self.indexed_clocks = None;
     }
@@ -746,7 +754,8 @@ impl Surface {
         let [rate, activity, quantity, release, imbalance] = b.qr;
         [rate, activity, quantity, release, imbalance,
             ((b.price[1] - b.price[0]) as f64).ln_1p(),
-            (b.depth[0] as f64 + b.depth[1] as f64).ln_1p()]
+            (b.depth[0] as f64 + b.depth[1] as f64).ln_1p(),
+            b.response[0],b.response[1],b.response[2]]
     }
     pub fn print(&mut self, at: u64, side: usize, price: i64, lots: i64, ordered: bool) {
         if side > 1 || at < self.last.at || lots < 0 || price <= 0 {
@@ -755,6 +764,9 @@ impl Surface {
         }
         if lots == 0 {
             return;
+        }
+        if ordered && self.last.at!=0 && price==self.last.price[side] {
+            self.touch_service[side]=self.touch_service[side].saturating_add(lots);
         }
         self.timeline.print(at,side,price,lots,ordered);
         for a in Arc::make_mut(&mut self.active) {
@@ -787,7 +799,7 @@ impl Surface {
     }
     pub(crate) fn observe_clocks(
         &mut self,
-        b: BookCut,
+        mut b: BookCut,
         origin: Option<((u64, u64, u64),Option<[u64;3]>)>,
         origin_memory: Vec<Vec<f64>>,
         law: &super::model::MarketLaw,
@@ -799,6 +811,29 @@ impl Surface {
         }
         if b.price[0] <= 0 || b.price[1] <= b.price[0] || b.depth.iter().any(|v| *v <= 0) {
             return self.interrupt("ladder");
+        }
+        // Causal net replenishment, not an assertion about L2 cancel location.
+        // Never infer replenishment across an own-display transition.
+        let service=std::mem::take(&mut self.touch_service);
+        b.response=[0.;3];
+        b.last_move=0.;
+        if self.last.at!=0 && self.private_transition_ns.is_none() {
+            for side in 0..2 {
+                let old=self.last.depth[side] as f64;
+                let consumed=service[side] as f64;
+                let direction=sign(side) as f64;
+                let delta=direction*(b.price[side]-self.last.price[side]) as f64;
+                if delta>0. {continue;}
+                let left=if delta<0. {0.} else {b.depth[side] as f64};
+                let absorbed=if delta<0. {0.} else {(left+consumed-old).clamp(0.,consumed)};
+                b.response[0]+=direction*absorbed/(old+consumed);
+                b.response[1]-=direction*(old-left).max(0.)/old;
+            }
+            let movement=b.mid()-self.last.mid();
+            if movement*self.last.last_move<0. {
+                b.response[2]=movement.signum()*movement.abs().min(self.last.last_move.abs()).ln_1p();
+            }
+            b.last_move=if movement==0. {self.last.last_move} else {movement};
         }
         self.private_transition_ns = None;
         // Freeze the same observed quantities for all interval queries.
@@ -893,6 +928,7 @@ impl Surface {
                 h,
                 release_ns,
                 lag,
+                arrival_mid: 0.,
                 arrival: [false; 2],
                 midpoint: [false; 2],
                 exit_arrival: false,
@@ -927,7 +963,7 @@ impl Surface {
     #[cfg(test)]
     fn window(&self, b: BookCut, h: u64, lag: u64, release_ns: u64, excluded: &mut [usize; 5]) -> Result<Query, &'static str> {
         let x = Self::coordinates(&b);
-        self.window_at(b, h, lag, release_ns, excluded, x, None, None)
+        self.window_at(b, h, lag, release_ns, excluded, x, None, None, &mut usize::MAX.clone())
     }
     #[allow(clippy::too_many_arguments)]
     // Order by distance before accessing outcomes. The packet belongs
@@ -984,7 +1020,9 @@ impl Surface {
         clocks
     }
 
-    pub(super) fn window_at(&self, mut b: BookCut, h: u64, lag: u64, release_ns: u64, excluded: &mut [usize; 5], x: X, mut opening: Option<&mut super::select::OpeningEvidence>, deadline: Option<std::time::Instant>) -> Result<Query, &'static str> {
+    pub(super) fn window_at(&self, mut b: BookCut, h: u64, lag: u64, release_ns: u64, excluded: &mut [usize; 5], x: X, mut opening: Option<&mut super::select::OpeningEvidence>, deadline: Option<std::time::Instant>,
+        work: &mut dyn super::inventory::SolverWork) -> Result<Query, &'static str> {
+        work.charge(self.len()+self.active.len()).map_err(|_| "Unknown: historical work budget")?;
         let mut rows = Vec::with_capacity(self.len()+self.active.len());
         *excluded = [0; 5];
         let mut minimum = f64::INFINITY;
@@ -1015,7 +1053,11 @@ impl Surface {
             let direct = mismatch.is_none() || mismatch == Some(4);
             let mut aligned = None;
             let mut missing = false;
-            if direct && !prefix_missing {
+            // Older origins can outlive the raw timeline. Keep their complete
+            // service evidence in the common law. The intersection below
+            // disables only commands whose prefix could not be recovered.
+            let rebuild_prefix = prefix_missing && self.timeline.covers(row, &b, key);
+            if direct && !rebuild_prefix {
                 // Equal spreads imply identical fixed anchors except the fee
                 // slot. Its offset is shared, so remap both sides atomically.
                 let source = |side:usize,k:usize| {
@@ -1044,8 +1086,8 @@ impl Surface {
                     }
                 }
             }
-            let view = if !direct || missing || prefix_missing || row.service.is_none() {
-                let Some(view) = self.timeline.interval(row,&b,key,deadline) else {
+            let view = if !direct || missing || rebuild_prefix || row.service.is_none() {
+                let Some(view) = self.timeline.interval(row,&b,key,deadline,work)? else {
                     if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
                         return Err("Unknown: conditional execution deadline");
                     }
@@ -1085,7 +1127,7 @@ impl Surface {
                 return Err("Unknown: conditional execution deadline");
             }
             if origins.contains(&origin.start.at) { duplicate += 1; continue; }
-            let Some(view) = self.timeline.interval(origin,&b,[lag,h,release_ns],deadline)
+            let Some(view) = self.timeline.interval(origin,&b,[lag,h,release_ns],deadline,work)?
                 else { continue };
             if let Some(cause) = mismatch(&view,&b,h,lag,release_ns) {
                 excluded[cause] += 1;
@@ -1149,6 +1191,9 @@ impl Surface {
         Ok(Query {
             protection_ns: None,
             pending_amend_remaining: [0; 2],
+            refill: None,
+            association: [0.;9],
+            reservation: [0.;2],
             incomplete: Default::default(),
             calibration: std::cell::RefCell::new(data),
             rebuilt,duplicate,deadline:None,
@@ -1268,6 +1313,10 @@ impl ServiceNodes {
 
 #[derive(Default)]
 struct Fees {
+    // Per-path node count. Flush once per valuation to avoid a clock
+    // read at every service node. Hits reuse values without node charges.
+    evaluated_nodes: std::cell::Cell<usize>,
+    nonconvex: [bool;2],
     // Per path and per query. Separate fresh and inherited exit laws so
     // interleaved one- and two-sided proposals cannot evict each other.
     release_values: [std::cell::Cell<Option<ReleaseValue>>; 2],
@@ -1297,6 +1346,15 @@ struct SweepPoint {
     fee: f64,
 }
 impl Fees {
+    fn metered<T>(&self, work: &mut dyn super::inventory::SolverWork,
+        eval: impl FnOnce() -> Result<T, &'static str>) -> Result<T, &'static str> {
+        self.evaluated_nodes.set(0);
+        let value = eval();
+        let n = self.evaluated_nodes.replace(0);
+        if n != 0 { work.charge(n).map_err(|_| "Unknown: release work budget")?; }
+        value
+    }
+
     fn service_nodes(&self, phase:usize, side:usize, mu:f64) -> Result<ServiceNodes,&'static str> {
         let slot = &self.nodes[phase][side];
         if let Some((key,value)) = slot.get() && key == mu { return Ok(value); }
@@ -1313,6 +1371,7 @@ impl Fees {
         let ladder = &mut self.exit[side];
         let prev = ladder.last().copied().unwrap_or_default();
         let size = size as f64;
+        self.nonconvex[side] |= prev.lots > 0. && prev.marginal > marginal;
         ladder.push(SweepPoint {
             lots: prev.lots + size,
             cost: prev.cost + size*marginal,
@@ -1334,11 +1393,47 @@ pub const SCRATCH_BYTES: usize = std::mem::size_of::<PathSupport>() + MAX_ROWS *
         * GRID
         * 8
         * (std::mem::size_of::<[Option<Action>; 2]>() + 2 * std::mem::size_of::<(Action, Option<(bool,f64)>)>());
+// Proposal-only liquidation pressure in lot-ticks. Credit at most the
+// observed FIFO capacity and the projected mean service behind that rank.
+// Do not use an unsupported path subset to infer a marginal cost.
+impl Sample {
+    fn residual_pressure(&self, q:i64, service:[f64;2], work:&mut dyn super::inventory::SolverWork)
+        -> crate::Result<Option<f64>> {
+        if q==0 {return Ok(Some(0.));}
+        let reverse=usize::from(q>0);
+        let r=&self.release[reverse];
+        if !r.identified() {return Ok(None);}
+        let mut left=q.unsigned_abs() as f64;
+        if let Some(rank)=r.queue {
+            let reached=r.late.at+r.late.through;
+            if reached>0. {
+                if !(r.volume[0]>=reached && service[reverse].is_finite()) {return Ok(None);}
+                let projected=service[reverse]*(reached/r.volume[0]);
+                let ahead=(rank as f64).min(r.late.consumed());
+                left-=(projected-ahead).max(0.).min(r.late.fill(rank as f64)).min(left);
+            }
+        }
+        if left==0. {return Ok(Some(0.));}
+        let exit=1-reverse;
+        let mut cost=0.;
+        for &(px,n) in self.last.levels[exit].iter() {
+            work.charge(1)?;
+            if px<=0 || n<=0 {return Ok(None);}
+            let used=left.min(n as f64);
+            cost+=used*(self.last.mid()-px as f64)*sign(exit) as f64;
+            left-=used;
+            if left==0. {return Ok(Some(cost));}
+        }
+        Ok(None)
+    }
+}
+
 /// Diagnostics of the conditional path weights before command outcomes.
 struct PathSupport {
     path_ess: f64,
     max_weight: f64,
-    move_ticks: f64,
+    moves: [f64;3],
+    variance: [f64;3],
 }
 impl PathSupport {
     // Partition each elapsed nanosecond equally among the windows covering
@@ -1382,7 +1477,8 @@ impl PathSupport {
         // Integral of squared mass on overlapping exposure intervals,
         // divided by common span. One sweep of sorted starts and ends.
         let (mut previous, mut left, mut active) = (first.start.at, 0usize, 0_f64);
-        let (mut sq, mut max_weight, mut move_ticks) = (0., 0_f64, 0.);
+        let (mut mass, mut mean, mut variance) = (0., [0.;3], [0.;3]);
+        let (mut sq, mut max_weight, mut moves) = (0., 0_f64, [0.;3]);
         for (i, (row, weight)) in rows.iter().enumerate() {
             let weight = *weight;
             if row.start.at < previous || i >= MAX_ROWS || !weight.is_finite() || weight <= 0. {
@@ -1400,7 +1496,14 @@ impl PathSupport {
             sq += active * active * ((row.start.at - previous) as f64 / span as f64);
             active += weight;
             previous = row.start.at;
-            move_ticks += weight * (row.end.mid() - row.start.mid());
+            mass += weight;
+            for (j,px) in [row.arrival_mid,row.end.mid(),row.last.mid()].into_iter().enumerate() {
+                let movement=px-row.start.mid();
+                moves[j] += weight*movement;
+                let delta=movement-mean[j];
+                mean[j]+=weight/mass*delta;
+                variance[j]+=weight*delta*(movement-mean[j]);
+            }
             max_weight = max_weight.max(weight);
         }
         for (row, weight) in &rows[left..] {
@@ -1409,11 +1512,13 @@ impl PathSupport {
             active -= weight;
             previous = end;
         }
-        Ok(Self { path_ess: (1. / sq).clamp(1., rows.len() as f64), max_weight, move_ticks })
+        Ok(Self { path_ess: (1. / sq).clamp(1., rows.len() as f64), max_weight, moves, variance: variance.map(|v|v/mass) })
     }
 }
 
 pub struct Query {
+    pub(super) association: [f64;9],
+    pub(super) reservation: [f64;2],
     // Capital only. An unconfirmed increase cannot acquire the old FIFO rank.
     pub(super) protection_ns: Option<u64>,
     pub(super) pending_amend_remaining: [i64; 2],
@@ -1424,6 +1529,7 @@ pub struct Query {
     support: PathSupport,
     fees: Vec<Fees>,
     // One workspace per decision. Every calibration overwrites all active rows.
+    pub(super) refill: Option<refill::Refill>,
     incomplete: [std::cell::Cell<u64>;2],
     calibration: std::cell::RefCell<Vec<(usize, Fills, f64)>>,
     initial: f64,
@@ -1445,6 +1551,8 @@ pub struct Economics {
 }
 #[derive(Default, Clone, Copy, Debug)]
 pub struct Score {
+    pub(super) installed: [f64;4],
+    pub(super) bounded: bool,
     pub(super) both_sent_gain: f64,
     pub(super) first_side: usize,
     pub(super) second_write: Option<f64>,
@@ -1466,6 +1574,9 @@ pub struct Score {
     pub service_edge: [f64;2],
     pub service_move: [f64;2],
     pub service_age_ns: [f64;2],
+    pub adverse: [[f64;3];2],
+    // Lots, signed moves to H and H+R, split at the existing trace midpoint.
+    pub timed_response: [[[f64;3];2];2],
     pub unobserved_service: [bool;2],
     pub hold_exposure: f64,
     pub inventory_lot_seconds: f64,
@@ -1551,8 +1662,12 @@ impl Action {
                         >= old.n as f64
                 }) { return None; }
                 let left = leg.n as f64 - filled;
-                let ahead = (arrival.rank_cap.unwrap_or(f64::INFINITY)
-                    .min(z as f64 + arrival.before.at) - level.total.at).max(0.);
+                let prior = self.old.map_or(0.,|(old,rank)|
+                    row.leg[s][old.k].entries[row.slot(self.amend_ns)].before.fill(rank as f64).min(old.n as f64));
+                let ahead = if filled>prior {0.} else {
+                    (arrival.rank_cap.unwrap_or(f64::INFINITY)
+                        .min(z as f64 + arrival.before.at) - level.total.at).max(0.)
+                };
                 return (left > 0.).then_some((leg, left, level.tail.inherited(ahead,arrival.pending)));
             }
         }
@@ -1721,8 +1836,6 @@ type Fills = [(f64, f64, f64); 2];
 
 // A protected generation and a funded existing sibling are distinct
 // outcomes. Do not assign a probability to account evidence arriving.
-#[derive(Clone, Copy, PartialEq)]
-enum QueueOutcome { Withdraw, Retain }
 
 fn reduces_inventory(side: usize, inventory: i64) -> bool {
     if side == 0 { inventory < 0 } else { inventory > 0 }
@@ -1739,6 +1852,17 @@ fn maker_notional(fills: Fills, mid: f64, tick: f64) -> f64 {
         * tick
 }
 impl Score {
+    pub(super) fn capital_rate(&self, horizon: u64, share: f64) -> Result<f64, &'static str> {
+        let hold = horizon as f64 * 1e-9;
+        let elapsed = hold + share *
+            (self.reserved_lot_seconds + self.release_lot_seconds + self.renewal_lot_seconds);
+        if !elapsed.is_finite() || elapsed < hold || hold == 0. {
+            return Err("Unknown: invalid capital opportunity clock");
+        }
+        let rate = self.gain / elapsed;
+        rate.is_finite().then_some(rate).ok_or("Unknown: nonfinite capital opportunity rate")
+    }
+
     pub(super) fn add_utility(&mut self, weight: f64, value: Interval) -> Result<(), &'static str> {
         let total = self.arithmetic.unwrap_or(Interval::point(0.));
         self.arithmetic = Some(Interval::point(weight).mul(value).and_then(|v| total.add(v))
@@ -1912,6 +2036,12 @@ impl Sample {
                 score.service_edge[side] += w * signed * (step.midpoint - price as f64);
                 score.service_move[side] += w * signed * (self.end.mid() - step.midpoint);
                 score.service_age_ns[side] += w * take * step.age_ns as f64;
+                let t=actions[side].amend_ns.unwrap_or(self.lag).min(self.h);
+                let bin=usize::from(step.age_ns>=t+(self.h-t)/2);
+                let response=&mut score.timed_response[side][bin];
+                response[0]+=w*take;
+                response[1]+=w*signed*(self.end.mid()-step.midpoint);
+                response[2]+=w*signed*(self.last.mid()-step.midpoint);
             });
         score.reserved_lot_seconds += w * reserve(last,self.h,prior,stop);
         for (missing, lots) in score.unobserved_service.iter_mut().zip(left) {
@@ -1941,7 +2071,7 @@ impl Sample {
         &self, fills: Fills, actions: [Action; 2], e: Economics, fees: &Fees,
         diagnostic: Option<(&mut Score, f64)>,
     ) -> Result<PathCash, &'static str> {
-        let exit = self.exit_order(fills, actions, e, fees, QueueOutcome::Withdraw)?;
+        let exit = self.exit_order(fills, actions, e, fees)?;
         self.settle(fills, exit, e, fees, diagnostic, (exit.capacity(), 0.), 0.)
     }
 
@@ -1953,19 +2083,35 @@ impl Sample {
             && next.tails[s].carry.consumed() > 0.)
     }
 
-    fn exit_order(&self, fills: Fills, actions: [Action;2], e: Economics, fees: &Fees, outcome: QueueOutcome)
+    fn exit_order(&self, fills: Fills, actions: [Action;2], e: Economics, fees: &Fees)
         -> Result<ExitOrder, &'static str> {
         let q = e.inventory as f64 + (fills[0].0 - fills[1].0);
         if q == 0. { return Ok(ExitOrder::default()); }
         let s = usize::from(q > 0.);
-        let carry = if outcome == QueueOutcome::Retain || fills.iter().all(|f| f.0 == 0.) {
-            actions[s].survivor(self, s, fills[s].0)
-        } else { None };
+        // One H policy for Keep and every installed command. A prefix
+        // stopped by protection cannot resurrect a cancelled generation.
+        // Only an existing, fee-free, pure unwind is eligible after a fill.
+        // The pricing hypothesis never grants runtime retention authority.
+        let untouched = fills.iter().all(|f|f.0==0.);
+        let carry = actions[s].survivor(self,s,fills[s].0).filter(|&(leg,left,_)| {
+            if untouched { return true; }
+            if actions[s].change || left>q.abs() || leg.fee!=0. || fills.iter().any(|f|f.2!=0.)
+                || actions[s].old.is_none() || self.fills(actions)!=fills {return false;}
+            let other=1-s;
+            if e.inventory!=0 {
+                return reduces_inventory(s,e.inventory) && actions[other].old.is_none()
+                    && actions[other].new.is_none() && leg.n<=e.inventory.saturating_abs();
+            }
+            // Match the known two-resting-order full-fill transition.
+            !actions[other].change && actions[other].old.is_some_and(|(open,_)|
+                open.fee==0. && fills[other].0==open.n as f64 && leg.n<=open.n
+                && (self.start.px(s,leg.k)-self.start.px(other,open.k))*sign(other)>0)
+        });
         let (exit, gap) = if let Some((leg, posted, rank)) = carry {
             let level = &self.leg[s][leg.k];
             let tail = &level.tail;
             let gap = level.inherited_gap();
-            (ExitOrder { retain_partial: outcome == QueueOutcome::Retain, carry, prints: tail.carry, rank, posted,
+            (ExitOrder { retain_partial: leg.fee==0. && posted<=q.abs(), carry, prints: tail.carry, rank, posted,
                 price: self.start.px(s,leg.k), fee: leg.fee }, gap)
         } else {
             let l = &self.release[s];
@@ -2004,7 +2150,7 @@ impl Sample {
             return Ok(Value { anchor, net: anchor.net, marked: anchor.after_maker,
                 du: 0., dm: 0., renewal_gain: 0. });
         }
-        let exit = self.exit_order(fills, actions, e, fees, QueueOutcome::Withdraw)?;
+        let exit = self.exit_order(fills, actions, e, fees)?;
         let Some(score) = diagnostic else {
             return self.integrate_exit(fills, exit, e, fees, service, initial, deadline, None);
         };
@@ -2021,53 +2167,6 @@ impl Sample {
         moments.add(score, mass);
         slot.set(Some(ReleaseValue { key, value, moments }));
         Ok(value)
-    }
-
-    // Compare a change to BOTH reachable Keep continuations. The upper
-    // endpoint is a dominance bound, not a hindsight action or a predicted
-    // probability. Each continuation settles its own H service once.
-    fn keep_bound(&self, fills: Fills, keep: [Action;2], e: Economics, fees: &Fees,
-        service: [[f64;2];2], initial: f64, deadline: Option<std::time::Instant>)
-        -> Result<Value, &'static str>
-    {
-        let fresh = self.value(fills,keep,e,fees,service,initial,1.,deadline,None)?;
-        let q = e.inventory as f64 + (fills[0].0 - fills[1].0);
-        if q == 0. { return Ok(fresh); }
-        let s = usize::from(q > 0.);
-        let Some((reverse,_)) = keep[s].old else { return Ok(fresh) };
-        if reverse.fee != 0. { return Ok(fresh); }
-        if e.inventory == 0 {
-            let Some((opening,_)) = keep[1-s].old else { return Ok(fresh) };
-            if fills[1-s].0 != opening.n as f64 || fills[s].0 >= reverse.n as f64
-                || reverse.n > opening.n || opening.fee != 0. { return Ok(fresh); }
-        } else {
-            if keep[1-s].old.is_some() || !reduces_inventory(s,e.inventory)
-                || reverse.n > e.inventory.saturating_abs() || fills[s].0 >= reverse.n as f64 {
-                return Ok(fresh);
-            }
-            // When H is untouched the alternatives first diverge on a
-            // partial release in R. Skip an identical second integral.
-            if fills[s].0 == 0. && (reverse.n <= 1
-                || self.leg[s][reverse.k].tail.carry.fill(0.) == 0.
-                || fees.renewal.as_ref().is_none_or(|next| next.ineligible[s])) {
-                return Ok(fresh);
-            }
-        }
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-            return Err("Unknown: conditional execution deadline");
-        }
-        // Without the protective stop the surviving generation may
-        // execute again before H. Only the residual goes into release.
-        let live = self.fills(keep);
-        let held = if e.inventory as f64 + (live[0].0 - live[1].0) == 0. {
-            self.value(live,keep,e,fees,service,initial,1.,deadline,None)?
-        } else {
-            let exit = self.exit_order(live,keep,e,fees,QueueOutcome::Retain)?;
-            self.integrate_exit(live,exit,e,fees,service,initial,deadline,None)?
-        };
-        let delta = held.gain_over(fresh,initial,e.wealth);
-        if !delta.is_finite() { return Err("Unknown: continuation value"); }
-        Ok(if delta > 0. { held } else { fresh })
     }
 
     fn inventory_value(&self, e: Economics, fees: &Fees, service: [[f64;2];2],
@@ -2160,6 +2259,7 @@ impl Sample {
         (out, renewal_rank): (f64, f64),
         initial: f64,
     ) -> Result<PathCash, &'static str> {
+        fees.evaluated_nodes.set(fees.evaluated_nodes.get()+1);
         let mut stress = 0.;
         let (mut avoided,mut adverse,mut extra_lot_seconds,mut renewal_gain) = (0.,0.,0.,0.);
         let m = self.end.mid() - self.start.mid();
@@ -2262,6 +2362,7 @@ impl Sample {
                         let mut positive = 0.;
                         for (filled, probability) in outcomes {
                             if filled == 0. { break; }
+                            fees.evaluated_nodes.set(fees.evaluated_nodes.get()+1);
                             positive += probability;
                             let left = rest - filled;
                             let live = covered - filled;
@@ -2382,15 +2483,20 @@ impl Query {
                 self.b.same_anchor(&row.start,side,k)))
     }
 
-    pub(super) fn no_hold_service(&self, side: usize, ticks: i64) -> bool {
+    // A working order must use its own queue even if a grid price coincides.
+    fn zero_hold_and(&self, side: usize, ticks: i64, tail: impl Fn(&Sample, usize) -> bool) -> bool {
         let Some(k) = (0..self.b.anchors(side)).find(|&k| self.b.px(side,k) == ticks
             && (self.b.working[side] != Some(ticks) || k == GRID - 1)) else {
             return false;
         };
         !self.rows.is_empty() && self.rows.iter().all(|(row, _)| {
-            let level = &row.leg[side][k];
-            self.b.same_anchor(&row.start, side, k) && level.total.fill(0.) == 0.
+            self.b.same_anchor(&row.start, side, k) && row.leg[side][k].total.fill(0.) == 0.
+                && tail(row, k)
         })
+    }
+
+    pub(super) fn no_hold_service(&self, side: usize, ticks: i64) -> bool {
+        self.zero_hold_and(side, ticks, |_, _| true)
     }
     // Can a delayed removal change the value of keeping this order?
     // An existing sibling may become reducing on an opening fill.
@@ -2398,26 +2504,14 @@ impl Query {
         reduces_inventory(side, inventory) || inventory == 0 && self.b.resting == [true,true]
     }
     pub(super) fn rank_irrelevant(&self, side: usize, ticks: i64, inventory: i64) -> bool {
-        if !self.no_hold_service(side, ticks) { return false; }
-        if !self.carry_possible(side, inventory) { return true; }
-        let Some(k) = (0..self.b.anchors(side)).find(|&k| self.b.px(side,k) == ticks
-            && (self.b.working[side] != Some(ticks) || k == GRID - 1)) else { return false };
-        self.rows.iter().all(|(row,_)| {
-            let level = &row.leg[side][k];
-            level.tail.carry.fill(0.) == 0. && row.start.px(side,k) != row.last.price[side]
-        })
+        let carry = self.carry_possible(side, inventory);
+        self.zero_hold_and(side, ticks, |row, k| !carry ||
+            (row.leg[side][k].tail.carry.fill(0.) == 0. && row.start.px(side,k) != row.last.price[side]))
     }
     pub(super) fn no_service_at(&self, side: usize, ticks: i64, inventory: i64) -> bool {
-        if !self.carry_possible(side,inventory) { return self.no_hold_service(side,ticks); }
-        let Some(k) = (0..self.b.anchors(side)).find(|&k| self.b.px(side,k) == ticks
-            && (self.b.working[side] != Some(ticks) || k == GRID - 1)) else {
-            return false;
-        };
-        !self.rows.is_empty() && self.rows.iter().all(|(row, _)| {
-            let level = &row.leg[side][k];
-            self.b.same_anchor(&row.start, side, k) && level.total.fill(0.) == 0.
-                && level.tail.carry.fill(0.) == 0. && row.release[side].late.fill(0.) == 0.
-        })
+        let carry = self.carry_possible(side, inventory);
+        self.zero_hold_and(side, ticks, |row, k| !carry ||
+            (row.leg[side][k].tail.carry.fill(0.) == 0. && row.release[side].late.fill(0.) == 0.))
     }
     // Largest residual rank at H that must be evaluated. Beyond
     // the final service node no further lots can reach this order.
@@ -2582,7 +2676,6 @@ impl Query {
             let hold = replacement.map_or_else(
                 || (level.total.fill(0.).ceil() as i64).min(maximum),
                 |new| available(old).saturating_add(available(new)).min(maximum));
-            let mut range: Option<Interval> = None;
             if let Some((leg,_)) = sibling.old {
                 let l = &row.leg[other][leg.k];
                 if !self.b.same_anchor(&row.start,other,leg.k)
@@ -2630,71 +2723,41 @@ impl Query {
             // Bound the same incremental utility as tilted(). The density
             // intervals must never reweight the common inventory return.
             work.charge(1)?;
-            let common = row.inventory_value(e,fees,self.service,self.initial,self.deadline)?;
-            for done in 0..=hold {
-                let remaining = maximum - done;
-                let mut fills = [(0., 0., 0.); 2];
-                let n = done as f64;
-                fills[s] = (n, n * (row.start.px(s, old.k) as f64 - row.start.mid()), n * old.fee);
-                let mut paired = fills;
-                paired[other] = accepted[other];
-                // Absence after H uses fresh service. The pending order
-                // only changes the reverse leg when it offsets inventory.
-                // Compute each unaffected side of the comparison once.
-                let needs = |v: Fills| remaining > 0 && v.iter().all(|f| f.0 == 0.)
-                    && reduces_inventory(s,e.inventory);
-                let (depends_a,depends_k) = (needs(paired),needs(fills));
-                let continuation = |fills: Fills, mut actions: [Action;2], rank: Option<i64>| -> crate::Result<Interval> {
-                    if let Some(z)=rank {
-                        actions[s].old=Some((old,(level.total.at as i64).saturating_add(z)));
-                    }
-                    let value = |path| -> crate::Result<Interval> {
-                        let v = row.value(path,actions,e,fees,self.service,self.initial,1.,self.deadline,None)?;
-                        Ok(Interval::point(v.gain_over(common,self.initial,e.wealth)))
-                    };
-                    let first = value(fills)?;
-                    // At fixed total service every old/new split has the
-                    // same inventory and affine execution cash. Bound each
-                    // monotone utility separately BEFORE taking differences.
-                    if let Some(new) = replacement && done > 0 {
-                        let mut endpoint = fills;
-                        endpoint[s] = (n,n*(row.start.px(s,new.k) as f64-row.start.mid()),n*new.fee);
-                        return Ok(first.hull(value(endpoint)?));
-                    }
-                    Ok(first)
-                };
-                let cost = 1 + usize::from(replacement.is_some() && done > 0);
-                work.charge(2 * cost)?;
-                let base_a = wa.mul(continuation(paired,action,None)?)?;
-                let base_k = wk.mul(continuation(fills,keep,None)?)?;
-                let absent = base_a.sub(base_k)?;
-                range = Some(range.map_or(absent, |r| r.hull(absent)));
-                if done > 0 {
-                    for &prefix in &prefixes[..count] {
-                        work.charge(cost)?;
-                        let mut earlier = fills;
-                        earlier[other] = prefix;
-                        let gain = wa.mul(continuation(earlier,action,None)?)?.sub(base_k)?;
-                        range = Some(range.map_or(gain, |r| r.hull(gain)));
-                    }
-                }
-                if !depends_a && !depends_k { continue; }
-                let last_rank = self.carry_rank_limit(row,fees,s,old.k)?
-                    .min(level.total.residual(f64::INFINITY) as i64);
-                for z in 0..=last_rank {
-                    work.charge(usize::from(depends_a)+usize::from(depends_k))?;
-                    let va = if depends_a { wa.mul(continuation(paired,action,Some(z))?)? } else { base_a };
-                    let vk = if depends_k { wk.mul(continuation(fills,keep,Some(z))?)? } else { base_k };
-                    let gain = va.sub(vk)?;
-                    range = Some(range.map_or(gain, |r| r.hull(gain)));
+            let common = fees.metered(work,|| row.inventory_value(e,fees,self.service,self.initial,self.deadline))?;
+            let gain = |cash| uncertainty::paired_gain(cash, common, self.initial, e.wealth);
+            // No pending fill: the sibling can still execute and inherit
+            // priority. Include both absence and survival of the pending leg.
+            work.charge(2)?;
+            let mut baseline = |actions, fills| -> crate::Result<Interval> {
+                let v=fees.metered(work,|| row.value(fills,actions,e,fees,self.service,self.initial,1.,self.deadline,None))?;
+                Ok(Interval::point(v.gain_over(common,self.initial,e.wealth)))
+            };
+            let zero=[(0.,0.,0.);2];
+            let mut va=baseline(action,accepted)?;
+            let mut vk=baseline(keep,zero)?;
+            if reduces_inventory(s,e.inventory) {
+                if level.inherited_gap().is_some() {return Err("Unknown: pending reverse depth".into());}
+                let carry=gain(uncertainty::carry_cash_hull(row,fees,e,s,old,work)?)?;
+                vk=vk.hull(carry);
+                if accepted[other].0==0. {va=va.hull(carry);}
+            }
+            let mut range=wa.mul(va)?.sub(wk.mul(vk)?)?;
+            if hold>0 {
+                let mut positive=|sibling| uncertainty::pending_positive(
+                    row,fees,e,s,old,replacement,hold,sibling,work).and_then(gain);
+                let base=wk.mul(positive(zero[other])?)?;
+                for sibling in std::iter::once(accepted[other]).chain(prefixes[..count].iter().copied()) {
+                    range=range.hull(wa.mul(positive(sibling)?)?.sub(base)?);
                 }
             }
-            sum = sum.add(range.ok_or("Unknown: pending service support")?.scale(weight)?)?;
+            sum = sum.add(range.scale(weight)?)?;
         }
         Ok(sum)
     }
 
-    pub fn move_ticks(&self) -> f64 { self.support.move_ticks }
+    pub fn fair_ticks(&self) -> [f64;3] { self.support.moves.map(|m|self.b.mid()+m) }
+    pub(super) fn expected_move(&self) -> f64 { self.support.moves[1] }
+    pub(super) fn price_variance(&self) -> [f64;3] { self.support.variance }
     pub fn effective_paths(&self) -> f64 { self.support.path_ess }
     pub fn max_weight(&self) -> f64 { self.support.max_weight }
     pub fn paths(&self) -> usize {
@@ -2828,6 +2891,22 @@ impl Query {
         }
         Ok(())
     }
+    pub(super) fn pair_kind(a:[Action;2]) -> Option<usize> {
+        let mut key=0;
+        for leg in a {
+            let kind=match (leg.change,leg.old.is_some(),leg.new.is_some()) {
+                (false,true,false)=>0,
+                (true,false,true)=>1,
+                (true,true,true)=>2,
+                _=>return None,
+            };
+            key=3*key+kind;
+        }
+        (key!=0).then_some(key)
+    }
+    fn pair_shift(&self,a:[Action;2])->f64 {
+        Self::pair_kind(a).map_or(0.,|k|self.association[k])
+    }
     fn calibrated(&self, a: [Action; 2], tilt: [f64; 2], placement_shift: [f64; 2],
         data: &mut [(usize, Fills, f64)]) -> Result<(), &'static str> {
         // Price calibration is conditional on the joint execution class.
@@ -2835,7 +2914,7 @@ impl Query {
         let mut mass = [0_f64; 4];
         // Apply the matching Post or Amend command correction. Within each
         // command/FIFO branch preserve structural zeros and the joint
-        // odds ratio. Rejected commands, terminations and Keep have no placement correction.
+        // support. Rejected commands, terminations and Keep have no placement correction.
         let [x, y] = array::from_fn(|s| {
             if a[s].change && a[s].new.is_some() {
                 placement_shift[s]
@@ -2843,7 +2922,8 @@ impl Query {
                 0.
             }
         });
-        let shifted = x != 0. || y != 0.;
+        let z = self.pair_shift(a);
+        let shifted = x != 0. || y != 0. || z != 0.;
         if tilt.iter().any(|x| !x.is_finite()) { return Err("Unknown: nonfinite price tilt"); }
         let tilted = tilt != [0.; 2];
         let mut high = [f64::NEG_INFINITY; 4];
@@ -2907,7 +2987,7 @@ impl Query {
         if !tilted && !shifted { return Ok(()); }
         let original_mass = mass;
         if shifted {
-            let logits = [0., x, y, x + y];
+            let logits = [0., x, y, x + y + z];
             let max = (0..4).filter(|&g| mass[g] > 0.)
                 .map(|g| logits[g] + mass[g].ln()).fold(f64::NEG_INFINITY, f64::max);
             for (m, logit) in mass.iter_mut().zip(logits) {
@@ -2934,7 +3014,13 @@ impl Query {
         }
         Ok(())
     }
-    pub(super) fn tilted(
+    #[cfg(test)]
+    fn tilted(&self, a:[Action;2], e:Economics, tilt:[f64;2], shift:[f64;2],
+        baseline:Option<&[KeepValue]>) -> Result<Score,&'static str> {
+        let mut work=usize::MAX;
+        self.tilted_metered(a,e,tilt,shift,baseline,&mut work)
+    }
+    pub(super) fn tilted_metered(
         &self,
         a: [Action; 2],
         e: Economics,
@@ -2943,6 +3029,7 @@ impl Query {
         // Only valuation needs cash. Each FIFO pair owns its own slice
         // of calibrated Keep masses and cash for the lifetime of this cut.
         baseline: Option<&[KeepValue]>,
+        work:&mut dyn super::inventory::SolverWork,
     ) -> Result<Score, &'static str> {
         let no_incumbent = a.iter().all(|leg| leg.old.is_none());
         let opening = baseline.is_some() && e.inventory == 0 && self.initial == 0.
@@ -2971,6 +3058,9 @@ impl Query {
         });
         let mut result = Score::default();
         let initial = self.initial;
+        // Only one fixed new leg with no sibling can replenish. All rows
+        // of this proposal therefore update the same two size policies.
+        let mut policies = [Some(refill::Policy::default()); 2];
         let mut data = self.calibration.try_borrow_mut().map_err(|_| "Unknown: nested calibration")?;
         // One Keep law per FIFO pair. Its calibration cannot inherit the
         // candidate's fill classes, post shift or amendment clock.
@@ -2982,10 +3072,10 @@ impl Query {
                 .zip(data.iter().zip(&self.fees))
             {
                 if cell.get().is_some() { continue; }
-                let value = row.keep_bound(*fills,keep,e,fees,self.service,initial,self.deadline)
+                let value = fees.metered(work,|| row.value(*fills,keep,e,fees,self.service,initial,1.,self.deadline,None))
                     .map(|cash| (cash,*weight));
-                if let Err("Unknown: conditional execution deadline") = value {
-                    return Err("Unknown: conditional execution deadline");
+                if let Err(reason @ ("Unknown: conditional execution deadline" | "Unknown: release work budget")) = value {
+                    return Err(reason);
                 }
                 let _ = cell.set(value);
             }
@@ -3013,6 +3103,13 @@ impl Query {
                     result.fills[i] += w * f64::from(v[i] > 0.);
                     result.lots2[i] += w * v[i] * v[i];
                     result.mark[i] += w * v[i] * (row.end.mid() - row.start.mid());
+                if v[i]>0. {
+                    let mass=w*v[i]*sign(i) as f64;
+                    let observed=[row.arrival_mid,row.end.mid(),row.last.mid()];
+                    for j in 0..3 {
+                        result.adverse[i][j]+=mass*(self.support.moves[j]-(observed[j]-row.start.mid()));
+                    }
+                }
                     mean[g][i] += (w / seen[g]) * delta[i];
                     for j in 0..2 {
                         result.sensitivity[i][j] += scatter * (delta[i] * delta[j]);
@@ -3041,12 +3138,39 @@ impl Query {
                 result.fills[i] += w * f64::from(v[i] > 0.);
                 result.lots[i] += w * v[i];
                 result.mark[i] += w * v[i] * (row.end.mid() - row.start.mid());
+                if v[i]>0. {
+                    let mass=w*v[i]*sign(i) as f64;
+                    let observed=[row.arrival_mid,row.end.mid(),row.last.mid()];
+                    for j in 0..3 {
+                        result.adverse[i][j]+=mass*(self.support.moves[j]-(observed[j]-row.start.mid()));
+                    }
+                }
             }
             result.joint += w * f64::from(g == 3);
             result.maker_notional += w * maker_notional(fills, mid, e.tick);
             let fees = &self.fees[idx];
-            let cash = row.value(fills,a,e,fees,self.service,initial,w,self.deadline,Some(&mut result))?;
+            let before_capital = [result.release_lot_seconds, result.renewal_lot_seconds];
+            let cash = fees.metered(work,|| row.value(fills,a,e,fees,self.service,initial,w,self.deadline,Some(&mut result)))?;
             if opening {
+                if let Some(refill) = self.refill && matches!(g,1|2) && w > 0. {
+                    let s = g-1;
+                    // Only a complete opening with no other installed
+                    // generation can support two fresh placements at H.
+                    // A surviving sibling stays in the carried-order model.
+                    if a[1-s].new.is_none() && a[s].new.is_some_and(|leg| v[s] == leg.n as f64)
+                    {
+                        let original = [result.release_lot_seconds-before_capital[0],
+                            result.renewal_lot_seconds-before_capital[1]];
+                        for (size, policy) in policies.iter_mut().enumerate() {
+                            if let Some(plan) = policy.as_mut()
+                                && refill.observe(plan,row,fees,self.service[0],e,s,v[s],w,cash,original,size==1).is_none()
+                            {
+                                // Missing support excludes this whole policy.
+                                *policy = None;
+                            }
+                        }
+                    }
+                }
                 // U(0) and all Keep cash attributions vanish under any
                 // calibrated measure. Retain the proposal's own weight.
                 let diff = utility(cash.anchor.net,e.wealth) + cash.du;
@@ -3069,7 +3193,7 @@ impl Query {
                 // the same path B with no orders through H and normal release.
                 // w(A-B) - wk(K-B) = w(A-K) + (w-wk)(K-B).
                 if dw != 0. && !no_incumbent {
-                    let common = row.inventory_value(e,fees,self.service,initial,self.deadline)?;
+                    let common = fees.metered(work,|| row.inventory_value(e,fees,self.service,initial,self.deadline))?;
                     let correction = k.gain_over(common,initial,e.wealth);
                     result.gain += dw * correction;
                     result.add_utility(dw, Interval::point(correction))?;
@@ -3123,6 +3247,9 @@ impl Query {
             }
             return Ok(result);
         }
+        if opening && self.refill.is_some() {
+            refill::Refill::choose(policies, &mut result)?;
+        }
         result.initial_credit = initial;
         result.raw_cash += initial;
         result.net_cash += initial;
@@ -3131,30 +3258,96 @@ impl Query {
         }
         Ok(result)
     }
-    pub fn reference(&self, s: usize, fee: f64, e: Economics) -> Option<f64> {
-        // Conditional marginal release and curvature are proposal terms.
-        // Reprice every accepted tick and quantity against actual Keep.
-        let (mut sum, mut mass) = (0., 0.);
-        let mut action = [Action::default(); 2];
-        action[s] = Action::post(Leg { k: 0, n: 1, fee }).bind_depth(&self.b,s);
-        for (&(ref r, w), cost) in self.rows.iter().zip(&self.fees) {
-            if w == 0. { continue; }
-            let level = &r.leg[s][0];
-            if !level.entries[0].conditional(action[s].visible).identified(level.total, false) { return None; }
-            let fills = r.fills(action);
-            if fills[s].0 <= 0. { continue; }
-            let candidate = r.value(fills,action,e,cost,self.service,self.initial,1.,self.deadline,None).ok()?;
-            let common = r.inventory_value(e,cost,self.service,self.initial,self.deadline).ok()?;
-            let gain = candidate.gain_over(common,self.initial,e.wealth);
-            sum += w * e.wealth * gain;
-            mass += w;
+    // Only replace duplicate structural slots. No existing generation,
+    // price breakpoint, origin or probability may disappear on projection.
+    pub(super) fn project_prices(&mut self,surface:&Surface,target:[f64;2],
+        work:&mut dyn super::inventory::SolverWork) -> crate::Result<()> {
+        let mut b=self.b.clone();
+        for s in 0..2 {
+            let mut spare = (BASE..GRID-1).filter(|&k|
+                (0..k).any(|j|self.b.px(s,j)==self.b.px(s,k)));
+            let mut slot=spare.next();
+            for price in [target[s].floor(),target[s].ceil()] {
+                let Some(k)=slot else {break};
+                if !price.is_finite() || price<1. || price>=i64::MAX as f64 {continue;}
+                let px=price as i64;
+                if (px-b.price[1-s])*sign(s)>=0 || (0..b.anchors(s)).any(|j|b.px(s,j)==px) {
+                    continue;
+                }
+                let prior=b.structure[s][k-BASE];
+                b.structure[s][k-BASE]=(px-b.price[s])*sign(s);
+                if b.visible_depth(s,k).is_none() {
+                    b.structure[s][k-BASE]=prior;
+                    continue;
+                }
+                slot=spare.next();
+            }
         }
-        if mass <= 0. { return None; }
-        let sign = sign(s) as f64;
-        let px = self.b.price[s] as f64;
-        let edge = sum / mass;
-        let price = px + sign * edge / e.tick;
-        price.is_finite().then_some(price)
+        if b.structure==self.b.structure {return Ok(());}
+        work.charge(self.rows.len())?;
+        if !self.rows.iter().all(|(row,_)|surface.timeline.covers(row,&b,[row.lag,row.h,row.release_ns])) {
+            // The additional tick is not in the common observation domain.
+            return Ok(());
+        }
+        // An optional price is all-or-nothing. A failed mapping must not
+        // mix two grids or invalidate the original set of executable ticks.
+        let mut projected = Vec::new();
+        super::inventory::reserve_solver_items::<(Arc<Sample>, f64)>(work,self.rows.len())?;
+        projected.try_reserve_exact(self.rows.len()).map_err(|_| "Unknown: price workspace")?;
+        for (row,w) in &self.rows {
+            let key=[row.lag,row.h,row.release_ns];
+            let Some(mapped)=surface.timeline.interval(row,&b,key,self.deadline,work)? else {
+                if self.deadline.is_some_and(|d|std::time::Instant::now()>=d) {
+                    return Err("Unknown: conditional execution deadline".into());
+                }
+                return Ok(());
+            };
+            if mapped.start.at!=row.start.at || mapped.end.price!=row.end.price ||
+                mapped.last.price!=row.last.price || mapped.arrival_mid!=row.arrival_mid ||
+                mapped.x!=row.x {
+                return Ok(());
+            }
+            projected.push((mapped,*w));
+        }
+        self.rebuilt+=projected.len() as u64;
+        self.rows=projected;
+        self.b=b;
+        Ok(())
+    }
+    // Continuous reservation prices are proposals, never an additional
+    // P&L term. Integrate marginal utility at the midpoint inventory of
+    // each proposed transaction. Include every path, even without prints.
+    pub(super) fn reservations(&self,e:Economics, lots:[Option<i64>;2], work:&mut dyn super::inventory::SolverWork) -> crate::Result<[f64;2]> {
+        if !(e.wealth>0. && e.wealth.is_finite() && e.tick>0. && e.tick.is_finite()) {
+            return Err("Unknown: reservation units".into());
+        }
+        let q = [0,1].map(|s|e.inventory as f64+0.5*sign(s) as f64*lots[s].unwrap_or(0) as f64);
+        let fair = self.fair_ticks()[1];
+        let mut mass = [0.;2];
+        let mut premium = [0.;2];
+        let mut pressure = [Some(0.);2];
+        for (row,w) in &self.rows {
+            let base = if pressure.iter().any(Option::is_some) {
+                row.residual_pressure(e.inventory,self.service[0],work)?
+            } else {None};
+            let movement = row.end.mid()-row.start.mid();
+            for s in 0..2 {
+                let z = (q[s]*movement*e.tick+self.initial)/e.wealth;
+                let marginal = if z<0. {1.-z} else {1./(1.+z)};
+                mass[s] += w*marginal;
+                premium[s] += w*marginal*(movement-self.support.moves[1]);
+                pressure[s] = if let (Some(total), Some(before), Some(n)) =
+                    (pressure[s],base,lots[s].filter(|&n|n>0))
+                    && let Some(after)=e.inventory.checked_add(sign(s)*n)
+                    && let Some(cost)=row.residual_pressure(after,self.service[0],work)?
+                {
+                    Some(total+w*marginal*(cost-before)/(sign(s) as f64*n as f64))
+                } else {None};
+            }
+        }
+        let price = [0,1].map(|s|fair+(premium[s]-pressure[s].unwrap_or(0.))/mass[s]);
+        if price.iter().all(|v|v.is_finite()) { Ok(price) }
+        else { Err("Unknown: reservation support".into()) }
     }
     // Local affine continuation of paired wealth around the lower corner.
     // Return lattice neighbours only. Every proposal still needs full repricing.
@@ -3164,7 +3357,8 @@ impl Query {
         upper: [i64; 2],
         old: [Option<(Leg, i64)>; 2],
         e: Economics,
-    ) -> Vec<[i64; 2]> {
+        work:&mut dyn super::inventory::SolverWork,
+    ) -> Result<Vec<[i64; 2]>, &'static str> {
         let min = legs.map(|l| l.n);
         // Missing curvature at one corner does not erase independent
         // candidates or renormalize the path measure.
@@ -3178,7 +3372,7 @@ impl Query {
             ..Action::post(legs[s]).bind_depth(&self.b,s)
         });
         for (&(ref row, w), cost) in self.rows.iter().zip(&self.fees) {
-            let Ok(fills) = row.protected_fills(actions, row.fills(actions), self.protection_ns) else { return corners() };
+            let Ok(fills) = row.protected_fills(actions, row.fills(actions), self.protection_ns) else { return Ok(corners()) };
             let inventory = e.inventory as f64 + (fills[0].0 - fills[1].0);
             let mut base = None;
             let mut slopes = [0.; 2];
@@ -3186,7 +3380,7 @@ impl Query {
                 if upper[s] == min[s] { continue; }
                 let mut next = actions;
                 next[s].new = Some(Leg { n: min[s] + 1, ..legs[s] });
-                let Ok(changed) = row.protected_fills(next, row.fills(next), self.protection_ns) else { return corners() };
+                let Ok(changed) = row.protected_fills(next, row.fills(next), self.protection_ns) else { return Ok(corners()) };
                 // At unchanged fills only the surviving reverse order
                 // can change terminal cash. The other side's extra lot
                 // affects capital, which the full scorer prices separately.
@@ -3197,14 +3391,20 @@ impl Query {
                 let anchor = match base {
                     Some(value) => value,
                     None => {
-                        let Ok(v) = row.value(fills,actions,e,cost,self.service,initial,1.,self.deadline,None)
-                            else { return corners() };
+                        let v = match cost.metered(work, || row.value(fills,actions,e,cost,self.service,initial,1.,self.deadline,None)) {
+                    Ok(v) => v,
+                    Err(reason @ ("Unknown: conditional execution deadline" | "Unknown: release work budget")) => return Err(reason),
+                    Err(_) => return Ok(corners()),
+                };
                         base = Some(v.net);
                         v.net
                     }
                 };
-                let Ok(v) = row.value(changed,next,e,cost,self.service,initial,1.,self.deadline,None)
-                    else { return corners() };
+                let v = match cost.metered(work, || row.value(changed,next,e,cost,self.service,initial,1.,self.deadline,None)) {
+                    Ok(v) => v,
+                    Err(reason @ ("Unknown: conditional execution deadline" | "Unknown: release work budget")) => return Err(reason),
+                    Err(_) => return Ok(corners()),
+                };
                 slopes[s] = v.net - anchor;
             }
             let Some(base) = base else { continue; };
@@ -3270,7 +3470,7 @@ impl Query {
                 out.push(n)
             }
         }
-        out
+        Ok(out)
     }
     // Linear scan at a common price-comparison scale. This first-lot
     // mark is only a reason to refine. Final scoring always includes
@@ -3287,14 +3487,18 @@ impl Query {
         for (i, &(ref row,w)) in self.rows.iter().enumerate() {
             let level = &row.leg[s][leg.k];
             let entry = level.entries[row.slot(if self.b.resting[s] { self.b.amend } else { None })].conditional(visible);
-            if !self.b.same_anchor(&row.start,s,leg.k) || !entry.identified(level.total, self.b.resting[s]) {
+            if !self.b.same_anchor(&row.start,s,leg.k) || !entry.identified(level.total, self.b.resting[s])
+                || entry.outside && reduces_inventory(s,e.inventory) {
                 audit.unknown_paths += 1;
                 unknown += w;
-                bounded &= e.inventory == 0 && self.b.resting == [false,false]
+                bounded &= self.b.resting == [false,false]
                     && self.b.same_anchor(&row.start,s,leg.k);
                 let support = (level.total.at-entry.before.at)+(level.total.through-entry.before.through);
                 if !support.is_finite() || support < 0. { return None; }
                 max = max.max(cap.min(support.ceil() as i64));
+                if reduces_inventory(s,e.inventory) {
+                    max=max.max(cap.min(level.tail.carry.fill(0.).ceil() as i64));
+                }
                 continue;
             }
             audit.resolved_paths += u32::from(entry.outside);
@@ -3603,6 +3807,9 @@ mod tests {
         Query {
             protection_ns: None,
             pending_amend_remaining: [0; 2],
+            refill: None,
+            association: [0.;9],
+            reservation: [0.;2],
             incomplete: Default::default(),
             calibration: std::cell::RefCell::new(vec![(0, [(0.,0.,0.);2], 0.); rows.len()]),
             rebuilt:0,duplicate:0,deadline:None,
@@ -3633,6 +3840,60 @@ mod tests {
         n: 2,
         fee: 0.25,
     };
+
+    #[test]
+    fn reservations_include_unfilled_paths_and_inventory_direction() {
+        let mut a=sample();
+        a.leg[0][0].total=Print::default();
+        a.last.levels[0]=Arc::new(vec![(99,6)]);
+        let mut b=a.clone();
+        b.start.at+=a.h+a.release_ns;
+        a.end.price=[97,99];
+        b.end.price=[103,105];
+        let q=query(&a,&b);
+        assert_eq!(q.fair_ticks()[1],101.);
+        assert_eq!(q.price_variance()[1],9.);
+        let mut work=100;
+        let flat=q.reservations(E,[Some(1);2],&mut work).unwrap();
+        let long=q.reservations(Economics{inventory:5,..E},[Some(1);2],&mut work).unwrap();
+        assert!(flat[0]<101. && flat[1]>101.);
+        assert!(long[0]<flat[0] && long[1]<flat[1]);
+    }
+
+    #[test]
+    fn pressure_uses_service_and_never_drops_an_uncovered_path() {
+        let mut a=sample();
+        a.last.levels[0]=Arc::new(vec![(99,1),(96,5)]);
+        a.release[1].late.at=4.;
+        a.release[1].queue=Some(1);
+        a.release[1].volume[0]=4.;
+        let mut work=100;
+        assert_eq!(a.residual_pressure(3,[0.,0.],&mut work).unwrap(),Some(9.));
+        assert_eq!(a.residual_pressure(3,[0.,2.],&mut work).unwrap(),Some(5.));
+        assert_eq!(a.residual_pressure(3,[0.,4.],&mut work).unwrap(),Some(0.));
+        let mut b=a.clone();
+        b.start.at+=a.h+a.release_ns;
+        b.last.levels[0]=Arc::new(vec![(99,2)]);
+        let q=query(&a,&b);
+        let r=q.reservations(Economics{inventory:2,..E},[Some(1);2],&mut work).unwrap();
+        assert_eq!(r[0],100.);
+        assert_eq!(r[1],97.5);
+        assert!(q.reservations(E,[Some(1);2],&mut 0).is_err());
+    }
+
+    #[test]
+    fn joint_shift_changes_dependence_without_filling_empty_classes() {
+        let a=sample();
+        let mut b=a.clone();
+        b.start.at+=a.h+a.release_ns;
+        b.leg[1][0].total.at=3.;
+        let mut q=query(&a,&b);
+        q.association[4]=3_f64.ln();
+        let v=q.tilted([Action::post(LEG);2], E,[0.;2],[0.;2],None).unwrap();
+        assert_eq!(v.outcomes[0],0.);
+        assert_eq!(v.outcomes[2],0.);
+        assert!((v.joint-0.75).abs()<1e-12);
+    }
 
     #[test]
     fn tilt_response_is_centered_within_each_fill_class() {
@@ -3804,7 +4065,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_depth_is_resolved_only_for_invariant_post_service() {
+    fn missing_depth_bounds_value_without_inventing_a_forecast() {
         let mut row = sample();
         let mut next = row.clone();
         next.start.at += row.h + row.release_ns;
@@ -3824,6 +4085,18 @@ mod tests {
             let forecast = q.tilted([Action::post(LEG),Action::default()], E, [0.;2], [0.;2], None);
             if unknown {
                 assert_eq!(forecast.unwrap_err(), "Unknown: entry queue coverage");
+                let actions = [Action::post(LEG),Action::default()];
+                let mut work = 100usize;
+                let bound = q.opening_interval(actions,E,[0.;2],[0.;2],&mut work).unwrap();
+                assert!(bound.bounded && bound.unobserved_service == [true;2]);
+                for rank in [0, 1, 2, 5] {
+                    let mut completed = row.clone();
+                    let entry = &mut completed.leg[0][0].entries[0];
+                    entry.outside = false;
+                    entry.queue = Some(rank);
+                    let gain = query(&completed,&next).tilted(actions,E,[0.;2],[0.;2],Some(&[])).unwrap().gain;
+                    assert!(bound.arithmetic.unwrap().contains(gain));
+                }
             } else {
                 assert_eq!(forecast.unwrap().fills[0], 0.5);
             }
@@ -4077,7 +4350,11 @@ mod tests {
         b.at = 49;
         surface.observe(b, None, vec![], &law, |_,_| Some(2));
         let long = &surface.samples[1];
-        let short = surface.timeline.interval(long,&long.start,[2,8,8],None).unwrap();
+        let interval = |work: &mut usize| surface.timeline.interval(long,&long.start,[2,8,8],None,work);
+        assert_eq!(interval(&mut 1).err(), Some("Unknown: historical work budget"));
+        let short = interval(&mut 100).unwrap().unwrap();
+        let hit = interval(&mut 1).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&short,&hit));
         assert_eq!((short.start.at,long.start.at),(17,17));
         assert_eq!((short.h,long.h),(8,16));
         assert_eq!((short.leg[0][0].total.at,long.leg[0][0].total.at),(0.,3.));

@@ -35,3 +35,12 @@ pub mod recovery;
 pub mod status;
 
 pub mod service;
+
+/// Require the field to exist even when its value may be null.
+pub(crate) fn required_option<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    serde::Deserialize::deserialize(deserializer)
+}

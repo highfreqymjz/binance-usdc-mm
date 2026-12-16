@@ -12,10 +12,10 @@ pub struct Trade {
     pub id: u64,
     /// Venue's unscoped execution sequence. The ledger's key is still the
     /// account-scoped identity above.
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "crate::required_option")]
     pub native_trade_id: Option<u64>,
     /// Managed order identified by the canonical fill evidence.
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "crate::required_option")]
     pub managed_order_id: Option<u64>,
     /// Local order generation when private fill evidence identifies it.
     /// The trade identity and booked cash remain authoritative before this
@@ -31,7 +31,7 @@ pub struct Trade {
     /// Exchange execution clock in Unix milliseconds.
     pub execution_ms: Option<u64>,
     /// Fee in money atoms: positive a cost, negative a rebate; `None` unknown.
-    #[serde(deserialize_with = "required_fee")]
+    #[serde(deserialize_with = "crate::required_option")]
     pub fee: Option<i128>,
     /// The fee as the venue reported it minus `fee`, exactly, in `10^-18`
     /// money units, when the venue reports more decimals than the money
@@ -75,20 +75,6 @@ impl Trade {
     }
 }
 
-fn required_fee<'de, D>(deserializer: D) -> std::result::Result<Option<i128>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Option::<i128>::deserialize(deserializer)
-}
-
-fn required_option<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Option::<T>::deserialize(deserializer)
-}
 pub(crate) fn is_zero(v: &i128) -> bool {
     *v == 0
 }
@@ -344,6 +330,12 @@ impl Ledger {
             capital_residual_total: 0,
         })
     }
+    fn checked_fee_residual(&self, delta: i128) -> Result<i128> {
+        let total = self.fee_residual_total.checked_add(delta).ok_or("fee residual overflow")?;
+        total.checked_sub(self.cash_residual_total).ok_or("net residual overflow")?;
+        Ok(total)
+    }
+
     /// Reports can complete missing metadata and fees without rebooking position.
     pub fn trade(&mut self, t: Trade) -> Result<i64> {
         t.validate_booking(&self.symbol)?;
@@ -380,35 +372,18 @@ impl Ledger {
             merged.native_trade_id = old.native_trade_id.or(t.native_trade_id);
             merged.managed_order_id = old.managed_order_id.or(t.managed_order_id);
             merged.managed_order_generation = old.managed_order_generation.or(t.managed_order_generation);
-            let changed = merged.maker != old.maker || merged.execution_ms != old.execution_ms
-                || merged.native_trade_id != old.native_trade_id
-                || merged.managed_order_id != old.managed_order_id
-                || merged.managed_order_generation != old.managed_order_generation;
-            if merged.fee.is_none()
-                && let Some(fee) = t.fee
-            {
-                let cash = self
-                    .cash_product_atoms
-                    .checked_sub(fee)
-                    .ok_or("fee overflow")?;
-                let missing = self
-                    .missing_fee_count
-                    .checked_sub(1)
-                    .ok_or("missing-fee count out of sync")?;
-                let residual = self
-                    .fee_residual_total
-                    .checked_add(t.fee_residual)
-                    .ok_or("fee residual overflow")?;
-                residual
-                    .checked_sub(self.cash_residual_total)
-                    .ok_or("net residual overflow")?;
+            if merged.fee.is_none() && let Some(fee) = t.fee {
+                let cash = self.cash_product_atoms.checked_sub(fee).ok_or("fee overflow")?;
+                let missing = self.missing_fee_count.checked_sub(1).ok_or("missing-fee count out of sync")?;
+                let residual = self.checked_fee_residual(t.fee_residual)?;
+                merged.fee = Some(fee);
+                merged.fee_residual = t.fee_residual;
+                // Archived replacement can fail. Commit totals only after it succeeds.
+                self.store_existing_trade(merged)?;
                 self.cash_product_atoms = cash;
                 self.missing_fee_count = missing;
                 self.fee_residual_total = residual;
-                merged.fee = Some(fee);
-                merged.fee_residual = t.fee_residual;
-                self.store_existing_trade(merged)?;
-            } else if changed {
+            } else if &merged != old.as_ref() {
                 self.store_existing_trade(merged)?;
             }
             return Ok(0);
@@ -428,13 +403,7 @@ impl Ledger {
             .checked_sub(flow)
             .and_then(|v| v.checked_sub(t.fee.unwrap_or(0)))
             .ok_or("cash overflow")?;
-        let residual = self
-            .fee_residual_total
-            .checked_add(t.fee_residual)
-            .ok_or("fee residual overflow")?;
-        residual
-            .checked_sub(self.cash_residual_total)
-            .ok_or("net residual overflow")?;
+        let residual = self.checked_fee_residual(t.fee_residual)?;
         self.position = position;
         self.cash_product_atoms = cash;
         self.missing_fee_count = missing;
@@ -561,10 +530,6 @@ impl Ledger {
 
     /// Authoritative identity used by downstream evidence; repeated private
     /// and REST reports must not create another fill or restart its clock.
-    pub fn recorded_trade(&self, id: u64) -> Option<std::borrow::Cow<'_, Trade>> {
-        self.lookup_trade(id).ok().flatten()
-    }
-
     pub fn lookup_trade(&self, id: u64) -> Result<Option<std::borrow::Cow<'_, Trade>>> {
         if let Some(trade) = self.trades.get(&id) {
             return Ok(Some(std::borrow::Cow::Borrowed(trade)));
@@ -614,9 +579,10 @@ impl Ledger {
     }
 
     /// Newly booked cash identities between two successive ledger cuts.
-    pub fn new_cash_ids<'a>(&'a self, after: &'a Self) -> impl Iterator<Item = &'a str> {
-        self.cash_events.diff(&after.cash_events).filter_map(|change| match change {
-            imbl::ordmap::DiffItem::Add(id, _) => Some(id.as_str()),
+    pub fn new_cash_rows<'a>(&'a self, after: &'a Self) -> impl Iterator<Item = (&'a str, i128, i128, bool)> {
+        self.cash_events.diff(&after.cash_events).filter_map(move |change| match change {
+            imbl::ordmap::DiffItem::Add(id, delta) => Some((id.as_str(), *delta,
+                after.cash_residuals.get(id).copied().unwrap_or(0), after.capital_events.contains(id))),
             _ => None,
         })
     }
@@ -625,7 +591,7 @@ impl Ledger {
             self.capital_events.contains(id)))
     }
 
-    fn lookup_cash(&self, id: &str) -> Result<Option<(i128, i128, bool)>> {
+    pub fn lookup_cash(&self, id: &str) -> Result<Option<(i128, i128, bool)>> {
         if let Some(row) = self.hot_cash(id) { return Ok(Some(row)); }
         if self.archived_cash.is_empty() { return Ok(None); }
         self.archived_cash.get(&id.to_owned())
@@ -646,12 +612,6 @@ impl Ledger {
             if row.2 { self.capital_events.remove(&id); self.archived_capital_count += 1; }
         }
         Ok(())
-    }
-
-    /// Query an identity across both tiers. Booking itself propagates a read
-    /// failure before it can change cash, even after a diagnostic lookup fails.
-    pub fn recorded_cash(&self, id: &str) -> Option<(i128, i128, bool)> {
-        self.lookup_cash(id).ok().flatten()
     }
 
     /// Accumulated rounding residual, in `10^-18` money units: the exact

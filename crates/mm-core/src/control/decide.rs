@@ -198,19 +198,19 @@ fn disjoint_paths_match_only_the_forecast_clocks() {
         surface.observe(b.clone(), None, Vec::new(), &crate::control::surface::fixture_law(), |_, _| Some(2));
         b.at += release;
         surface.observe(b.clone(), None, Vec::new(), &crate::control::surface::fixture_law(), |_, _| Some(2));
-        let q = surface.window_at(b.clone(), h, lag, release, &mut [0;5], Surface::coordinates(&b), None, None).unwrap();
+        let q = surface.window_at(b.clone(), h, lag, release, &mut [0;5], Surface::coordinates(&b), None, None, &mut usize::MAX.clone()).unwrap();
         assert_eq!(q.paths(), n);
         b.at += 1; // distinct next book update
     }
     let x = Surface::coordinates(&b);
     let mut excluded = [0; 5];
-    let query = surface.window_at(b.clone(), h, lag, release, &mut excluded, x, None, None).unwrap();
+    let query = surface.window_at(b.clone(), h, lag, release, &mut excluded, x, None, None, &mut usize::MAX.clone()).unwrap();
     assert_eq!(query.paths(), 2);
     let request = [lag,h,release/2];
     assert_eq!(surface.supported_clocks(&b,request,request,|_,_| true).first().copied(),Some([lag,h,release]));
     assert_eq!(surface.supported_clocks(&b,request,request,|_,_| false).first().copied(),None);
     assert_eq!(surface.supported_clocks(&b,[lag*2,h,release],request,|_,_| true).first().copied(),None);
-    assert!(surface.window_at(b, h, lag, release / 2, &mut excluded, x, None, None).is_err());
+    assert!(surface.window_at(b, h, lag, release / 2, &mut excluded, x, None, None, &mut usize::MAX.clone()).is_err());
     assert_eq!(excluded[1], 2);
 }
 
@@ -273,7 +273,7 @@ fn service_demand<'a>(orders: impl Iterator<Item=&'a super::execution::OrderBeli
 fn condition_cut(
     b: &mut BookCut, m: &Model, memory: &[Vec<f64>], features: &[f64],
     clocks: [Option<u64>; 3], mut opening: Option<&mut super::select::OpeningEvidence>,
-    decision: Option<(&Surface, &ControlInputs<'_>, Option<u64>, Option<std::time::Instant>)>,
+    decision: Option<(&Surface, &ControlInputs<'_>, Option<u64>, Option<std::time::Instant>, &mut dyn SolverWork)>,
     minimum: [Option<i64>;2], inventory: i64, working: [Option<(i64,i64)>;2],
 ) -> Result<(OriginClocks, Option<(Query, [usize;5])>, [[f64;2];3])> {
     let mut selected = None;
@@ -301,7 +301,7 @@ fn condition_cut(
     // Use only complete observed intervals with exact event boundaries.
     // No fills, returns or candidate scores enter this choice. Identical
     // selection for valuation and forward forecasts, before scoring Keep.
-    if let Some((surface,c,until,deadline)) = decision {
+    if let Some((surface,c,until,deadline,work)) = decision {
       // Every admissible window is at least as long as the packet.
       // Reject an expired calendar before touching the historical timeline.
       let valid = |h,r| validate_clocks(c.now_ns,lag,h,r,c.funding_review_limit_ns,
@@ -339,8 +339,8 @@ fn condition_cut(
         let x = Surface::coordinates(&probe);
         let mut excluded = [0;5];
         let mut audit = opening.as_deref().copied();
-        match surface.window_at(probe,h,lag,r,&mut excluded,x,audit.as_mut(),deadline) {
-          Err(reason @ ("Unknown: conditional execution deadline" | "Unknown: conditional service reconstruction")) =>
+        match surface.window_at(probe,h,lag,r,&mut excluded,x,audit.as_mut(),deadline,work) {
+          Err(reason @ ("Unknown: historical work budget" | "Unknown: conditional execution deadline" | "Unknown: conditional service reconstruction")) =>
               return Err(reason.into()),
           Err(reason) => { missing.get_or_insert(reason); continue; }
           Ok(q) => {
@@ -369,13 +369,13 @@ fn condition_cut(
     }
     b.cancel = clocks[1].filter(|&t| t < horizon_ns);
     b.amend = clocks[2].filter(|&t| t < horizon_ns);
-    if decision.is_none() {
+    if selected.is_none() {
         b.qr = super::condition::coordinates(
             counts, lag, horizon_ns, moments, [buy, sell], *imbalance,
         )?;
     }
     let mut service = [[0.;2];3];
-    if decision.is_some() {
+    if selected.is_some() {
         let [carry,renewal] = crate::joint::response::conditional_carry(params,memory,&base,
             [lag,horizon_ns,release],moments.packet,moments.strength)?;
         service = [counts[2],carry,renewal].map(|flow| [sell,buy].map(|i| flow[i]*moments.lots[i]));
@@ -672,6 +672,8 @@ fn prepare(
     }
     let working = service_demand(c.orders.iter(), &b);
     evidence.service_demand = working;
+    // Zero drift is explicitly unsupported until a common path law exists.
+    evidence.fair_microticks=[microticks(b.mid());3];
     // Only build command prefixes that can be consumed on this cut.
     // Keep the physical clocks intact for timing diagnostics.
     let mut path_clocks = clocks;
@@ -687,7 +689,7 @@ fn prepare(
     let deadline = work.time_left().and_then(|d|query_started.checked_add(d));
     let (((h,l,release),queue_label), selected, service) = condition_cut(&mut b,m,&c.memory_h,
         c.features.as_deref().or(conditional_features.as_deref()).ok_or("Unknown: features")?,path_clocks,evidence.opening.as_mut(),
-        Some((surface,c,fee_until_ns,deadline)),minimum,c.inventory_lots,working)
+        Some((surface,c,fee_until_ns,deadline,work)),minimum,c.inventory_lots,working)
         .inspect_err(|_| {
             evidence.interval_query_ns = query_started.elapsed().as_nanos().try_into().unwrap_or(u64::MAX);
             evidence.incompatible_origins = surface.incompatible() as u64;
@@ -707,11 +709,15 @@ fn prepare(
     if taker.is_some() {
         let x = Surface::coordinates(&b);
         let values = x.map(|v| (v * 1e9).round());
-        evidence.features_nano = values.iter().all(|v| v.abs() < i64::MAX as f64)
-            .then(|| values.map(|v| v as i64));
+        if values.iter().all(|v| v.abs() < i64::MAX as f64) {
+            let [a,b,c,d,e,f,g,h,i,j] = values.map(|v|v as i64);
+            evidence.features_nano = Some([a,b,c,d,e,f,g]);
+            evidence.response_features_nano = Some([h,i,j]);
+        }
     }
     // The selected window is the sole source of both path and clock evidence.
     let (mut q, exclusions) = selected.ok_or("Unknown: path horizon mismatch")?;
+    q.association = std::array::from_fn(|k|m.execution.placement_risk.association(h,k));
     evidence.queue_window = c.reductions.is_empty() && queue_label == Some([l,h,release]);
     evidence.match_excluded = exclusions.map(|count| count as u64);
     evidence.incompatible_origins = surface.incompatible() as u64;
@@ -726,8 +732,9 @@ fn prepare(
         evidence.timing_missing[1] |= q.b.cancel.is_none();
         evidence.timing_missing[2] |= q.b.amend.is_none();
     }
-    let movement = (q.move_ticks() * 1e6).round();
-    evidence.path_move_microticks = (movement.abs() < i64::MAX as f64).then_some(movement as i64);
+    evidence.path_move_microticks = microticks(q.expected_move());
+    evidence.fair_microticks = q.fair_ticks().map(microticks);
+    evidence.variance_microticks_squared = q.price_variance().map(microticks);
     evidence.weighted_paths = q.paths() as u64;
     evidence.effective_milli = (q.effective_paths() * 1e3).round() as u64;
     evidence.max_weight_ppm = (q.max_weight() * 1e6).round() as u64;
@@ -736,6 +743,19 @@ fn prepare(
         tick: c.money_per_lot_tick,
         inventory: c.inventory_lots,
     };
+    work.charge(q.paths())?;
+    q.reservation = q.reservations(e, minimum, work)?;
+    evidence.reservation_microticks = q.reservation.map(microticks);
+    if !c.protective && c.pending.is_empty() {
+        let mut target=q.reservation;
+        for s in 0..2 {
+            let fee=maker.split_lot(q.b.price[s]).ok_or("Unknown: reservation fee")?.upper;
+            target[s] += if s==0 {-fee/e.tick} else {fee/e.tick};
+        }
+        q.project_prices(surface,target,work)?;
+        evidence.interval_views=q.rebuilt;
+        evidence.interval_query_ns=query_started.elapsed().as_nanos().try_into().unwrap_or(u64::MAX);
+    }
     let mut old = [None; 2];
     // Charge capacity growth, including the merged tail. Charging one
     // atom per push misses Vec's spare capacity and repeats admission
@@ -753,6 +773,7 @@ fn prepare(
     };
     q.protection_ns = c.protection_ns.filter(|&delay| delay < h);
     let mut queue = [RankSupport::default(),RankSupport::default()];
+    let mut live_side = [false;2];
     for pending in &c.pending {
         let s = usize::from(pending.side < 0);
         if pending.waiting {
@@ -768,7 +789,8 @@ fn prepare(
             }
             continue;
         }
-        if std::mem::replace(&mut evidence.locked_side[s], true) {
+        evidence.locked_side[s] = true;
+        if std::mem::replace(&mut live_side[s], true) {
             return Err("Unknown: unresolved pending command sequence".into());
         }
         if pending.fully_filled_generation == Some(pending.order_generation)
@@ -780,7 +802,8 @@ fn prepare(
         if let Some((_, total)) = pending.amend {
             // Even when both prices have zero service, a larger successor
             // can change the capital denominator of the unlocked sibling.
-            q.pending_amend_remaining[s] = total.saturating_sub(pending.booked_filled_lots).max(0);
+            q.pending_amend_remaining[s] = q.pending_amend_remaining[s]
+                .max(total.saturating_sub(pending.booked_filled_lots));
         }
         if !q.no_service_at(s, order.price_ticks, e.inventory)
             || pending.amend.is_some_and(|(px,_)| !q.no_service_at(s, px, e.inventory))
@@ -945,6 +968,18 @@ fn prepare(
     if taker.is_some() && !(capital_share.is_finite() && capital_share > 0. && h > 0) {
         return Err("Unknown: capital opportunity clock".into());
     }
+    if taker.is_some() && maker.is_free() && !c.protective && c.inventory_lots == 0
+        && c.pending.is_empty() && c.reductions.is_empty() && old == [None,None]
+        && !evidence.conditional_book && c.request_headroom >= 2
+        && let (Some(bid),Some(ask),Some(gross)) = (c.bid_lots,c.ask_lots,c.ladder_lots)
+        && let Some(reject) = law.basis[0].rejection_share
+        && (0.0..=1.).contains(&reject) && (0.0..=1.).contains(&c.pair_handoff[0][0])
+    {
+        q.refill = Some(super::surface::refill::Refill {
+            capacity:[bid,ask], gross, accept:1.-reject, second:c.pair_handoff[0][0],
+            protection:c.protection_ns,
+        });
+    }
     Ok(Cut {
         capital_share,
         first: usize::from(c.inventory_lots > 0),
@@ -1053,12 +1088,19 @@ impl BranchValues {
         let (values,offset) = self.0[index].1.page(rank,work)?;
         // Every nonzero branch visits queue pairs in the same order.
         // A depth refusal is intrinsic to the branch. Budget refusals
-        // happen before the solve and must never be stored.
+        // can also occur inside missing-mass integration. Never cache them.
         if offset == values.len() {
             work.charge(paths)?;
+            let prior = work.refusals();
             let value = compute(work);
-            if let Err("Unknown: conditional execution deadline") = value {
-                return Err("Unknown: conditional execution deadline".into());
+            if work.refusals().since(prior).is_some() {
+                return Err("Unknown: conditional branch resource budget".into());
+            }
+            if let Err(reason @ ("Unknown: conditional execution deadline"
+                | "Unknown: release work budget" | "Unknown: incomplete opening support")) = value {
+                // Some work meters have no refusal counter. Incomplete
+                // integration is never reusable as a structural refusal.
+                return Err(reason.into());
             }
             values.push(value);
         } else {
@@ -1085,20 +1127,11 @@ fn branch_values_share_only_the_same_outcome_and_rank() {
     assert!(cache.value(repeated, 1, 7, &mut work, |_| panic!()).is_err());
     let mut exhausted = 0usize;
     assert!(cache.value(ask, 0, 7, &mut exhausted, priced).is_err());
+    assert!(cache.value(ask, 0, 7, &mut work, |_| Err("Unknown: incomplete opening support")).is_err());
     assert!(cache.value(ask, 0, 7, &mut work, priced).is_ok());
 }
 
 impl Cut {
-    fn capital_rate(&self, score: &Score) -> Result<f64> {
-        let hold = self.horizon as f64 * 1e-9;
-        let elapsed = hold + self.capital_share *
-            (score.reserved_lot_seconds + score.release_lot_seconds + score.renewal_lot_seconds);
-        let rate = score.gain / elapsed;
-        if !elapsed.is_finite() || elapsed < hold || !rate.is_finite() {
-            return Err("Unknown: nonfinite capital opportunity clock".into());
-        }
-        Ok(rate)
-    }
     #[cfg(test)]
     fn score(
         &mut self,
@@ -1125,6 +1158,7 @@ impl Cut {
         // service after the latency boundary. A rejection keeps the old order.
         let operation = |s:usize, m:Move| if m.new.is_none() { 1 }
             else if self.old[s].is_some() { 2 } else { 0 };
+        let proposed = a;
         let second_write = a[self.first].zip(a[1-self.first]).map(|(first,second)|
             self.pair_handoff[operation(self.first,first)][operation(1-self.first,second)]);
         // Carry both probability measures through the same branch traversal.
@@ -1215,7 +1249,7 @@ impl Cut {
         let inner = 1 - outer;
         let mut range = [f64::INFINITY, f64::NEG_INFINITY];
         let mut worst = None::<Interval>;
-        let mut minimum_rate = f64::INFINITY;
+        let mut minimum_rate = Some(f64::INFINITY);
         for (i, (x, px)) in self.queue[outer].iter().enumerate() {
             let mut scenario = Score::default();
             for (j, (y, py)) in self.queue[inner].iter().enumerate() {
@@ -1261,7 +1295,7 @@ impl Cut {
                                     "Unknown: conditional execution deadline"
                                 } else { "Unknown: incomplete opening support" })
                         } else {
-                            self.q.tilted(actions,self.e,self.tilt,self.placement_shift,baseline)
+                            self.q.tilted_metered(actions,self.e,self.tilt,self.placement_shift,baseline,budget)
                         }
                     };
                     let score = if let Some(slot) = slot {
@@ -1274,6 +1308,7 @@ impl Cut {
                     if w == 0. { return Err("Unknown: joint execution probability underflow".into()); }
                     if baseline.is_some() {
                         let result = if robust { &mut scenario } else { &mut result };
+                        result.bounded |= score.bounded;
                         result.both_sent_gain += (mass * both) * score.gain;
                         result.inherited_maker += w * score.inherited_maker;
                         result.renewal_gain += w * score.renewal_gain;
@@ -1297,6 +1332,12 @@ impl Cut {
                             result.service_edge[i] += w * score.service_edge[i];
                             result.service_move[i] += w * score.service_move[i];
                             result.service_age_ns[i] += w * score.service_age_ns[i];
+                            for j in 0..3 {
+                                result.adverse[i][j]+=w*score.adverse[i][j];
+                                for bin in 0..2 {
+                                    result.timed_response[i][bin][j]+=w*score.timed_response[i][bin][j];
+                                }
+                            }
                             result.unobserved_service[i] |= score.unobserved_service[i];
                             result.lots[i] += w * score.lots[i];
                             result.mark[i] += w * score.mark[i];
@@ -1339,12 +1380,16 @@ impl Cut {
                     }
                     for g in 0..4 { result.outcomes[g] += w * score.outcomes[g]; }
                     result.joint += w * score.joint;
+                    if proposed==a && Query::pair_kind(actions).is_some() {
+                        for g in 0..4 { result.installed[g] += w * score.outcomes[g]; }
+                    }
                     result.cross += w * score.cross;
                 }
                 if robust && (uncertain[inner] || j + 1 == self.queue[inner].len()) {
                     // The binding cash scenario and the binding rate
                     // scenario need not be the same FIFO pair.
-                    minimum_rate = minimum_rate.min(self.capital_rate(&scenario)?);
+                    minimum_rate = minimum_rate.zip(scenario.capital_rate(self.horizon, self.capital_share).ok())
+                        .map(|(prior, rate)| prior.min(rate));
                     let bound = arithmetic_bounds(&scenario)?;
                     // The minimum over admissible ranks is no larger
                     // than this fully integrated scenario. Never publish
@@ -1363,10 +1408,10 @@ impl Cut {
         if robust {
             result.arithmetic = worst;
             result.rank_range = Some(range);
-            result.rate = Some(minimum_rate);
+            result.rate = minimum_rate.filter(|v| v.is_finite());
         } else if self.baseline.is_some() {
             // For an identified law take the ratio of expectations.
-            result.rate = Some(self.capital_rate(&result)?);
+            result.rate = result.capital_rate(self.horizon, self.capital_share).ok();
         }
         result.second_write = second_write;
         result.first_side = self.first;
@@ -1501,6 +1546,10 @@ fn economic_verdict(m: &Score, arithmetic: Interval) -> EconomicVerdict {
     else { Eligible }
 }
 
+fn microticks(px:f64) -> Option<i64> {
+    let n=(px*1e6).round();
+    (n.abs()<i64::MAX as f64).then_some(n as i64)
+}
 fn fixed(v: f64) -> Option<i64> {
     let n = (v * 1e12).round();
     (n.abs() < i64::MAX as f64).then_some(n as i64)
@@ -1510,6 +1559,11 @@ impl super::select::PricedTotals {
     fn observe(&mut self, m: &Score, tick: f64) {
         self.rows += 1;
         self.pairs += u64::from(m.second_write.is_some());
+        if m.bounded {
+            self.incomplete_service += 1;
+            for missing in &mut self.missing { *missing += 1; }
+            return;
+        }
         let complete = !m.unobserved_service.contains(&true);
         self.incomplete_service += u64::from(!complete);
         self.positive_hold += u64::from(m.hold_gain > 0.);
@@ -1535,12 +1589,13 @@ impl super::select::PricedTotals {
     }
 }
 fn release_parts(m: &Score) -> [Option<i64>;5] {
+    if m.bounded { return [None;5]; }
     [m.hold_cash[0],m.hold_cash[1],m.hold_gain,m.released_cash[0],m.released_cash[1]].map(fixed)
 }
 fn candidate_audit(index: usize, plan: [i64;4], m: &Score, interval: Interval, legs: [Option<bool>;2]) -> CandidateAudit {
     let verdict = economic_verdict(m, interval);
     let ratio = |a: f64, b: f64| if b > 0. { fixed(a / b) } else { None };
-    CandidateAudit {
+    let mut audit = CandidateAudit {
         joint_outcomes_pico: Some(m.outcomes.map(fixed)),
         expected_lots_pico: Some(m.lots.map(fixed)),
         terminal_paid_pico: fixed(m.terminal_paid),
@@ -1561,6 +1616,15 @@ fn candidate_audit(index: usize, plan: [i64;4], m: &Score, interval: Interval, l
         } else {
             fixed(m.hold_exposure)
         },
+        adverse_microticks: [0,1].map(|s| {
+            if m.bounded || m.lots[s]<=0. {return None;}
+            let [l,h,r]=m.adverse[s].map(|x|microticks(x/m.lots[s]));
+            Some([l?,h?,r?])
+        }),
+        timed_response_microticks: [0,1].map(|s|m.timed_response[s].map(|[n,h,r]|{
+            if m.bounded || m.unobserved_service[s] || n<=0. {return None;}
+            Some([microticks(h/n)?,microticks(r/n)?])
+        })),
         service_by_side: std::array::from_fn(|i| {
             if m.unobserved_service[i] || m.lots[i] <= 0. { return None; }
             let ns = (m.service_age_ns[i] / m.lots[i]).round();
@@ -1582,7 +1646,27 @@ fn candidate_audit(index: usize, plan: [i64;4], m: &Score, interval: Interval, l
         utility_pico: [m.gain,m.marked_gain].map(fixed),
         fifo_range_pico: m.rank_range.map(|range| range.map(fixed)),
         arithmetic_pico: [interval.lower,interval.upper].map(fixed),
+    };
+    if m.bounded {
+        audit.joint_outcomes_pico = None;
+        audit.expected_lots_pico = None;
+        audit.terminal_paid_pico = None;
+        audit.both_sent_gain_pico = None;
+        audit.renewal_pico = [None;4];
+        audit.inherited_reverse_pico = None;
+        audit.inventory_time_pico = None;
+        audit.hold_exposure_pico = None;
+        audit.service_by_side = [None;2];
+        audit.signed_fill_mass_pico = None;
+        audit.execution_pico = None;
+        audit.fills_pico = [None;3];
+        audit.release_pico = [None;5];
+        audit.cash_pico = [None;12];
+        audit.utility_pico[1] = None;
+        audit.cash_positive = false;
+        audit.cash_over_keep = false;
     }
+    audit
 }
 
 #[test]
@@ -1599,16 +1683,28 @@ fn audit_separates_net_cash_from_advantage_and_non_atomic_legs() {
 }
 
 fn attribution(score: &Score) -> Option<[i64;4]> {
+    if score.bounded { return None; }
     let values = [score.gain,
         score.marked_gain, score.stress, score.remaining].map(|x| (x*1e12).round());
     values.iter().all(|x| x.abs() < i64::MAX as f64).then(|| values.map(|x| x as i64))
 }
 fn cash_parts(score: &Score) -> Option<[i64; 6]> {
+    if score.bounded { return None; }
     let parts = [score.initial_credit, score.entry_spread, -score.maker_paid,
         score.movement, score.reverse_maker, -score.stress].map(|x| (x * 1e12).round());
     parts.iter().all(|x| x.abs() < i64::MAX as f64).then(|| parts.map(|x| x as i64))
 }
 fn record_moments(evidence: &mut ScanEvidence, score: &Score) {
+    if score.bounded {
+        // A support certificate is not a point prediction. Never train
+        // a zero-fill or zero-cash observation from missing moments.
+        evidence.economics = None;
+        evidence.attribution_pico = None;
+        evidence.cash_parts_pico = None;
+        evidence.release_pico = [None;5];
+        evidence.fills_ppm = None;
+        return;
+    }
     let values = [score.raw_cash, score.fees_paid, score.release_cost, score.net_cash];
     evidence.economics = values.iter().all(|v| v.is_finite() && (v * 1e12).abs() < i64::MAX as f64)
         .then(|| values.map(|v| (v * 1e12).round() as i64));
@@ -1699,6 +1795,7 @@ pub(crate) fn select(
     }
     let mut cut = prepare(surface, c, m, maker, Some(taker), fees.until_ns, work, evidence)?;
     let b = cut.q.b.clone();
+    let reservation = cut.q.reservation;
     evidence.anchor_ticks = Some([0, 1].map(|s| std::array::from_fn(|k| b.px(s,k))));
     *result = Selection {
         economic: Some(keep.clone()),
@@ -1764,16 +1861,20 @@ pub(crate) fn select(
             if let Some(old) = cut.old[s] && b.px(s, old.k) == price { return Ok(old.fee); }
             Ok(maker.split_lot(price).ok_or("Unknown: price fee")?.upper)
         };
-        let touch_fee = fee_at(b.price[s]).ok();
-        let reference = touch_fee.and_then(|fee| cut.q.reference(s, fee, cut.e));
         let mut grid = std::array::from_fn::<_, GRID, _>(|k| k);
-        if let Some(reference) = reference {
-            grid.sort_by(|&i, &j| {
-                (b.px(s, i) as f64 - reference)
-                    .abs()
-                    .total_cmp(&(b.px(s, j) as f64 - reference).abs())
-            });
-        }
+        let fees_by_tick = grid.map(|k| {
+            let px=b.px(s,k);
+            (px>0).then(||fee_at(px).ok()).flatten()
+        });
+        let distance = grid.map(|k| {
+            let px = b.px(s,k);
+            if px<=0 {return f64::INFINITY;}
+            fees_by_tick[k].map_or(f64::INFINITY,|fee| {
+                let signed_fee = if s==0 {fee} else {-fee};
+                (px as f64-reservation[s]+signed_fee/cut.e.tick).abs()
+            })
+        });
+        grid.sort_by(|&i,&j|distance[i].total_cmp(&distance[j]));
         for k in grid {
             work.charge(1)?;
             let price = b.px(s, k);
@@ -1810,7 +1911,7 @@ pub(crate) fn select(
                 stats.no_legal_quantity += 1;
                 continue;
             }
-            let Some(fee) = (if k == 0 { touch_fee } else { fee_at(price).ok() }) else {
+            let Some(fee) = fees_by_tick[k] else {
                 stats.uncovered += 1;
                 evidence.fee_omitted[s] += 1;
                 continue;
@@ -2115,7 +2216,19 @@ pub(crate) fn select(
             }
             // Curvature is a proposal only. All comparisons use the full
             // outcome mixture and matched Keep, including opposite fills.
-            let mut sizes = cut.q.joint_sizes(min, hi, modal, cut.e);
+            let before = work.refusals();
+            let mut sizes = match cut.q.joint_sizes(min, hi, modal, cut.e,work) {
+                Ok(sizes)=>sizes,
+                Err(reason)=>{
+                    if reason=="Unknown: conditional execution deadline" {work.refuse(super::inventory::ResourceRefusal::Work);}
+                    if result.choice.is_some() && work.refusals().since(before)==Some(super::inventory::ResourceRefusal::Work) {
+                        work.recovered();
+                        result.stopped_positive=true;
+                        break 'search;
+                    }
+                    return Err(reason.into());
+                }
+            };
             evidence.price_pairs_refined += 1;
             sizes.push([0, 1].map(|s| reference.clamp(lo[s], hi[s])));
             // Use the writer's actual obligations overlay. In particular
@@ -2366,31 +2479,13 @@ pub(crate) fn select(
                 }
             };
             let mut value = moments.gain;
-            let mut rate = moments.rate.ok_or("Unknown: missing capital rate")?;
-            evidence.economic_valued += 1;
-            evidence.all_priced.observe(&moments, cut.e.tick);
-            if score.lower > 0. && rate > economic_value {
-                economic_value = rate;
-                result.economic = Some(candidate.clone());
-                evidence.economic_gain_pico = fixed(value);
-            }
-            // Admission is downstream of pricing. A refused intention
-            // cannot displace an already authorized single-side action.
-            if candidate.plan.commands.len() > c.request_headroom as usize
-                || !quota_admits(c, &candidate.plan, &mut capacity)?
-            {
-                row.0[4] = 2;
-                if let Some(s) = single { evidence.single_illegal[s] += 1; }
-                result.coverage.quota_refused += 1;
-                result.coverage.refused += 1;
-                continue;
-            }
+
             if evidence.conditional_book || evidence.pending_dependency.contains(&true) {
                 // A change confined to release cannot affect the comparison
                 // when neither Keep nor any outcome needs that release side.
                 let invariant = !evidence.conditional_book && c.pending.iter().all(|pending| {
                     let s = usize::from(pending.side < 0);
-                    if !evidence.pending_dependency[s] { return true; }
+                    if pending.waiting || !evidence.pending_dependency[s] { return true; }
                     let Some(old) = cut.old[s] else { return false; };
                     let reverse = cut.old[1-s].map_or(0, |v| v.n)
                         .max(a[1-s].and_then(|m| m.new).map_or(0, |v| v.n));
@@ -2495,6 +2590,10 @@ pub(crate) fn select(
                         if op == 0 && pending.booked_filled_lots > 0 { Ok(applied) }
                         else { pending_mixture(applied, rejected, share) }
                     })();
+                    if bounds.as_ref().is_err_and(|why| why == "Unknown: conditional execution deadline")
+                        && !work.refused_since(before) {
+                        work.refuse(super::inventory::ResourceRefusal::Work);
+                    }
                     if work.refused_since(before) {
                         if finish(work, result) { break 'search; }
                         return Err("Unknown: pending branch work".into());
@@ -2519,8 +2618,11 @@ pub(crate) fn select(
                         let lot_ns = (h as f64 + release as f64) * reserved
                             + (spans - 1.) * release as f64 * extreme;
                         let upper = (h as f64 + cut.capital_share * lot_ns) * 1e-9;
-                        if !upper.is_finite() || upper <= 0. { return Err("Unknown: pending capital envelope".into()); }
-                        rate = value/upper;
+                        moments.rate = (upper.is_finite() && upper > 0.)
+                            .then(|| value/upper).filter(|v| v.is_finite());
+                        moments.unobserved_service = [true;2];
+                        moments.bounded = true;
+                        moments.arithmetic = Some(score);
                         moments.gain = value;
                         evidence.pending_robust += 1;
                     } else {
@@ -2530,6 +2632,26 @@ pub(crate) fn select(
                         continue;
                     }
                 }
+            }
+            // A conditional comparison must be complete before publishing
+            // an economic target, even when no command can be admitted.
+            evidence.economic_valued += 1;
+            evidence.all_priced.observe(&moments, cut.e.tick);
+            if score.lower > 0. && value > economic_value {
+                economic_value = value;
+                result.economic = Some(candidate.clone());
+                evidence.economic_gain_pico = fixed(value);
+            }
+            // Admission is downstream of pricing. A refused intention
+            // cannot displace an already authorized single-side action.
+            if candidate.plan.commands.len() > c.request_headroom as usize
+                || !quota_admits(c, &candidate.plan, &mut capacity)?
+            {
+                row.0[4] = 2;
+                if let Some(s) = single { evidence.single_illegal[s] += 1; }
+                result.coverage.quota_refused += 1;
+                result.coverage.refused += 1;
+                continue;
             }
             let funding = legal(&candidate, work);
             if let Err(reason) = funding {
@@ -2598,8 +2720,7 @@ pub(crate) fn select(
                     continue;
                 }
             }
-            moments.rate = Some(rate);
-            let interaction = if let [Some(bid_gain), Some(ask_gain)] = standalone_gain {
+            let interaction = if !moments.bounded && let [Some(bid_gain), Some(ask_gain)] = standalone_gain {
                 let delta = moments.both_sent_gain - (bid_gain + ask_gain);
                 if delta.is_finite() {
                     evidence.interaction_counts[if delta < 0. { 0 } else if delta > 0. { 2 } else { 1 }] += 1;
@@ -2607,8 +2728,8 @@ pub(crate) fn select(
                 fixed(delta)
             } else { None };
             let unresolved = score.lower <= 0. && score.upper > 0.;
-            let improves = value > 0. && !unresolved;
-            evidence.positive_cash += u64::from(moments.net_cash > moments.keep_cash);
+            let improves = score.lower > 0. && value > 0.;
+            evidence.positive_cash += u64::from(!moments.bounded && moments.net_cash > moments.keep_cash);
             let positive = moments.net_cash > 0. || moments.net_cash > moments.keep_cash || moments.gain > 0.;
             if positive || evidence.opening.is_some() {
                 let audits = if positive { &mut result.coverage.positive_audits }
@@ -2638,10 +2759,13 @@ pub(crate) fn select(
                     o.omitted_nonpositive += 1;
                 }
             }
+            // Capital efficiency orders optional refinement only. Missing
+            // diagnostics leave the candidate eligible on the common horizon.
+            let rate = moments.rate.unwrap_or(f64::NEG_INFINITY);
             if let Some(slot) = priced_rate.get_mut(index) { *slot = rate; }
             let values = [moments.net_cash, value].map(|v| (v * 1e12).round());
-            row.1 = values.iter()
-                .all(|v| v.is_finite() && v.abs() < i64::MAX as f64)
+            row.1 = (!moments.bounded && values.iter()
+                .all(|v| v.is_finite() && v.abs() < i64::MAX as f64))
                 .then(|| values.map(|v| v as i64));
             if improves {
                 row.0[4] = 9;
@@ -2670,8 +2794,8 @@ pub(crate) fn select(
                             -moments.fees_paid,
                             -moments.release_cost,
                         ].map(|v| (v * 1e9).round());
-                        result.coverage.rejected_opening_nano = scaled.iter()
-                            .all(|v| v.abs() < i64::MAX as f64)
+                        result.coverage.rejected_opening_nano = (!moments.bounded && scaled.iter()
+                            .all(|v| v.abs() < i64::MAX as f64))
                             .then(|| scaled.map(|v| v as i64));
                     }
                     if result.choice.is_none() { record_moments(evidence, &moments); }
@@ -2715,18 +2839,18 @@ pub(crate) fn select(
                 result.coverage.pair_positive_mixed += u64::from(improves);
             }
             if !improves { continue; }
-            let turnover = moments.maker_notional;
+            let turnover = if moments.bounded { 0. } else { moments.maker_notional };
             let duration = (!moments.unobserved_service.contains(&true)
                 && moments.inventory_lot_seconds.is_finite()).then_some(moments.inventory_lot_seconds);
             let v = Valued { candidate, score };
-            if rate > best_value
-                || (rate == best_value
+            if value > best_value
+                || (value == best_value
                     && (duration.zip(inventory_time).is_some_and(|(t,prev)| t < prev)
                         || (duration == inventory_time
                             && c.volume_rate.is_some_and(|v| v > 0.)
                             && volume.is_finite() && turnover.is_finite() && turnover > volume)))
             {
-                best_value = rate;
+                best_value = value;
                 winning = Some((a, moments));
                 evidence.funding = funding.ok().flatten();
                 inventory_time = duration;
@@ -2740,14 +2864,14 @@ pub(crate) fn select(
                         audit
                     }));
                 record_moments(evidence, &moments);
-                result.diagnostics = [
+                result.diagnostics = (!moments.bounded && [
                     turnover,
                     moments.waiting,
                     moments.exposure,
                     moments.remaining,
                 ]
                 .iter()
-                .all(|v| v.is_finite() && *v >= 0.)
+                .all(|v| v.is_finite() && *v >= 0.))
                 .then_some(super::select::QuoteDiagnostics {
                     maker_notional: turnover,
                     release_wait_seconds: moments.waiting,
@@ -2805,7 +2929,7 @@ pub(crate) fn select(
                     if n > leg.n { v.checked_sub(at) } else { at.checked_sub(v) }
                 };
                 audit.adjacent_lots = Some(n);
-                audit.delta_cash_pico = delta(cash, chosen.net_cash);
+                if !chosen.bounded { audit.delta_cash_pico = delta(cash, chosen.net_cash); }
                 audit.delta_utility_pico = delta(gain, chosen.gain);
             }
         }
@@ -2868,10 +2992,11 @@ pub(crate) fn forecasts(
     let applied = cut.tilt;
     cut.tilt = [0.; 2];
     // Only placements use the operation-specific odds adjustment.
-    let unchanged = applied == cut.tilt
+    let unchanged = cut.q.association == [0.;9] && applied == cut.tilt
         && (0..2).all(|s| {
             cut.placement_shift[s] == 0. || a[s].is_none_or(|p| p.new.is_none())
         });
+    cut.q.association = [0.;9];
     cut.placement_shift = [0.; 2];
     let base = if unchanged {
         Some(score)
@@ -2915,6 +3040,10 @@ pub(crate) fn forecasts(
         o.corrected = Some(moments(&score, applied));
     }
     outcome.joint = (orders.len() == 2).then_some(JointFillForecast {
+        installed_public: base.and_then(|v| {
+            let mass = v.installed.iter().sum::<f64>();
+            (mass>0. && mass.is_finite()).then(||v.installed.map(|p|p/mass))
+        }),
         probability: score.joint.clamp(0., 1.),
         lots: score.cross,
         error: 0.,

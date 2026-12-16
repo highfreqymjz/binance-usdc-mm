@@ -254,6 +254,7 @@ fn bit(gap: Gap) -> u32 {
 /// What held between two observations.
 #[derive(Clone, Copy, Default)]
 struct Held {
+    economic_dual: Option<bool>,
     desired_dual: Option<bool>,
     desired_until_ns: u64,
     authorized: bool,
@@ -436,6 +437,10 @@ struct Totals {
     no_resting_ns: u64,
     // Disjoint wall-time cells (bid, ask, positive applied decision).
     dual_by_position: BTreeMap<(bool, &'static str, &'static str, Option<bool>), u64>,
+    economic_known_ns: u64,
+    economic_dual_ns: u64,
+    economic_dual_without_desired_ns: u64,
+    desired_dual_without_resting_ns: u64,
     desired_dual_ns: u64,
     desired_known_ns: u64,
     joint_quotes: BTreeMap<(&'static str,&'static str,bool),u64>,
@@ -707,6 +712,18 @@ impl Totals {
             let key = (held.position_abs != 0, state(BID), state(ASK), held.desired_dual);
             let duration = self.dual_by_position.entry(key).or_default();
             *duration = duration.saturating_add(dt);
+            if held.economic_dual.is_some() {
+                self.economic_known_ns = self.economic_known_ns.saturating_add(dt);
+            }
+            if held.economic_dual == Some(true) {
+                self.economic_dual_ns = self.economic_dual_ns.saturating_add(dt);
+                if held.desired_dual != Some(true) {
+                    self.economic_dual_without_desired_ns = self.economic_dual_without_desired_ns.saturating_add(dt);
+                }
+            }
+            if held.desired_dual == Some(true) && held.quotes != [Quote::Resting;2] {
+                self.desired_dual_without_resting_ns = self.desired_dual_without_resting_ns.saturating_add(dt);
+            }
             if let Some(dual) = held.desired_dual {
                 self.desired_known_ns = self.desired_known_ns.saturating_add(dt);
                 if dual { self.desired_dual_ns = self.desired_dual_ns.saturating_add(dt); }
@@ -765,6 +782,10 @@ impl Totals {
         let both = self.both_resting_ns;
         let any = both.saturating_add(self.single_resting_ns);
         for (key,n,d) in [
+            ("economic_known_authorized_ppm",self.economic_known_ns,self.authorized_ns),
+            ("economic_dual_authorized_ppm",self.economic_dual_ns,self.authorized_ns),
+            ("desired_known_authorized_ppm",self.desired_known_ns,self.authorized_ns),
+            ("desired_dual_authorized_ppm",self.desired_dual_ns,self.authorized_ns),
             ("desired_dual_ppm",self.desired_dual_ns,self.desired_known_ns),
             ("both_resting_ppm",both,self.authorized_ns),
             ("single_resting_ppm",self.single_resting_ns,self.authorized_ns),
@@ -939,6 +960,10 @@ impl Totals {
         put("reverse_refill_count", i128::from(self.reverse_refill_count));
         put("reverse_closed_before_refill", i128::from(self.reverse_closed_before_refill));
         put("pair_funding_refused", i128::from(self.pair_funding_refused));
+        put("economic_known_ns",i128::from(self.economic_known_ns));
+        put("economic_dual_ns",i128::from(self.economic_dual_ns));
+        put("economic_dual_without_desired_ns",i128::from(self.economic_dual_without_desired_ns));
+        put("desired_dual_without_resting_ns",i128::from(self.desired_dual_without_resting_ns));
         put("desired_dual_ns",i128::from(self.desired_dual_ns));
         put("desired_known_ns",i128::from(self.desired_known_ns));
         put("both_resting_ns", i128::from(self.both_resting_ns));
@@ -1533,9 +1558,9 @@ impl OperatingMetrics {
         let valid = held.desired_until_ns.saturating_sub(self.last_ns).min(dt);
         self.last_ns = now_ns;
         self.each(|totals| {
-            if held.desired_dual.is_some() && valid < dt {
+            if (held.desired_dual.is_some() || held.economic_dual.is_some()) && valid < dt {
                 totals.accrue(&held, valid);
-                totals.accrue(&Held { desired_dual: None, ..held }, dt - valid);
+                totals.accrue(&Held { economic_dual: None, desired_dual: None, ..held }, dt - valid);
             } else {
                 totals.accrue(&held, dt);
             }
@@ -1974,7 +1999,13 @@ impl OperatingMetrics {
             let prior = self.position;
             let mut fills = 0usize;
             for trade in &batch.trades {
-                let fill = state.ledger.recorded_trade(trade.trade_id);
+                let fill = match state.ledger.lookup_trade(trade.trade_id) {
+                    Ok(fill) => fill,
+                    Err(_) => {
+                        self.each(|totals| totals.booking_read_errors += 1);
+                        None
+                    }
+                };
                 // Local observation immediately preceding the booking batch.
                 // Never infer exchange-time queue priority from this flag.
                 let reverse = fill.as_ref().filter(|_| trade.newly_booked && self.held.authorized)
@@ -2365,6 +2396,15 @@ impl OperatingMetrics {
                 })));
         }
         self.held = Held {
+            // A Keep seed alone is not a completed valuation. Record
+            // pre-admission intent only after a real comparison.
+            economic_dual: state.last_decision.as_ref()
+                .filter(|r| r.review_ns > now_ns && state.protective_cancel_ttl_ns.is_none()
+                    && state.halted.is_empty())
+                .and_then(|r| r.decision.live_scan.as_ref())
+                .filter(|scan| scan.evidence.economic_valued > 0)
+                .and_then(|scan| scan.evidence.economic_quotes)
+                .map(|quotes| quotes.iter().all(Option::is_some)),
             desired_until_ns: state.last_decision.as_ref().map_or(0, |r| r.review_ns),
             desired_dual: state.last_decision.as_ref()
                 .filter(|r| r.review_ns > now_ns && state.protective_cancel_ttl_ns.is_none()
@@ -3103,7 +3143,7 @@ fn continuous_coverage_and_economics_use_matching_units() {
 #[test]
 fn dual_time_partitions_authorized_intervals_once() {
     let mut t = Totals::default();
-    let mut h = Held { desired_dual: Some(true), quotes: [Quote::Resting, Quote::Changing],
+    let mut h = Held { economic_dual: Some(true), desired_dual: Some(true), quotes: [Quote::Resting, Quote::Changing],
         ..Held::default() };
     t.accrue(&h, 17);
     h.authorized = true;
@@ -3114,6 +3154,9 @@ fn dual_time_partitions_authorized_intervals_once() {
     h.desired_dual = None;
     h.quotes = [Quote::Empty;2];
     t.accrue(&h, 7);
+    assert_eq!((t.economic_known_ns,t.economic_dual_ns), (15,15));
+    assert_eq!(t.economic_dual_without_desired_ns,7);
+    assert_eq!(t.desired_dual_without_resting_ns,5);
     assert_eq!(t.dual_by_position.values().sum::<u64>(), 15);
     assert_eq!(t.dual_by_position[&(false, "changing", "resting", Some(true))], 5);
     assert_eq!((t.desired_dual_ns,t.desired_known_ns,t.both_resting_ns), (8,8,3));

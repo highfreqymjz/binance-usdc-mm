@@ -600,7 +600,7 @@ pub struct DecisionRecord {
     /// The plan the chosen candidate prepares; empty for Keep, Unknown or a
     /// session without send authorization.
     pub plan: Plan,
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "crate::required_option")]
     pub certificate: Option<DecisionCertificate>,
     /// When the decision lapses: the end of its cut's market applicability
     /// or a calendar node (`State::decide`).
@@ -619,7 +619,7 @@ pub struct DecisionRecord {
     pub working_transition_cut: Option<String>,
     /// The sequence of the `ServiceIdentity` record of the run that decided:
     /// the source and the approved configuration it was decided under.
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "crate::required_option")]
     pub service_identity_sequence: Option<u64>,
 }
 impl DecisionRecord {
@@ -643,7 +643,7 @@ pub struct PublicTradeBridge {
     pub from_sequence: u64,
     /// Last eviction in this observation origin. A preceding origin is
     /// represented by the stationary prehistory, never a truncated suffix.
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "crate::required_option")]
     pub prior_receive_ns: Option<u64>,
     /// (state sequence when applied, trade), oldest first.
     pub trades: imbl::Vector<(u64, crate::facts::PublicTrade)>,
@@ -772,7 +772,7 @@ pub struct TerminalReport {
     pub total: i64,
     pub filled: i64,
     pub status: String,
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "crate::required_option")]
     pub receipt: Option<Receipt>,
     pub evidence: String,
     /// Exchange time of a native zero cumulative Cancel or Expire report.
@@ -992,7 +992,7 @@ pub enum EventOf<C, M, D, R, F> {
     InstallModel {
         model: M,
         now_ns: u64,
-        #[serde(deserialize_with = "required_option")]
+        #[serde(deserialize_with = "crate::required_option")]
         memory_cut: Option<u64>,
         cuts_verified: bool,
     },
@@ -1002,7 +1002,7 @@ pub enum EventOf<C, M, D, R, F> {
     /// is unresolved.
     RetireModel {
         reason: String,
-        #[serde(deserialize_with = "required_option")]
+        #[serde(deserialize_with = "crate::required_option")]
         replacement_market: Option<ReplacementMarket>,
         now_ns: u64,
     },
@@ -1241,13 +1241,6 @@ pub const MARGIN_CROSSING_HALT: &str = "margin_buffer_crossed";
 pub const MARGIN_COVERAGE_HALT: &str = "margin_coverage_insufficient";
 /// Real facts remain committed when a derived risk amount is unrepresentable.
 pub const RISK_NUMERIC_HALT: &str = "risk_numeric_unavailable";
-fn required_option<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Option::<T>::deserialize(deserializer)
-}
 /// Conditional (algo) orders of the symbol are open at the venue: no new
 /// risk until a reconciliation sees none.
 pub const CONDITIONAL_ORDERS_HALT: &str = "conditional_orders_open";
@@ -1602,42 +1595,42 @@ where D: serde::Deserializer<'de>, T: Deserialize<'de> + Default {
 #[serde(deny_unknown_fields)]
 pub struct State {
     /// Cleared by every subsequent mutation, including restart.
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "crate::required_option")]
     pub service_stop: Option<ServiceStop>,
     /// Consumed from the final record of the preceding run by Restart.
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "crate::required_option")]
     pub previous_service_stop: Option<ServiceStop>,
     /// The identity of the running service (`Event::ServiceIdentity`).
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "crate::required_option")]
     pub service_identity: Option<ServiceIdentity>,
     pub source_epochs: BTreeMap<String, u64>,
     pub public_sources: imbl::OrdMap<String, crate::input::PublicCursor>,
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "crate::required_option")]
     pub funding_forecast: Option<crate::facts::FundingForecast>,
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "crate::required_option")]
     pub funding_history: Option<crate::facts::FundingHistory>,
     pub authority_sources: BTreeMap<String, crate::input::AuthorityObservation>,
     pub authority_faults: BTreeMap<String, String>,
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "crate::required_option")]
     pub reference_price: Option<crate::facts::OfficialMark>,
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "crate::required_option")]
     pub official_mark: Option<crate::facts::OfficialMark>,
     pub last_service_id: u64,
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "crate::required_option")]
     pub model_fault: Option<String>,
     /// Why filtering/decisions are unavailable; no elapsed wait clears this.
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "crate::required_option")]
     pub model_unavailable: Option<String>,
     /// Trained market law authenticated before retiring the prior basis.
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "crate::required_option")]
     pub replacement_market: Option<ReplacementMarket>,
     /// Durable count of available -> unavailable transitions in this WAL.
     pub model_outages: u64,
     /// Clock the installed model's market state was formed at.
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "crate::required_option")]
     pub model_since_ns: Option<u64>,
     pub services: imbl::OrdMap<u64, crate::service::Record>,
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "crate::required_option")]
     pub adapter_binding: Option<String>,
     /// Shared: Core copies its state for every transaction and the
     /// configuration changes only when the contract is replaced.
@@ -1675,20 +1668,20 @@ pub struct State {
     /// Derived from the durable command table. A decoded checkpoint rebuilds it once.
     #[serde(skip)]
     pending_command_index: OnceLock<PendingCommandIndex>,
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "crate::required_option")]
     pub health: Option<AccountHealth>,
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "crate::required_option")]
     pub system_health: Option<crate::health::SystemHealth>,
     /// WAL-ordered budget for new K8 samples. None: no budget granted yet,
     /// sampling paused.
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "crate::required_option")]
     calibration_index_budget: Option<u32>,
     /// The installed released model (final design §10): shared, immutable.
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "crate::required_option")]
     pub model: Option<Arc<Model>>,
     /// The public market state under the installed model: analytic Hawkes
     /// memory, covariates and coverage (`MarketState::apply`).
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "crate::required_option")]
     pub market: Option<Arc<MarketState>>,
     #[serde(skip)]
     market_inputs: Option<MarketInputs>,
@@ -1698,22 +1691,22 @@ pub struct State {
     #[serde(skip)]
     execution_inputs: Option<ExecutionInputs>,
     /// The immutable control snapshot the decisions read (final design §11).
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "crate::required_option")]
     pub control: Option<Arc<ControlSnapshot>>,
     model_cuts_verified: bool,
     control_cuts_verified: bool,
     /// Public training and scoring cuts from the latest verified installation.
     /// They are retained independently of the active model and control rights.
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "crate::required_option")]
     market_cut_receipt: Option<MarketCutReceipt>,
     /// The preceding receipt, kept during the handoff between model publications.
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "crate::required_option")]
     previous_market_cut_receipt: Option<MarketCutReceipt>,
     /// Publication time of the most recently withdrawn control snapshot.
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "crate::required_option")]
     control_withdrawn_through_ns: Option<u64>,
     /// The last committed decision and the review it is held to.
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "crate::required_option")]
     pub last_decision: Option<Arc<DecisionRecord>>,
     /// Coordinates only, rebuilt on a live scan. No checkpoint or WAL warm start.
     #[serde(skip)]
@@ -1727,7 +1720,7 @@ pub struct State {
     /// model whose exponential basis, mark maps and channel identities are
     /// the same (final design §11): only the baseline, excitation weights or
     /// mark law changed, so the memory is reused and no warm-up is repeated.
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "crate::required_option")]
     pub carried_memory: Option<CarriedMemory>,
     /// Accepted public trades since the last history origin. Retained
     /// across covered basis changes, with an explicit evicted prefix.
@@ -1735,7 +1728,7 @@ pub struct State {
     /// Configured protective cancel lifetime, committed before evaluating actions.
     pub feedback_cancel_ttl_ns: u64,
     /// Durable cancel obligation retained across receipts and process restart.
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "crate::required_option")]
     pub protective_cancel_ttl_ns: Option<u64>,
     /// Live diagnostics only. Never used for authorization or recovery.
     #[serde(skip)]
@@ -1747,7 +1740,7 @@ pub struct State {
     /// the decision's Model epoch (`EpochTrace::model_install`). Bound by
     /// the writer and by replay once that record joined the chain; cleared
     /// with the model.
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "crate::required_option")]
     pub model_install: Option<crate::control::model::Watermark>,
     pub safety: crate::safety::Safety,
     /// The venue sweep of the current stop (final design §13.2: freeze new
@@ -1760,18 +1753,18 @@ pub struct State {
     pub clock_ns: u64,
     pub source_sequences: imbl::OrdMap<String, (u64, String)>,
     pub source_receive_ns: imbl::OrdMap<String, u64>,
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "crate::required_option")]
     pub recovery: Option<crate::recovery::Report>,
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "crate::required_option")]
     pub handback_sequence: Option<u64>,
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "crate::required_option")]
     pub operating_opening: Option<OperatingOpening>,
     pub operating_ledger: crate::operating_ledger::OperatingLedger,
     pub transport_evidence: imbl::OrdMap<u64, String>,
     pub requests: crate::request_budget::ManagedRequests,
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "crate::required_option")]
     pub last_public_trade: Option<crate::facts::PublicTrade>,
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "crate::required_option")]
     pub last_ticker: Option<crate::facts::Ticker>,
     /// The ledger position agreed with a complete account snapshot and no
     /// trip, timeout, restart or rule change has cast doubt on it since.
@@ -1855,7 +1848,7 @@ impl OperatingOpening {
 pub struct OperatingMark {
     pub price_atoms: i64,
     pub receive_ns: u64,
-    #[serde(deserialize_with = "required_option")]
+    #[serde(deserialize_with = "crate::required_option")]
     pub residual: Option<crate::facts::SubAtoms>,
 }
 
@@ -2017,15 +2010,19 @@ fn book_execution(ledger: &mut Ledger, config: &mut Arc<Config>, trade: Trade) -
     Ok(delta)
 }
 
-/// A subset of the previously funded execution tree. It can establish
-/// retention of one existing generation only. Never a health grant, never
-/// usable for Prepare, Attempt, renewal, or a replacement. Process-local:
-/// recovery has to establish a new authoritative account cut.
-#[derive(Clone)]
-pub struct RetainedPrefix {
+#[derive(Clone,Copy,PartialEq,Eq)]
+struct FundedLeg {
     order: OrderKey,
     price: i64,
     remaining: i64,
+}
+
+/// Process-local proof for exactly the outstanding portfolio. No
+/// preparation, dispatch, renewal or release of margin can use it.
+#[derive(Clone)]
+pub struct FundedPortfolio {
+    legs: [Option<FundedLeg>;2],
+    endpoints: (i64,i64),
     position: i64,
     cash: (i128,i128),
     until: u64,
@@ -2037,19 +2034,18 @@ pub struct RetainedPrefix {
     cash_count: usize,
 }
 
-impl RetainedPrefix {
+impl FundedPortfolio {
     pub fn expires_ns(&self) -> u64 { self.until }
 }
 
 impl State {
-    /// A funded full opening and its reducing sibling, or partial service
-    /// on a sole pure unwind. Both are subsets of the prefix risk tree
-    /// checked immediately before booking. No released margin is credited.
-    pub fn funded_remainder(&self, frame: &crate::input::Frame, now: u64) -> Option<RetainedPrefix> {
+    /// Freeze all original liabilities, then consume this exact trade once.
+    /// No new combinations of price, quantity or generation are reachable.
+    pub fn funded_remainder(&self, frame: &crate::input::Frame, now: u64) -> Option<FundedPortfolio> {
         use crate::input::Fact;
         let flat = self.ledger.position == 0;
         if frame.source != "private/ORDER_TRADE_UPDATE"
-            || self.active_orders().len() != if flat { 2 } else { 1 }
+            || !(1..=2).contains(&self.active_orders().len())
             || self.pending_commands().next().is_some() || self.protective_cancel_ttl_ns.is_some()
             || !self.authority_faults.is_empty() || !self.safety.armed()
         { return None; }
@@ -2063,21 +2059,15 @@ impl State {
             || old.order.pending != Pending::None || self.ledger.lookup_trade(t.id).ok()?.is_some()
         { return None; }
         let position = self.ledger.position.checked_add(t.side.checked_mul(t.quantity)?)?;
-        let (other, reverse, n) = if flat {
+        if t.execution_ms.is_none() || t.quantity>old.order.remaining_bound() {return None;}
+        if t.quantity==old.order.remaining_bound() {
             let [Fact::OrderTerminal { order, total, filled, status, receipt: None, transaction_ms }] = rest
                 else { return None };
             if order.id != *id || order.generation != *g || status != "FILLED"
-                || *total != old.order.total || filled != total || t.quantity != old.order.remaining_bound()
-                || transaction_ms.is_none() || *transaction_ms != t.execution_ms { return None; }
-            let (&other, reverse) = self.active_orders().find(|(key,_)| **key != *id)?;
-            (other,reverse,reverse.order.remaining_bound())
-        } else {
-            if !rest.is_empty() || t.side != -self.ledger.position.signum() { return None; }
-            (*id,old,old.order.remaining_bound().checked_sub(t.quantity)?)
-        };
-        let endpoint = position.checked_add(reverse.order.side.checked_mul(n)?)?;
-        if n <= 0 || reverse.reduce_only || reverse.order.pending != Pending::None
-            || !only_unwinds(position,position.min(endpoint),position.max(endpoint)) { return None; }
+                || *total != old.order.total || filled != total || *transaction_ms != t.execution_ms {
+                return None;
+            }
+        } else if !rest.is_empty() {return None;}
         let contract = &self.config.contract;
         let health = self.healthy(now).ok()?;
         // A reconciled flat isolated account has no position row. Its
@@ -2085,20 +2075,51 @@ impl State {
         if health.expired(now) || health.position_equity.is_none()
             || (flat && health.position_equity != Some(0))
             || (!flat && health.isolated_account.is_none())
-            || contract.execution_fee_reserve(reverse.price,n,false,now).ok()? != 0
         { return None; }
         let [lo,hi] = self.risk_marks(health).ok()?;
-        if (position > 0 && reverse.price < hi.max(t.price))
-            || (position < 0 && reverse.price > lo.min(t.price)) { return None; }
+        let mut legs=[None;2];
+        let (mut low,mut high)=(position,position);
+        let mut booked=false;
+        for (&key,o) in self.active_orders() {
+            if o.order.pending!=Pending::None || o.reduce_only || !matches!(o.order.side,-1|1) {return None;}
+            let mut remaining=o.order.remaining_bound();
+            if key==*id {
+                booked=true;
+                remaining=remaining.checked_sub(t.quantity)?;
+                if remaining==0 {continue;}
+            }
+            if remaining<=0 || contract.execution_fee_reserve(o.price,remaining,false,now).ok()?!=0 {return None;}
+            let leg=FundedLeg{order:OrderKey{id:key,generation:o.generation},price:o.price,remaining};
+            if legs[usize::from(o.order.side<0)].replace(leg).is_some() {return None;}
+            if o.order.side>0 {high=high.checked_add(remaining)?;}
+            else {low=low.checked_sub(remaining)?;}
+        }
+        if !booked || legs==[None,None] {return None;}
+        // A mixture capable of increasing risk must remain maker-favourable
+        // throughout the original mark band, including the booked trade.
+        let reducing=only_unwinds(position,low,high);
+        if !reducing && ((t.side>0 && t.price>lo)||(t.side<0 && t.price<hi)) {return None;}
+        if legs[0].is_some_and(|b| b.price>lo || (position<0 && b.price>t.price))
+            || legs[1].is_some_and(|a| a.price<hi || (position>0 && a.price<t.price))
+            || matches!(legs,[Some(b),Some(a)] if b.price>=a.price) {return None;}
         let until = self.renewal_health_deadline(now,0,true).ok()??
             .min(self.current_mark_until_ns(now)?).min(self.current_depth_until_ns(now)?)
             .min(self.current_inventory_funding(now).ok()?.2.0);
-        self.check_risk(now).ok()?;
+        let obligations=self.execution_obligations().ok()?;
+        let active=Obligations::of(&obligations);
+        self.model.as_ref()?;
+        let cut=self.risk_cut(now,ExitDepth::default()).ok()?;
+        let prior=self.check_risk_at(&cut,now,active,self.active_orders().len()).ok()?;
+        let [before_min,before_max]=prior.reachable_atoms;
+        let gross=i64::try_from(i128::from(high)-i128::from(low)+i128::from(position).abs()).ok()?;
+        if low<before_min || high>before_max || gross>prior.gross_atoms
+            || margin_reserve_atoms(gross,position,low,high)?>prior.reserved_atoms {
+            return None;
+        }
         let (cash,scale) = self.ledger.exact_cash_ratio(contract.money_decimals).ok()?;
         let cost = contract.notional(t.price,t.quantity).ok()?.checked_mul(scale)?.checked_mul(i128::from(t.side))?;
-        Some(RetainedPrefix {
-            order: OrderKey { id: other, generation: reverse.generation },
-            price: reverse.price, remaining: n, position,
+        Some(FundedPortfolio {
+            legs, endpoints:(low,high), position,
             cash: (cash.checked_sub(cost)?,scale), until,
             epoch: self.book.epoch, sequence: self.book.sequence,
             mark_ns: self.official_mark.as_ref()?.receive_ns, config: self.config.clone(),
@@ -2106,7 +2127,7 @@ impl State {
         })
     }
 
-    pub fn retains_funded_remainder(&self, p: &RetainedPrefix, now: u64) -> bool {
+    pub fn retains_funded_remainder(&self, p: &FundedPortfolio, now: u64) -> bool {
         let Some(feeds) = &self.system_health else { return false };
         let mut safety = self.safety.clone();
         if safety.tick(now / 1_000_000).is_err() || !safety.armed() || safety.renewal_needed()
@@ -2121,13 +2142,28 @@ impl State {
             || self.official_mark.as_ref().map(|m| m.receive_ns) != Some(p.mark_ns)
             || !Arc::ptr_eq(&self.config,&p.config) || self.ledger.position != p.position
             || self.ledger.trade_count() != p.booking_count || self.ledger.cash_event_count() != p.cash_count
-            || self.ledger.missing_fees() != 0 || self.active_orders().len() != 1
+            || self.ledger.missing_fees() != 0 || self.active_orders().len() != p.legs.iter().flatten().count()
             || self.ledger.exact_cash_ratio(self.config.contract.money_decimals).ok() != Some(p.cash)
-            || self.config.contract.execution_fee_reserve(p.price,p.remaining,false,now).ok() != Some(0)
         { return false; }
-        self.active_orders().any(|(&id,o)| id == p.order.id && o.generation == p.order.generation
-            && o.price == p.price && o.order.pending == Pending::None && !o.reduce_only
-            && o.order.side == -p.position.signum() && o.order.remaining_bound() == p.remaining)
+        let mut seen=[false;2];
+        let mut endpoints=(p.position,p.position);
+        for (&id,o) in self.active_orders() {
+            let s=usize::from(o.order.side<0);
+            let Some(leg)=p.legs[s] else {return false};
+            if std::mem::replace(&mut seen[s],true) || !matches!(o.order.side,-1|1)
+                || id!=leg.order.id || o.generation!=leg.order.generation || o.price!=leg.price
+                || o.order.pending!=Pending::None || o.reduce_only || o.order.remaining_bound()!=leg.remaining
+                || self.config.contract.execution_fee_reserve(leg.price,leg.remaining,false,now).ok()!=Some(0)
+            {return false;}
+            if s==0 {
+                let Some(high)=endpoints.1.checked_add(leg.remaining) else {return false};
+                endpoints.1=high;
+            } else {
+                let Some(low)=endpoints.0.checked_sub(leg.remaining) else {return false};
+                endpoints.0=low;
+            }
+        }
+        endpoints==p.endpoints && seen==p.legs.map(|v|v.is_some())
     }
 }
 
@@ -7717,7 +7753,7 @@ impl State {
                     ..
                 } => {
                     if frame.source == "private/history"
-                        && self.ledger.recorded_cash(id) == Some((*delta, *residual, *capital))
+                        && self.ledger.lookup_cash(id)? == Some((*delta, *residual, *capital))
                     {
                         // The historical row still supplies the native income
                         // time to the observer. The ledger already has its cash.

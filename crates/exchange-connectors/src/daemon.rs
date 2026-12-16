@@ -252,9 +252,7 @@ fn record_decisions(
                             "track_present": order.queue_track.is_some(),
                         }))
                     }).collect::<Vec<_>>();
-                    runlog.emit(Log::new(Category::Operating, Reason::CommandForecast)
-                        .wal_seq(note.wal_sequence).state_sequence(note.sequence)
-                        .diagnostic(json!({
+                    let mut forecast = json!({
                             "qualification": record.decision.economic_qualification,
                             "cancel_filter": cancel_filter,
                             "cut_ns": note.cut_ns,
@@ -296,7 +294,16 @@ fn record_decisions(
                                 "additional_funding_atoms": f.additional_funding_atoms.to_string()
                             })),
                             "winner": scan.and_then(|x| x.winner.as_ref())
-                        })));
+                    });
+                    forecast["pricing"] = scan.map(|x| json!({
+                        "fair_microticks": x.evidence.fair_microticks,
+                        "variance_ticks2_x1e6": x.evidence.variance_microticks_squared,
+                        "reservation_microticks": x.evidence.reservation_microticks,
+                        "economic_valued": x.evidence.economic_valued
+                    })).unwrap_or_default();
+                    runlog.emit(Log::new(Category::Operating, Reason::CommandForecast)
+                        .wal_seq(note.wal_sequence).state_sequence(note.sequence)
+                        .diagnostic(forecast));
                 }
                 runlog.emit(
                     log(Reason::DecisionTaken)

@@ -2365,13 +2365,11 @@ impl ZeroTimeObservation {
         let cash = |state: &State| state.ledger.exact_trading_cash_ratio(state.config.contract.money_decimals)
             .ok().map(|(cash, _)| cash);
         let booked_cash = cash(before).zip(cash(after)).and_then(|(start, end)| end.checked_sub(start));
-        let mut funding_cash_ids = before.ledger.new_cash_ids(&after.ledger).filter(|id| {
-            mm_core::input::is_funding_cash_identity(id)
-                && after.ledger.recorded_cash(id).is_some_and(|(_, _, capital)| !capital)
+        let mut funding = before.ledger.new_cash_rows(&after.ledger).filter(|(id, _, _, capital)| {
+            !*capital && mm_core::input::is_funding_cash_identity(id)
         }).peekable();
-        let funding_booked = funding_cash_ids.peek().is_some();
-        let booked_funding = funding_cash_ids.try_fold(0i128, |total, id| {
-            let (atoms, residual, _) = after.ledger.recorded_cash(id)?;
+        let funding_booked = funding.peek().is_some();
+        let booked_funding = funding.try_fold(0i128, |total, (_, atoms, residual, _)| {
             let scale = mm_core::RESIDUAL_DECIMALS.checked_sub(after.config.contract.money_decimals)?;
             let amount = atoms.checked_mul(10i128.pow(u32::from(scale)))?.checked_add(residual)?;
             total.checked_add(amount)

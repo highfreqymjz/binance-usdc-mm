@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 // Exact spread matching precedes the kernel. Cross-spread correlation
 // must never dilute a feature inside an already matched spread.
 const SPREAD: usize = 5;
-const KERNEL: [usize; D - 1] = [0, 1, 2, 3, 4, 6];
+const KERNEL: [usize; D - 1] = [0, 1, 2, 3, 4, 6, 7, 8, 9];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

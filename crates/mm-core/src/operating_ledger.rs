@@ -521,13 +521,8 @@ impl<'a> FrameBookings<'a> {
     pub fn cash(&self) -> impl Iterator<Item = Result<CashBooking>> + '_ {
         self.before
             .ledger
-            .new_cash_ids(&self.after.ledger)
-            .map(|id| {
-                let (delta, residual, capital) = self
-                    .after
-                    .ledger
-                    .recorded_cash(id)
-                    .ok_or("booked cash identity missing")?;
+            .new_cash_rows(&self.after.ledger)
+            .map(|(id, delta, residual, capital)| {
                 let reported_income_ms = self.facts.iter().find_map(|fact| match fact {
                     Fact::Cash {
                         id: fact_id,

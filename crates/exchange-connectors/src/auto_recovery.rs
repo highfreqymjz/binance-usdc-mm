@@ -1553,7 +1553,7 @@ impl Refresh {
                 && after.get(key) == Some(&n)
                 && before.iter().all(|(k,v)| k == key || after.get(k) == Some(v))
                 && after.keys().all(|k| k == key || before.contains_key(k))
-                && let Some(packet) = session.paired_delta(n)
+                && let Some(packet) = session.paired_delta(state,n)
                 && let Some(account) = self.account.observed.as_ref()
                 && binance_account::matches_observation(session.binding(), state, packet, account).is_ok_and(|v| v)
                 && let Some((_,hash)) = state.source_sequences.get(key)
@@ -1732,6 +1732,24 @@ impl Refresh {
                 }
                 let observed = self.account.observed.as_ref().ok_or("account absent")?;
                 self.stage = RefreshStage::Done;
+                // Require the same booking and cash lineage at commit. A
+                // delta may have preceded the reads or joined in flight.
+                // Neither ordering releases frozen margin before comparison.
+                let delta = before.get("private/ACCOUNT_UPDATE")
+                    .and_then(|&n| session.paired_delta(engine.state(),n));
+                if self.delta_joined && delta.is_none() {
+                    return Ok(RefreshProgress::Retry);
+                }
+                if let Some(packet) = delta {
+                    if !binance_account::matches_observation(binding,engine.state(),packet,observed)? {
+                        return Self::escalate(engine,"private funds differ from account cut".into());
+                    }
+                    if !self.delta_joined {
+                        let (_,hash) = engine.state().source_sequences.get("private/ACCOUNT_UPDATE")
+                            .ok_or("missing corroborated private cursor")?;
+                        self.hashes.push(hash.clone());
+                    }
+                }
                 // snapshot checks namespace, ownership and duplicate IDs once.
                 // Retain the source hashes for the independent grant digest below.
                 let mut hashes = self.hashes.clone();
@@ -1829,8 +1847,8 @@ impl Refresh {
                         private_until,
                     },
                 )?;
-                // No account cursor changed across these reads. Their
-                // balance, position and open orders agree with the ledger.
+                // Every included cursor is fenced. Funds, position and
+                // order liabilities passed the same reconciliation.
                 session.account_reconciled();
                 return Ok(RefreshProgress::Renewed);
             }

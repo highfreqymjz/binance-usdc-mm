@@ -24,6 +24,30 @@ pub(crate) fn quote_read_only() -> bool {
     *DISABLED.get_or_init(|| std::env::var_os("MM_QUOTE_READ_ONLY").is_some())
 }
 
+#[derive(Clone,Copy)]
+struct BookingCut {
+    transaction_ms: u64,
+    booking: u64,
+    position: i64,
+    trade: u64,
+    cash_events: usize,
+}
+
+impl BookingCut {
+    fn current(self, state: &mm_core::engine::State) -> bool {
+        state.operating_ledger.last_booking_sequence() == Some(self.booking)
+            && state.ledger.position == self.position && state.position_confirmed
+            && state.ledger.cash_event_count() == self.cash_events
+            && state.ledger.missing_fees() == 0 && state.health.is_none()
+            && state.halted.is_empty() && state.authority_faults.is_empty()
+            && state.unsettled_terminal_reports().next().is_none()
+            && state.ledger.lookup_trade(self.trade).is_ok_and(|row| row.is_some_and(|t|
+                t.execution_ms == Some(self.transaction_ms) && t.fee.is_some()
+                && t.managed_order_id.is_some() && t.managed_order_generation.is_some()
+                && t.maker == Some(true) && t.forced_close_reason.is_none()))
+    }
+}
+
 #[derive(Clone)]
 pub struct Session {
     binding: Binding,
@@ -39,10 +63,10 @@ pub struct Session {
     market: MarketAdapter,
     /// An order-caused ACCOUNT_UPDATE that arrived before its fill was
     /// fully booked, corroborated once it is.
-    deferred_account: Option<private::AccountUpdate>,
-    own_execution_ms: Option<u64>,
-    paired_delta: Option<(u64, private::AccountUpdate)>,
-    retained: RefCell<Option<mm_core::engine::RetainedPrefix>>,
+    deferred_account: Option<(u64,Option<u64>,private::AccountUpdate)>,
+    own_execution: Option<BookingCut>,
+    paired_delta: Option<(u64, BookingCut, private::AccountUpdate)>,
+    retained: RefCell<Option<mm_core::engine::FundedPortfolio>>,
     /// The lifecycle's protection policy for the installed model.
     model: Option<ModelConfig>,
     /// Set only by the dedicated daemon entry point, never by service JSON.
@@ -156,17 +180,21 @@ pub(crate) struct LearningReceipt<'a> {
     pub record_sequence: u64,
 }
 /// A replayed cash row can carry native attribution without changing book cash.
-fn repeated_history_cash(before: &mm_core::engine::State, frame: &Frame) -> bool {
-    frame.source == "private/history" && !frame.facts.is_empty() && frame.facts.iter().all(|fact| {
-        matches!(fact, mm_core::input::Fact::Cash { id, delta, residual, capital, .. }
-            if before.ledger.recorded_cash(id) == Some((*delta, *residual, *capital)))
-    })
-}
-
-/// The batch carries no new model sample: a reconstruction of depth already
-/// seen, a historical observation, or nothing but source metadata.
-fn metadata_only(before: &mm_core::engine::State, frame: &Frame) -> Result<bool> {
-    Ok(repeated_history_cash(before, frame) || before.public_reconstruction(frame)?
+fn classify_frame(before: &mm_core::engine::State, frame: &Frame) -> Result<(bool, bool)> {
+    if frame.source == "private/history" && !frame.facts.is_empty() {
+        let mut repeated = true;
+        for fact in &frame.facts {
+            if let mm_core::input::Fact::Cash { id, delta, residual, capital, .. } = fact
+                && before.ledger.lookup_cash(id)? == Some((*delta, *residual, *capital))
+            {
+                continue;
+            }
+            repeated = false;
+            break;
+        }
+        if repeated { return Ok((false, true)); }
+    }
+    let metadata_only = before.public_reconstruction(frame)?
         || frame.facts.iter().any(|fact| {
             matches!(fact,
                 mm_core::input::Fact::PublicObservation(observation) if observation.historical)
@@ -177,7 +205,8 @@ fn metadata_only(before: &mm_core::engine::State, frame: &Frame) -> Result<bool>
                 mm_core::input::Fact::PublicObservation(_)
                     | mm_core::input::Fact::AuthorityObservation(_)
             )
-        }))
+        });
+    Ok((unsupported_query(before, frame), metadata_only))
 }
 fn training_exclusion(
     unsupported_query: bool,
@@ -269,12 +298,13 @@ impl<'a> LearningReceipt<'a> {
         if !frame.source.starts_with("public/") && !public_inputs_changed(before, after) {
             return Ok(None);
         }
+        let (unsupported, metadata) = classify_frame(before, frame)?;
         Ok(Some(Self {
             applied_state: after,
             frame,
             training_exclusion: training_exclusion(
-                unsupported_query(before, frame),
-                metadata_only(before, frame)?,
+                unsupported,
+                metadata,
                 frame,
             ),
             apply_ns,
@@ -353,8 +383,7 @@ fn unsupported_query(state: &mm_core::engine::State, frame: &Frame) -> bool {
     match frame.source.as_str() {
         "private/order-query" => !terminal_query_observation(state, &frame.facts),
         "private/history" => {
-            !repeated_history_cash(state, frame)
-                && !history_fill_observation(&frame.facts)
+            !history_fill_observation(&frame.facts)
                 && !terminal_query_observation(state, &frame.facts)
                 && !frame.is_funding_cash_batch()
         }
@@ -403,7 +432,7 @@ impl Session {
             last_private_connection: None,
             market,
             deferred_account: None,
-            own_execution_ms: None,
+            own_execution: None,
             paired_delta: None,
             retained: RefCell::new(None),
             model: None,
@@ -527,11 +556,21 @@ impl Session {
         *retained = None;
         state.check_risk(now)
     }
-    pub(crate) fn paired_delta(&self, sequence: u64) -> Option<&private::AccountUpdate> {
-        self.paired_delta.as_ref().filter(|(n,_)| *n == sequence).map(|(_,a)| a)
+    pub(crate) fn paired_delta(&self, state: &mm_core::engine::State, sequence: u64)
+        -> Option<&private::AccountUpdate> {
+        self.paired_delta.as_ref().filter(|(n,cut,_)| *n == sequence && cut.current(state))
+            .map(|(_,_,a)| a)
+            .filter(|packet| {
+                let (Some([balance]),Some([position])) =
+                    (packet.balances.as_deref(),packet.positions.as_deref()) else { return false };
+                [balance.wallet.as_deref(),position.isolated_wallet.as_deref()]
+                    .into_iter().all(|amount| amount.is_some_and(|amount|
+                        mm_core::rounded_atoms(amount,self.binding.contract.money_decimals)
+                            .is_ok_and(|(_,residual)| residual == 0)))
+            })
     }
     pub(crate) fn account_reconciled(&mut self) {
-        self.own_execution_ms = None;
+        self.own_execution = None;
         self.paired_delta = None;
         *self.retained.get_mut() = None;
         self.deferred_account = None;
@@ -743,19 +782,6 @@ impl Session {
             engine.prepare_protective_cancels(cancel_ttl_ns, now_ns, reason.to_owned())?;
             return Ok(());
         }
-        if state.control.is_none() {
-            if evaluate_economics {
-                self.record_statistical_unknown(engine, trigger, now_ns, "Unknown: no applicable economic control snapshot");
-            }
-            // No valid snapshot: resting orders stay while the independent
-            // risk check admits their reachable exposure (§14.3).
-            if state.active_orders().len() != 0
-                && let Err(risk_error) = self.resting_risk(state, now_ns)
-            {
-                engine.prepare_protective_cancels(cancel_ttl_ns, now_ns, risk_error)?;
-            }
-            return Ok(());
-        }
         if !state.authority_faults.is_empty() {
             if evaluate_economics {
                 self.record_statistical_unknown(engine, trigger, now_ns,
@@ -764,12 +790,16 @@ impl Session {
             engine.prepare_protective_cancels(cancel_ttl_ns, now_ns, "authority facts unavailable".into())?;
             return Ok(());
         }
-        let inactive_publication = evaluate_economics
-            && state.control.as_ref().is_some_and(|control| !control.covers(now_ns));
-        if !evaluate_economics || inactive_publication {
-            if inactive_publication {
-                self.record_statistical_unknown(engine, trigger, now_ns,
-                    "Unknown: local operating publication expired or not yet active");
+        // Authority faults require protection even without a control snapshot.
+        let unavailable = match state.control.as_ref() {
+            None => Some("Unknown: no applicable economic control snapshot"),
+            Some(control) if evaluate_economics && !control.covers(now_ns) =>
+                Some("Unknown: local operating publication expired or not yet active"),
+            Some(_) => None,
+        };
+        if !evaluate_economics || unavailable.is_some() {
+            if evaluate_economics && let Some(reason) = unavailable {
+                self.record_statistical_unknown(engine, trigger, now_ns, reason);
             }
             if state.active_orders().len() != 0
                 && let Err(risk_error) = self.resting_risk(state, now_ns)
@@ -1060,8 +1090,7 @@ impl Session {
         // empty or unsupported account page carries none (Tokyo 2026-12-13:
         // every routine empty history page re-formed the memory from rest,
         // 145 times in 4 minutes, and the model was rebuilt each time).
-        let unsupported_query = unsupported_query(engine.state(), &frame);
-        let metadata_only = metadata_only(engine.state(), &frame)?;
+        let (unsupported_query, metadata_only) = classify_frame(engine.state(), &frame)?;
         let source = ReviewSource {
             name: frame.source.clone(),
             ingress_receive_ns: live_ingress.then_some(frame.receive_ns),
@@ -1710,7 +1739,9 @@ impl Session {
         if defer_account {
             // Before the first fill the previous health grant can still be
             // live. Block its use through this frame and any later recheck.
-            self.deferred_account = evidence.account.clone();
+            let cursor = engine.state().source_sequences.get("private/ACCOUNT_UPDATE")
+                .map_or(Some(1),|(n,_)| n.checked_add(1)).ok_or("private account sequence overflow")?;
+            self.deferred_account = evidence.account.clone().map(|a| (cursor,evidence.transaction_ms,a));
         }
         // The fill classifier cannot see an external resting order before its
         // first execution. A namespace match alone is not proof of ownership.
@@ -1815,17 +1846,18 @@ impl Session {
         };
         let source = frame.source.clone();
         let evidence_hash = frame.evidence_hash.clone();
+        let prior_booking = engine.state().operating_ledger.last_booking_sequence();
         let execution = if own_fill_frame && fee_booked && !requires_account_refresh {
             match frame.facts.as_slice() {
                 [mm_core::input::Fact::Fill { generation: Some(_), trade, .. }, ..]
                     if trade.maker == Some(true) && trade.fee.is_some()
                         && trade.managed_order_id.is_some() && trade.native_trade_id.is_some()
-                        && trade.forced_close_reason.is_none() => trade.execution_ms,
+                        && trade.forced_close_reason.is_none() => trade.execution_ms.map(|ms| (trade.id,ms)),
                 _ => None,
             }
         } else { None };
-        let delta = paired_account && !requires_account_refresh && frame.facts.is_empty()
-            && self.own_execution_ms.is_some() && self.own_execution_ms == evidence.transaction_ms;
+        let delta = self.own_execution.filter(|cut| paired_account && !requires_account_refresh
+            && frame.facts.is_empty() && Some(cut.transaction_ms) == evidence.transaction_ms);
         let result = self.apply_frame(engine, frame, apply_ns, false, true);
         let committed = engine
             .state()
@@ -1835,15 +1867,24 @@ impl Session {
         if committed {
             // A post-commit model or health error cannot roll back the facts.
             self.last_private_transport_ns = receive_ns;
-            self.own_execution_ms = execution;
-            self.paired_delta = if delta && result.is_ok() {
-                evidence.account.clone().map(|a| (sequence,a))
-            } else { None };
-            if own_fill_frame && let Some(packet) = self.deferred_account.take() {
+            let state = engine.state();
+            self.own_execution = execution.and_then(|(trade,transaction_ms)| {
+                let booking = state.operating_ledger.last_booking_sequence()?;
+                if Some(booking) == prior_booking || result.is_err() { return None; }
+                let cut = BookingCut { transaction_ms, trade, booking,
+                    position:state.ledger.position, cash_events:state.ledger.cash_event_count() };
+                cut.current(state).then_some(cut)
+            });
+            self.paired_delta = delta.filter(|cut| result.is_ok() && cut.current(state))
+                .and_then(|cut| evidence.account.clone().map(|a| (sequence,cut,a)));
+            if own_fill_frame && let Some((cursor,ms,packet)) = self.deferred_account.take() {
                 let corroborated = crate::binance_account::corroborates_fill(&self.binding, engine.state(), &packet)
                     .unwrap_or(false);
-                if !corroborated && !fee_booked {
-                    self.deferred_account = Some(packet);
+                if corroborated && let Some(cut) = self.own_execution.filter(|cut| Some(cut.transaction_ms) == ms) {
+                    self.paired_delta = Some((cursor,cut,packet));
+                    self.own_execution = None;
+                } else if !corroborated && !fee_booked {
+                    self.deferred_account = Some((cursor,ms,packet));
                 } else if !corroborated {
                     eprintln!("account refresh required: held ACCOUNT_UPDATE does not match the booked fill");
                     engine.apply(Event::Trip {
@@ -1861,7 +1902,7 @@ impl Session {
     pub fn disconnect(&mut self, engine: &mut Engine, private: bool) -> Result<()> {
         self.check_engine(engine)?;
         if private {
-            self.own_execution_ms = None;
+            self.own_execution = None;
             self.paired_delta = None;
             *self.retained.get_mut() = None;
             self.deferred_account = None;
@@ -1967,7 +2008,7 @@ impl Session {
         engine: &mut Engine,
         fills: &[private::Fill],
         evidence_hash: &str,
-        mut extra: Vec<mm_core::input::Fact>,
+        extra: Vec<mm_core::input::Fact>,
         now_ns: u64,
     ) -> Result<bool> {
         self.check_engine(engine)?;
@@ -1978,20 +2019,18 @@ impl Session {
         } = private::stage_fills(&self.binding, engine.state(), fills)?;
         let complete = facts.len() == fills.len();
         let carried_facts = !extra.is_empty();
-        extra.retain(|fact| match fact {
-            mm_core::input::Fact::Cash {
-                id,
-                delta,
-                residual,
-                capital,
-                ..
-            } => engine.state().ledger.recorded_cash(id) != Some((*delta, *residual, *capital)),
-            _ => true,
-        });
-        if carried_facts && extra.is_empty() && fills.is_empty() {
+        let prior_len = facts.len();
+        for fact in extra {
+            if let mm_core::input::Fact::Cash { id, delta, residual, capital, .. } = &fact
+                && engine.state().ledger.lookup_cash(id)? == Some((*delta, *residual, *capital))
+            {
+                continue;
+            }
+            facts.push(fact);
+        }
+        if carried_facts && facts.len() == prior_len && fills.is_empty() {
             return Ok(complete);
         }
-        facts.extend(extra);
         let source = "private/history";
         let sequence = engine
             .state()

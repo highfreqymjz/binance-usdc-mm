@@ -214,7 +214,25 @@ impl Timeline {
         b: &BookCut,
         key: [u64; 3],
         deadline: Option<std::time::Instant>,
+        work: &mut dyn crate::control::inventory::SolverWork,
+    ) -> Result<Option<Arc<Sample>>, &'static str> {
+        // A refused scan must never look like an absent historical origin.
+        let mut refused = false;
+        let view = self.interval_view(r, b, key, deadline, |units| {
+            if work.charge(units).is_err() {
+                refused = true;
+                return None;
+            }
+            Some(())
+        });
+        if refused { Err("Unknown: historical work budget") } else { Ok(view) }
+    }
+
+    fn interval_view(
+        &self, r: &Sample, b: &BookCut, key: [u64;3],
+        deadline: Option<std::time::Instant>, mut charge: impl FnMut(usize) -> Option<()>,
     ) -> Option<Arc<Sample>> {
+        charge(1)?;
         if !self.covers(r, b, key) {
             return None;
         }
@@ -224,6 +242,7 @@ impl Timeline {
         let limit = self.index(end);
         let boundary = Arc::downgrade(self.events.get(limit)?);
         while matches!(self.events.get(lo)?.as_ref(),Event::Trade(t,..) if *t==r.start.at) {
+            charge(1)?;
             lo += 1
         }
         let Event::Frame(start, _, cache, _) = self.events.get(lo)?.as_ref() else {
@@ -310,6 +329,8 @@ impl Timeline {
                 return self.store_interval(cache,boundary,projected);
             }
         }
+        // Only cache misses materialize the tape. Include the end witness.
+        charge(limit.checked_sub(lo)?.checked_add(1)?)?;
         // Coordinates depend on origin memory, law and clocks, never
         // on the requested working offset or command prefixes. Projected
         // rows already carry the current law's exact same-clock integral.
@@ -346,6 +367,7 @@ impl Timeline {
         row.exits = Default::default();
         row.leg = Default::default();
         row.release = Default::default();
+        row.arrival_mid = 0.;
         row.arrival = [false; 2];
         row.midpoint = [false; 2];
         row.exit_arrival = false;

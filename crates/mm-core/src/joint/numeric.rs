@@ -3,13 +3,12 @@ use serde::{Deserialize, Serialize};
 
 /// Sum positive mass in iteration order, without collecting them.
 pub(crate) fn positive_mass_of(xs: impl Iterator<Item = f64>) -> Result<f64> {
-    let (mut z, mut empty, mut valid) = (0.0, true, true);
+    let mut z = 0.0;
     for x in xs {
+        if !x.is_finite() || x < 0.0 { return Err("invalid probability mass".into()); }
         z += x;
-        empty = false;
-        valid &= x.is_finite() && x >= 0.0;
     }
-    if empty || !valid || !z.is_finite() || z <= 0.0 {
+    if !z.is_finite() || z <= 0.0 {
         return Err("invalid probability mass".into());
     }
     Ok(z)
@@ -38,144 +37,14 @@ pub struct Fit {
 /// valid law like any other, marked as not converged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Termination {
-    /// Coordinate resolution reached, or the full projected Fisher gain
-    /// is below the objective's summation resolution.
+    /// Full projected Fisher gain is below the objective's summation resolution.
     Converged,
     /// The caller's time budget ran out.
     Deadline,
     /// A resource other than CPU was refused (memory).
     ResourceRefused,
-}
-/// Derivative-free constrained pattern search; never claims global optimality.
-/// Invalid candidates are rejected by the actual model/domain validator.
-///
-/// It runs to the arithmetic's own level or until `stop` (read before every
-/// evaluation) ends it. Coordinates are log or logit scales, so the first
-/// step is one unit of them (an e-fold of a rate or of an odds). A move is
-/// taken only when it lowers the objective by more than its rounding —
-/// `objective_resolution` (relative: unit roundoff times the number of
-/// terms the objective sums) times its magnitude — so a flat direction
-/// stays where the data started it instead of drifting on rounding noise;
-/// a sweep that takes no move halves the step, and the search ends once
-/// the step no longer moves any coordinate representably (below one unit
-/// roundoff of the largest coordinate, at least of one).
-pub fn minimize(
-    start: &[f64],
-    objective_resolution: f64,
-    stop: impl FnMut() -> Option<Termination>,
-    objective: impl FnMut(&[f64]) -> Result<f64>,
-) -> Result<Fit> {
-    minimize_active(start, objective_resolution, |_| true, stop, objective)
-}
-
-/// Preserve the full parameter layout while omitting coordinates known
-/// analytically to have no effect on the objective for this fit.
-pub(super) fn minimize_active(
-    start: &[f64],
-    objective_resolution: f64,
-    active: impl Fn(usize) -> bool,
-    stop: impl FnMut() -> Option<Termination>,
-    mut objective: impl FnMut(&[f64]) -> Result<f64>,
-) -> Result<Fit> {
-    if start.is_empty()
-        || start.iter().any(|x| !x.is_finite())
-        || !(objective_resolution.is_finite() && objective_resolution >= 0.0)
-    {
-        return Err("invalid fitting contract".into());
-    }
-    let best = objective(start)?;
-    minimize_seeded(start.to_vec(), best, 1, objective_resolution, active, stop, objective)
-}
-
-/// Continue from a fully evaluated point, including all warm-start work in Fit.
-pub(super) fn minimize_seeded(
-    mut x: Vec<f64>,
-    mut best: f64,
-    mut evaluations: usize,
-    objective_resolution: f64,
-    active: impl Fn(usize) -> bool,
-    mut stop: impl FnMut() -> Option<Termination>,
-    mut objective: impl FnMut(&[f64]) -> Result<f64>,
-) -> Result<Fit> {
-    if !best.is_finite() {
-        return Err("non-finite initial objective".into());
-    }
-    let mut step = 1.0;
-    let mut origin = x.clone();
-    let mut trial = x.clone();
-    let termination = 'search: loop {
-        origin.copy_from_slice(&x);
-        let mut moved = false;
-        for j in 0..x.len() {
-            if !active(j) {
-                continue;
-            }
-            for sign in [-1.0, 1.0] {
-                if let Some(reason) = stop() {
-                    break 'search reason;
-                }
-                let previous = x[j];
-                x[j] += sign * step;
-                if x[j] == previous {
-                    continue;
-                }
-                evaluations += 1;
-                if let Ok(v) = objective(&x)
-                    && v.is_finite()
-                    && v < best - objective_resolution * best.abs()
-                {
-                    best = v;
-                    moved = true;
-                    // A deterministic objective cannot improve on the
-                    // newly accepted point by returning to the previous
-                    // one. Only omit a bit-exact reversal: the rounded
-                    // reverse step can land on a different coordinate.
-                    if sign < 0. && (x[j] + step).to_bits() == previous.to_bits() {
-                        break;
-                    }
-                } else {
-                    x[j] = previous;
-                }
-            }
-        }
-        if moved {
-            // Pattern extension along the accepted sweep. Coupled cap and
-            // intercept moves can otherwise crawl along a likelihood ridge
-            // for many full sweeps at a fine mesh. Each extension doubles
-            // displacement from the sweep origin, and must pass the same
-            // full stable-law objective, improvement and resource checks.
-            loop {
-                if let Some(reason) = stop() {
-                    break 'search reason;
-                }
-                for ((target, value), base) in trial.iter_mut().zip(&x).zip(&origin) {
-                    *target = value + (value - base);
-                }
-                if trial == x || trial.iter().any(|value| !value.is_finite()) {
-                    break;
-                }
-                evaluations += 1;
-                let Ok(v) = objective(&trial) else { break };
-                if !v.is_finite() || v >= best - objective_resolution * best.abs() {
-                    break;
-                }
-                std::mem::swap(&mut x, &mut trial);
-                best = v;
-            }
-        } else {
-            step *= 0.5;
-        }
-        let scale = x.iter().fold(1.0_f64, |largest, value| largest.max(value.abs()));
-        if step <= f64::EPSILON * scale {
-            break Termination::Converged;
-        }
-    };
-    Ok(Fit {
-        parameters: x,
-        objective: best,
-        evaluations,
-        termination,
-    })
+    /// An improved law exists but no further resolvable step was found.
+    Stalled,
 }
 
 /// Upper enclosure of a sum of nonnegative binary64 operands, including
@@ -423,44 +292,6 @@ pub fn stability_certificate(
     }
     let bound = workspace.certify(margin, iterations)?;
     Ok((bound, workspace.witness))
-}
-
-#[test]
-fn pattern_search_skips_only_exact_reversals() {
-    let mut tried = Vec::new();
-    let mut calls = 0;
-    let fit = minimize(&[0.], 0., || {
-        calls += 1;
-        (calls == 3).then_some(Termination::Deadline)
-    }, |x| {
-        tried.push(x[0]);
-        Ok((x[0] + 2.).powi(2))
-    }).unwrap();
-    assert_eq!(tried, [0., -1., -2.]);
-    assert_eq!(fit.parameters, [-2.]);
-    assert_eq!(fit.evaluations, 3);
-    assert_eq!(fit.termination, Termination::Deadline);
-
-    // The negative move rounds to -1. The reverse move lands at
-    // zero, a distinct point from the tiny positive origin.
-    let mut calls = 0;
-    let fit = minimize(&[1e-20], 0., || {
-        calls += 1;
-        (calls == 3).then_some(Termination::Deadline)
-    }, |x| Ok(if x[0] > 0. { 2. } else { x[0].abs() })).unwrap();
-    assert_eq!(fit.parameters, [0.]);
-}
-
-#[test]
-fn fixed_coordinate_preserves_solution_and_saves_evaluations() {
-    let objective = |x: &[f64]| Ok((x[0] - 1.).powi(2) + x[2].powi(2));
-    let start = [0., 0., 1.];
-    let full = minimize(&start, f64::EPSILON, || None, objective).unwrap();
-    let reduced = minimize_active(&start, f64::EPSILON, |j| j != 1, || None, objective).unwrap();
-    assert_eq!(full.parameters, reduced.parameters);
-    assert_eq!(full.objective, reduced.objective);
-    assert_eq!(full.termination, reduced.termination);
-    assert!(reduced.evaluations < full.evaluations);
 }
 
 #[test]

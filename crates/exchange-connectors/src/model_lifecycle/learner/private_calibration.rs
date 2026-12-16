@@ -1791,6 +1791,8 @@ struct DecisionLabel {
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SplitPair {
+    peer_kind: usize,
+    installed_public: Option<[f64;4]>,
     peer_id: u64,
     peer_generation: u64,
     probability: f64,
@@ -1803,6 +1805,7 @@ struct SplitPair {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OtherSide {
+    installed_public: Option<[f64;4]>,
     order_id: u64,
     max_lots: i64,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -2920,13 +2923,51 @@ impl DecisionLabels {
         counts.two_sided_product_squared_error += (lots - product).powi(2);
     }
 
-    fn finish_pair(&mut self, index: usize, label: &DecisionLabel) {
+    fn placement_kind(label:&DecisionLabel)->Option<usize> {
+        match label.action {
+            LabelAction::Keep=>Some(0), LabelAction::Post=>Some(1),
+            LabelAction::Amend=>Some(2), LabelAction::Cancel=>None,
+        }
+    }
+
+    fn installed_pair_evidence(label:&DecisionLabel,state:&State)->bool {
+        let Some(end)=label.closed.as_ref() else {return false};
+        if !end.fills_final || end.needs_history || end.clock_interrupted || label.endpoint_interrupted
+            || !end.chosen_sent_before_end || end.observed_ns!=label.endpoint_ns
+            || !end.competing_commands.is_empty() || (!end.resting && label.filled_lots==0)
+            || !(0..=label.lots).contains(&label.filled_lots) {return false;}
+        let Some(intent)=label.command_id.and_then(|id|state.commands.get(&id)) else {return false};
+        if intent.status!=mm_core::engine::CommandStatus::Confirmed
+            || !intent.receipt.as_ref().is_some_and(|r|r.outcome==mm_core::engine::ReceiptOutcome::Accepted) {
+            return false;
+        }
+        match label.action {
+            LabelAction::Post=>true,
+            LabelAction::Amend=>label.amend_generation.is_some()
+                && Self::label_execution_generation(label,state)==label.amend_generation,
+            _=>false,
+        }
+    }
+
+    fn learn_pair(&mut self,label:&DecisionLabel,peer:usize,other:i64,public:[f64;4]) {
+        let Some(h)=label.endpoint_ns.checked_sub(label.decided_ns) else {return};
+        let Some(kind)=Self::placement_kind(label) else {return};
+        let (bid,ask,key)=if label.side>0 {(label.filled_lots,other,3*kind+peer)}
+            else {(other,label.filled_lots,3*peer+kind)};
+        self.placement_risk.observe_pair(h,key,public,usize::from(bid>0)+2*usize::from(ask>0));
+    }
+
+    fn finish_pair(&mut self, index: usize, label: &DecisionLabel, state:&State) {
         let Some(pair) = label.split_pair else { return };
         let Some(closed) = &label.closed else { return };
         if closed.clock_interrupted || !closed.fills_final || !(0..=label.lots).contains(&label.filled_lots) {
             return;
         }
+        let observed=Self::installed_pair_evidence(label,state);
         if let Some(peer_filled) = pair.peer_filled {
+            if observed && let Some(public)=pair.installed_public {
+                self.learn_pair(label,pair.peer_kind,peer_filled,public);
+            }
             self.score_joint(pair.probability, pair.lots, label.filled_lots, peer_filled);
             self.counts.two_command_pairs_scored = self.counts.two_command_pairs_scored.saturating_add(1);
             return;
@@ -2943,6 +2984,7 @@ impl DecisionLabels {
             if let Some(other) = &mut peer.split_pair
                 && other.peer_id == label.order_id && Some(other.peer_generation) == label.generation
                 && other.peer_filled.is_none() {
+                if !observed { other.installed_public = None; }
                 other.peer_filled = Some(label.filled_lots);
             }
             break;
@@ -3041,6 +3083,13 @@ impl DecisionLabels {
                     } else { self.counts.price_unavailable = self.counts.price_unavailable.saturating_add(1); }
                 }
                 _ => self.counts.price_unavailable = self.counts.price_unavailable.saturating_add(1),
+            }
+            if let Some(public)=other.installed_public
+                && Self::installed_pair_evidence(&label,state)
+                && (0..=other.max_lots).contains(&other.filled_lots)
+                && state.orders.get(&other.order_id).is_some_and(|order|Some(order.generation)==other.generation
+                    && (!order.order.terminal || other.filled_lots==other.max_lots)) {
+                self.learn_pair(&label,0,other_filled,public);
             }
             self.score_joint(other.joint_probability, other.joint_lots, filled, other_filled);
         }
@@ -3434,7 +3483,7 @@ impl DecisionLabels {
             let cash = self.settle_label_fees(index, state, true)?;
             let label = self.labels.remove(index).expect("closed label");
             let version = label.version;
-            self.finish_pair(index, &label);
+            self.finish_pair(index, &label, state);
             self.mature(label, refused, cash, state, cut, queue_forgetting);
             self.retire_version(version);
         }
@@ -3725,6 +3774,7 @@ impl DecisionLabels {
                 let theirs = &forecasts[index];
                 let their_probability = theirs.corrected.as_ref()?.probability;
                 Some(OtherSide {
+                    installed_public: joint.installed_public,
                     order_id: theirs.order_id, max_lots: theirs.lots,
                     generation: Some(theirs.generation), price_ticks: Some(theirs.price_ticks),
                     front: before.execution.orders.values().any(|order| order.order_id == theirs.order_id
@@ -3833,6 +3883,8 @@ impl DecisionLabels {
         if self.labels.len() - start == 2 && let Some(joint) = joint_fill_forecast {
             let link = |peer: &DecisionLabel| -> Option<SplitPair> {
                 Some(SplitPair {
+                    peer_kind: Self::placement_kind(peer)?,
+                    installed_public: joint.installed_public,
                     peer_id: peer.order_id, peer_generation: peer.generation?,
                     probability: joint.probability, lots: joint.lots, peer_filled: None,
                 })

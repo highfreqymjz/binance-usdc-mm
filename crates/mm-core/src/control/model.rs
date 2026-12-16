@@ -812,6 +812,9 @@ pub enum CommandOperation {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlacementRisk {
+    // A pre-pair model has no joint evidence. Keep its serialized hash.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pairs: std::collections::BTreeMap<u64, PairCalibration>,
     // Distinct first-fill processes for Post and Amend on each side.
     cells: [std::collections::BTreeMap<u64, PlacementCell>; 4],
 }
@@ -825,7 +828,35 @@ struct PlacementCell {
     expected: f64,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairCalibration {
+    count: [u64;4],
+    expected: [f64;4],
+}
+
 impl PlacementRisk {
+    // Only uncensored installed pairs. Key = 9 * log2(H) + 3 * bid + ask. The forecast is
+    // conditional on both installing, before any private correction.
+    pub fn observe_pair(&mut self, h:u64, kind:usize, public:[f64;4], group:usize) {
+        if !h.is_power_of_two() || !(1..9).contains(&kind) || group >= 4 || !public.iter().all(|p| *p>0. && *p<=1.)
+            || (public.iter().sum::<f64>()-1.).abs()>1e-10 { return; }
+        let cell = self.pairs.entry(9*u64::from(h.trailing_zeros())+kind as u64).or_default();
+        cell.count[group] = cell.count[group].saturating_add(1);
+        for (total,p) in cell.expected.iter_mut().zip(public) { *total += p; }
+    }
+
+    pub fn association(&self,h:u64,kind:usize) -> f64 {
+        if !h.is_power_of_two() || !(1..9).contains(&kind) {return 0.;}
+        let h=9*u64::from(h.trailing_zeros())+kind as u64;
+        let Some(cell)=self.pairs.get(&h) else {return 0.};
+        let log_or = |p:[f64;4]| {
+            let [a,b,c,d] = p.map(|x|(x+0.5).ln());
+            (a-b)+(d-c)
+        };
+        log_or(cell.count.map(|n|n as f64))-log_or(cell.expected)
+    }
+
     pub fn observe(&mut self, side: usize, amend: bool, h: u64, outcome: usize, [mass,fills,expected]: [f64;3]) {
         let cell = self.cells[side + 2*usize::from(amend)].entry(h).or_default();
         cell.counts[outcome] = cell.counts[outcome].saturating_add(1);
@@ -836,11 +867,13 @@ impl PlacementRisk {
 
     pub fn revision(&self) -> u64 {
         self.cells.iter().flat_map(|m| m.values()).flat_map(|cell| &cell.counts)
+            .chain(self.pairs.values().flat_map(|cell| &cell.count))
             .copied().fold(0, u64::saturating_add)
     }
 
     pub fn covers(&self, old: &Self) -> bool {
-        (0..self.cells.len()).all(|s| old.cells[s].iter().all(|(h,cell)|
+        old.pairs.iter().all(|(h,c)|self.pairs.get(h).is_some_and(|n|(0..4).all(|g|n.count[g]>=c.count[g])))
+        && (0..self.cells.len()).all(|s| old.cells[s].iter().all(|(h,cell)|
             self.cells[s].get(h).is_some_and(|new| (0..4).all(|i| new.counts[i] >= cell.counts[i]))))
     }
 
@@ -856,6 +889,13 @@ impl PlacementRisk {
     }
 
     fn validate(&self) -> Result<()> {
+        for (h,c) in &self.pairs {
+            let n=c.count.iter().map(|&x|x as f64).sum::<f64>();
+            if *h>=64*9 || *h%9==0 || n==0. || c.expected.iter().any(|&v| !v.is_finite() || v<=0.)
+                || (c.expected.iter().sum::<f64>()-n).abs()>1e-9*n {
+                return Err("invalid joint placement evidence".into());
+            }
+        }
         for rows in &self.cells {
             for (h, cell) in rows {
                 if !h.is_power_of_two() || cell.counts == [0;4] || !cell.mass.is_finite()
@@ -2055,4 +2095,31 @@ fn qualification_advances_evidence_without_retraining_or_rebasing() {
     assert!(law.validate().is_err());
     law.qualification.as_mut().unwrap().scored_through = cut(4, "a");
     assert!(law.validate().is_err());
+}
+
+#[test]
+fn matched_pairs_update_only_their_horizon() {
+    let mut risk=PlacementRisk::default();
+    risk.observe_pair(8,4,[0.25;4],0);
+    risk.observe_pair(8,4,[0.25;4],3);
+    assert!(risk.association(8,4)>0.);
+    assert_eq!(risk.association(16,4),0.);
+    assert_eq!(risk.association(8,5),0.);
+    let old=risk.clone();
+    risk.observe_pair(8,4,[0.5,0.5,0.,0.],1);
+    assert_eq!(risk,old);
+    for group in [1,2] {risk.observe_pair(8,4,[0.25;4],group);}
+    assert_eq!(risk.association(8,4),0.);
+    assert!(risk.covers(&old));
+    risk.validate().unwrap();
+}
+
+
+#[test]
+fn legacy_placement_hash_input_survives_pair_extension() {
+    let bytes = r#"{"cells":[{},{},{},{}]}"#;
+    let old: PlacementRisk = serde_json::from_str(bytes).unwrap();
+    old.validate().unwrap();
+    assert_eq!(old.association(8,4),0.);
+    assert_eq!(serde_json::to_string(&old).unwrap(),bytes);
 }

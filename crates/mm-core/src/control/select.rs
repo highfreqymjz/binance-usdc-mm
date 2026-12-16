@@ -312,6 +312,8 @@ pub struct Evaluated {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JointFillForecast {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_public: Option<[f64;4]>,
     pub probability: f64,
     pub lots: f64,
     /// The solve's error bound of both (`FillForecastMoments::error`).
@@ -1418,9 +1420,11 @@ pub struct ScanEvidence {
     #[serde(deserialize_with = "Option::deserialize")]
     pub clocks_ns: Option<[u64; 3]>,
     pub operation_ns: [Option<u64>; 3],
-    /// Seven nonconstant coordinates in Surface order, times 1e9.
+    /// Preserve the deployed seven-coordinate WAL prefix, times 1e9.
     #[serde(deserialize_with = "Option::deserialize")]
     pub features_nano: Option<[i64; 7]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_features_nano: Option<[i64; 3]>,
     pub answer_mass_ppm: [Option<u64>; 3],
     pub clock_source: [super::model::CommandLawSource; 3],
     pub rejection_source: [super::model::ShareSource; 3],
@@ -1449,6 +1453,13 @@ pub struct ScanEvidence {
     /// Midpoint movement under the common path measure before private tilting.
     #[serde(deserialize_with = "Option::deserialize")]
     pub path_move_microticks: Option<i64>,
+    #[serde(default, skip_serializing_if = "absent_diagnostic")]
+    pub fair_microticks: [Option<i64>;3],
+    /// Weighted variance at L, H, H+R in ticks squared multiplied by 1e6.
+    #[serde(default, skip_serializing_if = "absent_diagnostic")]
+    pub variance_microticks_squared: [Option<i64>;3],
+    #[serde(default, skip_serializing_if = "absent_diagnostic")]
+    pub reservation_microticks: [Option<i64>;2],
     /// Sequential exclusions by horizon, release, lag, spread and working price.
     pub match_excluded: [u64; 5],
     pub interval_views: u64,
@@ -1515,6 +1526,10 @@ pub struct CandidateAudit {
     /// Bid/ask fresh Post conditional on modeled FIFO fills. Signed edge
     /// at service and service-to-H move (pico ticks/lot), mean age (ns).
     /// Missing when no fill or the complete service trace is unavailable.
+    #[serde(default, skip_serializing_if = "absent_diagnostic")]
+    pub adverse_microticks: [Option<[i64;3]>;2],
+    #[serde(default, skip_serializing_if = "absent_diagnostic")]
+    pub timed_response_microticks: [[Option<[i64;2]>;2];2],
     pub service_by_side: [Option<[i64;3]>;2],
     /// Signed origin-to-H move per filled lot (bid, ask), P(exit needed),
     /// P(any reverse fill | needed), P(full release | needed),
@@ -1736,4 +1751,27 @@ mod current_format {
         assert!(serde_json::from_value::<super::super::execution::QueueBelief>(current).is_ok());
         assert!(serde_json::from_value::<super::super::execution::QueueBelief>(missing).is_err());
     }
+}
+
+
+fn absent_diagnostic<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+#[test]
+fn legacy_scan_keeps_its_coordinates_and_does_not_invent_fair_prices() {
+    let old = ScanEvidence {
+        features_nano: Some([1,2,3,4,5,6,7]),
+        path_move_microticks: Some(-125000),
+        ..Default::default()
+    };
+    let encoded = serde_json::to_string(&old).unwrap();
+    assert!(!encoded.contains("fair_microticks"));
+    assert!(!encoded.contains("response_features_nano"));
+    let decoded:ScanEvidence=serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded,old);
+    assert_eq!(serde_json::to_string(&decoded).unwrap(),encoded);
+    let new=ScanEvidence { response_features_nano:Some([8,9,10]),
+        fair_microticks:[Some(10);3],..old };
+    assert_eq!(serde_json::from_slice::<ScanEvidence>(&serde_json::to_vec(&new).unwrap()).unwrap(),new);
 }
