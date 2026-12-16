@@ -1974,24 +1974,29 @@ fn binomial(n: i64, p: f64, work: &mut FilterWork) -> Option<Vec<(i64, f64)>> {
     let odds = p / (1.0 - p);
     let ratio = |k: i64| (n - k) as f64 * odds / (k + 1) as f64;
     let mode = ((((n as u64) + 1) as f64 * p).floor() as i64).clamp(0, n);
-    let mut terms = vec![(mode, 1.0)];
+    // Keep the recurrence normal even when its normalized probability
+    // is subnormal. Otherwise rounding can pin a decreasing tail at the
+    // smallest positive float. MIN_POSITIVE / 2^64 = 2^-1086, below
+    // half the smallest binary64 subnormal even before normalization.
+    const SCALE: f64 = (1u128 << 64) as f64;
+    let mut terms = vec![(mode, SCALE)];
     // Charge only representable terms, before growing the buffer. The
     // lower tail reversed followed by the upper tail is already sorted.
-    let (mut value, mut k) = (1.0, mode);
+    let (mut value, mut k) = (SCALE, mode);
     while k > 0 {
         value /= ratio(k - 1);
         k -= 1;
-        if value == 0.0 { break; }
+        if value < f64::MIN_POSITIVE { break; }
         work.admit(1)?;
         terms.try_reserve(1).ok()?;
         terms.push((k, value));
     }
     terms.reverse();
-    (value, k) = (1.0, mode);
+    (value, k) = (SCALE, mode);
     while k < n {
         value *= ratio(k);
         k += 1;
-        if value == 0.0 { break; }
+        if value < f64::MIN_POSITIVE { break; }
         work.admit(1)?;
         terms.try_reserve(1).ok()?;
         terms.push((k, value));
@@ -2000,6 +2005,7 @@ fn binomial(n: i64, p: f64, work: &mut FilterWork) -> Option<Vec<(i64, f64)>> {
     for term in &mut terms {
         term.1 /= total;
     }
+    terms.retain(|&(_, mass)| mass > 0.);
     Some(terms)
 }
 

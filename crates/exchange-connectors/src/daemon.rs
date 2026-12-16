@@ -228,9 +228,25 @@ fn emit_decision_notes(
                 // A prepared id is not a send or fill. Join those through the ledger.
                 if !record.plan.commands.is_empty() && !crate::session::quote_read_only() && !note.superseded {
                     let scan = record.decision.live_scan.as_ref();
+                    // Keep generation-specific counts with the preparation.
+                    // A prior refusal is not proof of the final loss cause.
+                    let cancel_filter = record.plan.commands.iter().filter_map(|cmd| {
+                        let mm_core::joint::control::Action::Cancel { key } = &cmd.action else { return None };
+                        let order = state.execution.orders.get(key)?;
+                        Some(json!({
+                            "command": cmd.id,
+                            "evaluations": order.filter_evaluations.0,
+                            "refusals": order.filter_refusals.0,
+                            "posterior_present": order.queue_ahead.is_some(),
+                            "entry_pending": order.queue_entering,
+                            "track_present": order.queue_track.is_some(),
+                        }))
+                    }).collect::<Vec<_>>();
                     runlog.emit(Log::new(Category::Operating, Reason::CommandForecast)
                         .wal_seq(note.wal_sequence).state_sequence(note.sequence)
                         .diagnostic(json!({
+                            "qualification": record.decision.economic_qualification,
+                            "cancel_filter": cancel_filter,
                             "cut_ns": note.cut_ns,
                             "certificate": record.certificate,
                             "model_sha256": record.decision.model_sha256,
