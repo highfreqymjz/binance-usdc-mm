@@ -3977,7 +3977,7 @@ impl State {
         ) {
             // Reusing the cached external ladder would keep a cancelled own
             // quantity subtracted or let a fresh own order serve itself.
-            self.surface.private_transition();
+            self.surface.private_transition(self.clock_ns);
         } else if fresh && inputs.book.receive_ns > self.surface.current_ns() {
             use crate::control::decide::{external_book, origin_clocks};
             let observation = external_book(
@@ -4027,7 +4027,7 @@ impl State {
                     if external < 0 || lot <= 0 || external % lot != 0 { return None; }
                     i64::try_from(external / lot).ok()
                 });
-                if ambiguous { self.surface.private_transition(); }
+                if ambiguous { self.surface.private_transition(self.clock_ns); }
             } else {
                 self.surface.interrupt("ladder");
             }

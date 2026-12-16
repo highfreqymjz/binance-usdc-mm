@@ -542,7 +542,7 @@ pub struct Surface {
     // Publication eligibility only. Private order updates do not alter
     // the previous exchange frame used to advance frozen observations.
     #[serde(skip)]
-    private_transition: bool,
+    private_transition_ns: Option<u64>,
     active: Arc<Vec<Sample>>,
     scale: Arc<scale::Scale>,
     parameter_hash: String,
@@ -731,7 +731,7 @@ impl Surface {
         if b.price[0] <= 0 || b.price[1] <= b.price[0] || b.depth.iter().any(|v| *v <= 0) {
             return self.interrupt("ladder");
         }
-        self.private_transition = false;
+        self.private_transition_ns = None;
         // Freeze the same observed quantities for all interval queries.
         // Many origins and several offsets can refer to the same price.
         // Retain the observed absence of coverage too, for this cut only.
@@ -2948,19 +2948,22 @@ impl ServiceProfile {
 }
 impl Surface {
     pub fn current_ns(&self) -> u64 { self.last.at }
-    pub(crate) fn private_transition(&mut self) {
-        self.private_transition = true;
+    pub(crate) fn private_transition(&mut self, now_ns: u64) {
+        self.private_transition_ns = Some(now_ns);
+    }
+    pub(super) fn ticker_after_transition(&self, received_ns: u64) -> bool {
+        self.private_transition_ns.is_some_and(|at| received_ns > at)
     }
     // A local preparation followed by withdrawal can leave the original
     // external ladder intact. Check identity before pricing it again.
     // This never publishes an origin or clears the private transition.
     pub(super) fn unchanged_external(&self, b: &BookCut) -> bool {
-        self.private_transition && b.at != 0 && self.last.at == b.at
+        self.private_transition_ns.is_some() && b.at != 0 && self.last.at == b.at
             && self.last.price == b.price && self.last.depth == b.depth
             && self.last.levels == b.levels
     }
     pub fn current(&self) -> BookCut {
-        if self.private_transition { BookCut::default() } else { self.last.clone() }
+        if self.private_transition_ns.is_some() { BookCut::default() } else { self.last.clone() }
     }
 }
 
@@ -3032,7 +3035,9 @@ mod tests {
         let mut b = sample().last;
         b.at = 1;
         surface.observe(b.clone(),Some((8,2,8)),vec![],&law,|_,_|Some(2));
-        surface.private_transition();
+        surface.private_transition(2);
+        assert!(!surface.ticker_after_transition(2));
+        assert!(surface.ticker_after_transition(3));
         assert_eq!(surface.current().at,0);
         surface.print(4,0,99,3,true);
         b.at = 17;

@@ -528,13 +528,24 @@ fn prepare(
     // The current ladder still supports a conditional economic cut. Never
     // train from it or grant sending authority on an ambiguous display.
     let mut conditional_features = None;
-    if b.at == 0 && c.depth.book_matches() && surface.current_ns() == c.book.receive_ns {
-        b = external_book(c.book, c.book.receive_ns, c.ladder_lots, c.display_bound)?;
-        if c.pending.is_empty() && c.orders.is_empty() && !surface.unchanged_external(&b) {
-            return Err("Unknown: surface lacks active depth cut".into());
+    let native_only = b.at == 0 && !c.depth.book_matches();
+    if b.at == 0 && c.book.receive_ns != 0 && surface.current_ns() == c.book.receive_ns {
+        if native_only {
+            // Only continuity survives the private transition. Neither side
+            // has a usable ladder. Populate both from the validated ticker
+            // below, leaving feature availability to State::cut_features.
+            if !surface.ticker_after_transition(top.receive_ns) {
+                return Err("Unknown: native touch predates private transition".into());
+            }
+            b.at = c.book.receive_ns;
+        } else {
+            b = external_book(c.book, c.book.receive_ns, c.ladder_lots, c.display_bound)?;
+            if c.pending.is_empty() && c.orders.is_empty() && !surface.unchanged_external(&b) {
+                return Err("Unknown: surface lacks active depth cut".into());
+            }
         }
         evidence.conditional_book = c.display_ambiguous;
-        if c.features.is_none() && c.display_ambiguous {
+        if !native_only && c.features.is_none() && c.display_ambiguous {
             conditional_features = m.market.features.iter().map(|feature| match feature {
                 super::model::MarketFeature::Intercept => Some(1.),
                 super::model::MarketFeature::DepthImbalance { levels } =>
@@ -551,7 +562,7 @@ fn prepare(
     if b.at != c.book.receive_ns {
         return Err("Unknown: surface depth timestamp mismatch".into());
     }
-    if b.price != [c.touch.bid_ticks, c.touch.ask_ticks] {
+    if !native_only && b.price != [c.touch.bid_ticks, c.touch.ask_ticks] {
         return Err("Unknown: surface depth price mismatch".into());
     }
     if !c.depth.full() {
