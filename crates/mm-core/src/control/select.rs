@@ -86,13 +86,6 @@ pub struct RequestWindow {
     pub costs: [u64; 3],
 }
 
-impl CommandOperation {
-    // Must match the order of the cost columns in State::control_inputs_for_model.
-    pub(super) fn cost_index(self) -> usize {
-        match self { Self::Post => 0, Self::Cancel => 1, Self::Amend => 2 }
-    }
-}
-
 /// One unresolved Post, Cancel or Amend at the cut (final design §6: the
 /// old order can still fill until the command takes effect).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -158,8 +151,8 @@ impl ControlInputs<'_> {
             format!("Unknown: request windows unavailable at the decision cut: {reason}")
         })?;
         Ok(windows.iter().all(|window| {
-            let cost = u128::from(window.costs[first.cost_index()])
-                + second.map_or(0, |op| u128::from(window.costs[op.cost_index()]));
+            let cost = u128::from(window.costs[first.index()])
+                + second.map_or(0, |op| u128::from(window.costs[op.index()]));
             cost <= u128::from(window.state.remaining)
         }))
     }

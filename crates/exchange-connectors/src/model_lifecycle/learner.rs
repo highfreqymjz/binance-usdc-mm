@@ -1886,16 +1886,12 @@ fn local_refusals_never_enter_the_venue_law() {
 impl CommandOutcomes {
     fn recount(state: &State) -> (Self, RetainedCommands) {
         use mm_core::engine::{CommandStatus, ReceiptOutcome};
-        use mm_core::joint::control::Action;
+        use mm_core::control::model::CommandOperation;
         let mut outcomes = Self::default();
         let mut retained = RetainedCommands::default();
         for (_, intent) in state.learning_commands() {
-            let operation = match intent.command.action {
-                Action::Post { .. } => 0,
-                Action::Cancel { .. } => 1,
-                Action::Amend { .. } => 2,
-                Action::Reduce { .. } => continue,
-            };
+            let Some(op) = CommandOperation::from_action(&intent.command.action) else { continue };
+            let operation = op.index();
             retained.commands += 1;
             if !venue_write(intent.attempted_ns, intent.sent_ns) {
                 continue;

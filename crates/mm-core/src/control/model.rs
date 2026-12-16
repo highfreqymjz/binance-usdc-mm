@@ -806,6 +806,24 @@ pub enum CommandOperation {
     Amend,
 }
 
+impl CommandOperation {
+    /// Stable column order shared by request costs, latency laws, measured
+    /// delivery, and calibration. Protective reductions have no such law.
+    pub const fn index(self) -> usize {
+        match self { Self::Post => 0, Self::Cancel => 1, Self::Amend => 2 }
+    }
+
+    pub fn from_action(action: &crate::joint::control::Action) -> Option<Self> {
+        use crate::joint::control::Action;
+        match action {
+            Action::Post { .. } => Some(Self::Post),
+            Action::Cancel { .. } => Some(Self::Cancel),
+            Action::Amend { .. } => Some(Self::Amend),
+            Action::Reduce { .. } => None,
+        }
+    }
+}
+
 /// One competing-risk interval per side and dyadic forecast horizon.
 /// Outcomes are first fill, confirmed cancellation before fill, proved
 /// refusal and no fill at the endpoint. Missing histories have no row.
@@ -1508,7 +1526,7 @@ impl ConfirmationLatencyLaw {
     /// The production phase breakpoints of `operation` (None: every
     /// retained point).
     pub fn phase_breakpoints(&self, operation: CommandOperation) -> Option<&[f64]> {
-        self.phase_breakpoints[Self::index(operation)].as_deref()
+        self.phase_breakpoints[operation.index()].as_deref()
     }
 
     /// The breakpoints of `operation` for every phase count, nested and
@@ -1526,7 +1544,7 @@ impl ConfirmationLatencyLaw {
     pub fn breakpoints_at(
         &self, operation: CommandOperation, phases: usize, work: &mut dyn crate::control::inventory::SolverWork,
     ) -> Result<Option<Vec<f64>>> {
-        let retained = self.answered[Self::index(operation)].len();
+        let retained = self.answered[operation.index()].len();
         if phases == 0 || phases >= retained {
             return Ok(None);
         }
@@ -1543,7 +1561,7 @@ impl ConfirmationLatencyLaw {
 
     /// The breakpoint count this law publishes for `operation`.
     pub fn phase_count(&self, operation: CommandOperation) -> usize {
-        self.phase_breakpoints(operation).map_or(self.answered[Self::index(operation)].len(), <[f64]>::len)
+        self.phase_breakpoints(operation).map_or(self.answered[operation.index()].len(), <[f64]>::len)
     }
 
     /// The log score differences of every phase count of `operation`'s
@@ -1575,14 +1593,6 @@ impl ConfirmationLatencyLaw {
         std::array::from_fn(|law| (self.thinning[law] + self.resolution[law]).min(1.0))
     }
 
-    fn index(operation: CommandOperation) -> usize {
-        match operation {
-            CommandOperation::Post => 0,
-            CommandOperation::Cancel => 1,
-            CommandOperation::Amend => 2,
-        }
-    }
-
     fn laws(&self) -> impl Iterator<Item = &Vec<ConfirmationLatencyPoint>> {
         self.operations.iter().chain(&self.answered).chain(self.amend_terminated.as_ref())
             .chain(self.rejected.iter().flatten())
@@ -1590,7 +1600,7 @@ impl ConfirmationLatencyLaw {
 
     /// What the point law of `operation` rests on.
     pub fn basis(&self, operation: CommandOperation) -> &CommandLawBasis {
-        &self.basis[Self::index(operation)]
+        &self.basis[operation.index()]
     }
 
     /// The largest number of retained points of one law: the work of a

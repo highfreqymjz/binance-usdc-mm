@@ -98,12 +98,7 @@ fn quota_admits(
     cut: &ControlInputs<'_>, plan: &Plan, cache: &mut [[Option<bool>; 4]; 3],
 ) -> Result<bool> {
     use super::model::CommandOperation;
-    let operation = |command: &Command| match command.action {
-        Action::Post { .. } => Some(CommandOperation::Post),
-        Action::Cancel { .. } => Some(CommandOperation::Cancel),
-        Action::Amend { .. } => Some(CommandOperation::Amend),
-        Action::Reduce { .. } => None,
-    };
+    let operation = |command: &Command| CommandOperation::from_action(&command.action);
     let commands = plan.commands.as_slice();
     let Some(first) = commands.first().and_then(operation) else { return Ok(false) };
     let (first, second) = match commands {
@@ -115,7 +110,7 @@ fn quota_admits(
         _ => return Ok(false),
     };
     // Column zero represents a single command.
-    let slot = &mut cache[first.cost_index()][second.map_or(0, |op| 1 + op.cost_index())];
+    let slot = &mut cache[first.index()][second.map_or(0, |op| 1 + op.index())];
     if let Some(allowed) = *slot { return Ok(allowed); }
     let allowed = cut.admits_commands(first, second)?;
     *slot = Some(allowed);

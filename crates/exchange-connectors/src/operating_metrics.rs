@@ -2829,13 +2829,10 @@ impl OperatingMetrics {
                     "confirmed": receipt.map(|r| r.outcome.confirms_command())
                 })));
         }
-        let operation = match intent.map(|i| &i.command.action) {
-            Some(Action::Post { .. }) => 0,
-            Some(Action::Cancel { .. }) => 1,
-            Some(Action::Amend { .. }) => 2,
-            Some(Action::Reduce { .. }) => 3,
-            None => 4,
-        };
+        let operation = intent.map_or(4, |i| {
+            mm_core::control::model::CommandOperation::from_action(&i.command.action)
+                .map_or(3, |op| op.index())
+        });
         // A completed write trace can lack a socket handoff. A response
         // can be a refusal. Only private evidence establishes effect.
         self.each(|totals| {

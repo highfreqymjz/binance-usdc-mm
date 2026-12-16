@@ -502,10 +502,8 @@ impl Delivery {
     }
 }
 fn delivery_op(intent: &Intent) -> usize {
-    match intent.command.action {
-        Action::Post{..} => 0, Action::Cancel{..} => 1, Action::Amend{..} => 2,
-        Action::Reduce{..} => unreachable!("ordinary commands exclude protective reductions"),
-    }
+    crate::control::model::CommandOperation::from_action(&intent.command.action)
+        .expect("ordinary commands exclude protective reductions").index()
 }
 
 impl Intent {

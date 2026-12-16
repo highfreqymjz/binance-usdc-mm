@@ -55,20 +55,12 @@ pub(crate) struct PhaseLaw {
     pub breakpoints: Vec<f64>,
 }
 
-fn index(operation: CommandOperation) -> usize {
-    match operation {
-        CommandOperation::Post => 0,
-        CommandOperation::Cancel => 1,
-        CommandOperation::Amend => 2,
-    }
-}
-
 impl PhaseLaw {
     /// The phase law of `operation` at the retained times `breakpoints`
     /// (None: every retained point).
     pub(crate) fn of(law: &ConfirmationLatencyLaw, operation: CommandOperation, breakpoints: Option<&[f64]>) -> Result<Self> {
         law.validate()?;
-        let operation_index = index(operation);
+        let operation_index = operation.index();
         let basis = law.basis(operation);
         if !basis.outcome_share_known {
             return Err("Unknown: the command's outcome shares are not known".into());
@@ -441,7 +433,7 @@ impl PhaseLaw {
     pub(crate) fn nested_breakpoints(
         law: &ConfirmationLatencyLaw, operation: CommandOperation, work: &mut dyn crate::control::inventory::SolverWork,
     ) -> Result<Vec<Vec<f64>>> {
-        let n = law.answered[index(operation)].len();
+        let n = law.answered[operation.index()].len();
         crate::control::inventory::reserve_solver_items::<Vec<f64>>(work, n)?;
         let mut family = Vec::with_capacity(n);
         let last = Self::merge_until(law, operation, 1, work, |points, work| {
@@ -461,7 +453,7 @@ impl PhaseLaw {
         law: &ConfirmationLatencyLaw, operation: CommandOperation, target: usize,
         work: &mut dyn crate::control::inventory::SolverWork, mut finer: impl FnMut(&[f64], &mut dyn crate::control::inventory::SolverWork) -> Result<()>,
     ) -> Result<Vec<f64>> {
-        let points = &law.answered[index(operation)];
+        let points = &law.answered[operation.index()];
         // Atoms, current and trial breakpoints, one candidate law and
         // its answer rates. The last phase can be an unresolved tail.
         crate::control::inventory::reserve_solver_items::<(Phase, [f64; 6])>(work, points.len().saturating_add(1))?;
