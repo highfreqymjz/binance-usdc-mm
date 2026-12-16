@@ -168,14 +168,22 @@ fn emit_decision_notes(
     operating: &mut crate::operating_metrics::OperatingMetrics,
     latency: &mut crate::runlog::Latency,
 ) {
+    let review_due = session.decision_due_since().is_some();
+    record_decisions(runlog, session.take_decision_notes(), state, operating, latency, review_due);
+}
+
+fn record_decisions(
+    runlog: &crate::runlog::RunLog,
+    notes: impl Iterator<Item = crate::session::DecisionNote>,
+    state: &mm_core::engine::State,
+    operating: &mut crate::operating_metrics::OperatingMetrics,
+    latency: &mut crate::runlog::Latency,
+    review_due: bool,
+) {
     use crate::runlog::{Category, Event as Log, Reason};
     use serde_json::json;
-    // What a note says of an empty side holds for the orders it was applied
-    // to: read them first, then the notes, in order of application.
-    let review_due = session.decision_due_since().is_some();
-    let mut observed = false;
-    for note in session.take_decision_notes() {
-        if !std::mem::replace(&mut observed, true) {
+    for (index,note) in notes.enumerate() {
+        if index == 0 {
             operating.observe(state, note.now_ns, review_due, None, latency);
         }
         operating.note_decision(&note, latency);
@@ -2545,9 +2553,18 @@ pub(crate) fn run_claimed(
             }
             // Poll even on bounded drains. Only a proven quiet interval
             // permits advancing beyond the committed event clock.
+            // Dispatch from the committed decision before building its
+            // large JSON trace. Retain the exact pre-driver order cut
+            // for operating time, cancellation evidence and attribution.
+            let mut pending_notes = None;
             if let Some(at) = review_clock(serving, engine.state().clock_ns, quiet) {
                 let reviewed = session.tick_model(&mut engine, at);
-                emit_decision_notes(&runlog, &mut session, engine.state(), &mut operating, &mut latency);
+                if driver.is_some() && reviewed.is_ok() && session.has_prepared_note() {
+                    let notes = session.take_decision_notes().collect::<Vec<_>>();
+                    pending_notes = Some((engine.shared_state(), session.decision_due_since().is_some(), notes));
+                } else {
+                    emit_decision_notes(&runlog, &mut session, engine.state(), &mut operating, &mut latency);
+                }
                 reviewed?;
             }
             // Safety, leases, deadman, recovery and timeouts are served every
@@ -2585,6 +2602,9 @@ pub(crate) fn run_claimed(
                 });
             if tick.is_some() {
                 latency.record_since(Stage::DriverTick, ticking);
+            }
+            if let Some((cut, due, notes)) = pending_notes {
+                record_decisions(&runlog, notes.into_iter(), &cut, &mut operating, &mut latency, due);
             }
             // The turn's full-chain marks (§12.3), receive → each stage.
             for (mark, ns) in crate::stage_marks::finish() {

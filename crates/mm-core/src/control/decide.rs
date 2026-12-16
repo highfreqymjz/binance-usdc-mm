@@ -290,7 +290,9 @@ fn condition_cut(
     let packet = [lag,horizon_ns,release];
     let queue = super::condition::queue_label(packet,b.depth,b.price[1]-b.price[0],
         [sell,buy],counts,moments,minimum,inventory,working);
-    b.bind_structure([sell, buy].map(|i| counts[1][i] * moments.lots[i]), inventory);
+    if decision.is_none() {
+        b.bind_structure([sell, buy].map(|i| counts[1][i] * moments.lots[i]), inventory);
+    }
     if let Some(o) = opening.as_deref_mut() {
         o.packet_ns = Some(packet);
         o.queue_ns = queue;
@@ -315,6 +317,7 @@ fn condition_cut(
           // Protective reduction exposure has only the packet clock.
           vec![packet]
       };
+      if domain.is_empty() && surface.len() == 0 { return Err("Unknown: path sample immature".into()); }
       let mut missing = None;
       for [_,h,r] in domain {
         if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
@@ -344,6 +347,7 @@ fn condition_cut(
                 output.windows = input.windows;
             }
             b.structure = q.b.structure;
+            b.qr = qr;
             selected = Some((q, excluded));
             horizon_ns = h;
             release = r;
@@ -364,9 +368,11 @@ fn condition_cut(
     }
     b.cancel = clocks[1].filter(|&t| t < horizon_ns);
     b.amend = clocks[2].filter(|&t| t < horizon_ns);
-    b.qr = super::condition::coordinates(
-        counts, lag, horizon_ns, moments, [buy, sell], *imbalance,
-    )?;
+    if decision.is_none() {
+        b.qr = super::condition::coordinates(
+            counts, lag, horizon_ns, moments, [buy, sell], *imbalance,
+        )?;
+    }
     let mut service = [[0.;2];3];
     if decision.is_some() {
         let [carry,renewal] = crate::joint::response::conditional_carry(params,memory,&base,
@@ -666,7 +672,7 @@ fn prepare(
     // either prefix would discard otherwise usable same-clock paths.
     // An in-flight command still owns its full response uncertainty.
     let has_order = !c.pending.is_empty() || c.orders.iter().any(|o|
-        o.remaining_lots > 0 && !o.reduce_only && !o.awaiting_rank()
+        o.remaining_lots > 0 && !o.reduce_only && (!o.awaiting_rank() || o.removal_pending())
             && !rank_envelope[usize::from(o.side < 0)]);
     if !has_order || !c.cancel_allowed || evidence.outcome_missing[1] { path_clocks[1] = None; }
     if !has_order || !c.amend_allowed || evidence.outcome_missing[2] { path_clocks[2] = None; }
@@ -772,8 +778,18 @@ fn prepare(
     // Renewal can distinguish ranks which have identical service through
     // H+R. Bind its actual observation before merging any posterior tail.
     for s in 0..2 { evidence.locked_side[s] |= rank_envelope[s]; }
+    let mut rank_independent = [false; 2];
     for order in c.orders.iter().filter(|o| o.awaiting_rank()) {
-        evidence.locked_side[usize::from(order.side < 0)] = true;
+        let s = usize::from(order.side < 0);
+        // Deferred reductions contain only a depth fall, never unreported
+        // service. A genuine entry wait still has no confirmed queue cut.
+        if !evidence.locked_side[s] && order.removal_pending() && !order.command_pending
+            && order.conditioned_effect_ms.is_some() && c.depth.ladder(s)
+        {
+            work.charge(q.paths().saturating_mul(2))?;
+            rank_independent[s] = q.rank_irrelevant(s, order.price_ticks, e.inventory);
+        }
+        evidence.locked_side[s] |= !rank_independent[s];
     }
     if let Some(taker) = taker {
         let (levels,bytes) = q.fee_workspace(e.inventory);
@@ -815,7 +831,7 @@ fn prepare(
                 .ok_or("Unknown: maker fee")?
                 .upper,
         });
-        if evidence.locked_side[s] && q.no_service_at(s, o.price_ticks, e.inventory) {
+        if rank_independent[s] || (evidence.locked_side[s] && q.no_service_at(s, o.price_ticks, e.inventory)) {
             // No future service cannot resolve a possible earlier fill.
             if let Some(belief) = o.queue_ahead.as_ref() {
                 belief.validate()?;
@@ -825,7 +841,8 @@ fn prepare(
                 }
             }
             // The full obligation remains in DesiredState, capital and risk.
-            // All ranks and all command outcomes give the same zero fill.
+            // Rank zero represents the common zero incumbent fill. A
+            // replacement still uses its own queue and outcome mixture.
             push_rank(&mut queue[s].posterior, (0, 1.), work)?;
             continue;
         }
@@ -2356,10 +2373,11 @@ pub(crate) fn select(
                         let extreme = (held + remaining[0]).max(remaining[1] - held);
                         let [_,h,release] = evidence.clocks_ns.ok_or("Unknown: pending capital clocks")?;
                         let spans = if evidence.renewal_paths > 0 { 2. } else { 1. };
-                        // During H each fill consumes at least as much open
-                        // quantity as it can add to |held|. After H only the
-                        // residual inventory occupies the release path.
-                        let lot_ns = h as f64 * reserved + spans * release as f64 * extreme;
+                        // A surviving reverse order can overshoot flat
+                        // during R. Its reachable endpoints are a subset
+                        // of the original endpoints. Renewal is reducing.
+                        let lot_ns = (h as f64 + release as f64) * reserved
+                            + (spans - 1.) * release as f64 * extreme;
                         let upper = (h as f64 + cut.capital_share * lot_ns) * 1e-9;
                         if !upper.is_finite() || upper <= 0. { return Err("Unknown: pending capital envelope".into()); }
                         rate = rate.min(value/upper);

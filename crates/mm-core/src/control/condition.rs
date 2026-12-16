@@ -184,26 +184,34 @@ pub(super) fn queue_label(
         let signed = if side == 0 { inventory.saturating_neg() } else { inventory };
         let release = signed.max(0);
         let (ahead, remaining) = working[side].unwrap_or((depth[side], 0));
-        let size = if phase == 1 {
-            if remaining > 0 { remaining } else { minimum[side]?.max(release) }
+        let demand = if phase == 1 {
+            // The first serviceable lot changes the decision state. Waiting
+            // for the slowest full order exposes unrelated market regimes.
+            if remaining == 0 && spread > 1 { return Some(t); }
+            ahead.checked_add(1)?
         } else {
-            let other = match working[1-side] {
-                Some((_, n)) => n,
-                None => minimum[1-side]?,
-            };
-            other.saturating_add(signed).max(remaining)
+            // An opposite fill interrupts this generation. Its replacement
+            // starts at external touch, not at the pre-fill working rank.
+            let other = working[1-side].map(|(_, n)| n).or(minimum[1-side])?;
+            let residual = other.saturating_add(signed).max(0);
+            let fresh = if residual > 0 { depth[side].checked_add(residual)? } else { 0 };
+            // Only a no-fill path can carry the incumbent into R. It
+            // can release at most the position or its remaining lots.
+            let carry = if release > 0 && remaining > 0 {
+                ahead.checked_add(remaining.min(release))?
+            } else { 0 };
+            fresh.max(carry)
         };
-        if ahead < 0 || size < 0 { return None; }
-        if size == 0 { return Some(t); }
+        if ahead < 0 || remaining < 0 || demand < 0 { return None; }
+        if demand == 0 { return Some(t); }
         let lots = counts[phase][i] * moments.lots[i];
         if !lots.is_finite() || lots <= 0. { return None; }
-        let ns = lag as f64 + (t-lag) as f64 * ((ahead as f64 + size as f64) / lots);
+        let ns = lag as f64 + (t-lag) as f64 * (demand as f64 / lots);
         (ns.ceil() as u64).checked_next_power_of_two().map(|v| v.max(t))
     };
-    // Improved quotes have no standing queue at the origin.
-    let hold = if inventory != 0 || working.iter().any(Option::is_some) {
-        stretch(h,1,0)?.max(stretch(h,1,1)?)
-    } else if spread == 1 { stretch(h,1,0)?.min(stretch(h,1,1)?) } else { h };
+    // First service can occur on either side. The shared release window
+    // must still cover either residual direction, including the slow one.
+    let hold = stretch(h,1,0)?.min(stretch(h,1,1)?);
     let release = stretch(r,2,0)?.max(stretch(r,2,1)?);
     hold.checked_add(release)?;
     (hold != h || release != r).then_some([lag,hold,release])

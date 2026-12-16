@@ -320,12 +320,12 @@ impl QueueTail {
             self.carry_len = i + 1;
         }
     }
-    fn carry_exposure(&self, rank: f64, remaining: f64, inventory: f64, end: u64) -> (f64, f64, f64) {
+    fn carry_exposure(&self, rank: f64, posted: f64, out: f64, inventory: f64, end: u64) -> (f64, f64, f64, f64) {
         let mut path = ExitPath::default();
         for &(age, prints) in &self.carry_steps[..self.carry_len] {
-            path.record(age, prints.fill(rank).min(remaining));
+            path.record(age, prints.fill(rank).min(out));
         }
-        path.exposure(inventory, end)
+        path.exposure(inventory, posted, end)
     }
 }
 impl Release {
@@ -362,18 +362,24 @@ impl ExitPath {
     }
     // The residual can change sign. A compressed time bucket delays the
     // observed transition, never the cash fill or its quantity.
-    fn exposure(&self, n: f64, end: u64) -> (f64, f64, f64) {
+    fn exposure(&self, n: f64, posted: f64, end: u64) -> (f64, f64, f64, f64) {
+        // Mirror short inventory into long coordinates. A survivor larger
+        // than the position can open exposure after crossing flat. The
+        // outstanding obligation survives partial service until confirmed.
+        let mut capital = 0.;
+        let reserve = |q: f64| capital_lots(q, [0., (posted - (n - q)).max(0.)]);
         let (mut last, mut q, mut area, mut occupied, mut lots) = (0, n, 0., 0u64, 0.);
         for &(at, done) in &self.steps[..self.len] {
             if q != 0. { occupied += at - last; }
             area += q * q * (at - last) as f64;
             lots += q.abs() * (at - last) as f64;
+            capital += reserve(q) * (at - last) as f64;
             last = at;
             q = n - done;
         }
         if q != 0. { occupied += end - last; }
         let dt = (end - last) as f64;
-        (occupied as f64 / 1e9, (area + q * q * dt) / 1e9, (lots + q.abs() * dt) / 1e9)
+        (occupied as f64 / 1e9, (area + q * q * dt) / 1e9, (lots + q.abs() * dt) / 1e9, (capital + reserve(q) * dt) / 1e9)
     }
 }
 /// One public print before H, shared by all prices and generations.
@@ -465,8 +471,11 @@ impl Sample {
                 continue;
             }
             for k in 0..self.start.anchors(s) {
+                let px = price(&self.start,s,k);
+                let next = if k > 0 && px == self.start.price[s] {
+                    self.leg[s][0].observed
+                } else { quantity(s, px) };
                 let l = &mut self.leg[s][k];
-                let next = quantity(s, price(&self.start,s,k));
                 if next.is_none() {
                     l.outside = true;
                     for i in 0..2 {
@@ -913,13 +922,23 @@ impl Surface {
         eligible: impl Fn(u64,u64)->bool) -> Vec<[u64;3]> {
         let [lag,min_h,min_r] = packet;
         let mut clocks = Vec::with_capacity(self.samples.len()+self.active.len()+2);
-        for key in std::iter::once(target).chain(self.samples.iter()
-            .filter(|r| r.projected && r.start.price[1]-r.start.price[0]==b.price[1]-b.price[0])
-            .map(|r| [lag,r.h,r.release_ns])) {
+        // A different lag requires the actual interval tape. Reject
+        // impossible spans before computing Hawkes integrals or cloning
+        // candidate diagnostics. No realized outcome enters this filter.
+        let spread = b.price[1] - b.price[0];
+        let oldest = self.origins().filter(|row| row.projected && self.timeline.covers(row,b,packet))
+            .min_by_key(|row| row.start.at);
+        let covered = |key| oldest.is_some_and(|row| self.timeline.covers(row,b,key));
+        let eligible_key = |key: [u64;3]| {
             let [l,h,r] = key;
-            if (key != packet || target == packet) && l == lag && h >= min_h && r >= min_r && eligible(h,r) {
-                clocks.push(key);
-            }
+            (key != packet || target == packet) && l == lag && h >= min_h && r >= min_r && eligible(h,r)
+        };
+        if eligible_key(target) && covered(target) { clocks.push(target); }
+        for row in self.samples.iter().filter(|row| row.projected
+            && row.start.price[1]-row.start.price[0] == spread)
+        {
+            let key = [lag,row.h,row.release_ns];
+            if (row.lag == lag || covered(key)) && eligible_key(key) { clocks.push(key); }
         }
         // Completed labels need not contain the nearest observable span.
         // The oldest projected start with continuous packet coverage has
@@ -928,9 +947,7 @@ impl Surface {
         // at the same H. Changing H changes excitation at release, so a
         // single greedy descent by total duration can miss valid pairs.
         if min_h > 0 && min_r > 0 && target != packet && target[0] == lag && target[1] >= min_h && target[2] >= min_r
-            && let Some(origin) = self.origins()
-                .filter(|row| row.projected && self.timeline.covers(row,b,packet))
-                .min_by_key(|row| row.start.at)
+            && let Some(origin) = oldest
         {
             // Increasing H can only reduce available R. Both clocks are
             // dyadic, so this visits at most one pass over each axis.
@@ -2094,11 +2111,11 @@ impl Sample {
             if diagnostic.is_some() {
                 let times = match carry {
                     Some((leg, left, rank)) => self.leg[s][leg.k].tail
-                        .carry_exposure(rank, left.min(out), q.abs(), self.release_ns),
+                        .carry_exposure(rank, left, out, q.abs(), self.release_ns),
                     None => {
                         let mut path = self.exits[s];
                         for (_, done) in &mut path.steps[..path.len] { *done = done.min(out); }
-                        path.exposure(q.abs(), self.release_ns)
+                        path.exposure(q.abs(), posted, self.release_ns)
                     }
                 };
                 occupancy = Some((times, rest, out, carry.is_some()));
@@ -2225,8 +2242,8 @@ impl Sample {
             score.fees_paid += w * paid;
             score.release_cost += w * (gross - paid - c);
             score.net_cash += w * c;
-            if let Some(((wait, area, lot_time), rest, _, _)) = occupancy {
-                score.release_lot_seconds += w * lot_time;
+            if let Some(((wait, area, lot_time, capital), rest, _, _)) = occupancy {
+                score.release_lot_seconds += w * capital;
                 score.inventory_lot_seconds += w * lot_time;
                 score.occupied_seconds += w * wait;
                 score.waiting += w * wait;
@@ -2268,6 +2285,19 @@ impl Query {
         !self.rows.is_empty() && self.rows.iter().all(|(row, _)| {
             let level = &row.leg[side][k];
             self.b.same_anchor(&row.start, side, k) && level.total.fill(0.) == 0.
+        })
+    }
+    // Can a delayed removal change the value of keeping this order?
+    // With zero hold service an opposite fill interrupts the incumbent.
+    // Only an existing reducing order can then reach R or renewal.
+    pub(super) fn rank_irrelevant(&self, side: usize, ticks: i64, inventory: i64) -> bool {
+        if !self.no_hold_service(side, ticks) { return false; }
+        if !reduces_inventory(side, inventory) { return true; }
+        let Some(k) = (0..self.b.anchors(side)).find(|&k| self.b.px(side,k) == ticks
+            && (self.b.working[side] != Some(ticks) || k == GRID - 1)) else { return false };
+        self.rows.iter().all(|(row,_)| {
+            let level = &row.leg[side][k];
+            level.tail.carry.fill(0.) == 0. && row.start.px(side,k) != row.last.price[side]
         })
     }
     pub(super) fn no_service_at(&self, side: usize, ticks: i64, inventory: i64) -> bool {

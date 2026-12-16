@@ -1092,9 +1092,6 @@ pub(crate) fn optimize_live_quotes(
                 return Ok(());
             }
         }
-        // An entry freezes its own side. Still form the common economic
-        // cut when both sides are awaiting private confirmation.
-        let entering = inputs.orders.iter().filter(|o| o.awaiting_rank()).count();
         let support = *inputs.unallocated.as_ref().map_err(Clone::clone)?;
         if review_ns >= inputs.earliest_funding_ns {
             return Err("Unknown: reference review reaches funding settlement".into());
@@ -1161,7 +1158,12 @@ pub(crate) fn optimize_live_quotes(
         // A missing path or FIFO bound is a failed valuation even
         // during entry. Preserve its cause for the next decision.
         outcome?;
-        if selection.choice.is_none() && (entering != 0
+        // A deferred depth-only removal with proven rank invariance
+        // has received a full comparison. Only a still-frozen generation
+        // constitutes an actual entry wait.
+        let entering = inputs.orders.iter().any(|o| o.awaiting_rank()
+            && evidence.locked_side[usize::from(o.side < 0)]);
+        if selection.choice.is_none() && (entering
             || evidence.pending_dependency.contains(&true) || evidence.conditional_book)
         {
             decision.choice = Choice::PendingEntry;

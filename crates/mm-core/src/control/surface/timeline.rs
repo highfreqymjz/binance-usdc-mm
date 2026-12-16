@@ -337,6 +337,13 @@ impl Timeline {
         row.arrival = [false; 2];
         row.midpoint = [false; 2];
         row.exit_arrival = false;
+        // Snapshot each command and horizon boundary once, using
+        // the last book strictly before it. Most events change none.
+        let amend_at = amend.unwrap_or(lag);
+        let mut times = [lag, lag+(h-lag)/2, amend_at, amend_at+(h-amend_at)/2,
+            cancel.unwrap_or(lag), h, h+lag, h+x];
+        times.sort_unstable();
+        let mut next = 0;
         let mut book = start;
         for index in lo..=limit {
             if (index-lo) % 32 == 0 && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
@@ -344,7 +351,11 @@ impl Timeline {
             }
             let entry = &self.events[index];
             let t = entry.time();
-            row.advance(t, book);
+            let age = t - r.start.at;
+            if next < times.len() && age >= times[next] {
+                row.advance(t, book);
+                while next < times.len() && age >= times[next] { next += 1; }
+            }
             if t >= end {
                 break;
             }

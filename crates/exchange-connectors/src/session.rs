@@ -458,6 +458,10 @@ impl Session {
     pub(crate) fn defer_economic_review(&mut self) {
         self.defer_economic_review = true;
     }
+    pub(crate) fn has_prepared_note(&self) -> bool {
+        self.decision_notes.borrow().iter().any(|n| n.record.as_ref()
+            .is_some_and(|r| !r.plan.commands.is_empty()))
+    }
     pub(crate) fn take_decision_notes(&mut self) -> impl Iterator<Item = DecisionNote> + '_ {
         self.decision_notes.get_mut().drain(..)
     }
