@@ -3838,16 +3838,16 @@ impl State {
         let fresh = self.market_inputs.as_ref().is_some_and(|last| {
             last.book.epoch != inputs.book.epoch || last.book.sequence != inputs.book.sequence
         });
-        if market.degraded.is_some() || inputs.own_displayed != inputs.certain {
+        let ambiguous = inputs.own_displayed != inputs.certain;
+        if market.degraded.is_some() {
             self.surface.interrupt(if inputs.book.invalid.is_some() { "book" }
-                else if inputs.gap { "gap" } else if market.degraded.is_some() { "features" }
-                else { "ambiguous" });
+                else if inputs.gap { "gap" } else { "features" });
         } else if !fresh && self.market_inputs.as_ref().is_some_and(|last|
             last.own_displayed != inputs.own_displayed || last.certain != inputs.certain
         ) {
             // Reusing the cached external ladder would keep a cancelled own
             // quantity subtracted or let a fresh own order serve itself.
-            self.surface.interrupt("ambiguous");
+            self.surface.private_transition();
         } else if fresh && inputs.book.receive_ns > self.surface.current_ns() {
             use crate::control::decide::{external_book, origin_clocks};
             let observation = external_book(
@@ -3856,11 +3856,22 @@ impl State {
                 &inputs.own_displayed,
             );
             if let Ok(mut b) = observation {
+                // Both external depth bounds must agree on the touch price.
+                // Uncertain sizes cannot establish a rank. The guaranteed
+                // external ladder bounds any terminal sweep from below in size.
+                if ambiguous && !external_book(&inputs.book,inputs.book.receive_ns,None,&inputs.certain)
+                    .is_ok_and(|upper| upper.price == b.price)
+                {
+                    self.surface.interrupt("ambiguous");
+                    self.market_inputs = Some(inputs);
+                    return Ok(());
+                }
                 if let Some(fee) = self.config.contract.fee_schedule.as_ref()
                     .filter(|f| f.usable_at(self.clock_ns / 1_000_000)) {
                     b.bind_fee_distance(fee.maker_fee_millibp);
                 }
                 let origin = (|| {
+                    if ambiguous { return None; }
                     let now = self.clock_ns;
                     let market = self.market.as_deref()?;
                     let memory = Self::decayed_memory(&inputs.model, market, now).ok()?;
@@ -3877,11 +3888,15 @@ impl State {
                     if price < coverage.bid_floor || price > coverage.ask_ceiling { return None; }
                     let (levels, direction) = if side == 0 { (&book.bids, 1) } else { (&book.asks, -1) };
                     let own = inputs.own_displayed.get(&(direction, price)).copied().unwrap_or(0);
+                    if ambiguous && inputs.certain.get(&(direction,price)).copied().unwrap_or(0) != own {
+                        return None;
+                    }
                     let external = i128::from(levels.get(&price).copied().unwrap_or(0)) - own;
                     let lot = i128::from(book.units.lot);
                     if external < 0 || lot <= 0 || external % lot != 0 { return None; }
                     i64::try_from(external / lot).ok()
                 });
+                if ambiguous { self.surface.private_transition(); }
             } else {
                 self.surface.interrupt("ladder");
             }

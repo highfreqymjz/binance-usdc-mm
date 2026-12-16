@@ -469,12 +469,11 @@ fn prepare<'a>(
     }
     let top = c.economic_bbo.ok_or("Unknown: depth has no current consistent ticker")?;
     let mut b = surface.current();
-    // A private transition interrupts learning until a new aligned book.
+    // A private transition suspends new origins until an aligned book.
     // The current ladder still supports a conditional economic cut. Never
     // train from it or grant sending authority on an ambiguous display.
     let mut conditional_features = None;
-    if b.at == 0 && c.depth.full() && (c.features.is_some() && !c.display_ambiguous
-        || !c.pending.is_empty() || !c.orders.is_empty()) {
+    if b.at == 0 && c.depth.full() && (!c.pending.is_empty() || !c.orders.is_empty()) {
         b = external_book(c.book, c.book.receive_ns, c.ladder_lots, c.display_bound)?;
         evidence.conditional_book = c.display_ambiguous;
         if c.features.is_none() && c.display_ambiguous {

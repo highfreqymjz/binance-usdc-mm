@@ -460,6 +460,10 @@ impl Sample {
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 pub struct Surface {
     last: BookCut,
+    // Publication eligibility only. Private order updates do not alter
+    // the previous exchange frame used to advance frozen observations.
+    #[serde(skip)]
+    private_transition: bool,
     active: Arc<Vec<Sample>>,
     scale: Arc<scale::Scale>,
     parameter_hash: String,
@@ -639,6 +643,7 @@ impl Surface {
         if b.price[0] <= 0 || b.price[1] <= b.price[0] || b.depth.iter().any(|v| *v <= 0) {
             return self.interrupt("ladder");
         }
+        self.private_transition = false;
         // All frozen starts consume the same book and prints. Retain only
         // compressed level statistics, never a copy of the event stream.
         // Many origins and several offsets can refer to the same price.
@@ -1239,18 +1244,28 @@ impl Sample {
         self.settle(fills, actions, e, fees, diagnostic, None, true)
     }
 
-    // A future, unsubmitted reversal is a continuation assumption.
-    // Executed and surviving legs never lose their observed queue service.
+    // Fills before H are facts of this path. Service after H is a
+    // continuation assumption even when a quote survives. Preserve
+    // downside if the carried quote overshoots or executes adversely.
     fn continuations(&self, fills: Fills, actions: [Action;2], e: Economics, fees: &Fees,
         credit: f64, mass: f64, mut diagnostic: Option<&mut Score>,
     ) -> Result<[PathCash;2], &'static str> {
         let q = e.inventory as f64 + (fills[0].0 - fills[1].0);
         let s = usize::from(q > 0.);
-        if q == 0. || actions[s].survivor(self,s,fills[s].0).is_some() || credit == 1. || credit == 0. {
+        let carry = actions[s].survivor(self,s,fills[s].0).is_some();
+        if q == 0. || credit == 1. || (!carry && credit == 0.) {
             return self.settle(fills,actions,e,fees,diagnostic.map(|d|(d,mass)),None,credit > 0.).map(|v| [v;2]);
         }
+        let yes = self.settle(fills,actions,e,fees,diagnostic.as_deref_mut().map(|d|(d,mass*credit)),None,true)?;
+        let saved = if carry { diagnostic.as_deref().copied() } else { None };
         let no = self.settle(fills,actions,e,fees,diagnostic.as_deref_mut().map(|d|(d,mass*(1.-credit))),None,false)?;
-        let yes = self.settle(fills,actions,e,fees,diagnostic.map(|d|(d,mass*credit)),None,true)?;
+        if carry && yes.net < no.net {
+            if let (Some(score),Some(before)) = (diagnostic,saved) {
+                *score = before;
+                self.settle(fills,actions,e,fees,Some((score,mass*(1.-credit))),None,true)?;
+            }
+            return Ok([yes;2]);
+        }
         Ok([no,yes])
     }
 
@@ -1262,7 +1277,7 @@ impl Sample {
         fees: &Fees,
         diagnostic: Option<(&mut Score, f64)>,
         pending_exit: Option<(usize, Leg, f64)>,
-        future_post: bool,
+        continuing_service: bool,
     ) -> Result<PathCash, &'static str> {
         let mut stress = 0.;
         let m = self.end.mid() - self.start.mid();
@@ -1287,14 +1302,14 @@ impl Sample {
             let carry = actions[s].survivor(self, s, fills[s].0);
             let (out, price, fee) = if let Some((_, leg, out)) = pending_exit.filter(|v| v.0 == s) {
                 (out, self.start.px(s, leg.k), leg.fee)
+            } else if !continuing_service {
+                (0., self.end.price[s], 0.)
             } else if let Some((leg, left, rank)) = carry {
                 let tail = &self.leg[s][leg.k].tail;
                 if tail.carry_outside && rank > 0. && tail.carry.at > 0. && tail.carry.cleared != Some(0.) {
                     return Err("Unknown: reverse queue coverage");
                 }
                 (tail.carry.fill(rank).min(left), self.start.px(s, leg.k), leg.fee)
-            } else if !future_post {
-                (0., self.end.price[s], 0.)
             } else {
                 if !l.identified() { return Err("Unknown: reverse queue coverage"); }
                 let out = l.queue.map_or(0., |z| l.late.fill(z as f64).min(q.abs()));
@@ -1308,11 +1323,11 @@ impl Sample {
             c += reverse_maker - out * fee;
             maker_paid += out * fee;
             if diagnostic.is_some() {
-                let times = match carry {
+                let times = match carry.filter(|_| continuing_service || pending_exit.is_some()) {
                     Some((leg, left, rank)) => self.leg[s][leg.k].tail
                         .carry_exposure(rank, left, q.abs(), self.release_ns),
                     None => {
-                        let mut path = if future_post { self.exits[s] } else { ExitPath::default() };
+                        let mut path = if continuing_service { self.exits[s] } else { ExitPath::default() };
                         for (_, done) in &mut path.steps[..path.len] { *done = done.min(q.abs()); }
                         path.exposure(q.abs(), self.release_ns)
                     }
@@ -2089,8 +2104,11 @@ impl ServiceProfile {
 }
 impl Surface {
     pub fn current_ns(&self) -> u64 { self.last.at }
+    pub(crate) fn private_transition(&mut self) {
+        self.private_transition = true;
+    }
     pub fn current(&self) -> BookCut {
-        self.last.clone()
+        if self.private_transition { BookCut::default() } else { self.last.clone() }
     }
 }
 
@@ -2151,6 +2169,22 @@ mod tests {
         row.print(4, 0, 99, 3., b.mid());
         row.advance(17, &b);
         row
+    }
+
+    #[test]
+    fn private_only_transition_hides_cut_but_preserves_public_history() {
+        let mut surface = Surface::default();
+        let law = fixture_law();
+        let mut b = sample().last;
+        b.at = 1;
+        surface.observe(b.clone(),Some((8,2,8)),vec![],&law,|_,_|Some(2));
+        surface.private_transition();
+        assert_eq!(surface.current().at,0);
+        surface.print(4,0,99,3);
+        b.at = 17;
+        surface.observe(b,None,vec![],&law,|_,_|Some(2));
+        assert_eq!(surface.current().at,17);
+        assert_eq!(surface.samples[0].leg[0][0].total.at,3.);
     }
 
     #[test]
@@ -2678,6 +2712,22 @@ mod tests {
         assert_eq!((short.leg[0][0].total.at,long.leg[0][0].total.at),(0.,3.));
         assert_eq!((short.last.price,long.last.price),([99,101],[98,100]));
         assert_eq!(surface.started, surface.matured);
+    }
+
+    #[test]
+    fn one_path_cannot_certify_a_carried_reversal() {
+        let mut r = sample();
+        r.leg[1][0].tail.carry.at = 2.;
+        let mut fees = Fees::default();
+        fees.push(0,2,1.,0.);
+        let mut actions = [Action::default();2];
+        actions[1].old = Some((Leg{k:0,n:1,fee:0.},0));
+        let mut score = Score::default();
+        let paths = r.continuations([(1.,-1.,0.),(0.,0.,0.)],actions,E,&fees,0.,1.,Some(&mut score)).unwrap();
+        assert_eq!(score.reverse_complete,0.);
+        assert_eq!(score.carried,1.);
+        assert_eq!(score.remaining,1.);
+        assert!(paths[1].net > paths[0].net);
     }
 
     #[test]
