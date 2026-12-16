@@ -7896,6 +7896,31 @@ impl State {
         self.public_trade_bridge.restart(self.sequence.saturating_add(1));
     }
 
+    /// Roll back only unattempted work. A prepared amendment owns both
+    /// the pending quantity and its previous price. Restore both before
+    /// refreshing the public display and retiring the peer link.
+    fn abandon_unsent(&mut self, id: u64, reason: Option<String>, missing_order: &'static str) -> Result<()> {
+        let intent = self.commands.get_mut(&id).ok_or("missing unsent command")?;
+        let target = match intent.status {
+            CommandStatus::Waiting => None,
+            CommandStatus::Prepared => {
+                let target = Self::command_order_id(&intent.command);
+                let order = self.orders.get_mut(&target).ok_or(missing_order)?;
+                order.order.reject_command()?;
+                if let Some(price) = intent.previous_price {
+                    order.price = price;
+                }
+                Some(target)
+            }
+            _ => return Err("only an unsent command can be withdrawn".into()),
+        };
+        intent.status = CommandStatus::Abandoned;
+        if reason.is_some() { intent.resolved_evidence = reason; }
+        if let Some(target) = target { self.refresh_order_indexes(target); }
+        self.remove_pending_command(id);
+        Ok(())
+    }
+
     fn apply_scoped(&mut self, event: &Event, joint_frame: bool) -> Result<()> {
         self.invalidate_decision_inputs();
         if !matches!(event, Event::Restart | Event::AuthorizeHandback { .. }) {
@@ -8086,25 +8111,7 @@ impl State {
                     .map(|(id, _)| id)
                     .collect();
                 for id in ids {
-                    let intent = self
-                        .commands
-                        .get(&id)
-                        .ok_or("missing stale intent")?
-                        .clone();
-                    if intent.status == CommandStatus::Prepared {
-                        let target = Self::command_order_id(&intent.command);
-                        let order = self.orders.get_mut(&target).ok_or("missing stale order")?;
-                        order.order.reject_command()?;
-                        if let Some(price) = intent.previous_price {
-                            order.price = price;
-                        }
-                        self.refresh_order_indexes(target);
-                    }
-                    self.commands
-                        .get_mut(&id)
-                        .ok_or("missing stale command")?
-                        .status = CommandStatus::Abandoned;
-                    self.remove_pending_command(id);
+                    self.abandon_unsent(id, None, "missing stale order")?;
                 }
                 if self.config.contract.units().tick != contract.units().tick {
                     self.own_displayed.take();
@@ -8314,24 +8321,7 @@ impl State {
                     .map(|(id, _)| id)
                     .collect();
                 for id in unsent {
-                    let intent = self
-                        .commands
-                        .get(&id)
-                        .ok_or("missing unsent intent")?
-                        .clone();
-                    if intent.status == CommandStatus::Prepared {
-                        let target = Self::command_order_id(&intent.command);
-                        let order = self.orders.get_mut(&target).ok_or("missing unsent order")?;
-                        order.order.reject_command()?;
-                        if let Some(price) = intent.previous_price {
-                            order.price = price;
-                        }
-                        self.refresh_order_indexes(target);
-                    }
-                    let item = self.commands.get_mut(&id).ok_or("missing unsent command")?;
-                    item.status = CommandStatus::Abandoned;
-                    item.resolved_evidence = Some(reason.clone());
-                    self.remove_pending_command(id);
+                    self.abandon_unsent(id, Some(reason.clone()), "missing unsent order")?;
                 }
                 self.activate_ready(*now_ns)?;
                 self.last_decision = None;
@@ -9205,28 +9195,7 @@ impl State {
                     .map(|(id, _)| id)
                     .collect();
                 for id in expired {
-                    let intent = self
-                        .commands
-                        .get(&id)
-                        .ok_or("expired intent missing")?
-                        .clone();
-                    if intent.status == CommandStatus::Prepared {
-                        let order_id = Self::command_order_id(&intent.command);
-                        let order = self
-                            .orders
-                            .get_mut(&order_id)
-                            .ok_or("expired order missing")?;
-                        order.order.reject_command()?;
-                        if let Some(price) = intent.previous_price {
-                            order.price = price;
-                        }
-                        self.refresh_order_indexes(order_id);
-                    }
-                    self.commands
-                        .get_mut(&id)
-                        .ok_or("expired command missing")?
-                        .status = CommandStatus::Abandoned;
-                    self.remove_pending_command(id);
+                    self.abandon_unsent(id, None, "expired order missing")?;
                 }
                 self.activate_ready(*now_ns)?;
             }
@@ -9235,8 +9204,7 @@ impl State {
                 let intent = self
                     .commands
                     .get(command_id)
-                    .ok_or("unknown withdrawn command")?
-                    .clone();
+                    .ok_or("unknown withdrawn command")?;
                 if !matches!(
                     intent.status,
                     CommandStatus::Waiting | CommandStatus::Prepared
@@ -9244,14 +9212,14 @@ impl State {
                     return Err("only an unsent command can be withdrawn".into());
                 }
                 let eligibility = match intent.command.action {
-                    Action::Post { .. } | Action::Amend { .. } => self.unsent_maker_eligibility(&intent, *now_ns),
+                    Action::Post { .. } | Action::Amend { .. } => self.unsent_maker_eligibility(intent, *now_ns),
                     Action::Cancel { .. } if intent.status == CommandStatus::Prepared
-                        && intent.economic_cancel_filled.is_some() => self.check_cancel_intent(&intent, *now_ns),
+                        && intent.economic_cancel_filled.is_some() => self.check_cancel_intent(intent, *now_ns),
                     _ => return Err("command has no withdrawable economic admission".into()),
                 };
                 let eligibility = eligibility.and_then(|()| {
                     if *check_command_evidence {
-                        self.check_current_command_evidence(&intent)?;
+                        self.check_current_command_evidence(intent)?;
                     }
                     Ok(())
                 });
@@ -9267,25 +9235,7 @@ impl State {
                 } else {
                     eligibility.err().unwrap_or_else(|| "withdrawn by protective scheduling".into())
                 };
-                if intent.status == CommandStatus::Prepared {
-                    let order_id = Self::command_order_id(&intent.command);
-                    let order = self
-                        .orders
-                        .get_mut(&order_id)
-                        .ok_or("withdrawn order missing")?;
-                    order.order.reject_command()?;
-                    if let Some(price) = intent.previous_price {
-                        order.price = price;
-                    }
-                    self.refresh_order_indexes(order_id);
-                }
-                let item = self
-                    .commands
-                    .get_mut(command_id)
-                    .ok_or("withdrawn command missing")?;
-                item.status = CommandStatus::Abandoned;
-                item.resolved_evidence = Some(reason);
-                self.remove_pending_command(*command_id);
+                self.abandon_unsent(*command_id, Some(reason), "withdrawn order missing")?;
                 self.activate_ready(*now_ns)?;
             }
             Event::Attempt {
@@ -9941,23 +9891,7 @@ impl State {
                         intent.status,
                         CommandStatus::Waiting | CommandStatus::Prepared
                     ) {
-                        let target = if intent.status == CommandStatus::Prepared {
-                            let target = Self::command_order_id(&intent.command);
-                            let order =
-                                self.orders.get_mut(&target).ok_or("missing unsent order")?;
-                            order.order.reject_command()?;
-                            if let Some(price) = intent.previous_price {
-                                order.price = price;
-                            }
-                            Some(target)
-                        } else {
-                            None
-                        };
-                        intent.status = CommandStatus::Abandoned;
-                        if let Some(target) = target {
-                            self.refresh_order_indexes(target);
-                        }
-                        self.remove_pending_command(id);
+                        self.abandon_unsent(id, None, "missing unsent order")?;
                     } else if intent.status == CommandStatus::Attempted {
                         intent.status = CommandStatus::Unknown;
                         let id = Self::command_order_id(&intent.command);
