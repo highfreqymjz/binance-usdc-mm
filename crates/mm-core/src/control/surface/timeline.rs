@@ -8,6 +8,20 @@ use std::{
 };
 
 type Depth = BTreeMap<(usize, i64), Option<i64>>;
+fn level_quantity(frame:&BookCut,depth:&Depth,s:usize,p:i64) -> Option<i64> {
+    if let Some(v) = depth.get(&(s, p)) {
+        return *v;
+    }
+    if p == frame.price[s] {
+        return Some(frame.depth[s]);
+    }
+    let far = frame.levels[s].last()?.0;
+    if (p - far) * super::sign(s) < 0 {
+        return None;
+    }
+    Some(frame.levels[s].iter().find(|v| v.0 == p).map_or(0, |v| v.1))
+}
+
 #[derive(Debug)]
 struct View {
     source: Weak<Sample>,
@@ -26,10 +40,16 @@ struct RenewalView {
     key: (u64, u64, [i64;2]),
     end: Weak<Event>,
     observed: super::Renewal,
+    allocated: Arc<AtomicUsize>,
+}
+impl Drop for RenewalView {
+    fn drop(&mut self) {
+        self.allocated.fetch_sub(std::mem::size_of::<Self>(), Relaxed);
+    }
 }
 #[derive(Debug)]
 enum Event {
-    Frame(BookCut, Depth, Mutex<Option<View>>, Mutex<Option<RenewalView>>),
+    Frame(BookCut, Depth, Mutex<Option<View>>, Mutex<Option<Box<RenewalView>>>),
     Trade(u64, usize, i64, i64),
 }
 impl Event {
@@ -150,9 +170,16 @@ impl Timeline {
                 return Err("Unknown: conditional execution deadline".into());
             }
             match self.events[i].as_ref() {
-                Event::Trade(_,s,p,n) => next.prints[*s].add(*s,*p,row.last.price[*s],*n as f64),
-                Event::Frame(b,..) => {
+                Event::Trade(t,s,p,n) => next.tails[*s].record_carry(*t-start,*s,*p,row.last.price[*s],*n as f64),
+                Event::Frame(b,depth,..) => {
                     for side in 0..2 {
+                        // Once vanished, later displayed size joins behind the survivor.
+                        let tail = &mut next.tails[side];
+                        match level_quantity(b,depth,side,row.last.price[side]) {
+                            Some(0) => tail.carry.clear_ahead(),
+                            None => tail.carry_outside = true,
+                            _ => {}
+                        }
                         let loss = (b.mid()-row.last.mid()) * super::sign(side) as f64;
                         next.mark_loss[side] = loss;
                     }
@@ -161,7 +188,13 @@ impl Timeline {
         }
         for s in 0..2 { next.volume[s] = (self.prefix[hi][s]-self.prefix[lo][s]) as f64; }
         if let Some(mut slot) = cache.and_then(|c| c.try_lock().ok()) {
-            *slot = Some(RenewalView {key,end:boundary,observed:next});
+            *slot = None;
+            let bytes = std::mem::size_of::<RenewalView>();
+            if self.cached.try_update(Relaxed, Relaxed, |old|
+                old.checked_add(bytes).filter(|&n| n <= HISTORY_BYTES)).is_ok() {
+                *slot = Some(Box::new(RenewalView {key,end:boundary,observed:next,
+                    allocated: Arc::clone(&self.cached)}));
+            }
         }
         Ok(Some(next))
     }
@@ -246,17 +279,7 @@ impl Timeline {
                 Event::Trade(_, s, p, n) => row.print(t, *s, *p, *n as f64, book.mid()),
                 Event::Frame(frame, depth, ..) => {
                     row.depth(t, |s, p| {
-                        if let Some(v) = depth.get(&(s, p)) {
-                            return *v;
-                        }
-                        if p == frame.price[s] {
-                            return Some(frame.depth[s]);
-                        }
-                        let far = frame.levels[s].last()?.0;
-                        if (p - far) * super::sign(s) < 0 {
-                            return None;
-                        }
-                        Some(frame.levels[s].iter().find(|v| v.0 == p).map_or(0, |v| v.1))
+                        level_quantity(frame,depth,s,p)
                     });
                     book = frame;
                 }

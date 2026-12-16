@@ -924,7 +924,7 @@ impl Surface {
 }
 #[derive(Debug,Clone,Copy,Default)]
 struct Renewal {
-    prints: [Print;2],
+    tails: [QueueTail;2],
     mark_loss: [f64;2],
     volume: [f64;2],
     expected: [f64;2],
@@ -1634,24 +1634,47 @@ impl Sample {
                     && !next.pending[s] && residual.signum() == side && posted-out == rest
                     && price == self.last.price[s] && fee == 0.
                 {
-                    let prints = next.prints[s];
-                    let ahead = if out > 0. { 0. } else { self.last.depth[s] as f64 };
+                    let tail = &next.tails[s];
+                    let prints = tail.carry;
+                    let (rank, prior) = match carry {
+                        Some((leg,_,rank)) => (rank,self.leg[s][leg.k].tail.carry),
+                        None => (l.queue.unwrap_or_default() as f64,l.late),
+                    };
+                    // A partial fill or extinction exhausts FIFO. Otherwise
+                    // only prints at this price consume the original queue.
+                    let ahead = if out > 0. || prior.cleared.is_some() { 0. }
+                        else { (rank-prior.at).max(0.).min(self.last.depth[s] as f64) };
                     let k = ahead.min(prints.cleared.unwrap_or(prints.at));
                     let reached = prints.at + prints.through;
                     let capacity = prints.fill(ahead).min(rest);
+                    extra_lot_seconds = rest * self.release_ns as f64 / 1e9;
                     if capacity > 0. && next.volume[s] > 0. {
                         let mu = next.expected[s] * (reached / next.volume[s]);
                         if !mu.is_finite() || mu < 0. { return Err("Unknown: renewal intensity"); }
                         // Interpolation preserves the mean. The renewal
                         // chord needs only that mean, not integer branches.
-                        renewal_p = fees.service_nodes(2,s,mu)?.0.iter()
-                            .map(|(n,p)|p*(n-k).clamp(0.,capacity)/rest).sum::<f64>().min(1.);
+                        let nodes = fees.service_nodes(2,s,mu)?;
+                        let served = |cap:f64| nodes.0.iter()
+                            .map(|(n,p)|p*(n-k).clamp(0.,cap)).sum::<f64>().min(cap);
+                        renewal_p = served(capacity)/rest;
+                        if diagnostic.is_some() {
+                            // E[min(F, cumulative service)] at each integer
+                            // prefix preserves the same censored terminal law.
+                            let mut last = 0;
+                            let mut remaining = rest;
+                            let mut area = 0.;
+                            for &(at,prefix) in &tail.carry_steps[..tail.carry_len] {
+                                area += remaining * (at-last) as f64;
+                                remaining = rest-served(prefix.fill(ahead).min(capacity));
+                                last = at;
+                            }
+                            extra_lot_seconds = (area + remaining*(self.release_ns-last) as f64)/1e9;
+                        }
                     }
                     // Bound credit by avoided liquidation liability.
                     // Remaining inventory follows the observed signed mark
                     // change. No worst excursion or additional spread bonus.
                     adverse = rest * next.mark_loss[s] * e.tick;
-                    extra_lot_seconds = rest * self.release_ns as f64 / 1e9;
                 }
             }
         }
