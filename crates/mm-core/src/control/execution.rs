@@ -505,13 +505,19 @@ impl ExecutionBelief {
                     let cursor = job.cursor;
                     let mut job = Arc::clone(job);
                     let state = Arc::make_mut(&mut job);
-                    if state.step(&mut work,participants)? {
-                        queue_track = state.finish(self.continuous_prints,&work);
-                        queue_ahead = queue_track.as_ref().map(|t| t.settled.clone());
-                    } else if state.cursor > cursor
-                        && state.retain_identity(now, depth, removal_ahead_odds, &mut work)
-                    {
-                        deferred = Some(job);
+                    if state.retain_cut(now, depth, removal_ahead_odds, &mut work) {
+                        if state.step(&mut work,participants)? {
+                            match state.finish(self.continuous_prints,&mut work)? {
+                                ReductionEnd::Settled(track) => {
+                                    queue_ahead = Some(track.settled.clone());
+                                    queue_track = Some(*track);
+                                }
+                                ReductionEnd::Pending => deferred = Some(job),
+                                ReductionEnd::Lost => {}
+                            }
+                        } else if state.cursor > cursor {
+                            deferred = Some(job);
+                        }
                     }
                 }
             }
@@ -655,8 +661,14 @@ impl ExecutionBelief {
                         if fact.effect_confirmed {
                             queue_entry = None;
                             if job.step(&mut work, participants)? {
-                                queue_track = job.finish(self.continuous_prints, &work);
-                                queue_ahead = queue_track.as_ref().map(|t| t.settled.clone());
+                                match job.finish(self.continuous_prints,&mut work)? {
+                                    ReductionEnd::Settled(track) => {
+                                        queue_ahead = Some(track.settled.clone());
+                                        queue_track = Some(*track);
+                                    }
+                                    ReductionEnd::Pending => deferred = Some(Arc::from(job)),
+                                    ReductionEnd::Lost => {}
+                                }
                             } else {
                                 deferred = Some(Arc::from(job));
                             }
@@ -1726,9 +1738,8 @@ impl QueueEntry {
             let refusals = work.refusals;
             let Some((settled, added)) = window.settle(odds_at(after.0), work)? else {
                 // The entry bridge is already sealed by the trade watermark.
-                // The remaining tail may contain one unresolved pure removal
-                // followed by unchanged levels or joins. Never omit a later print or
-                // a second fall to fit this representation.
+                // Only depth-only tails can be streamed. Every later fall
+                // keeps its own population and frozen cancellation law.
                 if work.refusals == refusals || !window.prints.is_empty()
                     || !window.before.beyond.is_empty()
                     || prints.last().is_some_and(|p| p.0 > before.0)
@@ -1742,7 +1753,7 @@ impl QueueEntry {
                     return Ok(QueueRest::Unknown);
                 }
                 for cut in self.updates.iter().skip(tail) {
-                    if !job.retain_identity(cut.0, others(cut), odds_at(cut.0), work) {
+                    if !job.retain_cut(cut.0, others(cut), odds_at(cut.0), work) {
                         return Ok(QueueRest::Unknown);
                     }
                 }
@@ -1778,42 +1789,47 @@ pub struct QueueWindow {
     prints: Vec<Print>,
 }
 
-/// A single unfinished no-print fall. Each event either advances whole
-/// conditional rows or abandons this cut. No chain of pending windows.
+/// One active no-print integral. Subsequent depth facts have no
+/// posterior of their own until all preceding rows have been reduced.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RemovalReduction {
     track: QueueTrack,
     window: QueueWindow,
-    // Unchanged levels and joins behind us preserve rank, but change
-    // the population for future removals. Keep each cut for late prints.
-    identities: Vec<(u64, i64, f64)>,
+    // Compact (time, depth, odds) facts only, bounded by history capacity.
+    cuts: Vec<(u64, i64, f64)>,
     cursor: usize,
     low: i64,
     mass: Vec<f64>,
     moments: (f64,f64),
 }
 
+enum ReductionEnd {
+    Settled(Box<QueueTrack>),
+    Pending,
+    Lost,
+}
+
 impl RemovalReduction {
     fn latest_ms(&self) -> u64 {
-        self.identities.last().map_or(self.window.to_ms, |cut| cut.0)
+        self.cuts.last().map_or(self.window.to_ms, |cut| cut.0)
     }
 
-    fn retain_identity(&mut self, now: u64, depth: i64, odds: f64, work: &mut FilterWork) -> bool {
-        if depth < self.latest_depth() || now < self.latest_ms() { return false; }
+    fn retain_cut(&mut self, now: u64, depth: i64, odds: f64, work: &mut FilterWork) -> bool {
+        if depth < 0 || now < self.latest_ms() { return false; }
         if now == self.latest_ms() { return depth == self.latest_depth(); }
         // The completed track charges each retained cut its full rank
         // support, even though immutable atoms are shared.
         let records = self.mass.len().saturating_add(1)
-            .saturating_mul(self.identities.len().saturating_add(1));
+            .saturating_mul(self.cuts.len().saturating_add(1));
         if !work.has_room(records)
-            || self.identities.try_reserve(1).is_err() { return false; }
-        self.identities.push((now, depth, odds));
+            || self.cuts.try_reserve(1).is_err() { return false; }
+        self.cuts.push((now, depth, odds));
         true
     }
 
     fn latest_depth(&self) -> i64 {
-        self.identities.last().map_or_else(|| self.closing_depth(), |cut| cut.1)
+        self.cuts.last().map_or_else(|| self.closing_depth(), |cut| cut.1)
     }
 
     fn closing_depth(&self) -> i64 {
@@ -1841,13 +1857,13 @@ impl RemovalReduction {
         let mut mass = Vec::new();
         mass.try_reserve_exact(width).ok()?;
         mass.resize(width,0.);
-        Some(Self { track: track.clone(), window, identities: Vec::new(), cursor: 0, low, mass, moments: (0.,0.) })
+        Some(Self { track: track.clone(), window, cuts: Vec::new(), cursor: 0, low, mass, moments: (0.,0.) })
     }
 
     fn can_resume(&self, work: &mut FilterWork) -> bool {
         // Copy-on-write accumulator, final output and the largest row.
         // A row's support fits inside the union of surviving ranks.
-        let copy = self.mass.len().saturating_add(self.identities.len()).saturating_add(1);
+        let copy = self.mass.len().saturating_add(self.cuts.len()).saturating_add(1);
         self.track.history_has_room(work) &&
             work.reserve_scratch(copy.saturating_add(self.mass.len().saturating_mul(2)), copy).is_some()
     }
@@ -1855,7 +1871,7 @@ impl RemovalReduction {
     fn step(&mut self, work: &mut FilterWork, participants: u64) -> Result<bool> {
         self.advance_rows(work, participants)?;
         Ok(self.cursor == self.window.before.atoms.len() && work.admit_cost(0,
-            self.mass.len().saturating_add(self.identities.len())).is_some())
+            self.mass.len().saturating_add(self.cuts.len())).is_some())
     }
 
     fn advance_rows(&mut self, work: &mut FilterWork, participants: u64) -> Result<()> {
@@ -1871,49 +1887,76 @@ impl RemovalReduction {
             || !odds.is_finite() || odds <= 0. {
             return Err("invalid pending removal window".into());
         }
-        while let Some(&(rank,_)) = rows.get(self.cursor) {
-            let a = rank.min(population);
-            let span = a.min(population-a).min(n).min(population-n);
-            let width = usize::try_from(span).map_err(|_| "invalid deferred queue span")?;
-            if (width as u64).saturating_add(2) > work.work - reserved { break; }
-            if work.admit_cost(0,width.saturating_add(2)).is_none() { break; }
-            self.cursor += 1;
-        }
+        // The theoretical support can be much wider than the actual
+        // recurrence. Bill every visited term, including an unfinished
+        // row. Only fully normalized rows may change the accumulator.
+        let budget = work.work - reserved;
+        let mut left = budget;
         let low = self.low;
-        QueueBelief::remove_rows(&rows[start..self.cursor],n,population,odds,
-            &mut self.moments, |rank,w| self.mass[(rank-low) as usize] += w)?;
+        let done = QueueBelief::remove_rows(&rows[start..],n,population,odds,
+            &mut self.moments, |rank,w| self.mass[(rank-low) as usize] += w, || {
+                if left == 0 { return false; }
+                left -= 1;
+                true
+            })?;
+        let used = usize::try_from(budget-left).map_err(|_| "removal work overflow")?;
+        work.admit_cost(0,used).ok_or("removal charge exceeds reserved budget")?;
+        self.cursor += done;
         Ok(())
     }
 
-    fn finish(&self, span: Option<(u64,u64)>, work: &FilterWork) -> Option<QueueTrack> {
+    fn finish(&mut self, span: Option<(u64,u64)>, work: &mut FilterWork) -> Result<ReductionEnd> {
         let mut atoms = Vec::new();
-        atoms.try_reserve_exact(self.mass.len()).ok()?;
+        if atoms.try_reserve_exact(self.mass.len()).is_err() { return Ok(ReductionEnd::Lost); }
         atoms.extend(self.mass.iter().enumerate().filter(|(_,p)| **p > 0.)
             .map(|(i,&p)| (self.low+i as i64,p)));
-        if atoms.is_empty() { return None; }
+        if atoms.is_empty() { return Ok(ReductionEnd::Lost); }
         let mut track = self.track.clone();
         track.settled = QueueBelief { atoms: atoms.into(), beyond: Default::default() };
         track.settled.normalize_atoms();
         let (expected_lots,slope_lots) = self.moments;
         track.ahead_removals = self.window.removals_before.plus(AheadRemovals {
-            expected_lots, slope_lots, slope_log_odds_lots: slope_lots*self.window.frozen_odds?.ln(),
+            expected_lots, slope_lots, slope_log_odds_lots: slope_lots*self.window.frozen_odds.ok_or("missing deferred odds")?.ln(),
         });
         track.others_level_lots = Some(self.closing_depth());
         track.depth_ms = Some(self.window.to_ms);
         track.append_window(self.window.clone(), span);
-        for &(to_ms, depth, odds) in &self.identities {
-            let from_ms = track.depth_ms?;
-            if to_ms <= from_ms || depth < track.others_level_lots? { return None; }
-            let identity = QueueWindow {
+        for (i,&(to_ms, depth, odds)) in self.cuts.iter().enumerate() {
+            let Some((from_ms, level)) = track.depth_ms.zip(track.others_level_lots)
+                else { return Ok(ReductionEnd::Lost) };
+            if to_ms <= from_ms || depth < 0 { return Ok(ReductionEnd::Lost); }
+            let window = QueueWindow {
                 frozen_odds: Some(odds), before: track.settled.clone(),
-                removals_before: track.ahead_removals, level_before_lots: track.others_level_lots?,
-                fall_lots: 0, from_ms, to_ms, prints: Vec::new(),
+                removals_before: track.ahead_removals, level_before_lots: level,
+                fall_lots: (level - depth).max(0), from_ms, to_ms, prints: Vec::new(),
             };
-            track.append_window(identity, span);
+            if depth < level {
+                let refusals = work.refusals;
+                if let Some((law, added)) = window.settle(odds, work)? {
+                    track.settled = law;
+                    track.settled.cap(depth);
+                    track.ahead_removals = track.ahead_removals.plus(added);
+                } else {
+                    if work.refusals == refusals { return Ok(ReductionEnd::Lost); }
+                    let Some(mut next) = Self::start(&track, window, work)
+                        else { return Ok(ReductionEnd::Lost) };
+                    // Never recurse or retain a second accumulator. Each
+                    // transfer has consumed at least one complete cut.
+                    let tail = &self.cuts[i+1..];
+                    if !work.has_room(next.mass.len().saturating_add(1).saturating_mul(tail.len()))
+                        || next.cuts.try_reserve_exact(tail.len()).is_err()
+                    { return Ok(ReductionEnd::Lost); }
+                    next.cuts.extend_from_slice(tail);
+                    *self = next;
+                    return Ok(ReductionEnd::Pending);
+                }
+            }
+            track.append_window(window, span);
             track.others_level_lots = Some(depth);
             track.depth_ms = Some(to_ms);
         }
-        track.history_has_room(work).then_some(track)
+        Ok(if track.history_has_room(work) { ReductionEnd::Settled(Box::new(track)) }
+            else { ReductionEnd::Lost })
     }
 }
 
@@ -2716,7 +2759,7 @@ impl QueueBelief {
             else { *sparse.entry(lots).or_default() += weight; }
         };
         let mut moments = (0.,0.);
-        Self::remove_rows(&self.atoms,removed,population,odds,&mut moments,&mut accumulate)?;
+        Self::remove_rows(&self.atoms,removed,population,odds,&mut moments,&mut accumulate,|| true)?;
         let zero_before = self.zero_mass();
         // The prior can still be referenced by a late-print window.
         // Replace it without copying atoms that are about to be discarded.
@@ -2733,13 +2776,16 @@ impl QueueBelief {
     }
 
     fn remove_rows(rows: &[(i64,f64)], removed: i64, population: i64, odds: f64,
-        moments: &mut (f64,f64), mut accumulate: impl FnMut(i64,f64)) -> Result<()> {
+        moments: &mut (f64,f64), mut accumulate: impl FnMut(i64,f64),
+        mut visit: impl FnMut() -> bool) -> Result<usize> {
         let mut weights = Vec::<(i64, f64)>::new();
 
-        for &(lots, weight) in rows {
+        for (index, &(lots, weight)) in rows.iter().enumerate() {
+            if !visit() { return Ok(index); }
             let ahead = lots.min(population);
             let behind = population - ahead;
             if removed == 1 {
+                if !visit() { return Ok(index); }
                 let (p, q) = Self::removal_probability(ahead, behind, odds)?;
                 moments.0 += weight * p;
                 moments.1 += weight * p * q;
@@ -2769,6 +2815,7 @@ impl QueueBelief {
             let mut value = SCALE;
             let mut k = mode;
             while k < most {
+                if !visit() { return Ok(index); }
                 value = if odds > 1.0 { value * (shape(k) * odds) } else { (value * shape(k)) * odds };
                 k += 1;
                 if value < f64::MIN_POSITIVE { break; }
@@ -2777,6 +2824,7 @@ impl QueueBelief {
             value = SCALE;
             k = mode;
             while k > least {
+                if !visit() { return Ok(index); }
                 value = if odds < 1.0 { value / (shape(k - 1) * odds) } else { (value / shape(k - 1)) / odds };
                 k -= 1;
                 if value < f64::MIN_POSITIVE { break; }
@@ -2791,7 +2839,7 @@ impl QueueBelief {
                 accumulate(ahead - k, weight * value / total);
             }
         }
-        Ok(())
+        Ok(rows.len())
     }
 
 }
