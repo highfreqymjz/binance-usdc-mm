@@ -249,8 +249,8 @@ impl Information {
 /// likelihood (as `Information` does for one scalar): with p_k the shares
 /// before an answer of outcome y and ∂p_k/∂η from the same recursion, η
 /// moves by (∂p_y/∂η)/p_y over the accumulated Fisher information
-/// Σ_k (∂p_k/∂η)²/p_k, projected on η ≥ 0. No prior: without an answer the
-/// shares are Unknown.
+/// Σ_k (∂p_k/∂η)²/p_k, projected on η ≥ 0. Add 1/2 per outcome
+/// to the predictive law only. Raw answer counts never include this mass.
 #[derive(Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct OutcomeShares {
@@ -272,7 +272,7 @@ struct SharesCopy {
 
 impl SharesCopy {
     fn shares(&self) -> Option<[f64; 2]> {
-        (self.answers > 0.0).then(|| self.outcomes.map(|count| (count / self.answers).clamp(0.0, 1.0)))
+        (self.answers > 0.0).then(|| self.outcomes.map(|count| (count + 0.5) / (self.answers + 1.5)))
             .filter(|shares| shares.iter().all(|share| share.is_finite()))
     }
 
@@ -283,12 +283,9 @@ impl SharesCopy {
         if !(self.answers > 0.0) {
             return None;
         }
-        let shares = [
-            1.0 - (self.outcomes[0] + self.outcomes[1]) / self.answers,
-            self.outcomes[0] / self.answers,
-            self.outcomes[1] / self.answers,
-        ];
-        let d = |count: f64, d_count: f64| (d_count - count / self.answers * self.d_answers) / self.answers;
+        let [t,r] = self.shares()?;
+        let shares = [1. - t - r,t,r];
+        let d = |count: f64, d_count: f64| (d_count - (count + 0.5) / (self.answers + 1.5) * self.d_answers) / (self.answers + 1.5);
         let (d1, d2) = (d(self.outcomes[0], self.d_outcomes[0]), d(self.outcomes[1], self.d_outcomes[1]));
         let sensitivity = [-d1 - d2, d1, d2];
         let observed = outcome.map_or(0, |k| k + 1);
@@ -746,7 +743,7 @@ impl PostMemory {
         let [actual, expected] = self.cells.entry(key).or_default();
         expected.discount(now, &mut self.rate, key);
         expected.adjust(1.,p);
-        bernoulli(actual,&mut self.rate,key,now,outcome == 0);
+        bernoulli((0.,0.),actual,&mut self.rate,key,now,outcome == 0);
         let i = self.rate.publishing(key);
         let a = actual.copies[i];
         published.observe(side,h,outcome,[a.information,a.vector,expected.copies[i].vector]);
@@ -765,8 +762,11 @@ fn bernoulli_score(estimate: Option<f64>, outcome: bool) -> (f64, f64) {
     }
 }
 
-fn bernoulli(share: &mut Information, forgetting: &mut Forgetting, key: u64, now_ns: u64, outcome: bool) {
-    share.consume(now_ns, forgetting, key, (0.0, 0.0), |estimate| {
+// One unit of structural zero residual refusals. A first genuine
+// rejection cannot make acceptance impossible forever.
+const REFUSAL_PRIOR: (f64,f64) = (1.,0.);
+fn bernoulli(prior:(f64,f64), share: &mut Information, forgetting: &mut Forgetting, key: u64, now_ns: u64, outcome: bool) {
+    share.consume(now_ns, forgetting, key, prior, |estimate| {
         let (score, fisher) = bernoulli_score(estimate, outcome);
         Some(ScalarLabel { score, fisher, information: 1.0, vector: f64::from(u8::from(outcome)), loss: move |share: f64| {
             let probability = if outcome { share } else { 1.0 - share };
@@ -1014,7 +1014,7 @@ impl CommandCalibration {
     /// branch meeting a moved book, which the generator resolves itself).
     pub(super) fn post_answered(&mut self, now_ns: u64, rejected: bool) {
         self.post_refusals = self.post_refusals.saturating_add(u64::from(rejected));
-        bernoulli(&mut self.post_rejection, &mut self.outcome_forgetting, 0, now_ns, rejected);
+        bernoulli(REFUSAL_PRIOR,&mut self.post_rejection, &mut self.outcome_forgetting, 0, now_ns, rejected);
         self.consumed.posts = self.consumed.posts.saturating_add(1);
         self.consumed.post_rejections = self.consumed.post_rejections.saturating_add(u64::from(rejected));
     }
@@ -1074,14 +1074,15 @@ impl CommandCalibration {
             Some("Rejected") => true,
             _ => return,
         };
-        if operation == 1 {
-            self.cancel_answers = self.cancel_answers.saturating_add(1);
-            bernoulli(&mut self.cancel_rejection, &mut self.outcome_forgetting, 1, at_ns, rejected);
-            self.cancel_refusals = self.cancel_refusals.saturating_add(u64::from(rejected));
-        }
-        let Some(sent) = record["sent_ns"].as_u64().filter(|&sent| decided <= attempted && attempted <= sent) else {
+        let Some(sent) = record["sent_ns"].as_u64().filter(|&sent|
+            decided <= attempted && super::venue_write(Some(attempted),Some(sent))) else {
             return;
         };
+        if operation == 1 {
+            self.cancel_answers = self.cancel_answers.saturating_add(1);
+            bernoulli(REFUSAL_PRIOR,&mut self.cancel_rejection, &mut self.outcome_forgetting, 1, at_ns, rejected);
+            self.cancel_refusals = self.cancel_refusals.saturating_add(u64::from(rejected));
+        }
         let follow_up_ns = record["confirmation_receive_ns"].as_u64()
             .unwrap_or(at_ns);
         // Equal timestamps do not identify an instantaneous socket
@@ -1167,9 +1168,9 @@ impl CommandCalibration {
             },
             _ => return missing,
         };
-        match estimate.estimate((0., 0.), &self.outcome_forgetting, operation as u64) {
+        if first { return (Some(0.),Some(0.),structural); }
+        match estimate.estimate(REFUSAL_PRIOR, &self.outcome_forgetting, operation as u64) {
             Some(r) if r.is_finite() => (Some(r.clamp(0., 1.)), Some(0.), ShareSource::OwnAnswers),
-            None if first => (Some(0.), Some(0.), structural),
             _ => missing,
         }
     }
@@ -1471,8 +1472,8 @@ impl CommandCalibration {
                 hazard: self.hazard[operation].published(HAZARD_PRIOR, &self.clock_forgetting, operation as u64),
                 forward: self.hazard_forward[operation],
             }),
-            post_rejection: self.post_rejection.published((0.0, 0.0), &self.outcome_forgetting, 0),
-            cancel_rejection: self.cancel_rejection.published((0.0, 0.0), &self.outcome_forgetting, 1),
+            post_rejection: self.post_rejection.published(REFUSAL_PRIOR, &self.outcome_forgetting, 0),
+            cancel_rejection: self.cancel_rejection.published(REFUSAL_PRIOR, &self.outcome_forgetting, 1),
             amend_outcomes: self.amend_outcomes.status(&self.outcome_forgetting, 2),
             clock_forgetting: self.clock_forgetting.status(),
             outcome_forgetting: self.outcome_forgetting.status(),
@@ -1490,7 +1491,7 @@ pub(super) struct CommandCalibrationStatus {
     matured: [u64; 3],
     /// Refused Cancels (the order left in the book):
     /// the first refused Cancel ends the structural hypothesis.
-    cancel_answers: u64,
+    pub(super) cancel_answers: u64,
     cancel_refusals: u64,
     cancel_rejection_source: ShareSource,
     cancel_structural_hypothesis: &'static str,
@@ -4289,6 +4290,8 @@ fn amendment_cold_support_ends_on_first_real_answer() {
     let mut c = CommandCalibration::default();
     assert!(matches!(c.shares(2), (Some(_),Some(_),ShareSource::AmendMaximumEntropy)));
     assert_eq!(c.own_samples(2),0);
+    c.post_answered(90,true);
+    assert_eq!(c.shares(0).0,Some(0.5));
     c.amend_answered(100,true,false);
-    assert!(matches!(c.shares(2), (Some(0.),Some(1.),ShareSource::OwnAnswers)));
+    assert!(matches!(c.shares(2), (Some(0.2),Some(0.6),ShareSource::OwnAnswers)));
 }

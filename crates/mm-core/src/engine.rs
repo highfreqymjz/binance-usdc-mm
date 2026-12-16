@@ -6895,7 +6895,8 @@ impl State {
             && let Some(first) = id.checked_sub(1).and_then(|k| self.commands.get(&k))
             && first.sent_ns.is_some() && first.decision_certificate.is_some()
             && first.decision_certificate == second.decision_certificate
-            && (second.sent_ns.is_some() || second.status == CommandStatus::Abandoned)
+            && (second.sent_ns.is_some() || second.status == CommandStatus::Abandoned
+                || second.receipt.as_ref().is_some_and(|r| r.evidence.starts_with("not-sent:")))
         {
             let n = &mut self.pair_writes[usize::from(second.sent_ns.is_some())];
             *n = n.saturating_add(1);

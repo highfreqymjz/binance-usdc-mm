@@ -1856,6 +1856,27 @@ pub struct CommandOutcomes {
     pub amend_rejections: u64,
 }
 
+// A durable attempt may be revoked locally before handoff. A terminal
+// bookkeeping rejection is a venue label only after a proven socket write.
+fn venue_write(attempt: Option<u64>, sent: Option<u64>) -> bool {
+    attempt.zip(sent).is_some_and(|(a,s)| a > 0 && s >= a)
+}
+
+#[test]
+fn local_refusals_never_enter_the_venue_law() {
+    let mut stats = ExecutionStatistics::default();
+    for kind in ["Post","Cancel","Amend"] {
+        let mut record = serde_json::json!({"kind":"command","command_id":1,"clock_ns":200,
+            "certificate":{"checked_ns":100},"attempted_ns":110,"status":"Rejected",
+            "resolved_command":{"action":{(kind):{}}},"receipt":{"evidence":"not-sent:expired"}});
+        stats.consume(&record);
+        record["sent_ns"] = serde_json::json!(109);
+        stats.consume(&record);
+    }
+    assert_eq!(stats.outcomes,CommandOutcomes::default());
+    assert_eq!(stats.commands.status().cancel_answers,0);
+}
+
 impl CommandOutcomes {
     fn recount(state: &State) -> (Self, RetainedCommands) {
         use mm_core::engine::{CommandStatus, ReceiptOutcome};
@@ -1870,7 +1891,7 @@ impl CommandOutcomes {
                 Action::Reduce { .. } => continue,
             };
             retained.commands += 1;
-            if intent.attempted_ns.is_none() {
+            if !venue_write(intent.attempted_ns, intent.sent_ns) {
                 continue;
             }
             let answered = match intent.status {
@@ -1997,7 +2018,7 @@ impl ExecutionStatistics {
                 // receives it, and each command changes to an answered status
                 // once: the same commands `CommandOutcomes::recount` reads.
                 if matches!(status, "Confirmed" | "Rejected")
-                    && record["attempted_ns"].as_u64().is_some()
+                    && venue_write(record["attempted_ns"].as_u64(),record["sent_ns"].as_u64())
                 {
                     let action = &record["resolved_command"]["action"];
                     let rejected = status == "Rejected";

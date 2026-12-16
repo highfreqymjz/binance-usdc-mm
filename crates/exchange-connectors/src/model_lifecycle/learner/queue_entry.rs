@@ -819,7 +819,8 @@ impl EntryFeedback {
             }
             let accepted = intent.receipt.as_ref().is_some_and(|r| r.outcome == ReceiptOutcome::Accepted);
             let mut censor_correction = None;
-            let outcome = if !accepted && intent.status == CommandStatus::Abandoned {
+            let outcome = if !accepted && (intent.status == CommandStatus::Abandoned
+                || intent.status == CommandStatus::Rejected && !super::venue_write(intent.attempted_ns,intent.sent_ns)) {
                 self.interrupted += 1;
                 "interrupted"
             } else if !accepted && (intent.status == CommandStatus::Rejected || intent.receipt.as_ref()
