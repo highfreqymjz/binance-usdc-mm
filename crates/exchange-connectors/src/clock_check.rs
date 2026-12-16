@@ -143,7 +143,12 @@ impl ClockCheck {
     }
     fn schedule_before_expiry(&mut self, sampled: Instant, now_ns: u64, valid_until_ns: u64) -> Result<()> {
         let remaining = Duration::from_nanos(valid_until_ns.saturating_sub(now_ns));
-        let dispatch = remaining.saturating_sub(self.admission).saturating_sub(self.timeout);
+        // The previous schedule left exactly one permit plus one transport.
+        // A failed read waits another admission interval before retrying.
+        // Reserve both reads and that wait, without extending the proof.
+        let attempt = self.admission.saturating_add(self.timeout);
+        let reserve = attempt.saturating_add(self.admission).saturating_add(attempt);
+        let dispatch = remaining.saturating_sub(reserve);
         let latest_start = sampled.checked_add(dispatch).ok_or("clock refresh deadline overflow")?;
         self.next_due = latest_start;
         self.proof_expires = Some(sampled.checked_add(remaining).ok_or("clock expiry overflow")?);
@@ -486,4 +491,16 @@ pub(crate) fn clock_observation(
         rate_limits: Default::default(),
         max_open_orders: None,
     })
+}
+
+#[test]
+fn refresh_reserves_a_failed_read_and_retry_without_renewing_authority() {
+    let now = Instant::now();
+    let mut check = ClockCheck::new(245, 350, now).unwrap();
+    check.schedule_before_expiry(now, 0, 4_000_000_000).unwrap();
+    assert_eq!(check.next_due, now + Duration::from_millis(2460));
+    assert_eq!(check.proof_expires, Some(now + Duration::from_secs(4)));
+    check.schedule_before_expiry(now, 0, 100_000_000).unwrap();
+    assert_eq!(check.next_due, now);
+    assert_eq!(check.proof_expires, Some(now + Duration::from_millis(100)));
 }

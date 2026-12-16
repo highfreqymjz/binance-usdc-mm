@@ -509,7 +509,8 @@ pub struct PublicTradeBridge {
     /// Every accepted trade applied at a state sequence at or after this one
     /// is in `trades`, and no public history origin was taken since.
     pub from_sequence: u64,
-    /// Receipt clock of the last trade accepted before `from_sequence`.
+    /// Last eviction in this observation origin. A preceding origin is
+    /// represented by the stationary prehistory, never a truncated suffix.
     #[serde(deserialize_with = "required_option")]
     pub prior_receive_ns: Option<u64>,
     /// (state sequence when applied, trade), oldest first.
@@ -518,9 +519,9 @@ pub struct PublicTradeBridge {
 impl PublicTradeBridge {
     /// Trades kept at most; older ones leave and move `from_sequence` up.
     pub const CAPACITY: usize = 8192;
-    fn restart(&mut self, from_sequence: u64, prior_receive_ns: Option<u64>) {
+    fn restart(&mut self, from_sequence: u64) {
         self.from_sequence = from_sequence;
-        self.prior_receive_ns = prior_receive_ns;
+        self.prior_receive_ns = None;
         self.trades.clear();
     }
     fn record(&mut self, sequence: u64, trade: &crate::facts::PublicTrade) {
@@ -7296,10 +7297,7 @@ impl State {
         self.last_decision = None;
         self.flat_ask_first = false;
         self.surface = Default::default();
-        self.public_trade_bridge.restart(
-            self.sequence.saturating_add(1),
-            self.last_public_trade.as_ref().map(|trade| trade.receive_ns),
-        );
+        self.public_trade_bridge.restart(self.sequence.saturating_add(1));
     }
 
     fn apply_scoped(&mut self, event: &Event, joint_frame: bool) -> Result<()> {
@@ -7692,10 +7690,7 @@ impl State {
                     return Err("market recovery without an outage".into());
                 }
                 // A genuine recovery establishes a fresh observation origin.
-                self.public_trade_bridge.restart(
-                    self.sequence.saturating_add(1),
-                    self.last_public_trade.as_ref().map(|trade| trade.receive_ns),
-                );
+                self.public_trade_bridge.restart(self.sequence.saturating_add(1));
                 let market = MarketState::new(&model, model.sha256()?, *now_ns)?;
                 self.market = Some(Arc::new(market));
                 self.model_since_ns = Some(*now_ns);
@@ -8291,10 +8286,7 @@ impl State {
                     })
                     .collect();
                 // A reconstruction through an earlier cut predates this origin.
-                self.public_trade_bridge.restart(
-                    self.sequence.saturating_add(1),
-                    self.last_public_trade.as_ref().map(|trade| trade.receive_ns),
-                );
+                self.public_trade_bridge.restart(self.sequence.saturating_add(1));
             }
             Event::RetireModel { reason, replacement_market, now_ns } => {
                 self.clock(*now_ns)?;
@@ -8343,10 +8335,7 @@ impl State {
                 // A planned parameter change is not a missing trade. Keep
                 // its suffix only if the outgoing memory was continuous.
                 if replacement_market.is_none() || self.carried_memory.is_none() {
-                    self.public_trade_bridge.restart(
-                        self.sequence.saturating_add(1),
-                        self.last_public_trade.as_ref().map(|trade| trade.receive_ns),
-                    );
+                    self.public_trade_bridge.restart(self.sequence.saturating_add(1));
                 }
                 self.model_unavailable = Some(format!("model epoch retired: {reason}"));
                 self.replacement_market = replacement_market.clone();
@@ -12509,7 +12498,9 @@ fn trade_bridge_preserves_the_exact_cut_and_accounts_for_eviction() {
     let (prior, later) = bridge.since(n).unwrap();
     assert_eq!(prior, Some(n-1));
     assert_eq!(later.map(|t| t.trade_id).collect::<Vec<_>>(), [n,n+1]);
-    bridge.restart(n+2, Some(n+1));
+    bridge.restart(n+2);
+    assert_eq!(bridge.since(n+2).unwrap().0, None);
+    assert_eq!(bridge.prior_receive_ns, None);
     assert!(bridge.since(n).is_none());
     assert_eq!(bridge.since(n+2).unwrap().1.count(), 0);
 }
