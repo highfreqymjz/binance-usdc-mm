@@ -823,18 +823,30 @@ impl Surface {
             let mut aligned = None;
             let mut missing = false;
             if direct && !prefix_missing {
+                // Equal spreads imply identical fixed anchors except the fee
+                // slot. Its offset is shared, so remap both sides atomically.
+                let source = |side:usize,k:usize| {
+                    let offset = b.px(side,k)-b.price[side];
+                    (0..row.start.anchors(side)).find(|&j|
+                        row.start.px(side,j)-row.start.price[side] == offset)
+                };
+                if b.fee_distance != row.start.fee_distance {
+                    if let [Some(bid),Some(ask)] = [source(0,3),source(1,3)] {
+                        let mut dst = row.as_ref().clone();
+                        dst.leg[0][3] = row.leg[0][bid];
+                        dst.leg[1][3] = row.leg[1][ask];
+                        dst.start.fee_distance = b.fee_distance;
+                        aligned = Some(dst);
+                    } else { missing = true; }
+                }
                 for side in 0..2 {
-                    for k in 0..b.anchors(side) {
-                        let offset = b.px(side,k)-b.price[side];
+                    for k in BASE..b.anchors(side) {
                         if k < row.start.anchors(side) && b.same_anchor(&row.start,side,k) { continue; }
-                        let source = (0..row.start.anchors(side)).find(|&j|
-                            row.start.px(side,j)-row.start.price[side] == offset);
-                        let Some(j) = source else { missing=true; continue };
+                        let Some(j) = source(side,k) else { missing=true; continue };
                         let dst = aligned.get_or_insert_with(|| row.as_ref().clone());
                         dst.leg[side][k] = row.leg[side][j];
                         if k == GRID-1 { dst.start.working[side] = Some(row.start.px(side,j)); }
-                        else if k >= BASE { dst.start.structure[side][k-BASE] = b.structure[side][k-BASE]; }
-                        else if k == 3 { dst.start.fee_distance = b.fee_distance; }
+                        else { dst.start.structure[side][k-BASE] = b.structure[side][k-BASE]; }
                     }
                 }
             }

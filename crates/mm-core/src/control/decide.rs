@@ -305,8 +305,11 @@ fn condition_cut(
         if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
             return Err("Unknown: conditional execution deadline".into());
         }
-        let Ok(next) = crate::joint::response::conditional_marks(params,memory,&base,
-            [lag,h,r],moments.packet,moments.strength) else { continue };
+        let next = if [lag,h,r] == packet { counts } else {
+            let Ok(flow) = crate::joint::response::conditional_marks(params,memory,&base,
+                [lag,h,r],moments.packet,moments.strength) else { continue };
+            flow
+        };
         if !next[2].iter().all(|&v| v >= moments.packet) { continue; }
         let Ok(qr) = super::condition::coordinates(next,lag,h,moments,[buy,sell],*imbalance)
             else { continue };
@@ -318,8 +321,10 @@ fn condition_cut(
         let x = Surface::coordinates(&probe);
         let mut excluded = [0;5];
         let mut audit = opening.as_deref().copied();
-        if let Ok(q) = surface.window_at(probe,h,lag,r,&mut excluded,x,audit.as_mut(),deadline)
-        {
+        match surface.window_at(probe,h,lag,r,&mut excluded,x,audit.as_mut(),deadline) {
+          Err("Unknown: conditional execution deadline") => return Err("Unknown: conditional execution deadline".into()),
+          Err(_) => continue,
+          Ok(q) => {
             if let (Some(output), Some(input)) = (opening.as_deref_mut(), audit) {
                 output.windows = input.windows;
             }
@@ -329,6 +334,7 @@ fn condition_cut(
             release = r;
             counts = next;
             break;
+          }
         }
       }
     }

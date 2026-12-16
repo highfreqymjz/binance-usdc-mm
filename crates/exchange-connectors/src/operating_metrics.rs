@@ -482,6 +482,11 @@ struct Totals {
     unknown_path: u64,
     unknown_command_clock: u64,
     unknown_command_outcome: u64,
+    unknown_conditional_deadline: u64,
+    unknown_queue_budget: u64,
+    unknown_solver_budget: u64,
+    unknown_entry_queue: u64,
+    unknown_stale_cut: u64,
     unknown_other: u64,
 
     decisions_refused: u64,
@@ -944,6 +949,11 @@ impl Totals {
         put("unknown_path", i128::from(self.unknown_path));
         put("unknown_command_clock", self.unknown_command_clock.into());
         put("unknown_command_outcome", self.unknown_command_outcome.into());
+        put("unknown_conditional_deadline", self.unknown_conditional_deadline.into());
+        put("unknown_queue_budget", self.unknown_queue_budget.into());
+        put("unknown_solver_budget", self.unknown_solver_budget.into());
+        put("unknown_entry_queue", self.unknown_entry_queue.into());
+        put("unknown_stale_cut", self.unknown_stale_cut.into());
         put("unknown_other", i128::from(self.unknown_other));
 
         put("decisions_refused", i128::from(self.decisions_refused));
@@ -2520,6 +2530,11 @@ impl OperatingMetrics {
                         r if r.starts_with("Unknown: path ") => &mut totals.unknown_path,
                         r if r.starts_with("Unknown: depth ") || r.starts_with("Unknown: surface ") =>
                             &mut totals.unknown_depth_other,
+                        "Unknown: conditional execution deadline" => &mut totals.unknown_conditional_deadline,
+                        "Unknown: decision queue consumed the compute budget" => &mut totals.unknown_queue_budget,
+                        r if r.starts_with("Unknown: inventory solver resource admission stopped:") => &mut totals.unknown_solver_budget,
+                        "Unknown: entry queue coverage" => &mut totals.unknown_entry_queue,
+                        r if r.starts_with("Unknown: deferred decision superseded:") || r == "Unknown: decision cut expired before application" => &mut totals.unknown_stale_cut,
                         _ => &mut totals.unknown_other,
                     };
                     *cause += 1;
