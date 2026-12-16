@@ -1899,6 +1899,20 @@ impl QueueWindow {
             }
             return Ok(Some((after,AheadRemovals::default())));
         }
+        // If even guaranteed service covers the fall, no removal is
+        // interleaved. Only total service matters. This law is for settled
+        // external prints, not pending prints with an unknown own fill.
+        if !self.prints.is_empty() && self.prints.iter().try_fold(0_i64, |sum,&(_,n,p)| {
+            if n < 0 || !(0.0..=1.0).contains(&p) { return None; }
+            if p == 1. { sum.checked_add(n) } else { Some(sum) }
+        }).is_some_and(|minimum| minimum >= self.fall_lots) {
+            if work.admit(self.prints.len()).is_none() { return Ok(None); }
+            let Some(service) = QueueEntry::rank_sum(0,
+                self.prints.iter().map(|&(_,n,p)| (1,n,p)),work)
+                else { return Ok(None) };
+            return self.before.settled_service(&service,work)
+                .map(|result| result.map(|law| (law,AheadRemovals::default())));
+        }
         // Without prints there is exactly one removal interval. Avoid
         // building suffixes, conditional states and two identical mixtures.
         if self.prints.is_empty() && self.level_before_lots > 0 {
@@ -2321,6 +2335,67 @@ impl QueueBelief {
     /// Exact FIFO displacement and service beyond the front.
     pub(crate) fn displace(ahead: i64, served: i64) -> (i64, i64) {
         ((ahead - served).max(0), (served - ahead).max(0))
+    }
+
+    // For rank a, all S>a have the same settled successor (0,REACHED_PAST).
+    // Sum those probabilities from the right to preserve small tails.
+    // At S=a the previous unreported lots survive, including at a=S=0.
+    fn settled_service(&self, service: &Self, work: &mut FilterWork) -> Result<Option<Self>> {
+        let draws = service.atoms.as_slice();
+        let mut suffix = Vec::new();
+        if work.admit(draws.len()).is_none() || suffix.try_reserve_exact(draws.len()).is_err() {
+            return Ok(None);
+        }
+        let mut sum = 0.;
+        for &(_,p) in draws.iter().rev() {
+            sum += p;
+            suffix.push(sum);
+        }
+        let mut count = 0;
+        let mut visits = 0usize;
+        for &(a,_) in self.atoms.iter() {
+            while count < draws.len() && draws[count].0 <= a { count += 1; }
+            visits = visits.saturating_add(count.saturating_add(1));
+        }
+        let visits = visits.saturating_add(self.beyond.len());
+        // A shift can create only positive differences of the two supports,
+        // plus the previous hidden-service law and the reached sentinel.
+        let largest = self.atoms.last().ok_or("empty FIFO law")?.0;
+        let least = draws.first().ok_or("empty service law")?.0;
+        let support = usize::try_from(largest.saturating_sub(least).max(0))
+            .unwrap_or(usize::MAX).saturating_add(self.beyond.len()).saturating_add(2);
+        if work.admit_cost(support.min(visits).saturating_mul(2), visits).is_none() { return Ok(None); }
+        let mut mass = BTreeMap::<i64,f64>::new();
+        let (mut passed,mut equal,mut retained) = (0.,0.,0.);
+        for &(a,w) in self.atoms.iter() {
+            let end = draws.partition_point(|&(s,_)| s <= a);
+            if end < draws.len() { passed += w * suffix[draws.len()-end-1]; }
+            for &(s,p) in &draws[..end] {
+                let m = w*p;
+                if s < a { *mass.entry(a-s).or_default() += m; }
+                else if a == 0 && !self.beyond.is_empty() { retained += m; }
+                else { equal += m; }
+            }
+        }
+        let zero = equal + retained + passed;
+        let mut past = Vec::new();
+        if retained > 0. {
+            past.extend(self.beyond.iter().map(|&(u,p)| (u,retained*p)));
+        }
+        if equal > 0. {
+            if let Some(v) = past.first_mut().filter(|v| v.0 == 0) { v.1 += equal; }
+            else { past.insert(0,(0,equal)); }
+        }
+        if passed > 0. {
+            if let Some(v) = past.last_mut().filter(|v| v.0 == REACHED_PAST) { v.1 += passed; }
+            else { past.push((REACHED_PAST,passed)); }
+        }
+        if zero > 0. { mass.insert(0,zero); }
+        let mut out = Self { atoms: mass.into_iter().collect::<Vec<_>>().into(), beyond: past.into() };
+        out.normalize_atoms();
+        out.normalize_beyond();
+        out.validate()?;
+        Ok(Some(out))
     }
 
     /// One removal is a Bernoulli draw from the tilted population.
