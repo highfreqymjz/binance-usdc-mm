@@ -1091,7 +1091,7 @@ pub(crate) fn optimize_live_quotes(
                 if o.remaining_lots <= 0 || !o.resting || o.reduce_only || o.command_pending {
                     return false;
                 }
-                o.queue_ahead.as_ref().is_none_or(|q| q.validate().is_err())
+                !o.awaiting_entry() && o.queue_ahead.as_ref().is_none_or(|q| q.validate().is_err())
             }) {
                 let key = OrderKey {
                     id: o.order_id,
@@ -1121,6 +1121,12 @@ pub(crate) fn optimize_live_quotes(
                 decision.economic_qualification = EconomicQualification::QueueLawMissing;
                 return Ok(());
             }
+        }
+        // Let genuinely lost generations above take precedence. During
+        // entry there is no posterior to price a change against. Unknown
+        // emits no commands and Core independently rechecks portfolio risk.
+        if inputs.orders.iter().any(OrderBelief::awaiting_entry) {
+            return Err("Unknown: waiting for FIFO entry evidence".into());
         }
         let support = *inputs.unallocated.as_ref().map_err(Clone::clone)?;
         if review_ns >= inputs.earliest_funding_ns {

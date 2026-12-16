@@ -112,6 +112,17 @@ pub struct OrderBelief {
     pub reduce_only: bool,
 }
 
+impl OrderBelief {
+    /// An intact entry may still be waiting for the private effect, closing
+    /// depth or trade watermark. A discarded entry cannot justify waiting,
+    /// even if a print invalidated it between conditioning passes.
+    pub(super) fn awaiting_entry(&self) -> bool {
+        self.resting && self.remaining_lots > 0 && !self.reduce_only
+            && self.queue_entering && self.queue_entry.is_some()
+            && self.queue_track.is_none() && self.queue_ahead.is_none()
+    }
+}
+
 /// Maximum private execution endpoints per active generation. A native
 /// range straddling the endpoint cannot be split into individual quantities.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2151,4 +2162,25 @@ fn equal_time_and_delayed_prints_never_borrow_the_closing_book() {
     assert_eq!(belief.resting_best_before_print(1, Some(31)), Some(21));
     belief.print_ms = Some(31);
     assert_eq!(belief.resting_best_before_print(1, Some(31)), Some(31));
+}
+
+#[test]
+fn resting_entry_waits_for_both_feeds_but_not_after_loss() {
+    let mut work = FilterWork::of(Some(super::model::QueueFilterBudget { states: 1024, work: 4096 }));
+    let mut order = OrderBelief {
+        order_id: 1, generation: 1, side: 1, price_ticks: 100, remaining_lots: 1,
+        queue_ahead_lots: None, same_level_ahead_lots: None, conditioned_effect_ms: Some(15),
+        queue_ahead: None, queue_track: None, amend_entry: None, queue_entering: true,
+        queue_entry: QueueEntry::begin(Some(10), Some((1, 9)), false, Some(2), 0, 1.0, &work),
+        filter_refusals: RuntimeCount(0), filter_evaluations: RuntimeCount(0),
+        filled_lots: 0, resting: true, command_pending: false, reduce_only: false,
+    };
+    assert!(order.awaiting_entry());
+    assert!(matches!(order.queue_entry.as_ref().unwrap().rest(15, 1, Some((1, 9)), &mut work).unwrap(), QueueRest::Waiting));
+    QueueEntry::follow(&mut order.queue_entry, Some(20), false, Some(3), 0, 1.0, &work);
+    let entry = order.queue_entry.as_ref().unwrap();
+    assert!(matches!(entry.rest(15, 1, Some((1, 20)), &mut work).unwrap(), QueueRest::Waiting));
+    assert!(matches!(entry.rest(15, 1, Some((1, 21)), &mut work).unwrap(), QueueRest::Placed(_)));
+    QueueEntry::follow(&mut order.queue_entry, Some(21), true, None, 0, 1.0, &work);
+    assert!(!order.awaiting_entry());
 }
