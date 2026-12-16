@@ -243,13 +243,18 @@ impl Timeline {
             let view = slot.as_ref()?;
             (view.boundary.ptr_eq(&boundary)
                 && Arc::ptr_eq(&view.row.origin_memory, &r.origin_memory)
-                && [view.row.lag, view.row.h, view.row.release_ns] == key
-                && view.row.start.cancel == cancel
-                && view.row.start.amend == amend)
+                && [view.row.lag, view.row.h, view.row.release_ns] == key)
                 .then(|| (view.row.clone(), view.law.clone()))
         });
-        if let Some((public, law)) = cached {
-            let current = law.ptr_eq(&Arc::downgrade(self.law.as_ref()?));
+        // Hawkes coordinates depend on the origin, law and time grid.
+        // Only the execution trace depends on command and price slots.
+        let law = Arc::downgrade(self.law.as_ref()?);
+        let coordinates = cached.as_ref().filter(|(_, prior)| prior.ptr_eq(&law))
+            .map(|(public, _)| public.x);
+        if let Some((public, _)) = cached
+            && public.start.cancel == cancel && public.start.amend == amend
+        {
+            let current = coordinates.is_some();
             let exact = public.start.structure == b.structure
                 && public.start.fee_distance == b.fee_distance
                 && public.start.working == working;
@@ -292,8 +297,14 @@ impl Timeline {
         // Coordinates depend on origin memory, law and clocks, never
         // on the requested working offset or command prefixes. Projected
         // rows already carry the current law's exact same-clock integral.
-        let mut row = if r.projected && [r.lag, r.h, r.release_ns] == key {
+        let mut row = if let Some(x) = coordinates.or_else(||
+            (r.projected && [r.lag, r.h, r.release_ns] == key).then_some(r.x))
+        {
             let mut copy = r.clone();
+            copy.lag = lag;
+            copy.h = h;
+            copy.release_ns = key[2];
+            copy.x = x;
             copy.start.qr.copy_from_slice(&copy.x[..5]);
             copy
         } else {
