@@ -138,9 +138,9 @@ impl BookCut {
 struct Print {
     at: f64,
     through: f64,
-    // Same-price service observed up to the first extinction of the
-    // queue ahead. Later liquidity joins behind a surviving passive order.
-    cleared: Option<f64>,
+    // Minimum of prior same-price prints + displayed external size.
+    // A later refill joins behind the surviving passive order.
+    rank_cap: Option<f64>,
 }
 impl Print {
     fn add(&mut self, s: usize, p: i64, px: i64, n: f64) {
@@ -152,19 +152,30 @@ impl Print {
         }
     }
     fn clear_ahead(&mut self) {
-        self.cleared.get_or_insert(self.at);
+        self.bound(0);
+    }
+    fn bound(&mut self, depth: i64) {
+        let cap = self.at + depth as f64;
+        self.rank_cap = Some(self.rank_cap.map_or(cap, |z| z.min(cap)));
+    }
+    fn residual(self, rank: f64) -> f64 {
+        (rank.min(self.rank_cap.unwrap_or(rank)) - self.at).max(0.)
+    }
+    fn consumed(self) -> f64 {
+        self.at.min(self.rank_cap.unwrap_or(self.at))
     }
     fn fill(self, a: f64) -> f64 {
-        let consumed_ahead = a.min(self.cleared.unwrap_or(self.at));
+        let consumed_ahead = a.min(self.rank_cap.unwrap_or(self.at));
         self.through + (self.at - consumed_ahead).max(0.)
     }
 }
 #[derive(Default, Debug, Clone, Copy, Serialize, Deserialize)]
 struct Arrival {
+    pending: DepthMinimum,
     before: Print,
     mid: Print,
     queue: Option<i64>,
-    cleared: Option<f64>,
+    rank_cap: Option<f64>,
     outside: bool,
 }
 impl Arrival {
@@ -177,19 +188,20 @@ impl Arrival {
         if amend { return false; }
         match self.queue {
             None => end.at == self.before.at && end.through == self.before.through,
-            Some(rank) => rank == 0 || end.at == self.before.at || self.cleared == Some(self.before.at),
+            Some(rank) => rank == 0 || end.at == self.before.at || self.rank_cap == Some(self.before.at),
         }
     }
 
     fn fill(&self, end: Print) -> f64 {
         let Some(rank) = self.queue else { return 0. };
         let at = end.at - self.before.at;
-        let ahead = self.cleared.unwrap_or(end.at).min(end.at) - self.before.at;
+        let ahead = self.rank_cap.unwrap_or(end.at).min(end.at) - self.before.at;
         end.through - self.before.through + (at - ahead.min(rank as f64)).max(0.)
     }
 }
 #[derive(Default, Debug, Clone, Copy, Serialize, Deserialize)]
 struct Level {
+    pending: DepthMinimum,
     tail: QueueTail,
     total: Print,
     before_cancel: Option<Print>,
@@ -197,17 +209,36 @@ struct Level {
     outside: bool,
     observed: Option<i64>,
 }
+// Wait for an ordinary print strictly later than the depth clock.
+// Otherwise that trade may already be reflected in the displayed decrease.
+#[derive(Default, Debug, Clone, Copy, Serialize, Deserialize)]
+struct DepthMinimum(Option<i64>);
+impl DepthMinimum {
+    fn observe(&mut self, q: Option<i64>) {
+        if let Some(v) = q { self.0 = Some(self.0.map_or(v, |z| z.min(v))); }
+    }
+    fn take(&mut self, ordered: bool) -> Option<i64> {
+        self.0.take().filter(|_| ordered)
+    }
+}
 impl Level {
-    fn clear(&mut self, arrived: [bool;2]) {
-        self.total.clear_ahead();
-        let at = self.total.at;
+    fn before_trade(&mut self, arrived: [bool;2], through: bool, ordered: bool) {
+        let depth = |pending: &mut DepthMinimum| {
+            if through { Some(0) } else { pending.take(ordered) }
+        };
+        if let Some(q) = depth(&mut self.pending) { self.total.bound(q); }
         for (e,active) in self.entries.iter_mut().zip(arrived) {
-            if active { e.cleared.get_or_insert(at); }
+            if active && let Some(q) = depth(&mut e.pending) {
+                let cap = self.total.at + q as f64;
+                e.rank_cap = Some(e.rank_cap.map_or(cap, |z| z.min(cap)));
+            }
         }
     }
 }
 #[derive(Default, Debug, Clone, Copy, Serialize, Deserialize)]
 struct QueueTail {
+    first_at_ordered: bool,
+    pending: DepthMinimum,
     // Service at the original price, starting exactly at H.
     carry: Print,
     carry_outside: bool,
@@ -216,6 +247,7 @@ struct QueueTail {
 }
 #[derive(Default, Debug, Clone, Copy, Serialize, Deserialize)]
 struct Release {
+    pending: DepthMinimum,
     // Same-side market lots in [H+L,H+R) and [H,H+R).
     volume: [f64;2],
     late: Print,
@@ -224,7 +256,17 @@ struct Release {
     observed: Option<i64>,
 }
 impl QueueTail {
-    fn record_carry(&mut self, age: u64, side: usize, px: i64, touch: i64, lots: f64) {
+    // Only the same surviving generation inherits a depth low from
+    // the previous phase. Never transfer it to a newly posted order.
+    fn inherited(&self, rank: f64, pending: DepthMinimum) -> f64 {
+        if self.first_at_ordered && let Some(q) = pending.0 { rank.min(q as f64) }
+        else { rank }
+    }
+    fn record_carry(&mut self, age: u64, side: usize, px: i64, touch: i64, lots: f64, ordered: bool) {
+        if px == touch {
+            if self.carry.at == 0. { self.first_at_ordered = ordered; }
+            if let Some(q) = self.pending.take(ordered) { self.carry.bound(q); }
+        }
         let before = self.carry.at + self.carry.through;
         self.carry.add(side, px, touch, lots);
         if self.carry.at + self.carry.through > before {
@@ -244,7 +286,7 @@ impl QueueTail {
 impl Release {
     fn identified(&self) -> bool {
         !self.outside || (self.late.at == 0. && self.late.through == 0.)
-            || self.queue == Some(0) || (self.late.cleared == Some(0.) && self.queue.is_some())
+            || self.queue == Some(0) || (self.late.rank_cap == Some(0.) && self.queue.is_some())
     }
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -354,16 +396,12 @@ impl Sample {
                     let level = &mut self.leg[s][k];
                     let size = if px == self.end.price[s] { next } else { quantity(s, px) };
                     level.tail.carry_outside |= size.is_none();
-                    if level.observed.is_some_and(|q| q > 0) && size == Some(0) {
-                        level.tail.carry.clear_ahead();
-                    }
+                    level.tail.pending.observe(size);
                     level.observed = size;
                 }
                 if self.exit_arrival {
                     if next.is_none() { l.outside = true; }
-                    if l.observed.is_some_and(|q| q > 0) && next == Some(0) {
-                        l.late.clear_ahead();
-                    }
+                    l.pending.observe(next);
                 }
                 l.observed = next;
                 continue;
@@ -376,8 +414,10 @@ impl Sample {
                     for i in 0..2 {
                         if self.arrival[i] { l.entries[i].outside = true; }
                     }
-                } else if l.observed.is_some_and(|q| q > 0) && next == Some(0) {
-                    l.clear(self.arrival);
+                }
+                l.pending.observe(next);
+                for (entry,active) in l.entries.iter_mut().zip(self.arrival) {
+                    if active { entry.pending.observe(next); }
                 }
                 l.observed = next;
             }
@@ -431,7 +471,7 @@ impl Sample {
             self.last = book.clone()
         }
     }
-    fn print(&mut self, now: u64, s: usize, p: i64, n: f64, midpoint: f64) {
+    fn print(&mut self, now: u64, s: usize, p: i64, n: f64, midpoint: f64, ordered: bool) {
         let age = now.saturating_sub(self.start.at);
         if age < self.h {
             for k in 0..self.start.anchors(s) {
@@ -439,8 +479,8 @@ impl Sample {
                 let px = self.start.px(s,k);
                 let through = if s == 0 { p < px } else { p > px };
                 if !through && p != px { continue; }
-                if through { l.clear(self.arrival); l.total.through += n; }
-                else { l.total.at += n; }
+                l.before_trade(self.arrival,through,ordered);
+                if through { l.total.through += n; } else { l.total.at += n; }
             }
             if let Some(trace) = &mut self.service
                 && let Some(step) = trace.iter_mut().find(|x| x.lots == 0.)
@@ -450,11 +490,12 @@ impl Sample {
         } else if age < self.h.saturating_add(self.release_ns) {
             let l = &mut self.release[s];
             for k in 0..self.start.anchors(s) {
-                self.leg[s][k].tail.record_carry(age - self.h, s, p, self.start.px(s, k), n);
+                self.leg[s][k].tail.record_carry(age - self.h, s, p, self.start.px(s, k), n, ordered);
             }
             l.volume[1] += n;
             if !self.exit_arrival { return; }
             l.volume[0] += n;
+            if p == self.end.price[s] && let Some(q) = l.pending.take(ordered) { l.late.bound(q); }
             l.late.add(s, p, self.end.price[s], n);
             if let Some(z) = l.queue {
                 self.exits[s].record(age - self.h, l.late.fill(z as f64))
@@ -601,7 +642,7 @@ impl Surface {
             ((b.price[1] - b.price[0]) as f64).ln_1p(),
             (b.depth[0] as f64 + b.depth[1] as f64).ln_1p()]
     }
-    pub fn print(&mut self, at: u64, side: usize, price: i64, lots: i64) {
+    pub fn print(&mut self, at: u64, side: usize, price: i64, lots: i64, ordered: bool) {
         if side > 1 || at < self.last.at || lots < 0 || price <= 0 {
             self.interrupt(if at < self.last.at { "clock" } else { "print" });
             return;
@@ -609,10 +650,10 @@ impl Surface {
         if lots == 0 {
             return;
         }
-        self.timeline.print(at,side,price,lots);
+        self.timeline.print(at,side,price,lots,ordered);
         for a in Arc::make_mut(&mut self.active) {
             a.advance(at, &self.last);
-            a.print(at, side, price, lots as f64, self.last.mid())
+            a.print(at, side, price, lots as f64, self.last.mid(), ordered)
         }
     }
     // Measure age in complete exposures. FIFO by completion time lets
@@ -1298,16 +1339,15 @@ impl Action {
                         >= old.n as f64
                 }) { return None; }
                 let left = leg.n as f64 - filled;
-                let ahead = if arrival.cleared.is_some() { 0. } else {
-                    (z as f64 - (level.total.at - arrival.before.at)).max(0.)
-                };
-                return (left > 0.).then_some((leg, left, ahead));
+                let ahead = (arrival.rank_cap.unwrap_or(f64::INFINITY)
+                    .min(z as f64 + arrival.before.at) - level.total.at).max(0.);
+                return (left > 0.).then_some((leg, left, level.tail.inherited(ahead,arrival.pending)));
             }
         }
         let (leg, z) = self.old?;
-        let prints = row.leg[s][leg.k].total;
+        let level = &row.leg[s][leg.k];
         let left = leg.n as f64 - filled;
-        let ahead = if prints.cleared.is_some() { 0. } else { (z as f64 - prints.at).max(0.) };
+        let ahead = level.tail.inherited(level.total.residual(z as f64),level.pending);
         (left > 0.).then_some((leg, left, ahead))
     }
     fn filled(self, row: &Sample, s: usize) -> (f64, f64, f64) {
@@ -1436,7 +1476,7 @@ impl Score {
 }
 
 impl Sample {
-    // An uncleared queue can still consume same-price prints after H.
+    // A surviving queue can still consume same-price prints after H.
     fn rank_limit(&self, side: usize, k: usize, renewal: Option<&Renewal>) -> i64 {
         let total = self.leg[side][k].total;
         let carry = self.leg[side][k].tail.carry;
@@ -1445,11 +1485,11 @@ impl Sample {
         let next = renewal.filter(|r| !r.ineligible[side] && self.start.px(side,k) == self.last.price[side])
             .map_or(0., |r| {
                 let prints = r.tails[side].carry;
-                prints.cleared.unwrap_or(prints.at).min(self.last.depth[side] as f64)
+                prints.consumed().min(self.last.depth[side] as f64)
             });
-        let extra = carry.cleared.unwrap_or(carry.at + next);
+        let extra = carry.rank_cap.unwrap_or(f64::INFINITY).min(carry.at + next);
         let outside = self.leg[side][k].tail.carry_outside;
-        total.cleared.unwrap_or(total.at + extra.max(f64::from(outside))).ceil() as i64
+        total.rank_cap.unwrap_or(f64::INFINITY).min(total.at + extra.max(f64::from(outside))).ceil() as i64
     }
     fn fills(&self, actions: [Action; 2]) -> Fills {
         array::from_fn(|s| actions[s].filled(self, s))
@@ -1512,7 +1552,7 @@ impl Sample {
                     let px = self.start.px(side, old.k);
                     let stream = &mut streams[side][0];
                     stream.add(side, step.price, px, step.lots);
-                    stream.cleared = self.leg[side][old.k].total.cleared;
+                    stream.rank_cap = self.leg[side][old.k].total.rank_cap;
                     (px, stream.fill(rank as f64).min(old.n as f64))
                 } else if let Some(new) = replacement && step.age_ns >= entry_time {
                     let px = self.start.px(side, new.k);
@@ -1520,7 +1560,7 @@ impl Sample {
                     let stream = &mut streams[side][1];
                     stream.add(side, step.price, px, step.lots);
                     let mut since = entry;
-                    since.cleared = entry.cleared.map(|v| v - entry.before.at);
+                    since.rank_cap = entry.rank_cap.map(|v| v - entry.before.at);
                     since.before = Print::default();
                     let old = action.old.map_or(0., |(old, rank)| {
                         self.leg[side][old.k].entries[slot].before.fill(rank as f64).min(old.n as f64)
@@ -1585,7 +1625,7 @@ impl Sample {
         let carry = actions[s].survivor(self, s, fills[s].0);
         if let Some((leg, posted, rank)) = carry {
             let tail = &self.leg[s][leg.k].tail;
-            if tail.carry_outside && rank > 0. && tail.carry.at > 0. && tail.carry.cleared != Some(0.) {
+            if tail.carry_outside && rank > 0. && tail.carry.at > 0. && tail.carry.rank_cap != Some(0.) {
                 return Err("Unknown: reverse queue coverage");
             }
             return Ok(ExitOrder { carry, prints: tail.carry, rank, posted,
@@ -1622,7 +1662,7 @@ impl Sample {
             service[i][s] * (reached / l.volume[i])
         } else { 0. };
         if !mu.is_finite() || mu < 0. { return Err("Unknown: reverse service moment"); }
-        let ahead = rank.min(prints.cleared.unwrap_or(prints.at));
+        let ahead = rank.min(prints.consumed());
         let outcomes = if n == 0. || mu == 0. { [(0.,0.);10] }
             else { fees.service_nodes(i,s,mu)?.fills(ahead,n) };
         let zero = (1.-outcomes.iter().map(|x|x.1).sum::<f64>()).max(0.);
@@ -1724,15 +1764,16 @@ impl Sample {
                 {
                     let tail = &next.tails[s];
                     let prints = tail.carry;
-                    let (rank, prior) = match carry {
-                        Some((leg,_,rank)) => (rank,self.leg[s][leg.k].tail.carry),
-                        None => (l.queue.unwrap_or_default() as f64,l.late),
+                    let (rank, prior, pending) = match carry {
+                        Some((leg,_,rank)) => {
+                            let level = &self.leg[s][leg.k];
+                            (rank,level.tail.carry,level.tail.pending)
+                        }
+                        None => (l.queue.unwrap_or_default() as f64,l.late,l.pending),
                     };
-                    // A partial fill or extinction exhausts FIFO. Otherwise
-                    // only prints at this price consume the original queue.
-                    let ahead = if out > 0. || prior.cleared.is_some() { 0. }
-                        else { (rank-prior.at).max(0.).min(self.last.depth[s] as f64) };
-                    let k = ahead.min(prints.cleared.unwrap_or(prints.at));
+                    let ahead = if out > 0. { 0. }
+                        else { tail.inherited(prior.residual(rank),pending).min(self.last.depth[s] as f64) };
+                    let k = ahead.min(prints.consumed());
                     let reached = prints.at + prints.through;
                     let capacity = prints.fill(ahead).min(rest);
                     extra_lot_seconds = rest * self.release_ns as f64 / 1e9;
@@ -1872,7 +1913,7 @@ impl Query {
         -> Result<i64, &'static str> {
         let tail = &row.leg[side][k].tail;
         let prints = tail.carry;
-        let physical = prints.cleared.unwrap_or(prints.at).ceil() as i64;
+        let physical = prints.consumed().ceil() as i64;
         if tail.carry_outside || fees.renewal.as_ref().is_some_and(|r| !r.ineligible[side]) {
             return Ok(physical);
         }
@@ -1915,15 +1956,15 @@ impl Query {
                     if usize::from(step.side) != side { continue; }
                     prefix.add(side,step.price,px,step.lots);
                     let first = ((prefix.at + prefix.through - n as f64).floor() as i64).max(0) + 1;
-                    let last = prefix.at.min(p.cleared.unwrap_or(prefix.at)).ceil() as i64;
+                    let last = prefix.at.min(p.rank_cap.unwrap_or(prefix.at)).ceil() as i64;
                     if first <= last { spans.push((first,last)); }
                 }
             }
-            let ceiling = p.cleared.unwrap_or(p.at).ceil() as i64;
+            let ceiling = p.consumed().ceil() as i64;
             let lo = ((hold - n as f64).floor() as i64).max(0) + 1;
             // A pending side is never eligible for a renewal.
             let mut hi = row.rank_limit(side,k,None);
-            if p.cleared.is_none() && !level.tail.carry_outside
+            if p.rank_cap.is_none_or(|z| z > p.at) && !level.tail.carry_outside
                 && let Some(fees) = self.fees.get(i)
                 && fees.renewal.as_ref().is_none_or(|r| r.ineligible[side])
             {
@@ -1932,7 +1973,7 @@ impl Query {
             if hi >= lo {
                 spans.push((lo,hi));
             }
-            if level.tail.carry_outside && p.cleared.is_none() {
+            if level.tail.carry_outside && p.rank_cap.is_none_or(|z| z > p.at) {
                 spans.push((ceiling + 1, ceiling + 1));
             }
         }
@@ -2006,8 +2047,9 @@ impl Query {
                 let absent = base_a.sub(base_k)?;
                 range = Some(range.map_or(absent, |r| r.hull(absent)));
                 if !depends_a && !depends_k { continue; }
-                let last_rank = if done > 0 || level.total.cleared.is_some() { 0 }
-                    else { self.carry_rank_limit(row,fees,s,old.k)? };
+                let last_rank = if done > 0 { 0 } else {
+                    self.carry_rank_limit(row,fees,s,old.k)?.min(level.total.residual(f64::INFINITY) as i64)
+                };
                 for z in 0..=last_rank {
                     work.charge(usize::from(depends_a)+usize::from(depends_k))?;
                     let va = if depends_a { wa.mul(continuation(paired,action,Some(z))?)? } else { base_a };
@@ -2752,7 +2794,7 @@ mod tests {
         surface.observe(b.clone(), Some((8, 2, 8)), Vec::new(), &crate::control::surface::fixture_law(), |_, _| Some(2));
         let mut row = surface.active[0].clone();
         row.advance(3, &b);
-        row.print(4, 0, 99, 3., b.mid());
+        row.print(4, 0, 99, 3., b.mid(),true);
         row.advance(17, &b);
         row
     }
@@ -2766,7 +2808,7 @@ mod tests {
         surface.observe(b.clone(),Some((8,2,8)),vec![],&law,|_,_|Some(2));
         surface.private_transition();
         assert_eq!(surface.current().at,0);
-        surface.print(4,0,99,3);
+        surface.print(4,0,99,3,true);
         b.at = 17;
         surface.observe(b,None,vec![],&law,|_,_|Some(2));
         assert_eq!(surface.current().at,17);
@@ -2780,7 +2822,7 @@ mod tests {
         surface.observe(b.clone(), Some((8, 2, 8)), Vec::new(), &crate::control::surface::fixture_law(), |_, _| Some(2));
         b.at += 3;
         surface.observe(b.clone(), None, Vec::new(), &crate::control::surface::fixture_law(), |_, _| Some(2));
-        surface.print(b.at + 1, 0, 99, 3);
+        surface.print(b.at + 1, 0, 99, 3,true);
         b.at += 13;
         surface.observe(b.clone(), None, Vec::new(), &crate::control::surface::fixture_law(), |_, _| Some(2));
         assert_eq!(surface.current_ns(), b.at);
@@ -2809,9 +2851,9 @@ mod tests {
         b.cancel = Some(3);
         let mut surface = Surface::default();
         surface.observe(b.clone(),Some((8,2,8)),Vec::new(), &crate::control::surface::fixture_law(),|_,_| Some(2));
-        surface.print(3,0,99,3);
-        surface.print(4,0,99,1);
-        surface.print(5,0,99,3);
+        surface.print(3,0,99,3,true);
+        surface.print(4,0,99,1,true);
+        surface.print(5,0,99,3,true);
         let row = &surface.active[0];
         let l = row.leg[0][0];
         assert_eq!(l.total.at,7.);
@@ -3015,9 +3057,9 @@ mod tests {
         let mut b = a.clone();
         b.start.at += a.h + a.release_ns;
         for n in [1,2,5,10] {
-            for cleared in [None,Some(4.)] {
-                a.leg[0][0].total = Print { at: 7., through: 1., cleared };
-                b.leg[0][0].total = Print { at: 6., through: 0., cleared: None };
+            for rank_cap in [None,Some(4.)] {
+                a.leg[0][0].total = Print { at: 7., through: 1., rank_cap };
+                b.leg[0][0].total = Print { at: 6., through: 0., rank_cap: None };
                 let q = query(&a,&b);
                 let mut ranks = vec![0];
                 ranks.extend(q.locked_rank_changes(0,0,n).unwrap().flat_map(|(lo,hi)| lo..=hi));
@@ -3203,7 +3245,7 @@ mod tests {
             // Every update changes our predictor. Admission must not depend
             // on its future service or feed frequency within the window.
             b.qr[0] = at as f64 / 33.;
-            if at == 5 { surface.print(at, 0, 99, 3); }
+            if at == 5 { surface.print(at, 0, 99, 3,true); }
             surface.observe(b.clone(), Some((8, 2, 8)), Vec::new(), &crate::control::surface::fixture_law(), |_, _| Some(2));
         }
         assert_eq!((surface.started, surface.matured, surface.skipped_spacing), (3, 2, 30));
@@ -3223,7 +3265,7 @@ mod tests {
             surface.observe(b.clone(), Some((8, 2, release)), Vec::new(), &crate::control::surface::fixture_law(), |_, _| Some(2));
         }
         assert_eq!(surface.active.len(), 2);
-        surface.print(5, 0, 99, 3);
+        surface.print(5, 0, 99, 3,true);
         for row in surface.active.iter() {
             let l = row.leg[0][0];
             assert_eq!(l.entries[0].fill(l.total),1.);
@@ -3252,7 +3294,7 @@ mod tests {
         let mut b = sample().last;
         b.at = 1;
         surface.observe(b.clone(), Some((8,2,8)), vec![vec![0.];2], &law, |_,_| Some(2));
-        surface.print(5,0,99,3);
+        surface.print(5,0,99,3,true);
         b.at = 17;
         surface.observe(b.clone(), None, vec![], &law, |_,_| Some(2));
         let frozen = surface.samples[0].clone();
@@ -3287,7 +3329,7 @@ mod tests {
         b.at = 17;
         surface.observe(b.clone(), Some((16,2,16)), vec![vec![0.];2], &law, |_,_| Some(2));
         assert_eq!(surface.active.len(),1);
-        surface.print(29,0,99,3);
+        surface.print(29,0,99,3,true);
         b.at = 33;
         b.price = [98,100];
         surface.observe(b.clone(), None, vec![], &law, |_,_| Some(2));

@@ -50,7 +50,7 @@ impl Drop for RenewalView {
 #[derive(Debug)]
 enum Event {
     Frame(BookCut, Depth, Mutex<Option<View>>, Mutex<Option<Box<RenewalView>>>),
-    Trade(u64, usize, i64, i64),
+    Trade(u64, usize, i64, i64, bool),
 }
 impl Event {
     fn time(&self) -> u64 {
@@ -91,7 +91,7 @@ impl Timeline {
         // Counts are strictly before the event, so a trade exactly
         // on a boundary belongs only to the interval starting there.
         self.prefix.push_back(self.totals);
-        if let Event::Trade(_, side, _, n) = &e {
+        if let Event::Trade(_, side, _, n, _) = &e {
             self.totals[*side] += *n as u128;
         }
         self.bytes += e.bytes();
@@ -108,8 +108,8 @@ impl Timeline {
     pub(super) fn frame(&mut self, b: &BookCut, d: Depth) {
         self.push(Event::Frame(b.clone(), d, Mutex::default(), Mutex::default()));
     }
-    pub(super) fn print(&mut self, t: u64, s: usize, p: i64, n: i64) {
-        self.push(Event::Trade(t, s, p, n));
+    pub(super) fn print(&mut self, t: u64, s: usize, p: i64, n: i64, ordered: bool) {
+        self.push(Event::Trade(t, s, p, n, ordered));
     }
     pub(super) fn covers(&self, r: &Sample, b: &BookCut, [l, h, x]: [u64; 3]) -> bool {
         l > 0
@@ -170,15 +170,14 @@ impl Timeline {
                 return Err("Unknown: conditional execution deadline".into());
             }
             match self.events[i].as_ref() {
-                Event::Trade(t,s,p,n) => next.tails[*s].record_carry(*t-start,*s,*p,row.last.price[*s],*n as f64),
+                Event::Trade(t,s,p,n,ordered) => next.tails[*s].record_carry(*t-start,*s,*p,row.last.price[*s],*n as f64,*ordered),
                 Event::Frame(b,depth,..) => {
                     for side in 0..2 {
                         // Once vanished, later displayed size joins behind the survivor.
                         let tail = &mut next.tails[side];
                         match level_quantity(b,depth,side,row.last.price[side]) {
-                            Some(0) => tail.carry.clear_ahead(),
+                            Some(q) => tail.pending.observe(Some(q)),
                             None => tail.carry_outside = true,
-                            _ => {}
                         }
                         let loss = (b.mid()-row.last.mid()) * super::sign(side) as f64;
                         next.mark_loss[side] = loss;
@@ -276,7 +275,7 @@ impl Timeline {
                 break;
             }
             match entry.as_ref() {
-                Event::Trade(_, s, p, n) => row.print(t, *s, *p, *n as f64, book.mid()),
+                Event::Trade(_, s, p, n, ordered) => row.print(t, *s, *p, *n as f64, book.mid(),*ordered),
                 Event::Frame(frame, depth, ..) => {
                     row.depth(t, |s, p| {
                         level_quantity(frame,depth,s,p)

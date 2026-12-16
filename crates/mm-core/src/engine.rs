@@ -8154,8 +8154,12 @@ impl State {
                 if let (Some(lots), Some(px)) = (ordinary, price_ticks)
                     && matches!(trade.side, -1 | 1)
                 {
+                    let ordered = self.market_inputs.as_ref()
+                        .filter(|m| m.book.receive_ns == self.surface.current_ns())
+                        .and(self.execution.depth_ms).zip(self.execution.continuous_prints.map(|(_,t)| t))
+                        .is_some_and(|(depth,print)| depth < print);
                     self.surface.print(trade.receive_ns, usize::from(trade.side > 0),
-                        px, lots);
+                        px, lots, ordered);
                 } else {
                     self.surface.interrupt("print");
                 }
