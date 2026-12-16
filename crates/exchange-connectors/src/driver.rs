@@ -1126,7 +1126,14 @@ impl Driver {
         let booking = state.operating_ledger.last_booking_sequence();
         let mut start = LightStart { actual_ns: now, virtual_ns: now, booking };
         if let Some(last) = self.last_light {
-            let fresh = state.health.is_none() && booking.is_some() && booking != last.booking;
+            // TRADE_LITE can invalidate health before the fee-bearing
+            // report. A read then cannot grant health and the matching
+            // private event will invalidate the read cursors. Save the
+            // accelerated slot for a complete booking. The periodic path
+            // still detects missing reports and escalates discrepancies.
+            let fresh = state.health.is_none() && booking.is_some() && booking != last.booking
+                && state.ledger.missing_fees() == 0 && state.position_confirmed
+                && !session.account_update_pending();
             if !fresh && now.saturating_sub(last.actual_ns) < refresh {
                 return Ok(None);
             }

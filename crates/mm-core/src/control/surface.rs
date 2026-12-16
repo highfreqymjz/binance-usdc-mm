@@ -1894,12 +1894,13 @@ impl Sample {
                 terminal_fee = taker_fee;
                 c += terminal_move;
                 stress = sweep;
-                // A still-working, fully covering reverse order at touch.
-                // Do not grant a new order, an overshoot, or a crossed
-                // quote the benefit of an inherited queue. The decision
-                // to carry cannot depend on the subsequent prints.
+                // At T the uncovered inventory is charged against the
+                // sweep ladder immediately. Only the working residual
+                // continues to bear mark risk and occupy capital. Price
+                // both sweeps on one ladder to avoid reusing top depth.
+                let covered = posted - out;
                 if let Some(next) = &fees.renewal
-                    && !next.ineligible[s] && residual.signum() == side && posted-out == rest
+                    && !next.ineligible[s] && residual.signum() == side && covered > 0. && covered <= rest
                     && price == self.last.price[s] && fee == 0.
                 {
                     let tail = &next.tails[s];
@@ -1915,11 +1916,11 @@ impl Sample {
                         else { tail.inherited(prior.residual(rank),pending).min(self.last.depth[s] as f64) };
                     let k = ahead.min(prints.consumed());
                     let reached = prints.at + prints.through;
-                    let capacity = prints.fill(ahead).min(rest);
-                    extra_lot_seconds = rest * self.release_ns as f64 / 1e9;
+                    let capacity = prints.fill(ahead).min(covered);
+                    extra_lot_seconds = covered * self.release_ns as f64 / 1e9;
                     let loss = next.mark_loss[s] * e.tick;
                     let base = c - stress;
-                    adverse = rest * loss;
+                    adverse = covered * loss;
                     let unresolved = utility_gain(base-adverse, base, initial, e.wealth);
                     renewal_gain = unresolved;
                     if capacity > 0. && (!next.volume[s].is_finite() || next.volume[s] < reached) {
@@ -1935,14 +1936,15 @@ impl Sample {
                         for (filled, probability) in nodes.fills(k,capacity) {
                             if filled == 0. { break; }
                             let left = rest - filled;
-                            if left < 0. { return Err("Unknown: renewal exceeds inventory"); }
+                            let live = covered - filled;
+                            if live < 0. { return Err("Unknown: renewal exceeds working quantity"); }
                             let (cost, paid) = if left == 0. { (0.,0.) } else {
                                 fees.sweep(exit,left).ok_or("Unknown: terminal depth")?
                             };
                             avoided += probability * (stress-cost);
                             terminal_fee += probability * (paid-full_fee);
                             adverse -= probability * filled * loss;
-                            let gain = utility_gain(c-cost-left*loss, base, initial, e.wealth);
+                            let gain = utility_gain(c-cost-live*loss, base, initial, e.wealth);
                             renewal_gain += probability * (gain-unresolved);
                         }
                         if diagnostic.is_some() {
@@ -1951,11 +1953,11 @@ impl Sample {
                             // E[min(F, cumulative service)] at each integer
                             // prefix preserves the same censored terminal law.
                             let mut last = 0;
-                            let mut remaining = rest;
+                            let mut remaining = covered;
                             let mut area = 0.;
                             for &(at,prefix) in &tail.carry_steps[..tail.carry_len] {
                                 area += remaining * (at-last) as f64;
-                                remaining = rest-served(prefix.fill(ahead).min(capacity));
+                                remaining = covered-served(prefix.fill(ahead).min(capacity));
                                 last = at;
                             }
                             extra_lot_seconds = (area + remaining*(self.release_ns-last) as f64)/1e9;
