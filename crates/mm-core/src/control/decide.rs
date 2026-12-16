@@ -1436,8 +1436,9 @@ impl Cut {
 }
 
 fn proposal(c: &ControlInputs<'_>, a: Proposal, b: &BookCut, first: usize) -> Result<Candidate> {
-    let mut commands = vec![];
-    let mut legs = vec![];
+    let count = usize::from(a[0].is_some()) + usize::from(a[1].is_some());
+    let mut commands = Vec::with_capacity(count);
+    let mut legs = Vec::with_capacity(count);
     let mut next = c.next_order_id;
     let mut risk = false;
     // Command ids, order ids and legal prefixes follow the scored order.
@@ -2205,7 +2206,17 @@ pub(crate) fn select(
     let mut priced_rate = [f64::NEG_INFINITY; TRACE_ROWS];
     // Only cache successful legal prefix checks within this immutable cut.
     let mut prefix_checks = [Vec::new(), Vec::new()];
-    let mut singles: [Vec<(Move, Option<(bool,f64)>)>; 2] = [Vec::new(), Vec::new()];
+    // For a fixed cut, side and Move identify the same standalone command
+    // (including its generation and ID) in either dispatch order. Never
+    // turn a pricing failure or a work refusal into an illegal prefix.
+    #[derive(Clone, Copy)]
+    enum Standalone {
+        Unchecked,
+        Rejected,
+        Admitted,
+        Priced(bool, f64),
+    }
+    let mut singles: [Vec<(Move, Standalone)>; 2] = [Vec::new(), Vec::new()];
     let mut volume: f64 = 0.;
     let mut inventory_time = None::<f64>;
     let mut capacity = [None; 3];
@@ -2458,13 +2469,16 @@ pub(crate) fn select(
             // Cache standalone results, including missing and inadmissible plans.
             let single = (bid.is_some() != ask.is_some()).then(|| {
                 let s = usize::from(bid.is_none());
-                singles[s].push((a[s].unwrap(), None));
+                singles[s].push((a[s].unwrap(), Standalone::Unchecked));
                 s
             });
             let candidate = proposal(c, a, &b, first)?;
             if !mandate_permits(c, &candidate.plan) {
                 row.0[4] = 1;
-                if let Some(s) = single { evidence.single_illegal[s] += 1; }
+                if let Some(s) = single {
+                    evidence.single_illegal[s] += 1;
+                    singles[s].last_mut().unwrap().1 = Standalone::Rejected;
+                }
                 result.coverage.mandate_refused += 1;
                 result.coverage.refused += 1;
                 continue;
@@ -2718,7 +2732,10 @@ pub(crate) fn select(
                 || !quota_admits(c, &candidate.plan, &mut capacity)?
             {
                 row.0[4] = 2;
-                if let Some(s) = single { evidence.single_illegal[s] += 1; }
+                if let Some(s) = single {
+                    evidence.single_illegal[s] += 1;
+                    singles[s].last_mut().unwrap().1 = Standalone::Rejected;
+                }
                 result.coverage.quota_refused += 1;
                 result.coverage.refused += 1;
                 continue;
@@ -2737,7 +2754,10 @@ pub(crate) fn select(
                     else { evidence.pair_funding_refused += 1; }
                 }
                 result.coverage.legal_refused += 1;
-                if let Some(s) = single { evidence.single_illegal[s] += 1; }
+                if let Some(s) = single {
+                    evidence.single_illegal[s] += 1;
+                    singles[s].last_mut().unwrap().1 = Standalone::Rejected;
+                }
                 result.coverage.refused += 1;
                 continue;
             }
@@ -2754,8 +2774,15 @@ pub(crate) fn select(
                 let mut safe = true;
                 for s in 0..2 {
                     let leg = a[s].unwrap();
-                    let priced = singles[s].iter().find(|(p, _)| *p == leg).and_then(|x| x.1);
-                    let Some((positive, gain)) = priced else {
+                    let prior = singles[s].iter_mut().find(|(p, _)| *p == leg);
+                    let status = prior.as_ref().map_or(Standalone::Unchecked, |x| x.1);
+                    if matches!(status, Standalone::Rejected) {
+                        evidence.pair_blocked[s] += 1;
+                        safe = false;
+                        break;
+                    }
+                    if matches!(status, Standalone::Admitted) { continue; }
+                    let Standalone::Priced(positive, gain) = status else {
                         if prefix_checks[s].contains(&leg) { continue; }
                         let mut one = [None; 2];
                         one[s] = Some(leg);
@@ -2766,10 +2793,16 @@ pub(crate) fn select(
                         if !permitted || legal(&plan, work).is_err() {
                             if finish(work, result) { break 'search; }
                             if work.refused_since(before) { return Err("Unknown: prefix work".into()); }
+                            if let Some(entry) = prior { entry.1 = Standalone::Rejected; }
                             evidence.pair_blocked[s] += 1;
                             safe = false;
                             break;
                         }
+                        if let Some(entry) = prior {
+                            entry.1 = Standalone::Admitted;
+                            continue;
+                        }
+                        // Only legs never enumerated alone need separate storage.
                         if prefix_checks[s].len() == prefix_checks[s].capacity() {
                             let extra = prefix_checks[s].len().max(1);
                             super::inventory::reserve_solver_items::<Move>(work,extra)?;
@@ -2872,7 +2905,7 @@ pub(crate) fn select(
                 }
             }
             if let Some(s) = single {
-                singles[s].last_mut().unwrap().1 = Some((improves, value));
+                singles[s].last_mut().unwrap().1 = Standalone::Priced(improves, value);
                 let leg = a[s].unwrap();
                 let k = leg.new.map_or(GRID, |l| l.k);
                 if k < GRID && phase == 0 {

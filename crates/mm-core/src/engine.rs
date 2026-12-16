@@ -5543,24 +5543,16 @@ impl State {
         let deferred = !same_cut;
         // Its cut's market applicability is its review (`review_ns`, the
         // per-source validity of the facts it read), checked below.
-        if deferred && record.sequence > self.sequence {
+        if record.sequence > self.sequence {
             return Err(format!("deferred decision is ahead of the state: sequence {} of {}",
                 record.sequence, self.sequence));
         }
         if !crate::control::model::is_sha256(&record.economic_observation) {
             return Err("invalid decision economic observation digest".into());
         }
-        let economic_observation = self.economic_observation()?;
-        let working_transition_cut = if deferred {
-            record.working_transition_cut.clone()
-        } else {
-            record.working_transition_cut.as_ref().map(|_| {
-                self.working_transition_cut_from(
-                    &execution_signature,
-                    &economic_observation,
-                )
-            }).transpose()?
-        };
+        // A deferred record binds its own observation. Do not hash the
+        // current account and order beliefs merely to discard the result.
+        let observation = same_cut.then(|| self.economic_observation()).transpose()?;
         let unbound = if evaluated_ns > now_ns {
             Some("evaluation time")
         } else if record.decision.model_sha256 != model.sha256()? {
@@ -5573,7 +5565,7 @@ impl State {
             Some("reevaluation")
         } else if record.execution_signature != execution_signature {
             Some("execution signature")
-        } else if !deferred && record.economic_observation != economic_observation {
+        } else if observation.as_ref().is_some_and(|current| current != &record.economic_observation) {
             Some("economic observation")
         } else {
             None
@@ -5581,7 +5573,7 @@ impl State {
         if let Some(part) = unbound {
             return Err(format!("decision does not bind the current cut: {part}").into());
         }
-        let control = self.current_publication(now_ns)?;
+        let (control, account, memory_h) = self.publication_with_account(now_ns)?;
         if record.decision.basis_sha256 != control.sha256()? || record.review_ns > control.valid_until_ns {
             return Err("decision does not bind the current cut: control".into());
         }
@@ -5627,7 +5619,8 @@ impl State {
                     // (`decide`): they are not recomputed. A later cut
                     // derives them again from the current state.
                     if deferred {
-                        let inputs = self.control_inputs(now_ns)?;
+                        let market = self.market.as_deref().ok_or("no market state")?;
+                        let (inputs, _) = self.control_inputs_for_model(&model, market, now_ns, &account, memory_h)?;
                         if record.review_ns > Self::economic_review_deadline(control, inputs.funding_review_limit_ns) {
                             return Err("economic decision exceeds its review deadline".into());
                         }
@@ -5645,8 +5638,13 @@ impl State {
                     let protective = record.plan.commands.len() == 1
                         && matches!(record.plan.commands[0].action, Action::Cancel { .. })
                         && record.decision.protective_cancel_matches(chosen);
-                    if working_transition_cut.is_none()
-                        || record.working_transition_cut.as_ref() != working_transition_cut.as_ref()
+                    let Some(bound) = record.working_transition_cut.as_ref() else {
+                        return Err("economic command lacks a positive live advantage estimate".into());
+                    };
+                    let current = observation.as_ref().map(|economic|
+                        self.working_transition_cut_from(&execution_signature, economic)
+                    ).transpose()?;
+                    if current.as_ref().is_some_and(|cut| cut != bound)
                         || !(record.decision.economic_admission_matches(chosen) || protective)
                     {
                         return Err("economic command lacks a positive live advantage estimate".into());
@@ -5657,33 +5655,34 @@ impl State {
                 }
                 let deadline = record.review_ns;
                 self.prepare(&record.plan, now_ns, deadline, CommandOrigin::Economic, Some(record.sequence))?;
-                if working_transition_cut.is_some() {
-                    // Bind the order belief after incorporating this command's own preparation.
-                    self.refresh_execution(false)?;
-                }
-                for command in &record.plan.commands {
-                    if let Action::Cancel { key } = &command.action {
-                        let filled = self.orders.get(&key.id).ok_or("economic cancel target missing")?.order.filled;
-                        self.commands.get_mut(&command.id).ok_or("missing decided cancel")?
-                            .economic_cancel_filled = Some(filled);
-                    }
-                    if matches!(command.action, Action::Post { .. } | Action::Amend { .. } | Action::Cancel { .. }) {
-                        let prepared_working_cut = working_transition_cut
-                            .as_ref()
-                            .map(|_| self.prepared_working_cut(command.id, record.plan.commands.iter()
-                                .find(|c| c.id != command.id && record.plan.commands.len() == 2
-                                    && self.commands.get(&c.id).is_some_and(|i|i.status==CommandStatus::Prepared)
-                                    && self.commands.get(&command.id).is_some_and(|i|i.status==CommandStatus::Prepared))
-                                .map(|c| c.id)))
-                            .transpose()?;
-                        let intent = self
-                            .commands
-                            .get_mut(&command.id)
-                            .ok_or("missing decided intent")?;
-                        intent.expires_ns = intent.expires_ns.min(deadline);
-                        intent.decision_certificate = Some(certificate.clone());
-                        intent.prepared_working_cut = prepared_working_cut;
-                    }
+                // An economic certificate above requires a working cut.
+                self.refresh_execution(false)?;
+                let commands = record.plan.commands.as_slice();
+                // Two prepared peers exclude the same two command IDs and
+                // neither has been accepted. Only the peer identifier differs.
+                // Recompute from live state at Attempt and again at dispatch.
+                let pair = match commands {
+                    [first, second] if commands.iter().all(|c|
+                        self.commands.get(&c.id).is_some_and(|i| i.status == CommandStatus::Prepared)
+                    ) => Some(self.prepared_working_cut(first.id, Some(second.id))?),
+                    _ => None,
+                };
+                for (index, command) in commands.iter().enumerate() {
+                    let filled = match &command.action {
+                        Action::Cancel { key } => Some(self.orders.get(&key.id)
+                            .ok_or("economic cancel target missing")?.order.filled),
+                        _ => None,
+                    };
+                    let cut = match &pair {
+                        Some(shared) if index == 0 => shared.clone(),
+                        Some(shared) => PreparedCut { peer: Some(commands[0].id), ..shared.clone() },
+                        None => self.prepared_working_cut(command.id, None)?,
+                    };
+                    let intent = self.commands.get_mut(&command.id).ok_or("missing decided intent")?;
+                    intent.economic_cancel_filled = filled;
+                    intent.expires_ns = intent.expires_ns.min(deadline);
+                    intent.decision_certificate = Some(certificate.clone());
+                    intent.prepared_working_cut = Some(cut);
                 }
                 self.protective_cancel_ttl_ns = None;
                 self.protection_reason = None;
