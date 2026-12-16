@@ -824,7 +824,6 @@ impl Surface {
 
     pub(super) fn window_at(&self, mut b: BookCut, h: u64, lag: u64, release_ns: u64, excluded: &mut [usize; 5], x: X, mut opening: Option<&mut super::select::OpeningEvidence>, deadline: Option<std::time::Instant>) -> Result<Query, &'static str> {
         let mut rows = Vec::with_capacity(self.len());
-        let mut total = 0.;
         *excluded = [0; 5];
         let mut minimum = f64::INFINITY;
         let mut invalid_distance = false;
@@ -915,8 +914,14 @@ impl Surface {
         // preserves ratios even when every unshifted weight underflows.
         for (_, value) in &mut rows {
             *value = (-0.5 * (*value - minimum)).exp();
-            total += *value;
         }
+        rows.retain(|(_,weight)| *weight > 0.);
+        // Completion order differs from start order across clock labels.
+        // Views now have a common span, so sort once before the linear sweep.
+        if !rows.is_sorted_by_key(|(r,_)| r.start.at) {
+            rows.sort_unstable_by_key(|(r,_)| r.start.at);
+        }
+        let total = PathSupport::discount_overlap(&mut rows)?;
         if !total.is_finite() || total <= 0. {
             return Err("Unknown: path kernel mass");
         }
@@ -936,11 +941,6 @@ impl Surface {
                 row.start.cancel == Some(t) || row.start.amend == Some(t)));
             b.amend = b.amend.filter(|&t| t == lag || rows.iter().all(|(row,_)|
                 row.start.amend == Some(t)));
-        }
-        // Completion order differs from start order across clock labels.
-        // Views now have a common span, so sort once before the linear sweep.
-        if !rows.is_sorted_by_key(|(r,_)| r.start.at) {
-            rows.sort_unstable_by_key(|(r,_)| r.start.at);
         }
         let support = PathSupport::measure(&rows)?;
         Ok(Query {
@@ -1100,6 +1100,40 @@ struct PathSupport {
     move_ticks: f64,
 }
 impl PathSupport {
+    // Partition each elapsed nanosecond equally among the windows covering
+    // it. For identical kernels the total raw mass is union length / span.
+    // Equal spans imply identical start and end ordering.
+    fn discount_overlap(rows: &mut [(Arc<Sample>, f64)]) -> Result<f64, &'static str> {
+        let first = &rows.first().ok_or("Unknown: empty path support")?.0;
+        let span = first.h.checked_add(first.release_ns).filter(|&v| v > 0)
+            .ok_or("Unknown: path horizon overflow")?;
+        if rows.len() > MAX_ROWS { return Err("Unknown: path kernel support"); }
+        let mut prefix = [0.; MAX_ROWS];
+        let (mut left,mut right,mut previous) = (0,0,first.start.at);
+        let (mut integral,mut total) = (0.,0.);
+        while left < rows.len() {
+            let end = rows[left].0.start.at.checked_add(span).ok_or("Unknown: path end overflow")?;
+            let start = rows.get(right).map_or(u64::MAX, |(r,_)| r.start.at);
+            let next = start.min(end);
+            if right > left {
+                integral += (next - previous) as f64 / span as f64 / (right-left) as f64;
+            }
+            previous = next;
+            if start < end {
+                prefix[right] = integral;
+                right += 1;
+            } else {
+                let share = integral - prefix[left];
+                if share <= 0. { return Err("Unknown: path overlap mass"); }
+                rows[left].1 *= share;
+                total += rows[left].1;
+                left += 1;
+                if left == right { integral = 0.; }
+            }
+        }
+        Ok(total)
+    }
+
     fn measure(rows: &[(Arc<Sample>, f64)]) -> Result<Self, &'static str> {
         let first = &rows.first().ok_or("Unknown: empty path support")?.0;
         let span = first.h.checked_add(first.release_ns).filter(|&v| v > 0)
@@ -1422,7 +1456,7 @@ impl Sample {
     }
     /// Integrate inventory between actual FIFO service increments. Even when
     /// the two fills net to zero at H, the first can carry inventory until
-    /// the other side trades. This attribution never changes cash or utility.
+    /// the other side trades. Reservation time also enters capital_rate.
     fn attribute_service(&self, score: &mut Score, actions: [Action; 2],
         mut left: [f64; 2], inventory: i64, w: f64)
     {
@@ -1831,14 +1865,37 @@ impl Query {
                 && level.tail.carry.fill(0.) == 0. && row.release[side].late.fill(0.) == 0.
         })
     }
+    // Largest residual rank at H that must be evaluated. Beyond
+    // the final service node no further lots can reach this order.
+    // Unknown coverage and renewal can still distinguish higher ranks.
+    fn carry_rank_limit(&self, row: &Sample, fees: &Fees, side: usize, k: usize)
+        -> Result<i64, &'static str> {
+        let tail = &row.leg[side][k].tail;
+        let prints = tail.carry;
+        let physical = prints.cleared.unwrap_or(prints.at).ceil() as i64;
+        if tail.carry_outside || fees.renewal.as_ref().is_some_and(|r| !r.ineligible[side]) {
+            return Ok(physical);
+        }
+        let reached = prints.at + prints.through;
+        if physical == 0 || reached == 0. { return Ok(0); }
+        let volume = row.release[side].volume[1];
+        if !volume.is_finite() || volume < reached { return Ok(physical); }
+        let mu = self.service[1][side] * (reached/volume);
+        if !mu.is_finite() || mu < 0. { return Err("Unknown: reverse service moment"); }
+        let bound = fees.service_nodes(1,side,mu)?.0.iter()
+            .map(|(n,_)| n.ceil() as i64).max().unwrap_or(0);
+        Ok(physical.min(bound))
+    }
+
     /// The H fill has a finite integer ramp. After H, even a saturated
     /// observed print has rank-dependent survival under random service.
     /// Include every residual rank up to the first queue extinction.
     pub(super) fn locked_rank_changes(&self, side: usize, k: usize, n: i64)
         -> Result<impl Iterator<Item=(i64,i64)> + Clone, &'static str> {
-        let mut spans = [(0_i64,0_i64); 3 * MAX_ROWS];
-        let mut used = 0;
-        for (row,_) in &self.rows {
+        // At most one ramp per recorded service step plus the terminal
+        // ramp and an uncovered-tail transition for each retained row.
+        let mut spans = Vec::with_capacity(self.rows.len() * (EXPOSURE_STEPS + 2));
+        for (i,(row,_)) in self.rows.iter().enumerate() {
             let level = &row.leg[side][k];
             let p = level.total;
             let tail = level.tail.carry;
@@ -1847,22 +1904,41 @@ impl Query {
             if !(0.0..=9007199254740991.).contains(&total) || n <= 0 || n > (1i64 << 53) {
                 return Err("Unknown: pending FIFO rank precision");
             }
+            // Equal H fills need not have equal reservation integrals.
+            // Mirror attribute_service's cumulative stream. Each prefix
+            // changes only where queue consumption leaves 0..n lots.
+            if let Some(trace) = &row.service {
+                let mut prefix = Print::default();
+                let px = row.start.px(side,k);
+                for step in trace {
+                    if step.lots == 0. || step.age_ns >= row.h { break; }
+                    if usize::from(step.side) != side { continue; }
+                    prefix.add(side,step.price,px,step.lots);
+                    let first = ((prefix.at + prefix.through - n as f64).floor() as i64).max(0) + 1;
+                    let last = prefix.at.min(p.cleared.unwrap_or(prefix.at)).ceil() as i64;
+                    if first <= last { spans.push((first,last)); }
+                }
+            }
             let ceiling = p.cleared.unwrap_or(p.at).ceil() as i64;
             let lo = ((hold - n as f64).floor() as i64).max(0) + 1;
             // A pending side is never eligible for a renewal.
-            let hi = row.rank_limit(side,k,None);
+            let mut hi = row.rank_limit(side,k,None);
+            if p.cleared.is_none() && !level.tail.carry_outside
+                && let Some(fees) = self.fees.get(i)
+                && fees.renewal.as_ref().is_none_or(|r| r.ineligible[side])
+            {
+                hi = hi.min(ceiling.saturating_add(self.carry_rank_limit(row,fees,side,k)?));
+            }
             if hi >= lo {
-                spans[used] = (lo,hi);
-                used += 1;
+                spans.push((lo,hi));
             }
             if level.tail.carry_outside && p.cleared.is_none() {
-                spans[used] = (ceiling + 1, ceiling + 1);
-                used += 1;
+                spans.push((ceiling + 1, ceiling + 1));
             }
         }
-        spans[..used].sort_unstable();
+        spans.sort_unstable();
         let mut last = 0;
-        Ok(spans.into_iter().take(used).filter_map(move |(lo,hi)| {
+        Ok(spans.into_iter().filter_map(move |(lo,hi)| {
             if hi <= last { return None; }
             let first = lo.max(last + 1);
             last = hi;
@@ -1930,25 +2006,8 @@ impl Query {
                 let absent = base_a.sub(base_k)?;
                 range = Some(range.map_or(absent, |r| r.hull(absent)));
                 if !depends_a && !depends_k { continue; }
-                let tail = level.tail.carry;
-                let mut last_rank = if done>0 || level.total.cleared.is_some() { 0 }
-                    else { tail.cleared.unwrap_or(tail.at).ceil() as i64 };
-                // Beyond the largest compound service node every fill is
-                // zero until clearance. Do not collapse unknown coverage
-                // or a further renewal that can distinguish these ranks.
-                if last_rank > 0 && !level.tail.carry_outside
-                    && fees.renewal.as_ref().is_none_or(|next| next.ineligible[s])
-                {
-                    let reached = tail.at + tail.through;
-                    let volume = row.release[s].volume[1];
-                    if volume.is_finite() && volume >= reached && reached > 0. {
-                        let mu = self.service[1][s] * (reached/volume);
-                        if !mu.is_finite() || mu < 0. { return Err("Unknown: reverse service moment".into()); }
-                        let bound = fees.service_nodes(1,s,mu)?.0.iter()
-                            .map(|(n,_)| n.ceil() as i64).max().unwrap_or(0);
-                        last_rank = last_rank.min(bound);
-                    }
-                }
+                let last_rank = if done > 0 || level.total.cleared.is_some() { 0 }
+                    else { self.carry_rank_limit(row,fees,s,old.k)? };
                 for z in 0..=last_rank {
                     work.charge(usize::from(depends_a)+usize::from(depends_k))?;
                     let va = if depends_a { wa.mul(continuation(paired,action,Some(z))?)? } else { base_a };

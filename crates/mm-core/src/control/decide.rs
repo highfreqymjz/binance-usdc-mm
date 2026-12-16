@@ -784,7 +784,15 @@ fn prepare(
             }
             // Count the union before allocation. A deep one-price print may
             // be far larger than the order and the solver budget combined.
-            let spans = q.locked_rank_changes(s,k,o.remaining_lots)?;
+            // Only a confirmed generation with a strictly later depth
+            // frame has this bound. A still-unconfirmed Post may join
+            // behind liquidity arriving after the decision cut.
+            let ceiling = if o.awaiting_entry() { o.same_level_ahead_lots } else { None };
+            let spans = q.locked_rank_changes(s,k,o.remaining_lots)?
+                .filter_map(move |(lo,hi)| {
+                    let hi = ceiling.map_or(hi, |limit| hi.min(limit));
+                    (lo <= hi).then_some((lo,hi))
+                });
             let (count,intervals) = spans.clone().fold((1usize,1usize), |(n,m),(lo,hi)|
                 (n.saturating_add(usize::try_from(hi-lo+1).unwrap_or(usize::MAX)),m+1));
             if count > work.remaining() / q.paths().max(1) {
