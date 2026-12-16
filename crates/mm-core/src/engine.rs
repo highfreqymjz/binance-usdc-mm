@@ -3680,7 +3680,7 @@ impl State {
         self.check_risk_from(now_ns, obligations)?;
         self.check_model_available()?;
         self.authority_rate_gate(now_ns)?;
-        self.quote_gate_for_model([&intent.command.action], now_ns, model, Some(obligations))
+        self.quote_gate_for_model([&intent.command.action], &self.maker_market(now_ns), model, Some(obligations))
     }
 
     /// The candidate-independent part of the funded-exposure gate at one
@@ -3811,7 +3811,7 @@ impl State {
         let mut overlay = Vec::new();
         let mut certain = Vec::new();
         let mut work = usize::MAX;
-        self.check_live_plan(plan, now, expires_ns, model, &account.obligations, &risk, (&mut overlay, &mut certain), &mut work).map(|_| ())
+        self.check_live_plan(plan, now, expires_ns, model, &account.obligations, &risk, &self.maker_market(now), (&mut overlay, &mut certain), &mut work).map(|_| ())
     }
     fn venue_order_limit(&self, now: u64) -> usize {
         self.authority_sources.get("/fapi/v1/exchangeInfo")
@@ -4387,15 +4387,10 @@ impl State {
     }
 
     /// A candidate's two legs share one book overlay and observation time.
-    fn support_gate(&self, model: &Model, now_ns: u64, obligations: Option<Obligations<'_>>) -> Result<()> {
+    fn support_gate(&self, model: &Model, market: &MakerMarket, obligations: Option<Obligations<'_>>) -> Result<()> {
         let support = &model.support;
         let contract = &self.config.contract;
-        if self.current_depth_until_ns(now_ns).is_none() {
-            return Err("OutOfDomain: canonical depth outside transport freshness or coverage".into());
-        }
-        if self.current_mark_until_ns(now_ns).is_none() {
-            return Err("OutOfDomain: canonical Mark outside source or receive freshness".into());
-        }
+        market.freshness.as_ref().map_err(Clone::clone)?;
         // Both bounds of the own part of the book (§4.3): the market is in
         // the support only if it is whichever way the unconfirmed own
         // orders show (with a prepared plan's orders over the index).
@@ -4892,6 +4887,14 @@ impl State {
             // The legal domain's candidate-independent parts, once per
             // decision (`check_live_plan`).
             let risk = self.plan_risk_cut(now_ns, account.depth, account.funded_account.map(|(health, _, _)| health));
+            // The input builder already proved both freshness deadlines.
+            // Overlay-dependent support and individual prices remain local.
+            let maker = MakerMarket {
+                freshness: Ok(()),
+                touch: inputs.economic_bbo.map(|t| ([t.bid, t.ask], inputs.depth))
+                    .ok_or_else(|| "Unknown: missing current Maker BBO".into()),
+                band: inputs.contract.price_band.as_ref().map(|b| b.quote_bounds(inputs.official_mark)),
+            };
             let overlay = std::cell::RefCell::new((
                 Vec::new(), Vec::new(),
             ));
@@ -4901,7 +4904,7 @@ impl State {
                     let mut buffers = overlay.borrow_mut();
                     let (overlay, certain) = &mut *buffers;
                     self.check_live_plan(
-                        plan, now_ns, review_ns, model, &account.obligations, &risk, (overlay, certain), work,
+                        plan, now_ns, review_ns, model, &account.obligations, &risk, &maker, (overlay, certain), work,
                     )
                 },
             )?
@@ -5720,35 +5723,34 @@ impl State {
         self.check_model_available()?;
         self.authority_rate_gate(now_ns)?;
         let model = self.model.as_deref().ok_or("OutOfDomain: no model declares a support")?;
-        self.quote_gate_for_model([action], now_ns, model, None)
+        self.quote_gate_for_model([action], &self.maker_market(now_ns), model, None)
     }
 
     fn quote_gate_for_model<'a>(
         &self,
         actions: impl IntoIterator<Item = &'a Action>,
-        now_ns: u64,
+        market: &MakerMarket,
         model: &Model,
         obligations: Option<Obligations<'_>>,
     ) -> Result<()> {
         // Validate each quantity before its leg. The common support is
         // checked at the first maker only, never on cancel-only paths.
         let mut checked_support = false;
-        let mut band = None;
         for action in actions {
             if !matches!(action, Action::Post { .. } | Action::Amend { .. }) { continue; }
             self.check_quote_quantity(action)?;
             if !checked_support {
-                self.support_gate(model, now_ns, obligations)?;
+                self.support_gate(model, market, obligations)?;
                 checked_support = true;
             }
-            self.check_quote_leg(action, now_ns, model, obligations, &mut band)?;
+            self.check_quote_leg(action, market, model, obligations)?;
         }
         Ok(())
     }
 
     fn check_quote_leg(
-        &self, action: &Action, now_ns: u64, model: &Model,
-        obligations: Option<Obligations<'_>>, band: &mut Option<[i128; 2]>,
+        &self, action: &Action, market: &MakerMarket, model: &Model,
+        obligations: Option<Obligations<'_>>,
     ) -> Result<()> {
         let Some((side, ticks)) = self.quote_side_price(action)? else { return Ok(()) };
         if !self.config.mandate.allows_side(side) {
@@ -5766,9 +5768,9 @@ impl State {
             return Err("Unknown: FIFO entry cannot be recorded at this cut".into());
         }
         let post = match action { Action::Post { key,.. } => Some(key), _ => None };
-        self.passive_quote_eligibility_from(side, price, now_ns, obligations, post.filter(|_|
+        self.passive_quote_eligibility_from(side, price, market, obligations, post.filter(|_|
             model.queue_filter_budget.is_some_and(|budget| budget.states >= 4)))?;
-        self.price_band_gate(side, price, now_ns, band)
+        Self::price_band_gate(side, price, market)
     }
     /// Exchange capacities are upper bounds on the configured local budget.
     /// Refresh cannot grant a larger mandate or silently remove a dimension.
@@ -5878,16 +5880,9 @@ impl State {
             Action::Cancel { .. } | Action::Reduce { .. } => None,
         })
     }
-    /// The venue price band (`State::venue_quote_bounds_atoms`) for a post or amend at its
-    /// price, against the official mark as of `now_ns`.
-    fn price_band_gate(&self, side: i64, price_atoms: i64, now_ns: u64, band: &mut Option<[i128; 2]>) -> Result<()> {
-        if self.config.contract.price_band.is_none() {
-            return Ok(());
-        }
-        let [minimum_ask, maximum_bid] = match *band {
-            Some(bounds) => bounds,
-            None => *band.insert(self.venue_quote_bounds_atoms(now_ns)?),
-        };
+    fn price_band_gate(side: i64, price_atoms: i64, market: &MakerMarket) -> Result<()> {
+        let Some(bounds) = &market.band else { return Ok(()) };
+        let &[minimum_ask, maximum_bid] = bounds.as_ref().map_err(Clone::clone)?;
         let price = i128::from(price_atoms);
         if side == 0 || price <= 0 {
             return Err("invalid price band check".into());
@@ -5904,15 +5899,24 @@ impl State {
     /// own Mark has moved past by the time it arrives is refused (-4016,
     /// -4024, a definite "not placed"), a real outcome of the conditional
     /// command law whose cost V carries, not a loss to guard here.
-    fn venue_quote_bounds_atoms(&self, now_ns: u64) -> Result<[i128; 2]> {
-        let Some(band) = &self.config.contract.price_band else {
-            return Ok([1, i128::from(i64::MAX)]);
+    fn maker_market(&self, now_ns: u64) -> MakerMarket {
+        let mark = self.live_mark(now_ns);
+        let freshness = if self.current_depth_until_ns(now_ns).is_none() {
+            Err("OutOfDomain: canonical depth outside transport freshness or coverage".into())
+        } else if mark.is_none() {
+            Err("OutOfDomain: canonical Mark outside source or receive freshness".into())
+        } else {
+            Ok(())
         };
-        let mark = self
-            .current_official_mark()
-            .filter(|mark| mark.receive_ns <= now_ns)
-            .ok_or("Unknown: no current official mark for the price band: new quotes withheld")?;
-        band.quote_bounds(mark)
+        let touch = self.economic_bbo_at(now_ns).and_then(|top| {
+            let t = top.ok_or("Unknown: missing current Maker BBO")?;
+            Ok(([t.bid, t.ask], self.depth_evidence_at(now_ns, top)))
+        });
+        let band = self.config.contract.price_band.as_ref().map(|band| {
+            let (mark, _) = mark.ok_or("Unknown: no current official mark for the price band: new quotes withheld")?;
+            band.quote_bounds(mark)
+        });
+        MakerMarket { freshness, touch, band }
     }
 
     /// The Official Mark as a current authoritative fact: the latest
@@ -5936,7 +5940,7 @@ impl State {
         &self,
         side: i64,
         price: i64,
-        now_ns: u64,
+        market: &MakerMarket,
         obligations: Option<Obligations<'_>>,
         post: Option<&OrderKey>,
     ) -> Result<()> {
@@ -5946,9 +5950,6 @@ impl State {
             .as_ref()
             .filter(|schedule| schedule.usable_at(now_ns / 1_000_000))
             .ok_or("Unknown: no eligible official fee schedule: new quotes withheld")?;
-        if self.book.invalid.is_some() {
-            return Err("passive quote requires valid canonical book".into());
-        }
         let current_obligations;
         let obligations = match obligations {
             Some(obligations) => obligations,
@@ -5960,13 +5961,13 @@ impl State {
         if obligations.iter().any(|(_, order)| order.side != side
             && order.prices.iter().any(|own| if side > 0 { price >= own } else { price <= own }))
         { return Err("quote crosses a reachable opposite own order".into()); }
-        let ticker = self.economic_bbo_at(now_ns)?.ok_or("Unknown: missing current Maker BBO")?;
-        let scope = self.depth_evidence_at(now_ns, Some(ticker));
+        // support_gate already proved book validity and freshness.
+        let &([bid, ask], scope) = market.touch.as_ref().map_err(Clone::clone)?;
         let index = usize::from(side < 0);
-        if (side > 0 && price >= ticker.ask) || (side < 0 && price <= ticker.bid) {
+        if (side > 0 && price >= ask) || (side < 0 && price <= bid) {
             return Err("post-only quote at or through opposite touch".into());
         }
-        if !(ticker.bid < price && price < ticker.ask)
+        if !(bid < price && price < ask)
             && !self.book.coverage.as_ref().is_some_and(|c| (c.bid_floor..=c.ask_ceiling).contains(&price))
         {
             return Err("Unknown: Maker price outside observed depth coverage".into());
@@ -5974,13 +5975,13 @@ impl State {
         // Before preparation the native observation can seed the new
         // generation. At Attempt and handoff prove that the very same
         // exchange-time and size were actually recorded for this order.
-        let fresh_touch = price == [ticker.bid,ticker.ask][index]
+        let fresh_touch = price == [bid,ask][index]
             && post.zip(scope.post_anchor(index)).is_some_and(|(key,anchor)| {
                 !self.orders.contains_key(&key.id) || self.execution.orders.get(key)
                     .and_then(|o| o.queue_entry.as_ref())
                     .is_some_and(|entry| entry.post_anchor == Some(anchor))
             });
-        if !fresh_touch && !scope.permits(index, price, [ticker.bid, ticker.ask]) {
+        if !fresh_touch && !scope.permits(index, price, [bid, ask]) {
             return Err(format!("Unknown: Maker price lacks queue evidence ({})", scope.reason()).into());
         }
         Ok(())
@@ -6079,7 +6080,7 @@ impl State {
     #[allow(clippy::too_many_arguments)]
     fn check_live_plan(
         &self, plan: &Plan, now: u64, expires_ns: u64, model: &Model,
-        base: &BTreeMap<u64, OwnDisplay>, risk: &Result<RiskCut>,
+        base: &BTreeMap<u64, OwnDisplay>, risk: &Result<RiskCut>, market: &MakerMarket,
         (overlay, certain): (&mut Vec<(u64, OwnDisplay)>, &mut Vec<(u64, Option<OwnDisplay>)>),
         work: &mut dyn crate::control::inventory::SolverWork,
     ) -> Result<Option<crate::control::select::FundingAudit>> {
@@ -6130,7 +6131,7 @@ impl State {
         let Some(risk) = risk else { return Ok(None) };
         let obligations = Obligations { base, overlay, certain };
         work.charge(obligations.len().max(1).saturating_mul(makers))?;
-        self.quote_gate_for_model(plan.commands.iter().map(|c| &c.action), now, model, Some(obligations))?;
+        self.quote_gate_for_model(plan.commands.iter().map(|c| &c.action), market, model, Some(obligations))?;
         self.check_risk_at(risk, now, obligations, active).map(Some)
     }
 
@@ -12992,6 +12993,14 @@ struct RiskCut {
     depth: ExitDepth,
     health: AccountHealth,
     base: FundedExposureBase,
+}
+
+/// Immutable market evidence for one decision or one independent send.
+/// Preserve errors until a maker actually needs the corresponding fact.
+struct MakerMarket {
+    freshness: Result<()>,
+    touch: Result<([i64; 2], DepthEvidence)>,
+    band: Option<Result<[i128; 2]>>,
 }
 
 /// See `State::funded_exposure_base`.
