@@ -1265,6 +1265,7 @@ impl QueueEntry {
         let later = lots_in(effective_ms, to);
         let position = ((effective_ms - from) as f64 / (to - from) as f64).clamp(0.0, 1.0);
         let (mut atoms, mut removals) = (Vec::new(), AheadRemovals::default());
+        let (mut front, mut passed) = (0., 0.);
         let mut entry = QueueBelief { atoms: Default::default(), beyond: Default::default() };
         // With known service fully accounted for by the fall, no
         // arrivals are needed. At E the rank is before - early service
@@ -1318,7 +1319,14 @@ impl QueueEntry {
                             let weight = pair * probability;
                             if weight > 0. {
                                 entry.atoms.push((rank,weight));
-                                atoms.push(((rank-late_served).max(0),weight));
+                                // After E, later joins are behind this
+                                // generation. External service reaching
+                                // them implies an unreported execution.
+                                match rank.cmp(&late_served) {
+                                    std::cmp::Ordering::Greater => atoms.push((rank-late_served,weight)),
+                                    std::cmp::Ordering::Equal => front += weight,
+                                    std::cmp::Ordering::Less => passed += weight,
+                                }
                             }
                         }
                     } else {
@@ -1331,7 +1339,8 @@ impl QueueEntry {
                         }
                         entry.atoms.extend(splits.into_iter().map(|(split, weight)|
                             (before_level - early_served - split, pair * weight)));
-                        atoms.push((after_level, pair));
+                        if after_level == 0 { front += pair; }
+                        else { atoms.push((after_level, pair)); }
                         removals.expected_lots += pair * unattributed as f64 * (1. - position);
                     }
                 }
@@ -1352,8 +1361,20 @@ impl QueueEntry {
             // Both marginals condition on the same feasible paths.
             removals.expected_lots /= evidence;
             entry.settle();
-            let mut law = QueueBelief { atoms: atoms.into(), beyond: Default::default() };
+            let mut beyond = QueueMass::default();
+            if front + passed > 0. {
+                atoms.push((0,front + passed));
+                if passed > 0. {
+                    if work.admit(1 + usize::from(front > 0.)).is_none() {
+                        return Ok(QueueRest::Unknown);
+                    }
+                    if front > 0. { beyond.push((0,front)); }
+                    beyond.push((REACHED_PAST,passed));
+                }
+            }
+            let mut law = QueueBelief { atoms: atoms.into(), beyond };
             law.settle();
+            law.normalize_beyond();
             law.cap(after_level);
             (law, entry.mean(), Some(entry))
         };
@@ -1417,6 +1438,28 @@ impl QueueWindow {
             // Identity transition. The historical record still consumes
             // space checked by advance_window; no atoms are expanded.
             return Ok(Some((self.before.clone(), AheadRemovals::default())));
+        }
+        // At the front no cancellation can remove an ahead lot. In a
+        // settled window any positive external service has passed us.
+        // Keep the prior hidden-service law on the zero-service branch.
+        if self.before.atoms.as_slice() == [(0, 1.0)] {
+            if self.prints.is_empty() {
+                return Ok(Some((self.before.clone(), AheadRemovals::default())));
+            }
+            let support = self.before.joint_len().saturating_add(1);
+            if work.admit_cost(support,support.saturating_add(self.prints.len())).is_none() {
+                return Ok(None);
+            }
+            let mut log_zero = 0.;
+            for &(_, lots, p) in &self.prints {
+                if lots < 0 || !(0.0..=1.0).contains(&p) { return Ok(None); }
+                if lots > 0 { log_zero += lots as f64 * (-p).ln_1p(); }
+            }
+            let zero = log_zero.exp();
+            let passed = -log_zero.exp_m1();
+            let prior = self.before.joint_atoms().map(|(_,u,w)| (0,u,w*zero));
+            let law = QueueBelief::from_joint(prior.chain([(0,REACHED_PAST,passed)]))?;
+            return Ok(Some((law,AheadRemovals::default())));
         }
         // With all external lots ahead and even the maximum service
         // covered by the fall, rank is deterministic. Linearity gives
@@ -1537,9 +1580,8 @@ impl PrintService<'_> {
         let mut exposure = AheadRemovals::default();
         let mut previous = from_ms;
         let mut draws = Vec::new();
-        for index in 0..=prints.len() {
-            let last = index == prints.len();
-            let ms = if last { to_ms } else { prints[index].0 }.clamp(previous, to_ms);
+        for (index, print) in prints.iter().enumerate() {
+            let ms = print.0.clamp(previous, to_ms);
             let fraction = if ms == to_ms { 1.0 } else {
                 (ms - previous) as f64 / (to_ms - previous) as f64
             };
@@ -1547,8 +1589,7 @@ impl PrintService<'_> {
             let mut next: Vec<((i64, i64, i64), i64, i64, f64)> = Vec::new();
             for ((remaining, service_left, population), (mass, belief)) in states {
                 draws.clear();
-                if last { draws.push((0, 1.0)); }
-                else if self.conditional(index, service_left, &mut draws, work).is_none() { return Ok(None); }
+                if self.conditional(index, service_left, &mut draws, work).is_none() { return Ok(None); }
                 let Some(counts) = binomial(remaining, fraction, work) else { return Ok(None) };
                 for (count, probability) in counts {
                     let branch = mass * probability;
@@ -1591,16 +1632,28 @@ impl PrintService<'_> {
             }
             previous = ms;
         }
-        if work.admit(states.values().fold(0usize, |n, (_, belief)| n.saturating_add(belief.joint_len()))).is_none() {
-            return Ok(None);
+        // No print remains. The final removal count is known in each
+        // state. Settle in place without a binomial draw, a zero-service
+        // successor, sorting or a second normalization by population.
+        let mut support = 0usize;
+        for (&(remaining, service_left, population), (mass, belief)) in &mut states {
+            if service_left != 0 || !mass.is_finite() || *mass <= 0. {
+                return Err("queue window lost its conditional mass".into());
+            }
+            if remaining > 0 && population > 0 {
+                if work.admit(belief.joint_len()).is_none()
+                    || !belief.admit_removals(remaining,population,work) { return Ok(None); }
+                exposure = exposure.plus(remove(belief,remaining,population)?.scaled(*mass));
+            }
+            support = support.saturating_add(belief.joint_len());
         }
-        let mut joint = states.iter()
-            .filter(|((remaining, service_left, _), _)| *remaining == 0 && *service_left == 0)
-            .flat_map(|(_, (mass, belief))| belief.joint_atoms().map(move |(ahead, u, w)| (ahead, u, mass * w)))
-            .peekable();
-        if joint.peek().is_none() {
-            return Err("queue window lost its conditional mass".into());
+        if states.len() == 1 {
+            let (_,belief) = states.into_values().next().unwrap();
+            return Ok(Some((belief,exposure)));
         }
+        if work.admit(support).is_none() { return Ok(None); }
+        let joint = states.values().flat_map(|(mass,belief)|
+            belief.joint_atoms().map(move |(ahead,u,w)| (ahead,u,mass*w)));
         Ok(Some((QueueBelief::from_joint(joint)?, exposure)))
     }
 }
