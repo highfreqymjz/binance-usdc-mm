@@ -939,7 +939,7 @@ struct Renewal {
     mark_loss: [f64;2],
     volume: [f64;2],
     expected: [f64;2],
-    pending: [bool;2],
+    ineligible: [bool;2],
 }
 // Approximate compound count law. The conditional count uses Hawkes
 // integrated intensity as Poisson mean. Preserve zero exactly and use
@@ -1323,11 +1323,10 @@ fn utility_gain(candidate: f64, keep: f64, credit: f64, wealth: f64) -> f64 {
 
 #[derive(Clone, Copy)]
 pub(super) struct PathCash {
-    // Utility anchor is the unresolved branch. Carry the served fraction
-    // separately so nonlinear utility never sees an averaged cash flow.
-    renewal_p: f64,
-    renewal_delta: f64,
-    mark_loss: f64,
+    // Full immediate sweep is the paired anchor. Integrate cash and
+    // utility differences separately over actual residual quantities.
+    expected_net: f64,
+    renewal_gain: f64,
     at_hold: f64,
     after_maker: f64,
     net: f64,
@@ -1385,7 +1384,7 @@ impl Sample {
         let carry = self.leg[side][k].tail.carry;
         // A survivor can reach the next service interval only at touch.
         // Existing clearance absorbs every subsequent difference in rank.
-        let next = renewal.filter(|r| !r.pending[side] && self.start.px(side,k) == self.last.price[side])
+        let next = renewal.filter(|r| !r.ineligible[side] && self.start.px(side,k) == self.last.price[side])
             .map_or(0., |r| {
                 let prints = r.tails[side].carry;
                 prints.cleared.unwrap_or(prints.at).min(self.last.depth[side] as f64)
@@ -1517,7 +1516,7 @@ impl Sample {
         diagnostic: Option<(&mut Score, f64)>,
     ) -> Result<PathCash, &'static str> {
         let exit = self.exit_order(fills, actions, e, fees)?;
-        self.settle(fills, exit, e, fees, diagnostic, exit.capacity())
+        self.settle(fills, exit, e, fees, diagnostic, exit.capacity(), 0.)
     }
 
     fn exit_order(&self, fills: Fills, actions: [Action;2], e: Economics, fees: &Fees)
@@ -1567,30 +1566,26 @@ impl Sample {
             else { fees.service_nodes(i,s,mu)?.fills(ahead,n) };
         let zero = (1.-outcomes.iter().map(|x|x.1).sum::<f64>()).max(0.);
         let anchor = self.settle(fills,exit,e,fees,diagnostic.as_deref_mut()
-            .map(|d|(d,mass * zero)),0.)?;
-        let expected = |x: PathCash| x.net + x.renewal_p*x.renewal_delta;
-        let premium = |x: PathCash| if x.renewal_p == 0. { 0. } else {
-            x.renewal_p * utility_gain(x.net+x.renewal_delta,x.net,initial,e.wealth)
-        };
-        let premium0 = premium(anchor);
-        let adjustment = |x: PathCash, premium: f64| if x.mark_loss == 0. { premium } else {
-            premium + utility_gain(x.net,x.net+x.mark_loss,initial,e.wealth)
-        };
-        let adjustment0 = adjustment(anchor,premium0);
-        let mut v = Value { anchor, net: expected(anchor), marked: anchor.after_maker, du: premium0, dm: 0., renewal_gain: adjustment0 };
+            .map(|d|(d,mass * zero)),0.,initial)?;
+        let mut v = Value { anchor, net: anchor.expected_net, marked: anchor.after_maker,
+            du: anchor.renewal_gain, dm: 0., renewal_gain: anchor.renewal_gain };
         for (j,p) in outcomes {
             if j == 0. { break; }
             if deadline.is_some_and(|until| std::time::Instant::now()>=until) {
                 return Err("Unknown: conditional execution deadline");
             }
             let cash = self.settle(fills,exit,e,fees,diagnostic.as_deref_mut()
-                .map(|d|(d,mass*p)),j)?;
-            v.net += p*(expected(cash)-expected(anchor));
+                .map(|d|(d,mass*p)),j,initial)?;
+            v.net += p*(cash.expected_net-anchor.expected_net);
             v.marked += p*(cash.after_maker-anchor.after_maker);
-            let increment = premium(cash);
-            v.du += p*(utility_gain(cash.net,anchor.net,initial,e.wealth) + (increment-premium0));
-            v.renewal_gain += p*(adjustment(cash,increment)-adjustment0);
+            let change = cash.renewal_gain - anchor.renewal_gain;
+            v.du += p*(utility_gain(cash.net,anchor.net,initial,e.wealth) + change);
+            v.renewal_gain += p*change;
             v.dm += p*utility_gain(cash.after_maker,anchor.after_maker,initial,e.wealth);
+        }
+        // The zero-fill branch can itself contain a full renewal integral.
+        if fees.renewal.is_some() && deadline.is_some_and(|until| std::time::Instant::now() >= until) {
+            return Err("Unknown: conditional execution deadline");
         }
         Ok(v)
     }
@@ -1603,9 +1598,10 @@ impl Sample {
         fees: &Fees,
         diagnostic: Option<(&mut Score, f64)>,
         out: f64,
+        initial: f64,
     ) -> Result<PathCash, &'static str> {
         let mut stress = 0.;
-        let (mut renewal_p,mut adverse,mut extra_lot_seconds) = (0.,0.,0.);
+        let (mut avoided,mut adverse,mut extra_lot_seconds,mut renewal_gain) = (0.,0.,0.,0.);
         let m = self.end.mid() - self.start.mid();
         // Net jointly filled lots before marking. A matched bid/ask pair
         // earns the two entry offsets without any directional revaluation.
@@ -1662,7 +1658,7 @@ impl Sample {
                 // quote the benefit of an inherited queue. The decision
                 // to carry cannot depend on the subsequent prints.
                 if let Some(next) = &fees.renewal
-                    && !next.pending[s] && residual.signum() == side && posted-out == rest
+                    && !next.ineligible[s] && residual.signum() == side && posted-out == rest
                     && price == self.last.price[s] && fee == 0.
                 {
                     let tail = &next.tails[s];
@@ -1679,16 +1675,37 @@ impl Sample {
                     let reached = prints.at + prints.through;
                     let capacity = prints.fill(ahead).min(rest);
                     extra_lot_seconds = rest * self.release_ns as f64 / 1e9;
+                    let loss = next.mark_loss[s] * e.tick;
+                    let base = c - stress;
+                    adverse = rest * loss;
+                    let unresolved = utility_gain(base-adverse, base, initial, e.wealth);
+                    renewal_gain = unresolved;
+                    if capacity > 0. && (!next.volume[s].is_finite() || next.volume[s] < reached) {
+                        return Err("Unknown: inconsistent renewal volume");
+                    }
                     if capacity > 0. && next.volume[s] > 0. {
                         let mu = next.expected[s] * (reached / next.volume[s]);
                         if !mu.is_finite() || mu < 0. { return Err("Unknown: renewal intensity"); }
-                        // Interpolation preserves the mean. The renewal
-                        // chord needs only that mean, not integer branches.
                         let nodes = fees.service_nodes(2,s,mu)?;
-                        let served = |cap:f64| nodes.0.iter()
-                            .map(|(n,p)|p*(n-k).clamp(0.,cap)).sum::<f64>().min(cap);
-                        renewal_p = served(capacity)/rest;
+                        // Zero service is the reference outcome. Integrate
+                        // only nonzero fills, never a product of lot counts.
+                        let full_fee = terminal_fee;
+                        for (filled, probability) in nodes.fills(k,capacity) {
+                            if filled == 0. { break; }
+                            let left = rest - filled;
+                            if left < 0. { return Err("Unknown: renewal exceeds inventory"); }
+                            let (cost, paid) = if left == 0. { (0.,0.) } else {
+                                fees.sweep(exit,left).ok_or("Unknown: terminal depth")?
+                            };
+                            avoided += probability * (stress-cost);
+                            terminal_fee += probability * (paid-full_fee);
+                            adverse -= probability * filled * loss;
+                            let gain = utility_gain(c-cost-left*loss, base, initial, e.wealth);
+                            renewal_gain += probability * (gain-unresolved);
+                        }
                         if diagnostic.is_some() {
+                            let served = |cap:f64| nodes.0.iter()
+                                .map(|(n,p)|p*(n-k).clamp(0.,cap)).sum::<f64>().min(cap);
                             // E[min(F, cumulative service)] at each integer
                             // prefix preserves the same censored terminal law.
                             let mut last = 0;
@@ -1702,20 +1719,15 @@ impl Sample {
                             extra_lot_seconds = (area + remaining*(self.release_ns-last) as f64)/1e9;
                         }
                     }
-                    // Bound credit by avoided liquidation liability.
-                    // Remaining inventory follows the observed signed mark
-                    // change. No worst excursion or additional spread bonus.
-                    adverse = rest * next.mark_loss[s] * e.tick;
                 }
             }
         }
         let after_maker = c;
-        let renewal_delta = stress + adverse;
-        let net = c - renewal_delta;
-        c = net + renewal_p * renewal_delta;
+        let net = c - stress;
+        c = net + avoided - adverse;
         if let Some((score, w)) = diagnostic {
-            score.avoided_sweep += w * renewal_p * stress;
-            score.renewal_loss += w * (1. - renewal_p) * adverse;
+            score.avoided_sweep += w * avoided;
+            score.renewal_loss += w * adverse;
             score.renewal_lot_seconds += w * extra_lot_seconds;
             if q != 0. {
                 score.exit_needed += w;
@@ -1725,12 +1737,12 @@ impl Sample {
                     if rest == 0. { score.reverse_complete += w; }
                 }
             }
-            score.stress += w * (1. - renewal_p) * stress;
+            score.stress += w * (stress-avoided);
             score.entry_spread += w * edge * e.tick;
-            let paid = maker_paid + (1. - renewal_p) * terminal_fee;
+            let paid = maker_paid + terminal_fee;
             score.maker_paid += w * maker_paid;
-            score.terminal_paid += w * (1. - renewal_p) * terminal_fee;
-            score.movement += w * (q * m * e.tick + terminal_move - (1. - renewal_p)*adverse);
+            score.terminal_paid += w * terminal_fee;
+            score.movement += w * (q * m * e.tick + terminal_move - adverse);
             score.reverse_maker += w * reverse_maker;
             score.raw_cash += w * gross;
             score.fees_paid += w * paid;
@@ -1745,7 +1757,7 @@ impl Sample {
                 score.remaining += w * rest;
             }
         }
-        c.is_finite().then_some(PathCash { at_hold, after_maker, net, renewal_p, renewal_delta, mark_loss: adverse })
+        (c.is_finite() && renewal_gain.is_finite()).then_some(PathCash { at_hold, after_maker, net, expected_net: c, renewal_gain })
             .ok_or("Unknown: nonfinite terminal cash")
     }
 }
@@ -1896,7 +1908,7 @@ impl Query {
                 // zero until clearance. Do not collapse unknown coverage
                 // or a further renewal that can distinguish these ranks.
                 if last_rank > 0 && !level.tail.carry_outside
-                    && fees.renewal.as_ref().is_none_or(|next| next.pending[s])
+                    && fees.renewal.as_ref().is_none_or(|next| next.ineligible[s])
                 {
                     let reached = tail.at + tail.through;
                     let volume = row.release[s].volume[1];
@@ -1940,7 +1952,10 @@ impl Query {
         for ((row,_),fees) in self.rows.iter().zip(&mut self.fees) {
             if let Some(mut next) = surface.timeline.continuation(row,self.deadline,work)? {
                 next.expected = expected;
-                next.pending = pending;
+                // A gap at the inherited price invalidates continuation
+                // evidence on that side only. Keep the full sweep there.
+                next.ineligible = std::array::from_fn(|s| pending[s] || next.tails[s].carry_outside);
+                if next.ineligible == [true; 2] { continue; }
                 fees.renewal = Some(next);
                 supported += 1;
             }

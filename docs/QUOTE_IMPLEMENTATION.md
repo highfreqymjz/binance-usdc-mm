@@ -104,7 +104,7 @@ scan_pair_quantities_domain 统计进入联合候选列表的组合，已剔除�
 
 ### 从估值到可核查的运行记录
 
-每条路径在 H 净额一次，并对反向成交量的条件分布按离散节点积分。PathCash.at_hold 在 H 按中间价标记，已计入场手续费。PathCash.after_maker 计入 H 至 H+R 内反向挂单实际可识别的服务和 Maker 费，剩余量按 H+R 的中间价标记。PathCash.net 是未完成分支，扣除余仓逐档压力和 Taker 费，有续持时还计入下一段带符号的盯市变化。三者对同一排位、同一命令结果和同一路径的 Keep 配对，使用相同的初始退出基准抵扣。只有最后一项进入真实准入。没有足够退出深度时不提供可发送的估值。有完整延续证据时按下文续持分支计入效用，不能把未完成分支的现金当作条件均值。
+每条路径在 H 净额一次，并对反向成交量的条件分布按离散节点积分。PathCash.at_hold 在 H 按中间价标记，已计入场手续费。PathCash.after_maker 计入 H 至 H+R 内反向挂单实际可识别的服务和 Maker 费，剩余量按 H+R 的中间价标记。PathCash.net 是全额即时退出的现金锚点，已含逐档压力和 Taker 费。expected_net 对续持各节点按余仓逐档计价并计入带符号盯市变化，renewal_gain 单独积分相对锚点的效用差。三者对同一排位、同一命令结果和同一路径的 Keep 配对，使用相同的初始退出基准抵扣。最终以锚点效用加续持效用差进入准入。没有足够退出深度时不提供可发送的估值。有完整延续证据时按下文续持分支计入效用，不能把未完成分支的现金当作条件均值。
 
 - release_pico 依次给出 H 的候选现金、Keep 现金、配对效用差，以及反向释放后、末端压力前的候选现金和 Keep 现金。中间价标记效用差及压力后的效用差分别读 marked_gain 和 gain，每项效用在单条路径上计算再加权。扫描证据保留展示方案和最佳拒绝方案的 release_pico 与 rejected_release_pico。正候选还记录买侧、卖侧及双侧同时成交概率 fills_pico，cash_positive 为绝对净现金正，cash_over_keep 为配对净现金差正。
 - 运行日志每条诊断上限为 16 KiB。超限决策保留主记录与 live_scan.candidate_pages 中每个数组的完整长度，明细放在相同 state_sequence、wal_seq 的 decision_candidates 记录。按 field、offset、count 还原 rows，必须核对页无重叠、无缺口、总长度正确。缺页、队列丢弃、超限标记、未记录或日志轮转均视为缺证。不得由空数组推断当时没有候选。日志保持非阻塞，明细不写入持久命令链。
