@@ -1130,37 +1130,54 @@ impl TradeSize {
         let nodes = [(-a,u),(-b,v),(0.,8./15.),(b,v),(a,u)]
             .map(|(x,w)|(((x-a)*sigma).exp(),w));
         let norm = nodes.iter().map(|(z,w)| z*w).sum::<f64>();
-        Ok(ServiceNodes(nodes.map(|(z,w)| (1.+excess*(z/norm),positive*w))))
+        // The Gaussian nodes are ordered, but their integer interpolation
+        // need not be: 1.2 and 1.6 both emit 1 then 2. Merge on the
+        // service axis once, before any rank or quantity is projected.
+        let mut law = ServiceNodes::default();
+        let mut len = 0usize;
+        for (z,w) in nodes {
+            let available = 1. + excess * (z / norm);
+            if !available.is_finite() { return Err("Unknown: conditional service dispersion"); }
+            let fraction = available.fract();
+            for (lots,share) in [(available.floor(),1.-fraction),(available.ceil(),fraction)] {
+                let probability = positive * w * share;
+                if probability == 0. { continue; }
+                // Only the preceding ceiling can exceed this floor.
+                let i = if len > 0 && law.0[len-1].0 > lots { len-1 } else { len };
+                if i > 0 && law.0[i-1].0 == lots {
+                    law.0[i-1].1 += probability;
+                } else {
+                    if i < len { law.0[len] = law.0[i]; }
+                    law.0[i] = (lots, probability);
+                    len += 1;
+                }
+            }
+        }
+        Ok(law)
     }
 }
 
-// The conditional law precedes FIFO and size censoring. Keep one law per
-// path, side and service phase, never a table indexed by quantity or rank.
+// Five quadrature nodes, each supported on at most two adjacent integers.
+// Fees owns one fixed-size cache per path, side and phase, charged in SCRATCH_BYTES.
 #[derive(Default,Clone,Copy)]
-struct ServiceNodes([(f64,f64);5]);
+struct ServiceNodes([(f64,f64);10]);
 impl ServiceNodes {
-    // Interpolate the integer service count before censoring. A zero
-    // own fill can still advance the surviving order. Merge only states
-    // with the same fill AND the same next rank. The reference state's
+    // A zero own fill can still advance the surviving order. Merge only
+    // states with the same fill AND the same next rank. The reference
     // probability is one minus the mass of the returned transitions.
-    fn transitions<T: Copy + PartialEq>(self, project: impl Fn(f64) -> T) -> [(T,f64);10] {
+    fn transitions<T: Copy + PartialEq>(&self, project: impl Fn(f64) -> T) -> [(T,f64);10] {
         let reference = project(0.);
         let mut out = [(reference,0.);10];
         let mut len = 0;
-        for (available,w) in self.0 {
-            if w == 0. { continue; }
-            let frac = available.fract();
-            for (lots,share) in [(available.floor(),1.-frac),(available.ceil(),frac)] {
-                let probability = w * share;
-                if probability == 0. { continue; }
-                let state = project(lots);
-                if state == reference { continue; }
-                if len == 0 || out[len-1].0 != state {
-                    out[len].0 = state;
-                    len += 1;
-                }
-                out[len-1].1 += probability;
+        for &(lots,probability) in &self.0 {
+            if probability == 0. { break; }
+            let state = project(lots);
+            if state == reference { continue; }
+            if len == 0 || out[len-1].0 != state {
+                out[len].0 = state;
+                len += 1;
             }
+            out[len-1].1 += probability;
         }
         out
     }
@@ -2151,7 +2168,7 @@ impl Query {
         let mu = self.service[1][side] * (reached/volume);
         if !mu.is_finite() || mu < 0. { return Err("Unknown: reverse service moment"); }
         let bound = fees.service_nodes(1,side,mu)?.0.iter()
-            .map(|(n,_)| n.ceil() as i64).max().unwrap_or(0);
+            .rev().find(|(_,p)| *p > 0.).map_or(0, |(n,_)| *n as i64);
         Ok(physical.min(bound))
     }
 
