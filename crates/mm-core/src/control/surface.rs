@@ -615,7 +615,7 @@ pub struct Surface {
     pub matured: u64,
     pub dropped: u64,
 }
-// Index order is persisted in the checkpoint.
+// Index order is stable across in-memory evaluations.
 const INTERRUPTS: [(&str, &str, &str); 12] = [
     ("model", "surface_reset_model", "surface_dropped_model"),
     ("gap", "surface_reset_gap", "surface_dropped_gap"),

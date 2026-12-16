@@ -63,11 +63,6 @@ pub trait SolverWork {
     /// (headroom less admissions not yet observed), when the budget reads
     /// one; None: no reading, no memory projection.
     fn memory_left(&self) -> Option<u64> { None }
-    /// Outstanding reservations. A nested scratch release must not be
-    /// counted a second time by the enclosing owner.
-    fn held_bytes(&self) -> u64 { 0 }
-    /// Return temporary admissions after their final owner drops.
-    fn release_scratch(&mut self, _bytes: u64) {}
     fn elapsed(&self) -> std::time::Duration { std::time::Duration::ZERO }
     /// The refusals this budget has given.
     fn refusals(&self) -> Refusals;
@@ -139,12 +134,8 @@ pub struct ResourceLimitedWork {
     next_read: u64,
     /// The last read: when, and the work charged by then.
     last_read: Option<(std::time::Instant, u64)>,
-    release: Option<fn(u64)>,
-    /// Cumulative admissions, including scratch already returned to the host.
-    admitted_bytes: u64,
-    held_bytes: u64,
+    /// Admissions stay reserved for the entire solve.
     peak_bytes: u64,
-    largest_admission: u64,
     /// The refusals given (`SolverWork::refusals`).
     refused: Refusals,
     /// The host's current unreserved solver headroom (`memory_left`).
@@ -162,14 +153,8 @@ impl ResourceLimitedWork {
         let deadline = started.checked_add(duration).ok_or("solver time budget overflow")?;
         Ok(Self {
             remaining: maximum, deadline, check, started, charged: 0, next_read: 0, last_read: None,
-            release: None, admitted_bytes: 0, held_bytes: 0, peak_bytes: 0, largest_admission: 0, refused: Refusals::default(), headroom: None,
+            peak_bytes: 0, refused: Refusals::default(), headroom: None,
         })
-    }
-
-    /// Pair this solver's admission callback with its scratch release.
-    pub fn with_scratch_release(mut self, release: fn(u64)) -> Self {
-        self.release = Some(release);
-        self
     }
 
     /// Read the host's unreserved solver headroom (`SolverWork::memory_left`).
@@ -227,16 +212,6 @@ impl ResourceLimitedWork {
     /// High water of simultaneously reserved buffers, distinct from RSS.
     pub fn peak_bytes(&self) -> u64 { self.peak_bytes }
 
-    /// Allocation traffic including returned scratch.
-    pub fn admitted_bytes(&self) -> u64 {
-        self.admitted_bytes
-    }
-
-    /// The largest single admission so far, in bytes.
-    pub fn largest_admission(&self) -> u64 {
-        self.largest_admission
-    }
-
     fn check_time(&self) -> Result<()> {
         if std::time::Instant::now() >= self.deadline {
             return Err("Unknown: inventory solver resource admission stopped: publication deadline".into());
@@ -248,16 +223,6 @@ impl ResourceLimitedWork {
 impl SolverWork for ResourceLimitedWork {
     fn elapsed(&self) -> std::time::Duration { self.started.elapsed() }
     fn memory_left(&self) -> Option<u64> { self.headroom.and_then(|headroom| headroom()) }
-    fn held_bytes(&self) -> u64 { self.held_bytes }
-    fn release_scratch(&mut self, bytes: u64) {
-        if bytes == 0 { return; }
-        let Some(left) = self.held_bytes.checked_sub(bytes) else {
-            debug_assert!(false, "solver scratch exceeds outstanding admission");
-            return;
-        };
-        self.held_bytes = left;
-        if let Some(release) = self.release { release(bytes); }
-    }
     fn time_left(&self) -> Option<std::time::Duration> {
         Some(self.deadline.saturating_duration_since(std::time::Instant::now()))
     }
@@ -288,10 +253,7 @@ impl SolverWork for ResourceLimitedWork {
             return Err(format!("Unknown: inventory solver resource admission stopped: {reason} ({additional_bytes} bytes)"));
         }
         let bytes = u64::try_from(additional_bytes).unwrap_or(u64::MAX);
-        self.admitted_bytes = self.admitted_bytes.saturating_add(bytes);
-        self.held_bytes = self.held_bytes.saturating_add(bytes);
-        self.peak_bytes = self.peak_bytes.max(self.held_bytes);
-        self.largest_admission = self.largest_admission.max(bytes);
+        self.peak_bytes = self.peak_bytes.saturating_add(bytes);
         Ok(())
     }
     fn refusals(&self) -> Refusals {
@@ -304,32 +266,6 @@ impl SolverWork for ResourceLimitedWork {
         self.refused.recover();
     }
 }
-
-/// Use only around a computation whose only escaping allocations are
-/// in its return value (never around writes into a cache). Inner scopes
-/// have already released their temporaries before the outer measurement.
-pub(crate) fn with_workspace<T>(
-    work: &mut dyn SolverWork, retained: impl FnOnce(&T) -> u64,
-    compute: impl FnOnce(&mut dyn SolverWork) -> Result<T>,
-) -> Result<T> {
-    let before = work.held_bytes();
-    let result = compute(work);
-    let output = result.as_ref().map_or(0, retained);
-    let reserved = work.held_bytes().saturating_sub(before);
-    // Some in-place transformations retain input storage admitted
-    // before this scope. Only this scope's own debits can be returned.
-    work.release_scratch(reserved.saturating_sub(output));
-    result
-}
-
-/// Heap bytes of a Vec's buffer, exact: its capacity times the element
-/// size (the elements' own heap is the caller's to add).
-pub(crate) fn vec_heap<T>(vector: &Vec<T>) -> u64 {
-    u64::try_from(vector.capacity().saturating_mul(std::mem::size_of::<T>())).unwrap_or(u64::MAX)
-}
-
-
-
 
 pub fn tree_bytes<K, V>(len: usize) -> u64 {
     if len == 0 {

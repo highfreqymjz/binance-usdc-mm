@@ -60,7 +60,7 @@ enum Mode {
         /// Refresh until the viewer exits.
         #[arg(long)]
         watch: bool,
-        /// The same instance's public-learner.json, for saved recovery evidence.
+        /// The same instance's public-learner.json, for the live learning origin.
         #[arg(long, requires_all = ["socket", "watch"])]
         learner_status: Option<PathBuf>,
         #[arg(long, requires = "watch", value_parser = clap::value_parser!(u64).range(1..))]
@@ -74,8 +74,6 @@ enum Mode {
         /// SHA-256 passed by the verified launch authorization; checked before parsing.
         #[arg(long)]
         approved_config_sha256: String,
-        #[arg(long)]
-        resume: bool,
     },
     /// The WebSocket API's own request limits (`rateLimits` of one unsigned
     /// `session.status` on the command endpoint), for the configuration
@@ -109,7 +107,7 @@ enum Mode {
         #[command(subcommand)]
         command: HaltRelease,
     },
-    /// Check retained WAL frame hashes and stored checkpoint anchors.
+    /// Check account ledger integrity.
     WalVerify {
         /// Require the final committed clean stop from the shared exit driver.
         #[arg(long)]
@@ -117,7 +115,7 @@ enum Mode {
         #[arg(long)]
         wal: PathBuf,
     },
-    /// Reconcile the closed operating period recorded in a Core checkpoint.
+    /// Reconcile the closed operating period recorded in the permanent account ledger.
     OperatingReport {
         /// Optional account statement, conversion intervals and capacity evidence.
         #[arg(long)]
@@ -125,13 +123,10 @@ enum Mode {
         #[arg(long)]
         config: PathBuf,
         #[arg(long)]
-        checkpoint: PathBuf,
+        ledger: PathBuf,
     },
     /// Validate a complete execution config offline without requesting credentials.
     ValidateExecution {
-        /// Inspect the existing execution ledger without repairing or appending.
-        #[arg(long)]
-        resume: bool,
         #[arg(long)]
         config: PathBuf,
     },
@@ -300,7 +295,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                     Ok(status) => {
                         print_monitor_panel(&status);
                         if let Some(path) = &learner_status {
-                            if let Err(reason) = print_learner_recovery(path, maximum) {
+                            if let Err(reason) = print_learning_origin(path, maximum) {
                                 eprintln!("learner status: {reason}");
                             }
                         }
@@ -332,12 +327,10 @@ fn run_cli(cli: Cli) -> Result<()> {
         Mode::Real {
             config,
             approved_config_sha256,
-            resume,
         } => {
             let config = cli.approved(config, approved_config_sha256, "service")?;
             let report = exchange_connectors::daemon::run(
                 config,
-                *resume,
             )?;
             write_json(&mut std::io::stdout().lock(), &report)
         }
@@ -517,26 +510,16 @@ fn run_cli(cli: Cli) -> Result<()> {
             write_json(&mut std::io::stdout().lock(), &cleared)
         }
         Mode::WalVerify { wal, require_clean_stop } => {
-            let report = mm_core::engine::Engine::verify_offline(wal, cli.byte_limit()?)?;
+            let report = mm_core::engine::Engine::verify_offline(wal)?;
             if report.instrument != cli.symbol {
                 return Err("WAL identity mismatch".into());
             }
-            if report.torn_tail.is_some()
-                || report.checkpoints.iter().any(|(_, status)| status.is_err())
-            {
-                return Err("WAL tail or checkpoint integrity could not be verified".into());
-            }
-            if *require_clean_stop {
-                let state = mm_core::engine::Engine::inspect_state(
-                    wal, cli.byte_limit()?, mm_core::journal::TailPolicy::Strict,
-                )?;
-                if !state.certified_stop() {
-                    return Err("no final clean stop on the protected ledger".into());
-                }
+            if *require_clean_stop && !report.certified_stop {
+                return Err("no final clean stop on the protected ledger".into());
             }
             write_json(&mut std::io::stdout().lock(), &report)
         }
-        Mode::OperatingReport { config, checkpoint, volume_evidence } => {
+        Mode::OperatingReport { config, ledger, volume_evidence } => {
             let config = cli.load_config(config)?;
             let evidence = volume_evidence.as_ref().map(|path| {
                 exchange_connectors::daemon::read_bounded_file(
@@ -544,11 +527,11 @@ fn run_cli(cli: Cli) -> Result<()> {
                 )
             }).transpose()?;
             let report = exchange_connectors::operating_report::run(
-                checkpoint, &config.binding, evidence.as_deref(),
+                ledger, &config.binding, evidence.as_deref(),
             )?;
             write_json(&mut std::io::stdout().lock(), &report)
         }
-        Mode::ValidateExecution { config, resume } => {
+        Mode::ValidateExecution { config } => {
             let path = config;
             let config = cli.load_config(path)?;
             if config.core_wal != path.with_file_name("core.wal")
@@ -557,27 +540,18 @@ fn run_cli(cli: Cli) -> Result<()> {
                 return Err("unexpected instance state paths".into());
             }
             config.validate_execution_start()?;
-            if *resume {
-                config.inspect_resume()?;
+            if config.has_account()? {
+                config.inspect_account()?;
             }
             Ok(())
         }
     }
 }
-fn print_learner_recovery(path: &std::path::Path, maximum: usize) -> Result<()> {
+fn print_learning_origin(path: &std::path::Path, maximum: usize) -> Result<()> {
     let bytes = exchange_connectors::daemon::read_bounded_file(path, maximum as u64, "learner status")?;
     let snapshot: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-    let recovery = snapshot.get("recovery").ok_or("missing learner recovery")?;
-    let loaded = recovery["checkpoint_loaded"].as_bool().ok_or("missing learner checkpoint state")?;
-    if loaded {
-        println!("Public learner recovery (saved snapshot): checkpoint loaded");
-        for key in ["wal_sequence", "window_records", "incumbent_parameters_sha256"] {
-            let value = recovery.get(key).ok_or_else(|| format!("missing recovery field {key}"))?;
-            println!("  {key}: {value}");
-        }
-    } else {
-        println!("Public learner recovery (saved snapshot): cold start");
-    }
+    let start = snapshot["started_at"].as_u64().ok_or("missing live learning origin")?;
+    println!("Public learner started at commit {start}");
     Ok(())
 }
 

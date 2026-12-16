@@ -207,7 +207,6 @@ impl OperatingMetrics {
                         self.each(|totals| totals.unresolved_fills += 1);
                     }
                 }
-                added.fills += 1;
                 added.gross_cash_18 = added.gross_cash_18.saturating_add(trade.gross_cash_18);
                 // A buy pays cash: its gross execution cash is negative.
                 if trade.gross_cash_18 < 0 {
@@ -254,7 +253,6 @@ impl OperatingMetrics {
         self.booked_through = through;
         self.each(|totals| {
             let e = &mut totals.economics;
-            e.fills += added.fills;
             e.rebooked_fills += added.rebooked_fills;
             e.buy_notional_atoms = e.buy_notional_atoms.saturating_add(added.buy_notional_atoms);
             e.sell_notional_atoms = e.sell_notional_atoms.saturating_add(added.sell_notional_atoms);

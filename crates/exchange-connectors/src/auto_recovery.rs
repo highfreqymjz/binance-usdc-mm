@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 /// Core evidence source whose sequence is the wall-clock ms through which
 /// history was last reconciled cleanly. Journaled like any other frame, so it
 /// survives restart; it never starts with `private/` and is not an overlap cursor.
-pub const CHECKPOINT_SOURCE: &str = "recovery/history";
+pub const HISTORY_SOURCE: &str = "recovery/history";
 /// A rejected rules/limits observation leaves the source unavailable and the
 /// bounded recovery loop active so protection and reconciliation continue.
 pub const EXCHANGE_FACTS_UNAVAILABLE: &str = "current exchange facts unavailable";
@@ -28,17 +28,17 @@ pub const EXCHANGE_FACTS_UNAVAILABLE: &str = "current exchange facts unavailable
 pub const OVERLAP_MS: u64 = 5 * 60_000;
 
 /// Reconciled watermark from committed core state, if any.
-pub fn checkpoint(state: &mm_core::engine::State) -> Option<u64> {
+pub fn reconciled_through(state: &mm_core::engine::State) -> Option<u64> {
     state
         .source_sequences
-        .get(CHECKPOINT_SOURCE)
+        .get(HISTORY_SOURCE)
         .map(|(ms, _)| *ms)
 }
 
 /// First history time this cycle must read. Fails with an explicit retention
 /// gap instead of reading a range the venue no longer serves.
 pub fn history_since(policy: &Policy, state: &mm_core::engine::State, end_ms: u64) -> Result<u64> {
-    let since = checkpoint(state).map_or(policy.inception_ms, |through| {
+    let since = reconciled_through(state).map_or(policy.inception_ms, |through| {
         through.saturating_sub(OVERLAP_MS).max(policy.inception_ms)
     });
     if since >= end_ms {
@@ -800,19 +800,19 @@ impl Recovery {
                     return Ok(Progress::AccountChanged);
                 }
                 // Advance the watermark only after a clean reconciliation.
-                if checkpoint(engine.state()).is_none_or(|through| self.end_ms > through) {
+                if reconciled_through(engine.state()).is_none_or(|through| self.end_ms > through) {
                     engine.apply(Event::EvidenceFrame(std::sync::Arc::new(mm_core::input::Frame {
                         epoch: 1,
                         run_id: binding.deployment.clone(),
                         identity: binding.contract.identity.clone(),
-                        source: CHECKPOINT_SOURCE.into(),
+                        source: HISTORY_SOURCE.into(),
                         sequence: self.end_ms,
                         receive_ns: now,
                         wall_time_ns: 0,
                         exchange_time_ns: None,
                         evidence_hash: crate::hash(
                             serde_json::to_string(&(
-                                CHECKPOINT_SOURCE,
+                                HISTORY_SOURCE,
                                 self.end_ms,
                                 &report.snapshot_hash,
                             ))

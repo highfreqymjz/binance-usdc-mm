@@ -1,5 +1,5 @@
 //! Geometry only. One online covariance update per disjoint interval.
-//! No target, forecast, model selection or replay of the retained paths.
+//! No target, forecast, model selection.
 use super::{COORDINATES, D, Sample, Surface, X};
 use serde::{Deserialize, Serialize};
 

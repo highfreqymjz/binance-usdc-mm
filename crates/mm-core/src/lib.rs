@@ -9,7 +9,6 @@ pub use crate::decimal::{
     scaled_wide_nearest as nearest_atoms,
 };
 pub use crate::rules::{LimitRules, PriceBand, Units};
-pub mod checkpoint;
 pub mod contracts;
 pub mod control;
 pub mod engine;

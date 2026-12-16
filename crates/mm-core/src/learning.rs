@@ -6,108 +6,36 @@ use crate::{
     Result,
 };
 use imbl::ordmap::DiffItem;
-use serde_json::{Value, json};
 
-/// Emit the increments consumed by the control Learner at this Core cut.
-pub fn execution_increments(before: &State, event: &Event, after: &State) -> Result<Vec<Value>> {
-    let mut out = Vec::new();
-    let seq = after.sequence;
-    let clock = after.clock_ns;
-    for_each_committed_fill(before, event, after, |reported, previous, booked, _| {
-        if previous == Some(booked) {
-            return;
-        }
-        let order_id = booked.managed_order_id;
-        out.push(json!({
-            "kind": if previous.is_none() { "fill" } else { "fill_revision" },
-            "seq": seq,
-            "clock_ns": clock,
-            "trade_id": reported.id,
-            "native_trade_id": booked.native_trade_id,
-            "order_id": order_id,
-            "generation": booked.managed_order_generation,
-            "execution_ms": booked.execution_ms,
-            "quantity": booked.quantity,
-            "price": booked.price,
-            "maker": booked.maker,
-            "fee": booked.fee,
-            "fee_residual": booked.fee_residual,
-            "reduce_only": order_id.and_then(|id| after.orders.get(&id).or_else(|| before.orders.get(&id)))
-                .map(|order| order.reduce_only),
-        }));
-    })?;
-    // Keep receipt-time revisions separate from command lifecycle transitions.
-    for change in before.commands.diff(&after.commands) {
-        let (id, intent, command, receipt_revision) = match change {
-            DiffItem::Add(id, intent) => (id, intent, Some(&intent.command), false),
+/// Only lifecycle transitions produce labels. A revised effective time
+/// remains available to queue attribution, without answering twice.
+pub fn command_changes<'a>(before: &'a State, after: &'a State)
+    -> impl Iterator<Item = (u64, &'a crate::engine::Intent, bool)> + 'a
+{
+    before.commands.diff(&after.commands).filter_map(move |change| {
+        let (id, intent, added) = match change {
+            DiffItem::Add(id, intent) => (id, intent, true),
             DiffItem::Update { old: (_, old), new: (id, intent) }
-                if old.status != intent.status
-                    || (old.receipt.as_ref().and_then(|receipt| receipt.effective_ms).is_none()
-                        && intent.receipt.as_ref().and_then(|receipt| receipt.effective_ms).is_some()) => {
-                    (id, intent, None, old.status == intent.status)
-                }
-            _ => continue,
+                if old.status != intent.status => (id, intent, false),
+            _ => return None,
         };
-        if !after.learns_command(&intent.command) {
-            continue;
-        }
-        let confirmation_receive_ns = command_result_receive_ns(event, *id);
-        let direct_response_receive_ns = match event {
-            Event::ReceiptObserved { receipt, receive_ns } if receipt.command_id == *id => Some(*receive_ns),
-            _ => None,
-        };
-        let effect_delay_ns = intent.receipt.as_ref()
-            .filter(|receipt| receipt.outcome.confirms_command())
-            .zip(intent.attempted_ns.zip(confirmation_receive_ns))
-            .and_then(|(receipt, (attempt, receive))| {
-                command_effect_delay_ns(after, receipt, attempt, receive)
-            });
-        out.push(json!({
-            "kind": if receipt_revision { "command_effect_time" } else { "command" },
-            "seq": seq,
-            "clock_ns": clock,
-            "command_id": id,
-            "status": intent.status,
-            "command": command,
-            "resolved_command": matches!(
-                intent.status,
-                crate::engine::CommandStatus::Confirmed
-                    | crate::engine::CommandStatus::Rejected
-                    | crate::engine::CommandStatus::Abandoned
-            ).then_some(&intent.command),
-            "receipt": intent.receipt,
-            "certificate": intent.decision_certificate,
-            "attempted_ns": intent.attempted_ns,
-            "sent_ns": intent.sent_ns,
-            "confirmation_receive_ns": confirmation_receive_ns,
-            "direct_response_receive_ns": direct_response_receive_ns,
-            "effect_delay_ns": effect_delay_ns,
-        }));
-    }
-    // Order records track changes to the order itself. A change confined to
-    // managed metadata does not produce a lifecycle record.
-    for change in before.orders.diff(&after.orders) {
+        after.learns_command(&intent.command).then_some((*id, intent, added))
+    })
+}
+
+/// Maker order id and terminal flag, excluding metadata-only updates.
+pub fn maker_order_changes<'a>(before: &'a State, after: &'a State)
+    -> impl Iterator<Item = (u64, bool)> + 'a
+{
+    before.orders.diff(&after.orders).filter_map(move |change| {
         let (id, order) = match change {
             DiffItem::Add(id, order) => (id, order),
             DiffItem::Update { old: (_, old), new: (id, order) }
                 if old.order != order.order || old.generation != order.generation => (id, order),
-            _ => continue,
+            _ => return None,
         };
-        if !after.learns_order(*id) {
-            continue;
-        }
-        out.push(json!({
-            "kind": "order",
-            "seq": seq,
-            "clock_ns": clock,
-            "order_id": id,
-            "reduce_only": order.reduce_only,
-            "total": order.order.total,
-            "filled": order.order.filled,
-            "terminal": order.order.terminal,
-        }));
-    }
-    Ok(out)
+        (!order.reduce_only && after.learns_order(*id)).then_some((*id, order.order.terminal))
+    })
 }
 
 /// The receive clock of a result matched to this command in the event.
@@ -141,16 +69,23 @@ pub fn command_effect_delay_ns(
     Some([lower.saturating_sub(attempt_ns), upper.checked_sub(attempt_ns)?])
 }
 
+/// An event-local view shared by queue, decision and operating observers.
+/// Cold lookups own their row. Hot rows borrow the immutable ledger cuts.
+pub struct CommittedFill<'a> {
+    pub reported: &'a Trade,
+    pub previous: Option<std::borrow::Cow<'a, Trade>>,
+    pub booked: std::borrow::Cow<'a, Trade>,
+    pub historical: bool,
+}
+
 /// Compare ledger entries for orders created since BeginWarmup, including
 /// entries in the cold index. A repeated history report can still carry
 /// evidence for a censored label, so the caller receives its raw report too.
-pub fn for_each_committed_fill(
-    before: &State,
-    event: &Event,
-    after: &State,
-    mut visit: impl FnMut(&Trade, Option<&Trade>, &Trade, bool),
-) -> Result<()> {
-    let mut observe = |order_id, reported: &Trade, historical| -> Result<()> {
+pub fn committed_fills<'a>(before: &'a State, event: &'a Event, after: &'a State)
+    -> Result<Vec<CommittedFill<'a>>>
+{
+    let mut rows = Vec::new();
+    let mut observe = |order_id, reported: &'a Trade, historical| -> Result<()> {
         if !after.learns_order(order_id) {
             return Ok(());
         }
@@ -159,7 +94,7 @@ pub fn for_each_committed_fill(
         };
         if booked.managed_order_id == Some(order_id) {
             let prior = before.ledger.lookup_trade(reported.id)?;
-            visit(reported, prior.as_deref(), &booked, historical);
+            rows.push(CommittedFill { reported, previous: prior, booked, historical });
         }
         Ok(())
     };
@@ -180,7 +115,7 @@ pub fn for_each_committed_fill(
         }
         _ => {}
     }
-    Ok(())
+    Ok(rows)
 }
 
 /// One discounted sufficient statistic X of a parameter block and ∂X/∂η
@@ -197,8 +132,13 @@ pub struct Discounted {
 
 impl Discounted {
     pub fn discount(&mut self, rho: f64, seconds: f64) {
-        self.d_value = rho * (self.d_value - seconds * self.value);
-        self.value *= rho;
+        Self::discount_pair(&mut self.value, &mut self.d_value, rho, seconds);
+    }
+
+    /// Same recursion for statistics stored as parallel value/derivative arrays.
+    pub fn discount_pair(value: &mut f64, derivative: &mut f64, rho: f64, seconds: f64) {
+        *derivative = rho * (*derivative - seconds * *value);
+        *value *= rho;
     }
 
     pub fn add(&mut self, observation: f64) {
@@ -228,6 +168,15 @@ pub struct BlockMember {
 }
 
 impl BlockMember {
+    /// Maximum forgetting rate retaining more than one unit of information.
+    fn ceiling(&self, now_ns: u64) -> f64 {
+        if self.retained_ratio > 1.0 && now_ns > self.at_ns {
+            self.retained_ratio.ln() / ((now_ns - self.at_ns) as f64 / 1e9)
+        } else {
+            f64::INFINITY
+        }
+    }
+
     /// The member's age at `now_ns`: every retained weight ages by the
     /// elapsed time, so its weighted mean does too. Without retained weight
     /// the age of its last observation, so the block never loses the
@@ -442,7 +391,9 @@ impl ForgettingRate {
             if let Some(label) = label
                 && self.owns(candidate, key)
             {
-                self.candidates[candidate].learn(key, now_ns, label.gradient, label.information, label.loss);
+                // The split comparison already evaluated this frozen label at zero.
+                self.candidates[candidate].learn(key, now_ns, label.gradient, label.information,
+                    |delta| if delta == 0.0 { losses[candidate] } else { (label.loss)(delta) });
             }
         }
         self.compare(key, now_ns, losses);
@@ -476,22 +427,9 @@ impl ForgettingRate {
         }
     }
 
-    /// The memory member `key` needs at `now_ns`: ln(r)/el of its shared
-    /// copy; infinite (none needed yet) for a copy not identified or just
-    /// registered.
-    fn need(&self, key: u64, now_ns: u64) -> f64 {
-        match self.candidates[SHARED].members.get(&key) {
-            Some(member) if member.retained_ratio > 1.0 && now_ns > member.at_ns => {
-                member.retained_ratio.ln() / ((now_ns - member.at_ns) as f64 / 1e9)
-            }
-            _ => f64::INFINITY,
-        }
-    }
-
     /// Whether member `key` may sit in `group` at `now_ns`: that group's
     /// copy of it is identifiable, or it has nothing to protect.
-    fn admissible(&self, group: usize, key: u64, now_ns: u64) -> bool {
-        let protected = self.candidates[SHARED].members.get(&key).is_some_and(|member| member.retained_ratio > 1.0);
+    fn admissible(&self, group: usize, key: u64, protected: bool, now_ns: u64) -> bool {
         !protected || self.candidates[group].members.get(&key).is_some_and(|member| {
             let elapsed = now_ns.saturating_sub(member.at_ns) as f64 / 1e9;
             member.retained_ratio * self.candidates[group].rho(elapsed) > 1.0
@@ -503,42 +441,45 @@ impl ForgettingRate {
     /// False when no boundary leaves both groups non-empty and admissible.
     fn choose_boundary(&mut self, now_ns: u64) -> bool {
         let rate = self.comparison_rate();
-        let mut order: Vec<(f64, u64)> = self.candidates[SHARED].members.keys()
-            .map(|&key| (self.need(key, now_ns), key))
+        let members = &self.candidates[SHARED].members;
+        if members.len() < 2 { return false; }
+        let mut order: Vec<_> = members.iter()
+            .map(|(&key, member)| (member.ceiling(now_ns), key, member.retained_ratio > 1.0))
             .collect();
-        order.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-        let mut slow_admissible = vec![true; order.len() + 1];
-        for index in (0..order.len()).rev() {
-            slow_admissible[index] = slow_admissible[index + 1] && self.admissible(SLOW, order[index].1, now_ns);
-        }
+        order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        // Every admissible slow suffix starts after the last forbidden member.
+        let first_boundary = order.iter().rposition(|&(_, key, protected)| {
+            !self.admissible(SLOW, key, protected, now_ns)
+        }).map_or(1, |index| index + 1);
+        if first_boundary == order.len() { return false; }
         let (mut score, mut best) = (0.0, None::<(f64, usize)>);
         for boundary in 1..order.len() {
-            let key = order[boundary - 1].1;
-            if !self.admissible(FAST, key, now_ns) {
+            let (_, key, protected) = order[boundary - 1];
+            if !self.admissible(FAST, key, protected, now_ns) {
                 break;
             }
             score += self.split.get(&key).map_or(0.0, |member| {
                 member.gap * (-rate * now_ns.saturating_sub(member.gap_ns) as f64 / 1e9).exp()
             });
-            if slow_admissible[boundary] && best.is_none_or(|(least, _)| score < least) {
+            if boundary >= first_boundary && best.is_none_or(|(least, _)| score < least) {
                 best = Some((score, boundary));
             }
         }
         let Some((_, boundary)) = best else { return false };
-        for (index, &(_, key)) in order.iter().enumerate() {
+        for (index, &(_, key, _)) in order.iter().enumerate() {
             self.split.entry(key).or_insert_with(|| MemberSplit::new(now_ns)).side = if index < boundary { FAST } else { SLOW };
         }
         true
     }
 
     pub fn status(&self) -> ForgettingStatus {
-        let members = self.candidates[SHARED].members.keys();
-        let fast_members = members.clone().filter(|&&key| self.side(key) == FAST).count();
+        let members = self.members();
+        let fast_members = members.keys().filter(|&&key| self.side(key) == FAST).count();
         ForgettingStatus {
             per_second: self.candidates.each_ref().map(|candidate| candidate.per_second),
             split: self.active,
             fast_members,
-            slow_members: members.count() - fast_members,
+            slow_members: members.len() - fast_members,
             gain: self.gain,
             switches: self.switches,
             steps: self.candidates.each_ref().map(|candidate| candidate.steps),
@@ -631,28 +572,17 @@ impl CandidateRate {
         });
     }
 
-    /// Member `key`'s ceiling at `now_ns`: ln(r)/el for an identified
-    /// member (registered with r > 1, el > 0 since), else none.
-    fn ceiling(&self, key: u64, now_ns: u64) -> f64 {
-        match self.members.get(&key) {
-            Some(member) if member.retained_ratio > 1.0 => {
-                let elapsed = now_ns.saturating_sub(member.at_ns) as f64 / 1e9;
-                if elapsed > 0.0 { member.retained_ratio.ln() / elapsed } else { f64::INFINITY }
-            }
-            _ => f64::INFINITY,
-        }
-    }
-
     /// Member `key` is about to discount its statistics to `now_ns`: η is
     /// projected onto its ceiling first, so they are never discounted at an
     /// η that would leave it below what it needs (see the type
     /// documentation).
-    fn project(&mut self, key: u64, now_ns: u64) {
-        let ceiling = self.ceiling(key, now_ns);
+    fn project(&mut self, key: u64, now_ns: u64) -> f64 {
+        let ceiling = self.members.get(&key).map_or(f64::INFINITY, |m| m.ceiling(now_ns));
         if self.per_second > ceiling {
             self.per_second = ceiling.max(0.0);
             self.projected = self.projected.saturating_add(1);
         }
+        ceiling
     }
 
     /// The learning member's trust radius 1/a and the largest rise its
@@ -677,7 +607,7 @@ impl CandidateRate {
     /// One matured label of member `key` at `now_ns` (see the type
     /// documentation).
     fn learn(&mut self, key: u64, now_ns: u64, gradient: f64, information: f64, loss: impl Fn(f64) -> f64) {
-        self.project(key, now_ns);
+        let ceiling = self.project(key, now_ns);
         if !(gradient.is_finite() && information.is_finite() && information >= 0.0) {
             return;
         }
@@ -689,7 +619,7 @@ impl CandidateRate {
         if -gradient / self.curvature > 0.0 && rise.min(radius) <= 0.0 {
             self.held = self.held.saturating_add(1);
         }
-        let upper = (self.per_second + radius.min(rise)).min(self.ceiling(key, now_ns)).max(self.per_second);
+        let upper = (self.per_second + radius.min(rise)).min(ceiling).max(self.per_second);
         match trust_region_step(self.per_second, gradient, self.curvature, radius, (0.0, upper), loss) {
             Step::Moved(value) => {
                 self.per_second = value;

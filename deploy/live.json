@@ -3,7 +3,6 @@
   "leverage": 5,
   "command_key": "hmac",
   "maximum_record_bytes": 33554432,
-  "core_wal_segment_bytes": 134217728,
   "minimum_wal_bytes": 1073741824,
   "throttle_margin_ms": 5000,
   "safety_policy": {
@@ -20,8 +19,7 @@
     "decision_ms": 5,
     "delivery_margin_ms": 100,
     "maximum_unconverged_cycles": 8,
-    "maximum_recovery_backoff_ms": 60000,
-    "watchdog_maximum_source_records": 1000000
+    "maximum_recovery_backoff_ms": 60000
   },
   "runlog": {
     "maximum_file_bytes": 67108864,

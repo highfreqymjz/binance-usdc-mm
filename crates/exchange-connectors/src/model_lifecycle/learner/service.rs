@@ -92,24 +92,25 @@ impl Cohort {
     fn discount(&mut self, now_ns: u64, forgetting: &mut Forgetting) {
         let key = member_key(self.condition);
         let seconds = (now_ns > self.last_ns).then(|| (now_ns - self.last_ns) as f64 / 1e9);
-        for candidate in 0..CANDIDATES {
+        let factors: [Option<f64>; CANDIDATES] = std::array::from_fn(|candidate| {
             forgetting.project(candidate, key, now_ns);
-            let Some(seconds) = seconds else { continue };
-            let rho = forgetting.rho(candidate, seconds);
-            if rho.is_finite() {
-                for row in &mut self.observations {
-                    row.d_weight[candidate] = rho * (row.d_weight[candidate] - seconds * row.weight[candidate]);
-                    row.weight[candidate] *= rho;
+            seconds.map(|dt| forgetting.rho(candidate, dt)).filter(|rho| rho.is_finite())
+        });
+        self.last_ns = self.last_ns.max(now_ns);
+        // Accumulate in the original observation order while discounting.
+        let mut totals = [0.0; CANDIDATES];
+        for row in &mut self.observations {
+            for (candidate, total) in totals.iter_mut().enumerate() {
+                if let (Some(dt), Some(rho)) = (seconds, factors[candidate]) {
+                    mm_core::learning::Discounted::discount_pair(
+                        &mut row.weight[candidate], &mut row.d_weight[candidate], rho, dt,
+                    );
                 }
+                *total += row.weight[candidate];
             }
         }
-        self.last_ns = self.last_ns.max(now_ns);
-        // An observation whose weight is below half an ulp of the total in
-        // every copy adds nothing to any of their weighted sums in
-        // binary64: drop it.
-        let floor: [f64; CANDIDATES] = std::array::from_fn(|candidate| {
-            self.observations.iter().map(|row| row.weight[candidate]).sum::<f64>() * f64::EPSILON / 2.0
-        });
+        // Drop only rows below half an ulp in every copy.
+        let floor = totals.map(|total| total * f64::EPSILON / 2.0);
         let (mut pruned, mut censored) = (0u64, 0u64);
         self.observations.retain(|row| {
             let keep = (0..CANDIDATES).any(|candidate| row.weight[candidate] >= floor[candidate] && row.weight[candidate] > 0.0);
@@ -225,8 +226,9 @@ fn log_binomial_rounding(n: u64, p: f64, logs: &[f64]) -> f64 {
     }
     let largest = logs.iter().map(|value| value.abs()).fold(0.0, f64::max);
     let size = n as f64 + 1.0;
-    let step = size.ln() + p.ln().abs() + (1.0 - p).ln().abs();
-    f64::EPSILON * (2.0 * n as f64 * (largest + 4.0 * step) + size + 3.0 + 2.0 * size.ln() + largest)
+    let ln_size = size.ln();
+    let step = ln_size + p.ln().abs() + (1.0 - p).ln().abs();
+    f64::EPSILON * (2.0 * n as f64 * (largest + 4.0 * step) + size + 3.0 + 2.0 * ln_size + largest)
 }
 
 /// ln L = ln Σ Bin(s)ℓ(s), and the posterior mean and variance of S, by
@@ -272,23 +274,43 @@ fn score_information(n: u64, p: f64, log_masses: &[f64], likelihood: &[(u64, u64
     Some((mean - n as f64 * p, n as f64 * p * (1.0 - p) - variance))
 }
 
-/// Σ w ln L at p and a bound on its rounding: each observation's
-/// (`posterior`, with the log masses' bound twice), its product with w,
-/// and the sum over the observations.
-fn log_likelihood_bounded(n: u64, p: f64, observations: &[Observation], candidate: usize) -> (f64, f64) {
-    let log_masses = log_binomial(n, p);
-    let masses = 2.0 * log_binomial_rounding(n, p, &log_masses);
-    let (mut sum, mut bound, mut magnitude) = (0.0, 0.0, 0.0);
+/// One posterior pass at one probability. EM, the Newton check and
+/// publication must use information from the point they actually select.
+#[derive(Default)]
+struct FitPass {
+    expected: f64,
+    weight: f64,
+    log_likelihood: f64,
+    magnitude: f64,
+    bound: f64,
+    score: f64,
+    information: f64,
+    complete: f64,
+    counted: usize,
+}
+
+fn fit_pass(n: u64, p: f64, observations: &[Observation], candidate: usize) -> FitPass {
+    let logs = log_binomial(n, p);
+    let masses = 2.0 * log_binomial_rounding(n, p, &logs);
+    let mean_prior = n as f64 * p;
+    let variance_prior = mean_prior * (1.0 - p);
+    let mut pass = FitPass::default();
     for row in observations {
-        let Some((ln_total, _, _, rounding)) = posterior(&log_masses, &row.likelihood) else {
-            return (f64::NEG_INFINITY, 0.0);
-        };
-        let term = row.weight[candidate] * ln_total;
-        sum += term;
-        magnitude += term.abs();
-        bound += row.weight[candidate] * (rounding + masses);
+        let Some((ln_total, mean, variance, rounding)) = posterior(&logs, &row.likelihood) else { continue };
+        let weight = row.weight[candidate];
+        pass.bound += weight * (rounding + masses);
+        pass.expected += weight * mean;
+        pass.weight += weight;
+        let term = weight * ln_total;
+        pass.log_likelihood += term;
+        pass.magnitude += term.abs();
+        pass.score += weight * (mean - mean_prior);
+        pass.information += weight * (variance_prior - variance);
+        pass.complete += weight * n as f64 * p * (1.0 - p);
+        pass.counted += 1;
     }
-    (sum, bound + f64::EPSILON * (observations.len() as f64 + 1.0) * magnitude)
+    pass.bound += f64::EPSILON * (pass.counted as f64 + 1.0) * pass.magnitude;
+    pass
 }
 
 const SERVICE_SAMPLE_VERSION: u32 = 5;
@@ -677,7 +699,9 @@ impl ServiceCalibration {
             }
         };
         let cohort = &mut self.cohorts[index];
-        cohort.discount(now_ns, forgetting);
+        // Existing rows were discounted and pruned before duplicate lookup.
+        // Evicting other cohorts does not advance this cohort's clock.
+        if key.is_err() { cohort.discount(now_ns, forgetting); }
         cohort.frozen = false;
         // The new observation's forward score at each copy's fit formed
         // before it.
@@ -746,13 +770,9 @@ impl ServiceCalibration {
             self.single_pass = self.single_pass.saturating_add(1);
         }
         for candidate in 0..CANDIDATES {
-            let fitted = fit(n, cohort, candidate, passes.max(1));
-            cohort.fits[candidate] = CopyFit {
-                probability: fitted.probability,
-                identified: fitted.converged && identified(n, fitted.probability, &cohort.observations, candidate),
-                resolution: fitted.resolution,
-            };
-            if !fitted.converged {
+            let (fitted, converged) = fit(n, cohort, candidate, passes.max(1));
+            cohort.fits[candidate] = fitted;
+            if !converged {
                 self.unconverged = self.unconverged.saturating_add(1);
             }
         }
@@ -765,21 +785,15 @@ impl ServiceCalibration {
 /// positive observed information, and a likelihood above that of each
 /// boundary the observations allow (an ascent that only approaches a
 /// boundary maximum is not an interior estimate).
-fn identified(n: u64, p: f64, observations: &[Observation], candidate: usize) -> bool {
-    if !(p > 0.0 && p < 1.0) {
+fn identified(n: u64, p: f64, pass: &FitPass, observations: &[Observation], candidate: usize) -> bool {
+    if !(p > 0.0 && p < 1.0 && pass.information > 0.0 && pass.log_likelihood.is_finite())
+        || pass.counted != observations.len()
+    {
         return false;
     }
-    let masses = log_binomial(n, p);
-    let complete = n as f64 * p * (1.0 - p);
-    let (mut information, mut at) = (0.0, 0.0);
     let (mut at_zero, mut at_one) = (0.0, 0.0);
     for row in observations {
-        let Some((ln_total, _, variance, _)) = posterior(&masses, &row.likelihood) else {
-            return false;
-        };
         let weight = row.weight[candidate];
-        information += weight * (complete - variance);
-        at += weight * ln_total;
         // At p=0 and p=1 all binomial mass is on 0 and n respectively.
         // Runs are sorted, disjoint and positive. An absent endpoint has
         // zero likelihood even when this copy's weight has decayed to zero.
@@ -792,7 +806,7 @@ fn identified(n: u64, p: f64, observations: &[Observation], candidate: usize) ->
             _ => at_one = f64::NEG_INFINITY,
         }
     }
-    information > 0.0 && at.is_finite() && at > at_zero && at > at_one
+    pass.log_likelihood > at_zero && pass.log_likelihood > at_one
 }
 
 /// Service calibration counts for the Learner status.
@@ -839,38 +853,22 @@ pub(super) fn member_key(condition: ServiceCondition) -> u64 {
 /// Newton step in logit p on the score and the observed information of
 /// that last pass (Louis), kept unless it lowers the likelihood by more
 /// than the rounding bound of the two evaluations compared
-/// (`log_likelihood_bounded`, which grows with the entries and the
+/// (`fit_pass`, which grows with the entries and the
 /// magnitudes of the log masses, so it is not 8ε Σ|w ln L|): EM's stop
 /// leaves p within √(2Δλ²/((1 − λ²) I)) of the maximum, λ the
 /// missing-information fraction, the Newton step brings it to the
 /// representation's resolution, and that distance — with Δ = 0 read as
 /// its bound 8ε Σ|w ln L| — is reported as the fit's resolution in p.
-fn fit(n: u64, cohort: &Cohort, candidate: usize, iterations: usize) -> Fitted {
+fn fit(n: u64, cohort: &Cohort, candidate: usize, iterations: usize) -> (CopyFit, bool) {
+    let unfinished = |probability| (CopyFit { probability, ..CopyFit::default() }, false);
     let previous = cohort.fits[candidate].probability;
     let mut p = if previous > 0.0 && previous < 1.0 { previous } else { 0.5 };
     let mut last: Option<(f64, usize)> = None;
     for _ in 0..iterations {
-        let log_masses = log_binomial(n, p);
-        let masses = 2.0 * log_binomial_rounding(n, p, &log_masses);
-        let mut bound = 0.0;
-        let (mut expected, mut weight, mut log_likelihood, mut magnitude) = (0.0, 0.0, 0.0, 0.0);
-        let (mut score, mut information, mut complete, mut counted) = (0.0, 0.0, 0.0, 0usize);
-        for row in &cohort.observations {
-            if let Some((ln_total, mean, variance, rounding)) = posterior(&log_masses, &row.likelihood) {
-                bound += row.weight[candidate] * (rounding + masses);
-                expected += row.weight[candidate] * mean;
-                weight += row.weight[candidate];
-                let term = row.weight[candidate] * ln_total;
-                log_likelihood += term;
-                magnitude += term.abs();
-                score += row.weight[candidate] * (mean - n as f64 * p);
-                information += row.weight[candidate] * (n as f64 * p * (1.0 - p) - variance);
-                complete += row.weight[candidate] * n as f64 * p * (1.0 - p);
-                counted += 1;
-            }
-        }
+        let mut pass = fit_pass(n, p, &cohort.observations, candidate);
+        let FitPass { expected, weight, log_likelihood, magnitude, score, information, complete, counted, .. } = pass;
         if !(weight > 0.0 && log_likelihood.is_finite()) {
-            return Fitted { probability: p, converged: false, resolution: None };
+            return unfinished(p);
         }
         if let Some((held, held_count)) = last {
             let gain = log_likelihood - held;
@@ -892,32 +890,27 @@ fn fit(n: u64, cohort: &Cohort, candidate: usize, iterations: usize) -> Fitted {
                     let logit = (p / (1.0 - p)).ln() + score / information;
                     let refined = 1.0 / (1.0 + (-logit).exp());
                     // Accepted unless it lowers the likelihood beyond the
-                    // rounding of both evaluations (`log_likelihood_bounded`).
-                    if refined > 0.0 && refined < 1.0 {
-                        let (at, refined_bound) = log_likelihood_bounded(n, refined, &cohort.observations, candidate);
-                        let sum_rounding = f64::EPSILON * (counted as f64 + 1.0) * magnitude;
-                        if at >= log_likelihood - (bound + sum_rounding + refined_bound) {
+                    // rounding of both evaluations (`fit_pass`).
+                    if refined > 0.0 && refined < 1.0 && refined != p {
+                        let trial = fit_pass(n, refined, &cohort.observations, candidate);
+                        if trial.counted == cohort.observations.len()
+                            && trial.log_likelihood >= log_likelihood - (pass.bound + trial.bound)
+                        {
                             probability = refined;
+                            pass = trial;
                         }
                     }
                 }
-                return Fitted { probability, converged: true, resolution };
+                let identified = identified(n, probability, &pass, &cohort.observations, candidate);
+                return (CopyFit { probability, identified, resolution }, true);
             }
         }
         last = Some((log_likelihood, counted));
         let next = (expected / (n as f64 * weight)).clamp(0.0, 1.0);
         if !next.is_finite() {
-            return Fitted { probability: p, converged: false, resolution: None };
+            return unfinished(p);
         }
         p = next;
     }
-    Fitted { probability: p, converged: false, resolution: None }
-}
-
-/// One fit: p, whether EM converged within its passes, and the resolution
-/// in p its stop left before the Newton step.
-struct Fitted {
-    probability: f64,
-    converged: bool,
-    resolution: Option<f64>,
+    unfinished(p)
 }

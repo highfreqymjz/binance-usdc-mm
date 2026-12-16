@@ -7,12 +7,11 @@ pub mod learner;
 pub mod public_learner;
 pub(crate) mod background;
 pub(crate) mod placement;
-mod evidence_checkpoint;
-pub(crate) use evidence_checkpoint::LimitedWriter;
+mod status_io;
+pub(crate) use status_io::LimitedWriter;
 
 pub(crate) mod host;
 
-const LEARNING_CHECKPOINT: &str = "trader-learning.json.gz";
 pub(crate) mod resource_pressure;
 
 use crate::{
@@ -133,8 +132,8 @@ pub struct Status {
     pub last_retirement: Option<Retirement>,
     pub market_recoveries: u64,
     pub refusal: Option<String>,
-    pub bridge_trades: usize,
-    pub bridge_oldest_age_ns: Option<u64>,
+    pub retained_prints: usize,
+    pub oldest_print_age_ns: Option<u64>,
     pub appended_cuts: usize,
     pub oldest_appended_cut: Option<u64>,
     pub publication_lag_records: Option<u64>,
@@ -398,8 +397,8 @@ impl Lifecycle {
                 last_retirement: None,
                 market_recoveries: 0,
                 refusal: None,
-                bridge_trades: 0,
-                bridge_oldest_age_ns: None,
+                retained_prints: 0,
+                oldest_print_age_ns: None,
                 appended_cuts: 0,
                 oldest_appended_cut: None,
                 publication_lag_records: None,
@@ -430,17 +429,6 @@ impl Lifecycle {
             forecasts_recorded: None,
             control_encoding: None,
         })
-    }
-    /// A resumed service: the installed model and snapshot are in the
-    /// journaled state; the session reads its cancel policy from here.
-    pub fn restore(&mut self, engine: &Engine, session: &mut Session) -> Result<()> {
-        let state = engine.state();
-        self.status.epoch = state.model_epoch;
-        self.status.installed_hawkes = HawkesRevision::installed(state);
-        self.status.model_sha256 = state.model.as_ref().map(|m| m.sha256()).transpose()?;
-        self.status.control_sha256 = state.control.as_ref().map(|c| c.sha256()).transpose()?;
-        session.configure_model(&self.policy);
-        Ok(())
     }
     fn phase(&self, state: &State) -> Phase {
         if state.model.is_none() {
@@ -476,9 +464,6 @@ impl Lifecycle {
     /// Whether the installed epoch needs retirement before learning can resume.
     fn unrecoverable(state: &State) -> Option<String> {
         state.model.as_ref()?;
-        if state.awaiting_previous_model_retirement() {
-            return Some("fresh warmup after process restart".into());
-        }
         if let Some(reason) = &state.model_fault {
             return Some(format!("model fault: {reason}"));
         }
@@ -500,7 +485,6 @@ impl Lifecycle {
     /// fresh, no public source has an identified gap.
     fn coverage_returned(state: &State, now_ns: u64) -> bool {
         state.model_unavailable.is_some()
-            && !state.awaiting_previous_model_retirement()
             && state.model_fault.is_none()
             && state.current_depth_until_ns(now_ns).is_some()
             && !state.public_sources.values().any(mm_core::input::PublicCursor::identified_gap)
@@ -675,9 +659,9 @@ impl Lifecycle {
                     self.status.applicable_continuation_samples = self.status.applicable_continuation_samples.saturating_add(1);
                 }
             }
-            let bridge = &state.public_trade_bridge;
-            self.status.bridge_trades = bridge.trades.len();
-            self.status.bridge_oldest_age_ns = bridge.trades.front()
+            let bridge = &state.public_prints;
+            self.status.retained_prints = bridge.trades.len();
+            self.status.oldest_print_age_ns = bridge.trades.front()
                 .map(|(_, trade)| now_ns.saturating_sub(trade.receive_ns));
             (self.status.appended_cuts, self.status.oldest_appended_cut) = engine.installation_cut_coverage();
         }
@@ -750,9 +734,7 @@ impl Lifecycle {
                 let through = model.market.memory_initialization.as_ref()
                     .map_or(&bound.through, |initialization| &initialization.through);
                 self.status.publication_lag_records = engine.committed_watermark().0.checked_sub(through.sequence);
-                // The live Core head has moved on since the Learner read its
-                // cut. The publication is bound to this chain at that cut, and
-                // the kernel replays the public trades applied since.
+                // Only a publication on the current trade head can be installed.
                 let Some(memory_cut) = mm_core::journal::parse_hex(&through.chain_sha256)
                     .and_then(|hash| engine.state_sequence_at(through.sequence, &hash))
                 else {
@@ -760,9 +742,9 @@ impl Lifecycle {
                     self.status.refusal = Some("market installation awaits evidence at a Core cut of this run".into());
                     return Ok(());
                 };
-                if !engine.state().public_trade_bridge.covers(memory_cut) {
+                if !engine.state().public_prints.unchanged_since(memory_cut) {
                     self.status.installation_history_refusals = self.status.installation_history_refusals.saturating_add(1);
-                    self.status.refusal = Some("market installation awaits evidence after the public history origin".into());
+                    self.status.refusal = Some("market installation awaits current live trade memory".into());
                     return Ok(());
                 }
                 let install_started = std::time::Instant::now();
@@ -1126,14 +1108,5 @@ impl Lifecycle {
     pub fn publish_status(&mut self) {
         self.writer.publish(&self.status);
     }
-    /// The learning statistics at a Core checkpoint cut.
-    pub(crate) fn learning_checkpoint(&self, cut: (u64, [u8; 32])) -> Option<host::LearningCheckpoint> {
-        self.learning.as_ref().map(|learning| learning.checkpoint(cut))
-    }
 
-    /// The last record whose WAL segment learning lets go (`u64::MAX`
-    /// without learning).
-    pub(crate) fn learning_reclaim_through(&self) -> u64 {
-        self.learning.as_ref().map_or(u64::MAX, host::Host::reclaim_through)
-    }
 }

@@ -4,7 +4,7 @@
 //!
 //! Background work is everything the Trader can rebuild later: public
 //! parameter fits, control and inventory reference solves, routine
-//! checkpoints, operator status. It yields to authoritative facts and to
+//! ledgers, operator status. It yields to authoritative facts and to
 //! decisions according to what the host delivers, and every refusal names
 //! the one resource that was short (§7: CPU, steal, memory and backlog
 //! are counted apart):
@@ -47,7 +47,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     cell::Cell,
     sync::{
-        LazyLock, Mutex, MutexGuard, TryLockError,
+        LazyLock, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering::SeqCst},
     },
     time::{Duration, Instant},
@@ -102,12 +102,8 @@ impl Shortage {
 pub(crate) enum Kind {
     /// The public QR-Hawkes warm-up fit.
     PublicFit,
-    /// The fitted trainer replays the observations deferred during its fit.
-    PublicCatchUp,
     /// One pass of the control solver (model, continuation, reference).
     ControlSolve,
-    /// Encoding and writing a routine Core and learning checkpoint.
-    Checkpoint,
     /// Encoding and writing `model_lifecycle.json`.
     LifecycleStatus,
     /// Encoding and writing `status.json`.
@@ -116,15 +112,13 @@ pub(crate) enum Kind {
     LearningStatus,
 }
 
-const KINDS: usize = 7;
+const KINDS: usize = Kind::LearningStatus as usize + 1;
 
 impl Kind {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::PublicFit => "public_fit",
-            Self::PublicCatchUp => "public_catch_up",
             Self::ControlSolve => "control_solve",
-            Self::Checkpoint => "checkpoint",
             Self::LifecycleStatus => "lifecycle_status",
             Self::StatusFile => "status_file",
             Self::LearningStatus => "learning_status",
@@ -185,9 +179,6 @@ static ORIGIN: LazyLock<Instant> = LazyLock::new(Instant::now);
 /// The learning thread, to wake when the backlog it stands still for ends.
 /// Replaced when a learning host starts another one.
 static LEARNER: Mutex<Option<std::thread::Thread>> = Mutex::new(None);
-/// One rebuildable job at a time among the solver's reference work and
-/// routine checkpoints. The event thread only ever tries it.
-static SLOT: Mutex<()> = Mutex::new(());
 /// The latest change in what a kind waits for, for the run log. A newer
 /// note of a kind replaces an unread older one.
 static NOTES: [Mutex<Option<String>>; KINDS] = [const { Mutex::new(None) }; KINDS];
@@ -256,22 +247,6 @@ fn backlog_age_ns() -> Option<u64> {
 
 fn observation_lag_ns() -> Option<u64> {
     Some(OBSERVATION_LAG_NS.load(SeqCst)).filter(|&lag| lag != 0)
-}
-
-/// Where a replay of committed history off the event thread (the
-/// observation thread reading the WAL, statistics being formed again)
-/// yields: it replays real observations, so it waits only while memory is
-/// short or the host is not observed, never for CPU.
-pub(super) fn replay_blocked() -> bool {
-    matches!(resource_pressure::host_shortage(), Some(Shortage::Memory | Shortage::Unobserved))
-}
-
-pub(crate) fn wait_for_replay(stopped: &dyn Fn() -> bool) -> bool {
-    while replay_blocked() {
-        if stopped() { return false; }
-        std::thread::sleep(resource_pressure::OBSERVATION_INTERVAL);
-    }
-    !stopped()
 }
 
 /// Time the event thread has been behind in all, through now.
@@ -418,69 +393,21 @@ pub(crate) fn note_admitted(kind: Kind) {
     EPISODE[kind as usize].store(0, SeqCst);
 }
 
-fn slot() -> Option<MutexGuard<'static, ()>> {
-    match SLOT.try_lock() {
-        Ok(slot) => Some(slot),
-        Err(TryLockError::Poisoned(slot)) => Some(slot.into_inner()),
-        Err(TryLockError::WouldBlock) => None,
-    }
-}
-
-/// Release before waking the waiting fit. Otherwise a short first
-/// window can expire while the worker sleeps until the next host sample.
-pub(crate) struct CheckpointSlot(Option<MutexGuard<'static, ()>>);
-
-impl Drop for CheckpointSlot {
-    fn drop(&mut self) {
-        drop(self.0.take());
-        wake_learner();
-    }
-}
-
-/// The slot for one rebuildable job, when nothing is short and no other job
-/// holds it. Never waits: the event thread takes routine checkpoints here.
-pub(crate) fn try_checkpoint_slot() -> Option<CheckpointSlot> {
-    if let Some(cause) = shortage() {
-        note_deferred(Kind::Checkpoint, cause);
-        return None;
-    }
-    let slot = slot()?;
-    note_admitted(Kind::Checkpoint);
-    Some(CheckpointSlot(Some(slot)))
-}
-
-
-/// Recheck the owning host and the fit deadline even when checkpoint
-/// I/O holds the slot. Catch-up needs memory but has no fit deadline.
-pub(crate) fn wait_for_slot(
-    kind: Kind, stopped: impl Fn() -> bool, deadline: Option<Instant>,
-    mut while_occupied: impl FnMut(),
-) -> Option<MutexGuard<'static, ()>> {
+pub(crate) fn admit_fit(stopped: impl Fn() -> bool, deadline: Option<Instant>) -> bool {
+    let kind = Kind::PublicFit;
     let pause = || {
         let interval = resource_pressure::OBSERVATION_INTERVAL;
         std::thread::park_timeout(deadline.map_or(interval, |at| interval.min(at.saturating_duration_since(Instant::now()))));
     };
     let mut causes = Vec::new();
-    let guard = loop {
+    loop {
         if stopped() || deadline.is_some_and(|at| Instant::now() >= at) {
             note_admitted(kind);
             JOB_WAITING_SINCE_NS.store(0, SeqCst);
-            return None;
+            return false;
         }
-        let cause = if matches!(kind, Kind::PublicFit) {
-            shortage()
-        } else {
-            resource_pressure::host_shortage()
-                .filter(|cause| matches!(cause, Shortage::Memory | Shortage::Unobserved))
-        };
-        let Some(cause) = cause else {
-            if let Some(guard) = slot() { break guard; }
-            // Control passes do not require the fit/checkpoint slot.
-            // Give a waiting renewal a turn even before the fit starts.
-            if shortage().is_none() { while_occupied(); }
-            pause();
-            continue;
-        };
+        let cause = shortage();
+        let Some(cause) = cause else { break };
         if note_deferred(kind, cause) {
             if causes.is_empty() {
                 note(kind, format!("background {} deferred: {} ({})", kind.name(), cause.name(), describe()));
@@ -500,7 +427,7 @@ pub(crate) fn wait_for_slot(
             kind.name(), elapsed_ns().saturating_sub(since) / 1_000_000, causes.join(", "),
         ));
     }
-    Some(guard)
+    true
 }
 
 use resource_pressure::thread_cpu_ns;
@@ -668,9 +595,7 @@ impl KindStatus {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Kinds {
     pub public_fit: KindStatus,
-    pub public_catch_up: KindStatus,
     pub control_solve: KindStatus,
-    pub checkpoint: KindStatus,
     pub lifecycle_status: KindStatus,
     pub status_file: KindStatus,
     pub learning_status: KindStatus,
@@ -727,7 +652,7 @@ pub struct BackgroundStatus {
     pub foreground_pauses: u64,
     pub foreground_paused_ns: u64,
     /// The oldest background request not yet started: a control solve the
-    /// host has due, or a fit or catch-up the learning thread holds.
+    /// host has due, or a fit the learning thread holds.
     pub oldest_pending_request_age_ns: Option<u64>,
     /// Solve requests replaced by a newer cut before they started.
     pub solve_requests_merged: u64,
@@ -796,9 +721,7 @@ pub(crate) fn status() -> BackgroundStatus {
         observation_backlog_lag_ns: observation_lag_ns(),
         kinds: Kinds {
             public_fit: KindStatus::read(Kind::PublicFit),
-            public_catch_up: KindStatus::read(Kind::PublicCatchUp),
             control_solve: KindStatus::read(Kind::ControlSolve),
-            checkpoint: KindStatus::read(Kind::Checkpoint),
             lifecycle_status: KindStatus::read(Kind::LifecycleStatus),
             status_file: KindStatus::read(Kind::StatusFile),
             learning_status: KindStatus::read(Kind::LearningStatus),

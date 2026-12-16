@@ -40,7 +40,7 @@ struct MemoryWindow {
     /// What solver buffers may take of `headroom`: less the page cache that
     /// is not reclaimable without I/O (`Dirty` + `Writeback`) and less the
     /// largest growth of the process the solver admission did not account
-    /// (`UNADMITTED_GROWTH_PEAK`): learning fits, checkpoint encoding,
+    /// (`UNADMITTED_GROWTH_PEAK`): learning fits, status encoding,
     /// queues and other threads allocate beside the solver and must still
     /// find that much room when the solver has taken its share (Tokyo
     /// 2026-12-14 03:02: solver admissions held the host at ~150 MB
@@ -793,7 +793,6 @@ fn limit_shortage(window: &MemoryWindow) -> Option<Shortage> {
     if elapsed_ms() >= window.expires_ms || window.solver_headroom.is_none() {
         Some(Shortage::Unobserved)
     } else if window.solver_room().unwrap_or(0) == 0 {
-        // Replay may ignore CPU throttling, never simultaneous memory pressure.
         Some(Shortage::Memory)
     } else if CPU_THROTTLED.load(SeqCst) {
         Some(Shortage::CpuQuota)

@@ -285,7 +285,7 @@ impl Ledger {
     }
 
 
-    /// Stream the disjoint live and archived execution sets of a verified checkpoint.
+    /// Stream the disjoint live and archived execution sets of a verified ledger.
     /// Order is by storage, never by execution time.
     pub fn visit_executions(&self, mut visit: impl FnMut(&Trade) -> Result<()>) -> Result<()> {
         for trade in self.trades.values() {

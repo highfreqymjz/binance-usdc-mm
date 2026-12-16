@@ -38,7 +38,6 @@ pub struct Scheduling {
     pub delivery_margin_ms: u64,
     pub maximum_unconverged_cycles: u32,
     pub maximum_recovery_backoff_ms: u64,
-    pub watchdog_maximum_source_records: usize,
 }
 
 impl Scheduling {
@@ -52,7 +51,6 @@ impl Config {
         let s = &self.scheduling;
         if [s.decision_ms, s.delivery_margin_ms, s.maximum_recovery_backoff_ms].contains(&0)
             || s.maximum_unconverged_cycles == 0
-            || s.watchdog_maximum_source_records == 0
         {
             return Err("execution.scheduling bounds must be positive".into());
         }
@@ -306,8 +304,8 @@ impl Driver {
         let authority = Authority::open(&config.authority, maximum_bytes)?;
         let (term, lease_until_ns) = if config.emergency_only {
             let term = observed.term;
-            // The claimant (a watchdog takeover) replayed its ledger after
-            // taking the term, without renewing: a long replay let the lease
+            // The claimant (a watchdog takeover) loaded its state after
+            // taking the term, without renewing: a long load let the lease
             // lapse and every restart failed the same check (Tokyo
             // 2026-12-14 03:02–03:15, 286 MB emergency WAL, 6 s lease).
             // Resume the same term if nobody else took the authority
@@ -329,7 +327,7 @@ impl Driver {
             )?;
             (term, guard.lease.valid_until_ns)
         } else {
-            // Compare against the pre-replay record under the publication
+            // Compare against the pre-load record under the publication
             // lock. Even an already-expired intervening term invalidates
             // the ledger selected at startup.
             let lease = authority.takeover(
@@ -945,9 +943,7 @@ impl Driver {
     pub(crate) fn release_cancel(&mut self, engine: &mut Engine, session: &Session) -> Result<()> {
         if self.dispatch.as_ref().is_some_and(|task| task.is_cancel() && task.unsent()) {
             self.revalidate_pending(engine, session)?;
-            if self.resume_dispatch(engine)? {
-                engine.flush_pending_async()?;
-            }
+            self.resume_dispatch(engine)?;
         }
         Ok(())
     }

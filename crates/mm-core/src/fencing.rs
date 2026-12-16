@@ -250,7 +250,7 @@ impl Authority {
         self.extend_term(old, clock, duration_ns)
     }
     /// Extend this writer's own term after it lapsed during work that could
-    /// not renew (a takeover's WAL replay). Under the exclusive lock the
+    /// not renew (a takeover's WAL validation). Under the exclusive lock the
     /// record must still be exactly `owner`/`term`: `acquire` is the only way
     /// another party takes the authority, and it always rewrites both, so an
     /// unchanged record proves nobody else held a term since this writer's

@@ -1,20 +1,17 @@
 use super::*;
 
 impl State {
-    /// The single entry of a committed record (live commit and journal
-    /// replay alike, so a restart rebuilds the same state): the event's own
+    /// Each live commit applies the event and its nested
     /// transitions, with every fact and nested event it carries, then the
     /// state derived from the committed facts, once (final design §6.1
     /// `core.update_once`, §7: 事件解码/事实只处理一次).
     pub(super) fn apply_committed(&mut self, event: &Event) -> Result<()> {
-        self.execution.retired = false;
-        self.surface.retired = false;
         self.settled_native_terminals.clear();
         if let Event::CalibrationIndexBudget { bytes_per_index } = event {
             if *bytes_per_index > Self::MAX_CALIBRATION_INDEX_BYTES {
                 return Err("calibration index budget exceeds its allocation limit".into());
             }
-            // This record advances the replay cut without changing any
+            // This record advances the committed cut without changing any
             // market, execution or account input to a decision.
             self.sequence = self.sequence.checked_add(1).ok_or("core state sequence overflow")?;
             self.service_stop = None;
@@ -35,7 +32,7 @@ impl State {
         self.derive_committed(advanced.is_some())?;
         // Replaces the per-frame HealthSystem record: a pure function of this
         // event and the committed state after its derivation (it reads the
-        // covariates' coverage), so replay derives it.
+        // covariates' coverage).
         if let Some((frame, applied_ns, _)) = advanced
             && let Some(health) = crate::health::after_public_frame(self, &frame.source, frame.receive_ns, applied_ns)
         {
@@ -404,20 +401,6 @@ impl State {
         );
         Ok(())
     }
-    pub(crate) fn validate_estimator_boundary(&self) -> Result<()> {
-        let settled = self.certified_stop();
-        if self.execution.retired != settled || self.surface.retired != settled
-            || (settled && (self.model.is_some() || self.control.is_some()
-                || self.market.is_some() || self.last_decision.is_some()
-                || self.replacement_market.is_some() || self.carried_memory.is_some()
-                || self.model_install.is_some() || self.model_cuts_verified || self.control_cuts_verified
-                || self.market_cut_receipt.is_some() || self.previous_market_cut_receipt.is_some()))
-        {
-            return Err("checkpoint estimator payload disagrees with the settlement boundary".into());
-        }
-        Ok(())
-    }
-
     pub(super) fn clear_control(&mut self) {
         self.control = None;
         self.control_cuts_verified = false;
@@ -448,9 +431,6 @@ impl State {
     /// exposure, identity high-water marks and protective obligations.
     pub(super) fn retire_quote_state(&mut self) {
         self.quote_seed = [None; 2];
-        if let Some(origin) = &mut self.learning_origin {
-            origin.awaiting_retirement = false;
-        }
         self.execution = Default::default();
         self.execution_inputs = None;
         self.calibration_index_budget = None;
@@ -465,6 +445,6 @@ impl State {
         self.delivery = Default::default();
         self.pair_withdrawals.clear();
         self.surface = Default::default();
-        self.public_trade_bridge.restart(self.sequence.saturating_add(1));
+        self.public_prints.restart(self.sequence.saturating_add(1));
     }
 }

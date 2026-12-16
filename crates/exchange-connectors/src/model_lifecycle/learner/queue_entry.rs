@@ -123,6 +123,29 @@ struct DepthLevelFitCell {
     impossible: u64,
 }
 
+/// ln(k!) via Lanczos ln Γ(k+1), for the depth diagnostic's Poisson log score.
+fn log_factorial(k: f64) -> f64 {
+    const COEFFICIENTS: [f64; 9] = [
+        0.999_999_999_999_809_9,
+        676.520_368_121_885_1,
+        -1_259.139_216_722_402_8,
+        771.323_428_777_653_1,
+        -176.615_029_162_140_6,
+        12.507_343_278_686_905,
+        -0.138_571_095_265_720_12,
+        9.984_369_578_019_572e-6,
+        1.505_632_735_149_311_6e-7,
+    ];
+    let z = (k + 1.0) - 1.0;
+    let mut sum = COEFFICIENTS[0];
+    for (i, coefficient) in COEFFICIENTS.iter().enumerate().skip(1) {
+        sum += coefficient / (z + i as f64);
+    }
+    let t = z + 7.5;
+    let lead = (z + 0.5) * t.ln();
+    0.5 * (2.0 * std::f64::consts::PI).ln() + lead - t + sum.ln()
+}
+
 impl DepthFitGroup {
     /// One level `distance` ticks behind the best on `side` (0 bid, 1 ask)
     /// with `lots` external lots displayed.
@@ -150,16 +173,16 @@ impl DepthFitGroup {
         let cell = self.by_lower_tick.entry(lower).or_default();
         cell.levels = cell.levels.saturating_add(1);
         let k = lots as f64;
-        cell.residual += k - mean;
+        let residual = k - mean;
+        cell.residual += residual;
         if mean == 0.0 {
             if lots > 0 {
                 cell.impossible = cell.impossible.saturating_add(1);
             }
             return;
         }
-        cell.pearson += (k - mean) * (k - mean) / mean;
-        let (ln_factorial, _) = mm_core::control::value::ln_gamma(k + 1.0);
-        cell.log_score += k * mean.ln() - mean - ln_factorial;
+        cell.pearson += residual * residual / mean;
+        cell.log_score += k * mean.ln() - mean - log_factorial(k);
     }
 }
 
@@ -576,7 +599,7 @@ impl EntryFeedback {
         {
             self.history_batch_receive_ns = Some(frame.receive_ns);
         }
-        if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. }) || after.clock_ns < before.clock_ns {
+        if matches!(event, Event::ClockDiscontinuity { .. }) || after.clock_ns < before.clock_ns {
             // Reconciliation can extend a previously certified exchange-time
             // interval only after validating the new private cursors.
             self.interrupt();
@@ -916,7 +939,7 @@ impl EntryFeedback {
     }
 }
 
-// The full bridge distributions belong to the checkpoint and model.
+// The full bridge distributions belong to the learner and model.
 // A control response has a fixed wire limit regardless of the number
 // of generations, depth keys or possible queue positions.
 #[derive(Default, Serialize)]
@@ -991,19 +1014,19 @@ impl EntryFeedback {
 /// Return incremental booked fills and, separately, repeated history
 /// timestamps for outstanding calibration labels.
 pub(super) fn booked_fills(
-    before: &State,
-    event: &Event,
+    rows: &[mm_core::learning::CommittedFill<'_>],
     after: &State,
     needs_history: impl Fn(&OrderKey) -> bool,
-) -> mm_core::Result<(
+) -> (
     std::collections::BTreeMap<OrderKey, BookedFill>,
     std::collections::BTreeMap<OrderKey, BookedFill>,
-)> {
+) {
     let mut fills = std::collections::BTreeMap::<OrderKey, BookedFill>::new();
     let mut history = std::collections::BTreeMap::<OrderKey, BookedFill>::new();
-    mm_core::learning::for_each_committed_fill(before, event, after, |trade, previous, booked, historical| {
+    for row in rows {
+        let (trade, previous, booked) = (row.reported, row.previous.as_deref(), row.booked.as_ref());
         let (Some(id), Some(generation)) = (booked.managed_order_id, booked.managed_order_generation) else {
-            return;
+            continue;
         };
         let key = OrderKey { id, generation };
         let newly_attributed = previous.is_none_or(|old| {
@@ -1020,7 +1043,7 @@ pub(super) fn booked_fills(
             if let Some(execution_ms) = booked.execution_ms {
                 fill.execution_ms.push(execution_ms);
             }
-        } else if historical && needs_history(&key)
+        } else if row.historical && needs_history(&key)
             && booked.symbol == trade.symbol && booked.price == trade.price
             && booked.quantity == trade.quantity && booked.side == trade.side
             && trade.native_trade_id.is_some() && booked.native_trade_id == trade.native_trade_id
@@ -1028,8 +1051,8 @@ pub(super) fn booked_fills(
         {
             history.entry(key).or_default().execution_ms.push(execution_ms);
         }
-    })?;
-    Ok((fills, history))
+    }
+    (fills, history)
 }
 
 impl EntryFeedback {

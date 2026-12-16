@@ -7,8 +7,7 @@ use crate::{
     stream,
 };
 use mm_core::{
-    engine::{CheckpointPolicy, Config, Engine, Event},
-    journal::{TailPolicy, TornTail},
+    engine::{Config, Engine, Event},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -44,11 +43,6 @@ pub struct ConfigFile {
     pub command_key: crate::auth::CommandKey,
     /// Disk-derived WAL budget generated for this instance.
     pub maximum_core_wal_bytes: u64,
-    /// `strict` refuses a WAL with an incomplete final record;
-    /// `repair_torn` quarantines and drops that one record on resume.
-    pub wal_tail_policy: TailPolicy,
-    /// Rotate the core WAL and reclaim verified checkpoint coverage.
-    pub core_wal_segment_bytes: u64,
     pub control_socket: Option<PathBuf>,
     /// Read-only status socket (`<instance>/status.sock`). Absent: no status
     /// endpoint is served; `exchange-connectors status --socket` cannot connect.
@@ -175,19 +169,6 @@ fn absolute_clock_base(previous_ns: u64, wall_time_ns: u64) -> Result<u64> {
     ))
 }
 
-fn checkpoint_policy(config: &ConfigFile) -> CheckpointPolicy {
-    // Cover one segment across the retained cuts. The next checkpoint and
-    // its temporary file also need room before the previous cut is retired.
-    let retained = 2;
-    let every_bytes = config.core_wal_segment_bytes / retained as u64;
-    CheckpointPolicy {
-        every_records: (Engine::APPENDED_CUTS as u64)
-            .min(config.execution.scheduling.watchdog_maximum_source_records as u64),
-        every_bytes,
-        retained,
-        maximum_bytes: (every_bytes / (retained as u64 + 2)).min(mm_core::checkpoint::MAXIMUM_BYTES),
-    }
-}
 /// A public connection whose next record cannot be queued is overloaded: that
 /// record and whatever the connection delivers after it are not observed.
 /// The records it queued before are facts and are applied and journaled
@@ -280,8 +261,6 @@ const BINANCE_MAXIMUM_PING_INTERVAL_MS: u64 = 60_000;
 pub struct Report {
     pub environment: crate::Environment,
     pub deployment: String,
-    /// Incomplete final Core records dropped on resume.
-    pub repaired_tails: Vec<TornTail>,
     pub clean_shutdown: bool,
     pub decisions: u64,
     pub decisions_chosen: u64,
@@ -309,7 +288,7 @@ pub struct Report {
     pub model: String,
 }
 /// The live sender continues until a stop request or a protective shutdown.
-pub fn run(config: ConfigFile, resume: bool) -> Result<Report> {
+pub fn run(config: ConfigFile) -> Result<Report> {
     config.validate_execution_scope()?;
     // Sibling deployments share the account/IP request scopes and may see the same
     // available collateral. Keep the lock for the entire ordinary sender lifetime.
@@ -317,7 +296,7 @@ pub fn run(config: ConfigFile, resume: bool) -> Result<Report> {
     let root = instance.parent().ok_or("Live instance has no state root")?;
     let sender_slot = std::fs::File::open(root).map_err(|error| error.to_string())?;
     sender_slot.try_lock().map_err(|error| format!("cannot acquire the single Live sender slot: {error}"))?;
-    run_claimed(config, resume, None)
+    run_claimed(config, None)
 }
 /// Whether emergency exit has work to plan/send or a reduction-authorized
 /// residual position that still needs an exit attempt at `now_ns`.
@@ -400,7 +379,6 @@ fn handback_cut(config: &ConfigFile) -> Result<Option<mm_core::control::model::W
 
 pub(crate) fn run_claimed(
     config: ConfigFile,
-    resume: bool,
     claimed: Option<u64>,
 ) -> Result<Report> {
     use crate::runlog::{Category, Event as Log, Reason, Stage};
@@ -420,11 +398,12 @@ pub(crate) fn run_claimed(
     let watchdog_configuration_hash = crate::watchdog::configuration_hash(&config)?;
     // A resumed WAL's deployment binding is part of its persisted identity.
     // Inspect it read-only before recovery can repair a torn tail, quarantine
-    // checkpoint files, append Restart, create Core WALs, or arm egress.
+    // account files, initialize the ledger, or arm egress.
     if execution.emergency_only != claimed.is_some() {
         return Err("only a fenced watchdog may resume the emergency ledger".into());
     }
-    let inspected = resume.then(|| config.resume_inputs()).transpose()?;
+    let existing_account = config.has_account()?;
+    let inspected = existing_account.then(|| config.account_inputs()).transpose()?;
     if let Some((lease, _)) = &inspected
         && claimed.is_some_and(|term| lease.term != term || lease.owner != execution.owner)
     {
@@ -437,18 +416,9 @@ pub(crate) fn run_claimed(
     }
     // Before WALs are created and before any worker can resolve or connect.
     crate::network::arm(&state_dir(&config))?;
-    let mut repaired_tails = Vec::new();
-    let mut resumed_from = None;
     let (mut engine, observed, handback) = if let Some((lease, handback)) = inspected {
-        let resumed = Engine::resume_with_handback(
-            &config.core_wal,
-            config.maximum_record_bytes,
-            config.wal_tail_policy,
-            handback.as_ref(),
-        )?;
-        repaired_tails.extend(resumed.repaired);
-        resumed_from = Some(resumed.origin);
-        (resumed.engine, lease, handback)
+        let engine = Engine::start_account(&config.core_wal, config.maximum_record_bytes, handback.as_ref())?;
+        (engine, lease, handback)
     } else {
         // Only a newly initialized primary may establish term zero. Both
         // resumed writers must prove continuity before mutating the WAL.
@@ -464,8 +434,6 @@ pub(crate) fn run_claimed(
         let engine = Engine::create(&config.core_wal, config.core.clone(), config.maximum_record_bytes)?;
         (engine, observed, None)
     };
-    engine.set_journal_segment_bytes(Some(config.core_wal_segment_bytes))?;
-    engine.set_checkpoint_policy(Some(checkpoint_policy(&config)))?;
     engine.fit_journal_to_disk(config.maximum_core_wal_bytes)?;
     config.binding.bind_engine(&mut engine)?;
     // Record source and configuration before this run decides or books anything.
@@ -476,16 +444,12 @@ pub(crate) fn run_claimed(
         source_clean: crate::SOURCE_CLEAN,
         approved_config_sha256: approved_hash.clone(),
     })?;
-    // A new ledger cannot inherit a positive clock proof. Persist the
-    // same interlock as an expired proof. Only a fresh clock measurement AND a full reconciliation
-    // can release it via Session::set_clear_clock_halt_on_reconcile.
-    if !resume {
-        engine.apply(Event::Trip { reason: crate::clock_check::SERVER_CLOCK_HALT.into() })?;
-    }
-    // Resume reconstructs Config from the WAL. Admit a newly supplied
+    // Only fresh clock evidence and full reconciliation can release this halt.
+    engine.apply(Event::Trip { reason: crate::clock_check::SERVER_CLOCK_HALT.into() })?;
+    // Resume reads Config from the authenticated state. Admit a newly supplied
     // report before the first reconciliation opens the next period.
     // Missing or mismatched optional evidence disables only volume ranking.
-    if resume && !execution.emergency_only {
+    if existing_account && !execution.emergency_only {
         let state = engine.state();
         let current = state.config.volume_progress.as_ref();
         let proposed = config.core.volume_progress.as_ref().filter(|p| {
@@ -495,7 +459,6 @@ pub(crate) fn run_claimed(
             engine.apply(Event::VolumeProgress(proposed.cloned()))?;
         }
     }
-    engine.enable_group_commit();
     // Learning observes every record from here on; the statistics are first
     // formed through the head just committed.
     // An emergency takeover never waits on a statistics rebuild.
@@ -507,25 +470,18 @@ pub(crate) fn run_claimed(
         None
     };
     let last_stop = engine.state().previous_service_stop.clone();
-    // The run report is only written at exit; a repair must be visible now.
-    for tail in &repaired_tails {
-        eprintln!(
-            "wal torn tail repaired: {}",
-            serde_json::to_string(tail).map_err(|e| e.to_string())?
-        );
-    }
     // New connections always require new snapshots. An existing trading account
     // remains reconciliation-locked until historical evidence is restored.
     let mut session = Session::new(config.binding.clone(), &engine)?;
     session.defer_economic_review();
     let mut lifecycle = if let Some(policy) = quote_policy {
-        let mut lifecycle = crate::model_lifecycle::Lifecycle::start(
+        let lifecycle = crate::model_lifecycle::Lifecycle::start(
             policy.clone(),
             &config.binding,
             &state_dir(&config),
             learning,
         )?;
-        lifecycle.restore(&engine, &mut session)?;
+        session.configure_model(policy);
         Some(lifecycle)
     } else {
         None
@@ -551,7 +507,7 @@ pub(crate) fn run_claimed(
         base_ns,
         approved_hash,
         &[
-            ("resume", i128::from(resume)),
+            ("existing_account", i128::from(existing_account)),
         ],
     );
     let mut incident_failure_reported = false;
@@ -585,25 +541,6 @@ pub(crate) fn run_claimed(
     // snapshot the loop publishes; readers never touch the process or its
     // control socket.
     let status_path = state_dir(&config).join("status.json");
-    // The checkpoint being encoded and written off the single writer: its
-    // result, when it began, and the writer's own time spent beginning it.
-    let mut checkpoint_job: Option<(
-        std::sync::mpsc::Receiver<Result<mm_core::engine::CheckpointFile>>,
-        Instant,
-        std::time::Duration,
-        Option<crate::model_lifecycle::background::CheckpointSlot>,
-        std::sync::Arc<std::sync::Mutex<Option<mm_core::engine::CheckpointArchives>>>,
-    )> = None;
-    if let Some(origin) = &resumed_from {
-        log_removed_temporaries(&runlog, &origin.removed_temporaries);
-        let mut event = Log::new(Category::Wal, Reason::ResumeCheckpoint)
-            .wal_seq(engine.wal_sequence())
-            .value("replayed", origin.replayed);
-        if let Some(checkpoint) = origin.checkpoint {
-            event = event.value("checkpoint", checkpoint);
-        }
-        runlog.emit(event);
-    }
     let control = config
         .control_socket
         .as_ref()
@@ -638,7 +575,7 @@ pub(crate) fn run_claimed(
     // once the service loop runs: from the first step that sees it no venue
     // link is built, no startup request sent and no stream connected, and
     // the loop goes straight to the controlled stop (`shutdown_requested`,
-    // `Stopped`). WAL replay above is not interrupted; the flag is read
+    // `Stopped`). WAL validation above is not interrupted; the flag is read
     // right after it.
     let startup_stop = || {
         stop_requested.load(Ordering::SeqCst) || config.stop_file.exists()
@@ -693,11 +630,11 @@ pub(crate) fn run_claimed(
         .transpose()?;
     // A failed lease claim must leave the operator's marker available.
     // No venue connection has been started at this point.
-    if resume && driver.is_some() {
+    if existing_account && driver.is_some() {
         if handback_cut(&config)? != handback {
             return Err("handback changed during recovery".into());
         }
-        resume_after_stop(&config, handback.as_ref(), last_stop, &mut engine, &mut session, &runlog)?;
+        reconcile_after_stop(&config, handback.as_ref(), last_stop, &mut engine, &mut session, &runlog)?;
     }
     if let Some(driver) = &mut driver {
         driver.set_runlog(runlog.clone());
@@ -723,10 +660,6 @@ pub(crate) fn run_claimed(
             driver.command_connection_unavailable(reason);
         }
     }
-    engine.set_journal_durable_waker({
-        let waker = service_waker.clone();
-        Arc::new(move || waker.wake())
-    });
     let mut workers = Vec::new();
     let restart_public = stream::Restart::default();
     let restart_private = stream::Restart::default();
@@ -875,7 +808,7 @@ pub(crate) fn run_claimed(
     // Set once the core WAL reached its safety reserve (PUBLIC_WAL_RESERVE).
     let mut public_stopped = false;
     let mut clock = ClockWatch::new(&config, startup_wall_ns)?;
-    // Journal replay and learning recovery ran since that sample. They are
+    // State loading and learner initialization ran since that sample. They are
     // not a stalled loop: only the two clocks diverging during them counts.
     clock.settle(
         u64::try_from(origin.elapsed().as_nanos()).map_err(|_| "service clock overflow")?,
@@ -1146,11 +1079,6 @@ pub(crate) fn run_claimed(
             // the safety/lease driver tick: the driver runs every loop iteration,
             // not only when the ingress queue is empty.
             let mut drained = 0usize;
-            // A due checkpoint ends the batch early, so checkpoints follow
-            // the record count however the ingress is batched.
-            let mut checkpoint_cut = false;
-            let mut checkpoint_slot = None;
-            let mut checkpoint_contended = false;
             // A batch is also bounded in time: the turn's clock sample, the
             // driver tick and the deadlines must not wait for a full batch of
             // slow records, and a long drain would read as a stalled process.
@@ -1158,33 +1086,6 @@ pub(crate) fn run_claimed(
             let draining = Instant::now();
             let mut drain_cut = false;
             loop {
-                // Not while one is still being written: the next begins when
-                // that one has finished, and ingress is not held for it.
-                if checkpoint_job.is_none() && engine.checkpoint_due() {
-                    // A routine checkpoint yields to the foreground like other
-                    // background work, but never past the point where the WAL
-                    // it alone reclaims could reach the Risk budget: one more
-                    // checkpoint interval of growth (`every_bytes`, the most
-                    // the WAL grows before the next chance) would latch the
-                    // WAL budget halt. From there it is taken at once, like
-                    // the operating-close checkpoint, whatever the host's CPU
-                    // or the background slot (`wal_reserve_at_stake` is part
-                    // of `checkpoint_requires_priority`).
-                    if engine.checkpoint_requires_priority() {
-                        checkpoint_cut = true;
-                        break;
-                    }
-                    if !checkpoint_contended {
-                        match crate::model_lifecycle::background::try_checkpoint_slot() {
-                            Some(slot) => {
-                                checkpoint_slot = Some(slot);
-                                checkpoint_cut = true;
-                                break;
-                            }
-                            None => checkpoint_contended = true,
-                        }
-                    }
-                }
                 if crate::batch_due(draining, drained, maximum_drain) {
                     drain_cut = true;
                     break;
@@ -1489,171 +1390,17 @@ pub(crate) fn run_claimed(
             }
             // Background work yields while a record is still queued at the
             // end of this turn. A drain that ended on its own bound (drain
-            // time or a checkpoint cut) did not see the queues empty: their
+            // time) did not see the queues empty: their
             // heads, if any, are taken off now, the earlier received is
             // applied first by the next turn, and its age is the backlog's. Reported
             // on every turn, before anything below can end the turn early.
-            if checkpoint_cut || drain_cut {
+            if drain_cut {
                 let _ = ingress.queued();
             }
             crate::model_lifecycle::background::event_turn(ingress.held_receive_ns().map(|queued| {
                 let now = base_ns.saturating_add(u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX));
                 now.saturating_sub(queued)
             }));
-            // Only what takes or replaces the journal's files waits for a
-            // turn without a flush in flight: beginning a checkpoint (its
-            // commit would otherwise wait on this thread for that flush and
-            // then for its own) and completing one (segment reclamation).
-            // The model tick, the decision and the control install do not:
-            // their records are staged in memory and written by the
-            // durability worker, and with an fsync of 70–150 ms a flush is
-            // in flight on most turns. The turn's own flush starts at its
-            // end, after this.
-            let journal_flushing = engine.journal_flush_in_progress()?;
-            if !journal_flushing && checkpoint_cut {
-                let started = Instant::now();
-                // Retiring a WAL segment must not erase unexported evidence.
-                // The writer makes the journal durable and takes the state;
-                // encoding, the read-back check and the synced write run on
-                // their own thread.
-                let begun = engine.checkpoint_begin();
-                let spawned = begun.and_then(|work| {
-                    // The learning statistics at the same cut, written after
-                    // the Core checkpoint they resume from.
-                    let learning = lifecycle.as_ref().and_then(|lifecycle| lifecycle.learning_checkpoint(work.cut()));
-                    let (sender, receiver) = std::sync::mpsc::channel();
-                    let tail = std::sync::Arc::new(std::sync::Mutex::new(None));
-                    let worker_tail = tail.clone();
-                    std::thread::Builder::new()
-                        .name("core-checkpoint".into())
-                        .spawn(move || {
-                            // Linux nice is per-thread; other Unix targets may
-                            // lower the whole Trader process with setpriority.
-                            crate::model_lifecycle::lower_priority();
-                            let _unit = crate::model_lifecycle::background::Unit::begin(
-                                crate::model_lifecycle::background::Kind::Checkpoint,
-                            );
-                            // The Core checkpoint is reported as soon as it
-                            // is written: finishing it, reclaiming the WAL
-                            // and the next checkpoint do not wait for the
-                            // observation thread to reach this cut. The
-                            // statistics follow when it has; their outcome
-                            // is in the learning status.
-                            let mut written = work.write();
-                            let latest = worker_tail.lock().ok().and_then(|mut slot| slot.take());
-                            if let (Ok(file), Some(latest)) = (&mut written, latest)
-                                && let Err(reason) = file.catch_up_archives(latest)
-                            {
-                                eprintln!("checkpoint archive compaction: {reason}");
-                            }
-                            let core_written = written.is_ok();
-                            let _ = sender.send(written);
-                            if core_written && let Some(learning) = learning {
-                                learning.write();
-                            }
-                        })
-                        .map(|_| (receiver, tail))
-                        .map_err(|e| format!("checkpoint thread: {e}"))
-                });
-                match spawned {
-                    Ok((receiver, tail)) => checkpoint_job = Some((receiver, started, started.elapsed(), checkpoint_slot, tail)),
-                    // A missing checkpoint only leaves the WAL to grow toward
-                    // its budget; a failed commit has poisoned the journal
-                    // and the next durable record stops the service.
-                    Err(reason) => {
-                        let _ = engine.checkpoint_failed();
-                        runlog.emit(
-                            Log::new(Category::Wal, Reason::CoreCheckpointFailed)
-                                .wal_seq(engine.wal_sequence())
-                                .detail(&reason),
-                        )
-                    }
-                }
-            }
-            if let Some((_, _, _, _, tail)) = &checkpoint_job
-                && let Ok(mut slot) = tail.try_lock()
-            {
-                *slot = Some(mm_core::engine::CheckpointArchives::capture(engine.state()));
-            }
-            let written = if journal_flushing {
-                None
-            } else {
-                checkpoint_job.as_ref().and_then(|(receiver, _, _, _, _)| {
-                    match receiver.try_recv() {
-                        Ok(result) => Some(result),
-                        Err(std::sync::mpsc::TryRecvError::Empty) => None,
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                            Some(Err("checkpoint thread ended without a result".into()))
-                        }
-                    }
-                })
-            };
-            // The job is taken only once its result has arrived: taking it
-            // while the thread still writes would drop the receiver, and
-            // the written checkpoint would never be completed (nothing
-            // pruned, nothing reclaimed).
-            if let Some(result) = written
-                && let Some((_, started, begin, _slot, _)) = checkpoint_job.take()
-            {
-                let finishing = Instant::now();
-                let finished = match result {
-                    Ok(file) => {
-                        // Learning keeps the segments its observation
-                        // thread has yet to read and those after its last
-                        // written statistics checkpoint, while one more
-                        // checkpoint interval still fits under the Risk
-                        // budget: statistics that lose their records after
-                        // that are formed again at the head.
-                        // Reclaimed segments and other writers on the disk
-                        // move the budget: refit it to the space now free.
-                        let learning_through = if engine.wal_reserve_at_stake() {
-                            u64::MAX
-                        } else {
-                            lifecycle.as_ref().map_or(u64::MAX, |lifecycle| lifecycle.learning_reclaim_through())
-                        };
-                        engine.checkpoint_finish_through(file, learning_through).and_then(|report| {
-                            engine.fit_journal_to_disk(config.maximum_core_wal_bytes)?;
-                            Ok(report)
-                        })
-                    }
-                    Err(reason) => {
-                        let _ = engine.checkpoint_failed();
-                        Err(reason)
-                    }
-                };
-                match finished {
-                    Ok(report) => {
-                        let mut checkpoint = Log::new(Category::Wal, Reason::CoreCheckpoint)
-                            .wal_seq(engine.wal_sequence())
-                            .value("record", report.sequence)
-                            .value("bytes", report.bytes)
-                            .value("reclaimed", report.reclaimed.len() as u64)
-                            .value("removed", report.removed.len() as u64)
-                            .value("first_retained_sequence", report.first_retained_sequence)
-                            .value("retained_sealed_segments", report.retained_sealed_segments as u64)
-                            .value("wal_budget_used_bytes", report.wal_budget_used_bytes)
-                            .value(
-                                "elapsed_us",
-                                u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
-                            )
-                            .value(
-                                "writer_us",
-                                u64::try_from((begin + finishing.elapsed()).as_micros())
-                                    .unwrap_or(u64::MAX),
-                            );
-                        if let Some(limit) = report.reclaim_through {
-                            checkpoint = checkpoint.value("reclaim_through", limit);
-                        }
-                        runlog.emit(checkpoint);
-                        log_removed_temporaries(&runlog, &report.removed_temporaries);
-                    }
-                    Err(reason) => runlog.emit(
-                        Log::new(Category::Wal, Reason::CoreCheckpointFailed)
-                            .wal_seq(engine.wal_sequence())
-                            .detail(&reason),
-                    ),
-                }
-            }
             // The host may have slept while this turn drained its batch: the
             // model and the driver must not act on what was read before the
             // jump. The jump is handled at the start of the next turn. The
@@ -1672,9 +1419,9 @@ pub(crate) fn run_claimed(
                         .map_err(|_| "reactor clock overflow")?,
                 )
                 .ok_or("reactor clock overflow")?;
-            let no_backlog = !checkpoint_cut && !drain_cut;
+            let no_backlog = !drain_cut;
             // The drain ended at its time bound, not at an empty
-            // queue (a checkpoint ending it early says nothing of the queue).
+            // queue (ending it early says nothing of the queue).
             let ingress_backlog = drain_cut;
             let emit_lifecycle_notes = |notes: Vec<crate::model_lifecycle::Note>, engine: &Engine| {
                         for note in notes {
@@ -1845,13 +1592,6 @@ pub(crate) fn run_claimed(
                 // before it being durable.
                 driver.revalidate_pending(&mut engine, &session)?;
             }
-            // The turn's one flush: what it staged and nobody waits for
-            // (public evidence, health, read-only service records, a
-            // decision, a control install) goes to the durability worker,
-            // one range at a time. Synced inline it blocked this thread
-            // about 60 times a second on Tokyo (IO pressure ~11%). Anything
-            // a send or a checkpoint needs is made durable on its own.
-            engine.flush_pending_async()?;
             // The final permit follows all fact mutations and the flush
             // request. Snapshotting and latency serialization must not
             // consume the gap between this recheck and socket handoff.
@@ -1946,26 +1686,12 @@ pub(crate) fn run_claimed(
         let committed = engine.commit_pending();
         result?;
         committed?;
-        if clean_shutdown && let Some((receiver, _, _, _, _)) = checkpoint_job.take() {
-            // The final writer must not race another checkpoint rename. Its
-            // older cut is superseded, including any failed background job.
-            if let Ok(Err(reason)) = receiver.recv() {
-                eprintln!("superseded checkpoint failed: {reason}");
-            }
-        }
         engine.apply(Event::ServiceStopped { clean: clean_shutdown })?;
         engine.commit_pending()?;
-        if clean_shutdown {
-            // No trading or learning record is allowed between the receipt
-            // and this anchor. Retain WAL history through the entire stop.
-            let file = engine.checkpoint_begin()?.write()?;
-            engine.checkpoint_finish_through(file, 0)?;
-        }
         let (decisions, decisions_chosen, decisions_unknown, decision_refusals) = session.decision_counts();
         Ok(Report {
             environment: config.binding.environment,
             deployment: config.binding.deployment.clone(),
-            repaired_tails,
             clean_shutdown,
             decisions,
             decisions_chosen,
@@ -2039,7 +1765,7 @@ fn begin_stop(
 }
 /// Use the preceding run's final Core record to clear an expected shutdown
 /// after full account reconciliation.
-fn resume_after_stop(
+fn reconcile_after_stop(
     config: &ConfigFile,
     handback: Option<&mm_core::control::model::Watermark>,
     last_stop: Option<mm_core::engine::ServiceStop>,
@@ -2057,10 +1783,7 @@ fn resume_after_stop(
     // reconciliation clear what the previous process and its takeover left.
     let marker = state_dir(config).join("handback.json");
     if let Some(cut) = handback {
-        let hash = mm_core::journal::parse_hex(&cut.chain_sha256).ok_or("invalid handback hash")?;
-        if engine.state().handback_sequence != Some(cut.sequence)
-            || (engine.state_sequence_at(cut.sequence, &hash).is_none()
-                && engine.retained_checkpoint_hash(cut.sequence) != Some(hash))
+        if !engine.authorized_handback(cut)
             || !engine.state().halted.contains(mm_core::engine::WATCHDOG_TAKEOVER_HALT)
         {
             return Err(format!(
@@ -2117,20 +1840,6 @@ fn resume_after_stop(
         }
     }
     Ok(())
-}
-fn file_name(path: &Path) -> String {
-    path.file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned()
-}
-fn log_removed_temporaries(runlog: &crate::runlog::RunLog, removed: &[PathBuf]) {
-    use crate::runlog::{Category, Event as Log, Reason};
-    for path in removed {
-        runlog.emit(
-            Log::new(Category::Wal, Reason::CheckpointTemporaryRemoved).detail(&file_name(path)),
-        );
-    }
 }
 /// Bounded diagnostics share the canonical fact's committed sequence.
 fn report_input_fault(
@@ -2219,9 +1928,8 @@ pub struct CooldownCleared {
     pub guide: &'static str,
 }
 /// Offline operator release of a persisted rate-limit cooldown (see
-/// `CLEAR_COOLDOWN_GUIDE`). The service must be stopped: the core WAL is
-/// resumed under its writer lock, strictly (a torn tail is refused, not
-/// repaired), and the release appended as `Event::ClearRequestCooldown`.
+/// CLEAR_COOLDOWN_GUIDE). The stopped service's ledger is exclusively
+/// locked before the release is committed.
 /// Nothing is sent to any venue.
 pub fn clear_request_cooldown(
     config: &ConfigFile,
@@ -2232,12 +1940,7 @@ pub fn clear_request_cooldown(
     config.binding.validate()?;
     // A compliance halt is not a rate limit; it has its own release.
     crate::network::halt_file_refusal(&state_dir(config))?;
-    let mut engine = Engine::resume_report(
-        &config.core_wal,
-        config.maximum_record_bytes,
-        mm_core::journal::TailPolicy::Strict,
-    )?
-    .engine;
+    let mut engine = Engine::start_account(&config.core_wal, config.maximum_record_bytes, None)?;
     config.binding.check_state(engine.state())?;
     engine.apply(Event::ClearRequestCooldown {
         blocked_until_ms,
@@ -2276,7 +1979,7 @@ by the write response. Stop the service first (this command needs the core WAL's
 the halt with --halt and again with --confirm-halt, and a --note saying what was checked. Any \
 other halt is refused. Refused while compliance_halt.json exists. The release is a core WAL \
 record (ClearOperatorHalt, with the note) and a runlog event operator_halt_cleared; it also \
-latches reconciliation_required, so after --resume no new risk is taken before a complete \
+latches reconciliation_required, so on startup no new risk is taken before a complete \
 reconciliation without issues.";
 /// What `clear_operator_halt` released.
 #[derive(Debug, Serialize)]
@@ -2288,8 +1991,8 @@ pub struct OperatorHaltCleared {
     pub guide: &'static str,
 }
 /// Offline operator release of `external_algo_order` or `margin_call`
-/// (see `CLEAR_OPERATOR_HALT_GUIDE`). The service must be stopped: the core
-/// WAL is resumed under its writer lock, strictly, and the release appended
+/// (see `CLEAR_OPERATOR_HALT_GUIDE`). The service must be stopped.
+/// The ledger writer commits the release
 /// as `Event::ClearOperatorHalt`, which the kernel refuses for any other
 /// halt. `confirm` must repeat `halt`. Nothing is sent to any venue.
 pub fn clear_operator_halt(
@@ -2312,12 +2015,7 @@ pub fn clear_operator_halt(
         ));
     }
     crate::network::halt_file_refusal(&state_dir(config))?;
-    let mut engine = Engine::resume_report(
-        &config.core_wal,
-        config.maximum_record_bytes,
-        mm_core::journal::TailPolicy::Strict,
-    )?
-    .engine;
+    let mut engine = Engine::start_account(&config.core_wal, config.maximum_record_bytes, None)?;
     config.binding.check_state(engine.state())?;
     engine.apply(Event::ClearOperatorHalt {
         reason: halt.to_owned(),

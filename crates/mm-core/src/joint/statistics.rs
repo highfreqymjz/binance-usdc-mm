@@ -3,6 +3,12 @@
 //! prospective scores and grounded hierarchical estimates, no fixed
 //! confidence level).
 
+/// Kish effective sample size. Consumers that also require retained mass
+/// (discounted jump identification) cap this result separately.
+pub fn kish_size(weight: f64, squared_weight_sum: f64) -> f64 {
+    if squared_weight_sum > 0.0 { weight * weight / squared_weight_sum } else { 0.0 }
+}
+
 /// Whether `statistic` = Σ zᵢ², the sum of `degrees` departures of a later
 /// estimate from the installed one, each standardized by its own sampling
 /// variance, identifies a positive between-estimate variance τ² — that is,

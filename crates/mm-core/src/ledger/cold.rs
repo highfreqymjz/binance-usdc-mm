@@ -1,6 +1,6 @@
 //! Immutable, file-backed Patricia index over digests of full identities.
 //! Each state clone owns a root. Appends copy only the search path. A
-//! checkpoint carries reachable leaves, never process-local offsets.
+//! ledger carries reachable leaves, never process-local offsets.
 use crate::{
     Result,
     history_file::{Segment, storage_error},
@@ -82,10 +82,6 @@ impl<K, V> PartialEq for Index<K, V> {
 impl<K, V> Eq for Index<K, V> {}
 
 impl<K, V> Index<K, V> {
-    pub(crate) fn adopt_if_unchanged(&mut self, compact: Self) {
-        if *self == compact { *self = compact; }
-    }
-
     pub(crate) fn len(&self) -> usize {
         self.count
     }
@@ -169,73 +165,6 @@ impl<K: Serialize + DeserializeOwned + Eq, V: Serialize + DeserializeOwned> Inde
         links[0].encode(&mut bytes);
         links[1].encode(&mut bytes);
         self.put(&bytes, Self::branch_digest(bit, links))
-    }
-
-    /// Rebase a compact index onto a newer immutable root. Keys are only
-    /// inserted or replaced. A new split above an old subtree routes the
-    /// entire old subtree to one side, determined by any of its keys.
-    /// Postorder traversal uses at most one pending sibling per digest bit.
-    pub(crate) fn catch_up(&mut self, latest: &Self) -> Result<()> {
-        if self == latest { return Ok(()); }
-        let root = latest.root.ok_or("history root disappeared")?;
-        enum Step {
-            Visit(Link, Option<Link>, Option<u8>),
-            Join(u8),
-        }
-        let mut pending = vec![Step::Visit(root, self.root, None)];
-        let mut ready = Vec::new();
-        while let Some(step) = pending.pop() {
-            let child = match step {
-                Step::Join(bit) => {
-                    let right = ready.pop().ok_or("missing right history child")?;
-                    let left = ready.pop().ok_or("missing left history child")?;
-                    self.branch(bit, [left, right])?
-                }
-                Step::Visit(new, Some(old), _) if new.digest == old.digest => old,
-                Step::Visit(new, old, parent) => match latest.read(new)? {
-                    Node::Leaf(key, value) => self.leaf(&key, &value)?,
-                    Node::Branch(bit, children) => {
-                        if parent.is_some_and(|p| p >= bit) {
-                            return Err(storage_error("invalid history index depth"));
-                        }
-                        let mut prior = [None; 2];
-                        if let Some(old) = old {
-                            let mut cursor = old;
-                            let mut previous = parent;
-                            loop {
-                                match self.read(cursor)? {
-                                    Node::Branch(b, pair) if b == bit && cursor.offset == old.offset => {
-                                        prior = pair.map(Some);
-                                        break;
-                                    }
-                                    Node::Branch(b, pair) if b > bit && previous.is_none_or(|p| b > p) => {
-                                        previous = Some(b);
-                                        cursor = pair[0];
-                                    }
-                                    Node::Branch(..) => return Err(storage_error("invalid history split")),
-                                    Node::Leaf(key, _) => {
-                                        prior[direction(&Self::key_hash(&key)?, bit)] = Some(old);
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        pending.push(Step::Join(bit));
-                        for side in [1, 0] {
-                            pending.push(Step::Visit(children[side], prior[side], Some(bit)));
-                        }
-                        continue;
-                    }
-                },
-            };
-            ready.push(child);
-        }
-        if ready.len() != 1 || ready[0].digest != root.digest {
-            return Err(storage_error("rebased history root mismatch"));
-        }
-        self.root = ready.pop();
-        self.count = latest.count;
-        Ok(())
     }
 
     pub(crate) fn get(&self, key: &K) -> Result<Option<V>> {
@@ -365,7 +294,7 @@ impl<K: Serialize + DeserializeOwned + Eq, V: Serialize + DeserializeOwned> Inde
         Ok(())
     }
 
-    /// Checkpoints visit leaves in digest order. Each completed subtree is
+    /// Ledger writes visit leaves in digest order. Each completed subtree is
     /// written once. Only the path to the rightmost leaf remains unfinished.
     fn restore_rows<'de, A: SeqAccess<'de>>(mut rows: A) -> std::result::Result<Self, A::Error> {
         use serde::de::Error;
@@ -458,7 +387,7 @@ impl<'de, K: Serialize + DeserializeOwned + Eq, V: Serialize + DeserializeOwned>
 }
 
 /// Unresolved annotations only. Ordinary bursts stay in RAM. Overflow
-/// shares the immutable file backing and checkpoint codec of the ledger.
+/// shares the immutable file backing and ledger codec of the ledger.
 /// A settled ID releases its slot, never an arbitrary older observation.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, bound(serialize = "V: Serialize + DeserializeOwned", deserialize = "V: Serialize + DeserializeOwned"))]

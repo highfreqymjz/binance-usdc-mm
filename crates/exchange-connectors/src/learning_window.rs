@@ -110,7 +110,7 @@ pub(crate) struct PublicRun {
     /// Largest known pre-sort trade time before the retained receipts.
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     pub start_sampled_trade_ns: Option<u64>,
-    // A fit or checkpoint holding the previous cut shares immutable
+    // A fit holding the previous cut shares immutable
     // chunks. Appends and eviction never copy an entire run of receipts.
     pub events: imbl::Vector<Arc<PublicEvent>>,
 }
@@ -119,7 +119,7 @@ pub(crate) struct PublicPiece {
     pub start: f64,
     pub continues: bool,
     /// The depth imbalance at each sampled count, keyed by level count.
-    pub imbalances: BTreeMap<usize, Option<f64>>,
+    pub imbalances: Arc<BTreeMap<usize, Option<f64>>>,
     pub event: PublicEvent,
 }
 
@@ -135,7 +135,7 @@ struct DepthSample {
     levels: usize,
     own: BTreeMap<(i64, i64), i128>,
     certain: BTreeMap<(i64, i64), i128>,
-    values: BTreeMap<usize, Option<f64>>,
+    values: Arc<BTreeMap<usize, Option<f64>>>,
 }
 
 /// Applies the receipt gates to committed public batches and keeps the
@@ -152,9 +152,6 @@ pub(crate) struct Assembler {
     levels: usize,
     last_time: Option<f64>,
     breaks: BTreeMap<String, u64>,
-    records: u64,
-    /// Accepted exchange-timed aggressor trades by side for window progress.
-    aggressor_events: [u64; 2],
     /// Coverage origin of the open run.
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     public_start: Option<f64>,
@@ -175,8 +172,6 @@ impl Assembler {
             levels,
             last_time: None,
             breaks: BTreeMap::new(),
-            records: 0,
-            aggressor_events: [0; 2],
             public_start: None,
             epoch_by_source: BTreeMap::new(),
         })
@@ -185,7 +180,7 @@ impl Assembler {
     /// substitute a shorter observation into the incumbent feature.
     pub(crate) fn shorter_depth(&self) -> Option<&BTreeMap<usize, Option<f64>>> {
         if !self.depth_short { return None; }
-        self.depth.as_deref().map(|d| &d.values)
+        self.depth.as_deref().map(|d| d.values.as_ref())
     }
 
     /// A new level count for the records from now on.
@@ -202,16 +197,6 @@ impl Assembler {
     }
     pub(crate) fn breaks(&self) -> &BTreeMap<String, u64> {
         &self.breaks
-    }
-    /// Check the coverage state read from a checkpoint.
-    pub(crate) fn restore_public_gate(&mut self) -> Result<()> {
-        match (self.public_start, self.last_time) {
-            (None, _) => Ok(()),
-            (Some(start), Some(last)) if start.is_finite() && start >= 0.0 && last.is_finite() && last >= start => {
-                Ok(())
-            }
-            _ => Err("invalid public checkpoint coverage times".into()),
-        }
     }
     pub(crate) fn has_open_run(&self) -> bool {
         self.public_start.is_some()
@@ -263,13 +248,6 @@ impl Assembler {
         } else {
             None
         };
-        if let Some(trade) = &trade
-            && frame.exchange_time_ns.is_some()
-        {
-            let index = if trade.side > 0 { 0 } else { 1 };
-            self.aggressor_events[index] += 1;
-        }
-        self.records += 1;
         Ok(Some(PublicPiece {
             start,
             continues,
@@ -291,7 +269,7 @@ impl Assembler {
         &mut self,
         state: &mm_core::engine::State,
         batch: &crate::session::LearningReceipt<'_>,
-    ) -> Result<Option<(f64, f64, [f64; mm_core::control::model::MARKET_COVARIATES], bool, BTreeMap<usize, Option<f64>>)>> {
+    ) -> Result<Option<(f64, f64, [f64; mm_core::control::model::MARKET_COVARIATES], bool, Arc<BTreeMap<usize, Option<f64>>>)>> {
         let frame = batch.frame;
         if let Some(reason) = &batch.training_exclusion {
             return Err(format!("training receipt excluded: {reason}"));
@@ -366,7 +344,7 @@ impl Assembler {
             && &last.own == own && &last.certain == certain) {
             self.depth = Some(Arc::new(DepthSample {
                 book: state.book.clone(), levels: self.levels, own: own.clone(), certain: certain.clone(),
-                values: mm_core::control::market::depth_imbalances(&state.book, own, certain, self.levels),
+                values: Arc::new(mm_core::control::market::depth_imbalances(&state.book, own, certain, self.levels)),
             }));
         }
         let imbalances = self.depth.as_ref().ok_or("depth sample unavailable")?.values.clone();

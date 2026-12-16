@@ -184,10 +184,8 @@ def live_initial_config(policy, args, spec, directory, bounds):
     return {
         # Request timeout, ping, silence and reconnection are derived at load
         # (daemon::derive_network_timing); none is configured.
-        "wal_tail_policy": "strict",
         "command_key": policy["command_key"],
         "maximum_record_bytes": policy["maximum_record_bytes"],
-        "core_wal_segment_bytes": policy["core_wal_segment_bytes"],
         "binding": {"venue": args.venue, "environment": "live", "deployment": name, "contract": contract},
         "core": {"contract": contract, "mandate": mandate, "requests": configured_requests,
                  "safety_policy": policy["safety_policy"]},
@@ -204,11 +202,8 @@ def live_initial_config(policy, args, spec, directory, bounds):
 
 
 def size_core_wal(config, directory, minimum):
-    """The Core WAL may use the instance disk. One segment stays free for the
-    checkpoints and learning statistics; the Core's own soft watermark stops
-    new risk before the hard limit."""
-    segment = config["core_wal_segment_bytes"]
-    wal = (shutil.disk_usage(directory).free - segment) // segment * segment
+    """Reserve room for the primary and emergency ledgers and their atomic writes."""
+    wal = shutil.disk_usage(directory).free // 4
     if wal < minimum:
         raise Refused(f"instance disk leaves {wal} bytes for the Core WAL")
     config["maximum_core_wal_bytes"] = wal
@@ -223,7 +218,7 @@ def prepare_live(args, directory):
         policy = json.load(source)
     if policy["symbol"] != args.symbol or policy["command_key"] not in ("hmac", "ed25519"):
         raise Refused("symbol or signing method differs from the live policy")
-    for field in ("minimum_wal_bytes", "core_wal_segment_bytes", "leverage"):
+    for field in ("minimum_wal_bytes", "leverage"):
         if type(policy[field]) is not int or policy[field] <= 0:
             raise Refused("invalid live policy field " + field)
     bounds = ("--maximum-bytes", str(policy["maximum_record_bytes"]),

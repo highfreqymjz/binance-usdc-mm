@@ -47,9 +47,8 @@ impl State {
             model_outages: 0,
             model_since_ns: None,
             carried_memory: None,
-            public_trade_bridge: PublicTradeBridge {
+            public_prints: PublicPrints {
                 from_sequence: 0,
-                prior_receive_ns: None,
                 trades: imbl::Vector::new(),
             },
             last_service_id: 0,

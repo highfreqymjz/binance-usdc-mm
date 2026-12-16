@@ -1,4 +1,4 @@
-//! Rebuildable backing for immutable booking blocks. Checkpoints embed every
+//! Rebuildable backing for immutable booking blocks. Ledger writes embed every
 //! block. An open file descriptor is never a recovery dependency.
 use super::{BLOCK_BYTES, BookingBlock};
 use crate::Result;

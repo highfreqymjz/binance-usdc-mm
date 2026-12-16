@@ -72,7 +72,7 @@ impl Session {
                     mm_core::engine::CommandStatus::Attempted
                         | mm_core::engine::CommandStatus::Unknown
                 );
-                let confirmed_replay = intent.status == mm_core::engine::CommandStatus::Confirmed
+                let confirmed_duplicate = intent.status == mm_core::engine::CommandStatus::Confirmed
                     && intent.receipt.as_ref().is_some_and(|receipt| {
                         receipt.outcome == ReceiptOutcome::Accepted
                             && receipt.effective_ms.is_none_or(|time| time == effective_ms)
@@ -81,7 +81,7 @@ impl Session {
                 if key.id != order_id
                     || unresolved && key.generation != current_generation
                     || new_generation <= key.generation
-                    || !unresolved && !confirmed_replay
+                    || !unresolved && !confirmed_duplicate
                     || observed.side != managed.order.side
                     || observed.total != expected_total
                     || observed.price != Some(expected_price)

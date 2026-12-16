@@ -303,23 +303,32 @@ fn validate_execution_timing(config: &ConfigFile) -> Result<()> {
 
 impl ConfigFile {
     /// Shared by offline release activation and the claimed writer before recovery.
-    pub fn inspect_resume(&self) -> Result<()> {
-        self.resume_inputs().map(|_| ())
+    pub fn has_account(&self) -> Result<bool> {
+        match std::fs::symlink_metadata(&self.core_wal) {
+            Ok(meta) if meta.is_file() => Ok(true),
+            Ok(_) => Err("invalid account ledger path".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::symlink_metadata(&self.execution.authority) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && !self.execution.emergency_only => Ok(false),
+                    _ => Err("missing account ledger for existing authority".into()),
+                }
+            }
+            Err(e) => Err(e.to_string()),
+        }
     }
 
-    pub(super) fn resume_inputs(&self) -> Result<(mm_core::fencing::Lease, Option<mm_core::control::model::Watermark>)> {
+    pub fn inspect_account(&self) -> Result<()> {
+        self.account_inputs().map(|_| ())
+    }
+
+    pub(super) fn account_inputs(&self) -> Result<(mm_core::fencing::Lease, Option<mm_core::control::model::Watermark>)> {
         let lease = mm_core::fencing::Authority::open(&self.execution.authority, self.maximum_record_bytes)?
             .inspect()?;
         if lease.epoch != self.execution.clock_epoch {
             return Err("authority epoch differs from the configured clock".into());
         }
         let marker = handback_cut(self)?;
-        let state = Engine::inspect_resume_state(
-            &self.core_wal,
-            self.maximum_record_bytes,
-            self.wal_tail_policy,
-            marker.as_ref(),
-        )?;
+        let state = Engine::inspect_start(&self.core_wal,marker.as_ref())?;
         self.binding.check_state(&state)?;
         if !self.execution.emergency_only {
             // Until the primary owns the successor term, the handback
@@ -460,27 +469,8 @@ impl ConfigFile {
         let (soft, _) = self.core_wal_reserves();
         // The wal_budget halt latches one maximum record before the watermark;
         // without that room the service would start halted.
-        let segment = self.core_wal_segment_bytes;
-        if segment <= mm_core::journal::SEGMENT_OVERHEAD {
-            return Err("WAL segment size below one record".into());
-        }
-        if soft > 0 && (self.maximum_record_bytes as u64).saturating_add(mm_core::journal::SEGMENT_OVERHEAD)
-            > self.maximum_core_wal_bytes - soft
-        {
-            return Err("core WAL soft watermark leaves no room for one record".into());
-        }
-        let policy = checkpoint_policy(self);
-        policy.validate()?;
-        // Segment zero, the oldest retained cut and the active segment.
-        let resident = (policy.retained as u64)
-            .saturating_mul(policy.every_bytes)
-            .saturating_add(segment.saturating_mul(3))
-            .saturating_add(policy.resident_bytes());
-        if resident > self.maximum_core_wal_bytes - soft {
-            return Err(format!(
-                "core WAL checkpoints keep up to {resident} bytes in place, above the soft watermark of {} bytes",
-                self.maximum_core_wal_bytes - soft
-            ));
+        if self.maximum_record_bytes as u64 >= self.maximum_core_wal_bytes.saturating_sub(soft) {
+            return Err("ledger budget too small for a transaction".into());
         }
         // A service that can hold orders must be able to leave; refuse to
         // start rather than discover the missing capability in an emergency.

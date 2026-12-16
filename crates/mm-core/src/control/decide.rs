@@ -147,9 +147,7 @@ fn median_answer(points: &[super::model::ConfirmationLatencyPoint]) -> Option<f6
 #[cfg(test)]
 #[test]
 fn truncated_answer_mass_does_not_move_the_median() {
-    let point = |seconds, point| super::model::ConfirmationLatencyPoint {
-        seconds, point, mean_seconds: seconds, variance: 0.,
-    };
+    let point = super::model::ConfirmationLatencyPoint::at;
     let law = [point(0.001, 0.2), point(0.002, 0.4), point(0.004, 0.5), point(0.008, 0.7)];
     assert_eq!(median_answer(&law[..2]), None);
     assert_eq!(median_answer(&law), Some(0.004));
@@ -2217,8 +2215,7 @@ pub(crate) fn select(
             let basis = &law.basis[op];
             let sent = pending.sent_ns?;
             if pending.booked_filled_lots != 0 || sent > c.now_ns
-                || basis.rejection_source != super::model::ShareSource::OwnAnswers
-                || !basis.outcome_share_known { return None; }
+                || basis.rejection_source != super::model::ShareSource::OwnAnswers { return None; }
             let origin = if basis.local_samples == 0 { sent } else { pending.decision_ns };
             let age = c.now_ns.checked_sub(origin)? as f64 * 1e-9;
             law.unanswered_rejection(op, age)

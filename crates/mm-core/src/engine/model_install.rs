@@ -18,7 +18,7 @@ impl State {
         }
         // A planned basis replacement is a single authenticated WAL
         // transition. No retirement is visible if reconstruction,
-        // catch-up, settlement or chain verification fails.
+        // trade-head validation, settlement or chain verification fails.
         let replacing = self.model.is_some();
         if let Some(previous) = self.model.as_deref() {
             self.check_model_retirement(now_ns)?;
@@ -43,7 +43,7 @@ impl State {
                 || !bound.through.covers(model.market.evidence_cut())
                 || bound.formed_from_ns > now_ns
                 || model.market.memory_initialization.as_ref().is_some_and(|m| m.through != bound.through)
-                || !memory_cut.is_some_and(|cut| self.public_trade_bridge.covers(cut))
+                || !memory_cut.is_some_and(|cut| self.public_prints.unchanged_since(cut))
             {
                 return Err("market basis replacement requires a covered initialization cut".into());
             }
@@ -57,12 +57,12 @@ impl State {
             return Err("model installation does not match the recorded replacement market".into());
         }
         // A strictly newer fit may supersede the retired target only
-        // with a fresh reconstruction and a replayable trade bridge.
+        // with a fresh reconstruction and an unchanged trade head.
         if let Some(expected) = &self.replacement_market
             && expected.changes_basis(&model.market)?
             && !(model.market.prehistory_cut.as_ref().is_some_and(|bound|
                 bound.formed_from_ns <= now_ns && bound.through.covers(&model.market.trained_through))
-                && memory_cut.is_some_and(|cut| self.public_trade_bridge.covers(cut)))
+                && memory_cut.is_some_and(|cut| self.public_prints.unchanged_since(cut)))
         {
             return Err("market memory reconstruction does not match the installation cut".into());
         }
@@ -72,7 +72,6 @@ impl State {
         let model: Arc<Model> = Arc::clone(model);
         let mut market = MarketState::new(&model, model.sha256()?, now_ns)?;
         let mut formed_ns = now_ns;
-        let lot = self.config.contract.units().lot;
         if let Some(carried) = self.carried_memory.take()
             && carried.matches(&model.market)
             && carried.at_ns == now_ns
@@ -91,18 +90,15 @@ impl State {
             market.omitted_prehistory_from_ns = carried.omitted_prehistory_from_ns;
             formed_ns = carried.formed_ns.min(now_ns);
         } else if let Some(initial) = model.market.memory_initialization.as_ref() {
-            // The Learner formed this memory at an earlier committed
-            // cut. The accepted trades applied since are replayed in
-            // application order, as an epoch installed at that cut
-            // would have observed them.
             let memory_trade_origin_ns = initial
                 .last_recovery_ns
                 .unwrap_or(model.market.time_origin_ns)
                 .max(model.market.time_origin_ns);
             let mismatch = "market memory reconstruction does not match the installation cut";
-            let (prior, later) = memory_cut
-                .and_then(|cut| self.public_trade_bridge.since(cut))
-                .ok_or(mismatch)?;
+            if !memory_cut.is_some_and(|cut| self.public_prints.unchanged_since(cut)) {
+                return Err(mismatch.into());
+            }
+            let prior = self.public_prints.trades.back().map(|(_, trade)| trade.receive_ns);
             if initial.last_trade_receive_ns != prior.filter(|at| *at >= memory_trade_origin_ns)
                 || initial.formed_ns > now_ns
             {
@@ -115,9 +111,6 @@ impl State {
             )?;
             market.trades = initial.trades;
             market.last_trade_receive_ns = initial.last_trade_receive_ns;
-            for trade in later {
-                market.observe_trade(&model.market, trade, lot)?;
-            }
             market.advance(&model.market, now_ns)?;
             formed_ns = model.market.prehistory_cut.as_ref()
                 .filter(|bound| bound.formed_from_ns <= initial.formed_ns)
@@ -128,20 +121,16 @@ impl State {
                 .map(|cut| cut.formed_from_ns.min(initial.formed_ns));
         } else if let Some(bound) = model.market.prehistory_cut.as_ref()
             && bound.formed_from_ns <= now_ns
-            && let Some((_, later)) = memory_cut.and_then(|cut| self.public_trade_bridge.since(cut))
         {
-            // No recoverable history before the cut: the observed
-            // memory starts from rest there, the trades applied since
-            // excite it, and the omitted prehistory starts at its
-            // stationary conditional mean (`MarketState::
-            // omitted_prehistory_from_ns`).
+            if !memory_cut.is_some_and(|cut| self.public_prints.unchanged_since(cut))
+                || !self.public_prints.trades.is_empty()
+            {
+                return Err("live market memory required for observed trades".into());
+            }
             market.memory = crate::joint::hawkes::Memory::empty(
                 &model.market.parameters,
                 model.model_time(bound.formed_from_ns)?,
             )?;
-            for trade in later {
-                market.observe_trade(&model.market, trade, lot)?;
-            }
             market.advance(&model.market, now_ns)?;
             formed_ns = bound.formed_from_ns;
             market.omitted_prehistory_from_ns = Some(bound.formed_from_ns);
@@ -157,7 +146,7 @@ impl State {
             let own = self.own_displayed_index()?;
             market.observe_book(&model.market, &self.book, &own.totals, &own.certain)?;
             if market.degraded.is_some() || market.features.is_none() {
-                return Err("replacement memory lacks identified features after catch-up".into());
+                return Err("replacement memory lacks identified features at installation".into());
             }
             // A path opened under the old observation basis cannot
             // mature on the new one. Await a genuinely new book.
@@ -168,9 +157,6 @@ impl State {
             .model_epoch
             .checked_add(1)
             .ok_or("model epoch overflow")?;
-        if let Some(origin) = &mut self.learning_origin {
-            origin.awaiting_retirement = false;
-        }
         self.model = Some(model);
         self.model_cuts_verified = cuts_verified;
         self.market = Some(Arc::new(market));

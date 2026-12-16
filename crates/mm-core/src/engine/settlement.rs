@@ -133,7 +133,7 @@ impl State {
             && self.settled_after_sweeps(0)
     }
 
-    /// A crash between Restart and ServiceIdentity must not consume the
+    /// A crash between BeginSession and ServiceIdentity must not consume the
     /// only receipt authorizing an executable change. Accept exactly that
     /// one transition, with no intervening record or active trading state.
     pub fn awaiting_identity_after_stop(&self) -> bool {

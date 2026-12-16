@@ -1,5 +1,5 @@
-//! Independent process takeover. Fences the old owner before forking its WAL;
-//! a restarted watchdog resumes its emergency WAL, and its driver cannot post
+//! Independent process takeover. Fences the old owner before copying its account ledger;
+//! a restarted watchdog opens its emergency ledger, and its driver cannot post
 //! or amend.
 use crate::{
     Result,
@@ -250,7 +250,7 @@ fn verify_lock(file: &File, authority: &Path) -> Result<()> {
     let held = file.metadata().map_err(|e| e.to_string())?;
     let named = std::fs::symlink_metadata(readiness_path(authority, ".watchdog.lock"))
         .map_err(|e| e.to_string())?;
-    if !held.is_file() || held.nlink() != 1 || !named.is_file()
+    if !held.is_file() || held.nlink() != 1 || !named.is_file() || named.nlink() != 1
         || (held.dev(), held.ino()) != (named.dev(), named.ino())
     {
         return Err("watchdog lifetime lock replaced or aliased".into());
@@ -388,8 +388,6 @@ struct PreflightWorker {
 impl PreflightWorker {
     fn start(
         source: PathBuf,
-        maximum_record_bytes: usize,
-        maximum_records: usize,
         emergency_wal: PathBuf,
     ) -> Result<Self> {
         let (request, requests) = std::sync::mpsc::sync_channel::<Preflight>(1);
@@ -397,21 +395,9 @@ impl PreflightWorker {
         std::thread::Builder::new()
             .name("watchdog-preflight".into())
             .spawn(move || {
-                // Frames already authenticated after the same checkpoint are
-                // not read again: a full read from a ten-minute-old checkpoint
-                // outlasted the proof's lease on Tokyo Live and withdrew a
-                // live watchdog's readiness.
-                let mut bound = None;
                 while let Ok(preflight) = requests.recv() {
-                    let checked = Engine::advance_recovery_bound(
-                        &source,
-                        maximum_record_bytes,
-                        mm_core::journal::TailPolicy::RepairTorn,
-                        maximum_records,
-                        bound.take(),
-                    )
-                    .map(|advanced| bound = Some(advanced))
-                    .and_then(|()| storage_ready(&emergency_wal, false));
+                    let checked = Engine::verify_offline(&source)
+                        .and_then(|_| storage_ready(&emergency_wal, false));
                     if results.send((preflight, checked)).is_err() {
                         break;
                     }
@@ -425,17 +411,18 @@ impl PreflightWorker {
 /// The small probe is distinct from the WAL; an empty WAL would falsely mean
 /// a previous takeover exists. This is a local capability check, not proof of
 /// future venue reachability or successful cancellation.
-fn storage_ready(path: &Path, resume_emergency: bool) -> Result<()> {
+fn storage_ready(path: &Path, existing_emergency: bool) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    if resume_emergency {
+    if existing_emergency {
         let file = OpenOptions::new().read(true).write(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path).map_err(|e| e.to_string())?;
-        if !file.metadata().map_err(|e| e.to_string())?.is_file() {
-            return Err("emergency WAL is not a regular file".into());
+        let metadata = file.metadata().map_err(|e| e.to_string())?;
+        if !metadata.is_file() {
+            return Err("emergency WAL must be a regular file".into());
         }
     } else {
         match std::fs::symlink_metadata(path) {
@@ -467,36 +454,8 @@ fn storage_ready(path: &Path, resume_emergency: bool) -> Result<()> {
         .and_then(|f| f.sync_all())
         .map_err(|e| e.to_string())
 }
-fn primary_within_bound(
-    path: &Path,
-    maximum_record_bytes: usize,
-    maximum_records: usize,
-) -> Result<()> {
-    Engine::verify_recovery_bound(
-        path,
-        maximum_record_bytes,
-        mm_core::journal::TailPolicy::RepairTorn,
-        maximum_records,
-    )
-}
-fn primary_readable(config: &ConfigFile, maximum_records: usize) -> Result<()> {
-    primary_within_bound(
-        &config.core_wal,
-        config.maximum_record_bytes,
-        maximum_records,
-    )?;
-    let state = Engine::inspect_state(
-        &config.core_wal,
-        config.maximum_record_bytes,
-        mm_core::journal::TailPolicy::RepairTorn,
-    )?;
-    config.binding.check_bound_state(&state)
-}
-
 #[derive(Serialize)]
 pub struct Outcome {
-    /// Incomplete final record of the primary core WAL left out of the fork.
-    pub source_torn_tail: Option<mm_core::journal::TornTail>,
     pub took_over: bool,
     pub report: Option<Report>,
 }
@@ -510,7 +469,6 @@ pub fn run(
     let stop = crate::signals::requested();
     config.validate_protection()?;
     let configuration_hash = configuration_hash(&config)?;
-    let maximum_source_records = config.execution.scheduling.watchdog_maximum_source_records;
     if emergency_wal == config.core_wal {
         return Err("watchdog requires bounded independent emergency storage".into());
     }
@@ -541,19 +499,15 @@ pub fn run(
             .checked_mul(1_000_000)
             .ok_or("watchdog readiness interval overflow")?,
     )?;
-    let resume_emergency = emergency_wal
+    let existing_emergency = emergency_wal
         .try_exists()
         .map_err(|e| format!("inspect emergency core WAL: {e}"))?;
-    if !resume_emergency {
-        primary_readable(&config, maximum_source_records)?;
-    }
-    storage_ready(&emergency_wal, resume_emergency)?;
-    if resume_emergency {
-        let state = Engine::inspect_state(
-            &emergency_wal,
-            config.maximum_record_bytes,
-            config.wal_tail_policy,
-        )?;
+    storage_ready(&emergency_wal,existing_emergency)?;
+    if !existing_emergency {
+        let state = Engine::inspect_account(&config.core_wal)?;
+        config.binding.check_bound_state(&state)?;
+    } else {
+        let state = Engine::inspect_account(&emergency_wal)?;
         config.binding.check_bound_state(&state)?;
         if !state.halted.contains(mm_core::engine::WATCHDOG_TAKEOVER_HALT) {
             return Err("emergency ledger has no watchdog takeover identity".into());
@@ -573,16 +527,9 @@ pub fn run(
         epoch: execution.clock_epoch.clone(),
     };
     let authority = Authority::open(&execution.authority, config.maximum_record_bytes)?;
-    let preflight_worker = if resume_emergency {
-        None
-    } else {
-        Some(PreflightWorker::start(
-            config.core_wal.clone(),
-            config.maximum_record_bytes,
-            maximum_source_records,
-            emergency_wal.clone(),
-        )?)
-    };
+    let preflight_worker = (!existing_emergency).then(|| PreflightWorker::start(
+        config.core_wal.clone(), emergency_wal.clone(),
+    )).transpose()?;
     let mut preflight = None::<Preflight>;
     let mut preflight_pending = false;
     let mut next_preflight_ns = 0;
@@ -598,7 +545,6 @@ pub fn run(
             || emergency_stop_file.exists()
         {
             return Ok(Outcome {
-                source_torn_tail: None,
                 took_over: false,
                 report: None,
             });
@@ -664,7 +610,7 @@ pub fn run(
                 if lease.term != 0 && lease.owner != primary_owner && lease.owner != owner {
                     return Err("authority belongs to a different deployment owner".into());
                 }
-                if resume_emergency && lease.owner != owner {
+                if existing_emergency && lease.owner != owner {
                     // A primary must not resume trading against a stale emergency
                     // ledger. Resolve the previous takeover before reauthorization.
                     return Err(
@@ -706,22 +652,10 @@ pub fn run(
     // The old term can no longer pass readiness after takeover. Keep the
     // lifetime lock so a second watchdog cannot claim this emergency ledger.
     let mut last_renew = Instant::now();
-    let source_torn_tail = if resume_emergency {
-        // A prior watchdog may have already taken over and recorded emergency
-        // actions. `run_claimed` resumes that independent ledger after the
-        // fresh fencing term; never fork the stale primary over it or resend
-        // its unresolved commands as new intents.
-        None
-    } else {
-        let (engine, torn_tail) = Engine::fork_recovery_with_policy(
-            &config.core_wal,
-            &emergency_wal,
-            config.maximum_record_bytes,
-            maximum_source_records,
-            config.wal_tail_policy,
+    if !existing_emergency {
+        Engine::take_account(&config.core_wal,&emergency_wal,config.maximum_record_bytes,
             || {
                 if last_renew.elapsed().as_nanos() >= u128::from(preflight_interval_ns) {
-                    // Checkpoint decoding or sync may outlast a lease.
                     // Reclaim only this unchanged term before continuing.
                     authority.reclaim(&owner, term, &clock.fencing_sample()?, lease_ns)?;
                     last_renew = Instant::now();
@@ -735,21 +669,12 @@ pub fn run(
                 authority.guard(&owner, term, &clock.fencing_sample()?, 0)
             },
         )?;
-        if let Some(tail) = &torn_tail {
-            eprintln!(
-                "watchdog fork left out a torn source tail: {}",
-                serde_json::to_string(tail).map_err(|e| e.to_string())?
-            );
-        }
-        drop(engine);
-        torn_tail
-    };
+    }
     config.stop_file = emergency_stop_file;
     config.core_wal = emergency_wal;
     config.control_socket = None;
-    let report = crate::daemon::run_claimed(config, true, Some(term))?;
+    let report = crate::daemon::run_claimed(config, Some(term))?;
     Ok(Outcome {
-        source_torn_tail,
         took_over: true,
         report: Some(report),
     })

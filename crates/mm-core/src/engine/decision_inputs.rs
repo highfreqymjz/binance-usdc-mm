@@ -9,6 +9,18 @@ impl State {
         account: &ControlAccountCut,
         checked_memory: Option<Vec<Vec<f64>>>,
     ) -> Result<(ControlInputs<'_>, u64)> {
+        let lattice = self.funded_inventory_lattice(account)?;
+        self.control_inputs_at_lattice(model, market, now_ns, (account, &lattice), checked_memory)
+    }
+
+    pub(super) fn control_inputs_at_lattice(
+        &self,
+        model: &Model,
+        market: &MarketState,
+        now_ns: u64,
+        (account, lattice): (&ControlAccountCut, &std::ops::RangeInclusive<i64>),
+        checked_memory: Option<Vec<Vec<f64>>>,
+    ) -> Result<(ControlInputs<'_>, u64)> {
         if let Some(reason) = market.degraded.as_ref().or(self.model_unavailable.as_ref()) {
             return Err(format!("Unknown: market coordinates unavailable: {reason}"));
         }
@@ -36,7 +48,6 @@ impl State {
         let money_per_lot_tick = contract.notional(units.tick, units.lot)? as f64 / money_scale;
         // Capacity before checking each candidate's price and minimum notional.
         let (low, high) = account.reachable;
-        let lattice = self.funded_inventory_lattice(account)?;
         // funded_inventory_lattice proved mandate completeness, positive
         // lot size and alignment. Keep the path back to flat on either side.
         if low > high || lattice.is_empty() {
@@ -257,7 +268,6 @@ impl State {
         &self,
         decision: &crate::control::select::Decision,
         check_solver_resources: fn(usize) -> Result<()>,
-        release_solver_scratch: fn(u64),
     ) -> Result<crate::control::select::FillForecastOutcome> {
         let started = std::time::Instant::now();
         let CompatibleRelease { model, control, account, memory_h, .. } = self.compatible_release(decision.now_ns)?;
@@ -285,7 +295,7 @@ impl State {
             control.continuation.inventory_boundary.maximum_solver_work,
             check_solver_resources, started,
             ResourceLimitedWork::budget(decision.now_ns, decision.review_ns),
-        )?.with_scratch_release(release_solver_scratch);
+        )?;
         let before = work.refusals();
         if let Err(error) = crate::control::decide::forecasts(
             &self.surface, &inputs, model, &mut outcome, &mut work,

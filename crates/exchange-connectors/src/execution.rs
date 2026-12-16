@@ -744,7 +744,6 @@ impl AsyncDispatch {
         waker: Option<crate::wake::Waker>,
         commands: Option<&std::sync::Arc<crate::network::command::CommandIo>>,
         sibling: Option<(u64, crate::network::command::Handoff)>,
-        group_head: bool,
     ) -> Result<Self> {
         if client.venue != binding.venue || client.environment != binding.environment {
             return Err("transport environment mismatch".into());
@@ -824,7 +823,7 @@ impl AsyncDispatch {
             return Err(WRITE_NOT_COVERED.into());
         }
         let durable_attempt = if increasing || cancel {
-            Some(engine.stage_command_attempt(id, before, options.accounting_time,group_head)?)
+            Some(engine.stage_command_attempt(id, before, options.accounting_time)?)
         } else {
             engine.take_command(id, before, options.accounting_time)?;
             None

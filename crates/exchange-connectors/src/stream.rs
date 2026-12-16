@@ -686,7 +686,7 @@ pub fn run(options: Options, mut callback: impl FnMut(Record) -> Result<()>) -> 
                                 }
                                 if result.is_err() {
                                     return Err("websocket ping failed: websocket write incomplete; \
-                                        reconnect without replaying mutation".into());
+                                        reconnect without repeating mutation".into());
                                 }
                             }
                             Err(e) => eprintln!("websocket ping skipped: {e}"),

@@ -126,7 +126,7 @@ struct Side {
     counted: Option<Window>,
     cells: BTreeMap<u64, Cell>,
     // Empty scratch vectors rotate with the retained window. Their
-    // contents are neither evidence nor part of a checkpoint.
+    // contents are neither evidence nor part of the model.
     #[serde(skip)]
     read_buffer: Vec<(i64, u64)>,
     #[serde(skip)]
@@ -347,7 +347,7 @@ impl Side {
 
     fn published(&self, distances: &[u64]) -> Vec<DepthLevelEvidence> {
         // Preserve every prefix delta, including distances omitted from
-        // the publication. The full statistics remain in the checkpoint.
+        // the publication. The full statistics remain in memory.
         let Some(&last) = distances.last() else { return Vec::new() };
         let mut elapsed = 0i128;
         self.cells
@@ -393,122 +393,7 @@ impl DepthLevelStatistics {
         self.budget_interruptions = self.budget_interruptions.saturating_add(1);
     }
 
-    pub(super) fn validate_checkpoint(&self, state: &State) -> Result<()> {
-        let tick = state.config.contract.units().tick;
-        let limit = Self::limit(State::MAX_CALIBRATION_INDEX_BYTES as usize);
-        for (index, side) in self.sides.iter().enumerate() {
-            if tick <= 0
-                || side.cells.len() > limit
-                || side.excluded.len() > limit
-                || (side.read.is_none() && !side.excluded.is_empty())
-                || side.read.as_ref().is_some_and(|read| {
-                    read.tick != tick
-                        || side.excluded.iter().any(|&p| {
-                            p <= 0
-                                || p % tick != 0
-                                || if index == 0 {
-                                    p >= read.best || p < read.edge
-                                } else {
-                                    p <= read.best || p > read.edge
-                                }
-                        })
-                        || read.lots.len() > limit / 4
-                        || read.lots.windows(2).any(|pair| {
-                            if index == 0 {
-                                pair[0].0 <= pair[1].0
-                            } else {
-                                pair[0].0 >= pair[1].0
-                            }
-                        })
-                        || read.lots.iter().any(|&(p, _)| {
-                            p <= 0
-                                || p % tick != 0
-                                || if index == 0 {
-                                    p >= read.best || p < read.edge
-                                } else {
-                                    p <= read.best || p > read.edge
-                                }
-                        })
-                        || read.furthest_retreat <= 0
-                        || read.furthest_retreat % tick != 0
-                        || read.best <= 0
-                        || read.edge <= 0
-                        || read.best % tick != 0
-                        || read.edge % tick != 0
-                })
-            {
-                return Err("invalid covered depth observation".into());
-            }
-            let mut active = 0i128;
-            for (&d, cell) in &side.cells {
-                active = active
-                    .checked_add(cell.delta_ns)
-                    .ok_or("depth exposure overflow")?;
-                if let Some(w) = &side.counted
-                    && (w.first..=w.last).contains(&d)
-                {
-                    // At an excluded key the following empty ticks are
-                    // still retractable. Check the whole range via deltas.
-                    if active < i128::from(w.ns)
-                        || (!w.excluded.contains(&d)
-                            && cell.excluded_ns > (active - i128::from(w.ns)) as u128)
-                    {
-                        return Err("missing depth correction exposure".into());
-                    }
-                }
-                if d == 0
-                    || cell.excluded_ns > i128::MAX as u128
-                    || active < cell.excluded_ns as i128
-                    || (active == cell.excluded_ns as i128 && cell.lot_ns != 0)
-                {
-                    return Err("inconsistent depth exposure".into());
-                }
-            }
-            if active != 0 {
-                return Err("unclosed depth exposure range".into());
-            }
-            if let Some(w) = &side.counted {
-                if w.first == 0
-                    || w.last < w.first
-                    || w.ns == 0
-                    || w.from >= w.to
-                    || w.tick != tick
-                    || w.best <= 0
-                    || w.best % tick != 0
-                    || w.last > (i64::MAX / tick) as u64
-                    || !side.cells.contains_key(&w.first)
-                    || !side.cells.contains_key(&(w.last + 1))
-                    || w.excluded.iter().any(|&d| {
-                        d < w.first
-                            || d > w.last
-                            || side
-                                .cells
-                                .get(&d)
-                                .is_none_or(|c| c.excluded_ns < u128::from(w.ns))
-                    })
-                    || w.excluded.len() > limit
-                    || w.endpoints.len() > limit / 2
-                    || w.endpoints.windows(2).any(|pair| pair[0].0 >= pair[1].0)
-                {
-                    return Err("invalid depth correction range".into());
-                }
-                for &(d, (a, b)) in &w.endpoints {
-                    if d < w.first
-                        || d > w.last
-                        || (w.excluded.contains(&d) && (a != 0 || b != 0))
-                        || side.cells.get(&d).is_none_or(|c| {
-                            c.lot_ns < u128::from(a) * u128::from(w.ns)
-                                || c.added < u128::from(b.saturating_sub(a))
-                                || c.removed < u128::from(a.saturating_sub(b))
-                        })
-                    {
-                        return Err("invalid depth correction contribution".into());
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
+
 
     pub(super) fn trim(&mut self, budget: usize) {
         let limit = Self::limit(budget);
@@ -627,7 +512,7 @@ impl DepthLevelStatistics {
             || units.tick <= 0
             || units.lot <= 0
             || after.clock_ns < before.clock_ns
-            || matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
+            || matches!(event, Event::ClockDiscontinuity { .. })
         {
             self.forget();
             return;

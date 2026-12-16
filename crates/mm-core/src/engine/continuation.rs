@@ -10,7 +10,6 @@ impl State {
         inputs: crate::control::snapshot::ContinuationInputs,
         started: std::time::Instant,
         check_solver_resources: fn(usize) -> Result<()>,
-        release_solver_scratch: fn(u64),
 
     ) -> Result<(crate::control::snapshot::LocalContinuation, Option<ReleaseMetrics>)> {
         use crate::control::{
@@ -22,7 +21,8 @@ impl State {
         if now_ns != self.clock_ns || !model.evidence_covered_by(through) {
             return Err("Unknown: continuation must start at the committed account and model evidence cut".into());
         }
-        let (lattice, maximum_gross_lots) = self.funded_continuation_domain(now_ns)?;
+        let account = self.control_account_cut(now_ns)?;
+        let (lattice, maximum_gross_lots) = self.continuation_domain_at(&account)?;
         let settled_flat = lattice == (0..=0) && self.confirmed_flat_disposal(now_ns);
         let end = if settled_flat {
             // No position, commands or transitions. Recheck the exact
@@ -37,10 +37,7 @@ impl State {
         };
         let remaining = end.checked_sub(now_ns).filter(|&duration| duration > 0)
             .ok_or("Unknown: continuation operating horizon has elapsed")? as f64 / 1e9;
-        // The account is reconciled at this cut. Its refresh deadline is input
-        // freshness: each use rechecks the current account against the priced
-        // lattice and gross domain, so it does not end the continuation.
-        self.reconciled(now_ns)?;
+        // The funded domain already requires a reconciled account at this cut.
         let valid_until_ns = end;
         if !settled_flat {
             let mark = inputs.official_mark.map_err(|reason| {
@@ -107,8 +104,7 @@ impl State {
             // the look-ahead. Memory admission and the work budget bound
             // the solve's resources independently.
             let solve_until_ns = valid_until_ns.saturating_sub(inputs.publication_reserve_ns);
-            let mut work = crate::control::inventory::ResourceLimitedWork::new(solver.maximum_solver_work, check_solver_resources, started, crate::control::inventory::ResourceLimitedWork::budget(now_ns, solve_until_ns))?
-                .with_scratch_release(release_solver_scratch);
+            let mut work = crate::control::inventory::ResourceLimitedWork::new(solver.maximum_solver_work, check_solver_resources, started, crate::control::inventory::ResourceLimitedWork::budget(now_ns, solve_until_ns))?;
             if let Some(headroom) = inputs.memory_headroom {
                 work = work.with_headroom(headroom);
             }
@@ -171,14 +167,14 @@ impl State {
                 clock.accounting_time_policy.ok_or("Unknown: request bound lacks its accounting-time policy")?,
             )?;
             let boundary = InventoryBoundary {
-                inventory_lattice: lattice.clone(), funding,
+                inventory_lattice: lattice, funding,
                 maximum_solver_work: solver.maximum_solver_work,
                 maximum_command_attempts,
             };
             // An expiring release has no authority to switch the exit tier.
             let rolling = rolling_until_ns.is_some();
             let (released, solve) = self.release_from_facts(
-                model, now_ns, end,
+                model, now_ns, end, (&account, &boundary.inventory_lattice),
                 // A rolling release's switch horizon H is economic, inside
                 // (now, T]; only an absolute one is cut at its validity.
                 if rolling { end } else { valid_until_ns },
@@ -199,7 +195,7 @@ impl State {
             let continuation = LocalContinuation {
                 evidence_sha256, market_parameters_sha256: model.market.parameters_sha256.clone(),
                 operating_end_ns: end, valid_from_ns: now_ns, valid_until_ns,
-                maximum_remaining_seconds: remaining, maximum_gross_lots, maximum_order_portfolio_lots: maximum_gross_lots,
+                maximum_remaining_seconds: remaining, maximum_gross_lots,
                 approximation: ContinuationApproximation::Released,
                 official_mark_risk: Some(mark), inventory_boundary: boundary,
                 funding_evidence: Some(funding_scope),
@@ -226,7 +222,7 @@ impl State {
             ))?,
             market_parameters_sha256: model.market.parameters_sha256.clone(),
             operating_end_ns: end, valid_from_ns: now_ns, valid_until_ns,
-            maximum_remaining_seconds: remaining, maximum_gross_lots: 0, maximum_order_portfolio_lots: 0,
+            maximum_remaining_seconds: remaining, maximum_gross_lots: 0,
             approximation: ContinuationApproximation::ExactSettledFlat,
             official_mark_risk: None, funding_evidence: None, inventory_boundary: boundary,
             released: None, solve_bytes_per_state: None,
@@ -237,7 +233,9 @@ impl State {
     }
 
     fn release_from_facts(
-        &self,model:&Model,now_ns:u64,operating_end_ns:u64,valid_until_ns:u64,rolling:bool,
+        &self,model:&Model,now_ns:u64,operating_end_ns:u64,
+        funded: (&ControlAccountCut, &std::ops::RangeInclusive<i64>),
+        valid_until_ns:u64,rolling:bool,
         work:&mut dyn crate::control::inventory::SolverWork,
     )->Result<(crate::control::publication::SurfaceBinding, ReleaseMetrics)>{
         use crate::control::publication;
@@ -245,8 +243,7 @@ impl State {
         let market=self.market.as_deref().filter(|m|m.degraded.is_none()).ok_or("Unknown: market unavailable")?;
         let installed=self.model.as_deref().ok_or("Unknown: missing market basis")?;
         if !model.market.shares_memory_basis(&installed.market){return Err("Unknown: market basis changed".into())}
-        let account=self.control_account_cut(now_ns)?;
-        let (cut, _)=self.control_inputs_for_model(model,market,now_ns,&account,None)?;
+        let (cut, _)=self.control_inputs_at_lattice(model,market,now_ns,funded,None)?;
         if cut.economic_wealth.is_none_or(|v|v.lower<=0.) {return Err("Unknown: operating wealth".into())}
         let bridge_ns=valid_until_ns.min(operating_end_ns);
         let observations=self.surface.len();

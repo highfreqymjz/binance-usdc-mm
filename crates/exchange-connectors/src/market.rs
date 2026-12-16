@@ -40,7 +40,7 @@ pub struct MarketAdapter {
 pub struct Redeliveries {
     pub dropped: u64,
     /// Of `dropped`, those on the same ingress epoch as the stream's last
-    /// accepted event: no reconnect replays them, so under the protocol
+    /// accepted event: no reconnect repeats them, so under the protocol
     /// reading this stays 0 (a resent book ticker `u`, two marks of one
     /// event time, a gateway clock behind the last mark).
     pub within_connection: u64,

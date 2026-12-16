@@ -697,7 +697,7 @@ impl Memory {
         Self::from_state(p, time, vec![vec![0.0; p.beta.len()]; p.channels.len()])
     }
     /// Bind coordinates to the already validated model that produced them.
-    /// A checkpoint must deserialize its existing basis and validate it;
+    /// Validate the original basis before using existing coordinates;
     /// calling this constructor with a new beta is not a migration proof.
     pub fn from_state(p: &Parameters, time: f64, h: Vec<Vec<f64>>) -> Result<Self> {
         let memory = Self {
@@ -718,9 +718,10 @@ impl Memory {
             return Err("invalid Hawkes prehistory origin".into());
         }
         let mut result = self.clone();
-        for (row, means) in result.h.iter_mut().zip(prior) {
-            for ((value, mean), beta) in row.iter_mut().zip(means).zip(&p.beta) {
-                *value += mean * (-beta * age).exp();
+        for (k, beta) in p.beta.iter().enumerate() {
+            let decay = (-beta * age).exp();
+            for (row, means) in result.h.iter_mut().zip(prior) {
+                row[k] += means[k] * decay;
             }
         }
         result.validate(p)?;
@@ -755,14 +756,7 @@ impl Memory {
         self.time = end;
     }
     pub fn rates(&self, p: &Parameters, features: &[f64]) -> Result<Vec<f64>> {
-        self.rates_from_baseline(p, p.baseline(features)?)
-    }
-    /// Use the same baseline as the compensator when evaluating its endpoint.
-    pub(super) fn rates_from_baseline(
-        &self,
-        p: &Parameters,
-        baseline: Vec<f64>,
-    ) -> Result<Vec<f64>> {
+        let baseline = p.baseline(features)?;
         self.validate(p)?;
         Self::excited_rates(p, &self.h, baseline)
     }
@@ -789,20 +783,19 @@ impl Memory {
         if out.len() != p.channels.len() {
             return Err("baseline channel dimension differs from the intensity law".into());
         }
-        for (e, r) in p.excitation.iter().enumerate() {
-            for (j, a) in r.iter().enumerate() {
-                for (k, v) in a.iter().enumerate() {
-                    out[e] += v * h[j][k];
-                }
-            }
+        for (e, row) in p.excitation.iter().enumerate() {
+            out[e] = Self::integrate_row(h, row, |_| 1.0, out[e]);
         }
         if out.iter().any(|v| !v.is_finite() || *v < 0.0) {
             return Err("intensity overflow".into());
         }
         Ok(out)
     }
-    pub(super) fn integrated_decay(beta: f64, elapsed: f64) -> f64 {
-        -(-beta * elapsed).exp_m1() / beta
+    /// Endpoint multiplier and compensator integral for a frozen interval.
+    /// Keep expm1 for short intervals where 1 - exp would lose precision.
+    pub(super) fn decay_pair(beta: f64, elapsed: f64) -> (f64, f64) {
+        let exponent = -beta * elapsed;
+        (exponent.exp(), -exponent.exp_m1() / beta)
     }
 
     pub(super) fn integrate_excitation(
@@ -850,10 +843,7 @@ impl Memory {
             return Err("invalid exposure interval".into());
         }
         let dt = end - self.time;
-        let factors: Vec<_> = p.beta.iter().map(|beta| {
-            let exponent = -beta * dt;
-            (exponent.exp(), Self::integrated_decay(*beta, dt))
-        }).collect();
+        let factors: Vec<_> = p.beta.iter().map(|&beta| Self::decay_pair(beta, dt)).collect();
         Self::integrate_channels(p, &self.h, dt, baseline, |basis| factors[basis].1)?;
         self.apply_decay(end, factors.into_iter().map(|(decay, _)| decay));
         Ok(())

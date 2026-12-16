@@ -237,7 +237,7 @@ pub(super) fn build(
     let start = end.saturating_sub(WINDOW);
     let target = match ev.and_then(|e| e.target_ns) {
         Some(at) => at,
-        None => open.checked_add(WINDOW).ok_or("volume checkpoint overflow")?,
+        None => open.checked_add(WINDOW).ok_or("volume window overflow")?,
     };
     let retain = target.saturating_sub(WINDOW);
     let remaining = target.saturating_sub(end).min(WINDOW) as f64 / BILLION;
@@ -448,9 +448,9 @@ pub(super) fn build(
         missing_evidence.push("commission_in_other_asset");
     }
     // Retained trades are already limited to [target - WINDOW, min(end,
-    // target)). A late report must not silently drop a missed checkpoint
+    // target)). A late report must not silently drop a missed deadline
     // or use today's shorter history to certify yesterday's window.
-    // A future checkpoint can have a shorter history requirement than
+    // A future deadline can have a shorter history requirement than
     // today's rolling estimate. Only its retained executions contribute.
     let target_window_complete = target >= WINDOW && undated.fills == 0
         && ev.and_then(|e| e.history_from_ns).is_some_and(|from| from <= retain);
@@ -486,7 +486,7 @@ pub(super) fn build(
         .find(|r| r.from_ns <= end && end < r.until_ns)
         .filter(|_| {
             // Scheduling still needs full rolling evidence. A known
-            // checkpoint gap alone cannot authorize volume priority.
+            // deadline gap alone cannot authorize volume priority.
             complete
                 && ev.and_then(|e| e.remaining_effective_seconds) != Some(0.)
                 && state.ledger.position == 0

@@ -12,18 +12,17 @@ use crate::{
         snapshot::ControlSnapshot,
     },
     joint::control::{Action, Command, OrderKey, Plan},
-    journal::{Class, Durability, Journal, TailPolicy, TornTail},
+    journal::{Class, Journal},
     ledger::{Ledger, Trade},
     orders::{Order, Pending},
     risk::RiskMandate,
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
-    path::{Path, PathBuf},
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    path::Path,
     sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock,
     },
 };
 
@@ -47,8 +46,8 @@ where
 
 /// Halt latched when the core journal passes its soft byte watermark.
 pub const WAL_BUDGET_HALT: &str = "wal_budget";
-/// Current serialized State and replay-semantics identity.
-pub const STATE_VERSION: u32 = 249;
+/// Trading contract identity.
+pub const STATE_VERSION: u32 = 250;
 mod diagnostics;
 mod market_evidence;
 pub use market_evidence::DepthEvidence;
@@ -359,13 +358,14 @@ impl AccountMargin {
         };
         let margin = required(reserved_atoms, reachable_exit)?;
         let principal = required(reserved_atoms.saturating_sub(self.held_atoms).max(0), 0)?;
-        let added_margin = (principal - self.prepaid.min(principal))
+        let unpaid = principal - self.prepaid.min(principal);
+        let added_margin = unpaid
             .checked_add(added_exit).ok_or("incremental margin overflow")?;
         if margin > self.equity {
             return Err("reachable prefix exceeds equity".into());
         }
         if added_margin > self.free_margin {
-            let cause = if principal - self.prepaid.min(principal) > self.free_margin {
+            let cause = if unpaid > self.free_margin {
                 "principal"
             } else {
                 "exit reserve"
@@ -611,60 +611,29 @@ impl DecisionRecord {
         crate::joint::controller::fingerprint(&self.decision)
     }
 }
-/// Bounded suffix of accepted aggregate trades in application order.
-/// A new memory basis needs the trades before and after
-/// the Learner's publication cut, so the analytic memory the Learner formed
-/// at that cut is carried exactly to the installation cut (final design
-/// §11): the live Core head moves on while a model is fitted and published.
-///
+/// Live print statistics for queue sizing and the latest trade boundary.
 /// Positions are `State::sequence` values (the kernel's applied-event
 /// count), not journal record sequences.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct PublicTradeBridge {
-    /// Every accepted trade applied at a state sequence at or after this one
-    /// is in `trades`, and no public history origin was taken since.
+pub struct PublicPrints {
     pub from_sequence: u64,
-    /// Last eviction in this observation origin. A preceding origin is
-    /// represented by the stationary prehistory, never a truncated suffix.
-    #[serde(deserialize_with = "crate::required_option")]
-    pub prior_receive_ns: Option<u64>,
     /// (state sequence when applied, trade), oldest first.
     pub trades: imbl::Vector<(u64, crate::facts::PublicTrade)>,
 }
-impl PublicTradeBridge {
+impl PublicPrints {
     /// Trades kept at most; older ones leave and move `from_sequence` up.
     pub const CAPACITY: usize = 8192;
     fn restart(&mut self, from_sequence: u64) {
         self.from_sequence = from_sequence;
-        self.prior_receive_ns = None;
         self.trades.clear();
     }
     fn record(&mut self, sequence: u64, trade: &crate::facts::PublicTrade) {
-        if self.trades.len() >= Self::CAPACITY
-            && let Some((dropped, old)) = self.trades.pop_front()
-        {
-            self.from_sequence = dropped.saturating_add(1);
-            self.prior_receive_ns = Some(old.receive_ns);
-        }
+        if self.trades.len() >= Self::CAPACITY { self.trades.pop_front(); }
         self.trades.push_back((sequence, trade.clone()));
     }
-    /// Whether every trade applied at or after state sequence `cut` is kept.
-    pub fn covers(&self, cut: u64) -> bool {
-        self.from_sequence <= cut
-    }
-    /// Receipt clock of the last trade accepted before `cut`, and the trades
-    /// applied at or after it. None when `cut` is no longer covered.
-    fn since(&self, cut: u64) -> Option<(Option<u64>, impl Iterator<Item = &crate::facts::PublicTrade>)> {
-        if !self.covers(cut) {
-            return None;
-        }
-        let split = self.trades.iter().take_while(|(sequence, _)| *sequence < cut).count();
-        let prior = match split {
-            0 => self.prior_receive_ns,
-            n => self.trades.get(n - 1).map(|(_, trade)| trade.receive_ns),
-        };
-        Some((prior, self.trades.iter().skip(split).map(|(_, trade)| trade)))
+    pub fn unchanged_since(&self, cut: u64) -> bool {
+        self.from_sequence <= cut && self.trades.back().is_none_or(|(seq, _)| *seq < cut)
     }
 }
 /// A retired epoch's public memory and the basis it is bound to.
@@ -829,10 +798,7 @@ pub struct SafeExit {
 /// the model of a switch `M`, the decision record `D`, the raw service
 /// response `R` and the evidence frame `F`. `Event` is the enum with the
 /// values themselves; the same definition with a placeholder in their
-/// place (`ShellEvent`) gives the text around them in the record, and with
-/// the frame in its journal form it reads evidence records back
-/// (`JournaledEvidence`). One definition of the tags, fields and their
-/// serde attributes serves all three.
+/// place gives the surrounding text used by the encoder.
 pub type Event = EventOf<Arc<ControlSnapshot>, Arc<Model>, Arc<DecisionRecord>, Arc<str>, Arc<crate::input::Frame>>;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum EventOf<C, M, D, R, F> {
@@ -886,7 +852,7 @@ pub enum EventOf<C, M, D, R, F> {
     /// Transport evidence only. Never an execution, order ACK or health grant.
     StreamRoundTrip { private: bool, ns: u64 },
     /// A successful, timely account read on the actual order-entry socket.
-    /// The timing and completion share a WAL record, so replay cannot count
+    /// The timing and completion share a WAL record, so processing cannot count
     /// a raw, abandoned or already resolved response as a clock sample.
     WsAccountAnswered {
         id: u64,
@@ -898,10 +864,6 @@ pub enum EventOf<C, M, D, R, F> {
     ServiceResult {
         id: u64,
         evidence_hash: Option<String>,
-    },
-    Initialize {
-        state_version: u32,
-        config: Box<Config>,
     },
     /// Opaque adapter/environment/deployment identity, immutable for this WAL.
     BindAdapter {
@@ -970,9 +932,7 @@ pub enum EventOf<C, M, D, R, F> {
     },
     /// Install a released model (market law, execution law, support): a new
     /// model epoch. `memory_cut` is the state sequence of the Core cut the
-    /// model's memory initialization is bound to; the accepted trades
-    /// applied since are replayed into that memory. Without it the market
-    /// state is formed from rest at `now_ns`.
+    /// model memory must still describe the latest accepted trade.
     InstallModel {
         model: M,
         now_ns: u64,
@@ -1190,7 +1150,7 @@ pub enum EventOf<C, M, D, R, F> {
         now_ns: u64,
         expires_ns: u64,
     },
-    Restart,
+    BeginSession,
     /// New statistical origin for a fenced primary. Preserve the execution
     /// epoch while orders, terminal reports or commands are outstanding.
     BeginWarmup,
@@ -1507,13 +1467,6 @@ struct IdentityWatermarks {
     order: u64,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LearningOrigin {
-    ids: IdentityWatermarks,
-    awaiting_retirement: bool,
-}
-
 impl IdentityWatermarks {
     fn note(&mut self, command: &Command) {
         self.command = self.command.max(command.id);
@@ -1542,190 +1495,110 @@ struct ExecutionInputs {
     lot: i64,
 }
 
-/// Runtime estimators have no payload at the final settled cut. In
-/// particular their internal schemas must never be read to reopen that cut.
-/// An active checkpoint always carries the full estimator, even if empty.
-#[derive(Debug, Clone, Default)]
-pub struct Rebuildable<T> {
-    value: T,
-    retired: bool,
-}
-
-impl<T> std::ops::Deref for Rebuildable<T> {
-    type Target = T;
-    fn deref(&self) -> &T { &self.value }
-}
-impl<T> std::ops::DerefMut for Rebuildable<T> {
-    fn deref_mut(&mut self) -> &mut T {
-        self.retired = false;
-        &mut self.value
-    }
-}
-impl<T: Serialize> Serialize for Rebuildable<T> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        if self.retired { serializer.serialize_none() } else { self.value.serialize(serializer) }
-    }
-}
-fn read_estimator<'de, D, T>(decoder: D) -> std::result::Result<Rebuildable<T>, D::Error>
-where D: serde::Deserializer<'de>, T: Deserialize<'de> + Default {
-    Ok(match Option::<T>::deserialize(decoder)? {
-        Some(value) => Rebuildable { value, retired: false },
-        None => Rebuildable { value: T::default(), retired: true },
-    })
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug,Clone)]
 pub struct State {
     /// Cleared by every subsequent mutation, including restart.
-    #[serde(deserialize_with = "crate::required_option")]
     pub service_stop: Option<ServiceStop>,
-    /// Consumed from the final record of the preceding run by Restart.
-    #[serde(deserialize_with = "crate::required_option")]
+    /// Consumed from the final record of the preceding run by BeginSession.
     pub previous_service_stop: Option<ServiceStop>,
     /// The identity of the running service (`Event::ServiceIdentity`).
-    #[serde(deserialize_with = "crate::required_option")]
     pub service_identity: Option<ServiceIdentity>,
     pub source_epochs: BTreeMap<String, u64>,
     pub public_sources: imbl::OrdMap<String, crate::input::PublicCursor>,
-    #[serde(deserialize_with = "crate::required_option")]
     pub funding_forecast: Option<crate::facts::FundingForecast>,
-    #[serde(deserialize_with = "crate::required_option")]
     pub funding_history: Option<crate::facts::FundingHistory>,
     pub authority_sources: BTreeMap<String, crate::input::AuthorityObservation>,
     pub authority_faults: BTreeMap<String, String>,
-    #[serde(deserialize_with = "crate::required_option")]
     pub reference_price: Option<crate::facts::OfficialMark>,
-    #[serde(deserialize_with = "crate::required_option")]
     pub official_mark: Option<crate::facts::OfficialMark>,
     pub last_service_id: u64,
-    #[serde(deserialize_with = "crate::required_option")]
     pub model_fault: Option<String>,
     /// Why filtering/decisions are unavailable; no elapsed wait clears this.
-    #[serde(deserialize_with = "crate::required_option")]
     pub model_unavailable: Option<String>,
     /// Trained market law authenticated before retiring the prior basis.
-    #[serde(deserialize_with = "crate::required_option")]
     pub replacement_market: Option<ReplacementMarket>,
     /// Durable count of available -> unavailable transitions in this WAL.
     pub model_outages: u64,
     /// Clock the installed model's market state was formed at.
-    #[serde(deserialize_with = "crate::required_option")]
     pub model_since_ns: Option<u64>,
     pub services: imbl::OrdMap<u64, crate::service::Record>,
-    #[serde(deserialize_with = "crate::required_option")]
     pub adapter_binding: Option<String>,
     /// Shared: Core copies its state for every transaction and the
     /// configuration changes only when the contract is replaced.
     pub config: Arc<Config>,
-    #[serde(skip)]
     contract_identity: OnceLock<String>,
-    #[serde(skip)]
     authorization_identity: OnceLock<String>,
-    #[serde(skip)]
     complete_mandate: OnceLock<std::result::Result<(), String>>,
     pub ledger: Ledger,
     pub book: crate::facts::Book,
     pub orders: imbl::OrdMap<u64, ManagedOrder>,
-    #[serde(skip)]
     order_indexes: OnceLock<OrderIndexes>,
-    #[serde(skip)]
     own_displayed: OnceLock<Result<OwnDisplayedIndex>>,
-    #[serde(skip)]
     execution_signature_cache: OnceLock<std::result::Result<String, String>>,
-    #[serde(skip)]
     economic_observation_cache: OnceLock<(usize, std::result::Result<String, String>)>,
-    #[serde(skip)]
     working_transition_cut_cache: OnceLock<Result<String>>,
-    #[serde(skip)]
     maker_funding: MakerFunding,
     terminal_reports: imbl::OrdMap<u64, TerminalReport>,
     settled_reports: crate::ledger::cold::Index<u64, TerminalReport>,
-    #[serde(skip)]
     settled_native_terminals: Vec<SettledNativeTerminal>,
-    #[serde(skip)]
     unsettled_terminal_ids: OnceLock<imbl::OrdSet<u64>>,
     pub commands: imbl::OrdMap<u64, Intent>,
     identity_watermarks: IdentityWatermarks,
     /// Exclusive ID bounds at BeginWarmup, independent of ledger retention.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    learning_origin: Option<LearningOrigin>,
-    /// Derived from the durable command table. A decoded checkpoint rebuilds it once.
-    #[serde(skip)]
+    learning_origin: Option<IdentityWatermarks>,
     pending_command_index: OnceLock<PendingCommandIndex>,
-    #[serde(deserialize_with = "crate::required_option")]
     pub health: Option<AccountHealth>,
-    #[serde(deserialize_with = "crate::required_option")]
     pub system_health: Option<crate::health::SystemHealth>,
     /// WAL-ordered budget for new K8 samples. None: no budget granted yet,
     /// sampling paused.
-    #[serde(deserialize_with = "crate::required_option")]
     calibration_index_budget: Option<u32>,
     /// The installed released model (final design §10): shared, immutable.
-    #[serde(deserialize_with = "crate::required_option")]
     pub model: Option<Arc<Model>>,
     /// The public market state under the installed model: analytic Hawkes
     /// memory, covariates and coverage (`MarketState::apply`).
-    #[serde(deserialize_with = "crate::required_option")]
     pub market: Option<Arc<MarketState>>,
-    #[serde(skip)]
     market_inputs: Option<MarketInputs>,
     /// The conditional execution belief over own orders (`ExecutionBelief::condition`).
-    #[serde(deserialize_with = "read_estimator")]
-    pub execution: Rebuildable<ExecutionBelief>,
-    #[serde(skip)]
+    pub execution: ExecutionBelief,
     execution_inputs: Option<ExecutionInputs>,
     /// The immutable control snapshot the decisions read (final design §11).
-    #[serde(deserialize_with = "crate::required_option")]
     pub control: Option<Arc<ControlSnapshot>>,
     model_cuts_verified: bool,
     control_cuts_verified: bool,
     /// Public training and scoring cuts from the latest verified installation.
     /// They are retained independently of the active model and control rights.
-    #[serde(deserialize_with = "crate::required_option")]
     market_cut_receipt: Option<MarketCutReceipt>,
     /// The preceding receipt, kept during the handoff between model publications.
-    #[serde(deserialize_with = "crate::required_option")]
     previous_market_cut_receipt: Option<MarketCutReceipt>,
     /// Publication time of the most recently withdrawn control snapshot.
-    #[serde(deserialize_with = "crate::required_option")]
     control_withdrawn_through_ns: Option<u64>,
     /// The last committed decision and the review it is held to.
-    #[serde(deserialize_with = "crate::required_option")]
     pub last_decision: Option<Arc<DecisionRecord>>,
-    /// Coordinates only, rebuilt on a live scan. No checkpoint or WAL warm start.
-    #[serde(skip)]
     quote_seed: [Option<(i64, i64)>; 2],
     // Process-local empirical write clocks, including the WAL barrier.
-    #[serde(skip)]
     delivery: Arc<Delivery>,
-    #[serde(skip)]
     pair_withdrawals: BTreeMap<String,u64>,
     /// The analytic Hawkes memory of a retired epoch, kept for the next
     /// model whose exponential basis, mark maps and channel identities are
     /// the same (final design §11): only the baseline, excitation weights or
     /// mark law changed, so the memory is reused and no warm-up is repeated.
-    #[serde(deserialize_with = "crate::required_option")]
     pub carried_memory: Option<CarriedMemory>,
     /// Accepted public trades since the last history origin. Retained
     /// across covered basis changes, with an explicit evicted prefix.
-    pub public_trade_bridge: PublicTradeBridge,
+    pub public_prints: PublicPrints,
     /// Configured protective cancel lifetime, committed before evaluating actions.
     pub feedback_cancel_ttl_ns: u64,
     /// Durable cancel obligation retained across receipts and process restart.
-    #[serde(deserialize_with = "crate::required_option")]
     pub protective_cancel_ttl_ns: Option<u64>,
     /// Live diagnostics only. Never used for authorization or recovery.
-    #[serde(skip)]
     pub protection_reason: Option<String>,
     /// Model epochs installed on this journal (`InstallModel`).
     pub model_epoch: u64,
     /// The Core WAL record (journal sequence and chain hash) of the
     /// `InstallModel` or `SwitchModel` that installed the current model:
     /// the decision's Model epoch (`EpochTrace::model_install`). Bound by
-    /// the writer and by replay once that record joined the chain; cleared
+    /// the writer once that record joined the chain; cleared
     /// with the model.
-    #[serde(deserialize_with = "crate::required_option")]
     pub model_install: Option<crate::control::model::Watermark>,
     pub safety: crate::safety::Safety,
     /// The venue sweep of the current stop (final design §13.2: freeze new
@@ -1738,18 +1611,13 @@ pub struct State {
     pub clock_ns: u64,
     pub source_sequences: imbl::OrdMap<String, (u64, String)>,
     pub source_receive_ns: imbl::OrdMap<String, u64>,
-    #[serde(deserialize_with = "crate::required_option")]
     pub recovery: Option<crate::recovery::Report>,
-    #[serde(deserialize_with = "crate::required_option")]
     pub handback_sequence: Option<u64>,
-    #[serde(deserialize_with = "crate::required_option")]
     pub operating_opening: Option<OperatingOpening>,
     pub operating_ledger: crate::operating_ledger::OperatingLedger,
     pub transport_evidence: imbl::OrdMap<u64, String>,
     pub requests: crate::request_budget::ManagedRequests,
-    #[serde(deserialize_with = "crate::required_option")]
     pub last_public_trade: Option<crate::facts::PublicTrade>,
-    #[serde(deserialize_with = "crate::required_option")]
     pub last_ticker: Option<crate::facts::Ticker>,
     /// The ledger position agreed with a complete account snapshot and no
     /// trip, timeout, restart or rule change has cast doubt on it since.
@@ -1762,8 +1630,7 @@ pub struct State {
     // Independent high-water marks for non-RPI (or unclassified) prints.
     // An unrelated later print must not clear an earlier side's uncertainty.
     service_through_ms: [Option<u64>; 2],
-    #[serde(deserialize_with = "read_estimator")]
-    pub(crate) surface: Rebuildable<crate::control::surface::Surface>,
+    pub(crate) surface: crate::control::surface::Surface,
 }
 /// The release and approved configuration a service run declared at start.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1800,7 +1667,7 @@ pub struct OperatingOpening {
     pub marked_position_18: i128,
     /// The venue's account at the same reconciliation, item by item.
     pub venue: VenueReconciliation,
-    /// Assigned from the committed reconciliation frame, including on replay.
+    /// Assigned from the committed reconciliation frame.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wal_anchor: Option<OperatingWalAnchor>,
 }
@@ -2181,12 +2048,6 @@ mod event_reducer;
 /// See `Engine::set_before_fact`.
 pub type BeforeFact = Arc<dyn Fn() + Send + Sync>;
 
-enum CommitMode {
-    GroupHead,
-    Standard,
-    AsyncAttempt,
-}
-
 /// A value an event embeds whole, with its journal JSON: the one way a
 /// large value reaches the Core with its encoding done elsewhere. Whoever
 /// produces the value (the learning thread its model and control snapshot,
@@ -2234,52 +2095,24 @@ impl<T: ?Sized> Encoded<T> {
     }
 }
 
-type PublicationHashes = BTreeMap<u64, [u8; 32]>;
-
-struct PublicationVerification {
-    cuts: PublicationHashes,
-    cancelled: Arc<AtomicBool>,
-    worker: std::thread::JoinHandle<Result<()>>,
-}
-
-/// Frames after the newest checkpoint that a recovery bound check has
-/// authenticated: where they end and how many there are.
-#[derive(Clone, Debug)]
-pub struct RecoveryBound {
-    checkpoint: Option<(PathBuf, crate::checkpoint::FileStamp)>,
-    position: crate::journal::ReadPosition,
-    cut: (u64, [u8; 32]),
-    records: usize,
-}
+mod account;
 
 pub struct Engine {
     state: Arc<State>,
     journal: Journal,
-    /// Group commit for observation records (see `Engine::deferrable`).
-    group: bool,
-    /// Segment 0 of the core journal; checkpoints live next to it.
-    path: PathBuf,
-    checkpoints: Option<CheckpointPolicy>,
-    /// Checkpoints known to continue this chain, oldest first: the one resume
-    /// started from and every one written since.
-    verified: Vec<VerifiedCheckpoint>,
-    /// Journal head sequence and appended bytes at the last checkpoint.
-    since: (u64, u64),
+    handback: Option<crate::control::model::Watermark>,
     /// Commands handed to the venue since this process started (each a real
     /// send attempt; observability only, never journaled).
     taken_commands: u64,
     /// Journal sequence, state sequence after it and chain hash of the
     /// recent records, oldest first (never journaled).
     appended: std::collections::VecDeque<(u64, u64, [u8; 32])>,
-    publication_verification: Option<PublicationVerification>,
-    verified_publication_cuts: PublicationHashes,
     /// Called before any record other than an observation is applied
     /// (`set_before_fact`; never journaled).
     before_fact: Option<BeforeFact>,
     /// In-process learning: sees every accepted record once, in WAL order,
     /// with the states before and after it (never journaled).
     observer: Option<CommitObserver>,
-    checkpoint_requested: bool,
 }
 /// The single writer's learning entry (final design §1): every accepted
 /// record with its chain position and the state it produced, once and in
@@ -2288,200 +2121,17 @@ pub struct Engine {
 /// learning work on this thread.
 type CommitObserver = Box<dyn FnMut(u64, [u8; 32], Event, &Arc<State>) + Send>;
 
-/// When the engine writes kernel checkpoints and how many it keeps.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CheckpointPolicy {
-    /// Checkpoint once this many records follow the last one.
-    pub every_records: u64,
-    /// Checkpoint once this many journal bytes follow the last one.
-    pub every_bytes: u64,
-    /// Verified checkpoints kept; journal segments are reclaimed only once
-    /// this many exist, and only those the oldest kept one covers.
-    pub retained: usize,
-    /// Largest checkpoint file written; a larger state is not checkpointed
-    /// (the journal then grows toward its budget, fail-safe). Checkpoint
-    /// files count against the journal byte budget.
-    pub maximum_bytes: u64,
-}
-impl CheckpointPolicy {
-    pub fn validate(&self) -> Result<()> {
-        if self.every_records == 0 || self.every_bytes == 0 || self.retained == 0 {
-            return Err("checkpoint interval and retention must be positive".into());
-        }
-        if self.maximum_bytes == 0 || self.maximum_bytes > crate::checkpoint::MAXIMUM_BYTES {
-            return Err("checkpoint size bound must be positive and at most 1 GiB".into());
-        }
-        Ok(())
-    }
-    /// Checkpoint bytes beside the journal at most: the retained ones, one
-    /// more until the oldest is removed, and the temporary file of a write.
-    pub fn resident_bytes(&self) -> u64 {
-        (self.retained as u64)
-            .saturating_add(2)
-            .saturating_mul(self.maximum_bytes)
-    }
-}
-/// A durable checkpoint and what it let the engine retire.
-#[derive(Debug, Clone, Serialize)]
-pub struct CheckpointReport {
-    pub sequence: u64,
-    pub path: PathBuf,
-    pub bytes: u64,
-    /// Older checkpoints deleted.
-    pub removed: Vec<PathBuf>,
-    /// Inclusive sequence permitted by Core recovery and the consumers.
-    pub reclaim_through: Option<u64>,
-    pub first_retained_sequence: u64,
-    pub retained_sealed_segments: usize,
-    pub wal_budget_used_bytes: u64,
-    /// Core journal segments deleted after all recovery dependencies advanced.
-    pub reclaimed: Vec<PathBuf>,
-    /// Temporary files of interrupted checkpoint writes deleted first.
-    pub removed_temporaries: Vec<PathBuf>,
-}
-/// The state of a checkpoint the single writer has begun
-/// (`Engine::checkpoint_begin`), to be encoded and written off it.
-pub struct CheckpointWork {
-    state: Arc<State>,
-    sequence: u64,
-    hash: [u8; 32],
-    wal_position: crate::journal::ReadPosition,
-    journal: PathBuf,
-    maximum_bytes: Option<u64>,
-    retained: Vec<VerifiedCheckpoint>,
-    removed_temporaries: Vec<PathBuf>,
-}
-/// Verified compact file roots. Comparing each logical root allows activity
-/// on one ledger to continue while an unchanged index retires its old file.
-pub struct CheckpointArchives {
-    trades: crate::ledger::cold::Index<u64, crate::ledger::Trade>,
-    cash: crate::ledger::cold::Index<String, (i128, i128, bool)>,
-    reports: crate::ledger::cold::Index<u64, TerminalReport>,
-}
-
-impl CheckpointArchives {
-    /// Only three immutable file handles and roots, independent of ledger size.
-    pub fn capture(state: &State) -> Self {
-        Self {
-            trades: state.ledger.archived_trades.clone(),
-            cash: state.ledger.archived_cash.clone(),
-            reports: state.settled_reports.clone(),
-        }
-    }
-
-    pub(crate) fn from_state(state: State) -> Self {
-        Self {
-            trades: state.ledger.archived_trades,
-            cash: state.ledger.archived_cash,
-            reports: state.settled_reports,
-        }
-    }
-
-    fn install(self, state: &mut State) {
-        state.ledger.archived_trades.adopt_if_unchanged(self.trades);
-        state.ledger.archived_cash.adopt_if_unchanged(self.cash);
-        state.settled_reports.adopt_if_unchanged(self.reports);
-    }
-}
-
-/// A checkpoint file written by `CheckpointWork::write`, for
-/// `Engine::checkpoint_finish`.
-pub struct CheckpointFile {
-    sequence: u64,
-    path: PathBuf,
-    bytes: u64,
-    archives: CheckpointArchives,
-    checked: CheckpointAnchor,
-    checked_retained: Vec<(u64, crate::checkpoint::FileStamp)>,
-    removed_temporaries: Vec<PathBuf>,
-}
-impl CheckpointFile {
-    /// Only the optional in-process compaction follows the writer. Neither
-    /// the durable checkpoint cut nor the WAL anchor moves with it.
-    pub fn catch_up_archives(&mut self, latest: CheckpointArchives) -> Result<()> {
-        let trades = self.archives.trades.catch_up(&latest.trades);
-        let cash = self.archives.cash.catch_up(&latest.cash);
-        let reports = self.archives.reports.catch_up(&latest.reports);
-        trades.and(cash).and(reports)
-    }
-}
-#[derive(Clone)]
-struct VerifiedCheckpoint {
-    sequence: u64,
-    path: PathBuf,
-    checked: Option<CheckpointAnchor>,
-}
-#[derive(Clone, Copy)]
-struct CheckpointAnchor {
-    stamp: crate::checkpoint::FileStamp,
-    position: crate::journal::ReadPosition,
-    hash: [u8; 32],
-}
-impl CheckpointWork {
-    /// Encodes the state, verifies that it reads back as itself, and writes
-    /// it durably as the checkpoint of its journal. Touches no kernel state.
-    /// The cut this checkpoint is taken at.
-    pub fn cut(&self) -> (u64, [u8; 32]) {
-        (self.sequence, self.hash)
-    }
-    pub fn write(self) -> Result<CheckpointFile> {
-        let (path, bytes, stamp, archives) = crate::checkpoint::write_state(
-            &self.journal,
-            &self.state,
-            self.sequence,
-            self.hash,
-            Some(self.wal_position),
-            self.maximum_bytes,
-        )?;
-        let mut checked_retained = Vec::new();
-        for checkpoint in self.retained {
-            if let Some(anchor) = checkpoint.checked {
-                crate::checkpoint::verify_retained_file(&checkpoint.path, anchor.stamp)?;
-                checked_retained.push((checkpoint.sequence, anchor.stamp));
-            }
-        }
-        Ok(CheckpointFile {
-            sequence: self.sequence,
-            path,
-            bytes,
-            archives,
-            checked: CheckpointAnchor { stamp, position: self.wal_position, hash: self.hash },
-            checked_retained,
-            removed_temporaries: self.removed_temporaries,
-        })
-    }
-}
-/// How a resume rebuilt the kernel state.
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct ResumeOrigin {
-    /// Journal sequence of the checkpoint resumed from; None: full replay.
-    pub checkpoint: Option<u64>,
-    /// Temporary files of interrupted checkpoint writes deleted.
-    pub removed_temporaries: Vec<PathBuf>,
-    /// Journal records applied on top of the checkpoint (or from scratch).
-    pub replayed: u64,
-}
-pub struct Resumed {
-    pub engine: Engine,
-    pub repaired: Option<TornTail>,
-    pub origin: ResumeOrigin,
-}
-/// Integrity of the retained journal frames and stored checkpoint anchors.
 #[derive(Debug, Clone, Serialize)]
 pub struct ChainReport {
+    pub certified_stop: bool,
     pub head_sequence: u64,
     pub head_sha256: String,
     pub instrument: String,
-    pub gap: Option<crate::journal::Gap>,
-    pub torn_tail: Option<TornTail>,
-    pub checkpoints: Vec<(PathBuf, std::result::Result<(), String>)>,
 }
 /// Payload form of `event` in the current journal. The encoding omits
 /// from an evidence frame what the state it is applied to or the frame itself
 /// already says: the identity (always the configured one, or the event is
 /// refused), absent options, and receive times equal to the frame's.
-/// `unwire` restores each from the same state, so replay sees the event.
 /// Where an embedded value goes in a record: a string no field of an event
 /// can hold, numbered in the order the values follow each other.
 #[derive(Debug, Clone, Copy)]
@@ -2569,7 +2219,7 @@ fn wire<'a>(shell_text: &'a mut String, event: &Event, values: &[&'a str]) -> Re
 /// identity is left out when it is the configured one (anything else is
 /// refused when the frame is applied), the wall time when it equals the
 /// receive time, the venue time when there is none.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 struct JournalFrame<'a> {
     run_id: std::borrow::Cow<'a, str>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2605,175 +2255,7 @@ impl<'a> JournalFrame<'a> {
             facts: Cow::Borrowed(facts),
         }
     }
-    /// The frame, given the state its record was applied to.
-    fn restore(self, state: Option<&State>) -> Result<crate::input::Frame> {
-        let Self {
-            run_id, identity, source, epoch, sequence, receive_ns, wall_time_ns, exchange_time_ns, evidence_hash, facts,
-        } = self;
-        Ok(crate::input::Frame {
-            run_id: run_id.into_owned(),
-            identity: match identity {
-                Some(identity) => identity.into_owned(),
-                None => state.ok_or("core journal missing initialization")?.config.contract.identity.clone(),
-            },
-            source: source.into_owned(),
-            epoch,
-            sequence,
-            receive_ns,
-            wall_time_ns: wall_time_ns.unwrap_or(receive_ns),
-            exchange_time_ns,
-            evidence_hash: evidence_hash.into_owned(),
-            facts: facts.into_owned(),
-        })
-    }
 }
-/// An evidence record as it is read: the event with its frame in journal
-/// form. No other embedded value occurs in the two evidence variants.
-type JournaledEvidence = EventOf<
-    serde::de::IgnoredAny, serde::de::IgnoredAny, serde::de::IgnoredAny, serde::de::IgnoredAny, JournalFrame<'static>,
->;
-/// The tag of `shell` in a record.
-fn record_tag(shell: &ShellEvent) -> Result<String> {
-    let text = serde_json::to_string(shell).map_err(|e| e.to_string())?;
-    Ok(text.split('"').nth(1).ok_or("event without a tag")?.to_owned())
-}
-/// Whether `payload` is an evidence record: its tag is one of the two the
-/// evidence variants serialize under.
-fn evidence_record(payload: &serde_json::Value) -> bool {
-    static TAGS: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
-        [
-            EventOf::EvidenceFrame(Slot(0)),
-            EventOf::EvidenceApplied { frame: Slot(0), applied_ns: 0, public_transport: false },
-        ]
-        .iter()
-        .filter_map(|shell| record_tag(shell).ok())
-        .collect()
-    });
-    payload.as_object().is_some_and(|object| {
-        object.len() == 1 && object.keys().next().is_some_and(|tag| TAGS.contains(tag))
-    })
-}
-/// A record read from the journal, before the state it was applied to
-/// restores what its frame leaves out.
-enum Journaled {
-    Event(Event),
-    Evidence(JournaledEvidence),
-}
-impl Journaled {
-    fn decode(payload: serde_json::Value) -> Result<Self> {
-        if evidence_record(&payload) {
-            serde_json::from_value(payload).map(Self::Evidence).map_err(|e| e.to_string())
-        } else {
-            serde_json::from_value(payload).map(Self::Event).map_err(|e| e.to_string())
-        }
-    }
-    /// The frame's identity was left out: the event depends on the
-    /// identity configured in the state it is restored under.
-    fn identity_elided(&self) -> bool {
-        match self {
-            Self::Evidence(EventOf::EvidenceFrame(frame) | EventOf::EvidenceApplied { frame, .. }) => {
-                frame.identity.is_none()
-            }
-            _ => false,
-        }
-    }
-    fn restore(self, state: Option<&State>) -> Result<Event> {
-        match self {
-            Self::Event(event) => Ok(event),
-            Self::Evidence(EventOf::EvidenceFrame(frame)) => Ok(Event::EvidenceFrame(Arc::new(frame.restore(state)?))),
-            Self::Evidence(EventOf::EvidenceApplied { frame, applied_ns, public_transport }) => {
-                Ok(Event::EvidenceApplied { frame: Arc::new(frame.restore(state)?), applied_ns, public_transport })
-            }
-            Self::Evidence(_) => Err("evidence record holds another event".into()),
-        }
-    }
-}
-/// Inverse of `wire`, given the state the event was applied to.
-fn unwire(state: Option<&State>, payload: serde_json::Value) -> Result<Event> {
-    Journaled::decode(payload)?.restore(state)
-}
-
-/// Process-local reuse of decoded events. The reader must validate every frame
-/// before consulting this cache, and each consumer applies events independently.
-#[derive(Default)]
-pub struct DecodedWalEvents(Mutex<DecodedWalWindow>);
-
-#[derive(Default)]
-struct DecodedWalWindow {
-    frames: HashMap<[u8; 32], DecodedWalFrame>,
-    order: VecDeque<[u8; 32]>,
-    wire_bytes: usize,
-}
-
-struct DecodedWalFrame {
-    sequence: u64,
-    previous_hash: [u8; 32],
-    identity: Option<crate::joint::controller::Identity>,
-    event: Arc<Event>,
-    wire_bytes: usize,
-}
-
-impl DecodedWalEvents {
-    fn lookup(&self, state: Option<&State>, hash: [u8; 32]) -> Option<(u64, [u8; 32], Arc<Event>)> {
-        let window = self.0.lock().ok()?;
-        let frame = window.frames.get(&hash)?;
-        if let Some(identity) = &frame.identity
-            && state.map(|state| &state.config.contract.identity) != Some(identity)
-        {
-            return None;
-        }
-        Some((frame.sequence, frame.previous_hash, Arc::clone(&frame.event)))
-    }
-
-    fn decode(&self, state: Option<&State>, record: &mut crate::journal::Record, wire_bytes: usize) -> Result<Arc<Event>> {
-        const MAXIMUM_WIRE_BYTES: usize = 4 * 1024 * 1024;
-        const MAXIMUM_FRAMES: usize = 4096;
-        let payload = std::mem::take(&mut record.payload);
-        if wire_bytes > MAXIMUM_WIRE_BYTES || wire_bytes == 0 {
-            return unwire(state, payload).map(Arc::new);
-        }
-        let key = record.frame_hash;
-        // A frame decoded before under the same configured identity (or
-        // under none, when its record carries its own) is the same event.
-        let configured = state.map(|state| &state.config.contract.identity);
-        if let Ok(window) = self.0.lock()
-            && let Some(frame) = window.frames.get(&key)
-            && frame.identity.as_ref().is_none_or(|identity| Some(identity) == configured)
-        {
-            return Ok(Arc::clone(&frame.event));
-        }
-        let journaled = Journaled::decode(payload)?;
-        let identity = if journaled.identity_elided() {
-            Some(configured.ok_or("core journal missing initialization")?)
-        } else {
-            None
-        };
-        let event = Arc::new(journaled.restore(state)?);
-        let Ok(mut window) = self.0.lock() else {
-            return Ok(event);
-        };
-        if window.frames.contains_key(&key) {
-            return Ok(event);
-        }
-        while window.frames.len() >= MAXIMUM_FRAMES || window.wire_bytes + wire_bytes > MAXIMUM_WIRE_BYTES {
-            let oldest = window.order.pop_front().expect("nonempty decoded WAL window");
-            let removed = window.frames.remove(&oldest).expect("decoded WAL frame is indexed");
-            window.wire_bytes -= removed.wire_bytes;
-        }
-        window.order.push_back(key);
-        window.wire_bytes += wire_bytes;
-        window.frames.insert(key, DecodedWalFrame {
-            sequence: record.sequence,
-            previous_hash: record.previous_hash,
-            identity: identity.cloned(),
-            event: Arc::clone(&event),
-            wire_bytes,
-        });
-        Ok(event)
-    }
-}
-
-
 
 pub fn model_publication_cuts(model: &Model) -> Vec<&crate::control::model::Watermark> {
     let mut cuts = vec![&model.built_through, &model.market.trained_through, &model.execution.evidence.through];
@@ -2813,15 +2295,6 @@ fn publication_cuts(event: &Event) -> Vec<&crate::control::model::Watermark> {
     }
 }
 
-fn publication_verification(event: &Event) -> bool {
-    match event {
-        Event::InstallModel { cuts_verified, .. }
-        | Event::InstallControl { cuts_verified, .. }
-        | Event::SwitchModel { cuts_verified, .. } => *cuts_verified,
-        _ => false,
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MarketCutReceipt {
@@ -2851,7 +2324,7 @@ impl MarketCutReceipt {
 
 
 /// Only installations committed by a writer that verified the named cuts
-/// carry provenance forward across a checkpoint or WAL reclamation.
+/// carry provenance forward after the bounded cut index advances.
 fn installed_publication_cuts(state: &State) -> impl Iterator<Item = &crate::control::model::Watermark> {
     state.model.iter().filter(|_| state.model_cuts_verified)
         .flat_map(|model| model_publication_cuts(model))
@@ -2877,49 +2350,6 @@ fn installed_publication_hashes(state: &State) -> Result<BTreeMap<u64, [u8; 32]>
     Ok(cuts)
 }
 
-/// Verify requested older cuts against a suffix ending at a trusted cut.
-fn verify_retained_cuts(
-    path: &Path,
-    max_record: usize,
-    segments: (u64, u64),
-    anchor: (u64, [u8; 32]),
-    cuts: &PublicationHashes,
-    cancelled: &AtomicBool,
-) -> Result<()> {
-    if cancelled.load(Ordering::Relaxed) {
-        return Err("publication WAL verification superseded".into());
-    }
-    let reader = Journal::reader_for_verification(path, max_record, segments)?;
-    verify_cut_chain(reader, anchor, cuts, cancelled)
-}
-
-fn verify_cut_chain(
-    mut reader: crate::journal::RecordReader,
-    anchor: (u64, [u8; 32]),
-    cuts: &PublicationHashes,
-    cancelled: &AtomicBool,
-) -> Result<()> {
-    let mut unmatched = cuts.iter().peekable();
-    while !cancelled.load(Ordering::Relaxed) && let Some(record) = reader.next_cut() {
-        let (sequence, hash) = record?;
-        if let Some((&expected, expected_hash)) = unmatched.peek().copied()
-            && sequence >= expected
-        {
-            if sequence != expected || &hash != expected_hash {
-                return Err("publication cut is outside the verified durable Core WAL".into());
-            }
-            let _ = unmatched.next();
-        }
-        if sequence == anchor.0 {
-            if hash == anchor.1 && unmatched.peek().is_none() {
-                return Ok(());
-            }
-            break;
-        }
-    }
-    Err("publication cut is outside the verified durable Core WAL".into())
-}
-
 fn record_publication_cut(cuts: &mut BTreeMap<u64, [u8; 32]>, sequence: u64, hash: [u8; 32]) -> Result<()> {
     if cuts.insert(sequence, hash).is_some_and(|previous| previous != hash) {
         return Err("publication contains conflicting Core WAL hashes".into());
@@ -2937,18 +2367,15 @@ fn recent_wal_cut(
 
 /// A decision's Core cut against an index of recent (WAL record, state
 /// sequence, chain hash) cuts: the record must name the state the decision
-/// read. `required`: the cut must be in the index (the writer's own recent
-/// cuts); otherwise (replay from a later checkpoint) a cut older than the
-/// index cannot be checked here and is bound by the record's chain.
+/// read. Unknown cuts are refused.
 fn check_decision_cut(
-    cuts: &VecDeque<(u64, u64, [u8; 32])>, record: &DecisionRecord, required: bool,
+    cuts: &VecDeque<(u64, u64, [u8; 32])>, record: &DecisionRecord,
 ) -> Result<()> {
     let cut = &record.epochs.core_cut;
     let hash = crate::journal::parse_hex(&cut.chain_sha256).ok_or("invalid decision Core cut hash")?;
     match recent_wal_cut(cuts, cut.sequence) {
         Some(&(_, state_sequence, actual)) if actual == hash && state_sequence == record.sequence => Ok(()),
         Some(_) => Err("decision Core cut differs from the WAL record of its state".into()),
-        None if !required && cuts.front().is_none_or(|(first, _, _)| cut.sequence < *first) => Ok(()),
         None => Err("decision Core cut is not a recent Core WAL record".into()),
     }
 }
@@ -2960,405 +2387,38 @@ fn installation_memory_watermark(event: &Event) -> Option<(&crate::control::mode
         .map(|through| (through, *memory_cut))
 }
 
-/// Deterministic replay of journal records from genesis or a verified checkpoint.
-struct Replay {
-    /// Checkpoint sequence and chain hash.
-    base: Option<(u64, [u8; 32])>,
-    state: Option<Arc<State>>,
-    expected: u64,
-    linked: bool,
-    replayed: u64,
-    recent_cuts: VecDeque<(u64, u64, [u8; 32])>,
-}
-impl Replay {
-    fn scratch() -> Self {
-        Self {
-            base: None,
-            state: None,
-            expected: 1,
-            linked: true,
-            replayed: 0,
-            recent_cuts: VecDeque::new(),
-        }
-    }
-    fn from(mut checkpoint: crate::checkpoint::Checkpoint) -> Result<Self> {
-        let hash = checkpoint.chain_hash()?;
-        let sequence = checkpoint.header.sequence;
-        checkpoint.state.requests.budget.validate_restored()?;
-        checkpoint.state.book.validate_restored(checkpoint.state.config.contract.units())?;
-        // Runtime lookup indexes are deliberately absent from serialization.
-        // Rebuild and verify them once before any restored value is queried.
-        checkpoint.state.restore_runtime_indexes();
-        if let Some(model) = &checkpoint.state.model {
-            model.validate()?;
-            checkpoint.state.check_model_contract(model)?;
-        }
-        if let Some(control) = &checkpoint.state.control {
-            // Structural identity only. Whether the snapshot still applies at
-            // a later cut (its Funding domain, account lattice) is checked at
-            // every use; a checkpoint taken after it stopped applying is valid.
-            checkpoint.state.check_control_contract(control)?;
-            checkpoint.state.model.as_deref().ok_or("control snapshot without an installed model")?;
-        }
-        Self::anchored(checkpoint.state, (sequence, hash))
-    }
-    fn anchored(state: State, base: (u64, [u8; 32])) -> Result<Self> {
-        let mut replay = Self::scratch();
-        replay.expected = base.0.checked_add(1).ok_or("journal sequence overflow")?;
-        replay.base = Some(base);
-        replay.linked = false;
-        if installed_publication_hashes(&state)?.keys().any(|sequence| *sequence >= base.0) {
-            return Err("checkpoint publication cut does not precede its Core WAL boundary".into());
-        }
-        replay.recent_cuts.push_back((base.0, state.sequence, base.1));
-        replay.state = Some(Arc::new(state));
-        Ok(replay)
-    }
-    /// Apply a record after the checkpoint.
-    fn visit(&mut self, record: &crate::journal::Record) -> Result<()> {
-        if self.covers(record.sequence) {
-            return Ok(());
-        }
-        self.validate_next(record)?;
-        let event = unwire(self.state.as_deref(), record.payload.clone())?;
-        self.apply_decoded(record, &event, None)
-    }
-    fn covers(&self, sequence: u64) -> bool {
-        self.base.is_some_and(|(base, _)| sequence <= base)
-    }
-    fn validate_next(&mut self, record: &crate::journal::Record) -> Result<()> {
-        if let Some((_, hash)) = self.base
-            && !self.linked
-        {
-            if record.previous_hash != hash {
-                return Err(format!(
-                    "record {} does not continue the checkpoint chain hash",
-                    record.sequence
-                ));
-            }
-            self.linked = true;
-        }
-        if record.sequence != self.expected {
-            return Err(format!(
-                "core journal record {} missing (reclaimed without a covering checkpoint)",
-                self.expected
-            ));
-        }
-        Ok(())
-    }
-    fn visit_observed<F>(
-        &mut self,
-        mut record: crate::journal::Record,
-        cached: Option<&Event>,
-        reader: &crate::journal::RecordReader,
-        decoded_events: Option<&DecodedWalEvents>,
-        observes: &impl Fn(&Event) -> bool,
-        visit: &mut F,
-    ) -> Result<()>
-    where
-        F: FnMut(u64, [u8; 32], crate::journal::ReadPosition, &Arc<State>, &Event, &Arc<State>) -> Result<()>,
-    {
-        self.validate_next(&record)?;
-        let shared;
-        let owned;
-        let event = if let Some(cached) = cached {
-            cached
-        } else if let Some(cache) = decoded_events {
-            shared = cache.decode(self.state.as_deref(), &mut record, reader.frame_payload_bytes())?;
-            shared.as_ref()
-        } else {
-            owned = unwire(self.state.as_deref(), std::mem::take(&mut record.payload))?;
-            &owned
-        };
-        let before = if observes(event) { self.state.clone() } else { None };
-        self.apply_decoded(&record, event, before.as_deref())?;
-        if let Some(before) = before.as_ref() {
-            let after = self
-                .state
-                .as_ref()
-                .ok_or("core journal missing initialization")?;
-            visit(
-                record.sequence,
-                reader.head().1,
-                reader.read_position(),
-                before,
-                event,
-                after,
-            )?;
-        }
-        Ok(())
-    }
-    fn apply_decoded(
-        &mut self,
-        record: &crate::journal::Record,
-        event: &Event,
-        observed_before: Option<&State>,
-    ) -> Result<()> {
-        let result = (|| {
-            if let Event::AuthorizeHandback { promoted_sequence } = event
-                && promoted_sequence.checked_add(1) != Some(record.sequence)
-            {
-                return Err("handback does not immediately follow the promoted cut".into());
-            }
-            let cuts = publication_cuts(event);
-            if publication_verification(event) {
-                let known = self.state.as_deref().map(installed_publication_hashes)
-                    .transpose()?.unwrap_or_default();
-                let mut claimed = BTreeMap::new();
-                for cut in cuts {
-                    cut.validate()?;
-                    let hash = crate::journal::parse_hex(&cut.chain_sha256).ok_or("invalid publication chain hash")?;
-                    if cut.sequence >= record.sequence {
-                        return Err("publication cut is not an exact cut of the preceding Core WAL".into());
-                    }
-                    record_publication_cut(&mut claimed, cut.sequence, hash)?;
-                    let recent = recent_wal_cut(&self.recent_cuts, cut.sequence).map(|(_, _, hash)| hash);
-                    if let Some(actual) = recent.or_else(|| known.get(&cut.sequence)) {
-                        if *actual != hash {
-                            return Err("publication cut has a different Core WAL hash".into());
-                        }
-                    }
-                }
-                // The authenticated installation record is the receipt of
-                // the writer's durable-cut validation. Old source records
-                // may have been reclaimed before this replay began.
-            }
-            if let Event::Decision { record, .. } = event {
-                check_decision_cut(&self.recent_cuts, record, false)?;
-            }
-            if publication_verification(event)
-                && let Some((through, memory_cut)) = installation_memory_watermark(event)
-            {
-                let actual = recent_wal_cut(&self.recent_cuts, through.sequence)
-                    .map(|(_, state_sequence, _)| *state_sequence);
-                if memory_cut.is_none() || actual.is_some_and(|value| memory_cut != Some(value)) {
-                    return Err("memory installation cut differs from its Core WAL state".into());
-                }
-            }
-            match (&mut self.state, event) {
-                (
-                    None,
-                    Event::Initialize {
-                        state_version,
-                        config,
-                    },
-                ) => {
-                    if *state_version != STATE_VERSION {
-                        return Err(format!(
-                            "core journal state version {state_version}; expected {STATE_VERSION}"
-                        ));
-                    }
-                    self.state = Some(Arc::new(State::new((**config).clone())?))
-                }
-                (Some(state), event) => {
-                    let state = Arc::make_mut(state);
-                    let projecting = state.operating_opening.is_some()
-                        && state.operating_ledger.closing.is_none();
-                    let owned_before = (projecting && observed_before.is_none()).then(|| state.clone());
-                    state.apply_committed(event)?;
-                    if matches!(event, Event::Reconciliation(_) | Event::ResumeReconciliation(_)) {
-                        state.bind_operating_boundary(record.sequence, record.frame_hash);
-                    }
-                    state.bind_model_install(event, record.sequence, record.frame_hash);
-                    if projecting && let Some(before) = observed_before.or(owned_before.as_ref()) {
-                        state.record_operating_bookings(record.sequence, before, event);
-                    }
-                }
-                _ => return Err("core journal missing initialization".to_string()),
-            }
-            Ok(())
-        })();
-        result?;
-        self.expected += 1;
-        self.replayed += 1;
-        if let Some(state) = &self.state {
-            if self.recent_cuts.len() == Engine::APPENDED_CUTS {
-                self.recent_cuts.pop_front();
-            }
-            self.recent_cuts.push_back((record.sequence, state.sequence, record.frame_hash));
-        }
-        Ok(())
-    }
-    /// The rebuilt state, given the journal head after the last record.
-    fn finish(&mut self, head: (u64, [u8; 32])) -> Result<(State, ResumeOrigin)> {
-        if let Some((sequence, hash)) = self.base
-            && !self.linked
-            && head != (sequence + 1, hash)
-        {
-            return Err("checkpoint is not at the journal chain head".into());
-        }
-        let state = self.state.take().ok_or("empty core journal")?;
-        Ok((
-            Arc::try_unwrap(state).unwrap_or_else(|shared| (*shared).clone()),
-            ResumeOrigin {
-                checkpoint: self.base.map(|b| b.0),
-                replayed: self.replayed,
-                ..ResumeOrigin::default()
-            },
-        ))
-    }
-}
-/// The Core state at its own cut of the committed chain, for a consumer off
-/// the event thread. It advances by exactly the next record: it takes the
-/// writer's state after that record when the writer hands it over, or
-/// applies the record from the durable WAL the way a restart's replay does,
-/// so its state at a cut is the writer's state there and no record is
-/// taken twice or skipped.
+/// A live observer owns one immutable writer cut. It never applies events.
 pub struct Follower {
-    replay: Replay,
+    state: Arc<State>,
     cut: (u64, [u8; 32]),
-    /// Where the last WAL read ended and the record it ended after. Records
-    /// adopted since are skipped by their frame links from there, not read
-    /// again from the first retained frame.
-    position: Option<(crate::journal::ReadPosition, (u64, [u8; 32]))>,
 }
 impl Follower {
-    /// Start from the writer's state at `cut`.
-    pub fn at(state: Arc<State>, cut: (u64, [u8; 32])) -> Result<Self> {
-        Ok(Self { replay: Replay::anchored(Arc::unwrap_or_clone(state), cut)?, cut, position: None })
-    }
-    /// The last record applied and its chain hash.
-    pub fn cut(&self) -> (u64, [u8; 32]) {
-        self.cut
-    }
-    /// The Core state at `cut`.
-    pub fn state(&self) -> Result<&Arc<State>> {
-        self.replay.state.as_ref().ok_or_else(|| "follower holds no Core state".into())
-    }
-    /// Take the writer's own state after the committed record `sequence`,
-    /// whose frame hash is `hash`, if that record is the next one, and
-    /// return the state before it. None: an earlier record is already
-    /// applied, and a later one waits for those between (`read_through`).
-    /// Nothing is applied a second time and no state is copied; the
-    /// follower shares the writer's state until either moves on.
+    pub fn at(state: Arc<State>, cut: (u64, [u8; 32])) -> Self { Self { state, cut } }
+    pub fn cut(&self) -> (u64, [u8; 32]) { self.cut }
+    pub fn state(&self) -> &Arc<State> { &self.state }
     pub fn adopt(&mut self, sequence: u64, hash: [u8; 32], after: Arc<State>) -> Option<Arc<State>> {
-        if Some(sequence) != self.cut.0.checked_add(1) {
-            return None;
-        }
-        let replay = &mut self.replay;
-        if replay.recent_cuts.len() == Engine::APPENDED_CUTS {
-            replay.recent_cuts.pop_front();
-        }
-        replay.recent_cuts.push_back((sequence, after.sequence, hash));
-        replay.expected = sequence + 1;
-        replay.replayed += 1;
-        // The writer appended this record to the follower's own cut.
-        replay.linked = true;
+        if self.cut.0.checked_add(1) != Some(sequence) { return None; }
         self.cut = (sequence, hash);
-        replay.state.replace(after)
-    }
-    /// Apply the durable records after `cut` through `through` from the WAL
-    /// at `path`, visiting each. The follower stands at the last record it
-    /// applied, also when a later one is not on disk yet or no longer
-    /// retained (an error: the caller reads again or starts elsewhere).
-    pub fn read_through<F>(
-        &mut self,
-        path: &Path,
-        max_record: usize,
-        through: u64,
-        decoded_events: &DecodedWalEvents,
-        mut visit: F,
-    ) -> Result<()>
-    where
-        F: FnMut(u64, [u8; 32], &Arc<State>, &Event, &Arc<State>) -> Result<()>,
-    {
-        if through <= self.cut.0 {
-            return Ok(());
-        }
-        // Read-only: an incomplete final frame of the live writer ends the
-        // iteration and the file is left as it is. From where the last read
-        // ended (or, the first time, from the first retained frame) the
-        // frames up to the follower's cut are passed by their links: the
-        // records adopted since that read, each read once.
-        // A bookmark whose record was reclaimed since (the learning
-        // checkpoint may pass it while records are adopted) is not an
-        // error: the follower's own cut is still retained, so the frames up
-        // to it are read from the first retained one, as on the first read.
-        let bookmarked = self.position.and_then(|(position, cut)| {
-            Journal::reader_after_position_with_policy(path, max_record, TailPolicy::RepairTorn, position, cut).ok()
-        });
-        let mut reader = match bookmarked {
-            Some(reader) => reader,
-            None => Journal::reader_with_policy(path, max_record, TailPolicy::RepairTorn)?,
-        };
-        while reader.head().0 <= self.cut.0 {
-            match reader.next_cut() {
-                Some(Ok(_)) => {}
-                Some(Err(reason)) => return Err(reason),
-                None => break,
-            }
-        }
-        // The chain at the follower's cut is the one it stands on.
-        if reader.head() != (self.cut.0 + 1, self.cut.1) {
-            return Err("follower cut is not retained in the Core WAL".into());
-        }
-        self.position = Some((reader.read_position(), self.cut));
-        while let Some(row) = reader.next_cached(|hash| decoded_events.lookup(self.replay.state.as_deref(), hash)) {
-            let (row, cached) = row?;
-            if row.sequence <= self.cut.0 {
-                continue;
-            }
-            if row.sequence > through {
-                break;
-            }
-            let sequence = row.sequence;
-            let mut visited = Ok(());
-            self.replay.visit_observed(
-                row, cached.as_deref(), &reader, Some(decoded_events), &|_| true,
-                &mut |sequence, hash, _, before: &Arc<State>, event: &Event, after: &Arc<State>| {
-                    // The record is applied: the visitor's refusal is the
-                    // consumer's, reported after the cut has moved with it.
-                    visited = visit(sequence, hash, before, event, after);
-                    Ok(())
-                },
-            )?;
-            self.cut = (sequence, reader.head().1);
-            self.position = Some((reader.read_position(), self.cut));
-            visited?;
-            if sequence == through {
-                return Ok(());
-            }
-        }
-        Err(format!("committed history through record {through} is not on disk yet or no longer retained"))
+        Some(std::mem::replace(&mut self.state, after))
     }
 }
+
 impl Engine {
-    fn assemble(
-        state: State,
-        journal: Journal,
-        path: &Path,
-        restored_checkpoint: Option<u64>,
-    ) -> Self {
+    fn assemble(state: State, journal: Journal, handback:Option<crate::control::model::Watermark>) -> Self {
         let (next, hash) = journal.head();
         // Caching is enabled only on Engine-owned immutable snapshots.
         let mut state = state;
         state.maker_funding.0 = Some(OnceLock::new());
         let mut appended = std::collections::VecDeque::new();
-        if next > 1 && journal.durable_head() == (next, hash) {
+        if next > 1 {
             appended.push_back((next - 1, state.sequence, hash));
         }
-        let pending_close = state.operating_ledger.closing.as_ref()
-            .and_then(|close| close.wal_anchor.as_ref())
-            .filter(|anchor| restored_checkpoint.is_none_or(|sequence| sequence < anchor.sequence));
-        let since = (
-            pending_close.map_or(next, |anchor| anchor.sequence),
-            journal.appended_bytes(),
-        );
         Self {
-            state: Arc::new(state),
-            journal,
-            group: false,
-            path: path.to_path_buf(),
-            checkpoints: None,
-            verified: Vec::new(),
-            since,
+            state:Arc::new(state), journal, handback,
             taken_commands: 0,
             appended,
-            publication_verification: None,
-            verified_publication_cuts: BTreeMap::new(),
             observer: None,
             before_fact: None,
-            checkpoint_requested: false,
         }
     }
     /// Recently appended records whose cut an in-process solve may still
@@ -3387,321 +2447,32 @@ impl Engine {
         }))
     }
 
-    /// Last accepted WAL record, including records awaiting group commit.
+    /// Last accepted WAL record, synchronized with its live state.
     pub fn wal_sequence(&self) -> u64 {
         self.journal.head().0.saturating_sub(1)
     }
 
-    /// The last record whose fsync completed.
-    pub fn durable_sequence(&self) -> u64 {
-        self.journal.durable_head().0.saturating_sub(1)
-    }
-    /// One more checkpoint interval of records (`every_bytes`, the most the
-    /// WAL grows before the next chance to reclaim) would reach the budget
-    /// at which a halt is latched: reclaim then goes before any consumer's
-    /// claim on old segments.
-    pub fn wal_reserve_at_stake(&self) -> bool {
-        self.journal.risk_headroom_within(self.checkpoints.map_or(0, |policy| policy.every_bytes))
-    }
-
-    /// Latest durable Core boundary, including only fsync-completed records.
+    /// Current in-memory commit identity, including public observations.
     pub fn committed_watermark(&self) -> (u64, String) {
-        let (next, hash) = self.journal.durable_head();
+        let (next, hash) = self.journal.head();
         (next.saturating_sub(1), crate::journal::hex(&hash))
     }
 
-    pub fn create(path: &Path, config: Config, max_record: usize) -> Result<Self> {
-        let state = State::new(config.clone())?;
-        let mut journal = Journal::create(path, max_record)?;
-        journal.append(&Event::Initialize {
-            state_version: STATE_VERSION,
-            config: Box::new(config),
-        })?;
-        Ok(Self::assemble(state, journal, path, None))
+    pub fn create(path:&Path,config:Config,max_record:usize)->Result<Self> {
+        let state = State::new(config)?;
+        let mut journal = Journal::new(path,max_record,(1,[0;32]));
+        let body = account::encode(&state,None)?;
+        let hash = crate::joint::controller::fingerprint(&state.config)?;
+        let (sequence,hash) = journal.propose(&[&hash])?;
+        journal.accept(sequence,hash,Class::Safety,Some(body))?;
+        Ok(Self::assemble(state,journal,None))
     }
 
-    /// Validate frame hashes and checkpoint bindings in one sequential pass.
-    /// The state machine is never invoked on the journal payloads.
-    pub fn verify_offline(path: &Path, max_record: usize) -> Result<ChainReport> {
-        let candidates = crate::checkpoint::list(path)?;
-        let mut anchors: BTreeMap<u64, Option<[u8; 32]>> = candidates
-            .iter()
-            .map(|(sequence, _)| (*sequence, None))
-            .collect();
-        let gap = crate::journal::gap(path)?;
-        let mut reader = Journal::reader_with_policy(path, max_record, TailPolicy::RepairTorn)?;
-        let (first, previous_hash) = reader.head();
-        if first > 1 && let Some(anchor) = anchors.get_mut(&(first - 1)) {
-            *anchor = Some(previous_hash);
-        }
-        let mut instrument = None;
-        while let Some(record) = reader.next() {
-            let record = record?;
-            if record.sequence == 1 {
-                let Event::Initialize {
-                    state_version,
-                    config,
-                } = unwire(None, record.payload)?
-                else {
-                    return Err("missing Core initialization identity".into());
-                };
-                if state_version != STATE_VERSION {
-                    return Err(format!(
-                        "core journal state version {state_version}; expected {STATE_VERSION}"
-                    ));
-                }
-                instrument = Some(config.contract.identity.instrument);
-            }
-            if let Some(anchor) = anchors.get_mut(&(record.sequence - 1)) {
-                *anchor = Some(record.previous_hash);
-            }
-            if let Some(anchor) = anchors.get_mut(&record.sequence) {
-                *anchor = Some(reader.head().1);
-            }
-        }
-        let (next, hash) = reader.head();
-        let mut checkpoints = Vec::with_capacity(candidates.len());
-        for (sequence, checkpoint_path) in candidates {
-            let result = crate::checkpoint::load(&checkpoint_path)
-                .and_then(|checkpoint| {
-                    if anchors[&sequence] != Some(checkpoint.chain_hash()?) {
-                        return Err(
-                            "checkpoint anchor unavailable or inconsistent with retained WAL"
-                                .into(),
-                        );
-                    }
-                    let checkpoint_instrument = &checkpoint.state.config.contract.identity.instrument;
-                    if let Some(instrument) = &instrument {
-                        if checkpoint_instrument != instrument {
-                            return Err("checkpoint belongs to another instrument".into());
-                        }
-                    } else {
-                        // A checkpoint-anchored continuation can start after
-                        // Initialize. Verify its authority against the WAL
-                        // before using its instrument identity.
-                        Self::recovery_reader(path, max_record, TailPolicy::RepairTorn, Some(&checkpoint))?;
-                        instrument = Some(checkpoint_instrument.clone());
-                    }
-                    Ok(())
-                });
-            checkpoints.push((checkpoint_path, result));
-        }
-        let instrument = instrument.ok_or("missing Core initialization or checkpoint identity")?;
-        Ok(ChainReport {
-            head_sequence: next - 1,
-            head_sha256: crate::journal::hex(&hash),
-            instrument,
-            gap,
-            torn_tail: reader.torn().cloned(),
-            checkpoints,
-        })
-    }
-    /// Write kernel checkpoints under `policy` (None: never).
-    pub fn set_checkpoint_policy(&mut self, policy: Option<CheckpointPolicy>) -> Result<()> {
-        if let Some(policy) = &policy {
-            policy.validate()?;
-        }
-        self.checkpoints = policy;
-        Ok(())
-    }
-    /// Checkpoint at the next opportunity: in-process learning made a
-    /// decision (a fitted law) that should not wait for the record interval.
-    pub fn request_checkpoint(&mut self) {
-        self.checkpoint_requested = true;
-    }
-    /// A checkpoint interval has passed.
-    pub fn checkpoint_due(&self) -> bool {
-        self.checkpoints.is_some_and(|policy| {
-            let (next, _) = self.journal.head();
-            self.checkpoint_requested || self.operating_close_checkpoint_due() || next.saturating_sub(self.since.0) >= policy.every_records
-                || self.journal.appended_bytes().saturating_sub(self.since.1) >= policy.every_bytes
-        })
-    }
-    /// The closing cut's checkpoint is written once the account health of
-    /// the cut's own account read has been applied, so the checkpoint
-    /// carries the venue equity item; a health read at or after the cut
-    /// that did not supply it leaves the item Unknown.
-    fn operating_close_checkpoint_due(&self) -> bool {
-        self.state.operating_ledger.closing.as_ref()
-            .filter(|close| close.venue.equity.is_some()
-                || self.state.health.as_ref().is_some_and(|health| health.observed_ns >= close.completed_ns))
-            .and_then(|close| close.wal_anchor.as_ref())
-            .is_some_and(|anchor| anchor.sequence >= self.since.0)
-    }
-    /// These checkpoints must proceed even while routine maintenance holds its slot.
-    pub fn checkpoint_requires_priority(&self) -> bool {
-        // From the point where consumers' claims on old segments yield: the
-        // checkpoint that reclaims them does not wait for a maintenance slot.
-        self.operating_close_checkpoint_due() || self.wal_reserve_at_stake()
-    }
-    /// The single writer's part of starting a checkpoint: every accepted
-    /// record is made durable and the state at the chain head is shared.
-    /// Encoding and writing it (`CheckpointWork::write`)
-    /// can then run on another thread while the writer goes on; the writer
-    /// completes it with `checkpoint_finish_through` or `checkpoint_failed`. One
-    /// checkpoint at a time: the caller begins the next only after it has
-    /// finished or failed this one.
-    pub fn checkpoint_begin(&mut self) -> Result<CheckpointWork> {
-        self.journal.commit()?;
-        let (next, hash) = self.journal.head();
-        // A failed attempt waits one interval before the next.
-        self.since = (next, self.journal.appended_bytes());
-        self.checkpoint_requested = false;
-        let sequence = next.checked_sub(1).ok_or("empty core journal")?;
-        // This engine holds the writer lock: no checkpoint of its own is in
-        // progress, and an offline writer's temporary file is locked.
-        let removed_temporaries = crate::checkpoint::remove_stale_temporaries(&self.path)?;
-        Ok(CheckpointWork {
-            state: self.state.clone(),
-            sequence,
-            hash,
-            wal_position: self.journal.committed_position()?,
-            journal: self.path.clone(),
-            maximum_bytes: self.checkpoints.map(|policy| policy.maximum_bytes),
-            retained: self.verified.iter().rev().filter(|checkpoint| !self.state.certified_stop() && checkpoint.sequence != sequence)
-                .take(self.checkpoints.map_or(0, |policy| policy.retained.saturating_sub(1))).cloned().collect(),
-            removed_temporaries,
-        })
-    }
-    /// After `CheckpointWork::write` failed: the bytes of whatever it left
-    /// are accounted for; nothing else changes.
-    pub fn checkpoint_failed(&mut self) -> Result<()> {
-        self.update_companion_bytes()
-    }
-    /// Complete the checkpoint and retain WAL records required by the
-    /// oldest remaining checkpoint and the slowest durable consumer.
-    pub fn checkpoint_finish_through(
-        &mut self,
-        file: CheckpointFile,
-        reclaim_through: u64,
-    ) -> Result<CheckpointReport> {
-        let CheckpointFile {
-            sequence,
-            path,
-            bytes,
-            removed_temporaries,
-            checked,
-            checked_retained,
-            archives,
-        } = file;
-        // A settled head replaces earlier runtime checkpoints only after
-        // its own readback, file sync and WAL anchor verification. The WAL
-        // and all accounting archives are retained across this boundary.
-        let sealed = self.state.certified_stop()
-            && self.journal.head().0.checked_sub(1) == Some(sequence);
-        let retained = self.checkpoints.map(|p| if sealed { 1 } else { p.retained });
-        self.update_companion_bytes()?;
-        let verified = VerifiedCheckpoint {
-            sequence,
-            path: path.clone(),
-            checked: Some(checked),
-        };
-        self.verify_checkpoint_anchor(&verified, true)?;
-        archives.install(Arc::make_mut(&mut self.state));
-        // Without a policy (a manual call) nothing is retired: only a
-        // configured retention may end the full-replay path.
-        let Some(retained) = retained else {
-            return Ok(CheckpointReport {
-                sequence,
-                path,
-                bytes,
-                removed: Vec::new(),
-                reclaim_through: None,
-                first_retained_sequence: self.journal.first_retained_sequence(),
-                retained_sealed_segments: self.journal.sealed_segments(),
-                wal_budget_used_bytes: self.journal.used(),
-                reclaimed: Vec::new(),
-                removed_temporaries,
-            });
-        };
-        let mut next_verified = self.verified.clone();
-        next_verified.retain(|checkpoint| checkpoint.sequence != sequence);
-        next_verified.push(verified);
-        next_verified.sort_unstable_by_key(|checkpoint| checkpoint.sequence);
-        let keep = next_verified.len().saturating_sub(retained);
-        next_verified.drain(..keep);
-        for checkpoint in next_verified.iter().filter(|checkpoint| checkpoint.sequence != sequence) {
-            let checked = checkpoint.checked.is_some_and(|anchor|
-                checked_retained.contains(&(checkpoint.sequence, anchor.stamp)));
-            self.verify_checkpoint_anchor(checkpoint, checked)?;
-        }
-        let oldest_sequence = next_verified[0].sequence;
-        let removed: Vec<PathBuf> = crate::checkpoint::list(&self.path)?
-            .into_iter()
-            .filter(|(s, _)| *s < oldest_sequence)
-            .map(|(_, p)| p)
-            .collect();
-        crate::checkpoint::remove(&removed)?;
-        self.verified = next_verified;
-        self.update_companion_bytes()?;
-        let mut limit = oldest_sequence.saturating_sub(1).min(reclaim_through);
-        // Keep the original facts from the first missing financial projection
-        // onward. A readable checkpoint can still contain an incomplete ledger.
-        if let Some(gap) = self.state.operating_ledger.earliest_gap() {
-            limit = limit.min(gap.saturating_sub(1));
-        }
-        // The verifier opens one segment at a time. Reclaiming through its
-        // first requested frame could unlink a file before it is opened.
-        if let Some(job) = &self.publication_verification
-            && !job.worker.is_finished()
-            && let Some((&first, _)) = job.cuts.first_key_value()
-        {
-            limit = limit.min(first.saturating_sub(1));
-        }
-        let reclaim_through = (!sealed && self.verified.len() >= retained).then_some(limit);
-        let reclaimed = if let Some(limit) = reclaim_through {
-            self.journal.reclaim_through(limit)
-        } else {
-            Ok(Vec::new())
-        };
-        let reclaimed = reclaimed?;
-        Ok(CheckpointReport {
-            sequence,
-            path,
-            bytes,
-            removed,
-            reclaim_through,
-            first_retained_sequence: self.journal.first_retained_sequence(),
-            retained_sealed_segments: self.journal.sealed_segments(),
-            wal_budget_used_bytes: self.journal.used(),
-            reclaimed,
-            removed_temporaries,
-        })
-    }
-
-    fn verify_checkpoint_anchor(
-        &self,
-        verified: &VerifiedCheckpoint,
-        contents_checked: bool,
-    ) -> Result<()> {
-        let (position, hash) = if let Some(anchor) = verified.checked.filter(|_| contents_checked) {
-            let metadata = std::fs::metadata(&verified.path).map_err(|error| error.to_string())?;
-            if crate::checkpoint::FileStamp::from_metadata(metadata) != anchor.stamp {
-                return Err("verified checkpoint file changed before WAL retirement".into());
-            }
-            (anchor.position, anchor.hash)
-        } else {
-            let checkpoint = crate::checkpoint::load(&verified.path)?;
-            if checkpoint.header.sequence != verified.sequence {
-                return Err("retained checkpoint sequence changed".into());
-            }
-            let position = checkpoint.header.wal_position.ok_or("retained checkpoint lacks a WAL bookmark")?;
-            (position, checkpoint.chain_hash()?)
-        };
-        Journal::reader_after_position(
-            &self.path, self.journal.maximum_record_bytes(), position, (verified.sequence, hash),
-        )?;
-        Ok(())
-    }
-
-    /// Count this journal's checkpoint files against its byte budget.
-    fn update_companion_bytes(&mut self) -> Result<()> {
-        let bytes = crate::checkpoint::companion_bytes(&self.path)?;
-        self.journal.set_companion_bytes(bytes);
-        Ok(())
-    }
-    pub fn set_journal_segment_bytes(&mut self, limit: Option<u64>) -> Result<()> {
-        self.journal.set_segment_bytes(limit)
+    pub fn verify_offline(path:&Path)->Result<ChainReport> {
+        let (head_sequence,hash,body)=Journal::read(path)?;
+        let (state,_)=account::open(&body,head_sequence,hash)?;
+        Ok(ChainReport {certified_stop: state.certified_stop(),head_sequence,head_sha256:crate::journal::hex(&hash),
+            instrument:state.config.contract.identity.instrument.clone()})
     }
     /// See `Journal::fit_to_disk`.
     pub fn fit_journal_to_disk(&mut self, configured: u64) -> Result<()> {
@@ -3713,79 +2484,20 @@ impl Engine {
     pub fn retained_wal_bytes(&self) -> u64 {
         self.journal.retained_wal_bytes()
     }
-    /// The live owner flushes observations on every turn. Offline owners
-    /// remain synchronous. External writes always need durable admission.
-    pub fn enable_group_commit(&mut self) {
-        self.group = true;
-    }
     /// Make every accepted record durable.
     pub fn commit_pending(&mut self) -> Result<()> {
-        self.journal.commit()
+        self.journal.ensure_ready()
     }
     /// See `Journal::routine_headroom_exhausted`: public market records may
     /// soon be refused by the core WAL's safety reserve.
     pub fn routine_headroom_exhausted(&self) -> bool {
         self.journal.routine_headroom_exhausted()
     }
-    pub fn pending_records(&self) -> usize {
-        self.journal.pending_records()
-    }
-    /// Batch fsyncs of the core journal since it was opened (`Journal::fsyncs`).
     pub fn journal_fsyncs(&self) -> u64 {
         self.journal.fsyncs()
     }
-    /// Whether the event thread may go on after `event` without waiting for
-    /// its fsync. These are facts: what the venue reported or this process
-    /// observed has already happened, and the record only preserves it.
-    /// The record is handed to the durability worker at once
-    /// (`Durability::Submitted`); nothing is skipped.
-    ///
-    /// Durable-before-send is unchanged. Every write to the venue that can
-    /// add risk waits for its own `Attempt`, staged after these records, to
-    /// be fsynced, and that fsync covers them; a reduce, a service write,
-    /// a plan, a halt and every change of authority are still synced where
-    /// they are appended, which covers them too. A cancel waits for
-    /// its own durable Attempt and the final generation check.
-    ///
-    /// After a crash the tail that was not yet fsynced is missing exactly
-    /// as if the process had stopped before reading those messages from
-    /// its sockets: every attempted command is Unknown, the position is
-    /// unconfirmed and `reconciliation_required` holds until the account,
-    /// orders, trades and fees have been read back from the venue.
-    pub fn recorded_behind(&self, event: &Event) -> bool {
-        self.group
-            && matches!(
-                event,
-                // Private stream and account-query evidence (fills, order
-                // reports, balances) and what the Core derives from it.
-                Event::EvidenceFrame(_)
-                    | Event::EvidenceApplied { .. }
-                    | Event::Fill { .. }
-                    | Event::Cash { .. }
-                    | Event::OrderClosed { .. }
-                    | Event::Health(_)
-                    | Event::Reconciliation(_)
-                    | Event::ResumeReconciliation(_)
-                    // The outcome of a command already sent, or the
-                    // retirement of one that was never sent.
-                    | Event::Receipt(_)
-                    | Event::ReceiptObserved { .. }
-                    | Event::TransportResponse { .. }
-                    | Event::OrderQueryResponse { .. }
-                    | Event::Sent { .. }
-                    | Event::Timeout { .. }
-                    | Event::ExpireUnsent { .. }
-                    | Event::WithdrawUnsent { .. }
-            )
-    }
-    /// Whether `event` may be group-committed. Only observations qualify:
-    /// public market evidence, derived feed health and read-only service
-    /// bookkeeping. None of them is an external effect, and every external
-    /// effect that can add risk is preceded by a durable record (`Attempt`,
-    /// `ServiceAttempt`, ...) whose fsync covers all records before it.
-    pub fn deferrable(&self, event: &Event) -> bool {
-        self.group
-            && match event {
+    fn observation_only(&self, event: &Event) -> bool {
+        match event {
                 Event::EvidenceFrame(_) | Event::EvidenceApplied { .. } => {
                     self.journal_class(event) == Class::Routine
                 }
@@ -3888,8 +2600,8 @@ impl Engine {
         }
     }
     pub fn apply(&mut self, event: Event) -> Result<u64> {
-        if matches!(&event, Event::AuthorizeHandback { .. }) {
-            return Err("handback authorization requires a verified resume watermark".into());
+        if matches!(&event, Event::BeginSession | Event::AuthorizeHandback { .. }) {
+            return Err("session transitions require a verified ledger".into());
         }
         self.check_wal_risk_headroom()?;
         self.commit(event)
@@ -3905,76 +2617,15 @@ impl Engine {
         Ok(())
     }
     fn commit(&mut self, event: Event) -> Result<u64> {
-        self.commit_payload(event, CommitMode::Standard, &[])
+        self.commit_payload(event, &[])
     }
-    /// Poll at installation time. A single reader authenticates older cuts
-    /// against a head already made durable by this writer.
-    fn verify_publication_cuts(
-        &mut self,
-        anchor: (u64, [u8; 32]),
-        mut missing: PublicationHashes,
-    ) -> Result<()> {
-        if self.publication_verification.as_ref().is_some_and(|job| job.worker.is_finished())
-            && let Some(job) = self.publication_verification.take()
-        {
-            let required = !job.cancelled.load(Ordering::Relaxed)
-                && job.cuts.iter().all(|(sequence, hash)| missing.get(sequence) == Some(hash));
-            match job.worker.join() {
-                Ok(Ok(())) => self.verified_publication_cuts.extend(job.cuts),
-                Ok(Err(reason)) if required => return Err(reason),
-                Err(_) if required => return Err("publication WAL verifier panicked".into()),
-                _ => {}
-            }
-        }
-        if let Some(job) = &self.publication_verification
-            && !job.cuts.iter().any(|(sequence, hash)| missing.get(sequence) == Some(hash))
-        {
-            job.cancelled.store(true, Ordering::Relaxed);
-        }
-        self.verified_publication_cuts.retain(|sequence, _| missing.contains_key(sequence));
-        for (sequence, hash) in &missing {
-            if self.verified_publication_cuts.get(sequence).is_some_and(|known| known != hash) {
-                return Err("publication cut has a different Core WAL hash".into());
-            }
-        }
-        missing.retain(|sequence, _| !self.verified_publication_cuts.contains_key(sequence));
-        let Some((&first, _)) = missing.first_key_value() else {
-            return Ok(());
-        };
-        if self.publication_verification.is_none() {
-            // Missing cuts precede the contiguous recent index. Its oldest
-            // durable frame is enough to link the older range to this writer.
-            let anchor = self.appended.front()
-                .filter(|(sequence, _, _)| {
-                    *sequence <= anchor.0 && missing.last_key_value()
-                        .is_some_and(|(&last, _)| last < *sequence)
-                })
-                .map_or(anchor, |&(sequence, _, hash)| (sequence, hash));
-            let segments = self.journal.verification_segments(first, anchor.0)?;
-            let path = self.path.clone();
-            let max_record = self.journal.maximum_record_bytes();
-            let cuts = missing.clone();
-            let cancelled = Arc::new(AtomicBool::new(false));
-            let worker_cancelled = Arc::clone(&cancelled);
-            let worker = std::thread::Builder::new()
-                .name("publication-wal-verifier".into())
-                .spawn(move || {
-                    verify_retained_cuts(&path, max_record, segments, anchor, &cuts, &worker_cancelled)
-                })
-                .map_err(|error| format!("start publication WAL verifier: {error}"))?;
-            self.publication_verification = Some(PublicationVerification { cuts: missing, cancelled, worker });
-        }
-        Err("awaiting background verification of publication WAL cuts".into())
-    }
-
     fn authenticate_publication_cuts(&mut self, cuts: Vec<&crate::control::model::Watermark>) -> Result<()> {
         if cuts.is_empty() {
             return Ok(());
         }
-        let (next, durable_hash) = self.journal.durable_head();
+        let (next, _) = self.journal.head();
         let known = installed_publication_hashes(&self.state)?;
         let mut claimed = BTreeMap::new();
-        let mut missing = BTreeMap::new();
         for cut in cuts {
             cut.validate()?;
             let hash = crate::journal::parse_hex(&cut.chain_sha256).ok_or("invalid publication chain hash")?;
@@ -3988,10 +2639,10 @@ impl Engine {
                     return Err("publication cut has a different Core WAL hash".into());
                 }
             } else {
-                record_publication_cut(&mut missing, cut.sequence, hash)?;
+                return Err("publication cut outside authenticated live observations".into());
             }
         }
-        self.verify_publication_cuts((next - 1, durable_hash), missing)
+        Ok(())
     }
 
     /// `values`: the journal JSON of the values the event embeds, in slot
@@ -4000,7 +2651,6 @@ impl Engine {
     fn commit_payload(
         &mut self,
         mut event: Event,
-        mode: CommitMode,
         values: &[&str],
     ) -> Result<u64> {
         // Phase times of a slow commit (event thread budget diagnostics).
@@ -4026,12 +2676,12 @@ impl Engine {
         if let Event::Decision { record, .. } = &event {
             // The Core epoch: the decided state is the one this writer
             // formed after that WAL record (accepted, durable or not).
-            check_decision_cut(&self.appended, record, true)?;
+            check_decision_cut(&self.appended, record)?;
         }
         if let Some((through, memory_cut)) = installation_memory_watermark(&event) {
             let hash = crate::journal::parse_hex(&through.chain_sha256).ok_or("invalid installation chain hash")?;
             if memory_cut.is_none() || self.state_sequence_at(through.sequence, &hash) != memory_cut {
-                return Err("memory installation cut differs from its durable Core WAL state".into());
+                return Err("memory installation cut differs from the current session".into());
             }
         }
         if let Event::AuthorizeHandback { promoted_sequence } = &event
@@ -4061,7 +2711,7 @@ impl Engine {
         // An order write already released to its worker is held back
         // before a hard fact changes under it; observations do not.
         if let Some(hold) = &self.before_fact
-            && !self.deferrable(&event)
+            && !self.observation_only(&event)
         {
             hold();
         }
@@ -4100,34 +2750,10 @@ impl Engine {
             _ => wire(&mut shell_text, &event, values)?,
         };
         lap(3);
-        let how = match mode {
-            CommitMode::GroupHead => Durability::Staged,
-            CommitMode::AsyncAttempt => Durability::Submitted,
-            // A model or control install, a model switch on the same memory
-            // basis and a decision change no venue state and send nothing
-            // themselves: they leave with the next flush. A send the
-            // decision planned stages its own attempt, whose range covers
-            // the decision.
-            CommitMode::Standard
-                if matches!(
-                    &event,
-                    Event::InstallModel { .. } | Event::InstallControl { .. } | Event::SwitchModel { .. }
-                        | Event::Decision { .. }
-                ) =>
-            {
-                Durability::Staged
-            }
-            CommitMode::Standard if self.deferrable(&event) => Durability::Grouped,
-            // A fact the venue or this process has already produced: its
-            // range goes to the durability worker now and the event thread
-            // goes on (`recorded_behind`).
-            CommitMode::Standard if self.recorded_behind(&event) => Durability::Submitted,
-            CommitMode::Standard => Durability::Synced,
-        };
-        let sequence = self.journal.append_pieces(&pieces, class, how)?;
+        let (sequence, hash) = self.journal.propose(&pieces)?;
         // The event's tag: the first key of its record.
         let head: Vec<&str> = shell_text.split('"').nth(1).into_iter().collect();
-        self.committed(event, next, sequence, started, phases, mark, &head)
+        self.committed(event, next, sequence, hash, class, started, phases, mark, &head)
     }
     /// The record joined the chain at `sequence`: the state it produced
     /// becomes current and the observer sees the commit.
@@ -4137,6 +2763,8 @@ impl Engine {
         event: Event,
         mut next: State,
         sequence: u64,
+        hash: [u8;32],
+        class: Class,
         started: std::time::Instant,
         mut phases: [std::time::Duration; 6],
         mut mark: std::time::Instant,
@@ -4148,12 +2776,29 @@ impl Engine {
             mark = now;
         };
         if matches!(&event, Event::Reconciliation(_) | Event::ResumeReconciliation(_)) {
-            next.bind_operating_boundary(sequence, self.journal.head().1);
+            next.bind_operating_boundary(sequence, hash);
         }
-        next.bind_model_install(&event, sequence, self.journal.head().1);
+        next.bind_model_install(&event, sequence, hash);
         if self.state.operating_opening.is_some() && self.state.operating_ledger.closing.is_none() {
             next.record_operating_bookings(sequence, &self.state, &event);
         }
+        let transient = class == Class::Routine || matches!(&event,
+            Event::InstallModel {..} | Event::SwitchModel {..} | Event::InstallControl {..}
+            | Event::WithdrawControl {..} | Event::RetireModel {..} | Event::HealthSystem {..}
+            | Event::CalibrationIndexBudget {..});
+        let persist = !transient || self.state.halted != next.halted
+            || self.state.ledger != next.ledger
+            || self.state.operating_ledger.last_booking_sequence() != next.operating_ledger.last_booking_sequence()
+            || self.state.safety.consumed_loss != next.safety.consumed_loss
+            || self.state.safety.emergency_reason != next.safety.emergency_reason
+            || self.state.reduce_halts != next.reduce_halts
+            || self.state.protective_cancel_ttl_ns != next.protective_cancel_ttl_ns
+            || !self.state.orders.ptr_eq(&next.orders) || !self.state.commands.ptr_eq(&next.commands)
+            || self.state.service_stop.is_some();
+        let proof = if next.handback_sequence.is_some() { self.handback.as_ref() } else { None };
+        let body = persist.then(|| account::encode(&next,proof)).transpose()?;
+        self.journal.accept(sequence,hash,class,body)?;
+        if next.handback_sequence.is_none() { self.handback = None; }
         if self.appended.back().is_some_and(|(last, _, _)| last.checked_add(1) != Some(sequence)) {
             self.appended.clear();
         }
@@ -4193,7 +2838,7 @@ impl Engine {
     }
 
     /// Recording the attempt is the durable handoff boundary. Failure after this
-    /// point is UNKNOWN; no automatic retry or replay of external effects.
+    /// point is UNKNOWN; no automatic retry.
     pub fn take_command(
         &mut self,
         command_id: u64,
@@ -4215,28 +2860,21 @@ impl Engine {
         command_id: u64,
         now_ns: u64,
         accounting_time: crate::request_budget::TimeRange,
-        group_head: bool,
     ) -> Result<u64> {
         self.check_wal_risk_headroom()?;
         let sequence = self.commit_payload(Event::Attempt {
             command_id,
             now_ns,
             accounting_time,
-        }, if group_head { CommitMode::GroupHead } else { CommitMode::AsyncAttempt }, &[])?;
+        }, &[])?;
         self.taken_commands = self.taken_commands.saturating_add(1);
         Ok(sequence)
     }
     pub fn command_attempt_durable(&mut self, sequence: u64) -> Result<bool> {
         self.journal.sequence_durable(sequence)
     }
-    pub fn flush_pending_async(&mut self) -> Result<()> {
-        self.journal.flush_pending_async()
-    }
-    pub fn journal_flush_in_progress(&mut self) -> Result<bool> {
-        self.journal.flush_in_progress()
-    }
     /// Call `hold` before any record that is not an observation
-    /// (`deferrable`: public market evidence, derived feed health, read-only
+    /// (`observation_only`: public market evidence, derived feed health, read-only
     /// service bookkeeping) is applied: a private report, a command
     /// outcome, a halt, a protection step, a decision, an install. The
     /// owner uses it to hold back an order write it has released until the
@@ -4249,11 +2887,6 @@ impl Engine {
     /// worker since the last call, in nanoseconds.
     pub fn take_journal_fsync_ns(&mut self) -> Vec<u64> {
         self.journal.take_fsync_ns()
-    }
-    /// Call `waker` after every fsync of the journal's durability worker
-    /// (`Journal::set_durable_waker`).
-    pub fn set_journal_durable_waker(&mut self, waker: crate::journal::DurableWaker) {
-        self.journal.set_durable_waker(waker);
     }
     /// Install the model its publisher encoded. `memory_cut`: the state
     /// sequence of the Core cut the model's memory initialization is bound
@@ -4268,18 +2901,11 @@ impl Engine {
     /// The Learner names cuts by journal record; the kernel orders its
     /// public trade bridge by state sequence.
     pub fn state_sequence_at(&self, sequence: u64, chain_hash: &[u8; 32]) -> Option<u64> {
-        if sequence >= self.journal.durable_head().0 {
+        if sequence >= self.journal.head().0 {
             return None;
         }
         let (_, state_sequence, hash) = recent_wal_cut(&self.appended, sequence)?;
         (hash == chain_hash).then_some(*state_sequence)
-    }
-    /// The chain hash at the cut of a Core checkpoint this writer wrote or
-    /// resumed from and still retains: a cut of its own chain that outlives
-    /// the recent index of `state_sequence_at`.
-    pub fn retained_checkpoint_hash(&self, sequence: u64) -> Option<[u8; 32]> {
-        self.verified.iter().find(|checkpoint| checkpoint.sequence == sequence)
-            .and_then(|checkpoint| checkpoint.checked.map(|anchor| anchor.hash))
     }
     /// Retained journal-to-state mappings used by first-model installation.
     pub fn installation_cut_coverage(&self) -> (usize, Option<u64>) {
@@ -4325,7 +2951,7 @@ impl Engine {
     /// identity allocation, transport or account mutation on the writer.
     pub fn inspect_decision(&self, record: &Encoded<DecisionRecord>, now_ns: u64) -> Result<()> {
         let decision = record.value();
-        check_decision_cut(&self.appended, decision, true)?;
+        check_decision_cut(&self.appended, decision)?;
         self.state.check_new_identities(&decision.plan)?;
         let mut cut = (*self.state).clone();
         cut.apply_decision(decision, now_ns)
@@ -4348,7 +2974,7 @@ impl Engine {
     /// durability; the record holds the same payload.
     fn apply_embedding(&mut self, event: Event, values: &[&str]) -> Result<u64> {
         self.check_wal_risk_headroom()?;
-        self.commit_payload(event, CommitMode::Standard, values)
+        self.commit_payload(event, values)
     }
     /// Persist the protective cancel lifetime before a decision uses it.
     pub fn configure_feedback_protection(&mut self, cancel_ttl_ns: u64, now_ns: u64) -> Result<()> {
@@ -4426,372 +3052,51 @@ impl Engine {
         Ok(())
     }
 
-    fn load_anchor((_, path): (u64, PathBuf)) -> Result<(PathBuf, crate::checkpoint::Checkpoint)> {
-        let checkpoint = crate::checkpoint::load(&path)?;
-        Ok((path, checkpoint))
+    pub fn inspect_account(path:&Path)->Result<State> {
+        Self::inspect_start(path,None)
     }
 
-    fn latest_anchor(path: &Path) -> Result<Option<(PathBuf, crate::checkpoint::Checkpoint)>> {
-        crate::checkpoint::list(path)?.into_iter().next().map(Self::load_anchor).transpose()
-    }
-
-    fn recovery_reader(
-        path: &Path,
-        max_record: usize,
-        policy: TailPolicy,
-        checkpoint: Option<&crate::checkpoint::Checkpoint>,
-    ) -> Result<crate::journal::RecordReader> {
-        if let Some(checkpoint) = checkpoint
-            && let Some(position) = checkpoint.header.wal_position
-        {
-            let cut = (checkpoint.header.sequence, checkpoint.chain_hash()?);
-            return Journal::reader_after_position_with_policy(path, max_record, policy, position, cut);
+    fn check_handback(state:&State,head:(u64,[u8;32]),proof:Option<&crate::control::model::Watermark>,
+        cut:&crate::control::model::Watermark)->Result<()> {
+        cut.validate()?;
+        let hash=crate::journal::parse_hex(&cut.chain_sha256).ok_or("invalid handback hash")?;
+        let authorized = if state.handback_sequence == Some(cut.sequence) {
+            proof.is_some_and(|p|p.sequence==cut.sequence && p.chain_sha256==cut.chain_sha256)
+        } else { state.certified_stop() && head==(cut.sequence,hash) };
+        if !authorized || !state.halted.contains(WATCHDOG_TAKEOVER_HALT)
+            || !state.session_settled() || state.ledger.missing_fees()!=0 {
+            return Err("unverified emergency handback".into());
         }
-        Journal::reader_with_policy(path, max_record, policy)
+        Ok(())
     }
-
-    /// Verify the retained frames a recovery would read against its work bound.
-    /// Account binding and state transitions are checked by recovery itself.
-    pub fn verify_recovery_bound(
-        path: &Path,
-        max_record: usize,
-        policy: TailPolicy,
-        maximum_records: usize,
-    ) -> Result<()> {
-        Self::advance_recovery_bound(path, max_record, policy, maximum_records, None).map(|_| ())
-    }
-
-    /// `verify_recovery_bound`, continued from the frames a previous check
-    /// already authenticated while the newest checkpoint is the same file.
-    /// A repeated check then reads only the frames appended since, instead of
-    /// every frame after a checkpoint that can be minutes old.
-    pub fn advance_recovery_bound(
-        path: &Path,
-        max_record: usize,
-        policy: TailPolicy,
-        maximum_records: usize,
-        prior: Option<RecoveryBound>,
-    ) -> Result<RecoveryBound> {
-        let newest = crate::checkpoint::list(path)?.into_iter().next();
-        if let Some(prior) = prior {
-            let unchanged = match (&prior.checkpoint, &newest) {
-                (None, None) => true,
-                (Some((old, stamp)), Some((_, file))) if old == file => {
-                    let metadata = file.metadata().map_err(|e| format!("{}: {e}", file.display()))?;
-                    crate::checkpoint::FileStamp::from_metadata(metadata) == *stamp
-                }
-                _ => false,
-            };
-            if unchanged {
-                let reader = Journal::reader_after_position_with_policy(
-                    path, max_record, policy, prior.position, prior.cut,
-                )?;
-                return Self::count_recovery_bound(reader, prior.checkpoint, prior.records, maximum_records);
-            }
-        }
-        let anchor = newest.map(Self::load_anchor).transpose()?;
-        let reader = Self::recovery_reader(path, max_record, policy, anchor.as_ref().map(|(_, cp)| cp))?;
-        Self::count_recovery_bound(reader, anchor.map(|(file, cp)| (file, cp.stamp)), 0, maximum_records)
-    }
-
-    fn count_recovery_bound(
-        mut reader: crate::journal::RecordReader,
-        checkpoint: Option<(PathBuf, crate::checkpoint::FileStamp)>,
-        mut records: usize,
-        maximum_records: usize,
-    ) -> Result<RecoveryBound> {
-        while let Some(frame) = reader.next_cut() {
-            frame?;
-            records = records.checked_add(1).ok_or("recovery bound overflow")?;
-            if records > maximum_records {
-                return Err("primary WAL exceeds watchdog takeover bound".into());
-            }
-        }
-        let (next, hash) = reader.head();
-        Ok(RecoveryBound {
-            checkpoint,
-            position: reader.read_position(),
-            cut: (next.checked_sub(1).ok_or("journal head underflow")?, hash),
-            records,
-        })
-    }
-
-    /// Reconstruct the last verified state without taking a writer lock or
-    /// changing the journal, checkpoints, or temporary files. Startup callers
-    /// use this to check persisted identity before recovery is allowed to
-    /// repair a tail or append the restart event. Under
-    /// `TailPolicy::RepairTorn` an incomplete final record ends the read (the
-    /// state is that of the last complete record) instead of refusing, so
-    /// the identity check does not block the repair the operator configured;
-    /// the file is not modified either way.
-    pub fn inspect_state(path: &Path, max_record: usize, policy: TailPolicy) -> Result<State> {
-        Self::inspect_resume_state(path, max_record, policy, None)
-    }
-
-    pub fn inspect_resume_state(
-        path: &Path, max_record: usize, policy: TailPolicy,
-        marker: Option<&crate::control::model::Watermark>,
-    ) -> Result<State> {
-        let checkpoint = Self::latest_anchor(path)?.map(|(_, cp)| cp);
-        let mut reader = Self::recovery_reader(path, max_record, policy, checkpoint.as_ref())?;
-        let mut replay = match checkpoint {
-            Some(cp) => Replay::from(cp)?,
-            None => Replay::scratch(),
-        };
-        for record in reader.by_ref() {
-            replay.visit(&record?)?;
-        }
-        let head = reader.head();
-        let (state, _) = replay.finish(head)?;
-        if let Some(cut) = marker {
-            cut.validate()?;
-            let hash = crate::journal::parse_hex(&cut.chain_sha256).ok_or("invalid handback hash")?;
-            let authorized = state.handback_sequence == Some(cut.sequence)
-                && recent_wal_cut(&replay.recent_cuts, cut.sequence).is_some_and(|(_, _, h)| *h == hash);
-            let promoted = state.certified_stop() && head.0.checked_sub(1) == Some(cut.sequence) && head.1 == hash;
-            if !(authorized || promoted) || !state.halted.contains(WATCHDOG_TAKEOVER_HALT)
-                || !state.session_settled() || state.ledger.missing_fees() != 0 || state.model.is_some()
-            {
-                return Err("resume marker does not certify a settled watchdog handback".into());
-            }
-        }
+    pub fn inspect_start(path:&Path, marker:Option<&crate::control::model::Watermark>)->Result<State> {
+        let (seq,hash,bytes)=Journal::read(path)?;
+        let (state,proof)=account::open(&bytes,seq,hash)?;
+        if let Some(cut)=marker { Self::check_handback(&state,(seq,hash),proof.as_ref(),cut)?; }
         Ok(state)
     }
-    /// Inspect the verified chain through a selected sequence. When the consumer
-    /// has a durable cut, require its committed hash before accepting the result.
-    /// Replay every record. Expose its verified physical boundary and state
-    /// transition to the visitor only when the observation predicate matches.
-    pub fn inspect_history_through_bookmarks<F>(
-        path: &Path,
-        max_record: usize,
-        sequence: u64,
-        chain_hash: Option<[u8; 32]>,
-        position: &mut Option<crate::journal::ReadPosition>,
-        decoded_events: Option<&DecodedWalEvents>,
-        observes: impl Fn(&Event) -> bool,
-        mut visit: F,
-    ) -> Result<State>
-    where
-        F: FnMut(u64, [u8; 32], crate::journal::ReadPosition, &Arc<State>, &Event, &Arc<State>) -> Result<()>,
-    {
-        if sequence == 0 {
-            return Err("causal history cut precedes Core initialization".into());
-        }
-        let gap = crate::journal::gap(path)?;
-        // The first retained frame: above 1 once early segments are reclaimed.
-        let reader = Journal::reader(path, max_record)?;
-        let first_retained = reader.head().0;
-        if gap.is_some() || first_retained > 1 {
-            drop(reader);
-            // Early segments were reclaimed: a consumer without its own state
-            // (a new or rebuilt learning state) starts at the oldest retained
-            // Core checkpoint at or before the cut, a verified state the Core
-            // could resume from, and observes every retained record after it:
-            // the maximum retained history.
-            let decoded = decoded_events.ok_or("checkpoint replay needs decoded events")?;
-            let candidate = crate::checkpoint::list(path)?.into_iter().rev()
-                .find(|(anchor, _)| *anchor >= first_retained.saturating_sub(1) && *anchor <= sequence)
-                .ok_or_else(|| format!("causal history unavailable: {}",
-                    gap.map_or_else(|| format!("first retained record {first_retained}"), |gap| gap.describe(path))))?;
-            let (_, checkpoint) = Self::load_anchor(candidate)?;
-            let anchor = checkpoint.header.sequence;
-            let hash = checkpoint.chain_hash()?;
-            let mut at = Some(checkpoint.header.wal_position.ok_or("checkpoint lacks its WAL bookmark")?);
-            let state = checkpoint.state;
-            state.restore_runtime_indexes();
-            let (state, actual) = Self::inspect_history_after_bookmarks(
-                path, max_record, state, (anchor, hash), sequence, &mut at, decoded, &observes, visit,
-            )?;
-            if chain_hash.is_some_and(|expected| expected != actual) {
-                return Err("causal history cut belongs to a different Core WAL chain".into());
+    pub fn start_account(path:&Path,max_record:usize,marker:Option<&crate::control::model::Watermark>)->Result<Self> {
+        let (journal,bytes)=Journal::open(path,max_record)?;
+        let (next,hash)=journal.head();
+        let seq=next-1;
+        let (state,proof)=account::open(&bytes,seq,hash)?;
+        let mut engine=Self::assemble(state,journal,proof);
+        if let Some(cut)=marker {
+            let (next,hash)=engine.journal.head();
+            Self::check_handback(engine.state(),(next-1,hash),engine.handback.as_ref(),cut)?;
+            if engine.state().handback_sequence.is_none() {
+                engine.handback=Some(cut.clone());
+                engine.commit(Event::AuthorizeHandback {promoted_sequence:cut.sequence})?;
             }
-            *position = at;
-            return Ok(state);
         }
-        Self::inspect_history_from_genesis(reader, sequence, chain_hash, position, decoded_events, &observes, &mut visit)
+        if !engine.state().awaiting_identity_after_stop() { engine.commit(Event::BeginSession)?; }
+        Ok(engine)
+    }
+    pub fn authorized_handback(&self,cut:&crate::control::model::Watermark)->bool {
+        self.state.handback_sequence==Some(cut.sequence) && self.handback.as_ref().is_some_and(|p|
+            p.sequence==cut.sequence && p.chain_sha256==cut.chain_sha256)
     }
 
-    fn inspect_history_from_genesis<F>(
-        mut reader: crate::journal::RecordReader,
-        sequence: u64,
-        chain_hash: Option<[u8; 32]>,
-        position: &mut Option<crate::journal::ReadPosition>,
-        decoded_events: Option<&DecodedWalEvents>,
-        observes: &impl Fn(&Event) -> bool,
-        visit: &mut F,
-    ) -> Result<State>
-    where
-        F: FnMut(u64, [u8; 32], crate::journal::ReadPosition, &Arc<State>, &Event, &Arc<State>) -> Result<()>,
-    {
-        let mut replay = Replay::scratch();
-        while let Some(row) = reader.next_cached(|hash| decoded_events?.lookup(replay.state.as_deref(), hash)) {
-            let (row, cached) = row?;
-            let at_cut = row.sequence == sequence;
-            if at_cut && chain_hash.is_some_and(|expected| expected != reader.head().1) {
-                return Err("causal history cut belongs to a different Core WAL chain".into());
-            }
-            replay.visit_observed(row, cached.as_deref(), &reader, decoded_events, observes, visit)?;
-            if at_cut {
-                let (state, _) = replay.finish(reader.head())?;
-                *position = Some(reader.read_position());
-                return Ok(state);
-            }
-        }
-        Err("causal history cut is not retained in the Core WAL".into())
-    }
-    /// Observe the retained successors of the Core checkpoint written at
-    /// record `anchor`, through `through`. `start` sees the checkpoint's chain
-    /// hash and state first: a consumer with its own durable cut there
-    /// compares the hash and refuses another chain. Fails before any visit
-    /// when no verified checkpoint has that cut.
-    pub fn inspect_history_after_checkpoint<F>(
-        path: &Path,
-        max_record: usize,
-        anchor: u64,
-        through: u64,
-        decoded_events: &DecodedWalEvents,
-        start: impl FnOnce([u8; 32], &Arc<State>) -> Result<()>,
-        visit: F,
-    ) -> Result<(State, [u8; 32])>
-    where
-        F: FnMut(u64, [u8; 32], crate::journal::ReadPosition, &Arc<State>, &Event, &Arc<State>) -> Result<()>,
-    {
-        let candidate = crate::checkpoint::list(path)?.into_iter()
-            .find(|(sequence, _)| *sequence == anchor)
-            .map(|(_, candidate)| candidate)
-            .ok_or("no Core checkpoint at the requested cut")?;
-        let checkpoint = crate::checkpoint::load(&candidate)?;
-        let hash = checkpoint.chain_hash()?;
-        let bookmark = checkpoint.header.wal_position.ok_or("checkpoint lacks its WAL bookmark")?;
-        let state = Arc::new(checkpoint.state);
-        state.restore_runtime_indexes();
-        start(hash, &state)?;
-        let mut at = Some(bookmark);
-        Self::inspect_history_after_bookmarks(
-            path, max_record, Arc::unwrap_or_clone(state), (anchor, hash), through, &mut at, decoded_events, |_| true, visit,
-        )
-    }
-    /// Resume from a verified cut and observe selected successors.
-    pub fn inspect_history_after_bookmarks<F>(
-        path: &Path,
-        max_record: usize,
-        state: State,
-        after: (u64, [u8; 32]),
-        through: u64,
-        position: &mut Option<crate::journal::ReadPosition>,
-        decoded_events: &DecodedWalEvents,
-        observes: impl Fn(&Event) -> bool,
-        mut visit: F,
-    ) -> Result<(State, [u8; 32])>
-    where
-        F: FnMut(u64, [u8; 32], crate::journal::ReadPosition, &Arc<State>, &Event, &Arc<State>) -> Result<()>,
-    {
-        if through < after.0 {
-            return Err("requested WAL cut precedes the supplied replay state".into());
-        }
-        let saved = position.ok_or("learner state lacks its WAL bookmark")?;
-        let mut reader = Journal::reader_after_position_with_policy(
-            path, max_record, TailPolicy::RepairTorn, saved, after,
-        )?;
-        if through == after.0 {
-            return Ok((state, after.1));
-        }
-        let mut replay = Replay::anchored(state, after)?;
-        while let Some(row) = reader.next_cached(|hash| decoded_events.lookup(replay.state.as_deref(), hash)) {
-            let (row, cached) = row?;
-            if replay.covers(row.sequence) {
-                continue;
-            }
-            if row.sequence > through {
-                break;
-            }
-            let at_cut = row.sequence == through;
-            replay.visit_observed(row, cached.as_deref(), &reader, Some(decoded_events), &observes, &mut visit)?;
-            if at_cut {
-                let head = reader.head();
-                let (state, _) = replay.finish(head)?;
-                *position = Some(reader.read_position());
-                return Ok((state, head.1));
-            }
-        }
-        Err(format!(
-            "committed history through record {through} is not on disk yet or no longer retained"
-        ))
-    }
-    /// The chain head after the last accepted record (its next sequence and
-    /// frame hash), whether or not that record has been flushed.
-    pub fn chain_head(&self) -> (u64, [u8; 32]) {
-        self.journal.head()
-    }
-    /// A published checkpoint must verify. Replay from genesis only if none exists.
-    pub fn resume_report(path: &Path, max_record: usize, policy: TailPolicy) -> Result<Resumed> {
-        Self::resume_with_handback(path, max_record, policy, None)
-    }
-
-    fn accept_resume_handback(&mut self, claimed: Option<&crate::control::model::Watermark>) -> Result<()> {
-        let Some(cut) = claimed else { return Ok(()); };
-        cut.validate()?;
-        let hash = crate::journal::parse_hex(&cut.chain_sha256).ok_or("invalid handback hash")?;
-        if self.state().handback_sequence == Some(cut.sequence) {
-            // Restart interrupted after authorization, before marker consumption.
-            if self.state_sequence_at(cut.sequence, &hash).is_none()
-                && self.retained_checkpoint_hash(cut.sequence) != Some(hash)
-            {
-                return Err("handback no longer matches the authenticated WAL cut".into());
-            }
-            return Ok(());
-        }
-        let (next, actual) = self.chain_head();
-        if next.checked_sub(1) != Some(cut.sequence) || actual != hash || !self.state().certified_stop() {
-            return Err("handback requires the exact settled emergency WAL head".into());
-        }
-        // Do not insert a risk-headroom event between the verified cut and
-        // its authorization. This safety record must directly follow it.
-        self.commit(Event::AuthorizeHandback { promoted_sequence: cut.sequence })?;
-        self.commit_pending()
-    }
-
-    pub fn resume_with_handback(
-        path: &Path, max_record: usize, policy: TailPolicy,
-        claimed: Option<&crate::control::model::Watermark>,
-    ) -> Result<Resumed> {
-        let (mut replay, verified) = match Self::latest_anchor(path)? {
-            Some((path, cp)) => {
-                let sequence = cp.header.sequence;
-                let hash = cp.chain_hash()?;
-                let checked = cp.header.wal_position.map(|position| CheckpointAnchor {
-                    stamp: cp.stamp, position, hash,
-                });
-                (Replay::from(cp)?, Some(VerifiedCheckpoint { sequence, path, checked }))
-            }
-            None => {
-                if let Some(gap) = crate::journal::gap(path)? {
-                    return Err(format!("core journal gap without checkpoint: {}", gap.describe(path)));
-                }
-                (Replay::scratch(), None)
-            }
-        };
-        let visit = |record: &crate::journal::Record| replay.visit(record);
-        let (journal, repaired) = match &verified {
-            Some(VerifiedCheckpoint { sequence, checked: Some(anchor), .. }) =>
-                Journal::resume_after_position(path, max_record, policy, anchor.position, (*sequence, anchor.hash), visit)?,
-            _ => Journal::resume_with_policy(path, max_record, policy, visit)?,
-        };
-        let (state, mut origin) = replay.finish(journal.head())?;
-        let mut engine = Self::assemble(state, journal, path, origin.checkpoint);
-        engine.appended = replay.recent_cuts;
-        engine.verified.extend(verified);
-        engine.accept_resume_handback(claimed)?;
-        engine.hygiene(&mut origin)?;
-        if !engine.state().awaiting_identity_after_stop() {
-            engine.apply(Event::Restart)?;
-        }
-        Ok(Resumed { engine, repaired, origin })
-    }
-    fn hygiene(&mut self, origin: &mut ResumeOrigin) -> Result<()> {
-        origin.removed_temporaries = crate::checkpoint::remove_stale_temporaries(&self.path)?;
-        self.update_companion_bytes()
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4945,7 +3250,7 @@ impl Engine {
             return Ok(Work::RefreshHealth);
         }
         let health = self.state.health.as_ref().ok_or("account health unavailable")?;
-        // No send is automatically replayed. Attempted commands need a response
+        // No send is automatically retried. Attempted commands need a response
         // or an explicit timeout event, even when a scheduler is called twice.
         for (id, command) in self.state.pending_commands() {
             if command.status == CommandStatus::Prepared && now_ns < command.expires_ns {
@@ -5019,120 +3324,19 @@ fn renewal_work(safety: &crate::safety::Safety) -> Result<Work> {
 }
 
 impl Engine {
-    /// Fork the verified source prefix after fencing the former writer.
-    /// RepairTorn reports and omits an incomplete final record. The source
-    /// is opened read-only.
-    pub fn fork_recovery_with_policy(
-        source: &Path,
-        destination: &Path,
-        max_record: usize,
-        maximum_records: usize,
-        policy: TailPolicy,
-        mut progress: impl FnMut() -> Result<()>,
-        publication_guard: impl FnOnce(&State) -> Result<crate::fencing::Guard>,
-    ) -> Result<(Self, Option<TornTail>)> {
-        if source == destination || maximum_records == 0 {
-            return Err("invalid emergency journal bounds".into());
-        }
-        let require_unpublished = || -> Result<()> {
-            match std::fs::symlink_metadata(destination) {
-                Ok(_) => Err("emergency ledger already exists".into()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(format!("inspect emergency ledger: {error}")),
-            }
-        };
-        require_unpublished()?;
-        let open_source = |checkpoint: Option<&crate::checkpoint::Checkpoint>| {
-            Self::recovery_reader(source, max_record, policy, checkpoint)
-        };
-        let chosen = Self::latest_anchor(source)?.map(|(_, cp)| cp);
-        let mut temporary_name = destination.as_os_str().to_os_string();
-        temporary_name.push(".fork-incomplete");
-        let temporary = PathBuf::from(temporary_name);
-        if let Ok(existing) = temporary.canonicalize()
-            && source.canonicalize().is_ok_and(|source| source == existing)
-        {
-            return Err("takeover temporary path aliases the primary journal".into());
-        }
-        // The incomplete path is never used by Trader or watchdog recovery.
-        // Lock it before removing a prior interrupted copy.
-        match std::fs::symlink_metadata(&temporary) {
-            Ok(metadata) if metadata.is_file() => {
-                let file = std::fs::OpenOptions::new().write(true).open(&temporary)
-                    .map_err(|error| format!("open incomplete takeover copy: {error}"))?;
-                file.try_lock().map_err(|error| format!("takeover copy in use: {error}"))?;
-                std::fs::remove_file(&temporary).map_err(|error| error.to_string())?;
-            }
-            Ok(_) => return Err("incomplete takeover copy is not a regular file".into()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("inspect incomplete takeover copy: {error}")),
-        }
-        let (mut replay, mut journal, mut reader) = match chosen {
-            Some(checkpoint) => {
-                let reader = open_source(Some(&checkpoint))?;
-                // The fork continues the chain where the checkpoint stands.
-                let sequence = checkpoint.header.sequence;
-                let hash = checkpoint.chain_hash()?;
-                let journal = Journal::create_at(&temporary, max_record, sequence + 1, hash)?;
-                (Replay::from(checkpoint)?, journal, reader)
-            }
-            None => {
-                let reader = open_source(None)?;
-                (Replay::scratch(), Journal::create(&temporary, max_record)?, reader)
-            }
-        };
-        // Another fork may have finished while this one verified the source.
-        // Recheck with the temporary WAL locked, before writing checkpoints.
-        require_unpublished()?;
-        // Until the head verifies, the only side effect is an unpublished copy.
-        let mut count = 0;
-        while let Some(row) = reader.next() {
-            if count >= maximum_records {
-                return Err("source journal exceeds takeover record bound".into());
-            }
-            count += 1;
-            progress()?;
-            let record = row?;
-            let copy = !replay.covers(record.sequence);
-            replay.visit(&record)?;
-            if copy {
-                journal.append_verified_frame(&record, reader.verified_frame_body())?;
-            }
-        }
-        let (next, hash) = reader.head();
-        let torn = reader.torn().cloned();
-        let anchored_fork = replay.base.is_some();
-        let (state, _) = replay
-            .finish((next, hash))
-            .map_err(|e| format!("takeover source: {e}"))?;
-        journal.commit()?;
-        if journal.durable_head() != (next, hash) {
-            return Err("takeover WAL does not end at the verified source cut".into());
-        }
-        let sequence = next - 1;
-        let restored = anchored_fork.then_some(sequence);
-        let mut engine = Self::assemble(state, journal, &temporary, restored);
-        if anchored_fork {
-            // This verified state includes publications in the copied suffix
-            // whose evidence predates the destination's first record.
-            let bookmark = (replay.replayed > 0)
-                .then(|| engine.journal.committed_position()).transpose()?;
-            let (path, _, stamp, archives) = crate::checkpoint::write_state(destination, &engine.state, sequence, hash, bookmark, None)?;
-            archives.install(Arc::make_mut(&mut engine.state));
-            engine.verified.push(VerifiedCheckpoint { sequence, path, checked: bookmark.map(|position| CheckpointAnchor { stamp, position, hash }) });
-        }
-        engine.apply(Event::Restart)?;
-        engine.apply(Event::Trip {
-            reason: WATCHDOG_TAKEOVER_HALT.into(),
-        })?;
-        // Check ownership again after checkpoint compression and fsync,
-        // including a fork with no suffix records to drive progress.
-        progress()?;
-        let guard = publication_guard(engine.state())?;
-        engine.journal.publish_takeover(destination)?;
-        guard.finish();
-        engine.path = destination.to_path_buf();
-        Ok((engine, torn))
+    /// Copy only the fenced account obligations into the independent emergency ledger.
+    pub fn take_account(source:&Path,destination:&Path,max_record:usize,
+        renew:impl FnOnce()->Result<()>,
+        guard:impl FnOnce(&State)->Result<crate::fencing::Guard>)->Result<()> {
+        let (seq,hash,bytes)=Journal::read(source)?;
+        let (state,proof)=account::open(&bytes,seq,hash)?;
+        renew()?;
+        let fence=guard(&state)?;
+        let journal=Journal::new(destination,max_record,(seq+1,hash));
+        let mut engine=Self::assemble(state,journal,proof);
+        engine.commit(Event::Trip {reason:WATCHDOG_TAKEOVER_HALT.into()})?;
+        fence.finish();
+        Ok(())
     }
 }
 
@@ -5296,29 +3500,4 @@ fn censored_event_seconds(cap: f64, rate: f64) -> Option<f64> {
     if !(cap.is_finite() && cap > 0.0 && rate.is_finite() && rate >= 0.0) { return None; }
     let mass = rate * cap;
     Some(if mass == 0.0 { cap } else { (-(-mass).exp_m1() / rate).min(cap) })
-}
-
-#[test]
-fn trade_bridge_preserves_the_exact_cut_and_accounts_for_eviction() {
-    let mut bridge = PublicTradeBridge {
-        from_sequence: 0, prior_receive_ns: None, trades: imbl::Vector::new(),
-    };
-    let n = PublicTradeBridge::CAPACITY as u64;
-    for t in 1..=n+1 {
-        bridge.record(t, &crate::facts::PublicTrade {
-            trade_id: t, side: 1, price: 1, quantity: 1, normal_quantity: Some(1),
-            receive_ns: t, trade_ids: None,
-        });
-    }
-    assert_eq!(bridge.trades.len(), PublicTradeBridge::CAPACITY);
-    assert!(bridge.since(1).is_none());
-    assert_eq!(bridge.since(2).unwrap().0, Some(1));
-    let (prior, later) = bridge.since(n).unwrap();
-    assert_eq!(prior, Some(n-1));
-    assert_eq!(later.map(|t| t.trade_id).collect::<Vec<_>>(), [n,n+1]);
-    bridge.restart(n+2);
-    assert_eq!(bridge.since(n+2).unwrap().0, None);
-    assert_eq!(bridge.prior_receive_ns, None);
-    assert!(bridge.since(n).is_none());
-    assert_eq!(bridge.since(n+2).unwrap().1.count(), 0);
 }

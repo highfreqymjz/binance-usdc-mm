@@ -380,7 +380,7 @@ impl Timeline {
         times.sort_unstable();
         let mut next = 0;
         // Physical queue service depends on price and prefix clocks,
-        // not on a slot number. Replay only uncovered unique prices.
+        // not on a slot number. Evaluate only uncovered unique prices.
         // Copy complete columns after advance() has frozen all boundaries.
         let source = cached.as_ref().map(|(view,_)| view.as_ref()).filter(|v|
             v.start.cancel == cancel && v.start.amend == amend);

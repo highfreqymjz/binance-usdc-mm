@@ -105,7 +105,7 @@ invocation=${INVOCATION_ID:-}
 if [[ $role == real ]]; then
   [[ -z $invocation || $invocation =~ ^[0-9a-f]{32}$ ]] || exit 78
   if [[ -f $dir/core.wal && ! -L $dir/core.wal && ! -e $dir/initialize.once ]]; then
-    args+=(--resume)
+    : # Existing account, verified by the service.
   elif [[ ! -e $dir/core.wal && ! -L $dir/core.wal ]] && rmdir -- "$dir/initialize.once"; then
     sync -f -- "$dir"
   else

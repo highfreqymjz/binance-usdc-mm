@@ -2,7 +2,7 @@
 //!
 //! `serde_json` writes a NaN or an infinity as `null` without an error, and
 //! the reader then refuses the record (`invalid type: null, expected f64`).
-//! A WAL record or checkpoint written that way is durable but unreadable:
+//! A ledger entry written that way is durable but unreadable:
 //! recovery and the independent Watchdog cannot read past it. This walk
 //! visits every value a `Serialize` produces, writes nothing, and refuses
 //! the first non-finite float with the path of fields and indices that

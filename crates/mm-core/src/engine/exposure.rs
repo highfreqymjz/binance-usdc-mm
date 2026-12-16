@@ -78,7 +78,12 @@ impl State {
     pub fn funded_continuation_domain(&self, now_ns: u64)
         -> Result<(std::ops::RangeInclusive<i64>, u32)> {
         let account = self.control_account_cut(now_ns)?;
-        let lattice = self.funded_inventory_lattice(&account)?;
+        self.continuation_domain_at(&account)
+    }
+
+    pub(super) fn continuation_domain_at(&self, account: &ControlAccountCut)
+        -> Result<(std::ops::RangeInclusive<i64>, u32)> {
+        let lattice = self.funded_inventory_lattice(account)?;
         // Buy and sell residuals can coexist. At this cut their joint
         // upper bound is the width of the reachable interval, which
         // already includes live orders. Count the booked position once.

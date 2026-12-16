@@ -1,0 +1,298 @@
+//! Only facts and outstanding obligations cross process boundaries.
+use super::*;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Account {
+    config: Arc<Config>,
+    config_ready: bool,
+    handback: Option<crate::control::model::Watermark>,
+    service_stop: Option<ServiceStop>,
+    previous_service_stop: Option<ServiceStop>,
+    service_identity: Option<ServiceIdentity>,
+    private_cursors: imbl::OrdMap<String, (u64, String)>,
+    source_epochs: BTreeMap<String, u64>,
+    funding_history: Option<crate::facts::FundingHistory>,
+    last_service_id: u64,
+    services: imbl::OrdMap<u64, crate::service::Record>,
+    adapter_binding: Option<String>,
+    ledger: Ledger,
+    orders: imbl::OrdMap<u64, ManagedOrder>,
+    terminal_reports: imbl::OrdMap<u64, TerminalReport>,
+    settled_reports: crate::ledger::cold::Index<u64, TerminalReport>,
+    commands: imbl::OrdMap<u64, Intent>,
+    identity_watermarks: IdentityWatermarks,
+    protective_cancel_ttl_ns: Option<u64>,
+    consumed_loss: i128,
+    renewal_generation: u64,
+    emergency_reason: Option<String>,
+    venue_sweep: VenueSweep,
+    halted: BTreeSet<String>,
+    sequence: u64,
+    clock_ns: u64,
+    recovery: Option<crate::recovery::Report>,
+    handback_sequence: Option<u64>,
+    operating_opening: Option<OperatingOpening>,
+    operating_ledger: crate::operating_ledger::OperatingLedger,
+    transport_evidence: imbl::OrdMap<u64, String>,
+    requests: crate::request_budget::ManagedRequests,
+    reduce_halts: BTreeSet<String>,
+    last_reduce_refusal: Option<(i64, u64, Action)>,
+}
+
+pub(super) fn encode(
+    s: &State,
+    handback: Option<&crate::control::model::Watermark>,
+) -> Result<Vec<u8>> {
+    let account = Account {
+        config: s.config.clone(),
+        config_ready: s.config.requests.budget.ready,
+        handback: handback.cloned(),
+        service_stop: s.service_stop.clone(),
+        previous_service_stop: s.previous_service_stop.clone(),
+        service_identity: s.service_identity.clone(),
+        private_cursors: s
+            .source_sequences
+            .iter()
+            .filter(|(key, _)| key.starts_with("private/") || key.starts_with("recovery/"))
+            .map(|(key, v)| (key.clone(), v.clone()))
+            .collect(),
+        source_epochs: s
+            .source_epochs
+            .iter()
+            .filter(|(key, _)| key.starts_with("private/") || key.starts_with("recovery/"))
+            .map(|(key, v)| (key.clone(), *v))
+            .collect(),
+        funding_history: s.funding_history.clone(),
+        last_service_id: s.last_service_id,
+        services: s.services.clone(),
+        adapter_binding: s.adapter_binding.clone(),
+        ledger: s.ledger.clone(),
+        orders: s.orders.clone(),
+        terminal_reports: s.terminal_reports.clone(),
+        settled_reports: s.settled_reports.clone(),
+        commands: s.commands.clone(),
+        identity_watermarks: s.identity_watermarks,
+        protective_cancel_ttl_ns: s.protective_cancel_ttl_ns,
+        consumed_loss: s.safety.consumed_loss,
+        renewal_generation: s.safety.renewal_generation,
+        emergency_reason: s.safety.emergency_reason.clone(),
+        venue_sweep: if s.service_stop.is_some() {
+            s.venue_sweep.clone()
+        } else {
+            Default::default()
+        },
+        halted: s.halted.clone(),
+        sequence: s.sequence,
+        clock_ns: s.clock_ns,
+        recovery: s.service_stop.as_ref().and_then(|_| s.recovery.clone()),
+        handback_sequence: s.handback_sequence,
+        operating_opening: s.operating_opening.clone(),
+        operating_ledger: s.operating_ledger.clone(),
+        transport_evidence: s.transport_evidence.clone(),
+        requests: s.requests.clone(),
+        reduce_halts: s.reduce_halts.clone(),
+        last_reduce_refusal: s.last_reduce_refusal.clone(),
+    };
+    crate::finite::check(&account)?;
+    serde_json::to_vec(&account).map_err(crate::journal::err)
+}
+
+pub(super) fn open(
+    bytes: &[u8],
+    sequence: u64,
+    hash: [u8; 32],
+) -> Result<(State, Option<crate::control::model::Watermark>)> {
+    let mut a: Account = serde_json::from_slice(bytes).map_err(crate::journal::err)?;
+    Arc::make_mut(&mut a.config).requests.budget.ready = a.config_ready;
+    let mut state = State::new((*a.config).clone())?;
+    state.config = a.config;
+    state.service_stop = a.service_stop;
+    state.previous_service_stop = a.previous_service_stop;
+    state.service_identity = a.service_identity;
+    state.source_epochs = a.source_epochs;
+    state.source_sequences = a.private_cursors;
+    state.funding_history = a.funding_history;
+    state.last_service_id = a.last_service_id;
+    state.services = a.services;
+    state.adapter_binding = a.adapter_binding;
+    state.ledger = a.ledger;
+    state.orders = a.orders;
+    state.terminal_reports = a.terminal_reports;
+    state.settled_reports = a.settled_reports;
+    state.commands = a.commands;
+    state.identity_watermarks = a.identity_watermarks;
+    state.protective_cancel_ttl_ns = a.protective_cancel_ttl_ns;
+    if a.consumed_loss < 0 {
+        return Err("negative consumed loss".into());
+    }
+    state.safety.consumed_loss = a.consumed_loss;
+    state.safety.renewal_generation = a.renewal_generation;
+    state.safety.emergency_reason = a.emergency_reason;
+    state.venue_sweep = a.venue_sweep;
+    state.halted = a.halted;
+    state.sequence = a.sequence;
+    state.clock_ns = a.clock_ns;
+    state.recovery = a.recovery;
+    state.handback_sequence = a.handback_sequence;
+    state.operating_opening = a.operating_opening;
+    state.operating_ledger = a.operating_ledger;
+    state.transport_evidence = a.transport_evidence;
+    state.requests = a.requests;
+    state.reduce_halts = a.reduce_halts;
+    state.last_reduce_refusal = a.last_reduce_refusal;
+    state.order_indexes = OnceLock::new();
+    state.own_displayed = OnceLock::new();
+    state.unsettled_terminal_ids = OnceLock::new();
+    state.pending_command_index = OnceLock::new();
+    state.restore_runtime_indexes();
+    state
+        .ledger
+        .validate_recovered_contract(&state.config.contract)?;
+    state.validate_execution_ownership()?;
+    state.validate_settled_reports()?;
+    state.requests.budget.validate_restored()?;
+    validate_bookings(&state, sequence, hash)?;
+    state.operating_ledger.compact_recovered_metrics()?;
+    state.archive_recovered_terminal_reports()?;
+    state.release_recovered_send_state();
+    state.position_confirmed = false;
+    Ok((state, a.handback))
+}
+
+fn validate_bookings(state: &State, sequence_limit: u64, hash: [u8; 32]) -> Result<()> {
+    let invalid = |reason: &str| reason.to_owned();
+    let valid_operating_anchor = |anchor: &crate::engine::OperatingWalAnchor| {
+        (2..=sequence_limit).contains(&anchor.sequence)
+            && crate::journal::parse_hex(&anchor.chain_sha256).is_some()
+            && (anchor.sequence != sequence_limit
+                || anchor.chain_sha256 == crate::journal::hex(&hash))
+    };
+    if state
+        .operating_ledger
+        .closing
+        .as_ref()
+        .is_some_and(|closing| closing.position != 0)
+    {
+        return Err(invalid("operating close is not flat"));
+    }
+    for cut in state
+        .operating_opening
+        .iter()
+        .chain(state.operating_ledger.closing.iter())
+    {
+        cut.validate(&state.config.contract)
+            .map_err(|reason| invalid(&reason))?;
+    }
+    let opening_anchor = state
+        .operating_opening
+        .as_ref()
+        .and_then(|opening| opening.wal_anchor.as_ref());
+    if state.operating_opening.is_some()
+        && opening_anchor.is_none_or(|anchor| !valid_operating_anchor(anchor))
+    {
+        return Err(invalid("operating opening disagrees with its WAL anchor"));
+    }
+    let in_operating_range = |sequence: u64| {
+        opening_anchor.is_some_and(|anchor| sequence > anchor.sequence)
+            && sequence <= sequence_limit
+    };
+    let projection = &state.operating_ledger;
+    if let Some(closing) = &projection.closing
+        && (closing.wal_anchor.as_ref().is_none_or(|anchor| {
+            !valid_operating_anchor(anchor)
+                || opening_anchor.is_none_or(|opening| anchor.sequence <= opening.sequence)
+        }) || state
+            .operating_opening
+            .as_ref()
+            .is_none_or(|opening| closing.completed_ns <= opening.completed_ns))
+    {
+        return Err(invalid(
+            "operating close disagrees with its opening or WAL anchor",
+        ));
+    }
+    let in_operating_range = |sequence| {
+        in_operating_range(sequence)
+            && projection
+                .closing
+                .as_ref()
+                .and_then(|cut| cut.wal_anchor.as_ref())
+                .is_none_or(|anchor| sequence <= anchor.sequence)
+    };
+    // The booking archive spans reopens. Validate the disjoint WAL
+    // ranges first, then merge them with the ordered batches in one pass.
+    let mut previous_end = None;
+    for period in &projection.previous {
+        let (Some(start), Some(end)) = (&period.opening.wal_anchor, &period.closing.wal_anchor)
+        else {
+            return Err(invalid("prior operating period lacks WAL anchors"));
+        };
+        period.opening.validate(&state.config.contract)?;
+        period.closing.validate(&state.config.contract)?;
+        if !valid_operating_anchor(start)
+            || !valid_operating_anchor(end)
+            || start.sequence >= end.sequence
+            || period.closing.position != 0
+            || period.opening.completed_ns >= period.closing.completed_ns
+            || previous_end.is_some_and(|(seq, time)| {
+                start.sequence <= seq || period.opening.completed_ns < time
+            })
+            || period
+                .first_unprojected_sequence
+                .is_some_and(|seq| seq <= start.sequence || seq > end.sequence)
+        {
+            return Err(invalid("invalid prior operating period"));
+        }
+        previous_end = Some((end.sequence, period.closing.completed_ns));
+    }
+    if previous_end.is_some_and(|(seq, time)| {
+        opening_anchor.is_none_or(|start| start.sequence <= seq)
+            || state
+                .operating_opening
+                .as_ref()
+                .is_none_or(|cut| cut.completed_ns < time)
+    }) {
+        return Err(invalid("operating period overlaps previous close"));
+    }
+    let mut ranges = projection
+        .previous
+        .iter()
+        .map(|period| {
+            (
+                period
+                    .opening
+                    .wal_anchor
+                    .as_ref()
+                    .expect("validated anchor")
+                    .sequence,
+                period
+                    .closing
+                    .wal_anchor
+                    .as_ref()
+                    .expect("validated anchor")
+                    .sequence,
+            )
+        })
+        .peekable();
+    projection.visit_all_bookings(|sequence, _| {
+        while ranges.peek().is_some_and(|&(_, end)| sequence > end) {
+            ranges.next();
+        }
+        if ranges.peek().is_some_and(|&(start, _)| sequence > start) || in_operating_range(sequence)
+        {
+            Ok(())
+        } else {
+            Err("financial booking outside operating range".into())
+        }
+    })?;
+    drop(ranges);
+    if projection
+        .first_unprojected_sequence
+        .is_some_and(|sequence| !in_operating_range(sequence))
+    {
+        return Err(invalid(
+            "financial projection lies outside its operating WAL range",
+        ));
+    }
+    Ok(())
+}

@@ -351,7 +351,6 @@ struct SideTotals {
 /// of updates belong to the later booking.
 #[derive(Clone, Default)]
 struct Economics {
-    fills: u64,
     maker_fills: u64,
     taker_fills: u64,
     unflagged_fills: u64,
@@ -370,6 +369,10 @@ struct Economics {
 }
 
 impl Economics {
+    fn fills(&self) -> u64 {
+        self.maker_fills + self.taker_fills + self.unflagged_fills
+    }
+
     fn classify(&mut self, maker: Option<bool>, atoms: i128, reclassify: bool) {
         if reclassify {
             self.unflagged_fills -= 1;
@@ -495,7 +498,6 @@ struct Totals {
     duplicate_origins: u64,
     interval_query_ns: u64,
     flat_authorized_ns: u64,
-    inventory_authorized_ns: u64,
     flat_both_resting_ns: u64,
     inventory_both_resting_ns: u64,
     reverse_resting_ns: u64,
@@ -686,7 +688,32 @@ struct Totals {
     change_episodes_dropped: u64,
 }
 impl Totals {
+    // Only the run status consumes these two joint distributions.
     fn accrue(&mut self, held: &Held, dt: u64) {
+        self.accrue_interval(held, dt);
+        if !held.authorized || dt == 0 { return; }
+        let state = |side:usize| match held.quotes[side] {
+            Quote::Resting=>"resting",
+            Quote::Unverified=>"unverified",
+            Quote::Placing=>"placing",
+            Quote::Changing=>"changing",
+            Quote::Empty=>GAP_NAMES.get(held.causes[side].trailing_zeros() as usize)
+                .copied().unwrap_or("unattributed"),
+        };
+        let (bid, ask) = (state(BID), state(ASK));
+        let key = (held.position_abs != 0, bid, ask, held.desired_dual);
+        let duration = self.dual_by_position.entry(key).or_default();
+        *duration = duration.saturating_add(dt);
+        let cell = self.joint_quotes.entry((bid, ask, held.positive_b)).or_default();
+        *cell = cell.saturating_add(dt);
+    }
+
+    fn inventory_authorized_ns(&self) -> u64 {
+        self.reverse_resting_ns.saturating_add(self.reverse_missing_ns)
+    }
+
+    fn accrue_interval(&mut self, held: &Held, dt: u64) {
+        if dt == 0 { return; }
         self.elapsed_ns = self.elapsed_ns.saturating_add(dt);
         self.position_abs_lot_ns = self
             .position_abs_lot_ns
@@ -736,24 +763,15 @@ impl Totals {
             } else {
                 totals.uncaused_ns = totals.uncaused_ns.saturating_add(dt);
             }
-            for cause in 0..GAP_COUNT {
-                if causes & (1 << cause) != 0 {
-                    totals.concurrent_ns[cause] = totals.concurrent_ns[cause].saturating_add(dt);
-                }
+            let mut remaining = causes;
+            while remaining != 0 {
+                let cause = remaining.trailing_zeros() as usize;
+                if cause >= GAP_COUNT { break; }
+                totals.concurrent_ns[cause] = totals.concurrent_ns[cause].saturating_add(dt);
+                remaining &= remaining - 1;
             }
         }
-        let state = |side:usize| match held.quotes[side] {
-            Quote::Resting=>"resting",
-            Quote::Unverified=>"unverified",
-            Quote::Placing=>"placing",
-            Quote::Changing=>"changing",
-            Quote::Empty=>GAP_NAMES.get(held.causes[side].trailing_zeros() as usize)
-                .copied().unwrap_or("unattributed"),
-        };
-        if dt>0 {
-            let key = (held.position_abs != 0, state(BID), state(ASK), held.desired_dual);
-            let duration = self.dual_by_position.entry(key).or_default();
-            *duration = duration.saturating_add(dt);
+        if dt > 0 {
             if held.economic_dual.is_some() {
                 self.economic_known_ns = self.economic_known_ns.saturating_add(dt);
             }
@@ -770,8 +788,6 @@ impl Totals {
                 self.desired_known_ns = self.desired_known_ns.saturating_add(dt);
                 if dual { self.desired_dual_ns = self.desired_dual_ns.saturating_add(dt); }
             }
-            let cell=self.joint_quotes.entry((state(BID),state(ASK),held.positive_b)).or_default();
-            *cell=cell.saturating_add(dt);
         }
         let present = held.quotes.map(|quote| quote != Quote::Empty);
         if held.quotes == [Quote::Resting; 2] {
@@ -790,7 +806,6 @@ impl Totals {
                 self.flat_both_resting_ns = self.flat_both_resting_ns.saturating_add(dt);
             }
         } else {
-            self.inventory_authorized_ns = self.inventory_authorized_ns.saturating_add(dt);
             if held.quotes == [Quote::Resting; 2] {
                 self.inventory_both_resting_ns = self.inventory_both_resting_ns.saturating_add(dt);
             }
@@ -822,6 +837,7 @@ impl Totals {
     // use the same wall-time ledger interval including stop reductions.
     fn continuous(&self, open: &Wealth, close: &Wealth, out: &mut Vec<(&'static str,i128)>) {
         let both = self.both_resting_ns;
+        let inventory = self.inventory_authorized_ns();
         let any = both.saturating_add(self.single_resting_ns);
         for (key,n,d) in [
             ("economic_known_authorized_ppm",self.economic_known_ns,self.authorized_ns),
@@ -834,8 +850,8 @@ impl Totals {
             ("no_resting_ppm",self.no_resting_ns,self.authorized_ns),
             ("any_resting_ppm",any,self.authorized_ns),
             ("flat_both_resting_ppm",self.flat_both_resting_ns,self.flat_authorized_ns),
-            ("inventory_both_resting_ppm",self.inventory_both_resting_ns,self.inventory_authorized_ns),
-            ("reverse_resting_ppm",self.reverse_resting_ns,self.inventory_authorized_ns),
+            ("inventory_both_resting_ppm",self.inventory_both_resting_ns,inventory),
+            ("reverse_resting_ppm",self.reverse_resting_ns,inventory),
             ("fills_with_reverse_ppm",self.fills_with_reverse_resting,self.fills_reverse_observed),
         ] {
             if d > 0 { out.push((key,i128::from(n)*1_000_000/i128::from(d))); }
@@ -984,7 +1000,7 @@ impl Totals {
         put("duplicate_origins",i128::from(self.duplicate_origins));
         put("interval_query_ns",i128::from(self.interval_query_ns));
         put("flat_authorized_ns", i128::from(self.flat_authorized_ns));
-        put("inventory_authorized_ns", i128::from(self.inventory_authorized_ns));
+        put("inventory_authorized_ns", i128::from(self.inventory_authorized_ns()));
         put("flat_both_resting_ns", i128::from(self.flat_both_resting_ns));
         put("inventory_both_resting_ns", i128::from(self.inventory_both_resting_ns));
         put("reverse_resting_ns", i128::from(self.reverse_resting_ns));
@@ -1147,7 +1163,7 @@ impl Totals {
         put("effects_proven", i128::from(self.effects_proven));
         put("effects_unproven", i128::from(self.effects_unproven));
         let e = &self.economics;
-        put("fills", i128::from(e.fills));
+        put("fills", i128::from(e.fills()));
         put("maker_fills", i128::from(e.maker_fills));
         put("taker_fills", i128::from(e.taker_fills));
         put("unflagged_fills", i128::from(e.unflagged_fills));
@@ -1594,14 +1610,16 @@ impl OperatingMetrics {
         let held = self.held;
         let valid = held.desired_until_ns.saturating_sub(self.last_ns).min(dt);
         self.last_ns = now_ns;
-        self.each(|totals| {
-            if (held.desired_dual.is_some() || held.economic_dual.is_some()) && valid < dt {
-                totals.accrue(&held, valid);
-                totals.accrue(&Held { economic_dual: None, desired_dual: None, ..held }, dt - valid);
-            } else {
-                totals.accrue(&held, dt);
-            }
-        });
+        let mut accrue = |interval: &Held, duration| {
+            self.window.accrue_interval(interval, duration);
+            self.run.accrue(interval, duration);
+        };
+        if (held.desired_dual.is_some() || held.economic_dual.is_some()) && valid < dt {
+            accrue(&held, valid);
+            accrue(&Held { economic_dual: None, desired_dual: None, ..held }, dt - valid);
+        } else {
+            accrue(&held, dt);
+        }
         let changed = state.sequence != self.sequence;
         if changed {
             // Attribute each observed aggregate once to the PREVIOUS
@@ -1636,7 +1654,7 @@ impl OperatingMetrics {
             }
             self.inputs_pending = true;
             self.sequence = state.sequence;
-            let before = self.run.economics.fills;
+            let before = self.run.economics.fills();
             self.book(state, latency);
             if self.touch_log.enabled() {
                 // No interpolation across a missing quote. Record price transitions
@@ -1647,7 +1665,8 @@ impl OperatingMetrics {
                     .filter(|p| p.gap.is_none() && ticker.is_some_and(|t| t.receive_ns == p.last_receive_ns))
                     .and_then(|p| p.last.as_ref()).filter(|o| !o.historical);
                 let key = prices.map(|px| (px, source.map(|o| (o.epoch, o.connection))));
-                if key != self.logged_touch || self.run.economics.fills != before {
+                let fills = self.run.economics.fills();
+                if key != self.logged_touch || fills != before {
                     self.logged_touch = key;
                     self.touch_log.emit(Event::new(Category::Operating, Reason::ObservedTouch)
                         .state_sequence(state.sequence)
@@ -1661,7 +1680,7 @@ impl OperatingMetrics {
                             "transaction_ms": source.and_then(|o| o.transaction_ms),
                             "event_ms": source.and_then(|o| o.event_ms),
                             "booking_through": self.booked_through,
-                            "fills": self.run.economics.fills
+                            "fills": fills
                         })));
                 }
             }

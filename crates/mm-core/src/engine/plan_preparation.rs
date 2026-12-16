@@ -1,25 +1,19 @@
 use super::*;
 
 impl State {
-    /// A retained model may settle its orders but cannot resume pricing.
-    pub fn awaiting_previous_model_retirement(&self) -> bool {
-        self.learning_origin.is_some_and(|origin| origin.awaiting_retirement)
-            && self.model.is_some()
-    }
-
     pub(crate) fn learns_order(&self, id: u64) -> bool {
-        self.learning_origin.is_some_and(|origin| id > origin.ids.order)
+        self.learning_origin.is_some_and(|origin| id > origin.order)
     }
 
     pub(crate) fn learns_command(&self, command: &Command) -> bool {
-        self.learning_origin.is_some_and(|origin| command.id > origin.ids.command)
+        self.learning_origin.is_some_and(|origin| command.id > origin.command)
             && self.learns_order(Self::command_order_id(command))
     }
 
     /// Exclude reconciliation actions targeting orders from a previous run.
     pub fn learning_commands(&self) -> impl Iterator<Item = (&u64, &Intent)> {
         use std::ops::Bound::{Excluded, Unbounded};
-        let floor = self.learning_origin.map_or(u64::MAX, |origin| origin.ids.command);
+        let floor = self.learning_origin.map_or(u64::MAX, |origin| origin.command);
         self.commands.range((Excluded(floor), Unbounded))
             .filter(move |(_, intent)| self.learns_command(&intent.command))
     }

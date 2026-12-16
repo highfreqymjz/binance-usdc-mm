@@ -567,8 +567,7 @@ impl ReceiptForgetting {
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::model_lifecycle) struct Learning {
-    /// Committed cut enclosing all accumulated statistics: the checkpoint
-    /// or solve snapshot cut; recovery skips rows already consumed.
+    /// Committed cut enclosing the statistics for a solve.
     through: Option<CoreWatermark>,
     last_observation_sequence: Option<u64>,
     previous: Option<Observation>,
@@ -712,8 +711,7 @@ impl UncoveredUpdates {
 #[serde(deny_unknown_fields)]
 pub(in crate::model_lifecycle) struct TradeImpacts {
     /// The trades of the run whose millisecond the quote stream has not
-    /// passed yet, and the quote stream as far as they need it: kept with
-    /// the checkpoint, so a run continued from it forms their nodes.
+    /// passed yet, and the quote stream as far as they need it: kept in memory until their nodes mature.
     open: std::collections::VecDeque<OpenTrade>,
     /// BookTicker observations back to one entry before the oldest open trade.
     quotes: std::collections::VecDeque<TouchQuote>,
@@ -867,7 +865,7 @@ pub(in crate::model_lifecycle) struct IdentifiedService {
     pub touch_after_atoms: i64,
 }
 
-/// The first three fields retain the checkpoint's (ms, bid, ask) layout.
+/// Quote observations start with (ms, bid, ask).
 #[derive(Clone, Copy, Serialize, Deserialize)]
 struct TouchQuote(u64, i64, i64, Option<[i64; 2]>, bool);
 
@@ -876,27 +874,33 @@ struct TouchQuote(u64, i64, i64, Option<[i64; 2]>, bool);
 /// Every trade with nq is counted at its receipt (the service quantity
 /// law); its marks join when its node is attributed, with the weight the
 /// trade has by then, so a mark never weighs more than its trade.
-const SUMS: usize = 14;
-/// Σw, Σw² of the classed trades.
 const WEIGHT: usize = 0;
-const WEIGHT_SQUARED: usize = 1;
-/// Σw g, Σw (nq − the category's lower bound) lots.
-const STRENGTH: usize = 2;
-const LOTS: usize = 3;
-/// Σw, Σw² of the attributed trades; Σw J, Σw J².
-const JUMP_WEIGHT: usize = 4;
-const JUMP_WEIGHT_SQUARED: usize = 5;
-const JUMP: usize = 6;
-const JUMP_SQUARED: usize = 7;
-/// Σw of the scored forecasts, Σw e, Σw e².
-const SCORED: usize = 8;
-const ERROR: usize = 9;
-const ERROR_SQUARED: usize = 10;
-/// Σw of the trades with a touch outcome, of those whose node changed the
-/// touch, of those whose node held another trade.
-const TOUCHED: usize = 11;
-const CHANGED: usize = 12;
-const SHARED: usize = 13;
+const STRENGTH: usize = 1;
+/// Every attributed jump, including zero, owns a touch outcome.
+const JUMP_WEIGHT: usize = 2;
+const JUMP: usize = 3;
+const JUMP_SQUARED: usize = 4;
+const CHANGED: usize = 5;
+/// Joint quantity classes only accumulate the six common statistics.
+const JOINT_SUMS: usize = CHANGED + 1;
+const JUMP_WEIGHT_SQUARED: usize = JOINT_SUMS;
+const SHARED: usize = 7;
+/// Ordinary classes additionally track support, lots above the lower
+/// bound and the first two moments of the forward forecast error.
+const WEIGHT_SQUARED: usize = 8;
+const LOTS: usize = 9;
+const SCORED: usize = 10;
+const ERROR: usize = 11;
+const ERROR_SQUARED: usize = 12;
+const SUMS: usize = ERROR_SQUARED + 1;
+
+fn record_jump(sum: &mut [f64], weight: f64, jump: f64, changed: bool) {
+    sum[JUMP_WEIGHT] += weight;
+    sum[JUMP] += weight * jump;
+    sum[JUMP_SQUARED] += weight * jump * jump;
+    if changed { sum[CHANGED] += weight; }
+}
+
 /// Whether the host's memory admission refuses growth now (the observer
 /// reads a memory shortage, or no current reading): the supports below and
 /// the open attribution window then do not grow, the rule the public
@@ -913,7 +917,7 @@ pub(super) fn memory_short() -> bool {
 struct JointTradeSum {
     total: usize,
     ordinary: Option<usize>,
-    sums: [f64; SUMS],
+    sums: [f64; JOINT_SUMS],
     aligned_marks: Vec<(mm_core::joint::response::AlignedTradeMark, f64)>,
     quantity_weights: Vec<(i64, f64)>,
     unresolved_quantity_weight: f64,
@@ -1062,8 +1066,7 @@ impl TradeImpacts {
         std::mem::take(&mut self.identified_events)
     }
 
-    /// Events whose record could not be allocated since the checkpoint was
-    /// loaded (each also owes a Break in the stream).
+    /// Events whose record could not be allocated since warmup (each also owes a Break in the stream).
     pub(in crate::model_lifecycle) fn identified_services_refused(&self) -> u64 {
         self.identified_services_refused
     }
@@ -1166,7 +1169,7 @@ impl TradeImpacts {
             Ok(index) => index,
             Err(index) => {
                 classes.insert(index, JointTradeSum {
-                    total, ordinary: trade.category, sums: [0.0; SUMS], aligned_marks: Vec::new(),
+                    total, ordinary: trade.category, sums: [0.0; JOINT_SUMS], aligned_marks: Vec::new(),
                     quantity_weights: Vec::new(), unresolved_quantity_weight: 0.0,
                 });
                 index
@@ -1358,17 +1361,18 @@ impl TradeImpacts {
         // The service quantity law counts every trade with nq at once.
         let weight = self.weight_of(current.receive_ns);
         current.joint_weight = weight;
+        let weighted_strength = weight * strength;
         if let Some(class) = self.joint_sum(current) {
             class.observe_quantity(trade.quantity / state.config.contract.units().lot, weight);
             let sum = &mut class.sums;
             sum[WEIGHT] += weight;
-            sum[STRENGTH] += weight * strength;
+            sum[STRENGTH] += weighted_strength;
         }
         if let Some(category) = current.category {
             let sum = self.sum(current.side, category);
             sum[WEIGHT] += weight;
             sum[WEIGHT_SQUARED] += weight * weight;
-            sum[STRENGTH] += weight * strength;
+            sum[STRENGTH] += weighted_strength;
             sum[LOTS] += weight * lots;
         }
         self.trade_ms = Some(current.ms);
@@ -1429,8 +1433,12 @@ impl TradeImpacts {
             self.place_moves_before(ms);
             let count = self.open.iter().take_while(|trade| trade.ms == ms).count();
             let node: Vec<OpenTrade> = self.open.drain(..count).collect();
-            let before = self.quotes.iter().rev().find(|quote| quote.0 < ms).copied();
-            let at = self.quotes.iter().rev().find(|quote| quote.0 <= ms).copied();
+            let mut quotes = self.quotes.iter().rev().copied();
+            let at = quotes.find(|quote| quote.0 <= ms);
+            let before = match at {
+                Some(quote) if quote.0 < ms => Some(quote),
+                _ => quotes.find(|quote| quote.0 < ms),
+            };
             let (Some(before), Some(at)) = (before, at) else {
                 self.attribution.nodes_without_quote += 1;
                 continue;
@@ -1484,14 +1492,7 @@ impl TradeImpacts {
                         // "channel 1 joint class from 5590 lots: aligned mark
                         // weight above touch weight").
                         let jump = (bid_change_ticks + ask_change_ticks) as f64 * 0.5;
-                        let sum = &mut class.sums;
-                        sum[JUMP_WEIGHT] += weight;
-                        sum[JUMP] += weight * jump;
-                        sum[JUMP_SQUARED] += weight * jump * jump;
-                        sum[TOUCHED] += weight;
-                        if bid_change_ticks != 0 || ask_change_ticks != 0 {
-                            sum[CHANGED] += weight;
-                        }
+                        record_jump(&mut class.sums, weight, jump, bid_change_ticks != 0 || ask_change_ticks != 0);
                         class.observe_aligned(mm_core::joint::response::AlignedTradeMark {
                             total_lots, ordinary_lots,
                             price_offset_ticks, bid_change_ticks, ask_change_ticks,
@@ -1507,39 +1508,28 @@ impl TradeImpacts {
                     resting_best = next_best;
                 }
             }
+            let jump = Self::mid_jump(before, at);
+            let changed = (at.1, at.2) != (before.1, before.2);
             if let [trade] = node.as_slice() {
                 self.record_identified_service(trade, before, at);
-                let weight = trade.joint_weight;
-                let jump = Self::mid_jump(before, at);
                 // An alignable print was counted with its mark above.
                 if !alignable
                     && let Some(class) = self.joint_sum(*trade)
                     && class.sums[WEIGHT] > 0.0
                 {
-                    let sum = &mut class.sums;
-                    sum[JUMP_WEIGHT] += weight;
-                    sum[JUMP] += weight * jump;
-                    sum[JUMP_SQUARED] += weight * jump * jump;
-                    sum[TOUCHED] += weight;
-                    if (at.1, at.2) != (before.1, before.2) {
-                        sum[CHANGED] += weight;
-                    }
+                    record_jump(&mut class.sums, trade.joint_weight, jump, changed);
                 }
             }
-            // One aggressor, and every trade classed: otherwise the node's
-            // quote change has no identifiable owner.
-            let attributable = node.iter().all(|trade| trade.side == node[0].side && trade.category.is_some());
-            if !attributable {
-                if node.iter().any(|trade| trade.side != node[0].side) {
-                    self.attribution.nodes_mixed_sides[node[0].side] += 1;
-                } else {
-                    self.attribution.nodes_unclassed[node[0].side] += 1;
-                }
+            // Mixed sides take precedence even when a category is missing.
+            if node.iter().any(|trade| trade.side != side) {
+                self.attribution.nodes_mixed_sides[side] += 1;
                 continue;
             }
-            self.attribution.nodes_attributed[node[0].side] += 1;
-            let jump = Self::mid_jump(before, at);
-            let changed = (at.1, at.2) != (before.1, before.2);
+            if node.iter().any(|trade| trade.category.is_none()) {
+                self.attribution.nodes_unclassed[side] += 1;
+                continue;
+            }
+            self.attribution.nodes_attributed[side] += 1;
             let shared = node.len() > 1;
             // The trade at the price nearest the touch the node met: a buyer
             // (side 1) lifts the asks from the lowest, a seller hits the
@@ -1561,14 +1551,8 @@ impl TradeImpacts {
                     next[ERROR] += weight * error;
                     next[ERROR_SQUARED] += weight * error * error;
                 }
-                next[JUMP_WEIGHT] += weight;
+                record_jump(&mut next, weight, jump, changed);
                 next[JUMP_WEIGHT_SQUARED] += weight * weight;
-                next[JUMP] += weight * jump;
-                next[JUMP_SQUARED] += weight * jump * jump;
-                next[TOUCHED] += weight;
-                if changed {
-                    next[CHANGED] += weight;
-                }
                 if shared {
                     next[SHARED] += weight;
                 }
@@ -1658,7 +1642,7 @@ impl TradeImpacts {
             };
             // These counts are nested subsets of the same weighted trades.
             // Accumulating attributed trades later can change rounding.
-            let touch_weight = sum[TOUCHED].min(sum[WEIGHT]);
+            let touch_weight = sum[JUMP_WEIGHT].min(sum[WEIGHT]);
             classes.push(JointQuantityImpact {
                 total_lower_lots,
                 total_upper_lots,
@@ -1702,15 +1686,12 @@ impl TradeImpacts {
         // returns once its own score is the larger again.
         let conditional = self.class_scores[side][1] >= self.class_scores[side][2];
         let sums = &self.sums[side];
-        let mut total = [0.0; SUMS];
+        let mut total = [0.0; SHARED + 1];
         let mut classes = Vec::new();
         for (lower_lots, index) in mm_core::joint::response::ClassKey::categories(marks) {
-            let sum = sums.get(index).copied().unwrap_or([0.0; SUMS]);
-            if !(sum[WEIGHT] > 0.0) {
-                continue;
-            }
-            for (total, value) in total.iter_mut().zip(sum) {
-                *total += value;
+            let Some(sum) = sums.get(index).filter(|sum| sum[WEIGHT] > 0.0) else { continue };
+            for field in [WEIGHT, STRENGTH, JUMP_WEIGHT, JUMP, JUMP_SQUARED, JUMP_WEIGHT_SQUARED, SHARED] {
+                total[field] += sum[field];
             }
             let scored = sum[SCORED];
             // θ of the class; the law's prior value 0 before it learned
@@ -1731,7 +1712,7 @@ impl TradeImpacts {
                 ),
                 jump_ticks: if sum[JUMP_WEIGHT] > 0.0 { sum[JUMP] / sum[JUMP_WEIGHT] } else { 0.0 },
                 jump_ticks_squared: if sum[JUMP_WEIGHT] > 0.0 { sum[JUMP_SQUARED] / sum[JUMP_WEIGHT] } else { 0.0 },
-                touch_weight: sum[TOUCHED],
+                touch_weight: sum[JUMP_WEIGHT],
                 touch_changed_weight: sum[CHANGED],
                 forecast_weight: scored,
                 forecast_error_ticks: if scored > 0.0 { sum[ERROR] / scored } else { 0.0 },
@@ -2017,7 +1998,7 @@ impl Learning {
         self.trade_impacts.drain_identified_events()
     }
 
-    /// Identification events refused an allocation since the checkpoint load.
+    /// Identification events refused an allocation since warmup.
     pub(in crate::model_lifecycle) fn identified_services_refused(&self) -> u64 {
         self.trade_impacts.identified_services_refused()
     }
@@ -2156,7 +2137,7 @@ impl Learning {
     }
 
     /// The statistics as committed at a Core cut: a copy bound to that cut,
-    /// validated, for a checkpoint or a solve snapshot.
+    /// validated, for a solve snapshot.
     pub(in crate::model_lifecycle) fn committed_at(&self, cut: CoreWatermark) -> Result<Self> {
         let mut committed = self.clone();
         committed.through = Some(cut);
@@ -2165,30 +2146,36 @@ impl Learning {
         Ok(committed)
     }
 
-    /// Restored statistics must be bound to the cut they resume at.
-    pub(super) fn check_restored(&self, sequence: u64) -> Result<()> {
-        if self.through.as_ref().is_some_and(|cut| cut.sequence != sequence) {
-            return Err("Official-Mark statistics belong to another checkpoint cut".into());
-        }
-        self.validate()?;
-        self.validate_committed_cut()
-    }
-
     pub(super) fn consume(&mut self, batch: &LearningReceipt<'_>,
         coordinates: Result<(String, [f64; COORDINATES])>,
         forgetting_rate: Option<f64>) -> Result<()>
     {
         if self.through.as_ref().is_some_and(|cut| batch.record_sequence <= cut.sequence) { return Ok(()) }
-        if !batch.frame.facts.iter().any(|fact| matches!(fact, mm_core::input::Fact::OfficialMark(_))) {
-            return Ok(());
+        // Keep the first mark for the BBO cut even when duplicate evidence
+        // makes the observation inadmissible for scoring.
+        let (mut mark, mut observation, mut duplicate) = (None, None, false);
+        for fact in &batch.frame.facts {
+            match fact {
+                mm_core::input::Fact::OfficialMark(value) => {
+                    duplicate |= mark.is_some();
+                    mark.get_or_insert(value);
+                }
+                mm_core::input::Fact::PublicObservation(value)
+                    if value.stream == mm_core::input::PublicStream::Mark => {
+                    duplicate |= observation.is_some();
+                    observation.get_or_insert(value);
+                }
+                _ => {}
+            }
         }
+        let Some(mark) = mark else { return Ok(()) };
         if self.last_observation_sequence.is_some_and(|sequence| batch.record_sequence <= sequence) {
             return Err("Official-Mark observation sequence did not advance".into());
         }
         // The bounded sufficient state commits as one observation. Numerical
         // failure leaves the last complete increment available for recovery.
         let mut next = self.clone();
-        next.consume_increment(batch, coordinates, forgetting_rate)?;
+        next.consume_increment(batch, mark, observation, duplicate, coordinates, forgetting_rate)?;
         next.last_observation_sequence = Some(batch.record_sequence);
         next.validate()?;
         *self = next;
@@ -2222,17 +2209,13 @@ impl Learning {
     }
 
     fn consume_increment(&mut self, batch: &LearningReceipt<'_>,
+        mark: &mm_core::facts::OfficialMark,
+        observation: Option<&mm_core::input::PublicObservation>,
+        duplicate: bool,
         coordinates: Result<(String, [f64; COORDINATES])>,
         forgetting_rate: Option<f64>) -> Result<()>
     {
-        let Some(mark) = batch.frame.facts.iter().find_map(|fact| match fact {
-            mm_core::input::Fact::OfficialMark(mark) => Some(mark), _ => None,
-        }) else { return Ok(()) };
         self.observed_updates = self.observed_updates.checked_add(1).ok_or("Official-Mark update count overflow")?;
-        let observation = batch.frame.facts.iter().find_map(|fact| match fact {
-            mm_core::input::Fact::PublicObservation(value) if value.stream == mm_core::input::PublicStream::Mark => Some(value),
-            _ => None,
-        });
         let bbo = batch.applied_state.economic_bbo_at(mark.receive_ns)?
             .map(|ticker| [ticker.bid, ticker.ask]);
         let bbo_epoch = bbo.and_then(|_| batch.applied_state.public_sources
@@ -2242,9 +2225,7 @@ impl Learning {
                 return Err(reason.clone());
             }
             let observation = observation.ok_or("Official-Mark source clock missing")?;
-            if batch.frame.facts.iter().filter(|fact| matches!(fact, mm_core::input::Fact::OfficialMark(_))).count() != 1
-                || batch.frame.facts.iter().filter(|fact| matches!(fact,
-                    mm_core::input::Fact::PublicObservation(value) if value.stream == mm_core::input::PublicStream::Mark)).count() != 1
+            if duplicate
                 || observation.sampled_receive_ns != Some(mark.receive_ns)
                 || mark.receive_ns != batch.frame.receive_ns
                 || !mark.valid()

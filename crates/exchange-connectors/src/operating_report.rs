@@ -213,6 +213,8 @@ struct TradeBooking {
     gross_cash_18: i128,
     fee_18: i128,
     initial: Option<(i128, Option<bool>)>,
+    /// Any change for this trade carries the same verified closing facts.
+    change_index: usize,
 }
 
 fn log_growth_between(opening: i128, closing: i128) -> Result<mm_core::control::interval::Interval> {
@@ -221,15 +223,15 @@ fn log_growth_between(opening: i128, closing: i128) -> Result<mm_core::control::
     log_wealth_transition(booked_money(opening)?, booked_money(change)?).map(|(_, growth)| growth)
 }
 
-/// Read the fixed operating period from a verified Core checkpoint.
-pub fn run(checkpoint: &Path, binding: &crate::execution::Binding, evidence: Option<&[u8]>) -> Result<Report> {
-    let checkpoint = mm_core::checkpoint::load(checkpoint)?;
-    let closing_state = &checkpoint.state;
-    let contract = &closing_state.config.contract;
+/// Read the fixed operating period from a verified Core ledger.
+pub fn run(ledger: &Path, binding: &crate::execution::Binding, evidence: Option<&[u8]>) -> Result<Report> {
+    let state = mm_core::engine::Engine::inspect_account(ledger)?;
+    let closing_state = &state;
+    let contract = &state.config.contract;
     binding.validate()?;
     let expected_binding = binding.adapter_fingerprint()?;
     if closing_state.adapter_binding.as_ref() != Some(&expected_binding) {
-        return Err("checkpoint does not match the requested deployment and account scope".into());
+        return Err("ledger does not match the requested deployment and account scope".into());
     }
     let projection = &closing_state.operating_ledger;
     let opening = closing_state
@@ -313,7 +315,10 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding, evidence: Opt
             fees_18 = fees_18
                 .checked_add(trade.fee_delta_18)
                 .ok_or("period fee overflow")?;
-            let cash = bookings.entry(trade.trade_id).or_default();
+            let cash = bookings.entry(trade.trade_id).or_insert_with(|| TradeBooking {
+                change_index: execution_changes.len() - 1,
+                ..TradeBooking::default()
+            });
             cash.fee_18 = cash.fee_18.checked_add(trade.fee_delta_18).ok_or("trade fee overflow")?;
             if !trade.newly_booked {
                 if let Some((_, maker)) = cash.initial.as_mut() {
@@ -406,6 +411,7 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding, evidence: Opt
     let closed_ns = closing.completed_ns;
     let elapsed = (closed_ns - opened_ns) as f64 / 1e9;
     let atoms_scale = 10_f64.powi(i32::from(decimals));
+    let booked_money = booked_notional as f64 / atoms_scale;
     let maker_money = maker_notional as f64 / atoms_scale;
     let profit_money = period.trading_wealth_change_18 as f64 / money_scale;
     let capital_mean_money = projection.capital_atom_ns as f64 / (atoms_scale * 1e9 * elapsed);
@@ -431,6 +437,7 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding, evidence: Opt
         opened_ns,
         closed_ns,
         &bookings,
+        &execution_changes,
         gross_18.checked_sub(fees_18).ok_or("period net fill cash overflow")?,
         (funding_18, other_18, exact),
     )?;
@@ -439,7 +446,7 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding, evidence: Opt
         post_outcomes: outcomes::summarize(&commands)?,
         booked_inventory_release, inventory_release_error,
         execution_volume, execution_changes, venue_net_equity_change_18, venue_minus_ledger_pnl_18,
-        booked_notional_rate: booked_notional as f64 / atoms_scale / elapsed,
+        booked_notional_rate: booked_money / elapsed,
         identity: closing_state.config.contract.identity.clone(),
         environment: binding.environment,
         deployment: binding.deployment.clone(),
@@ -491,7 +498,7 @@ pub fn run(checkpoint: &Path, binding: &crate::execution::Binding, evidence: Opt
         maker_notional_rate: maker_money / elapsed,
         net_profit_rate: profit_money / elapsed,
         net_profit_per_booked_notional: (booked_notional > 0)
-            .then(|| profit_money / (booked_notional as f64 / atoms_scale)),
+            .then(|| profit_money / booked_money),
         net_edge_per_notional: (maker_money > 0.0).then(|| profit_money / maker_money),
         decisions: projection.decisions,
         decisions_with_plan: projection.decisions_with_plan,
@@ -510,6 +517,7 @@ fn command_rows(
     opened_ns: u64,
     closed_ns: u64,
     bookings: &BTreeMap<u64, TradeBooking>,
+    changes: &[ExecutionChange],
     booked_net_fill_cash_18: i128,
     (funding_18, other_18, exact_18): (i128, i128, i128),
 ) -> Result<(Vec<CommandRow>, CommandTotals)> {
@@ -543,10 +551,11 @@ fn command_rows(
         let (mut gross, mut fees) = (0i128, 0i128);
         if creates && let Some(order) = order {
             for (trade_id, _) in order.order.trades() {
-                let trade = state.ledger.lookup_trade(trade_id)?.ok_or("order execution missing from the ledger")?;
-                let &TradeBooking { gross_cash_18, fee_18, .. } = bookings
+                let &TradeBooking { gross_cash_18, fee_18, change_index, .. } = bookings
                     .get(&trade_id)
                     .ok_or("order execution not booked in the operating period")?;
+                let trade = changes.get(change_index).filter(|row| row.trade_id == trade_id)
+                    .ok_or("order execution missing from closing changes")?;
                 gross = gross.checked_add(gross_cash_18).ok_or("command execution cash overflow")?;
                 fees = fees.checked_add(fee_18).ok_or("command fee overflow")?;
                 fills.push(CommandFill {
@@ -554,10 +563,10 @@ fn command_rows(
                     side: trade.side,
                     quantity: trade.quantity,
                     price: trade.price,
-                    maker: trade.maker,
-                    execution_ms: trade.execution_ms,
+                    maker: trade.maker_at_close,
+                    execution_ms: trade.execution_ms_at_close,
                     gross_cash_18,
-                    fee_18: trade.fee.map(|_| fee_18),
+                    fee_18: trade.fee_known_at_close.then_some(fee_18),
                 });
             }
         }

@@ -191,7 +191,7 @@ impl OperatingLedger {
         Ok(())
     }
 
-    /// Read the unobserved WAL suffix. Normally all of it is still hot.
+    /// Visit new accounting entries by commit sequence.
     /// A delayed observer may have missed an entire sealed prefix.
     pub fn visit_bookings_after(
         &self, after: Option<u64>, mut visit: impl FnMut(u64, &BookingBatch),
@@ -334,7 +334,7 @@ impl OperatingLedger {
 
     fn record_drawdown(&mut self, before: &State, event: &Event, after: &State) {
         let Some(drawdown) = &mut self.observed_drawdown else { return };
-        if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. }) {
+        if matches!(event, Event::BeginSession | Event::ClockDiscontinuity { .. }) {
             drawdown.skipped_cuts = drawdown.skipped_cuts.saturating_add(1);
             return;
         }
@@ -542,7 +542,7 @@ impl<'a> FrameBookings<'a> {
 }
 
 /// Optional frozen scheduling evidence from an account-scoped operating report.
-/// Uses the fixed checkpoint deadline, never establishes economic eligibility.
+/// Uses the fixed reporting deadline, never establishes economic eligibility.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VolumeProgress {

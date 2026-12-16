@@ -42,7 +42,7 @@ impl Driver {
         let sequence = engine.withdraw_unsent(command_id, now)?;
         // An invalidated sibling can leave the opposite side uncovered.
         // Re-enter the scheduler on the current cut without waiting for
-        // more market data. Never replay the withdrawn command.
+        // more market data. Never resubmit the withdrawn command.
         if let Some(waker) = &self.waker { waker.wake(); }
         let state = engine.state();
         let reason = state.commands.get(&command_id)
@@ -90,7 +90,7 @@ impl Driver {
             self.dispatch_paused, self.waker.clone(),
             // A safety-priority cancel can still be an economic order.cancel.
             // The durable intent alone selects the wire and its request pool.
-            self.command_io.as_ref(), sibling, group.is_some(),
+            self.command_io.as_ref(), sibling,
         )?;
         dispatch.bind_decision_ingress(session.take_command_receive_ns(command_id));
         self.hold.bind(&dispatch);
@@ -100,10 +100,7 @@ impl Driver {
             let result=crate::execution::AsyncDispatch::start(
                 engine,session.binding(),next,&self.client,&self.credentials,options,
                 &self.clock,self.config.authority.clone(),self.watchdog.clone(),
-                true,self.waker.clone(),self.command_io.as_ref(),None,false);
-            // The second Submitted record normally flushes both. Also
-            // submit the head if the second admission never staged.
-            engine.flush_pending_async()?;
+                true,self.waker.clone(),self.command_io.as_ref(),None);
             match result {
                 Ok(mut peer)=>{
                     peer.bind_decision_ingress(session.take_command_receive_ns(next));

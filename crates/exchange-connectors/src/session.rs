@@ -174,7 +174,7 @@ pub(crate) struct LearningReceipt<'a> {
     pub causal_gap: Option<String>,
     pub record_sequence: u64,
 }
-/// A replayed cash row can carry native attribution without changing book cash.
+/// A duplicate cash row can carry native attribution without changing book cash.
 fn classify_frame(before: &mm_core::engine::State, frame: &Frame) -> Result<(bool, bool)> {
     if frame.source == "private/history" && !frame.facts.is_empty() {
         let mut repeated = true;
@@ -952,7 +952,7 @@ impl Session {
                 mut observation,
             )) = event
         {
-            // Late missing public evidence is not replayed into today's BBO,
+            // Late missing public evidence is not applied to today's BBO,
             // trade or past policy. Preserve the complete observed trade so a
             // verified conditional reconstruction has price/quantity/side,
             // not only an identity hash.
@@ -1555,9 +1555,6 @@ impl DecisionWorker {
                 use crate::model_lifecycle::resource_pressure::{check_solver_memory, with_solver_memory};
                 mm_core::control::select::DECISION_HEADROOM.set(Some(
                     crate::model_lifecycle::resource_pressure::unreserved_memory_headroom,
-                ));
-                mm_core::control::select::DECISION_SCRATCH_RELEASE.set(Some(
-                    crate::model_lifecycle::resource_pressure::release_solver_scratch,
                 ));
                 while let Ok(DecisionJob { state, core_cut, cut_ns, ingress_receive_ns, cut_available_at }) = inbox.recv() {
                     // Yield time for durable application before the cut

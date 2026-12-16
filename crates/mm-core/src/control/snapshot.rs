@@ -7,7 +7,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 
 /// Only the current binding may authorize new commands.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 148;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 149;
 
 /// One settlement on the committed decision clock: its signed rate as a
 /// point law and its support.
@@ -125,7 +125,6 @@ pub struct LocalContinuation {
     pub valid_until_ns: u64,
     pub maximum_remaining_seconds: f64,
     pub maximum_gross_lots: u32,
-    pub maximum_order_portfolio_lots: u32,
     pub approximation: ContinuationApproximation,
     #[serde(deserialize_with = "Option::deserialize")]
     pub official_mark_risk: Option<OfficialMarkRiskEvidence>,
@@ -173,8 +172,10 @@ impl LocalContinuation {
         self.inventory_boundary.require_lattice_coverage(&(low..=high))
             .map_err(|reason| format!("Unknown: portfolio outside priced inventory support: {reason}"))?;
         let orders = high.abs_diff(low);
-        if orders > u64::from(self.maximum_order_portfolio_lots)
-            || position.unsigned_abs() + orders > u64::from(self.maximum_gross_lots)
+        // The gross bound also bounds open orders. A malformed interval
+        // must never wrap the sum into the supported domain.
+        if position.unsigned_abs().checked_add(orders)
+            .is_none_or(|gross| gross > u64::from(self.maximum_gross_lots))
         {
             return Err("Unknown: portfolio exceeds priced order or gross support".into());
         }
@@ -200,7 +201,6 @@ impl LocalContinuation {
             && self.market_parameters_sha256 == fresh.market_parameters_sha256
             && self.operating_end_ns == fresh.operating_end_ns
             && self.maximum_gross_lots == fresh.maximum_gross_lots
-            && self.maximum_order_portfolio_lots == fresh.maximum_order_portfolio_lots
             && mark(self) == mark(fresh)
             && self.funding_evidence.as_ref().map(|funding| funding.disposal_cutoff_ns)
                 == fresh.funding_evidence.as_ref().map(|funding| funding.disposal_cutoff_ns)
@@ -233,7 +233,7 @@ impl LocalContinuation {
                 return Err("released value table does not cover the continuation".into());
             }
         }
-        if self.maximum_order_portfolio_lots > self.maximum_gross_lots || !is_sha256(&self.evidence_sha256)
+        if !is_sha256(&self.evidence_sha256)
             || !is_sha256(&self.market_parameters_sha256)
             || self.valid_from_ns >= self.valid_until_ns
             // An absolute table serves no cut past its own end. A rolling
@@ -372,7 +372,7 @@ impl LocalContinuation {
 ///   hash, `journal::hex` of its frame hash) after whose application the
 ///   decided `State` was formed. `DecisionRecord::sequence` is that state's
 ///   applied-event sequence. The writer checks the pair against its recent
-///   appended cuts before committing the decision; replay checks it again.
+///   appended cuts before committing the decision.
 /// - **Model**: `model_install`, the WAL record of the `InstallModel` or
 ///   `SwitchModel` that installed the model (`State::model_install`), and
 ///   `model_sha256`, the digest of the frozen conditional laws and
@@ -486,7 +486,7 @@ pub struct ControlSnapshot {
     pub valuation_cut_sha256: String,
     pub published_at_ns: u64,
     pub valid_until_ns: u64,
-    /// Bound to the model for replay, independent of release validity.
+    /// Bound to the model for audit, independent of release validity.
     pub review_at_ns: u64,
     pub evidence_through: Watermark,
     /// Shared immutable payloads keep publication and event clones bounded by

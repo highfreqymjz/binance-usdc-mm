@@ -52,7 +52,7 @@ pub fn effective_observations(weight: f64, weight_squared: f64) -> f64 {
     if !(weight > 0.0 && weight_squared > 0.0) {
         return 0.0;
     }
-    weight.min(weight * weight / weight_squared)
+    weight.min(super::statistics::kish_size(weight, weight_squared))
 }
 
 /// Standard error of a discounted sample mean with second moment
@@ -450,7 +450,7 @@ impl ClassKey {
 /// operator itself is a function of these and the law's A and β: it is
 /// built once per publication (on the Learner thread, `operator`), carried
 /// in memory with the snapshot and never serialized; a value read back from
-/// the WAL or a checkpoint builds it again on first use.
+/// the next solve builds it again on first use.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PriceResponse {
@@ -720,8 +720,6 @@ pub struct ResponseOperator {
     excitation: Vec<Vec<Vec<f64>>>,
     multiplicity: f64,
     marks: Vec<(f64, f64)>,
-    dimension: usize,
-    decays: usize,
     step_seconds: f64,
     nodes: Vec<Node>,
     drift: Vec<f64>,
@@ -806,27 +804,35 @@ fn dyadic(drift: &[f64], n: usize, step_seconds: f64, doublings: usize) -> Resul
 
 // Bounded window cache per worker. The two constant coordinates are
 // baseline rates, so neither current depth nor memory belongs in the key.
-struct FlowOperator {
+struct FlowGenerator {
     beta: Vec<f64>,
     excitation: Vec<Vec<Vec<f64>>>,
     mult: f64,
     strengths: [f64; 2],
+}
+struct FlowOperator {
     clocks: [u64; 3],
     rows: [[Vec<f64>; 2]; 5],
 }
 #[derive(Default)]
 struct FlowCache {
+    generator: Option<FlowGenerator>,
     operators: std::collections::VecDeque<FlowOperator>,
     used: usize,
 }
 
-impl FlowOperator {
+impl FlowGenerator {
     fn bytes(&self) -> usize {
         std::mem::size_of::<Self>() + self.beta.capacity() * 8
             + self.excitation.capacity() * std::mem::size_of::<Vec<Vec<f64>>>()
             + self.excitation.iter().map(|v| v.capacity() * std::mem::size_of::<Vec<f64>>()).sum::<usize>()
             + self.excitation.iter().flatten().map(|v| v.capacity() * 8).sum::<usize>()
-            + self.rows.iter().flatten().map(|v| v.capacity() * 8).sum::<usize>()
+    }
+}
+
+impl FlowOperator {
+    fn bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.rows.iter().flatten().map(|v| v.capacity() * 8).sum::<usize>()
     }
 }
 
@@ -849,9 +855,10 @@ pub fn flow_metrics() -> [u64; 5] {
 impl FlowCache {
     fn get(&mut self, law: &Parameters, clocks: [u64;3], mult: f64, strengths: [f64;2]) -> Result<&FlowOperator> {
         // Do not retain previous models. All entries use one generator.
-        if self.operators.front().is_some_and(|op| op.mult != mult || op.strengths != strengths
+        if self.generator.as_ref().is_some_and(|op| op.mult != mult || op.strengths != strengths
             || op.beta != law.beta || op.excitation != law.excitation) {
             self.operators.clear();
+            self.generator = None;
             self.used = 0;
         }
         if let Some(i) = self.operators.iter().position(|op| op.clocks == clocks) {
@@ -867,7 +874,16 @@ impl FlowCache {
             let op = built.inspect_err(|_| { FLOW_FAILURES.fetch_add(1, Relaxed); })?;
             let bytes = op.bytes();
             let budget = crate::control::surface::SCRATCH_BYTES;
-            if bytes > budget { return Err("conditional operator exceeds cache budget".into()); }
+            // Charge one generator for the whole cache, even on eviction.
+            let generator = self.generator.get_or_insert_with(|| FlowGenerator {
+                beta: law.beta.clone(), excitation: law.excitation.clone(), mult, strengths,
+            });
+            let key_bytes = generator.bytes();
+            if bytes.saturating_add(key_bytes) > budget {
+                if self.operators.is_empty() { self.generator = None; }
+                return Err("conditional operator exceeds cache budget".into());
+            }
+            if self.operators.is_empty() { self.used = key_bytes; }
             while self.used > budget - bytes {
                 let old = self.operators.pop_back().ok_or("invalid flow cache accounting")?;
                 self.used -= old.bytes();
@@ -907,7 +923,7 @@ fn flow_operator(law: &Parameters, clocks: [u64; 3], mult: f64, strengths: [f64;
             })
         });
         return Ok(FlowOperator {
-            beta: law.beta.clone(), excitation: law.excitation.clone(), mult, strengths, clocks, rows,
+            clocks, rows,
         });
     }
     let mut drift = vec![0.; n*n];
@@ -962,18 +978,21 @@ fn flow_operator(law: &Parameters, clocks: [u64; 3], mult: f64, strengths: [f64;
         carry, renewal,
     ];
     // Precompose the intensity rows once. New cuts only need dot products.
-    let rows = phases.map(|phi| std::array::from_fn(|i| {
+    let intensities: [Vec<f64>; 2] = std::array::from_fn(|i| {
         let mut intensity = vec![0.; n];
         for (v, a) in intensity.iter_mut().zip(law.excitation[i].iter().flatten()) {
             *v = mult * a;
         }
         intensity[last+i] = mult;
+        intensity
+    });
+    let rows = phases.map(|phi| std::array::from_fn(|i| {
         let mut row = vec![0.; n];
-        row_times(&intensity, &phi, n, &mut row);
+        row_times(&intensities[i], &phi, n, &mut row);
         row
     }));
     Ok(FlowOperator {
-        beta: law.beta.clone(), excitation: law.excitation.clone(), mult, strengths, clocks, rows,
+        clocks, rows,
     })
 }
 
@@ -1128,27 +1147,32 @@ impl ResponseOperator {
         if horizon_error.iter().chain(&horizon_rounding).chain(channel_rows.iter().flatten().flatten()).any(|value| !value.is_finite()) {
             return Err("conditional price response overflow".into());
         }
-        let nodes = dyadic_nodes.into_iter().map(|(propagator, integral)| {
+        // The last node is exactly the coarse horizon already projected above.
+        let mut nodes = Vec::with_capacity(dyadic_nodes.len());
+        let mut levels = dyadic_nodes.into_iter();
+        let (last, _) = levels.next_back().ok_or("conditional price response has no node")?;
+        for (propagator, integral) in levels {
             let mut response = vec![0.0; n];
             row_times(&price, &integral, n, &mut response);
-            Node { propagator, response }
-        }).collect();
+            nodes.push(Node { propagator, response });
+        }
+        nodes.push(Node { propagator: last, response: coarse });
         Ok(Self {
             beta: law.beta.clone(), excitation: law.excitation.clone(), multiplicity,
             marks: impacts.iter().map(|i| (i.excitation_strength, i.jump_ticks)).collect(),
-            dimension: n, decays, step_seconds, nodes, drift, price, maximum_seconds, defect,
+            step_seconds, nodes, drift, price, maximum_seconds, defect,
             horizon_error, horizon_rounding, channel_rows,
         })
     }
 
     pub fn dimension(&self) -> usize {
-        self.dimension
+        self.price.len()
     }
 
     /// cᵀΦ(seconds) into `out` (ticks·s per unit of memory, by coordinate).
     /// Unknown beyond the cached horizon.
     pub fn response_row(&self, seconds: f64, out: &mut [f64]) -> Result<()> {
-        let n = self.dimension;
+        let n = self.price.len();
         if out.len() != n || !(seconds.is_finite() && seconds >= 0.0)
             || seconds > self.maximum_seconds * (1.0 + 4.0 * f64::EPSILON)
         {
@@ -1194,8 +1218,8 @@ impl ResponseOperator {
 
     /// Project memory already advanced to the observation cut.
     pub fn project(&self, row: &[f64], h: &[Vec<f64>]) -> Result<f64> {
-        if h.len().checked_mul(self.decays) != Some(self.dimension)
-            || h.iter().any(|channel| channel.len() != self.decays) || row.len() != self.dimension
+        if h.len().checked_mul(self.beta.len()) != Some(self.price.len())
+            || h.iter().any(|channel| channel.len() != self.beta.len()) || row.len() != self.price.len()
         {
             return Err("conditional price response memory dimension".into());
         }

@@ -1,4 +1,4 @@
-//! Private, rebuildable file backing for immutable history. The durable copy is in the WAL and checkpoint.
+//! Private, rebuildable file backing for immutable history. The durable copy is in the account ledger.
 use crate::Result;
 use std::{
     fs::{File, OpenOptions},

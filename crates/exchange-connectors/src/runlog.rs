@@ -69,23 +69,21 @@ pub enum Category {
     Recovery,
     Latency,
     Runlog,
-    /// Core checkpoints and WAL retention.
     Wal,
     Model,
     /// One record per window of the operating measurements (#408).
     Operating,
 }
 /// Whether a record outlives the debug window (the summary class).
-fn retained(category: Category, reason: Reason) -> bool {
+fn retained(category: Category, _reason: Reason) -> bool {
     match category {
+        Category::Wal => true,
         Category::Process
         | Category::Trip
         | Category::Emergency
         | Category::Fault
         | Category::Recovery
         | Category::Operating => true,
-        // The periodic checkpoint record is as frequent as the debug class.
-        Category::Wal => reason != Reason::CoreCheckpoint,
         _ => false,
     }
 }
@@ -196,10 +194,6 @@ pub enum Reason {
     // Added with ingress queue and WAL commit observability.
     LatencyWalCommit,
     IngressBatch,
-    // Added with core checkpoints and WAL retention.
-    CoreCheckpoint,
-    CoreCheckpointFailed,
-    ResumeCheckpoint,
     /// A decision record committed at a cut (chosen, baseline or Unknown).
     DecisionTaken,
     /// A decision evaluation refused before a record was committed.
@@ -208,8 +202,6 @@ pub enum Reason {
     StopExitSettled,
     StopExitTimedOut,
     StopExitFailed,
-    // Added with checkpoint hygiene.
-    CheckpointTemporaryRemoved,
     // Added with the clean-stop handling of a resume.
     ResumeAfterCleanStop,
     ResumeAfterUncleanStop,
@@ -1310,17 +1302,21 @@ impl Latency {
     pub fn flush(&mut self, log: &RunLog, operating: Option<Event>) {
         let mut operating = operating;
         let applied = self.stages[Stage::SessionApply as usize].count;
+        let other_index = Stage::ApplyBesidesQueueFilter as usize;
+        let mut other_quantiles = None;
         if applied != 0 {
-            let other = &self.stages[Stage::ApplyBesidesQueueFilter as usize];
+            let other = &self.stages[other_index];
             let elapsed = self.started.elapsed().as_nanos();
             let room = if applied == other.count {
                 elapsed.saturating_sub(other.sum) / u128::from(applied)
             } else { 0 };
             // Event processing must never wait on a status reader.
             if let Ok(mut latest) = APPLICATION_WINDOW.try_lock() {
+                let quantiles = other.quantiles([500, 950, 990, 999]);
+                other_quantiles = Some(quantiles);
                 *latest = Some(ApplicationWindow {
                     throughput_room_ns: u64::try_from(room).unwrap_or(u64::MAX),
-                    other_p99_ns: other.quantiles([990])[0],
+                    other_p99_ns: quantiles[2],
                 });
             }
         }
@@ -1329,7 +1325,8 @@ impl Latency {
             if h.count == 0 {
                 continue;
             }
-            let [p50_ns, p95_ns, p99_ns, p999_ns] = h.quantiles([500, 950, 990, 999]);
+            let [p50_ns, p95_ns, p99_ns, p999_ns] = other_quantiles.filter(|_| i == other_index)
+                .unwrap_or_else(|| h.quantiles([500, 950, 990, 999]));
             if let (Some(segment), Some(event)) = (segment, operating.as_mut()) {
                 event.values.extend([
                     (segment.count, i128::from(h.count)),

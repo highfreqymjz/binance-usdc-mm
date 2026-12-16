@@ -287,33 +287,7 @@ impl ExitDepthLaw {
         (budget / (2 * per_side)).checked_sub(1)
     }
 
-    pub(super) fn validate_checkpoint(&self) -> mm_core::Result<()> {
-        let limit = Self::capacity(State::MAX_CALIBRATION_INDEX_BYTES as usize).unwrap_or(0);
-        if self.tracked > limit || self.rate < 0.0 || !self.rate.is_finite()
-            || !self.rate_information.is_finite() || self.rate_information < 0.0
-        { return Err("invalid disposal learner width or rate".into()); }
-        for side in &self.sides {
-            let n = side.seconds.len();
-            if n > self.tracked + 1 || side.age.len() != n
-                || side.seconds.iter().any(|m| !m.is_finite() || *m < 0.0)
-                || side.age.iter().any(|a| !a.is_finite())
-                || side.cost_support.is_some() != (n > 0)
-            { return Err("invalid disposal learner mass or age".into()); }
-            if let Some(cost) = &side.cost_support
-                && (cost.covered.len() != n || cost.partial.len() != n || cost.maximum_request_lots != n - 1
-                    || cost.covered.iter().chain(&cost.partial).flatten()
-                        .any(|x| x.lower < 0.0 || x.validate().is_err()))
-            { return Err("invalid disposal learner cost support".into()); }
-            if let Some(f) = &side.forecast
-                && (f.probability.is_empty() || f.probability.len() > n
-                    || f.probability.len() != f.derivative.len()
-                    || f.probability.iter().any(|p| !p.is_finite() || *p < 0.0)
-                    || (f.probability.iter().sum::<f64>() - 1.0).abs() > 1e-9
-                    || f.derivative.iter().any(|x| !x.is_finite()))
-            { return Err("invalid disposal forecast".into()); }
-        }
-        Ok(())
-    }
+
 
     /// A smaller prefix is identifiable exactly: all mass at or beyond
     /// the new K belongs to its last cell. No tail-shape assumption.

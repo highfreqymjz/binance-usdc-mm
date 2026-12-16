@@ -129,9 +129,9 @@ impl Memory {
         decay.clear();
         integral.clear();
         for beta in &law.beta {
-            let exponent = -beta * dt;
-            decay.push(exponent.exp());
-            integral.push(Self::integrated_decay(*beta, dt));
+            let (factor, area) = Self::decay_pair(*beta, dt);
+            decay.push(factor);
+            integral.push(area);
         }
         rates.clear();
         let arrival = !counts.is_empty();

@@ -78,13 +78,8 @@ handback_verify() {
 import json, sys
 report = json.load(sys.stdin)
 head = report["head_sequence"]
-# "gap" is retention: segments before first_retained_segment were pruned
-# behind a checkpoint. The chain is complete when a checkpoint verifies.
-checkpoints = report["checkpoints"]
-retained = report["gap"] is None or any(isinstance(result, dict) and "Ok" in result
-                                        for _, result in checkpoints)
-if type(head) is not int or head <= 0 or report["torn_tail"] is not None or not retained:
-    sys.exit("ledger is not a complete verified chain")
+if type(head) is not int or head <= 0:
+    sys.exit("invalid account ledger sequence")
 digest = report["head_sha256"]
 if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
     sys.exit("invalid ledger head digest")
@@ -114,7 +109,7 @@ def systemd(*args):
     data = json.loads(subprocess.check_output(["busctl", "--json=short", *args]))["data"]
     return data[0] if isinstance(data, list) else data
 # The unit's own start timeout, including its manager default. The lease
-# duration governs fencing only, not the time needed to replay the WAL.
+# duration governs fencing only, not the time needed to authenticate the WAL.
 manager = "org.freedesktop.systemd1"
 path = systemd("call", manager, "/org/freedesktop/systemd1", manager + ".Manager", "LoadUnit", "s", unit)
 timeout = systemd("get-property", manager, path, manager + ".Service", "TimeoutStartUSec")
@@ -222,10 +217,7 @@ handback() {
   # primary (including partial promotions) in a distinct archive directory.
   staging=$(mktemp -d "$dir/promoting-XXXXXXXXXX")
   chown mm:mm "$staging"
-  for segment in "$dir"/emergency/core.wal*; do
-    [[ -e $segment ]] || continue
-    install -o mm -g mm -m 0640 -- "$segment" "$staging/$(basename -- "$segment")"
-  done
+  install -o mm -g mm -m 0640 -- "$dir/emergency/core.wal" "$staging/core.wal"
   sync -f -- "$staging"
   promoted=$(handback_verify "$staging/core.wal" --require-clean-stop) || handback_fail "the promoted copy does not verify"
   [[ $promoted == "$identity" ]] || handback_fail "the WAL sequence or chain hash changed"
@@ -352,7 +344,7 @@ clear_learning() {
 import os, pathlib, re, sys
 root = pathlib.Path(sys.argv[1])
 for file in root.iterdir():
-    if re.fullmatch(r"trader-learning(?:-v[0-9]+)?\.json\.gz(?:\.partial)?|model_lifecycle\.json(?:\.partial)?", file.name):
+    if re.fullmatch(r"model_lifecycle\.json(?:\.partial)?", file.name):
         if file.is_file() and not file.is_symlink():
             file.unlink()
 fd = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)

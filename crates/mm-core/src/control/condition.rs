@@ -1,5 +1,5 @@
 //! Fixed-book conditional flow shared by path observation and pricing.
-use crate::{Result, joint::hawkes::{Memory, Parameters}};
+use crate::{Result, joint::hawkes::{MarkLaw, Memory, Parameters}};
 use super::model::MarketLaw;
 
 #[derive(Clone, Copy, Debug)]
@@ -9,28 +9,43 @@ pub(super) struct MarkMoments {
     pub packet: f64,
 }
 
+// The first moments depend on the marked quantities and packet histogram.
+// A new baseline, decay basis or excitation tensor alone does not change them.
+struct MomentCache {
+    marks: [MarkLaw; 2],
+    scales: [f64; 2],
+    packets: Vec<(u64, u64)>,
+    value: MarkMoments,
+}
+
 thread_local! {
-    static MOMENTS: std::cell::RefCell<Option<(Parameters, MarkMoments)>> =
+    static MOMENTS: std::cell::RefCell<Option<MomentCache>> =
         const { std::cell::RefCell::new(None) };
 }
 
 pub(super) fn moments(law: &MarketLaw) -> Result<MarkMoments> {
-    // Check the actual law even for an unpublished candidate. The
-    // geometric tail integral must not run per tick or per proposal.
+    let p = &law.parameters;
+    let [a, b] = p.channels.as_slice() else { return Err("expected two aggressor channels".into()); };
+    let scales = [a.mark_scale, b.mark_scale];
     MOMENTS.with(|slot| {
         let mut cache = slot.borrow_mut();
-        if let Some((previous, value)) = cache.as_ref()
-            && previous == &law.parameters {
-            return Ok(*value);
+        if let Some(previous) = cache.as_mut()
+            && previous.scales == scales && previous.marks[0] == a.marks && previous.marks[1] == b.marks
+        {
+            if previous.packets != p.packet_sizes {
+                previous.value.packet = p.packet_mean()?;
+                previous.packets.clone_from(&p.packet_sizes);
+            }
+            return Ok(previous.value);
         }
-        let p = &law.parameters;
-        let [a, b] = p.channels.as_slice() else { return Err("expected two aggressor channels".into()); };
         let value = MarkMoments {
             lots: [a.marks.mean_lots()?, b.marks.mean_lots()?],
             strength: [a.marks.mean_strength(a.mark_scale)?, b.marks.mean_strength(b.mark_scale)?],
             packet: p.packet_mean()?,
         };
-        *cache = Some((p.clone(), value));
+        *cache = Some(MomentCache {
+            marks: [a.marks.clone(), b.marks.clone()], scales, packets: p.packet_sizes.clone(), value,
+        });
         Ok(value)
     })
 }
@@ -82,9 +97,10 @@ pub(super) fn packet_windows(
             pair
         };
         if !enough(&counts) {
-            while !enough(&counts) {
+            loop {
                 pair = trial(pair, double(pair[phase])?);
                 counts = evaluate(pair)?;
+                if enough(&counts) { break; }
             }
         } else {
             while pair[phase] > first {

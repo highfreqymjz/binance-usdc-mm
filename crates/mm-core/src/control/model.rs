@@ -10,7 +10,7 @@ pub use service::{ConditionalServiceLaw, PUBLIC_FIFO_ALLOCATION, PublicServiceCe
 
 
 /// Format of [`Model`].
-pub const MODEL_SCHEMA_VERSION: u32 = 80;
+pub const MODEL_SCHEMA_VERSION: u32 = 82;
 
 /// A committed Core WAL cut: the sequence and the chain hash at it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +142,21 @@ pub struct MarketMemoryInitialization {
     pub last_trade_receive_ns: Option<u64>,
 }
 impl MarketMemoryInitialization {
+    /// Formation and validation must bind the same live observation and basis.
+    pub fn digest(&self, time_origin_ns: u64, parameters_sha256: &str) -> Result<String> {
+        crate::joint::controller::fingerprint(&(
+            "market-memory-live-v3",
+            &self.through,
+            time_origin_ns,
+            parameters_sha256,
+            self.formed_ns,
+            self.last_recovery_ns,
+            &self.memory_h,
+            self.trades,
+            self.last_trade_receive_ns,
+        ))
+    }
+
     fn validate(
         &self,
         parameters: &Parameters,
@@ -160,17 +175,7 @@ impl MarketMemoryInitialization {
         if self.last_trade_receive_ns.is_some_and(|at| at > self.formed_ns) {
             return Err("market memory initialization trade follows its formation cut".into());
         }
-        let expected = crate::joint::controller::fingerprint(&(
-            "market-memory-core-wal-replay-v2",
-            &self.through,
-            time_origin_ns,
-            parameters_sha256,
-            self.formed_ns,
-            self.last_recovery_ns,
-            &self.memory_h,
-            self.trades,
-            self.last_trade_receive_ns,
-        ))?;
+        let expected = self.digest(time_origin_ns, parameters_sha256)?;
         if expected != self.evidence_sha256 {
             return Err("market memory initialization digest mismatch".into());
         }
@@ -480,18 +485,26 @@ pub fn model_time(time_origin_ns: u64, at_ns: u64) -> Result<f64> {
     Ok(offset as f64 / 1e9)
 }
 
+// Historical fields may be absent in later schemas, never explicitly null.
+fn legacy_field<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
 /// Own-order lifecycle evidence the execution law rests on.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionEvidence {
-    /// Durable own Maker attempts observed to a terminal state.
-    pub attempts: u64,
-    pub fills: u64,
-    pub partial_fills: u64,
-    pub cancels: u64,
-    /// Posts refused for a reason other than crossing (a crossing refusal
-    /// is the applied branch meeting a moved book).
-    pub rejections: u64,
+    // v80 only. Preserve field order for historical model identities.
+    #[serde(rename = "attempts", default, skip_serializing_if = "Option::is_none", deserialize_with = "legacy_field")]
+    pub legacy_attempts: Option<u64>,
+    #[serde(rename = "fills", default, skip_serializing_if = "Option::is_none", deserialize_with = "legacy_field")]
+    pub legacy_fills: Option<u64>,
+    #[serde(rename = "partial_fills", default, skip_serializing_if = "Option::is_none", deserialize_with = "legacy_field")]
+    pub legacy_partial_fills: Option<u64>,
+    #[serde(rename = "cancels", default, skip_serializing_if = "Option::is_none", deserialize_with = "legacy_field")]
+    pub legacy_cancels: Option<u64>,
+    #[serde(rename = "rejections", default, skip_serializing_if = "Option::is_none", deserialize_with = "legacy_field")]
+    pub legacy_rejections: Option<u64>,
     /// Resting exposure of own Maker orders, seconds.
     pub exposure_seconds: f64,
     /// Best-quote changes of the canonical book not explained by an
@@ -1075,9 +1088,14 @@ impl IndexedDepth {
         let support = &measured.cost_support;
         if mass.is_empty() || support.covered.len() != mass.len() || support.partial.len() != mass.len()
             || support.maximum_request_lots >= mass.len()
-            || mass.iter().any(|p| !p.is_finite() || *p < 0.0)
-            || (mass.iter().sum::<f64>() - 1.0).abs() > 1e-9
         { return Err("invalid disposal depth cells".into()); }
+        let (mut total, mut count) = (0.0, 0usize);
+        for &p in mass {
+            if !p.is_finite() || p < 0.0 { return Err("invalid disposal depth cells".into()); }
+            total += p;
+            count += usize::from(p > 0.0);
+        }
+        if (total - 1.0).abs() > 1e-9 { return Err("invalid disposal depth cells".into()); }
 
         for cost in support.covered.iter().chain(&support.partial).flatten() {
             cost.validate()?;
@@ -1085,7 +1103,7 @@ impl IndexedDepth {
 
         }
         let mut positive = Vec::new();
-        positive.try_reserve_exact(mass.iter().filter(|p| **p > 0.0).count())
+        positive.try_reserve_exact(count)
             .map_err(|_| "disposal support allocation failed")?;
         let mut moment = 0.0;
         for (lots, &p) in mass.iter().enumerate().filter(|(_, p)| **p > 0.0) {
@@ -1148,9 +1166,7 @@ impl DisposalDepthLaw {
 
 }
 
-/// One retained point of a command's answer-time law: the law at
-/// `seconds`, and the first two moments of the mass the point adds over
-/// the point before it (`ConfirmationLatencyLaw`, the two kinds of read).
+/// One retained point of the cumulative command resolution clock.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfirmationLatencyPoint {
@@ -1160,22 +1176,16 @@ pub struct ConfirmationLatencyPoint {
     /// command of the operation has been answered with this outcome within
     /// it (#407 K2 point command law).
     pub point: f64,
-    /// c: the mean answer time, seconds from the cut, of the mass this
-    /// point adds (`point` less the point before it), computed by the
-    /// Learner from every atom of the full samples' law in it. Every such
-    /// atom lies in [0, `seconds`], so 0 ≤ c ≤ `seconds`. `seconds` itself
-    /// for a point that adds no mass.
-    pub mean_seconds: f64,
-    /// s²: the variance, seconds², of the answer time within that mass, at
-    /// most c·(`seconds` − c) (a law on [0, `seconds`] of mean c); merged
-    /// groups' by the law of total variance.
-    pub variance: f64,
+    // Within-bin moments were used by the retired phase fit.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "legacy_field")]
+    mean_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "legacy_field")]
+    variance: Option<f64>,
 }
 
 impl ConfirmationLatencyPoint {
-    /// A point whose added mass is one atom at its own time.
     pub fn at(seconds: f64, point: f64) -> Self {
-        Self { seconds, point, mean_seconds: seconds, variance: 0.0 }
+        Self { seconds, point, mean_seconds: None, variance: None }
     }
 }
 
@@ -1214,10 +1224,9 @@ pub struct CommandLawBasis {
     /// Send was measured and shifts the law from the decision cut. Zero:
     /// no send delay has been measured, and the law starts at Send.
     pub local_samples: u64,
-    /// Whether the published outcome shares have an identified source.
-    /// False: only the answer clock (`answered`) is published
-    /// and the outcome keeps the support the venue's rules give it.
-    pub outcome_share_known: bool,
+    /// Redundant in new models. Historical evidence must agree with rejection_share.
+    #[serde(rename = "outcome_share_known", default, skip_serializing_if = "Option::is_none", deserialize_with = "legacy_field")]
+    pub legacy_outcome_share_known: Option<bool>,
     /// The share of answers that were rejections (discounted rejections
     /// over discounted answers, final design §12), and for an amendment the
     /// share that terminated the order. See rejection_source for cold support.
@@ -1265,10 +1274,7 @@ pub enum ShareSource {
 }
 
 /// The time from a decision cut to a command's settlement, for Post,
-/// Cancel and Amend, by outcome (final design §6, §12): applied
-/// (`operations`), terminated instead of amended (`amend_terminated`) and
-/// rejected (`rejected`), each a cumulative incidence F_c(t) = p_c·R(t), R the
-/// resolution clock (`answered`) and p_c the outcome's share.
+/// Cancel and Amend. Incidence F_c(t) = p_c·R(t) uses one resolution clock.
 ///
 /// A command is settled by the venue's answer within the request timeout
 /// or, past it, by a query of the order by its identity (final design §3
@@ -1283,10 +1289,7 @@ pub enum ShareSource {
 /// The answer clock measures when that effect has been proven.
 ///
 /// The Learner publishes each law thinned to the resolution of its m + n
-/// samples (about √(m + n) points), and with each retained point the mean
-/// and the variance of the answer time within the mass the point adds
-/// (`ConfirmationLatencyPoint::mean_seconds`, `variance`), computed from
-/// every atom of the full samples' law. The conditional receipt kernel
+/// samples (about √(m + n) points). The conditional receipt kernel
 /// reads the step law at its time bounds. Error relative to the full
 /// samples' law is published in two parts:
 /// - `thinning`: what the thinning skipped, a numerical error of the
@@ -1301,16 +1304,14 @@ pub enum ShareSource {
 ///   identified model: it belongs to calibration and to how far a ranking
 ///   can be trusted, not to the numerical error, and it stays at a retained
 ///   point.
-/// `discretization()` is their sum: the whole distance of the published
-/// law from the full samples' law, for a reader that needs one number
-/// (the conditional clock of a command in flight).
+/// The two contributions remain distinct in the model evidence and
+/// prediction identity.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfirmationLatencyLaw {
-    /// Post, Cancel and Amend, each sorted by strictly increasing time;
-    /// empty without a base law or before the operation's first answer
-    /// (`CommandLawBasis::outcome_share_known`).
-    pub operations: [Vec<ConfirmationLatencyPoint>; 3],
+    // v80/v81 serialized the scaled incidences separately.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "legacy_field")]
+    operations: Option<[Vec<ConfirmationLatencyPoint>; 3]>,
     /// The bare resolution clock R of Post, Cancel and Amend, whatever the
     /// outcome: the probability that the command is settled within s of the
     /// cut, by a direct answer within the request timeout or, past it, by a
@@ -1319,15 +1320,10 @@ pub struct ConfirmationLatencyLaw {
     /// law. Each outcome's incidence is its share times R.
     pub answered: [Vec<ConfirmationLatencyPoint>; 3],
     pub basis: [CommandLawBasis; 3],
-    /// Amendments the venue terminated instead of amending, built like
-    /// `operations`. See rejection_source for the cold distribution.
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub amend_terminated: Option<Vec<ConfirmationLatencyPoint>>,
-    /// Post, Cancel and Amend: the cumulative incidence of a rejection,
-    /// built like `operations`. With an identified share, a command sent
-    /// `a` seconds before the cut and still unanswered is rejected with
-    /// P = (F_rej(∞) − F_rej(a))/(1 − F_app(a) − F_term(a) − F_rej(a)).
-    pub rejected: [Option<Vec<ConfirmationLatencyPoint>>; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "legacy_field")]
+    amend_terminated: Option<Option<Vec<ConfirmationLatencyPoint>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "legacy_field")]
+    rejected: Option<[Option<Vec<ConfirmationLatencyPoint>>; 3]>,
     /// The two parts of sup |published − full-sample law| of Post, Cancel,
     /// Amend and the terminated amendments (see the type's description).
     pub thinning: [f64; 4],
@@ -1341,18 +1337,13 @@ pub struct ConfirmationLatencyLaw {
     /// the remainder plus one timeout. None without a base law, or when no
     /// round trip of the channel came within the timeout (no bound).
     pub answered_tail_seconds: [Option<f64>; 3],
-    /// Post, Cancel, Amend: the phase breakpoints the production law reads
-    /// (`kernel::phases::PhaseLaw::of`); None is every retained point of
-    /// `answered`. The law's own nested breakpoints (`phase_family`) at the
-    /// phase count chosen by prospective evidence and resource
-    /// (`phase_score_differences`), never a fixed count (final design §2).
-    pub phase_breakpoints: [Option<Vec<f64>>; 3],
-    /// Post, Cancel, Amend: the evidence of that choice, None before a
-    /// selection scored any sample.
-    pub phase_selection: [Option<PhaseSelection>; 3],
-    /// The command clock (ns) of the latest matured command the law was
-    /// formed from: commands matured after it are prospective for this law.
-    pub formed_through_ns: u64,
+    // Preserve v80/v81 wire order and validate old evidence without producing it.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "legacy_field")]
+    phase_breakpoints: Option<[Option<Vec<f64>>; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "legacy_field")]
+    phase_selection: Option<[Option<PhaseSelection>; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "legacy_field")]
+    formed_through_ns: Option<u64>,
 }
 
 impl ConfirmationLatencyLaw {
@@ -1371,7 +1362,10 @@ impl ConfirmationLatencyLaw {
         let settled = incidence(answered);
         if !(0.0..1.0).contains(&settled) { return None; }
         if total == 0. { return Some(0.); }
-        let rejected = incidence(self.rejected.get(op)?.as_deref()?);
+        let rejected = match &self.rejected {
+            Some(legacy) => incidence(legacy.get(op)?.as_deref()?),
+            None => total * settled,
+        };
         if !(0.0..=settled.min(total)).contains(&rejected) { return None; }
         let p = (total-rejected)/(1.-settled);
         (0.0..=1.0).contains(&p).then_some(p)
@@ -1379,7 +1373,7 @@ impl ConfirmationLatencyLaw {
 }
 
 
-/// The accumulated log score gain of one candidate count (phases, mark
+/// The accumulated log score gain of one candidate count (depths, mark
 /// bins) over the count in force, across formations, until the count in
 /// force changes. Each sample's difference d enters with the weight
 /// w = exp(−η·age) at the forgetting rate η its block has learned (final
@@ -1424,7 +1418,7 @@ impl ScoreGain {
 
     /// The effective number of samples, W²/W₂.
     pub fn effective_samples(&self) -> f64 {
-        if self.weight_squared > 0.0 { self.weight * self.weight / self.weight_squared } else { 0.0 }
+        crate::joint::statistics::kish_size(self.weight, self.weight_squared)
     }
 
     /// The standard error of the weighted sum S: with the weighted variance
@@ -1452,11 +1446,10 @@ impl ScoreGain {
     }
 }
 
-/// The evidence behind the phase count in force (the Learner's
-/// accumulated `kernel::phases::ScoreGain`).
+/// Historical phase selection evidence, through model schema 81.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct PhaseSelection {
+struct PhaseSelection {
     /// The breakpoint count in force.
     pub phases: usize,
     /// The prospective commands scored since it came in force (or, at its
@@ -1470,105 +1463,22 @@ pub struct PhaseSelection {
 }
 
 impl ConfirmationLatencyLaw {
-    // Selection gains and sample clocks govern prospective scoring only.
-    // Keep support, outcome sources, the selected phases and error bounds.
     fn same_prediction(&self, other: &Self) -> bool {
         self.operations == other.operations && self.answered == other.answered
             && self.amend_terminated == other.amend_terminated && self.rejected == other.rejected
             && self.thinning == other.thinning && self.resolution == other.resolution
             && self.answered_tail_seconds == other.answered_tail_seconds
-            && self.phase_breakpoints == other.phase_breakpoints
             && self.basis.iter().zip(&other.basis).all(|(a, b)|
                 a.source == b.source && a.hazard_ratio == b.hazard_ratio
-                && a.outcome_share_known == b.outcome_share_known
+                && (a.local_samples == 0) == (b.local_samples == 0)
                 && a.rejection_share == b.rejection_share && a.termination_share == b.termination_share
                 && a.rejection_source == b.rejection_source)
     }
 
-    /// The production phase breakpoints of `operation` (None: every
-    /// retained point).
-    pub fn phase_breakpoints(&self, operation: CommandOperation) -> Option<&[f64]> {
-        self.phase_breakpoints[operation.index()].as_deref()
-    }
-
-    /// The breakpoints of `operation` for every phase count, nested and
-    /// decided by the law's own formation data
-    /// (`kernel::phases::PhaseLaw::nested_breakpoints`), shortest first.
-    /// A failed merge can leave the smallest set larger than one.
-    pub fn phase_family(
-        &self, operation: CommandOperation, work: &mut dyn crate::control::inventory::SolverWork,
-    ) -> Result<Vec<Vec<f64>>> {
-        crate::control::kernel::phases::PhaseLaw::nested_breakpoints(self, operation, work)
-    }
-
-    /// The published breakpoints of `operation` at `phases` breakpoints (at
-    /// most every retained point, which is None).
-    pub fn breakpoints_at(
-        &self, operation: CommandOperation, phases: usize, work: &mut dyn crate::control::inventory::SolverWork,
-    ) -> Result<Option<Vec<f64>>> {
-        let retained = self.answered[operation.index()].len();
-        if phases == 0 || phases >= retained {
-            return Ok(None);
-        }
-        crate::control::inventory::with_workspace(work, crate::control::inventory::vec_heap, |work| {
-            let points = crate::control::kernel::phases::PhaseLaw::merge_until(
-                self, operation, phases, work, |_, _| Ok(()),
-            )?;
-            if points.len() != phases {
-                return Err("Unknown: no supported merge reaches the requested command phase count".into());
-            }
-            Ok(points)
-        }).map(Some)
-    }
-
-    /// The breakpoint count this law publishes for `operation`.
-    pub fn phase_count(&self, operation: CommandOperation) -> usize {
-        self.phase_breakpoints(operation).map_or(self.answered[operation.index()].len(), <[f64]>::len)
-    }
-
-    /// The log score differences of every phase count of `operation`'s
-    /// nested family (`phase_family`) against the count this law publishes,
-    /// sample by sample, on `samples` — (age in s of the observed answer,
-    /// outcome 0 applied / 1 terminated / 2 rejected) or (age reached, None)
-    /// for a censored command, matured after this law was formed — within
-    /// `work` (`kernel::phases::PhaseLaw::score_differences`). Returns
-    /// (count, differences).
-    pub fn phase_score_differences(
-        &self, operation: CommandOperation, samples: &[(f64, Option<usize>)],
-        work: &mut dyn crate::control::inventory::SolverWork,
-    ) -> Result<Vec<(usize, Vec<f64>)>> {
-        let family = self.phase_family(operation, work)?;
-        let incumbent = family.iter().position(|points| points.len() == self.phase_count(operation))
-            .ok_or("Unknown: installed phase count is outside the supported family")?;
-        let mut differences = crate::control::kernel::phases::PhaseLaw::score_differences(
-            self, operation, &family, incumbent, samples, work,
-        )?;
-        for (index, _) in &mut differences {
-            *index = family[*index].len();
-        }
-        Ok(differences)
-    }
-
-    /// sup |published − full-sample law| of Post, Cancel, Amend and the
-    /// terminated amendments: `thinning` + `resolution`, at most one.
-    pub fn discretization(&self) -> [f64; 4] {
-        std::array::from_fn(|law| (self.thinning[law] + self.resolution[law]).min(1.0))
-    }
-
     fn laws(&self) -> impl Iterator<Item = &Vec<ConfirmationLatencyPoint>> {
-        self.operations.iter().chain(&self.answered).chain(self.amend_terminated.as_ref())
-            .chain(self.rejected.iter().flatten())
-    }
-
-    /// What the point law of `operation` rests on.
-    pub fn basis(&self, operation: CommandOperation) -> &CommandLawBasis {
-        &self.basis[operation.index()]
-    }
-
-    /// The largest number of retained points of one law: the work of a
-    /// pass over a law.
-    pub fn points(&self) -> usize {
-        self.laws().map(Vec::len).max().unwrap_or(0)
+        self.answered.iter().chain(self.operations.iter().flatten())
+            .chain(self.amend_terminated.iter().flatten())
+            .chain(self.rejected.iter().flatten().flatten())
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -1588,10 +1498,11 @@ impl ConfirmationLatencyLaw {
                 ShareSource::StructuralNoPostRefusal => i == 0 && basis.rejection_share == Some(0.) && basis.termination_share.is_none(),
                 ShareSource::StructuralNoCancelRefusal => i == 1 && basis.rejection_share == Some(0.) && basis.termination_share.is_none(),
             };
-            if !identified || basis.outcome_share_known != basis.rejection_share.is_some()
-                || self.rejected[i].is_some() != basis.outcome_share_known
-                || (i == 2 && self.amend_terminated.is_some() != basis.outcome_share_known)
-                || (!basis.outcome_share_known && !self.operations[i].is_empty())
+            let known = basis.rejection_share.is_some();
+            if !identified || basis.legacy_outcome_share_known != self.operations.as_ref().map(|_| known)
+                || self.rejected.as_ref().is_some_and(|rows| rows[i].is_some() != known)
+                || (i == 2 && self.amend_terminated.as_ref().is_some_and(|row| row.is_some() != known))
+                || (!known && self.operations.as_ref().is_some_and(|rows| !rows[i].is_empty()))
             {
                 return Err("command outcome shares disagree with their operation or evidence".into());
             }
@@ -1607,30 +1518,37 @@ impl ConfirmationLatencyLaw {
                 if !point.seconds.is_finite() || point.seconds < 0.0 || !(0.0..=1.0).contains(&point.point) {
                     return Err("confirmation latency point outside its support".into());
                 }
-                // The added mass lies in [0, seconds]: its mean does, and
-                // its variance is at most c(seconds − c), within the
-                // rounding of the sums it was formed from.
-                let slack = 64.0 * f64::EPSILON * point.seconds.max(f64::MIN_POSITIVE);
-                if !(point.mean_seconds >= -slack && point.mean_seconds <= point.seconds + slack)
-                    || !(point.variance >= 0.0
-                        && point.variance <= point.mean_seconds.max(0.0) * (point.seconds - point.mean_seconds).max(0.0) + slack * point.seconds)
-                {
-                    return Err("confirmation latency point's mean or variance outside its mass's support".into());
+                match (point.mean_seconds, point.variance) {
+                    (None, None) if self.operations.is_none() => {}
+                    (Some(mean), Some(variance)) if self.operations.is_some() => {
+                        let slack = 64.0 * f64::EPSILON * point.seconds.max(f64::MIN_POSITIVE);
+                        if !(mean >= -slack && mean <= point.seconds + slack && variance >= 0.0
+                            && variance <= mean.max(0.0) * (point.seconds - mean).max(0.0) + slack * point.seconds)
+                        {
+                            return Err("historical command moments outside support".into());
+                        }
+                    }
+                    _ => return Err("command moments disagree with clock format".into()),
                 }
             }
             if points.windows(2).any(|pair| pair[0].seconds >= pair[1].seconds || pair[0].point > pair[1].point) {
                 return Err("confirmation latency law is unsorted or not monotone".into());
             }
         }
-        // The outcomes of one operation are disjoint answers of the same
-        // commands: their incidences sum to at most one at every time.
-        for operation in 0..3 {
-            let terminated = if operation == 2 { self.amend_terminated.as_deref() } else { None };
-            let laws = [Some(self.operations[operation].as_slice()), terminated, self.rejected[operation].as_deref()];
-            let ends: f64 = laws.iter().flatten().map(|points| points.last().map_or(0.0, |point| point.point)).sum();
-            if ends > 1.0 + f64::EPSILON * 4.0 {
-                return Err("command outcome incidences exceed one".into());
+        // Legacy curves can differ from the share product. Check their
+        // total independently. New clocks are bounded by the share checks above.
+        match (&self.operations, &self.amend_terminated, &self.rejected) {
+            (None, None, None) => {}
+            (Some(applied), Some(terminated), Some(rejected)) => {
+                for i in 0..3 {
+                    let end = |row: &Vec<ConfirmationLatencyPoint>| row.last().map_or(0.0, |p| p.point);
+                    let term = if i == 2 { terminated.as_ref().map_or(0.0, end) } else { 0.0 };
+                    if end(&applied[i]) + term + rejected[i].as_ref().map_or(0.0, end) > 1.0 + f64::EPSILON * 4.0 {
+                        return Err("command outcome incidences exceed one".into());
+                    }
+                }
             }
+            _ => return Err("incomplete historical command incidences".into()),
         }
         if self.thinning.iter().chain(&self.resolution)
             .any(|error| !(0.0..=1.0).contains(error))
@@ -1640,13 +1558,13 @@ impl ConfirmationLatencyLaw {
         if self.answered_tail_seconds.iter().flatten().any(|seconds| !(seconds.is_finite() && *seconds >= 0.0)) {
             return Err("command settlement tail is not a time".into());
         }
-        if self.phase_selection.iter().flatten().any(|selection| !(selection.phases > 0
+        if self.phase_selection.iter().flatten().flatten().any(|selection| !(selection.phases > 0
             && selection.gain.is_finite() && selection.gain >= 0.0
             && selection.standard_error.is_finite() && selection.standard_error >= 0.0))
         {
             return Err("phase selection evidence is not a count and a score gain".into());
         }
-        for (breakpoints, points) in self.phase_breakpoints.iter().zip(&self.answered) {
+        for (breakpoints, points) in self.phase_breakpoints.iter().flatten().zip(&self.answered) {
             if let Some(times) = breakpoints
                 && (times.windows(2).any(|pair| pair[0] >= pair[1])
                     || times.iter().any(|time| !points.iter().any(|point| point.seconds == *time))
@@ -1717,7 +1635,7 @@ impl ExecutionLaw {
     pub fn same_command_parameters(&self, other: &Self) -> bool {
         // Compare the functions read by the kernel. Observation counts
         // stay on the frozen law for recovery checks (missing_from), and
-        // advance independently in the learner's evidence checkpoint.
+        // advance independently in the learner's current cut.
         // A change in identifiability switches rank integration between a
         // posterior and a support envelope even when the fitted odds stay equal.
         let identified = |law: &Self| law.queue_removal.as_ref()
@@ -1832,7 +1750,7 @@ pub struct Model {
 /// The resources the Core may spend on the conditional FIFO expansions of
 /// one event (`control::execution`, final design §7: budgets from measured
 /// resources, checked before allocation, frozen with the published model so
-/// a WAL replay expands the same way). The unit of both is one successor
+/// expansion bounds stay fixed). The unit of both is one successor
 /// entry of an expansion (`bytes_per_state` bytes):
 /// * `states`: entries alive at once, floor(B / bytes_per_state()) for the
 ///   Core's measured memory share B;
@@ -1932,8 +1850,25 @@ impl Model {
             queue_filter_budget: None,
         }
     }
+    pub fn supported_schema(&self) -> bool {
+        let e = &self.execution.evidence;
+        let legacy = [e.legacy_attempts, e.legacy_fills, e.legacy_partial_fills, e.legacy_cancels, e.legacy_rejections];
+        let counters_ok = match self.schema_version {
+            80 => legacy.iter().all(Option::is_some),
+            81 | MODEL_SCHEMA_VERSION => legacy.iter().all(Option::is_none),
+            _ => false,
+        };
+        counters_ok && self.execution.confirmation_latency.as_ref().is_none_or(|law| {
+            let historical = self.schema_version <= 81;
+            law.operations.is_some() == historical
+                && law.phase_breakpoints.is_some() == historical
+                && law.phase_selection.is_some() == historical
+                && law.formed_through_ns.is_some() == historical
+        })
+    }
+
     pub fn validate(&self) -> Result<()> {
-        if self.schema_version != MODEL_SCHEMA_VERSION || !is_sha256(&self.contract_sha256) {
+        if !self.supported_schema() || !is_sha256(&self.contract_sha256) {
             return Err("unsupported model schema or contract identity".into());
         }
         self.market.validate()?;

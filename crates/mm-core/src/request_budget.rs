@@ -16,6 +16,14 @@ pub struct TimeRange {
     pub upper_ms: u64,
 }
 impl TimeRange {
+    fn admitted(self, proven_ms: u64) -> Result<Self> {
+        self.validate()?;
+        Ok(Self {
+            lower_ms: self.lower_ms.max(proven_ms),
+            upper_ms: self.upper_ms.max(proven_ms),
+        })
+    }
+
     fn validate(self) -> Result<()> {
         if self.lower_ms > self.upper_ms {
             Err("inverted server time interval".into())
@@ -59,11 +67,14 @@ pub struct Usage {
     pub reserved: u64,
 }
 impl Usage {
+    fn accounting(&self) -> Result<(u64, u64)> {
+        let in_flight = self.attempted.checked_add(self.reserved).ok_or("request usage overflow")?;
+        let used = self.observed.checked_add(in_flight).ok_or("request usage overflow")?;
+        Ok((used, in_flight))
+    }
+
     pub fn upper_bound(&self) -> Result<u64> {
-        self.observed
-            .checked_add(self.attempted)
-            .and_then(|v| v.checked_add(self.reserved))
-            .ok_or("request usage overflow".into())
+        self.accounting().map(|(used, _)| used)
     }
 }
 /// One fixed request window at the budget's proven server time (final
@@ -342,11 +353,7 @@ impl RequestBudget {
     /// Advance the budget clock; returns `time` with its lower bound raised
     /// to the proven one, the range a request admitted now is sent within.
     fn advance(&mut self, time: TimeRange) -> Result<TimeRange> {
-        time.validate()?;
-        let admitted = TimeRange {
-            lower_ms: time.lower_ms.max(self.latest_server_lower_ms),
-            upper_ms: time.upper_ms.max(self.latest_server_lower_ms),
-        };
+        let admitted = time.admitted(self.latest_server_lower_ms)?;
         // Stream workers and the driver sample their accounting ranges on
         // their own threads and the writer applies them in arrival order,
         // so an earlier-sampled range can arrive after a later one. A lower
@@ -367,22 +374,22 @@ impl RequestBudget {
                 state.updated_ms = time.lower_ms;
             }
         }
-        let expired: Vec<_> = self.usage.iter().map(|(dimension, windows)| {
+        // Do not copy persistent tree paths on a tick with no expired windows.
+        let mut expired = Vec::new();
+        for (dimension, windows) in &self.usage {
             let width = self.limits.get(dimension)
                 .ok_or("unknown retained rate dimension")?.window_ms;
-            let starts = windows.iter().take_while(|(start, _)| {
+            let starts: Vec<_> = windows.keys().copied().take_while(|start| {
                 start.checked_add(width).is_some_and(|end| end <= time.lower_ms)
-            }).map(|(start, _)| *start).collect::<Vec<_>>();
-            Ok((dimension.clone(), starts))
-        }).collect::<Result<_>>()?;
+            }).collect();
+            if windows.is_empty() || !starts.is_empty() {
+                expired.push((dimension.clone(), starts));
+            }
+        }
         for (dimension, starts) in expired {
             if let Some(windows) = self.usage.get_mut(&dimension) {
-                for start in starts {
-                    windows.remove(&start);
-                }
-                if windows.is_empty() {
-                    self.usage.remove(&dimension);
-                }
+                for start in starts { windows.remove(&start); }
+                if windows.is_empty() { self.usage.remove(&dimension); }
             }
         }
         Ok(admitted)
@@ -468,9 +475,8 @@ impl RequestBudget {
                     updated_ms: exclusive_since_ms,
                 });
             }
-            let dimensions: Vec<_> = next.limits.keys().cloned().collect();
-            for dimension in dimensions {
-                for start in next.window_starts(&dimension, time)? {
+            for dimension in next.limits.keys() {
+                for start in next.window_starts(dimension, time)? {
                     if start < exclusive_since_ms { continue; }
                     next.usage
                         .entry(dimension.clone())
@@ -495,16 +501,13 @@ impl RequestBudget {
         if !self.ready {
             return Err("exclusive scope proof missing".into());
         }
-        time.validate()?;
-        let admitted = TimeRange {
-            lower_ms: time.lower_ms.max(self.latest_server_lower_ms),
-            upper_ms: time.upper_ms.max(self.latest_server_lower_ms),
-        };
+        let admitted = time.admitted(self.latest_server_lower_ms)?;
         if self.token_buckets.keys().any(|key| !self.token_states.contains_key(key)) {
             return Ok(true);
         }
         for (dimension, limit) in &self.limits {
-            if self.usage.get(dimension).and_then(|windows| windows.iter().next())
+            let windows = self.usage.get(dimension);
+            if windows.and_then(|windows| windows.iter().next())
                 .is_some_and(|(start, _)| {
                     start.checked_add(limit.window_ms)
                         .is_some_and(|end| end <= admitted.lower_ms)
@@ -513,7 +516,7 @@ impl RequestBudget {
             }
             for start in self.window_starts(dimension, admitted)? {
                 if start < exclusive_since_ms { continue; }
-                if !self.usage.get(dimension).is_some_and(|windows| windows.contains_key(&start)) {
+                if !windows.is_some_and(|windows| windows.contains_key(&start)) {
                     return Ok(true);
                 }
             }
@@ -536,24 +539,22 @@ impl RequestBudget {
                 return Err("invalid request window duration".into());
             }
             let start = now / limit.window_ms * limit.window_ms;
-            let Some(usage) = self.usage.get(dimension).and_then(|windows| windows.get(&start)) else {
-                // No spendable headroom in this dimension. Unrelated
-                // actions, in particular Keep, can still be valued.
-                states.push(WindowState {
-                    dimension: dimension.clone(), window_ms: limit.window_ms,
-                    capacity: limit.capacity, remaining: 0, in_flight: 0,
-                    to_reset_ms: start.checked_add(limit.window_ms).ok_or("window end overflow")? - now,
-                });
-                continue;
+            let (remaining, in_flight) = match self.usage.get(dimension).and_then(|windows| windows.get(&start)) {
+                Some(usage) => {
+                    let (used, in_flight) = usage.accounting()?;
+                    let protected = self.protected.get(dimension).copied().unwrap_or(0);
+                    let committed = used.checked_add(protected).ok_or("request usage overflow")?;
+                    (limit.capacity.saturating_sub(committed), in_flight)
+                }
+                // Without a baseline there is no spendable headroom. Keep is still possible.
+                None => (0, 0),
             };
-            let protected = self.protected.get(dimension).copied().unwrap_or(0);
-            let used = usage.upper_bound()?.checked_add(protected).ok_or("request usage overflow")?;
             states.push(WindowState {
                 dimension: dimension.clone(),
                 window_ms: limit.window_ms,
                 capacity: limit.capacity,
-                remaining: limit.capacity.saturating_sub(used),
-                in_flight: usage.attempted.checked_add(usage.reserved).ok_or("request usage overflow")?,
+                remaining,
+                in_flight,
                 to_reset_ms: start.checked_add(limit.window_ms).ok_or("window end overflow")? - now,
             });
         }

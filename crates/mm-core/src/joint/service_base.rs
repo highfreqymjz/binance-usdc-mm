@@ -160,9 +160,6 @@ pub struct PublicServiceStatus {
     pub dropped_blocks: u64,
     pub refused_blocks: u64,
     pub evicted_cells: u64,
-    /// A strength is identified but no cell is retained: the published
-    /// layer states the prior everywhere.
-    pub only_prior: bool,
     pub forward_log_score: f64,
 }
 
@@ -228,7 +225,6 @@ impl PublicServiceLearner {
             dropped_blocks: self.dropped_blocks,
             refused_blocks: self.refused_blocks,
             evicted_cells: self.evicted_cells,
-            only_prior: self.log_strength.is_some() && self.cells.is_empty(),
             forward_log_score: self.forward_log_score,
         }
     }
@@ -285,12 +281,13 @@ impl PublicServiceLearner {
         if let Some(u) = self.log_strength {
             // The strength is held to the range f64 resolves at the cells it
             // is scored against before the step starts from it.
-            let u = match self.strength_bounds() {
+            let bounds = self.strength_bounds();
+            let u = match bounds {
                 Some((low, high)) => u.clamp(low, high),
                 None => u,
             };
             self.log_strength = Some(u);
-            self.score(&terms, u, now_ns);
+            self.score(&terms, u, bounds, now_ns);
         } else {
             self.unscorable_blocks += 1;
         }
@@ -322,14 +319,17 @@ impl PublicServiceLearner {
             let s = u.exp();
             // A cell with N ≤ ε·s publishes the prior to f64 resolution.
             let before = self.cells.len();
-            self.cells.retain(|cell| cell.ordinary.value > f64::EPSILON * s);
-            self.evicted_cells += (before - self.cells.len()) as u64;
-            let retained = self.cells.iter().fold(Discounted::default(), |mut total, cell| {
-                total.value += cell.ordinary.value;
-                total.d_value += cell.ordinary.d_value;
-                total
+            let mut retained = Discounted::default();
+            let mut ratio = f64::INFINITY;
+            self.cells.retain(|cell| {
+                let mass = cell.ordinary.value;
+                if !(mass > f64::EPSILON * s) { return false; }
+                retained.value += mass;
+                retained.d_value += cell.ordinary.d_value;
+                ratio = ratio.min(mass / s);
+                true
             });
-            let ratio = self.cells.iter().map(|cell| cell.ordinary.value / s).fold(f64::INFINITY, f64::min);
+            self.evicted_cells += (before - self.cells.len()) as u64;
             self.forgetting.register(SHARED, MEMBER, now_ns, retained, if ratio.is_finite() { ratio } else { 0.0 });
         }
         Ok(())
@@ -345,23 +345,13 @@ impl PublicServiceLearner {
     }
 
     /// The block's one forward score at u = ln s, and the s and η steps.
-    fn score(&mut self, terms: &[(f64, f64, f64, f64, f64, f64)], u: f64, now_ns: u64) {
+    fn score(&mut self, terms: &[(f64, f64, f64, f64, f64, f64)], u: f64, bounds: Option<(f64, f64)>, now_ns: u64) {
         let s = u.exp();
-        let lots: f64 = terms.iter().map(|term| term.1).sum();
+        let mut lots = 0.0;
         let shares = |s: f64, big_s: f64, big_n: f64| ((s + big_s) / (s + big_n), (big_n - big_s) / (s + big_n));
-        let loss_at = |s: f64, shift: f64| -> f64 {
-            let mut total = 0.0;
-            for &(s_k, n_k, big_s, big_n, d_s, d_n) in terms {
-                let (p, q) = shares(s, big_s + shift * d_s, big_n + shift * d_n);
-                let served = if s_k > 0.0 { s_k * p.ln() } else { 0.0 };
-                let short = if n_k > s_k { (n_k - s_k) * q.ln() } else { 0.0 };
-                total -= served + short;
-            }
-            let loss = total / lots;
-            if loss.is_finite() { loss } else { f64::INFINITY }
-        };
         let (mut score, mut gradient_u, mut information_u, mut gradient_eta, mut information_eta) = (0.0, 0.0, 0.0, 0.0, 0.0);
         for &(s_k, n_k, big_s, big_n, d_s, d_n) in terms {
+            lots += n_k;
             let (p, q) = shares(s, big_s, big_n);
             if (n_k > s_k && !(q > 0.0)) || (s_k > 0.0 && !(p > 0.0)) {
                 self.unscorable_blocks += 1;
@@ -386,7 +376,19 @@ impl PublicServiceLearner {
         }
         self.forward_log_score += score;
         self.scored_blocks += 1;
-        let loss = |delta: f64| loss_at(s, delta);
+        let loss_at = |s: f64, shift: f64| -> f64 {
+            let mut total = 0.0;
+            for &(s_k, n_k, big_s, big_n, d_s, d_n) in terms {
+                let (p, q) = shares(s, big_s + shift * d_s, big_n + shift * d_n);
+                let served = if s_k > 0.0 { s_k * p.ln() } else { 0.0 };
+                let short = if n_k > s_k { (n_k - s_k) * q.ln() } else { 0.0 };
+                total -= served + short;
+            }
+            let loss = total / lots;
+            if loss.is_finite() { loss } else { f64::INFINITY }
+        };
+        // Both optimizers start at the same frozen block just scored.
+        let loss = |delta: f64| if delta == 0.0 { -score } else { loss_at(s, delta) };
         self.forgetting.learn(MEMBER, now_ns, [
             Some(CandidateLabel { gradient: gradient_eta, information: information_eta, loss: &loss }),
             None,
@@ -397,13 +399,15 @@ impl PublicServiceLearner {
         // s ≥ ε·min N (below it p̃ = S/N to f64) and s ≤ max N/ε (above it
         // p̃ = 1 to f64, the eviction rule).
         if self.strength_information > 0.0 && self.strength_information.is_finite()
-            && let Some(bounds) = self.strength_bounds()
+            && let Some(bounds) = bounds
         {
             let radius = 1.0 / self.strength_information.sqrt();
             if let crate::learning::Step::Moved(next) = crate::learning::trust_region_step(
                 u, gradient_u, self.strength_information, radius, bounds,
-                |delta| loss_at((u + delta).exp(), 0.0),
-            ) && next.exp().is_finite() && next.exp() > 0.0 {
+                |delta| if delta == 0.0 { -score } else { loss_at((u + delta).exp(), 0.0) },
+            ) {
+                let strength = next.exp();
+                if !strength.is_finite() || strength <= 0.0 { return; }
                 self.log_strength = Some(next);
             }
         }
@@ -419,7 +423,7 @@ impl PublicServiceLearner {
                     ordinary_lots: cell.ordinary_lots,
                     served: cell.served.value.min(cell.ordinary.value),
                     ordinary: cell.ordinary.value,
-                    effective_blocks: cell.ordinary.value.powi(2) / cell.squared,
+                    effective_blocks: super::statistics::kish_size(cell.ordinary.value, cell.squared),
                 })
                 .collect(),
         }

@@ -306,15 +306,13 @@ pub(super) struct Markout {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PriceTilt {
-    /// Derived solely from accepted statistics. Never checkpoint a second
+    /// Derived solely from accepted statistics. Never store a second
     /// representation of a fit or invalidate it on a refused observation.
     #[serde(skip)]
     fitted: std::sync::OnceLock<(Option<PriceSolve>, TiltFit)>,
     statistics: Statistics,
     forgetting: ForgettingRate,
     recent: VecDeque<Recent>,
-    labels: u64,
-    labels_per_side: [u64; 2],
     /// Σ|d_s| over the labels, per side.
     response_abs: [f64; 2],
     raw_vs_published: PairedLoss,
@@ -354,7 +352,7 @@ impl PriceTilt {
         let (solved, published) = if rho == 1. {
             self.fitted()
         } else {
-            Self::solve_fit(&statistics, self.labels_per_side)
+            Self::solve_fit(&statistics, self.labels_per_side())
         };
         // Forward errors at the fits formed before this label; η moves by
         // the raw fit's error along its η path (the published fit's error
@@ -374,7 +372,7 @@ impl PriceTilt {
             // gives η no gradient (a stable relation fitted exactly would
             // otherwise move η on ±ε alone). An unbounded rounding (no
             // finite bound) is treated the same way.
-            let significant = statistics.raw_rounding(solved, self.labels).is_some_and(|delta| {
+            let significant = statistics.raw_rounding(solved, self.label_count()).is_some_and(|delta| {
                 let u = 1.5 * f64::EPSILON;
                 let bound = u / (1.0 - u) * (pseudo.abs() + (dx * theta[0]).abs() + (dy * theta[1]).abs())
                     + dx.abs() * delta[0] + dy.abs() * delta[1];
@@ -383,6 +381,7 @@ impl PriceTilt {
             if let Some(d_theta) = statistics.d_raw(solved) {
                 let direction = dx * d_theta[0] + dy * d_theta[1];
                 let loss = |step: f64| {
+                    if step == 0.0 { return 0.5 * error * error; }
                     let moved = pseudo - (dx * (theta[0] + step * d_theta[0]) + dy * (theta[1] + step * d_theta[1]));
                     0.5 * moved * moved
                 };
@@ -465,8 +464,6 @@ impl PriceTilt {
             let position = self.recent.partition_point(|held| held.through_ns <= through_ns);
             self.recent.insert(position, Recent { from_ns, through_ns, score });
         }
-        self.labels = self.labels.saturating_add(1);
-        self.labels_per_side[side] = self.labels_per_side[side].saturating_add(1);
         let identifiable = statistics.side_count[0].value.min(statistics.side_count[1].value);
         forgetting.register(SHARED, PRICE_MEMBER, matured_ns, statistics.count, identifiable);
         let _ = self.fitted.take();
@@ -490,7 +487,11 @@ impl PriceTilt {
     }
 
     pub(super) fn labels_per_side(&self) -> [u64; 2] {
-        self.labels_per_side
+        self.markout.each_ref().map(|side| side.labels)
+    }
+
+    fn label_count(&self) -> u64 {
+        self.markout[0].labels.saturating_add(self.markout[1].labels)
     }
 
     /// The hierarchical fit (module documentation).
@@ -499,7 +500,7 @@ impl PriceTilt {
     }
 
     fn fitted(&self) -> (Option<PriceSolve>, TiltFit) {
-        *self.fitted.get_or_init(|| Self::solve_fit(&self.statistics, self.labels_per_side))
+        *self.fitted.get_or_init(|| Self::solve_fit(&self.statistics, self.labels_per_side()))
     }
 
     fn solve_fit(statistics: &Statistics, labels: [u64; 2]) -> (Option<PriceSolve>, TiltFit) {
@@ -550,28 +551,28 @@ impl PriceTilt {
         fit
     }
 
-    pub(super) fn status(&self) -> PriceTiltStatus {
+    pub(super) fn status(&self) -> PriceTiltStatus<'_> {
         PriceTiltStatus {
             fit: self.fit(),
-            labels: self.labels,
-            labels_per_side: self.labels_per_side,
+            labels: self.label_count(),
+            labels_per_side: self.labels_per_side(),
             retained_windows: self.recent.len(),
             longest_retained_window_ns: self.recent.iter().map(|held| held.through_ns - held.from_ns).max().unwrap_or(0),
             effective_labels: self.statistics.count.value,
             response_abs: self.response_abs,
-            forgetting: self.forgetting.clone(),
+            forgetting: &self.forgetting,
             raw_vs_published: self.raw_vs_published,
             overlap_budget_refusals: self.overlap_budget_refusals,
             numeric_refusals: self.numeric_refusals,
             retained_bytes: self.recent.capacity().saturating_mul(size_of::<Recent>()),
             learned_through_ns: self.statistics.last_ns,
-            markout: self.markout,
+            markout: &self.markout,
         }
     }
 }
 
 #[derive(Serialize)]
-pub(super) struct PriceTiltStatus {
+pub(super) struct PriceTiltStatus<'a> {
     fit: TiltFit,
     labels: u64,
     labels_per_side: [u64; 2],
@@ -579,13 +580,13 @@ pub(super) struct PriceTiltStatus {
     longest_retained_window_ns: u64,
     effective_labels: f64,
     response_abs: [f64; 2],
-    forgetting: ForgettingRate,
+    forgetting: &'a ForgettingRate,
     raw_vs_published: PairedLoss,
     overlap_budget_refusals: u64,
     numeric_refusals: u64,
     retained_bytes: usize,
     learned_through_ns: Option<u64>,
-    markout: [Markout; 2],
+    markout: &'a [Markout; 2],
 }
 
 /// Eigenvalues and unit eigenvectors (rows) of the symmetric 2×2 matrix

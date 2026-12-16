@@ -35,7 +35,7 @@ use mm_core::{
     joint::control::Action,
 };
 
-fn covered(state: &State) -> bool {
+pub(super) fn covered(state: &State) -> bool {
     state.book.invalid.is_none() && !state.public_sources.values().any(|source| source.identified_gap())
 }
 
@@ -50,7 +50,23 @@ fn decision_floor_ns(state: &State) -> u64 {
 /// The forgetting rate of one parameter block: the shared primitive of
 /// public and private blocks (`mm_core::learning::ForgettingRate`).
 pub(super) use mm_core::learning::ForgettingRate as Forgetting;
-use mm_core::learning::{CANDIDATES, CandidateLabel, SHARED};
+use mm_core::learning::{CANDIDATES, CandidateLabel, SHARED, Discounted};
+
+/// Project even at equal timestamps, but advance the data clock only once.
+fn discount_copies<T>(
+    copies: &mut [T; CANDIDATES], last_ns: &mut Option<u64>, now_ns: u64,
+    forgetting: &mut Forgetting, key: u64, mut apply: impl FnMut(&mut T, f64, f64),
+) {
+    let elapsed = last_ns.filter(|last| now_ns > *last).map(|last| (now_ns - last) as f64 / 1e9);
+    for (candidate, copy) in copies.iter_mut().enumerate() {
+        forgetting.project(candidate, key, now_ns);
+        if let Some(seconds) = elapsed {
+            let rho = forgetting.rho(candidate, seconds);
+            if rho.is_finite() { apply(copy, rho, seconds); }
+        }
+    }
+    *last_ns = Some(last_ns.map_or(now_ns, |last| last.max(now_ns)));
+}
 
 /// The information state of one calibrated scalar θ (final design §12).
 ///
@@ -115,20 +131,10 @@ impl Information {
     /// Discount every copy to `now_ns` at its candidate's η, each after the
     /// block's projection for member `key`.
     pub(super) fn discount(&mut self, now_ns: u64, forgetting: &mut Forgetting, key: u64) {
-        let elapsed = self.last_ns.filter(|last| now_ns > *last).map(|last| (now_ns - last) as f64 / 1e9);
-        for (candidate, copy) in self.copies.iter_mut().enumerate() {
-            forgetting.project(candidate, key, now_ns);
-            if let Some(seconds) = elapsed {
-                let rho = forgetting.rho(candidate, seconds);
-                if rho.is_finite() {
-                    copy.d_information = rho * (copy.d_information - seconds * copy.information);
-                    copy.d_vector = rho * (copy.d_vector - seconds * copy.vector);
-                    copy.information *= rho;
-                    copy.vector *= rho;
-                }
-            }
-        }
-        self.last_ns = Some(self.last_ns.map_or(now_ns, |last| last.max(now_ns)));
+        discount_copies(&mut self.copies, &mut self.last_ns, now_ns, forgetting, key, |copy, rho, seconds| {
+            Discounted::discount_pair(&mut copy.information, &mut copy.d_information, rho, seconds);
+            Discounted::discount_pair(&mut copy.vector, &mut copy.d_vector, rho, seconds);
+        });
     }
 
     /// θ̂ of the copy member `key` publishes, under `prior` = (I₀, h₀); None
@@ -280,13 +286,10 @@ impl SharesCopy {
     /// observed share, its η-slope and the Fisher information of the law in
     /// η. None where the answer has no finite information.
     fn label(&self, outcome: Option<usize>) -> Option<(f64, f64, f64)> {
-        if !(self.answers > 0.0) {
-            return None;
-        }
-        let [t,r] = self.shares()?;
-        let shares = [1. - t - r,t,r];
-        let d = |count: f64, d_count: f64| (d_count - (count + 0.5) / (self.answers + 1.5) * self.d_answers) / (self.answers + 1.5);
-        let (d1, d2) = (d(self.outcomes[0], self.d_outcomes[0]), d(self.outcomes[1], self.d_outcomes[1]));
+        let [t, r] = self.shares()?;
+        let shares = [1. - t - r, t, r];
+        let slope = |share: f64, derivative: f64| (derivative - share * self.d_answers) / (self.answers + 1.5);
+        let (d1, d2) = (slope(t, self.d_outcomes[0]), slope(r, self.d_outcomes[1]));
         let sensitivity = [-d1 - d2, d1, d2];
         let observed = outcome.map_or(0, |k| k + 1);
         let fisher: f64 = (0..3).filter(|k| shares[*k] > 0.0).map(|k| sensitivity[k] * sensitivity[k] / shares[k]).sum();
@@ -306,22 +309,12 @@ pub(super) struct OutcomeSharesStatus {
 
 impl OutcomeShares {
     fn discount(&mut self, now_ns: u64, forgetting: &mut Forgetting, key: u64) {
-        let elapsed = self.last_ns.filter(|last| now_ns > *last).map(|last| (now_ns - last) as f64 / 1e9);
-        for (candidate, copy) in self.copies.iter_mut().enumerate() {
-            forgetting.project(candidate, key, now_ns);
-            if let Some(seconds) = elapsed {
-                let rho = forgetting.rho(candidate, seconds);
-                if rho.is_finite() {
-                    copy.d_answers = rho * (copy.d_answers - seconds * copy.answers);
-                    copy.answers *= rho;
-                    for k in 0..2 {
-                        copy.d_outcomes[k] = rho * (copy.d_outcomes[k] - seconds * copy.outcomes[k]);
-                        copy.outcomes[k] *= rho;
-                    }
-                }
+        discount_copies(&mut self.copies, &mut self.last_ns, now_ns, forgetting, key, |copy, rho, seconds| {
+            Discounted::discount_pair(&mut copy.answers, &mut copy.d_answers, rho, seconds);
+            for (value, derivative) in copy.outcomes.iter_mut().zip(&mut copy.d_outcomes) {
+                Discounted::discount_pair(value, derivative, rho, seconds);
             }
-        }
-        self.last_ns = Some(self.last_ns.map_or(now_ns, |last| last.max(now_ns)));
+        });
     }
 
     /// The shares of the two non-applied outcomes in the copy member `key`
@@ -423,7 +416,7 @@ impl ClockSketch {
     }
 
     fn effective(&self) -> f64 {
-        if self.square > 0.0 { self.total * self.total / self.square } else { 0.0 }
+        mm_core::joint::statistics::kish_size(self.total, self.square)
     }
 
     /// sup |CDF of the atoms − empirical CDF of the samples|, as a share of
@@ -437,12 +430,12 @@ impl ClockSketch {
         if !(0.0..1.0).contains(&rho) {
             return;
         }
-        for atom in &mut self.atoms {
+        self.atoms.retain_mut(|atom| {
             atom.1 *= rho;
-        }
+            atom.1 > 0.0
+        });
         self.total *= rho;
         self.square *= rho * rho;
-        self.atoms.retain(|atom| atom.1 > 0.0);
         if self.atoms.is_empty() {
             self.total = 0.0;
             self.square = 0.0;
@@ -489,11 +482,8 @@ impl ClockSketch {
     }
 }
 
-/// An operation's matured decision commands: the settlement times of the
-/// answered ones, how many were answered directly, and the weight of all matured
-/// ones (an unanswered one, which the Core's construction does not produce
-/// for a sent command, would leave its weight unresolved in R), each
-/// discounted at the operation's answer-clock η.
+/// Every measured resolution enters every candidate sketch exactly once.
+/// The separate discounted derivative drives the forgetting-rate update.
 #[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OwnClock {
@@ -501,29 +491,28 @@ struct OwnClock {
     resolved: [ClockSketch; CANDIDATES],
     /// Σρ over matured commands, with ∂/∂η: the clock block's member.
     matured: [mm_core::learning::Discounted; CANDIDATES],
-    count: u64,
     timed: u64,
     latest_ns: u64,
 }
 
 impl OwnClock {
-    fn insert(&mut self, at_ns: u64, forgetting: &mut Forgetting, key: u64, resolved: Option<f64>, direct: bool) {
+    fn count(&self) -> u64 { self.resolved[0].count }
+
+    fn insert(&mut self, at_ns: u64, forgetting: &mut Forgetting, key: u64, resolved: f64, direct: bool) {
         let elapsed = at_ns.saturating_sub(self.latest_ns) as f64 / 1e9;
+        let first = self.count() == 0;
         for candidate in 0..CANDIDATES {
             forgetting.project(candidate, key, at_ns);
-            let rho = if self.count == 0 { 1.0 } else { forgetting.rho(candidate, elapsed) };
+            let rho = if first { 1.0 } else { forgetting.rho(candidate, elapsed) };
             self.resolved[candidate].discount(rho);
-            if self.count > 0 {
+            if !first {
                 self.matured[candidate].discount(rho, elapsed);
             }
             self.matured[candidate].add(1.0);
             forgetting.register(candidate, key, at_ns, self.matured[candidate], self.matured[candidate].value);
-            if let Some(seconds) = resolved {
-                self.resolved[candidate].insert(seconds);
-            }
+            self.resolved[candidate].insert(resolved);
         }
         self.latest_ns = self.latest_ns.max(at_ns);
-        self.count = self.count.saturating_add(1);
         if direct {
             self.timed = self.timed.saturating_add(1);
         }
@@ -605,12 +594,9 @@ pub(super) struct CommandCalibration {
     post_rejection: Information,
     cancel_rejection: Information,
     amend_outcomes: OutcomeShares,
-    /// The answered Posts and amendments the shares have consumed, each
-    /// once: by its own record, or undated from the Core's retained
-    /// commands (`reconcile`). The counts are saved with the shares; the
-    /// statistics' `CommandOutcomes` are recounted from the Core at each
-    /// formation and so cannot tell what the shares already hold.
-    consumed: CommandOutcomes,
+    /// Shared by the calibration, solve inputs and reconciliation. Only a
+    /// shorter retained prefix needs a separate view in ExecutionStatistics.
+    pub(super) consumed: CommandOutcomes,
     /// Successful reconciliation reads on the ordinary order socket.
     channel: ClockSketch,
     /// Network deadline of the channel, in monotonic nanoseconds.
@@ -622,9 +608,6 @@ pub(super) struct CommandCalibration {
     cancel_answers: u64,
     /// Cancel refusals with the order left in the book.
     cancel_refusals: u64,
-    /// Posts the venue refused for a reason other than crossing: the
-    /// evidence against `ShareSource::StructuralNoPostRefusal`.
-    post_refusals: u64,
     hazard_forward: [HazardForward; 3],
     /// η of the answer clocks of the three operations (the hazard ratios
     /// and the operations' own clocks): one effect/ACK clock block.
@@ -638,50 +621,12 @@ pub(super) struct CommandCalibration {
     /// η of the answer shares (Post and Cancel rejection, the amendments'
     /// outcomes): one command outcome block.
     outcome_forgetting: Forgetting,
-    /// Post, Cancel, Amend: the matured commands not yet behind the
-    /// installed law's formation, (command clock ns, age in s at the answer
-    /// or the censoring, outcome 0 applied / 1 terminated / 2 rejected or
-    /// None censored): the prospective samples of the phase selection
-    /// (`select_phases`). Each formation drops those the installed law has
-    /// already seen.
-    prospective: [Vec<(u64, f64, Option<usize>)>; 3],
-    #[serde(skip)]
-    phase_prefix: Option<[usize; 3]>,
-    #[serde(skip)]
-    phase_budget: usize,
-    phase_unscored: u64,
-    /// The command clock of the latest matured command consumed.
-    latest_ns: u64,
-    /// Post, Cancel, Amend: the phase count in force and, per other count,
-    /// its accumulated log score gain over it (`ScoreGain`), sample by
-    /// sample as each formation scored the commands matured under the law
-    /// then in force; cleared when the count in force changes.
-    phase_gains: [(usize, BTreeMap<usize, mm_core::control::model::ScoreGain>); 3],
+
 }
 
 /// One answer at the base law.
 const HAZARD_PRIOR: (f64, f64) = (1.0, 1.0);
 
-const CHANNEL_HYPOTHESIS: &str = concat!(
-    "a command's answer clock, from durable socket Send, is distributed as the observed round trips of the ",
-    "authenticated account reads on the same ws-fapi connection. Outcome probabilities retain the support ",
-    "of the venue's rules",
-);
-const CANCEL_STRUCTURAL_HYPOTHESIS: &str = concat!(
-    "before the first answered Cancel, on a healthy channel with the request admitted, the venue refuses a Cancel ",
-    "with share zero: of the venue's error codes only -1003/-1015 (rate limits, excluded by the request budget's ",
-    "admission) and -1021/-1102/-1111 (defects of the request) refuse with the order left in the book ",
-    "(outcome::BINANCE_REQUEST_REFUSED); -2011/-2013 are terminal; every other code leaves the command unknown, ",
-    "and no decision is made until a query settles it; ends with the first answered Cancel",
-);
-const POST_STRUCTURAL_HYPOTHESIS: &str = concat!(
-    "before the first answered Post, on a healthy channel with the request admitted, the venue refuses a ",
-    "post-only Post only by crossing (-5022), and the conditional sample resolves crossing at the order's arrival against the ",
-    "economic BBO, so the residual rejection share is zero: -1003/-1015 are excluded by the request budget's admission, ",
-    "-1021/-1102/-1111/-1116/-1117 are defects of the request, the price/quantity/notional filters and the price band ",
-    "are checked before Send, -2018/-2019 by the funded margin lattice, -2025 by at most one own order a side; ",
-    "-2010/-4400 and any other refusal end the hypothesis",
-);
 /// Whether a rejected Post's receipt is a crossing refusal: the venue's
 /// post-only rule, which the generator resolves at arrival, not a share.
 pub(super) fn crossing_refusal(rule: Option<&str>) -> bool {
@@ -702,17 +647,6 @@ const OWN_ACTION_CENSORING: &str = concat!(
     "potential fill. The data cannot identify this: a deterministic cancel leaves no support for the continued ",
     "exposure it ended, so the counterfactual of keeping the order is not estimated",
 );
-const OUTCOME_HYPOTHESIS: &str =
-    "the answer's outcome (applied, rejected, terminated) has the same share at every answer time";
-
-/// What "the same order-entry channel" rests on, and what it does not.
-const CHANNEL_SHARED: &str = "ws-fapi ordinary command connection, signing and response dispatch";
-const CHANNEL_NOT_SHARED: &str = "authenticated account reads do not match orders or consume order count";
-const CHANNEL_CLOCK: &str = concat!(
-    "a round trip bounds the effect from above only: the law is the law of 'proven effective by t'; the one-way ",
-    "effect time is represented separately by the venue's effective-time interval when available",
-);
-
 /// The base law against each operation's own matured commands, on the same
 /// samples: Σ Λ₀(t) (its mean is 1 when the hypothesis holds) and the log
 /// likelihood of the calibrated ratio held before each sample minus that of
@@ -775,6 +709,25 @@ fn bernoulli(prior:(f64,f64), share: &mut Information, forgetting: &mut Forgetti
     });
 }
 
+/// Common, immutable channel and local delay evidence for one publication.
+struct ClockInputs<'a> {
+    timeout: f64,
+    local: &'a [(f64, f64)],
+    local_total: f64,
+    channel: &'a [(f64, f64)],
+    total: f64,
+    gap: f64,
+}
+
+fn check_clock_order(atoms: &[(f64, f64)]) -> Result<()> {
+    let mut previous = 0.0;
+    for &(time, _) in atoms {
+        if !time.is_finite() || time < previous { return Err("invalid command clock ordering".into()); }
+        previous = time;
+    }
+    Ok(())
+}
+
 /// The resolution clock of one operation and its discretization.
 struct AnswerClock {
     resolved: Vec<ConfirmationLatencyPoint>,
@@ -784,21 +737,9 @@ struct AnswerClock {
     discretization: (f64, f64),
 }
 
-/// A piece of an answer law's mass: `mass` of answers by `seconds`, of
-/// mean time `mean` and variance `variance` (a sample is one at its own
-/// time, with no variance).
-#[derive(Debug, Clone, Copy)]
 struct Atom {
     seconds: f64,
-    mean: f64,
-    variance: f64,
     mass: f64,
-}
-
-impl Atom {
-    fn sample(seconds: f64, mass: f64) -> Self {
-        Self { seconds, mean: seconds, variance: 0.0, mass }
-    }
 }
 
 /// Own admissions until the clock's local buffers have dropped. A
@@ -835,13 +776,7 @@ impl Drop for ClockScratch {
 /// A step law from its pieces, thinned: a point is kept once the law has
 /// risen by `step` since the last kept one, and the last step always.
 /// Returns the points and the largest rise skipped between two kept points
-/// (sup |published − law|, the law being monotone). Each kept point
-/// carries the mean and the variance of the answer time within the mass it
-/// adds, from every piece in it (all of them, the skipped ones too): the
-/// mean of the pieces' means, and by the law of total variance the mean of
-/// their variances plus the variance of their means, each at its mass.
-/// The sums are taken about the first piece's mean, so the variance does
-/// not cancel against the square of a large time.
+/// (sup |published − law|, the law being monotone).
 fn thin(
     atoms: impl Iterator<Item = Atom>, step: f64,
 ) -> Result<(Vec<ConfirmationLatencyPoint>, f64)> {
@@ -849,23 +784,11 @@ fn thin(
     let mut atoms = atoms.peekable();
     let mut points: Vec<ConfirmationLatencyPoint> = Vec::new();
     let (mut cumulative, mut held, mut thinning) = (0.0_f64, 0.0_f64, 0.0_f64);
-    // Of the pieces since the last kept point, about `origin`: their mass,
-    // Σ m (c − origin) and Σ m (s² + (c − origin)²).
-    let (mut origin, mut mass, mut first, mut second) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
     while let Some(seconds) = atoms.peek().map(|atom| atom.seconds) {
         if !seconds.is_finite() || seconds < 0.0 { return Err("invalid command clock time".into()); }
         // The law just before this time, then at it.
         let left = cumulative;
         while let Some(atom) = atoms.next_if(|atom| atom.seconds == seconds) {
-            if atom.mass > 0.0 {
-                if mass == 0.0 {
-                    origin = atom.mean;
-                }
-                let apart = atom.mean - origin;
-                mass += atom.mass;
-                first += atom.mass * apart;
-                second += atom.mass * (atom.variance + apart * apart);
-            }
             cumulative += atom.mass;
         }
         let value = cumulative.min(1.0);
@@ -873,111 +796,16 @@ fn thin(
         // Preserve it even when a coarser retained law would skip it.
         if value - held >= step || (left < 0.5 && value >= 0.5) || atoms.peek().is_none() {
             thinning = thinning.max(left.min(1.0) - held);
-            let (mean_seconds, variance) = if mass > 0.0 {
-                let apart = first / mass;
-                // Within the support [0, seconds] whatever the rounding.
-                let mean = (origin + apart).clamp(0.0, seconds);
-                (mean, (second / mass - apart * apart).clamp(0.0, mean * (seconds - mean)))
-            } else {
-                (seconds, 0.0)
-            };
             output.before_push(&mut points)?;
-            points.push(ConfirmationLatencyPoint { seconds, point: value, mean_seconds, variance });
+            points.push(ConfirmationLatencyPoint::at(seconds, value));
             held = value;
-            (mass, first, second) = (0.0, 0.0, 0.0);
         }
     }
     output.0 = 0;
     Ok((points, thinning))
 }
 
-/// Only the prefix copied into this solve was examined. Later command
-/// outcomes can have the same timestamp, so a time watermark is insufficient.
-pub(in crate::model_lifecycle) struct PhaseProgress {
-    unscored: u64,
-    prefix: [usize; 3],
-    remaining: [Vec<(u64, f64, Option<usize>)>; 3],
-    gains: [(usize, BTreeMap<usize, mm_core::control::model::ScoreGain>); 3],
-}
-
 impl CommandCalibration {
-    const SAMPLE_BYTES: usize = std::mem::size_of::<(u64, f64, Option<usize>)>();
-
-    fn sample_capacity(&self) -> usize {
-        self.prospective.iter().map(Vec::capacity).sum()
-    }
-
-    // Only the optional comparison of phase counts is interrupted. The
-    // timing and outcome statistics consume every observation independently.
-    fn interrupt_scoring(&mut self) {
-        for samples in &mut self.prospective {
-            self.phase_unscored = self.phase_unscored.saturating_add(samples.len() as u64);
-            *samples = Vec::new();
-        }
-        self.phase_gains = Default::default();
-    }
-
-    pub(super) fn phase_budget(&mut self, bytes: usize) {
-        self.phase_budget = bytes / Self::SAMPLE_BYTES;
-        if self.sample_capacity() > self.phase_budget {
-            for samples in &mut self.prospective { samples.shrink_to_fit(); }
-            if self.sample_capacity() > self.phase_budget { self.interrupt_scoring(); }
-        }
-    }
-
-    fn queue_sample(&mut self, operation: usize, sample: (u64, f64, Option<usize>)) {
-        if self.phase_budget == 0 {
-            self.phase_unscored = self.phase_unscored.saturating_add(1);
-            return;
-        }
-        if self.prospective[operation].len() == self.prospective[operation].capacity() {
-            if self.sample_capacity() >= self.phase_budget {
-                for samples in &mut self.prospective { samples.shrink_to_fit(); }
-                if self.sample_capacity() >= self.phase_budget { self.interrupt_scoring(); }
-            }
-            let room = self.phase_budget - self.sample_capacity();
-            let samples = &mut self.prospective[operation];
-            if samples.try_reserve_exact(room.min(samples.len().max(1))).is_err() {
-                self.interrupt_scoring();
-                self.phase_unscored = self.phase_unscored.saturating_add(1);
-                return;
-            }
-        }
-        self.prospective[operation].push(sample);
-    }
-
-    pub(super) fn take_phase_progress(&mut self) -> Option<PhaseProgress> {
-        Some(PhaseProgress {
-            unscored: self.phase_unscored,
-            prefix: self.phase_prefix.take()?,
-            remaining: std::mem::take(&mut self.prospective),
-            gains: std::mem::take(&mut self.phase_gains),
-        })
-    }
-
-    pub(super) fn apply_phase_progress(&mut self, progress: PhaseProgress) -> mm_core::Result<()> {
-        // A budget contraction can interrupt the entire scoring cohort
-        // while this solve is running. Never splice it into a newer cohort.
-        if progress.unscored != self.phase_unscored { return Ok(()); }
-        for i in 0..3 {
-            if progress.prefix[i] > self.prospective[i].len()
-                || progress.remaining[i].len() > progress.prefix[i]
-            {
-                return Err("command phase feedback lost its observation prefix".into());
-            }
-        }
-        for (i, pending) in self.prospective.iter_mut().enumerate() {
-            let remaining = &progress.remaining[i];
-            pending[..remaining.len()].copy_from_slice(remaining);
-            pending.drain(remaining.len()..progress.prefix[i]);
-            if pending.capacity() > pending.len().saturating_mul(2) {
-                pending.shrink_to_fit();
-            }
-        }
-        self.phase_gains = progress.gains;
-        Ok(())
-    }
-
     /// One committed record: a real request on the order-entry channel
     /// whose producer measured when it was sent gives one round trip.
     pub(super) fn observe_channel(&mut self, event: &Event) {
@@ -1002,7 +830,7 @@ impl CommandCalibration {
     }
 
     fn source(&self, operation: usize) -> CommandLawSource {
-        match (self.channel.is_empty() || self.request_timeout_ns.is_none(), self.own[operation].count == 0) {
+        match (self.channel.is_empty() || self.request_timeout_ns.is_none(), self.own[operation].count() == 0) {
             (true, _) => CommandLawSource::Missing,
             (false, true) => CommandLawSource::ChannelResponseClock,
             (false, false) => CommandLawSource::CalibratedChannelResponseClock,
@@ -1013,19 +841,15 @@ impl CommandCalibration {
     /// other than crossing: `rejected`; a crossing refusal is the applied
     /// branch meeting a moved book, which the generator resolves itself).
     pub(super) fn post_answered(&mut self, now_ns: u64, rejected: bool) {
-        self.post_refusals = self.post_refusals.saturating_add(u64::from(rejected));
         bernoulli(REFUSAL_PRIOR,&mut self.post_rejection, &mut self.outcome_forgetting, 0, now_ns, rejected);
-        self.consumed.posts = self.consumed.posts.saturating_add(1);
-        self.consumed.post_rejections = self.consumed.post_rejections.saturating_add(u64::from(rejected));
+        self.consumed.record_post(rejected);
     }
 
     /// The venue answered a sent amendment (amended, terminated or rejected).
     pub(super) fn amend_answered(&mut self, now_ns: u64, terminated: bool, rejected: bool) {
         let outcome = if rejected { Some(1) } else if terminated { Some(0) } else { None };
         self.amend_outcomes.consume(now_ns, &mut self.outcome_forgetting, 2, outcome);
-        self.consumed.amends = self.consumed.amends.saturating_add(1);
-        self.consumed.amend_terminations = self.consumed.amend_terminations.saturating_add(u64::from(outcome == Some(0)));
-        self.consumed.amend_rejections = self.consumed.amend_rejections.saturating_add(u64::from(outcome == Some(1)));
+        self.consumed.record_amend(terminated && !rejected, rejected);
     }
 
     /// `outcomes` are the answered commands the statistics hold after a
@@ -1041,7 +865,6 @@ impl CommandCalibration {
         };
         let posts = beyond(outcomes.posts, &mut self.consumed.posts);
         let rejections = beyond(outcomes.post_rejections, &mut self.consumed.post_rejections);
-        self.post_refusals = self.post_refusals.max(self.consumed.post_rejections);
         // Counts can be recounted from a different retained prefix. A refusal
         // without its denominator must not be converted into an acceptance.
         if rejections <= posts {
@@ -1056,69 +879,46 @@ impl CommandCalibration {
         self.amend_outcomes.adjust(amends, [terminations, rejections]);
     }
 
-    /// One "command" record of a matured decision command
-    /// (`mm_core::learning::execution_increments`). A later revision of the
-    /// venue's effect time ("command_effect_time") is not taken: the answer
-    /// already proved the effect by its own time, and a revision only moves
-    /// a proof earlier after its label was consumed once.
-    pub(super) fn consume(&mut self, operation: usize, record: &serde_json::Value) {
-        let (Some(decided), Some(attempted)) =
-            (record["certificate"]["checked_ns"].as_u64(), record["attempted_ns"].as_u64()) else { return };
+    /// A sent, answered decision. Effective-time revisions do not mature another label.
+    pub(super) fn consume(&mut self, answer: &super::VenueAnswer, decided: u64, at_ns: u64,
+        event: &mm_core::engine::Event, id: u64)
+    {
+        if decided > answer.attempted { return; }
+        let operation = answer.operation.index();
+        let sent = answer.sent;
+        let rejected = answer.rejected;
         let seconds = |ns: u64| ns as f64 / 1e9;
-        let at_ns = record["clock_ns"].as_u64().unwrap_or(0);
-        // Only answered attempts mature here. Abandoned intents never
-        // reached the socket. Unknown attempts retain their liability in
-        // Core until resolved and contribute no fabricated outcome.
-        let rejected = match record["status"].as_str() {
-            Some("Confirmed") => false,
-            Some("Rejected") => true,
-            _ => return,
-        };
-        let Some(sent) = record["sent_ns"].as_u64().filter(|&sent|
-            decided <= attempted && super::venue_write(Some(attempted),Some(sent))) else {
-            return;
-        };
         if operation == 1 {
             self.cancel_answers = self.cancel_answers.saturating_add(1);
             bernoulli(REFUSAL_PRIOR,&mut self.cancel_rejection, &mut self.outcome_forgetting, 1, at_ns, rejected);
             self.cancel_refusals = self.cancel_refusals.saturating_add(u64::from(rejected));
         }
-        let follow_up_ns = record["confirmation_receive_ns"].as_u64()
-            .unwrap_or(at_ns);
+        let follow_up_ns = mm_core::learning::command_result_receive_ns(event, id).unwrap_or(at_ns);
         // Equal timestamps do not identify an instantaneous socket
         // response. Keep the outcome above, omit just the unresolved
         // time measurement from the continuous command clock.
         let Some(follow_up) = follow_up_ns.checked_sub(sent).filter(|&ns| ns > 0).map(seconds) else { return };
-        let local_ns = sent - decided;
-        self.local.insert(seconds(local_ns));
+        let local_seconds = seconds(sent - decided);
+        self.local.insert(local_seconds);
         // A terminal private observation can stop tracking the write before
         // the command response is observed. Its elapsed time censors that clock.
         let timeout = self.request_timeout_ns.map(seconds);
-        let direct = record["direct_response_receive_ns"].as_u64()
-            .and_then(|received| received.checked_sub(sent))
-            .filter(|&ns| ns > 0)
-            .map(seconds)
-            .filter(|delay| timeout.is_none_or(|timeout| *delay <= timeout));
-        let local_seconds = seconds(local_ns);
-        let outcome = match record["status"].as_str() {
-            Some("Rejected") => Some(2),
-            Some("Confirmed") if operation == 2 && record["receipt"]["outcome"].as_str() == Some("amend_cancelled") => Some(1),
-            Some("Confirmed") => Some(0),
-            _ => None,
-        };
-        self.queue_sample(operation, (at_ns, local_seconds + follow_up, outcome));
-        self.latest_ns = self.latest_ns.max(at_ns);
+        // For a matching direct receipt, command_result_receive_ns has
+        // already supplied exactly its receive time.
+        let direct = matches!(event, Event::ReceiptObserved { receipt, .. } if receipt.command_id == id)
+            && timeout.is_none_or(|limit| follow_up <= limit);
+        let resolution = local_seconds + follow_up;
         // The own clocks are members 3..6 of the clock block (the hazard
         // ratios are 0..3).
         self.own[operation].insert(
-            at_ns, &mut self.clock_forgetting, 3 + operation as u64, Some(local_seconds + follow_up), direct.is_some(),
+            at_ns, &mut self.clock_forgetting, 3 + operation as u64, resolution, direct,
         );
-        let exposure = direct.unwrap_or_else(|| timeout.map_or(follow_up, |timeout| follow_up.min(timeout)));
+        let exposure = timeout.map_or(follow_up, |limit| follow_up.min(limit));
         if self.channel.is_empty() {
             self.hazard_forward[operation].without_base = self.hazard_forward[operation].without_base.saturating_add(1);
             return;
         }
-        let answer = f64::from(u8::from(direct.is_some()));
+        let answer = f64::from(u8::from(direct));
         // One label of the ratio, scored before it is taken.
         let cumulative = -self.channel.survival(exposure).ln();
         let ratio = self.ratio(operation);
@@ -1137,17 +937,17 @@ impl CommandCalibration {
     }
 
     /// Identity of the command law's inputs: the matured commands per
-    /// operation and the clocks' sample counts. The outcome shares move
-    /// with `CommandOutcomes`, which the caller holds.
+    /// operation, channel and cancel answers. Every measured resolution adds
+    /// one local sample. Equal-time cancel answers still change refusal odds.
     pub(super) fn inputs(&self) -> [u64; 5] {
         [
-            self.own[0].count, self.own[1].count, self.own[2].count,
-            self.channel.count, self.local.count,
+            self.own[0].count(), self.own[1].count(), self.own[2].count(),
+            self.channel.count, self.cancel_answers,
         ]
     }
 
     pub(super) fn own_samples(&self, operation: usize) -> u64 {
-        self.own[operation].count
+        self.own[operation].count()
     }
 
     /// Estimate and provenance come from one read. Once an operation
@@ -1155,7 +955,7 @@ impl CommandCalibration {
     fn shares(&self, operation: usize) -> (Option<f64>, Option<f64>, ShareSource) {
         let missing = (None, None, ShareSource::Unknown);
         let (estimate, first, structural) = match operation {
-            0 => (&self.post_rejection, self.consumed.posts == 0 && self.post_refusals == 0,
+            0 => (&self.post_rejection, self.consumed.posts == 0 && self.consumed.post_rejections == 0,
                   ShareSource::StructuralNoPostRefusal),
             1 => (&self.cancel_rejection, self.cancel_answers == 0 && self.cancel_refusals == 0,
                   ShareSource::StructuralNoCancelRefusal),
@@ -1175,6 +975,25 @@ impl CommandCalibration {
         }
     }
 
+    fn clock_inputs(&self) -> Result<Option<ClockInputs<'_>>> {
+        let Some(timeout) = self.request_timeout_ns.map(|ns| ns as f64 / 1e9).filter(|seconds| *seconds > 0.0)
+            else { return Ok(None); };
+        if self.channel.is_empty() { return Ok(None); }
+        let (local, local_total) = if self.local.is_empty() {
+            (&[(0.0, 1.0)][..], 1.0)
+        } else {
+            (self.local.atoms.as_slice(), self.local.total)
+        };
+        check_clock_order(local)?;
+        check_clock_order(&self.channel.atoms)?;
+        let channel = &self.channel.atoms[..self.channel.atoms.partition_point(|atom| atom.0 <= timeout)];
+        Ok(Some(ClockInputs {
+            timeout, local, local_total, channel,
+            total: channel.iter().map(|atom| atom.1).sum::<f64>() + 1.0,
+            gap: self.local.gap() + self.channel.gap(),
+        }))
+    }
+
     /// The resolution clock R of `operation` from the decision cut (see the
     /// type's description) exactly as a step function, then thinned to the resolution of the m + n samples
     /// behind it: a point is kept once the law has risen by 1/⌈√(m + n)⌉
@@ -1186,52 +1005,38 @@ impl CommandCalibration {
     /// and, for R, the base law's query rounds not unrolled (their mass is
     /// below one grid step). Empty without a base law. Merge one ordered
     /// channel stream per local delay and round with the own clock.
-    fn clock(&self, operation: usize) -> Result<AnswerClock> {
-        let empty = || AnswerClock {
-            resolved: Vec::new(), tail_seconds: None, discretization: (0.0, 0.0),
+    fn clock(&self, operation: usize, ratio: f64, inputs: Option<&ClockInputs<'_>>) -> Result<AnswerClock> {
+        let Some(&ClockInputs { timeout, local, local_total, channel, total, gap }) = inputs else {
+            return Ok(AnswerClock { resolved: Vec::new(), tail_seconds: None, discretization: (0.0, 0.0) });
         };
-        let Some(timeout) = self.request_timeout_ns.map(|ns| ns as f64 / 1e9).filter(|seconds| *seconds > 0.0) else {
-            return Ok(empty());
-        };
-        if self.channel.is_empty() {
-            return Ok(empty());
-        }
-        let ratio = self.ratio(operation);
         let own = &self.own[operation];
         // The copies the clock block publishes for this operation's own
         // clock (member 3 + operation).
         let copy = self.clock_forgetting.publishing(3 + operation as u64);
         let own_resolved = &own.resolved[copy];
         let base_weight = 1.0 / (1.0 + own.matured[copy].value);
-        let levels = (self.channel.count.saturating_add(own.count) as f64).sqrt().ceil().max(1.0);
+        let levels = (self.channel.count.saturating_add(own.count()) as f64).sqrt().ceil().max(1.0);
         let step = 1.0 / levels;
         use std::{cmp::Reverse, collections::BinaryHeap};
-        let local = if self.local.is_empty() { &[(0.0, 1.0)][..] } else { &self.local.atoms[..] };
-        let local_total = if self.local.is_empty() { 1.0 } else { self.local.total };
         let own_atoms = &own_resolved.atoms;
-        for sketch in [local, &self.channel.atoms, own_atoms] {
-            if sketch.iter().any(|&(time, _)| !time.is_finite() || time < 0.0)
-                || sketch.windows(2).any(|pair| pair[0].0 > pair[1].0)
-            {
-                return Err("invalid command clock ordering".into());
-            }
-        }
-        let channel = &self.channel.atoms[..self.channel.atoms.partition_point(|atom| atom.0 <= timeout)];
-        let total = channel.iter().map(|atom| atom.1).sum::<f64>() + 1.0;
-        let survival = |weight: f64, ratio: f64| ((total - weight).max(1.0) / total).powf(ratio);
-        let within = total - 1.0;
-        let mut remaining = survival(within, ratio);
-        let query_tail = survival(within, 1.0);
+        check_clock_order(own_atoms)?;
+        let base_survival = |weight: f64| (total - weight).max(1.0) / total;
+        let query_tail = base_survival(total - 1.0);
+        let mut remaining = query_tail.powf(ratio);
         // Precompute each channel increment once. Repeated reads use
         // the channel hazard, the first request uses the own hazard.
         // Declared before the streams so their buffers drop before the
         // admission is returned, including on every early error.
         let mut scratch = ClockScratch(0);
         scratch.reserve::<[f64; 2]>(channel.len())?;
-        let mut before = 0.0;
+        let mut cumulative = 0.0;
+        let mut prior = [1.0; 2];
         let increments: Vec<_> = channel.iter().map(|&(_, weight)| {
-            let mass = [ratio, 1.0].map(|r| survival(before, r) - survival(before + weight, r));
-            before += weight;
+            cumulative += weight;
+            let base = base_survival(cumulative);
+            let next = [base.powf(ratio), base];
+            let mass = [prior[0] - next[0], prior[1] - next[1]];
+            prior = next;
             mass
         }).collect();
         scratch.reserve::<f64>(1)?;
@@ -1249,8 +1054,8 @@ impl CommandCalibration {
         // past the timeout: E[j] = K + q/(1 − q), each within one timeout
         // of its round's start, after the largest local delay.
         let tail_seconds = (!channel.is_empty()).then(|| {
-            let q = survival(within, 1.0);
-            let largest_local = local.iter().map(|(delay, _)| *delay).fold(0.0, f64::max);
+            let q = query_tail;
+            let largest_local = local.last().map_or(0.0, |atom| atom.0);
             largest_local + (round + q / (1.0 - q) + 1.0) * timeout
         });
         if channel.is_empty() {
@@ -1288,11 +1093,11 @@ impl CommandCalibration {
                 let share = local[row % local.len()].1 / local_total;
                 rounds[pass] * increments[index][usize::from(pass != 0)] * base_weight * share
             };
-            Some(Atom::sample(f64::from_bits(time), mass))
+            Some(Atom { seconds: f64::from_bits(time), mass })
         });
         // The sketches' gaps: the local delays and the channel's round trips
         // within the base law's weight, the own clocks within their own.
-        let base_gap = base_weight * (self.local.gap() + self.channel.gap());
+        let base_gap = base_weight * gap;
         let own_gap = |sketch: &ClockSketch| base_weight * sketch.total * sketch.gap();
         let (resolved, resolved_thinning) = thin(resolved, step)?;
         let tail_seconds = tail_seconds.map(|tail| resolved.last().map_or(tail, |last| tail.max(last.seconds)));
@@ -1314,33 +1119,22 @@ impl CommandCalibration {
 
     fn law_reserved(&self) -> Result<ConfirmationLatencyLaw> {
         let mut law = ConfirmationLatencyLaw::default();
-        let scaled = |points: &[ConfirmationLatencyPoint], share: f64| -> Vec<ConfirmationLatencyPoint> {
-            points.iter().map(|point| ConfirmationLatencyPoint { point: share * point.point, ..point.clone() }).collect()
-        };
+        let inputs = self.clock_inputs()?;
         for operation in 0..3 {
-            let clock = self.clock(operation)?;
+            let ratio = self.ratio(operation);
+            let clock = self.clock(operation, ratio, inputs.as_ref())?;
             let (rejection, termination, rejection_source) = self.shares(operation);
-            let known = rejection.zip(termination);
-            if let Some((rejection, termination)) = known {
-                let copies = if operation == 2 { 3 } else { 2 };
-                crate::model_lifecycle::resource_pressure::check_solver_memory(
-                    clock.resolved.len().saturating_mul(copies * std::mem::size_of::<ConfirmationLatencyPoint>()),
-                )?;
-                law.operations[operation] = scaled(&clock.resolved, (1.0 - rejection - termination).max(0.0));
-                law.rejected[operation] = Some(scaled(&clock.resolved, rejection));
-                if operation == 2 {
-                    law.amend_terminated = Some(scaled(&clock.resolved, termination));
-                    (law.thinning[3], law.resolution[3]) = clock.discretization;
-                }
+            if operation == 2 && rejection.is_some() && termination.is_some() {
+                (law.thinning[3], law.resolution[3]) = clock.discretization;
             }
             (law.thinning[operation], law.resolution[operation]) = clock.discretization;
             law.basis[operation] = CommandLawBasis {
                 source: self.source(operation),
                 channel_samples: self.channel.count,
                 own_samples: self.own_samples(operation),
-                hazard_ratio: self.ratio(operation),
+                hazard_ratio: ratio,
                 local_samples: self.local.count,
-                outcome_share_known: known.is_some(),
+                legacy_outcome_share_known: None,
                 rejection_share: rejection,
                 termination_share: if operation == 2 { termination } else { None },
                 rejection_source,
@@ -1348,135 +1142,24 @@ impl CommandCalibration {
             law.answered[operation] = clock.resolved;
             law.answered_tail_seconds[operation] = clock.tail_seconds;
         }
-        law.formed_through_ns = self.latest_ns;
         law.validate()?;
         Ok(law)
     }
 
-    /// The phase breakpoints of `law`, a new formation, per operation
-    /// (final design §2: the phase count by predictive comparison and
-    /// resource). The commands matured since the last formation are scored
-    /// once under the law in force (`phase_score_differences` within
-    /// `work`): every count of its nested family against the count in force,
-    /// sample by sample, accumulated across formations (`phase_gains`). A
-    /// count whose accumulated gain is positive beyond its standard error
-    /// comes in force (the largest such gain), and the accumulation starts
-    /// over; otherwise the count in force stands. The count is laid on the
-    /// new law's own nested breakpoints (`breakpoints_at`). Without an
-    /// installed law the new law publishes every retained point. Scored
-    /// samples are consumed: none is scored twice, and the buffer holds the
-    /// commands since the last scoring.
-    pub(super) fn select_phases(
-        &mut self, law: &mut ConfirmationLatencyLaw, installed: Option<&ConfirmationLatencyLaw>,
-        work: &mut dyn mm_core::control::inventory::SolverWork,
-    ) -> Vec<String> {
-        use mm_core::control::model::{CommandOperation, PhaseSelection};
-        self.phase_prefix = Some(self.prospective.each_ref().map(Vec::len));
-        let mut unscored = Vec::new();
-        for (index, operation) in [CommandOperation::Post, CommandOperation::Cancel, CommandOperation::Amend].into_iter().enumerate() {
-            // No phase family exists on an empty answer clock. In
-            // particular a market-only startup can install that empty law
-            // before the first authenticated read. Publish every measured
-            // knot on first support, with no fictitious zero-phase score.
-            let installed = installed.filter(|prior| prior.phase_count(operation) > 0
-                && !law.answered[index].is_empty());
-            let cut = installed.map_or(law.formed_through_ns, |installed| installed.formed_through_ns);
-            self.prospective[index].retain(|sample| sample.0 > cut);
-            let Some(installed) = installed else {
-                law.phase_breakpoints[index] = None;
-                law.phase_selection[index] = None;
-                self.phase_gains[index] = (0, BTreeMap::new());
-                continue;
-            };
-            let in_force = installed.phase_count(operation);
-            if self.phase_gains[index].0 != in_force {
-                self.phase_gains[index] = (in_force, BTreeMap::new());
-            }
-            if !self.prospective[index].is_empty() {
-                let held = work.held_bytes();
-                let result = (|| {
-                    let bytes = self.prospective[index].len().checked_mul(std::mem::size_of::<(f64, Option<usize>)>())
-                        .ok_or("command sample size overflow")?;
-                    work.reserve(bytes)?;
-                    let samples: Vec<_> = self.prospective[index].iter().map(|s| (s.1, s.2)).collect();
-                    installed.phase_score_differences(operation, &samples, work)
-                })();
-                match result {
-                    Ok(differences) => {
-                        // Each command's difference at its own clock, at the
-                        // forgetting rate its clock block has learned.
-                        let rate = self.clock_forgetting.published_per_second(3 + index as u64);
-                        for (phases, differences) in differences {
-                            let gain = self.phase_gains[index].1.entry(phases).or_default();
-                            for (sample, difference) in self.prospective[index].iter().zip(differences) {
-                                gain.add(sample.0, difference, rate);
-                            }
-                        }
-                        self.prospective[index].clear();
-                    }
-                    Err(reason) => unscored.push(format!("{operation:?} phase selection: {reason}")),
-                }
-                work.release_scratch(work.held_bytes().saturating_sub(held));
-            }
-            let gains = &self.phase_gains[index].1;
-            let leading = gains.iter().max_by(|a, b| a.1.sum.total_cmp(&b.1.sum)).map(|(phases, gain)| (*phases, *gain));
-            let selection = |phases: usize, gain: Option<mm_core::control::model::ScoreGain>| PhaseSelection {
-                phases,
-                samples: gain.map_or(0, |gain| gain.samples),
-                gain: gain.map_or(0.0, |gain| gain.sum.max(0.0)),
-                standard_error: gain.and_then(|gain| gain.standard_error()).unwrap_or(0.0),
-            };
-            let (phases, published) = match leading.filter(|(_, gain)| gain.established()) {
-                Some((phases, gain)) => {
-                    self.phase_gains[index] = (phases, BTreeMap::new());
-                    (phases, selection(phases, Some(gain)))
-                }
-                None => (in_force, selection(in_force, leading.map(|(_, gain)| gain))),
-            };
-            law.phase_breakpoints[index] = match law.breakpoints_at(operation, phases, work) {
-                Ok(breakpoints) => breakpoints,
-                Err(reason) => {
-                    unscored.push(format!("{operation:?} phase breakpoints: {reason}"));
-                    None
-                }
-            };
-            // When the new support shrank or a merge was not attainable,
-            // the uncompressed curve is in force. Do not attach a score for
-            // a different number of phases to that curve.
-            law.phase_selection[index] = (law.phase_count(operation) == phases).then_some(published);
-        }
-        unscored
-    }
-
     pub(super) fn status(&self) -> CommandCalibrationStatus {
         CommandCalibrationStatus {
-            phase_pending: self.prospective.each_ref().map(Vec::len),
-            phase_unscored: self.phase_unscored,
-            phase_capacity_bytes: self.sample_capacity() * Self::SAMPLE_BYTES,
             matured: std::array::from_fn(|operation| self.own_samples(operation)),
             cancel_answers: self.cancel_answers,
             cancel_refusals: self.cancel_refusals,
             cancel_rejection_source: self.shares(1).2,
-            cancel_structural_hypothesis: CANCEL_STRUCTURAL_HYPOTHESIS,
-            post_refusals: self.post_refusals,
+            post_refusals: self.consumed.post_rejections,
             post_rejection_source: self.shares(0).2,
-            post_structural_hypothesis: POST_STRUCTURAL_HYPOTHESIS,
             timed: std::array::from_fn(|operation| self.timed(operation)),
+            local_samples: self.local.count,
+            local_atoms: self.local.atoms.len(),
+            channel_samples: self.channel.count,
             delay_law: std::array::from_fn(|operation| CommandDelayLawStatus {
                 source: self.source(operation),
-                hypothesis: (!self.channel.is_empty()).then_some(CHANNEL_HYPOTHESIS),
-                outcome_hypothesis: OUTCOME_HYPOTHESIS,
-                channel_shared: CHANNEL_SHARED,
-                channel_not_shared: CHANNEL_NOT_SHARED,
-                effect_time: CHANNEL_CLOCK,
-                clock_origin: if self.local.is_empty() {
-                    "durable Send: no local delay from the cut has been measured yet"
-                } else {
-                    "decision cut: the base law after the measured local delays to durable Send"
-                },
-                local_samples: self.local.total,
-                local_atoms: self.local.atoms.len(),
-                channel_samples: self.channel.count,
                 hazard_ratio: self.ratio(operation),
                 hazard: self.hazard[operation].published(HAZARD_PRIOR, &self.clock_forgetting, operation as u64),
                 forward: self.hazard_forward[operation],
@@ -1494,25 +1177,21 @@ impl CommandCalibration {
 /// their answer, and the information of the shares.
 #[derive(Serialize)]
 pub(super) struct CommandCalibrationStatus {
-    phase_pending: [usize; 3],
-    phase_unscored: u64,
-    phase_capacity_bytes: usize,
     matured: [u64; 3],
     /// Refused Cancels (the order left in the book):
     /// the first refused Cancel ends the structural hypothesis.
     pub(super) cancel_answers: u64,
     cancel_refusals: u64,
     cancel_rejection_source: ShareSource,
-    cancel_structural_hypothesis: &'static str,
     /// Posts refused for a reason other than crossing: the first ends the
     /// Post's structural hypothesis.
     post_refusals: u64,
     post_rejection_source: ShareSource,
-    post_structural_hypothesis: &'static str,
     timed: [u64; 3],
-    /// Per operation: where its delay law comes from, the structural
-    /// hypotheses of its base law, and that base law's forward error on the
-    /// operation's own matured commands (final design §6).
+    /// All operations share the same channel and local-delay observations.
+    local_samples: u64,
+    local_atoms: usize,
+    channel_samples: u64,
     delay_law: [CommandDelayLawStatus; 3],
     post_rejection: CalibrationInformation,
     cancel_rejection: CalibrationInformation,
@@ -1526,15 +1205,6 @@ pub(super) struct CommandCalibrationStatus {
 #[derive(Serialize)]
 struct CommandDelayLawStatus {
     source: CommandLawSource,
-    hypothesis: Option<&'static str>,
-    outcome_hypothesis: &'static str,
-    channel_shared: &'static str,
-    channel_not_shared: &'static str,
-    effect_time: &'static str,
-    clock_origin: &'static str,
-    local_samples: f64,
-    local_atoms: usize,
-    channel_samples: u64,
     hazard_ratio: f64,
     hazard: CalibrationInformation,
     forward: HazardForward,
@@ -3575,7 +3245,6 @@ impl DecisionLabels {
         let formed = match crate::model_lifecycle::resource_pressure::with_solver_memory(|| {
             before.decision_fill_forecasts(
                 decision, crate::model_lifecycle::resource_pressure::check_solver_memory,
-                crate::model_lifecycle::resource_pressure::release_solver_scratch,
             )
         }) {
             Ok(formed) => formed,
@@ -3811,12 +3480,15 @@ impl DecisionLabels {
         before: &State,
         event: &Event,
         after: &State,
+        rows: &[mm_core::learning::CommittedFill<'_>],
+        clock_interrupted: bool,
+        public_continuous: bool,
         decision_cut: Option<&State>,
         entry: &super::queue_entry::EntryFeedback,
         queue_forgetting: &mut Forgetting,
     ) -> mm_core::Result<()> {
         let sequence = cut.0;
-        if matches!(event, Event::Restart | Event::ClockDiscontinuity { .. }) {
+        if matches!(event, Event::ClockDiscontinuity { .. }) {
             self.settle_restored_roles(after)?;
         }
         for side in &mut self.sides {
@@ -3832,9 +3504,7 @@ impl DecisionLabels {
             }
         }
         let units = *after.config.contract.units();
-        let clock_interrupted = matches!(event, Event::Restart | Event::ClockDiscontinuity { .. })
-            || after.clock_ns < before.clock_ns;
-        let covered_interval = !clock_interrupted && covered(before) && covered(after)
+        let covered_interval = public_continuous
             && units.lot > 0 && units.tick > 0;
         if let Event::Decision { record, .. } = event {
             if let Some(source) = decision_cut {
@@ -3851,20 +3521,19 @@ impl DecisionLabels {
                 Event::EvidenceApplied { frame, .. } | Event::EvidenceFrame(frame) => frame.receive_ns,
                 _ => after.clock_ns,
             };
-            let mut result = Ok(());
             let mut budget = None;
-            mm_core::learning::for_each_committed_fill(before, event, after, |_, previous, booked, historical| {
-                if result.is_err() { return; }
+            for row in rows {
+                let previous = row.previous.as_deref();
+                let booked = row.booked.as_ref();
                 if !self.awaiting_role.is_empty() {
-                    result = self.settle_role(after, booked);
+                    self.settle_role(after, booked)?;
                 }
-                if result.is_ok() && track && (historical || previous != Some(booked)) {
+                if track && (row.historical || previous != Some(booked)) {
                     saw_fill = true;
-                    self.fill(sequence, previous, booked, units.lot, historical, received,
+                    self.fill(sequence, previous, booked, units.lot, row.historical, received,
                         *budget.get_or_insert_with(|| after.calibration_index_budget_bytes() as usize));
                 }
-            })?;
-            result?;
+            }
         }
         if self.labels.is_empty() {
             // A competing command can consume the final full label before
@@ -4204,7 +3873,7 @@ pub(super) struct DecisionLabelStatus<'a> {
     full_fill_right_censored: &'a ClassScores,
     roles_spilled: usize,
     roles_awaiting: usize,
-    price_tilt: super::price_tilt::PriceTiltStatus,
+    price_tilt: super::price_tilt::PriceTiltStatus<'a>,
     service: super::service::ServiceStatus,
     /// The queue block's candidate η and split (removal odds and service).
     queue_forgetting: mm_core::learning::ForgettingStatus,

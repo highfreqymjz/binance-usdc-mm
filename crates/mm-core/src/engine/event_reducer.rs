@@ -28,11 +28,10 @@ impl State {
 
     pub(super) fn apply_scoped(&mut self, event: &Event, joint_frame: bool) -> Result<()> {
         self.invalidate_decision_inputs();
-        if !matches!(event, Event::Restart | Event::AuthorizeHandback { .. }) {
+        if !matches!(event, Event::BeginSession | Event::AuthorizeHandback { .. }) {
             self.service_stop = None;
         }
         match event {
-            Event::Initialize { .. } => return Err("duplicate core initialization".into()),
             Event::StreamRoundTrip { ns, .. } => {
                 if *ns == 0 { return Err("zero stream round trip".into()); }
             }
@@ -385,15 +384,12 @@ impl State {
             }
             Event::MarketRecovered { now_ns } => {
                 self.clock(*now_ns)?;
-                if self.awaiting_previous_model_retirement() {
-                    return Err("a previous run's model cannot recover during warmup".into());
-                }
                 let model = self.model.clone().ok_or("market recovery without a model")?;
                 if self.model_unavailable.is_none() {
                     return Err("market recovery without an outage".into());
                 }
                 // A genuine recovery establishes a fresh observation origin.
-                self.public_trade_bridge.restart(self.sequence.saturating_add(1));
+                self.public_prints.restart(self.sequence.saturating_add(1));
                 let market = MarketState::new(&model, model.sha256()?, *now_ns)?;
                 self.market = Some(Arc::new(market));
                 self.model_since_ns = Some(*now_ns);
@@ -597,7 +593,7 @@ impl State {
                 // Trade feed evidence only: account health is unaffected.
                 // Every accepted print goes into the same bounded suffix.
                 // Alternative kernels require their own decay and marks.
-                self.public_trade_bridge.record(self.sequence, trade);
+                self.public_prints.record(self.sequence, trade);
                 let units = *self.config.contract.units();
                 let price_ticks = (trade.price % units.tick == 0).then(|| trade.price / units.tick);
                 let ordinary = trade.normal_quantity
@@ -806,7 +802,7 @@ impl State {
                 }
                 self.rebase_public_sources();
                 // A reconstruction through an earlier cut predates this origin.
-                self.public_trade_bridge.restart(self.sequence.saturating_add(1));
+                self.public_prints.restart(self.sequence.saturating_add(1));
             }
             Event::RetireModel { reason, replacement_market, now_ns } => {
                 self.clock(*now_ns)?;
@@ -817,15 +813,6 @@ impl State {
                     replacement.validate()?;
                 }
                 self.check_model_retirement(*now_ns)?;
-                if self.awaiting_previous_model_retirement() {
-                    if replacement_market.is_some() {
-                        return Err("previous run cannot designate a replacement market".into());
-                    }
-                    // The live host has already assigned this run's budget.
-                    let budget = self.calibration_index_budget;
-                    self.retire_quote_state();
-                    self.calibration_index_budget = budget;
-                }
                 self.carried_memory = match (&self.model, &self.market, self.model_since_ns) {
                     (Some(model), Some(market), Some(formed_ns))
                         if market.degraded.is_none() && self.model_unavailable.is_none() =>
@@ -857,7 +844,7 @@ impl State {
                 // A planned parameter change is not a missing trade. Keep
                 // its suffix only if the outgoing memory was continuous.
                 if replacement_market.is_none() || self.carried_memory.is_none() {
-                    self.public_trade_bridge.restart(self.sequence.saturating_add(1));
+                    self.public_prints.restart(self.sequence.saturating_add(1));
                 }
                 self.model_unavailable = Some(format!("model epoch retired: {reason}"));
                 self.replacement_market = replacement_market.clone();
@@ -1425,36 +1412,14 @@ impl State {
                 });
             }
             Event::BeginWarmup => {
-                if self.service_identity.is_none() || self.position_confirmed
-                    || self.recovery.is_some() || !self.halted.contains("reconciliation_required")
-                    || (self.model.is_some() && self.model_fault.is_none() && self.model_unavailable.is_none())
+                if self.service_identity.is_none() || self.position_confirmed || self.recovery.is_some()
+                    || !self.halted.contains("reconciliation_required") || self.model.is_some()
+                    || self.control.is_some() || self.learning_origin.is_some()
                 {
-                    return Err("warmup requires a fenced service without active pricing rights".into());
+                    return Err("warmup requires a fresh, reconciliation-locked session".into());
                 }
-                let settled = self.execution_settled();
-                self.learning_origin = Some(LearningOrigin {
-                    ids: self.identity_watermarks,
-                    awaiting_retirement: !settled && self.model.is_some(),
-                });
-                // Inventory, unpaid fees and their accounting history remain
-                // in the ledger. An unresolved generation keeps its inactive
-                // execution evidence until normal settlement and retirement.
-                if settled {
-                    self.retire_quote_state();
-                    self.rebase_public_sources();
-                } else {
-                    // Settlement still needs execution facts, never a previous
-                    // run's quote surface, replacement fit or trade bridge.
-                    self.model_cuts_verified = false;
-                    self.control_cuts_verified = false;
-                    self.market_cut_receipt = None;
-                    self.previous_market_cut_receipt = None;
-                    self.surface = Default::default();
-                    self.market_inputs = None;
-                    self.carried_memory = None;
-                    self.replacement_market = None;
-                    self.public_trade_bridge.restart(self.sequence.saturating_add(1));
-                }
+                self.learning_origin = Some(self.identity_watermarks);
+                self.public_prints.restart(self.sequence.saturating_add(1));
             }
             Event::ServiceStopped { clean } => {
                 if *clean && !self.settled_after_sweeps(0) {
@@ -1462,28 +1427,19 @@ impl State {
                 }
                 if *clean {
                     self.retire_quote_state();
-                    self.execution.retired = true;
-                    self.surface.retired = true;
                 }
                 self.service_stop = Some(ServiceStop {
                     sequence: self.sequence.checked_add(1).ok_or("stop sequence overflow")?,
                     clean: *clean,
                 });
             }
-            Event::Restart => {
+            Event::BeginSession => {
                 self.calibration_index_budget = None;
                 self.previous_service_stop = self.service_stop.take();
                 // A new run states its own identity.
                 self.service_identity = None;
                 self.funding_forecast = None;
-                self.public_sources = self.public_sources.iter()
-                    .map(|(key, source)| {
-                        let mut source = source.clone();
-                        source.gap = Some(crate::input::PublicGap::ProcessRestart);
-                        source.history_incomplete = true;
-                        (key.clone(), source)
-                    })
-                    .collect();
+                self.venue_sweep = Default::default();
                 let command_ids: Vec<_> = self.pending_commands().map(|(id, _)| id).collect();
                 for id in command_ids {
                     let intent = self
@@ -1508,18 +1464,6 @@ impl State {
                 self.requests.budget.after_restart();
                 self.recovery = None;
                 self.safety.restart();
-                // Retain release identity, spent resources, outage count and
-                // the inactive statistical checkpoint. Fresh facts and a
-                // verified continuity/migration proof are still required.
-                if self.model.is_some() && self.model_fault.is_none() {
-                    if let Some(market) = &mut self.market {
-                        Arc::make_mut(market).degrade("process restart");
-                    }
-                    self.model_unavailable = Some(
-                        "restart requires verified statistical continuity and execution reconciliation"
-                            .into(),
-                    );
-                }
                 self.last_decision = None;
                 self.health = None;
                 self.position_confirmed = false;

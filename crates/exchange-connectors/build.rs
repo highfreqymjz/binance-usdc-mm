@@ -15,35 +15,7 @@ fn git(arguments: &[&str]) -> String {
     String::from_utf8(output.stdout).expect("git output is not UTF-8").trim().to_owned()
 }
 
-// Changes to learner inputs or their representation invalidate only the
-// derived checkpoint. Hash the files being built, including unstaged edits.
-fn learning_identity() -> String {
-    use sha2::{Digest, Sha256};
-    use std::path::Path;
-    fn add(hash: &mut Sha256, path: &Path) {
-        if path.is_dir() {
-            let mut entries: Vec<_> = path.read_dir().unwrap()
-                .map(|entry| entry.unwrap().path()).collect();
-            entries.sort();
-            for entry in entries { add(hash, &entry); }
-        } else {
-            hash.update(path.to_str().unwrap().as_bytes());
-            hash.update([0]);
-            hash.update(Sha256::digest(std::fs::read(path).unwrap()));
-        }
-    }
-    let mut hash = Sha256::new();
-    for input in [
-        "src/model_lifecycle", "src/model_lifecycle.rs", "src/learning_window.rs",
-        "../mm-core/src/control", "../mm-core/src/joint", "../../Cargo.lock",
-    ] {
-        add(&mut hash, Path::new(input));
-    }
-    format!("{:x}", hash.finalize())
-}
-
 fn main() {
-    println!("cargo:rustc-env=MM_LEARNING_ID={}", learning_identity());
     let commit = git(&["rev-parse", "HEAD"]);
     let clean = git(&["status", "--porcelain"]).is_empty();
     println!("cargo:rustc-env=MM_SOURCE_COMMIT={commit}");

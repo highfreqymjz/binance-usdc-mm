@@ -98,7 +98,7 @@ pub struct OrderBelief {
     pub queue_entering: bool,
     /// Events whose shared filter budget refused one of this order's
     /// expansions (its queue law then Unknown): a runtime count for the
-    /// status, not state; a replay counts again.
+    /// status, not state; reset on restart.
     #[serde(skip)]
     pub filter_refusals: RuntimeCount,
     #[serde(skip)]
@@ -183,8 +183,7 @@ pub struct ExecutionBelief {
     /// live entries; the oldest leaves first.
     best_by_depth: imbl::Vector<(u64, [Option<i64>; 2])>,
     /// Work units (`QueueFilterBudget::work`'s unit) the filter has formed
-    /// since this belief was built: a runtime count, not state. A replay
-    /// forms the same expansions and counts them again.
+    /// since this belief was built. Excluded from persisted state.
     #[serde(skip)]
     units_total: RuntimeCount,
     #[serde(skip)]
@@ -508,7 +507,7 @@ impl ExecutionBelief {
                 && now >= job.latest_ms()
                 && (now > job.latest_ms() || depth == job.latest_depth())
             {
-                // A command preparation, duplicate or checkpoint cache
+                // A command preparation, duplicate or observation cache
                 // miss does not supply another public event's budget.
                 if !public_advanced && now == job.latest_ms() {
                     deferred = Some(Arc::clone(job));
@@ -518,7 +517,7 @@ impl ExecutionBelief {
                     let state = Arc::make_mut(&mut job);
                     if state.retain_cut(now, depth, removal_ahead_odds, &mut work) {
                         if state.step(&mut work,participants)? {
-                            match state.finish(self.continuous_prints,&mut work,None)? {
+                            match state.finish(&mut work,None)? {
                                 ReductionEnd::Settled(track) => {
                                     queue_ahead = Some(track.settled.clone());
                                     queue_track = Some(*track);
@@ -559,7 +558,6 @@ impl ExecutionBelief {
                 track.depth_ms = self.depth_ms;
                 track.settled = held;
                 track.pending_prints.clear();
-                track.reset_windows();
             } else if self.depth_rebased || level.is_none() {
                 queue_track = None;
                 queue_ahead = None;
@@ -599,7 +597,7 @@ impl ExecutionBelief {
                                 Some((settled, removals)) => {
                                     track.settled = settled;
                                     track.ahead_removals = window.removals_before.plus(removals);
-                                    if !track.advance_window(window, self.continuous_prints, &work) {
+                                    if !track.history_has_room(&work) {
                                         expansion_refused = true;
                                     }
                                     track.depth_ms = Some(to);
@@ -631,7 +629,6 @@ impl ExecutionBelief {
                         // is identified across the gap.
                         track.others_level_lots = Some(now);
                         track.depth_ms = Some(to);
-                        track.reset_windows();
                         track.pending_prints.retain(|&(ms, ..)| ms > to);
                         track.settled.cap(now);
                         queue_ahead = track.view(Some(now), &mut work);
@@ -639,7 +636,6 @@ impl ExecutionBelief {
                     (_, None, ..) => {
                         // The level is not covered: nothing is conditioned.
                         track.others_level_lots = None;
-                        track.reset_windows();
                     }
                     (_, Some(_), _, None) => {
                         // A depth update without an exchange time orders
@@ -672,7 +668,7 @@ impl ExecutionBelief {
                         if fact.effect_confirmed {
                             queue_entry = None;
                             if job.step(&mut work, participants)? {
-                                match job.finish(self.continuous_prints,&mut work,None)? {
+                                match job.finish(&mut work,None)? {
                                     ReductionEnd::Settled(track) => {
                                         queue_ahead = Some(track.settled.clone());
                                         queue_track = Some(*track);
@@ -875,7 +871,7 @@ impl ExecutionBelief {
                     if !(inside && ms <= pending.window.to_ms) && !pending.step(&mut work,1)? {
                         break 'order;
                     }
-                    let ReductionEnd::Settled(track) = pending.finish(self.continuous_prints,&mut work,corrected)?
+                    let ReductionEnd::Settled(track) = pending.finish(&mut work,corrected)?
                         else { break 'order };
                     order.queue_ahead = Some(track.settled.clone());
                     order.queue_track = Some(*track);
@@ -915,25 +911,7 @@ impl ExecutionBelief {
                     order.queue_track = None;
                     break 'order;
                 }
-                if ms <= depth_ms && track.open_windows.front().or(track.last_window.as_ref()).is_none_or(|window| ms <= window.from_ms)
-                    && let (Some(entry), Some(effect)) = (&order.queue_entry, track.effective_ms) {
-                    match entry.rest(effect, order.remaining_lots, self.continuous_prints, &mut work)? {
-                        QueueRest::Placed(replayed) => {
-                            *track = *replayed;
-                            order.queue_ahead = track.view(track.others_level_lots, &mut work);
-                        }
-                        _ => {
-                            order.queue_ahead = None;
-                            order.queue_track = None;
-                        }
-                    }
-                    break 'order;
-                }
-                // Whether the last settled window still has a fall these lots
-                // can account for at its closing time.
-                let closes = track.last_window.as_ref().is_some_and(|window| ms == window.to_ms
-                    && window.covers(lots));
-                if ms > depth_ms || (ms == depth_ms && !closes) {
+                if ms > depth_ms {
                     // The current view already includes the pending prefix.
                     // Service only moves rank toward zero, so the settled
                     // depth cap remains valid. Keep the full evidence for
@@ -946,10 +924,8 @@ impl ExecutionBelief {
                         }
                         break 'order;
                     }
-                } else if track.replay_print((ms, lots, p), &mut work)? {
-                    track.printed_lots = track.printed_lots.saturating_add(lots);
                 } else {
-                    // Missing history or a refused expansion invalidates only this posterior.
+                    // Closed depth cannot establish ordering for a late or tied print.
                     order.queue_ahead = None;
                     order.queue_track = None;
                     break 'order;
@@ -1058,21 +1034,13 @@ impl ExecutionBelief {
 
     /// The throughput probe of the published budget (the host times it on the
     /// Learner thread at a real cut): the entries the hot path's expansions
-    /// form for every tracked order — serving its pending prints and
-    /// settling its last window again — bounded like `queue_filter_probe`
-    /// by the caller's `states` and `stop` (a track formed under a larger
-    /// earlier budget is not replayed without a bound). Returns the entries
-    /// formed and whether every expansion completed.
+    /// form for the pending service of each tracked order.
     pub fn queue_filter_work(&self, states: u64, stop: &mut dyn FnMut() -> bool) -> Result<(u64, bool)> {
         let mut work = FilterWork { states, retained: 0, work: u64::MAX, charged: 0, refusals: 0, denied: None, stop: Some(stop), next_stop_check: 0 };
         for order in self.orders.values() {
             let Some(track) = &order.queue_track else { continue };
             if track.view(track.others_level_lots, &mut work).is_none() {
                 return Ok((work.charged, false));
-            }
-            if let Some(window) = &track.last_window {
-                let Some(odds) = window.frozen_odds else { return Ok((work.charged, false)) };
-                if window.settle(odds, &mut work)?.is_none() { return Ok((work.charged, false)); }
             }
         }
         Ok((work.charged, work.refusals == 0))
@@ -1119,11 +1087,7 @@ pub struct QueueTrack {
     pub settled: QueueBelief,
     /// (exchange ms, ordinary lots) of the prints after `depth_ms`.
     pub pending_prints: Vec<Print>,
-    /// Earlier depth windows still open on the continuous trade stream.
-    /// Old snapshots have no such history and cannot replay past their cut.
-    open_windows: imbl::Vector<Arc<QueueWindow>>,
-    /// The last settled window, for a print of it that arrives late.
-    pub last_window: Option<Arc<QueueWindow>>,
+
 }
 
 impl QueueTrack {
@@ -1144,82 +1108,8 @@ impl QueueTrack {
     }
 
 
-    fn reset_windows(&mut self) {
-        self.open_windows = Default::default();
-        self.last_window = None;
-    }
-
     fn history_has_room(&self, work: &FilterWork) -> bool {
-        let mut records = self.pending_prints.len();
-        for window in self.open_windows.iter().chain(&self.last_window) {
-            records = records.saturating_add(1).saturating_add(window.prints.len())
-                .saturating_add(window.before.atoms.len()).saturating_add(window.before.beyond.len());
-        }
-        work.has_room(records)
-    }
-
-    fn advance_window(&mut self, window: QueueWindow, span: Option<(u64, u64)>, work: &FilterWork) -> bool {
-        self.append_window(window, span);
-        self.history_has_room(work)
-    }
-
-    fn append_window(&mut self, window: QueueWindow, span: Option<(u64, u64)>) {
-        if let Some(previous) = self.last_window.replace(Arc::new(window)) {
-            self.open_windows.push_back(previous);
-        }
-        // engine::apply checks consecutive native IDs and nondecreasing
-        // transaction time. A tie does not seal the closing millisecond.
-        while self.open_windows.front().is_some_and(|w|
-            span.is_some_and(|(first, last)| first < w.from_ms && last > w.to_ms))
-        {
-            self.open_windows.pop_front();
-        }
-    }
-
-    /// Recompute only the affected suffix, keeping each cut's original odds.
-    fn replay_print(&mut self, print: Print, work: &mut FilterWork) -> Result<bool> {
-        let Some(last) = self.last_window.as_mut() else { return Ok(false) };
-        // Locate the affected suffix before mutably accessing persistent
-        // windows. A print in the latest cut need not detach older ones.
-        let first = if print.0 > last.from_ms {
-            self.open_windows.len()
-        } else {
-            let Some(index) = self.open_windows.iter().position(|w| print.0 <= w.to_ms)
-                else { return Ok(false) };
-            index
-        };
-        let mut carry: Option<(u64, QueueBelief, AheadRemovals)> = None;
-        for window in (first..self.open_windows.len()).map(Some).chain(std::iter::once(None)) {
-            let window = match window {
-                Some(i) => Arc::make_mut(&mut self.open_windows[i]),
-                None => Arc::make_mut(last),
-            };
-            if let Some((end, mut belief, removals)) = carry.take() {
-                if end != window.from_ms { return Ok(false); }
-                belief.cap(window.level_before_lots);
-                window.before = belief;
-                window.removals_before = removals;
-            } else if print.0 > window.from_ms && print.0 <= window.to_ms {
-                // A print tied to a past depth cut may belong to either
-                // window. Do not invent an order if the fall cannot cover it.
-                if print.0 == window.to_ms && !window.covers(print.1) {
-                    return Ok(false);
-                }
-                window.prints.push(print);
-            } else {
-                return Ok(false);
-            }
-            let Some(odds) = window.frozen_odds else { return Ok(false) };
-            let Some((belief, added)) = window.settle(odds, work)?
-                else { return Ok(false) };
-            carry = Some((window.to_ms, belief, window.removals_before.plus(added)));
-        }
-        let Some((end, mut belief, removals)) = carry else { return Ok(false) };
-        if Some(end) != self.depth_ms { return Ok(false); }
-        if let Some(now) = self.others_level_lots { belief.cap(now); }
-        self.settled = belief;
-        self.ahead_removals = removals;
-        Ok(self.history_has_room(work))
+        work.has_room(self.pending_prints.len())
     }
 
     pub fn entry_covered(&self, span: Option<(u64, u64)>) -> bool {
@@ -1232,7 +1122,7 @@ impl QueueTrack {
         Self {
             entry_window_start_ms: None, effective_ms: None, others_level_lots: None, depth_ms, ahead_at_rest_lots: 0.0, first_depth_after_effect: None,
             printed_lots: 0, ahead_removals: AheadRemovals::default(),
-            entry_belief: None, entry_fall: None, reached: true, settled: QueueBelief::point(0), pending_prints: Vec::new(), open_windows: Default::default(), last_window: None,
+            entry_belief: None, entry_fall: None, reached: true, settled: QueueBelief::point(0), pending_prints: Vec::new(),
         }
     }
 
@@ -1744,7 +1634,7 @@ impl QueueEntry {
             others_level_lots: Some(after_level), depth_ms: Some(to), ahead_at_rest_lots,
             entry_belief, entry_fall,
             printed_lots: self.prints.iter().filter(|print| print.0 > effective_ms).map(|print| print.1).sum(),
-            ahead_removals: removals, reached: false, settled, pending_prints: Vec::new(), open_windows: Default::default(), last_window: None,
+            ahead_removals: removals, reached: false, settled, pending_prints: Vec::new(),
         };
         for (i, (before, after)) in self.updates.iter().skip(index).zip(self.updates.iter().skip(index + 1)).enumerate() {
             let (level_before, level_now) = (others(before), others(after));
@@ -1783,7 +1673,7 @@ impl QueueEntry {
             track.ahead_removals = window.removals_before.plus(added);
             track.others_level_lots = Some(level_now);
             track.depth_ms = Some(after.0);
-            if !track.advance_window(window, span, work) { return Ok(QueueRest::Unknown); }
+            if !track.history_has_room(work) { return Ok(QueueRest::Unknown); }
         }
         let last = track.depth_ms.unwrap_or(to);
         track.pending_prints = self.prints.iter().copied().filter(|print| print.0 > last).collect();
@@ -1965,7 +1855,7 @@ impl RemovalReduction {
         Ok(())
     }
 
-    fn finish(&mut self, span: Option<(u64,u64)>, work: &mut FilterWork,
+    fn finish(&mut self, work: &mut FilterWork,
         mut correction: Option<Print>) -> Result<ReductionEnd> {
         let mut track = self.track.clone();
         track.others_level_lots = Some(self.closing_depth());
@@ -1974,13 +1864,8 @@ impl RemovalReduction {
         if let Some(print) = correction {
             track.printed_lots = track.printed_lots.saturating_add(print.1);
         }
-        if let Some(print) = correction.filter(|p| p.0 <= self.window.to_ms) {
-            // The fall was not pure. Discard its partial integral, keep
-            // every earlier cut until the affected suffix has been rebuilt.
-            if work.admit(self.cuts.len().saturating_add(1)).is_none() { return Ok(ReductionEnd::Lost); }
-            track.append_window(self.window.clone(),None);
-            if !track.replay_print(print,work)? { return Ok(ReductionEnd::Lost); }
-            correction = None;
+        if correction.is_some_and(|p| p.0 <= self.window.to_ms) {
+            return Ok(ReductionEnd::Lost);
         } else {
             if self.cursor != self.window.before.atoms.len() { return Ok(ReductionEnd::Lost); }
             let Some(atoms) = self.mass.atoms() else { return Ok(ReductionEnd::Lost) };
@@ -1990,7 +1875,6 @@ impl RemovalReduction {
             track.ahead_removals = self.window.removals_before.plus(AheadRemovals {
                 expected_lots, slope_lots, slope_log_odds_lots: slope_lots*self.window.frozen_odds.ok_or("missing deferred odds")?.ln(),
             });
-            track.append_window(self.window.clone(), span);
         }
         for (i,&(to_ms, depth, odds)) in self.cuts.iter().enumerate() {
             let Some((from_ms, level)) = track.depth_ms.zip(track.others_level_lots)
@@ -2029,7 +1913,6 @@ impl RemovalReduction {
                     return Ok(ReductionEnd::Pending);
                 }
             }
-            track.append_window(window, span);
             track.others_level_lots = Some(depth);
             track.depth_ms = Some(to_ms);
         }
@@ -2047,7 +1930,7 @@ impl QueueWindow {
     fn settle(&self, odds: f64, work: &mut FilterWork) -> Result<Option<(QueueBelief, AheadRemovals)>> {
         if self.prints.is_empty() && self.fall_lots == 0 {
             // Identity transition. The historical record still consumes
-            // space checked by advance_window; no atoms are expanded.
+            // space checked at admission; no atoms are expanded.
             return Ok(Some((self.before.clone(), AheadRemovals::default())));
         }
         // At the front no cancellation can remove an ahead lot. In a
@@ -3004,9 +2887,7 @@ pub type Print = (u64, i64, f64);
 /// the entries it would form, copy or touch before it does so; the event's
 /// cumulative count bounds both its live memory (`states`, an upper bound
 /// of the peak: nothing is credited back) and its work (`work`). Past
-/// either the expansion is refused and the order's queue law is Unknown. The count is deterministic, so a WAL replay under
-/// the same model expands the same way; `try_reserve` remains only the
-/// second guard against the allocator.
+/// either bound, expansion is refused and the queue law becomes unknown.
 pub struct FilterWork<'a> {
     states: u64,
     retained: u64,

@@ -337,7 +337,7 @@ impl PublicObservation {
         Ok(())
     }
 }
-/// Replay identity for the canonical facts, persisted with Core state.
+/// Deduplication identity for the canonical facts, persisted with Core state.
 /// A rejected duplicate/conflict never becomes a new model observation.
 ///
 /// Every public stream names its events by an exchange sequence that only
@@ -345,7 +345,7 @@ impl PublicObservation {
 /// trade id, the book ticker's update id and the mark update's event time
 /// (`PublicObservation::native_sequence`, required by `validate`). So an
 /// event at or below what the cursor has accepted is a redelivery (a
-/// reconnect replays the overlap between the last event accepted before it
+/// reconnect repeats the overlap between the last event accepted before it
 /// and the first one after it), unless it is an id the cursor recorded as
 /// missing; nothing else needs to be remembered, and no window size is
 /// assumed.
@@ -363,7 +363,7 @@ pub struct PublicCursor {
     /// Aggregate-trade ids known to be missing, as the gaps the stream
     /// showed (one interval per gap, split by a late fill): its size is the
     /// number of gaps and fills observed, whatever their width, and it is
-    /// held in Core state, so the checkpoint's size bound admits it. Ids
+    /// held in Core state, so the event size bound admits it. Ids
     /// before `origin_sequence` stay as history evidence (a late print of
     /// one is still that print) but no longer break the current history.
     pub missing_native_sequences: MissingIds,

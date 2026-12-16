@@ -142,7 +142,7 @@ impl State {
             let lots = trade.normal_quantity.map_or(0, |quantity| quantity / units.lot);
             (trade.receive_ns / 1_000_000, lots, usize::from(trade.side > 0))
         };
-        let mut prints: Vec<(u64, i64, usize)> = self.public_trade_bridge.trades.iter().rev()
+        let mut prints: Vec<(u64, i64, usize)> = self.public_prints.trades.iter().rev()
             .take_while(|(_, trade)| trade.receive_ns > self.book.receive_ns)
             .map(|(_, trade)| print(trade)).collect();
         prints.reverse();

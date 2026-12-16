@@ -53,11 +53,11 @@ pub(in crate::model_lifecycle) struct DepthLevels {
     pub uncovered: u64,
     /// The previous record's model time and imbalances, within one run.
     #[serde(deserialize_with = "Option::deserialize")]
-    previous: Option<(f64, u64, Samples)>,
+    previous: Option<(f64, u64, Arc<Samples>)>,
     /// Start and frozen book of the interval ending at previous.time.
     /// Multiplicities and endpoint rates already live in OnlineStats.
     #[serde(deserialize_with = "Option::deserialize")]
-    pending: Option<(f64, Samples)>,
+    pending: Option<(f64, Arc<Samples>)>,
     /// Times the count in force changed, and the receipt of the last
     /// change: from it until a fit with the new count is adopted the law
     /// in force stays published, frozen, while a new window collects.
@@ -122,49 +122,11 @@ impl DepthLevels {
         self.dropped.clear();
     }
 
-    /// The pending interval uses the restored trainer's pre-event rates.
-    /// Never pair those rates with a different depth or observation clock.
-    pub(super) fn check_restored(&self, origin: u64, channels: Option<usize>) -> Result<()> {
-        let level_ok = |n: usize| n != 0 && (n == self.in_force || n.is_power_of_two());
-        let samples_ok = |samples: &Samples| {
-            samples.get(&self.in_force).is_some_and(Option::is_some)
-                && samples.iter().all(|(&n, x)| level_ok(n) && x.is_none_or(|v| v.abs() <= 1.))
-        };
-        if self.in_force == 0 || self.pending.is_some() && self.previous.is_none()
-            || channels.is_none() && (self.previous.is_some() || !self.candidates.is_empty())
-        {
-            return Err("unbound depth scoring checkpoint".into());
-        }
-        if let Some((end, ns, right)) = &self.previous
-            && (mm_core::control::model::model_time(origin, *ns)? != *end || !samples_ok(right)
-                || self.pending.as_ref().is_some_and(|(start, held)|
-                    !(*start >= 0. && *start < *end) || !samples_ok(held)))
-        {
-            return Err("invalid depth scoring interval".into());
-        }
-        for (&level, c) in &self.candidates {
-            if !level_ok(level) || !c.open_gain.is_finite() || channels != Some(c.weights.len()) || c.weights.len() != c.information.len()
-                || c.weights.iter().flatten().any(|w| !w.is_finite())
-                || c.information.iter().any(|&[w, x, v]|
-                    !(w.is_finite() && w >= 0. && x.abs() <= 1. && v.is_finite() && v >= 0.))
-            {
-                return Err("invalid depth scoring information".into());
-            }
-        }
-        if self.gains.iter().any(|(level, g)| !self.candidates.contains_key(level)
-            || *level == self.in_force || g.samples == 0 || !g.sum.is_finite()
-            || [g.weight, g.weight_squared, g.squares].iter().any(|v| !v.is_finite() || *v < 0.))
-        {
-            return Err("invalid depth scoring evidence".into());
-        }
-        Ok(())
-    }
-
     pub(crate) fn observe(
-        &mut self, time: f64, receive_ns: u64, imbalances: &Samples,
+        &mut self, time: f64, receive_ns: u64, imbalances: Arc<Samples>,
         parameters: &Parameters, stats: &mm_core::joint::online::OnlineStats,
     ) -> Result<Option<usize>> {
-        let Some((end, end_ns, right)) = self.previous.replace((time, receive_ns, imbalances.clone())) else {
+        let Some((end, end_ns, right)) = self.previous.replace((time, receive_ns, Arc::clone(&imbalances))) else {
             return Ok(None);
         };
         if time == end { return Ok(None); }

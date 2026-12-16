@@ -64,8 +64,7 @@ impl PublicLearning {
     }
 }
 
-/// Identity of a learner's contract with its Trader: its checkpoints and its
-/// WAL retention acknowledgement belong to exactly this policy and binding.
+/// Bind live learning to this policy and deployment.
 pub(crate) fn identity(policy: &PublicLearning, binding: &Binding) -> Result<String> {
     mm_core::joint::controller::fingerprint(&("public-market-learner", policy, binding))
 }
@@ -319,14 +318,6 @@ impl ProspectiveScore {
 
 }
 
-/// One operation a trainer adopted later must still apply, in WAL order:
-/// what the trainer would have seen had it existed when the record came.
-#[derive(Clone)]
-enum DeferredScore {
-    Observe { event: PublicEvent, ordinal: u64, sequence: u64 },
-    Interrupt,
-}
-
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PublicState {
@@ -383,26 +374,9 @@ pub(super) struct PublicState {
     /// The prospective trial of the fitted law reached its upper bound: the
     /// window is released and no refit follows.
     qualified: bool,
-    /// A fit and its catch-up read one immutable cut. Only the trainer
-    /// depends on the result. The gate, service and Mark statistics advance
-    /// once, on this state, independent of whether that fit succeeds.
-    #[serde(skip)]
-    // Checkpoint snapshots clone the state but discard in-flight work.
-    // Share the buffer until that snapshot releases its reference.
-    deferred: Arc<Vec<DeferredScore>>,
-    /// Allocation handed to the background replay. It still owns this
-    /// capacity while the foreground accumulates its next suffix.
-    #[serde(skip)]
-    replay_capacity: usize,
-    #[serde(skip)]
-    deferred_lost: bool,
-    #[serde(skip)]
     // One outstanding job until its result is drained. A depth change
     // signals cancellation without admitting a second copy of the window.
     adopting: Option<Arc<std::sync::atomic::AtomicBool>>,
-    /// A completed packet changed the law since the last host pass.
-    #[serde(skip)]
-    publication_changed: bool,
     fits_started: u64,
     fits_refused: u64,
     parameter_publications: u64,
@@ -431,15 +405,6 @@ struct PublicServiceReport {
     identified_without_quote: u64,
     /// Exchange time (ms) of the last identified service.
     last_identified_ms: Option<u64>,
-}
-
-/// What the operator reads (`public-learner.json`).
-#[derive(Serialize)]
-pub(super) struct Recovery {
-    pub(super) checkpoint_loaded: bool,
-    pub(super) wal_sequence: Option<u64>,
-    pub(super) window_records: usize,
-    pub(super) incumbent_parameters_sha256: Option<String>,
 }
 
 type Runs = imbl::Vector<Arc<PublicRun>>;
@@ -499,55 +464,10 @@ impl FitJob {
     }
 }
 
-/// A fitted trainer and the operations deferred from its cut until it was
-/// returned: replayed on the learning thread, not on the event thread.
-pub(super) struct CatchUp {
-    pub(super) cancelled: Arc<std::sync::atomic::AtomicBool>,
-    trainer: Scored,
-    learned: Parameters,
-    operations: Vec<DeferredScore>,
-}
-
-impl CatchUp {
-    /// `between` runs between replayed operations, as in `FitJob::run`.
-    pub(super) fn run(self, stopped: &std::sync::atomic::AtomicBool, between: &mut dyn FnMut()) -> Result<(Scored, Parameters)> {
-        let Self { mut trainer, mut learned, operations, cancelled } = self;
-        replay_deferred(&mut trainer, &mut learned, operations, &|| stopped.load(std::sync::atomic::Ordering::Acquire)
-            || cancelled.load(std::sync::atomic::Ordering::Acquire), between)?;
-        Ok((trainer, learned))
-    }
-}
-
-/// Apply deferred operations to a trainer, in WAL order: what it would have
-/// seen had it existed when each record came.
-fn replay_deferred(
-    trainer: &mut Scored, learned: &mut Parameters, operations: Vec<DeferredScore>,
-    stopped: &dyn Fn() -> bool, between: &mut dyn FnMut(),
-) -> Result<()> {
-    for operation in operations {
-        between();
-        // Real observations: wait only while memory is short or the host is
-        // not observed, never for CPU, so the deferred records the
-        // observation thread keeps adding for this trainer stay bounded by
-        // the time the replay itself takes.
-        if !super::background::wait_for_replay(stopped) { return Err("public replay stopped".into()); }
-        match operation {
-            DeferredScore::Observe { event, ordinal, sequence } => trainer.score.observe(
-                &event, ordinal, sequence, learned,
-            ),
-            DeferredScore::Interrupt => trainer.score.interrupt(learned),
-        }
-        if let Some(reason) = &trainer.score.failure {
-            return Err(reason.clone());
-        }
-    }
-    Ok(())
-}
-
 #[derive(Serialize)]
 struct Status<'a> {
     official_mark: official_mark::Status<'a>,
-    recovery: &'a Recovery,
+    started_at: u64,
     contract: &'a str,
     wal_sequence: Option<u64>,
     wal_chain_sha256: Option<String>,
@@ -560,8 +480,6 @@ struct Status<'a> {
     window_breaks: std::collections::BTreeMap<String, u64>,
     window_aggressor_events: [u64; 2],
     fit_running: bool,
-    deferred_operations: usize,
-    deferred_lost: bool,
     fits_started: u64,
     fits_refused: u64,
     parameter_publications: u64,
@@ -608,29 +526,9 @@ struct DepthLevelsReport {
 }
 
 impl PublicState {
-    // The trial must see every operation after its fit cut, including
-    // interruptions. Never qualify a trainer on a truncated replay.
-    fn defer(&mut self, operation: DeferredScore, state: &State) {
-        if self.deferred_lost || self.fit_cancelled() { return; }
-        let budget = self.deferred_budget(state);
-        let pending = Arc::make_mut(&mut self.deferred);
-        if super::learner::reserve_observation(pending, budget) {
-            pending.push(operation);
-        } else {
-            self.cancel_work(true);
-        }
-    }
-
-    fn deferred_budget(&self, state: &State) -> usize {
-        (state.calibration_index_budget_bytes() as usize)
-            .saturating_sub(self.replay_capacity.saturating_mul(size_of::<DeferredScore>()))
-    }
-
-    fn cancel_work(&mut self, lost: bool) {
+    fn cancel_work(&mut self) {
         if let Some(flag) = &self.adopting {
             flag.store(true, std::sync::atomic::Ordering::Release);
-            self.deferred = Arc::default();
-            self.deferred_lost = lost;
         }
     }
 
@@ -640,11 +538,6 @@ impl PublicState {
 
     fn drain_cancelled(&mut self) -> bool {
         if !self.fit_cancelled() { return false; }
-        self.replay_capacity = 0;
-        if self.deferred_lost {
-            self.refuse_fit("combined public replay and deferred observation budget exhausted".into());
-            return true;
-        }
         self.adopting = None;
         // The obsolete fit's window and backoff do not describe this scale.
         self.fit_read = 0;
@@ -655,19 +548,15 @@ impl PublicState {
     }
 
     fn refuse_fit(&mut self, reason: String) {
-        self.replay_capacity = 0;
         self.adopting = None;
-        self.deferred = Arc::default();
-        self.deferred_lost = false;
         self.refit_at = self.fitted_at.saturating_add(self.fit_read.max(1));
         self.fits_refused = self.fits_refused.saturating_add(1);
         self.last_refusal = Some(reason);
     }
 
-    fn interrupt_scores(&mut self, state: &State) -> Result<()> {
+    fn interrupt_scores(&mut self) -> Result<()> {
         self.depth_levels.interrupt();
         if self.adopting.is_some() {
-            self.defer(DeferredScore::Interrupt, state);
             return Ok(());
         }
         if let Some((trainer, learned)) = &mut self.trainer {
@@ -679,7 +568,7 @@ impl PublicState {
         Ok(())
     }
 
-    fn checkpoint_candidates(
+    fn active_candidates(
         &self,
     ) -> impl Iterator<Item = (&MarketCandidate, Option<&OnlineFilter>)> {
         self.incumbent
@@ -697,7 +586,7 @@ impl PublicState {
         gate.set_levels(levels)?;
         self.depth_levels.switch(levels, receive_ns);
         gate.end("depth_levels_changed");
-        self.cancel_work(false);
+        self.cancel_work();
         if let Some((trainer,_)) = &self.trainer {
             self.mark_discount = Some(trainer.score.filter.stats.estimator.forgetting.rate);
         }
@@ -775,18 +664,14 @@ impl PublicState {
             }
             if self.adopting.is_none() && let Some((trainer, learned)) = &self.trainer {
                 selected_depth = self.depth_levels.observe(
-                    piece.event.end, piece.event.receive_ns, &piece.imbalances,
+                    piece.event.end, piece.event.receive_ns, piece.imbalances,
                     learned, &trainer.score.filter.stats,
                 )?;
             }
             let event = piece.event;
             self.collected = self.collected.saturating_add(1);
             let ordinal = self.run_serial;
-            if self.adopting.is_some() {
-                self.defer(DeferredScore::Observe {
-                    event: event.clone(), ordinal, sequence: batch.record_sequence,
-                }, state);
-            } else if let Some((trainer, learned)) = &mut self.trainer {
+            if self.adopting.is_none() && let Some((trainer, learned)) = &mut self.trainer {
                 trainer.score.observe(
                     &event,
                     ordinal,
@@ -823,13 +708,13 @@ impl PublicState {
             }
         }
         if !coverage_open {
-            self.interrupt_scores(state)?;
+            self.interrupt_scores()?;
             self.official_mark.interrupt(batch.record_sequence, "public conditioning coverage closed");
             self.official_mark.interrupt_trades_for_receipt(batch);
         }
         // The trade stream's own learned forgetting rate (1/s), when an
         // online estimator of it is running.
-        let forgetting_rate = self.checkpoint_candidates().find_map(|(_, filter)| {
+        let forgetting_rate = self.active_candidates().find_map(|(_, filter)| {
             Some(filter?.stats.estimator.forgetting.rate)
         });
         if coverage_open {
@@ -899,17 +784,10 @@ impl PublicState {
         }
         if self.adopting.is_some() && self.fit_read > bound as u64 {
             self.last_refusal = Some("public fit window exceeds reduced observation budget".into());
-            self.cancel_work(false);
+            self.cancel_work();
             return;
         }
-        let limit = self.deferred_budget(state) / size_of::<DeferredScore>();
-        if self.deferred.len() > limit
-            || self.replay_capacity > state.calibration_index_budget_bytes() as usize / size_of::<DeferredScore>()
-        {
-            self.cancel_work(true);
-        } else if self.deferred.capacity() > limit && let Some(rows) = Arc::get_mut(&mut self.deferred) {
-            rows.shrink_to_fit();
-        }
+
     }
 
     /// The oldest window records leave until `bound` remain. What remains of
@@ -962,7 +840,6 @@ impl PublicState {
             self.reduce_budget(after);
         }
         let coverage_break = match event {
-            Event::Restart => Some("canonical_restart"),
             Event::BookInvalid { .. } => Some("canonical_book_invalid"),
             Event::ClockDiscontinuity { .. } => Some("canonical_clock_discontinuity"),
             _ => None,
@@ -974,7 +851,7 @@ impl PublicState {
             if let Some(gate) = &mut self.gate {
                 gate.end(reason);
             }
-            return self.interrupt_scores(after);
+            return self.interrupt_scores();
         }
         if let Event::EvidenceApplied { frame, applied_ns, .. } = event
             && before.source_sequences.get(&frame.source) != after.source_sequences.get(&frame.source)
@@ -992,8 +869,7 @@ impl PublicState {
                 && seed.score.filter.stats.memory.as_ref().is_none_or(|memory| next > memory.time)
             {
                 seed.score.filter.finish_learning_interval(learned)?;
-                let changed = self.publish()?;
-                self.publication_changed |= changed;
+                self.publish()?;
             }
             self.consume(
                 spec,
@@ -1003,10 +879,6 @@ impl PublicState {
         }
         self.position = Some((sequence, hash));
         Ok(())
-    }
-
-    pub(super) fn take_publication_changed(&mut self) -> bool {
-        std::mem::take(&mut self.publication_changed)
     }
 
     pub(super) fn position(&self) -> Option<&(u64, [u8; 32])> {
@@ -1076,27 +948,8 @@ impl PublicState {
         self.adopting.is_some()
     }
 
-    /// A copy bound to its Core cut, without background work in flight,
-    /// for the checkpoint written with the Core checkpoint at that cut.
-    pub(super) fn committed_at(&self, cut: CoreWatermark) -> Result<Self> {
-        let mut committed = self.clone();
-        // The worker and its result do not survive checkpoint recovery.
-        if committed.adopting.is_some() {
-            committed.fitted_at = 0;
-            committed.fit_read = 0;
-            committed.refit_at = 0;
-        }
-        committed.adopting = None;
-        committed.deferred = Arc::default();
-        committed.deferred_lost = false;
-        committed.replay_capacity = 0;
-        committed.official_mark = self.official_mark.committed_at(cut)?;
-        Ok(committed)
-    }
-
     /// The warmup fit, when no fitted law is on trial or qualified, none is
     /// running, and the window holds a record the last fit did not read.
-    /// The observations from its cut on are kept for the trainer it may seed.
     pub(super) fn start_fit(
         &mut self, policy: &PublicLearning, contract: &str, instrument: &str, next_ns: u64,
     ) -> Option<FitJob> {
@@ -1134,8 +987,6 @@ impl PublicState {
         self.fits_started += 1;
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.adopting = Some(Arc::clone(&cancelled));
-        self.deferred_lost = false;
-        self.deferred = Arc::default();
         Some(FitJob {
             cancelled,
             policy: policy.clone(),
@@ -1155,50 +1006,25 @@ impl PublicState {
         })
     }
 
-    /// The outcome of the background warmup fit. A fitted law is returned
-    /// with the operations deferred since the fit's cut, for the learning
-    /// thread to replay (`CatchUp::run`); the event thread keeps deferring
-    /// the later ones and replays only those at `adopt`. A refused fit
-    /// drops the adoption state here.
-    pub(super) fn catch_up(&mut self, outcome: Result<Scored>) -> Result<Option<CatchUp>> {
-        if self.drain_cancelled() { return Ok(None); }
-        let cancelled = Arc::clone(self.adopting.as_ref().ok_or("public fit result lacks its adoption state")?);
-        match outcome {
-            Ok(trainer) => {
-                let learned = trainer.candidate.parameters.clone();
-                let operations = Arc::unwrap_or_clone(std::mem::take(&mut self.deferred));
-                self.replay_capacity = operations.capacity();
-                Ok(Some(CatchUp { cancelled, trainer, learned, operations }))
-            }
-            Err(reason) => {
-                self.refuse_fit(reason);
-                Ok(None)
-            }
-        }
-    }
-
-    /// A fitted trainer caught up through the operations `catch_up` handed
-    /// out: the rest are replayed here, in WAL order. The fitted law is
-    /// published and goes on prospective trial (`publish`); the window stays
-    /// until the trial ends.
-    pub(super) fn adopt(&mut self, caught_up: Result<(Scored, Parameters)>, stopped: &std::sync::atomic::AtomicBool) -> Result<()> {
+    pub(super) fn adopt(&mut self, outcome: Result<Scored>) -> Result<()> {
         if self.drain_cancelled() { return Ok(()); }
         if self.adopting.take().is_none() {
             return Err("public fit result lacks its adoption state".into());
         }
-        self.replay_capacity = 0;
-        let deferred = Arc::unwrap_or_clone(std::mem::take(&mut self.deferred));
-        let (mut trainer, mut learned) = caught_up?;
+        let mut trainer = match outcome {
+            Ok(t) => t,
+            Err(reason) => { self.refuse_fit(reason); return Ok(()); }
+        };
+        let mut learned = trainer.candidate.parameters.clone();
         if trainer.candidate.imbalance_levels != self.depth_levels.in_force {
             self.refuse_fit("depth coverage changed while fitting".into());
             self.refit_at = 0;
             return Ok(());
         }
         let candidate = trainer.candidate.clone();
-        // The last deferred operations, on the host thread: nothing waits
-        // on the learning thread here.
-        replay_deferred(&mut trainer, &mut learned, deferred,
-            &|| stopped.load(std::sync::atomic::Ordering::Acquire), &mut || {})?;
+        // Start prospective scoring at adoption, across no unobserved interval.
+        trainer.score.interrupt(&mut learned);
+        if let Some(reason) = &trainer.score.failure { return Err(reason.clone()); }
         self.last_decision = Some(format!(
             "published warmup law {} fitted through record {}; its prospective trial runs",
             candidate.parameters_sha256, candidate.trained_through.sequence
@@ -1393,224 +1219,13 @@ impl PublicState {
         Ok(())
     }
 
-    /// Check restored statistics at the Core cut they were saved at and give
-    /// back what their encoding does not carry.
-    pub(super) fn resume_at(
-        mut self,
-        cut: (u64, [u8; 32]),
-        contract: &str,
-        instrument: &str,
-        time_origin_ns: u64,
-        lot: i64,
-    ) -> Result<(Self, Recovery)> {
-        let current = &mut self;
-        let (sequence, position_hash) = cut;
-        current.official_mark.check_restored(sequence)?;
-        if current.mark_discount.is_some_and(|rate| !(rate.is_finite() && rate >= 0.0)) {
-            return Err("invalid mark-bin forgetting rate".into());
-        }
-        current.position = Some((sequence, position_hash));
-        if let Some(gate) = &mut current.gate {
-            gate.restore_public_gate()?;
-        }
-        if current.gate.as_ref().is_some_and(|gate| gate.levels() != current.depth_levels.in_force)
-            || current.trainer.as_ref().is_some_and(|(seed, _)|
-                seed.candidate.imbalance_levels != current.depth_levels.in_force)
-        {
-            return Err("public checkpoint depth disagrees with learner".into());
-        }
-        current.depth_levels.check_restored(time_origin_ns,
-            current.trainer.as_ref().map(|(_, learned)| learned.channels.len()))?;
-        if current.qualified && !current.runs.is_empty() {
-            return Err("qualified public learner retained a warmup window".into());
-        }
-        for run in &current.runs {
-            if run.events.is_empty() || !run.start.is_finite()
-                || run.start < 0.0
-                || run.start_covariates.is_some_and(|values| values.iter().any(|value| !value.is_finite()))
-                || run.start_sampled_trade_ns.is_some_and(|sample| {
-                    mm_core::control::model::model_time(time_origin_ns, sample)
-                        .is_ok_and(|time| time > run.start)
-                })
-            {
-                return Err("invalid public checkpoint run boundary".into());
-            }
-            let mut previous = run.start;
-            let mut last_receive = None;
-            for event in run.events.iter() {
-                let time =
-                    mm_core::control::model::model_time(time_origin_ns, event.receive_ns)?;
-                if time != event.end
-                    || last_receive.replace(event.receive_ns).is_some_and(|ns| ns > event.receive_ns)
-                    || event.end < previous
-                    || event.covariates.iter().any(|value| !value.is_finite())
-                    || event
-                        .sampled_receive_ns
-                        .is_some_and(|sampled| sampled > event.receive_ns)
-                    || (event.core_trade_clock_rejected && event.trade.is_none())
-                    || event.trade.is_some_and(|trade| {
-                        !matches!(trade.side, -1 | 1)
-                            || trade.price_atoms <= 0
-                            || trade.lots <= 0
-                            || trade.normal_quantity_atoms.is_some_and(|quantity| {
-                                trade
-                                    .lots
-                                    .checked_mul(lot)
-                                    .is_none_or(|total| !(0..=total).contains(&quantity))
-                            })
-                    })
-                {
-                    return Err(
-                        "public checkpoint window contains an invalid receipt or native mark"
-                            .into(),
-                    );
-                }
-                previous = event.end;
-                current.held += 1;
-                for (count, observed) in current.aggressors.iter_mut().zip(event.aggressor_counts())
-                {
-                    *count += observed;
-                }
-            }
-        }
-        {
-            let sequence = &sequence;
-            let position_hash = &position_hash;
-            for (candidate, filter) in current.checkpoint_candidates() {
-                candidate.parameters.validate(0.0, 10000)?;
-                if candidate.parameters_sha256
-                    != mm_core::joint::controller::fingerprint(&candidate.parameters)?
-                    || candidate.trained_through.sequence > *sequence
-                    || mm_core::journal::parse_hex(&candidate.trained_through.chain_hash).is_none()
-                    || (candidate.trained_through.sequence == *sequence
-                        && candidate.trained_through.chain_hash
-                            != mm_core::journal::hex(position_hash))
-                    || candidate.instrument != instrument
-                    || candidate.learner_contract != contract
-                    || candidate.time_origin_ns != time_origin_ns
-                {
-                    return Err("public learner candidate identity or cut mismatch".into());
-                }
-                let features = mm_core::control::model::MarketFeature::law(candidate.imbalance_levels);
-                if candidate.version != CANDIDATE_VERSION
-                    || candidate.parameters.channels.iter().any(|channel| channel.weights.len() != features.len())
-                {
-                    return Err("unsupported public candidate version".into());
-                }
-                if let CandidateEvidence::Warmup(WarmupEvidence {
-                    window_sha256,
-                    window_records,
-                    plan_sha256,
-                    time_resolution,
-                    train_events,
-                    train_packets,
-                    poisson_rates,
-                    ..
-                }) = &candidate.evidence
-                    && (mm_core::journal::parse_hex(window_sha256).is_none()
-                        || mm_core::journal::parse_hex(plan_sha256).is_none()
-                        || *window_records == 0
-                        || !time_resolution.is_finite()
-                        || *time_resolution <= 0.0
-                        || *train_events == 0
-                        || *train_packets == 0 || train_packets > train_events
-                        || candidate.parameters.packet_totals()? != (*train_packets as u64, *train_events as u64)
-                        || poisson_rates.len() != candidate.parameters.channels.len()
-                        || poisson_rates.iter().any(|rate| !rate.is_finite() || *rate <= 0.0))
-                {
-                    return Err("invalid warmup public candidate evidence".into());
-                }
-                if let CandidateEvidence::Online(OnlineEvidence {
-                    seed_parameters_sha256,
-                    seed_parameters,
-                    seed_cut,
-                    updates,
-                    exposure_seconds,
-                }) = &candidate.evidence
-                {
-                    seed_parameters.validate(0.0, 10000)?;
-                    if *seed_parameters_sha256
-                        != mm_core::joint::controller::fingerprint(seed_parameters)?
-                        || seed_parameters.shared_direction != candidate.parameters.shared_direction
-                        || seed_parameters.beta != candidate.parameters.beta
-                        || seed_parameters.channels.len() != candidate.parameters.channels.len()
-                        || seed_parameters
-                            .channels
-                            .iter()
-                            .zip(&candidate.parameters.channels)
-                            .any(|(seed, candidate)| {
-                                seed.kind != candidate.kind
-                                    || seed.cap != candidate.cap
-                                    || seed.mark_scale != candidate.mark_scale
-                                    || !seed.marks.same_support(&candidate.marks)
-                                    || seed.weights.len() != candidate.weights.len()
-                            })
-                        || mm_core::journal::parse_hex(&seed_cut.chain_hash).is_none()
-                        || seed_cut.sequence >= candidate.trained_through.sequence
-                        || *updates == 0
-                        || !exposure_seconds.is_finite()
-                        || *exposure_seconds <= 0.0
-                    {
-                        return Err("invalid online public candidate training evidence".into());
-                    }
-                }
-                if let Some(evidence) = &candidate.prospective
-                    && (evidence.scored_through.sequence < candidate.trained_through.sequence
-                        || (evidence.scored_through.sequence == candidate.trained_through.sequence
-                            && evidence.scored_through != candidate.trained_through)
-                        || evidence.scored_through.sequence > *sequence
-                        || mm_core::journal::parse_hex(&evidence.scored_through.chain_hash).is_none()
-                        || (evidence.scored_through.sequence == *sequence
-                            && evidence.scored_through.chain_hash != mm_core::journal::hex(position_hash))
-                        || !evidence.log_likelihood.is_finite()
-                        || !evidence.poisson_log_likelihood.is_finite()
-                        || !evidence.exposure_seconds.is_finite()
-                        || evidence.exposure_seconds <= 0.0
-                        || evidence.events == 0)
-                {
-                    return Err("invalid adaptive public scoring evidence".into());
-                }
-                if let Some(filter) = filter {
-                    filter.validate_checkpoint(&candidate.parameters, ONLINE_CLOCK, *sequence)?;
-                }
-            }
-            if let Some((seed, learned)) = &current.trainer {
-                learned.validate(0.0, 10000)?;
-                seed.poisson_rates()?;
-                let base = &seed.candidate.parameters;
-                if seed.fitted_through_ns <= time_origin_ns
-                    || mm_core::control::model::model_time(time_origin_ns, seed.fitted_through_ns).is_err()
-                    || learned.shared_direction != base.shared_direction
-                    || learned.beta != base.beta
-                    || learned.channels.len() != base.channels.len()
-                    || learned.channels.iter().zip(&base.channels).any(|(a, b)| {
-                        a.kind != b.kind
-                            || a.cap != b.cap
-                            || a.mark_scale != b.mark_scale
-                            || !a.marks.same_support(&b.marks)
-                            || a.weights.len() != b.weights.len()
-                    })
-                {
-                    return Err("public learner parameter structure mismatch".into());
-                }
-            } else if current.qualified {
-                return Err("public learner checkpoint lacks incremental trainer".into());
-            }
-        }
-        let recovery = Recovery {
-            checkpoint_loaded: true,
-            wal_sequence: current.position.as_ref().map(|p| p.0),
-            window_records: current.held,
-            incumbent_parameters_sha256: current
-                .incumbent
-                .as_ref()
-                .map(|s| s.parameters_sha256.clone()),
-        };
-        Ok((self, recovery))
+    pub(super) fn begin_live(&mut self, cut: (u64, [u8; 32])) {
+        self.position = Some(cut);
     }
+
     /// The operator status, encoded on the event thread; the background
     /// thread writes it.
-    pub(super) fn status(&self, contract: &str, recovery: &Recovery) -> Result<Vec<u8>> {
+    pub(super) fn status(&self, contract: &str, started_at: u64) -> Result<Vec<u8>> {
         let fit_running = self.fit_running();
         let trainer_log_likelihood_gain = self.trainer.as_ref()
             .and_then(|(trainer, _)| {
@@ -1654,7 +1269,7 @@ impl PublicState {
                     approximation: "the counts are compared with the excitation of the law in force and their own baseline weights; the next full fit estimates the excitation with the chosen count",
                 },
                 official_mark: self.official_mark.status(),
-                recovery,
+                started_at,
                 contract,
                 wal_sequence: self.position.as_ref().map(|p| p.0),
                 wal_chain_sha256: self.position.as_ref().map(|p| mm_core::journal::hex(&p.1)),
@@ -1667,8 +1282,6 @@ impl PublicState {
                 window_breaks: breaks.into_iter().collect(),
                 window_aggressor_events: self.aggressors,
                 fit_running,
-                deferred_operations: self.deferred.len(),
-                deferred_lost: self.deferred_lost,
                 fits_started: self.fits_started,
                 fits_refused: self.fits_refused,
                 parameter_publications: self.parameter_publications,

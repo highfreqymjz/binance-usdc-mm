@@ -66,7 +66,7 @@ def inspect_instance(dest):
             '--maximum-bytes', str(policy['maximum_record_bytes']),
             'validate-execution', '--config', str(config)]
     if wal.is_file() and not marker.exists():
-        args.append('--resume')
+        pass
     elif wal.exists() or not marker.is_dir() or any(marker.iterdir()):
         raise ValueError('missing or ambiguous live ledger')
     subprocess.run(args, check=True)

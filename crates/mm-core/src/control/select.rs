@@ -732,7 +732,7 @@ pub struct Decision {
     pub omissions: Vec<Omission>,
     pub economic_qualification: EconomicQualification,
     /// Exported directly by the run log. Excluded from decision identity,
-    /// the permanent command chain and the recovery checkpoint.
+    /// the permanent command chain.
     #[serde(skip)]
     pub live_scan: Option<LiveScanCoverage>,
     /// The winner's full action-advantage interval under the shared model.
@@ -865,8 +865,6 @@ fn candidate_label(kind: &CandidateKind) -> String {
 }
 
 thread_local! {
-    /// Installed once on the dedicated worker that owns the host reservation.
-    pub static DECISION_SCRATCH_RELEASE: std::cell::Cell<Option<fn(u64)>> = const { std::cell::Cell::new(None) };
     /// Fresh host headroom net of all solver reservations.
     pub static DECISION_HEADROOM: std::cell::Cell<Option<fn() -> Option<u64>>> = const { std::cell::Cell::new(None) };
     /// Host budget on the calling thread, including the worker's freshness limit.
@@ -971,9 +969,6 @@ pub(crate) fn optimize_live_quotes(
         started,
         std::time::Duration::from_nanos(room_ns.min(budget_ns)),
     )?;
-    if let Some(release) = DECISION_SCRATCH_RELEASE.get() {
-        work = work.with_scratch_release(release);
-    }
     if let Some(headroom) = DECISION_HEADROOM.get() {
         work = work.with_headroom(headroom);
     }
