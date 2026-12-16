@@ -621,13 +621,17 @@ fn prepare(
         if !c.depth.ladder(s) && !(c.depth.touch()[s] && order.price_ticks == b.price[s])
             && !order.queue_track.as_ref().is_some_and(|track| track.reached)
         {
-            // A newer ticker at the same L2 price without intervening
+            // A newer ticker at or ahead of our price without intervening
             // service proves neither the removal attribution nor an exact
             // rank. Freeze this generation. Other-side actions must win
             // across every reachable rank, including complete cancellation
             // ahead. Never use the ticker quantity as a posterior.
-            if order.resting && !order.command_pending && order.price_ticks == b.price[s]
-                && c.depth.post_anchor(s).is_some()
+            let behind = if s == 0 { order.price_ticks < b.price[s] }
+                else { order.price_ticks > b.price[s] };
+            let frozen = (order.price_ticks == b.price[s] && c.depth.post_anchor(s).is_some())
+                || (behind && c.depth.may_freeze_behind(s)
+                    && order.conditioned_effect_ms.is_some() && order.same_level_ahead_lots.is_some());
+            if order.resting && !order.command_pending && frozen
                 && (order.awaiting_rank() || (order.queue_track.is_some() && order.queue_ahead.is_some()))
             {
                 rank_envelope[s] = true;
@@ -658,7 +662,12 @@ fn prepare(
     // Only build command prefixes that can be consumed on this cut.
     // Keep the physical clocks intact for timing diagnostics.
     let mut path_clocks = clocks;
-    let has_order = b.resting.contains(&true);
+    // A fixed generation has no Cancel/Amend prefix. Rebuilding
+    // either prefix would discard otherwise usable same-clock paths.
+    // An in-flight command still owns its full response uncertainty.
+    let has_order = !c.pending.is_empty() || c.orders.iter().any(|o|
+        o.remaining_lots > 0 && !o.reduce_only && !o.awaiting_rank()
+            && !rank_envelope[usize::from(o.side < 0)]);
     if !has_order || !c.cancel_allowed || evidence.outcome_missing[1] { path_clocks[1] = None; }
     if !has_order || !c.amend_allowed || evidence.outcome_missing[2] { path_clocks[2] = None; }
     let query_started=std::time::Instant::now();

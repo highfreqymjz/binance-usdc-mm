@@ -1158,21 +1158,16 @@ pub(crate) fn optimize_live_quotes(
         }
         scan.evidence = evidence;
         decision.live_scan = Some(scan);
-        if selection.choice.is_none() && outcome.is_ok()
-            && (evidence.pending_dependency.contains(&true) || evidence.conditional_book)
+        // A missing path or FIFO bound is a failed valuation even
+        // during entry. Preserve its cause for the next decision.
+        outcome?;
+        if selection.choice.is_none() && (entering != 0
+            || evidence.pending_dependency.contains(&true) || evidence.conditional_book)
         {
             decision.choice = Choice::PendingEntry;
             decision.desired_state = Some(working.clone());
             return Ok(());
         }
-        if entering != 0 && selection.choice.is_none() && (outcome.is_ok()
-            || outcome.as_ref().is_err_and(|e| e.starts_with("Unknown: path ")
-                || e.starts_with("Unknown: existing FIFO") || e.starts_with("Unknown: pending FIFO"))) {
-            decision.choice = Choice::PendingEntry;
-            decision.desired_state = Some(working.clone());
-            return Ok(());
-        }
-        outcome?;
         if selection.stopped_positive {
             decision.omissions.push(Omission::text(
                 OmissionSubject::Search,

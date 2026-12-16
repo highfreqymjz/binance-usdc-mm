@@ -241,6 +241,13 @@ struct Level {
     outside: bool,
     observed: Option<i64>,
 }
+impl Level {
+    // A missing hold minimum can erase the entire residual rank.
+    // Keep this boundary in both rank compression and exit pricing.
+    fn inherited_gap(&self) -> Option<f64> {
+        if self.outside { Some(0.) } else { self.tail.carry_gap_at }
+    }
+}
 // Wait for an ordinary print strictly later than the depth clock.
 // Otherwise that trade may already be reflected in the displayed decrease.
 #[derive(Default, Debug, Clone, Copy, Serialize, Deserialize)]
@@ -1696,7 +1703,7 @@ impl Sample {
                 prints.consumed().min(self.last.depth[side] as f64)
             });
         let extra = carry.rank_cap.unwrap_or(f64::INFINITY).min(carry.at + next);
-        let boundary = self.leg[side][k].tail.carry_gap_at.map_or(0., |at| at + 1.);
+        let boundary = self.leg[side][k].inherited_gap().map_or(0., |at| at + 1.);
         total.rank_cap.unwrap_or(f64::INFINITY).min(total.at + extra.max(boundary)).ceil() as i64
     }
     fn fills(&self, actions: [Action; 2]) -> Fills {
@@ -1895,9 +1902,11 @@ impl Sample {
             actions[s].survivor(self, s, 0.)
         } else { None };
         let (exit, gap) = if let Some((leg, posted, rank)) = carry {
-            let tail = &self.leg[s][leg.k].tail;
+            let level = &self.leg[s][leg.k];
+            let tail = &level.tail;
+            let gap = level.inherited_gap();
             (ExitOrder { carry, prints: tail.carry, rank, posted,
-                price: self.start.px(s,leg.k), fee: leg.fee }, tail.carry_gap_at)
+                price: self.start.px(s,leg.k), fee: leg.fee }, gap)
         } else {
             let l = &self.release[s];
             let allowed = fees.can_post(s,q.abs());
@@ -2251,7 +2260,7 @@ impl Query {
         };
         !self.rows.is_empty() && self.rows.iter().all(|(row, _)| {
             let level = &row.leg[side][k];
-            self.b.same_anchor(&row.start, side, k) && !level.outside && level.total.fill(0.) == 0.
+            self.b.same_anchor(&row.start, side, k) && level.total.fill(0.) == 0.
         })
     }
     pub(super) fn no_service_at(&self, side: usize, ticks: i64, inventory: i64) -> bool {
@@ -2262,7 +2271,7 @@ impl Query {
         };
         !self.rows.is_empty() && self.rows.iter().all(|(row, _)| {
             let level = &row.leg[side][k];
-            self.b.same_anchor(&row.start, side, k) && !level.outside && level.total.fill(0.) == 0.
+            self.b.same_anchor(&row.start, side, k) && level.total.fill(0.) == 0.
                 && level.tail.carry.fill(0.) == 0. && row.release[side].late.fill(0.) == 0.
         })
     }
@@ -2274,7 +2283,7 @@ impl Query {
         let tail = &row.leg[side][k].tail;
         let prints = tail.carry;
         let physical = prints.consumed().ceil() as i64;
-        if tail.carry_gap_at.is_some() || fees.renewal.as_ref().is_some_and(|r| !r.ineligible[side]) {
+        if row.leg[side][k].inherited_gap().is_some() || fees.renewal.as_ref().is_some_and(|r| !r.ineligible[side]) {
             return Ok(physical);
         }
         let reached = prints.at + prints.through;
@@ -2339,7 +2348,7 @@ impl Query {
             }
             // A pending side is never eligible for a renewal.
             let mut hi = row.rank_limit(side,k,None);
-            if p.rank_cap.is_none_or(|z| z > p.at) && level.tail.carry_gap_at.is_none()
+            if p.rank_cap.is_none_or(|z| z > p.at) && level.inherited_gap().is_none()
                 && let Some(fees) = self.fees.get(i)
                 && fees.renewal.as_ref().is_none_or(|r| r.ineligible[side])
             {
@@ -2348,7 +2357,7 @@ impl Query {
             if hi >= lo {
                 spans.push((lo,hi));
             }
-            if level.tail.carry_gap_at.is_some() && p.rank_cap.is_none_or(|z| z > p.at) {
+            if level.inherited_gap().is_some() && p.rank_cap.is_none_or(|z| z > p.at) {
                 spans.push((ceiling + 1, ceiling + 1));
             }
         }
@@ -2659,7 +2668,12 @@ impl Query {
                         let level = &row.leg[s][n.k];
                         !level.entries[row.slot(action.amend_ns)].conditional(action.visible).identified(level.total, action.old.is_some())
                     })
-                    || action.old.is_some_and(|(n, _)| !self.b.same_anchor(&row.start,s,n.k) || row.leg[s][n.k].outside)
+                    || action.old.is_some_and(|(n, _)| !self.b.same_anchor(&row.start,s,n.k) || {
+                        // A complete tape with zero service at or through
+                        // the incumbent cannot fill even rank zero in H.
+                        let level = &row.leg[s][n.k];
+                        level.outside && level.total.fill(0.) > 0.
+                    })
                 {
                     return Err("Unknown: entry queue coverage");
                 }

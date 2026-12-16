@@ -53,7 +53,7 @@ impl Drop for RenewalView {
 }
 #[derive(Debug)]
 enum Event {
-    Frame(BookCut, Depth, Mutex<Option<View>>, Mutex<Option<Box<RenewalView>>>, Mutex<[Option<usize>; 2]>),
+    Frame(BookCut, Depth, Mutex<Option<View>>, Mutex<Option<Box<RenewalView>>>),
     Trade(u64, usize, i64, i64, bool),
 }
 impl Event {
@@ -110,7 +110,7 @@ impl Timeline {
         }
     }
     pub(super) fn frame(&mut self, b: &BookCut, d: Depth) {
-        self.push(Event::Frame(b.clone(), d, Mutex::default(), Mutex::default(), Mutex::default()));
+        self.push(Event::Frame(b.clone(), d, Mutex::default(), Mutex::default()));
     }
     pub(super) fn print(&mut self, t: u64, s: usize, p: i64, n: i64, ordered: bool) {
         self.push(Event::Trade(t, s, p, n, ordered));
@@ -157,7 +157,7 @@ impl Timeline {
             origin += 1;
         }
         let cache = match self.events.get(origin).map(AsRef::as_ref) {
-            Some(Event::Frame(b,_,_,cache,_)) if b.at == row.start.at => Some(cache),
+            Some(Event::Frame(b,_,_,cache)) if b.at == row.start.at => Some(cache),
             _ => None,
         };
         if let Some(slot) = cache.and_then(|c| c.try_lock().ok())
@@ -219,7 +219,7 @@ impl Timeline {
         while matches!(self.events.get(lo)?.as_ref(),Event::Trade(t,..) if *t==r.start.at) {
             lo += 1
         }
-        let Event::Frame(start, _, cache, _, gaps) = self.events.get(lo)?.as_ref() else {
+        let Event::Frame(start, _, cache, _) = self.events.get(lo)?.as_ref() else {
             return None;
         };
         if start.at != r.start.at {
@@ -239,8 +239,6 @@ impl Timeline {
         }
         let cancel = b.cancel.filter(|&t| t < h);
         let amend = b.amend.filter(|&t| t < h);
-        let remapped: [bool; 2] = std::array::from_fn(|s|
-            b.working[s].is_some() && r.start.working[s] != working[s]);
         let cached = cache.try_lock().ok().and_then(|slot| {
             let view = slot.as_ref()?;
             (view.boundary.ptr_eq(&boundary)
@@ -286,26 +284,9 @@ impl Timeline {
                         for k in 0..b.anchors(s) {
                             projected.leg[s][k] = public.leg[s][from[s][k]];
                         }
-                        if remapped[s] && projected.leg[s][super::GRID-1].outside { return None; }
                     }
                 }
                 return self.store_interval(cache,boundary,projected);
-            }
-        }
-        // A prior missing frame is only a search hint. Check the actual
-        // frame on this timeline, the new holding span and mapped price.
-        // No negative decision survives a change of coverage.
-        if remapped.contains(&true) && let Ok(hints) = gaps.try_lock() {
-            for s in 0..2 {
-                if remapped[s] && let Some(offset) = hints[s]
-                    && let Some(index) = lo.checked_add(offset)
-                    && index < limit
-                    && let Event::Frame(frame, depth, ..) = self.events[index].as_ref()
-                    && frame.at < r.start.at + h
-                    && level_quantity(frame, depth, s, working[s]?).is_none()
-                {
-                    return None;
-                }
             }
         }
         // Coordinates depend on origin memory, law and clocks, never
@@ -356,12 +337,6 @@ impl Timeline {
                 Event::Trade(_, s, p, n, ordered) => row.print_at(t, *s, *p, *n as f64, book.mid(),*ordered,price),
                 Event::Frame(frame, depth, ..) => {
                     row.depth_at(t, |s,p| level_quantity(frame,depth,s,p), price);
-                    // Missing working-price coverage is absorbing during
-                    // the holding interval. No later depth can repair it.
-                    if let Some(s) = (0..2).find(|&s| remapped[s] && row.leg[s][super::GRID - 1].outside) {
-                        if let Ok(mut hints) = gaps.try_lock() { hints[s] = Some(index - lo); }
-                        return None;
-                    }
                     book = frame;
                 }
             }
